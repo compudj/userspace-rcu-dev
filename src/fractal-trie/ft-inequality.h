@@ -340,6 +340,55 @@ enum ft_descent_action ft_inequality_minmax_compressed(
 	} while (0)
 
 /*
+ * Re-descend from the root by the input key.  Use it when a reanchor
+ * returns @rewind > 0: on the way down, on the way up, or in a descent to
+ * a min or a max.  A concurrent merge then moved the walk's position
+ * shallower.
+ *
+ * A merge can fold the sibling into the slot of the walk's own path byte,
+ * one or more levels up.  A strict re-scan of the anchor from that byte
+ * then skips the sibling.  A min/max descent of the anchor ignores the
+ * key, so it can return a key below the input key.  The descent from the
+ * root compares the key at every level, so it is right whatever the merge
+ * did.
+ *
+ * Each restart needs a peer's merge commit in between, so a walk restarts
+ * only while writers make progress.  From the root, a walk reaches only
+ * committed structure, so a writer which runs this descent cannot wait on
+ * its own merge.  The witness keeps the nodes of the abandoned attempt.  A
+ * two-pass reader then sees two passes differ and takes one more pass.
+ *
+ * @site names the caller for -DFT_DEBUG_INEQ_RESTART.
+ */
+enum ft_ineq_restart_site {
+	FT_INEQ_RESTART_DESCENT,
+	FT_INEQ_RESTART_GOING_UP,
+	FT_INEQ_RESTART_MINMAX,
+	FT_INEQ_RESTART_NR_SITES,
+};
+#ifdef FT_DEBUG_INEQ_RESTART
+unsigned long ft_ineq_restarts[FT_INEQ_RESTART_NR_SITES];
+# define FT_INEQ_RESTART_COUNT(site)	uatomic_inc(&ft_ineq_restarts[site])
+#else
+# define FT_INEQ_RESTART_COUNT(site)	do { } while (0)
+#endif
+#define FT_INEQ_RESTART_FROM_ROOT(site)					\
+	do {								\
+		FT_INEQ_RESTART_COUNT(site);				\
+		going_up = false;					\
+		descended_past_key = false;				\
+		off_key_level = SSIZE_MAX;				\
+		if (keep_ordinal)					\
+			memset(ordinal_key, 0, ft->group->max_key_len *	\
+				sizeof(ordinal_key[0]));		\
+		node_flag = ft_root_dereference_prefetch(ft);		\
+		up_node = node_flag;					\
+		up_node_lo = 0;						\
+		iter_key = input_key;					\
+		goto slow_path;						\
+	} while (0)
+
+/*
  * Tier-2 inequality descent.  It does the relational key seek
  * (LE/GE/LT/GT/first/last) and the up/down tree traversal which the seek
  * uses to cross subtree boundaries.
@@ -891,11 +940,8 @@ slow_path:
 			 */
 			node_flag = ft_node_get_nth_reanchor(ft, node_flag,
 					key_value, &rewind);
-			if (caa_unlikely(rewind)) {
-				node_flag = ft_root_dereference_prefetch(ft);
-				iter_key = input_key;
-				goto slow_path;
-			}
+			if (caa_unlikely(rewind))
+				FT_INEQ_RESTART_FROM_ROOT(FT_INEQ_RESTART_DESCENT);
 		}
 		if (!node_flag) {
 			FT_TP(slowpath_step, (int) level, key_value,
@@ -1376,8 +1422,8 @@ going_up:
 			 * resolved to fill ordinal_key.  Re-anchor the scanned parent on
 			 * the live structure via the child's parent chain and re-scan it
 			 * (the single skip concurrency mechanism), rather than spin.
-			 * @rewind > 0 (merge) means the parent merged shallower: drop
-			 * @level and recompute the dispatch byte at the new level.
+			 * @rewind > 0 (merge) means the parent merged shallower: re-descend
+			 * from the root (FT_INEQ_RESTART_FROM_ROOT).
 			 * ft_skip_reanchor never returns NULL on a well-formed trie.
 			 *
 			 * Under use_keycopy the skip-encoded sibling is left
@@ -1410,40 +1456,8 @@ going_up:
 					node_flag = at_pos;
 					break;
 				}
-				/*
-				 * @rewind > 0 (merge): the parent merged shallower; drop
-				 * @level and re-scan the live parent at the new level.
-				 */
-				level -= (ssize_t) rewind;
-				/*
-				 * The merge rewound @level and re-anchored
-				 * the live holder at the new level-1.
-				 * Re-sync the parent cursor to @anchor (an
-				 * internal node, span 1).
-				 *
-				 * The re-scan below may find no sibling.
-				 * The for-loop's level-- then carries
-				 * up_node = anchor = node at the new level.
-				 * This keeps the walk consistent with the
-				 * rewound descent position.
-				 */
-				up_parent = anchor;
-				up_parent_lo = level - 1;
-				switch (limit) {
-				case FT_LOOKUP_LIMIT_NONE:
-					key_value = ordinal_key[level - 1];
-					break;
-				case FT_LOOKUP_LIMIT_FIRST:
-					key_value = input_key[level - 1];
-					break;
-				case FT_LOOKUP_LIMIT_LAST:
-					key_value = ((size_t) level <= iter->prefix_len) ?
-						input_key[level - 1] : (uint8_t) 0xff;
-					break;
-				}
-				node_flag = ft_node_get_leftright(ft, anchor, key_value,
-						&ordinal_key[level - 1], dir,
-						true /* validate_lookup */);
+				/* A merge: see FT_INEQ_RESTART_FROM_ROOT. */
+				FT_INEQ_RESTART_FROM_ROOT(FT_INEQ_RESTART_GOING_UP);
 			}
 	#endif
 			if (keep_ordinal)
@@ -1870,9 +1884,8 @@ descend_children:
 				 * the live structure via the child's parent
 				 * chain and re-scan, rather than spin.
 				 *
-				 * @rewind > 0 (merge) re-anchors shallower.
-				 * @level -= rewind + 1, then the loop's
-				 * level++, nets a -rewind step.
+				 * @rewind > 0 (merge): re-descend from the
+				 * root (FT_INEQ_RESTART_FROM_ROOT).
 				 *
 				 * ft_skip_reanchor never returns NULL on a
 				 * well-formed trie.
@@ -1884,15 +1897,10 @@ descend_children:
 
 				if (caa_unlikely(!anchor))
 					FT_INEQ_CLIMB_TORN();	/* a stale slot */
-				if (caa_likely(rewind == 0)) {
+				if (caa_likely(rewind == 0))
 					node_flag = at_pos;
-				} else {
-					level -= (ssize_t) rewind + 1;
-					node_flag = anchor;
-					up_node = anchor;
-					up_node_lo = level;
-					continue;
-				}
+				else
+					FT_INEQ_RESTART_FROM_ROOT(FT_INEQ_RESTART_MINMAX);
 			}
 		}
 #endif
