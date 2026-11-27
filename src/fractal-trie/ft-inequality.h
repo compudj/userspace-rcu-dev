@@ -505,6 +505,8 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 	 */
 	struct cds_ft_inode_flag *up_node = NULL;
 	ssize_t up_node_lo = 0;
+	/* @cur's holder as the fast path read it, for the climb (NULL: none). */
+	struct cds_ft_inode_flag *slot_holder = NULL;
 	/*
 	 * @use_keycopy is a compile-time literal at each instantiation (see the
 	 * two cds_ft_lookup_inequality_impl callers in the dispatcher below).
@@ -686,6 +688,16 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 				ft_get_parent_rcu(ft, cur);
 			unsigned int cont_rewind = 0;
 
+			/*
+			 * No holder: @cur's shape is unknown.  A leaf arm would
+			 * leave the climb to read @cur's parent again.
+			 */
+			if (!holder) {
+				node_flag = ft_root_dereference_prefetch(ft);
+				iter_key = input_key;
+				goto slow_path;
+			}
+
 			if (holder && !ft_node_external(holder) &&
 			    ft_node_external_nodes(holder) ==
 					(struct cds_ft_node *) iter->node) {
@@ -759,19 +771,31 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 				 * Re-descend from the root, which is
 				 * authoritative.
 				 *
-				 * Compressed / skip-compressed holders keep
-				 * the old arm verbatim.  They are not
-				 * implicated (measured zero on the failing
-				 * leg).  The slot question is not asked the
-				 * same way of a run.  A holder that is
-				 * absent or external likewise falls through
-				 * unchanged.
+				 * Compressed / skip-compressed holders skip
+				 * this check: the slot question is not asked
+				 * the same way of a run.  An external holder
+				 * likewise falls through to the leaf arm.  An
+				 * absent one went to the slow path above.
 				 */
 				node_flag = ft_root_dereference_prefetch(ft);
 				iter_key = input_key;
 				goto slow_path;
 			} else {
 				node_flag = cur;
+				/*
+				 * @cur is a leaf.  Climb from the @holder read
+				 * above, not from a second read of @cur's
+				 * parent.  A concurrent insert under @cur's key
+				 * can make @cur the prefix-key head of a new,
+				 * deeper node in between.  The climb would then
+				 * start one level too deep.  This holds for an
+				 * internal holder and for a compressed run.  A
+				 * parent word never carries skip-length bits, so
+				 * a skip-compressed holder cannot occur.
+				 */
+				if (!ft_node_external(holder) &&
+						!ft_node_skip_compressed(holder))
+					slot_holder = holder;
 			}
 		}
 		/*
@@ -805,6 +829,18 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 		 */
 		up_node = node_flag;
 		up_node_lo = key_depth - 1;
+		if (slot_holder) {
+			/*
+			 * The leaf's dispatcher, as read once: see above.  Its
+			 * shallow boundary is the one the climb would compute
+			 * for @cur's parent at @level = key_depth - 1.
+			 */
+			up_node = slot_holder;
+			up_node_lo = ft_node_compressed(slot_holder) ?
+				key_depth - 1 - (ssize_t)
+					ft_compressed_node_ptr(slot_holder)->len :
+				key_depth - 2;
+		}
 		FT_TP(fastpath_enter, (int) mode,
 			(const void *) node_flag, (int) level);
 		goto post_traversal;
@@ -821,6 +857,7 @@ slow_path:
 		if (ft_node_compressed(node_flag)) {
 			enum ft_descent_action act;
 			ssize_t cmp_entry_level = level;
+			struct cds_ft_inode_flag *cn_flag = node_flag;
 
 			act = ft_inequality_compressed(&node_flag,
 				&level, key_depth, mode, limit,
@@ -861,10 +898,17 @@ slow_path:
 			/*
 			 * Descend / break / continue: @node_flag is cn->child
 			 * at the advanced @level (span 1 -- chain-merge forbids
-			 * compressed-under-compressed).
+			 * compressed-under-compressed).  A leaf child is not
+			 * kept: the run stays the cursor, at its own shallow
+			 * boundary, as for a leaf below an internal node.
 			 */
-			up_node = node_flag;
-			up_node_lo = level;
+			if (ft_node_external(node_flag)) {
+				up_node = cn_flag;
+				up_node_lo = cmp_entry_level - 1;
+			} else {
+				up_node = node_flag;
+				up_node_lo = level;
+			}
 			if (act == FT_DESCENT_DESCEND_CHILDREN) {
 				/*
 				 * A DIVERGENCE, not an end-of-key stop: the helper
@@ -948,8 +992,15 @@ slow_path:
 				(const void *) node_flag, 1);
 			break;
 		}
-		up_node = node_flag;		/* child established at @level (span 1) */
-		up_node_lo = level;
+		/*
+		 * The child established at @level (span 1).  A leaf is not
+		 * kept: @up_node stays its dispatcher, so the climb does not
+		 * read the leaf's parent again (see the fast path's leaf arm).
+		 */
+		if (!ft_node_external(node_flag)) {
+			up_node = node_flag;
+			up_node_lo = level;
+		}
 		FT_TP(slowpath_step, (int) level, key_value,
 			(const void *) node_flag, 0);
 		dbg_printf("cds_ft_lookup_inequality iter key lookup %u finds node_flag %p\n",
