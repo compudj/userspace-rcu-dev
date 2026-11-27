@@ -334,9 +334,13 @@ void ft_park_live_parent_edge(struct cds_ft *ft,
 	 * be mid-flip on that slot (Phase 4.3).  Resolve a transient type-7
 	 * flip proxy to its committed-or-old target before the kind dispatch
 	 * below.  Otherwise a 0xF-tagged proxy falls through to the internal
-	 * branch, and item_to_metadata faults on the proxy latch.  A
-	 * conflicting peer commit is caught later by this txn's MCAS
-	 * expected-old check.
+	 * branch, and item_to_metadata faults on the proxy latch.
+	 *
+	 * Nothing catches a conflicting peer at commit.  The records below
+	 * are single-writer parks.  A lock excludes the peer: the op holds
+	 * it, or the trie excludes every writer.
+	 * Under the MCAS engine, this txn's expected-old check caught a
+	 * conflicting peer commit.
 	 */
 	child = ft_resolve_flip_proxy(child);
 #ifdef FEATURE_FT_SKIP_COMPRESSED
@@ -509,14 +513,19 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 		 *
 		 * When the search returns @pred again, no key sat between
 		 * @pred and ours at an instant AFTER the capture.  The
-		 * insert_between prepare below records @succ0 as the
-		 * expected old of &pred->next.  Any interposition after that
-		 * instant then fails the commit's value CAS.
+		 * insert_between prepare below records &pred->next as a
+		 * single-writer park.  The commit checks no old value.
+		 * The two cell locks taken below exclude an interposition.
+		 * Under them, ft_cell_plan_still_valid re-reads pred->next.
+		 * It checks the adjacency and the deletion marks.
 		 *
-		 * A recycled @pred (freed and re-bound in the window) has
-		 * its pred->next re-initialized.  That mismatches @succ0 the
-		 * same way.  The two searches never diverge under a single
-		 * writer.
+		 * Under the MCAS engine, the prepare recorded @succ0 as the
+		 * expected old of &pred->next.  An interposition after the
+		 * capture then failed the commit's value CAS.  A recycled
+		 * @pred (freed and re-bound in the window) failed it the
+		 * same way.
+		 *
+		 * The two searches never diverge under a single writer.
 		 */
 		succ0 = ft_ord_cell_resolve_ord(pred ?
 			&pred->lnode.next : &ft->ord_sentinel.node.next);
@@ -2960,29 +2969,31 @@ int ft_attach_node(struct cds_ft *ft,
 				iter_dest_node_flag, slot_ptr,
 				FT_EXCL_HIDDEN);
 			/*
-			 * §4.B VALIDATE (Phase 4.3, MW), COARSE strategy only.
+			 * §4.B VALIDATE (Phase 4.3), COARSE strategy only.
 			 * The reserved-byte edge below stores @slot_ptr, a slot
 			 * INSIDE @iter_dest_node_flag.  When the reserve stayed
 			 * IN PLACE (iter_dest == attach node), that slot lives
-			 * in the LIVE, reader-reachable attach node.  Yet the
-			 * forward CAS below validates only the slot VALUE (NULL
-			 * for a new byte).  Without a guard:
-			 *  - a peer recompacts/relocates the attach node
-			 *    through its grandparent slot;
-			 *  - that leaves the slot value intact in the retired
-			 *    copy, so the CAS still matches;
-			 *  - the CAS commits the new key into a reclaimed node
-			 *    (UAF + lost insert).
-			 * So guard the holder's state word.  A peer's
-			 * freeze-on-free (LOCK/TOMBSTONE) between this descent
-			 * and the commit then ABORTs instead.  This is
-			 * symmetric with the split path
-			 * (ft_insert_publish_or_park) and the external-clear
-			 * guards in ft-remove.h.
+			 * in the LIVE, reader-reachable attach node.
+			 *
+			 * Under COARSE, the FT-wide writer lock excludes every
+			 * peer.  No peer can relocate the attach node before
+			 * the commit.  The guard call below only stops if this
+			 * txn tombstones the node itself.
+			 *
+			 * Under the MCAS engine, the forward CAS validated only
+			 * the slot VALUE (NULL for a new byte).  A peer could
+			 * relocate the attach node and leave that value intact
+			 * in the retired copy.  The CAS then committed the new
+			 * key into a reclaimed node (UAF + lost insert).  The
+			 * guard turned a peer's freeze-on-free (LOCK/TOMBSTONE)
+			 * into a commit ABORT.  This guard is symmetric with
+			 * the split path (ft_insert_publish_or_park) and the
+			 * external-clear guards in ft-remove.h.
 			 *
 			 * Under the FINE strategy the attach node is this op's
 			 * lock-set member.  It was ACQUIRED above the reserve
 			 * (the hoist), which records the {LOCK|s -> s} release.
+			 * The reserve re-reads the byte under that lock.
 			 * This guard would only approximate that release.  A
 			 * guard here on top of it is the mixed-kind shape that
 			 * the hoist's comment names.  A RELOCATION reserve
@@ -3032,9 +3043,11 @@ int ft_attach_node(struct cds_ft *ft,
 				 * 98% of them (-DFT_DEBUG_HIDDEN_FILL).
 				 *
 				 * The IN-PLACE arm below is the opposite case:
-				 * a slot in the LIVE node.  There the record's
-				 * expected-old is what rejects a peer, so that
-				 * arm keeps its record.
+				 * a slot in the LIVE node, which readers can
+				 * reach.  That arm keeps its record.  A lock
+				 * excludes a peer there, not the record: the
+				 * FT-wide writer lock (COARSE), or the hold on
+				 * the attach node taken at the hoist (FINE).
 				 */
 				*slot_ptr = iter_node_flag;
 			} else {
@@ -6564,18 +6577,21 @@ restart_replace_attempt:
 					 * Swap the structural slot(s) AND
 					 * the head's cell in one flip.
 					 *
-					 * MW: the forward edge stores into
-					 * the child slot of the LIVE holder
-					 * @d.pnf.  So guard it §4.B.  A
+					 * The forward edge stores into the
+					 * child slot of the LIVE holder
+					 * @d.pnf.  The op holds @d.pnf (the
+					 * take below).  Under that lock it
+					 * re-reads the leaf slot, the head's
+					 * prefix shape and the chain length.
+					 * Nothing aborts at commit.  The
+					 * grandparent slot of the SKIP dual
+					 * resolves off @d.pnf.
+					 *
+					 * Under the MCAS engine, a §4.B
 					 * {live->live} VALIDATE on @d.pnf
-					 * rides the same flip.  A peer that
+					 * rode the same flip.  A peer that
 					 * relocated or froze @d.pnf then
-					 * ABORTS this commit.  Otherwise the
-					 * store would land in a stale or
-					 * freed slot.  The grandparent slot
-					 * of the SKIP dual resolves off
-					 * @d.pnf, and the guard covers the
-					 * liveness of @d.pnf.
+					 * aborted this commit.
 					 *
 					 * Pre-reserve the txn (guard +
 					 * swap/publish edges) BEFORE any

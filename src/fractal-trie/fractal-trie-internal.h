@@ -1162,7 +1162,8 @@ struct ft_pub_rec {
 	 * never eligible for a per-op SW park".  That was a STALE MECHANISM.
 	 *
 	 * This is the word that decides.  When it is false, the replays
-	 * record MW, which is stricter and always sound.  The FORWARD edge
+	 * send the edge to ft_flip_txn_record_unheld_edge.  The attempt is
+	 * then doomed unless the trie excludes every writer.  The FORWARD edge
 	 * inherits the caller's own @slot_owner_nf declaration.  The SKIP_X
 	 * DUAL cannot, and that is the whole reason this field exists.  The
 	 * dual's owner is the GRANDPARENT.  It is DERIVED inside the publish
@@ -1179,14 +1180,17 @@ struct ft_pub_rec {
 	 * the "☠ FALSE, AND `old_recompacted_node != NULL` WAS NOT SOUND"
 	 * note).
 	 *
-	 * ☞ SO THIS FIELD IS ABOUT KIND ONLY, AND NEVER ABOUT EXCLUSION.  The
-	 * dual's home is an MW slot globally.  Holding GP is what EXCLUDES a
-	 * peer recompaction from copying that body out from under the record.
-	 * That is ft_lock_skip_dual_gp's job (§9.3's third lock-set member),
-	 * not this word's.  A reader of this field may conclude "false, so
-	 * the record is MW, so it is safe".  That answers the kind question
-	 * and leaves the exclusion one open.  That is exactly how the
-	 * stale-dual livelock got in.
+	 * ☞ SO THIS FIELD IS THE EXCLUSION CLAIM.  True parks, and the
+	 * recorder checks the claim against the lock registry.  False
+	 * refuses.  The dual's home has no CAS behind it.  Holding GP is what
+	 * EXCLUDES a peer recompaction from copying that body out from under
+	 * the record.  That is ft_lock_skip_dual_gp's job (§9.3's third
+	 * lock-set member).
+	 *
+	 * Under the MCAS engine, this field was about the kind only.  A
+	 * reader could conclude "false, so the record is MW, so it is safe".
+	 * That answered the kind question and left the exclusion one open.
+	 * That is exactly how the stale-dual livelock got in.
 	 */
 	bool owner_held[3];
 	unsigned int n;
@@ -4069,13 +4073,18 @@ bool ft_writer_lock_scope_enter(struct cds_ft *ft)
 			 * is redundant -- SKIP it and let the per-node locks be the sole
 			 * exclusion.  Dropped ALL-AT-ONCE for FINE (not op-domain by
 			 * op-domain): the FT-wide lock sits at the per-OP writer scope, not
-			 * a per-domain sub-scope, and one MCAS-abort-safe net covers every
-			 * domain uniformly.  Residual §11.1 under-count sites (I-1
-			 * in-place nr_child, I-4b skip-dual P, §8.3 word-sharing) stay
-			 * MCAS-abort-safe here: expected-old catches the race as a spurious
-			 * retry, not a lost update (that safety net is what the later sw
-			 * cutover removes, where full lock-set completeness becomes
-			 * mandatory).  ft_writer_lock_scope_exit no-ops (keys off
+			 * a per-domain sub-scope.
+			 *
+			 * Under the MCAS engine, one abort-safe net covered
+			 * every domain uniformly.  Residual §11.1 under-count
+			 * sites (I-1 in-place nr_child, I-4b skip-dual P,
+			 * §8.3 word-sharing) were abort-safe: expected-old
+			 * caught the race as a spurious retry, not a lost
+			 * update.  The sw cutover removed that net.  Every
+			 * record is now a blind park, so full lock-set
+			 * completeness is mandatory.
+			 *
+			 * ft_writer_lock_scope_exit no-ops (keys off
 			 * @ft_wlock_held identity, never set) and ft_writer_lock_gp_wait
 			 * degrades to a plain synchronize_rcu (held == NULL).
 			 */

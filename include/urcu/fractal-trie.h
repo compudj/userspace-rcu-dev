@@ -579,11 +579,11 @@ enum cds_ft_iter_cache_mode {
  *   - that holder's ANCHOR, under a coarse spacing;
  *   - the FT-wide writer lock instead, for a bulk run-append.
  *
- * Recorded MW everywhere today, and that MW is currently LOAD-BEARING.
- * The sole-entry freeze derives an expected-old.  It is the only thing
- * that turns an UNHELD derivation into an abort rather than a lost key.
+ * A store to @next is a single-writer (SW) park.  It checks no old
+ * value.  What excludes other writers is the lock above, together with a
+ * re-read of @next while that lock is held.
  * Bit 0 is the engine tag, bit 1 the removal MARK.
- * ☠ A MARKED @next IS TERMINAL, and the append does not check it.
+ * ☠ A MARKED @next IS TERMINAL.  The append refuses it.
  *
  * @prev -- OVERLOADED: the role decides the encoding.
  *

@@ -2479,12 +2479,16 @@ struct cds_ft_inode_flag *ft_skip_child_ptr(struct cds_ft_inode_flag *node)
  *
  *   - An op that holds GP can republish the slot as an ordinary FORWARD edge.
  *     To that op this is a structural slot of GP, and it PARKS SW when armed.
- *   - To every dual refresh it is a CAS.
+ *   - A dual refresh is a blind park too, like the forward edge.
  *
- * SW xor MW is a per-slot, cross-thread invariant.  So a dual refresh that
- * does not hold GP races that park.  Hold GP (ft_lock_skip_dual_gp) before
- * recording here.  Remember that "the recompact took {C,P,GP}" is a PLAN-TIME
- * claim, while this owner is derived at PUBLISH time.
+ * A dual refresh that does not hold GP is refused.  Nothing detects a stale
+ * dual at commit.  So GP must be held (ft_lock_skip_dual_gp) from before
+ * *skip_slot is read.  Remember that "the recompact took {C,P,GP}" is a
+ * PLAN-TIME claim, while this owner is derived at PUBLISH time.
+ *
+ * Under the MCAS engine, every dual refresh was a CAS.  SW xor MW was a
+ * per-slot, cross-thread invariant, so a refresh that did not hold GP raced
+ * the forward park.
  */
 static
 struct cds_ft_inode_flag *ft_skip_compressed_flag(
@@ -3890,27 +3894,29 @@ static void ft_dual_site_report(void)
  *
  * ☑ COARSE: excluded ALREADY, whatever the word is.  A coarse trie takes the
  * FT-wide @writer_lock at its outermost writer scope.  So every writer of
- * every slot is serialised.  This INCLUDES &ft->root, which owns no node and
- * can never be locked.  The root slot's MW is a property of FINE locking, not
- * of the root.
+ * every slot is serialised.  This INCLUDES &ft->root.  The root slot owns no
+ * node.  Its lock is @root_lock.
  *
  * ☠ FINE / EXPONENTIAL: the FT-wide lock is dropped all-at-once.  So
- * exclusion comes only from the per-node lock the op took, and &ft->root HAS
- * NO NODE TO TAKE.  There the root slot stays MW.  Every other word answers
- * with the op's own acquire (@owner_held).
+ * exclusion comes only from a lock the op took.  &ft->root has no node to
+ * take.  Its lock is @root_lock, and ft_flip_txn_record_root parks the root
+ * under it.  So this function does not vouch for the root slot.  (Under the
+ * MCAS engine the root slot stayed MW there.)  Every other word answers with
+ * the op's own acquire (@owner_held).
  *
  * Passing this answer, and not a constant, lets the producers convert one by
- * one.  That holds ONLY because of what it ASKS.  MW-under-lock and
- * SW-under-lock do serialise.  So a site spelled SW never races one still
- * spelled MW *that holds the word*.
+ * one.  That holds ONLY because of what it ASKS.  Under the MCAS engine,
+ * MW-under-lock and SW-under-lock did serialise.  So a site spelled SW never
+ * raced one still spelled MW *that held the word*.
  *
  * ☠ THAT QUALIFIER IS THE WHOLE SAFETY ARGUMENT.  Without it, this is not a
- * licence.  An MW record whose op holds NOTHING is arbitrated against
- * nothing.  A peer's SW park is a plain store, so the two really race.
- * Converting per-site is safe here because a site that cannot vouch answers
- * false and STAYS MW.  It is never safe because "MW and SW serialise" on its
- * own.  For a word that carries no lock in its own bits, urcu_txn_store_sw
- * in <urcu/rcu-txn.h> is categorical: "a slot is SW xor MW, globally."
+ * licence.  A record whose op holds NOTHING is arbitrated against nothing.
+ * A peer's SW park is a plain store, so the two really race.  Converting
+ * per-site is safe here because a site that cannot vouch answers false and
+ * is REFUSED: the attempt is doomed, or the recorder calls abort().  It is
+ * never safe because "MW and SW serialise" on its own.  For a word that
+ * carries no lock in its own bits, urcu_txn_store_sw in <urcu/rcu-txn.h> is
+ * categorical: "a slot is SW xor MW, globally."
  */
 #ifdef FT_DEBUG_DUAL_SITE
 /*
@@ -3947,9 +3953,11 @@ bool ft_pub_slot_excluded(const struct cds_ft *ft,
 	/*
 	 * ☑ AND A FINE TRIE INSIDE A BULK WINDOW.  G5.25 has a fine trie
 	 * RE-TAKE the FT-wide @writer_lock while a bulk op is live.  Point ops
-	 * take it too for the duration.  So an op holding it excludes every
-	 * other writer of every slot.  That is the same exclusion coarse mode
-	 * has, for as long as the window lasts.  The glue publish makes this
+	 * that sample the gate raised take it too.  So the BULK OP, which
+	 * takes it after the gate's grace period, excludes every other writer
+	 * of every slot.  That is the same exclusion coarse mode has, for as
+	 * long as the window lasts.  A point op holding the lock gets no such
+	 * answer (see the bulk-op-only paragraph below).  The glue publish makes this
 	 * statement in prose ("its exclusion over the SKIP_X dual's
 	 * grandparent is the FT-WIDE WRITER LOCK").  Asking @ft_wlock_held
 	 * makes it a QUERY every producer answers for itself, not a per-site

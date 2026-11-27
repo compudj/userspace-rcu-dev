@@ -1027,13 +1027,15 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
  * on a frozen state word.  @held is parallel to @orphans, and @trailing_held
  * is for the trailing skip-target.  Record the fenced
  * {LOCK|s -> TOMBSTONE|s} terminal from that snapshot instead of the plain RYW
- * tombstone.  A peer that grew the orphan tears the fenced expected-old and
- * aborts this commit (§9.2 orphan-chain coherence).
+ * tombstone.  The record is a single-writer park: no peer aborts this commit.
  *
- * In practice a peer cannot even get that far.  ft_meta_nr_child_inc spins on
- * FT_STATE_INPLACE_WAIT_MASK, which includes FT_STATE_LOCK unconditionally.
- * So the peer waits for the mark, and the coherence comes from exclusion, not
- * from detect-and-abort.
+ * The orphan-chain coherence (§9.2) comes from exclusion.
+ * ft_meta_nr_child_inc spins on FT_STATE_INPLACE_WAIT_MASK, which includes
+ * FT_STATE_LOCK unconditionally.  So a peer that would grow the orphan waits
+ * for the mark.
+ *
+ * Under the MCAS engine, a peer that grew the orphan tore the fenced
+ * expected-old and aborted this commit.
  *
  * @held NULL keeps the plain path byte-identical.  Under DLM @txn is always
  * non-NULL (commit_txn is FORCE-TXN and pub is never NULL), so the fenced arm
@@ -6091,9 +6093,9 @@ int ft_detach_node(struct cds_ft *ft,
 				 * FOLD (coherent rekey one-decide writer).
 				 * The caller's SHARED mixed txn absorbs this
 				 * SIMPLE-case detach's forward-slot clear
-				 * and nr_child--.  Both are MW: BP survives
-				 * unlocked, and a peer conflict aborts the
-				 * fold clean.  They flip atomically with the
+				 * and nr_child--.  Both are single-writer
+				 * parks.  No peer exists under the move gate.
+				 * They flip atomically with the
 				 * dst-attach and the S_top COW that the
 				 * caller records into the same txn.  The
 				 * caller runs the ONE commit and owns
@@ -6746,7 +6748,7 @@ int ft_detach_node(struct cds_ft *ft,
 					}
 				}
 				/*
-				 * §4.B VALIDATE (Phase 4.3, MW).
+				 * §4.B (Phase 4.3).
 				 * The EXTERNAL-PROMOTE in-place
 				 * commit stores pub->slot INSIDE the
 				 * live holder @iter_node_flag.  But
@@ -6757,20 +6759,25 @@ int ft_detach_node(struct cds_ft *ft,
 				 * real nr_child-- that self-guards
 				 * the holder.
 				 *
-				 * The forward CAS below validates
-				 * only the slot VALUE (the displaced
-				 * old child).  A peer can recompact
-				 * or freeze the holder through its
-				 * grandparent slot.  That leaves the
-				 * value intact in the retired copy.
-				 * So the CAS still matches, and the
-				 * promoted head is published into a
-				 * reclaimed node (UAF).
+				 * So the holder is locked here.  A
+				 * retired holder refuses the take.
+				 * ft_remove_one_commit re-reads the
+				 * slot under that lock.
 				 *
-				 * So guard the holder's state word.
-				 * Such a peer's freeze-on-free then
-				 * ABORTs this commit.  This is
-				 * symmetric with the external-CLEAR
+				 * Under the MCAS engine, the forward
+				 * CAS validated only the slot VALUE
+				 * (the displaced old child).  A peer
+				 * could recompact or freeze the
+				 * holder through its grandparent
+				 * slot.  The value stayed intact in
+				 * the retired copy.  So the CAS still
+				 * matched, and the promoted head was
+				 * published into a reclaimed node
+				 * (UAF).  The guard turned such a
+				 * peer's freeze-on-free into a commit
+				 * ABORT.
+				 *
+				 * This is symmetric with the external-CLEAR
 				 * guards (2547, 3071).  It reuses
 				 * the "+1 §4.B parent guard"
 				 * reservation on @commit_txn.  It is
@@ -8820,9 +8827,11 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 *     next_node);
 		 *   - it fixes the back-link (next_node->prev: node ->
 		 *     prev_node).
-		 * Freeze and unlink land together (doc §4.B).  So once this
-		 * is a concurrent engine, a racing del(node) /
-		 * insert_after(node) fails its old-value check.
+		 * Freeze and unlink land together (doc §4.B).  The records
+		 * are single-writer parks: they check no old value.  A racing
+		 * del(node) / insert_after(node) is excluded by the holder's
+		 * lock and the re-check under it (above).  Under the MCAS
+		 * engine, such a racer failed its old-value check.
 		 *
 		 * Multi-edge: a reader resolves the transient interior-next
 		 * proxies via cds_ft_node_next_rcu.  This subsumes the common

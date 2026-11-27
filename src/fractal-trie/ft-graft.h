@@ -1867,14 +1867,12 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			rn = ft_ord_cell_run_splice_edges(ft, run->run_first,
 				run->run_last, run->pred, run->succ, redges, 0);
 			/*
-			 * Record through the tag-dispatching recorder, NOT
-			 * through a raw ft_flip_txn_record_tag loop.  A CELL
-			 * edge must be MW whatever this txn's structural_sw
-			 * mode is.  The ordered list is lock-free: no cell
-			 * carries a node lock to park an SW store under.  A
-			 * raw record_tag keys off structural_sw alone.  Under
-			 * a caller that opted in, it would silently demote
-			 * these edges to an unvalidated SW park.
+			 * Record through the cell recorder, NOT through a raw
+			 * ft_flip_txn_record_tag loop.  Each cell word has its
+			 * own lock (ft_cell_word_lock), taken just above.  The
+			 * cell recorder is where that lock is checked.  A raw
+			 * record_tag keys off structural_sw alone, so it would
+			 * skip that check.
 			 */
 			ft_ord_cell_record_into_ft(ft, st->glue->txn, redges, rn);
 		}
@@ -5147,15 +5145,21 @@ retry_swap:
 				glue_insert.txn = NULL;	/* the commit reclaimed it */
 			}
 			/*
-			 * MW LOCK_FINE drop: a peer touched the contended dst
-			 * spine between this op's descent and its replace
-			 * commit.  Either:
+			 * ABORT here means a lock-set member was not acquired.
+			 * No peer can swap the graft point.  The graft is the
+			 * bulk op: it holds the FT-wide lock from the descent
+			 * to the commit.
+			 *
+			 * Under the MCAS engine, this was the MW LOCK_FINE
+			 * drop.  A peer could touch the contended dst spine
+			 * between this op's descent and its replace commit.
+			 * Either:
 			 * - it relocated @publish_parent.
 			 *   ft_flip_txn_guard_parent's clean-live expectation
-			 *   then fails against the retired/re-homed parent
+			 *   then failed against the retired/re-homed parent
 			 *   word;
 			 * - or it swapped the graft point out from under us.
-			 *   The forward record's expected-old then mismatches.
+			 *   The forward record's expected-old then mismatched.
 			 *
 			 * A flip-txn commit is all-or-none.  The swap-root
 			 * retire is now BELOW this point.  So NOTHING has been

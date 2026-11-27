@@ -2858,19 +2858,25 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	struct ft_detach_run *srunp = NULL;
 	size_t src_max, nm, dm;
 	/*
-	 * MW LOCK_FINE drop: the "failure-free" commit below is only
-	 * unfailable under the FT-wide lock.  Under the drop, its MCAS commit
-	 * (GLUE) or its recompact prepare (NOSPLIT) can conflict with a peer.
-	 * It then fails AFTER @ft_merge_unlink_src_subtree already excised the
-	 * source subtree.  That unlink PRESERVES @payload (owned by this op,
-	 * src pristine-empty).  So the whole dst-side attach (re-descend ->
-	 * build -> commit) is a retryable one-shot:
+	 * The commit below cannot conflict with a peer.  The merge is the
+	 * bulk op: it holds the FT-wide lock from the descent to the commit.
+	 * The source is exclusive, so no drain seam runs in a merge.  The
+	 * retry serves an acquire miss only.
+	 *
+	 * Such a miss fails the commit AFTER @ft_merge_unlink_src_subtree
+	 * already excised the source subtree.  That unlink PRESERVES @payload
+	 * (owned by this op, src pristine-empty).  So the whole dst-side
+	 * attach (re-descend -> build -> commit) is a retryable one-shot:
 	 * - @already_unlinked guards the src-side excise + the ordered-list
 	 *   run capture, so a retry re-runs only the dst attach;
 	 * - @glue.fence_split_cn fences the compressed divergence node (as
-	 *   cds_ft_graft), so a concurrent grow of it is arbitrated (fence
-	 *   miss -> FT_GRAFT_PREP_RETRY -> re-descend).
+	 *   cds_ft_graft).  A fence miss goes FT_GRAFT_PREP_RETRY ->
+	 *   re-descend.
 	 * Mirrors cds_ft_graft's post-swap store retry.
+	 *
+	 * Under the MCAS engine, with the MW LOCK_FINE drop, the MCAS commit
+	 * (GLUE) or the recompact prepare (NOSPLIT) could conflict with a
+	 * peer.  The commit was unfailable only under the FT-wide lock.
 	 */
 	bool already_unlinked = false;
 	struct ft_flip_txn *run_splice_txn = NULL;
@@ -3201,10 +3207,12 @@ retry_merge:
 		cst = ft_glue_txn_commit(dst_ft, &glue, run_arg);
 		if (cst != URCU_TXN_STATUS_OK) {
 			/*
-			 * MW LOCK_FINE drop: the GLUE commit's MCAS footprint
-			 * is the forward publish + fused run-splice + fenced
-			 * retires.  It can conflict with a peer and ABORT even
-			 * though it allocates nothing.  The flip rolled back:
+			 * An ABORT here is an acquire miss: nothing was
+			 * parked.  The GLUE commit's footprint is the forward
+			 * publish + fused run-splice + fenced retires.  Under
+			 * the MCAS engine, with the MW LOCK_FINE drop, it
+			 * could also conflict with a peer.
+			 *
 			 * dst is byte-for-byte unchanged and the run-splice is
 			 * not applied.  ft_glue_txn_commit consumed glue.txn.
 			 * Free the failed attempt's invisible cluster and

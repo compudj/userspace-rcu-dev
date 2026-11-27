@@ -212,12 +212,17 @@ static inline void ft_ch_audit_coarse_at(const char *fn, int line);
  * heap within seven tests ("corrupted size vs. prev_size").  The cause: a
  * chain store's slot is not always inside a live cds_ft_node.
  * ft_hlist_del_prepare derives @pred by LOADING @elem->prev.  With a stale
- * or head @pred, &pred->next points into something else entirely.  The
- * existing code survives that because the store is RECORDED: the
- * expected-old check rejects it at commit.  An immediate debug write has no
- * such protection.  (☞ That is worth remembering on its own: the MW CAS is
- * load-bearing for more than arbitration here.)  A side table keyed by
- * address writes only its own memory.  It can tag any word, node or not.
+ * or head @pred, &pred->next points into something else entirely.  Under the
+ * MCAS engine the code survived that because the store was RECORDED: the
+ * expected-old check rejected it at commit.  An immediate debug write had no
+ * such protection.
+ *
+ * ☞ A stale @pred would now be stored blind: the record checks no old value.
+ * The caller excludes it.  ft_unchain_node (ft-remove.h) re-derives the
+ * holder, the membership and the removal under the holder's lock.
+ *
+ * A side table keyed by address writes only its own memory.  It can tag any
+ * word, node or not.
  *
  * Lossy by construction: one open-addressed probe, last writer wins, no
  * locking.  An entry is a name for a human to read after the fact.  Nothing
@@ -732,10 +737,11 @@ int ft_hlist_insert_after_prepare(const struct cds_ft *ft, struct ft_txn *txn,
  * ...) rides along unmodified.  This is a run-splice, not a single insert: a
  * merge concatenating a src duplicate run onto a dst tail.
  * The forward link tail->next: NULL -> run_head
- * is the lone recorded edge, and it is the serializing one.  Its CAS old is
- * NULL, so a concurrent freeze of the tail fails this commit.  So only the
- * tail carries a proxy while the commit is in flight.  The interior of
- * neither run is disturbed.
+ * is the lone recorded edge.  It parks SW.  The holder's lock and the
+ * under-lock re-read of tail->next exclude a concurrent freeze of the tail.
+ * (Under the MCAS engine, its CAS old was NULL, so such a freeze failed this
+ * commit.)  Only the tail carries a proxy while the commit is in flight.  The
+ * interior of neither run is disturbed.
  *
  * ★ @run_head->prev IS RECORDED BY THE CALLER, not stored here.  It used to
  * be a plain store.  The claim was: "writer-only; readers never read prev, and
@@ -1409,7 +1415,7 @@ unsigned int ft_hlist_chain_len_at(struct cds_ft_node *head)
  * "☠ CALL IT UNDER THE CHAIN HOLDER".  Close that window, and three things
  * follow:
  *   - the derived NULL and a committed load agree by construction;
- *   - the MW CAS arbitrates nobody;
+ *   - the record arbitrates nobody;
  *   - the record becomes parkable.
  *
  * ☠ COMMITTED, NOT ft_txn_load.  The plain load is READ-YOUR-OWN-WRITES.
@@ -1433,10 +1439,8 @@ unsigned int ft_hlist_chain_len_at(struct cds_ft_node *head)
  *     store;
  *   - the one raw producer on a live chain word is measured unreachable (see
  *     ft_node_mark_removed_flip's header).
- *
- * Under the MCAS engine the install CAS caught such a writer, and this check
- * cut the appended-duplicate race from ~12k-15k per ft_inv leg to the sliver
- * its patience window left.
+ * No record-time check backs it.  Chain stores (ft_hlist_store_chain_at)
+ * record with no ownership check.  A later change adds that check.
  *
  * ☠ VALIDATE EXACTLY WHAT THE WALK WILL RECORD, which is why the tail is
  * compared against a BARE NULL and not against ft_hlist_unmark(raw): the walk
@@ -1566,21 +1570,22 @@ void ft_hlist_freeze_chain_prepare_at(const struct cds_ft *ft,
 		 * node is interior, where no append can land.  So its successor
 		 * is read here.
 		 *
-		 * ☠ THE DERIVED NULL IS AN ARBITRATION, NOT A DESCRIPTION, and
-		 * it is the one expected-old in this file that is.  @len is the
-		 * CALLER's, counted before this op's exclusion exists, so a
-		 * same-key cds_ft_insert can APPEND a duplicate in the gap.
-		 * Recorded against NULL, that append makes this commit LOSE its
-		 * install CAS and the caller re-derives; re-loading instead
-		 * would mark the duplicate into the tombstone and the prune
-		 * would orphan it ("key LOST after an OK concurrent insert",
-		 * measured in both list modes).
+		 * ☠ @len is the CALLER's, counted before this op's exclusion
+		 * exists, so a same-key cds_ft_insert can APPEND a duplicate in
+		 * the gap.  The record parks SW and checks no old value.  So
+		 * the derived NULL must be CHECKED under the holder's lock
+		 * (ft_hlist_chain_plan_ok), before this walk.  Re-loading
+		 * instead would mark the duplicate into the tombstone and the
+		 * prune would orphan it ("key LOST after an OK concurrent
+		 * insert", measured in both list modes).
 		 *
-		 * ☞ MEASURED, per ft_inv leg: the tail disagrees with the
-		 * derivation 19,196 times at per-node and 18,712 at exponential,
-		 * so this arbitration is live -- and it is a REASON THE CLASS
-		 * CANNOT PARK YET, because an SW record always writes.  See
-		 * ft_hlist_store_chain_at's parked note.
+		 * Under the MCAS engine the derived NULL was an ARBITRATION.
+		 * Recorded against NULL, that append made this commit LOSE its
+		 * install CAS and the caller re-derived.  MEASURED then, per
+		 * ft_inv leg: the tail disagreed with the derivation 19,196
+		 * times at per-node and 18,712 at exponential.  That was a
+		 * reason the class could not park yet, because an SW record
+		 * always writes.  See ft_hlist_store_chain_at's parked note.
 		 */
 		if (i + 1 == len) {
 			next = NULL;

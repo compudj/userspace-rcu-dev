@@ -192,9 +192,13 @@ int ft_rekey_cow_lock_child(const struct cds_ft *ft,
  * validates nothing.  It is legal only because the op holds the very word it
  * parks.  Suppose the op holds an ANCESTOR's word instead.  Then a peer's
  * ft_meta_nr_child_inc from an insert BELOW the child sees a CLEAN word and
- * does not honour FT_STATE_INPLACE_WAIT_MASK.  The park CLOBBERS the peer's
- * count.  So a coarsened member keeps the MW guard and lets the peer abort
- * the commit.
+ * does not honour FT_STATE_INPLACE_WAIT_MASK.  The park would CLOBBER the
+ * peer's count.  So a coarsened member gets no state record.  The move holds
+ * the FT-wide lock as the bulk op, so no peer can touch the child's word.
+ * Outside that exclusion, the re-parent stops the process.
+ *
+ * Under the MCAS engine, a coarsened member kept the MW guard instead, and
+ * the peer aborted the commit.
  *
  * ☞ Under per-node locking, anchor and node are ONE word.  So this is true
  * whenever a mark was taken, and the arms below are byte-identical to the
@@ -3186,9 +3190,13 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
  * published in @marks for the caller's sweep.
  *
  * The ROOT frame has no grandparent to fence.  Its forward slot is &ft->root.
- * _ft_publish_to_parent records that slot ROOT-OWNED, and the engine installs
- * it MW, arbitrated by the root-slot CAS.  Every other writer of that slot
- * takes the same route.  The glue's publish parent is then NULL.  The glue's
+ * _ft_publish_to_parent records that slot ROOT-OWNED.  The glue commit takes
+ * @root_lock for it (ft_glue_lock_anchors).  What excludes a peer between
+ * the descent and the commit is the bulk window: the op holds the FT-wide
+ * lock throughout, with no drain seam.  Under the MCAS engine, the engine
+ * installed the slot MW, arbitrated by the root-slot CAS.
+ *
+ * The glue's publish parent is then NULL.  The glue's
  * commit already reads that as "a root splice" (no §4.B guard, no count walk
  * above).  So the copy's own bake below is the whole of the count.
  *
@@ -5364,8 +5372,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * fenced it. Its retire would ride the plain free list.
 		 *
 		 * ft_merge_spine_copy uses the plain list for the same wrap.
-		 * It is sound there because that txn is not structural_sw, so
-		 * the tombstone is recorded MW and validates.  This txn is
+		 * That txn parks the tombstone SW too.  It is sound there
+		 * because merge_at holds the FT-wide lock on dst as the bulk
+		 * op, and src is exclusive.  This txn is
 		 * structural_sw unconditionally. An unfenced free-list entry
 		 * is tombstoned with an SW park: a plain store on a state
 		 * word this op does not hold. That is precisely the
@@ -6565,12 +6574,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * ☑ NARROWED to the shape where the move is a slot RENAME inside the root
 	 * itself.  The republish does land in &ft->root, and needs no word
 	 * there.  _ft_publish_to_parent_meta marks a @parent_slot ==
-	 * &ft->root edge ROOT-owned.  The engine records it MW, arbitrated
-	 * by the root-slot CAS: concurrent root relocations collide on
-	 * old == current_root.  So nothing SW-parks there.  And because the
-	 * drop FOLDS, three steps are skipped: the detach, the
-	 * chain-compress collapse and the count walk.  That leaves no SECOND
-	 * edit that would need a word of its own.
+	 * &ft->root edge ROOT-owned.  The edge parks under @root_lock.
+	 * (Under the MCAS engine, the engine recorded it MW, arbitrated by
+	 * the root-slot CAS: concurrent root relocations collided on
+	 * old == current_root.)  And because the drop FOLDS, three steps are
+	 * skipped: the detach, the chain-compress collapse and the count
+	 * walk.  That leaves no SECOND edit that would need a word of its
+	 * own.
 	 *
 	 * MEASURED under --enable-rcu-debug.  The folded root shape completes
 	 * and cds_ft_verify is clean.  This holds across five geometries (cut
@@ -6585,19 +6595,24 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * prepare's parent_guard records nothing: there is no parent metadata
 	 * to key it on.  The commit takes its expected-old from a FRESH read
 	 * of the root slot.  That is the plan-then-ratify shape that
-	 * ft_pub_rec_add's own header warns about.  TWO things exclude a peer
-	 * from that window, and BOTH are load-bearing:
-	 *   - the root-slot CAS itself, which a concurrent root relocation loses;
-	 *   - BULK SERIALIZATION.  ☠ Do NOT write this off as "a root node
-	 *     is only ever retired, never re-homed".  That is FALSE:
-	 *     cds_ft_detach_tree re-homes the LIVE root with a plain
-	 *     parent_word rewrite and no retire (ft-detach.h).  What keeps
-	 *     it out is serialization.  detach_tree runs under
-	 *     CDS_FT_SCOPED_BULK_GATE and this move under ft_move_gate_enter
-	 *     (FT_BULK_COHERENT).  An active bulk window makes every writer
-	 *     scope re-take the FT-wide mutex.
+	 * ft_pub_rec_add's own header warns about.  So the re-validation
+	 * under @root_lock catches nothing here.  ONE thing excludes a peer
+	 * from the plan-to-commit window: BULK SERIALIZATION.
+	 *
+	 * ☠ Do NOT write this off as "a root node is only ever retired,
+	 * never re-homed".  That is FALSE: cds_ft_detach_tree re-homes the
+	 * LIVE root with a plain parent_word rewrite and no retire
+	 * (ft-detach.h).  What keeps it out is serialization.  detach_tree
+	 * runs under CDS_FT_SCOPED_BULK_GATE and this move under
+	 * ft_move_gate_enter (FT_BULK_COHERENT).  An active bulk window
+	 * makes every writer scope re-take the FT-wide mutex.
+	 *
+	 * ☠ A drain seam added to this path would be a silent lost update.
 	 * Nothing here DETECTS a future producer that re-homes a root outside that
 	 * serialization; it would have to be caught by review.
+	 *
+	 * Under the MCAS engine, the root-slot CAS also excluded a peer: a
+	 * concurrent root relocation lost it.
 	 */
 	if (!graft_c || (!graft_p && !root_pub_ok)) {
 		ret = FT_REKEY_UNCOVERED;
@@ -7141,11 +7156,14 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * lands on an ANCESTOR anchor and the child's
 				 * own word stays unheld.  The law at
 				 * ft_rekey_mark_holds_child_word then applies
-				 * unchanged: a coarsened member keeps the MW
-				 * guard.
+				 * unchanged: a coarsened member gets no state
+				 * record.  The move holds the FT-wide lock as
+				 * the bulk op, so no peer can touch the
+				 * child's word.
 				 *
-				 * The blanket handoff overclaimed it.  On one
-				 * fold, two records of this same child then
+				 * Under the MCAS engine, the blanket handoff
+				 * overclaimed it.  On one fold, two records
+				 * of this same child then
 				 * disagreed:
 				 *   - ft_rekey_cow_stop's re-parent recorded
 				 *     MW (its own predicate is honest);
@@ -8503,9 +8521,12 @@ detach_bail:
 	 * ft_ord_cell_run_splice_edges.  The cross-trie form would PLAIN-STORE
 	 * them.  A plain store is wrong for a LIVE run.  It publishes the dst
 	 * neighbours before the boundary flip and survives an abort.  That
-	 * permanently breaks the back-edges.  Cell edges are always MW.  So a
-	 * peer's conflicting splice aborts this commit clean and the caller
-	 * re-descends.
+	 * permanently breaks the back-edges.
+	 *
+	 * Each edge parks under its cell lock.  The move gate and the cell
+	 * locks exclude a peer's conflicting splice.  The expected-old
+	 * catches nothing.  Under the MCAS engine, cell edges were always MW,
+	 * so such a peer aborted this commit clean.
 	 */
 	if (ft->ordered_list) {
 		/*
@@ -8556,34 +8577,30 @@ detach_bail:
 		if (run_keeps_pos) {
 			/*
 			 * The run keeps its ordered position (the dst abuts
-			 * it), so there is nothing to splice.  But "nothing
-			 * changed" still has to be ASSERTED at the decide.
-			 * Between the derivation above and this commit, a
-			 * peer can splice a key into the run's own boundary.
-			 * The new keys would then sort on the wrong side of
-			 * it.  The list is left well-formed and no longer
-			 * key-ordered, with no edge of this commit noticing.
-			 * On the moving path the six edges are what notices.
-			 * Here two VALIDATE edges (old == new) on the run's
-			 * OUTER links do it.  So such a peer aborts this
-			 * commit clean and the caller re-derives.
+			 * it), so there is nothing to splice.
 			 *
-			 * The edges are on the run's own links rather than
-			 * on A's and B's.  A peer may REMOVE a neighbour.  An
-			 * edge on a dying cell's slot is worse than one on a
-			 * cell this move already owns.  The two slots are
-			 * distinct by construction: ->prev and ->next are
-			 * different fields even for a one-cell run.
-			 *
-			 * ☞ ONLY WHERE A PEER CAN EXIST.  Trie-wide exclusion
-			 * means one of:
+			 * Every rekey excludes all writers, so no validate is
+			 * recorded here.  Trie-wide exclusion means one of:
 			 *  - a coarse or exclusive trie;
 			 *  - a bulk window holding the fine trie's FT-wide
 			 *    writer lock.
-			 * Under it no writer can splice into the run's
-			 * boundary, so the validates have nothing to catch.
-			 * And a validate is a CAS that stays MW even there
-			 * (a park cannot fail).  MEASURED before
+			 * The peer-possible arm below is unreachable.  If it
+			 * ran, it would park blind or abort.  It would not
+			 * catch a peer.
+			 *
+			 * Under the MCAS engine, "nothing changed" was
+			 * ASSERTED at the decide.  A peer could splice a key
+			 * into the run's own boundary between the derivation
+			 * and this commit.  The new keys would then sort on
+			 * the wrong side of it.  Two VALIDATE edges
+			 * (old == new) on the run's OUTER links caught it:
+			 * such a peer aborted this commit clean.  The edges
+			 * were on the run's own links rather than on A's and
+			 * B's, because a peer could REMOVE a neighbour.  The
+			 * two slots are distinct by construction: ->prev and
+			 * ->next are different fields even for a one-cell
+			 * run.  A validate was a CAS that stayed MW even
+			 * under trie-wide exclusion.  MEASURED then
 			 * (FT_DEBUG_MW_KEPT, ft_inv MW per run): these two
 			 * were the whole bulk-window residue, CELL ~24k.
 			 */
@@ -8688,9 +8705,11 @@ detach_bail:
 			 * generic take is the only form that fits: lock what
 			 * the edges name.  There is no re-derive here.  The
 			 * builder consumed the plan it was given, so there
-			 * is nothing to derive again.  A peer that moved a
-			 * cell in between is caught by the edges' own
-			 * expected-old at the commit.
+			 * is nothing to derive again.  The move gate and the
+			 * cell locks exclude a peer that would move a cell in
+			 * between.  The edges' expected-old catches nothing.
+			 * (Under the MCAS engine, it caught such a peer at
+			 * the commit.)
 			 */
 			if (ft_cell_lockset_take_edges(ft, NULL, txn, iedges,
 					in)) {
@@ -8698,12 +8717,12 @@ detach_bail:
 				goto cells_bail;
 			}
 			/*
-			 * The interleave's VALIDATE edges (old == new) guard
-			 * against a peer splicing in between.  Under
-			 * trie-wide exclusion there is no such peer, and a
-			 * validate stays a CAS even there.  This is the
+			 * Under trie-wide exclusion, the interleave's
+			 * VALIDATE edges (old == new) are dropped: there is
+			 * no peer splicing in between.  This is the
 			 * keep-position arm's reason.  Its writes are kept,
-			 * in order.
+			 * in order.  (Under the MCAS engine, a validate
+			 * stayed a CAS even there.)
 			 */
 			if (ft_flip_txn_excludes_all(txn, ft)) {
 				unsigned int ii, io = 0;

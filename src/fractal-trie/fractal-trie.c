@@ -574,9 +574,14 @@ void *_cds_ft_debug_root(struct cds_ft *ft)
  *   - republish at &ft->root.
  *
  * This is the smallest complete consumer of the S_top COW primitive.  The
- * root has no parent to lock: its forward slot is auto-guarded by its own
- * CAS.  So this isolates the COW + interior re-parent + retire from the rest
- * of a rekey stitch.
+ * root has no parent to lock.  Its forward slot is guarded by @root_lock:
+ * ft_flip_txn_lock_root takes it and re-validates @root under it.  So this
+ * isolates the COW + interior re-parent + retire from the rest of a rekey
+ * stitch.
+ *
+ * On a coarse or exclusive trie nothing guards the slot here: this function
+ * enters no writer scope.  The single-writer rule below is what makes the
+ * park legal.
  *
  * SINGLE-WRITER use only (no concurrent root relocation).
  *
@@ -649,8 +654,9 @@ int _cds_ft_debug_cow_replace_root(struct cds_ft *ft)
 		ret = 0;
 	} else {
 		/*
-		 * Abort: a peer won a raced slot.  The SW parks never
-		 * flipped, so root_prime stayed unpublished.  Reclaim it.
+		 * Abort: the only cause left is an acquire miss or a moved
+		 * root.  The SW parks never flipped, so root_prime stayed
+		 * unpublished.  Reclaim it.
 		 * Its shared interior children are untouched and still owned
 		 * by the live old root.
 		 *
@@ -898,13 +904,14 @@ void *_cds_ft_debug_child_at(struct cds_ft *ft, const uint8_t *key,
  * complete one-decide rekey-graft.
  *
  * Move the subtree "S_top" hanging at @src_key to the ABSENT @dst_key, as ONE
- * mixed SW/MW flip-txn:
+ * flip-txn:
  *   1. COW S_top to a fresh S_top' (SW re-parents + retire, locked);
- *   2. graft S_top' at the dst point (MW forward publish, dst parent
- *      unlocked);
- *   3. clear the src slot (MW detach, unlocked).
- * All three are recorded into one txn and committed once.  So a reader sees
- * the subtree at src XOR dst atomically.
+ *   2. graft S_top' at the dst point (forward publish);
+ *   3. clear the src slot (detach).
+ * The publish and the detach park under the move gate's exclusion.  (Under
+ * the MCAS engine they were MW, with the dst parent and the src slot
+ * unlocked.)  All three are recorded into one txn and committed once.  So a
+ * reader sees the subtree at src XOR dst atomically.
  *
  * This is the analog of _cds_ft_debug_cow_replace_root for the full stitch.
  * It is scoped to the simplest shape, so it needs no cell / GLUE / merge
@@ -927,7 +934,7 @@ void *_cds_ft_debug_child_at(struct cds_ft *ft, const uint8_t *key,
  *   - The trie's ordered list may be ON.  The moved subtree's contiguous cell
  *     run unsplices from the src ordered position and re-splices at the dst
  *     position.  This is SIX recorded cell edges in the SAME commit.  They
- *     are all MW, so a peer's cell conflict aborts clean.  The dst splice
+ *     park under their cell locks.  The dst splice
  *     position must be clear of the run's own ordered neighbourhood
  *     (adjacency guard below).
  *
