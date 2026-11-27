@@ -879,10 +879,8 @@ extern unsigned long cds_ft_probe_promote_guarded;
  * --enable-rcu-debug DETECTOR.  It checks that no other record helper reaches
  * a root slot behind the mechanism's back.
  *
- * Armed regardless of @txn_armed.  So the check has coverage NOW, before
- * ft_txn_content_sw_ok arms anything.  Otherwise it would have coverage only
- * once a wrongly-routed root has become a silent erasure.  A release build
- * carries no field, no store and no compare.
+ * The detector runs whether or not the txn is armed (@txn_armed).  A release
+ * build carries no field, no store and no compare.
  */
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 # define FT_ROOT_ASSERT_TXN_FIELD	void **dbg_root_slot;
@@ -3434,12 +3432,14 @@ struct ft_flip_txn {
 	 */
 	const struct cds_ft *ft;
 	/*
-	 * DOOR 1's ANSWER, LATCHED AT CONSTRUCTION.  The always-MW lanes consult
-	 * this rather than re-deriving ft_txn_content_sw_ok per record.  The
+	 * THE TRIE-WIDE EXCLUSION, LATCHED AT CONSTRUCTION.
+	 * ft_flip_txn_excludes_all() and the excluded lane
+	 * (ft_flip_txn_record_tag_excluded) consult this rather than
+	 * re-deriving ft_txn_content_sw_ok per record.  The
 	 * reason: @ft->exclusive is a PLAIN MUTABLE BOOL (cds_ft_make_exclusive
 	 * / _make_shared, and the graft_swap restore).  Sampled per record, it
 	 * could answer differently within ONE txn.  It could also disagree
-	 * with the txn_armed the constructor latched from the same call.
+	 * with the @txn_armed the constructor latched from the same call.
 	 *
 	 * The whole argument for parking those lanes is "every writer of every
 	 * slot in this trie gets the SAME answer".  That needs the answer
@@ -3465,7 +3465,7 @@ struct ft_flip_txn {
 	/*
 	 * --enable-rcu-debug only: this txn armed @txn_armed from its own
 	 * HELD SET (ft_flip_txn_arm_per_op) rather than from a trie-wide
-	 * exclusion.  So every SW record it plants must name an owner the
+	 * exclusion.  So every record it parks must name an owner the
 	 * registry above holds.  See FT_OWNER_ASSERT_OWNED for why a
 	 * trie-wide arm is exempt.
 	 */
@@ -4237,7 +4237,7 @@ bool ft_txn_content_sw_ok(const struct cds_ft *ft)
  * re-parent marks and must be @record_only
  * (ft_glue_acquire_reparent_marks).  Bulk-window glue commits were never
  * that.  A bulk-window txn's structural records park through the per-record
- * gate instead (@held_sw), which asks the same trie-wide claim.
+ * check instead (ft_flip_txn_licensed), which asks the same trie-wide claim.
  */
 static inline
 bool ft_txn_bulk_window(const struct cds_ft *ft)
@@ -4785,10 +4785,8 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
  * decides between two ops racing for a node.  The take is FT's own cmpxchg
  * (ft_dlm_lock_now), so the loser's take fails and it retries.  A recorded
  * take could not arbitrate: the single-writer engine stores every record
- * blind, so it would hand BOTH ops the node.  So this txn names no trie and can
- * never be armed.  ft_dlm_lock's assert(!t->txn_armed) then catches a
- * miscategorised site loudly.  Without it such a site would silently produce
- * two lock owners.
+ * blind, so it would hand BOTH ops the node.  So this txn names no trie and is
+ * never armed.
  *
  * Always bounded: an acquire's edge count is its lock-set size plus its guards,
  * both known before the first record.
@@ -7256,10 +7254,11 @@ void ft_meta_lock_release(struct cds_ft_metadata *meta)
 
 /*
  * THE CLAIM WITHOUT THE ARM: assert this commit's records against its held set
- * while leaving every one of them MW.
+ * (--enable-rcu-debug).
  *
- * ★ THIS IS THE DRY RUN FOR B1-B5.  It is also the reason the record-time
- * check is not nested under @txn_armed.  Converting a site is two
+ * ★ Under the MCAS engine this was the dry run for B1-B5: it checked
+ * ownership while every record stayed MW.  It is also why the record-time
+ * check does not depend on @txn_armed.  Converting a site was two
  * questions:
  *   - "does the op own what it writes?"
  *   - "does parking it pay?"
@@ -7911,7 +7910,7 @@ bool ft_flip_txn_owns(const struct ft_flip_txn *t,
  * Is EVERY writer of EVERY word in @ft excluded until @t's commit lands?  @ft
  * is the trie holding the word a validate would name.  Either of these answers
  * yes:
- *   - Door 1: a coarse trie, or an exclusive one by the caller's contract.
+ *   - A coarse trie, or an exclusive one by the caller's contract.
  *     For @t's own trie this is its latched @trie_wide_excl.  For another trie
  *     a cross-trie op touches, it is ft_txn_content_sw_ok.
  *   - A bulk window on a fine trie, with point writers flipped onto the
@@ -10587,10 +10586,10 @@ void __ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 	 *      ABORTED commit stomps those bits: the abort stops being
 	 *      byte-for-byte clean.
 	 *
-	 * The guard's own header already said it: "MW kind, unconditionally:
-	 * an SW park validates nothing (it cannot fail), so recording this
-	 * through the txn_armed-dispatching helper would be a guard in name
-	 * only".  This recorder BECAME that helper.  So the test is
+	 * The guard's own header already said it, under the MCAS engine: an
+	 * SW park validates nothing (it cannot fail), so recording this
+	 * through the kind-dispatching helper would be a guard in name only.
+	 * This recorder BECAME that helper.  So the test is
 	 * STRUCTURAL, not a list of lanes to remember: same value in and out
 	 * never parks.
 	 */
@@ -10709,7 +10708,7 @@ enum { FT_RTAKE_CALL, FT_RTAKE_HELD, FT_RTAKE_TOOK, FT_RTAKE_MISS,
  * gave &ft->root an owner, @root_lock.  The text below is the reasoning for
  * the old pinned rule.  It was written before Stage 5, under the MCAS engine.
  *
- * A ROOT LIVES IN NO NODE.  Every other structural slot a txn_armed op
+ * A ROOT LIVES IN NO NODE.  Every other structural slot an armed op
  * writes sits inside a node whose state word the op holds.  That hold is what
  * makes an unarbitrated park legal.  The root POINTER has no such node.
  * ft_node_recompact said so at its own NULL-parent arm ("no node to lock,
@@ -11838,10 +11837,11 @@ void ft_flip_txn_record_publish(struct ft_flip_txn *t, struct cds_ft *ft,
 
 /*
  * Replay a recorded publish (@rec, from _ft_publish_to_parent) into @t.
- * Record each edge with the KIND its slot demands:
+ * Record each edge through the recorder its slot demands:
  *   - a TRIE ROOT goes to ft_flip_txn_record_root, whatever the txn's
  *     mode.  It asks the root's own @root_lock;
- *   - every in-node slot takes the ordinary txn_armed dispatch.
+ *   - every in-node slot takes the ordinary recorder
+ *     (ft_flip_txn_record_tag).
  *
  * The rule lives here once, for the callers that record a rec STRAIGHT into
  * a txn.  Other callers first convert a rec into ft_ord_cell_edges
@@ -11904,8 +11904,7 @@ void ft_flip_txn_record_pub_rec(struct ft_flip_txn *t,
  *      THE ARBITRATION POINT.  Two ops racing for the node are decided here
  *      and nowhere else.  The take is FT's own cmpxchg (ft_dlm_lock_now),
  *      so the loser's take fails.  A recorded take would be stored blind,
- *      and would hand BOTH ops the node.  This is why ft_dlm_lock asserts
- *      !txn_armed.
+ *      and would hand BOTH ops the node.
  *   2. SET THE TOMBSTONE  {LOCK|s -> TOMBSTONE|s}                    -- SW.
  *      Legitimate BECAUSE step 1 already won the word.  Re-validating here
  *      would arbitrate a race that was settled one step earlier.  It would
@@ -11926,10 +11925,12 @@ void ft_flip_txn_record_pub_rec(struct ft_flip_txn *t,
  * globally" rule meant that an MW validate was not arbitrated against the SW
  * parks of steps 2 and 3.  Ownership is taken, never observed.
  *
- * CONDITIONAL ON THE MODE.  Steps 2 and 3 are SW only where the op runs under
- * lock_fine with txn_armed set.  Every other op records all-MW, which is
- * stricter and always sound.  The @sw_ok argument selects this.  It says
- * "SW is PERMITTED for this step", not "SW is used".
+ * WHO MAY PARK.  With @sw_ok, a step parks where the txn owns @meta's lock or
+ * the trie excludes every writer (ft_flip_txn_licensed).  Without it, the
+ * step parks only where the trie excludes every writer
+ * (ft_flip_txn_record_tag_excluded).  Either way an unlicensed step calls
+ * abort().  (Under the MCAS engine @sw_ok chose the record kind: an op that
+ * was not armed under lock_fine recorded MW.)
  */
 #define ft_flip_txn_record_state(t, meta, o, n)				\
 	ft_flip_txn_record_state_kind((t), (meta), (o), (n), 1)
@@ -14131,7 +14132,7 @@ struct ft_ord_cell_edge {
 	uintptr_t tag;
 	/*
 	 * This edge's slot is a TRIE ROOT (&ft->root), so it goes to
-	 * ft_flip_txn_record_root whatever the txn's txn_armed mode.
+	 * ft_flip_txn_record_root whatever the txn's arming.
 	 * Set by the two whole-trie swap helpers, which know the shape
 	 * statically.  Also carried in from ft_pub_rec: its forward edge is a
 	 * root exactly when the publishing descent had a NULL parent.  A
@@ -14157,11 +14158,9 @@ struct ft_ord_cell_edge {
 	 * default -- sends the edge to ft_flip_txn_record_unheld_edge whatever
 	 * the txn's mode.  It parks only where the trie excludes every writer.
 	 * Otherwise it dooms the attempt, or calls abort().  Under the MCAS
-	 * engine it recorded MW.  @owner alone cannot carry this.  The
-	 * dispatching recorder branches on @t->txn_armed and never looks at
-	 * @owner.
-	 * So an unnamed slot parks SW under an armed txn exactly like a named
-	 * one.  Carried per EDGE because the rule is SLOT-shaped: one publish
+	 * engine it recorded MW.  @owner alone cannot carry this: naming an
+	 * owner is not holding it.  Carried per EDGE because the rule is
+	 * SLOT-shaped: one publish
 	 * emits a forward edge the op holds and a SKIP_X dual it may not.
 	 */
 	bool owner_held;
@@ -17262,8 +17261,8 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 		/*
 		 * ...and a trie whose writers are ALL excluded by one lock.
 		 * That lock is one of:
-		 *  - door 1's latched answer (@trie_wide_excl: coarse, or
-		 *    exclusive by the caller's contract);
+		 *  - the latched trie-wide exclusion (@trie_wide_excl:
+		 *    coarse, or exclusive by the caller's contract);
 		 *  - the FT-wide writer lock this thread holds (a bulk window,
 		 *    point writers flipped onto it).
 		 * No peer writes @pm's word before this commit, so the
@@ -18813,13 +18812,13 @@ enum urcu_txn_status ft_ord_cell_flip_into(struct cds_ft *ft,
 
 		/*
 		 * PER-EDGE KIND, exactly as in the record-only sibling
-		 * ft_ord_cell_record_into_ft.  Only a STRUCTURAL trie edge
-		 * takes the dispatch.  An ORDERED-CELL edge (FT_TXN_TAG)
+		 * ft_ord_cell_record_into_ft.  Only a STRUCTURAL trie edge asks
+		 * ft_flip_txn_licensed().  An ORDERED-CELL edge (FT_TXN_TAG)
 		 * parks under its own cell lock.  Recorded unheld, it calls
-		 * abort().  No MW lane is left.  Under the MCAS engine, a
-		 * ROOT and a cell edge recorded MW whatever @t's
-		 * txn_armed mode.  That lane's clean MW abort let the
-		 * mixed commit back out before any SW side effect.
+		 * abort().  No MW lane is left.  Under the MCAS engine, a ROOT
+		 * and a cell edge recorded MW whatever @t's arming.  That
+		 * lane's clean MW abort let the mixed commit back out before
+		 * any SW side effect.
 		 *
 		 * Unlike the sibling this path plants no §4.B installed-child
 		 * guard; that difference is pre-existing and untouched here.
@@ -19084,18 +19083,18 @@ void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
  * rekey one-decide writer records the src-unlink -- through here -- and the
  * dst-attach + S_top COW into the same @t, then commits once).
  *
- * Per-edge SW/MW by tag: a STRUCTURAL trie edge (tag unset -> ft_edge_tag ==
- * FT_FLIP_PROXY_TAG) goes through ft_flip_txn_record_tag, so it parks SW when @t
- * opted into txn_armed; a CELL / hlist edge (FT_TXN_TAG) goes through
- * record_tag_excluded (no node lock covers a cell, so it parks only where the trie
- * excludes writers).  The src-unlink these edges express is the
- * default-build detach, which RECOMPACTS the src junction: the recompaction holds
- * the rebuilt node's node lock AND (via the fold's parent_held coordination)
- * the shared spine parent it republishes into, so the structural forward-publish /
- * re-parent edges are legitimately SW.  @t must be pre-reserved
- * for >= @n edges (record cannot fail).  No commit here => the run-arm
- * (ft_ord_cell_run_install) a self-committing flip does inline must be deferred by
- * the caller to its post-commit finalize.
+ * Per-edge recorder by tag: a STRUCTURAL trie edge (tag unset -> ft_edge_tag ==
+ * FT_FLIP_PROXY_TAG) goes through ft_flip_txn_record_tag, so it parks where
+ * ft_flip_txn_licensed() allows it; a CELL / hlist edge (FT_TXN_TAG) goes
+ * through record_tag_excluded (no node lock covers a cell, so it parks only
+ * where the trie excludes writers).  The src-unlink these edges express is the
+ * default-build detach, which RECOMPACTS the src junction: the recompaction
+ * holds the rebuilt node's node lock AND (via the fold's parent_held
+ * coordination) the shared spine parent it republishes into, so the structural
+ * forward-publish / re-parent edges are legitimately SW.  @t must be
+ * pre-reserved for >= @n edges (record cannot fail).  No commit here => the
+ * run-arm (ft_ord_cell_run_install) a self-committing flip does inline must be
+ * deferred by the caller to its post-commit finalize.
  */
 static
 void ft_ord_cell_record_into(struct ft_flip_txn *t,
@@ -20226,8 +20225,8 @@ freeze_done:
 			 * trie's in-place delete at ROOT-ONLY spacing.
 			 * So the count is step 3 of the protocol.  Record it
 			 * through the state-word recorder.  That recorder
-			 * parks it SW like the release whenever the txn is
-			 * txn_armed.  It chains the count onto that
+			 * parks it like the release, under the same
+			 * licence.  It chains the count onto that
 			 * release ({LOCK|s -> s-1}).
 			 *
 			 * ☠ NOT through @edges[] with an owner.  The
@@ -22314,7 +22313,7 @@ struct ft_glue_deferred_edge {
 	 *
 	 * ☠ REACHABILITY IS A PROPERTY OF THE EDGE, NOT OF THE TXN.  Deriving
 	 * the store-vs-record choice from @g->txn->txn_armed instead
-	 * reads the txn's record KIND as if it answered reader visibility.
+	 * reads the txn's arming as if it answered reader visibility.
 	 * Every armed committer then records its HIDDEN edges too.  The built
 	 * cluster's back-pointers are then still unapplied when the forward
 	 * publish runs.  Two readers of those back-pointers go wrong:
@@ -24326,9 +24325,10 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 *    mismatched the op's OWN mark and aborted every commit.  This edge
 	 *    is also what RELEASES the mark (live_state masks LOCK out).
 	 *  - NOT HELD (the recompact reparent sweep, whose DLM acquire takes
-	 *    {C,P,(GP)} and never C's children): under a txn_armed txn,
-	 *    record_tag would degrade this guard to an UNVALIDATED plain
-	 *    store on a word the op does not own.  That is a contradiction:
+	 *    {C,P,(GP)} and never C's children): record_tag would park
+	 *    this guard as an UNVALIDATED plain store on a word the op does
+	 *    not own, where the trie excludes writers, and call abort()
+	 *    elsewhere.  That is a contradiction:
 	 *    the edge's whole job is the §4.B validate above, and a park
 	 *    validates nothing.  The store would also erase whatever a peer
 	 *    put there.  That is a committed nr_child edge from an insert
@@ -25385,9 +25385,9 @@ int ft_glue_deferred_index(const struct ft_glue *g,
 /*
  * Acquire the lock mark on every LIVE child this commit will re-parent.
  *
- * WHY.  Under txn_armed a re-parent RECORD is an SW park: a plain store
- * that never validates.  ft_reparent_record_meta parks the child's STATE
- * word (its {live_state -> live_state} §4.B guard).  ft_meta_nr_child_inc
+ * WHY.  A re-parent RECORD is a park: a plain store that never validates.
+ * ft_reparent_record_meta parks the child's STATE word (its
+ * {live_state -> live_state} §4.B guard).  ft_meta_nr_child_inc
  * CASes that word from an insert BELOW the child.  Neither this op's locks
  * nor the graft's exclude that peer.  The mark is what makes that peer
  * honour FT_STATE_INPLACE_WAIT_MASK.  The peer then spins until this commit
@@ -25395,11 +25395,11 @@ int ft_glue_deferred_index(const struct ft_glue *g,
  * ft_rekey_cow_stop's discipline, which the glue re-parent path did not
  * have.
  *
- * ONLY under txn_armed.  Under the MCAS engine, without txn_armed, the
- * very same guard edge expected live_state as its expected-old.  It would
- * MISMATCH our own mark: a guaranteed abort on every commit.  This was
- * measured.  It is why this is
- * gated rather than made unconditional.
+ * ONLY for an armed txn (@txn_armed).  Under the MCAS engine an unarmed
+ * txn recorded the very same guard edge MW, with live_state as its
+ * expected-old.  It would MISMATCH our own mark: a guaranteed abort on
+ * every commit.  This was measured.  It is why this is gated rather than
+ * made unconditional.
  *
  * AND ONLY UNDER LOCK_FINE, exactly as its sibling
  * ft_glue_acquire_splice_holders.  The mark is a lock-set EXTENSION over a
@@ -26273,11 +26273,12 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 		 *     they flip atomically with the forward publish;
 		 *   - store the hidden ones, in recorded order.
 		 *
-		 * ☠ THE TXN'S ARMING IS NOT THE QUESTION.  txn_armed says
-		 * how a record is KINDED, never whether a reader can see the
-		 * slot.  Asking it here makes every armed committer record its
-		 * HIDDEN edges.  Then _ft_publish_to_parent's parent-first
-		 * check reads a back-pointer this commit has only recorded.
+		 * ☠ THE TXN'S ARMING IS NOT THE QUESTION.  @txn_armed says
+		 * whether the txn takes re-parent marks, never whether a reader
+		 * can see the slot.  Asking it here makes every armed committer
+		 * record its HIDDEN edges.  Then _ft_publish_to_parent's
+		 * parent-first check reads a back-pointer this commit has only
+		 * recorded.
 		 */
 		if (g->deferred[i].live) {
 			/*
@@ -26580,8 +26581,8 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 		 * until the flip, and it needs the state edge below as well.
 		 * ft_reparent_record_meta records all three words.
 		 *
-		 * ★ AND THE MARK.  Under txn_armed these records PARK: they
-		 * are plain stores that never validate.
+		 * ★ AND THE MARK.  These records PARK: they are plain stores
+		 * that never validate.
 		 * ft_reparent_record_meta parks the child's STATE word too (its
 		 * unconditional {live_state -> live_state} §4.B guard).  THAT
 		 * is the word ft_meta_nr_child_inc CASes from an insert BELOW
@@ -26839,7 +26840,7 @@ publish_done:
 	 * ft_flip_txn_record_tag loop.  Each cell word has its own lock
 	 * (ft_cell_word_lock).  A CELL edge goes through the cell recorder
 	 * because that is where its lock is checked.  Under the MCAS engine, a
-	 * CELL edge had to be MW whatever @g->txn's txn_armed mode was.
+	 * CELL edge had to be MW whatever @g->txn's arming was.
 	 */
 	ft_ord_cell_record_into_ft(ft, g->txn, cedges, n_cedges);
 

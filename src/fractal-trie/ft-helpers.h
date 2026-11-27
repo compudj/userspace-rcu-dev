@@ -4017,11 +4017,9 @@ void ft_pub_rec_add_at(const char *fn, int line,
 	(void) fn; (void) line;
 #endif
 	/*
-	 * @owner_held: does the OP hold @owner's lock?  It is separate from
-	 * @owner because a NULL @owner does NOT fail closed.  The dispatching
-	 * recorder branches on the txn's txn_armed alone.  So naming no
-	 * owner and holding no owner are the same to it.  false sends the
-	 * record to the unheld lane (ft_flip_txn_record_unheld_edge).
+	 * @owner_held: does the OP hold @owner's lock?  Naming an owner is
+	 * not holding it, so the two are separate.  false sends the record to
+	 * the unheld lane (ft_flip_txn_record_unheld_edge).
 	 */
 	rec->owner_held[rec->n] = owner_held;
 	rec->slot[rec->n] = slot;

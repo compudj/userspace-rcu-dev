@@ -2654,9 +2654,10 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 * the comment that stood here asked for and what the sibling
 		 * GRAFT path has always done.
 		 *
-		 * This used to be a RAW record_tag loop, so every edge took the
-		 * txn_armed dispatch and a CELL edge parked SW under an
-		 * armed txn even though no cell carries a node lock -- sound
+		 * This used to be a RAW record_tag loop.  Under the MCAS
+		 * engine, every edge then took the record-kind dispatch, and a
+		 * CELL edge parked SW under an armed txn even though no cell
+		 * carries a node lock -- sound
 		 * only because the modes that arm (COARSE, exclusive) exclude
 		 * trie-wide.  What stopped it at the Phase B arm was the
 		 * per-edge @owner: a cell's owner is NULL, so the record-time

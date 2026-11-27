@@ -1122,9 +1122,8 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	 * today.  It therefore never runs beside this op, and the two cannot
 	 * disagree about a word's kind.
 	 *
-	 * The park still only happens where the txn is ARMED: @txn_armed
-	 * decides the kind.  This hands the arm a true answer and forces
-	 * nothing.
+	 * Each record still parks only where ft_flip_txn_licensed() allows
+	 * it.  This hands that check a true answer and forces nothing.
 	 */
 	/*
 	 * &ft->root is the slot P would own if the root had a parent.  Its

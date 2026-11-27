@@ -752,8 +752,8 @@ static int test_writer_lock_mode_fine(void)
  * Coherent-rekey sub-step 2: the S_top COW + interior re-parent primitive
  * (ft_rekey_cow_stop) in ISOLATION, driven on the trie ROOT via the debug hook
  * _cds_ft_debug_cow_replace_root -- build a fresh-address copy of the root,
- * re-parent its children onto it, retire the old root, republish, as ONE mixed
- * SW/MW commit (txn_armed) under the honor-LOCK primitives.
+ * re-parent its children onto it, retire the old root, republish, as ONE
+ * commit under the honor-LOCK primitives.
  *
  * Keys ((i<<24)) and ((i<<24)|1) for i in 0..COW_NG give a 4-byte key whose
  * first descent byte is i, so the root BRANCHES (a popcount/pigeon node) with

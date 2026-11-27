@@ -943,14 +943,12 @@ void *_cds_ft_debug_child_at(struct cds_ft *ft, const uint8_t *key,
  *     position must be clear of the run's own ordered neighbourhood
  *     (adjacency guard below).
  *
- * txn_armed STAYS TRUE the whole txn.  These all hold their DLM node
- * locks:
+ * Every structural edge parks on a word this op holds the DLM node lock of:
  *   - cow_stop's S_top edges;
  *   - the graft's dst-parent recompaction;
  *   - the detach's BP recompaction.  BP's parent is held by the graft via
  *     @src_held_hint, or acquired here.
- * So every structural edge is legitimately SW.  Under the MCAS engine, the
- * mixed engine also sorted the (MW) count edges first.
+ * So every structural edge passes ft_flip_txn_licensed().
  *
  * @src_key and @dst_key are APPLICATION keys (converted to ordinal
  * internally).  They are DISJOINT (neither a prefix of the other) and of

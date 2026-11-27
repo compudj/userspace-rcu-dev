@@ -1142,24 +1142,21 @@ struct ft_pub_rec {
 	 * @root is: the publish is the only place that knows, and the replays
 	 * are several and far away.
 	 *
-	 * NULL is the SAFE default and it means "this producer does not name
-	 * an owner" -- the record is then never eligible for a per-op SW park,
-	 * which is the all-MW behaviour every unconverted path already has.
-	 * ☠ It is NOT the mirror of @root: an unset @root would wrongly PARK a
-	 * root, while an unset @owner only declines to convert.
+	 * NULL means "this producer does not name an owner".  The record then
+	 * parks only where the trie excludes every writer, and calls abort()
+	 * otherwise.
 	 */
 	struct cds_ft_metadata *owner[3];
 	/*
 	 * Per-edge: does the OP HOLD @owner's DLM lock?  This is the third
 	 * answer of the parentage triple.  @owner cannot replace it.
 	 *
-	 * ☠ A NULL @owner DOES NOT FAIL CLOSED.  The dispatching recorder
-	 * (ft_flip_txn_record_tag) branches on @t->txn_armed ALONE.
-	 * @owner feeds the debug assert and the counters, and nothing else.
-	 * So an armed txn parks an unnamed slot SW just as readily as a named
-	 * one.  In a build without --enable-rcu-debug it does so silently.
-	 * The comment that used to stand on @owner said "the record is then
-	 * never eligible for a per-op SW park".  That was a STALE MECHANISM.
+	 * A NULL @owner fails closed.  The recorder (ft_flip_txn_record_tag)
+	 * parks a record only when ft_flip_txn_licensed() allows it, and
+	 * ft_flip_txn_owns() of a NULL owner is false.  So an unnamed slot
+	 * parks only where the trie excludes every writer, and calls abort()
+	 * otherwise.  (Under the MCAS engine the recorder asked only whether
+	 * the txn was armed, so an unnamed slot parked like a named one.)
 	 *
 	 * This is the word that decides.  When it is false, the replays
 	 * send the edge to ft_flip_txn_record_unheld_edge.  The attempt is

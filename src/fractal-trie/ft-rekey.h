@@ -90,9 +90,8 @@
  *  (a) It returns the copy for the CALLER to place.  A rekey publishes it at
  *      the dst junction.  The isolation test publishes it at @stop's own
  *      parent slot (a same-position in-place clone).
- *  (b) It drives the SW mixed engine.  @txn has txn_armed set, so the
- *      re-parents' parent-pointer + pso edges and the retire park SW (locked,
- *      cannot fail).
+ *  (b) It records into @txn: the re-parents' parent-pointer + pso edges and
+ *      the retire park (locked, cannot fail).
  *
  * SW SAFETY (why the parks cannot be clobbered):
  *  - @stop's lock owns the parent-pointer edge: no peer re-homes a child of a
@@ -698,8 +697,8 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	*stop_prime_ret = NULL;
 	*nr_marks = 0;
 	/*
-	 * @txn_armed is the claim that matters: this body parks SW.  The
-	 * EXCLUSION behind it depends on the mode:
+	 * This body parks every record, on an armed txn (asserted below).
+	 * The EXCLUSION behind the parks depends on the mode:
 	 *  - under lock_fine, the per-node DLM locks;
 	 *  - under coarse, the FT-wide mutex (CDS_FT_SCOPED_WRITER, taken by
 	 *    ft_rekey_graft_simple_locked).
@@ -3061,8 +3060,8 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	}
 	/*
 	 * ☠ THE PUBLISH PARENT MOVES UP WITH THE PUBLISH.  The forward store
-	 * now lands in a slot of the GRANDPARENT.  This txn is txn_armed,
-	 * so that store PARKS, and a park does not arbitrate.  The op must
+	 * now lands in a slot of the GRANDPARENT.  That store PARKS, like
+	 * every record, and a park does not arbitrate.  The op must
 	 * hold the word behind the slot it parks.  That word is now @ppnf's
 	 * and no longer @pnf's.  ft_glue_take_publish_parent is re-made here
 	 * and not amended: it is the one place that owns the fence into the
@@ -4804,18 +4803,18 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * mismatch -> abort.
 	 *
 	 * ★ The reason is NOT that "ft_ord_cell_record_into forces them MW
-	 * regardless of txn_armed". This comment said so, and it is
-	 * false for exactly these edges. ft_ord_cell_record_into dispatches
-	 * on ft_edge_tag(). ft_edge_tag maps tag 0 -> FT_FLIP_PROXY_TAG.
-	 * That takes the ft_flip_txn_record_tag branch, which honours
-	 * txn_armed, not ft_flip_txn_record_tag_excluded.  Only a non-zero
-	 * (ordered-cell) tag goes to the latter.  What actually makes the
-	 * src-junction edges safe here is the exclusive-source gate, not the
-	 * record path. So do not weaken that gate on the strength of the old
-	 * sentence.
-	 * Under the MCAS engine, the mixed commit installed the MW (detach)
-	 * edges first, then parked the SW (graft + cow_stop) edges before
-	 * the flip.  The single-writer engine parks every edge.
+	 * regardless of structural_sw" (the old name of @txn_armed). This
+	 * comment said so, and it is false for exactly these edges.
+	 * ft_ord_cell_record_into dispatches on ft_edge_tag(). ft_edge_tag maps
+	 * tag 0 -> FT_FLIP_PROXY_TAG. That takes the ft_flip_txn_record_tag
+	 * branch, which asks ft_flip_txn_licensed(), not
+	 * ft_flip_txn_record_tag_excluded. Only a non-zero (ordered-cell) tag
+	 * goes to the latter.  What actually makes the src-junction edges safe
+	 * here is the exclusive-source gate, not the record path. So do not
+	 * weaken that gate on the strength of the old sentence. Under the MCAS
+	 * engine, the mixed commit installed the MW (detach) edges first, then
+	 * parked the SW (graft + cow_stop) edges before the flip.  The
+	 * single-writer engine parks every edge.
 	 */
 
 	/* 2. Graft-fold: record-only attach of S_top' at @dst_key. */
@@ -5076,8 +5075,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		}
 		/*
 		 * Fence the publish parent ourselves, exactly as the GLUE arm
-		 * does and for the same reason. This txn is txn_armed, so
-		 * the forward publish parks a plain store into that node's
+		 * does and for the same reason. The forward publish parks a
+		 * plain store into that node's
 		 * slot. The fold's rule is SW iff the op holds the slot's
 		 * lock.  Otherwise ft_glue_txn_commit_edges would degrade an
 		 * acquire miss to a §4.B guard.
@@ -5134,8 +5133,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * publish two stores, not one. _ft_publish_to_parent also
 		 * re-encodes the SKIP_X pointer that lets a candidate reader
 		 * bypass the compressed node. That pointer sits in a slot of
-		 * the compressed node's own parent.  This txn is
-		 * txn_armed, so both stores park. A park does not
+		 * the compressed node's own parent.  Both stores park.
+		 * A park does not
 		 * arbitrate: the op must hold the word behind each.
 		 * @publish_parent_holder covers the first. This covers the
 		 * second. It is the same {GP} third lock-set member that
@@ -5374,9 +5373,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * ft_merge_spine_copy uses the plain list for the same wrap.
 		 * That txn parks the tombstone SW too.  It is sound there
 		 * because merge_at holds the FT-wide lock on dst as the bulk
-		 * op, and src is exclusive.  This txn is
-		 * txn_armed unconditionally. An unfenced free-list entry
-		 * is tombstoned with an SW park: a plain store on a state
+		 * op, and src is exclusive.  Here, an unfenced free-list
+		 * entry is tombstoned with a park: a plain store on a state
 		 * word this op does not hold. That is precisely the
 		 * step-2-without-step-1 defect the STATE-WORD PROTOCOL names.
 		 * It strips a peer's in-force LOCK bit.
@@ -6952,17 +6950,16 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		cds_ft_alloc_reserve_drain(ft, &reserve);
 	} else if (prep == FT_GRAFT_PREP_GLUE) {
 		/*
-		 * FENCE the publish parent OURSELVES, and fail the move on a miss.
-		 * Otherwise ft_glue_txn_commit_edges would route an unheld
-		 * parent through ft_flip_txn_lock_or_guard_parent.  That
+		 * FENCE the publish parent OURSELVES, and fail the move on a
+		 * miss. Otherwise ft_glue_txn_commit_edges would route an
+		 * unheld parent through ft_flip_txn_lock_or_guard_parent.  That
 		 * helper DEGRADES an acquire miss to a §4.B guard.  This is
-		 * correct for the cross-trie graft and wrong here.  This txn
-		 * is txn_armed, so the forward publish PARKS a plain
-		 * store into that node's slot.  The fold's rule is SW iff the
-		 * op holds the slot's lock.  A miss (retired / proxied /
-		 * peer-locked) is the clean transient: nothing is published,
-		 * and ft_meta_lock_acquire did not set the fence.  Mirrors
-		 * ft_graft_keylen's own pre-swap fence.
+		 * correct for the cross-trie graft and wrong here.  The forward
+		 * publish PARKS a plain store into that node's slot. The fold's
+		 * rule is SW iff the op holds the slot's lock.  A miss (retired
+		 * / proxied / peer-locked) is the clean transient: nothing is
+		 * published, and ft_meta_lock_acquire did not set the fence.
+		 * Mirrors ft_graft_keylen's own pre-swap fence.
 		 */
 		{
 			struct ft_held_anchor pph;
@@ -9513,7 +9510,7 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 
 	/*
 	 * JOIN THE PEER EXCLUSION PROTOCOL.  This writer parks its structural
-	 * edges SW (ft_flip_txn_set_armed), and an SW park CANNOT FAIL:
+	 * edges, and a park CANNOT FAIL:
 	 * it does not arbitrate.  That is legal only where the op excludes every
 	 * peer writer over those slots.  On a COARSE trie the protocol is the
 	 * FT-WIDE MUTEX.  Every other writer takes it through exactly this
@@ -9827,8 +9824,7 @@ int ft_rekey_one_decide(struct cds_ft *ft,
 	/*
 	 * JOIN THE WRITER-EXCLUSION PROTOCOL THE REST OF THE TRIE USES.
 	 *
-	 * This writer parks its structural edges SW (see
-	 * ft_flip_txn_set_armed below).  An SW park CANNOT FAIL,
+	 * This writer parks its structural edges.  A park CANNOT FAIL,
 	 * because it does not arbitrate.  So it is legal only where the op
 	 * excludes every peer writer over those slots.
 	 *

@@ -1871,8 +1871,8 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 * ft_flip_txn_record_tag loop.  Each cell word has its
 			 * own lock (ft_cell_word_lock), taken just above.  The
 			 * cell recorder is where that lock is checked.  A raw
-			 * record_tag keys off txn_armed alone, so it would
-			 * skip that check.
+			 * record_tag asks only about a node owner, and a cell
+			 * has none.  So it would skip that check.
 			 */
 			ft_ord_cell_record_into_ft(ft, st->glue->txn, redges, rn);
 		}
