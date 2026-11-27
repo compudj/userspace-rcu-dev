@@ -1400,8 +1400,10 @@ long cds_ft_fault_lock_countdown = -1;
 
 /*
  * Test-only FINAL-COMMIT abort injection for the coherent-rekey merge fold.
- * Counts down over the fold's one commit and forces the (n+1)-th to abort,
- * exactly as a peer that won a raced MW slot would.
+ * Counts down over the fold's one commit and forces the (n+1)-th to abort.
+ * Under the MCAS engine, a peer that won a raced MW slot aborted it the same
+ * way.  Under the single-writer engine, a commit aborts only when a lock was
+ * not acquired.
  *
  * Why this knob has to exist is stated as a measurement, not as an argument.
  * The shared-destination merge oracle contends the fold's acquires HARD.
@@ -1440,8 +1442,10 @@ long cds_ft_fault_commit_countdown = -1;
  *   - _cds_ft_insert_replace's chain + one-commit publishes;
  *   - cds_ft_replace's two HEAD arms.
  *
- * Counts down over those commits and forces the (n+1)-th to abort,
- * exactly as a peer that won a raced MW slot would.
+ * Counts down over those commits and forces the (n+1)-th to abort.
+ * Under the MCAS engine, a peer that won a raced MW slot aborted it the same
+ * way.  Under the single-writer engine, a commit aborts only when a lock was
+ * not acquired.
  *
  * Why this knob has to exist is stated as a measurement, not as an argument.
  * All FIVE of those abort arms run ZERO times across the whole fault-audit

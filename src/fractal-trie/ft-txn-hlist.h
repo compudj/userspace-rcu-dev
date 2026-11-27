@@ -7,7 +7,7 @@
 
 /*
  * ft-txn-hlist: the fractal trie's duplicate chain, expressed as a small set of
- * TRANSACTIONAL link primitives on the RCU MCAS engine.  It is an FT-PRIVATE
+ * TRANSACTIONAL link primitives on the RCU txn engine.  It is an FT-PRIVATE
  * counterpart to the generic concurrent <urcu/rcu-txn-hlist.h>, WITHOUT that
  * header's multi-writer arbitration: every chain mutation runs under the
  * head-holder's lock (MW LOCK_FINE Step A -- one writer per chain), so the
@@ -17,7 +17,7 @@
  * "next"-only mark.  The mark stays because it has two
  * jobs.  It is the reader-visible logical-delete (readers mask it).  It is
  * also the freeze half that the head ops fold into their structural
- * flip-txn (ft_hlist_freeze_prepare).  The MCAS engine (proxy on bit 0) also
+ * flip-txn (ft_hlist_freeze_prepare).  The engine's proxy on bit 0 also
  * stays.  The chain edits still FOLD into the host op's flip-txn.  So a
  * chain edit and the trie<->head anchor edge commit atomically.  This does
  * NOT reshape the chain into the kernel hlist `**pprev' encoding.  It keeps
@@ -141,16 +141,14 @@
  * store.  These records carry no back-pointer to the flip-txn they fold into.
  * So the per-creation-site table in ft-txn-kind-stats.h cannot attribute
  * them.  They are counted here instead, as one global class.  One class is
- * all they need: a chain edge is MW because the chain is not covered by the
- * structural node locks.
+ * all they need: every chain edge parks SW (ft_hlist_store_chain_at).
  *
  * ☞ This comment used to say "MW ON PURPOSE ... not part of the
- * conservative-MW conversion".  That is no longer true.
- * cds_ft_node.next/.prev are [debt] in the word-kind table: they have a named
- * owner and are bound for SW under the nearest ancestor lock.
- * ft_hlist_store_sw below is the first site to make the trip.  The counter is
- * split MW/SW for the same reason.  Without the split, a conversion would
- * read as the site going quiet.
+ * conservative-MW conversion".  That is no longer true.  Under the MCAS
+ * engine, a chain edge was MW, and the counter was split MW/SW so that a
+ * conversion would not read as the site going quiet.  The whole class has
+ * since moved to SW.  The single-writer engine has no MW record, so only the
+ * SW count remains.
  */
 /*
  * The duplicate-chain hold audit lives in ft-mutation-helpers.h.  It needs
@@ -1500,11 +1498,12 @@ bool ft_hlist_chain_plan_ok(const struct cds_ft *ft, struct ft_txn *txn,
 			 * i + 1 == len).  That also defeats its own
 			 * already-marked skip.  So on that shape it records
 			 * {NULL -> MARK(NULL)} against a word already holding
-			 * MARK(NULL).  Under MW the CAS just fails and the op
-			 * retries.  ☠☠ Under SW that record PARKS, and its
-			 * ABORT writes old_ptr back BLIND -- UNMARKING a node a
-			 * peer froze.  The flip cannot happen until the tail
-			 * reads its word instead of assuming it.
+			 * MARK(NULL).  Under the MCAS engine, an MW record's
+			 * CAS just failed there and the op retried.  ☠☠ An SW
+			 * record PARKED, and its ABORT wrote old_ptr back
+			 * BLIND -- UNMARKING a node a peer froze.  So the flip
+			 * needed the tail to read its word instead of
+			 * assuming it.
 			 */
 			if (ft_hlist_unmark(raw) == NULL) {
 				if (raw != NULL)

@@ -807,9 +807,10 @@ struct ft_ord_cell {
 	 * engine checks no expected-old: readers would see a stale one until
 	 * the commit.
 	 *
-	 * @parent, by contrast, HAS a single owner: the holder P.  It is MW
-	 * only by debt.  It is also still written raw on ft_set_parent's path.
-	 * So both paths are legal only while each holds P or the bulk gate.
+	 * @parent, by contrast, HAS a single owner: the holder P.  Its records
+	 * park SW when P is held.  Under the MCAS engine it was MW, by debt.
+	 * It is also still written raw on ft_set_parent's path.  So both paths
+	 * are legal only while each holds P or the bulk gate.
 	 *
 	 * @lnode holds the links of the key-ordered doubly-linked list.  It is
 	 * embedded as the public concurrent bidir-list node
@@ -1124,9 +1125,11 @@ struct ft_pub_rec {
 	struct cds_ft_inode_flag *new_val[3];
 	/*
 	 * Per-edge: this slot is a TRIE ROOT (&ft->root), so every replay of
-	 * this rec must record it MW (ft_flip_txn_record_root).  A root lives
-	 * in no node, so no lock-set can own it and no structural_sw op may
-	 * park it.  The publish is the only place that KNOWS -- it branches on
+	 * this rec must record it through ft_flip_txn_record_root.  A root
+	 * lives in no node, so no node lock-set owns it.  That recorder parks
+	 * it SW under @root_lock, or where the trie excludes writers.
+	 * Otherwise it calls abort().  (Under the MCAS engine it recorded the
+	 * root MW.)  The publish is the only place that KNOWS -- it branches on
 	 * the NULL parent already (the root_publish tracepoint) -- and the
 	 * replays are several and far away, so the answer travels with the
 	 * edge rather than being re-derived at each of them.
@@ -1496,38 +1499,47 @@ struct ft_pub_rec {
  * ACQUIRE gets §1's AGREEMENT property (every op resolves the same anchor).
  * A guard does not.
  *
+ * ☞ THE TABLE BELOW REFLECTS THE SINGLE-WRITER ENGINE, since commit 8b583c9c.
+ * Every record is now an SW park.  There is no MW record at all.  Where the
+ * text above or in the notes says a record "falls back to MW" or "stays MW",
+ * the dispatch now calls abort() instead (ft_flip_txn_struct_mw_abort, from
+ * the structural or the lane recorder).  The rest of the MW wording describes
+ * the MCAS engine.
+ *
  *   SLOT                          OWNER (§8.2)        per-node   exponential
  *   ----                          -----------         --------   -----------
  *   internal body child slot      the node it is in   SW armed   SW if owned
  *   cds_ft_compressed_node.child  that cn             SW armed   SW if owned
- *   cds_ft.root                   NONE (no node)      MW         MW   [DESIGN]
+ *   cds_ft.root                   @root_lock          SW if held SW if held
  *   SKIP_X dual (GP body word)    the GRANDparent     SW armed   SW if owned (1)
  *   cds_ft_metadata.external_nodes the node it is in  SW armed   SW if owned
- *   metadata.state  LOCK take     node / its anchor   MW         MW   [DESIGN]
+ *   metadata.state  LOCK take     node / its anchor   CAS, no txn     [DESIGN]
  *   metadata.state  tombstone     ditto               SW armed   SW if owned
  *   metadata.state  lock release  ditto               SW armed   SW if owned
  *   metadata.state  nr_child++    ditto               SW armed   SW if owned
- *   metadata.state  nr_child--    ditto               MW  (2)    MW   [DESIGN]
- *   metadata.state  {live->live}  --                  MW         MW   [DESIGN]
+ *   metadata.state  nr_child--    ditto               SW if owned (2)
+ *   metadata.state  {live->live}  --                  not recorded (2)
  *   metadata.parent_word          the PARENT (3)      SW if parent held
  *   metadata.parent_slot_offset   the PARENT (3)      SW if parent held
- *   metadata.nr_keys              FT-wide lock (9)    MW         MW   [debt]
+ *   metadata.nr_keys              FT-wide lock (9)    SW (9)
  *   metadata.incoming_byte        not transacted (7)
  *   metadata.alloc_index          ALLOCATOR-PRIVATE (7) -- never transacted
- *   cds_ft_node.next              the chain HOLDER    MW  (4)    MW   [debt]
- *   cds_ft_node.prev  (member)    the chain HOLDER    MW / SW(5) MW   [debt]
+ *   cds_ft_node.next              the chain HOLDER    SW (4)
+ *   cds_ft_node.prev  (member)    the chain HOLDER    SW (5)
  *   cds_ft_node.prev  (head)      the holder P        SW if parent held (5)
- *   ft_ord_cell.lnode.next/prev   NONE (6)            MW         MW   [DESIGN]
- *   ft_ord_cell.parent            the holder P        MW + raw   MW   [debt]
+ *   ft_ord_cell.lnode.next/prev   its cell lock (6)   SW if held
+ *   ft_ord_cell.parent            the holder P        SW if held + raw  [debt]
  *   ft_ord_cell.node              BUILD-INVISIBLE (8) -- never transacted
  *
- * ☞ "[DESIGN]" means the word can never convert: it has no single owner (the
- * root slot lives in no node; an
- * ordered-list splice rewrites the cells of NEIGHBOURING keys, whose holders
- * the op never acquires) or it IS the arbitration point (the lock take).
- * Everything else marked [debt] has a named owner and is on the conversion
- * surface; "MW by constr." is neither -- it is door 2 above, and it changes
- * the moment that gate lifts.
+ * ☞ "[DESIGN]" means the word can never convert: it IS the arbitration point.
+ * The lock take is a plain CAS on the state word (ft_meta_lock_acquire),
+ * outside any txn.  Under the MCAS engine, the root slot and the ordered-list
+ * words were [DESIGN] too: they had no single owner.  The root now has
+ * @root_lock, and each list word has its own cell lock (6).
+ * [debt] marks a word with a named owner that still has a raw producer: the
+ * cell's @parent is also stored raw (ft_ord_cell_set_parent).
+ * "MW by constr." is neither -- it is door 2 above, and it changes the
+ * moment that gate lifts.
  *
  * (1) The dual's owner is DERIVED at publish from cn's back-pointer, so only
  *     the op can vouch for it.  Every producer passes @owner_held false, the
@@ -1545,7 +1557,8 @@ struct ft_pub_rec {
  *     two arms, and only on an acquire MISS.  They now BAIL at the miss
  *     instead of emitting a record they cannot vouch for.  So the kind is
  *     decided where the record is made, and not by whether some later commit
- *     discards it.  @root keeps MW by design.
+ *     discards it.  Under the MCAS engine, @root kept MW by design.  It now
+ *     parks SW under @root_lock.
  *
  *     ☑ SO THIS ROW IS OFF [debt], MEASURED TWO WAYS, per-node AND
  *     exponential:
@@ -1570,8 +1583,8 @@ struct ft_pub_rec {
  *     cn->child were held.  The dual's GRANDPARENT was not: 15,729 (per-node) /
  *     10,279 (exponential) records per ft_inv leg, every one committed.
  *     ☑ The op now takes GP (ft_lock_skip_dual_gp) in both leaf arms and derives
- *     the edges after that acquire: 0 uncovered at every spacing.  The records
- *     stay MW and still carry no owner.
+ *     the edges after that acquire: 0 uncovered at every spacing.  Under the
+ *     MCAS engine, the records stayed MW.  They still carry no owner.
  *     ☠ NOT a backtrace at the classification: backtrace_symbols_fd takes the
  *     loader lock.  From 207 threads inside the commit loop it WEDGED the
  *     leg: 0 of 152 tests in 1800 s.
@@ -1582,6 +1595,15 @@ struct ft_pub_rec {
  *     FT_STATE_PROXY (0x1).  is_proxy with 0x1 accepts it, and untag yields
  *     desc|0xE, a misaligned record pointer.  Debug builds trap tag aliasing
  *     on the RECORD path only.
+ *     ☞ Under the MCAS engine, nr_child-- and {live->live} were MW [DESIGN].
+ *     Now nr_child-- parks SW when the op owns the exact word
+ *     (ft_flip_txn_owns_state_word).  Otherwise it goes through
+ *     ft_flip_txn_record_tag_excluded: it parks on a trie that excludes
+ *     writers, and calls abort() on a fine, shared one.  A {live->live}
+ *     validate is never recorded.  The parent guard
+ *     (ft_flip_txn_guard_parent) returns when the op owns the word or the
+ *     trie excludes writers.  Otherwise it stops the process
+ *     (ft_guard_unheld_abort).
  * (3) ☑ FT-SLOT-3 SETTLED 2026-09-17 (Mathieu): the KIND rests on the PARENT
  *     whose slot names the child (§8.2's owner).  It no longer rests on
  *     holding the CHILD.  The two predicates no longer disagree, because
@@ -1611,10 +1633,11 @@ struct ft_pub_rec {
  *     derivation is made UNHELD, so every freeze re-checks it under the
  *     holder lock before recording (ft_hlist_chain_plan_ok, or freeze_leaf's
  *     re-read of @next).  The single-writer engine stores the record blind.
- * (5) ☑ FT-SLOT-4 (text corrected).  ft_promote_head already parks a head's
- *     prev SW (owner = the holder), while ft-txn-hlist.h records the same
- *     word class MW.  This is not a live race: every producer holds the
- *     holder, or is bulk-gated, or the head is build-invisible.  But
+ * (5) ☑ FT-SLOT-4 (text corrected).  Under the MCAS engine, ft_promote_head
+ *     parked a head's prev SW (owner = the holder), while ft-txn-hlist.h
+ *     recorded the same word class MW.  This was not a live race: every
+ *     producer held the holder, or was bulk-gated, or the head was
+ *     build-invisible.  But
  *     "genuinely unlocked" is FALSE of this word, and the kind-stats
  *     HEAD_BACK entry now says so.
  *
@@ -1628,12 +1651,19 @@ struct ft_pub_rec {
  *     MW CAS to survive an op the contract excludes is how a [debt] word
  *     stays MW forever.
  *
- *     ☠ The REST of the class is NOT converted, and must not be flipped site
- *     by site.  rcu-txn.h makes a slot SW xor MW GLOBALLY.  The point-op
- *     chain sites run against each other under per-node holder locks, with
- *     RAW producers beside them (ft_set_parent's external arm).  That is one
- *     whole-class step, not six small ones.
- * (6) The one family whose design-MW is ARGUED rather than asserted.
+ *     ☑ AND THE REST OF THE CLASS HAS CONVERTED, as one whole-class step:
+ *     every chain store now parks SW (ft_hlist_store_chain_at).  Under the
+ *     MCAS engine it could not be flipped site by site.  rcu-txn.h made a
+ *     slot SW xor MW GLOBALLY.  The point-op chain sites run against each
+ *     other under per-node holder locks, with RAW producers beside them
+ *     (ft_set_parent's external arm).
+ * (6) Under the MCAS engine, this was the one family whose design-MW was
+ *     ARGUED rather than asserted.  A splice rewrites the cells of
+ *     NEIGHBOURING keys, and the op took none of their locks.  Each list
+ *     word now has its own lock (ft_cell_word_lock): the cell's state word,
+ *     or the sentinel's @ord_begin_lock / @ord_end_lock for its two ends.
+ *     A record on a word whose lock is not held calls abort() (FT CELL
+ *     UNHELD).
  * (7) ☑ THESE TWO SHARE ONE WORD.  Neither is transacted, so neither took a
  *     KIND and neither was listed here.  But @incoming_byte IS written on a
  *     PLACED node: ft_set_parent_slot, from ft_set_parent AND
@@ -1665,8 +1695,10 @@ struct ft_pub_rec {
  *     ft-lifecycle.h never lets a rank-stats trie be one: the group is
  *     coerced to CDS_FT_WRITER_LOCK_COARSE.  Every writer of the word
  *     therefore holds the FT-wide writer lock (door 1 above).  So the word
- *     may be SW under that condition, and under no other.  A rank-stats
- *     trie that ever runs FINE puts the word back to MW.
+ *     may be SW under that condition, and under no other.  The recorder is
+ *     ft_flip_txn_record_tag_excluded.  On a rank-stats trie that ever runs
+ *     FINE, it would call abort().  (Under the MCAS engine, it put the word
+ *     back to MW.)
  *
  * ----------------------------------------------------------------------------
  * OPEN DEFECTS AND OPEN QUESTIONS IN THIS TABLE, tagged so they can be found:
@@ -1830,8 +1862,9 @@ struct cds_ft_metadata {
 	 * to the key that ENDS at this node, and the head of its same-key chain.
 	 * A structural slot of THIS node, so the excluding lock is this node's
 	 * state word at per-node spacing and its ANCHOR above; SW on an armed
-	 * txn, MW otherwise (MW by construction for a FINE point op above
-	 * per-node).  The chain links BEHIND it are a different family entirely
+	 * txn.  Otherwise the recorder calls abort().  (Under the MCAS engine
+	 * it was MW otherwise, and MW by construction for a FINE point op above
+	 * per-node.)  The chain links BEHIND it are a different family entirely
 	 * (cds_ft_node.next/prev, owned by the holder).
 	 * ☠ With the ordered list AND rank stats both off, a lone edge on this
 	 * word is committed by the raw lone-store path -- a plain store on a word
@@ -1877,8 +1910,9 @@ struct cds_ft_metadata {
 	 * through nodes a FINE op never acquires.  That is why a rank-stats
 	 * group is COERCED to CDS_FT_WRITER_LOCK_COARSE (ft-lifecycle.h).  So
 	 * every writer of this word holds the FT-wide writer lock.  The word
-	 * may be SW under that condition and that condition only.  Its MW today
-	 * is debt, not design.  It is stored as (count << 1).  Bit 0 is
+	 * may be SW under that condition and that condition only.  It parks SW
+	 * (ft_flip_txn_record_tag_excluded).  Under the MCAS engine it was MW,
+	 * as debt, not design.  It is stored as (count << 1).  Bit 0 is
 	 * FT_NR_KEYS_PROXY_TAG.
 	 * ☠ One txn may walk one ancestor TWICE (-1 then +1).  The expected old
 	 * must come from the txn's own record first.  Otherwise the second
@@ -1912,8 +1946,9 @@ struct cds_ft_metadata {
 	 * ☞ THE SLOT REGISTER above is authoritative.  This word is the one
 	 * with a PROTOCOL rather than a single kind.  ft-mutation-helpers.h's
 	 * "THE STATE-WORD PROTOCOL" states it step by step:
-	 *   - The LOCK TAKE is MW at every spacing.  It IS the arbitration
-	 *     point: an SW take would hand two ops the same node.
+	 *   - The LOCK TAKE is a plain CAS at every spacing, outside any txn
+	 *     (ft_meta_lock_acquire).  It IS the arbitration point: an SW take
+	 *     would hand two ops the same node.
 	 *   - The tombstone, the lock release and a recorded nr_child delta
 	 *     are SW on an armed txn.
 	 * Under a coarse spacing the TAKE and RELEASE land on the state word of
@@ -1921,9 +1956,11 @@ struct cds_ft_metadata {
 	 * here, unlocked.  What excludes them is the anchor, plus the agreement
 	 * that every writer of this node resolves the same one.
 	 *
-	 * ☠ DO NOT SUBSTITUTE A GUARD FOR THE TAKE.  An MW {live->live} validate
-	 * on this word is not arbitrated against a peer's SW park: the validator
-	 * loses silently.  Ownership is taken, never observed.
+	 * ☠ DO NOT SUBSTITUTE A GUARD FOR THE TAKE.  Under the MCAS engine, an
+	 * MW {live->live} validate on this word was not arbitrated against a
+	 * peer's SW park: the validator lost silently.  Under the single-writer
+	 * engine a record cannot fail, so it validates nothing.  Ownership is
+	 * taken, never observed.
 	 * ☠ A state edge routed through an ft_ord_cell_edge MUST set
 	 * .tag = FT_STATE_PROXY.  See note (2) in the register.
 	 */
@@ -2285,9 +2322,10 @@ struct cds_ft_compressed_node {
 	/*
 	 * ☞ Register: @child is this node's OWN body word.  So the lock that
 	 * excludes a writer is this cn's state word at per-node spacing, and
-	 * its ANCHOR above that spacing.  The record is SW on an armed txn
-	 * and MW otherwise.  It is MW by construction for a FINE point op
-	 * above per-node.
+	 * its ANCHOR above that spacing.  The record is SW on an armed txn.
+	 * Otherwise it calls abort().  (Under the MCAS engine it was MW
+	 * otherwise, and MW by construction for a FINE point op above
+	 * per-node.)
 	 *
 	 * ☠ IT NEVER TRAVELS ALONE.  While this cn is reached through a SKIP_X
 	 * word, the GRANDPARENT slot encodes THIS value.  A republish must
@@ -2610,12 +2648,14 @@ struct cds_ft {
 	struct cds_ft_group *group;
 
 	/*
-	 * ☞ Register: THE ROOT SLOT IS THE ONE CAS-ONLY STRUCTURAL WORD.  It
-	 * lives in no node, so no state word can make a plain park legal at ANY
-	 * spacing -- root-only spacing locks the root NODE's state word, which is
-	 * a different word.  Every record of it is MW whatever the txn's mode, so
-	 * route it through ft_flip_txn_record_root or carry the per-edge .root /
-	 * rec->root[] flag so the replays do.  MW by DESIGN: it never converts.
+	 * ☞ Register: THE ROOT SLOT lives in no node, so no node's state word
+	 * can make a plain park legal at ANY spacing -- root-only spacing locks
+	 * the root NODE's state word, which is a different word.  Its owner is
+	 * @root_lock (below).  Route every record through
+	 * ft_flip_txn_record_root, or carry the per-edge .root / rec->root[]
+	 * flag so the replays do.  That recorder parks SW under @root_lock, or
+	 * where the trie excludes writers, and calls abort() otherwise.  Under
+	 * the MCAS engine every record of it was MW, by design.
 	 * ☠ The LONE-EDGE fast paths store this word RAW (ft_ord_cell_flip_one
 	 * and its callers).  That is legal only for a bulk op under the FT-wide
 	 * gate: a raw store does not resolve a peer's parked proxy, it overwrites
@@ -4456,8 +4496,8 @@ static void ft_seam_check(const char *site);
  *
  * ft_glue_record_splices writes @src_head->prev with the SRC head's chain
  * holder NOT acquired (its own comment says so).  The exclusion is the FT-wide
- * writer lock plus the bulk gate.  The MW expected-old is the backstop.
- * Converting cds_ft_node.prev to SW removes that backstop.
+ * writer lock plus the bulk gate.  Under the MCAS engine, the MW expected-old
+ * was the backstop.  Converting cds_ft_node.prev to SW removed that backstop.
  *
  * So one question must be answered FIRST.  A DRAIN SEAM is
  * ft_writer_lock_gp_wait: it DROPS the FT-wide lock and lets a point op in.

@@ -2124,8 +2124,8 @@ void ft_publish_external_nodes_prev(struct cds_ft *ft,
 	 * (list off).  The owner is "the holder P" in the word-kind table: the
 	 * node this head hangs under.  ft_chain_head_holder derives exactly
 	 * that node, so the chain audit's predicate answers for it unchanged.
-	 * Both stores are RAW rcu_assign_pointer with no txn ("MW + raw" in
-	 * the table), so nothing can abort them.  If the holder is not held
+	 * Both stores are RAW rcu_assign_pointer with no txn ("+ raw" in the
+	 * table), so nothing can abort them.  If the holder is not held
 	 * here, the write lands regardless.
 	 */
 	ft_ch_audit_head(ft, external_nodes, node_flag);
@@ -2471,9 +2471,9 @@ struct cds_ft_inode_flag *ft_skip_child_ptr(struct cds_ft_inode_flag *node)
  * and the compressed path length.
  *
  * ☞ THE VALUE THIS BUILDS LIVES IN THE GRANDPARENT'S BODY.  The register in
- * fractal-trie-internal.h lists that word as GP-owned, recorded MW by every
- * producer (class DUAL).  It is MW as DEBT: the owner is DERIVED here from
- * cn's back-pointer, and only the op can vouch for holding it.
+ * fractal-trie-internal.h lists that word as GP-owned (class DUAL).  The owner
+ * is DERIVED here from cn's back-pointer, and only the op can vouch for
+ * holding it.  Under the MCAS engine, every producer recorded it MW, as DEBT.
  *
  * ☠ ONE WORD, TWO ROLES.
  *
@@ -4010,7 +4010,8 @@ void ft_pub_rec_add_at(const char *fn, int line,
 	 * @owner_held: does the OP hold @owner's lock?  It is separate from
 	 * @owner because a NULL @owner does NOT fail closed.  The dispatching
 	 * recorder branches on the txn's structural_sw alone.  So naming no
-	 * owner and holding no owner are the same to it.  false records MW.
+	 * owner and holding no owner are the same to it.  false sends the
+	 * record to the unheld lane (ft_flip_txn_record_unheld_edge).
 	 */
 	rec->owner_held[rec->n] = owner_held;
 	rec->slot[rec->n] = slot;
@@ -4024,17 +4025,17 @@ void ft_pub_rec_add_at(const char *fn, int line,
 	 * @owner is NULL in two cases:
 	 *   - the producer cannot name an owner;
 	 *   - the slot is a ROOT slot.  It has no owning node at all, and
-	 *     takes the always-MW route through @root instead.
+	 *     takes the root route through @root instead.
 	 * A producer that leaves @owner unset only declines to convert (see
 	 * struct ft_pub_rec).  So a missing owner is safe.  EVERY producer
 	 * did that before this parameter existed.
 	 */
 	rec->owner[rec->n] = owner;
 	/*
-	 * @root: a TRIE ROOT slot, which every replay must record MW (see
-	 * struct ft_pub_rec).  It is a parameter, not a re-derivation.  Only
-	 * the caller holds the trie the slot would be compared against, and a
-	 * cross-trie op holds two.
+	 * @root: a TRIE ROOT slot, which every replay must record through
+	 * ft_flip_txn_record_root (see struct ft_pub_rec).  It is a
+	 * parameter, not a re-derivation.  Only the caller holds the trie the
+	 * slot would be compared against, and a cross-trie op holds two.
 	 */
 	rec->root[rec->n] = root;
 	/*
@@ -4083,7 +4084,7 @@ void ft_pub_rec_add_at(const char *fn, int line,
  * A ROOT dual (&ft->root) is excluded whatever the descriptor says:
  *   - it lives in no node;
  *   - it is reader-visible at all times;
- *   - it takes the always-MW root route.
+ *   - it takes the root route (ft_flip_txn_record_root).
  *
  * ☠ THIS LEANS ON ONE INVARIANT: a re-parent target is a FRESH cluster, never
  * a live node.  ft_reparent_record_meta says so, and every producer in the
@@ -4408,7 +4409,7 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 					 * acquired it.  So the held answer
 					 * is the caller's: @dual_owner_held.
 					 * Its default is false, which
-					 * records MW.
+					 * takes the unheld lane.
 					 */
 					/*
 					 * @pub_fn/@pub_line are the

@@ -759,12 +759,15 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		 * So it is the owned record:
 		 * - the per-record gate parks it when this txn owns the
 		 *   holder;
-		 * - a SHARED take keeps it MW as before.  Such a take is held
-		 *   through another frame and is not registered here.
+		 * - a SHARED take is not owned here.  Such a take is held
+		 *   through another frame and is not registered here.  The
+		 *   record then parks only where the trie excludes writers.
+		 *   Otherwise the recorder calls abort().
 		 *
-		 * Unowned, it was FT_DEBUG_MW_KEPT's largest ft_unit population
-		 * (HEAD_BACK, ~620k per run).
-		 * -DFT_DEBUG_COMPACT_CELL_UNOWNED keeps it MW.
+		 * Under the MCAS engine, the unowned record was MW.  It was
+		 * FT_DEBUG_MW_KEPT's largest ft_unit population (HEAD_BACK,
+		 * ~620k per run).
+		 * -DFT_DEBUG_COMPACT_CELL_UNOWNED takes the unowned spelling.
 		 */
 #ifndef FT_DEBUG_COMPACT_CELL_UNOWNED
 		ft_flip_txn_record_head_back_edge_owned(t, (void **) &head->prev,

@@ -1101,9 +1101,10 @@ void ft_detach_freeze_one(struct ft_flip_txn *txn,
 		 *
 		 * That mark stays with the caller (no registry slot, see
 		 * above).  So the retire's record-time ownership question
-		 * answered "no", and the fused {LOCK|s -> TOMBSTONE|s} went MW.
-		 * That was 1.33M records per ft_inv FT_INV_MW=1 run at
-		 * per-node, every one on a word this op itself took.
+		 * answered "no".  Under the MCAS engine, the fused
+		 * {LOCK|s -> TOMBSTONE|s} then went MW.  That was 1.33M records
+		 * per ft_inv FT_INV_MW=1 run at per-node, every one on a word
+		 * this op itself took.
 		 *
 		 * The expected-old check of that record was the MW-CAS era's
 		 * detect-and-abort for a peer that grew the orphan.  Under the
@@ -1590,7 +1591,7 @@ void ft_chain_compress_register_retire(struct ft_flip_txn *txn,
  * This strands the whole moved subtree.  Measured: rekey_merge over a
  * multi-level survivor chain loses both moved keys.  And the committed
  * occupant's re-parent collides with the glue's free-list tombstone on one
- * state word (MW here, SW there).
+ * state word (MW here, SW there, under the MCAS engine).
  *
  * The test is asked on the RESOLVED compressed pointer, on purpose, not on the
  * slot the boundary holds.  The boundary's flag may be the skip-encoded
@@ -2811,9 +2812,10 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			 * ft_glue_defer_edge's fresh-child fast path made when
 			 * it aimed it at the boundary this collapse replaces.
 			 * That fast path stores and does NOT queue, so nothing
-			 * re-applies the old parent over this.  A RECORDED
-			 * re-parent here would plant an MW parent+PSO pair on
-			 * a node the glue's free-list retire also settles.
+			 * re-applies the old parent over this.  Under the MCAS
+			 * engine, a RECORDED re-parent here would have planted
+			 * an MW parent+PSO pair on a node the glue's free-list
+			 * retire also settles.
 			 * That is the record_chain collision measured under
 			 * the MCAS engine: it poisoned (release) or asserted
 			 * (rcu-debug).
@@ -8153,13 +8155,13 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * AND THE BAIL MUST DO THE COMMIT'S CLEANUP.
 		 *
 		 * On a MISS the arm used to build the publish with
-		 * @dual_gp_held false.  That is an MW record on a slot which
-		 * every other producer now parks SW.  The arm then CALLED the
-		 * commit and relied on @acquire_miss to make it fail.  This
-		 * made the slot's kind depend on the ordering inside a
-		 * distant function.  And "the abort makes it harmless" is not
-		 * safe to say in any case.  An aborted MW txn is not
-		 * side-effect-free: its records are installed and then
+		 * @dual_gp_held false.  Under the MCAS engine, that was an MW
+		 * record on a slot which every other producer parked SW.  The
+		 * arm then CALLED the commit and relied on @acquire_miss to
+		 * make it fail.  This made the slot's kind depend on the
+		 * ordering inside a distant function.  And "the abort makes it
+		 * harmless" was not safe to say in any case.  An aborted MW txn
+		 * was not side-effect-free: its records were installed and then
 		 * settled back.
 		 *
 		 * ☠ A BARE `return -EAGAIN` HERE WEDGES THE TRIE.  The commit
@@ -8345,13 +8347,13 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * AND THE BAIL MUST DO THE COMMIT'S CLEANUP.
 		 *
 		 * On a MISS the arm used to build the publish with
-		 * @dual_gp_held false.  That is an MW record on a slot which
-		 * every other producer now parks SW.  The arm then CALLED the
-		 * commit and relied on @acquire_miss to make it fail.  This
-		 * made the slot's kind depend on the ordering inside a
-		 * distant function.  And "the abort makes it harmless" is not
-		 * safe to say in any case.  An aborted MW txn is not
-		 * side-effect-free: its records are installed and then
+		 * @dual_gp_held false.  Under the MCAS engine, that was an MW
+		 * record on a slot which every other producer parked SW.  The
+		 * arm then CALLED the commit and relied on @acquire_miss to
+		 * make it fail.  This made the slot's kind depend on the
+		 * ordering inside a distant function.  And "the abort makes it
+		 * harmless" was not safe to say in any case.  An aborted MW txn
+		 * was not side-effect-free: its records were installed and then
 		 * settled back.
 		 *
 		 * ☠ A BARE `return -EAGAIN` HERE WEDGES THE TRIE.  The commit

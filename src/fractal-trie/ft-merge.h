@@ -1259,10 +1259,10 @@ void ft_merge_src_capture_premise(bool ok, const char *what,
  *
  * A merged run that becomes the list's new minimum or maximum writes
  * @dst_ft's sentinel .next / .prev.  A point insert at either end parks those
- * words SW, under ord_begin_lock / ord_end_lock.  Recording them here
- * unlocked made them MW on this path and SW on the point-insert path.  One
- * word then had two disciplines, excluded only by the bulk gate.  This was
- * the 09-21 skeptic's finding.
+ * words SW, under ord_begin_lock / ord_end_lock.  Under the MCAS engine,
+ * recording them here unlocked made them MW on this path and SW on the
+ * point-insert path.  One word then had two disciplines, excluded only by
+ * the bulk gate.  This was the 09-21 skeptic's finding.
  *
  * The guard could not see it while ft_cell_word_lock tested @owner_cell
  * first, because the interleave names no owner cell.  Resolving the SLOT
@@ -2607,7 +2607,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		gd.publish_parent_snap = 0;
 		/*
 		 * @pub_slot is d_dst->nfp: &dst_ft->root at depth 0 (whose
-		 * record is always MW and ignores the owner), and a child slot
+		 * record ignores the owner: ft_flip_txn_record_root parks it
+		 * SW or calls abort()), and a child slot
 		 * inside @pub_parent below it -- the node the hold_or_lock
 		 * above put in this txn's registry.
 		 */

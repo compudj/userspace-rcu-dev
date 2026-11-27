@@ -363,8 +363,8 @@ void ft_park_live_parent_edge(struct cds_ft *ft,
 		 * a commit ABORT.  The discarded parent record left the live
 		 * child with a torn (old parent, new-cluster offset) pair.
 		 * That pair fed ft_resolve_parent_slot and the split (parent,
-		 * slot) guards after the fresh cluster was freed.  The MW
-		 * retry loop makes ABORT routine.
+		 * slot) guards after the fresh cluster was freed.  Under the
+		 * MCAS engine, the MW retry loop made ABORT routine.
 		 *
 		 * Ask THIS txn's registry whether the op holds the child.  A
 		 * split that took its live child
@@ -837,8 +837,8 @@ bool ft_probe_internal_is_empty(struct cds_ft *ft,
  *   - an acquire taken where no dual is recorded is pure contention on the
  *     hottest insert path.
  *
- * A COMPRESSED ROOT's dual slot IS &ft->root, which has no owning node and
- * takes the always-MW ft_flip_txn_record_root route -- nothing to acquire.
+ * A COMPRESSED ROOT's dual slot IS &ft->root, which has no owning node --
+ * nothing to acquire.  It takes the ft_flip_txn_record_root route.
  *
  * Registering hands the fence to @ic->txn, so every pre-publish bail that
  * destroys the txn clears it.  A miss sets @acquire_miss and the commit
@@ -1413,10 +1413,10 @@ int ft_insert_park_external_nodes(struct cds_ft *ft,
 	 * §8.2 puts the entry list in the HOLDER's own field, so @metadata
 	 * owns the word this parks into.  Owning it is not enough: the op
 	 * has to HOLD it.  A §4.B VALIDATE on @metadata->state stood here
-	 * instead.  It is sound only while every writer of that word is MW.
-	 * An MW guard arbitrates against an MW peer through the
-	 * expected-old.  It does not arbitrate against an SW park at all.
-	 * "A slot is SW xor MW, globally" (urcu_txn_store_sw).
+	 * instead.  Under the MCAS engine, it was sound only while every
+	 * writer of that word was MW.  An MW guard arbitrated against an MW
+	 * peer through the expected-old.  It did not arbitrate against an SW
+	 * park at all.  "A slot is SW xor MW, globally" (urcu_txn_store_sw).
 	 *
 	 * The moment ANY insert shape arms per-op, its lock releases and
 	 * nr_child increments park @metadata->state SW.  This shape, holding
@@ -5227,7 +5227,8 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 			 * PARKED on either word at the instant it is read.
 			 * Handing that descriptor to the engine as an
 			 * expected-old trips its own
-			 * raw-read-of-a-parked-slot self-check.  Measured:
+			 * raw-read-of-a-parked-slot self-check.  Measured
+			 * under the MCAS engine:
 			 * `urcu_txn_add: Assertion
 			 * `!urcu_txn_is_proxy(old_ptr, tag)' failed` (tag 15,
 			 * kind MW), reproducible in ~2.5 min by
@@ -5800,9 +5801,10 @@ restart_replace_attempt:
 					 * - the displaced head is the edge's
 					 *   expected-old, and it is checked
 					 *   again under that lock below.
-					 * Left unnamed, the edge replay
-					 * recorded it as an ownerless dual,
-					 * MW.  That was the largest producer
+					 * Under the MCAS engine, left
+					 * unnamed, the edge replay recorded
+					 * it as an ownerless dual, MW.  That
+					 * was the largest producer
 					 * of FT_DEBUG_MW_KEPT left on fine
 					 * tries (DUAL_UNNAMED, ~233k per
 					 * ft_inv MW run).  Named and held,
@@ -6207,9 +6209,10 @@ restart_replace_attempt:
 					 * - the displaced head is the edge's
 					 *   expected-old, and it is checked
 					 *   again under that lock below.
-					 * Left unnamed, the edge replay
-					 * recorded it as an ownerless dual,
-					 * MW.  That was the largest producer
+					 * Under the MCAS engine, left
+					 * unnamed, the edge replay recorded
+					 * it as an ownerless dual, MW.  That
+					 * was the largest producer
 					 * of FT_DEBUG_MW_KEPT left on fine
 					 * tries (DUAL_UNNAMED, ~233k per
 					 * ft_inv MW run).  Named and held,

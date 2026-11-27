@@ -2836,9 +2836,10 @@ skip_copy:
 	 * (FT-SLOT-3).  That parent is C, which the acquire above fenced.
 	 *
 	 * But C is REGISTERED on @retire_txn only after the sweep (its
-	 * terminal, below).  So ft_flip_txn_owns answered no, and every head
-	 * back edge committed as a CAS.  (FT_DEBUG_MW_KEPT: HEAD_BACK, ~310k
-	 * per ft_unit run, the compaction relocations.)
+	 * terminal, below).  So ft_flip_txn_owns answered no.  Under the
+	 * MCAS engine, every head back edge then committed as a CAS.
+	 * (FT_DEBUG_MW_KEPT: HEAD_BACK, ~310k per ft_unit run, the compaction
+	 * relocations.)
 	 *
 	 * COVER it here: owns() then answers yes and nothing gains a release
 	 * duty.  No bail follows this point: the sweep is the point of no
@@ -2846,7 +2847,8 @@ skip_copy:
 	 * is registered, and it is held until the release after the commit.
 	 * A SHARED take (held through another frame) is left uncovered, as
 	 * its registration below skips it.
-	 * -DFT_DEBUG_RECOMPACT_SWEEP_UNCOVERED keeps those records MW.
+	 * -DFT_DEBUG_RECOMPACT_SWEEP_UNCOVERED leaves those records unowned.
+	 * Under the MCAS engine, that kept them MW.
 	 */
 #ifndef FT_DEBUG_RECOMPACT_SWEEP_UNCOVERED
 	if (fenced && retire_txn && !c_held.shared)
@@ -3572,10 +3574,11 @@ skip_copy:
 					 * build owns is the back edge a PLAIN
 					 * STORE.  No reader can reach
 					 * it until this copy is published, and the txn
-					 * publishes REACHABILITY, not interiors.  A
-					 * recorded re-parent would plant an MW
-					 * parent+PSO pair on a node the same
-					 * commit's free list also settles.
+					 * publishes REACHABILITY, not
+					 * interiors.  Under the MCAS engine, a
+					 * recorded re-parent would have planted
+					 * an MW parent+PSO pair on a node the
+					 * same commit's free list also settles.
 					 * ft-remove.h's fused collapse states
 					 * this rule for its own @pending_child.
 					 *
@@ -3679,10 +3682,11 @@ skip_copy:
 					 * build owns is the back edge a PLAIN
 					 * STORE.  No reader can reach
 					 * it until this copy is published, and the txn
-					 * publishes REACHABILITY, not interiors.  A
-					 * recorded re-parent would plant an MW
-					 * parent+PSO pair on a node the same
-					 * commit's free list also settles.
+					 * publishes REACHABILITY, not
+					 * interiors.  Under the MCAS engine, a
+					 * recorded re-parent would have planted
+					 * an MW parent+PSO pair on a node the
+					 * same commit's free list also settles.
 					 * ft-remove.h's fused collapse states
 					 * this rule for its own @pending_child.
 					 *

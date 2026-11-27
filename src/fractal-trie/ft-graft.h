@@ -1441,13 +1441,13 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * @hold_ctx NULL.  (This acquire is what sets @held_lock.)
 		 * Those two are the whole SW/MW dispatch.
 		 *
-		 * The child's parent word is then recorded MW even when this op
-		 * HOLDS it.  An SW park by the SAME txn then collides on kind.
-		 * ft_rekey_cow_stop makes such a park, on a cut source.  On a
-		 * debug build the engine asserts (rcu-txn-mcas.h,
-		 * `r->kind == kind`).  On a release build it resolves the
-		 * collision fail-safe by promoting to MW.  The op then
-		 * re-attempts forever.
+		 * Under the MCAS engine, the child's parent word was then
+		 * recorded MW even when this op HELD it.  An SW park by the
+		 * SAME txn then collided on kind.  ft_rekey_cow_stop makes
+		 * such a park, on a cut source.  On a debug build the engine
+		 * asserted (rcu-txn-mcas.h, `r->kind == kind`).  On a release
+		 * build it resolved the collision fail-safe by promoting to
+		 * MW.  The op then re-attempted forever.
 		 *
 		 * The acquire is placed BEFORE the ft_set_parent below so that
 		 * the bail is clean.  It is gated exactly as ft_glue_txn_commit
@@ -2503,10 +2503,11 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 *
 		 * NAMED FOR @dst_ft, WRITES BOTH ROOTS: the dual flips
 		 * &dst_ft->root AND &src_ft->root in one commit.  The trie
-		 * named here decides only ARMING (ft_txn_content_sw_ok); both
-		 * roots record MW by construction
-		 * (ft_root_list_swap_publish_dual marks them), so the named
-		 * trie need not stand for the foreign one.
+		 * named here decides only ARMING (ft_txn_content_sw_ok).  Both
+		 * roots go through ft_flip_txn_record_root
+		 * (ft_root_list_swap_publish_dual marks them).  It asks each
+		 * root's own trie, so the named trie need not stand for the
+		 * foreign one.
 		 */
 		struct ft_flip_txn *dual_txn = ft_flip_txn_create_bounded(dst_ft,
 			FT_ROOT_LIST_SWAP_DUAL_MAX_EDGES + 1);
@@ -5533,7 +5534,7 @@ retry_swap:
 				edges[n].old_target =
 					(struct ft_ord_cell *) swap_ft->root;
 				edges[n].new_target = (struct ft_ord_cell *) top_B;
-				/* A root records MW: no node owns it. */
+				/* No node owns a root: record it as one. */
 				edges[n].root = true;
 				n++;
 			} else {

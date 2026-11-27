@@ -62,7 +62,7 @@ unsigned long ft_tk_ret_held_us, ft_tk_ret_held_other,
 
 enum ft_tk_end_class {
 	FT_TK_OK = 0,		/* urcu_txn_commit_flavor -> OK */
-	FT_TK_ABORT,		/* a peer won an MW record or a guard */
+	FT_TK_ABORT,		/* MCAS only: the SW commit never aborts */
 	FT_TK_MEMERR,		/* sticky ENOMEM: nothing was parked */
 	FT_TK_MISS,		/* acquire_miss: discarded before the engine */
 	FT_TK_BAILED,		/* ft_flip_txn_destroy: no commit attempted */

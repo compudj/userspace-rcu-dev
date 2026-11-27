@@ -82,7 +82,7 @@
  *  - it makes a FRESH-address copy, returned UNPUBLISHED in *@stop_prime_ret;
  *  - it re-parents @stop's direct children onto the copy;
  *  - it RETIRES @stop.
- * All of these are records in the caller's mixed SW/MW commit @txn.  The
+ * All of these are records in the caller's single-writer commit @txn.  The
  * interior below @stop is SHARED (same child addresses), so only @stop's
  * identity moves.  That is exactly what the coherent reader's two-descent
  * address-witness needs to detect a move.  It mirrors ft_node_recompact's
@@ -2525,7 +2525,7 @@ struct ft_rekey_cow_after {
  *     inverts to the node this commit retires.
  *   - a NON-COMPRESSED parent, so the publish into it is ONE store and not
  *     also a dual re-encode.  NULL is the root's, and its slot takes the
- *     always-MW root route.
+ *     ft_flip_txn_record_root route.
  */
 static inline
 bool ft_rekey_cow_frame_ok(struct cds_ft_inode_flag *cow_nf,
@@ -2565,7 +2565,7 @@ bool ft_rekey_cow_frame_ok(struct cds_ft_inode_flag *cow_nf,
  *   - a head's back edge naming the dead root (`head prev != owner`);
  *   - a stale skip word walking a reader into a NULL parent
  *     (ft_skip_reanchor);
- *   - an SW/MW kind conflict under rank stats.
+ *   - an SW/MW kind conflict under rank stats (under the MCAS engine).
  * Even a junction two levels down reaches the frame, through the detach's
  * -count walk.  That walk lands on the live word, and a copy taken before it
  * loses it.
@@ -4301,8 +4301,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * ☑ ADMITTED, AND WHAT IT WAITED FOR.  This gate stood for one
 		 * commit longer than the leg did. Admitting the head made a
 		 * new shape reachable. That shape hit a defect that was not
-		 * the head's. ft_chain_compress_fused recorded a §4.B MW
-		 * validate on a word the same op had already acquired SW.
+		 * the head's. Under the MCAS engine, ft_chain_compress_fused
+		 * recorded a §4.B MW validate on a word the same op had
+		 * already acquired SW.
 		 * The twin shape verified that the defect was pre-existing.
 		 * The twin is an
 		 * internal src, which every build serves:
@@ -4367,7 +4368,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * ordered-cell run. They are the structural min/max external heads
 	 * under S_top. Read them from the still-pristine list. The one commit
 	 * can then unsplice the run from the src ordered position and
-	 * re-splice it at the dst position (six MW boundary edges). It does
+	 * re-splice it at the dst position (six boundary edges). It does
 	 * so atomically with the structural move. A coherent reader never
 	 * sees a moved key gone from the structure but still in the list, or
 	 * the reverse.  cow_stop shares S_top's leaves (only S_top's own node
@@ -4382,7 +4383,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * find_splice_pos runs while the run is STILL at src. So a dst gap
 	 * that abuts the run resolves the run's own ENDPOINT cell as a
 	 * splice neighbour: dsucc == run first, or dpred == run last. That
-	 * would record a duplicate-slot MW edge. It would also plain-store
+	 * would record a duplicate-slot edge. It would also plain-store
 	 * a self-cyclic run link.  This hook only supports a dst position
 	 * clear of the run's current ordered neighbourhood. A general rekey
 	 * would locate the splice against the run-removed list instead.
@@ -4628,8 +4629,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 
 	/* 1. COW S_top -> S_top' (SW; records re-parents + retire, LOCKED). */
 	/*
-	 * The mode says nothing about &ft->root: a root records MW by
-	 * construction (ft_flip_txn_record_root), whichever txn writes it.
+	 * The mode says nothing about &ft->root: ft_flip_txn_record_root
+	 * asks the root's own trie, whichever txn writes it.
 	 *
 	 * ☠ NO SHAPE HERE REACHES ONE TODAY, and saying so is the point.  A
 	 * depth-1 source junction is the only shape that would make the
@@ -4648,9 +4649,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	/*
 	 * PHASE B, STEP B6: the hand-arm is retired onto the one door.  It
 	 * is armed at creation, because every branch of this op passes that
-	 * point. The merge_dst fold never reaches ft_rekey_cow_stop. Arming
-	 * only there left that fold all-MW, and it aborted its own commit
-	 * forever. The nocompress leg caught that livelock as a hang.
+	 * point. The merge_dst fold never reaches ft_rekey_cow_stop. Under
+	 * the MCAS engine, arming only there left that fold all-MW, and it
+	 * aborted its own commit forever. The nocompress leg caught that
+	 * livelock as a hang.
 	 */
 	ft_flip_txn_arm_structural(ft, txn);
 #ifdef FT_REKEY_CLAIM
@@ -4803,8 +4805,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * src-junction edges safe here is the exclusive-source gate, not the
 	 * record path. So do not weaken that gate on the strength of the old
 	 * sentence.
-	 * The mixed commit installs the MW (detach) edges first, then parks
-	 * the SW (graft + cow_stop) edges before the flip.
+	 * Under the MCAS engine, the mixed commit installed the MW (detach)
+	 * edges first, then parked the SW (graft + cow_stop) edges before
+	 * the flip.  The single-writer engine parks every edge.
 	 */
 
 	/* 2. Graft-fold: record-only attach of S_top' at @dst_key. */
@@ -4852,10 +4855,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * (-DFT_REKEY_CLAIM aborts at __ft_flip_txn_record_tag_ctx,
 	 * single-threaded).  The fold's two unheld producers are both
 	 * acquired now: the COLLAPSE arm's resting node, and the survivor
-	 * run its build absorbs.  ☞ Recording them MW instead was tried and
-	 * refuted. It satisfies the assert and then fails to converge at
-	 * exponential. Measured: a descriptor leaked per attempt and RSS
-	 * grew to 13.8 GB, with the commit returning OK throughout.  Do not
+	 * run its build absorbs.  ☞ Under the MCAS engine, recording them MW
+	 * instead was tried and refuted. It satisfied the assert and then
+	 * failed to converge at exponential. Measured: a descriptor leaked
+	 * per attempt and RSS grew to 13.8 GB, with the commit returning OK
+	 * throughout.  Do not
 	 * re-introduce a kind dispatch here. Hold the word or do not retire
 	 * it.
 	 */
@@ -6572,10 +6576,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * and cds_ft_verify is clean.  This holds across five geometries (cut
 	 * run / plain BP, dst landing exact / short, root left one-child) and
 	 * in both list and rank-stats modes.  The SAME src shape with the
-	 * fold UNARMED and the dst still at the root ABORTS the engine's
-	 * SW/MW kind check.  That same unarmed shape one level BELOW the root
-	 * is green.  This attributes the abort to the root junction rather
-	 * than to the collapse both of them run.
+	 * fold UNARMED and the dst still at the root ABORTED the MCAS
+	 * engine's SW/MW kind check.  That same unarmed shape one level BELOW
+	 * the root was green.  This attributes the abort to the root
+	 * junction rather than to the collapse both of them run.
 	 *
 	 * ☐ ONE GUARD IS ABSENT HERE, KNOWINGLY.  With @graft_p NULL the
 	 * prepare's parent_guard records nothing: there is no parent metadata
@@ -6617,7 +6621,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *     setting it.
 	 *   - Yet ft_dlm_acquire_set_at has no mode gate.  So the op really
 	 *     did hold the word it was about to record MW.
-	 *   - The engine saw an SW record and an MW record on ONE slot
+	 *   - The MCAS engine saw an SW record and an MW record on ONE slot
 	 *     (`expected_old=0x4 seen=0x80004`, the op losing against its
 	 *     own LOCK bit).  The retry loop re-ran the identical sequence
 	 *     forever.
@@ -7148,11 +7152,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 *   - the glue's deferred re-parent recorded
 				 *     SW.
 				 * ONE slot, TWO kinds: the contradiction the
-				 * engine's record police refuses.  Measured
-				 * on ft_unit 114 at root-only: the child's
-				 * parent_word chain hits `r->kind == kind`,
-				 * and release fail-safes it into an MW
-				 * promotion nothing audited.
+				 * MCAS engine's record police refused.
+				 * Measured on ft_unit 114 at root-only: the
+				 * child's parent_word chain hit
+				 * `r->kind == kind`, and release fail-safed
+				 * it into an MW promotion nothing audited.
 				 *
 				 * The glue does not need the handoff for
 				 * exclusion there.  The ANCHOR is registered

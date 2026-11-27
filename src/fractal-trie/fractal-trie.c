@@ -567,7 +567,7 @@ void *_cds_ft_debug_root(struct cds_ft *ft)
  * TEST/DEBUG (coherent-rekey sub-step 2, NOT public API).
  *
  * Drive ft_rekey_cow_stop on the trie ROOT as a self-contained in-place
- * clone.  All as ONE mixed SW/MW commit:
+ * clone.  All as ONE commit (a mixed SW/MW one, under the MCAS engine):
  *   - build a fresh-address copy of the root;
  *   - re-parent its children onto the copy;
  *   - retire the old root;
@@ -937,8 +937,8 @@ void *_cds_ft_debug_child_at(struct cds_ft *ft, const uint8_t *key,
  *   - the graft's dst-parent recompaction;
  *   - the detach's BP recompaction.  BP's parent is held by the graft via
  *     @src_held_hint, or acquired here.
- * So every structural edge is legitimately SW.  The mixed engine still sorts
- * the (MW) count edges first.
+ * So every structural edge is legitimately SW.  Under the MCAS engine, the
+ * mixed engine also sorted the (MW) count edges first.
  *
  * @src_key and @dst_key are APPLICATION keys (converted to ordinal
  * internally).  They are DISJOINT (neither a prefix of the other) and of
