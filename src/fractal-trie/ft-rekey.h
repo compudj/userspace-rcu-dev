@@ -175,10 +175,10 @@
 static inline
 int ft_rekey_cow_lock_child(const struct cds_ft *ft,
 		const struct ft_lock_ctx *ctx, struct cds_ft_inode_flag *child,
-		struct cds_ft_metadata *cm, unsigned int child_depth,
+		struct cds_ft_metadata *cm,
 		struct ft_held_anchor *held)
 {
-	return ft_acquire_member(ft, ctx, child, cm, child_depth, held);
+	return ft_acquire_member(ft, ctx, child, cm, held);
 }
 
 /*
@@ -469,8 +469,9 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 		const struct ft_lock_ctx *ctx, struct ft_lock_ctx *cctx,
 		struct ft_flip_txn *txn, struct ft_txn *ryw,
 		struct cds_ft_inode_flag *iter, struct cds_ft_inode_flag *new_flag,
-		struct cds_ft_inode_flag **slot, struct cds_ft_inode_flag **src_slot,
-		unsigned int child_depth, const struct ft_rekey_cow_fresh *fresh,
+		struct cds_ft_inode_flag **slot,
+			struct cds_ft_inode_flag **src_slot,
+			const struct ft_rekey_cow_fresh *fresh,
 		struct ft_held_anchor *marks, unsigned int *nm,
 		unsigned int *nr_marks)
 {
@@ -616,7 +617,7 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 	/* 4. The ordinary path: mark, then SW-record under the mark. */
 	if (cm) {
 		cctx->held.nr_extra = *nm;
-		if (ft_rekey_cow_lock_child(ft, cctx, iter, cm, child_depth,
+		if (ft_rekey_cow_lock_child(ft, cctx, iter, cm,
 				&marks[*nm]))
 			return -EAGAIN;
 		(*nm)++;
@@ -641,7 +642,7 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 static
 int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		struct ft_flip_txn *txn,
-		struct cds_ft_inode_flag *stop_flag, unsigned int stop_depth,
+		struct cds_ft_inode_flag *stop_flag,
 		unsigned int cut, bool ryw,
 		const struct ft_rekey_cow_fresh *fresh,
 		struct cds_ft_inode_flag **stop_prime_ret,
@@ -676,7 +677,6 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 * bitmap node, past the whole run for a compressed one.  That single
 	 * depth is what the §7.2 fan-out hoists on.
 	 */
-	unsigned int child_depth;
 	unsigned int nm = 0, i;
 	int ret;
 	/*
@@ -724,7 +724,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 */
 
 	/* 1. Acquire @stop's retire lock -- the fence BEFORE any body read. */
-	if (ft_acquire_member(ft, ctx, stop_flag, stop_meta, stop_depth,
+	if (ft_acquire_member(ft, ctx, stop_flag, stop_meta,
 			&stop_held))
 		return -EAGAIN;
 	marks[nm++] = stop_held;
@@ -804,14 +804,13 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		ft_nr_keys_store(ft, new_meta, ft_nr_keys_get(stop_meta),
 			CMM_RELAXED);
 		new_flag = ft_compressed_node_flag(new_cn);
-		child_depth = stop_depth + stop_cn->len;
 		cm = ft_child_state_meta(ft, child);
 		if (cm) {
 			uintptr_t csnap;
 
 			cctx.held.nr_extra = nm;
 			if (ft_rekey_cow_lock_child(ft, &cctx, child, cm,
-					child_depth, &marks[nm])) {
+				&marks[nm])) {
 				ret = -EAGAIN;
 				goto abandon;
 			}
@@ -855,7 +854,6 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		goto out;
 	}
 	new_flag = ft_node_flag(new_node, ti);
-	child_depth = stop_depth + 1;	/* a bitmap node spans ONE key byte */
 	ft_nr_keys_store(ft, new_meta, ft_rekey_cow_nr_keys(stop_meta,
 		ft_rekey_cow_ryw(txn, ryw)),
 		CMM_RELAXED);
@@ -983,7 +981,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			ft_node_get_nth_skip(stop_flag, &src_slot, v, FT_PF_NONE);
 			ret = ft_rekey_cow_reparent_child(ft, ctx, &cctx, txn,
 				ft_rekey_cow_ryw(txn, ryw),
-				iter, new_flag, slot, src_slot, child_depth, fresh,
+				iter, new_flag, slot, src_slot, fresh,
 				marks, &nm, nr_marks);
 			if (ret)
 				goto abandon;
@@ -1000,7 +998,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 					FT_PF_NONE);
 			ret = ft_rekey_cow_reparent_child(ft, ctx, &cctx, txn,
 				ft_rekey_cow_ryw(txn, ryw),
-				iter, new_flag, slot, src_slot, child_depth, fresh,
+				iter, new_flag, slot, src_slot, fresh,
 				marks, &nm, nr_marks);
 			if (ret)
 				goto abandon;
@@ -2121,7 +2119,7 @@ int ft_rekey_fold_freeze_orphans(struct cds_ft *ft,
 		 * exactly these two points.
 		 */
 		ctx->held.nr_extra = (unsigned int) *nr_held;
-		if (ft->lock_fine && ft_detach_orphan_planlock(ft, ctx, n, depth,
+		if (ft->lock_fine && ft_detach_orphan_planlock(ft, ctx, n,
 				m, true /*require_single_child*/, held, nr_held))
 			goto refuse;
 		rc->orphans[rc->nr_orphans++] = n;
@@ -2204,8 +2202,8 @@ chain_done:
 				promote_val)
 			goto refuse;
 		ctx->held.nr_extra = (unsigned int) *nr_held;
-		if (ft->lock_fine && ft_detach_orphan_planlock(ft, ctx, promoted,
-				depth, pm, true /*require_single_child*/,
+		if (ft->lock_fine && ft_detach_orphan_planlock(ft, ctx,
+				promoted, pm, true /*require_single_child*/,
 				held, nr_held))
 			goto refuse;
 		rc->orphans[rc->nr_orphans++] = promoted;
@@ -2516,7 +2514,6 @@ bool ft_rekey_len_change_overflows(const struct cds_ft *ft,
 struct ft_rekey_cow_after {
 	bool armed;
 	struct cds_ft_inode_flag *cow_nf, *cow_pnf, **cow_slot;
-	unsigned int cow_depth, cow_pdepth;
 };
 
 /*
@@ -2617,7 +2614,7 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
 		struct cds_ft_inode_flag *cow_nf,
 		struct cds_ft_inode_flag *cow_pnf,
 		struct cds_ft_inode_flag **cow_slot,
-		unsigned int cow_depth, unsigned int cow_pdepth,
+		unsigned int cow_depth,
 		size_t src_len, struct ft_rekey_cow_after *after)
 {
 	/*
@@ -2641,8 +2638,6 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
 	after->cow_nf = cow_nf;
 	after->cow_pnf = cow_pnf;
 	after->cow_slot = cow_slot;
-	after->cow_depth = cow_depth;
-	after->cow_pdepth = cow_pdepth;
 	return FT_REKEY_COW_AFTER_DETACH;
 }
 
@@ -2719,12 +2714,12 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	/*
 	 * THE FRAME THAT MOVES.  It has three parts:
 	 *   - the node this arm COWs (@cow_nf, at @cow_depth);
-	 *   - the parent it is republished into (@cow_pnf, at @cow_pdepth);
+	 *   - the parent it is republished into (@cow_pnf);
 	 *   - the slot there (@cow_slot).
 	 * See the selection below.
 	 */
 	struct cds_ft_inode_flag *cow_nf, *cow_pnf, **cow_slot;
-	unsigned int cow_depth, cow_pdepth;
+	unsigned int cow_depth;
 	bool via_run, on_src_path, fold_top;
 	int ret;
 
@@ -2758,13 +2753,11 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		cow_depth = d_dst->ppdepth;
 		cow_pnf = d_dst->pppnf;
 		cow_slot = d_dst->ppnfp;
-		cow_pdepth = d_dst->pppdepth;
 	} else {
 		cow_nf = d_dst->pnf;
 		cow_depth = d_dst->pdepth;
 		cow_pnf = d_dst->ppnf;
 		cow_slot = d_dst->pnfp;
-		cow_pdepth = d_dst->ppdepth;
 	}
 	if (!cow_nf || !cow_slot)
 		return FT_REKEY_UNCOVERED;
@@ -2798,20 +2791,18 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 #endif
 			)) {
 		struct cds_ft_inode_flag *up_nf, **up_slot, *up_pnf;
-		unsigned int up_depth, up_pdepth;
+		unsigned int up_depth;
 
 		if (via_run) {
 			up_nf = d_dst->ppppnf;
 			up_depth = d_dst->ppppdepth;
 			up_slot = d_dst->ppppnfp;
 			up_pnf = d_dst->pppppnf;
-			up_pdepth = d_dst->pppppdepth;
 		} else {
 			up_nf = d_dst->pppnf;
 			up_depth = d_dst->pppdepth;
 			up_slot = d_dst->pppnfp;
 			up_pnf = d_dst->ppppnf;
-			up_pdepth = d_dst->ppppdepth;
 		}
 		if (!up_nf || !up_slot ||
 				(up_slot != &ft->root && !up_pnf))
@@ -2820,7 +2811,6 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		cow_depth = up_depth;
 		cow_slot = up_slot;
 		cow_pnf = up_slot == &ft->root ? NULL : up_pnf;
-		cow_pdepth = up_slot == &ft->root ? 0 : up_pdepth;
 	}
 	*frame_above_pnf = cow_nf != d_dst->pnf;
 	/*
@@ -2933,7 +2923,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		if (src_pnf != cow_nf)
 			return ft_rekey_merge_cow_after_decide(ft, d_dst, glue,
 					merged_pub, merged_plain, cow_nf, cow_pnf,
-					cow_slot, cow_depth, cow_pdepth, src_len,
+					cow_slot, cow_depth, src_len,
 					after);
 		/*
 		 * ☞ WHAT THIS ARM ADMITS, STATED RATHER THAN INHERITED.  It
@@ -3086,7 +3076,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		return -EAGAIN;
 	ft_lock_ctx_init(&gctx, d_dst, txn, optxn);
 	gctx.held.glue = glue;
-	if (ft_acquire_member(ft, &gctx, cow_pnf, gp_meta, cow_pdepth, &gph))
+	if (ft_acquire_member(ft, &gctx, cow_pnf, gp_meta, &gph))
 		return -EAGAIN;
 	ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap, gph.shared);
 
@@ -3106,7 +3096,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		txn->pending_pub_val = merged_pub;
 		txn->pending_pub_plain = NULL;
 	}
-	ret = ft_rekey_cow_stop(ft, &cctx, txn, cow_nf, cow_depth,
+	ret = ft_rekey_cow_stop(ft, &cctx, txn, cow_nf,
 			/*cut=*/ 0, /*ryw=*/ fold_top, NULL, &pp_prime, marks,
 			nr_marks);
 	if (ret)
@@ -3256,16 +3246,15 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft,
 			return -EAGAIN;
 		ft_lock_ctx_init(&gctx, d_dst, txn, optxn);
 		gctx.held.glue = glue;
-		if (ft_acquire_member(ft, &gctx, after->cow_pnf, gp_meta,
-				after->cow_pdepth, &gph))
+		if (ft_acquire_member(ft, &gctx, after->cow_pnf, gp_meta, &gph))
 			return -EAGAIN;
 		ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap,
 			gph.shared);
 	}
 	ft_lock_ctx_init(&cctx, d_dst, txn, optxn);
 	cctx.held.glue = glue;
-	ret = ft_rekey_cow_stop(ft, &cctx, txn, after->cow_nf,
-			after->cow_depth, /*cut=*/ 0, /*ryw=*/ true, &fresh,
+	ret = ft_rekey_cow_stop(ft, &cctx, txn, after->cow_nf, /*cut=*/ 0,
+			/*ryw=*/ true, &fresh,
 			&pp_prime, marks, nr_marks);
 	if (ret)
 		return ret;
@@ -3615,7 +3604,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	/* PROMOTE only: the external chain head that takes the slot. */
 	struct cds_ft_inode_flag *fold_promote_val = NULL;
 	unsigned int fold_bp_depth = 0;
-	unsigned int fold_rest_depth = 0;	/* REPLACE: the resting node's depth */
 	/*
 	 * REPLACE: the child the RESTING node loses, and the slot holding it.
 	 *
@@ -4781,7 +4769,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * on one handle are mutually exclusive. Giving this path both
 		 * needs a second handle, not a binding.
 		 */
-		ret = ft_rekey_cow_stop(ft, &lctx_src, txn, s_top, d_src.depth,
+		ret = ft_rekey_cow_stop(ft, &lctx_src, txn, s_top,
 			src_cut, /*ryw=*/ false, NULL,
 				&s_top_prime, marks, &nr_marks);
 		if (ret) {
@@ -5107,7 +5095,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			/* The DST descent dates this one: it IS its parent slot. */
 			ft_lock_ctx_init(&dctx, &d_dst, txn, optxn);
 			if (!pp_meta || ft_acquire_member(ft, &dctx, d_dst.pnf,
-					pp_meta, d_dst.pdepth, &pph)) {
+					pp_meta, &pph)) {
 				pp_meta = NULL;
 				ret = -EAGAIN;
 				goto bail_build;
@@ -5205,8 +5193,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 */
 				gctx.held.glue = &glue;
 				if (!gp_meta || ft_acquire_member(ft, &gctx,
-						d_dst.ppnf, gp_meta,
-						d_dst.ppdepth, &gph)) {
+						d_dst.ppnf, gp_meta, &gph)) {
 					ret = -EAGAIN;
 					goto bail_build;
 				}
@@ -5354,14 +5341,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * own cursor depth.
 		 */
 		/*
-		 * @dst_base_depth dates the dst spine's fences absolutely. A
-		 * KEY_SHORTER merge point sits @dst_off_d bytes below the
-		 * cursor, not at it. So it has to add them, or every fence
-		 * below is dated one run short.
-		 */
-		mctx.dst_base_depth = d_dst.depth + dst_off_d;
-		mctx.src_base_depth = d_src.depth;
-		/*
 		 * ☠ FENCE THE KEY_SHORTER RUN OURSELVES.  ft_merge_build fences
 		 * a compressed D only at @off_d == 0. Its stated argument:
 		 * "a run re-entered at off_d > 0 by the shared-run RECURSION
@@ -5391,7 +5370,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 
 			ft_glue_lock_ctx(&glue, &dctx);
 			if (ft_merge_lock_overlap(ft, &dctx, d_dst.nf,
-					(unsigned int) d_dst.depth,
 					ft_compressed_node_ptr(d_dst.nf),
 					&ks_held)) {
 				ret = -EAGAIN;
@@ -5437,8 +5415,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * served before, it is 0 and this reads byte for byte as it
 		 * did.
 		 */
-		merged_nf = ft_merge_build(&mctx, s_top, src_cut, d_dst.nf, dst_off_d, 0,
-				d_dst.pdepth, &merged_keys);
+		merged_nf = ft_merge_build(&mctx, s_top, src_cut, d_dst.nf,
+			dst_off_d, 0, &merged_keys);
 		if (merged_nf == FT_MERGE_OOM) {
 			merged_nf = NULL;
 			ret = mctx.overlap_contended ? -EAGAIN : -ENOMEM;
@@ -5892,7 +5870,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				glue.old_dir_replace.drop_slot = d_src.nfp;
 				glue.old_dir_replace.drop_expected = d_src.nf_raw;
 				glue.old_dir_replace.drop_child = d_src.nf_raw;
-				glue.old_dir_replace.depth = d_src.pdepth;
 			} else if (nc >= 2) {
 				glue.old_dir_replace.of = d_src.pnf;
 				glue.old_dir_replace.drop_slot = d_src.nfp;
@@ -5910,7 +5887,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * same word.
 				 */
 				glue.old_dir_replace.drop_child = d_src.nf_raw;
-				glue.old_dir_replace.depth = d_src.pdepth;
 			}
 		}
 		/*
@@ -5999,8 +5975,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 						glue.old_dir_replace.drop_slot = dslot2;
 						glue.old_dir_replace.drop_expected = raw2;
 						glue.old_dir_replace.drop_child = raw2;
-						glue.old_dir_replace.depth =
-							d_src.pdepth - bytes2;
 						climb_split_steps = steps2;
 						climb_split_top = top2;
 						climb_split_rest = rest2;
@@ -6482,7 +6456,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					FT_REKEY_FOLD_REPLACE;
 				fold_top_slot = slot;
 				fold_bp_depth = d_src.pdepth;
-				fold_rest_depth = d_src.pdepth - climb_bytes;
 				fold_drop_child = dchild;
 				fold_drop_slot = dslot;
 				fold_drop_expected = dexp;
@@ -6966,49 +6939,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			struct ft_lock_ctx ppctx;
 
 			/*
-			 * ☠ DATE THE PUBLISH PARENT FROM THE DESCENT WHOSE PATH IT
-			 * IS ON, WHICH IS THE DST ONE.
-			 *
-			 * @glue.publish_parent is the node the built cluster
-			 * publishes INTO.  So it sits on the DESTINATION path
-			 * by construction.  It was measured here as exactly
-			 * @d_dst.pnf at @d_dst.pdepth.  This acquire used a
-			 * ctx built from @d_src, and the src descent's window
-			 * does not describe it.  So ft_lock_ctx_depth_of
-			 * returned FALSE and the bail below fired.  Nothing
-			 * about that is transient.  The next attempt
-			 * re-descends, re-derives the same publish parent, and
-			 * asks the same wrong window again.
-			 *
-			 * MEASURED, and it is a HANG, not a slowdown.  ft_unit
-			 * test_rekey_collapse_one_slot_two_kinds at
-			 * CDS_FT_LOCK_SPACING_EXPONENTIAL spun 50,001 attempts
-			 * on one move.  That is the cap of the
-			 * -DFT_DEBUG_REKEY_RETRY_CAP detector.  The case was
-			 * the BARE-HEAD spelling, rekey dst "bbccc" src "bcb",
-			 * single-threaded with no peer in the test.
-			 *
-			 * ☞ INVISIBLE AT PER-NODE BY CONSTRUCTION, which is why it
-			 * survived.  There ft_lock_ctx_depth_of returns a
-			 * DUMMY depth and always succeeds: a member anchors on
-			 * itself, so no descent is required.  Only the
-			 * exponential schedule reads the depth at all.
-			 *
-			 * ☞ THE GLUE ALREADY CARRIES THE RIGHT DESCENT.  ft-graft.h
-			 * hands it over at both build entry points for
-			 * precisely this acquire.  It says: "the glue's own
-			 * acquires -- its publish parent above all -- fire
-			 * from commit helpers that never see @d, and an
-			 * acquire with no depth under a coarse spacing MISSES
-			 * ... That is a livelock, not a failure".  The merge
-			 * arm repeats it at its own glue.lock_d.  So take the
-			 * ctx FROM THE GLUE rather than re-deriving it from
-			 * the wrong side.
-			 *
-			 * NO FALLBACK to the src descent on a miss.  Anchoring one
-			 * node from two different paths is what §1's agreement rule
-			 * forbids: two ops would compute different words for it and
-			 * exclude nothing.  One descent, the node's own.
+			 * Take the ctx FROM THE GLUE, as ft-graft.h hands it
+			 * over at both build entry points.  (Under the coarse
+			 * lock spacings, since removed, a ctx built from @d_src
+			 * could not date @glue.publish_parent, which sits on
+			 * the DST path: the move re-attempted forever at
+			 * exponential spacing.)
 			 */
 			ft_glue_lock_ctx(&glue, &ppctx);
 			/*
@@ -7028,18 +6964,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			ppctx.held.extra = marks;
 			ppctx.held.nr_extra = nr_marks;
 			pp_meta = ft_flag_to_metadata(ft, glue.publish_parent);
-			unsigned int ppd;
 
 			/*
 			 * The publish parent came from the glue, not from a
 			 * descent step.  So the window is what dates it.  A
 			 * node this descent never passed voids the attempt.
 			 */
-			if (!ft_lock_ctx_depth_of(ft, &ppctx,
-						glue.publish_parent, &ppd) ||
-					ft_acquire_member(ft, &ppctx,
+			if (ft_acquire_member(ft, &ppctx,
 						glue.publish_parent, pp_meta,
-						ppd, &pph)) {
+							&pph)) {
 				pp_meta = NULL;
 				ret = -EAGAIN;
 				goto bail_build;
@@ -7096,7 +7029,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * at all.
 				 */
 				struct ft_lock_ctx dctx;
-				unsigned int cd;
 
 				ft_lock_ctx_init(&dctx, &d_dst, txn, optxn);
 					/*
@@ -7115,20 +7047,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				dctx.held.extra = marks;
 				dctx.held.nr_extra = nr_marks;
 				dctx.held.glue = &glue;
-				if (!ft_lock_ctx_depth_of(ft, &dctx, cn->child,
-						&cd)) {
-					struct cds_ft_inode_flag *lp = NULL;
-
-					(void) ft_resolve_parent_slot(cm, ft,
-						&lp);
-					if (!ft_lock_ctx_depth_of_cursor_child(
-							ft, &dctx, lp, &cd)) {
-						ret = -EAGAIN;
-						goto bail_build;
-					}
-				}
 				if (ft_acquire_member(ft, &dctx, cn->child, cm,
-						cd, &marks[nr_marks])) {
+					&marks[nr_marks])) {
 					ret = -EAGAIN;
 					goto bail_build;
 				}
@@ -7356,13 +7276,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 *     is ONE-WAY, so an attempt that then aborted left
 			 *     the word TOMBSTONE forever.  ft_dlm_lock
 			 *     hard-refuses a tombstoned word with no bail.
-			 *     Above per-node spacing the lock-set maps onto an
-			 *     ANCHOR ANCESTOR, and the retired node IS the
-			 *     word the next attempt needs.  There the op could
-			 *     never converge.  Measured at EXPONENTIAL and
-			 *     single-threaded, over 45 s: 16.6M immediate
-			 *     marks against 8.3M acquires refusing on a word
-			 *     THIS THREAD had marked.  It went on forever.
 			 *
 			 * Fencing answers both.  The acquire brackets the same
 			 * world the retire ratifies.  The fenced entry records
@@ -7375,16 +7288,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * (ft_glue_clear_fenced).  Return -EAGAIN, never a
 			 * shape refusal.  The merge arm's own overlap fence
 			 * does the same.
-			 *
-			 * @fold_rest_depth is the ABSOLUTE byte-depth the arming
-			 * already computed for this node (d_src.pdepth -
-			 * climb_bytes, under that arm's climb_bytes < pdepth
-			 * guard).  It has to be absolute and it has to be the
-			 * node's LIVE path.  A relative depth anchors the node
-			 * on a different word than every other op computes for
-			 * it.  The acquire then refuses its own fence forever
-			 * (the measured exponential storm at ft_merge_build's
-			 * @d_prov).
 			 */
 			ft_lock_ctx_init(&cctx, &d_src, txn, optxn);
 			/*
@@ -7401,7 +7304,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			if (ft_acquire_member(ft, &cctx, climb_rest,
 					cds_ft_item_to_metadata(
 						ft_node_ptr(climb_rest)),
-					fold_rest_depth, &cr_held)) {
+							&cr_held)) {
 				ret = -EAGAIN;
 				goto bail_build;
 			}
@@ -7441,9 +7344,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 						cds_ft_item_to_metadata(
 							(struct cds_ft_inode *)
 								surv_cn),
-						fold_rest_depth +
-							ft_node_span(ft,
-								climb_rest),
 						&glue.absorb_held)) {
 					ret = -EAGAIN;
 					goto bail_build;
@@ -7661,7 +7561,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					rn, NULL /*delete*/,
 					false /*bulk: never in place*/,
 					false /*is_root: a child of @graft_c*/,
-					fold_rest_depth, &rpub, txn,
+						&rpub, txn,
 					NULL /*held_hint: no publish to guard*/,
 					&rctx);
 			if (ret || fresh == climb_rest) {
@@ -7769,31 +7669,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		/*
 		 * Hand over THE SRC DESCENT, for the deferred re-parents
 		 * still on the src path.  The fold arm makes the same
-		 * hand-off at its own glue.lock_d_src, for the same stated
-		 * reason.  Nothing else can date a member reached from the
-		 * BUILD.  A glue with no descent for it leaves it undatable
-		 * forever.
-		 *
-		 * ft_store_at_graft_point_prepare sets @glue's lock_d from
-		 * the DST descent it is handed (ft-graft.h).  A rekey
-		 * GRAFT's destination is EMPTY BY DEFINITION: d_dst.nf is
-		 * NULL.  So a @dst_origin=false member resolved through it
-		 * has no cursor node to take a span from.
-		 * ft_lock_ctx_depth_of_cursor_child then refuses.  What
-		 * follows:
-		 *   - ft_glue_acquire_reparent_marks returns -EAGAIN;
-		 *   - the commit answers URCU_TXN_STATUS_ABORT
-		 *     (ft-graft.h);
-		 *   - this function returns -EIO;
-		 *   - the caller's retry loop re-descends into an
-		 *     IDENTICAL attempt.
-		 * This is a livelock with no contention in it.  It is
-		 * certain single-threaded.
-		 *
-		 * Only the EXPONENTIAL schedule reads the depth at all.
-		 * ft_lock_ctx_depth_of_at answers per-node and root-only
-		 * from the spacing alone.  That is why EXPONENTIAL was the
-		 * only arm that hung.
+		 * hand-off at its own glue.lock_d_src.  (Under the coarse
+		 * lock spacings, since removed, a member reached from the
+		 * BUILD could only be dated through it.)
 		 */
 		glue.lock_d_src = &d_src;
 		{

@@ -627,7 +627,7 @@ int _cds_ft_debug_cow_replace_root(struct cds_ft *ft)
 	FT_INTXN_REL_SET_HOOK(txn);
 
 	/* The ROOT is its own anchor under every spacing: byte-depth 0. */
-	ret = ft_rekey_cow_stop(ft, NULL, txn, root, 0, 0 /*cut*/,
+	ret = ft_rekey_cow_stop(ft, NULL, txn, root, 0 /*cut*/,
 			false /*ryw*/, NULL, &root_prime,
 			marks, &nr_marks);
 	if (ret) {

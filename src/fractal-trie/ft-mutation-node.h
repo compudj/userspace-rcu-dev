@@ -1595,7 +1595,6 @@ int ft_node_recompact(enum ft_recompact mode,
 		struct cds_ft_inode_flag *nullify_expected,
 		struct cds_ft_inode **old_node_ret,
 		bool is_root,
-		unsigned int node_depth,
 		bool cluster_leaf,
 		struct ft_pub_rec *rec,
 		struct ft_flip_txn *retire_txn,
@@ -1772,7 +1771,6 @@ int ft_node_recompact(enum ft_recompact mode,
 		struct cds_ft_inode_flag **p_slot;
 		struct cds_ft_metadata *p_meta = NULL, *gp_meta = NULL;
 		struct ft_dlm_member set[3];
-		unsigned int p_depth = 0, gp_depth = 0;
 		bool p_root;
 		int dret;
 
@@ -1865,11 +1863,6 @@ int ft_node_recompact(enum ft_recompact mode,
 		 * plan cannot anchor.  Re-plan rather than borrow another
 		 * node's depth.
 		 */
-		if ((p_meta && !ft_lock_ctx_depth_of_parent(ft, ctx, pf_p,
-					node_depth, &p_depth)) ||
-				(gp_meta && !ft_lock_ctx_depth_of_parent(ft, ctx,
-					pf_gp, p_depth, &gp_depth)))
-			return -EAGAIN;
 
 		/*
 		 * ACQUIRE {C, (P), (GP)} + read-set guards in one MCAS.
@@ -1887,7 +1880,6 @@ int ft_node_recompact(enum ft_recompact mode,
 		 */
 		set[0] = (struct ft_dlm_member){
 			.nf = *old_node_flag_ptr, .node = metadata,
-			.depth = node_depth,
 			.guard_child = (p_meta && (p_held || !inh_hint ||
 				inh_hint->parent_guard)) ? metadata : NULL,
 			.guard_pf = pf_p };
@@ -1897,10 +1889,10 @@ int ft_node_recompact(enum ft_recompact mode,
 		else
 			set[1] = (struct ft_dlm_member){
 				.nf = (p_meta && !p_held) ? pf_p : NULL,
-				.node = p_meta, .depth = p_depth };
+				.node = p_meta };
 		set[2] = (struct ft_dlm_member){
 			.nf = (gp_meta && !p_held) ? pf_gp : NULL,
-			.node = gp_meta, .depth = gp_depth,
+			.node = gp_meta,
 			.guard_child = inh_hint ? NULL : p_meta,
 			.guard_pf = pf_gp };
 		if (ft_recompact_fault_refuse_acquire(mode))
@@ -1961,7 +1953,7 @@ int ft_node_recompact(enum ft_recompact mode,
 	} else
 	if (retire_txn && !cluster_leaf && metadata && old_node) {
 		ret = ft_acquire_member(ft, ctx, *old_node_flag_ptr, metadata,
-			node_depth, &c_held);
+			&c_held);
 		if (ret)
 			return ret;
 		fenced = true;
@@ -3774,10 +3766,9 @@ skip_copy:
 		 *
 		 * ☠ SO COMPARE BY NODE IDENTITY, NOT BY LOCK WORD.  @acq_p_meta
 		 * records the NODE set[1] named.  @rel_held[].lock is the word
-		 * it locked.  ft_anchor_meta maps that word to an ANCHOR
-		 * ANCESTOR under any spacing coarser than per-node.  Comparing
-		 * against it answers no on exactly the tries this conversion
-		 * is for.
+		 * it locked.  Under the coarse lock spacings, since removed,
+		 * that word could be an ANCESTOR's, so only the node identity
+		 * answered.
 		 *
 		 * MEASURED before flipping (FT RELOC-HOLD, -DFT_DEBUG_DUAL_SITE):
 		 * match_P=64 match_C=0 MISS=0 noset=0, identical at per-node AND
@@ -4029,7 +4020,6 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 		struct cds_ft_inode_flag *child_node_flag,
 		struct cds_ft_inode **old_node_ret,
 		struct cds_ft_metadata *metadata,
-		unsigned int node_depth,
 		bool cluster_leaf,
 		struct ft_pub_rec *rec,
 		struct ft_flip_txn *retire_txn,
@@ -4111,14 +4101,14 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 		/* Not enough space in node, need to recompact to next type. */
 		ret = ft_node_recompact(FT_RECOMPACT_ADD_NEXT, ft, type_index, type, node,
 					metadata, node_flag, n, child_node_flag, NULL,
-					NULL, old_node_ret, false, node_depth, cluster_leaf,
+					NULL, old_node_ret, false, cluster_leaf,
 					rec, retire_txn, inh_hint, ctx);
 		break;
 	case -ERANGE:
 		/* Node needs to be recompacted. */
 		ret = ft_node_recompact(FT_RECOMPACT_ADD_SAME, ft, type_index, type, node,
 					metadata, node_flag, n, child_node_flag, NULL,
-					NULL, old_node_ret, false, node_depth, cluster_leaf,
+					NULL, old_node_ret, false, cluster_leaf,
 					rec, retire_txn, inh_hint, ctx);
 		break;
 	}
@@ -4148,7 +4138,6 @@ int ft_node_set_nth(struct cds_ft *ft,
 		struct cds_ft_inode_flag *child_node_flag,
 		struct cds_ft_inode **old_node_ret,
 		struct cds_ft_metadata *metadata,
-		unsigned int node_depth,
 		bool cluster_leaf)
 {
 	/*
@@ -4156,7 +4145,7 @@ int ft_node_set_nth(struct cds_ft *ft,
 	 * this wrapper builds into a node whose retire nobody records.
 	 */
 	return ft_node_set_nth_rec(ft, node_flag, n, child_node_flag,
-			old_node_ret, metadata, node_depth, cluster_leaf, NULL,
+			old_node_ret, metadata, cluster_leaf, NULL,
 			NULL, NULL, NULL, ft_in_place_insert_excl_ok(ft), NULL);
 }
 
@@ -4184,7 +4173,6 @@ int ft_node_replace_ptr(struct cds_ft *ft,
 		struct cds_ft_inode_flag *newptr,
 		bool in_place,
 		bool is_root,
-		unsigned int node_depth,
 		struct ft_remove_pub *pub,
 		struct ft_flip_txn *retire_txn,
 		const struct ft_parent_hint *held_hint,
@@ -4255,7 +4243,7 @@ int ft_node_replace_ptr(struct cds_ft *ft,
 		ret = ft_node_recompact(FT_RECOMPACT_DEL, ft, type_index, type, node,
 				metadata, parent_node_flag_ptr, n, NULL,
 				node_flag_ptr, node_flag_expected,
-				old_node_ret, is_root, node_depth,
+				old_node_ret, is_root,
 				false, NULL, retire_txn, held_hint, ctx);
 	}
 	if (ret == 0)

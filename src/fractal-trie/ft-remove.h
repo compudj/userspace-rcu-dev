@@ -76,7 +76,6 @@
 static
 int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		struct cds_ft_inode_flag *iter_node_flag,
-		unsigned int iter_depth,
 		const struct ft_lock_ctx *ctx,
 		struct cds_ft_inode_flag **detach_parent_flag_ptr,
 		struct cds_ft_node *topmost_external_nodes,
@@ -307,7 +306,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 					ft_compressed_node_flag(cn),
 					cds_ft_item_to_metadata(
 						(struct cds_ft_inode *) cn),
-					iter_depth, &cn_held)) {
+							&cn_held)) {
 				/* Pre-commit -EAGAIN: destroy the caller-owned txn
 				 * (its cleanup skips destroy on -EAGAIN). */
 				if (!record_only)
@@ -460,7 +459,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * lock_fine, so skip the incremental lock here. */
 			if (!ft->lock_fine)
 				ft_flip_txn_lock_or_guard_parent(ft, txn, ctx,
-					ft_compressed_node_flag(cn), iter_depth);
+					ft_compressed_node_flag(cn));
 			/*
 			 * ☠ History: §9.3's third member was at first not
 			 * taken here, because the attempt hung.  It is taken
@@ -562,7 +561,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * lock_fine, so skip the incremental lock here. */
 			if (!ft->lock_fine)
 				ft_flip_txn_lock_or_guard_parent(ft, txn, ctx,
-					ft_compressed_node_flag(cn), iter_depth);
+					ft_compressed_node_flag(cn));
 			/*
 			 * ☠ History: §9.3's third member was at first not
 			 * taken here, because the attempt hung.  It is taken
@@ -728,7 +727,6 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		struct cds_ft_metadata *src_cn_meta_a =
 			cds_ft_item_to_metadata((struct cds_ft_inode *) src_cn);
 		struct ft_held_anchor src_held;
-		unsigned int pp_depth = 0;
 		bool dlm_a2 = false;
 
 		/*
@@ -737,13 +735,6 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		 * descent never passed cannot be anchored here at all.  Re-plan
 		 * in that case; do not anchor it by another node's depth.
 		 */
-		if (pub_parent && !ft_lock_ctx_depth_of(ft, ctx, pub_parent,
-				&pp_depth)) {
-			free_cds_ft_node_unpublished(ft, fresh);
-			if (!record_only)
-				ft_flip_txn_destroy(txn);
-			return -EAGAIN;
-		}
 		if (ft->lock_fine) {
 			struct ft_dlm_member set[2];
 			int dret;
@@ -751,13 +742,12 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			set[0] = (struct ft_dlm_member){
 				.nf = ft_compressed_node_flag(src_cn),
 				.node = src_cn_meta_a,
-				.depth = iter_depth,
 				.guard_child = src_cn_meta_a,
 				.guard_pf = pub_parent };
 			set[1] = (struct ft_dlm_member){ .nf = pub_parent,
 				.node = pub_parent ?
-					ft_flag_to_metadata(ft, pub_parent) : NULL,
-				.depth = pp_depth };
+					ft_flag_to_metadata(ft, pub_parent) :
+					NULL };
 			dret = ft_dlm_acquire_set(ft, ctx, set, 2);
 			if (dret) {
 				free_cds_ft_node_unpublished(ft, fresh);
@@ -893,7 +883,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * RELEASE was acquired up front under lock_fine. */
 			if (!ft->lock_fine)
 				ft_flip_txn_lock_or_guard_parent(ft, txn, ctx,
-					pub_parent, pp_depth);
+					pub_parent);
 			/*
 			 * §9.3's third member.  @pub_parent may be compressed.
 			 * This publish then also emits its SKIP_X dual into a
@@ -1262,15 +1252,14 @@ static inline
 int ft_detach_orphan_acquire_at(const char *fn, int line,
 		const struct cds_ft *ft,
 		const struct ft_lock_ctx *ctx, struct cds_ft_inode_flag *nf,
-		unsigned int depth, struct cds_ft_metadata *m,
-		struct ft_held_anchor *held)
+		struct cds_ft_metadata *m, struct ft_held_anchor *held)
 {
-	return ft_acquire_member_at(fn, line, ft, ctx, nf, m, depth, held);
+	return ft_acquire_member_at(fn, line, ft, ctx, nf, m, held);
 }
 
-#define ft_detach_orphan_acquire(ft, ctx, nf, depth, m, held)		\
+#define ft_detach_orphan_acquire(ft, ctx, nf, m, held)		\
 	ft_detach_orphan_acquire_at(__func__, __LINE__, (ft), (ctx),	\
-		(nf), (depth), (m), (held))
+		(nf), (m), (held))
 
 /*
  * Return the link below orphan @nf on a detach's downward walk.  It is a
@@ -1299,13 +1288,13 @@ struct cds_ft_inode_flag *ft_detach_walk_next(const struct cds_ft *ft,
 static inline
 int ft_detach_orphan_planlock(const struct cds_ft *ft,
 		const struct ft_lock_ctx *ctx, struct cds_ft_inode_flag *nf,
-		unsigned int depth, struct cds_ft_metadata *m,
+			struct cds_ft_metadata *m,
 		bool require_single_child,
 		struct ft_held_anchor *locked, int *n)
 {
 	struct ft_held_anchor h;
 
-	if (ft_detach_orphan_acquire(ft, ctx, nf, depth, m, &h))
+	if (ft_detach_orphan_acquire(ft, ctx, nf, m, &h))
 		return -EAGAIN;
 	if (require_single_child && ft_state_nr_child(h.node_snap) != 1) {
 		if (!h.shared)
@@ -1730,13 +1719,12 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 */
 	bool pub_home_private = false;
 	struct cds_ft_inode_flag *publish_parent;
-	unsigned int pub_depth = 0;
 	/*
 	 * The boundary's parent and ITS parent, dated once.  The acquire arm
 	 * needs both as lock-set members.  The publish below needs whichever of
 	 * them it republishes into.
 	 */
-	unsigned int parent_depth = 0, pp_depth = 0;
+	unsigned int parent_depth = 0;
 	struct cds_ft_inode_flag *iter_parent;
 	struct ft_flip_txn *txn;
 	/*
@@ -1994,27 +1982,13 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * @iter_parent and shares its depth.)  If neither the window
 		 * nor the hop can date a member, the plan is void.
 		 */
-		if (!ft_lock_ctx_depth_of_parent(ft, ctx, iter_parent, iter_depth,
-					&parent_depth)) {
-			if (!record_only)
-				ft_flip_txn_destroy(txn);
-			return -EAGAIN;
-		}
-		if (pp_flag && !(parent_cn_meta_l ?
-				ft_lock_ctx_depth_of_parent(ft, ctx, pp_flag,
-					parent_depth, &pp_depth) :
-				ft_lock_ctx_depth_of(ft, ctx, pp_flag, &pp_depth))) {
-			if (!record_only)
-				ft_flip_txn_destroy(txn);
-			return -EAGAIN;
-		}
 
 		set[nr_set++] = (struct ft_dlm_member){ .nf = iter_node_flag,
-			.node = iter_meta, .depth = iter_depth,
+			.node = iter_meta,
 			.guard_child = iter_meta, .guard_pf = iter_parent };
 		if (parent_cn_meta_l)
 			set[nr_set++] = (struct ft_dlm_member){ .nf = iter_parent,
-				.node = parent_cn_meta_l, .depth = parent_depth,
+				.node = parent_cn_meta_l,
 				.guard_child = parent_cn_meta_l, .guard_pf = pp_flag };
 		if (child_cn_meta_l)
 			/*
@@ -2023,12 +1997,10 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			 * it.
 			 */
 			set[nr_set++] = (struct ft_dlm_member){ .nf = surviving_child,
-				.node = child_cn_meta_l,
-				.depth = iter_depth + 1 };
+				.node = child_cn_meta_l };
 		if (pp_flag)
 			set[nr_set++] = (struct ft_dlm_member){ .nf = pp_flag,
-				.node = ft_flag_to_metadata(ft, pp_flag),
-				.depth = pp_depth };
+				.node = ft_flag_to_metadata(ft, pp_flag) };
 
 		dret = ft_dlm_acquire_set(ft, ctx, set, nr_set);
 		if (dret) {
@@ -2075,7 +2047,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	} else
 	{
 		if (ft_acquire_member(ft, ctx, iter_node_flag, iter_meta,
-				iter_depth, &iter_held)) {
+			&iter_held)) {
 			if (!record_only)
 				ft_flip_txn_destroy(txn);
 			return -EAGAIN;
@@ -2100,10 +2072,8 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			? cds_ft_item_to_metadata((struct cds_ft_inode *) parent_cn)
 			: NULL;
 		if (parent_cn_meta) {
-			if (!ft_lock_ctx_depth_of_parent(ft, ctx, iter_parent,
-						iter_depth, &parent_depth) ||
-					ft_acquire_member(ft, ctx, iter_parent,
-						parent_cn_meta, parent_depth,
+			if (ft_acquire_member(ft, ctx, iter_parent,
+						parent_cn_meta,
 						&pcn_held)) {
 				if (!record_only)
 					ft_flip_txn_destroy(txn);
@@ -2124,7 +2094,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			if (ft_acquire_member(ft, ctx, surviving_child,
 					cds_ft_item_to_metadata(
 						(struct cds_ft_inode *) child_cn),
-					iter_depth + 1, &ccn_held)) {
+					&ccn_held)) {
 				if (!record_only)
 					ft_flip_txn_destroy(txn);
 				return -EAGAIN;
@@ -2632,14 +2602,6 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 * window cannot.  Under the DLM arm the same node was already
 	 * anchored as @pp.
 	 */
-	if (!pub_home_private &&
-			!ft_lock_ctx_depth_of_parent(ft, ctx, publish_parent,
-			parent_cn ? parent_depth : iter_depth, &pub_depth)) {
-		free_compressed_node_unpublished(ft, new_cn);
-		if (!record_only)
-			ft_flip_txn_destroy(txn);
-		return -EAGAIN;
-	}
 	/*
 	 * ★ VALIDATE THE FREEZE'S PLAN UNDER THE LOCK.  This is the fused
 	 * detach's check (ft_detach_node), owed here since the chain parked SW.
@@ -2861,7 +2823,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * skip the incremental lock here. */
 		if (!ft->lock_fine && !pub_home_private)
 			ft_flip_txn_lock_or_guard_parent(ft, txn, ctx,
-				publish_parent, pub_depth);
+				publish_parent);
 		_ft_publish_to_parent_meta(ft, publish_parent, publish_slot,
 			new_cn_pub, pub_expected_old, new_cn_meta, NULL,
 			pub_home_private ? NULL : &rec,
@@ -4570,17 +4532,10 @@ int ft_detach_node(struct cds_ft *ft,
 			bool phase2_first = true;
 			/*
 			 * ☞ ITS OWN DESCENT, EXTENDED PER ORPHAN, and the depth
-			 * ADVANCED with it (doc/design/ft-lockset-inventory.md §2
-			 * row 6).  This walk used to date every orphan at the
-			 * FIRST one's depth.  It anchored each from the op's
-			 * descent, whose table ends above the chain.  So an
-			 * orphan past the first anchored on ITSELF, by
-			 * ft_anchor_meta's on-a-level early return.  Every other
-			 * op anchored it on an ancestor (88k of 200k acquires at
-			 * exponential).  The phase-2 walk below already extends a
-			 * copy of its own.  This one does the same, for the same
-			 * reason: the op's descent stays on the KEY path for the
-			 * acquires that resolve after it.
+			 * ADVANCED with it.  The op's descent stays on the KEY
+			 * path for the acquires that resolve after it.  (Under
+			 * the coarse lock spacings, since removed, this walk
+			 * also dated each orphan.)
 			 */
 			struct ft_descent fwd;
 			struct ft_lock_ctx flctx = lctx;
@@ -4644,18 +4599,12 @@ int ft_detach_node(struct cds_ft *ft,
 					 * 2026-09-17).
 					 *
 					 * ☠ THAT IS A PLAN, NOT AN INVARIANT.
-					 * @walk_depth comes from the climb (key_len
-					 * minus the spans it reads LIVE).  The anchors
-					 * come from the descent.  A peer split or merge
-					 * between the two lets the climb date the walk
-					 * deeper than the descent ever went.
-					 * ft_anchor_meta then answers from the wrong
-					 * path.  The assert fired under rcu-debug.  A
-					 * release build anchored a garbage item and
-					 * faulted in ft_lock_set_order_by_anchor
-					 * (two-writer owned-key harness, exponential
-					 * spacing).  Re-descend, as the acquire's own
-					 * refusal below does.
+					 * @walk_depth comes from the climb
+					 * (key_len minus the spans it reads
+					 * LIVE).  A peer split or merge between
+					 * the descent and the climb can leave
+					 * the two out of step.  Re-descend, as
+					 * the acquire's own refusal below does.
 					 */
 #ifndef FT_DEBUG_ORPHAN_WALK_UNDATED
 					if (caa_unlikely(wd_valid &&
@@ -4666,7 +4615,7 @@ int ft_detach_node(struct cds_ft *ft,
 #endif
 					assert(!wd_valid || fwd.depth >= walk_depth);
 					if (ft_detach_orphan_acquire(ft, &flctx,
-								walk_nf, walk_depth,
+								walk_nf,
 								ometa, &owalk)) {
 						ret = -EAGAIN;
 						goto end;
@@ -4908,7 +4857,7 @@ int ft_detach_node(struct cds_ft *ft,
 					if (ft_detach_orphan_acquire(ft, &flctx,
 							ft_compressed_node_flag(
 								trailing_skip_cn),
-								walk_depth, tm,
+							tm,
 							&orphan_held[nr_orphan_locked])) {
 						ret = -EAGAIN;
 						goto end;
@@ -5018,7 +4967,7 @@ int ft_detach_node(struct cds_ft *ft,
 			lctx.held.txn = orphan_txn;
 			lctx.held.nr_extra = (unsigned int) nr_orphan_locked;
 			ret = ft_detach_node_replace_compressed_parent(ft,
-				iter_node_flag, cur_depth, &lctx,
+				iter_node_flag, &lctx,
 				detach_parent_flag_ptr,
 				topmost_external_nodes, elevated_old_child,
 				fuse_cell,
@@ -5324,7 +5273,6 @@ int ft_detach_node(struct cds_ft *ft,
 					if (ft->lock_fine && ft_detach_orphan_planlock(
 							ft, &wlctx,
 							ft_compressed_node_flag(cn),
-							walk_depth,
 							cds_ft_item_to_metadata(
 								(struct cds_ft_inode *) cn),
 							false, orphan_held,
@@ -5356,7 +5304,7 @@ int ft_detach_node(struct cds_ft *ft,
 				wlctx.held.txn = lctx.held.txn;
 				wlctx.held.nr_extra = (unsigned int) nr_orphan_locked;
 				if (ft->lock_fine && ft_detach_orphan_planlock(ft,
-						&wlctx, walk_nf, walk_depth, ometa,
+						&wlctx, walk_nf, ometa,
 						require_sc, orphan_held,
 						&nr_orphan_locked)) {
 					ret = -EAGAIN;
@@ -5559,7 +5507,7 @@ int ft_detach_node(struct cds_ft *ft,
 							nr_orphan_locked;
 						if (ft_detach_orphan_acquire(ft,
 								&wlctx, walk_nf,
-								walk_depth, ometa,
+									ometa,
 								&owalk)) {
 							ret = -EAGAIN;
 							goto end;
@@ -5644,7 +5592,7 @@ int ft_detach_node(struct cds_ft *ft,
 							nr_orphan_locked;
 						if (ft_detach_orphan_acquire(ft,
 								&wlctx, walk_nf,
-								walk_depth, tm,
+									tm,
 								&orphan_held[nr_orphan_locked])) {
 							ret = -EAGAIN;
 							goto end;
@@ -6344,7 +6292,7 @@ int ft_detach_node(struct cds_ft *ft,
 				lctx.held.nr_extra = (unsigned int) nr_orphan_locked;
 				ft_flip_txn_lock_or_guard_parent_ex(__func__,
 					__LINE__, ft, commit_txn, &lctx,
-					iter_node_flag, cur_depth, &hex);
+					iter_node_flag, &hex);
 #ifdef FT_DEBUG_STRUCT_ANCHOR
 				ft_sa_hoist_exit_count(1, hex);
 #endif
@@ -6430,8 +6378,8 @@ int ft_detach_node(struct cds_ft *ft,
 				metadata_stack[nr_branch - 1],
 				n, (struct cds_ft_inode_flag *) topmost_external_nodes,
 				in_place,
-				detach_parent_flag_ptr == &ft->root,
-				cur_depth, pub, commit_txn, replace_hint,
+				detach_parent_flag_ptr == &ft->root, pub,
+					commit_txn, replace_hint,
 				&lctx);
 		}
 #if defined(FEATURE_FT_SKIP_COMPRESSED) && !defined(FT_DEBUG_RECOMPACT_RESIDUE)
@@ -6785,7 +6733,7 @@ int ft_detach_node(struct cds_ft *ft,
 						(unsigned int) nr_orphan_locked;
 					ft_flip_txn_lock_or_guard_parent(ft,
 						commit_txn, &lctx,
-						iter_node_flag, cur_depth);
+						iter_node_flag);
 					/*
 					 * ☠ A MISSED HOLDER ENDS THE ATTEMPT
 					 * HERE.  A peer holds
@@ -7279,8 +7227,7 @@ int ft_detach_node(struct cds_ft *ft,
 			else
 				ft_flip_txn_lock_or_guard_parent(ft, commit_txn,
 					&lctx,
-					ft_parent_node(iter_meta->parent_word),
-					FT_DEPTH_FROM_DESCENT);
+					ft_parent_node(iter_meta->parent_word));
 			/*
 			 * §9.3's THIRD MEMBER, and the answer this producer owes
 			 * the record below.  The paragraph that used to sit at
@@ -7951,7 +7898,7 @@ end:
  */
 static
 int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
-		struct cds_ft_inode_flag *parent_nf, unsigned int parent_depth,
+		struct cds_ft_inode_flag *parent_nf,
 		struct cds_ft_node **head_slot, struct cds_ft_node *node,
 		struct cds_ft_node *next_node,
 		struct cds_ft_metadata *held_holder, uintptr_t held_snap)
@@ -8132,7 +8079,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * head-promote publishes into.
 		 */
 		ft_flip_txn_hold_or_lock_parent(ft, txn, ctx, parent_nf,
-			parent_depth, held_holder, held_snap);
+			held_holder, held_snap);
 		/*
 		 * §9.3's THIRD MEMBER: this publish's SKIP_X dual lands in the
 		 * GRANDPARENT's body, so acquire GP.  The promote lane never
@@ -8325,7 +8272,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		}
 		/* The holder's fence FIRST -- see the cell arm above for why. */
 		ft_flip_txn_hold_or_lock_parent(ft, txn, ctx, parent_nf,
-			parent_depth, held_holder, held_snap);
+			held_holder, held_snap);
 		/*
 		 * §9.3's THIRD MEMBER: this publish's SKIP_X dual lands in the
 		 * GRANDPARENT's body, so acquire GP.  The promote lane never
@@ -8525,7 +8472,7 @@ bool ft_unchain_clear_leaves_residue(struct cds_ft *ft,
 
 static
 int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
-		struct cds_ft_inode_flag *parent_nf, unsigned int parent_depth,
+		struct cds_ft_inode_flag *parent_nf,
 		struct cds_ft_node **head_slot, struct cds_ft_node *node,
 		enum ft_unchain_kind kind)
 {
@@ -8597,23 +8544,9 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			return -EAGAIN;
 		{
 			struct ft_held_anchor h;
-			unsigned int lock_depth = parent_depth;
 
-			/*
-			 * A DERIVED holder (interior detach, @parent_nf NULL)
-			 * carries no depth of its own.  The head's holder IS
-			 * the descent's parent (§5.2), so let the window date
-			 * it.
-			 */
-			if (!parent_nf)
-				lock_depth = FT_DEPTH_FROM_DESCENT;
-			if (lock_depth == FT_DEPTH_FROM_DESCENT &&
-					!ft_lock_ctx_depth_of(ft, ctx, lock_nf,
-						&lock_depth))
-				return -EAGAIN;
 			if (ft_acquire_member(ft, ctx, lock_nf,
-					ft_flag_to_metadata(ft, lock_nf),
-					lock_depth, &h))
+					ft_flag_to_metadata(ft, lock_nf), &h))
 				return -EAGAIN;
 			/*
 			 * A holder the op ALREADY held is protected without a
@@ -8893,7 +8826,7 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 *   - every early-fail path clears it directly.
 		 * No post-commit clear here.
 		 */
-		return ft_promote_head(ft, ctx, parent_nf, parent_depth,
+		return ft_promote_head(ft, ctx, parent_nf,
 			head_slot, node,
 				next_node, hmeta, hsnap);
 	} else {
@@ -8955,8 +8888,8 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * fence.
 		 * So the flip_into abort below needs no manual clear.
 		 */
-		ft_flip_txn_hold_or_lock_parent(ft, txn, ctx, parent_nf,
-			parent_depth, hmeta, hsnap);
+		ft_flip_txn_hold_or_lock_parent(ft, txn, ctx, parent_nf, hmeta,
+			hsnap);
 		/*
 		 * §9.3's third member, for the same reason as the promote
 		 * arms.  It is a NO-OP today, by the routing that the detector
@@ -9323,12 +9256,12 @@ bool ft_rm_miss_unconfirmed(struct cds_ft *ft, const struct ft_lock_ctx *lctx,
 		const struct cds_ft_node *node,
 		struct cds_ft_inode_flag *holder_flag,
 		struct cds_ft_inode_flag *lock_flag,
-		struct cds_ft_metadata *lock_meta, unsigned int holder_depth,
+		struct cds_ft_metadata *lock_meta,
 		int key_byte)
 {
 #ifdef FT_DEBUG_NO_MISS_UNDER_LOCK
 	(void) ft; (void) lctx; (void) node; (void) holder_flag;
-	(void) lock_flag; (void) lock_meta; (void) holder_depth; (void) key_byte;
+	(void) lock_flag; (void) lock_meta; (void) key_byte;
 	return false;
 #else
 	struct ft_held_anchor h = { 0 };
@@ -9351,7 +9284,7 @@ bool ft_rm_miss_unconfirmed(struct cds_ft *ft, const struct ft_lock_ctx *lctx,
 	 * Refused: a peer holds the word, or retired it after the test above.
 	 * In both cases the tree is moving under the verdict.  Re-derive.
 	 */
-	if (ft_acquire_member(ft, lctx, lock_flag, lock_meta, holder_depth, &h))
+	if (ft_acquire_member(ft, lctx, lock_flag, lock_meta, &h))
 		return true;
 	if (ft_node_is_removed((struct cds_ft_node *) node)) {
 		retry = false;
@@ -9692,22 +9625,9 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	}
 
 	/*
-	 * The op's lock context.  @d is an anchor source wherever the walk
-	 * above actually RAN.  That is every coarse spacing, since the arm that
-	 * runs it is gated on exactly that.  @d is NULL under per-node.  There
-	 * the walk never runs, and every member anchors on itself anyway.
-	 *
-	 * ☠ "The walk ran" is not "the walk located the holder".  This flag
-	 * used to mean the second.  A holder that the two arms above do not
-	 * match then threw a perfectly good anchor table away.  A member dated
-	 * by the one-hop rule then reached ft_anchor_meta with no descent to
-	 * answer its anchor.  (ft_lock_ctx_depth_of_parent needs no descent to
-	 * answer a depth.)  That is the assert, in ft_chain_compress_fused
-	 * under CDS_FT_LOCK_SPACING=exponential.
-	 *
-	 * A descent that does not describe a member reports that per member,
-	 * and the caller re-plans.  Withholding the descent turns "this member"
-	 * into "every member".
+	 * The op's lock context.  @d is the walk's descent where the walk
+	 * above ran, and NULL otherwise.  Per-node locking reads no depth
+	 * from it.
 	 */
 	struct ft_lock_ctx lctx;
 
@@ -9850,7 +9770,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		 * is untouched, and so is any grandparent skip pointer to it.
 		 * So no head slot is needed.
 		 */
-		ret = ft_unchain_node(ft, &lctx, NULL, 0, NULL, node,
+		ret = ft_unchain_node(ft, &lctx, NULL, NULL, node,
 			FT_UNCHAIN_INTERIOR);
 	} else if (ft_node_compressed(holder_flag) ||
 		   ft_node_skip_compressed(holder_flag)) {
@@ -9892,7 +9812,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 					ft_rm_miss_unconfirmed(ft, &lctx, node,
 						holder_flag,
 						ft_compressed_node_flag(cn),
-						holder_meta, holder_depth, -1)) {
+						holder_meta, -1)) {
 				FT_DBG_RETRY_SITE();
 				*need_retry = true;
 				return CDS_FT_STATUS_OK;
@@ -9945,7 +9865,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			 * old head, which is about to be freed.
 			 */
 			ret = ft_unchain_node(ft, &lctx,
-				ft_compressed_node_flag(cn), holder_depth,
+				ft_compressed_node_flag(cn),
 				(struct cds_ft_node **) head_slot, node,
 				FT_UNCHAIN_PROMOTE);
 		}
@@ -10130,7 +10050,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 					 * LIVE holder whose external_nodes this single-node
 					 * clear empties -- value-swap target (§10.5). */
 					ft_flip_txn_lock_or_guard_parent(ft, txn, &lctx,
-					holder_flag, holder_depth);
+					holder_flag);
 #ifndef FT_DEBUG_RM_PREFIX_MISS_CARRIES_ON
 					/*
 					 * A missed take ends the attempt here.
@@ -10197,7 +10117,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				} else {
 					/* List off + rank stats off: unchanged; no count. */
 					ret = ft_unchain_node(ft, &lctx, holder_flag,
-						holder_depth,
 						(struct cds_ft_node **) &holder_meta->external_nodes,
 						node, fused_declined ?
 							FT_UNCHAIN_CLEAR_KEEP :
@@ -10223,7 +10142,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			}
 		} else {
 			/* Duplicates remain: head promotion (fresh-cell swap). */
-			ret = ft_unchain_node(ft, &lctx, holder_flag, holder_depth,
+			ret = ft_unchain_node(ft, &lctx, holder_flag,
 				(struct cds_ft_node **) &holder_meta->external_nodes,
 				node, FT_UNCHAIN_PROMOTE);
 		}
@@ -10255,7 +10174,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 						head_slot) ||
 					ft_rm_miss_unconfirmed(ft, &lctx, node,
 						holder_flag, holder_flag,
-						holder_meta, holder_depth,
+						holder_meta,
 						iter_key[key_len - 1])) {
 				FT_DBG_RETRY_SITE();
 				*need_retry = true;
@@ -10285,7 +10204,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			/* @node's freeze rode the detach commit (freeze_leaf). */
 		} else {
 			/* Removing the head, duplicates remain: key count unchanged. */
-			ret = ft_unchain_node(ft, &lctx, holder_flag, holder_depth,
+			ret = ft_unchain_node(ft, &lctx, holder_flag,
 				(struct cds_ft_node **) head_slot, node,
 				FT_UNCHAIN_PROMOTE);
 		}
@@ -10909,7 +10828,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 
 			ft_lock_ctx_init(&rctx, NULL, root_txn, op);
 			ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__,
-				ft, root_txn, &rctx, root_nf, 0, &rex);
+				ft, root_txn, &rctx, root_nf, &rex);
 			if (rex == FT_LOG_EXIT_MISS) {
 				bool enomem = root_txn->acquire_enomem;
 
@@ -11385,7 +11304,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 * external_nodes.  It is the value-swap
 				 * target (§10.5). */
 				ft_flip_txn_lock_or_guard_parent(ft, txn, &lctx,
-					holder_flag, holder_depth);
+					holder_flag);
 				/*
 				 * ☞ A MISSED TAKE ENDS THE ATTEMPT HERE.
 				 * That is before the count walk and the

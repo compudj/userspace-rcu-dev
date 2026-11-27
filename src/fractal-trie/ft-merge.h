@@ -289,28 +289,6 @@ struct ft_merge_ctx {
 	 * can then re-descend instead of reporting MEMORY_ERROR.
 	 */
 	bool overlap_contended;
-	/*
-	 * The ABSOLUTE byte-depth of each side's merge point.  A fence needs
-	 * it to date its node.  ft_merge_build's @depth counts bytes from the
-	 * merge point: it says where the RECURSION is, not where the NODE is.
-	 * An anchor is a function of the node's absolute depth (§2).
-	 *
-	 * Do not hand the relative value to ft_anchor_meta.  It would date the
-	 * top overlap node as byte-depth 0.  Depth 0 does not mean "undated":
-	 * it means THE ROOT.  The node would anchor on ITSELF, while every op
-	 * that dates it correctly anchors on an ancestor.  Two ops would then
-	 * use two words, with no exclusion.
-	 *
-	 * Each caller sets these at its single construction site, where the
-	 * two descents are in scope.  @off is included because a KEY_SHORTER
-	 * merge point sits INSIDE a compressed run.  The run starts at
-	 * @d->depth and the cursor is @off bytes further.  Relative depth 0
-	 * names the cursor.  The run itself is not fenced at that frame: a
-	 * compressed node is fenced only when entered at offset 0.  So no
-	 * fence reads a base that skipped its own node's start.
-	 */
-	unsigned int dst_base_depth;
-	unsigned int src_base_depth;
 };
 
 /* Upper-bound counters for the read-only pre-pass that sizes the glues. */
@@ -339,7 +317,7 @@ static
 struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 		struct cds_ft_inode_flag *S, unsigned int off_s,
 		struct cds_ft_inode_flag *D, unsigned int off_d,
-		unsigned int depth, unsigned int d_prov,
+		unsigned int depth,
 		unsigned long *nr_keys_ret);
 
 /*
@@ -383,7 +361,7 @@ void ft_merge_advance(struct cds_ft_compressed_node *cn, unsigned int next_off,
 static
 struct cds_ft_inode_flag *ft_merge_materialize_suffix(struct ft_merge_ctx *c,
 		struct cds_ft_compressed_node *cn, unsigned int off,
-		unsigned int child_depth, bool dst_origin,
+			bool dst_origin,
 		unsigned long *ck_ret)
 {
 	struct cds_ft *ft = c->dst_ft;
@@ -429,7 +407,7 @@ struct cds_ft_inode_flag *ft_merge_materialize_suffix(struct ft_merge_ctx *c,
 		struct cds_ft_inode_flag *dest = NULL;
 
 		ret = ft_node_set_nth(ft, &dest, cn->key_bytes[off + 1],
-				cn->child, NULL, NULL, child_depth, true);
+				cn->child, NULL, NULL, true);
 		if (ret)
 			return FT_MERGE_OOM;
 		ft_nr_keys_store(ft, cds_ft_item_to_metadata(ft_node_ptr(dest)),
@@ -474,8 +452,7 @@ struct cds_ft_inode_flag *ft_merge_build_run(struct ft_merge_ctx *c,
 
 	ft_merge_advance(cn_s, off_s + p, &adv_s, &aoff_s);
 	ft_merge_advance(cn_d, off_d + p, &adv_d, &aoff_d);
-	child = ft_merge_build(c, adv_s, aoff_s, adv_d, aoff_d, depth + p,
-			c->dst_base_depth + depth - off_d, &ck);
+	child = ft_merge_build(c, adv_s, aoff_s, adv_d, aoff_d, depth + p, &ck);
 	if (child == FT_MERGE_OOM)
 		return child;
 
@@ -491,7 +468,7 @@ struct cds_ft_inode_flag *ft_merge_build_run(struct ft_merge_ctx *c,
 		int ret;
 
 		ret = ft_node_set_nth(ft, &dest, cn_s->key_bytes[off_s], child,
-				NULL, NULL, depth, true);
+				NULL, NULL, true);
 		if (ret)
 			return FT_MERGE_OOM;
 		ft_nr_keys_store(ft, cds_ft_item_to_metadata(ft_node_ptr(dest)), ck,
@@ -564,7 +541,7 @@ struct cds_ft_inode_flag *ft_merge_build_run(struct ft_merge_ctx *c,
 static inline
 int ft_merge_lock_overlap(const struct cds_ft *ft,
 		const struct ft_lock_ctx *ctx, struct cds_ft_inode_flag *nf,
-		unsigned int depth, void *node, struct ft_held_anchor *held)
+			void *node, struct ft_held_anchor *held)
 {
 	struct cds_ft_metadata *m = cds_ft_item_to_metadata(
 		(struct cds_ft_inode *) node);
@@ -575,7 +552,7 @@ int ft_merge_lock_overlap(const struct cds_ft *ft,
 	 * acquire LOCKED.  With coarsening, that word belongs to an ancestor
 	 * of @node.
 	 */
-	return ft_acquire_member(ft, ctx, nf, m, depth, held);
+	return ft_acquire_member(ft, ctx, nf, m, held);
 }
 
 /*
@@ -592,24 +569,11 @@ bool ft_merge_bare_root(struct cds_ft_inode_flag *nf)
 	return ft_meta_nr_child(cds_ft_item_to_metadata(ft_node_ptr(nf))) == 0;
 }
 
-/*
- * @d_prov: ABSOLUTE byte-depth of the OLD dst node whose slot provided @D.
- * That node is the holder of @D when @D is EXTERNAL: a dup-chain head hangs
- * off its provider.  An anchor is a function of the holder's absolute depth
- * (see @dst_base_depth).
- *
- * The splice record used to get a merge-relative value.  It then dated the
- * holder as a near-root node, which anchors on ITSELF at coarse spacings.
- * The fence dated the holder correctly and coarsened to an ancestor.  So one
- * op used two exclusion words for one node, and the splice acquire refused
- * its own fence forever.  This was measured as the exponential-MW
- * occupied-dst graft storm.
- */
 static
 struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 		struct cds_ft_inode_flag *S, unsigned int off_s,
 		struct cds_ft_inode_flag *D, unsigned int off_d,
-		unsigned int depth, unsigned int d_prov,
+		unsigned int depth,
 		unsigned long *nr_keys_ret)
 {
 	struct cds_ft *ft = c->dst_ft;
@@ -662,8 +626,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 			struct ft_lock_ctx sctx;
 
 			ft_glue_lock_ctx(c->gs, &sctx);
-			if (ft_merge_lock_overlap(ft, &sctx, S,
-					c->src_base_depth + depth, snode,
+			if (ft_merge_lock_overlap(ft, &sctx, S, snode,
 					&s_ov_held)) {
 				c->overlap_contended = true;
 				return FT_MERGE_OOM;
@@ -704,8 +667,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 			struct ft_lock_ctx dctx;
 
 			ft_glue_lock_ctx(c->gd, &dctx);
-			if (ft_merge_lock_overlap(ft, &dctx, D,
-					c->dst_base_depth + depth, dnode,
+			if (ft_merge_lock_overlap(ft, &dctx, D, dnode,
 					&d_ov_held)) {
 				c->overlap_contended = true;
 				return FT_MERGE_OOM;
@@ -765,7 +727,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 	 * parent frame wires the slot and the dst head's back-pointer.
 	 */
 	if (S_ext && D_ext) {
-		ft_glue_record_splice(c->gd, D_leaf, S_leaf, d_prov);
+		ft_glue_record_splice(c->gd, D_leaf, S_leaf);
 		*nr_keys_ret = 1;
 		return D;
 	}
@@ -778,7 +740,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 	 * internal node below the dst root.
 	 */
 	if (D_ext && S_leaf && ft_merge_bare_root(S)) {
-		ft_glue_record_splice(c->gd, D_leaf, S_leaf, d_prov);
+		ft_glue_record_splice(c->gd, D_leaf, S_leaf);
 		if (!s_ov_fenced)
 			ft_glue_defer_free(c->gs, ft_node_ptr(S), false);
 		*nr_keys_ret = 1;
@@ -884,14 +846,13 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 				od = 0;
 			}
 			child = ft_merge_build(c, ts, os, td, od, depth + 1,
-					c->dst_base_depth + depth -
-					(D_comp ? off_d : 0), &ck);
+				&ck);
 			if (child == FT_MERGE_OOM)
 				return child;
 		} else if (sc_present) {
 			if (S_comp) {
 				child = ft_merge_materialize_suffix(c, cn_s,
-						off_s, depth + 1,
+						off_s,
 						/*dst_origin=*/ false, &ck);
 				if (child == FT_MERGE_OOM)
 					return child;
@@ -902,7 +863,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 		} else {
 			if (D_comp) {
 				child = ft_merge_materialize_suffix(c, cn_d,
-						off_d, depth + 1,
+						off_d,
 						/*dst_origin=*/ true, &ck);
 				if (child == FT_MERGE_OOM)
 					return child;
@@ -912,7 +873,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 			}
 		}
 		ret = ft_node_set_nth(ft, &M, (uint8_t) b, child, &old, Mmeta,
-				depth, /*cluster_leaf*/ true);
+			/*cluster_leaf*/ true);
 		if (ret)
 			return FT_MERGE_OOM;
 		if (old) {
@@ -984,8 +945,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 	/* Merged external_nodes (the key terminating at M itself). */
 	if (S_leaf && D_leaf) {
 		M_ext = D_leaf;
-		ft_glue_record_splice(c->gd, D_leaf, S_leaf,
-			D_ext ? d_prov : c->dst_base_depth + depth);
+		ft_glue_record_splice(c->gd, D_leaf, S_leaf);
 	} else if (D_leaf) {
 		M_ext = D_leaf;
 	} else {
@@ -1807,11 +1767,6 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * from the same rule.
 	 */
 	gs.lock_d = d_src;
-	/*
-	 * Where relative depth 0 IS, on each side (see @dst_base_depth).
-	 */
-	ctx.dst_base_depth = (unsigned int) d_dst->depth + off_dst;
-	ctx.src_base_depth = (unsigned int) d_src->depth + off_src;
 	if (ft_glue_reserve(&gd, cnt.nb + 8, cnt.nd + 8,
 				cnt.nf_dst + 8, cnt.ns + 8) ||
 	    ft_glue_reserve(&gs, 0, 0, cnt.nf_src + 8, 0)) {
@@ -1841,7 +1796,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 */
 	ctx.fence_overlap = dst_ft->lock_fine;
 	ctx.fence_src = false;		/* cross-trie: the source is exclusive */
-	M = ft_merge_build(&ctx, S, off_src, D, off_dst, 0, d_dst->pdepth,
+	M = ft_merge_build(&ctx, S, off_src, D, off_dst, 0,
 			&merged_keys);
 	if (M == FT_MERGE_OOM) {
 		if (fresh_root)
@@ -2354,14 +2309,11 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 
 		struct ft_lock_ctx pctx;
 		struct ft_held_anchor ph;
-		unsigned int pdep;
 		bool took = ft_glue_splice_holder_take(&gd, pm, &psnap);
 
 		ft_glue_lock_ctx(&gd, &pctx);
-		if (!took && (!ft_lock_ctx_depth_of(dst_ft, &pctx, pub_parent,
-					&pdep) ||
-				ft_acquire_member(dst_ft, &pctx, pub_parent, pm,
-					pdep, &ph))) {
+		if (!took && ft_acquire_member(dst_ft, &pctx, pub_parent, pm,
+			&ph)) {
 			free(ms_src_pool);
 			free(ms_src_caps);
 			free(ms_edges);
@@ -2584,7 +2536,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 
 			ft_glue_lock_ctx(&gd, &mctx);
 			ft_flip_txn_hold_or_lock_parent(dst_ft, txn, &mctx,
-				pub_parent, FT_DEPTH_FROM_DESCENT,
+				pub_parent,
 				gd.publish_parent_holder,
 				gd.publish_parent_snap);
 			/*

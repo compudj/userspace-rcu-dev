@@ -963,7 +963,7 @@ bool ft_insert_lock_skip_dual_gp(struct cds_ft *ft,
 
 		/* Re-ask through the reporting entry, same reasoning. */
 		ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__, ft,
-			ic->txn, ctx, gp_nf, FT_DEPTH_FROM_DESCENT, &ex2);
+			ic->txn, ctx, gp_nf, &ex2);
 		return ex2 == FT_LOG_EXIT_REGISTERED ||
 			ex2 == FT_LOG_EXIT_SHARED;
 	}
@@ -977,7 +977,6 @@ static
 void ft_insert_publish_or_park(struct cds_ft *ft,
 		const struct ft_lock_ctx *ctx,
 		struct cds_ft_inode_flag *parent_nf,
-		unsigned int parent_depth,
 		struct cds_ft_inode_flag **slot,
 		struct cds_ft_inode_flag *new_top,
 		struct cds_ft_inode_flag *expected_old,
@@ -1044,7 +1043,7 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	}
 	else
 		ft_flip_txn_hold_or_lock_parent(ft, ic->txn, ctx, parent_nf,
-			parent_depth, ic->parent_locked_holder,
+			ic->parent_locked_holder,
 			ic->parent_locked_snap);
 	/*
 	 * The split's live child has been held since the lock set.  Hand its
@@ -1182,14 +1181,12 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 static inline
 int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 		const struct ft_descent *d, struct cds_ft_inode_flag *cn_flag,
-		unsigned int cn_depth,
 		struct cds_ft_metadata *cn_meta, struct ft_held_anchor *held,
 		struct ft_insert_commit *ic)
 {
 	struct cds_ft_inode_flag *pf_p = NULL;
 	struct ft_dlm_member set[3];
 	struct ft_lock_ctx lctx;
-	unsigned int p_depth = 0;
 	struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(cn_flag);
 	struct cds_ft_inode_flag *child_plan;
 	int dret, i;
@@ -1198,7 +1195,6 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	(void) ft_resolve_parent_slot(cn_meta, ft, &pf_p);
 
 	set[0] = (struct ft_dlm_member){ .nf = cn_flag, .node = cn_meta,
-		.depth = cn_depth,
 		/*
 		 * The guard is a read-set validation of CN's OWN back-edge:
 		 * the plan resolved P through it.  It therefore names
@@ -1208,8 +1204,7 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 		 */
 		.guard_child = pf_p ? cn_meta : NULL, .guard_pf = pf_p };
 	set[1] = (struct ft_dlm_member){ .nf = pf_p,
-		.node = pf_p ? ft_flag_to_metadata(ft, pf_p) : NULL,
-		.depth = p_depth };
+		.node = pf_p ? ft_flag_to_metadata(ft, pf_p) : NULL };
 	/*
 	 * CN's only child, when it carries a state word.  The split re-homes
 	 * it, and the boundary move re-anchors it (see
@@ -1223,7 +1218,6 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	if (child_plan && ft_node_internal(child_plan)) {
 		set[2].nf = child_plan;
 		set[2].node = cds_ft_item_to_metadata(ft_node_ptr(child_plan));
-		set[2].depth = cn_depth + cn->len;
 	}
 #endif
 
@@ -1446,8 +1440,7 @@ int ft_insert_park_external_nodes(struct cds_ft *ft,
 	 * to name the holder already.
 	 */
 	ft_lock_ctx_init(&lctx, d, ic->txn, ic->op);
-	ft_flip_txn_lock_or_guard_parent(ft, ic->txn, &lctx, d->nf,
-		FT_DEPTH_FROM_DESCENT);
+	ft_flip_txn_lock_or_guard_parent(ft, ic->txn, &lctx, d->nf);
 	/*
 	 * A MISSED TAKE ENDS THE ATTEMPT HERE, through the plan check's exit
 	 * below: the caller destroys the txn and restarts.  The code used to
@@ -1581,13 +1574,13 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	 */
 	if (ft->lock_fine) {
 		fret = ft_insert_dlm_acquire_split(ft, dsc, compressed_flag,
-				node_depth, cn_meta, &held, ic);
+			cn_meta, &held, ic);
 	} else {
 		struct ft_lock_ctx lctx;
 
 		ft_lock_ctx_init(&lctx, dsc, ic ? ic->txn : NULL, ic ? ic->op : NULL);
 		fret = ft_acquire_member(ft, &lctx, compressed_flag, cn_meta,
-			node_depth, &held);
+			&held);
 	}
 
 	if (fret)
@@ -1651,7 +1644,6 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	struct cds_ft_inode_flag *cur_parent;
 	bool branch_cluster_leaf = (suffix_len == 0);
 
-	unsigned int junction_depth = node_depth + diverge_pos;
 
 	/*
 	 * ONE resolved snapshot of the live cn->child (§9).  The slot may
@@ -1749,8 +1741,8 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 		struct cds_ft_metadata *branch_meta;
 
 		/* First child: old direction. */
-		ret = ft_node_set_nth(ft, &dest, old_ordinal, old_suffix_flag, NULL, NULL,
-				junction_depth, branch_cluster_leaf);
+		ret = ft_node_set_nth(ft, &dest, old_ordinal, old_suffix_flag,
+			NULL, NULL, branch_cluster_leaf);
 		if (ret) goto error;
 		created[nr_created++] = dest;
 		branch_flag = dest;
@@ -1761,7 +1753,7 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 
 			branch_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
 			ret = ft_node_set_nth(ft, &dest, new_ordinal, new_branch_flag,
-					&old_recompacted, branch_meta, junction_depth,
+					&old_recompacted, branch_meta,
 					branch_cluster_leaf);
 			if (ret) goto error;
 			if (old_recompacted) {
@@ -2032,8 +2024,8 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 		 * window is what dates it.
 		 */
 		ft_lock_ctx_init(&pctx, dsc, ic ? ic->txn : NULL, ic ? ic->op : NULL);
-		ft_insert_publish_or_park(ft, &pctx, cur_parent,
-			FT_DEPTH_FROM_DESCENT, parent_slot, top_flag,
+		ft_insert_publish_or_park(ft, &pctx, cur_parent, parent_slot,
+			top_flag,
 			fwd_expected_old, ic);
 	}
 
@@ -2221,8 +2213,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		 */
 		ret = ft_node_set_nth(ft, &dest,
 			cn->key_bytes[remaining + 1],
-			old_child_flag, NULL, NULL,
-			node_depth + remaining + 1, true);
+			old_child_flag, NULL, NULL, true);
 		if (ret) goto error;
 		{
 			struct cds_ft_metadata *m =
@@ -2249,8 +2240,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 
 		ret = ft_node_set_nth(ft, &dest,
 			jct_ordinal,
-			suffix_flag, NULL, NULL,
-			node_depth + remaining, jct_cluster_leaf);
+			suffix_flag, NULL, NULL, jct_cluster_leaf);
 		if (ret) goto error;
 		jct_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
 		sp_jct_meta = jct_meta;
@@ -2354,7 +2344,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 			struct cds_ft_metadata *pfx_meta;
 
 			ret = ft_node_set_nth(ft, &dest, cn->key_bytes[0],
-				jct_flag, NULL, NULL, node_depth, false);
+				jct_flag, NULL, NULL, false);
 			if (ret) goto error;
 			pfx_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
 			sp_pfx_meta = pfx_meta;
@@ -2587,8 +2577,8 @@ int ft_attach_node(struct cds_ft *ft,
 			dbg_printf("branch creation level %d, key %u\n",
 					i, (unsigned int) key_value);
 			iter_dest_node_flag = NULL;
-			ret = ft_node_set_nth(ft, &iter_dest_node_flag, key_value, iter_node_flag, NULL, NULL,
-					i - 1, false);
+			ret = ft_node_set_nth(ft, &iter_dest_node_flag,
+				key_value, iter_node_flag, NULL, NULL, false);
 			if (ret) {
 				dbg_printf("branch creation error %d\n", ret);
 				goto check_error;
@@ -2796,8 +2786,7 @@ int ft_attach_node(struct cds_ft *ft,
 
 					ft_flip_txn_lock_or_guard_parent_ex(
 						__func__, __LINE__, ft, ic->txn,
-						ctx, attach_node_flag,
-						FT_DEPTH_FROM_DESCENT, &ex);
+						ctx, attach_node_flag, &ex);
 					if (ex == FT_LOG_EXIT_MISS) {
 						ret = -EAGAIN;
 						goto check_error;
@@ -2838,7 +2827,7 @@ int ft_attach_node(struct cds_ft *ft,
 				ft_delay_seam(FT_DELAY_SITE_INSERT);
 				ft_flip_txn_lock_or_guard_parent_ex(__func__,
 					__LINE__, ft, ic->txn, ctx,
-					attach_node_flag, FT_DEPTH_FROM_DESCENT,
+					attach_node_flag,
 					&ex);
 				if (ex == FT_LOG_EXIT_MISS) {
 					ret = -EAGAIN;
@@ -2893,7 +2882,7 @@ int ft_attach_node(struct cds_ft *ft,
 			if (!old_node_flag) {
 				ret = ft_node_set_nth_rec(ft, &iter_dest_node_flag,
 					key_value, NULL, &old_recompacted_node,
-					metadata, level - 1, false, &rec, ic->txn,
+					metadata, false, &rec, ic->txn,
 					NULL, &rctx, in_place, &count_deferred);
 				if (ret) {
 					dbg_printf("branch publish error %d\n", ret);
@@ -3349,7 +3338,7 @@ int ft_attach_node(struct cds_ft *ft,
 			 * acquire, and the root slot CAS auto-guards it.
 			 */
 			ft_flip_txn_lock_or_guard_parent(ft, ic->txn, ctx,
-				gp_nf, FT_DEPTH_FROM_DESCENT);
+				gp_nf);
 #ifndef FT_DEBUG_ATTACH_MISS_CARRIES_ON
 			/*
 			 * ...and it re-descends HERE, not at the commit.  This
@@ -3590,7 +3579,7 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 		ft_lock_ctx_init(&actx, d, NULL, ic->op);
 		if (ft_acquire_member(ft, &actx, d->nf,
 				cds_ft_item_to_metadata((struct cds_ft_inode *) cn),
-				d->depth, &held)) {
+				&held)) {
 			ret = -EAGAIN;
 			goto arm_unwind;	/* nothing acquired */
 		}
@@ -3638,7 +3627,7 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 			goto arm_unwind;
 		}
 		ret = ft_node_set_nth(ft, &dest, key[br_start],
-			inner, NULL, NULL, br_start, false);
+			inner, NULL, NULL, false);
 		if (ret) {
 			/*
 			 * Free the built branch (it was leaked before): the
@@ -3740,7 +3729,7 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 		struct ft_lock_ctx pctx;
 
 		ft_lock_ctx_init(&pctx, d, ic ? ic->txn : NULL, ic ? ic->op : NULL);
-		ft_insert_publish_or_park(ft, &pctx, d->nf, d->depth,
+		ft_insert_publish_or_park(ft, &pctx, d->nf,
 			&cn->child, branch, ic->live_child, ic);
 	}
 	/*
@@ -3856,13 +3845,13 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	 * lock-acquire (byte-identical).
 	 */
 	if (ft->lock_fine) {
-		sret = ft_insert_dlm_acquire_split(ft, d, d->nf, d->depth,
+		sret = ft_insert_dlm_acquire_split(ft, d, d->nf,
 				cn_meta, &held, ic);
 	} else {
 		struct ft_lock_ctx lctx;
 
 		ft_lock_ctx_init(&lctx, d, ic ? ic->txn : NULL, ic ? ic->op : NULL);
-		sret = ft_acquire_member(ft, &lctx, d->nf, cn_meta, d->depth,
+		sret = ft_acquire_member(ft, &lctx, d->nf, cn_meta,
 			&held);
 	}
 	if (sret)
@@ -3993,7 +3982,7 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 		struct ft_lock_ctx pctx;
 
 		ft_lock_ctx_init(&pctx, d, ic ? ic->txn : NULL, ic ? ic->op : NULL);
-		ft_insert_publish_or_park(ft, &pctx, d->pnf, d->pdepth,
+		ft_insert_publish_or_park(ft, &pctx, d->pnf,
 			d->nfp, top_flag, fwd_expected_old, ic);
 	}
 	/*
@@ -4478,7 +4467,7 @@ restart_attempt:
 							ic.txn, ic.op);
 						if (ft_acquire_member(ft, &hctx,
 								d.nf, metadata,
-								d.depth, &hh)) {
+									&hh)) {
 							FT_DBG_UNIQUE_ACQFAIL(
 								unique_node_ret,
 								metadata,
@@ -4755,7 +4744,6 @@ restart_attempt:
 					{
 						struct ft_lock_ctx hctx;
 						struct ft_held_anchor hh;
-						unsigned int hd;
 
 						/*
 						 * The head's holder IS the
@@ -4764,14 +4752,10 @@ restart_attempt:
 						 */
 						ft_lock_ctx_init(&hctx, &d,
 							ic.txn, ic.op);
-						if (!ft_lock_ctx_depth_of(ft,
+						if (ft_acquire_member(ft,
 								&hctx,
 								holder_flag,
-								&hd) ||
-							ft_acquire_member(ft,
-								&hctx,
-								holder_flag,
-								hm, hd, &hh)) {
+								hm, &hh)) {
 							FT_DBG_UNIQUE_ACQFAIL(
 								unique_node_ret, hm,
 								dup_head);
@@ -5753,9 +5737,7 @@ restart_replace_attempt:
 					 * - the INTERIOR unlink of
 					 *   cds_ft_remove holds it too
 					 *   (ft_chain_head_holder +
-					 *   ft_acquire_member, dated
-					 *   FT_DEPTH_FROM_DESCENT through
-					 *   ft_lock_ctx_depth_of).
+					 *   ft_acquire_member).
 					 *
 					 * ☠ A VALIDATOR AND A LOCKER ON ONE
 					 * WORD DO NOT EXCLUDE EACH OTHER.
@@ -5773,18 +5755,15 @@ restart_replace_attempt:
 					 * those states DETECTABLE.  Holding
 					 * this word prevents them.
 					 *
-					 * FT_DEPTH_FROM_DESCENT: the descent
-					 * window dates the acquire, exactly
-					 * as the plain insert's publish
-					 * does.  Acquire BEFORE the record,
+					 * Acquire BEFORE the record,
 					 * never after.  The record asks
 					 * ft_flip_txn_owns who owns the word
 					 * it writes.  So the registry must
 					 * already name the holder.
 					 */
 					ft_lock_ctx_init(&actx, &d, txn, &optxn);
-					ft_flip_txn_lock_or_guard_parent(ft, txn, &actx, d.nf,
-						FT_DEPTH_FROM_DESCENT);
+					ft_flip_txn_lock_or_guard_parent(ft,
+						txn, &actx, d.nf);
 					/*
 					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
 					 * HERE, as in the leaf arms
@@ -6162,9 +6141,7 @@ restart_replace_attempt:
 					 * - the INTERIOR unlink of
 					 *   cds_ft_remove holds it too
 					 *   (ft_chain_head_holder +
-					 *   ft_acquire_member, dated
-					 *   FT_DEPTH_FROM_DESCENT through
-					 *   ft_lock_ctx_depth_of).
+					 *   ft_acquire_member).
 					 *
 					 * ☠ A VALIDATOR AND A LOCKER ON ONE
 					 * WORD DO NOT EXCLUDE EACH OTHER.
@@ -6182,18 +6159,15 @@ restart_replace_attempt:
 					 * those states DETECTABLE.  Holding
 					 * this word prevents them.
 					 *
-					 * FT_DEPTH_FROM_DESCENT: the descent
-					 * window dates the acquire, exactly
-					 * as the plain insert's publish
-					 * does.  Acquire BEFORE the record,
+					 * Acquire BEFORE the record,
 					 * never after.  The record asks
 					 * ft_flip_txn_owns who owns the word
 					 * it writes.  So the registry must
 					 * already name the holder.
 					 */
 					ft_lock_ctx_init(&actx, &d, txn, &optxn);
-					ft_flip_txn_lock_or_guard_parent(ft, txn, &actx, d.nf,
-						FT_DEPTH_FROM_DESCENT);
+					ft_flip_txn_lock_or_guard_parent(ft,
+						txn, &actx, d.nf);
 					/*
 					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
 					 * HERE, as in the leaf arms
@@ -6640,9 +6614,7 @@ restart_replace_attempt:
 					 * - the INTERIOR unlink of
 					 *   cds_ft_remove holds it too
 					 *   (ft_chain_head_holder +
-					 *   ft_acquire_member, dated
-					 *   FT_DEPTH_FROM_DESCENT through
-					 *   ft_lock_ctx_depth_of).
+					 *   ft_acquire_member).
 					 *
 					 * ☠ A VALIDATOR AND A LOCKER ON ONE
 					 * WORD DO NOT EXCLUDE EACH OTHER.
@@ -6660,18 +6632,15 @@ restart_replace_attempt:
 					 * those states DETECTABLE.  Holding
 					 * this word prevents them.
 					 *
-					 * FT_DEPTH_FROM_DESCENT: the descent
-					 * window dates the acquire, exactly
-					 * as the plain insert's publish
-					 * does.  Acquire BEFORE the record,
+					 * Acquire BEFORE the record,
 					 * never after.  The record asks
 					 * ft_flip_txn_owns who owns the word
 					 * it writes.  So the registry must
 					 * already name the holder.
 					 */
 					ft_lock_ctx_init(&actx, &d, txn, &optxn);
-					ft_flip_txn_lock_or_guard_parent(ft, txn, &actx, d.pnf,
-						FT_DEPTH_FROM_DESCENT);
+					ft_flip_txn_lock_or_guard_parent(ft,
+						txn, &actx, d.pnf);
 					/*
 					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
 					 * HERE.  The acquire latches
@@ -7005,9 +6974,7 @@ restart_replace_attempt:
 					 * - the INTERIOR unlink of
 					 *   cds_ft_remove holds it too
 					 *   (ft_chain_head_holder +
-					 *   ft_acquire_member, dated
-					 *   FT_DEPTH_FROM_DESCENT through
-					 *   ft_lock_ctx_depth_of).
+					 *   ft_acquire_member).
 					 *
 					 * ☠ A VALIDATOR AND A LOCKER ON ONE
 					 * WORD DO NOT EXCLUDE EACH OTHER.
@@ -7025,18 +6992,15 @@ restart_replace_attempt:
 					 * those states DETECTABLE.  Holding
 					 * this word prevents them.
 					 *
-					 * FT_DEPTH_FROM_DESCENT: the descent
-					 * window dates the acquire, exactly
-					 * as the plain insert's publish
-					 * does.  Acquire BEFORE the record,
+					 * Acquire BEFORE the record,
 					 * never after.  The record asks
 					 * ft_flip_txn_owns who owns the word
 					 * it writes.  So the registry must
 					 * already name the holder.
 					 */
 					ft_lock_ctx_init(&actx, &d, txn, &optxn);
-					ft_flip_txn_lock_or_guard_parent(ft, txn, &actx, d.pnf,
-						FT_DEPTH_FROM_DESCENT);
+					ft_flip_txn_lock_or_guard_parent(ft,
+						txn, &actx, d.pnf);
 					/*
 					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
 					 * HERE.  The acquire latches
@@ -7657,11 +7621,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * arms.  That acquire needs BOTH of the things this block already
 	 * derives.
 	 *
-	 *  - @hctx carries the DESCENT, which is the only source of a byte-depth
-	 *    at EXPONENTIAL spacing.  Without it ft_lock_ctx_depth_of fails and
-	 *    the choke point sets @acquire_miss.  The commit then aborts and
-	 *    the replace retries into the identical shape forever.  That
-	 *    livelock is visible at one spacing only.
+	 *  - @hctx carries the DESCENT.
 	 *  - @hh must be REACHABLE AS AN EXTRA, so the dual acquire can dedupe
 	 *    against {L}.  At ROOT_ONLY spacing every member anchors on the root,
 	 *    so the dual's anchor IS {L}'s word.  An acquire that cannot see
@@ -7842,7 +7802,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 		 */
 		if (ft_acquire_member(ft, &hctx, lock_nf,
 					ft_flag_to_metadata(ft, lock_nf),
-					0, &hh) ||
+						&hh) ||
 				hh.shared) {
 			FT_DBG_RETRY_SITE();
 			*need_retry = true;

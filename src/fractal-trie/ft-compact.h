@@ -68,8 +68,9 @@
  * forever.
  */
 static
-void ft_compact_relocate_at(struct cds_ft *ft, struct cds_ft_inode_flag **holder,
-		unsigned int node_depth, const struct ft_lock_ctx *ctx,
+void ft_compact_relocate_at(struct cds_ft *ft,
+		struct cds_ft_inode_flag **holder,
+		const struct ft_lock_ctx *ctx,
 		int *bail)
 {
 	struct cds_ft_inode_flag *nf = *holder;
@@ -119,7 +120,7 @@ void ft_compact_relocate_at(struct cds_ft *ft, struct cds_ft_inode_flag **holder
 	ret = ft_node_recompact(FT_RECOMPACT_RELOCATE, ft, type_index,
 			&ft_types[type_index], node, meta, holder,
 			0, NULL, NULL, NULL, &old_ret, holder == &ft->root,
-			node_depth, false, &rec, txn, NULL, ctx);
+				false, &rec, txn, NULL, ctx);
 	if (ret != 0) {
 		/*
 		 * The recompact failed.  The cause is one of:
@@ -316,7 +317,6 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 
 		set[0] = (struct ft_dlm_member){
 			.nf = ft_compressed_node_flag(cn), .node = cn_meta,
-			.depth = cn_depth,
 			/* validates @cn is still the grandparent's child */
 			.guard_child = gp_slot ? cn_meta : NULL,
 			.guard_pf = gp_slot ? gp_nf : NULL };
@@ -329,8 +329,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 			}
 			set[1] = (struct ft_dlm_member){
 				.nf = gp_nf,
-				.node = ft_flag_to_metadata(ft, gp_nf),
-				.depth = cn_depth - gp_span };
+				.node = ft_flag_to_metadata(ft, gp_nf) };
 		}
 		dret = ft_dlm_acquire_set(ft, ctx, set, 2);
 		if (dret) {
@@ -580,7 +579,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 static
 struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		struct ft_ord_cell *old, struct cds_ft_inode_flag *holder_nf,
-		unsigned int holder_depth, const struct ft_lock_ctx *ctx,
+			const struct ft_lock_ctx *ctx,
 		int *bail)
 {
 	struct cds_ft_metadata *meta;
@@ -615,7 +614,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 			return old;
 		}
 		aret = ft_acquire_member(ft, ctx, holder_nf,
-			ft_flag_to_metadata(ft, holder_nf), holder_depth, &h);
+			ft_flag_to_metadata(ft, holder_nf), &h);
 		if (aret) {
 			*bail = aret == -ENOMEM ? -ENOMEM : -EAGAIN;
 			return old;
@@ -871,7 +870,7 @@ relocated:
  */
 static inline
 void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
-		struct cds_ft_inode_flag *holder_nf, unsigned int holder_depth,
+		struct cds_ft_inode_flag *holder_nf,
 		const struct ft_lock_ctx *ctx, unsigned long *relocated,
 		int *bail)
 {
@@ -884,7 +883,7 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 	if (cds_ft_metadata_in_recompact_private(
 			cds_ft_item_to_metadata(cell)))
 		return;
-	ft_compact_relocate_cell(ft, cell, holder_nf, holder_depth, ctx, bail);
+	ft_compact_relocate_cell(ft, cell, holder_nf, ctx, bail);
 	(*relocated)++;
 }
 
@@ -905,21 +904,10 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
  * Further nodes on this path would likely fail the same way.
  *
  * The walk carries a real struct ft_descent, extended one node at a time
- * with ft_walk_extend.  A relocation's acquire anchors its {C, P, GP}
- * lock-set through ft_anchor_meta.  Under a coarse spacing, ft_anchor_meta
- * resolves the anchor from the descent's level table
- * (doc/design/ft-dlm-lock-coarseness.md §9).
- *
- * A byte depth alone is not enough.  The one-hop rule DATES a member without
- * a descent.  But only the table can name the boundary node its anchor IS.
- * So this walk enters every node it passes, exactly as the read descent
- * does.
- *
- * The walk enters each node with the PLAIN flag of that node.  A
- * skip-compressed node is entered by its compressed node's own flag (the
- * relocated one), not by the skip word.  A skip word in the table defeats
- * ft_anchor_meta's `anchor == nf` identity and names the elided node.  See
- * the ft_node_recompact row of doc/design/ft-lockset-inventory.md §2.
+ * with ft_walk_extend.  It enters each node with that node's PLAIN flag: a
+ * skip-compressed node by its compressed node's own flag, not by the skip
+ * word.  Under the coarse lock spacings, since removed, the descent dated
+ * the relocation's {C, P, GP} lock-set.  Per-node locking reads no depth.
  *
  * ☞ THE CURSOR IS KEPT ON THE NODE AT @d.depth.  ft_walk_extend leaves @d.nf
  * on the node it ENTERED, while @d.depth moves past it.  Take a member that
@@ -943,7 +931,6 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 	struct cds_ft_inode_flag **holder = &ft->root;
 	/* The node containing *@holder (NULL at the root slot), and its start. */
 	struct cds_ft_inode_flag *holder_owner = NULL;
-	unsigned int holder_owner_depth = 0;
 	struct ft_descent d;
 	struct ft_lock_ctx ctx;
 	size_t depth = 0;
@@ -978,14 +965,14 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 					ft_node_ptr(nf) ==
 						(struct cds_ft_inode *) cell_head)
 				ft_compact_cell_at(ft, cell_head, holder_owner,
-					holder_owner_depth, &ctx, relocated,
+					&ctx, relocated,
 					bail);
 			return;
 		}
 		d.nf = nf;	/* the cursor names the node at @d.depth (above) */
 		if (!cds_ft_metadata_in_recompact_private(
 				cds_ft_item_to_metadata(ft_node_ptr(nf)))) {
-			ft_compact_relocate_at(ft, holder, (unsigned int) depth,
+			ft_compact_relocate_at(ft, holder,
 				&ctx, bail);
 			(*relocated)++;
 			if (*bail)
@@ -1008,8 +995,8 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 			if (cell_head && cds_ft_item_to_metadata(
 					ft_node_ptr(nf))->external_nodes ==
 						cell_head)
-				ft_compact_cell_at(ft, cell_head, nf,
-					(unsigned int) depth, &ctx, relocated,
+				ft_compact_cell_at(ft, cell_head, nf, &ctx,
+					relocated,
 					bail);
 			return;
 		}
@@ -1018,7 +1005,6 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 		if (!raw)
 			return;		/* child absent (e.g. concurrent removal) */
 		holder_owner = nf;
-		holder_owner_depth = (unsigned int) depth;
 		depth++;		/* child-index byte (matches iter_key = *key++) */
 		if (ft_node_skip_compressed(raw)) {
 			struct cds_ft_compressed_node *cn =
@@ -1059,7 +1045,6 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 			 * instead of a member (see the header).
 			 */
 			holder_owner = ft_compressed_node_flag(cn);
-			holder_owner_depth = (unsigned int) depth;
 			depth = ft_walk_extend(&d, true, ft_compressed_node_flag(cn),
 				(unsigned int) depth, span);
 			holder = &cn->child;
@@ -1078,7 +1063,6 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 					return;		/* memory pressure: stop the descent */
 			}
 			holder_owner = ft_compressed_node_flag(cn);
-			holder_owner_depth = (unsigned int) depth;
 			/* The grandparent slot now holds the relocated node's flag. */
 			depth = ft_walk_extend(&d, true, ft_compressed_node_flag(cn),
 				(unsigned int) depth, span);

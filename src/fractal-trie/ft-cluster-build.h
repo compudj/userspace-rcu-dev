@@ -141,7 +141,7 @@ struct cds_ft_inode_flag *ft_build_branch(struct cds_ft *ft,
 		int ret;
 
 		ret = ft_node_set_nth(ft, &dest, key[i], cur,
-			NULL, NULL, i, leaf_edge);
+			NULL, NULL, leaf_edge);
 		if (ret) {
 			if (glue)
 				return NULL;	/* abort frees tracked nodes */
@@ -530,16 +530,8 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 	 * behind.  ft_dlm_lock then refuses that word forever.  Every other
 	 * caller keeps its existing unfenced retire.
 	 *
-	 * ☞ TWO WAYS TO GET THE DEPTH.  The caller-supplied one is not
-	 * redundant.
-	 *  - @absorb_node means the caller already took this fence.  It used a
-	 *    depth that only it could compute: a node on the op's SRC path,
-	 *    which @glue's descent does not describe.  Handing that fence over
-	 *    is the only thing that keeps such a site from missing forever.
-	 *  - Where the node IS on the descent's path, FT_DEPTH_FROM_DESCENT
-	 *    lets the acquire compute the depth itself.  A lookup miss is then
-	 *    the same clean re-descend that a contended acquire already
-	 *    produces.
+	 * ☞ A FENCE THE CALLER ALREADY TOOK (@absorb_node) is consumed here,
+	 * not taken a second time.
 	 */
 	if (child_cn && glue && glue->record_only &&
 			!ft_glue_is_fresh(ft, glue,
@@ -564,7 +556,7 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 					ft_compressed_node_flag(child_cn),
 					cds_ft_item_to_metadata(
 						(struct cds_ft_inode *) child_cn),
-					FT_DEPTH_FROM_DESCENT, &absorb_held)) {
+					&absorb_held)) {
 				glue->absorb_miss = true;
 				return (struct cds_ft_inode_flag *) (long) -ENOMEM;
 			}
@@ -805,7 +797,7 @@ struct cds_ft_inode_flag *ft_build_extracted_root_glue(struct cds_ft *ft,
 	 * the old body back and frees it.
 	 */
 	ret = ft_node_set_nth(ft, &dest, first_byte, slot_value,
-			NULL, root_meta, 0, true /* cluster_leaf: build node */);
+			NULL, root_meta, true /* cluster_leaf: build node */);
 	if (ret)
 		return (struct cds_ft_inode_flag *) (long) -ENOMEM;
 	ft_glue_track(glue, dest);

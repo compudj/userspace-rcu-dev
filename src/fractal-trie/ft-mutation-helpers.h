@@ -503,20 +503,6 @@ void ft_descent_rename(struct ft_descent *d, const struct cds_ft_inode *old,
 }
 
 /*
- * THE ACQUIRE CHOKE POINT: the metadata a lock-set member's acquire takes.
- * Per-node locking anchors every member on itself, so it is the member's own
- * metadata; the descent and depth are no longer consulted.
- */
-static inline
-struct cds_ft_metadata *ft_anchor_meta(const struct cds_ft *ft,
-		const struct ft_descent *d, struct cds_ft_inode_flag *nf,
-		struct cds_ft_metadata *node, unsigned int depth)
-{
-	(void) ft; (void) d; (void) nf; (void) depth;
-	return node;
-}
-
-/*
  * A HELD lock-set member, once coarsening has split a node's two words apart.
  *
  * @lock is the word the acquire actually CAS'd: the member's ANCHOR.
@@ -541,20 +527,11 @@ struct cds_ft_metadata *ft_anchor_meta(const struct cds_ft *ft,
 struct ft_held_anchor {
 	struct cds_ft_metadata *lock;
 	/*
-	 * THE MEMBER this lock was taken FOR.  It is not @lock once a coarse
-	 * spacing maps the member onto an ANCHOR ANCESTOR.  It is carried
-	 * because only the acquire knows it.  The anchor is resolved from the
-	 * op's DESCENT (ft_anchor_meta), and a record helper has no descent to
-	 * redo that.
-	 *
-	 * That is why ft_flip_txn_owns was exact at per-node and conservative
-	 * above it.  It compared the registry's anchor words against a node
-	 * whose anchor it could not compute.  For the same reason the per-op
-	 * SW arm had to refuse every spacing but per-node
-	 * (ft_txn_per_op_spacing_ok).
-	 *
-	 * Remembering the member answers the same question exactly, with no
-	 * arithmetic: "this op took a lock FOR this node".
+	 * THE MEMBER this lock was taken FOR.  Per-node locking takes the
+	 * member's own word, so it differs from @lock only where two members
+	 * deduped onto one word (@covered).  The acquire records it because a
+	 * record helper cannot rederive it: "this op took a lock FOR this
+	 * node".
 	 */
 	struct cds_ft_metadata *member;
 	uintptr_t lock_snap;
@@ -8050,9 +8027,7 @@ struct ft_held_set {
  * entry points that own both.  A conversion that added two parameters at each
  * level would be abandoned halfway.
  *
- * A NULL context means "no descent ran and nothing is held".  That is legal
- * ONLY under per-node granularity, where a member anchors on itself and no two
- * members can collide; ft_anchor_meta asserts it.
+ * A NULL context means "no descent ran and nothing is held".
  */
 struct ft_lock_ctx {
 	const struct ft_descent *d;
@@ -8386,33 +8361,6 @@ void ft_lock_ctx_init(struct ft_lock_ctx *ctx, const struct ft_descent *d,
 }
 
 /*
- * Give the byte-depth to anchor @nf by.  This is for a member the site reached
- * through a BACK-POINTER (ft_resolve_parent_slot and friends), not by
- * descending to it.  Most lock-sets take that shape for their P and GP members.
- *
- * Per-node locking anchors every member on itself, so no depth is needed.
- * This always succeeds, with an unused depth.  (The FALSE / re-plan contract
- * its callers still honour belonged to the coarser spacings, now removed.)
- */
-static inline
-bool ft_lock_ctx_depth_of_at(const char *fn, int line,
-		const struct cds_ft *ft,
-		const struct ft_lock_ctx *ctx,
-		const struct cds_ft_inode_flag *nf, unsigned int *depth)
-{
-	(void) fn;
-	(void) line;
-	(void) ft;
-	(void) ctx;
-	(void) nf;
-	*depth = 0;
-	return true;
-}
-
-#define ft_lock_ctx_depth_of(ft, ctx, nf, depth)			\
-	ft_lock_ctx_depth_of_at(__func__, __LINE__, (ft), (ctx), (nf), (depth))
-
-/*
  * Return the number of key bytes @nf consumes to reach its child:
  * - one for a bitmap node;
  * - the whole run for a compressed node.
@@ -8429,58 +8377,6 @@ unsigned int ft_node_span(const struct cds_ft *ft,
 	if (ft_node_compressed(nf))
 		return ft_compressed_node_ptr(nf)->len;
 	return 1;
-}
-
-/*
- * ft_lock_ctx_depth_of for a member reached as the PARENT of a dated node.
- * Per-node locking needs no depth: always succeeds, with an unused depth.
- */
-static inline
-bool ft_lock_ctx_depth_of_parent(const struct cds_ft *ft,
-		const struct ft_lock_ctx *ctx,
-		const struct cds_ft_inode_flag *parent_nf,
-		unsigned int child_depth, unsigned int *depth)
-{
-	(void) ft;
-	(void) ctx;
-	(void) parent_nf;
-	(void) child_depth;
-	*depth = 0;
-	return true;
-}
-
-/*
- * ft_lock_ctx_depth_of for a member one hop BELOW the descent's cursor.
- * Per-node locking needs no depth: always succeeds, with an unused depth.
- */
-static inline
-bool ft_lock_ctx_depth_of_cursor_child(const struct cds_ft *ft,
-		const struct ft_lock_ctx *ctx,
-		const struct cds_ft_inode_flag *child_parent,
-		unsigned int *depth)
-{
-	(void) ft;
-	(void) ctx;
-	(void) child_parent;
-	*depth = 0;
-	return true;
-}
-
-/*
- * ft_lock_ctx_depth_of for a member reached by CLIMBING back-pointers from a
- * node off the descent.  Per-node locking needs no depth: always succeeds,
- * with an unused depth.
- */
-static inline
-bool ft_lock_ctx_depth_of_climb(const struct cds_ft *ft,
-		const struct ft_lock_ctx *ctx,
-		struct cds_ft_inode_flag *nf, unsigned int *depth)
-{
-	(void) ft;
-	(void) ctx;
-	(void) nf;
-	*depth = 0;
-	return true;
 }
 
 /*
@@ -8582,19 +8478,6 @@ unsigned int ft_glue_split_cn_reserve(const struct cds_ft *ft)
 }
 
 /*
- * "@ctx's descent knows the depth; look it up."
- *
- * A site that reached its member through a BACK-POINTER usually cannot name a
- * byte-depth.  The descent's window is what dates it.  But that lookup can
- * FAIL, for a node this descent never passed.  And most publish sites sit past
- * the last point where a clean bail is available.  Passing this makes the
- * failure the same one a CONTENDED acquire already produces there: the commit
- * aborts and the caller re-descends.  A site that still has a bail should look
- * the depth up itself and take it.
- */
-#define FT_DEPTH_FROM_DESCENT	UINT_MAX
-
-/*
  * THE ACQUIRE CHOKE POINT.  Take the lock-set member @nf, a node at byte-depth
  * @depth, for this op:
  * - resolve it to the word its acquire must actually CAS.  That is its own
@@ -8633,7 +8516,6 @@ unsigned int ft_glue_split_cn_reserve(const struct cds_ft *ft)
 struct ft_dlm_member {
 	struct cds_ft_inode_flag *nf;
 	struct cds_ft_metadata *node;
-	unsigned int depth;
 	struct cds_ft_metadata *guard_child;
 	struct cds_ft_inode_flag *guard_pf;
 	struct ft_held_anchor held;
@@ -8667,9 +8549,9 @@ static inline
 int ft_acquire_member_at(const char *fn, int line,
 		const struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		struct cds_ft_inode_flag *nf, struct cds_ft_metadata *node,
-		unsigned int depth, struct ft_held_anchor *held)
+		struct ft_held_anchor *held)
 {
-	struct ft_dlm_member m = { .nf = nf, .node = node, .depth = depth,
+	struct ft_dlm_member m = { .nf = nf, .node = node,
 		.guard_child = NULL, .guard_pf = NULL };
 	int ret;
 
@@ -8695,9 +8577,9 @@ int ft_acquire_member_at(const char *fn, int line,
 	return 0;
 }
 
-#define ft_acquire_member(ft, ctx, nf, node, depth, held)		\
+#define ft_acquire_member(ft, ctx, nf, node, held)			\
 	ft_acquire_member_at(__func__, __LINE__, (ft), (ctx), (nf),	\
-		(node), (depth), (held))
+		(node), (held))
 
 /*
  * Drop every RELEASE-terminal lock the op holds, leaving the nodes LIVE.  This
@@ -12116,9 +11998,8 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
  * keeps the caller's indexing untouched.
  */
 static inline
-bool ft_lock_set_order_by_anchor(const struct cds_ft *ft,
-		const struct ft_lock_ctx *ctx, const struct ft_dlm_member *set,
-		int nr, int *order, struct cds_ft_metadata **anchors)
+bool ft_lock_set_order_by_anchor(const struct ft_dlm_member *set, int nr,
+		int *order, struct cds_ft_metadata **anchors)
 {
 	struct cds_ft_metadata *key[FT_LOCK_ORDER_MAX];
 	int i, j;
@@ -12133,41 +12014,17 @@ bool ft_lock_set_order_by_anchor(const struct cds_ft *ft,
 		 * `if (!set[i].nf) continue`.  This sort must skip them
 		 * too.
 		 *
-		 * ft_anchor_meta dereferences @node in its own assert.  So
-		 * handing it a NULL member SEGVs any build that keeps
-		 * asserts.  This was measured as a crash in ft_inv test 1
-		 * at exponential and root-only.  The crash is invisible in
-		 * two cases:
-		 *   - under -DNDEBUG, because the deref is inside the
-		 *     assert;
-		 *   - at per-node, because that arm returns @node before
-		 *     reaching it.
-		 *
 		 * NULL sorts first and the take skips it.  So the surviving
 		 * members keep their relative order.  The deadlock argument
 		 * needs nothing more.
 		 */
 		key[i] = set[i].lock_only ? set[i].anchor :
-			(set[i].nf ?
-				ft_anchor_meta(ft, ft_lock_ctx_descent(ctx),
-					set[i].nf, set[i].node,
-					set[i].depth) : NULL);
+			(set[i].nf ? set[i].node : NULL);
 		/*
-		 * ☞ KEEP THE RESOLVED ANCHOR.  The TAKE uses THIS value.  It
-		 * does not resolve ft_anchor_meta a second time.
-		 *
-		 * ☠ TWO RESOLUTIONS ARE TWO ANSWERS.  The sort runs up front.
-		 * The take ran per member, against a tree that peers are
-		 * mutating.  A member's anchor MOVES when a coverer splits
-		 * (§5's stale-anchor case).  If it moved in between, the
-		 * takes would not run in ascending order of the addresses
-		 * ACTUALLY locked.  That order is the one precondition the
-		 * plain-CAS takes rest on.  With a total order no cycle can
-		 * form.  Without one nothing stops a deadlock.
-		 *
-		 * Resolving once makes "the word we sorted" and "the word we
-		 * lock" the same object by construction.  It also costs one
-		 * ft_anchor_meta per member instead of two.
+		 * The TAKE locks @anchors[i], the very word this sort
+		 * ordered.  So the takes run in ascending address order.
+		 * That total order is what keeps the plain-CAS takes free of
+		 * deadlock.
 		 */
 		anchors[i] = key[i];
 		order[i] = i;
@@ -12798,14 +12655,10 @@ extern unsigned long ft_bl_acq, ft_bl_root, ft_bl_members;
 /*
  * ☠ CAN A BULK OP EVEN SEE HOW DEEP ITS OWN MEMBERS ARE?  The enforcement half
  * of a declared junction level has to ask, at each acquire: "is this member
- * ABOVE the level I declared".  @set[i].depth cannot answer at the shipping
- * PER_NODE spacing, for three reasons:
- *   - ft_anchor_meta never reads it;
- *   - ft_lock_ctx_depth_of MANUFACTURES 0;
- *   - a back-pointer-resolved member carries FT_DEPTH_FROM_DESCENT.
- * The op's OWN ancestor ledger does carry real depths, recorded by the
- * descent.  But it has them only for the nodes that descent ENTERED.  So
- * count how many members a bulk op could date that way:
+ * ABOVE the level I declared".  A lock-set member carries no depth: per-node
+ * locking reads none.  The op's OWN ancestor ledger does carry real depths,
+ * recorded by the descent.  But it has them only for the nodes that descent
+ * ENTERED.  So count how many members a bulk op could date that way:
  *   - @ft_bl_found vs @ft_bl_members is the predicate's coverage;
  *   - @ft_bl_undatable is what it would have to refuse on.
  */
@@ -13159,10 +13012,8 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 #ifdef FT_DEBUG_WIDEN_OWNER
 	ft_wo_observe(fn, line, ft, ctx);
 	/*
-	 * HOW SHALLOW DOES A BULK OP ACTUALLY LOCK?  Only the ROOT is asked.
-	 * A member's @depth is 0 and meaningless at the shipping PER_NODE
-	 * spacing (ft_lock_ctx_depth_of answers 0/true there).  So a depth
-	 * histogram would measure the spacing, not the op.  Reaching the root
+	 * HOW SHALLOW DOES A BULK OP ACTUALLY LOCK?  Only the ROOT is asked:
+	 * a lock-set member carries no depth.  Reaching the root
 	 * is the case no junction level could have improved on, and it is
 	 * answerable by identity.  Kept after the widening's removal because it
 	 * is the only measurement of how far a bulk op's own lock set reaches.
@@ -13321,7 +13172,7 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 	 * any caller declares is 4 (ft-remove.h).  So this is unreachable.
 	 * Say so loudly, and do not silently order by array index.
 	 */
-	if (caa_unlikely(!ft_lock_set_order_by_anchor(ft, ctx, set, nr,
+	if (caa_unlikely(!ft_lock_set_order_by_anchor(set, nr,
 			lock_order, lock_anchor))) {
 		fprintf(stderr, "FT: lock set of %d members exceeds "
 			"FT_LOCK_ORDER_MAX %d at %s:%d -- the ordered take is "
@@ -13709,7 +13560,7 @@ e2_closing:
 	 * this op took a lock FOR.  That includes the nodes whose word deduped
 	 * onto another member's, and so file no entry of their own (@covered).
 	 * This is the one place that knows both sides: the member, and the
-	 * word ft_anchor_meta resolved it to.
+	 * word its acquire took.
 	 */
 	if (ctx && ctx->held.txn)
 		for (i = 0; i < nr; i++)
@@ -13732,10 +13583,10 @@ e2_closing:
 		arm = set[i].held.shared ? (co ? 2 : 1) : (co ? 3 : 0);
 		if (uatomic_add_return(&ft_sa_member_dead[arm], 1) <= 4)
 			fprintf(stderr, "FT SA DEAD MEMBER at %s:%d arm=%d "
-				"node %p lock %p node_held=%d depth=%u\n",
+				"node %p lock %p node_held=%d\n",
 				fn, line, arm, (void *) set[i].node,
 				(void *) set[i].held.lock,
-				(int) set[i].held.node_held, set[i].depth);
+				(int) set[i].held.node_held);
 	}
 #endif
 	for (i = 0; i < nr; i++) {
@@ -13838,16 +13689,9 @@ eagain:
 		ft_meta_lock_release(taken[--nr_taken]);
 	free(taken_heap);
 	/*
-	 * RECORD the refusal for the op's retry loop; do not age here.  Aging at
-	 * this level too would count one contention event twice, and unevenly.
-	 * ft-insert.h reaches -EAGAIN through
-	 *
-	 *	if (!ft_lock_ctx_depth_of(...) || ft_acquire_member(...))
-	 *
-	 * The first disjunct never enters an acquire, and the second does.  So
-	 * one statement would age by one or by two, and nothing at the caller
-	 * could tell which.  Escalation rate must not depend on WHERE the
-	 * conflict was detected.
+	 * RECORD the refusal for the op's retry loop; do not age here.  The
+	 * caller's retry loop ages once per refused attempt.  Aging here too
+	 * would count one contention event twice.
 	 */
 	if (ctx && ctx->op)
 		ft_acq_contended++;
@@ -14172,10 +14016,7 @@ struct ft_ord_cell_edge {
 	 * so one of them IS the cell address.
 	 *
 	 * It exists so the recorder can derive the edge's nearest-ancestor
-	 * owner:
-	 *
-	 *   holder (@cell->parent) -> ft_lock_ctx_depth_of_climb ->
-	 *   ft_anchor_meta
+	 * owner: the holder, @cell->parent.
 	 *
 	 * That owner is the lock that SHOULD protect this word.
 	 * NULL for a sentinel endpoint, which no holder owns.
@@ -14211,20 +14052,8 @@ uintptr_t ft_edge_tag(const struct ft_ord_cell_edge *edge)
  *
  * MATHIEU's rule for it is the duplicate chain's, and it is the same rule:
  * A CELL IS PROTECTED BY ITS NEAREST ANCESTOR LOCK.  For a cell, that
- * ancestor is its HOLDER's anchor.  @cell->parent names the holder, and the
- * anchor follows from the holder's byte DEPTH.
- *
- * ☠ THE DEPTH LOOKS UNAVAILABLE AND IS NOT.  A splice rewrites the cells of
- * NEIGHBOURING KEYS.  Their holders are OFF this op's descent, so the descent
- * cannot date them directly.  ft_lock_ctx_depth_of_climb exists for exactly
- * this.  It climbs the live parent chain to the first ancestor the descent
- * DOES date, and sums the node-local spans.  The result is an ABSOLUTE byte
- * depth.  Its own header argues why that is not the RELATIVE up-walk §5.3
- * forbids.  The anchor still comes from the fixed schedule, so two ops that
- * reach the node still agree (§1).  That is the whole requirement.  It
- * short-circuits at per-node and root-only, so only exponential climbs.  For
- * CELL SIBLINGS that climb is short: adjacent keys share a long prefix, and
- * their holders sit near each other and near the descent (Mathieu).
+ * ancestor is its HOLDER, which @cell->parent names.  Per-node locking
+ * takes the holder's own word.
  *
  * ☠ HELD, NOT MERELY NAMED.  This answers with the anchor ONLY when the op
  * actually holds it.  A named-but-unheld owner gets no park: the strict guard
@@ -15232,7 +15061,7 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		struct ft_lock_ctx fctx;
 
 		ft_lock_ctx_init(&fctx, NULL, NULL, op);
-		if (ft_acquire_member(dst_ft, &fctx, root, rmeta, 0, &held))
+		if (ft_acquire_member(dst_ft, &fctx, root, rmeta, &held))
 			return -EAGAIN;
 		snap = held.lock_snap;
 		/*
@@ -16965,7 +16794,7 @@ bool ft_flip_txn_record_anchor_release(struct ft_flip_txn *t,
 
 /*
  * THE RETIRE half: tombstone @node, whose word the op holds.  Per-node
- * anchoring locks every member on its own word (ft_anchor_meta), and every
+ * locking takes every member's own word, and every
  * caller passes the held entry of the node it retires.  So either this member
  * took @node's word (@h->lock == @node), or an earlier member of the op did
  * (@h->node_held).  The retire is the FUSED transition: drop LOCK, set
@@ -17356,23 +17185,6 @@ extern long cds_ft_fault_lock_countdown;
  * @t / NULL @parent_nf and non-lock_fine tries route straight to the guard
  * (which no-ops on NULL), so behaviour is identical.
  *
- * COARSENING keeps that net-zero, and needs no guard beside the release.  The
- * release then lands on an ANCESTOR rather than on @parent_nf's own word, so it
- * stops validating that word.  §1's AGREEMENT property replaces it.  An op
- * that could retire @parent_nf resolves it to the SAME anchor, so it contends
- * for the word this op now holds.  That makes the anchor the strictly stronger
- * representative the per-node release record was.
- *
- * ☠ That is a property of the DATING, not of this site.  A member whose
- * byte-depth the caller could not derive may be passed as the 0 an
- * initializer left behind.  It then reads as THE ROOT (ft_anchor_meta) and
- * anchors on ITSELF.  The retiring op and this one then hold two different
- * words and exclude nothing.  Such a member is FT_DEPTH_FROM_DESCENT, refused
- * below.
- *
- * What coarsening does lose is the acquire's refusal of an ALREADY-dirty target
- * (a node a previous holder of the anchor retired).  ft_acquire_member
- * restores exactly that by sampling @parent_nf's own word.
  *
  * ALREADY HELD: a coarser spacing maps several lock-set members onto ONE word.
  * So an op can arrive here already holding this publish target's lock, taken
@@ -17428,7 +17240,7 @@ static inline
 void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 		const struct cds_ft *ft,
 		struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
-		struct cds_ft_inode_flag *parent_nf, unsigned int parent_depth,
+		struct cds_ft_inode_flag *parent_nf,
 		enum ft_lock_or_guard_exit *exit_ret)
 {
 	(void) fn; (void) line;
@@ -17489,22 +17301,8 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 		};
 		struct ft_held_anchor held;
 
-		if (parent_depth == FT_DEPTH_FROM_DESCENT &&
-				!ft_lock_ctx_depth_of(ft, ctx, parent_nf,
-					&parent_depth)) {
-#ifdef FEATURE_FT_HOLD_TRACE
-			if (ft_hold_trace_report_ok())
-				fprintf(stderr, "  ...from %s:%d\n", fn, line);
-#endif
-			t->acquire_miss = true;
-			FT_MISS_NOTE(t, fn, line);
-			if (exit_ret)
-				*exit_ret = FT_LOG_EXIT_MISS;
-			goto guard;
-		}
 		int aret = ft_acquire_member(ft, &lctx, parent_nf,
-				ft_flag_to_metadata(ft, parent_nf),
-				parent_depth, &held);
+				ft_flag_to_metadata(ft, parent_nf), &held);
 
 		if (caa_likely(!aret)) {
 			/*
@@ -17606,7 +17404,6 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 		if (aret == -ENOMEM)
 			t->acquire_enomem = true;
 	}
-guard:
 #ifdef FT_DEBUG_GUARD_AUDIT
 	/*
 	 * Which exit brought this plant here?  A MISS discards the commit:
@@ -17624,15 +17421,15 @@ static inline
 void ft_flip_txn_lock_or_guard_parent_at(const char *fn, int line,
 		const struct cds_ft *ft,
 		struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
-		struct cds_ft_inode_flag *parent_nf, unsigned int parent_depth)
+		struct cds_ft_inode_flag *parent_nf)
 {
 	ft_flip_txn_lock_or_guard_parent_ex(fn, line, ft, t, ctx, parent_nf,
-		parent_depth, NULL);
+		NULL);
 }
 
-#define ft_flip_txn_lock_or_guard_parent(ft, t, ctx, parent_nf, parent_depth)	\
+#define ft_flip_txn_lock_or_guard_parent(ft, t, ctx, parent_nf)		\
 	ft_flip_txn_lock_or_guard_parent_at(__func__, __LINE__, (ft), (t),	\
-		(ctx), (parent_nf), (parent_depth))
+		(ctx), (parent_nf))
 
 
 
@@ -17891,28 +17688,6 @@ bool ft_skip_dual_gp_held(struct cds_ft *ft,
  * helper below planted a §4.B guard on a coarse trie 8,427,520 times, and
  * test_rekey_same_path never returned.  Answer false and plant nothing.
  *
- * ☠ And date the member.  Do not hand FT_DEPTH_FROM_DESCENT to the choke
- * point and hope.  An undatable member sets @acquire_miss and the commit
- * aborts.  For a structural plan that is a self-refusal: the caller's retry
- * re-derives the same plan.  It was measured as a livelock: ~3.4M attempts,
- * each leaking a txn, until the memcg killed it.  So date the member:
- *  1. from the descent;
- *  2. else one hop up from a node that is on the descent path (§5.3);
- *  3. else take nothing and say so.
- *
- * ☠☠ And that last branch has a fuse on it.  Under the MCAS engine, "taking
- * nothing is safe because MW is always safe" was true of a record in
- * isolation: an MW CAS landed correctly whatever the op held.  It was false
- * of the slot on the day this class converted.  An MW record on a slot whose
- * other producers park SW is exactly the pairing the engine could not
- * arbitrate, because the park is a plain store.  So this fallback is not a
- * benign default.  It is a producer that becomes wrong at the flip.
- *
- * ⇒ Step 2 is gated on this branch being measured unreachable: a counter
- * that reads zero across every spacing.  It is never gated on the branch
- * being "safe".  That measured zero is what made the SKIP_X dual's flip
- * defensible: its twin's UNDATABLE counter reads 0.  This branch must clear
- * the same bar.
  */
 static
 bool ft_lock_chain_holder(struct cds_ft *ft,
@@ -17923,7 +17698,6 @@ bool ft_lock_chain_holder(struct cds_ft *ft,
 	struct cds_ft_inode_flag *holder_nf;
 	struct cds_ft_metadata *hm;
 	enum ft_lock_or_guard_exit ex;
-	unsigned int hdepth;
 
 	if (!txn || !node)
 		return false;
@@ -17935,10 +17709,8 @@ bool ft_lock_chain_holder(struct cds_ft *ft,
 	hm = ft_flag_to_metadata(ft, holder_nf);
 	if (!hm)
 		return false;
-	if (!ft_lock_ctx_depth_of(ft, ctx, holder_nf, &hdepth))
-		return false;		/* undatable: plant NOTHING (see above) */
 	ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__, ft, txn, ctx,
-		holder_nf, hdepth, &ex);
+		holder_nf, &ex);
 	/*
 	 * ☠ "I called the acquire" is not "the txn owns the word".  There
 	 * are three exits:
@@ -18047,49 +17819,11 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 	}
 #endif
 	/*
-	 * ☠☠ Date the member here.  Do not hand FT_DEPTH_FROM_DESCENT to
-	 * the choke point and hope.
-	 *
 	 * The dual's grandparent is derived from the compressed publish
-	 * parent's back-pointer.  So the descent did not necessarily pass
-	 * it.  A {C, P, GP} set names three consecutive ancestors.  The
-	 * window holds the last four nodes the descent crossed.  GP
-	 * routinely falls off the end.
-	 * ft_flip_txn_lock_or_guard_parent_ex answers an undatable
-	 * FT_DEPTH_FROM_DESCENT member by setting @acquire_miss, and the
-	 * commit then aborts.  That is correct for a stale plan.  It is
-	 * catastrophic for a structural one, because the caller's retry
-	 * re-derives the identical plan.
-	 *
-	 * ★★★★★ Measured, and it is a livelock, not a retry.
-	 * inv_compact_keycopy_terminates is single-threaded, and at
-	 * exponential spacing this site missed on every attempt:
-	 *
-	 *     DUALMISS gp_nf=0x7ff579e00001 datable=0 spacing=2   (every time)
-	 *     ABORT st=1 n=5 acquire_miss=1 nr_locks=0            (no edge mismatched)
-	 *     RMEAGAIN #655360 ret=-11                            (and climbing)
-	 *
-	 * No peer exists to clear it.  So cds_ft_remove_all spun ~3.4M
-	 * attempts and leaked a txn per attempt (~500 MB/s) until the memcg
-	 * killed it.  This file already named the shape twice:
-	 *  - "a self-refusal is the one -EAGAIN no peer will ever clear ...
-	 *    it SPINS";
-	 *  - "measured as a PERMANENT -EAGAIN, ft_unit wedged ... and the
-	 *    memcg SIGKILLing the leak".
-	 *
-	 * So resolve the depth with the one-hop derivation that the
-	 * lock-coarseness design provides for exactly this shape (§5.3,
-	 * ft_lock_ctx_depth_of_parent: "a node's span is a property of the
-	 * node itself").  Date the publish parent, which is on the descent
-	 * path.  Then step one hop up to GP.
-	 *
-	 * When even that cannot date it, take nothing and say so.  That
-	 * exit is unreachable today.  Per-node locking dates every member:
-	 * ft_lock_ctx_depth_of always succeeds.  If a coarser spacing
-	 * returns, the dual stays unheld, and ft_flip_txn_record_unheld_edge
-	 * dooms the attempt.  So the exit would be a self-refusal, not a
-	 * benign default.  Under the MCAS engine, the record was MW here,
-	 * and MW was always safe (rcu-txn-mcas.h).
+	 * parent's back-pointer, one hop above the descent path.  (Under the
+	 * coarse lock spacings, since removed, this member had to be dated
+	 * here: an undated one livelocked cds_ft_remove_all at exponential
+	 * spacing.  Per-node locking reads no depth.)
 	 */
 	{
 		/*
@@ -18097,10 +17831,9 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 		 * needs no depth.  (A coarser spacing once had to date it,
 		 * and refused when it could not.)
 		 */
-		unsigned int gp_depth = 0;
 
 		ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__, ft, txn,
-			ctx, gp_nf, gp_depth, &ex);
+			ctx, gp_nf, &ex);
 	}
 	FT_DUAL_EXIT_TALLY(ex);
 	/*
@@ -18150,7 +17883,7 @@ static inline
 void ft_flip_txn_hold_or_lock_parent_at(const char *fn, int line,
 		const struct cds_ft *ft,
 		struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
-		struct cds_ft_inode_flag *parent_nf, unsigned int parent_depth,
+		struct cds_ft_inode_flag *parent_nf,
 		struct cds_ft_metadata *held_holder, uintptr_t held_snap)
 {
 	if (held_holder) {
@@ -18207,13 +17940,12 @@ void ft_flip_txn_hold_or_lock_parent_at(const char *fn, int line,
 		ft_flip_txn_record_anchor_release_held(t, held_holder);
 		return;
 	}
-	ft_flip_txn_lock_or_guard_parent_at(fn, line, ft, t, ctx, parent_nf,
-			parent_depth);
+	ft_flip_txn_lock_or_guard_parent_at(fn, line, ft, t, ctx, parent_nf);
 }
 
-#define ft_flip_txn_hold_or_lock_parent(ft, t, ctx, pnf, pd, hh, hs)	\
+#define ft_flip_txn_hold_or_lock_parent(ft, t, ctx, pnf, hh, hs)	\
 	ft_flip_txn_hold_or_lock_parent_at(__func__, __LINE__, (ft), (t),	\
-		(ctx), (pnf), (pd), (hh), (hs))
+		(ctx), (pnf), (hh), (hs))
 
 /*
  * Set a duplicate-chain node's removal tombstone (CDS_FT_NODE_REMOVED_FLAG on
@@ -22535,17 +22267,6 @@ struct ft_glue_splice {
 	 */
 	struct cds_ft_metadata *holder;
 	uintptr_t holder_snap;
-	/*
-	 * The byte-depth of the node that HOLDS @dst_head.  It is captured
-	 * where the splice is recorded: the merge frame that owns that node
-	 * knows it.
-	 *
-	 * The descent cannot supply it.  The holder is reached by walking a
-	 * chain head's prev.  For a merge point at the root the descent has
-	 * passed nothing at all.  ft_lock_ctx_depth_of then fails, and the
-	 * acquire bails to a re-descend that must fail identically forever.
-	 */
-	unsigned int holder_depth;
 };
 
 /*
@@ -22984,7 +22705,6 @@ struct ft_glue {
 		struct cds_ft_inode_flag *drop_expected;/* its raw expected old */
 		struct cds_ft_inode_flag *drop_child;	/* the moved arm, for the
 							 * ordinal lookup */
-		unsigned int depth;			/* BP's byte depth */
 		/* OUT */
 		struct cds_ft_inode *old_body;		/* BP's retired body */
 		struct cds_ft_inode_flag *fresh;	/* BP' */
@@ -25472,7 +25192,6 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		struct cds_ft_metadata *anchor;
 		struct ft_lock_ctx gctx;
 		struct ft_held_anchor h;
-		unsigned int cd;
 		uintptr_t cm_snap;
 		bool cm_rat, dup = false;
 
@@ -25533,32 +25252,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		 * is what answers.
 		 */
 		ft_glue_lock_ctx_origin(g, &gctx, g->deferred[i].dst_origin);
-		if (!ft_lock_ctx_depth_of(ft, &gctx, g->deferred[i].child, &cd)) {
-			struct cds_ft_inode_flag *live_parent = NULL;
-			unsigned int pd;
-
-			(void) ft_resolve_parent_slot(cm, ft, &live_parent);
-			if (!ft_lock_ctx_depth_of_cursor_child(ft, &gctx,
-					live_parent, &cd)) {
-				/*
-				 * MORE THAN ONE HOP under the cursor.  An
-				 * occupied-destination merge re-parents
-				 * children of the MERGE POINT.  That point
-				 * lies inside the dst subtree, not at the
-				 * node a descent to the dst KEY stops on.
-				 * Climb to a dated ancestor rather than
-				 * refusing.  The refusal here is
-				 * structural, so the -EAGAIN below is a
-				 * spin, not a retry.
-				 */
-				if (!ft_lock_ctx_depth_of_climb(ft, &gctx,
-						live_parent, &pd))
-					return -EAGAIN;
-				cd = pd + ft_node_span(ft, live_parent);
-			}
-		}
-		anchor = ft_anchor_meta(ft, ft_lock_ctx_descent(&gctx),
-			g->deferred[i].child, cm, cd);
+		anchor = cm;
 		if (ft_glue_op_holds(g, anchor)) {
 			/*
 			 * Held via another lock set: do not re-mark, do not
@@ -25611,7 +25305,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 			cds_ft_fault_lock_countdown--;
 		}
 #endif
-		if (ft_acquire_member(ft, &gctx, g->deferred[i].child, cm, cd,
+		if (ft_acquire_member(ft, &gctx, g->deferred[i].child, cm,
 				&h))
 			return -EAGAIN;
 		if (h.shared) {
@@ -26446,7 +26140,7 @@ enum urcu_txn_status ft_glue_lock_anchors(struct cds_ft *ft, struct ft_glue *g)
 		 */
 		if (!g->publish_parent_shared && !g->publish_parent_txn_owned)
 			ft_flip_txn_hold_or_lock_parent(ft, g->txn, &gctx,
-				g->publish_parent, FT_DEPTH_FROM_DESCENT,
+				g->publish_parent,
 				g->publish_parent_holder,
 				g->publish_parent_snap);
 		/*
@@ -27210,11 +26904,9 @@ static void ft_ss_report(void)
 static
 void ft_glue_record_splice(struct ft_glue *g,
 		struct cds_ft_node *dst_head,
-		struct cds_ft_node *src_head,
-		unsigned int holder_depth)
+		struct cds_ft_node *src_head)
 {
 	assert(g->nr_splices < g->cap_splices);
-	g->splices[g->nr_splices].holder_depth = holder_depth;
 	g->splices[g->nr_splices].dst_head = dst_head;
 	g->splices[g->nr_splices].src_head = src_head;
 	g->splices[g->nr_splices].src_cell = NULL;
@@ -27315,7 +27007,6 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 		struct cds_ft_metadata *hm, *anchor;
 		struct ft_lock_ctx sctx;
 		struct ft_held_anchor sh;
-		unsigned int hd;
 		bool held = false;
 
 		assert(hf);
@@ -27339,23 +27030,9 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 		 * - neither matched the other.
 		 * The acquire then refused this op's own fence forever.
 		 */
-		if (ft_glue_fence_holds_node(g, hm)) {
-#ifdef FEATURE_FT_HOLD_TRACE
-			hd = g->splices[i].holder_depth;
-			anchor = ft_anchor_meta(ft,
-				ft_lock_ctx_descent(&sctx), hf, hm, hd);
-			if (anchor != hm && !ft_glue_fence_holds(g, anchor) &&
-					ft_hold_trace_report_ok())
-				fprintf(stderr, "FT SPLICE: fenced holder %p "
-					"derives unfenced anchor %p (hd=%u) "
-					"-- depth disagreement\n",
-					(void *) hm, (void *) anchor, hd);
-#endif
+		if (ft_glue_fence_holds_node(g, hm))
 			continue;
-		}
-		hd = g->splices[i].holder_depth;
-		anchor = ft_anchor_meta(ft, ft_lock_ctx_descent(&sctx), hf, hm,
-			hd);
+		anchor = hm;
 		/*
 		 * Already fenced by the overlap-spine plan-lock.  Reuse it:
 		 * take no second lock and record no holder.
@@ -27389,7 +27066,7 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 			cds_ft_fault_lock_countdown--;
 		}
 #endif
-		if (ft_acquire_member(ft, &sctx, hf, hm, hd, &sh))
+		if (ft_acquire_member(ft, &sctx, hf, hm, &sh))
 			goto miss;
 		/*
 		 * DEDUPED ONTO A MARK THIS OP ALREADY HOLDS.  @shared is the
@@ -27722,7 +27399,7 @@ enum urcu_txn_status ft_glue_publish(struct cds_ft *ft, struct ft_flip_txn *txn,
 
 		ft_glue_lock_ctx(g, &gctx);
 		ft_flip_txn_lock_or_guard_parent(ft, txn, &gctx,
-			g->publish_parent, FT_DEPTH_FROM_DESCENT);
+			g->publish_parent);
 	}
 	/*
 	 * ☑ @dual_owner_held TRUE.  A glue publish is a BULK op (graft, merge,
@@ -27814,7 +27491,7 @@ enum urcu_txn_status ft_glue_publish_replace(struct cds_ft *ft,
 
 		ft_glue_lock_ctx(g, &gctx);
 		ft_flip_txn_lock_or_guard_parent(ft, txn, &gctx,
-			g->publish_parent, FT_DEPTH_FROM_DESCENT);
+			g->publish_parent);
 	}
 	_ft_publish_to_parent(ft, g->publish_parent, g->publish_slot, g->top,
 		ft_glue_publish_expected_old(g), &rec, false);

@@ -1493,13 +1493,6 @@ struct ft_pub_rec {
  * word nobody copies under it.  It is NEVER a substitute for the take.  See
  * the state-word protocol in ft-mutation-helpers.h.
  *
- * ☠ AND THE ANCHOR MOVES THE WORD.  Under a coarse spacing ft_anchor_meta
- * maps a lock-set member to an ANCHOR ANCESTOR.  So the word a peer must
- * contend for is NOT the node's own state word.  A fix that validates a
- * node's own word is therefore untested above per-node by construction.  An
- * ACQUIRE gets §1's AGREEMENT property (every op resolves the same anchor).
- * A guard does not.
- *
  * ☞ THE TABLE BELOW REFLECTS THE SINGLE-WRITER ENGINE, since commit 8b583c9c.
  * Every record is now an SW park.  There is no MW record at all.  Where the
  * text above or in the notes says a record "falls back to MW" or "stays MW",

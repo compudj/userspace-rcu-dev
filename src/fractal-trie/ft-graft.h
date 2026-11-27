@@ -173,7 +173,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		 * again.
 		 */
 		sctx.held.outer = outer;
-		if (ft_acquire_member(ft, &sctx, d->nf, cn_meta, d->depth, &sh))
+		if (ft_acquire_member(ft, &sctx, d->nf, cn_meta, &sh))
 			return -EAGAIN;	/* peer owns @cn; nothing built */
 		/*
 		 * A SHARED hit is the dedupe WORKING, not a refusal.  The op
@@ -515,8 +515,8 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 				ft_flag_to_metadata(ft, cn_child),
 				rn, NULL /*delete*/,
 				false /*bulk: never in place*/,
-				false /*is_root: a child of @cn*/,
-				glue->old_dir_replace.depth, &rpub, glue->txn,
+				false /*is_root: a child of @cn*/, &rpub,
+					glue->txn,
 				NULL /*held_hint: no publish to guard*/,
 				&rctx);
 		if (ret)
@@ -682,8 +682,7 @@ no_old_dir_replace:
 		/* 1-child internal suffix (non-SC): cluster-leaf. */
 		ret = ft_node_set_nth(ft, &dest,
 				cn->key_bytes[diverge_pos + 1],
-				cn_child, NULL, NULL,
-				d->depth + diverge_pos + 1, true);
+				cn_child, NULL, NULL, true);
 		if (ret)
 			return -ENOMEM;
 		ft_nr_keys_store(ft, cds_ft_item_to_metadata(ft_node_ptr(dest)),
@@ -728,7 +727,7 @@ old_dir_built:
 	 */
 	branch_flag = NULL;
 	ret = ft_node_set_nth(ft, &branch_flag, old_ordinal, old_suffix_flag,
-			NULL, NULL, d->depth + diverge_pos, true);
+			NULL, NULL, true);
 	if (ret)
 		return -ENOMEM;
 	ft_glue_track(glue, branch_flag);
@@ -758,7 +757,7 @@ old_dir_built:
 	ret = ft_node_set_nth(ft, &branch_flag, new_ordinal, new_dir,
 			&old_branch,
 			cds_ft_item_to_metadata(ft_node_ptr(branch_flag)),
-			d->depth + diverge_pos, true);
+				true);
 	if (ret)
 		return -ENOMEM;
 	if (old_branch) {
@@ -941,7 +940,7 @@ old_dir_built:
 		struct cds_ft_metadata *pfx_meta;
 
 		ret = ft_node_set_nth(ft, &dest, cn->key_bytes[0],
-				branch_flag, NULL, NULL, d->depth, false);
+				branch_flag, NULL, NULL, false);
 		if (ret)
 			return -ENOMEM;
 		pfx_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
@@ -1147,7 +1146,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 		 * cds_ft_graft, cds_ft_merge_at and the rekey.
 		 */
 		ret = ft_node_set_nth_rec(ft, &dest, key[key_len - 1], NULL,
-			&st->old_recompacted_node, pmeta, d->depth - 1, false,
+			&st->old_recompacted_node, pmeta, false,
 			&st->reserve_rec, glue->txn,
 			/* §11: recompact {p} under its LIVE reanchored parent
 			 * (d->ppnf, d->pnfp), not under {p}'s stale
@@ -1262,8 +1261,8 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			 */
 			/* Same retire-txn routing as the depth == key_len arm. */
 			ret = ft_node_set_nth_rec(ft, &dest, key[i - 1], NULL,
-				&st->old_recompacted_node, pmeta,
-				d->depth - 1, false, &st->reserve_rec,
+				&st->old_recompacted_node, pmeta, false,
+					&st->reserve_rec,
 				glue->txn,
 				/* §11: recompact {p} under its LIVE reanchored
 				 * parent (d->ppnf, d->pnfp), not under the
@@ -3339,7 +3338,6 @@ retry_attach:
 					ft_flag_to_metadata(dst_ft, fence_parent);
 				struct ft_lock_ctx fctx;
 				struct ft_held_anchor fh;
-				unsigned int fdep;
 
 				/*
 				 * ROUTED, not raw.  Under a coarse spacing
@@ -3363,11 +3361,9 @@ retry_attach:
 				 */
 				ft_glue_lock_ctx(&glue, &fctx);
 				fctx.d = &d;
-				if (!ft_lock_ctx_depth_of(dst_ft, &fctx,
-							fence_parent, &fdep) ||
-						ft_acquire_member(dst_ft, &fctx,
+				if (ft_acquire_member(dst_ft, &fctx,
 							fence_parent, pp_meta,
-							fdep, &fh)) {
+								&fh)) {
 					/*
 					 * A miss (@publish_parent already retired / proxied /
 					 * peer-locked) is a clean re-descend, src pristine.
