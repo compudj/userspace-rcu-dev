@@ -10267,6 +10267,48 @@ bool ft_flip_txn_licensed(struct ft_flip_txn *t,
 }
 
 /*
+ * A DUPLICATE-CHAIN STORE ASKS THE SAME QUESTION.  The chain's next and prev
+ * words are protected by the chain's holder: the head's parent, the nearest
+ * ancestor lock.  A chain store records through ft_hlist_store_chain_at, which
+ * sees only the engine handle and so cannot ask.  Its callers ask here, before
+ * the prepare: the txn must be licensed for the holder of @node's chain.
+ *
+ * The three point ops that take the holder before their txn exists (insert of
+ * a duplicate, unlink of one, replace) file the hold in the txn first
+ * (ft_flip_txn_cover_member).
+ *
+ * Two cases owe nothing:
+ *  - no txn: a lone edge store, which has its own check (FT LONE EDGE);
+ *  - @acquire_miss: the commit discards every record of this txn.
+ *
+ * Finding the holder walks @node's prev links up to the head.  Each caller
+ * already walked the chain at least that far.
+ */
+static inline
+void ft_chain_store_check_at(const char *fn, int line, struct cds_ft *ft,
+		struct ft_flip_txn *t, struct cds_ft_node *node)
+{
+	struct cds_ft_inode_flag *h;
+	struct cds_ft_metadata *hm = NULL;
+
+	if (!t || t->acquire_miss || ft_flip_txn_excludes_all(t, ft))
+		return;
+	h = ft_chain_head_holder(ft, node);
+	if (h)
+		hm = ft_flag_to_metadata(ft, h);
+	if (caa_likely(hm && ft_flip_txn_owns(t, hm)))
+		return;
+	fprintf(stderr, "FT CHAIN UNLICENSED at %s:%d: node %p holder %p "
+		"nr_locks %u nr_covered %u -- a duplicate-chain store whose "
+		"holder this txn does not own\n", fn, line, (void *) node,
+		(void *) hm, t->nr_locks, t->nr_covered);
+	fflush(stderr);
+	abort();
+}
+#define ft_chain_store_check(ft, t, node)				\
+	ft_chain_store_check_at(__func__, __LINE__, (ft), (t), (node))
+
+/*
  * THE RECORDER CORE, taking the op's held-set witness as a PARAMETER.
  *
  * Only FT_OWNER_ASSERT_OWNED_CTX consumes @dbg_ctx.  It is the debug-only
@@ -27574,6 +27616,7 @@ void ft_glue_record_splices(struct cds_ft *ft, struct ft_glue *g,
 				gctx.held.txn = txn;
 				gctx.held.glue = g;
 				ft_ch_audit_ctx(ft, txn, &gctx, src_head);
+				ft_chain_store_check(ft, txn, src_head);
 			}
 
 #ifdef FT_DEBUG_SPLICE_SEAM
@@ -27598,6 +27641,7 @@ void ft_glue_record_splices(struct cds_ft *ft, struct ft_glue *g,
 			(void) ret;
 		}
 		ft_ch_audit(ft, txn, tail);
+		ft_chain_store_check(ft, txn, tail);
 		/*
 		 * ☞ THE APPEND SIDE OF THE SERIALIZING WORD.  This records
 		 * &tail->next against a LITERAL NULL.  Its own header calls it

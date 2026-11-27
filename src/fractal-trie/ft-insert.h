@@ -3451,7 +3451,7 @@ check_error:
 
 static
 int ft_chain_node(struct cds_ft *ft, struct cds_ft_node *last_node,
-		struct cds_ft_node *node)
+		struct cds_ft_node *node, struct cds_ft_metadata *holder)
 {
 	struct ft_flip_txn *t;
 	enum urcu_txn_status st;
@@ -3489,7 +3489,10 @@ int ft_chain_node(struct cds_ft *ft, struct cds_ft_node *last_node,
 	t = ft_flip_txn_create_bounded(ft, FT_HLIST_INSERT_AFTER_MAX_EDGES);
 	if (!t)
 		return -ENOMEM;
+	/* The caller holds the chain's holder: say so to this txn. */
+	ft_flip_txn_cover_member(t, holder);
 	ft_ch_audit(ft, t, last_node);
+	ft_chain_store_check(ft, t, last_node);
 	if (ft_hlist_insert_after_prepare(ft, ft_flip_txn_handle(t), node,
 			last_node)) {
 		ft_flip_txn_destroy(t);
@@ -4439,6 +4442,7 @@ restart_attempt:
 			if (external_nodes) {
 				struct cds_ft_node *iter_node, *last_node = NULL;
 				struct cds_ft_metadata *dup_hmeta = NULL;
+				struct cds_ft_metadata *dup_hmember = NULL;
 				uintptr_t dup_hsnap = 0;
 
 				/*
@@ -4494,6 +4498,7 @@ restart_attempt:
 						 * this op's OWN mark, which no retry
 						 * can clear.
 						 */
+						dup_hmember = hh.member;	/* held either way */
 						if (!hh.shared) {
 							dup_hmeta = hh.lock;
 							dup_hsnap = hh.lock_snap;
@@ -4606,7 +4611,8 @@ restart_attempt:
 						d.ppnf, d.pnf, d.nfp, d.nf);
 
 				/* Adding duplicate at existing key: no key count change. */
-				ret = ft_chain_node(ft, last_node, node);
+				ret = ft_chain_node(ft, last_node, node,
+					dup_hmember);
 				if (dup_hmeta)
 					ft_meta_lock_release(dup_hmeta);
 				if (ret)
@@ -4667,6 +4673,7 @@ restart_attempt:
 			struct cds_ft_node *dup_head =
 				(struct cds_ft_node *) ft_node_ptr(d.nf);
 			struct cds_ft_metadata *dup_hmeta = NULL;
+			struct cds_ft_metadata *dup_hmember = NULL;
 			uintptr_t dup_hsnap = 0;
 
 			/*
@@ -4773,6 +4780,7 @@ restart_attempt:
 							goto insert_done;
 						}
 						/* Held already: no release owed. */
+						dup_hmember = hh.member;	/* held either way */
 						if (!hh.shared) {
 							dup_hmeta = hh.lock;
 							dup_hsnap = hh.lock_snap;
@@ -4853,7 +4861,8 @@ restart_attempt:
 					d.ppnf, d.pnf, d.nfp, d.nf);
 
 			/* Adding duplicate at existing key: no key count change. */
-			ret = ft_chain_node(ft, last_node, node);
+			ret = ft_chain_node(ft, last_node, node,
+					dup_hmember);
 			if (dup_hmeta)
 				ft_meta_lock_release(dup_hmeta);
 			if (ret)
@@ -5929,6 +5938,7 @@ restart_replace_attempt:
 					 */
 					if (displaced) {
 						ft_ch_audit(ft, txn, displaced);
+						ft_chain_store_check(ft, txn, displaced);
 						/*
 						 * ★ VALIDATE THE PLAN UNDER
 						 * THE LOCK (Mathieu,
@@ -6330,6 +6340,7 @@ restart_replace_attempt:
 					 */
 					if (displaced) {
 						ft_ch_audit(ft, txn, displaced);
+						ft_chain_store_check(ft, txn, displaced);
 						/*
 						 * ★ VALIDATE THE PLAN UNDER
 						 * THE LOCK (Mathieu,
@@ -6836,6 +6847,7 @@ restart_replace_attempt:
 					 */
 					if (displaced) {
 						ft_ch_audit(ft, txn, displaced);
+						ft_chain_store_check(ft, txn, displaced);
 						/*
 						 * ★ VALIDATE THE PLAN UNDER
 						 * THE LOCK (Mathieu,
@@ -7181,6 +7193,7 @@ restart_replace_attempt:
 					 */
 					if (displaced) {
 						ft_ch_audit(ft, txn, displaced);
+						ft_chain_store_check(ft, txn, displaced);
 						/*
 						 * ★ VALIDATE THE PLAN UNDER
 						 * THE LOCK (Mathieu,
@@ -8101,7 +8114,9 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				s = CDS_FT_STATUS_MEMORY_ERROR;
 				return ft_replace_exit(&hm, s);
 			}
+			ft_replace_cover_hold(txn, hm, &hh);
 			ft_ch_audit(ft, txn, old_node);
+			ft_chain_store_check(ft, txn, old_node);
 			(void) ft_hlist_replace_prepare(ft, ft_flip_txn_handle(txn),
 				old_node, new_node);
 			FT_DBG_HELD_AT(hm);
@@ -8282,6 +8297,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			 * above carries the extra edge.
 			 */
 			ft_ch_audit(ft, txn, old_node);
+			ft_chain_store_check(ft, txn, old_node);
 			ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), old_node);
 			ft_replace_fault_arm_abort(txn);
 			r = ft_ord_cell_swap_publish_multi(ft, old_cell, new_cell,
@@ -8425,6 +8441,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			n_s = ft_pub_rec_sedges(&rec, sedges);
 			/* Fuse @old_node's freeze into the structural publish (doc §4.B). */
 			ft_ch_audit(ft, txn, old_node);
+			ft_chain_store_check(ft, txn, old_node);
 			ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), old_node);
 			ft_replace_fault_arm_abort(txn);
 			if (caa_unlikely(ft_ord_cell_flip_into(ft, txn, sedges, n_s)

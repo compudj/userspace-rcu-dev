@@ -277,6 +277,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			/* A bulk fold: the FT-wide writer lock is the exclusion. */
 			if (freeze_leaf) {
 				ft_ch_audit_ctx(ft, txn, ctx, freeze_leaf);
+				ft_chain_store_check(ft, txn, freeze_leaf);
 				FT_HLIST_PLAN_OBSERVE(ft,
 					ft_flip_txn_handle(txn), freeze_leaf,
 					freeze_len, 0);
@@ -345,6 +346,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		/* After the acquire: see the function header. */
 		if (freeze_leaf) {
 			ft_ch_audit_ctx(ft, txn, ctx, freeze_leaf);
+			ft_chain_store_check(ft, txn, freeze_leaf);
 			/*
 			 * ★ Validate the plan under the lock.  See the twin
 			 * in ft_chain_compress_fused.
@@ -833,6 +835,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		 */
 		if (freeze_leaf) {
 			ft_ch_audit_ctx(ft, txn, ctx, freeze_leaf);
+			ft_chain_store_check(ft, txn, freeze_leaf);
 			/*
 			 * ★ Validate the plan under the lock.  The reason, the
 			 * holder argument and the disposition are the same as
@@ -2939,6 +2942,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 */
 		if (freeze_leaf) {
 			ft_ch_audit_ctx(ft, txn, ctx, freeze_leaf);
+			ft_chain_store_check(ft, txn, freeze_leaf);
 			/*
 			 * The plan was validated under the holder before the
 			 * publish (see the bail above @new_cn_flag), which is
@@ -6559,6 +6563,7 @@ int ft_detach_node(struct cds_ft *ft,
 						freeze_leaf));
 #endif
 				ft_ch_audit_ctx(ft, commit_txn, &lctx, freeze_leaf);
+				ft_chain_store_check(ft, commit_txn, freeze_leaf);
 				/*
 				 * ★ VALIDATE THE PLAN UNDER THE LOCK
 				 * (Mathieu, 2026-09-19).  @freeze_len
@@ -8250,6 +8255,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * shape reaches it.  See its header.
 		 */
 		ft_ch_audit(ft, txn, node);
+		ft_chain_store_check(ft, txn, node);
 		ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), node);
 		if (ft_ord_cell_swap_publish_multi(ft, old_cell, new_cell,
 				sedges, n_s, txn)) {
@@ -8422,6 +8428,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		n_s = ft_pub_rec_sedges(&rec, sedges);
 		/* Fuse @node's freeze into the structural publish (doc §4.B). */
 		ft_ch_audit(ft, txn, node);
+		ft_chain_store_check(ft, txn, node);
 		ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), node);
 		int cret = ft_flip_status_to_errno(
 			ft_ord_cell_flip_into(ft, txn, sedges, n_s));
@@ -8524,6 +8531,7 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 {
 	struct cds_ft_metadata *hmeta = NULL;	/* MW LOCK_FINE holder lock */
 	uintptr_t hsnap = 0;
+	struct cds_ft_metadata *hmember = NULL;	/* the member the hold is for */
 	struct cds_ft_node *next_node;
 
 	/*
@@ -8614,6 +8622,11 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			 * below then routes to the ordinary guard and records
 			 * no second terminal on the one word.
 			 */
+			/*
+			 * Held either way.  A shared hold owes no release
+			 * here, but the op still holds the member.
+			 */
+			hmember = h.member;
 			if (!h.shared) {
 				hmeta = h.lock;
 				hsnap = h.lock_snap;
@@ -8832,7 +8845,9 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 				ft_meta_lock_release(hmeta);
 			return -ENOMEM;
 		}
+		ft_flip_txn_cover_member(txn, hmember);
 		ft_ch_audit(ft, txn, node);
+		ft_chain_store_check(ft, txn, node);
 		if (ft_hlist_del_prepare(ft, ft_flip_txn_handle(txn), node)) {
 			/*
 			 * Peer conflict observed at prepare time (@node or a
@@ -9013,6 +9028,7 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 */
 		ft_flip_txn_arm_per_op(ft, txn);
 		ft_ch_audit(ft, txn, node);
+		ft_chain_store_check(ft, txn, node);
 		ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), node);
 		int cret = ft_flip_status_to_errno(
 			ft_ord_cell_flip_into(ft, txn, sedges, n_s));
@@ -10977,6 +10993,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			 * widening the acquire is not.
 			 */
 			ft_ch_audit(ft, txn, external_nodes);
+			ft_chain_store_check(ft, txn, external_nodes);
 			/*
 			 * The plan IS already validated under the lock here.
 			 * The root acquire above re-reads it and bails
@@ -11031,6 +11048,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			struct ft_flip_txn *txn = root_txn;
 
 			ft_ch_audit(ft, txn, external_nodes);
+			ft_chain_store_check(ft, txn, external_nodes);
 			/*
 			 * The plan IS already validated under the lock here.
 			 * The root acquire above re-reads it and bails
@@ -11456,6 +11474,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 * in place for the retry.
 				 */
 				ft_ch_audit_ctx(ft, txn, &lctx, chain_head);
+				ft_chain_store_check(ft, txn, chain_head);
 				/*
 				 * ★ VALIDATE THE PLAN UNDER THE LOCK.
 				 * @nr_frozen was counted before the §4.B
