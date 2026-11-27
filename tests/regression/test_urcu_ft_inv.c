@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(153 + NR_TESTS_REKEY_DLM)	/* +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(154 + NR_TESTS_REKEY_DLM)	/* +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -31799,6 +31799,277 @@ static int inv_recompute_vs_writers(void)
 	return ret;
 }
 
+/*
+ * inv_graft_swap_delegate_vs_rekey: cds_ft_graft_swap on a key with no
+ * content, beside a rekey and point writers of the same trie.
+ *
+ * With no content at the key, the swap hands over to the graft body.  It
+ * holds its gate and the trie-wide writer lock there.  It once entered the
+ * gate a second time, through cds_ft_graft.  That entry waited for the
+ * rekey's grace period, while it held the writer lock.  The grace period
+ * waited for a point writer, and the point writer waited for the writer lock.
+ * All three stopped for good.
+ *
+ * The swap thread alternates: one call grafts the swap trie's two keys at
+ * "g" (no content there: the hand-over), the next swaps them back out.  The
+ * rekey thread moves "x" to "y" and back.  The point writers insert, then
+ * look up and remove, their own keys.
+ *
+ * A hang cannot be reported as a failure: the threads never return.  So the
+ * driver watches the counters, and aborts with a message when none moves
+ * for GD_STALL_MS.
+ */
+#define GD_MS		1500
+#define GD_STALL_MS	10000
+#define GD_POINT	2
+#define GD_TAG_SWAP	0xE100000000ULL
+#define GD_TAG_MOVE	0xE200000000ULL
+#define GD_TAG_POINT	0xE300000000ULL
+
+struct gd_ctx {
+	struct cds_ft *ft, *swap;
+	const char *name;
+	unsigned long swaps, handovers, rekeys, points;
+	int failed;
+};
+
+struct gd_point_arg {
+	struct gd_ctx *c;
+	unsigned int t;
+};
+
+static void gd_put(struct cds_ft *ft, const char *key, uint64_t tag)
+{
+	struct ft_test_node *n = node_alloc(tag);
+	size_t len = strlen(key);
+
+	memcpy(n->okey, key, len);
+	n->value = len;
+	if (cds_ft_insert(ft, (const uint8_t *) key, len, &n->node) !=
+			CDS_FT_STATUS_OK)
+		abort();
+}
+
+static void *gd_swapper(void *arg)
+{
+	struct gd_ctx *c = (struct gd_ctx *) arg;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load() && !uatomic_load(&c->failed, CMM_RELAXED)) {
+		bool full;
+		enum cds_ft_status s;
+
+		/* A successful swap gives @swap the discipline of @ft. */
+		cds_ft_make_exclusive(c->swap);
+		full = !cds_ft_empty(c->swap);
+		s = cds_ft_graft_swap(c->ft, (const uint8_t *) "g", 1, c->swap);
+		if (s != CDS_FT_STATUS_OK) {
+			report_violation(c->name, "cds_ft_graft_swap: %s",
+				cds_ft_status_to_string(s));
+			uatomic_store(&c->failed, 1, CMM_RELAXED);
+			break;
+		}
+		/* Full before, empty after: the graft body took the keys. */
+		if (full && cds_ft_empty(c->swap))
+			uatomic_inc(&c->handovers);
+		uatomic_inc(&c->swaps);
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *gd_rekeyer(void *arg)
+{
+	struct gd_ctx *c = (struct gd_ctx *) arg;
+	bool at_x = true;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load() && !uatomic_load(&c->failed, CMM_RELAXED)) {
+		enum cds_ft_status s = cds_ft_rekey_graft(c->ft,
+			(const uint8_t *) (at_x ? "y" : "x"), 1,
+			(const uint8_t *) (at_x ? "x" : "y"), 1);
+
+		if (s != CDS_FT_STATUS_OK) {
+			report_violation(c->name, "cds_ft_rekey_graft: %s",
+				cds_ft_status_to_string(s));
+			uatomic_store(&c->failed, 1, CMM_RELAXED);
+			break;
+		}
+		at_x = !at_x;
+		uatomic_inc(&c->rekeys);
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *gd_point(void *arg)
+{
+	struct gd_point_arg *a = (struct gd_point_arg *) arg;
+	struct gd_ctx *c = a->c;
+	struct cds_ft_iter *iter;
+	unsigned int i = 0;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(c->ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load() && !uatomic_load(&c->failed, CMM_RELAXED)) {
+		uint8_t key[3] = { 'p', (uint8_t) ('0' + a->t),
+			(uint8_t) ('a' + (i++ & 7)) };
+		struct ft_test_node *n = node_alloc(GD_TAG_POINT | a->t);
+		struct cds_ft_node *found, *dup = NULL;
+		enum cds_ft_status s;
+
+		memcpy(n->okey, key, sizeof(key));
+		n->value = sizeof(key);
+		s = cds_ft_insert_unique(c->ft, key, sizeof(key), &n->node, &dup);
+		if (s != CDS_FT_STATUS_OK) {
+			node_free(n);
+			if (s != CDS_FT_STATUS_DUPLICATE_FOUND) {
+				report_violation(c->name, "insert_unique: %s",
+					cds_ft_status_to_string(s));
+				uatomic_store(&c->failed, 1, CMM_RELAXED);
+				break;
+			}
+		}
+		/*
+		 * The remove runs inside a read-side section: the section
+		 * which a grace period waits for.
+		 */
+		rcu_read_lock();
+		cds_ft_iter_set_key(iter, key, sizeof(key));
+		if (cds_ft_lookup(c->ft, iter) == CDS_FT_STATUS_OK) {
+			found = cds_ft_iter_node(iter);
+			s = cds_ft_remove(c->ft, iter, found);
+			if (s == CDS_FT_STATUS_OK)
+				node_free_rcu(to_test_node(found));
+			else if (s != CDS_FT_STATUS_NOT_FOUND) {
+				rcu_read_unlock();
+				report_violation(c->name, "remove: %s",
+					cds_ft_status_to_string(s));
+				uatomic_store(&c->failed, 1, CMM_RELAXED);
+				break;
+			}
+		}
+		rcu_read_unlock();
+		uatomic_inc(&c->points);
+		rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int inv_graft_swap_delegate_one(const char *name,
+		enum cds_ft_writer_strategy ws)
+{
+	unsigned long base_violations = atomic_load(&violation_count);
+	const char *env = getenv("FT_INV_GSDEL_MS");
+	unsigned long ms = GD_MS, last = 0;
+	struct gd_point_arg pa[GD_POINT];
+	pthread_t st, rt, pt[GD_POINT];
+	struct timespec t0, t_moved;
+	struct cds_ft_group *group;
+	struct gd_ctx c;
+	unsigned int i;
+	int ret = 0;
+
+	if (env)
+		ms = strtoul(env, NULL, 0);
+	memset(&c, 0, sizeof(c));
+	c.name = name;
+	c.ft = create_varlen_ord_ft_ws(&group, &ws);
+	if (cds_ft_create(group, NULL, &c.swap) < 0)
+		abort();
+	gd_put(c.ft, "x1", GD_TAG_MOVE | 1);
+	gd_put(c.ft, "x2", GD_TAG_MOVE | 2);
+	gd_put(c.ft, "a", GD_TAG_MOVE | 3);
+	gd_put(c.ft, "z", GD_TAG_MOVE | 4);
+	gd_put(c.swap, "1", GD_TAG_SWAP | 1);	/* grafted as "g1" */
+	gd_put(c.swap, "2", GD_TAG_SWAP | 2);
+	cds_ft_make_shared(c.ft);
+	cds_ft_make_exclusive(c.swap);
+
+	test_go_set(0);
+	test_stop_set(0);
+	if (pthread_create(&st, NULL, gd_swapper, &c) ||
+			pthread_create(&rt, NULL, gd_rekeyer, &c))
+		abort();
+	for (i = 0; i < GD_POINT; i++) {
+		pa[i].c = &c;
+		pa[i].t = i;
+		if (pthread_create(&pt[i], NULL, gd_point, &pa[i]))
+			abort();
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	t_moved = t0;
+	test_go_set(1);
+	while (elapsed_ms(&t0) < ms && !uatomic_load(&c.failed, CMM_RELAXED)) {
+		unsigned long now = uatomic_load(&c.swaps, CMM_RELAXED) +
+			uatomic_load(&c.rekeys, CMM_RELAXED) +
+			uatomic_load(&c.points, CMM_RELAXED);
+
+		if (now != last) {
+			last = now;
+			clock_gettime(CLOCK_MONOTONIC, &t_moved);
+		} else if (elapsed_ms(&t_moved) > GD_STALL_MS) {
+			fprintf(stderr, "# %s: NO PROGRESS for %d ms: swaps %lu "
+				"(hand-overs %lu), rekeys %lu, point ops %lu\n",
+				name, GD_STALL_MS, c.swaps, c.handovers,
+				c.rekeys, c.points);
+			abort();
+		}
+		rcu_quiescent_state();
+	}
+	test_stop_set(1);
+	rcu_thread_offline();
+	pthread_join(st, NULL);
+	pthread_join(rt, NULL);
+	for (i = 0; i < GD_POINT; i++)
+		pthread_join(pt[i], NULL);
+	rcu_thread_online();
+
+	if (atomic_load(&violation_count) != base_violations ||
+			uatomic_load(&c.failed, CMM_RELAXED))
+		ret = -1;
+	if (cds_ft_verify(c.ft, stderr) != CDS_FT_STATUS_OK) {
+		report_violation(name, "cds_ft_verify failed after the run");
+		ret = -1;
+	}
+	if (!ret && (!c.handovers || !c.rekeys || !c.points)) {
+		report_violation(name, "no coverage: hand-overs %lu, rekeys %lu, "
+			"point ops %lu", c.handovers, c.rekeys, c.points);
+		ret = -1;
+	}
+	fprintf(stderr, "# %s: swaps %lu (hand-overs %lu), rekeys %lu, point ops "
+		"%lu -> %s\n", name, c.swaps, c.handovers, c.rekeys, c.points,
+		ret ? "RED" : "ok");
+	drain_trie_keep_group(c.swap);
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int inv_graft_swap_delegate_vs_rekey(void)
+{
+	int ret = 0;
+
+	if (inv_graft_swap_delegate_one("inv_graft_swap_delegate_vs_rekey[fine]",
+			CDS_FT_WRITER_LOCK_FINE))
+		ret = -1;
+	if (inv_graft_swap_delegate_one("inv_graft_swap_delegate_vs_rekey[coarse]",
+			CDS_FT_WRITER_LOCK_COARSE))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -32062,6 +32333,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_compact_vs_graft);
 	RUN_TEST(inv_walk_complete_vs_writers);
 	RUN_TEST(inv_recompute_vs_writers);
+	RUN_TEST(inv_graft_swap_delegate_vs_rekey);
 	RUN_TEST(inv_prefix_dup_promote_vs_extension);
 	RUN_TEST(inv_prefix_shape_zoo);
 	RUN_TEST(inv_owned_prefix_dense);
