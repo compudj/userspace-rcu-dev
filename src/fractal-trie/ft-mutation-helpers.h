@@ -1010,14 +1010,15 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
  * false and would abort a correctly excluded op.
  *
  * Accept that exclusion explicitly, keyed on the txn's OWN trie.  The claim is
- * then "this op holds THIS trie's FT-wide lock".  It is not the weaker "the
- * thread holds one somewhere".
+ * then "this op is THIS trie's bulk op" (ft_bulk_window_owner).  It is not the
+ * weaker "the thread holds one somewhere", nor "the thread holds this trie's
+ * FT-wide lock": a point op that samples the gate raised holds it too.
  */
 # define FT_OWNER_ASSERT_OWNED(t, owner)				\
 	urcu_assert_debug(!(t)->dbg_arm_per_op || !(t)->nr_locks ||	\
 			ft_flip_txn_owns((t), (owner)) ||		\
 			((t)->ft &&					\
-			 ft_wlock_held == (t)->ft))
+			 ft_bulk_window_owner((t)->ft)))
 /*
  * THE SAME QUESTION, ASKED OF A RECORD THAT CARRIES ITS OWN WITNESS.
  *
@@ -1035,7 +1036,7 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
 # define FT_OWNER_ASSERT_OWNED_CTX(t, ctx, owner, slot, new_ptr)	\
 	urcu_assert_debug(!(t)->dbg_arm_per_op || !(t)->nr_locks ||	\
 			ft_flip_txn_owns((t), (owner)) ||		\
-			((t)->ft && ft_wlock_held == (t)->ft) ||	\
+			((t)->ft && ft_bulk_window_owner((t)->ft)) ||	\
 			ft_owner_ctx_holds((ctx), (owner)) ||		\
 			ft_owner_retire_witnessed((ctx), (owner),	\
 					(slot), (new_ptr)))
@@ -4237,8 +4238,11 @@ bool ft_txn_content_sw_ok(const struct cds_ft *ft)
 }
 
 /*
- * A BULK WINDOW: this thread holds the FT-wide writer lock of a FINE trie.
- * No writer of the trie can race a park there:
+ * A BULK WINDOW: this thread is the bulk op of a FINE trie, and holds its
+ * FT-wide writer lock (ft_bulk_window_owner).  Holding the lock alone is not
+ * enough: a point op that samples the gate raised holds it too, while point
+ * ops that sampled it clear still run.  No writer of the trie can race the
+ * bulk op's park:
  *  - point ops are drained before the lock is recorded (the bulk gate);
  *  - point ops serialize behind the lock while the bulk op is live;
  *  - bulk ops take the lock in turn.
@@ -4260,7 +4264,7 @@ bool ft_txn_content_sw_ok(const struct cds_ft *ft)
 static inline
 bool ft_txn_bulk_window(const struct cds_ft *ft)
 {
-	return ft && ft->lock_fine && !ft->exclusive && ft_wlock_held == ft;
+	return ft && ft->lock_fine && !ft->exclusive && ft_bulk_window_owner(ft);
 }
 
 /*
@@ -7930,8 +7934,9 @@ bool ft_flip_txn_owns(const struct ft_flip_txn *t,
  *   - Door 1: a coarse trie, or an exclusive one by the caller's contract.
  *     For @t's own trie this is its latched @trie_wide_sw.  For another trie
  *     a cross-trie op touches, it is ft_txn_content_sw_ok.
- *   - The FT-wide writer lock this thread holds on @ft: a bulk window on a
- *     fine trie, with point writers flipped onto it.
+ *   - A bulk window on a fine trie, with point writers flipped onto the
+ *     FT-wide lock: this thread is the bulk op (ft_bulk_window_owner).  A
+ *     point op which only holds that lock excludes nobody else.
  * Then no validate {v -> v} on @ft can fail on anyone else's account.  Under
  * the MCAS engine it was an arbitration with nothing left to arbitrate, and
  * dropping it changes no commit's outcome.  A validate that must catch THIS
@@ -7946,7 +7951,7 @@ bool ft_flip_txn_excludes_all(const struct ft_flip_txn *t,
 		return false;
 	if (ft == t->ft ? t->trie_wide_sw : ft_txn_content_sw_ok(ft))
 		return true;
-	return ft_wlock_held == ft;
+	return ft_bulk_window_owner(ft);
 }
 
 /*
@@ -10470,7 +10475,7 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 	 */
 	if (t->dbg_arm_per_op && t->nr_locks &&
 			!ft_flip_txn_owns(t, owner) &&
-			!(t->ft && ft_wlock_held == t->ft) &&
+			!(t->ft && ft_bulk_window_owner(t->ft)) &&
 			!ft_owner_ctx_holds(dbg_ctx, owner) &&
 			!ft_owner_retire_witnessed(dbg_ctx, owner, slot,
 				new_ptr))
@@ -10535,7 +10540,7 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 		 */
 		if (FT_BODY_OWNED_STRICT && !held_sw && t->sw_body &&
 				t->ft && t->ft->lock_fine && !t->ft->exclusive &&
-				ft_wlock_held != t->ft &&
+				!ft_bulk_window_owner(t->ft) &&
 				(FT_BODY_UNOWNED_PLANT ||
 				 !ft_flip_txn_owns(t, owner))) {
 			fprintf(stderr, "FT BODY UNOWNED: slot %p owner %p "

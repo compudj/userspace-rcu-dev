@@ -4844,7 +4844,7 @@ int ft_detach_node(struct cds_ft *ft,
 			 */
 			urcu_assert_debug(free_detached_subtree ||
 					ft_txn_content_sw_ok(ft) ||
-					ft_wlock_held == ft);
+					ft_bulk_window_owner(ft));
 			/*
 			 * As in the replace-ptr free-walk below.  A
 			 * skip-compressed external leaf at the chain end keeps

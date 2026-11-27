@@ -3974,11 +3974,17 @@ bool ft_pub_slot_excluded(const struct cds_ft *ft,
 	 * ⇒ THIS CLAUSE SILENTLY BECOMES UNSOUND if that
 	 * update_synchronize_rcu() is ever removed, made conditional, or moved
 	 * after the first mutation.  An SW park would then sit beside a
-	 * concurrent point op's MW CAS, with no assert to catch it.  The
+	 * concurrent point op's park, with no assert to catch it.  The
 	 * dependency is one-way and cross-file.  So it is written here, not
 	 * left to be re-derived.
+	 *
+	 * ☠ AND IT HOLDS FOR THE BULK OP ONLY.  A point op that samples the
+	 * gate raised takes the writer lock at once, during that grace period
+	 * or as the gate drops.  Pre-flip point ops still run beside it.  So
+	 * ask whether this thread is the bulk op (ft_bulk_window_owner), not
+	 * whether it holds the lock.
 	 */
-	if (ft_wlock_held == (struct cds_ft *) ft) {
+	if (ft_bulk_window_owner(ft)) {
 #ifdef FT_DEBUG_DUAL_SITE
 		uatomic_inc(&ft_pub_excl_wlock);
 #endif

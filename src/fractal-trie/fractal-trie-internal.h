@@ -3522,6 +3522,29 @@ static __thread struct cds_ft *ft_wlock_held;
 static __thread unsigned long ft_wlock_depth;
 
 /*
+ * Is this thread the BULK op of @ft's current bulk window?
+ *
+ * Holding @ft's FT-wide writer lock does not answer that on a FINE trie.  Two
+ * kinds of thread hold it there:
+ *   - the bulk op.  It raised the gate, waited the gate's grace period, took
+ *     @bulk_lock and only then the writer lock (ft_bulk_gate_enter).  Every
+ *     point op that sampled the gate clear has drained by then, and every
+ *     later one queues on the writer lock.  So it excludes every writer;
+ *   - a point op that sampled the gate raised (ft_writer_lock_scope_enter,
+ *     G5.25).  It takes the writer lock at once.  The gate's grace period may
+ *     still be running, or the gate may be about to drop: the bulk op
+ *     releases the writer lock before it clears @bulk_state.  Point ops that
+ *     sampled the gate clear still run lock-free beside it.  So it excludes
+ *     nobody but the writers queued on the same lock.
+ * Only the first holds @bulk_lock, so ask for both.
+ */
+static inline
+bool ft_bulk_window_owner(const struct cds_ft *ft)
+{
+	return ft_wlock_held == ft && ft_bulk_lock_held == ft;
+}
+
+/*
  * RED CONTROL for the rekey's single-recompaction fold.  This is a
  * deliberately BROKEN build, never shipped and never a default.  It stops
  * ft_rekey_graft_simple_attempt from arming @pending_del_slot.  A
