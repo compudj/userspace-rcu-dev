@@ -1031,64 +1031,24 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
  * never needs the standalone fallback.
  */
 /*
- * Freeze one orphan from the acquire that protects it.  Lift the lock off the
- * ancestor that survives the retire (a no-op where the orphan carries its
- * own).  Then tombstone the orphan against its own clean word.  A member that
- * deduped onto a word an earlier orphan took owes no release: one word, one
- * terminal.
+ * Freeze one orphan from the acquire that protects it: tombstone the orphan
+ * against its own clean word.  A member that deduped onto a word an earlier
+ * orphan took owes no release: one word, one terminal.
  *
- * A surviving anchor is handed to @txn outright, with its release record and
- * its registry entry.  The caller's sweep then stops owning it (struct
- * ft_held_anchor's @txn_owned).  The two owners cannot be reconciled after
- * the fact:
- *  - the release leaves that word clean and live;
- *  - a peer takes it immediately (under a coarse spacing every op wants the
- *    same ancestor);
- *  - a later "release it if it is still locked" then strips the peer's mark.
- *
- * Where the anchor is the retired node, the fused tombstone is its terminal
- * and the word is unlockable afterwards.  So that mark stays with the caller
- * and costs no registry slot.  This keeps a FT_MAX_DEPTH orphan chain inside
- * FT_FLIP_TXN_MAX_LOCKS, and the per-node granularity byte-identical.
- *
- * @h_dies_first: @h is in a frame that returns before @txn's terminal runs.
- * That frame is ft_detach_node's @orphan_held[] under a deferred commit
- * (@record_only: the rekey commits @shared_txn after the detach has returned).
- * The hand-off then links no silencer (ft_flip_txn_lock_own_frame).  Measured
- * with -DFT_DEBUG_STACK_SILENCER: the terminal otherwise wrote through a
- * pointer into the dead frame, once per ft_unit run at exponential spacing.
+ * The orphan carries its own lock, so the fused tombstone is its terminal and
+ * the word is unlockable afterwards.  So the mark stays with the caller and
+ * costs no registry slot.  This keeps a FT_MAX_DEPTH orphan chain inside
+ * FT_FLIP_TXN_MAX_LOCKS.
  */
 static inline
 void ft_detach_freeze_one(struct ft_flip_txn *txn,
 		const struct ft_lock_ctx *ctx,
-		struct ft_held_anchor *h, struct cds_ft_metadata *m,
-		bool h_dies_first)
+		struct ft_held_anchor *h, struct cds_ft_metadata *m)
 {
-#ifdef FT_DEBUG_FREEZE_SILENCER_ON_STACK
-	h_dies_first = false;	/* red control: link it anyway */
-#endif
 	if (!h->shared) {
-		unsigned int slot = 0;
-		bool owned = false;
-		bool retires;
-
-		/* Register BEFORE recording: the record asks who owns the word. */
-		if (h->lock != m) {
-			slot = ft_flip_txn_lock_own_frame(txn, h, h_dies_first);
-			owned = true;
-		}
+		(void) ft_flip_txn_record_anchor_release(txn, h, m);
 		/*
-		 * Only the record's own early-out knows whether this word ends
-		 * released or retired.  The terminal scrub needs that answer.
-		 * It cannot re-derive it from the word afterwards without
-		 * racing a peer's retire.
-		 */
-		retires = ft_flip_txn_record_anchor_release(txn, h, m);
-		if (owned && retires)
-			txn->locks[slot].tombstone_terminal = true;
-		/*
-		 * ...and where the anchor is the orphan, say that this txn
-		 * holds it.
+		 * ...and say that this txn holds the orphan.
 		 *
 		 * That mark stays with the caller (no registry slot, see
 		 * above).  So the retire's record-time ownership question
@@ -1110,8 +1070,7 @@ void ft_detach_freeze_one(struct ft_flip_txn *txn,
 		 * from the moment it lands.  A full @covered drops the entry
 		 * and the record stays MW.
 		 */
-		if (h->lock == m)
-			ft_flip_txn_cover_member(txn, m);
+		ft_flip_txn_cover_member(txn, m);
 	}
 	ft_flip_txn_record_retire_anchored(txn, ctx, h, m);
 }
@@ -1122,8 +1081,7 @@ void ft_detach_freeze_orphans(struct cds_ft *ft, struct ft_flip_txn *txn,
 		struct cds_ft_inode_flag **orphans, int nr_orphans,
 		struct cds_ft_inode_flag *trailing_skip_cn_flag,
 		struct ft_held_anchor *held,
-		struct ft_held_anchor *trailing_held,
-		bool held_dies_first)
+		struct ft_held_anchor *trailing_held)
 {
 	int i;
 
@@ -1144,8 +1102,7 @@ void ft_detach_freeze_orphans(struct cds_ft *ft, struct ft_flip_txn *txn,
 			ft_meta_nr_child_load(m) <= 1);
 
 		if (held)
-			ft_detach_freeze_one(txn, ctx, &held[i], m,
-				held_dies_first);
+			ft_detach_freeze_one(txn, ctx, &held[i], m);
 		else if (txn)
 			ft_flip_txn_record_tombstone(txn, m);
 		else
@@ -1157,8 +1114,7 @@ void ft_detach_freeze_orphans(struct cds_ft *ft, struct ft_flip_txn *txn,
 				trailing_skip_cn_flag));
 
 		if (held)
-			ft_detach_freeze_one(txn, ctx, trailing_held, m,
-				held_dies_first);
+			ft_detach_freeze_one(txn, ctx, trailing_held, m);
 		else if (txn)
 			ft_flip_txn_record_tombstone(txn, m);
 		else
@@ -2814,8 +2770,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * returns before this txn's terminal.
 		 */
 		ft_detach_freeze_orphans(ft, txn, ctx, orphans, nr_orphans,
-			trailing_orphan, orphan_held, trailing_orphan_held,
-			record_only);
+			trailing_orphan, orphan_held, trailing_orphan_held);
 		/*
 		 * PHASE B, STEP B3 -- THE ARM.  ft_detach_freeze_orphans above
 		 * holds this op's LAST ft_flip_txn_lock_register.  That
@@ -4812,7 +4767,7 @@ int ft_detach_node(struct cds_ft *ft,
 						: ft_node_ptr(to_free[fi]));
 				if (ft->lock_fine)
 					ft_detach_freeze_one(orphan_txn, &lctx,
-						&orphan_held[fi], m, fold_replace);
+						&orphan_held[fi], m);
 				else
 					ft_flip_txn_record_tombstone(orphan_txn, m);
 			}
@@ -4821,7 +4776,7 @@ int ft_detach_node(struct cds_ft *ft,
 					(struct cds_ft_inode *) trailing_skip_cn);
 				if (ft->lock_fine)
 					ft_detach_freeze_one(orphan_txn, &lctx,
-						orphan_trailing_held, m, fold_replace);
+						orphan_trailing_held, m);
 				else
 					ft_flip_txn_record_tombstone(orphan_txn, m);
 			}
@@ -6302,9 +6257,7 @@ int ft_detach_node(struct cds_ft *ft,
 					&lctx,
 					to_free, nr_to_free, trailing_skip_cn_flag,
 					ft->lock_fine ? orphan_held : NULL,
-					orphan_trailing_held,
-					/* @commit_txn IS @shared_txn then */
-					record_only);
+					orphan_trailing_held);
 			/*
 			 * @retire_glue is a caller-supplied external retire
 			 * set: the merge src-side glue's overlap-spine

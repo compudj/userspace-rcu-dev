@@ -286,10 +286,10 @@ void ft_descent_rename(struct ft_descent *d, const struct cds_ft_inode *old,
 }
 
 /*
- * A HELD lock-set member, once coarsening has split a node's two words apart.
+ * A HELD lock-set member.
  *
- * @lock is the word the acquire actually CAS'd: the member's ANCHOR.
- * @lock_snap is its clean snapshot.  EVERY lock-lifecycle operation names
+ * @lock is the word the acquire actually CAS'd.  @lock_snap is its clean
+ * snapshot.  EVERY lock-lifecycle operation names
  * that pair:
  *  - ft_meta_lock_release;
  *  - ft_flip_txn_lock_register;
@@ -298,14 +298,10 @@ void ft_descent_rename(struct ft_descent *d, const struct cds_ft_inode *old,
  * one it did.
  *
  * @node_snap is the clean word of the PROTECTED node itself.  A RETIRE
- * tombstones that word.  It is sampled before the acquire and ratified by the
- * acquire (ft_held_anchor_sample_node / ft_held_anchor_guard_node).  The
- * reason: the anchor excludes the node's mutators only from the linearization
- * point on.
- *
- * With per-node granularity, @lock is the node's own metadata and the two
- * snapshots are equal.  The two terminals then fuse into the single
- * {LOCK|s -> TOMBSTONE|s} transition.
+ * tombstones that word.  Per-node locking takes the node's own word, so
+ * @lock is the node's own metadata and the two snapshots are equal.  The
+ * two terminals then fuse into the single {LOCK|s -> TOMBSTONE|s}
+ * transition.
  */
 struct ft_held_anchor {
 	struct cds_ft_metadata *lock;
@@ -365,26 +361,6 @@ struct ft_held_anchor {
 	bool txn_owned;
 };
 
-/*
- * Sample @node's own word for a member whose lock is going to @anchor, a
- * DIFFERENT word.  Return -EAGAIN if the word is dirty
- * (PROXY | TOMBSTONE | LOCK).  ft_dlm_lock gives the same refusal for the
- * word it locks.  Per-node granularity gets that check for free, because the
- * two words are one.  Coarsening must not lose it.  The retire tombstones
- * @node against this snapshot, so a retire from a dirty value could only
- * ever abort.
- *
- * Call BEFORE the acquire.  Validate the result into the acquire's own commit
- * (ft_held_anchor_guard_node).  The anchor excludes every mutator of @node
- * only from the linearization point on.  So the window between this sample
- * and the commit needs the engine's read-set arbitration.  The plan's racy
- * parent resolution needs it in exactly the same way.
- *
- * ★ THE OP'S OWN MARK IS NOT A PEER'S -- see ft_member_node_snap.  A raw sample
- * cannot tell them apart.  No RETRY can clear a refusal of one's own mark.
- * Measured: 200M descents and 9M -EAGAIN from ONE detach site.  The coarse
- * spacing there had anchored an earlier member on this very node.
- */
 #ifdef FT_DEBUG_STRUCT_ANCHOR
 /*
  * RED CONTROL for the dead-member / dead-owner probes.  This is NOT a shipping
@@ -402,26 +378,12 @@ void ft_sa_red_dead_init(void)
 # define FT_SA_DEAD_REFUSE	FT_STATE_TOMBSTONE
 #endif
 
-static inline
-int ft_held_anchor_sample_node(const struct cds_ft_metadata *node,
-		uintptr_t *node_snap)
-{
-	uintptr_t s = ft_meta_state_load(node);
-
-	if (caa_unlikely(s & (FT_STATE_PROXY | FT_SA_DEAD_REFUSE |
-			FT_STATE_LOCK)))
-		return -EAGAIN;
-	*node_snap = s;
-	return 0;
-}
-
 /*
  * Record that this op holds @node's lock-set member.
  *  - @lock is the word the acquire CAS'd.
  *  - @lock_snap is the clean value the acquire captured there.
- *  - @node_snap is the value ft_held_anchor_sample_node ratified for @node
- *    itself.  It is ignored when the two words coincide: the node snapshot
- *    then equals @lock_snap.
+ *  - @node_snap is the clean value of @node itself.  Per-node locking takes
+ *    @node's own word, so it equals @lock_snap.
  */
 static inline
 void ft_held_anchor_set(struct ft_held_anchor *h, struct cds_ft_metadata *lock,
@@ -8065,40 +8027,6 @@ bool ft_owner_retire_witnessed(const struct ft_lock_ctx *ctx,
 }
 
 /*
- * The CLEAN word of a lock-set member whose ANCHOR is a DIFFERENT word.
- *
- * ft_held_anchor_sample_node reads the word and refuses it when dirty.  That is
- * right for a PEER's mark and wrong for the op's OWN.  Coarsening routinely
- * anchors an earlier member ON this very node, so the LOCK a raw sample sees is
- * one this op set.  No retry can clear that refusal: the op re-descends and
- * re-derives the identical plan.  So the held set answers first, with the clean
- * value that acquire captured.
- *
- * @held_out says which arm answered.  A member whose node the op holds retires
- * it in the FUSED shape and needs no acquire-time guard.  That flag carries
- * both facts.
- *
- * A word may be held but NOT ratified: the CALLER took it, so this op never
- * sampled it.  It falls through to the raw sample, which refuses exactly as
- * before.  No snapshot exists to hand out.  Inventing one would retire against
- * a value nothing vouched for.
- */
-static inline
-int ft_member_node_snap(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *node, uintptr_t *node_snap,
-		bool *held_out)
-{
-	bool ratified;
-
-	if (ft_lock_ctx_holds(ctx, node, node_snap, &ratified) && ratified) {
-		*held_out = true;
-		return 0;
-	}
-	*held_out = false;
-	return ft_held_anchor_sample_node(node, node_snap);
-}
-
-/*
  * Build an op's lock context from its descent and its commit txn.  Every op
  * has that shape.  An op that also keeps marks outside the registry fills
  * @held.extra itself afterwards.
@@ -8802,13 +8730,11 @@ static void ft_sa_hoist_exit_count(int hoist, int ex)
 static unsigned long ft_sa_tdead_reports, ft_sa_tdead_asked;
 /*
  * Acquire members whose node reads (logically) TOMBSTONE once the acquire
- * returned 0.  The four counters, in index order:
+ * returned 0.  The two counters, in index order:
  * - taken;
- * - shared-uncoarsened;
- * - shared-coarsened;
- * - coarsened-taken.
+ * - shared.
  */
-static unsigned long ft_sa_member_dead[4];
+static unsigned long ft_sa_member_dead[2];
 
 static __attribute__((destructor))
 void ft_sa_hoist_report(void)
@@ -8816,10 +8742,8 @@ void ft_sa_hoist_report(void)
 	int h;
 
 	fprintf(stderr, "FT_SA_MEMBER_DEAD taken=%lu shared=%lu "
-		"shared_coarsened=%lu coarsened_taken=%lu | owner words asked "
-		"at a landed commit=%lu%s\n",
+		"| owner words asked at a landed commit=%lu%s\n",
 		ft_sa_member_dead[0], ft_sa_member_dead[1],
-		ft_sa_member_dead[2], ft_sa_member_dead[3],
 		ft_sa_tdead_asked, ft_sa_red_dead ? " [RED]" : "");
 
 	for (h = 0; h < FT_SA_HOISTS; h++) {
@@ -11769,14 +11693,13 @@ bool ft_lock_set_order_by_anchor(const struct ft_dlm_member *set, int nr,
  * ☞ THE ACQUIRE'S READ SET, CARRIED OUTSIDE THE ENGINE.
  *
  * The takes became plain CASes above.  But the acquire also carries GUARDS:
- * pure read-set validations (ft_dlm_guard_parent, ft_held_anchor_guard_node)
- * with no writes.  The guards were the only remaining reason to build,
- * commit and RCU-free a transaction per acquisition.  The transition was
- * half done: the lock take had left the engine, its validation had not.  So
- * every SUCCESSFUL acquire still owed a descriptor a grace period.  MEASURED
- * before this change, on one leg of the per-node contention reproducer:
- * 522,323 descriptors retired by acquires that COMMITTED, against 12 that
- * aborted.
+ * pure read-set validations (ft_dlm_guard_parent) with no writes.  The guards
+ * were the only remaining reason to build, commit and RCU-free a transaction
+ * per acquisition.  The transition was half done: the lock take had left the
+ * engine, its validation had not.  So every SUCCESSFUL acquire still owed a
+ * descriptor a grace period.  MEASURED before this change, on one leg of the
+ * per-node contention reproducer: 522,323 descriptors retired by acquires that
+ * COMMITTED, against 12 that aborted.
  *
  * ☞ WHY A PLAIN LOAD AFTER THE TAKES IS AT LEAST AS STRONG.  The engine
  * checked the guard AT THE COMMIT, which is the linearization point of the
@@ -12695,7 +12618,7 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 		struct cds_ft_metadata *node, *lock;
 		uintptr_t node_snap = 0, lock_snap, held_snap = 0;
 		i = lock_order[ii];
-		bool coarsened, deduped = false, held_ratified = true;
+		bool deduped = false, held_ratified = true;
 		bool node_held = false;
 
 		if (!set[i].nf && !set[i].lock_only)
@@ -12774,37 +12697,9 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 		 * is gone: such a set now aborts above.
 		 */
 		lock = lock_anchor[i];
-		coarsened = lock != node;
-		/*
-		 * A coarsened member's OWN word is not the one being CAS'd, so
-		 * the acquire does not ratify it.  Sample it and validate the
-		 * value into THIS commit.  The anchor excludes @nf's mutators
-		 * only from the linearization point on.  And the caller retires
-		 * @nf against this snapshot.  A dirty word is the same -EAGAIN
-		 * the per-node acquire gives for free.
-		 */
-		if (coarsened) {
-			if (ft_member_node_snap(ctx, node, &node_snap,
-					&node_held))
-				do { FT_DBG_ACQ_SITE(); goto eagain; } while (0);
-			/*
-			 * A word this op already HOLDS needs no such guard.
-			 * The mark is the exclusion the guard approximates,
-			 * and it is already in force.  Validating the CLEAN
-			 * value against a word carrying the op's own LOCK
-			 * aborts every attempt.
-			 */
-			if (!node_held)
-				ft_acq_guard_add(guards, &nr_guards,
-					(void **) &node->state,
-					(void *) node_snap,
-					FT_STATE_PROXY);
-		}
 		/*
 		 * The guard is a read-set validation of the MEMBER's own
-		 * back-edge.  So it names the node even where the lock went to
-		 * an ancestor.  Anchoring moves the exclusion, not the edge
-		 * being validated.  The guard rides the commit for EVERY
+		 * back-edge.  The guard rides the commit for EVERY
 		 * member, deduped or not.  Dedupe merges LOCKS, never guards
 		 * (§7.3).
 		 */
@@ -12968,11 +12863,9 @@ take:
 			do { FT_DBG_ACQ_SITE(); goto eagain; } while (0);
 		}
 		if (deduped) {
-			if (!coarsened) {
-				assert(held_ratified);	/* see ft_acquire_member */
-				node_snap = held_snap;
-				node_held = true;
-			}
+			assert(held_ratified);	/* see ft_acquire_member */
+			node_snap = held_snap;
+			node_held = true;
 			set[i].held.lock = lock;
 			set[i].held.member = node;
 			set[i].held.lock_snap = 0;
@@ -13081,7 +12974,6 @@ e2_closing:
 #ifdef FT_DEBUG_STRUCT_ANCHOR
 	/* Does any member the acquire just answered for read DEAD? */
 	for (i = 0; i < nr; i++) {
-		bool co;
 		int arm;
 
 		if (!set[i].nf)
@@ -13090,8 +12982,7 @@ e2_closing:
 				(void *) ft_meta_state_load(set[i].node),
 				FT_STATE_PROXY) & FT_STATE_TOMBSTONE))
 			continue;
-		co = set[i].held.lock != set[i].node;
-		arm = set[i].held.shared ? (co ? 2 : 1) : (co ? 3 : 0);
+		arm = set[i].held.shared ? 1 : 0;
 		if (uatomic_add_return(&ft_sa_member_dead[arm], 1) <= 4)
 			fprintf(stderr, "FT SA DEAD MEMBER at %s:%d arm=%d "
 				"node %p lock %p node_held=%d\n",
@@ -16833,9 +16724,7 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 			 * Per-node granularity cannot reach this case.  The
 			 * holder is @parent_nf's own metadata and its
 			 * release is already recorded, so the RYW value
-			 * really is clean.  Coarsening splits the two
-			 * apart.  The guard would then validate against the
-			 * op's own mark.
+			 * really is clean.
 			 *
 			 * The mark is the stronger statement anyway.  It is
 			 * the exclusion the guard approximates, and it is
@@ -16853,10 +16742,6 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 					fflush(stderr);
 					abort();
 				}
-				if (held.lock != ft_flag_to_metadata(ft, parent_nf)
-						&& !held.node_held)
-					ft_flip_txn_guard_parent_ctx(ft, t,
-						parent_nf, ctx);
 				if (exit_ret)
 					*exit_ret = FT_LOG_EXIT_SHARED;
 				return;
@@ -24686,55 +24571,21 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		}
 		g->deferred[i].lock_word = h.lock;
 		/*
-		 * ☠ @held_lock names the CHILD'S OWN word, never the anchor.
-		 * Coarsening is what splits them.  @held_lock picks the
+		 * @held_lock names the CHILD'S OWN word.  It picks the
 		 * re-parent's state-edge KIND.  The SW park is a plain store
 		 * that validates nothing.  It is legitimate only because the
 		 * op holds the very word it parks.
 		 *
-		 * Take an ANCESTOR's word instead, and the child's own word
-		 * is unheld.  A peer's ft_meta_nr_child_inc from an insert
-		 * BELOW it then sees a CLEAN word.  It does not honour
-		 * FT_STATE_INPLACE_WAIT_MASK, and the park CLOBBERS its
-		 * count.  That is the exact clobber this acquire exists to
-		 * prevent.
-		 *
-		 * So a coarsened member gets @held_lock false, which means
-		 * "no state edge".  Its exclusion is the bulk window.  Under
-		 * the MCAS engine, it kept the MW guard instead.  Its
-		 * expected-old was the clean live_state the child really
-		 * carried, and the same peer then ABORTED this commit.
-		 * Per-node makes anchor and node one word and the SW park
-		 * returns, byte-identical.
+		 * The child's own guard edge RELEASES this mark at the flip
+		 * (live_state masks LOCK out).  So the terminal is on this txn
+		 * either way.  REGISTER IT ANYWAY.  The re-parent record that
+		 * ft_glue_apply_deferred plants names @cm as its owner.  A
+		 * record-time owner check reads locks[] and nothing else.  The
+		 * txn then releases it on either outcome, through
+		 * ft_flip_txn_lock_release_all.
 		 */
-		g->deferred[i].held_lock = h.lock == cm || h.node_held;
-		if (h.lock == cm) {
-			/*
-			 * The child's own guard edge RELEASES this mark at
-			 * the flip (live_state masks LOCK out).  So the
-			 * terminal is on this txn either way.  REGISTER IT
-			 * ANYWAY.  The re-parent record that
-			 * ft_glue_apply_deferred plants names @cm as its
-			 * owner.  A record-time owner check reads locks[]
-			 * and nothing else.  The txn then releases it on
-			 * either outcome, through
-			 * ft_flip_txn_lock_release_all.
-			 */
-			ft_flip_txn_lock_register(g->txn, h.lock, h.lock_snap);
-			continue;
-		}
-		/*
-		 * A coarsened mark has no such edge: the guard lands on the
-		 * CHILD and the LOCK sits on its ANCESTOR.  So record the
-		 * anchor's own {LOCK|s -> s} release and hand it to the txn,
-		 * exactly as the publish parent's held fence is handed over.
-		 * The registry then releases it on either outcome.
-		 *
-		 * Per-node locking never takes this branch: a member's lock
-		 * is its own word (@h.lock == @cm above).
-		 */
+		g->deferred[i].held_lock = true;
 		ft_flip_txn_lock_register(g->txn, h.lock, h.lock_snap);
-		ft_flip_txn_record_release_lock(g->txn, h.lock, h.lock_snap);
 	}
 	return 0;
 }
