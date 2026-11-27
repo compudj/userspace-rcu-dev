@@ -1449,7 +1449,6 @@ int ft_insert_park_external_nodes(struct cds_ft *ft,
 	ft_lock_ctx_init(&lctx, d, ic->txn, ic->op);
 	ft_flip_txn_lock_or_guard_parent(ft, ic->txn, &lctx, d->nf,
 		FT_DEPTH_FROM_DESCENT);
-#ifndef FT_DEBUG_PARK_MISS_CARRIES_ON
 	/*
 	 * A MISSED TAKE ENDS THE ATTEMPT HERE, through the plan check's exit
 	 * below: the caller destroys the txn and restarts.  The code used to
@@ -1460,11 +1459,8 @@ int ft_insert_park_external_nodes(struct cds_ft *ft,
 	 */
 	if (ic->txn && caa_unlikely(ic->txn->acquire_miss))
 		return ic->txn->acquire_enomem ? -ENOMEM : -EAGAIN;
-#endif
-#ifndef FT_DEBUG_PARK_NO_PLAN_CHECK
 	if (ft_dereference_external(metadata->external_nodes) != plan_old)
 		return -EAGAIN;
-#endif
 	ft_flip_txn_record_reserved(ic->txn, /*owner=*/ metadata,
 		(void **) &metadata->external_nodes,
 		(void *) plan_old, (void *) node);

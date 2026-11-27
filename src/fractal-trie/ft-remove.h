@@ -334,7 +334,6 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * without moving cn's state.  So re-read cn->child
 			 * here, under the lock.
 			 */
-#ifndef FT_DEBUG_NO_CN_CHILD_RECHECK
 			if (!record_only &&
 					ft_resolve_flip_proxy(rcu_dereference(
 						cn->child)) != elevated_old_child) {
@@ -342,7 +341,6 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 				ft_flip_txn_destroy(txn);
 				return -EAGAIN;
 			}
-#endif
 		}
 		/* After the acquire: see the function header. */
 		if (freeze_leaf) {
@@ -820,7 +818,6 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * src_cn for an empty fresh node is only right while
 			 * its child is still the one the climb condemned.
 			 */
-#ifndef FT_DEBUG_NO_CN_CHILD_RECHECK
 			if (!record_only &&
 					ft_resolve_flip_proxy(rcu_dereference(
 						src_cn->child)) != elevated_old_child) {
@@ -829,7 +826,6 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 				ft_flip_txn_destroy(txn);
 				return -EAGAIN;
 			}
-#endif
 		}
 		/*
 		 * After the acquire: the leaf sits straight under @src_cn, which
@@ -4457,13 +4453,11 @@ int ft_detach_node(struct cds_ft *ft,
 	 * resolving one).  SKIP before EXTERNAL: a SKIP_X word carries its
 	 * child's tag.
 	 */
-#ifndef FT_DEBUG_NO_HOLDER_IDENTITY
 	if (caa_unlikely((!ft_node_skip_compressed(iter_node_flag) &&
 				ft_node_external(iter_node_flag)) ||
 			ft_flag_to_metadata(ft, iter_node_flag) !=
 				metadata_stack[nr_branch - 1]))
 		return -EAGAIN;	/* boundary republished: re-descend */
-#endif
 	/*
 	 * PLAN EXPECTED-OLD, enforced (see @plan_old_child).  Everything below
 	 * names the subtree the climb condemned:
@@ -4774,10 +4768,8 @@ int ft_detach_node(struct cds_ft *ft,
 				if ((!phase2_first && (nr_child > 1 || ext_nodes)) ||
 				    (phase2_first && ext_nodes &&
 					    ext_nodes != topmost_external_nodes)
-#ifndef FT_DEBUG_NO_DEPARTED_HEAD
 				    || (ometa == topmost_src_meta &&
 					    ext_nodes != topmost_external_nodes)
-#endif
 #ifndef FT_DEBUG_NO_FIRST_ORPHAN_COUNT
 				    /*
 				     * ☠ THE FIRST ORPHAN IS THE TARGET ONLY WHEN
@@ -5411,7 +5403,6 @@ int ft_detach_node(struct cds_ft *ft,
 						(nr_to_free != 0 ||
 						 ometa->external_nodes !=
 							topmost_external_nodes))
-#ifndef FT_DEBUG_NO_DEPARTED_HEAD
 				    /*
 				     * ...and a head that DEPARTED from the
 				     * link the climb lifted it off.  This is
@@ -5423,7 +5414,6 @@ int ft_detach_node(struct cds_ft *ft,
 				    || (ometa == topmost_src_meta &&
 					ometa->external_nodes !=
 						topmost_external_nodes)
-#endif
 				    ) {
 					ret = -EAGAIN;
 					goto end;
@@ -5597,10 +5587,8 @@ int ft_detach_node(struct cds_ft *ft,
 					     (nr_child > 1 || ext_nodes)) ||
 					    (phase2_first && ext_nodes &&
 						ext_nodes != topmost_external_nodes)
-#ifndef FT_DEBUG_NO_DEPARTED_HEAD
 					    || (ometa == topmost_src_meta &&
 						ext_nodes != topmost_external_nodes)
-#endif
 					    ) {
 						if (ft->lock_fine && !owalk.shared)
 							ft_meta_lock_release(
@@ -6822,12 +6810,10 @@ int ft_detach_node(struct cds_ft *ft,
 					 * arms do the same (dbc41961,
 					 * da4ac288).
 					 */
-#ifndef FT_DEBUG_DETACH_MISS_CARRIES_ON
 					if (caa_unlikely(commit_txn->acquire_miss)) {
 						ret = -EAGAIN;
 						goto end;
 					}
-#endif
 				}
 				/*
 				 * PHASE B, STEP B2 -- THE ARM.  The
@@ -8763,7 +8749,6 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 				 * inv_prefix_dup_promote_vs_extension, 16 of
 				 * 16 runs.  Re-read the slot here.
 				 */
-#ifndef FT_DEBUG_NO_HEAD_SLOT_RECHECK
 				if (head_slot && kind != FT_UNCHAIN_INTERIOR &&
 				    (struct cds_ft_node *) ft_node_ptr(
 					ft_resolve_flip_proxy(
@@ -8773,7 +8758,6 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 						ft_meta_lock_release(h.lock);
 					return -EAGAIN;
 				}
-#endif
 			}
 		}
 	}
