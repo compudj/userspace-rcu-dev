@@ -8584,9 +8584,9 @@ detach_bail:
 			 *  - a coarse or exclusive trie;
 			 *  - a bulk window holding the fine trie's FT-wide
 			 *    writer lock.
-			 * The peer-possible arm below is unreachable.  If it
-			 * ran, it would park blind or abort.  It would not
-			 * catch a peer.
+			 * A rekey that does not exclude every writer stops
+			 * below: a validate would park blind and catch no
+			 * peer.
 			 *
 			 * Under the MCAS engine, "nothing changed" was
 			 * ASSERTED at the decide.  A peer could splice a key
@@ -8605,19 +8605,12 @@ detach_bail:
 			 * were the whole bulk-window residue, CELL ~24k.
 			 */
 			cn = 0;
-			if (!ft_flip_txn_excludes_all(txn, ft))
-			{
-				cedges[0].tag = FT_TXN_TAG;
-				cedges[0].slot = (struct ft_ord_cell **)
-					&rfc->lnode.prev;
-				cedges[0].old_target = src_pred;
-				cedges[0].new_target = src_pred;
-				cedges[1].tag = FT_TXN_TAG;
-				cedges[1].slot = (struct ft_ord_cell **)
-					&rlc->lnode.next;
-				cedges[1].old_target = src_succ;
-				cedges[1].new_target = src_succ;
-				cn = 2;
+			if (caa_unlikely(!ft_flip_txn_excludes_all(txn, ft))) {
+				fprintf(stderr, "FT REKEY UNEXCLUDED: ft %p -- a "
+					"rekey that does not exclude every "
+					"writer\n", (void *) ft);
+				fflush(stderr);
+				abort();
 			}
 			if (fresh_cell)
 				goto fresh_edges;

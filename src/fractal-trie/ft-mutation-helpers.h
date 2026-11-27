@@ -17948,7 +17948,6 @@ static
  * between the two columns is exactly the work the class conversion owes.
  */
 unsigned long ft_dual_exit[4];
-unsigned long ft_dual_undatable;
 unsigned long ft_reloc_hold_match, ft_reloc_hold_selfc, ft_reloc_hold_miss,
 	ft_reloc_hold_noset, ft_reloc_hold_root;
 static void ft_reloc_hold_report(void) __attribute__((destructor));
@@ -17965,10 +17964,9 @@ static void ft_dual_exit_report(void) __attribute__((destructor));
 static void ft_dual_exit_report(void)
 {
 	fprintf(stderr, "FT DUAL-GP EXIT notfine=%lu REGISTERED=%lu SHARED=%lu "
-		"MISS=%lu UNDATABLE=%lu\n",
+		"MISS=%lu\n",
 		uatomic_read(&ft_dual_exit[0]), uatomic_read(&ft_dual_exit[1]),
-		uatomic_read(&ft_dual_exit[2]), uatomic_read(&ft_dual_exit[3]),
-		uatomic_read(&ft_dual_undatable));
+		uatomic_read(&ft_dual_exit[2]), uatomic_read(&ft_dual_exit[3]));
 }
 unsigned long ft_dual_ask[2];
 static void ft_dual_ask_report(void) __attribute__((destructor));
@@ -17986,11 +17984,9 @@ static void ft_dual_ask_report(void)
  */
 # define FT_DUAL_EXIT_TALLY(ex)	uatomic_inc(&ft_dual_exit[(ex)])
 # define FT_DUAL_ASK_TALLY(h)	uatomic_inc(&ft_dual_ask[(h) ? 1 : 0])
-# define FT_DUAL_UNDATABLE_TALLY()	uatomic_inc(&ft_dual_undatable)
 #else
 # define FT_DUAL_EXIT_TALLY(ex)	do { (void) (ex); } while (0)
 # define FT_DUAL_ASK_TALLY(h)	do { (void) (h); } while (0)
-# define FT_DUAL_UNDATABLE_TALLY()	do { } while (0)
 #endif
 
 /*
@@ -18281,31 +18277,13 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 	 * and MW was always safe (rcu-txn-mcas.h).
 	 */
 	{
-		unsigned int gp_depth, cn_depth;
+		/*
+		 * Per-node locking anchors every member on itself, so GP
+		 * needs no depth.  (A coarser spacing once had to date it,
+		 * and refused when it could not.)
+		 */
+		unsigned int gp_depth = 0;
 
-		if (!ft_lock_ctx_depth_of(ft, ctx, gp_nf, &gp_depth)) {
-			if (!ft_lock_ctx_depth_of(ft, ctx, parent_nf, &cn_depth) ||
-					!ft_lock_ctx_depth_of_parent(ft, ctx,
-						gp_nf, cn_depth, &gp_depth)) {
-				/*
-				 * ☠ This is not the same exit as a coarse
-				 * trie.  Tallying it as one hid this
-				 * population.  A coarse trie owes no
-				 * lock-set member.  This is a fine trie
-				 * whose GP could not be dated.  The op
-				 * plants nothing, takes nothing and does
-				 * not set @acquire_miss.  Count it on its
-				 * own.  The exit is unreachable today:
-				 * per-node locking dates every member.  If
-				 * a coarser spacing returns, the unheld
-				 * dual dooms the attempt in
-				 * ft_flip_txn_record_unheld_edge.  It would
-				 * be a self-refusal, not a benign default.
-				 */
-				FT_DUAL_UNDATABLE_TALLY();
-				return false;	/* undatable: plant NOTHING */
-			}
-		}
 		ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__, ft, txn,
 			ctx, gp_nf, gp_depth, &ex);
 	}
