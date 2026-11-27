@@ -27,6 +27,7 @@ noinst_PROGRAMS = \
 	test_urcu_ft_unit_cxx \
 	test_urcu_ft_memb \
 	test_rcu_txn_sw \
+	test_rcu_txn_domain \
 	test_rcu_mcas \
 	test_rcu_txn \
 	test_rcu_txn_grow \
@@ -77,6 +78,7 @@ TESTS = \
 	test_urcu_ft_unit_cxx \
 	test_urcu_ft_memb \
 	test_rcu_txn_sw \
+	test_rcu_txn_domain \
 	test_rcu_mcas \
 	test_rcu_txn \
 	test_rcu_txn_grow \
@@ -199,6 +201,9 @@ test_rcu_txn_list_compose_LDADD = $(URCU_QSBR_LIB) $(URCU_COMMON_LIB) $(TAP_LIB)
 
 test_rcu_txn_list_replace_SOURCES = test_rcu_txn_list_replace.c
 test_rcu_txn_list_replace_LDADD = $(URCU_QSBR_LIB) $(URCU_COMMON_LIB) $(TAP_LIB)
+
+test_rcu_txn_domain_SOURCES = test_rcu_txn_domain.c
+test_rcu_txn_domain_LDADD = $(URCU_COMMON_LIB) $(TAP_LIB) -lpthread
 
 test_fair_mutex_SOURCES = test_fair_mutex.c
 test_fair_mutex_LDADD = $(URCU_COMMON_LIB) $(TAP_LIB)

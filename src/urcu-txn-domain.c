@@ -1,0 +1,241 @@
+// SPDX-FileCopyrightText: 2022-2026 Mathieu Desnoyers <mathieu.desnoyers@efficios.com>
+//
+// SPDX-License-Identifier: MIT
+
+/*
+ * The RCU domain of the transaction descriptors: grace period and
+ * initialization.  See <urcu/rcu-txn-domain.h>.
+ *
+ * Ported from libside (src/lib/librcu/rcu.c), atomic mode only: the read side
+ * increments its counters with seq_cst atomics, and every barrier of the grace
+ * period below is a seq_cst fence (cmm_smp_mb).  The letters (A) to (H) name
+ * the same barriers as in libside.  (A) and (B) are the seq_cst increments of
+ * urcu_txn_domain_read_begin() and urcu_txn_domain_read_end(); (F) is the
+ * seq_cst "end" increment, ahead of the futex load of the wake-up.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+
+#include <urcu/rcu-txn-domain.h>
+#include "compat-smp.h"
+
+struct urcu_txn_domain urcu_txn_domain;
+
+/* Wait/wakeup scheme with single waiter/many wakers. */
+static
+void wait_gp_prepare(struct urcu_txn_domain *d)
+{
+	uatomic_store(&d->futex, -1, CMM_RELAXED);
+	/*
+	 * This memory barrier (H) pairs with memory barrier (F).  It orders
+	 * the store to the futex before the loads of the readers' counters,
+	 * so those loads do not leak outside of futex state -1.
+	 */
+	cmm_smp_mb();
+}
+
+static
+void wait_gp_end(struct urcu_txn_domain *d)
+{
+	/*
+	 * This memory barrier (G) pairs with memory barrier (F).  It orders
+	 * the loads of the readers' counters before the store to the futex.
+	 */
+	cmm_smp_mb();
+	uatomic_store(&d->futex, 0, CMM_RELAXED);
+}
+
+static
+void wait_gp(struct urcu_txn_domain *d)
+{
+	/*
+	 * This memory barrier (G) pairs with memory barrier (F).  It orders
+	 * the loads of the readers' counters before the load of the futex.
+	 */
+	cmm_smp_mb();
+	while (uatomic_load(&d->futex, CMM_RELAXED) == -1) {
+		if (!futex_async(&d->futex, FUTEX_WAIT, -1, NULL, NULL, 0)) {
+			/* Spurious wake-up, or the state changed: re-check. */
+			continue;
+		}
+		switch (errno) {
+		case EAGAIN:
+			/* Value already changed. */
+			return;
+		case EINTR:
+			/* Retry if interrupted by a signal. */
+			break;
+		default:
+			/* Unexpected error. */
+			abort();
+		}
+	}
+}
+
+/* @active_readers is an input/output parameter. */
+static
+void check_active_readers(struct urcu_txn_domain *d, bool *active_readers)
+{
+	uintptr_t sum[2] = { 0, 0 };	/* begin - end */
+	int i;
+
+	for (i = 0; i < d->nr_cpus; i++) {
+		struct urcu_txn_domain_cpu *c = &d->percpu[i];
+
+		if (active_readers[0])
+			sum[0] -= uatomic_load(&c->count[0].end, CMM_RELAXED);
+		if (active_readers[1])
+			sum[1] -= uatomic_load(&c->count[1].end, CMM_RELAXED);
+	}
+
+	/*
+	 * This memory barrier (C) pairs with either of memory barriers (A)
+	 * or (B) (one is sufficient).
+	 *
+	 * Read the end counts before the begin counts.  So we never see an
+	 * "end" without its "begin": "begin" is always incremented before
+	 * "end", as (A) or (B) guarantee.
+	 */
+	cmm_smp_mb();
+
+	for (i = 0; i < d->nr_cpus; i++) {
+		struct urcu_txn_domain_cpu *c = &d->percpu[i];
+
+		if (active_readers[0])
+			sum[0] += uatomic_load(&c->count[0].begin, CMM_RELAXED);
+		if (active_readers[1])
+			sum[1] += uatomic_load(&c->count[1].begin, CMM_RELAXED);
+	}
+	if (active_readers[0])
+		active_readers[0] = sum[0];
+	if (active_readers[1])
+		active_readers[1] = sum[1];
+}
+
+/*
+ * Wait for the previous period to have no active readers.
+ *
+ * @active_readers is an input/output parameter.
+ */
+static
+void wait_for_prev_period_readers(struct urcu_txn_domain *d,
+		bool *active_readers)
+{
+	unsigned int prev_period = d->period ^ 1;
+
+	/*
+	 * If a prior scan already observed that no readers are present for
+	 * the previous period, there is no need to scan again.
+	 */
+	if (!active_readers[prev_period])
+		return;
+	/*
+	 * Wait for the sums of the CPU begin/end counts to match for the
+	 * previous period.
+	 */
+	for (;;) {
+		wait_gp_prepare(d);
+		check_active_readers(d, active_readers);
+		if (!active_readers[prev_period]) {
+			wait_gp_end(d);
+			break;
+		}
+		wait_gp(d);
+	}
+}
+
+/*
+ * The grace period completes when it observes that there are no active
+ * readers within each of the periods.
+ *
+ * The active_readers state is initially true for each period, until the
+ * grace period observes that no readers are present for that period, at
+ * which point it becomes false.
+ */
+bool urcu_txn_domain_synchronize(void)
+{
+	struct urcu_txn_domain *d = &urcu_txn_domain;
+	bool active_readers[2] = { true, true };
+
+	if (!d->percpu)
+		return false;
+	/*
+	 * This memory barrier (D) pairs with memory barriers (A) and (B) on
+	 * the read side.
+	 *
+	 * It orders prior loads and stores before the loads of the readers'
+	 * "end"/"begin" counts.  So read-side critical sections which exist
+	 * after the grace period completes are ordered after loads and stores
+	 * performed before it.
+	 */
+	cmm_smp_mb();
+
+	/*
+	 * First scan all CPUs, for both periods.  If no readers are
+	 * accounted for, quiescence is observed and the grace period
+	 * completes immediately.
+	 */
+	check_active_readers(d, active_readers);
+	if (!active_readers[0] && !active_readers[1])
+		goto end;
+
+	pthread_mutex_lock(&d->gp_lock);
+
+	wait_for_prev_period_readers(d, active_readers);
+	/*
+	 * If the scan found no readers in the current period either, the
+	 * grace period completes immediately.
+	 */
+	if (!active_readers[d->period])
+		goto unlock;
+
+	/*
+	 * Flip period: 0 -> 1, 1 -> 0.  gp_lock makes this the only writer,
+	 * so a load and a store do what libside's atomic XOR does.
+	 */
+	uatomic_store(&d->period, d->period ^ 1, CMM_RELAXED);
+
+	wait_for_prev_period_readers(d, active_readers);
+unlock:
+	pthread_mutex_unlock(&d->gp_lock);
+end:
+	/*
+	 * This memory barrier (E) pairs with memory barriers (A) and (B) on
+	 * the read side.
+	 *
+	 * It orders the loads of the readers' "end"/"begin" counts before the
+	 * loads and stores that follow.  So read-side critical sections which
+	 * existed before the grace period are ordered before loads and stores
+	 * performed after it.
+	 */
+	cmm_smp_mb();
+	return true;
+}
+
+static __attribute__((constructor))
+void urcu_txn_domain_init(void)
+{
+	struct urcu_txn_domain *d = &urcu_txn_domain;
+	struct urcu_txn_domain_cpu *percpu;
+	int n;
+
+	pthread_mutex_init(&d->gp_lock, NULL);
+	n = get_possible_cpus_array_len();
+	if (n < 1)
+		n = 1;
+	/* Aligned, so that each CPU's counters sit on lines of their own. */
+	if (posix_memalign((void **) &percpu, URCU_TXN_DOMAIN_LINE_SIZE,
+			(size_t) n * sizeof(*percpu)))
+		return;			/* stays disabled */
+	memset(percpu, 0, (size_t) n * sizeof(*percpu));
+	d->nr_cpus = n;
+	d->percpu = percpu;
+}

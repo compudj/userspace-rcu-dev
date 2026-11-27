@@ -32,6 +32,7 @@ nobase_include_HEADERS = \
 	urcu/flavor.h \
 	urcu/rcu-txn-sw.h \
 	urcu/rcu-txn-slab.h \
+	urcu/rcu-txn-domain.h \
 	urcu/rcu-txn-status.h \
 	urcu/rcu-txn.h \
 	urcu/rcu-txn-mcas.h \
