@@ -168,6 +168,9 @@ enum ft_descent_action ft_lookup_compressed(struct cds_ft_inode_flag **node_flag
 	return FT_DESCENT_CONTINUE;
 }
 
+/* The tracking key of a NULL @key of length 0.  Never read. */
+static const uint8_t ft_nil_key[1];
+
 /*
  * do_cds_ft_lookup_inner: descent template.
  *
@@ -203,7 +206,14 @@ enum cds_ft_status do_cds_ft_lookup_inner(struct cds_ft *ft,
 		bool skip_compressed)
 {
 	size_t key_len = ft_key_len(ft, _key_len);
-	const uint8_t *orig_key = key;
+	/*
+	 * Prefix tracking uses a NULL @match_key_pos for "no match" (see
+	 * below).  @key may be NULL when @key_len is 0.  A match at offset 0
+	 * of a NULL key would then read as no match.  So tracking points at
+	 * a static byte instead.  It is never read: @key_len is 0.
+	 */
+	const uint8_t *orig_key =
+		(tracking != FT_PREFIX_TRACK_NONE && !key) ? ft_nil_key : key;
 	const uint8_t *key_end = orig_key + key_len;
 	/*
 	 * Caller-promised input over-read horizon: @_key_readable_pad
@@ -815,6 +825,18 @@ enum cds_ft_status do_cds_ft_lookup(struct cds_ft *ft,
 }
 
 /*
+ * The key-form lookups return this for an invalid @key_len.  The header
+ * says they set *@result_node to NULL on an error, as on a miss.
+ */
+static inline
+enum cds_ft_status ft_lookup_key_len_error(struct cds_ft_node **result_node)
+{
+	if (result_node)
+		*result_node = NULL;
+	return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+}
+
+/*
  * Per-API cluster sub-sections:
  * - each public-API stub lives in .text.hot.cds_ft_<api>.0_dispatch;
  * - its primary inner lives in .text.hot.cds_ft_<api>.1_fast;
@@ -897,7 +919,7 @@ enum cds_ft_status ft_lookup_precise_sc(struct cds_ft *ft,
 	enum cds_ft_status status;
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP_KEY(lookup_key_enter, ft, key, key_len);
 	status = do_cds_ft_lookup_nodc_sc(ft, key, key_len, key_readable_pad,
@@ -915,7 +937,7 @@ enum cds_ft_status ft_lookup_precise_nosc(struct cds_ft *ft,
 	enum cds_ft_status status;
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP_KEY(lookup_key_enter, ft, key, key_len);
 	status = do_cds_ft_lookup_nodc_nosc(ft, key, key_len, key_readable_pad,
@@ -932,7 +954,7 @@ enum cds_ft_status ft_lookup_cand_sc(struct cds_ft *ft,
 {
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	return do_cds_ft_lookup_dc_sc(ft, key, key_len, key_readable_pad,
 			result_node, NULL,
@@ -946,7 +968,7 @@ enum cds_ft_status ft_lookup_cand_nosc(struct cds_ft *ft,
 {
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	return do_cds_ft_lookup_dc_nosc(ft, key, key_len, key_readable_pad,
 			result_node, NULL,
@@ -977,7 +999,7 @@ enum cds_ft_status ft_lookup_key_nonidentity(struct cds_ft *ft,
 					   carry across the remap. */
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
 	FT_TP_KEY(lookup_key_enter, ft, ordinals, key_len);
@@ -999,7 +1021,7 @@ enum cds_ft_status ft_lookup_candidate_key_nonidentity(struct cds_ft *ft,
 	(void) key_readable_pad;
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
 	return do_cds_ft_lookup(ft, ordinals, key_len,

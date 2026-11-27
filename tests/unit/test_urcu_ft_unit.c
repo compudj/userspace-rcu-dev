@@ -79,9 +79,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (427 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (428 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (374 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (375 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -9271,6 +9271,138 @@ out:
 		ret = drain_and_destroy(ft, group);
 	else
 		drain_and_destroy(ft, group);
+	return ret;
+}
+
+/*
+ * What the key-form lookups write to their outputs, against the header.
+ *
+ * - cds_ft_speculative_lookup_key sets *result_node to NULL when the
+ *   candidate lookup finds no candidate.  It left it untouched.
+ * - cds_ft_lookup_candidate_key, cds_ft_eager_lookup_key and
+ *   cds_ft_speculative_lookup_key set *result_node to NULL for a key length
+ *   over the maximum.  They left it untouched.
+ * - cds_ft_lookup_partial_key and cds_ft_lookup_longest_match_key accept a
+ *   NULL key of length 0.  They must give the same result as for a non-NULL
+ *   key of length 0.  The match at offset 0 of a NULL key read as no match:
+ *   match_len SIZE_MAX, or NOT_FOUND for a stored zero-length key.
+ */
+static int lookup_key_outputs_nil(struct cds_ft *ft, const char *state,
+		struct cds_ft_node *nil)
+{
+	static const uint8_t byte = 0;
+	struct cds_ft_node *n_null, *n_ptr;
+	size_t ml_null, ml_ptr;
+	enum cds_ft_status s_null, s_ptr;
+	int ret = 0;
+
+	s_null = cds_ft_lookup_partial_key(ft, NULL, 0, &ml_null, &n_null);
+	s_ptr = cds_ft_lookup_partial_key(ft, &byte, 0, &ml_ptr, &n_ptr);
+	if (s_null != s_ptr || ml_null != ml_ptr || n_null != n_ptr) {
+		fprintf(stderr, "%s: lookup_partial_key at length 0: NULL key "
+			"%s match_len %zu, non-NULL key %s match_len %zu\n", state,
+			cds_ft_status_to_string(s_null), ml_null,
+			cds_ft_status_to_string(s_ptr), ml_ptr);
+		ret = -1;
+	}
+	if (nil && (s_null != CDS_FT_STATUS_OK || ml_null != 0 || n_null != nil)) {
+		fprintf(stderr, "%s: lookup_partial_key(NULL, 0): %s match_len "
+			"%zu, expected the zero-length key\n", state,
+			cds_ft_status_to_string(s_null), ml_null);
+		ret = -1;
+	}
+	s_null = cds_ft_lookup_longest_match_key(ft, NULL, 0, &ml_null, &n_null);
+	s_ptr = cds_ft_lookup_longest_match_key(ft, &byte, 0, &ml_ptr, &n_ptr);
+	if (s_null != s_ptr || ml_null != ml_ptr || n_null != n_ptr) {
+		fprintf(stderr, "%s: lookup_longest_match_key at length 0: NULL "
+			"key %s match_len %zu, non-NULL key %s match_len %zu\n",
+			state, cds_ft_status_to_string(s_null), ml_null,
+			cds_ft_status_to_string(s_ptr), ml_ptr);
+		ret = -1;
+	}
+	if (nil && (s_null != CDS_FT_STATUS_OK || ml_null != 0 || n_null != nil)) {
+		fprintf(stderr, "%s: lookup_longest_match_key(NULL, 0): %s "
+			"match_len %zu, expected the zero-length key\n", state,
+			cds_ft_status_to_string(s_null), ml_null);
+		ret = -1;
+	}
+	return ret;
+}
+
+static int test_lookup_key_outputs(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_varlen_ft(&group);
+	struct ft_test_node *ab = node_alloc(1), *nil = node_alloc(2);
+	struct cds_ft_node *res;
+	uint8_t long_key[257];	/* one over the default maximum, 256 */
+	enum cds_ft_status s;
+	int ret = 0;
+
+	memset(long_key, 'x', sizeof(long_key));
+	rcu_read_lock();
+
+	res = (struct cds_ft_node *) 1;
+	s = cds_ft_speculative_lookup_key(ft, (const uint8_t *) "ab", 2, 0, 0,
+			&res);
+	if (s != CDS_FT_STATUS_NOT_FOUND || res != NULL) {
+		fprintf(stderr, "speculative_lookup_key on an empty trie: %s, "
+			"node %s\n", cds_ft_status_to_string(s),
+			res ? "not NULL" : "NULL");
+		ret = -1;
+	}
+	if (lookup_key_outputs_nil(ft, "empty trie", NULL) < 0)
+		ret = -1;
+
+	if (cds_ft_insert(ft, (const uint8_t *) "ab", 2, &ab->node)
+			!= CDS_FT_STATUS_OK)
+		abort();
+	res = (struct cds_ft_node *) 1;
+	s = cds_ft_speculative_lookup_key(ft, (const uint8_t *) "zz", 2, 0, 0,
+			&res);
+	if (s != CDS_FT_STATUS_NOT_FOUND || res != NULL) {
+		fprintf(stderr, "speculative_lookup_key with no candidate: %s, "
+			"node %s\n", cds_ft_status_to_string(s),
+			res ? "not NULL" : "NULL");
+		ret = -1;
+	}
+	if (lookup_key_outputs_nil(ft, "\"ab\" only", NULL) < 0)
+		ret = -1;
+
+	if (cds_ft_insert(ft, NULL, 0, &nil->node) != CDS_FT_STATUS_OK)
+		abort();
+	if (lookup_key_outputs_nil(ft, "\"ab\" and the zero-length key",
+			&nil->node) < 0)
+		ret = -1;
+
+	res = (struct cds_ft_node *) 1;
+	s = cds_ft_lookup_candidate_key(ft, long_key, sizeof(long_key), 0, &res);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR || res != NULL) {
+		fprintf(stderr, "lookup_candidate_key over the maximum length: "
+			"%s, node %s\n", cds_ft_status_to_string(s),
+			res ? "not NULL" : "NULL");
+		ret = -1;
+	}
+	res = (struct cds_ft_node *) 1;
+	s = cds_ft_eager_lookup_key(ft, long_key, sizeof(long_key), 0, &res);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR || res != NULL) {
+		fprintf(stderr, "eager_lookup_key over the maximum length: %s, "
+			"node %s\n", cds_ft_status_to_string(s),
+			res ? "not NULL" : "NULL");
+		ret = -1;
+	}
+	res = (struct cds_ft_node *) 1;
+	s = cds_ft_speculative_lookup_key(ft, long_key, sizeof(long_key), 0, 0,
+			&res);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR || res != NULL) {
+		fprintf(stderr, "speculative_lookup_key over the maximum length: "
+			"%s, node %s\n", cds_ft_status_to_string(s),
+			res ? "not NULL" : "NULL");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	if (drain_and_destroy(ft, group) < 0)
+		ret = -1;
 	return ret;
 }
 
@@ -43309,6 +43441,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_lookup_longest_match_in_compressed);
 	RUN_TEST(test_lookup_longest_match_root);
 	RUN_TEST(test_lookup_relational);
+	RUN_TEST(test_lookup_key_outputs);
 	RUN_TEST(test_lookup_first_last);
 	RUN_TEST(test_lookup_last_all_ff_key);
 	RUN_TEST(test_iter_set_key_drops_cell_cursor);

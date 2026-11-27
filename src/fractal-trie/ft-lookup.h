@@ -146,7 +146,7 @@ enum cds_ft_status ft_lookup_precise_coherent_sc(struct cds_ft *ft,
 				result_node);
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	return ft_lookup_two_descents(ft, key, key_len, key_readable_pad,
 			result_node, NULL, true);
@@ -162,7 +162,7 @@ enum cds_ft_status ft_lookup_precise_coherent_nosc(struct cds_ft *ft,
 				result_node);
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	return ft_lookup_two_descents(ft, key, key_len, key_readable_pad,
 			result_node, NULL, false);
@@ -186,7 +186,7 @@ enum cds_ft_status ft_lookup_key_coherent_nonidentity(struct cds_ft *ft,
 	(void) key_readable_pad;
 	key_len = ft_key_len(ft, key_len);
 	if (!valid_key_len(ft, key_len))
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
 	return ft_lookup_two_descents(ft, ordinals, key_len,

@@ -877,7 +877,7 @@ enum cds_ft_status cds_ft_lookup_candidate_key(struct cds_ft *ft,
  *              offsetof(user_struct, key_field) -
  *              offsetof(user_struct, ft_node_field).
  * @result_node: Result output. Set to the matched node on OK, NULL on
- *               NOT_FOUND.
+ *               NOT_FOUND or on error.
  *
  * Equivalent to cds_ft_lookup_candidate_key followed by a memcmp of
  * @key against the candidate's stored key bytes (at @key_offset).
@@ -901,8 +901,11 @@ enum cds_ft_status cds_ft_speculative_lookup_key(struct cds_ft *ft,
 
 	status = cds_ft_lookup_candidate_key(ft, key, key_len,
 			key_readable_pad, &found);
-	if (status != CDS_FT_STATUS_OK)
+	if (status != CDS_FT_STATUS_OK) {
+		if (result_node)
+			*result_node = NULL;
 		return status;
+	}
 	/* key_len == 0: nothing to validate (and @key may be NULL). */
 	if (key_len != 0 && memcmp(key, (const uint8_t *) found + key_offset, key_len) != 0) {
 		if (result_node)
