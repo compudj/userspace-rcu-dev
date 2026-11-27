@@ -244,7 +244,7 @@ struct ft_insert_commit {
 	 * not a fan.
 	 */
 	struct cds_ft_metadata *child_locked_holder;
-	/* The member that holder was taken for: the child (ft_held_anchor). */
+	/* The child's word, held either way (also when the hold is shared). */
 	struct cds_ft_metadata *child_locked_member;
 	uintptr_t child_locked_snap;
 };
@@ -1054,9 +1054,8 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	/* Held since the lock set, whether or not its word was its own. */
 	ft_flip_txn_cover_member(ic->txn, ic->child_locked_member);
 	if (ic->child_locked_holder) {
-		ft_flip_txn_lock_register_member(ic->txn,
-			ic->child_locked_holder, ic->child_locked_snap,
-			ic->child_locked_member);
+		ft_flip_txn_lock_register(ic->txn,
+			ic->child_locked_holder, ic->child_locked_snap);
 		/*
 		 * Release it through the txn, as P's release is.  A fixed
 		 * {LOCK|snap -> snap} would silently abort every commit the
@@ -1265,7 +1264,7 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	ic->parent_locked_snap = pf_p ? set[1].held.lock_snap : 0;
 	ic->child_locked_holder = (set[2].nf && !set[2].held.shared) ?
 		set[2].held.lock : NULL;
-	ic->child_locked_member = set[2].nf ? set[2].held.member : NULL;
+	ic->child_locked_member = set[2].nf ? set[2].held.lock : NULL;
 	ic->child_locked_snap = set[2].nf ? set[2].held.lock_snap : 0;
 	return 0;
 }
@@ -4490,7 +4489,7 @@ restart_attempt:
 						 * this op's OWN mark, which no retry
 						 * can clear.
 						 */
-						dup_hmember = hh.member;	/* held either way */
+						dup_hmember = hh.lock;	/* held either way */
 						if (!hh.shared) {
 							dup_hmeta = hh.lock;
 							dup_hsnap = hh.lock_snap;
@@ -4767,7 +4766,7 @@ restart_attempt:
 							goto insert_done;
 						}
 						/* Held already: no release owed. */
-						dup_hmember = hh.member;	/* held either way */
+						dup_hmember = hh.lock;	/* held either way */
 						if (!hh.shared) {
 							dup_hmeta = hh.lock;
 							dup_hsnap = hh.lock_snap;
@@ -7542,7 +7541,7 @@ void ft_replace_cover_hold(struct ft_flip_txn *txn,
 {
 #ifndef FT_DEBUG_REPLACE_HOLD_UNCOVERED
 	if (txn && hm)
-		ft_flip_txn_cover_member(txn, hh->member);
+		ft_flip_txn_cover_member(txn, hh->lock);
 #else
 	(void) txn; (void) hm; (void) hh;
 #endif

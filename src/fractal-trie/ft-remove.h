@@ -1463,7 +1463,7 @@ void ft_chain_compress_register_retire(struct ft_flip_txn *txn,
 		 * and the record-time ownership question is asked against
 		 * @txn.  Say so (ft_flip_txn's @covered).
 		 */
-		ft_flip_txn_cover_member(txn, h->member);
+		ft_flip_txn_cover_member(txn, h->lock);
 		return;
 	}
 	ft_flip_txn_lock_register_held(txn, h);
@@ -1948,7 +1948,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			} else {
 				/* Held via an earlier member; owes no release. */
 				ft_flip_txn_cover_member(txn,
-					set[si].held.member);
+					set[si].held.lock);
 			}
 			si++;
 		}
@@ -7354,11 +7354,10 @@ end:
 						 * frame's last use.  So the
 						 * silencer has no job here.
 						 */
-						ft_flip_txn_lock_register_member(
+						ft_flip_txn_lock_register(
 							pend_txn,
 							orphan_held[oi].lock,
-							orphan_held[oi].lock_snap,
-							orphan_held[oi].member);
+							orphan_held[oi].lock_snap);
 						ls = pend_txn->nr_locks - 1;
 						if ((uintptr_t) ft_txn_rec_new(pend) &
 								FT_STATE_TOMBSTONE)
@@ -8354,7 +8353,7 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			 * Held either way.  A shared hold owes no release
 			 * here, but the op still holds the member.
 			 */
-			hmember = h.member;
+			hmember = h.lock;
 			if (!h.shared) {
 				hmeta = h.lock;
 				hsnap = h.lock_snap;

@@ -1467,14 +1467,10 @@ struct ft_pub_rec {
  *      It falls back to MW otherwise.
  *      ☞ This door used to refuse every spacing but per-node.  The reason
  *      was the PREDICATE: ft_flip_txn_owns compared the registry's words
- *      against the record's node, while a coarse spacing registers that
- *      node's ANCHOR.  The acquire's answer now travels with the
- *      registration:
- *        - ft_held_anchor's @member;
- *        - @covered, for a member whose word deduped onto another's;
- *        - the root-only anchor, which needs no descent.
- *      So the answer is exact where the acquire filed it and conservative
- *      beyond it.  The old spacing column's "MW by constr." rows are
+ *      against the record's node, while a coarse spacing registered that
+ *      node's ANCHOR.  Per-node is now the only spacing.  Each registered
+ *      word is the node's own, so the compare is exact.  @covered adds a
+ *      member whose word deduped onto another's.  The old spacing column's "MW by constr." rows are
  *      therefore SW-capable now.  What still decides them is ownership,
  *      record by record.
  *   3. ft_flip_txn_arm_structural(): the rekey writer and the root-COW driver

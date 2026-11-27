@@ -305,14 +305,6 @@ void ft_descent_rename(struct ft_descent *d, const struct cds_ft_inode *old,
  */
 struct ft_held_anchor {
 	struct cds_ft_metadata *lock;
-	/*
-	 * THE MEMBER this lock was taken FOR.  Per-node locking takes the
-	 * member's own word, so it differs from @lock only where two members
-	 * deduped onto one word (@covered).  The acquire records it because a
-	 * record helper cannot rederive it: "this op took a lock FOR this
-	 * node".
-	 */
-	struct cds_ft_metadata *member;
 	uintptr_t lock_snap;
 	uintptr_t node_snap;
 	/*
@@ -391,7 +383,6 @@ void ft_held_anchor_set(struct ft_held_anchor *h, struct cds_ft_metadata *lock,
 		uintptr_t node_snap)
 {
 	h->lock = lock;
-	h->member = (struct cds_ft_metadata *) node;
 	h->lock_snap = lock_snap;
 	h->node_snap = lock == node ? lock_snap : node_snap;
 	h->shared = false;
@@ -2796,19 +2787,6 @@ struct ft_flip_txn {
 	 */
 	struct ft_flip_txn_lock {
 		struct cds_ft_metadata *meta;
-		/*
-		 * The lock-set MEMBER this entry's word was taken for, when the
-		 * acquire knew it (ft_held_anchor's @member).  Above per-node,
-		 * @meta is an ANCHOR ANCESTOR of the member.  So the registry
-		 * could not answer "is this node's word excluded by something
-		 * I hold?" without recomputing the anchor.  That needs the
-		 * op's descent.
-		 *
-		 * NULL where the caller registers a word on its own account
-		 * (a root, a holder, a glue fence).  Then @meta is the node,
-		 * and the exact match below answers.
-		 */
-		struct cds_ft_metadata *member;
 		uintptr_t snap;
 		/*
 		 * THE SILENCER of the entry that HANDED this word's release to
@@ -7068,9 +7046,8 @@ void ft_flip_txn_free(struct ft_flip_txn *t)
 }
 
 static inline
-void ft_flip_txn_lock_register_member(struct ft_flip_txn *t,
-		struct cds_ft_metadata *meta, uintptr_t snap,
-		struct cds_ft_metadata *member)
+void ft_flip_txn_lock_register(struct ft_flip_txn *t,
+		struct cds_ft_metadata *meta, uintptr_t snap)
 {
 	/*
 	 * ☠ FAIL-STOP, NOT AN ASSERT.  The old guard was compiled out under
@@ -7108,7 +7085,6 @@ void ft_flip_txn_lock_register_member(struct ft_flip_txn *t,
 	}
 #endif
 	t->locks[t->nr_locks].meta = meta;
-	t->locks[t->nr_locks].member = member;
 	t->locks[t->nr_locks].snap = snap;
 	t->locks[t->nr_locks].src_shared = NULL;
 	t->locks[t->nr_locks].tombstone_terminal = false;
@@ -7225,14 +7201,6 @@ void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
 	FT_REL_AFTER_COUNT(0);
 }
 
-/* A word registered on the caller's own account: it IS the node (see @member). */
-static inline
-void ft_flip_txn_lock_register(struct ft_flip_txn *t,
-		struct cds_ft_metadata *meta, uintptr_t snap)
-{
-	ft_flip_txn_lock_register_member(t, meta, snap, NULL);
-}
-
 #if defined(FT_DEBUG_ORPHAN_RELEASE) || FT_DT_ARMED
 /*
  * ARM YIELD for the orphan sweep's outcomes.  A word is one of:
@@ -7309,7 +7277,7 @@ void ft_flip_txn_lock_register_held(struct ft_flip_txn *t,
 	 */
 	if (h->shared)
 		FT_ORPHAN_SHARED_REG();
-	ft_flip_txn_lock_register_member(t, h->lock, h->lock_snap, h->member);
+	ft_flip_txn_lock_register(t, h->lock, h->lock_snap);
 }
 
 
@@ -7493,15 +7461,6 @@ unsigned int ft_flip_txn_lock_own_frame(struct ft_flip_txn *t,
 {
 	unsigned int slot = ft_flip_txn_lock_own_silenced(t, h->lock,
 			h->lock_snap, h_dies_first ? NULL : &h->shared);
-
-	/*
-	 * The hand-off carries the acquire's whole answer, so the entry keeps
-	 * the MEMBER too.  Above per-node, @lock is that member's ANCHOR.
-	 * Without the member the registry could not answer for the node
-	 * itself.  This was measured at the detach's commit: its one
-	 * registered word came from here, with the member dropped.
-	 */
-	t->locks[slot].member = h->member;
 	h->txn_owned = true;
 	return slot;
 }
@@ -7569,13 +7528,9 @@ bool ft_flip_txn_holds(const struct ft_flip_txn *t,
 		if (t->covered[i] == m)
 			return true;
 
-	/*
-	 * EITHER the word itself, OR a node this op took a lock FOR.  Above
-	 * per-node the two differ.  The second match is what makes this
-	 * answer exact there, not just conservative (@member's header).
-	 */
+	/* A word this op took: per-node, the word is the node's own. */
 	for (i = 0; i < t->nr_locks; i++)
-		if (t->locks[i].meta == m || t->locks[i].member == m)
+		if (t->locks[i].meta == m)
 			return true;
 	return false;
 }
@@ -7868,15 +7823,8 @@ bool ft_held_set_snap(const struct ft_held_set *h,
 
 /*
  * THE OWNERSHIP QUESTION, as opposed to the SNAPSHOT question above: is @meta's
- * word excluded by something this op holds?  It uses the same sources, and it
- * also matches a lock-set MEMBER.  Above per-node an acquire's word is the
- * member's ANCHOR ANCESTOR.  So ft_held_set_snap's exact match answers false
- * for a node that IS excluded (@ft_held_anchor's @member).
- *
- * ☠ SEPARATE FROM ft_held_set_snap BECAUSE OF THE SNAP.  That function hands
- * back the matched word's snapshot, which callers use as an expected-old.  A
- * member match would hand them the ANCHOR's snapshot for a DIFFERENT word.  So
- * ownership widens here and the snapshot path stays exact.
+ * word excluded by something this op holds?  It searches the same sources as
+ * ft_held_set_snap and gives the same answer, without the snapshot.
  */
 static inline
 bool ft_held_set_covers(const struct ft_held_set *h,
@@ -7890,13 +7838,10 @@ bool ft_held_set_covers(const struct ft_held_set *h,
 		return false;
 	if (h->txn)
 		for (i = 0; i < h->txn->nr_locks; i++)
-			if (h->txn->locks[i].meta == meta ||
-					h->txn->locks[i].member == meta)
+			if (h->txn->locks[i].meta == meta)
 				return true;
 	for (i = 0; i < h->nr_extra; i++)
-		if ((h->extra[i].lock == meta ||
-				h->extra[i].member == meta) &&
-				!h->extra[i].shared)
+		if (h->extra[i].lock == meta && !h->extra[i].shared)
 			return true;
 	if (h->glue && ft_glue_held_snap(h->glue, meta, &snap, &ratified))
 		return true;
@@ -8833,17 +8778,15 @@ static void ft_owner_assert_dump(const struct ft_flip_txn *t,
 		(void *) slot, t->nr_locks, t->nr_covered, (const void *) ctx,
 		ctx ? ctx->held.nr_extra : 0);
 	for (i = 0; i < t->nr_locks; i++)
-		fprintf(stderr, "FT OWNER-ASSERT   locks[%u] word %p member %p\n",
-			i, (void *) t->locks[i].meta,
-			(void *) t->locks[i].member);
+		fprintf(stderr, "FT OWNER-ASSERT   locks[%u] word %p\n",
+			i, (void *) t->locks[i].meta);
 	for (i = 0; i < t->nr_covered; i++)
 		fprintf(stderr, "FT OWNER-ASSERT   covered[%u] %p\n", i,
 			(void *) t->covered[i]);
 	if (ctx)
 		for (i = 0; i < ctx->held.nr_extra; i++)
-			fprintf(stderr, "FT OWNER-ASSERT   extra[%u] word %p member %p shared=%d\n",
+			fprintf(stderr, "FT OWNER-ASSERT   extra[%u] word %p shared=%d\n",
 				i, (void *) ctx->held.extra[i].lock,
-				(void *) ctx->held.extra[i].member,
 				(int) ctx->held.extra[i].shared);
 }
 
@@ -12867,7 +12810,6 @@ take:
 			node_snap = held_snap;
 			node_held = true;
 			set[i].held.lock = lock;
-			set[i].held.member = node;
 			set[i].held.lock_snap = 0;
 			set[i].held.node_snap = node_snap;
 			set[i].held.shared = true;
@@ -17261,16 +17203,7 @@ void ft_flip_txn_hold_or_lock_parent_at(const char *fn, int line,
 		 * snapshot form doubled as.  That guard approximated an
 		 * exclusion this arm already has, since we hold the word.
 		 */
-		/*
-		 * @parent_nf is the member this word was taken for.  The
-		 * caller threaded the acquire's anchor and its snap.  Above
-		 * per-node, that anchor is an ancestor of @parent_nf.
-		 * Register both, so the registry can answer "excluded by
-		 * something I hold" for the node this publish writes
-		 * (ft_held_anchor's @member).
-		 */
-		ft_flip_txn_lock_register_member(t, held_holder, held_snap,
-			ft_flag_to_metadata((struct cds_ft *) ft, parent_nf));
+		ft_flip_txn_lock_register(t, held_holder, held_snap);
 		ft_flip_txn_record_anchor_release_held(t, held_holder);
 		return;
 	}
