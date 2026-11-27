@@ -3413,32 +3413,17 @@ struct ft_flip_txn {
 	 */
 	struct cds_ft_inode_flag *pending_pub_plain;
 	/*
-	 * MIXED sw/mw commit (DLM lock_fine).  When true, the STRUCTURAL record
-	 * helpers (every ft_flip_txn_record_tag edge) plant SW-kind records: a
-	 * plain locked park that CANNOT fail.  The op holds the DLM node lock
-	 * over each of those slots, so no peer mutates them.
-	 *
-	 * The edges that no node lock covers go through
-	 * ft_flip_txn_record_tag_excluded instead:
-	 *  - the ordered-cell interleave;
-	 *  - the duplicate-chain splices;
-	 *  - the rank-count propagation up unlocked ancestors.
-	 * It parks them SW where the trie excludes writers, and aborts
-	 * otherwise.
+	 * The txn is ARMED: a coarse or exclusive trie (set at construction),
+	 * a per-op arm on a FINE trie (ft_flip_txn_arm_per_op), or a whole-body
+	 * writer (ft_flip_txn_arm_structural).  It no longer decides whether a
+	 * record may park: ft_flip_txn_licensed does.  It still decides how the
+	 * glue re-homes a child: an armed txn takes the child's re-parent mark
+	 * (ft_glue_acquire_reparent_marks; only a detect-only pass on a coarse
+	 * or exclusive trie) and re-records the child through
+	 * ft_reparent_record.  (Under the MCAS engine it selected the SW record
+	 * kind.)
 	 */
 	bool structural_sw;
-	/*
-	 * TRUE only when @structural_sw was set by the PER-OP arm
-	 * (ft_flip_txn_arm_per_op), never by a trie-wide constructor arm.  The
-	 * two justify SW parks on different exclusions:
-	 *  - The trie-wide arm rests on the FT-wide mutex or an exclusive
-	 *    trie.  That excludes every peer, whatever this txn holds.
-	 *  - The per-op arm rests on THIS op's own per-node lock registry.
-	 *    That is a claim about specific owners.
-	 * Only the second can be wrong for a given record, so only the second is
-	 * worth re-asking per record (-DFT_SW_REQUIRES_OWNER).
-	 */
-	bool sw_per_op;
 	/*
 	 * The trie this txn commits into, for the ROOT-ONLY ownership answer
 	 * below (ft_flip_txn_owns).  At that spacing every node's anchor IS the
@@ -3448,22 +3433,6 @@ struct ft_flip_txn {
 	 * the FT-wide lock, which the assert tests separately.
 	 */
 	const struct cds_ft *ft;
-	/*
-	 * A WHOLE-BODY SW WRITER (ft_flip_txn_arm_structural: the rekey writer,
-	 * the root-COW driver).  Its exclusion is the writer's own body, not the
-	 * lock registry.  So the per-record ownership gate in
-	 * __ft_flip_txn_record_tag_ctx does not apply to it.  Its edges sit on
-	 * state words the op ITSELF fenced.  An MW edge expecting live_state
-	 * reads its own mark and aborts forever.
-	 *
-	 * That was measured as a livelock:
-	 *  - twice in that function's header;
-	 *  - again at ft_unit test_rekey_collapse_one_slot_two_kinds, while
-	 *    this flag was missing.
-	 * Such a writer takes the ADDITIVE per-op arm too, which would
-	 * otherwise re-enable the gate.
-	 */
-	bool sw_body;
 	/*
 	 * DOOR 1's ANSWER, LATCHED AT CONSTRUCTION.  The always-MW lanes consult
 	 * this rather than re-deriving ft_txn_content_sw_ok per record.  The
@@ -4322,7 +4291,6 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
-	t->sw_body = false;
 	/*
 	 * ☠ AND @sw_per_op, WHICH NOTHING USED TO SET.  Its only other writer is
 	 * ft_flip_txn_arm_per_op.  So a txn armed TRIE-WIDE (door 1 / door 3)
@@ -4340,7 +4308,6 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	 * writes true explicitly, and no path can read a spurious FALSE into
 	 * it.
 	 */
-	t->sw_per_op = false;
 	/*
 	 * ☠ EXPLICITLY, EVERY TIME.  These structs are REUSED, and this
 	 * constructor initialises field by field: there is no memset.  So a
@@ -4620,7 +4587,6 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
-	t->sw_body = false;
 	/*
 	 * ☠ AND @sw_per_op, WHICH NOTHING USED TO SET.  Its only other writer is
 	 * ft_flip_txn_arm_per_op.  So a txn armed TRIE-WIDE (door 1 / door 3)
@@ -4638,7 +4604,6 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	 * writes true explicitly, and no path can read a spurious FALSE into
 	 * it.
 	 */
-	t->sw_per_op = false;
 	/*
 	 * ☠ EXPLICITLY, EVERY TIME.  These structs are REUSED, and this
 	 * constructor initialises field by field: there is no memset.  So a
@@ -4749,7 +4714,6 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
-	t->sw_body = false;
 	/*
 	 * ☠ AND @sw_per_op, WHICH NOTHING USED TO SET.  Its only other writer is
 	 * ft_flip_txn_arm_per_op.  So a txn armed TRIE-WIDE (door 1 / door 3)
@@ -4767,7 +4731,6 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	 * writes true explicitly, and no path can read a spurious FALSE into
 	 * it.
 	 */
-	t->sw_per_op = false;
 	/*
 	 * ☠ EXPLICITLY, EVERY TIME.  These structs are REUSED, and this
 	 * constructor initialises field by field: there is no memset.  So a
@@ -9306,12 +9269,10 @@ static void ft_owner_assert_dump(const struct ft_flip_txn *t,
 	ft_sa_off(pc0, o0, sizeof(o0));
 	ft_sa_off(pc1, o1, sizeof(o1));
 	fprintf(stderr, "FT OWNER-ASSERT site=%s:%d pc0=%s pc1=%s owner %p "
-		"slot %p sw_body=%d sw_per_op=%d nr_locks=%u nr_covered=%u "
-		"ctx=%p nr_extra=%u\n",
+		"slot %p nr_locks=%u nr_covered=%u ctx=%p nr_extra=%u\n",
 		t->dbg_site ? t->dbg_site->file : "?",
 		t->dbg_site ? t->dbg_site->line : 0, o0, o1, (void *) owner,
-		(void *) slot, (int) t->sw_body, (int) t->sw_per_op,
-		t->nr_locks, t->nr_covered, (const void *) ctx,
+		(void *) slot, t->nr_locks, t->nr_covered, (const void *) ctx,
 		ctx ? ctx->held.nr_extra : 0);
 	for (i = 0; i < t->nr_locks; i++)
 		fprintf(stderr, "FT OWNER-ASSERT   locks[%u] word %p member %p\n",
@@ -10276,13 +10237,12 @@ void ft_flip_txn_struct_mw_abort(const char *what,
 	Dl_info di;
 
 	fprintf(stderr, "FT %s MW: slot %p {%p -> %p} owner %p owned %d "
-		"armed %d per_op %d body %d trie_wide %d fine %d excl %d "
+		"armed %d trie_wide %d fine %d excl %d "
 		"wlock %d producer %s+%#lx -- a record that is neither owned "
 		"nor excluded\n", what, (void *) slot, old_ptr,
 		new_ptr, (const void *) owner,
 		owner ? (int) ft_flip_txn_owns(t, owner) : 0,
-		(int) t->structural_sw,
-		(int) t->sw_per_op, (int) t->sw_body, (int) t->trie_wide_sw,
+		(int) t->structural_sw, (int) t->trie_wide_sw,
 		ft ? (int) ft->lock_fine : -1, ft ? (int) ft->exclusive : -1,
 		ft ? (int) (ft_wlock_held == ft) : -1,
 		dladdr(producer, &di) && di.dli_fname ? di.dli_fname : "?",
@@ -11766,7 +11726,6 @@ void ft_flip_txn_arm_per_op_at(const struct cds_ft *ft, struct ft_flip_txn *t,
 	}
 	ft_flip_txn_claim_per_op(t);
 	ft_flip_txn_set_structural_sw(t, true);
-	t->sw_per_op = true;	/* this arm's exclusion is the lock registry */
 	FT_ARM_REACH_HIT(rs, armed);
 }
 
@@ -11812,23 +11771,6 @@ void ft_flip_txn_arm_structural(const struct cds_ft *ft, struct ft_flip_txn *t)
 	ft_flip_txn_arm_per_op(ft, t);
 	if (!t->structural_sw && ft && ft->lock_fine && !ft_txn_content_sw_ok(ft))
 		ft_flip_txn_set_structural_sw(t, true);
-	/*
-	 * ☠ MARK IT A WHOLE-BODY WRITER.  This exempts it from the
-	 * per-record ownership gate (@sw_body, and the gate in
-	 * __ft_flip_txn_record_tag_ctx).
-	 *
-	 * Falling back to MW per record is stricter for an op that can take
-	 * MW.  For this op it is a LIVELOCK.  Its edges sit on words that
-	 * the op ITSELF fenced.  An MW edge that expects live_state reads
-	 * its own mark, and the retry replans forever.  This was seen in
-	 * the two measurements in this function's header.  It was also seen
-	 * in ft_unit test_rekey_collapse_one_slot_two_kinds while the flag
-	 * was missing.
-	 *
-	 * The marker cannot be the absence of @sw_per_op.  This writer ALSO
-	 * takes the additive per-op arm (ft_rekey_cow_stop), for the audit.
-	 */
-	t->sw_body = true;
 }
 
 
