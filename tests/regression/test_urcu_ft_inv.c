@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(152 + NR_TESTS_REKEY_DLM)	/* +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(153 + NR_TESTS_REKEY_DLM)	/* +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -31538,6 +31538,267 @@ static int inv_walk_complete_vs_writers(void)
 	return ret;
 }
 
+/*
+ * cds_ft_recompute_stats beside FINE point writers: the value it stores
+ * must stay at or above the length of every key in the trie.
+ *
+ * Stable keys are short (at most RC_SHORT_MAX bytes) and never touched.
+ * Each writer inserts one RC_LONG-byte key at a time, under the first two
+ * bytes of a stable key, so that the walk meets it among the stable keys.  While its key is in the trie, the writer checks
+ * that cds_ft_max_used_key_len() is at least RC_LONG.  Then it removes the
+ * key.  The main thread pauses every writer for RC_QUIET_MS out of every
+ * RC_PHASE_MS, so that a recompute can find no long key and lower the
+ * value.  A recompute thread calls cds_ft_recompute_stats in a
+ * loop, and counts the calls which found the value lowered: a run with
+ * none proves nothing.
+ *
+ * The red control is a library built with -DFT_RED_RECOMPUTE_NO_FLOOR: the
+ * walk without its window.  It must fail.
+ */
+#define RC_STABLE	8000
+#define RC_SHORT_MAX	8
+#define RC_LONG		16
+#define RC_WRITERS	4
+#define RC_MS		2000
+#define RC_TAG_STABLE	0x6000000000ULL
+#define RC_TAG_LONG	0xD000000000ULL
+#define RC_PHASE_MS	25
+#define RC_QUIET_MS	5
+
+static int rc_quiet;	/* 1: the writers insert no long key */
+
+struct rc_ctx {
+	struct cds_ft *ft;
+	const char *name;
+};
+
+struct rc_writer_arg {
+	struct rc_ctx *c;
+	unsigned int t;
+	unsigned long ins, checks;
+	int failed;
+};
+
+struct rc_recompute_arg {
+	struct rc_ctx *c;
+	unsigned long calls, lowered;
+	int failed;
+};
+
+static size_t rc_stable_key(unsigned int i, uint8_t *k)
+{
+	uint32_t h = wc_hash(i * 2 + 1);
+	size_t len = 2 + h % (RC_SHORT_MAX - 1), b;
+	uint16_t p = wc_perm(i);
+
+	k[0] = (uint8_t) (p >> 8);
+	k[1] = (uint8_t) p;
+	for (b = 2; b < len; b++)
+		k[b] = (uint8_t) wc_hash(h + b);
+	return len;
+}
+
+static void *rc_writer(void *arg)
+{
+	struct rc_writer_arg *w = (struct rc_writer_arg *) arg;
+	struct cds_ft *ft = w->c->ft;
+	unsigned int seed = 0x51ed + w->t, j, b, n;
+	struct cds_ft_iter *iter;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load() && !w->failed) {
+		struct ft_test_node *node;
+		struct cds_ft_node *found;
+		uint8_t k[RC_LONG];
+		uint16_t p;
+
+		if (uatomic_load(&rc_quiet, CMM_RELAXED)) {
+			rcu_quiescent_state();
+			continue;
+		}
+		j = (unsigned int) rand_r(&seed) % RC_STABLE;
+		p = wc_perm(j);
+		k[0] = (uint8_t) (p >> 8);
+		k[1] = (uint8_t) p;
+		k[2] = (uint8_t) (0xf0 | w->t);	/* this writer's keys only */
+		for (b = 3; b < RC_LONG; b++)
+			k[b] = (uint8_t) rand_r(&seed);
+		node = node_alloc(RC_TAG_LONG | j);
+		memcpy(node->okey, k, RC_LONG);
+		node->value = RC_LONG;
+		rcu_read_lock();
+		if (cds_ft_insert(ft, k, RC_LONG, &node->node) != CDS_FT_STATUS_OK) {
+			rcu_read_unlock();
+			node_free(node);
+			rcu_quiescent_state();
+			continue;
+		}
+		rcu_read_unlock();
+		w->ins++;
+		/* The key is in the trie until the remove below. */
+		for (n = 0; n < 64; n++) {
+			size_t hint = cds_ft_max_used_key_len(ft);
+
+			w->checks++;
+			if (hint < RC_LONG) {
+				report_violation(w->c->name,
+					"writer %u: max_used_key_len %zu below a present %u-byte key",
+					w->t, hint, RC_LONG);
+				w->failed = 1;
+				break;
+			}
+			rcu_quiescent_state();
+		}
+		rcu_read_lock();
+		cds_ft_iter_set_key(iter, k, RC_LONG);
+		cds_ft_lookup(ft, iter);
+		found = cds_ft_iter_node(iter);
+		if (found != &node->node ||
+				cds_ft_remove(ft, iter, found) != CDS_FT_STATUS_OK) {
+			rcu_read_unlock();
+			report_violation(w->c->name, "writer %u: own key not removed",
+				w->t);
+			w->failed = 1;
+			break;
+		}
+		rcu_read_unlock();
+		node_free_rcu(node);
+		/* Leave a gap without this writer's long key. */
+		for (n = 0; n < 32; n++)
+			rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *rc_recompute(void *arg)
+{
+	struct rc_recompute_arg *a = (struct rc_recompute_arg *) arg;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		/* No read-side section here: it waits for a grace period. */
+		if (cds_ft_recompute_stats(a->c->ft) != CDS_FT_STATUS_OK) {
+			report_violation(a->c->name, "cds_ft_recompute_stats failed");
+			a->failed = 1;
+			break;
+		}
+		a->calls++;
+		if (cds_ft_max_used_key_len(a->c->ft) < RC_LONG)
+			a->lowered++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int inv_recompute_one(const char *name,
+		struct cds_ft *(*create)(struct cds_ft_group **,
+			const enum cds_ft_writer_strategy *))
+{
+	const enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	unsigned long base_violations = atomic_load(&violation_count);
+	const char *env = getenv("FT_INV_RECOMPUTE_MS");
+	struct rc_writer_arg wa[RC_WRITERS];
+	struct rc_recompute_arg ra;
+	unsigned long ms = RC_MS, ins = 0, checks = 0;
+	pthread_t wt[RC_WRITERS], rt;
+	struct cds_ft_group *group;
+	struct timespec t0;
+	struct rc_ctx c;
+	unsigned int i;
+	int ret = 0;
+
+	if (env)
+		ms = strtoul(env, NULL, 0);
+	c.ft = create(&group, &ws);
+	c.name = name;
+	for (i = 0; i < RC_STABLE; i++) {
+		struct ft_test_node *n = node_alloc(RC_TAG_STABLE | i);
+		uint8_t k[RC_SHORT_MAX];
+		size_t len = rc_stable_key(i, k);
+
+		memcpy(n->okey, k, len);
+		n->value = len;
+		if (cds_ft_insert(c.ft, k, len, &n->node) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	cds_ft_make_shared(c.ft);
+	memset(wa, 0, sizeof(wa));
+	memset(&ra, 0, sizeof(ra));
+	ra.c = &c;
+	test_go_set(0);
+	test_stop_set(0);
+	for (i = 0; i < RC_WRITERS; i++) {
+		wa[i].c = &c;
+		wa[i].t = i;
+		if (pthread_create(&wt[i], NULL, rc_writer, &wa[i]))
+			abort();
+	}
+	if (pthread_create(&rt, NULL, rc_recompute, &ra))
+		abort();
+	uatomic_store(&rc_quiet, 0, CMM_RELAXED);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	test_go_set(1);
+	while (elapsed_ms(&t0) < ms &&
+			atomic_load(&violation_count) == base_violations) {
+		uatomic_store(&rc_quiet,
+			elapsed_ms(&t0) % RC_PHASE_MS < RC_QUIET_MS, CMM_RELAXED);
+		rcu_quiescent_state();
+	}
+	test_stop_set(1);
+	uatomic_store(&rc_quiet, 0, CMM_RELAXED);
+	rcu_thread_offline();
+	for (i = 0; i < RC_WRITERS; i++)
+		pthread_join(wt[i], NULL);
+	pthread_join(rt, NULL);
+	rcu_thread_online();
+	for (i = 0; i < RC_WRITERS; i++) {
+		ins += wa[i].ins;
+		checks += wa[i].checks;
+	}
+	if (atomic_load(&violation_count) != base_violations)
+		ret = -1;
+	if (cds_ft_verify(c.ft, stderr) != CDS_FT_STATUS_OK) {
+		report_violation(name, "cds_ft_verify failed after the run");
+		ret = -1;
+	}
+	if (!ret && (!ins || ra.calls < 2 || !ra.lowered)) {
+		report_violation(name, "no coverage: ins %lu, recomputes %lu, lowered %lu",
+			ins, ra.calls, ra.lowered);
+		ret = -1;
+	}
+	fprintf(stderr, "# %s: long inserts %lu, checks %lu, recomputes %lu "
+		"(lowered %lu) -> %s\n", name, ins, checks, ra.calls,
+		ra.lowered, ret ? "RED" : "ok");
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int inv_recompute_vs_writers(void)
+{
+	int ret = 0;
+
+	if (inv_recompute_one("inv_recompute_vs_writers[list,eager]",
+			create_varlen_ord_ft_ws))
+		ret = -1;
+	if (inv_recompute_one("inv_recompute_vs_writers[nolist,eager]",
+			create_varlen_nolist_ft_ws))
+		ret = -1;
+	if (inv_recompute_one("inv_recompute_vs_writers[nolist,spec]",
+			create_varlen_nolist_ft_ws_spec))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -31800,6 +32061,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_compact_vs_rekey);
 	RUN_TEST(inv_compact_vs_graft);
 	RUN_TEST(inv_walk_complete_vs_writers);
+	RUN_TEST(inv_recompute_vs_writers);
 	RUN_TEST(inv_prefix_dup_promote_vs_extension);
 	RUN_TEST(inv_prefix_shape_zoo);
 	RUN_TEST(inv_owned_prefix_dense);
