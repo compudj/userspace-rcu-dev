@@ -526,10 +526,21 @@ static int test_rekey_walk_gp_progress(enum cds_ft_writer_strategy strategy,
 			goto out;
 		}
 	} else {
-		/* Make the hint exact, so the rekey skips the repair. */
+		/*
+		 * Inside a read-side critical section the call must refuse:
+		 * it would wait for a grace period which cannot end.
+		 */
 		rcu_read_lock();
 		s = cds_ft_recompute_stats(ft);
 		rcu_read_unlock();
+		if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+			fprintf(stderr, "%s: recompute_stats in a read-side section: %s\n",
+				name, cds_ft_status_to_string(s));
+			ret = -1;
+			goto out;
+		}
+		/* Make the hint exact, so the rekey skips the repair. */
+		s = cds_ft_recompute_stats(ft);
 		if (s != CDS_FT_STATUS_OK) {
 			fprintf(stderr, "%s: recompute_stats: %s\n", name,
 				cds_ft_status_to_string(s));

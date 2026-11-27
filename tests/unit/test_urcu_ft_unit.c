@@ -24135,8 +24135,13 @@ static int test_recompute_stats(void)
 		goto fail;
 	}
 
-	/* Recompute: should drop to 2. */
+	/*
+	 * Recompute: should drop to 2.  It must not run inside a read-side
+	 * critical section: on a FINE trie it waits for a grace period.
+	 */
+	rcu_read_unlock();
 	s = cds_ft_recompute_stats(ft);
+	rcu_read_lock();
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "recompute_stats: %s\n", cds_ft_status_to_string(s));
 		goto fail;

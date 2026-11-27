@@ -1,0 +1,100 @@
+C FT-floor+gp+beforesection
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into FT-floor+gp: the raise comes before the attempt's
+ * read-side section.
+ * The rest is the same.
+ *
+ * cds_ft_recompute_stats beside a FINE point insert, with the walk-window
+ * floor.  The insert raises max_used_key_len BEFORE its commit, inside the
+ * same read-side section.  The bad outcome: right after the recompute
+ * returns, its caller finds the key in the trie and the hint below the
+ * key's length.
+ *
+ * Values: key 0 absent, 1 present.  floor 0 closed, 1 open, 2 open with a
+ * recorded length.  hint 5 stale (above the key), 3 the key's length, 0
+ * below it.  The walk's maximum is 3 if it saw the key, else 0.
+ *
+ * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg -> cmpxchg (full
+ * barrier on success), relaxed uatomic_store/load -> WRITE_ONCE/READ_ONCE,
+ * CMM_ACQUIRE load -> smp_load_acquire, flavor->update_synchronize_rcu ->
+ * synchronize_rcu, the insert attempt's read-side section -> rcu_read_lock.
+ * The caller finds the key with an RCU lookup, a dependent load: modelled
+ * as smp_load_acquire.  It then reads the hint.
+ * The commit's selector flip is a release store (rcu-txn-sw.h), modelled as
+ * smp_store_release(key).  The walk is one READ_ONCE of the key.  The close
+ * loop is unrolled once: a second try is taken when the first CAS fails.
+ * The code records length + 1 with a compare-and-swap maximum; one key
+ * length is enough here, so a record is the single value 2.
+ *)
+
+{
+	hint = 5;
+}
+
+P0(int *key, int *floor, int *hint)	/* cds_ft_recompute_stats, then its caller */
+{
+	int r0;
+	int r1;
+	int r2;
+	int r3;
+	int r8;
+	int r9;
+	int done = 0;
+	int seen;
+
+	WRITE_ONCE(*floor, 1);		/* open the window (under bulk_lock) */
+	synchronize_rcu();		/* flavor->update_synchronize_rcu() */
+	r0 = READ_ONCE(*key);		/* the walk */
+	r1 = READ_ONCE(*floor);		/* close, try 1 */
+	seen = r0;
+	if (r1 == 2)
+		seen = 1;
+	if (seen == 1)
+		WRITE_ONCE(*hint, 3);
+	else
+		WRITE_ONCE(*hint, 0);
+	r2 = cmpxchg(floor, r1, 0);
+	if (r2 == r1)
+		done = 1;
+	if (done == 0) {
+		r3 = READ_ONCE(*floor);	/* close, try 2 */
+		seen = r0;
+		if (r3 == 2)
+			seen = 1;
+		if (seen == 1)
+			WRITE_ONCE(*hint, 3);
+		else
+			WRITE_ONCE(*hint, 0);
+		r2 = cmpxchg(floor, r3, 0);
+		if (r2 == r3)
+			done = 1;
+	}
+	r8 = smp_load_acquire(key);	/* caller: finds the key (an RCU lookup) */
+	r9 = READ_ONCE(*hint);		/* caller: cds_ft_max_used_key_len() */
+}
+
+P1(int *key, int *floor, int *hint)	/* _cds_ft_insert of a 3-byte key */
+{
+	int r4;
+	int r5;
+	int r6;
+	int r7;
+
+	r4 = smp_load_acquire(floor);	/* ft_raise_max_used_key_len */
+	if (r4 == 1) {
+		r6 = cmpxchg(floor, 1, 2);	/* record into the window */
+		if (r6 != 1)
+			r7 = smp_load_acquire(floor);	/* lost: re-read */
+	}
+	r5 = READ_ONCE(*hint);
+	if (r5 == 0)			/* hint below the key: raise */
+		r6 = cmpxchg(hint, r5, 3);	/* the CAS-max raise */
+	rcu_read_lock();		/* ft_op_begin: the attempt's section */
+	smp_store_release(key, 1);	/* the commit's selector flip */
+	rcu_read_unlock();		/* ft_op_end */
+}
+
+exists (0:done=1 /\ 0:r8=1 /\ 0:r9=0)

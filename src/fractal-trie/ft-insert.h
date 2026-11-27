@@ -4115,11 +4115,33 @@ enum ft_descent_action ft_insert_compressed(struct cds_ft *ft,
  * smaller length land last, and the hint would then under-state a key the
  * trie holds.  The rekey and graft overflow checks trust the hint, so
  * raise it with a compare-and-swap loop.
+ *
+ * Call it in each insert attempt's read-side section, before the attempt
+ * can commit.  A cds_ft_recompute_stats walk may run at the same time and
+ * lower the hint.  When its window is open, the insert first records
+ * @key_len in walk_floor, and the walk then keeps the hint at or above it.
+ * Raised before the commit, the hint covers the key from the moment the
+ * key is visible.  An attempt which then fails leaves the hint high, which
+ * is still an upper bound.
+ *
+ * The walk_floor loads are acquire.  An insert which finds the window
+ * closed then sees the hint which the walk stored before the close.  A
+ * failed compare-and-swap orders nothing, so an insert whose record fails
+ * loads walk_floor again.  doc/litmus/FT-floor+gp*.litmus show that each of
+ * these is needed.
  */
 static inline
 void ft_raise_max_used_key_len(struct cds_ft *ft, size_t key_len)
 {
-	size_t cur = uatomic_load(&ft->max_used_key_len, CMM_RELAXED);
+	size_t f = uatomic_load(&ft->walk_floor, CMM_ACQUIRE);
+	size_t cur;
+
+	while (f != FT_WALK_FLOOR_CLOSED && key_len + 1 > f) {
+		if (uatomic_cmpxchg(&ft->walk_floor, f, key_len + 1) == f)
+			break;
+		f = uatomic_load(&ft->walk_floor, CMM_ACQUIRE);
+	}
+	cur = uatomic_load(&ft->max_used_key_len, CMM_RELAXED);
 
 	ft_delay_seam(FT_DELAY_SITE_HINT);
 	while (key_len > cur) {
@@ -4229,6 +4251,8 @@ restart_attempt:
 	appended = false;
 	FT_SH_STALL_TICK(ft, "_cds_ft_insert");
 	ft_op_begin(&optxn);
+	/* Before any commit of this attempt: see ft_raise_max_used_key_len. */
+	ft_raise_max_used_key_len(ft, key_len);
 	/*
 	 * Per-attempt setup.  It is re-entered on a concurrent-writer
 	 * conflict (a pre-commit -EAGAIN or a commit ABORT).  The failed
@@ -5004,10 +5028,6 @@ insert_done:
 	 * section and release the escalation turn if held.
 	 */
 	ft_op_end(&optxn);
-	if (ret == 0) {
-		ft_raise_max_used_key_len(ft, key_len);
-	}
-
 	return ret;
 }
 
@@ -5491,6 +5511,8 @@ int _cds_ft_insert_replace(struct cds_ft *ft,
 restart_replace_attempt:
 	ft_op_retry_tick(ft, &op_retry, ret);
 	ft_op_begin(&optxn);
+	/* Before any commit of this attempt: see ft_raise_max_used_key_len. */
+	ft_raise_max_used_key_len(ft, key_len);
 	/*
 	 * Per-attempt state.  A bailed attempt published nothing and its fresh
 	 * cluster was already rolled back.  So re-arm @node's linkage and the
@@ -7432,7 +7454,6 @@ insert_replace_done:
 		 * That is a smaller and quieter wrong than an unheld writer on an
 		 * owned word, but it is not nothing, and it is the next step.
 		 */
-		ft_raise_max_used_key_len(ft, key_len);
 	}
 
 	ft_op_end(&optxn);

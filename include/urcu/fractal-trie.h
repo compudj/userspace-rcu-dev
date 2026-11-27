@@ -1576,8 +1576,8 @@ enum cds_ft_status cds_ft_prev(struct cds_ft *ft,
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
  *   cds_ft_remove and cds_ft_remove_all on the same trie, including on the same
  *   key.
- *   ☐ Mutual exclusion against cds_ft_compact_step and cds_ft_recompute_stats
- *   is still the caller's responsibility.  Concurrent compaction is the LAST
+ *   ☐ Mutual exclusion against cds_ft_compact_step is still the caller's
+ *   responsibility.  Concurrent compaction is the LAST
  *   step of the transition, by plan.  See "THE FINE-LOCKING TRANSITION IS
  *   INCOMPLETE" at enum cds_ft_writer_strategy.
  *
@@ -1622,8 +1622,8 @@ enum cds_ft_status cds_ft_insert(struct cds_ft *ft,
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
  *   cds_ft_remove and cds_ft_remove_all on the same trie, including on the same
  *   key.
- *   ☐ Mutual exclusion against cds_ft_compact_step and cds_ft_recompute_stats
- *   is still the caller's responsibility.  Concurrent compaction is the LAST
+ *   ☐ Mutual exclusion against cds_ft_compact_step is still the caller's
+ *   responsibility.  Concurrent compaction is the LAST
  *   step of the transition, by plan.  See "THE FINE-LOCKING TRANSITION IS
  *   INCOMPLETE" at enum cds_ft_writer_strategy.
  *
@@ -1701,7 +1701,7 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
  *   CDS_FT_STATUS_NOT_FOUND.
  *
  *   ☐ The caller must still ensure mutual exclusion against
- *   cds_ft_compact_step and cds_ft_recompute_stats.  Concurrent compaction
+ *   cds_ft_compact_step.  Concurrent compaction
  *   is the LAST step of the transition, by plan.  See "THE FINE-LOCKING
  *   TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy.
  *
@@ -1757,7 +1757,7 @@ enum cds_ft_status cds_ft_insert_replace(struct cds_ft *ft,
  *   re-derived.
  *
  *   ☐ The caller must still ensure mutual exclusion against
- *   cds_ft_compact_step and cds_ft_recompute_stats.  Concurrent compaction
+ *   cds_ft_compact_step.  Concurrent compaction
  *   is the LAST step of the transition, by plan.  See "THE FINE-LOCKING
  *   TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy.
  *
@@ -1798,7 +1798,7 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
  *   key.
  *
  *   ☐ The caller must still ensure mutual exclusion against
- *   cds_ft_compact_step and cds_ft_recompute_stats.  Concurrent compaction
+ *   cds_ft_compact_step.  Concurrent compaction
  *   is the LAST step of the transition, by plan.  See "THE FINE-LOCKING
  *   TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy.
  *
@@ -1866,7 +1866,7 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
  *   An attempt that loses either one publishes nothing and is re-derived.
  *
  *   ☐ The caller must still ensure mutual exclusion against
- *   cds_ft_compact_step and cds_ft_recompute_stats.  Concurrent compaction
+ *   cds_ft_compact_step.  Concurrent compaction
  *   is the LAST step of the transition, by plan.  See "THE FINE-LOCKING
  *   TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy.
  *
@@ -2771,7 +2771,7 @@ unsigned long cds_ft_count_entries(struct cds_ft *ft);
  * Returns a bound on the maximum key length currently held by this
  * trie instance. This is a conservative (over-)estimate: it is
  * updated on insert but not decremented on remove or detach.
- * Use cds_ft_recompute_stats() to obtain the exact value.
+ * cds_ft_recompute_stats() lowers it to the longest key in the trie.
  *
  * Two cases lower it:
  * - A same-trie rekey.  Its own overflow gate may find the estimate
@@ -2789,8 +2789,9 @@ unsigned long cds_ft_count_entries(struct cds_ft *ft);
  *
  * Returns 0 if the trie is empty or has never had a key inserted.
  *
- * This function uses a relaxed atomic load and does not require
- * the RCU read-side lock to be held.
+ * It does not require the RCU read-side lock to be held.  While a
+ * cds_ft_recompute_stats() call runs, it also reads the lengths which
+ * that call has recorded, and returns the larger value.
  */
 size_t cds_ft_max_used_key_len(const struct cds_ft *ft);
 
@@ -2799,14 +2800,27 @@ size_t cds_ft_max_used_key_len(const struct cds_ft *ft);
  * @ft: The Fractal Trie.
  *
  * Iterate through the trie to recompute the exact maximum used key
- * length. The caller must hold the RCU read-side lock, for the
- * iteration. On a CDS_FT_WRITER_LOCK_FINE trie, the caller must also
- * exclude the other writers.  This operation can lower the value,
- * unlike insert which only ever increases it.  A key inserted during the
- * walk, in a part the walk has already passed, would then be longer than
- * the stored value.  The overflow checks of graft, merge and rekey read
- * that value, so they could accept a move that makes a key longer than
- * the group maximum.
+ * length.  This operation can lower the value, unlike insert which only
+ * ever increases it.
+ *
+ * Call it from a registered thread, outside any RCU read-side critical
+ * section.  It takes its own, and it may wait for a grace period, so it
+ * may block.  Inside a read-side critical section it returns
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR and changes nothing.  (Under QSBR a
+ * read-side critical section cannot be detected.  The call then reports a
+ * quiescent state for the calling thread.)
+ *
+ * On a CDS_FT_WRITER_LOCK_FINE trie it may run beside the point writers.
+ * It waits for a running bulk operation (graft, merge, rekey, detach) to
+ * end, and bulk operations wait for it.  While a bulk operation waits for
+ * it, the point writers serialize on the trie-wide writer lock.  When the
+ * call returns, the value is at or above the length of every key in the
+ * trie, and it stays so.  During the call, cds_ft_max_used_key_len() never
+ * reads a value below a key in the trie.  The value may stay above the
+ * exact one when point writers insert or remove keys during the walk.
+ * Under CDS_FT_WRITER_LOCK_COARSE it takes the trie-wide writer lock.
+ * Under CDS_FT_WRITER_EXTERNAL_SYNC the caller excludes the other
+ * writers, as for any update.
  *
  * Typically used after a batch of removals or a detach operation
  * when the caller needs an accurate max_used_key_len for a
@@ -3319,12 +3333,11 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  * including on the same key:
  *   - cds_ft_insert, cds_ft_insert_unique and cds_ft_insert_replace;
  *   - cds_ft_replace;
- *   - cds_ft_remove and cds_ft_remove_all.
- * Three functions still need the caller's mutual exclusion against other
- * writers of the same trie:
- *   - cds_ft_compact and cds_ft_compact_step;
+ *   - cds_ft_remove and cds_ft_remove_all;
  *   - cds_ft_recompute_stats.
- * See each function.  By plan, concurrent compaction is the last step of
+ * Two functions still need the caller's mutual exclusion against other
+ * writers of the same trie: cds_ft_compact and cds_ft_compact_step.  See
+ * each function.  By plan, concurrent compaction is the last step of
  * the transition.
  *
  * The transition log and its open design items are in
@@ -3486,6 +3499,9 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * after this call returns, until a matching cds_ft_make_shared() call,
  * if any.  Examples: single-threaded access, or mutex-protected access
  * without RCU readers.
+ *
+ * Do not call it while a cds_ft_recompute_stats() call runs on the trie:
+ * that call keeps reading the trie after this one returns.
  *
  * No-op if the trie is already exclusive.
  */

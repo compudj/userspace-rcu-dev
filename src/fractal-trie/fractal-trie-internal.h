@@ -2561,6 +2561,10 @@ typedef enum cds_ft_status (*cds_ft_lookup_prefix_key_fn)(
 
 struct cds_ft_compact_state;
 
+/* cds_ft::walk_floor: 0 (a zeroed trie) is closed, 1 is open and empty. */
+#define FT_WALK_FLOOR_CLOSED	((size_t) 0)
+#define FT_WALK_FLOOR_OPEN	((size_t) 1)
+
 /*
  * A single Fractal Trie instance: one ordered map from byte keys to
  * application-owned nodes.  It is rooted at @root and belongs to a
@@ -2643,6 +2647,15 @@ struct cds_ft {
 	 * a lock.
 	 */
 	size_t max_used_key_len_walked;
+	/*
+	 * The window of a cds_ft_recompute_stats walk on a FINE trie.
+	 * FT_WALK_FLOOR_CLOSED outside a walk.  During a walk, an insert
+	 * which finds the window open records its key length here, as
+	 * length + 1.  The walk's final store then does not drop below a
+	 * key the walk did not see.  See ft_raise_max_used_key_len and
+	 * ft_recompute_stats_fine.
+	 */
+	size_t walk_floor;
 
 	/*
 	 * The active node-allocation reserve is NOT stored here.  It is the

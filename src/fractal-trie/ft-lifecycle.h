@@ -1092,9 +1092,22 @@ size_t cds_ft_group_max_key_len(const struct cds_ft_group *group)
 	return group->max_key_len;
 }
 
+/*
+ * Read the hint as a caller outside the bulk lock may: the larger of the
+ * hint and the length recorded in an open walk_floor.  A recompute stores
+ * the hint, and only then finds a record which landed meanwhile.  Until its
+ * retry, the record alone covers that key.  The floor load is acquire: once
+ * it finds the window closed, the hint load sees the value stored before
+ * the close.  doc/litmus/FT-floor+gp+during-max.litmus checks this order.
+ */
 size_t cds_ft_max_used_key_len(const struct cds_ft *ft)
 {
-	return uatomic_load(&ft->max_used_key_len, CMM_RELAXED);
+	size_t f = uatomic_load(&ft->walk_floor, CMM_ACQUIRE);
+	size_t hint = uatomic_load(&ft->max_used_key_len, CMM_RELAXED);
+
+	if (f > FT_WALK_FLOOR_OPEN && f - 1 > hint)
+		return f - 1;
+	return hint;
 }
 
 enum cds_ft_status cds_ft_group_key_map(const struct cds_ft_group *group, uint8_t *key_to_ordinal, uint8_t *ordinal_to_key)
@@ -1177,8 +1190,13 @@ struct cds_ft_stats {
  *
  * ☠ THE EXCLUSION IS THE CALLER'S, and the store LOWERS.  A walk misses a key
  * when a peer writer inserts a longer one under it.  Such a walk under-states
- * the hint, and the hint is what bounds the key buffers.  That is the same
- * requirement cds_ft_recompute_stats documents to its own callers.
+ * the hint, and the overflow checks of graft, merge and rekey trust the hint.
+ * Every caller excludes the other writers:
+ * - ft_moved_keys_overflow calls this only on an exclusive source trie;
+ * - ft_rekey_graft_simple_locked calls it in bulk mode, under the FT-wide
+ *   lock;
+ * - cds_ft_recompute_stats calls it only when the trie is not a shared FINE
+ *   trie.  On a shared FINE trie it uses ft_recompute_stats_fine instead.
  */
 static
 enum cds_ft_status ft_recompute_max_used_key_len(struct cds_ft *ft)
@@ -1214,10 +1232,129 @@ enum cds_ft_status ft_recompute_max_used_key_len(struct cds_ft *ft)
 	return CDS_FT_STATUS_OK;
 }
 
+/*
+ * Recompute the hint of a shared FINE trie while the point writers keep
+ * running.
+ *
+ * - ft->bulk_lock keeps out every bulk body and a second recompute.  Bulk
+ *   bodies store to the hint with plain stores.
+ * - The call opens the floor, then waits for a grace period.  An insert
+ *   raises the hint, recording into an open floor, in the read-side section
+ *   of the attempt which commits its key (ft_raise_max_used_key_len).  A
+ *   section which began before the grace period has ended when the walk
+ *   starts, so the walk sees a key committed in it.  A section which began
+ *   later sees the open floor.
+ * - The walk runs in its own read-side section.  Every
+ *   FT_WALK_KEYS_PER_SECTION keys it binds the iterator's key, ends the
+ *   section and reports a quiescent state, so that grace periods complete
+ *   under every flavor, QSBR included.  The floor covers the keys which
+ *   writers insert meanwhile, and a remove only leaves the hint high.
+ * - The close stores the hint first, then closes with a compare-and-swap.
+ *   A record that lands in between makes the swap fail, and the store is
+ *   redone with it.
+ *
+ * doc/litmus/FT-floor+gp*.litmus model this protocol.
+ */
+static
+enum cds_ft_status ft_recompute_stats_fine(struct cds_ft *ft)
+{
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	struct cds_ft_iter *iter;
+	enum cds_ft_status status;
+	size_t max_len = 0, f, nm;
+	unsigned long nr_keys = 0;
+
+	ft_bulk_lock_enter(ft);
+#ifndef FT_RED_RECOMPUTE_NO_FLOOR
+	uatomic_store(&ft->walk_floor, FT_WALK_FLOOR_OPEN, CMM_RELAXED);
+	flavor->update_synchronize_rcu();
+#endif
+	status = cds_ft_iter_create(ft, &iter);
+	if (status < 0)
+		goto close;
+	flavor->read_lock();
+	cds_ft_for_each_rcu(ft, iter) {
+		size_t klen = ft_iter_resolve_key_len(iter);
+
+		if (klen > max_len)
+			max_len = klen;
+		if (!(++nr_keys % FT_WALK_KEYS_PER_SECTION)) {
+			cds_ft_iter_bind_key(iter);
+			flavor->read_unlock();
+			flavor->read_quiescent_state();
+			flavor->read_lock();
+		}
+	}
+	flavor->read_unlock();
+	status = cds_ft_iter_status(iter);
+	cds_ft_iter_destroy(iter);
+close:
+	if (status < 0) {
+		/* Leave the hint as it was: it is still an upper bound. */
+		uatomic_store(&ft->walk_floor, FT_WALK_FLOOR_CLOSED, CMM_RELEASE);
+		ft_bulk_lock_exit(ft);
+		return status;
+	}
+	for (;;) {
+		f = uatomic_load(&ft->walk_floor, CMM_RELAXED);
+		nm = f > FT_WALK_FLOOR_OPEN && f - 1 > max_len ? f - 1 : max_len;
+		uatomic_store(&ft->max_used_key_len, nm, CMM_RELAXED);
+		if (uatomic_cmpxchg(&ft->walk_floor, f, FT_WALK_FLOOR_CLOSED) == f)
+			break;
+	}
+	/*
+	 * max_used_key_len_walked equals max_used_key_len only if no insert
+	 * recorded a longer key.  A raise after the close also makes them
+	 * differ.  That costs one extra walk later, and never skips a needed
+	 * one.
+	 */
+	uatomic_store(&ft->max_used_key_len_walked, max_len, CMM_RELAXED);
+	ft_bulk_lock_exit(ft);
+	return CDS_FT_STATUS_OK;
+}
+
+/*
+ * True when the calling thread is inside a read-side critical section of
+ * @flavor.  Under QSBR, read_ongoing() only says that the thread is online,
+ * and a section cannot be told apart.  Going offline answers that: QSBR then
+ * reports no reader, while the other flavors' offline does nothing.  Under
+ * QSBR this is a quiescent state, as the grace-period wait would be anyway.
+ */
+static
+bool ft_in_read_section(const struct rcu_flavor_struct *flavor)
+{
+	bool in;
+
+	if (!flavor->read_ongoing())
+		return false;
+	flavor->thread_offline();
+	in = flavor->read_ongoing();
+	flavor->thread_online();
+	return in;
+}
+
 enum cds_ft_status cds_ft_recompute_stats(struct cds_ft *ft)
 {
-	CDS_FT_SCOPED_WRITER(ft);
-	return ft_recompute_max_used_key_len(ft);
+	enum cds_ft_status status;
+
+	/*
+	 * The caller of an older version held the read-side lock.  On a
+	 * shared FINE trie the wait for a grace period would then never end,
+	 * so refuse it on every trie.
+	 */
+	if (!ft || ft_in_read_section(ft->group->flavor))
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	if (ft->lock_fine && !ft->exclusive && !ft->external_sync)
+		return ft_recompute_stats_fine(ft);
+	{
+		/* The writer lock or the caller excludes the other writers. */
+		CDS_FT_SCOPED_WRITER(ft);
+
+		ft->group->flavor->read_lock();
+		status = ft_recompute_max_used_key_len(ft);
+		ft->group->flavor->read_unlock();
+	}
+	return status;
 }
 
 static

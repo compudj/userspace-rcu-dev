@@ -5089,6 +5089,14 @@ header still asks the caller to hold its writer exclusion across the call.
 `cds_ft_recompute_stats` still has no writer-strategy paragraph. Its header
 comment asks for the caller's mutual exclusion with other writers.
 
+Status 2026-11-27: `cds_ft_recompute_stats` is converted. On a shared FINE
+trie it takes the bulk lock, opens the `walk_floor` window and waits for a
+grace period, then walks (`ft_recompute_stats_fine` in `ft-lifecycle.h`).
+Point writers run beside it; each insert attempt raises the value before
+its commit. The header now has a FINE paragraph, and the call refuses a
+caller inside a read-side section. herd7 checks the window in
+`doc/litmus/FT-floor+gp*.litmus`. So only compaction is left here.
+
 #### M1.2 ☠ "Every point op is converted" is not "the transition is done"
 
 The per-op notes are the wrong place to look for the difference. A converted
@@ -5403,6 +5411,15 @@ Status 2026-11-19:
 - `cds_ft_recompute_stats` takes `CDS_FT_SCOPED_WRITER(ft)` and calls
   `ft_recompute_max_used_key_len` (`ft-lifecycle.h`). The rekey path now
   calls `ft_recompute_max_used_key_len` directly (`ft-rekey.h`).
+
+Status 2026-11-27: on a shared FINE trie, `cds_ft_recompute_stats` no
+longer takes the writer scope. It runs `ft_recompute_stats_fine`, under the
+bulk lock and the `walk_floor` window (see M1.1). The caller no longer
+excludes point writers. One duty is left with the caller, as for every op:
+do not call `cds_ft_make_exclusive` while the call runs. The walk still
+reads the trie after that call returns, and `ft_bulk_lock_enter` skips an
+exclusive trie, so a bulk op would then run beside the walk. The
+`cds_ft_make_exclusive` header comment says so.
 
 #### M1.13 ☑ Exempt, not unconverted: order statistics
 
