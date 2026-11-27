@@ -1792,6 +1792,17 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
  * A grace period must be observed (e.g., synchronize_rcu, call_rcu)
  * after success before reclaiming @node memory.
  *
+ * Removing many keys from a live trie: each removal also retires memory
+ * of the library, which it frees after a grace period.  No grace period
+ * ends while the caller stays in one read-side section (under QSBR:
+ * while it passes no quiescent state).  So a loop which removes many keys
+ * in one section keeps all that memory until the section ends.  The
+ * library keeps freed memory for reuse, so the process keeps that peak
+ * even after the trie is destroyed.  Leave the section every so many
+ * removals instead, for example every 1024.  The lock is needed only from
+ * the lookup to the remove.  To empty a whole subtree, detach it first:
+ * see "Efficient bulk-removal pattern" under "Graft and detach API".
+ *
  * Update concurrency depends on the group's writer strategy
  * (cds_ft_group_attr_set_writer_strategy):
  *
@@ -1833,7 +1844,8 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
  * The caller can traverse it with cds_ft_for_each_duplicate_rcu()
  * under rcu_read_lock.  A grace period must be observed (e.g.,
  * synchronize_rcu, call_rcu) after success before reclaiming memory
- * of any nodes in the chain.
+ * of any nodes in the chain.  For a loop which removes many keys, see
+ * cds_ft_remove.
  *
  * Returns CDS_FT_STATUS_OK on success, CDS_FT_STATUS_NOT_FOUND if
  * no node is found at the iterator position, or a negative
@@ -1953,7 +1965,9 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  * needs no further synchronize_rcu and no grace period per node.
  * Removing N nodes then costs the single grace period the operation
  * already performed, followed by a local iteration. It no longer costs
- * N grace periods (or N call_rcu callbacks).
+ * N grace periods (or N call_rcu callbacks).  The loop below runs on the
+ * detached trie.  A loop which removes many keys from a live trie must
+ * leave its read-side section from time to time: see cds_ft_remove.
  *
  *   // Phase 1: detach from the live trie, O(1) under lock.
  *   lock(&writer_mutex);
