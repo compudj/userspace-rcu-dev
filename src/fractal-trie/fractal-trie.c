@@ -579,9 +579,9 @@ void *_cds_ft_debug_root(struct cds_ft *ft)
  * isolates the COW + interior re-parent + retire from the rest of a rekey
  * stitch.
  *
- * On a coarse or exclusive trie nothing guards the slot here: this function
- * enters no writer scope.  The single-writer rule below is what makes the
- * park legal.
+ * On a coarse trie the writer scope takes the FT-wide writer lock, which
+ * guards the slot.  On an exclusive trie the single-writer rule below is what
+ * makes the park legal.
  *
  * SINGLE-WRITER use only (no concurrent root relocation).
  *
@@ -593,6 +593,11 @@ void *_cds_ft_debug_root(struct cds_ft *ft)
  */
 int _cds_ft_debug_cow_replace_root(struct cds_ft *ft)
 {
+	/*
+	 * A writer scope like every writer's: on a coarse trie it takes the
+	 * FT-wide writer lock, which the root recorder checks.
+	 */
+	CDS_FT_SCOPED_WRITER(ft);
 	struct cds_ft_inode_flag *root = rcu_dereference(ft->root);
 	struct cds_ft_inode_flag *root_prime;
 	struct cds_ft_metadata *old_root_meta;

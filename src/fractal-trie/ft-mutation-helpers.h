@@ -1040,26 +1040,7 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
 			ft_owner_ctx_holds((ctx), (owner)) ||		\
 			ft_owner_retire_witnessed((ctx), (owner),	\
 					(slot), (new_ptr)))
-/*
- * A lock released inside the commit (the @child_marked arm of
- * ft_reparent_record_meta) needs every peer writer excluded until the
- * commit returns.  Assert it.  @dbg_single_writer_hook exempts
- * _cds_ft_debug_cow_replace_root, which runs single-threaded.
- */
-# define FT_INTXN_REL_TXN_FIELD	bool dbg_single_writer_hook;
-# define FT_INTXN_REL_INIT(t)						\
-	do { (t)->dbg_single_writer_hook = false; } while (0)
-# define FT_INTXN_REL_SET_HOOK(t)					\
-	do { (t)->dbg_single_writer_hook = true; } while (0)
-# define FT_INTXN_REL_ASSERT(t, ft)					\
-	urcu_assert_debug(ft_flip_txn_excludes_all((t), (ft)) ||	\
-			(t)->dbg_single_writer_hook)
 #else
-# define FT_INTXN_REL_TXN_FIELD
-# define FT_INTXN_REL_INIT(t)		do { } while (0)
-# define FT_INTXN_REL_SET_HOOK(t)	do { } while (0)
-# define FT_INTXN_REL_ASSERT(t, ft)					\
-	do { (void) (t); (void) (ft); } while (0)
 # define FT_OWNER_ASSERT_TXN_FIELD
 # define FT_OWNER_ASSERT_INIT(t)	do { } while (0)
 # define FT_OWNER_ASSERT_SET_PER_OP(t)	do { } while (0)
@@ -1071,6 +1052,31 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
 		(void) (slot); (void) (new_ptr);			\
 	} while (0)
 #endif
+
+/*
+ * A lock released inside the commit (the @child_marked arm of
+ * ft_reparent_record_meta) needs every peer writer excluded until the
+ * commit returns.  Otherwise a peer takes the lock while the commit still
+ * parks under it.  Check it in every build, as the other record-time
+ * checks are.  @dbg_single_writer_hook exempts
+ * _cds_ft_debug_cow_replace_root, which runs single-threaded.
+ */
+#define FT_INTXN_REL_TXN_FIELD	bool dbg_single_writer_hook;
+#define FT_INTXN_REL_INIT(t)						\
+	do { (t)->dbg_single_writer_hook = false; } while (0)
+#define FT_INTXN_REL_SET_HOOK(t)					\
+	do { (t)->dbg_single_writer_hook = true; } while (0)
+#define FT_INTXN_REL_ASSERT(t, ft)					\
+	do {								\
+		if (caa_unlikely(!ft_flip_txn_excludes_all((t), (ft)) &&	\
+				!(t)->dbg_single_writer_hook)) {	\
+			fprintf(stderr, "FT INTXN RELEASE: ft %p -- a lock "	\
+				"released inside the commit while other " \
+				"writers can run\n", (void *) (ft));	\
+			fflush(stderr);					\
+			abort();					\
+		}							\
+	} while (0)
 
 /*
  * THE TWO WAYS A SITE HAS NO OWNER TO NAME.  Both are NULL.  So both refuse
@@ -7455,11 +7461,9 @@ void ft_flip_txn_lock_register_member(struct ft_flip_txn *t,
 
 /*
  * FILE A MEMBER THE OP HOLDS BUT REGISTERED UNDER ANOTHER WORD (see @covered).
- * Idempotent.  When @covered is full, the member is silently not filed.  Then
- * holds() stays conservative: it never yields a wrong SW park.  Under the MCAS
- * engine a miss cost an MW record.  Now the record goes to
- * ft_flip_txn_record_tag_excluded, which calls abort() unless the trie
- * excludes writers.
+ * Idempotent.  A full @covered calls abort(): an unfiled member would make
+ * its next record stop far from the cause.  (Under the MCAS engine a miss
+ * cost an MW record, so a full array was silently tolerated.)
  */
 static inline
 void ft_flip_txn_cover_member(struct ft_flip_txn *t,
@@ -7472,8 +7476,18 @@ void ft_flip_txn_cover_member(struct ft_flip_txn *t,
 	for (i = 0; i < t->nr_covered; i++)
 		if (t->covered[i] == member)
 			return;
-	if (t->nr_covered < CAA_ARRAY_SIZE(t->covered))
-		t->covered[t->nr_covered++] = member;
+	if (caa_unlikely(t->nr_covered >= CAA_ARRAY_SIZE(t->covered))) {
+		/*
+		 * A member left unfiled would make its next record call
+		 * abort() far from here, with no trace of the cause.  Stop
+		 * where the bound is crossed.
+		 */
+		fprintf(stderr, "FT COVERED FULL: %u members, member %p\n",
+			t->nr_covered, (void *) member);
+		fflush(stderr);
+		abort();
+	}
+	t->covered[t->nr_covered++] = member;
 }
 
 /* Is @meta's release staged after this txn (see @rel_after)? */
@@ -10904,6 +10918,14 @@ void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 		void *old_ptr, void *new_ptr)
 {
 	/*
+	 * A doomed attempt records nothing: ft_flip_txn_commit discards it.
+	 * ft_flip_txn_lock_root's miss sets @acquire_miss, and some callers
+	 * record without reading its return.  Their record must not reach
+	 * the unheld stop below.
+	 */
+	if (t->acquire_miss)
+		return;
+	/*
 	 * ☞ STAGE 5: &ft->root HAS AN OWNER NOW.
 	 *
 	 * This recorder was PINNED, MW for ever.  The tree states the
@@ -10968,6 +10990,23 @@ void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 			 */
 			int ret;
 
+			/*
+			 * A coarse trie's one lock is the FT-wide writer
+			 * lock: this thread must hold it.  An exclusive trie
+			 * and an externally synchronised one have their
+			 * writers excluded by the caller instead.
+			 */
+			if (caa_unlikely(!owner_ft->exclusive &&
+					!owner_ft->external_sync &&
+					ft_wlock_held != owner_ft)) {
+				fprintf(stderr, "FT ROOT UNLOCKED: slot %p "
+					"producer %p -- a coarse root recorded "
+					"without the FT-wide writer lock\n",
+					(void *) slot,
+					__builtin_return_address(0));
+				fflush(stderr);
+				abort();
+			}
 			FT_LL_REC(t, slot, old_ptr, new_ptr, true);
 			ret = ft_txn_record(t->mtxn, slot, old_ptr, new_ptr,
 				FT_FLIP_PROXY_TAG) ? 0 : -ENOMEM;
@@ -20853,7 +20892,22 @@ enum urcu_txn_status ft_remove_commit_rec(struct cds_ft *ft,
 		 * infallible on the stack.  (n == 0 is a vacuous publish:
 		 * nothing recorded.)
 		 */
-		assert(n <= 1);
+		if (caa_unlikely(n > 1 ||
+				(n && ft_edge_tag(&edges[0]) == FT_TXN_TAG))) {
+			/*
+			 * More than the one structural edge: a cell edge, an
+			 * unsplice or a run.  With no txn there is no cell take
+			 * and nothing to flip them together.  Storing edges[0]
+			 * alone would leave a cell in the list that the caller
+			 * then frees.  Stop, in every build.
+			 */
+			fprintf(stderr, "FT LONE EDGE: %u edges, tag %#lx -- "
+				"more than one structural edge with no txn\n",
+				n, n ? (unsigned long) ft_edge_tag(&edges[0])
+				: 0UL);
+			fflush(stderr);
+			abort();
+		}
 		if (n)
 			ft_ord_cell_flip_one(&edges[0]);
 	}
