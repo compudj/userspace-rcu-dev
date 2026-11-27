@@ -623,10 +623,18 @@ enum cds_ft_status cds_ft_group_destroy(struct cds_ft_group *ft_group)
 		return CDS_FT_STATUS_BUSY_ERROR;
 	FT_TP(group_destroy, (const void *) ft_group);
 	/*
-	 * All tries are destroyed (nr_ft_instances == 0), and each
-	 * cds_ft_destroy drained its deferred frees.  So every allocated
-	 * ordered-list cell and every allocated internal/compressed node
-	 * should have had its free issued.  Both balances are group-scoped
+	 * Wait for the deferred frees of every trie of the group.  Each one
+	 * pushes its slot onto an arena, or returns a drained range's
+	 * pages.  So none may still be pending when the arenas are freed
+	 * below.  This is the one wait of the teardown, and the point where
+	 * the group's memory is known to be returned.
+	 */
+	ft_group->flavor->barrier();
+	/*
+	 * All tries are destroyed (nr_ft_instances == 0).  So every
+	 * allocated ordered-list cell and every allocated internal or
+	 * compressed node should have had its free issued (the balances
+	 * count a free when it is issued).  Both balances are group-scoped
 	 * because the bulk ops migrate cells and nodes between the group's
 	 * tries.
 	 */
@@ -1033,8 +1041,6 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
  */
 void cds_ft_destroy(struct cds_ft *ft)
 {
-	const struct rcu_flavor_struct *flavor = ft->group->flavor;
-
 	assert(ft->move_gate_nr == 0);		/* no move may still hold the gate */
 	assert(ft->bulk_gate_nr == 0);		/* nor any other bulk op */
 	assert(ft->gate_gp_nr == 0);		/* nor a grace period in flight */
@@ -1063,12 +1069,13 @@ void cds_ft_destroy(struct cds_ft *ft)
 	ft_meta_tombstone_set_flip(cds_ft_item_to_metadata(ft_node_ptr(ft->root)));
 	free_cds_ft_node(ft, ft_node_ptr(ft->root));
 	/*
-	 * Wait for in-flight call_rcu free to complete.  Every deferred
-	 * node free this trie issued is then counted (group-scoped) before
-	 * the trie's instance count is dropped.  The group-level node-leak
-	 * check runs in cds_ft_group_destroy, once all tries have drained.
+	 * No rcu_barrier here.  The deferred frees this trie queued touch
+	 * only their range, arena and group, never @ft.  So @ft can go
+	 * before they run.  cds_ft_group_destroy waits for them, because
+	 * it frees the arenas.  A wait here cost a whole barrier per trie,
+	 * and the internal destroys in merge and detach paid it inside the
+	 * op.
 	 */
-	flavor->barrier();
 	pthread_cond_destroy(&ft->move_gate_cond);
 	pthread_mutex_destroy(&ft->move_gate_lock);
 	uatomic_dec(&ft->group->nr_ft_instances, CMM_RELAXED);

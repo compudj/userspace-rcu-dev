@@ -2592,6 +2592,14 @@ enum cds_ft_status cds_ft_group_create(const struct cds_ft_group_attr *attr,
  * Return CDS_FT_STATUS_OK on success, or CDS_FT_STATUS_BUSY_ERROR
  * if it is not possible to destroy the group because trie instances
  * created from it still exist.
+ *
+ * The tries of a group free their nodes after a grace period, and
+ * cds_ft_destroy() does not wait for these frees.  This function
+ * does: it calls rcu_barrier() before it frees the group's memory.
+ * When it returns, the memory of the group and of all its tries is
+ * returned.  The call takes about one grace period.  Like
+ * rcu_barrier(), it must not be called from within a read-side
+ * critical section, nor from a call_rcu callback.
  */
 enum cds_ft_status cds_ft_group_destroy(struct cds_ft_group *ft_group);
 
@@ -2627,6 +2635,9 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
  * linkage fields dangling.  See the "Efficient
  * bulk-removal pattern" above for draining a trie with a single
  * grace period.
+ *
+ * This does not wait for a grace period.  The trie's nodes are freed
+ * after one, and cds_ft_group_destroy() waits for these frees.
  */
 void cds_ft_destroy(struct cds_ft *ft);
 
