@@ -1064,21 +1064,33 @@ post_traversal:
 				 * End of key lookup succeeded.  We got an
 				 * equal match.
 				 *
-				 * The result key equals the input, which is
+				 * The result key equals the search key.  For
+				 * LIMIT_NONE and LIMIT_FIRST that is the input,
 				 * read in place from iter_key(iter).  So the
 				 * copy is a no-op self-copy unless a separate
 				 * buffer is in use.
+				 *
+				 * For LIMIT_LAST the search key is the scope
+				 * prefix, then 0xff up to @key_len.  Only the
+				 * prefix is in the input.  So copy the prefix
+				 * and write the 0xff bytes.
 				 *
 				 * memmove: @input_key may be the up-walk key
 				 * at this same buffer's TAIL (iter_key +
 				 * key_off), which the front write overlaps.
 				 */
+				size_t in_len = limit == FT_LOOKUP_LIMIT_LAST ?
+					iter->prefix_len : key_len;
+
 				iter->key_len = key_len;
 				iter->key_off = 0;
 				if (!ft_speculative_keycopy(ft, external_nodes,
-						iter_key(iter), (ssize_t) key_len) &&
-						input_key != iter_key(iter))
-					memmove(iter_key(iter), input_key, key_len);
+						iter_key(iter), (ssize_t) key_len)) {
+					if (input_key != iter_key(iter))
+						memmove(iter_key(iter), input_key, in_len);
+					memset(iter_key(iter) + in_len, 0xff,
+						key_len - in_len);
+				}
 				iter->node = external_nodes;
 				iter->cache_valid = true;
 				iter_debug_path_update(iter);

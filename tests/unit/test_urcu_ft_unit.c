@@ -9988,21 +9988,34 @@ out:
  * descent skipped it for the next smaller key, or for NOT_FOUND when it was
  * the only key.  cds_ft_lookup_nth_last(0) takes the same descent when the
  * group keeps no rank statistics.
+ *
+ * The cases with a @max_len have a group of that maximum key length, and the
+ * greatest key has that length.  The padded key is then that key itself.  The
+ * lookup found it, but returned the bytes the iterator held after the scope
+ * prefix as its key, not the 0xff bytes.  So each such case first sets a key
+ * of other bytes, and checks the key of the next cds_ft_prev() too.
  */
 struct last_ff_case {
 	const char *keys[4];	/* NULL-terminated */
 	const char *scope;
 	const char *expect;
+	size_t max_len;		/* 0: the default */
+	const char *prev;	/* NULL: not checked */
 };
 
 static const struct last_ff_case last_ff[] = {
-	{ { "b", "\xff", NULL }, "", "\xff" },
-	{ { "\xff", NULL }, "", "\xff" },
-	{ { "b", "\xff\xff", NULL }, "", "\xff\xff" },
-	{ { "\xff", "\xff\xff", NULL }, "", "\xff\xff" },
-	{ { "\xff", "\xff\x01", NULL }, "", "\xff\x01" },
-	{ { "ab", "a\xff", "b", NULL }, "a", "a\xff" },
-	{ { "ab", "a\xff\xff", "b", NULL }, "a", "a\xff\xff" },
+	{ { "b", "\xff", NULL }, "", "\xff", 0, NULL },
+	{ { "\xff", NULL }, "", "\xff", 0, NULL },
+	{ { "b", "\xff\xff", NULL }, "", "\xff\xff", 0, NULL },
+	{ { "\xff", "\xff\xff", NULL }, "", "\xff\xff", 0, NULL },
+	{ { "\xff", "\xff\x01", NULL }, "", "\xff\x01", 0, NULL },
+	{ { "ab", "a\xff", "b", NULL }, "a", "a\xff", 0, NULL },
+	{ { "ab", "a\xff\xff", "b", NULL }, "a", "a\xff\xff", 0, NULL },
+	{ { "\xff\xff\xff\xff", NULL }, "", "\xff\xff\xff\xff", 4, NULL },
+	{ { "b", "\xff\xff\xff\xff", NULL }, "", "\xff\xff\xff\xff", 4, "b" },
+	{ { "\xff", "\xff\xff\xff\xff", NULL }, "", "\xff\xff\xff\xff", 4,
+	  "\xff" },
+	{ { "ab", "a\xff\xff\xff", "b", NULL }, "a", "a\xff\xff\xff", 4, "ab" },
 };
 
 static int test_lookup_last_all_ff_key(void)
@@ -10025,6 +10038,9 @@ static int test_lookup_last_all_ff_key(void)
 				abort();
 			if (cds_ft_group_attr_set_ordered_list(attr, list) < 0)
 				abort();
+			if (c->max_len &&
+			    cds_ft_group_attr_set_max_key_len(attr, c->max_len) < 0)
+				abort();
 			if (cds_ft_group_create(attr, &group) < 0)
 				abort();
 			cds_ft_group_attr_destroy(attr);
@@ -10041,6 +10057,9 @@ static int test_lookup_last_all_ff_key(void)
 						!= CDS_FT_STATUS_OK)
 					abort();
 			}
+			if (c->max_len)
+				cds_ft_iter_set_key(iter, (const uint8_t *) "zzzzzzzz",
+					c->max_len);
 			cds_ft_iter_set_key(iter, (const uint8_t *) c->scope,
 				strlen(c->scope));
 			cds_ft_iter_set_prefix_len(iter, strlen(c->scope));
@@ -10056,6 +10075,24 @@ static int test_lookup_last_all_ff_key(void)
 					cds_ft_status_to_string(s), key_len,
 					strlen(c->expect));
 				ret = -1;
+			}
+			if (s == CDS_FT_STATUS_OK && c->prev) {
+				key_len = 0;
+				s = cds_ft_prev(ft, iter);
+				if (s == CDS_FT_STATUS_OK)
+					(void) cds_ft_iter_get_key(iter, key,
+						sizeof(key), &key_len);
+				if (s != CDS_FT_STATUS_OK ||
+						key_len != strlen(c->prev) ||
+						memcmp(key, c->prev, key_len)) {
+					fprintf(stderr, "prev after lookup_last "
+						"case %u (list %s): %s, key length "
+						"%zu, expected the %zu byte key\n",
+						i, list ? "on" : "off",
+						cds_ft_status_to_string(s), key_len,
+						strlen(c->prev));
+					ret = -1;
+				}
 			}
 			if (!c->scope[0]) {
 				cds_ft_iter_reset(iter);
