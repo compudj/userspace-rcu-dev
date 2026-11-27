@@ -4793,7 +4793,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * ★ The reason is NOT that "ft_ord_cell_record_into forces them MW
 	 * regardless of structural_sw" (the old name of @txn_armed). This
 	 * comment said so, and it is false for exactly these edges.
-	 * ft_ord_cell_record_into dispatches on ft_edge_tag(). ft_edge_tag maps
+	 * The cell recorder (ft_ord_cell_record_into_ft) dispatches on
+	 * ft_edge_tag(). ft_edge_tag maps
 	 * tag 0 -> FT_FLIP_PROXY_TAG. That takes the ft_flip_txn_record_tag
 	 * branch, which asks ft_flip_txn_licensed(), not
 	 * ft_flip_txn_record_tag_excluded. Only a non-zero (ordered-cell) tag

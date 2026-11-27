@@ -406,42 +406,6 @@ void ft_descent_enter_node(struct ft_descent *d, struct cds_ft_inode_flag *nf,
 }
 
 /*
- * Look up the byte-depth the descent recorded for @nf.  Match @nf against the
- * four window slots, store the depth in @depth and return true.
- *
- * An acquire site resolves several of its lock-set members by a one-hop
- * back-pointer (ft_resolve_parent_slot).  That yields a node with NO depth at
- * all.  A depth SCALAR describes only the member the caller was handed.  So a
- * site locking {C, P, GP} needs the WINDOW depths for P and GP
- * (doc/design/ft-dlm-lock-coarseness.md §9).
- *
- * Return false when the descent does not describe @nf.  That is not an error
- * but a RE-PLAN.  A back-pointer may resolve to a node this descent never
- * passed.  The depth of that node is unknown here.  Anchoring it with another
- * node's depth puts two ops on different anchors for one node.  §1 forbids
- * exactly that disagreement.  ft_insert_dlm_acquire_split already follows
- * this rule for P.
- */
-static inline
-bool ft_descent_depth_of(const struct ft_descent *d,
-		const struct cds_ft_inode_flag *nf, unsigned int *depth)
-{
-	if (!d || !nf)
-		return false;
-	if (nf == d->nf)
-		*depth = d->depth;
-	else if (nf == d->pnf)
-		*depth = d->pdepth;
-	else if (nf == d->ppnf)
-		*depth = d->ppdepth;
-	else if (nf == d->pppnf)
-		*depth = d->pppdepth;
-	else
-		return false;
-	return true;
-}
-
-/*
  * Check the descent window's shape at the points an acquire site reads it.
  */
 #ifdef FEATURE_FT_ANCHOR_VALIDATE
@@ -12653,77 +12617,6 @@ extern unsigned long ft_wo_led_nr_max;
  */
 extern unsigned long ft_bl_acq, ft_bl_root, ft_bl_members;
 /*
- * ☠ CAN A BULK OP EVEN SEE HOW DEEP ITS OWN MEMBERS ARE?  The enforcement half
- * of a declared junction level has to ask, at each acquire: "is this member
- * ABOVE the level I declared".  A lock-set member carries no depth: per-node
- * locking reads none.  The op's OWN ancestor ledger does carry real depths,
- * recorded by the descent.  But it has them only for the nodes that descent
- * ENTERED.  So count how many members a bulk op could date that way:
- *   - @ft_bl_found vs @ft_bl_members is the predicate's coverage;
- *   - @ft_bl_undatable is what it would have to refuse on.
- */
-extern unsigned long ft_bl_found, ft_bl_undatable, ft_bl_led_empty;
-/*
- * ☠ AND THE REAL DATING PATH IS NOT THE LEDGER.  The coarse spacings date a
- * member with ft_descent_depth_of, which reads the descent's FOUR-DEEP
- * WINDOW.  That is a DIFFERENT source.  For a COPIED descent, the window
- * keeps advancing through ft_walk_extend, while the ledger deliberately no
- * longer records (@3acd5488).  So the window can date members the ledger has
- * never seen.  These count what the ACTUAL machinery would answer if PER_NODE
- * let it run.  The enforcement predicate would live on that number.
- */
-extern unsigned long ft_bl_win_ok, ft_bl_win_no;
-/*
- * ☑ THE UP-WALK, NO LONGER REFUTED.  It used to truncate SILENTLY, because a
- * root's parent read as NULL and so did a node mid-re-home.  A root now stores
- * the TRIE POINTER (ft_parent_word / ft_trie_parent).  The two are different
- * values, so the walk can STOP at ft_parent_is_trie() and REFUSE on NULL.
- * This measures what such a walk would answer for a bulk op's members.  It is
- * the one source that needs neither a descent nor a stored depth.
- * @up_disagree cross-checks it against the WINDOW wherever both can answer: a
- * probe that cannot be wrong is not evidence.
- */
-extern unsigned long ft_bl_up_ok, ft_bl_up_refused, ft_bl_up_capped;
-extern unsigned long ft_bl_up_agree, ft_bl_up_disagree;
-
-/*
- * Compute the byte-depth of @nf into @out: walk parent_word up to the trie
- * and sum each parent's span.
- * Return 0 = dated, 1 = refused (NULL: a re-home in flight), 2 = hop cap.
- */
-static inline
-int ft_bl_upwalk_depth(const struct cds_ft *ft, struct cds_ft_inode_flag *nf,
-		unsigned int *out)
-{
-	struct cds_ft_inode_flag *cur = nf;
-	unsigned int depth = 0, hops = 0;
-
-	while (hops++ <= FT_MAX_DEPTH) {
-		struct cds_ft_metadata *m;
-		struct cds_ft_inode_flag *par;
-
-		if (!cur || ft_node_external(cur))
-			return 1;
-		m = ft_flag_to_metadata(ft, cur);
-		if (!m)
-			return 1;
-		par = (struct cds_ft_inode_flag *)
-				rcu_dereference(m->parent_word);
-		if (ft_parent_is_trie(par)) {
-			*out = depth;		/* reached the ROOT */
-			return 0;
-		}
-		if (!par)
-			return 1;		/* transient re-home: REFUSE */
-		par = ft_resolve_flip_proxy(par);
-		if (!par || ft_node_external(par))
-			return 1;
-		depth += ft_node_span(ft, par);
-		cur = par;
-	}
-	return 2;
-}
-/*
  * ☠ TWO EQUAL MARGINALS ARE NOT A JOINT.  "every acquire that can widen lacks
  * an owner" is a claim about the PAIR.  Separate led_ok / txn_none counters
  * cannot make it.  They would read the same for a population where the two
@@ -13030,56 +12923,6 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 				uatomic_inc(&ft_bl_root);
 				break;
 			}
-		/*
-		 * Could the op DATE each member from its own recorded path?
-		 * Asked by IDENTITY: the ledger holds node flags.  A member
-		 * the descent entered appears there with a REAL depth.
-		 */
-		if (!ft_anc_ledger.nr) {
-			uatomic_inc(&ft_bl_led_empty);
-		} else {
-			for (j__ = 0; j__ < nr; j__++) {
-				unsigned int k__;
-				bool seen__ = false;
-
-				if (!set[j__].nf)
-					continue;
-				for (k__ = 0; k__ < ft_anc_ledger.nr; k__++)
-					if (ft_anc_ledger.e[k__].nf ==
-							set[j__].nf) {
-						seen__ = true;
-						break;
-					}
-				uatomic_inc(seen__ ? &ft_bl_found :
-						&ft_bl_undatable);
-			}
-		}
-		{
-			const struct ft_descent *wd__ =
-					ft_lock_ctx_descent(ctx);
-
-			for (j__ = 0; j__ < nr; j__++) {
-				unsigned int wdep__;
-
-				if (!set[j__].nf)
-					continue;
-				unsigned int updep__ = 0;
-				bool win__ = ft_descent_depth_of(wd__,
-						set[j__].nf, &wdep__);
-				int up__ = ft_bl_upwalk_depth(ft,
-						set[j__].nf, &updep__);
-
-				uatomic_inc(win__ ? &ft_bl_win_ok :
-						&ft_bl_win_no);
-				uatomic_inc(up__ == 0 ? &ft_bl_up_ok :
-					(up__ == 1 ? &ft_bl_up_refused :
-						&ft_bl_up_capped));
-				if (win__ && up__ == 0)
-					uatomic_inc(updep__ == wdep__ ?
-						&ft_bl_up_agree :
-						&ft_bl_up_disagree);
-			}
-		}
 	}
 #endif
 	if (ft_removeall_fault_refuse_acquire())
@@ -17665,66 +17508,6 @@ bool ft_skip_dual_gp_held(struct cds_ft *ft,
 }
 
 /*
- * ft_lock_chain_holder: §9.3's member for a duplicate-chain word.
- *
- * Mathieu's design for this class, step 1 of 2: "add the missing lock acquire
- * of nearest parent.  Note that in some cases those may already be held.
- * Once this is thorough, ONLY THEN can we switch the chain mutation ops to
- * SW."  So this takes the lock and answers whether the op holds it.  Nothing
- * here changes a record's kind.
- *
- * ANCESTOR EVERYWHERE -- the head's CELL also carries an unused
- * lock word, but a cell is REPLACED by four different producers (promote,
- * two insert/replace arms, and ft_compact_relocate_cell, which takes no lock at
- * all), so a cell lock protects nothing until those are converted.
- *
- * The owner is @ft_chain_head_holder: "the single lockable state-word node
- * every op on the chain serialises on".  ☠ Its header restricts the prev walk
- * to holder-lock callers, because an interior node's walk is unstable under a
- * concurrent relink.  That is why this helper is for a head.  A head's walk
- * is one hop: its prev is the cell / flagged parent, resolved directly.
- *
- * ☠ A coarse trie owes no member, and saying otherwise is not free.  The twin
- * helper below planted a §4.B guard on a coarse trie 8,427,520 times, and
- * test_rekey_same_path never returned.  Answer false and plant nothing.
- *
- */
-static
-bool ft_lock_chain_holder(struct cds_ft *ft,
-		const struct ft_lock_ctx *ctx,
-		struct ft_flip_txn *txn,
-		struct cds_ft_node *node)
-{
-	struct cds_ft_inode_flag *holder_nf;
-	struct cds_ft_metadata *hm;
-	enum ft_lock_or_guard_exit ex;
-
-	if (!txn || !node)
-		return false;
-	if (!ft->lock_fine)
-		return false;		/* coarse: the FT-wide lock is the exclusion */
-	holder_nf = ft_chain_head_holder(ft, node);
-	if (!holder_nf || ft_node_external(holder_nf))
-		return false;		/* never-inserted, or no lockable holder */
-	hm = ft_flag_to_metadata(ft, holder_nf);
-	if (!hm)
-		return false;
-	ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__, ft, txn, ctx,
-		holder_nf, &ex);
-	/*
-	 * ☠ "I called the acquire" is not "the txn owns the word".  There
-	 * are three exits:
-	 *  - REGISTERED is the only one that files a lock.
-	 *  - SHARED means the op already held it.  This is the "may already
-	 *    be held" case this design expects, and the reason this must
-	 *    never blind-take.
-	 *  - MISS has set @acquire_miss, and the commit is due to abort.
-	 * Answer with the two that mean held.
-	 */
-	return ex == FT_LOG_EXIT_REGISTERED || ex == FT_LOG_EXIT_SHARED;
-}
-
-/*
  * ☠☠ @mtxn is not optional: pass the txn the record is built on.
  *
  * ft_txn_parent_slot_at resolves the dual's home.  With a NULL @mtxn it
@@ -18806,33 +18589,6 @@ void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
 					(void *) edges[i].new_target, tag);
 		}
 	}
-}
-
-/*
- * RECORD-ONLY sibling of ft_ord_cell_flip_into: append @n heterogeneous edges to
- * the caller's SHARED mixed txn @t WITHOUT committing, so the caller runs the ONE
- * ft_flip_txn_commit that also carries the other side of a fold (the coherent
- * rekey one-decide writer records the src-unlink -- through here -- and the
- * dst-attach + S_top COW into the same @t, then commits once).
- *
- * Per-edge recorder by tag: a STRUCTURAL trie edge (tag unset -> ft_edge_tag ==
- * FT_FLIP_PROXY_TAG) goes through ft_flip_txn_record_tag, so it parks where
- * ft_flip_txn_licensed() allows it; a CELL / hlist edge (FT_TXN_TAG) goes
- * through record_tag_excluded (no node lock covers a cell, so it parks only
- * where the trie excludes writers).  The src-unlink these edges express is the
- * default-build detach, which RECOMPACTS the src junction: the recompaction
- * holds the rebuilt node's node lock AND (via the fold's parent_held
- * coordination) the shared spine parent it republishes into, so the structural
- * forward-publish / re-parent edges are legitimately SW.  @t must be
- * pre-reserved for >= @n edges (record cannot fail).  No commit here => the
- * run-arm (ft_ord_cell_run_install) a self-committing flip does inline must be
- * deferred by the caller to its post-commit finalize.
- */
-static
-void ft_ord_cell_record_into(struct ft_flip_txn *t,
-		const struct ft_ord_cell_edge *edges, unsigned int n)
-{
-	ft_ord_cell_record_into_ft(NULL, t, edges, n);
 }
 
 /*

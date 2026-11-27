@@ -4606,13 +4606,11 @@ int ft_detach_node(struct cds_ft *ft,
 					 * the two out of step.  Re-descend, as
 					 * the acquire's own refusal below does.
 					 */
-#ifndef FT_DEBUG_ORPHAN_WALK_UNDATED
 					if (caa_unlikely(wd_valid &&
 							fwd.depth < walk_depth)) {
 						ret = -EAGAIN;
 						goto end;
 					}
-#endif
 					assert(!wd_valid || fwd.depth >= walk_depth);
 					if (ft_detach_orphan_acquire(ft, &flctx,
 								walk_nf,
@@ -4845,14 +4843,12 @@ int ft_detach_node(struct cds_ft *ft,
 						(unsigned int) nr_orphan_locked;
 					flctx.held.txn = lctx.held.txn;
 					flctx.held.nr_extra = lctx.held.nr_extra;
-#ifndef FT_DEBUG_ORPHAN_WALK_UNDATED
 					/* A walk the descent never dated: see above. */
 					if (caa_unlikely(wd_valid &&
 							fwd.depth < walk_depth)) {
 						ret = -EAGAIN;
 						goto end;
 					}
-#endif
 					assert(!wd_valid || fwd.depth >= walk_depth);
 					if (ft_detach_orphan_acquire(ft, &flctx,
 							ft_compressed_node_flag(
