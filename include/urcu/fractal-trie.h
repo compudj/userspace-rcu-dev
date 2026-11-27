@@ -211,6 +211,26 @@
  * must be held" describe the concurrent-mode case.  In exclusive
  * mode the caller's mutual exclusion replaces that requirement.
  *
+ * Caller Duties:
+ *
+ * The library trusts its caller, not the keys.  To keep memory and
+ * latency bounded when keys are hostile, the caller must ensure:
+ *   - a bound on the number of keys, or on the memory of the tries.  The
+ *     library has no quota of its own.
+ *   - quiescent states at a steady rate under QSBR, or short read-side
+ *     critical sections under the other flavors.  Retired memory is
+ *     freed only after a grace period.
+ *   - per-CPU call_rcu workers (create_all_cpu_call_rcu_data()).  One
+ *     default worker cannot keep up with concurrent writers.
+ *   - no rank statistics on a trie which needs concurrent writers.  They
+ *     turn a FINE group into a COARSE one: see
+ *     cds_ft_group_attr_set_rank_stats.
+ *   - point writers kept out of compaction: see cds_ft_compact.
+ *   - no call to cds_ft_compact inside a read-side critical section, and
+ *     no RCU-protected reference held across it.  Each relocation frees
+ *     memory only after a grace period.  Under QSBR, the call reports
+ *     quiescent states for the calling thread.
+ *
  * Iterator Lifecycle and RCU Locking:
  *
  * The `cds_ft_iter` object can operate in two cache modes.  Select the
@@ -2780,9 +2800,13 @@ size_t cds_ft_max_used_key_len(const struct cds_ft *ft);
  *
  * Iterate through the trie to recompute the exact maximum used key
  * length. The caller must hold the RCU read-side lock, for the
- * iteration. The caller must also ensure mutual exclusion with other
- * writers: this operation can lower the value, unlike insert which
- * only ever increases it.
+ * iteration. On a CDS_FT_WRITER_LOCK_FINE trie, the caller must also
+ * exclude the other writers.  This operation can lower the value,
+ * unlike insert which only ever increases it.  A key inserted during the
+ * walk, in a part the walk has already passed, would then be longer than
+ * the stored value.  The overflow checks of graft, merge and rekey read
+ * that value, so they could accept a move that makes a key longer than
+ * the group maximum.
  *
  * Typically used after a batch of removals or a detach operation
  * when the caller needs an accurate max_used_key_len for a
