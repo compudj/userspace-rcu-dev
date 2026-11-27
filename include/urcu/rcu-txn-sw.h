@@ -167,6 +167,11 @@ void urcu_txn_sw_proxy_init(struct urcu_txn_sw_proxy *proxy,
 /*
  * Resolve a proxy to its current target.
  *
+ * A reader does not call this: it calls urcu_txn_sw_resolve(), which loads
+ * the proxy and calls this within a resolve section (see "Readers and
+ * reclaim" below).  The transaction that owns the proxy may call it on its
+ * own proxies.
+ *
  * @proxy must have been obtained by dereferencing (rcu_dereference) the slot
  * that holds the tagged proxy pointer, so the dependency chain makes the
  * proxy's immutable fields (old_ptr, new_ptr, group) visible.  The selector is
@@ -392,6 +397,56 @@ static inline
 bool urcu_txn_sw_is_proxy(const void *v, uintptr_t tag)
 {
 	return tag != 0 && ((uintptr_t) v & tag) == tag;
+}
+
+/*
+ * Readers and reclaim
+ * -------------------
+ * A reader dereferences a proxy only within a resolve section: a read-side
+ * critical section of the descriptor domain (<urcu/rcu-txn-domain.h>).
+ * urcu_txn_sw_resolve() enters one when the value it is given is a proxy.
+ *
+ *  1. The resolve section protects the transaction block that holds the
+ *     proxy.  The block can then be reused once a grace period of that
+ *     domain has passed, without a grace period of the caller's flavor.
+ *
+ *  2. The proxy is loaded and dereferenced within that section.  The
+ *     section loads the slot again and resolves what the slot holds then.
+ *     A proxy loaded before the section is never dereferenced: its block
+ *     may already be reused by another transaction.
+ *
+ *  3. The caller's own read-side critical section protects the target.  So
+ *     a reader loads a slot and uses the target it resolves within one
+ *     read-side critical section of its flavor.  Every resolve section then
+ *     sits inside one of those, so a grace period of the caller's flavor
+ *     also covers the resolve sections.
+ *
+ * This follows the kernel port of the engine (include/linux/rcu_txn.h).
+ */
+
+/*
+ * Resolve the value @slot holds, within a resolve section.  Out of line: a
+ * reader only gets here while a commit is in flight on the slot.  Defined
+ * in liburcu-common (src/urcu-txn.c).
+ */
+void *urcu_txn_sw_resolve_slow(void **slot, uintptr_t tag);
+
+/*
+ * Resolve @v, a value loaded from @slot, which is recorded under @tag.
+ *
+ * Return a plain value as is.  For a proxy, load @slot again within a
+ * resolve section, and resolve what it holds then: the old target before
+ * the flip, the new one after it.  A value settled in the meantime is
+ * returned as is.
+ *
+ * Call within the read-side critical section that @v was loaded in.
+ */
+static inline
+void *urcu_txn_sw_resolve(void **slot, void *v, uintptr_t tag)
+{
+	if (caa_likely(!urcu_txn_sw_is_proxy(v, tag)))
+		return v;
+	return urcu_txn_sw_resolve_slow(slot, tag);
 }
 
 #if defined(URCU_TXN_SW_EXCL_VALIDATE) || defined(URCU_TXN_SW_DEBUG_DISJOINT)

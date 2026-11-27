@@ -40,12 +40,10 @@ static int is_proxy(void *v)
 	return (unsigned long) v & 1UL;
 }
 
-static void *resolve(void *v)
+/* Resolve what @slot holds, as a reader does: through the slot. */
+static void *resolve(void **slot)
 {
-	if (is_proxy(v))
-		return urcu_txn_sw_proxy_get(
-			(struct urcu_txn_sw_proxy *) ((unsigned long) v & ~1UL));
-	return v;
+	return urcu_txn_sw_resolve(slot, *slot, TEST_TAG);
 }
 
 static unsigned long reclaim_calls;
@@ -139,7 +137,7 @@ int main(void)
 		urcu_txn_sw_reserve(t, 4);
 		urcu_txn_sw_record(t, &slot, (void *) 0x100, (void *) 0x200, TEST_TAG);
 		urcu_txn_sw_install(t);
-		ok(is_proxy(slot) && resolve(slot) == (void *) 0x100,
+		ok(is_proxy(slot) && resolve(&slot) == (void *) 0x100,
 			"explicit install parks a proxy resolving to old");
 		ok(urcu_txn_sw_is_proxy(slot, TEST_TAG),
 			"urcu_txn_sw_is_proxy sees the parked proxy");

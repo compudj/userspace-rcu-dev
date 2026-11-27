@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <urcu/rcu-txn-sw.h>
 #include <urcu/rcu-txn-mcas.h>	/* engine layer only (flavor-free) */
+#include <urcu/rcu-txn-domain.h>
 
 struct urcu_slab urcu_txn_sw_slab;
 struct urcu_slab urcu_txn_slab;
@@ -63,6 +64,29 @@ void urcu_txn_slab_ctor(void)
 
 /* See urcu_txn_in_fallback(): the invariant this exists to let embedders assert. */
 __thread int urcu_txn_fb_depth;
+
+/*
+ * See urcu_txn_sw_resolve() and "Readers and reclaim" in <urcu/rcu-txn-sw.h>.
+ *
+ * The caller's proxy may be stale: its block may already serve another
+ * transaction.  So load the slot again within the resolve section, and
+ * resolve what it holds then.  If the slot is settled now, this
+ * load-acquire orders the caller's later loads after it.  A proxy gets the
+ * same from the load-acquire of its selector (urcu_txn_sw_proxy_get).
+ */
+void *urcu_txn_sw_resolve_slow(void **slot, uintptr_t tag)
+{
+	struct urcu_txn_domain_read_state rs;
+	void *v;
+
+	urcu_txn_domain_read_begin(&urcu_txn_domain, &rs);
+	v = uatomic_load(slot, CMM_ACQUIRE);
+	if (urcu_txn_sw_is_proxy(v, tag))
+		v = urcu_txn_sw_proxy_get((const struct urcu_txn_sw_proxy *)
+				((uintptr_t) v & ~tag));
+	urcu_txn_domain_read_end(&urcu_txn_domain, &rs);
+	return v;
+}
 
 /*
  * ☠ A DESTRUCTOR CENSUS CANNOT SURVIVE THE FAILURE IT MEASURES.  The regime

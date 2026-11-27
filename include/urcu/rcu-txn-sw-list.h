@@ -142,23 +142,18 @@ void urcu_txn_sw_list_init(struct urcu_txn_sw_list_head *head)
 #define URCU_TXN_SW_LIST_PROXY_TAG		1UL
 
 /*
- * Resolve a slot value to the node it currently denotes: a tagged proxy
- * resolves through the flip selector (to its old or new target), a direct
- * node pointer passes through unchanged.
+ * Resolve @ptr, a value loaded from the link @slot, to the node it denotes
+ * now.  A direct node pointer passes through unchanged.  A tagged proxy is
+ * resolved within a resolve section, from a fresh load of @slot (see
+ * urcu_txn_sw_resolve()): the old target before the flip, the new one after.
  */
 static inline
-struct urcu_txn_sw_list_node *urcu_txn_sw_list_resolve(struct urcu_txn_sw_list_node *ptr)
+struct urcu_txn_sw_list_node *urcu_txn_sw_list_resolve(
+		struct urcu_txn_sw_list_node **slot,
+		struct urcu_txn_sw_list_node *ptr)
 {
-	uintptr_t v = (uintptr_t) ptr;
-
-	if (caa_unlikely(v & URCU_TXN_SW_LIST_PROXY_TAG)) {
-		struct urcu_txn_sw_proxy *proxy = (struct urcu_txn_sw_proxy *)
-				(v & ~(uintptr_t) URCU_TXN_SW_LIST_PROXY_TAG);
-
-		return (struct urcu_txn_sw_list_node *)
-				urcu_txn_sw_proxy_get(proxy);
-	}
-	return ptr;
+	return (struct urcu_txn_sw_list_node *) urcu_txn_sw_resolve(
+			(void **) slot, ptr, URCU_TXN_SW_LIST_PROXY_TAG);
 }
 
 /*
@@ -187,14 +182,14 @@ static inline
 struct urcu_txn_sw_list_node *urcu_txn_sw_list_next_rcu(
 		struct urcu_txn_sw_list_node *node)
 {
-	return urcu_txn_sw_list_resolve(rcu_dereference(node->next));
+	return urcu_txn_sw_list_resolve(&node->next, rcu_dereference(node->next));
 }
 
 static inline
 struct urcu_txn_sw_list_node *urcu_txn_sw_list_prev_rcu(
 		struct urcu_txn_sw_list_node *node)
 {
-	return urcu_txn_sw_list_resolve(rcu_dereference(node->prev));
+	return urcu_txn_sw_list_resolve(&node->prev, rcu_dereference(node->prev));
 }
 
 static inline

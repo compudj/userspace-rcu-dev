@@ -9,7 +9,8 @@
  * The RCU domain of the transaction descriptors.
  *
  * A reader which finds a parked proxy in a slot reads two words of the
- * transaction block which owns it (urcu_txn_sw_proxy_get).  Today the block is
+ * transaction block which owns it, within a section of this domain
+ * (urcu_txn_sw_resolve() in <urcu/rcu-txn-sw.h>).  Today the block is
  * freed after a grace period of the CALLER's flavor, through call_rcu.  This
  * domain lets the descriptor allocator wait for those readers ITSELF, when the
  * descriptor cache of a CPU is over its limit: it slows a burst of writers
