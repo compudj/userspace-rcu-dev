@@ -17,8 +17,12 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#ifndef _LGPL_SOURCE
+#define _LGPL_SOURCE		/* urcu-wait.h uses the static wfstack API */
+#endif
 
 #include <errno.h>
+#include <poll.h>		/* urcu-wait.h */
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +30,7 @@
 
 #include <urcu/rcu-txn-domain.h>
 #include "compat-smp.h"
+#include "urcu-wait.h"
 
 struct urcu_txn_domain urcu_txn_domain;
 
@@ -153,20 +158,20 @@ void wait_for_prev_period_readers(struct urcu_txn_domain *d,
 }
 
 /*
+ * One grace period, from a fresh state.
+ *
  * The grace period completes when it observes that there are no active
  * readers within each of the periods.
  *
  * The active_readers state is initially true for each period, until the
  * grace period observes that no readers are present for that period, at
- * which point it becomes false.
+ * which point it becomes false.  Called with gp_lock held.
  */
-bool urcu_txn_domain_synchronize(void)
+static
+void urcu_txn_domain_gp(struct urcu_txn_domain *d)
 {
-	struct urcu_txn_domain *d = &urcu_txn_domain;
 	bool active_readers[2] = { true, true };
 
-	if (!d->percpu)
-		return false;
 	/*
 	 * This memory barrier (D) pairs with memory barriers (A) and (B) on
 	 * the read side.
@@ -178,16 +183,9 @@ bool urcu_txn_domain_synchronize(void)
 	 */
 	cmm_smp_mb();
 
-	/*
-	 * First scan all CPUs, for both periods.  If no readers are
-	 * accounted for, quiescence is observed and the grace period
-	 * completes immediately.
-	 */
 	check_active_readers(d, active_readers);
 	if (!active_readers[0] && !active_readers[1])
 		goto end;
-
-	pthread_mutex_lock(&d->gp_lock);
 
 	wait_for_prev_period_readers(d, active_readers);
 	/*
@@ -195,7 +193,7 @@ bool urcu_txn_domain_synchronize(void)
 	 * grace period completes immediately.
 	 */
 	if (!active_readers[d->period])
-		goto unlock;
+		goto end;
 
 	/*
 	 * Flip period: 0 -> 1, 1 -> 0.  gp_lock makes this the only writer,
@@ -204,8 +202,6 @@ bool urcu_txn_domain_synchronize(void)
 	uatomic_store(&d->period, d->period ^ 1, CMM_RELAXED);
 
 	wait_for_prev_period_readers(d, active_readers);
-unlock:
-	pthread_mutex_unlock(&d->gp_lock);
 end:
 	/*
 	 * This memory barrier (E) pairs with memory barriers (A) and (B) on
@@ -217,6 +213,61 @@ end:
 	 * performed after it.
 	 */
 	cmm_smp_mb();
+	uatomic_inc(&d->nr_gp, CMM_RELAXED);
+}
+
+/*
+ * Callers waiting for the grace period that the first of them runs.
+ * Shared as in the liburcu flavors (synchronize_rcu() in src/urcu.c):
+ * libside does not need it.
+ */
+static DEFINE_URCU_WAIT_QUEUE(gp_waiters);
+
+bool urcu_txn_domain_synchronize(void)
+{
+	struct urcu_txn_domain *d = &urcu_txn_domain;
+	DEFINE_URCU_WAIT_NODE(wait, URCU_WAIT_WAITING);
+	struct urcu_waiters waiters;
+	bool active_readers[2] = { true, true };
+
+	if (!d->percpu)
+		return false;
+	/*
+	 * Fast path, from libside: with memory barriers (D) and (E) around
+	 * one scan of all CPUs for both periods, no reader accounted for is
+	 * a grace period by itself.
+	 */
+	cmm_smp_mb();					/* (D) */
+	check_active_readers(d, active_readers);
+	if (!active_readers[0] && !active_readers[1]) {
+		cmm_smp_mb();				/* (E) */
+		return true;
+	}
+
+	/*
+	 * Share the grace period with concurrent callers.  Join the queue.
+	 * Only the first caller in it runs a grace period; the others wait
+	 * to be woken.  The memory barrier implied by urcu_wait_add() orders
+	 * each caller's prior accesses before its insertion, and the wakeup
+	 * comes after the leader's barrier (E).
+	 */
+	if (urcu_wait_add(&gp_waiters, &wait) != 0) {
+		urcu_adaptative_busy_wait(&wait);
+		return true;
+	}
+	urcu_wait_set_state(&wait, URCU_WAIT_RUNNING);
+
+	pthread_mutex_lock(&d->gp_lock);
+	/*
+	 * Take every caller queued so far.  The grace period below starts
+	 * after this, from a fresh state: the scan above may be older than a
+	 * waiter's call, so its result does not cover that waiter.
+	 */
+	urcu_move_waiters(&waiters, &gp_waiters);
+	urcu_txn_domain_gp(d);
+	pthread_mutex_unlock(&d->gp_lock);
+
+	urcu_wake_all_waiters(&waiters);
 	return true;
 }
 

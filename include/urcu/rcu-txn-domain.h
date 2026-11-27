@@ -72,6 +72,7 @@ struct urcu_txn_domain {
 	int32_t futex;
 	unsigned int period;
 	pthread_mutex_t gp_lock;
+	unsigned long nr_gp;			/* grace periods run, for tests */
 };
 
 /* The one instance, in liburcu-common (src/urcu-txn-domain.c). */
@@ -136,7 +137,7 @@ void urcu_txn_domain_read_end(struct urcu_txn_domain *d,
 
 /*
  * Wait for every read-side critical section of the domain begun before the
- * call.  Return false, without waiting, when the domain is disabled (its
+ * call.  Concurrent callers share one grace period.  Return false, without waiting, when the domain is disabled (its
  * initialization failed): the caller must then not reuse what it retired.
  * Must not be called from inside a read-side critical section of the domain.
  */

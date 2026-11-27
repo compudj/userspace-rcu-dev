@@ -16,6 +16,10 @@
  * on one CPU's counters and ends on another CPU: the grace period must still
  * see it.
  *
+ * Several updaters, each with its own object, wait at the same time, so they
+ * share grace periods: the test checks that fewer grace periods ran than were
+ * asked for, and that sharing lost none of them.
+ *
  * TXN_DOMAIN_RED=1 skips the wait (red control): the test must then fail.
  * TXN_DOMAIN_MS sets the duration (default 2000 ms).
  */
@@ -37,16 +41,18 @@
 #include <urcu/uatomic.h>
 #include <urcu/rcu-txn-domain.h>
 
-#define NR_TESTS	4
+#define NR_TESTS	5
 #define NR_READERS	8
+#define NR_UPDATERS	4
 
 struct obj {
 	int alive;	/* 1 live, 0 poisoned */
 };
 
-static struct obj *shared;
+static struct obj *shared[NR_UPDATERS];
 static int stop;
-static unsigned long nr_bad, nr_sections, nr_migrations;
+static bool red;
+static unsigned long nr_bad, nr_sections, nr_migrations, nr_calls, nr_unsynced;
 
 static double now_ms(void)
 {
@@ -82,7 +88,7 @@ static void *reader(void *arg)
 		int i;
 
 		urcu_txn_domain_read_begin(&urcu_txn_domain, &rs);
-		p = uatomic_load(&shared, CMM_ACQUIRE);
+		p = uatomic_load(&shared[n % NR_UPDATERS], CMM_ACQUIRE);
 		if (migrate && (rand_r(&seed) & 0xff) == 0)
 			move_to_other_cpu(&seed);
 		for (i = 0; i < 16; i++) {
@@ -107,17 +113,38 @@ static struct obj *obj_new(void)
 	return o;
 }
 
+static void *updater(void *arg)
+{
+	struct obj **slot = &shared[(uintptr_t) arg];
+	struct obj *to_free = NULL;
+	unsigned long n = 0;
+
+	while (!uatomic_load(&stop, CMM_RELAXED)) {
+		struct obj *old = *slot;
+
+		uatomic_store(slot, obj_new(), CMM_RELEASE);
+		if (!red && !urcu_txn_domain_synchronize())
+			uatomic_inc(&nr_unsynced, CMM_RELAXED);
+		uatomic_store(&old->alive, 0, CMM_RELAXED);
+		/* Readers may still hold a pointer to it until the next GP. */
+		free(to_free);
+		to_free = red ? NULL : old;	/* red: leak, never free */
+		n++;
+	}
+	free(to_free);
+	uatomic_add(&nr_calls, n, CMM_RELAXED);
+	return NULL;
+}
+
 int main(void)
 {
-	pthread_t th[NR_READERS];
+	pthread_t th[NR_READERS], up[NR_UPDATERS];
 	const char *ms_env = getenv("TXN_DOMAIN_MS");
 	double duration = ms_env ? atof(ms_env) : 2000.0, t0, t;
-	bool red = getenv("TXN_DOMAIN_RED") != NULL;
-	struct obj *to_free = NULL;
-	unsigned long nr_gp = 0;
-	bool synced = true;
+	unsigned long gp0;
 	int i;
 
+	red = getenv("TXN_DOMAIN_RED") != NULL;
 	plan_tests(NR_TESTS);
 
 	ok(urcu_txn_domain.percpu != NULL, "domain initialized (%d CPUs)",
@@ -126,36 +153,35 @@ int main(void)
 	ok(urcu_txn_domain_synchronize(), "grace period with no reader");
 	diag("idle grace period: %.3f ms", now_ms() - t0);
 
-	shared = obj_new();
+	for (i = 0; i < NR_UPDATERS; i++)
+		shared[i] = obj_new();
 	for (i = 0; i < NR_READERS; i++)
 		if (pthread_create(&th[i], NULL, reader, (void *) (uintptr_t) (i + 1)))
 			abort();
-
+	gp0 = uatomic_load(&urcu_txn_domain.nr_gp, CMM_RELAXED);
+	for (i = 0; i < NR_UPDATERS; i++)
+		if (pthread_create(&up[i], NULL, updater, (void *) (uintptr_t) i))
+			abort();
 	t0 = now_ms();
 	do {
-		struct obj *old = shared;
-
-		uatomic_store(&shared, obj_new(), CMM_RELEASE);
-		if (!red && !urcu_txn_domain_synchronize())
-			synced = false;
-		uatomic_store(&old->alive, 0, CMM_RELAXED);
-		/* Readers may still hold a pointer to it until the next GP. */
-		free(to_free);
-		to_free = red ? NULL : old;	/* red: leak, never free */
-		nr_gp++;
+		usleep(10000);
 		t = now_ms();
 	} while (t - t0 < duration);
 	uatomic_store(&stop, 1, CMM_RELAXED);
+	for (i = 0; i < NR_UPDATERS; i++)
+		pthread_join(up[i], NULL);
 	for (i = 0; i < NR_READERS; i++)
 		pthread_join(th[i], NULL);
-	free(to_free);
-	free(shared);
+	for (i = 0; i < NR_UPDATERS; i++)
+		free(shared[i]);
 
-	diag("%lu grace periods (%.2f us each), %lu read sections, "
-		"%lu migrations inside a section%s",
-		nr_gp, (t - t0) * 1e3 / (double) nr_gp, nr_sections,
-		nr_migrations, red ? ", RED CONTROL (no wait)" : "");
-	ok(synced, "every grace period ran");
+	gp0 = uatomic_load(&urcu_txn_domain.nr_gp, CMM_RELAXED) - gp0;
+	diag("%lu synchronize calls, %lu grace periods run (%.1f calls each), "
+		"%lu read sections, %lu migrations inside a section%s",
+		nr_calls, gp0, gp0 ? (double) nr_calls / (double) gp0 : 0.0,
+		nr_sections, nr_migrations, red ? ", RED CONTROL (no wait)" : "");
+	ok(nr_unsynced == 0, "every grace period ran");
+	ok(red || gp0 < nr_calls, "concurrent callers shared grace periods");
 	ok(nr_bad == 0, "no reader saw a poisoned object (%lu bad loads)",
 		nr_bad);
 	return exit_status();
