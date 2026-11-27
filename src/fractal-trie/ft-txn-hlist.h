@@ -171,7 +171,7 @@ unsigned long ft_hlist_coarse[2];
 static void ft_hlist_coarse_report(void) __attribute__((destructor));
 static void ft_hlist_coarse_report(void)
 {
-	fprintf(stderr, "FT HLIST KIND coarse_sw=%lu fine_mw=%lu\n",
+	fprintf(stderr, "FT HLIST KIND coarse=%lu fine=%lu\n",
 		uatomic_read(&ft_hlist_coarse[1]),
 		uatomic_read(&ft_hlist_coarse[0]));
 }

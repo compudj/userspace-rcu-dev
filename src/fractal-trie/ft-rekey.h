@@ -90,7 +90,7 @@
  *  (a) It returns the copy for the CALLER to place.  A rekey publishes it at
  *      the dst junction.  The isolation test publishes it at @stop's own
  *      parent slot (a same-position in-place clone).
- *  (b) It drives the SW mixed engine.  @txn has structural_sw set, so the
+ *  (b) It drives the SW mixed engine.  @txn has txn_armed set, so the
  *      re-parents' parent-pointer + pso edges and the retire park SW (locked,
  *      cannot fail).
  *
@@ -698,7 +698,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	*stop_prime_ret = NULL;
 	*nr_marks = 0;
 	/*
-	 * @structural_sw is the claim that matters: this body parks SW.  The
+	 * @txn_armed is the claim that matters: this body parks SW.  The
 	 * EXCLUSION behind it depends on the mode:
 	 *  - under lock_fine, the per-node DLM locks;
 	 *  - under coarse, the FT-wide mutex (CDS_FT_SCOPED_WRITER, taken by
@@ -706,7 +706,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 * So an assert on lock_fine here asserted one mode's mechanism, not
 	 * the property.
 	 */
-	assert(txn->structural_sw);
+	assert(txn->txn_armed);
 	/*
 	 * A cut names a byte offset INTO a run, so only the compressed arm can
 	 * honour one.  It must leave at least one byte behind, because a
@@ -3061,7 +3061,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	}
 	/*
 	 * ☠ THE PUBLISH PARENT MOVES UP WITH THE PUBLISH.  The forward store
-	 * now lands in a slot of the GRANDPARENT.  This txn is structural_sw,
+	 * now lands in a slot of the GRANDPARENT.  This txn is txn_armed,
 	 * so that store PARKS, and a park does not arbitrate.  The op must
 	 * hold the word behind the slot it parks.  That word is now @ppnf's
 	 * and no longer @pnf's.  ft_glue_take_publish_parent is re-made here
@@ -4793,7 +4793,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	}
 
 	/*
-	 * 2. + 3.  structural_sw stays true for the rest. The graft always
+	 * 2. + 3.  txn_armed stays true for the rest. The graft always
 	 * relocates the dst attach node (a reserve recompaction). That
 	 * acquires node locks over the dst parent + the republish
 	 * grandparent. It records its re-parents / release / retire as SW
@@ -4804,11 +4804,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * mismatch -> abort.
 	 *
 	 * ★ The reason is NOT that "ft_ord_cell_record_into forces them MW
-	 * regardless of structural_sw". This comment said so, and it is
+	 * regardless of txn_armed". This comment said so, and it is
 	 * false for exactly these edges. ft_ord_cell_record_into dispatches
 	 * on ft_edge_tag(). ft_edge_tag maps tag 0 -> FT_FLIP_PROXY_TAG.
 	 * That takes the ft_flip_txn_record_tag branch, which honours
-	 * structural_sw, not ft_flip_txn_record_tag_excluded.  Only a non-zero
+	 * txn_armed, not ft_flip_txn_record_tag_excluded.  Only a non-zero
 	 * (ordered-cell) tag goes to the latter.  What actually makes the
 	 * src-junction edges safe here is the exclusive-source gate, not the
 	 * record path. So do not weaken that gate on the strength of the old
@@ -5076,7 +5076,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		}
 		/*
 		 * Fence the publish parent ourselves, exactly as the GLUE arm
-		 * does and for the same reason. This txn is structural_sw, so
+		 * does and for the same reason. This txn is txn_armed, so
 		 * the forward publish parks a plain store into that node's
 		 * slot. The fold's rule is SW iff the op holds the slot's
 		 * lock.  Otherwise ft_glue_txn_commit_edges would degrade an
@@ -5135,7 +5135,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * re-encodes the SKIP_X pointer that lets a candidate reader
 		 * bypass the compressed node. That pointer sits in a slot of
 		 * the compressed node's own parent.  This txn is
-		 * structural_sw, so both stores park. A park does not
+		 * txn_armed, so both stores park. A park does not
 		 * arbitrate: the op must hold the word behind each.
 		 * @publish_parent_holder covers the first. This covers the
 		 * second. It is the same {GP} third lock-set member that
@@ -5375,7 +5375,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * That txn parks the tombstone SW too.  It is sound there
 		 * because merge_at holds the FT-wide lock on dst as the bulk
 		 * op, and src is exclusive.  This txn is
-		 * structural_sw unconditionally. An unfenced free-list entry
+		 * txn_armed unconditionally. An unfenced free-list entry
 		 * is tombstoned with an SW park: a plain store on a state
 		 * word this op does not hold. That is precisely the
 		 * step-2-without-step-1 defect the STATE-WORD PROTOCOL names.
@@ -6957,7 +6957,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * parent through ft_flip_txn_lock_or_guard_parent.  That
 		 * helper DEGRADES an acquire miss to a §4.B guard.  This is
 		 * correct for the cross-trie graft and wrong here.  This txn
-		 * is structural_sw, so the forward publish PARKS a plain
+		 * is txn_armed, so the forward publish PARKS a plain
 		 * store into that node's slot.  The fold's rule is SW iff the
 		 * op holds the slot's lock.  A miss (retired / proxied /
 		 * peer-locked) is the clean transient: nothing is published,
@@ -9056,7 +9056,7 @@ cells_done:
 	 * caller never visits.  The missing assert is what turned that
 	 * deterministic livelock into a silent hang.
 	 */
-	assert(txn->structural_sw);
+	assert(txn->txn_armed);
 	if (fresh_cell && !fresh_swapped) {
 		/*
 		 * The head's back edge went to the fresh cell, but no swap was
@@ -9513,7 +9513,7 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 
 	/*
 	 * JOIN THE PEER EXCLUSION PROTOCOL.  This writer parks its structural
-	 * edges SW (ft_flip_txn_set_structural_sw), and an SW park CANNOT FAIL:
+	 * edges SW (ft_flip_txn_set_armed), and an SW park CANNOT FAIL:
 	 * it does not arbitrate.  That is legal only where the op excludes every
 	 * peer writer over those slots.  On a COARSE trie the protocol is the
 	 * FT-WIDE MUTEX.  Every other writer takes it through exactly this
@@ -9828,7 +9828,7 @@ int ft_rekey_one_decide(struct cds_ft *ft,
 	 * JOIN THE WRITER-EXCLUSION PROTOCOL THE REST OF THE TRIE USES.
 	 *
 	 * This writer parks its structural edges SW (see
-	 * ft_flip_txn_set_structural_sw below).  An SW park CANNOT FAIL,
+	 * ft_flip_txn_set_armed below).  An SW park CANNOT FAIL,
 	 * because it does not arbitrate.  So it is legal only where the op
 	 * excludes every peer writer over those slots.
 	 *

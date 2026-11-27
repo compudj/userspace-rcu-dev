@@ -460,7 +460,6 @@ static __thread unsigned long ft_dbg_proxy_status;
 static __thread unsigned long ft_dbg_proxy_streak;
 static __thread unsigned long ft_dbg_proxy_switches;
 static __thread unsigned long ft_dbg_proxy_nr;
-static __thread unsigned long ft_dbg_proxy_nr_mw;
 static __thread unsigned long ft_dbg_proxy_poisoned;
 static __thread unsigned long ft_dbg_proxy_retry;
 static __thread unsigned long ft_dbg_proxy_rec_old;
@@ -512,7 +511,6 @@ void ft_op_retry_init(struct ft_op_retry *r, unsigned int op,
 	ft_dbg_proxy_streak = 0;
 	ft_dbg_proxy_switches = 0;
 	ft_dbg_proxy_nr = 0;
-	ft_dbg_proxy_nr_mw = 0;
 	ft_dbg_proxy_poisoned = 0;
 	ft_dbg_proxy_retry = 0;
 	ft_dbg_proxy_rec_old = 0;
@@ -580,10 +578,10 @@ void ft_op_retry_tick(const struct cds_ft *ft, struct ft_op_retry *r, int last_r
 		ft_dbg_lock_refuse_switches);
 	fprintf(stderr,
 		"FT OP PROXY PARKER: desc=%p status=%lu streak=%lu "
-		"switches=%lu nr=%lu nr_mw=%lu poisoned=%lu retry=%lu "
+		"switches=%lu nr=%lu poisoned=%lu retry=%lu "
 		"rec_old=0x%lx rec_new=0x%lx\n",
 		ft_dbg_proxy_desc, ft_dbg_proxy_status, ft_dbg_proxy_streak,
-		ft_dbg_proxy_switches, ft_dbg_proxy_nr, ft_dbg_proxy_nr_mw,
+		ft_dbg_proxy_switches, ft_dbg_proxy_nr,
 		ft_dbg_proxy_poisoned, ft_dbg_proxy_retry,
 		ft_dbg_proxy_rec_old, ft_dbg_proxy_rec_new);
 #ifdef FT_DEBUG_RETRY_CAP_SHOW

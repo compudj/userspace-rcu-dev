@@ -753,7 +753,7 @@ static int test_writer_lock_mode_fine(void)
  * (ft_rekey_cow_stop) in ISOLATION, driven on the trie ROOT via the debug hook
  * _cds_ft_debug_cow_replace_root -- build a fresh-address copy of the root,
  * re-parent its children onto it, retire the old root, republish, as ONE mixed
- * SW/MW commit (structural_sw) under the honor-LOCK primitives.
+ * SW/MW commit (txn_armed) under the honor-LOCK primitives.
  *
  * Keys ((i<<24)) and ((i<<24)|1) for i in 0..COW_NG give a 4-byte key whose
  * first descent byte is i, so the root BRANCHES (a popcount/pigeon node) with
@@ -12858,7 +12858,7 @@ static int test_merge_rerooted_glue_ordered_compressed(void)
  *
  * cds_ft_merge_at requires only its SOURCE to be exclusive; the destination's
  * mode is unrestricted, and the glue commit runs on @dst_ft.  A FINE dst that
- * is also exclusive therefore arms @structural_sw (the constructor's
+ * is also exclusive therefore arms @txn_armed (the constructor's
  * `!lock_fine || exclusive` arm) with @record_only FALSE -- the one combination
  * the rest of the suite never builds, because every other merge test makes only
  * the src exclusive.  Without the exclusive gate on the re-parent acquire this

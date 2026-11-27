@@ -1628,7 +1628,7 @@ static void *rk_writer(void *arg)
  * EXCLUSION, which every other rekey oracle is structurally unable to see.
  *
  * ☠ WHY IT HAD TO EXIST.  The atomic rekey parks its structural edges SW
- * (ft_flip_txn_set_structural_sw), and an SW park CANNOT FAIL -- it does not
+ * (ft_flip_txn_set_armed), and an SW park CANNOT FAIL -- it does not
  * arbitrate -- so it is legal only where the op excludes every peer writer over
  * those slots.  In FINE mode the per-node DLM LOCK try-locks are that protocol
  * and every writer speaks it.  In COARSE mode every OTHER writer excludes
@@ -7303,7 +7303,7 @@ static int inv_rekey_coarse_mixed_writers(void)
 /*
  * THE ARM THE SW-PARK CLASS ACTUALLY LIVES IN.
  *
- * The atomic rekey parks its structural edges SW (ft_flip_txn_set_structural_sw)
+ * The atomic rekey parks its structural edges SW (ft_flip_txn_set_armed)
  * and an SW park CANNOT FAIL -- it does not arbitrate -- so it is legal only
  * where the op excludes every peer writer over those slots.  On a FINE trie the
  * per-node DLM LOCK try-locks are that protocol, the atomic writer runs (the

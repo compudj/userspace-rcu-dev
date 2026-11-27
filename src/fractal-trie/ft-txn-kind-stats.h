@@ -12,7 +12,7 @@
  * increments and this whole unit compile out.
  *
  * Every record is SW.  A record that the op neither owns nor excludes aborts
- * the process (ft_flip_txn_struct_mw_abort), so there is no MW class to count.
+ * the process (ft_flip_txn_unlicensed_abort), so there is no MW class to count.
  * The table gives, per site:
  *   - the txns created, and those armed SW at creation;
  *   - the SW records;

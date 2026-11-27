@@ -879,7 +879,7 @@ extern unsigned long cds_ft_probe_promote_guarded;
  * --enable-rcu-debug DETECTOR.  It checks that no other record helper reaches
  * a root slot behind the mechanism's back.
  *
- * Armed regardless of @structural_sw.  So the check has coverage NOW, before
+ * Armed regardless of @txn_armed.  So the check has coverage NOW, before
  * ft_txn_content_sw_ok arms anything.  Otherwise it would have coverage only
  * once a wrongly-routed root has become a silent erasure.  A release build
  * carries no field, no store and no compare.
@@ -931,7 +931,7 @@ extern unsigned long cds_ft_probe_promote_guarded;
  * So the assert covers exactly the txns whose promise is per-word.
  *
  * An unarmed record that the op does not hold never reaches the assert.  The
- * recorder aborts on it instead (ft_flip_txn_struct_mw_abort).
+ * recorder aborts on it instead (ft_flip_txn_unlicensed_abort).
  *
  * @owner NULL means "no node owns this word".
  *  - For a TRIE ROOT that is the true answer.  The always-MW
@@ -1258,8 +1258,8 @@ enum ft_ll_kind {
 	FT_LL_CLEAR_IF	= 3,	/* release_if_held cleared; a = state before */
 	FT_LL_SKIP_IF	= 4,	/* release_if_held found no LOCK; a = state */
 	FT_LL_REG	= 5,	/* registered into @txn; a = snap */
-	FT_LL_REC_SW	= 6,	/* record on the word into @txn, SW; a = old, b = new */
-	FT_LL_REC_MW	= 7,	/* record on the word into @txn, MW; a = old, b = new */
+	FT_LL_REC	= 6,	/* record on the word into @txn; a = old, b = new */
+	/* 7 was an MW record: none exists since the single-writer engine. */
 	FT_LL_COMMIT	= 8,	/* @txn committed; a = status, b = state now */
 	FT_LL_DESTROY	= 9,	/* @txn destroyed uncommitted; b = state now */
 	FT_LL_REFUSED	= 10,	/* first refusal of a streak; a = state */
@@ -2814,7 +2814,7 @@ static __attribute__((unused))
 void ft_ll_replay(const struct cds_ft_metadata *lock, const char *why)
 {
 	static const char *const kn[] = { "?", "TAKE", "CLEAR", "CLEAR_IF",
-		"SKIP_IF", "REG", "REC_SW", "REC_MW", "COMMIT", "DESTROY",
+		"SKIP_IF", "REG", "REC", "?", "COMMIT", "DESTROY",
 		"REFUSED", ">>> REUSE (a NEW incarnation starts here)",
 		"<<< FREED" };
 	struct ft_ll_slot *sl = ft_ll_slot_of(lock);
@@ -3423,7 +3423,7 @@ struct ft_flip_txn {
 	 * ft_reparent_record.  (Under the MCAS engine it selected the SW record
 	 * kind.)
 	 */
-	bool structural_sw;
+	bool txn_armed;
 	/*
 	 * The trie this txn commits into, for the ROOT-ONLY ownership answer
 	 * below (ft_flip_txn_owns).  At that spacing every node's anchor IS the
@@ -3439,13 +3439,13 @@ struct ft_flip_txn {
 	 * reason: @ft->exclusive is a PLAIN MUTABLE BOOL (cds_ft_make_exclusive
 	 * / _make_shared, and the graft_swap restore).  Sampled per record, it
 	 * could answer differently within ONE txn.  It could also disagree
-	 * with the structural_sw the constructor latched from the same call.
+	 * with the txn_armed the constructor latched from the same call.
 	 *
 	 * The whole argument for parking those lanes is "every writer of every
 	 * slot in this trie gets the SAME answer".  That needs the answer
 	 * fixed for the txn's life.
 	 */
-	bool trie_wide_sw;
+	bool trie_wide_excl;
 	/*
 	 * --enable-rcu-debug only: the NAMED trie's root slot.  It serves the
 	 * assertion in ft_flip_txn_record_tag that no generic structural
@@ -3463,7 +3463,7 @@ struct ft_flip_txn {
 	 */
 	FT_ROOT_ASSERT_TXN_FIELD
 	/*
-	 * --enable-rcu-debug only: this txn armed @structural_sw from its own
+	 * --enable-rcu-debug only: this txn armed @txn_armed from its own
 	 * HELD SET (ft_flip_txn_arm_per_op) rather than from a trie-wide
 	 * exclusion.  So every SW record it plants must name an owner the
 	 * registry above holds.  See FT_OWNER_ASSERT_OWNED for why a
@@ -3554,7 +3554,7 @@ static void ft_lock_class_violation(const char *fn, int line, unsigned int n)
  */
 static inline
 void ft_ll_rec(struct ft_flip_txn *t, void **slot, void *old_ptr,
-		void *new_ptr, bool sw, const void *pc)
+		void *new_ptr, const void *pc)
 {
 	const struct cds_ft_metadata *meta = caa_container_of(
 		(uintptr_t *) slot, struct cds_ft_metadata, state);
@@ -3562,7 +3562,7 @@ void ft_ll_rec(struct ft_flip_txn *t, void **slot, void *old_ptr,
 
 	if (!ft_ll_known(meta))
 		return;
-	ft_ll_log(sw ? FT_LL_REC_SW : FT_LL_REC_MW, meta, t,
+	ft_ll_log(FT_LL_REC, meta, t,
 		(uintptr_t) old_ptr, (uintptr_t) new_ptr, pc);
 	for (i = 0; i < t->ll_nrec; i++)
 		if (t->ll_rec[i] == meta)
@@ -3592,12 +3592,12 @@ void ft_ll_terminal(struct ft_flip_txn *t, int kind, int status)
 			__builtin_return_address(0));
 	}
 }
-# define FT_LL_REC(t, slot, o, n, sw)					\
-	ft_ll_rec((t), (void **) (slot), (void *) (o), (void *) (n), (sw),	\
+# define FT_LL_REC(t, slot, o, n)					\
+	ft_ll_rec((t), (void **) (slot), (void *) (o), (void *) (n),	\
 		__builtin_return_address(0))
 # define FT_LL_TERMINAL(t, kind, st)	ft_ll_terminal((t), (kind), (st))
 #else
-# define FT_LL_REC(t, slot, o, n, sw)	do { } while (0)
+# define FT_LL_REC(t, slot, o, n)	do { } while (0)
 # define FT_LL_TERMINAL(t, kind, st)	do { } while (0)
 #endif
 
@@ -4136,7 +4136,7 @@ void ft_dlm_linger(struct ft_op *op)
 
 /* Defined below; the constructors arm through it. */
 static inline
-void ft_flip_txn_set_structural_sw(struct ft_flip_txn *t, bool v);
+void ft_flip_txn_set_armed(struct ft_flip_txn *t, bool v);
 
 /*
  * MAY a CONTENT txn on @ft park its structural edges SW instead of recording
@@ -4232,7 +4232,7 @@ bool ft_txn_content_sw_ok(const struct cds_ft *ft)
  * Each arbitrated against nobody.
  * ft_flip_txn_excludes_all() already answers yes there.
  *
- * ☠ IT ARMS @trie_wide_sw ONLY, NEVER @structural_sw.  The structural arm
+ * ☠ IT ARMS @trie_wide_excl ONLY, NEVER @txn_armed.  The structural arm
  * means more than a record kind.  An ARMED fine committer takes the glue's
  * re-parent marks and must be @record_only
  * (ft_glue_acquire_reparent_marks).  Bulk-window glue commits were never
@@ -4304,7 +4304,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	 * Under the MCAS engine it then recorded MW where door 1 licensed SW.
 	 * MW was always sound there, so this was a PERFORMANCE defect, never a
 	 * wrong park.  Under the single-writer engine the same miss would abort
-	 * the process instead (ft_flip_txn_struct_mw_abort).  The per-op arm
+	 * the process instead (ft_flip_txn_unlicensed_abort).  The per-op arm
 	 * writes true explicitly, and no path can read a spurious FALSE into
 	 * it.
 	 */
@@ -4317,7 +4317,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	 * touched.  That gave 1,647,382 records in one ft_unit leg instead of
 	 * 8,444, and the leg was GREEN.
 	 */
-	t->trie_wide_sw = false;
+	t->trie_wide_excl = false;
 	t->ft = ft;
 	t->acquire_miss = false;
 	FT_MISS_RESET(t);
@@ -4342,16 +4342,16 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->pending_del_replace_pub = NULL;
 	t->pending_pub_plain = NULL;
 	t->pending_del_replace_fresh = false;
-	t->structural_sw = false;	/* all-MW until a caller opts in under lock_fine */
+	t->txn_armed = false;	/* all-MW until a caller opts in under lock_fine */
 	FT_ROOT_ASSERT_INIT(t, ft);
 	FT_OWNER_ASSERT_INIT(t);
 	FT_INTXN_REL_INIT(t);
 	FT_TK_TXN_INIT(t, dbg_site);	/* names @t before anything counts against it */
 	if (ft_txn_content_sw_ok(ft)) {
-		t->trie_wide_sw = true;
-		ft_flip_txn_set_structural_sw(t, true);
+		t->trie_wide_excl = true;
+		ft_flip_txn_set_armed(t, true);
 	} else if (ft_txn_bulk_window(ft)) {
-		t->trie_wide_sw = true;
+		t->trie_wide_excl = true;
 	}
 	return t;
 }
@@ -4600,7 +4600,7 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	 * Under the MCAS engine it then recorded MW where door 1 licensed SW.
 	 * MW was always sound there, so this was a PERFORMANCE defect, never a
 	 * wrong park.  Under the single-writer engine the same miss would abort
-	 * the process instead (ft_flip_txn_struct_mw_abort).  The per-op arm
+	 * the process instead (ft_flip_txn_unlicensed_abort).  The per-op arm
 	 * writes true explicitly, and no path can read a spurious FALSE into
 	 * it.
 	 */
@@ -4613,7 +4613,7 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	 * touched.  That gave 1,647,382 records in one ft_unit leg instead of
 	 * 8,444, and the leg was GREEN.
 	 */
-	t->trie_wide_sw = false;
+	t->trie_wide_excl = false;
 	t->ft = ft;
 	t->acquire_miss = false;
 	FT_MISS_RESET(t);
@@ -4638,16 +4638,16 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->pending_del_replace_pub = NULL;
 	t->pending_pub_plain = NULL;
 	t->pending_del_replace_fresh = false;
-	t->structural_sw = false;
+	t->txn_armed = false;
 	FT_ROOT_ASSERT_INIT(t, ft);
 	FT_OWNER_ASSERT_INIT(t);
 	FT_INTXN_REL_INIT(t);
 	FT_TK_TXN_INIT(t, dbg_site);	/* names @t before anything counts against it */
 	if (ft_txn_content_sw_ok(ft)) {
-		t->trie_wide_sw = true;
-		ft_flip_txn_set_structural_sw(t, true);
+		t->trie_wide_excl = true;
+		ft_flip_txn_set_armed(t, true);
 	} else if (ft_txn_bulk_window(ft)) {
-		t->trie_wide_sw = true;
+		t->trie_wide_excl = true;
 	}
 	return t;
 }
@@ -4727,7 +4727,7 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	 * Under the MCAS engine it then recorded MW where door 1 licensed SW.
 	 * MW was always sound there, so this was a PERFORMANCE defect, never a
 	 * wrong park.  Under the single-writer engine the same miss would abort
-	 * the process instead (ft_flip_txn_struct_mw_abort).  The per-op arm
+	 * the process instead (ft_flip_txn_unlicensed_abort).  The per-op arm
 	 * writes true explicitly, and no path can read a spurious FALSE into
 	 * it.
 	 */
@@ -4740,7 +4740,7 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	 * touched.  That gave 1,647,382 records in one ft_unit leg instead of
 	 * 8,444, and the leg was GREEN.
 	 */
-	t->trie_wide_sw = false;
+	t->trie_wide_excl = false;
 	t->ft = ft;
 	t->acquire_miss = false;
 	FT_MISS_RESET(t);
@@ -4765,16 +4765,16 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	t->pending_del_replace_pub = NULL;
 	t->pending_pub_plain = NULL;
 	t->pending_del_replace_fresh = false;
-	t->structural_sw = false;	/* all-MW until a caller opts in under lock_fine */
+	t->txn_armed = false;	/* all-MW until a caller opts in under lock_fine */
 	FT_ROOT_ASSERT_INIT(t, ft);
 	FT_OWNER_ASSERT_INIT(t);
 	FT_INTXN_REL_INIT(t);
 	FT_TK_TXN_INIT(t, dbg_site);	/* names @t before anything counts against it */
 	if (ft_txn_content_sw_ok(ft)) {
-		t->trie_wide_sw = true;
-		ft_flip_txn_set_structural_sw(t, true);
+		t->trie_wide_excl = true;
+		ft_flip_txn_set_armed(t, true);
 	} else if (ft_txn_bulk_window(ft)) {
-		t->trie_wide_sw = true;
+		t->trie_wide_excl = true;
 	}
 	return t;
 }
@@ -4786,7 +4786,7 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
  * (ft_dlm_lock_now), so the loser's take fails and it retries.  A recorded
  * take could not arbitrate: the single-writer engine stores every record
  * blind, so it would hand BOTH ops the node.  So this txn names no trie and can
- * never be armed.  ft_dlm_lock's assert(!t->structural_sw) then catches a
+ * never be armed.  ft_dlm_lock's assert(!t->txn_armed) then catches a
  * miscategorised site loudly.  Without it such a site would silently produce
  * two lock owners.
  *
@@ -5931,7 +5931,7 @@ struct ft_ch_site {
 		 * LOCKED is put through the witness ladder.  hw_locked_viol
 		 * counts the code saying it holds the owner where it does not.
 		 */
-		hw_hidden, hw_mw, hw_locked_ok, hw_locked_viol,
+		hw_hidden, hw_locked_ok, hw_locked_viol,
 		/*
 		 * A HIDDEN declaration PUT TO THE TEST: can a reader reach the
 		 * target right now, through the words as they stand?  LIVE is a
@@ -6462,15 +6462,6 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 				(struct cds_ft_node *) item), fn, line,
 				(void *) item);
 			return;
-		case FT_EXCL_MW_CAS:
-			/*
-			 * Declared engine-arbitrated.  ft_set_parent is a BARE
-			 * rcu_assign_pointer, not a record.  So this
-			 * declaration is a category error HERE.  It is
-			 * counted apart, not silently accepted.
-			 */
-			s->hw_mw++;
-			return;
 		case FT_EXCL_LOCKED:
 			/*
 			 * ☞ THE DECLARATION IS NOT BELIEVED.  Ask whether the
@@ -6704,9 +6695,6 @@ void ft_ch_audit_body_at(const char *fn, int line, const struct cds_ft *ft,
 		ft_ch_hidden_score(s, ft_ch_meta_reachable(ft, owner), fn, line,
 			owner);
 		return;
-	case FT_EXCL_MW_CAS:
-		s->hw_mw++;
-		return;
 	case FT_EXCL_LOCKED:
 		/* The control: an in-place write on a node readers can reach. */
 		s->ctl_locked_asked++;
@@ -6818,9 +6806,6 @@ void ft_ch_audit_parent_at(const char *fn, int line, const struct cds_ft *ft,
 		ft_ch_hidden_score(s, ft_ch_meta_reachable(ft, child_meta), fn, line,
 			(void *) child_meta);
 		return;
-	case FT_EXCL_MW_CAS:
-		s->hw_mw++;
-		return;
 	case FT_EXCL_LOCKED:
 		om = ft_flag_to_metadata(ft, owner_flag);
 		if (ft_hold_trace_holds(om))
@@ -6861,11 +6846,11 @@ static void ft_ch_audit_report(void)
 		"(rebuild with -DFEATURE_FT_HOLD_TRACE)", ft_ch_site_n,
 		FT_CH_SITE_MAX);
 #endif
-	fprintf(stderr, "%-34s %-8s %6s %10s %9s %8s %8s %8s %8s %8s %7s %8s %8s %8s %8s %6s %7s %8s %7s %7s %8s\n",
+	fprintf(stderr, "%-34s %-8s %6s %10s %9s %8s %8s %8s %8s %8s %7s %8s %8s %8s %8s %6s %7s %8s %7s %8s\n",
 		"site (fn:line)", "word", "kind", "total", "WLOCK", "HELD(reg)",
 		"HELD(led)", "HELD(ctx)", "anchored", "UNHELD", "nolocks",
 		"noholder", "coarseFT", "exclTrie", "aborting", "SOME", "UNDECL",
-		"hidden", "mwCAS", "lockOK", "lockVIOL");
+		"hidden", "lockOK", "lockVIOL");
 	for (i = 0; i < ft_ch_site_n; i++) {
 		struct ft_ch_site *s = &ft_ch_sites[i];
 		char nm[35];
@@ -6873,13 +6858,13 @@ static void ft_ch_audit_report(void)
 		if (!s->total)
 			continue;
 		snprintf(nm, sizeof(nm), "%s:%d", s->fn, s->line);
-		fprintf(stderr, "%-34s %-8s %6s %10lu %9lu %8lu %8lu %8lu %8lu %8lu %7lu %8lu %8lu %8lu %8lu %6lu %7lu %8lu %7lu %7lu %8lu\n",
+		fprintf(stderr, "%-34s %-8s %6s %10lu %9lu %8lu %8lu %8lu %8lu %8lu %7lu %8lu %8lu %8lu %8lu %6lu %7lu %8lu %7lu %8lu\n",
 			nm, ft_ch_wkind_name[s->wkind],
 			s->coarse ? "COARSE" : "FULL", s->total, s->wlock,
 			s->held, s->led, s->ctxheld, s->anchored, s->unheld,
 			s->nolocks, s->noholder, s->coarse_mode, s->excl_trie,
 			s->aborting,
-			s->some, s->headword, s->hw_hidden, s->hw_mw,
+			s->some, s->headword, s->hw_hidden,
 			s->hw_locked_ok, s->hw_locked_viol);
 		if (s->wlock)
 			fprintf(stderr, "%-34s %6s   WLOCK breakdown: also-per-node=%lu  BARE(only the FT-wide hold)=%lu\n",
@@ -7274,7 +7259,7 @@ void ft_meta_lock_release(struct cds_ft_metadata *meta)
  * while leaving every one of them MW.
  *
  * ★ THIS IS THE DRY RUN FOR B1-B5.  It is also the reason the record-time
- * check is not nested under @structural_sw.  Converting a site is two
+ * check is not nested under @txn_armed.  Converting a site is two
  * questions:
  *   - "does the op own what it writes?"
  *   - "does parking it pay?"
@@ -7927,7 +7912,7 @@ bool ft_flip_txn_owns(const struct ft_flip_txn *t,
  * is the trie holding the word a validate would name.  Either of these answers
  * yes:
  *   - Door 1: a coarse trie, or an exclusive one by the caller's contract.
- *     For @t's own trie this is its latched @trie_wide_sw.  For another trie
+ *     For @t's own trie this is its latched @trie_wide_excl.  For another trie
  *     a cross-trie op touches, it is ft_txn_content_sw_ok.
  *   - A bulk window on a fine trie, with point writers flipped onto the
  *     FT-wide lock: this thread is the bulk op (ft_bulk_window_owner).  A
@@ -7944,7 +7929,7 @@ bool ft_flip_txn_excludes_all(const struct ft_flip_txn *t,
 {
 	if (!ft)
 		return false;
-	if (ft == t->ft ? t->trie_wide_sw : ft_txn_content_sw_ok(ft))
+	if (ft == t->ft ? t->trie_wide_excl : ft_txn_content_sw_ok(ft))
 		return true;
 	return ft_bulk_window_owner(ft);
 }
@@ -7962,7 +7947,7 @@ bool ft_flip_txn_excludes_all(const struct ft_flip_txn *t,
  *
  * A miss sends the record to ft_flip_txn_record_tag_excluded.  That lane
  * records only on a trie that excludes writers, and calls abort() otherwise
- * (FT LANE MW).
+ * (FT LANE UNLICENSED).
  */
 static inline
 bool ft_flip_txn_owns_state_word(const struct ft_flip_txn *t,
@@ -10145,7 +10130,7 @@ void ft_flip_txn_park_excluded(struct ft_flip_txn *t, void **slot,
 
 	if (ft_flip_txn_record_is_noop(t, slot, old_ptr, new_ptr))
 		return;
-	FT_LL_REC(t, slot, old_ptr, new_ptr, true);
+	FT_LL_REC(t, slot, old_ptr, new_ptr);
 	ret = ft_txn_record(t->mtxn, slot, old_ptr, new_ptr, tag) ? 0 : -ENOMEM;
 	assert(!ret);
 	(void) ret;
@@ -10219,16 +10204,16 @@ void ft_flip_txn_record_unheld_edge(struct ft_flip_txn *t,
  * The flip txn records SW only.  A record that is neither owned nor excluded
  * calls abort(), in __ft_flip_txn_record_tag_ctx and in
  * __ft_flip_txn_record_tag_excluded.  No record of the suites gets there.
- * FT_DEBUG_LANE_MW_PLANT sends every record of the second recorder to that
+ * FT_DEBUG_LANE_FORCE_ABORT sends every record of the second recorder to that
  * stop: its red control.
  */
-#ifdef FT_DEBUG_LANE_MW_PLANT
-# define FT_LANE_MW_PLANT	1
+#ifdef FT_DEBUG_LANE_FORCE_ABORT
+# define FT_LANE_FORCE_ABORT	1
 #else
-# define FT_LANE_MW_PLANT	0
+# define FT_LANE_FORCE_ABORT	0
 #endif
 static __attribute__((noinline, noreturn))
-void ft_flip_txn_struct_mw_abort(const char *what,
+void ft_flip_txn_unlicensed_abort(const char *what,
 		const struct ft_flip_txn *t,
 		const struct cds_ft_metadata *owner, void **slot,
 		void *old_ptr, void *new_ptr, const void *producer)
@@ -10236,13 +10221,13 @@ void ft_flip_txn_struct_mw_abort(const char *what,
 	const struct cds_ft *ft = t->ft;
 	Dl_info di;
 
-	fprintf(stderr, "FT %s MW: slot %p {%p -> %p} owner %p owned %d "
+	fprintf(stderr, "FT %s UNLICENSED: slot %p {%p -> %p} owner %p owned %d "
 		"armed %d trie_wide %d fine %d excl %d "
 		"wlock %d producer %s+%#lx -- a record that is neither owned "
 		"nor excluded\n", what, (void *) slot, old_ptr,
 		new_ptr, (const void *) owner,
 		owner ? (int) ft_flip_txn_owns(t, owner) : 0,
-		(int) t->structural_sw, (int) t->trie_wide_sw,
+		(int) t->txn_armed, (int) t->trie_wide_excl,
 		ft ? (int) ft->lock_fine : -1, ft ? (int) ft->exclusive : -1,
 		ft ? (int) (ft_wlock_held == ft) : -1,
 		dladdr(producer, &di) && di.dli_fname ? di.dli_fname : "?",
@@ -10374,7 +10359,7 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 			owner, slot, new_ptr);
 
 		ft_sa_rec_count(FT_TK_TXN_SITE(t), pc0, pc1, v,
-			t->structural_sw);
+			t->txn_armed);
 		/*
 		 * Only verdicts reached THROUGH the owner (the climb read it):
 		 * a WLOCK / COARSE / MISS lane may name a pseudo-owner.
@@ -10428,7 +10413,7 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 	 * A STRUCTURAL edge parks SW.  It is a plain store, and it cannot fail.
 	 * So it is legal only on a word the op excludes every writer of:
 	 * ft_flip_txn_licensed.  Any other record calls abort()
-	 * (ft_flip_txn_struct_mw_abort).
+	 * (ft_flip_txn_unlicensed_abort).
 	 *
 	 * @owner is the node whose lock makes that park legal.  The SITE names
 	 * it because a bare `void **slot` cannot yield it.  The owner differs
@@ -10491,11 +10476,11 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 	FT_OWNER_ASSERT_OWNED_CTX(t, dbg_ctx, owner, slot, new_ptr);
 	if (ft_flip_txn_licensed(t, owner)) {
 		FT_TK_COUNT_REC(t, FT_TK_SW);
-		FT_LL_REC(t, slot, old_ptr, new_ptr, true);
+		FT_LL_REC(t, slot, old_ptr, new_ptr);
 		ret = ft_txn_record(t->mtxn, slot, old_ptr, new_ptr, tag) ?
 			0 : -ENOMEM;
 	} else {
-		ft_flip_txn_struct_mw_abort("STRUCT", t, owner, slot,
+		ft_flip_txn_unlicensed_abort("STRUCT", t, owner, slot,
 			old_ptr, new_ptr, __builtin_return_address(0));
 	}
 	assert(!ret);
@@ -10604,16 +10589,16 @@ void __ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 	 *
 	 * The guard's own header already said it: "MW kind, unconditionally:
 	 * an SW park validates nothing (it cannot fail), so recording this
-	 * through the structural_sw-dispatching helper would be a guard in name
+	 * through the txn_armed-dispatching helper would be a guard in name
 	 * only".  This recorder BECAME that helper.  So the test is
 	 * STRUCTURAL, not a list of lanes to remember: same value in and out
 	 * never parks.
 	 */
-	if (!FT_LANE_MW_PLANT && old_ptr != new_ptr &&
-			t->trie_wide_sw &&
+	if (!FT_LANE_FORCE_ABORT && old_ptr != new_ptr &&
+			t->trie_wide_excl &&
 			!(t->ft && slot == (void **) &t->ft->root)) {
 		FT_TK_COUNT_REC(t, FT_TK_SW);
-		FT_LL_REC(t, slot, old_ptr, new_ptr, true);
+		FT_LL_REC(t, slot, old_ptr, new_ptr);
 		ret = ft_txn_record(t->mtxn, slot, old_ptr, new_ptr, tag) ?
 			0 : -ENOMEM;
 	} else {
@@ -10622,7 +10607,7 @@ void __ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 		 * writers.  A root, a same-value validate or a fine, shared
 		 * trie has no SW record here, so it aborts.
 		 */
-		ft_flip_txn_struct_mw_abort("LANE", t, NULL, slot, old_ptr,
+		ft_flip_txn_unlicensed_abort("LANE", t, NULL, slot, old_ptr,
 			new_ptr, __builtin_return_address(0));
 	}
 	assert(!ret);
@@ -10724,7 +10709,7 @@ enum { FT_RTAKE_CALL, FT_RTAKE_HELD, FT_RTAKE_TOOK, FT_RTAKE_MISS,
  * gave &ft->root an owner, @root_lock.  The text below is the reasoning for
  * the old pinned rule.  It was written before Stage 5, under the MCAS engine.
  *
- * A ROOT LIVES IN NO NODE.  Every other structural slot a structural_sw op
+ * A ROOT LIVES IN NO NODE.  Every other structural slot a txn_armed op
  * writes sits inside a node whose state word the op holds.  That hold is what
  * makes an unarbitrated park legal.  The root POINTER has no such node.
  * ft_node_recompact said so at its own NULL-parent arm ("no node to lock,
@@ -10856,7 +10841,7 @@ void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 				fflush(stderr);
 				abort();
 			}
-			FT_LL_REC(t, slot, old_ptr, new_ptr, true);
+			FT_LL_REC(t, slot, old_ptr, new_ptr);
 			ret = ft_txn_record(t->mtxn, slot, old_ptr, new_ptr,
 				FT_FLIP_PROXY_TAG) ? 0 : -ENOMEM;
 			assert(!ret);
@@ -11534,9 +11519,9 @@ void ft_flip_txn_record_head_back_edge_owned(struct ft_flip_txn *t, void **slot,
  * Call this BEFORE the first structural record.
  */
 static inline
-void ft_flip_txn_set_structural_sw(struct ft_flip_txn *t, bool v)
+void ft_flip_txn_set_armed(struct ft_flip_txn *t, bool v)
 {
-	t->structural_sw = v;
+	t->txn_armed = v;
 	if (v)
 		FT_TK_COUNT_ARMED(t);
 }
@@ -11640,7 +11625,7 @@ void ft_flip_txn_claim_per_op_armable(const struct cds_ft *ft,
 	if (!ft_txn_per_op_spacing_ok(ft))
 		return;		/* the claim must refuse what the ARM refuses */
 	/* A bulk window: see ft_flip_txn_arm_per_op_at. */
-	if (t->trie_wide_sw && !t->structural_sw)
+	if (t->trie_wide_excl && !t->txn_armed)
 		return;
 	ft_flip_txn_claim_per_op(t);
 }
@@ -11750,7 +11735,7 @@ void ft_flip_txn_arm_per_op_at(const struct cds_ft *ft, struct ft_flip_txn *t,
 	 * bulk writer itself is already armed structural (@sw_body), and keeps
 	 * this arm for the audit.
 	 */
-	if (t->trie_wide_sw && !t->structural_sw) {
+	if (t->trie_wide_excl && !t->txn_armed) {
 		FT_ARM_REACH_HIT(rs, triewide);
 		return;
 	}
@@ -11767,7 +11752,7 @@ void ft_flip_txn_arm_per_op_at(const struct cds_ft *ft, struct ft_flip_txn *t,
 		return;
 	}
 	ft_flip_txn_claim_per_op(t);
-	ft_flip_txn_set_structural_sw(t, true);
+	ft_flip_txn_set_armed(t, true);
 	FT_ARM_REACH_HIT(rs, armed);
 }
 
@@ -11811,8 +11796,8 @@ static inline
 void ft_flip_txn_arm_structural(const struct cds_ft *ft, struct ft_flip_txn *t)
 {
 	ft_flip_txn_arm_per_op(ft, t);
-	if (!t->structural_sw && ft && ft->lock_fine && !ft_txn_content_sw_ok(ft))
-		ft_flip_txn_set_structural_sw(t, true);
+	if (!t->txn_armed && ft && ft->lock_fine && !ft_txn_content_sw_ok(ft))
+		ft_flip_txn_set_armed(t, true);
 }
 
 
@@ -11856,7 +11841,7 @@ void ft_flip_txn_record_publish(struct ft_flip_txn *t, struct cds_ft *ft,
  * Record each edge with the KIND its slot demands:
  *   - a TRIE ROOT goes to ft_flip_txn_record_root, whatever the txn's
  *     mode.  It asks the root's own @root_lock;
- *   - every in-node slot takes the ordinary structural_sw dispatch.
+ *   - every in-node slot takes the ordinary txn_armed dispatch.
  *
  * The rule lives here once, for the callers that record a rec STRAIGHT into
  * a txn.  Other callers first convert a rec into ft_ord_cell_edges
@@ -11920,7 +11905,7 @@ void ft_flip_txn_record_pub_rec(struct ft_flip_txn *t,
  *      and nowhere else.  The take is FT's own cmpxchg (ft_dlm_lock_now),
  *      so the loser's take fails.  A recorded take would be stored blind,
  *      and would hand BOTH ops the node.  This is why ft_dlm_lock asserts
- *      !structural_sw.
+ *      !txn_armed.
  *   2. SET THE TOMBSTONE  {LOCK|s -> TOMBSTONE|s}                    -- SW.
  *      Legitimate BECAUSE step 1 already won the word.  Re-validating here
  *      would arbitrate a race that was settled one step earlier.  It would
@@ -11942,7 +11927,7 @@ void ft_flip_txn_record_pub_rec(struct ft_flip_txn *t,
  * parks of steps 2 and 3.  Ownership is taken, never observed.
  *
  * CONDITIONAL ON THE MODE.  Steps 2 and 3 are SW only where the op runs under
- * lock_fine with structural_sw set.  Every other op records all-MW, which is
+ * lock_fine with txn_armed set.  Every other op records all-MW, which is
  * stricter and always sound.  The @sw_ok argument selects this.  It says
  * "SW is PERMITTED for this step", not "SW is used".
  */
@@ -14146,7 +14131,7 @@ struct ft_ord_cell_edge {
 	uintptr_t tag;
 	/*
 	 * This edge's slot is a TRIE ROOT (&ft->root), so it goes to
-	 * ft_flip_txn_record_root whatever the txn's structural_sw mode.
+	 * ft_flip_txn_record_root whatever the txn's txn_armed mode.
 	 * Set by the two whole-trie swap helpers, which know the shape
 	 * statically.  Also carried in from ft_pub_rec: its forward edge is a
 	 * root exactly when the publishing descent had a NULL parent.  A
@@ -14173,7 +14158,7 @@ struct ft_ord_cell_edge {
 	 * the txn's mode.  It parks only where the trie excludes every writer.
 	 * Otherwise it dooms the attempt, or calls abort().  Under the MCAS
 	 * engine it recorded MW.  @owner alone cannot carry this.  The
-	 * dispatching recorder branches on @t->structural_sw and never looks at
+	 * dispatching recorder branches on @t->txn_armed and never looks at
 	 * @owner.
 	 * So an unnamed slot parks SW under an armed txn exactly like a named
 	 * one.  Carried per EDGE because the rule is SLOT-shaped: one publish
@@ -17277,7 +17262,7 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 		/*
 		 * ...and a trie whose writers are ALL excluded by one lock.
 		 * That lock is one of:
-		 *  - door 1's latched answer (@trie_wide_sw: coarse, or
+		 *  - door 1's latched answer (@trie_wide_excl: coarse, or
 		 *    exclusive by the caller's contract);
 		 *  - the FT-wide writer lock this thread holds (a bulk window,
 		 *    point writers flipped onto it).
@@ -18833,7 +18818,7 @@ enum urcu_txn_status ft_ord_cell_flip_into(struct cds_ft *ft,
 		 * parks under its own cell lock.  Recorded unheld, it calls
 		 * abort().  No MW lane is left.  Under the MCAS engine, a
 		 * ROOT and a cell edge recorded MW whatever @t's
-		 * structural_sw mode.  That lane's clean MW abort let the
+		 * txn_armed mode.  That lane's clean MW abort let the
 		 * mixed commit back out before any SW side effect.
 		 *
 		 * Unlike the sibling this path plants no §4.B installed-child
@@ -19101,7 +19086,7 @@ void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
  *
  * Per-edge SW/MW by tag: a STRUCTURAL trie edge (tag unset -> ft_edge_tag ==
  * FT_FLIP_PROXY_TAG) goes through ft_flip_txn_record_tag, so it parks SW when @t
- * opted into structural_sw; a CELL / hlist edge (FT_TXN_TAG) goes through
+ * opted into txn_armed; a CELL / hlist edge (FT_TXN_TAG) goes through
  * record_tag_excluded (no node lock covers a cell, so it parks only where the trie
  * excludes writers).  The src-unlink these edges express is the
  * default-build detach, which RECOMPACTS the src junction: the recompaction holds
@@ -20118,7 +20103,7 @@ int ft_remove_one_commit(struct cds_ft *ft,
 		 * Otherwise they call abort(): ft_ord_cell_flip_into through
 		 * ft_flip_txn_record_unheld_edge (FT EDGE UNHELD), and
 		 * ft_ord_cell_record_into_ft through
-		 * ft_flip_txn_record_tag_excluded (FT LANE MW).  So on a fine
+		 * ft_flip_txn_record_tag_excluded (FT LANE UNLICENSED).  So on a fine
 		 * shared trie only the held arm below runs.
 		 *
 		 * ☞ HELD, THE CHECK MOVES UNDER THE LOCK AND THE EDGE PARKS.
@@ -20242,7 +20227,7 @@ freeze_done:
 			 * So the count is step 3 of the protocol.  Record it
 			 * through the state-word recorder.  That recorder
 			 * parks it SW like the release whenever the txn is
-			 * structural_sw.  It chains the count onto that
+			 * txn_armed.  It chains the count onto that
 			 * release ({LOCK|s -> s-1}).
 			 *
 			 * ☠ NOT through @edges[] with an owner.  The
@@ -20260,7 +20245,7 @@ freeze_done:
 			 * ft_flip_txn_record_tag_excluded.  That lane records
 			 * only on a trie that excludes writers (coarse,
 			 * exclusive, or under the FT-wide lock), and calls
-			 * abort() otherwise (FT LANE MW).
+			 * abort() otherwise (FT LANE UNLICENSED).
 			 * ☞ RECORDED HERE, NOT THROUGH @edges[].  Under the
 			 * MCAS engine, both edge replays recorded a
 			 * non-structural tag MW under the CELL class.  This
@@ -22328,7 +22313,7 @@ struct ft_glue_deferred_edge {
 	 * fresh cluster.  It takes the plain store, in recorded order.
 	 *
 	 * ☠ REACHABILITY IS A PROPERTY OF THE EDGE, NOT OF THE TXN.  Deriving
-	 * the store-vs-record choice from @g->txn->structural_sw instead
+	 * the store-vs-record choice from @g->txn->txn_armed instead
 	 * reads the txn's record KIND as if it answered reader visibility.
 	 * Every armed committer then records its HIDDEN edges too.  The built
 	 * cluster's back-pointers are then still unapplied when the forward
@@ -24341,7 +24326,7 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 *    mismatched the op's OWN mark and aborted every commit.  This edge
 	 *    is also what RELEASES the mark (live_state masks LOCK out).
 	 *  - NOT HELD (the recompact reparent sweep, whose DLM acquire takes
-	 *    {C,P,(GP)} and never C's children): under a structural_sw txn,
+	 *    {C,P,(GP)} and never C's children): under a txn_armed txn,
 	 *    record_tag would degrade this guard to an UNVALIDATED plain
 	 *    store on a word the op does not own.  That is a contradiction:
 	 *    the edge's whole job is the §4.B validate above, and a park
@@ -25400,7 +25385,7 @@ int ft_glue_deferred_index(const struct ft_glue *g,
 /*
  * Acquire the lock mark on every LIVE child this commit will re-parent.
  *
- * WHY.  Under structural_sw a re-parent RECORD is an SW park: a plain store
+ * WHY.  Under txn_armed a re-parent RECORD is an SW park: a plain store
  * that never validates.  ft_reparent_record_meta parks the child's STATE
  * word (its {live_state -> live_state} §4.B guard).  ft_meta_nr_child_inc
  * CASes that word from an insert BELOW the child.  Neither this op's locks
@@ -25410,7 +25395,7 @@ int ft_glue_deferred_index(const struct ft_glue *g,
  * ft_rekey_cow_stop's discipline, which the glue re-parent path did not
  * have.
  *
- * ONLY under structural_sw.  Under the MCAS engine, without structural_sw, the
+ * ONLY under txn_armed.  Under the MCAS engine, without txn_armed, the
  * very same guard edge expected live_state as its expected-old.  It would
  * MISMATCH our own mark: a guaranteed abort on every commit.  This was
  * measured.  It is why this is
@@ -25479,7 +25464,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 	bool detect_only = !ft->lock_fine || ft->exclusive;
 	int i, j;
 
-	if (!g->txn || !g->txn->structural_sw)
+	if (!g->txn || !g->txn->txn_armed)
 		return 0;
 	for (i = 0; i < g->nr_deferred; i++) {
 		struct cds_ft_metadata *cm =
@@ -26288,7 +26273,7 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 		 *     they flip atomically with the forward publish;
 		 *   - store the hidden ones, in recorded order.
 		 *
-		 * ☠ THE TXN'S ARMING IS NOT THE QUESTION.  structural_sw says
+		 * ☠ THE TXN'S ARMING IS NOT THE QUESTION.  txn_armed says
 		 * how a record is KINDED, never whether a reader can see the
 		 * slot.  Asking it here makes every armed committer record its
 		 * HIDDEN edges.  Then _ft_publish_to_parent's parent-first
@@ -26422,7 +26407,7 @@ enum urcu_txn_status ft_glue_lock_anchors(struct cds_ft *ft, struct ft_glue *g)
 	 * ABORT from here legitimate.
 	 *
 	 * ☠ AN EXCLUSIVE TRIE IS NOT record_only AND MUST NOT ASSERT.  It arms
-	 * @structural_sw through the constructor's `!lock_fine || exclusive`
+	 * @txn_armed through the constructor's `!lock_fine || exclusive`
 	 * arm.  So a FINE exclusive trie satisfies this gate on every glue
 	 * txn.  Graft attach, graft_swap and cds_ft_merge_at into an exclusive
 	 * destination all arrive here with @record_only false.  The acquire
@@ -26432,7 +26417,7 @@ enum urcu_txn_status ft_glue_lock_anchors(struct cds_ft *ft, struct ft_glue *g)
 	 * naming exactly the state it was written for: an ARMED committer
 	 * whose bail must be clean.
 	 */
-	if (g->txn && g->txn->structural_sw) {
+	if (g->txn && g->txn->txn_armed) {
 		/*
 		 * The @record_only assert keeps its ORIGINAL scope: an ARMED
 		 * committer (FINE and non-exclusive) whose bail must be
@@ -26595,7 +26580,7 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 		 * until the flip, and it needs the state edge below as well.
 		 * ft_reparent_record_meta records all three words.
 		 *
-		 * ★ AND THE MARK.  Under structural_sw these records PARK: they
+		 * ★ AND THE MARK.  Under txn_armed these records PARK: they
 		 * are plain stores that never validate.
 		 * ft_reparent_record_meta parks the child's STATE word too (its
 		 * unconditional {live_state -> live_state} §4.B guard).  THAT
@@ -26619,9 +26604,9 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 		 * An EXTERNAL head takes ft_reparent_record's own arm: no state word,
 		 * hence no mark to take and none to release.
 		 *
-		 * Every non-fold caller keeps structural_sw false and is byte-identical.
+		 * Every non-fold caller keeps txn_armed false and is byte-identical.
 		 */
-		if (g->txn->structural_sw) {
+		if (g->txn->txn_armed) {
 			/*
 			 * A DECLARED FOLD.  An earlier step of this txn can
 			 * have re-homed the same child already (the COW sweep,
@@ -26854,7 +26839,7 @@ publish_done:
 	 * ft_flip_txn_record_tag loop.  Each cell word has its own lock
 	 * (ft_cell_word_lock).  A CELL edge goes through the cell recorder
 	 * because that is where its lock is checked.  Under the MCAS engine, a
-	 * CELL edge had to be MW whatever @g->txn's structural_sw mode was.
+	 * CELL edge had to be MW whatever @g->txn's txn_armed mode was.
 	 */
 	ft_ord_cell_record_into_ft(ft, g->txn, cedges, n_cedges);
 

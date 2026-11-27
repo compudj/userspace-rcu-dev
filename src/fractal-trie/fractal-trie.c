@@ -943,7 +943,7 @@ void *_cds_ft_debug_child_at(struct cds_ft *ft, const uint8_t *key,
  *     position must be clear of the run's own ordered neighbourhood
  *     (adjacency guard below).
  *
- * structural_sw STAYS TRUE the whole txn.  These all hold their DLM node
+ * txn_armed STAYS TRUE the whole txn.  These all hold their DLM node
  * locks:
  *   - cow_stop's S_top edges;
  *   - the graft's dst-parent recompaction;

@@ -27,7 +27,7 @@
 #endif
 
 /*
- * ★ WHAT MAKES THIS WRITE LEGAL?  Exactly one of three regimes covers every
+ * ★ WHAT MAKES THIS WRITE LEGAL?  Exactly one of two regimes covers every
  * writer of a shared word in this trie.  The regime is a FACT ABOUT THE SITE.
  * Until now the code carried that fact only in prose.  Naming it in the call
  * makes the answer local and checkable.  It no longer sits in a comment three
@@ -37,9 +37,6 @@
  *           published it yet.  No reader and no peer can reach it.  A plain
  *           store is legal because there is nobody to race.  ("An interior
  *           write into an unpublished body: nothing to record.")
- *   MW_CAS  The engine arbitrates the word.  The write is a transacted
- *           record.  Its expected-old makes a concurrent change lose.  No lock
- *           is held and none is needed.
  *   LOCKED  The op HOLDS the word's owner.  The owner is a per-node lock the
  *           op acquired, or the FT-wide writer lock.  Peers are excluded up
  *           front.
@@ -81,7 +78,6 @@
 enum ft_word_excl {
 	FT_EXCL_UNDECLARED = 0,	/* not yet classified -- counted, never scored */
 	FT_EXCL_HIDDEN,		/* unpublished: no reader, no peer, nothing to race */
-	FT_EXCL_MW_CAS,		/* transacted: the record's expected-old arbitrates */
 	FT_EXCL_LOCKED,		/* the op holds the owner (per-node or FT-wide) */
 };
 
@@ -4023,7 +4019,7 @@ void ft_pub_rec_add_at(const char *fn, int line,
 	/*
 	 * @owner_held: does the OP hold @owner's lock?  It is separate from
 	 * @owner because a NULL @owner does NOT fail closed.  The dispatching
-	 * recorder branches on the txn's structural_sw alone.  So naming no
+	 * recorder branches on the txn's txn_armed alone.  So naming no
 	 * owner and holding no owner are the same to it.  false sends the
 	 * record to the unheld lane (ft_flip_txn_record_unheld_edge).
 	 */

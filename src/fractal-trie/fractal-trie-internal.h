@@ -1154,7 +1154,7 @@ struct ft_pub_rec {
 	 * answer of the parentage triple.  @owner cannot replace it.
 	 *
 	 * ☠ A NULL @owner DOES NOT FAIL CLOSED.  The dispatching recorder
-	 * (ft_flip_txn_record_tag) branches on @t->structural_sw ALONE.
+	 * (ft_flip_txn_record_tag) branches on @t->txn_armed ALONE.
 	 * @owner feeds the debug assert and the counters, and nothing else.
 	 * So an armed txn parks an unnamed slot SW just as readily as a named
 	 * one.  In a build without --enable-rcu-debug it does so silently.
@@ -1506,7 +1506,7 @@ struct ft_pub_rec {
  * ☞ THE TABLE BELOW REFLECTS THE SINGLE-WRITER ENGINE, since commit 8b583c9c.
  * Every record is now an SW park.  There is no MW record at all.  Where the
  * text above or in the notes says a record "falls back to MW" or "stays MW",
- * the dispatch now calls abort() instead (ft_flip_txn_struct_mw_abort, from
+ * the dispatch now calls abort() instead (ft_flip_txn_unlicensed_abort, from
  * the structural or the lane recorder).  The rest of the MW wording describes
  * the MCAS engine.
  *

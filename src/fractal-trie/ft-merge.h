@@ -2655,7 +2655,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 * GRAFT path has always done.
 		 *
 		 * This used to be a RAW record_tag loop, so every edge took the
-		 * structural_sw dispatch and a CELL edge parked SW under an
+		 * txn_armed dispatch and a CELL edge parked SW under an
 		 * armed txn even though no cell carries a node lock -- sound
 		 * only because the modes that arm (COARSE, exclusive) exclude
 		 * trie-wide.  What stopped it at the Phase B arm was the

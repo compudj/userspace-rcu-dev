@@ -1457,7 +1457,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * rather than asserted.  A caller reaching this arm without it
 		 * has no clean bail, and keeps its present behaviour untouched.
 		 */
-		if (st->glue->txn && st->glue->txn->structural_sw) {
+		if (st->glue->txn && st->glue->txn->txn_armed) {
 			/*
 			 * DETECT on every mode, TAKE only under FINE
 			 * non-exclusive.  ft_glue_acquire_reparent_marks
@@ -1871,7 +1871,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 * ft_flip_txn_record_tag loop.  Each cell word has its
 			 * own lock (ft_cell_word_lock), taken just above.  The
 			 * cell recorder is where that lock is checked.  A raw
-			 * record_tag keys off structural_sw alone, so it would
+			 * record_tag keys off txn_armed alone, so it would
 			 * skip that check.
 			 */
 			ft_ord_cell_record_into_ft(ft, st->glue->txn, redges, rn);
