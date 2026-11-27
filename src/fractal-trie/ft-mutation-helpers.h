@@ -3043,6 +3043,7 @@ struct ft_flip_txn {
 	bool reserved;			/* @mtxn pre-reserved (bounded) => infallible commit */
 	unsigned int resv;		/* records last reserved: what is owed */
 	bool list_locked;		/* holds class-1 words (ft_list_locked_txns) */
+	bool open_shared;		/* counted in ft_flip_txn_open_shared */
 	unsigned char glue_anchors;	/* ft_glue_lock_anchors: 0 not yet, 1 taken, 2 refused */
 	/*
 	 * ☠ DID THIS TXN COMMIT?  ft_flip_txn_destroy documents itself as
@@ -3783,8 +3784,10 @@ void ft_op_lane_enter(struct ft_op *op)
 	 */
 	if (op->park_quiescent && op->flavor) {
 		was_online = op->flavor->read_ongoing();
-		if (was_online)
+		if (was_online) {
+			ft_assert_no_scope_section("ft_op_lane_enter");
 			op->flavor->thread_offline();
+		}
 	}
 	cds_fair_mutex_lock(&op->lane->lock, &op->waiter);
 	if (was_online)
@@ -4295,6 +4298,9 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	if (!t)
 		return NULL;
 	FT_TXN_OPEN_INC();
+	t->open_shared = ft && !ft->exclusive;
+	if (t->open_shared)
+		ft_flip_txn_open_shared++;
 #ifdef FT_DEBUG_HIDDEN_FILL
 	t->nr_hidden = 0;	/* ☠ a REUSED struct is the PREVIOUS op */
 #endif
@@ -4591,6 +4597,9 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	if (!t)
 		return NULL;
 	FT_TXN_OPEN_INC();
+	t->open_shared = ft && !ft->exclusive;
+	if (t->open_shared)
+		ft_flip_txn_open_shared++;
 #ifdef FT_DEBUG_HIDDEN_FILL
 	t->nr_hidden = 0;	/* ☠ a REUSED struct is the PREVIOUS op */
 #endif
@@ -4713,6 +4722,9 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	if (!t)
 		return NULL;
 	FT_TXN_OPEN_INC();
+	t->open_shared = ft && !ft->exclusive;
+	if (t->open_shared)
+		ft_flip_txn_open_shared++;
 #ifdef FT_DEBUG_HIDDEN_FILL
 	t->nr_hidden = 0;	/* ☠ a REUSED struct is the PREVIOUS op */
 #endif
@@ -7383,6 +7395,8 @@ static inline
 void ft_flip_txn_free(struct ft_flip_txn *t)
 {
 	FT_TXN_OPEN_DEC();
+	if (t->open_shared)
+		ft_flip_txn_open_shared--;
 	if (t->list_locked)
 		ft_list_locked_txns--;
 	if (t->locks != t->locks_floor)

@@ -3853,6 +3853,8 @@ void ft_writer_lock_take(struct cds_ft *ft)
 	FT_WLH_WAIT_END;
 }
 
+static inline void ft_assert_no_scope_section(const char *what);
+
 /* gp_wait RE-ACQUIRE: goes OFFLINE -- see the two-waits comment above. */
 static inline
 void ft_writer_lock_park(struct cds_ft *ft)
@@ -3860,6 +3862,7 @@ void ft_writer_lock_park(struct cds_ft *ft)
 	const struct rcu_flavor_struct *flavor = ft->group->flavor;
 	FT_WLH_WAIT_BEGIN;
 
+	ft_assert_no_scope_section("ft_writer_lock_park");
 	flavor->thread_offline();
 	cds_fair_mutex_lock(&ft->writer_lock, &ft_wlock_waiter);
 	flavor->thread_online();
@@ -3895,6 +3898,33 @@ static inline bool ft_bulk_active(const struct cds_ft *ft);
  */
 static __thread unsigned long ft_wscope_rcu_held;
 static __thread const struct rcu_flavor_struct *ft_wscope_rcu_flavor;
+
+/*
+ * A point op's writer scope holds a read section (@ft_wscope_rcu_held).
+ * Under QSBR, going offline is a quiescent state: it would end that section
+ * while the op still holds references it took under it, and while its
+ * bulk-gate sample still has to cover the op.  So FT must not go offline
+ * while a writer scope's section is held.  A bulk op's scope holds none.
+ */
+static inline
+void ft_assert_no_scope_section(const char *what)
+{
+	if (caa_unlikely(ft_wscope_rcu_held)) {
+		fprintf(stderr, "FT QS IN WRITER SCOPE: %s with %lu writer-scope "
+			"read section(s) held\n", what, ft_wscope_rcu_held);
+		fflush(stderr);
+		abort();
+	}
+}
+
+/*
+ * Flip-txns this thread has open on a trie that was shared when the txn
+ * was created.  A bulk op's plan is valid only while no point writer can
+ * run.  A drain seam (ft_writer_lock_gp_wait) lets them run.  So no such
+ * txn may stay open across a seam: it would park, after the seam, values
+ * read before it.  A txn on an exclusive trie (graft_swap's @swap_ft) may.
+ */
+static __thread unsigned long ft_flip_txn_open_shared;
 #ifdef URCU_FRACTAL_TRIE_DEBUG_LOCKING
 /*
  * Some point ops require the CALLER to hold a read-side section, because a
@@ -4693,6 +4723,13 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
 #endif
 	struct cds_ft *held = ft_wlock_held;
 
+	if (caa_unlikely(!ft->exclusive && ft_flip_txn_open_shared)) {
+		fprintf(stderr, "FT TXN ACROSS SEAM: ft %p, %lu flip-txn(s) open "
+			"on a shared trie at a drain seam\n", (void *) ft,
+			ft_flip_txn_open_shared);
+		fflush(stderr);
+		abort();
+	}
 #ifdef FT_DEBUG_SEAM
 	ft_seam_check_list(held, __builtin_return_address(0));
 	ft_seam_check_root(held, __builtin_return_address(0));
@@ -5277,6 +5314,7 @@ void ft_bulk_lock_enter(struct cds_ft *ft)
 			(void *) ft_bulk_lock_held, (void *) ft);
 		abort();
 	}
+	ft_assert_no_scope_section("ft_bulk_lock_enter");
 	flavor->thread_offline();
 	cds_fair_mutex_lock(&ft->bulk_lock, &ft_bulk_lock_waiter);
 	flavor->thread_online();
