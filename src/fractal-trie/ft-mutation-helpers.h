@@ -10255,32 +10255,12 @@ void ft_flip_txn_record_unheld_edge(struct ft_flip_txn *t,
  * guards the reserved use.
  */
 /*
- * Door 3's ownership check (see the park in __ft_flip_txn_record_tag_ctx).
- * -DNO_FT_BODY_OWNED_STRICT removes it.  -DFT_DEBUG_BODY_UNOWNED_PLANT fails
- * it on the first door-3 park it covers: that is its red control.
- */
-#if !defined(NO_FT_BODY_OWNED_STRICT)
-# define FT_BODY_OWNED_STRICT	1
-#else
-# define FT_BODY_OWNED_STRICT	0
-#endif
-#ifdef FT_DEBUG_BODY_UNOWNED_PLANT
-# define FT_BODY_UNOWNED_PLANT	1
-#else
-# define FT_BODY_UNOWNED_PLANT	0
-#endif
-/*
  * The flip txn records SW only.  A record that is neither owned nor excluded
- * aborts, in __ft_flip_txn_record_tag_ctx and in
- * __ft_flip_txn_record_tag_excluded.  No record of the suites gets there.  The
- * red controls send every record to that abort: FT_DEBUG_STRUCT_MW_PLANT in
- * the first recorder, FT_DEBUG_LANE_MW_PLANT in the second.
+ * calls abort(), in __ft_flip_txn_record_tag_ctx and in
+ * __ft_flip_txn_record_tag_excluded.  No record of the suites gets there.
+ * FT_DEBUG_LANE_MW_PLANT sends every record of the second recorder to that
+ * stop: its red control.
  */
-#ifdef FT_DEBUG_STRUCT_MW_PLANT
-# define FT_STRUCT_MW_PLANT	1
-#else
-# define FT_STRUCT_MW_PLANT	0
-#endif
 #ifdef FT_DEBUG_LANE_MW_PLANT
 # define FT_LANE_MW_PLANT	1
 #else
@@ -10311,6 +10291,21 @@ void ft_flip_txn_struct_mw_abort(const char *what,
 	fflush(stderr);
 	abort();
 }
+/*
+ * May @t park a record on a word that @owner's lock protects?  Yes when the
+ * trie excludes every writer (coarse, exclusive, or this thread is its bulk
+ * op), or when @t owns @owner.  This is the one ownership question every
+ * structural record asks.  It replaced the record-kind dispatch of the MCAS
+ * era (the "doors"): over ft_unit, ft_inv and ft_inv_memb, the two answered
+ * the same on every one of 426 M records.
+ */
+static inline
+bool ft_flip_txn_licensed(struct ft_flip_txn *t,
+		struct cds_ft_metadata *owner)
+{
+	return ft_flip_txn_excludes_all(t, t->ft) || ft_flip_txn_owns(t, owner);
+}
+
 /*
  * THE RECORDER CORE, taking the op's held-set witness as a PARAMETER.
  *
@@ -10347,7 +10342,6 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 		struct cds_ft_metadata *owner, void **slot,
 		void *old_ptr, void *new_ptr, uintptr_t tag)
 {
-	bool held_sw;
 	int ret;
 
 	FT_TP(edge_record, (const void *) t->mtxn, (const void *) slot,
@@ -10429,52 +10423,26 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 	}
 #endif
 	/*
-	 * MIXED sw/mw: a STRUCTURAL edge parks SW when the op holds the DLM lock
-	 * over @slot.  The caller sets structural_sw under lock_fine for that.
-	 * It is a plain locked park, and it cannot fail.  A record that no
-	 * door below licenses calls abort() (ft_flip_txn_struct_mw_abort).
-	 * Under the MCAS engine, the park was installed after the MW edges,
-	 * and every other op (non-lock_fine) recorded MW: the all-MW
-	 * behaviour.
+	 * A STRUCTURAL edge parks SW.  It is a plain store, and it cannot fail.
+	 * So it is legal only on a word the op excludes every writer of:
+	 * ft_flip_txn_licensed.  Any other record calls abort()
+	 * (ft_flip_txn_struct_mw_abort).
 	 *
-	 * @owner is the node whose lock makes that park legal.  See
-	 * FT_OWNER_ASSERT_OWNED for the rule.  It also says why the counter
-	 * beside the assert runs in EVERY mode while the assert itself waits
-	 * for a per-op arm.
-	 *
-	 * The SITE names @owner because a bare `void **slot` cannot yield it.
-	 * The owner differs by FIELD KIND (§8):
+	 * @owner is the node whose lock makes that park legal.  The SITE names
+	 * it because a bare `void **slot` cannot yield it.  The owner differs
+	 * by FIELD KIND (§8):
 	 *   - an edge's four fields are the PARENT's;
 	 *   - a state word is its own node's.
 	 * No arithmetic on the address recovers that.
-	 */
-	FT_ROOT_ASSERT_NOT_ROOT(t, slot);
-	/*
-	 * A WORD THE OP HOLDS TAKES NO CAS, armed or not.  Every writer of a
-	 * word holds that word's lock.  (The lock take itself is outside the
-	 * txn.)  So an MW install on a HELD word arbitrates against nobody.
-	 * The CAS is redundant.  A lock-less CAS writer racing a lock holder
-	 * would be unsound anyway.
 	 *
-	 * The one thing the CAS still caught is a plan DERIVED BEFORE the
-	 * lock: a stale expected-old.  The contract already owes a
-	 * re-validation under the lock for that (the SW stale-old audit
-	 * measures it).
-	 *
-	 * ft_flip_txn_owns is exact at every spacing
-	 * (ft_txn_per_op_spacing_ok).  So the question is per record, not per
-	 * txn.  The txn-wide arm stays what it was.  A record whose owner is
-	 * registered later than it is planted keeps its CAS.
-	 *
-	 * An SW record gives up exactly that check.  So every site whose
-	 * expected-old comes from a plan read BEFORE the lock owes the re-read
-	 * under it:
+	 * Nothing checks the old value: the park is blind.  So a site whose
+	 * old value comes from a plan read BEFORE it took the lock must read
+	 * it again under the lock:
 	 *   - insert_replace's leaf slot;
 	 *   - ft_remove_one_commit's structural edge (the in-place delete's).
 	 *     Double-owned keys were measured until it did.
 	 */
-	held_sw = !t->structural_sw && t->ft && t->ft->lock_fine &&
-		(ft_flip_txn_owns(t, owner) || t->trie_wide_sw);
+	FT_ROOT_ASSERT_NOT_ROOT(t, slot);
 	/*
 	 * ASKED OF EVERY SW-CAPABLE RECORD, not only of the ones that actually
 	 * park, and NOT behind the take gate above.  That gate is spelled in a
@@ -10519,143 +10487,8 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 			__builtin_return_address(0), FT_SA_CALLER_PC());
 #endif
 	FT_OWNER_ASSERT_OWNED_CTX(t, dbg_ctx, owner, slot, new_ptr);
-	/*
-	 * ★ THE ARM'S QUESTION, ASKED PER RECORD (was -DFT_SW_REQUIRES_OWNER,
-	 * default off).  ft_flip_txn_arm_per_op refuses an EMPTY registry.  But
-	 * its gate is "the registry is non-empty", not "the registry covers
-	 * THIS record's owner".  So an op that locked one node and then
-	 * recorded an edge on another parked that edge SW.  An SW park CANNOT
-	 * FAIL: no CAS, no expected-old.  That is a blind write to a word the
-	 * op never excluded.  The two-pass settle cannot protect it either.
-	 * @late_tag could only hold back a release the commit CARRIED.  There was
-	 * no lock for that node in this descriptor.  MEASURED at
-	 * ft_insert_publish_or_park with nr_locks == 1 on an unrelated owner.
-	 *
-	 * It was left off because the answer was not TRUSTWORTHY above
-	 * per-node.  ft_flip_txn_owns compared the registry's words against
-	 * the record's node.  A coarse spacing registers that node's ANCHOR,
-	 * so it downgraded legitimate parks wholesale.  The registry now
-	 * remembers the MEMBER each word was taken for (@ft_held_anchor's
-	 * @member).  So the answer is exact wherever the acquire filed it and
-	 * conservative elsewhere.  A conservative answer costs an MW record,
-	 * never a wrong park.
-	 *
-	 * ⇒ THIS IS WHAT LETS THE PER-OP ARM SERVE A COARSE SPACING
-	 * (ft_txn_per_op_spacing_ok).  The kind is now justified record by
-	 * record, so an arm can no longer convert a word the op does not own.
-	 * The record-time owner assert and the park share ONE predicate.
-	 *
-	 * ☠ NOT A FIX FOR AN OWNERSHIP GAP.  The numbers that proved it stay
-	 * here.  On the §5.19 DETERM reproducer, over 30 seeds, rc=139 was
-	 * 3/30 with this off and 4/30 with it on.  MW is a VALIDATION, not an
-	 * EXCLUSION.  An MW record still STORES at settle.  All the kind buys
-	 * is an expected-old check at install.  Downgrading a KIND cannot
-	 * close an ownership gap; the op must ACQUIRE the word or not record
-	 * it.
-	 *
-	 * The OTHER two doors are untouched.  A COARSE or exclusive trie (door
-	 * 1) and the rekey / root-COW writers (door 3) set @structural_sw
-	 * WITHOUT @sw_per_op.  Their exclusion is the FT-wide lock or the
-	 * trie's own privacy, not the lock registry.  So they keep parking SW
-	 * throughout.
-	 *
-	 * @held_sw is the same question asked OUTSIDE an arm (above).  The
-	 * per-record answer is what licenses the park, so it needs no txn-wide
-	 * arm to be asked.
-	 */
-	if (!FT_STRUCT_MW_PLANT && (held_sw || (t->structural_sw &&
-	    (!t->sw_per_op || t->sw_body || ft_flip_txn_owns(t, owner))))) {
-		/*
-		 * Door 3 parks on the claim that the op fenced the word
-		 * itself.  Check that claim where nothing else excludes the
-		 * peers: a FINE, shared trie, outside the FT-wide lock.  There
-		 * the op must own the word.  The public rekey takes the FT-wide
-		 * lock (it enters the move gate first), so it never gets here.
-		 * Only _cds_ft_debug_cow_replace_root does, and it owns every
-		 * word it parks (FT_DEBUG_TXN_KIND, ft_unit).
-		 */
-		if (FT_BODY_OWNED_STRICT && !held_sw && t->sw_body &&
-				t->ft && t->ft->lock_fine && !t->ft->exclusive &&
-				!ft_bulk_window_owner(t->ft) &&
-				(FT_BODY_UNOWNED_PLANT ||
-				 !ft_flip_txn_owns(t, owner))) {
-			fprintf(stderr, "FT BODY UNOWNED: slot %p owner %p "
-				"producer %p -- a whole-body writer parked a "
-				"word it does not own\n",
-				(void *) slot, (void *) owner,
-				__builtin_return_address(0));
-			fflush(stderr);
-			abort();
-		}
+	if (ft_flip_txn_licensed(t, owner)) {
 		FT_TK_COUNT_REC(t, FT_TK_SW);
-#ifdef FT_DEBUG_TXN_KIND
-		/*
-		 * ☞ DOES THE TRIE-WIDE ARM ACTUALLY HAVE ITS EXCLUSION?
-		 *
-		 * @f6a0a680 restored ~2.9M SW parks per leg to doors 1 and 3 by
-		 * initialising @sw_per_op.  Those doors do NOT rest on the
-		 * lock registry.  Their claim is "no peer exists", in one of
-		 * three forms:
-		 *   - an EXCLUSIVE trie;
-		 *   - a COARSE one;
-		 *   - this thread inside the FT-wide writer scope.
-		 * Sixteen green legs say the suites did not break.  They do
-		 * not say the claim holds.  A park that parks without its
-		 * exclusion is a blind store the engine cannot arbitrate.
-		 *
-		 * So ask the claim directly at every such park.  @none is the
-		 * only bucket owed an answer, and it must be ZERO.  A FINE,
-		 * non-exclusive trie with no FT-wide lock held has peers by
-		 * definition.  So a door-1/3 park there would have nothing
-		 * excluding it.
-		 *
-		 * @sw_body is door 3: the rekey / root-COW whole-body writer,
-		 * whose words it fenced itself.  So it is counted apart rather
-		 * than pooled with the trie-wide claim.
-		 */
-		if (!held_sw && (!t->sw_per_op || t->sw_body)) {
-			const struct cds_ft *xft = t->ft;
-
-			if (t->sw_body) {
-				/*
-				 * ☠☠ AND DOOR 3 IS THE ONLY BUCKET HERE WHOSE
-				 * LICENCE IS NOT STRUCTURAL.  Door 1 arms through
-				 * ft_txn_content_sw_ok(), which IS
-				 * `!lock_fine || exclusive`.  So asking a
-				 * door-1 park whether the trie is coarse or
-				 * exclusive re-derives the arm's own predicate.
-				 * It can only answer yes.  That zero is a
-				 * tautology, not a measurement.  Reading it as
-				 * evidence is the "armed, firing and blind"
-				 * trap.
-				 *
-				 * @sw_body is the EXEMPTION.  The rekey /
-				 * root-COW whole-body writer parks SW on the
-				 * claim that its edges sit on words it FENCED
-				 * ITSELF.  No predicate checks that claim, and
-				 * it holds on a FINE, non-exclusive trie too.
-				 * So split it by mode: @fine is the population
-				 * whose exclusion rests on that claim alone.
-				 */
-				if (xft && xft->exclusive)
-					uatomic_inc(&ft_tk_d3_excl);
-				else if (xft && !xft->lock_fine)
-					uatomic_inc(&ft_tk_d3_coarse);
-				else if (xft && ft_wlock_held == xft)
-					uatomic_inc(&ft_tk_d3_wlock);
-				else
-					uatomic_inc(&ft_tk_d3_fine);
-				uatomic_inc(&ft_tk_d13_body);
-			} else if (xft && xft->exclusive)
-				uatomic_inc(&ft_tk_d13_excl);
-			else if (xft && !xft->lock_fine)
-				uatomic_inc(&ft_tk_d13_coarse);
-			else if (xft && ft_wlock_held == xft)
-				uatomic_inc(&ft_tk_d13_wlock);
-			else
-				uatomic_inc(&ft_tk_d13_none);
-		}
-#endif
 		FT_LL_REC(t, slot, old_ptr, new_ptr, true);
 		ret = ft_txn_record(t->mtxn, slot, old_ptr, new_ptr, tag) ?
 			0 : -ENOMEM;
