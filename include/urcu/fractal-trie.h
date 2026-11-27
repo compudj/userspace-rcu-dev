@@ -729,8 +729,16 @@ struct cds_ft_external_arena_attr;
  *
  * CDS_FT_OPTIMIZE_RSS: advise 4 KiB pages (MADV_NOHUGEPAGE).  No hugepage
  *   floor: a small or sparse trie faults only the pages it touches.  The
- *   cost is more DTLB pressure once the working set is large.  Choose this
- *   for workloads with many small tries / arenas.
+ *   cost is more DTLB pressure once the working set is large.
+ *
+ * The floor is per group, not per trie.  The tries of one group share
+ * its arenas, and a group has one arena per node size and kind
+ * (internal, compressed, ordered-list cell).  Even a small trie touches
+ * several of them.  Measured with transparent hugepages enabled, one
+ * group holding one trie of 7 keys cost 12.6 MB and 18 MB resident
+ * with THROUGHPUT (two setups), and 53 KB with RSS.  So a program with many small
+ * tries either puts them in one group, or gives each group RSS.  With
+ * transparent hugepages disabled system-wide, both behave like RSS.
  */
 enum cds_ft_optimize {
 	CDS_FT_OPTIMIZE_THROUGHPUT = 0,
@@ -3329,8 +3337,11 @@ enum cds_ft_status cds_ft_group_attr_set_numa_policy(
  *
  * Sets the page-size policy for the group's internal + compressed node
  * arenas (see enum cds_ft_optimize); the default is
- * CDS_FT_OPTIMIZE_THROUGHPUT.  Returns CDS_FT_STATUS_OK, or
- * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for an unknown @opt.
+ * CDS_FT_OPTIMIZE_THROUGHPUT.  With the default, each group costs
+ * 12 to 18 MB resident however small its tries are.  A program which
+ * creates many groups should select CDS_FT_OPTIMIZE_RSS.  Returns
+ * CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for an
+ * unknown @opt.
  */
 enum cds_ft_status cds_ft_group_attr_set_optimize(
 		struct cds_ft_group_attr *attr,
