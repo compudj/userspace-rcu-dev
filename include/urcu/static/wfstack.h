@@ -18,6 +18,7 @@
 #include <urcu/assert.h>
 #include <urcu/compiler.h>
 #include <urcu/uatomic.h>
+#include <urcu/wait-ladder.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -157,16 +158,24 @@ ___cds_wfs_node_sync_next(struct cds_wfs_node *node, int blocking)
 
 	/*
 	 * Adaptative busy-looping waiting for push to complete.
+	 *
+	 * The push leaves node->next NULL between its two stores, a window
+	 * of microseconds unless the pusher is preempted.  So after the spin,
+	 * sleep on the graduated schedule of urcu/wait-ladder.h, as
+	 * wfcqueue's sync_next does: 10 us first, about doubling up to a
+	 * 16 ms cap.  The counter keeps climbing, so each sleep takes the
+	 * next rung.
 	 */
 	while ((next = uatomic_load(&node->next, CMM_CONSUME)) == NULL) {
 		if (!blocking)
 			return CDS_WFS_WOULDBLOCK;
-		if (++attempt >= CDS_WFS_ADAPT_ATTEMPTS) {
-			(void) poll(NULL, 0, CDS_WFS_WAIT);	/* Wait for 10ms */
-			attempt = 0;
-		} else {
+		if (attempt < CDS_WFS_ADAPT_ATTEMPTS + URCU_WAIT_LADDER_RUNG_CAP)
+			attempt++;
+		if (attempt >= CDS_WFS_ADAPT_ATTEMPTS)
+			(void) urcu_wait_ladder_sleep_us(urcu_wait_ladder_rung_us(
+					attempt - CDS_WFS_ADAPT_ATTEMPTS));
+		else
 			caa_cpu_relax();
-		}
 	}
 
 	return next;
