@@ -2392,7 +2392,8 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 	 * The check is gated on the SOURCE alone.  dst may be a LIVE
 	 * concurrent trie: that is the supported case.
 	 *
-	 * Both callers (cds_ft_graft, cds_ft_merge_at) reject src == dst.
+	 * The callers (cds_ft_graft, cds_ft_merge_at and the delegate case
+	 * of cds_ft_graft_swap) reject src == dst.
 	 * So past this check the source is always an exclusive, distinct
 	 * trie, and this function has no shared-source path.
 	 *
@@ -4513,22 +4514,29 @@ retry_swap:
 			 * cds_ft_graft is itself a build-invisible transaction
 			 * and empties the source.
 			 *
-			 * Pass the ORIGINAL application key.  cds_ft_graft
+			 * Pass the ORIGINAL application key.  The graft body
 			 * applies the key map itself.  On a non-identity
 			 * group, the already-remapped @key would be remapped
 			 * twice: wrong graft point, wrong splice position.
 			 *
-			 * Close the attempt first: it holds a read-side section.
-			 * cds_ft_graft's nested gate may wait for a peer gate's
-			 * grace period (a rekey's move gate), and that grace
-			 * period would wait for this section.  The delegate uses
-			 * no node this descent captured.
+			 * Call the graft body, not cds_ft_graft.  This op already
+			 * holds the gate cds_ft_graft would enter: the same kind,
+			 * on the same trie.  A second entry adds nothing, and it
+			 * can wait for a peer's grace period, such as a rekey's.
+			 * Here that wait would hold the writer lock.  A point
+			 * writer inside its read-side section can wait for that
+			 * lock, and the grace period waits for the point writer.
+			 *
+			 * Close the attempt first: it holds a read-side section,
+			 * and the body may wait for a grace period.  The body
+			 * uses no node this descent captured.  The arguments were
+			 * checked above as cds_ft_graft checks them.
 			 */
 			enum cds_ft_status s;
 
 			ft_txn_attempt_end(&optxn, gs_open);
 			gs_open = false;
-			s = cds_ft_graft(dst_ft, _key, _key_len, swap_ft);
+			s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft);
 			FT_TP(graft_swap_exit, (int) s);
 			return s;
 		}

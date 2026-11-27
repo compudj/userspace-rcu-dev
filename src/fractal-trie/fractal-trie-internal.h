@@ -5051,8 +5051,11 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		assert(!ft_op_in_lane());	/* see gp_wait */
 		/*
 		 * A bulk op enters its gate before any writer scope, so it
-		 * holds none of the scope read sections this GP would wait on.
+		 * holds none of the scope read sections this GP would wait on,
+		 * and no writer lock a point writer in its section could wait
+		 * for.
 		 */
+		assert(!ft_wlock_held);
 		assert(!ft_wscope_rcu_held);
 #ifdef FEATURE_FT_HOLD_TRACE
 		ft_seam_check("ft_bulk_gate_enter");
@@ -5107,7 +5110,16 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * every one is conservative and never wrong.  Waiting for the
 		 * wrong one would let us mutate against a peer that has not yet
 		 * observed our word.
+		 *
+		 * The owner's grace period can wait for a point writer which
+		 * waits for the writer lock.  So this wait, like the owner's,
+		 * must hold no writer lock and no scope read-side section.  A
+		 * bulk op that already holds the gate calls its inner body
+		 * directly, and does not enter the gate again (see the
+		 * delegate case of cds_ft_graft_swap).
 		 */
+		assert(!ft_wlock_held);
+		assert(!ft_wscope_rcu_held);
 		ft->group->flavor->thread_offline();
 		do {
 			pthread_cond_wait(&ft->move_gate_cond,
