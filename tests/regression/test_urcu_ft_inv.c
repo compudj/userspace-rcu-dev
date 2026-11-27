@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(151 + NR_TESTS_REKEY_DLM)	/* +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(152 + NR_TESTS_REKEY_DLM)	/* +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -30974,6 +30974,570 @@ static int inv_compact_one_shot_grace_period(void)
 	return ret;
 }
 
+/*
+ * A whole-trie walk beside FINE point writers: does it return every key
+ * which stays in the trie for the whole walk?
+ *
+ * cds_ft_recompute_stats walks every key.  It could run beside the point
+ * writers of a FINE trie only if such a walk never misses an untouched
+ * key.  The writers may still change the nodes around that key.  They
+ * split nodes, make prefix-key heads and collapse nodes.
+ *
+ * Stable keys are inserted once and never touched.  Each churn key starts
+ * with the first two bytes of a stable key.  So churn keys land in the
+ * same subtrees, and they make prefix-key heads over the shortest stable
+ * keys.  Stable keys have an even length and churn keys an odd one, so the
+ * two sets are disjoint.
+ *
+ * The walker checks every step:
+ *   - each stable key comes back exactly once;
+ *   - the keys come back in strictly increasing order;
+ *   - the key which the iterator reports is the node's own key.
+ * It alternates two kinds of walk.  One runs in a single read-side
+ * section.  This is the section which cds_ft_recompute_stats keeps when
+ * its caller holds one.  The other yields every WC_YIELD keys through
+ * cds_ft_iter_bind_key, as ft_walk_yield does.
+ *
+ * The "gate" arms add a thread which holds the move gate, as a rekey
+ * waiting for its turn does.  Point writers then serialize on the
+ * trie-wide writer lock, and a walk takes the two-pass path.  A
+ * cds_ft_recompute_stats walk runs in that state when a rekey waits behind
+ * it.
+ */
+#define WC_STABLE	8000
+#define WC_CHURN	(2 * WC_STABLE)
+#define WC_WRITERS	4
+#define WC_YIELD	1024
+#define WC_MS		2000
+#define WC_TAG_STABLE	0x5000000000ULL
+#define WC_TAG_CHURN	0xC000000000ULL
+
+struct wc_ctx {
+	struct cds_ft *ft;
+	const char *name;
+};
+
+struct wc_writer_arg {
+	struct wc_ctx *c;
+	unsigned int t;
+	unsigned long ins, rem;
+	int failed;
+};
+
+struct wc_compactor_arg {
+	struct wc_ctx *c;
+	unsigned long steps, passes, busy, oom;
+};
+
+struct wc_walker_arg {
+	struct wc_ctx *c;
+	unsigned long walks, yields, keys;
+};
+
+struct wc_gate_arg {
+	struct wc_ctx *c;
+	unsigned long holds;
+};
+
+extern void _cds_ft_debug_move_gate_enter(struct cds_ft *ft);
+extern void _cds_ft_debug_move_gate_exit(struct cds_ft *ft);
+
+static uint32_t wc_hash(uint32_t x)
+{
+	x ^= x >> 16;
+	x *= 0x7feb352dU;
+	x ^= x >> 15;
+	x *= 0x846ca68bU;
+	x ^= x >> 16;
+	return x;
+}
+
+/* The two leading bytes of stable key @i: a permutation of 0..65535. */
+static uint16_t wc_perm(unsigned int i)
+{
+	return (uint16_t) (i * 40503U);
+}
+
+static size_t wc_stable_key(unsigned int i, uint8_t *k)
+{
+	uint32_t h = wc_hash(i * 2 + 1);
+	size_t len = 2 + 2 * (h % 8), b;
+	uint16_t p = wc_perm(i);
+
+	k[0] = (uint8_t) (p >> 8);
+	k[1] = (uint8_t) p;
+	for (b = 2; b < len; b++)
+		k[b] = (uint8_t) wc_hash(h + b);
+	return len;
+}
+
+static size_t wc_churn_key(unsigned int j, uint8_t *k)
+{
+	uint8_t sk[16];
+	size_t slen = wc_stable_key(j % WC_STABLE, sk);
+	uint32_t h = wc_hash(j * 2 + 2);
+	size_t len = 3 + 2 * (h % 7), b;
+
+	k[0] = sk[0];
+	k[1] = sk[1];
+	k[2] = (uint8_t) ('a' + j / WC_STABLE);
+	for (b = 3; b < len; b++)
+		k[b] = b < slen ? sk[b] : (uint8_t) wc_hash(h + b);
+	return len;
+}
+
+/* Compare in memcmp order.  A proper prefix sorts first. */
+static int wc_key_cmp(const uint8_t *a, size_t al, const uint8_t *b, size_t bl)
+{
+	int r = memcmp(a, b, al < bl ? al : bl);
+
+	if (r)
+		return r;
+	return (al > bl) - (al < bl);
+}
+
+/* The stable keys' indexes, in key order: the walker checks each step. */
+static unsigned int wc_sorted[WC_STABLE];
+
+static int wc_sorted_cmp(const void *a, const void *b)
+{
+	uint8_t ka[16], kb[16];
+	size_t la = wc_stable_key(*(const unsigned int *) a, ka);
+	size_t lb = wc_stable_key(*(const unsigned int *) b, kb);
+
+	return wc_key_cmp(ka, la, kb, lb);
+}
+
+static const char *wc_hex(char *buf, const uint8_t *k, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len && i < 16; i++)
+		sprintf(buf + 2 * i, "%02x", k[i]);
+	buf[2 * i] = '\0';
+	return buf;
+}
+
+#ifdef FT_ENABLE_TRACING
+extern int ft_trace_frozen;
+/* Stop every emitter before the snapshot, so the window is not overwritten. */
+# define WC_FREEZE()	uatomic_store(&ft_trace_frozen, 1, CMM_RELAXED)
+#else
+# define WC_FREEZE()	do { } while (0)
+#endif
+
+static void *wc_writer(void *arg)
+{
+	struct wc_writer_arg *w = (struct wc_writer_arg *) arg;
+	struct cds_ft *ft = w->c->ft;
+	struct ft_test_node **present;
+	unsigned int seed = 0x9e37 + w->t, j;
+	struct cds_ft_iter *iter;
+
+	present = (struct ft_test_node **) calloc(WC_CHURN, sizeof(*present));
+	if (!present)
+		abort();
+	rcu_register_thread();
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load() && !w->failed) {
+		uint8_t k[16];
+		size_t len;
+
+		j = (unsigned int) rand_r(&seed) % (WC_CHURN / WC_WRITERS);
+		j = j * WC_WRITERS + w->t;	/* my slice */
+		len = wc_churn_key(j, k);
+		rcu_read_lock();
+		if (!present[j]) {
+			struct ft_test_node *n = node_alloc(WC_TAG_CHURN | j);
+
+			memcpy(n->okey, k, len);
+			n->value = len;
+			if (cds_ft_insert(ft, k, len, &n->node) ==
+					CDS_FT_STATUS_OK) {
+				present[j] = n;
+				w->ins++;
+			} else {
+				node_free(n);
+			}
+			rcu_read_unlock();
+		} else {
+			struct cds_ft_node *found;
+
+			cds_ft_iter_set_key(iter, k, len);
+			cds_ft_lookup(ft, iter);
+			found = cds_ft_iter_node(iter);
+			if (found != &present[j]->node) {
+				rcu_read_unlock();
+				report_violation(w->c->name,
+					"writer %u: churn key %u not found", w->t, j);
+				w->failed = 1;
+				break;
+			}
+			if (cds_ft_remove(ft, iter, found) == CDS_FT_STATUS_OK) {
+				rcu_read_unlock();
+				node_free_rcu(present[j]);
+				present[j] = NULL;
+				w->rem++;
+			} else {
+				rcu_read_unlock();
+			}
+		}
+		rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	/* The churn keys left in the trie are drained with the trie. */
+	free(present);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *wc_compactor(void *arg)
+{
+	struct wc_compactor_arg *a = (struct wc_compactor_arg *) arg;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		struct cds_ft_compact_state *st = cds_ft_compact_begin(a->c->ft);
+		enum cds_ft_compact_status s;
+
+		if (!st)
+			abort();
+		do {
+			s = cds_ft_compact_step(st, 4);
+			a->steps++;
+			if (s == CDS_FT_COMPACT_BUSY)
+				a->busy++;
+			else if (s == CDS_FT_COMPACT_OOM)
+				a->oom++;
+			rcu_quiescent_state();
+		} while (s != CDS_FT_COMPACT_DONE && !test_stop_load());
+		cds_ft_compact_end(st);
+		a->passes++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int wc_walk(struct wc_walker_arg *a, struct cds_ft_iter *iter,
+		uint8_t *seen, bool yield)
+{
+	struct cds_ft *ft = a->c->ft;
+	uint8_t prev[16], k[16];
+	size_t prev_len = 0, len;
+	unsigned long nr = 0;
+	unsigned int i, missing = 0, pos = 0;
+	int bad = 0;
+
+	memset(seen, 0, WC_STABLE);
+	rcu_read_lock();
+	for (cds_ft_lookup_first(ft, iter); cds_ft_iter_node(iter);
+			cds_ft_next(ft, iter)) {
+		struct ft_test_node *n = to_test_node(cds_ft_iter_node(iter));
+
+		if (cds_ft_iter_get_key(iter, k, sizeof(k), &len) !=
+				CDS_FT_STATUS_OK || len != n->value ||
+				memcmp(k, n->okey, len)) {
+			char h1[33], h2[33];
+
+			WC_FREEZE();
+			report_violation(a->c->name,
+				"walk %lu: iterator key %s (len %zu) is not the node's key %s (len %lu), node %p",
+				a->walks, wc_hex(h1, k, len), len,
+				wc_hex(h2, n->okey, n->value),
+				(unsigned long) n->value, (void *) n);
+			bad = 1;
+			break;
+		}
+		if (nr && wc_key_cmp(prev, prev_len, k, len) >= 0) {
+			report_violation(a->c->name,
+				"walk %lu: key %lu out of order (len %zu after len %zu)",
+				a->walks, nr, len, prev_len);
+			bad = 1;
+			break;
+		}
+		/* Every stable key below @k must have been returned already. */
+		while (pos < WC_STABLE) {
+			uint8_t sk[16];
+			size_t sl = wc_stable_key(wc_sorted[pos], sk);
+			int r = wc_key_cmp(sk, sl, k, len);
+			char h1[33], h2[33], h3[33];
+
+			if (r > 0)
+				break;
+			pos++;
+			if (r == 0)
+				break;
+			WC_FREEZE();
+			report_violation(a->c->name,
+				"walk %lu (%s): stepped from %s to %s over stable key %s (%u)",
+				a->walks, yield ? "yield" : "one section",
+				nr ? wc_hex(h1, prev, prev_len) : "-",
+				wc_hex(h2, k, len), wc_hex(h3, sk, sl),
+				wc_sorted[pos - 1]);
+			bad = 1;
+			break;
+		}
+		if (bad)
+			break;
+		memcpy(prev, k, len);
+		prev_len = len;
+		if ((n->key & ~0xffffffffULL) == WC_TAG_STABLE) {
+			i = (unsigned int) (n->key & 0xffffffffULL);
+			if (seen[i]++) {
+				report_violation(a->c->name,
+					"walk %lu: stable key %u seen twice", a->walks, i);
+				bad = 1;
+				break;
+			}
+		}
+		if (yield && !(++nr % WC_YIELD)) {
+			cds_ft_iter_bind_key(iter);
+			rcu_read_unlock();
+			rcu_quiescent_state();
+			rcu_read_lock();
+			a->yields++;
+		} else if (!yield) {
+			nr++;
+		}
+	}
+	rcu_read_unlock();
+	a->keys += nr;
+	if (bad)
+		return -1;
+	for (i = 0; i < WC_STABLE; i++) {
+		if (seen[i])
+			continue;
+		if (missing++ < 4) {
+			len = wc_stable_key(i, k);
+			report_violation(a->c->name,
+				"walk %lu (%s): stable key %u (len %zu, %02x%02x...) missed",
+				a->walks, yield ? "yield" : "one section", i, len,
+				k[0], k[1]);
+		}
+	}
+	return missing ? -1 : 0;
+}
+
+static void *wc_walker(void *arg)
+{
+	struct wc_walker_arg *a = (struct wc_walker_arg *) arg;
+	struct cds_ft_iter *iter;
+	uint8_t *seen = (uint8_t *) malloc(WC_STABLE);
+
+	if (!seen)
+		abort();
+	rcu_register_thread();
+	if (cds_ft_iter_create(a->c->ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		if (wc_walk(a, iter, seen, a->walks & 1))
+			break;
+		a->walks++;
+		rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	free(seen);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * Stand in for a rekey: hold the move gate (and the bulk lock) for about 1 ms
+ * in every 2.  While it is up, the point writers serialize on the trie-wide
+ * writer lock, and a walk takes the two-pass path.
+ */
+static void *wc_gate(void *arg)
+{
+	struct wc_gate_arg *a = (struct wc_gate_arg *) arg;
+	struct timespec t;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		_cds_ft_debug_move_gate_enter(a->c->ft);
+		a->holds++;
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		while (elapsed_ms(&t) < 1)
+			rcu_quiescent_state();
+		_cds_ft_debug_move_gate_exit(a->c->ft);
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		while (elapsed_ms(&t) < 1 && !test_stop_load())
+			rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int inv_walk_complete_one(const char *name,
+		struct cds_ft *(*create)(struct cds_ft_group **,
+			const enum cds_ft_writer_strategy *), bool gate)
+{
+	const enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	struct wc_writer_arg wa[WC_WRITERS];
+	struct wc_compactor_arg ca;
+	struct wc_walker_arg ra;
+	struct wc_gate_arg ga;
+	pthread_t wt[WC_WRITERS], ct, rt, gt;
+	struct cds_ft_group *group;
+	struct timespec t0;
+	struct wc_ctx c;
+	unsigned long ms = WC_MS, ins = 0, rem = 0;
+	unsigned long base_violations = atomic_load(&violation_count);
+	const char *env = getenv("FT_INV_WALK_COMPLETE_MS");
+	unsigned int i;
+	int ret = 0;
+
+	/*
+	 * Controls, from the environment:
+	 *   - FT_INV_WC_COMPACT=1 adds the compaction thread;
+	 *   - FT_INV_WC_NO_WRITERS=1 removes the point writers;
+	 *   - FT_INV_WC_NO_WALKER=1 removes the walker;
+	 *   - FT_INV_WC_ARM=<text> runs only the arms whose name contains it.
+	 *
+	 * The compactor is OFF by default.  cds_ft_compact_step still needs
+	 * the caller to exclude point writers (see ft_compact_relocate_at), so
+	 * running it beside them is out of contract.  It is kept for when
+	 * compaction supports FINE point writers.
+	 */
+	bool no_compact = getenv("FT_INV_WC_COMPACT") == NULL;
+	bool no_walker = getenv("FT_INV_WC_NO_WALKER") != NULL;
+	const char *arm = getenv("FT_INV_WC_ARM");
+	unsigned int nr_writers = getenv("FT_INV_WC_NO_WRITERS") ? 0 : WC_WRITERS;
+
+	if (arm && !strstr(name, arm))
+		return 0;
+	if (env)
+		ms = strtoul(env, NULL, 0);
+	c.ft = create(&group, &ws);
+	c.name = name;
+	for (i = 0; i < WC_STABLE; i++)
+		wc_sorted[i] = i;
+	qsort(wc_sorted, WC_STABLE, sizeof(wc_sorted[0]), wc_sorted_cmp);
+	for (i = 0; i < WC_STABLE; i++) {
+		struct ft_test_node *n = node_alloc(WC_TAG_STABLE | i);
+		uint8_t k[16];
+		size_t len = wc_stable_key(i, k);
+
+		memcpy(n->okey, k, len);
+		n->value = len;
+		if (cds_ft_insert(c.ft, k, len, &n->node) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	cds_ft_make_shared(c.ft);
+	memset(wa, 0, sizeof(wa));
+	memset(&ca, 0, sizeof(ca));
+	memset(&ra, 0, sizeof(ra));
+	memset(&ga, 0, sizeof(ga));
+	ca.c = &c;
+	ra.c = &c;
+	ga.c = &c;
+	test_go_set(0);
+	test_stop_set(0);
+	for (i = 0; i < nr_writers; i++) {
+		wa[i].c = &c;
+		wa[i].t = i;
+		if (pthread_create(&wt[i], NULL, wc_writer, &wa[i]))
+			abort();
+	}
+	if (!no_compact && pthread_create(&ct, NULL, wc_compactor, &ca))
+		abort();
+	if (!no_walker && pthread_create(&rt, NULL, wc_walker, &ra))
+		abort();
+	if (gate && pthread_create(&gt, NULL, wc_gate, &ga))
+		abort();
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	test_go_set(1);
+	while (elapsed_ms(&t0) < ms &&
+			atomic_load(&violation_count) == base_violations)
+		rcu_quiescent_state();
+	test_stop_set(1);
+	rcu_thread_offline();
+	for (i = 0; i < nr_writers; i++)
+		pthread_join(wt[i], NULL);
+	if (!no_compact)
+		pthread_join(ct, NULL);
+	if (!no_walker)
+		pthread_join(rt, NULL);
+	if (gate)
+		pthread_join(gt, NULL);
+	rcu_thread_online();
+	for (i = 0; i < WC_WRITERS; i++) {
+		ins += wa[i].ins;
+		rem += wa[i].rem;
+	}
+	if (atomic_load(&violation_count) != base_violations)
+		ret = -1;
+	if (cds_ft_verify(c.ft, stderr) != CDS_FT_STATUS_OK) {
+		report_violation(name, "cds_ft_verify failed after the run");
+		ret = -1;
+	}
+	/* A walk that ran no yield or met no writer proves nothing. */
+	if (!ret && ((!no_walker && (ra.walks < 2 || !ra.yields)) ||
+			(nr_writers && !ins) || (gate && !ga.holds) ||
+			(!no_compact && !ca.steps))) {
+		report_violation(name, "no coverage: walks %lu yields %lu ins %lu steps %lu",
+			ra.walks, ra.yields, ins, ca.steps);
+		ret = -1;
+	}
+	fprintf(stderr, "# %s: walks %lu (yields %lu, keys %lu), ins %lu rem %lu, "
+		"compact passes %lu steps %lu busy %lu oom %lu, gate holds %lu "
+		"-> %s\n",
+		name, ra.walks, ra.yields, ra.keys, ins, rem, ca.passes,
+		ca.steps, ca.busy, ca.oom, ga.holds, ret ? "RED" : "ok");
+#ifdef FT_DEBUG_INEQ_RESTART
+	{
+		/* Indexed by enum ft_ineq_restart_site (ft-inequality.h). */
+		extern unsigned long ft_ineq_restarts[3];
+
+		fprintf(stderr, "# %s: walk restarts from the root so far: "
+			"descent %lu, going up %lu, min/max %lu\n", name,
+			uatomic_load(&ft_ineq_restarts[0], CMM_RELAXED),
+			uatomic_load(&ft_ineq_restarts[1], CMM_RELAXED),
+			uatomic_load(&ft_ineq_restarts[2], CMM_RELAXED));
+	}
+#endif
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int inv_walk_complete_vs_writers(void)
+{
+	int ret = 0;
+
+	if (inv_walk_complete_one("inv_walk_complete_vs_writers[list,eager]",
+			create_varlen_ord_ft_ws, false))
+		ret = -1;
+	if (inv_walk_complete_one("inv_walk_complete_vs_writers[list,spec]",
+			create_varlen_ord_ft_ws_spec, false))
+		ret = -1;
+	if (inv_walk_complete_one("inv_walk_complete_vs_writers[nolist,eager]",
+			create_varlen_nolist_ft_ws, false))
+		ret = -1;
+	if (inv_walk_complete_one("inv_walk_complete_vs_writers[nolist,spec]",
+			create_varlen_nolist_ft_ws_spec, false))
+		ret = -1;
+	if (inv_walk_complete_one("inv_walk_complete_vs_writers[list,eager,gate]",
+			create_varlen_ord_ft_ws, true))
+		ret = -1;
+	if (inv_walk_complete_one("inv_walk_complete_vs_writers[nolist,eager,gate]",
+			create_varlen_nolist_ft_ws, true))
+		ret = -1;
+	if (inv_walk_complete_one("inv_walk_complete_vs_writers[nolist,spec,gate]",
+			create_varlen_nolist_ft_ws_spec, true))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -31235,6 +31799,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_detach_orphan_shape);
 	RUN_TEST(inv_compact_vs_rekey);
 	RUN_TEST(inv_compact_vs_graft);
+	RUN_TEST(inv_walk_complete_vs_writers);
 	RUN_TEST(inv_prefix_dup_promote_vs_extension);
 	RUN_TEST(inv_prefix_shape_zoo);
 	RUN_TEST(inv_owned_prefix_dense);
