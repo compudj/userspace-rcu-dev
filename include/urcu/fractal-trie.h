@@ -3032,9 +3032,17 @@ enum cds_ft_status cds_ft_group_attr_set_key_map(struct cds_ft_group_attr *attr,
  * Requirement: on 64-bit architectures, SPECULATIVE may use the
  * skip-compressed encoding, which stores data in unused high pointer
  * bits.  The external node pointers (struct cds_ft_node *) stored in
- * the trie must then not carry metadata in their upper bits.  Strip any
- * pointer authentication (AArch64 PAC) or memory tagging (MTE)
- * signature before passing the pointer to the insertion API.
+ * the trie must then not carry metadata in their upper bits.
+ *
+ * On Linux the library asks the kernel whether address tagging is on:
+ * the tagged address ABI (AArch64 MTE and top byte ignore, HWASan,
+ * RISC-V pointer masking) and x86 LAM.  If it is, the group does not
+ * use the skip-compressed encoding.  The check runs on the calling
+ * thread, in cds_ft_group_attr_create(), in this function, and in
+ * cds_ft_group_create() with a NULL attr.  It cannot see tagging turned on later, nor tags the
+ * kernel does not know about, such as AArch64 PAC signatures on data
+ * pointers.  Strip those before passing the pointer to the insertion
+ * API, or select EAGER.
  *
  * Returns CDS_FT_STATUS_OK on success,
  * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for an unknown @opt value.

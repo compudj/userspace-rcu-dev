@@ -145,6 +145,11 @@
 #include <endian.h>
 #include <stdbool.h>
 #include <sys/mman.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <urcu/fractal-trie.h>
 #include <urcu/compiler.h>
 #include <urcu/arch.h>

@@ -45,10 +45,12 @@ unsigned long cds_ft_count_entries(struct cds_ft *ft)
 
 /*
  * Validate that the pointer bits used by the skip-compressed encoding
- * are outside the process's virtual address range.  Return true when
- * the bit is available.
+ * are outside the process's virtual address range, and that the
+ * process does not use them as tag bits.  Return true when the bits
+ * are available.
  *
- * Try to mmap a page at the encoding boundary:
+ * First ask the kernel whether address tagging is on (see
+ * ft_addr_tagging_enabled).  Then try to mmap a page at the encoding boundary:
  *   - The mapping succeeds, or fails with EEXIST: the bit is within the
  *     VA range.  Skip-compressed cannot be used safely.
  *   - It fails with ENOMEM (address beyond TASK_SIZE): the bit is
@@ -58,12 +60,69 @@ unsigned long cds_ft_count_entries(struct cds_ft *ft)
  *     the bit as unavailable, to stay conservative.
  */
 #ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifndef PR_GET_TAGGED_ADDR_CTRL
+# define PR_GET_TAGGED_ADDR_CTRL	56
+#endif
+#ifndef PR_TAGGED_ADDR_ENABLE
+# define PR_TAGGED_ADDR_ENABLE		(1UL << 0)
+#endif
+#ifndef ARCH_GET_UNTAG_MASK
+# define ARCH_GET_UNTAG_MASK		0x4001
+#endif
+
+/*
+ * Return true when the process may hand us pointers with a tag in the
+ * bits the skip encoding uses.  A node pointer with such a tag would be
+ * read as a skip pointer.
+ *
+ * Linux reports two kinds of tagging:
+ *   - PR_GET_TAGGED_ADDR_CTRL: the tagged address ABI, on AArch64 (top
+ *     byte ignore, MTE) and RISC-V (pointer masking).  MTE and HWASan
+ *     turn it on at process start.
+ *   - ARCH_GET_UNTAG_MASK: x86 LAM.  The mask clears the tag bits.
+ * EINVAL means the kernel or the arch has no such option: no tagging.
+ * Any other failure (seccomp, ...) counts as tagging, to stay
+ * conservative.
+ *
+ * This sees only what the calling thread has enabled when the group
+ * attributes are set up.  A program which turns tagging on later, or
+ * makes tagged pointers without telling the kernel, is not seen.
+ */
+static
+bool ft_addr_tagging_enabled(void)
+{
+#ifdef __linux__
+	int ret;
+
+# if defined(URCU_ARCH_AMD64) && defined(SYS_arch_prctl)
+	{
+		unsigned long mask = ~0UL;
+
+		if (syscall(SYS_arch_prctl, ARCH_GET_UNTAG_MASK, &mask) == 0) {
+			if ((mask & FT_SKIP_LEN_MASK) != FT_SKIP_LEN_MASK)
+				return true;
+		} else if (errno != EINVAL) {
+			return true;
+		}
+	}
+# endif
+	ret = prctl(PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
+	if (ret < 0)
+		return errno != EINVAL;
+	if (ret & PR_TAGGED_ADDR_ENABLE)
+		return true;
+#endif
+	return false;
+}
+
 static
 bool ft_skip_compressed_validate(void)
 {
 	size_t page = urcu_get_page_len();
 	void *p, *ctrl;
 
+	if (ft_addr_tagging_enabled())
+		return false;
 	p = mmap((void *)(1UL << FT_SKIP_LEN_SHIFT), page, PROT_NONE,
 		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
 	if (p != MAP_FAILED) {
