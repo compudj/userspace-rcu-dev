@@ -4957,7 +4957,7 @@ bool ft_bulk_active(const struct cds_ft *ft)
  * nobody.  (MATHIEU, 2026-09-20: "in external sync mode and coarse trie, there
  * is no fine locking writers to contend with, so the bulk lock and fence is
  * useless.")  Every other reference to ft_bulk_active in the tree is inside
- * FT_ANC_LEDGER / FT_DEBUG_WIDEN_OWNER / FT_DEBUG_TXN_KIND instrumentation.
+ * FT_DEBUG_WIDEN_OWNER / FT_DEBUG_TXN_KIND instrumentation.
  *
  * ☠ AND THE FENCE IS THE EXPENSIVE HALF.  A FT_BULK_WRITER_ONLY op publishes
  * NO reader word.  Those ops are detach, graft, graft_swap and merge_at.  So

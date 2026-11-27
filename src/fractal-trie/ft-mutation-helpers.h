@@ -53,143 +53,6 @@ void (*cds_ft_dbg_interleave_hook)(int point);
 #define FT_IL_LEAF_HOIST_POST	2
 
 /*
- * THE ANCESTOR LEDGER -- DEBUG-ONLY SINCE THE WIDENING WENT.
- *
- * It was built to feed G5.5's per-op lock-set widening.  That widening is
- * gone: the FT-wide lock on the bulk refcount replaced it.  So the ledger has
- * NO shipping consumer, and the default build compiles it out entirely.
- *
- * ★ Keeping it would not be free.  The costs, all on the hot path:
- *  - FT_MAX_DEPTH entries, which is ~4 KB of TLS PER THREAD;
- *  - a shared-word load per DESCENT in ft_descent_init;
- *  - a branch per LEVEL in ft_descent_enter_node.
- * POINT-OP SPEED is the metric this whole transition is gated on.
- *
- * Either measurement build enables it:
- *  - -DFT_DEBUG_WIDEN_OWNER consumes it;
- *  - -DFT_DEBUG_ANC_LEDGER counts it.
- */
-#if defined(FT_DEBUG_WIDEN_OWNER) || defined(FT_DEBUG_ANC_LEDGER)
-# define FT_ANC_LEDGER	1
-#endif
-
-#ifdef FT_ANC_LEDGER
-/*
- * G5.5's ANCESTOR LEDGER: the descent path, root-first, for the widening.
- *
- * ☠ NOTHING ELSE IN THE TREE CAN ANSWER "every ancestor":
- *  - The descent retains only a six-deep window (nf up to pppppnf).
- *  - The metadata->parent up-walk is refuted.  The parent goes transiently
- *    NULL while a detach or graft re-homes a node.  A NULL parent reads as
- *    ROOT, so the walk truncates SILENTLY.
- * A widening built on any of those would exclude nothing and say nothing.
- *
- * ★ PER-THREAD, NOT IN struct ft_descent.  That struct is a per-op STACK
- * object on every point op.  FT_MAX_DEPTH entries is ~4 KB, and it would land
- * on the hot path whether or not a bulk op is live.  Here it is one TLS block
- * per thread.  The steady-state cost is ONE PREDICTABLE BRANCH per level
- * (@anc_rec false).
- */
-struct ft_anc_ledger {
-	/*
-	 * WHICH DESCENT FILLED THIS, and of WHICH TRIE.  ☠ Without them the
-	 * consumer cannot check that the ledger is its own.
-	 *
-	 * @anc_rec is sampled ONCE, at ft_descent_init.  The acquire samples
-	 * the gate LIVE.  So a bulk op can become live MID-DESCENT.  The
-	 * acquire then reads "widen now" over a ledger that some EARLIER
-	 * descent on this thread left behind.  That descent may belong to
-	 * another op.  It may also belong to another trie: the mixed arms run
-	 * two tries.  Every ancestor the widening then locked would be the
-	 * wrong one, and every lock would succeed.  That is an exclusion gap
-	 * that reports nothing.
-	 *
-	 * @gen is per-thread and monotone.  When it equals the descent's
-	 * copy, no later descent has run on this thread since.  @ft adds that
-	 * the path was this trie's.  A descent COPY (ft_detach_node's @wd)
-	 * carries the generation it was copied from.  This keeps a copy legal
-	 * until a fresh ft_descent_init supersedes it.
-	 */
-	unsigned long gen;
-	const struct cds_ft *ft;
-	unsigned int nr;
-	bool overflow;		/* deeper than FT_MAX_DEPTH: refuse, never truncate */
-	struct {
-		struct cds_ft_inode_flag *nf;
-		unsigned int depth;
-	} e[FT_MAX_DEPTH];
-};
-
-extern __thread struct ft_anc_ledger ft_anc_ledger;
-
-#ifdef FT_DEBUG_ANC_LEDGER
-/*
- * ☠ A LEDGER NOTHING CONSUMES YET CANNOT BE BELIEVED ON A ZERO.  Nothing reads
- * the ledger until the widening lands.  So "it works" cannot be checked without
- * a REACH counter.  @ft_anc_rec_descents separates NEVER RAN from RAN AND FOUND
- * NOTHING.  A silent zero hides that difference.
- *
- * The order check is the correctness half.  The widening needs the path
- * ROOT-FIRST with strictly increasing depth.  A ledger that recorded a partial
- * or reordered path would exclude the wrong nodes.
- */
-extern unsigned long ft_anc_rec_descents, ft_anc_rec_entries;
-extern unsigned long ft_anc_rec_overflow, ft_anc_rec_disorder;
-/*
- * ☠ PUSHES MADE BY A **COPIED** DESCENT.  The generation stamp answers "which
- * descent filled this".  It does NOT answer "did a COPY of that descent keep
- * APPENDING to it".  The sequence:
- *  - ft_detach_node copies the caller's descent.
- *  - The orphan walk extends the copy through ft_walk_extend ->
- *    ft_descent_enter_node.
- *  - The push happens BEFORE the per-node early return.
- * So the orphan branch lands in the ledger under the ORIGINAL generation, and
- * ft_anc_ledger_valid still vouches for it.  Non-zero here means that the
- * ledger a widening would read describes two things: the key path AND a
- * subtree this op is tombstoning.
- */
-extern unsigned long ft_anc_rec_copy_push;
-#endif
-
-/* Returns the generation the calling descent must remember. */
-static inline
-unsigned long ft_anc_ledger_reset(const struct cds_ft *ft)
-{
-	ft_anc_ledger.nr = 0;
-	ft_anc_ledger.overflow = false;
-	ft_anc_ledger.ft = ft;
-#ifdef FT_DEBUG_ANC_LEDGER
-	uatomic_inc(&ft_anc_rec_descents);
-#endif
-	return ++ft_anc_ledger.gen;
-}
-
-static inline
-void ft_anc_ledger_push(struct cds_ft_inode_flag *nf, unsigned int depth)
-{
-	struct ft_anc_ledger *l = &ft_anc_ledger;
-
-	if (caa_unlikely(l->nr >= FT_MAX_DEPTH)) {
-		l->overflow = true;	/* the acquire refuses; see G5.10 */
-#ifdef FT_DEBUG_ANC_LEDGER
-		uatomic_inc(&ft_anc_rec_overflow);
-#endif
-		return;
-	}
-#ifdef FT_DEBUG_ANC_LEDGER
-	/* ROOT FIRST, strictly deepening: what the widening will walk. */
-	if (l->nr && depth <= l->e[l->nr - 1].depth)
-		uatomic_inc(&ft_anc_rec_disorder);
-	uatomic_inc(&ft_anc_rec_entries);
-#endif
-	l->e[l->nr].nf = nf;
-	l->e[l->nr].depth = depth;
-	l->nr++;
-}
-
-#endif /* FT_ANC_LEDGER */
-
-/*
  * Descent cursor.  It tracks the current, parent and grandparent
  * positions during a key-guided traversal of the trie.
  *
@@ -213,32 +76,6 @@ struct ft_descent {
 	 * path.  That is the silent truncation the parent_word walk was
 	 * refuted for.
 	 */
-#ifdef FT_ANC_LEDGER
-	bool anc_rec;
-	/*
-	 * THE READ CREDENTIAL.  It is deliberately NOT @anc_rec.
-	 *
-	 * ☠ THE TWO ROLES ARE DIFFERENT.  CONFLATING THEM CORRUPTS THE LEDGER.
-	 *  - @anc_rec says "this descent may WRITE".
-	 *  - @anc_gen says "the ledger is still the one this descent's path
-	 *    produced, so it may be READ".
-	 * A descent COPY must keep the second and LOSE THE FIRST.  The copies
-	 * are ft_detach_node's @wd and the orphan walk's @wwd taken from it.
-	 * The walk extends the copy through ft_walk_extend ->
-	 * ft_descent_enter_node, and the push sits before the per-node early
-	 * return.  A copy that kept @anc_rec would APPEND THE ORPHANED SUBTREE
-	 * to the key path under the ORIGINAL generation.  The stamp would
-	 * still vouch for it.
-	 *
-	 * Measured: supplying a descent to the per-node remove path turned
-	 * that from dormant into 13 copied pushes and 13 disorder events in
-	 * one two-second arm.
-	 *
-	 * Zero means "no ledger of mine".  A non-recording descent init leaves
-	 * zero, so the predicate fails closed.
-	 */
-	unsigned long anc_gen;
-#endif
 	struct cds_ft_inode_flag *nf;		/* Current node-flag value. */
 	struct cds_ft_inode_flag **nfp;		/* Slot that holds @nf. */
 	struct cds_ft_inode_flag *pnf;		/* Parent node-flag value. */
@@ -386,24 +223,6 @@ struct ft_parent_hint {
 	 */
 	bool parent_guard;
 };
-
-/*
- * The descent entered @nf, spanning key bytes [@start, @start + @len).  Only the
- * debug ancestor ledger records anything: per-node locking anchors every member
- * on itself, so a descent builds no lock table.
- */
-static inline
-void ft_descent_enter_node(struct ft_descent *d, struct cds_ft_inode_flag *nf,
-		unsigned int start, unsigned int len)
-{
-	(void) len;
-#ifdef FT_ANC_LEDGER
-	if (caa_unlikely(d->anc_rec))
-		ft_anc_ledger_push(nf, start);
-#else
-	(void) d; (void) nf; (void) start;
-#endif
-}
 
 /*
  * Check the descent window's shape at the points an acquire site reads it.
@@ -652,12 +471,6 @@ void ft_descent_init(struct ft_descent *d, struct cds_ft *ft)
 	d->pppdepth = 0;
 	d->ppppdepth = 0;
 	d->pppppdepth = 0;
-#ifdef FT_ANC_LEDGER
-	d->anc_rec = caa_unlikely(ft_bulk_active(ft));
-	d->anc_gen = 0;
-	if (caa_unlikely(d->anc_rec))
-		d->anc_gen = ft_anc_ledger_reset(ft);
-#endif
 	/*
 	 * A peer may have parked a transient type-7 flip proxy on the ROOT
 	 * slot (Phase 4.3: a root recompact's forward edge mid-commit).
@@ -741,7 +554,6 @@ void ft_descent_traverse_compressed(struct cds_ft *ft, struct ft_descent *d,
 	if (caa_unlikely(rewind != 0))
 		d->skip_conflict = true;
 	/* @cn spans [d->depth, d->depth + cn->len) -- one lock, many levels. */
-	ft_descent_enter_node(d, d->pnf, d->depth, cn->len);
 	d->depth += cn->len;
 	ft_descent_anchor_validate(d);
 	*iter_key += cn->len;
@@ -790,7 +602,6 @@ struct cds_ft_inode_flag *ft_descent_step(struct cds_ft *ft, struct ft_descent *
 	if (caa_unlikely(rewind != 0))
 		d->skip_conflict = true;
 	/* The node just traversed spans one key byte, [d->depth, d->depth + 1). */
-	ft_descent_enter_node(d, d->pnf, d->depth, 1);
 	d->depth++;
 	ft_descent_anchor_validate(d);
 	return d->nf;
@@ -7994,7 +7805,6 @@ struct ft_held_set {
  * A NULL context means "no descent ran and nothing is held".
  */
 struct ft_lock_ctx {
-	const struct ft_descent *d;
 	struct ft_held_set held;
 	/*
 	 * The op's PERSISTENT engine handle, when it has one.  A lock-set
@@ -8138,11 +7948,6 @@ bool ft_lock_ctx_covers(const struct ft_lock_ctx *ctx,
 	return ctx && ft_held_set_covers(&ctx->held, meta);
 }
 
-static inline
-const struct ft_descent *ft_lock_ctx_descent(const struct ft_lock_ctx *ctx)
-{
-	return ctx ? ctx->d : NULL;
-}
 
 /*
  * The op holds @meta: @snap receives the acquire's clean word (see
@@ -8312,10 +8117,9 @@ int ft_member_node_snap(const struct ft_lock_ctx *ctx,
  * an argument stops a new site from re-opening that hole silently.
  */
 static inline
-void ft_lock_ctx_init(struct ft_lock_ctx *ctx, const struct ft_descent *d,
+void ft_lock_ctx_init(struct ft_lock_ctx *ctx,
 		struct ft_flip_txn *txn, struct ft_op *op)
 {
-	ctx->d = d;
 	ctx->held.txn = txn;
 	ctx->held.extra = NULL;
 	ctx->held.nr_extra = 0;
@@ -12469,46 +12273,6 @@ bool ft_dlm_covering_release_recorded(const struct ft_lock_ctx *ctx,
 	return false;
 }
 
-#ifdef FT_ANC_LEDGER
-/*
- * MAY A CONSUMER READ THE LEDGER FOR THIS ACQUIRE?
- *
- * ☠ THE LEDGER IS PER-THREAD AND LAST-WRITER-WINS.  So "a bulk op is live"
- * does NOT imply "the ledger describes the path I am acquiring on".  @anc_rec
- * is sampled ONCE, at ft_descent_init.  The acquire samples the gate LIVE.
- * And an op runs more than one descent (ft_detach_node's orphan walk,
- * ft_anchor_descend).  There are three distinct ways to be wrong.  Without
- * this predicate, each of them reads as "widen now":
- *
- *   NO DESCENT      the site has no ft_descent at all -- nothing filled it;
- *   NOT RECORDING   the descent ran BEFORE the gate opened, so it recorded
- *                   nothing and the entries belong to an earlier op;
- *   SUPERSEDED      a later ft_descent_init on this thread refilled it, or it
- *                   was filled for ANOTHER TRIE (the mixed arms run two).
- *
- * ☠ AND A FOURTH THIS PREDICATE CANNOT SEE -- RECORDED THE WRONG BRANCH.  The
- * stamp has no PATH term.  A descent can walk the key's forward branch while
- * the op mutates a holder that its stale back-edge names.  Such a descent
- * still passes here.  That one is closed at the PRODUCER instead: the site
- * hands its descent to the lock context only when the walk demonstrably
- * PASSED the holder.
- *
- * Each leaves a ledger that is populated and self-consistent, but describes
- * the WRONG PATH.  A widening built on it locks the wrong ancestors, and
- * every one of those takes succeeds.  That is an exclusion gap with no
- * symptom.  This is why the check is a predicate the consumer must call, and
- * not a comment.  Overflow is folded in for the same reason.  The predicate
- * REFUSES on overflow and does not truncate: a truncated path excludes
- * nothing above the cut.
- */
-static inline
-bool ft_anc_ledger_valid(const struct cds_ft *ft, const struct ft_descent *d)
-{
-	return d && d->anc_gen && !ft_anc_ledger.overflow &&
-		ft_anc_ledger.ft == ft && ft_anc_ledger.gen == d->anc_gen;
-}
-#endif /* FT_ANC_LEDGER */
-
 #ifdef FT_DEBUG_WIDEN_OWNER
 /*
  * THE BULK-WINDOW ACQUIRE PROBE.  It is named for the widening it was built
@@ -12521,18 +12285,11 @@ bool ft_anc_ledger_valid(const struct cds_ft *ft, const struct ft_descent *d)
  *      `live` vs `acq_total`, plus the per-site table.  That is the population
  *      the FT-wide lock now serializes, so it is the population its cost is
  *      paid on.
- *   Q2 IS THE ANCESTOR LEDGER THIS ACQUIRE'S?  `ft_anc_ledger_valid`'s verdict,
- *      broken out by the way it fails.  ☠ The ledger has NO shipping consumer
- *      since the widening went; this is what still exercises it.
- *   Q3 HOW SHALLOW DOES A BULK OP LOCK, and can it DATE its own members?
- *      The `ft_bl_*` counters -- root-reach by identity, and the ledger /
- *      descent-window / up-walk dating comparison.
+ *   Q2 HOW SHALLOW DOES A BULK OP LOCK?  The `ft_bl_*` counters: how often
+ *      its lock set reaches the root, asked by identity.
  *
  * ☠☠ WHAT IT CANNOT ANSWER, so that no one reads it as if it could:
  *   * ANY "how wide would the widening be" question.  There is no widening.
- *     `ledger nr max` is the arm's KEY DEPTH and nothing else.  It is never
- *     a lock-set size, and it must never size a bound.  That bound is
- *     structural (FT_DLM_ACQUIRE_MAX_SET) and stays that way.
  *   * WHETHER A SITE IS THE ONLY ONE.  Reachability is a code fact.  A site
  *     absent from the table below was not exercised by the arm.  That is a
  *     statement about the arm.
@@ -12548,7 +12305,6 @@ struct ft_wo_site {
 	const char *fn;
 	int line;
 	unsigned long live, txn_top, txn_chain, txn_none;
-	unsigned long led_ok, led_bad;
 	unsigned long fine;	/* the trie this site was seen on */
 };
 extern struct ft_wo_site ft_wo_site_tbl[FT_WO_SITES];
@@ -12556,9 +12312,6 @@ extern unsigned long ft_wo_site_overflow;
 extern unsigned long ft_wo_acq_total, ft_wo_gate_enters;
 extern unsigned long ft_wo_live, ft_wo_self_bulk;
 extern unsigned long ft_wo_txn_top, ft_wo_txn_chain, ft_wo_txn_none;
-extern unsigned long ft_wo_led_ok, ft_wo_led_nodescent, ft_wo_led_norec;
-extern unsigned long ft_wo_led_superseded, ft_wo_led_overflow;
-extern unsigned long ft_wo_led_nr_max;
 /*
  * ☠ CAN A BULK OP BOUND HOW SHALLOW IT LOCKS?  The gate's level is FIXED AT
  * ENTRY.  Lowering it later owns a grace period, and the seam rule forbids a
@@ -12570,22 +12323,6 @@ extern unsigned long ft_wo_led_nr_max;
  * is the level-0 case, which a per-op level cannot improve on.
  */
 extern unsigned long ft_bl_acq, ft_bl_root, ft_bl_members;
-/*
- * ☠ TWO EQUAL MARGINALS ARE NOT A JOINT.  "every acquire that can widen lacks
- * an owner" is a claim about the PAIR.  Separate led_ok / txn_none counters
- * cannot make it.  They would read the same for a population where the two
- * properties were independent and merely equinumerous.  So count the 2x2.
- * Index: (led_ok ? 2 : 0) | (has_txn ? 1 : 0).
- */
-extern unsigned long ft_wo_joint[4];
-/*
- * ☠ AND THE NO-DESCENT CLASS NEEDS ATTRIBUTION, not a hypothesis.  The choke
- * point sees a NULL @ctx->d and cannot say which caller built it.  Two remove
- * sites skip the anchor descent at PER_NODE (ft-remove.h, the lock_spacing
- * gates).  These count those two sites while a bulk op is live.  If they do
- * not add up to the no-descent total, the cause is somewhere else.
- */
-extern unsigned long ft_wo_nod_remove_locked, ft_wo_nod_chain_head;
 
 /*
  * ☠ A LOST UPDATE ON A MAXIMUM UNDERSTATES IT.  That is the one direction
@@ -12648,9 +12385,7 @@ static inline
 void ft_wo_observe(const char *fn, int line, const struct cds_ft *ft,
 		const struct ft_lock_ctx *ctx)
 {
-	const struct ft_descent *d = ft_lock_ctx_descent(ctx);
 	struct ft_wo_site *site;
-	bool led_ok;
 
 	/*
 	 * THE CONTROL DENOMINATOR.  It is bumped for every acquire, whatever
@@ -12665,30 +12400,9 @@ void ft_wo_observe(const char *fn, int line, const struct cds_ft *ft,
 		return;
 	}
 	uatomic_inc(&ft_wo_live);
-	led_ok = ft_anc_ledger_valid(ft, d);
-	if (led_ok) {
-		uatomic_inc(&ft_wo_led_ok);
-		/* ☠ KEY DEPTH, NOT LOCK-SET SIZE -- see the header. */
-		ft_wo_max(&ft_wo_led_nr_max, ft_anc_ledger.nr);
-	} else if (!d) {
-		uatomic_inc(&ft_wo_led_nodescent);
-	} else if (!d->anc_gen) {
-		uatomic_inc(&ft_wo_led_norec);	/* descended before the gate */
-	} else if (ft_anc_ledger.overflow) {
-		uatomic_inc(&ft_wo_led_overflow);
-	} else {
-		uatomic_inc(&ft_wo_led_superseded);
-	}
-	{
-		bool has_txn = (ctx && ctx->held.txn) ||
-				ft_wo_chain_has_txn(ctx);
-
-		uatomic_inc(&ft_wo_joint[(led_ok ? 2 : 0) | (has_txn ? 1 : 0)]);
-	}
 	site = ft_wo_site_of(fn, line);
 	if (site) {
 		uatomic_inc(&site->live);
-		uatomic_inc(led_ok ? &site->led_ok : &site->led_bad);
 		uatomic_store(&site->fine, ft->lock_fine, CMM_RELAXED);
 	}
 	if (ctx && ctx->held.txn) {
@@ -14857,7 +14571,7 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		 */
 		struct ft_lock_ctx fctx;
 
-		ft_lock_ctx_init(&fctx, NULL, NULL, op);
+		ft_lock_ctx_init(&fctx, NULL, op);
 		if (ft_acquire_member(dst_ft, &fctx, root, rmeta, &held))
 			return -EAGAIN;
 		snap = held.lock_snap;
@@ -15971,7 +15685,6 @@ int ft_flip_txn_lock_root(struct ft_flip_txn *t,
 	{
 		/* Carry the op and the outer frames, as the parent lane does. */
 		struct ft_lock_ctx lctx = {
-			.d = ft_lock_ctx_descent(ctx),
 			.op = ctx ? ctx->op : NULL,
 			.held = { .txn = t,
 				.extra = ctx ? ctx->held.extra : NULL,
@@ -17071,7 +16784,6 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 		 * marks the op keeps outside a txn.
 		 */
 		struct ft_lock_ctx lctx = {
-			.d = ft_lock_ctx_descent(ctx),
 			/*
 			 * Carry the op.  Omitting it here zero-initialises
 			 * it.  A @ctx that arrived enrolled in the
@@ -22029,37 +21741,6 @@ struct ft_glue {
 	 */
 	struct cds_ft_inode_flag *publish_parent;
 	/*
-	 * Anchor source for this op's acquires.  @publish_parent and the split
-	 * CN are lock-set members.  A coarse spacing sends their acquires to
-	 * an ancestor selected by BYTE-DEPTH.
-	 *
-	 * The builder that owns the descent sets it.  It is NULL where no
-	 * descent ran.  That is legal only under per-node granularity
-	 * (doc/design/ft-dlm-lock-coarseness.md §2).
-	 */
-	const struct ft_descent *lock_d;
-	/*
-	 * Anchor source for the op's SRC-ORIGIN members.  Here "src" is a
-	 * SECOND key path the op reads.  The rekey fold moves a subtree from
-	 * one prefix to another.  So its lock set spans the src path and the
-	 * dst path.  @lock_d is one descent on one path: it can date only half
-	 * of that set.
-	 *
-	 * A node under a move has an OLD path and a NEW one.  Its anchor is a
-	 * function of the path it is on NOW.  That is the only path a
-	 * concurrent peer can compute, since a peer reaches the node by
-	 * descending to it.  The move is a single commit, so no instant exists
-	 * at which the two disagree (doc/design/ft-dlm-lock-coarseness.md §3).
-	 * Anchoring a src-origin member from @lock_d would name a node on the
-	 * DST path and exclude nobody.
-	 *
-	 * The selector is @deferred[].dst_origin, which already separates the
-	 * two sides for the apply order.  @lock_d_src is NULL for every op
-	 * whose members all lie on @lock_d's path (graft, merge, insert).  The
-	 * selector is then inert.
-	 */
-	const struct ft_descent *lock_d_src;
-	/*
 	 * The op's OTHER glue, when it commits two together: the rekey fold's
 	 * dst glue and the src glue it fuses into one txn.
 	 *
@@ -22691,29 +22372,14 @@ struct ft_glue {
 static inline
 void ft_glue_lock_ctx(const struct ft_glue *g, struct ft_lock_ctx *ctx)
 {
-	ft_lock_ctx_init(ctx, g->lock_d, g->txn, g->op);
+	ft_lock_ctx_init(ctx, g->txn, g->op);
 	/*
 	 * The glue's OWN marks are part of the op's held set.  Its build fences
-	 * the compressed node it splits.  Under a coarse spacing the publish
-	 * parent, acquired later, anchors onto that very word.
+	 * the compressed node it splits, and the publish parent, acquired
+	 * later, can be that very node.
 	 */
 	ctx->held.glue = g;
 }
-
-/*
- * Build the same context for a member whose CURRENT path is the op's src, not
- * its dst (@lock_d_src, above).  @dst_origin is the deferred edge's own flag.
- * An op with no second path answers identically for both values.
- */
-static inline
-void ft_glue_lock_ctx_origin(const struct ft_glue *g, struct ft_lock_ctx *ctx,
-		bool dst_origin)
-{
-	ft_glue_lock_ctx(g, ctx);
-	if (!dst_origin && g->lock_d_src)
-		ctx->d = g->lock_d_src;
-}
-
 
 /*
  * ft_glue helpers.  The struct and the rationale are defined just above.
@@ -22750,8 +22416,6 @@ void ft_glue_init(struct ft_glue *g)
 	 */
 	g->deferred_count_base = NULL;
 	g->deferred_count_delta = 0;
-	g->lock_d = NULL;
-	g->lock_d_src = NULL;
 	g->peer = NULL;
 	g->publish_slot = NULL;
 	g->top = NULL;
@@ -24937,31 +24601,16 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 			 * child's park safe, and coarsening is exactly what
 			 * splits the two.
 			 */
-			ft_glue_lock_ctx_origin(g, &gctx,
-				g->deferred[i].dst_origin);
+			ft_glue_lock_ctx(g, &gctx);
 			g->deferred[i].held_lock = ft_lock_ctx_holds(&gctx, cm,
 				&cm_snap, &cm_rat);
 			continue;
 		}
 		/*
-		 * §7.2 fan-out: every child of one node shares a byte-depth.
-		 * So a coarse spacing does one of two things:
-		 *  - it collapses them all onto one anchor.  Frequently this
-		 *    op already holds that anchor, making the collapse
-		 *    256 -> 0;
-		 *  - it gives each its own anchor, and none can collide.
-		 * The dedupe below is what decides it either way.  A child
-		 * the descent cannot date has no anchor here: re-plan.
-		 *
-		 * A re-parent target sits on the path it is being moved OFF.
-		 * So the descent that dates it is the one that WALKED that
-		 * path: @dst_origin picks it (@lock_d_src).  The target also
-		 * sits BELOW that descent's cursor: it is a child of the node
-		 * the build took it from.  The window cannot name that
-		 * position.  So the one-hop derivation from its live parent
-		 * is what answers.
+		 * Per-node locking takes each re-parented child's own word.
+		 * The dedupe below skips a child this op already holds.
 		 */
-		ft_glue_lock_ctx_origin(g, &gctx, g->deferred[i].dst_origin);
+		ft_glue_lock_ctx(g, &gctx);
 		anchor = cm;
 		if (ft_glue_op_holds(g, anchor)) {
 			/*
@@ -25081,12 +24730,8 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		 * exactly as the publish parent's held fence is handed over.
 		 * The registry then releases it on either outcome.
 		 *
-		 * Bounded by TWO, well inside FT_FLIP_TXN_MAX_LOCKS:
-		 *  - a dated child is the CURSOR's own child (nothing else
-		 *    dates here);
-		 *  - all children of one node share a byte-depth and
-		 *    therefore ONE anchor (§7.2);
-		 *  - an op has at most two cursors: @lock_d and @lock_d_src.
+		 * Per-node locking never takes this branch: a member's lock
+		 * is its own word (@h.lock == @cm above).
 		 */
 		ft_flip_txn_lock_register(g->txn, h.lock, h.lock_snap);
 		ft_flip_txn_record_release_lock(g->txn, h.lock, h.lock_snap);

@@ -367,15 +367,6 @@ __thread unsigned long ft_bulk_self_depth;
 /* Escalation lane depth for THIS thread: see ft_op_in_lane. */
 __thread unsigned int ft_op_lane_depth;
 
-/*
- * G5.5's ancestor ledger (ft-mutation-helpers.h): the descent path for a point
- * op that must widen.  One block per thread; only touched while a bulk op is
- * live.
- */
-#ifdef FT_ANC_LEDGER
-__thread struct ft_anc_ledger ft_anc_ledger;
-#endif
-
 #ifdef FT_DEBUG_FORCE_ACQ_HEAP
 unsigned long ft_acq_heap_taken;
 
@@ -388,40 +379,13 @@ static void ft_acq_heap_dump(void)
 }
 #endif
 
-#ifdef FT_DEBUG_ANC_LEDGER
-unsigned long ft_anc_rec_descents, ft_anc_rec_entries;
-unsigned long ft_anc_rec_overflow, ft_anc_rec_disorder;
-unsigned long ft_anc_rec_copy_push;
-
-__attribute__((destructor))
-static void ft_anc_rec_dump(void)
-{
-	if (!ft_anc_rec_descents) {
-		fprintf(stderr, "FT ANCLEDGER: NEVER RECORDED -- no descent ran "
-			"while a bulk op was live.  A CONFIGURATION MISS, not "
-			"a measurement: run an arm with concurrent bulk and "
-			"point ops.\n");
-		return;
-	}
-	fprintf(stderr, "FT ANCLEDGER: recording descents=%lu entries=%lu "
-		"overflow=%lu disorder=%lu copy_push=%lu\n", ft_anc_rec_descents,
-		ft_anc_rec_entries, ft_anc_rec_overflow, ft_anc_rec_disorder,
-		ft_anc_rec_copy_push);
-}
-#endif
-
 #ifdef FT_DEBUG_WIDEN_OWNER
 struct ft_wo_site ft_wo_site_tbl[FT_WO_SITES];
 unsigned long ft_wo_site_overflow;
 unsigned long ft_wo_acq_total, ft_wo_gate_enters;
 unsigned long ft_wo_live, ft_wo_self_bulk;
 unsigned long ft_wo_txn_top, ft_wo_txn_chain, ft_wo_txn_none;
-unsigned long ft_wo_led_ok, ft_wo_led_nodescent, ft_wo_led_norec;
-unsigned long ft_wo_led_superseded, ft_wo_led_overflow;
-unsigned long ft_wo_led_nr_max;
-unsigned long ft_wo_joint[4];
 unsigned long ft_bl_acq, ft_bl_root, ft_bl_members;
-unsigned long ft_wo_nod_remove_locked, ft_wo_nod_chain_head;
 
 __attribute__((destructor))
 static void ft_wo_dump(void)
@@ -467,30 +431,10 @@ static void ft_wo_dump(void)
 		"  release owner (LOWER BOUND -- a site's txn need not be in "
 		"any ctx frame):\n"
 		"                  txn_top=%lu txn_chain=%lu txn_none=%lu\n"
-		"  ledger verdict: ok=%lu | no_descent=%lu not_recording=%lu "
-		"superseded=%lu overflow=%lu\n"
-		"  ledger nr max=%lu  <-- KEY DEPTH, *not* a lock-set size "
-		"(every gate entry passes level 0)\n"
 		"  site table:     overflow=%lu\n",
 		ft_wo_acq_total, ft_wo_gate_enters, ft_wo_live, ft_wo_self_bulk,
 		ft_wo_txn_top, ft_wo_txn_chain, ft_wo_txn_none,
-		ft_wo_led_ok, ft_wo_led_nodescent, ft_wo_led_norec,
-		ft_wo_led_superseded, ft_wo_led_overflow,
-		ft_wo_led_nr_max, ft_wo_site_overflow);
-	/*
-	 * THE JOINT, because two equal marginals do not make one.  Separate
-	 * led_ok / txn_none totals cannot show that "every acquire that can
-	 * widen lacks an owner".  An INDEPENDENT population that merely
-	 * happened to be equinumerous would give the same totals.
-	 */
-	fprintf(stderr,
-		"  joint led_ok x txn:  ok+txn=%lu ok+none=%lu bad+txn=%lu "
-		"bad+none=%lu\n"
-		"  no-descent blamed on: remove_locked=%lu chain_head=%lu "
-		"(of %lu)\n",
-		ft_wo_joint[3], ft_wo_joint[2], ft_wo_joint[1], ft_wo_joint[0],
-		ft_wo_nod_remove_locked, ft_wo_nod_chain_head,
-		ft_wo_led_nodescent);
+		ft_wo_site_overflow);
 	fprintf(stderr,
 		"  BULK-OP ACQUIRES: %lu (%lu members) | reaching the ROOT: "
 		"%lu%s\n",
@@ -501,9 +445,8 @@ static void ft_wo_dump(void)
 
 		if (!s->fn || !s->live)
 			continue;
-		fprintf(stderr, "  SITE %-34s:%-5d live=%-10lu led_ok=%-10lu "
-			"fine=%lu\n",
-			s->fn, s->line, s->live, s->led_ok, s->fine);
+		fprintf(stderr, "  SITE %-34s:%-5d live=%-10lu fine=%lu\n",
+			s->fn, s->line, s->live, s->fine);
 	}
 }
 #endif

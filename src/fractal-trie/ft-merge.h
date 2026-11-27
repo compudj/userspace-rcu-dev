@@ -204,7 +204,7 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 
 		struct ft_lock_ctx lctx;
 
-		ft_lock_ctx_init(&lctx, &d, NULL,
+		ft_lock_ctx_init(&lctx, NULL,
 			retire_glue ? retire_glue->op : NULL);
 		ret = ft_detach_node(src_ft, &lctx, d.nfp, d.pnfp, d.depth,
 				/*free_detached_subtree=*/ false, NULL, pubp, run,
@@ -873,7 +873,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 			}
 		}
 		ret = ft_node_set_nth(ft, &M, (uint8_t) b, child, &old, Mmeta,
-			/*cluster_leaf*/ true);
+				/*cluster_leaf*/ true);
 		if (ret)
 			return FT_MERGE_OOM;
 		if (old) {
@@ -1747,26 +1747,6 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	ft_glue_init(&gd);
 	ft_glue_init(&gs);
 	gd.op = gs.op = op;	/* both glues' lock ctxs age this op */
-	/*
-	 * Hand the destination descent to the dst glue.  The dst glue's own
-	 * acquires fire from commit helpers that never see a descent.  The
-	 * main one is @pub_parent.  This is the single place that holds both.
-	 * The graft does the same at its ft_glue_set_publish.
-	 *
-	 * @pub_parent is @d_dst's own parent or grandparent, so the window
-	 * dates it.  Without this, the acquire has no depth under a coarse
-	 * spacing.  Its miss then aborts the commit, and the op retries
-	 * against the same miss.  That is a LIVELOCK, not a failure.
-	 */
-	gd.lock_d = d_dst;
-	/*
-	 * Do the same for the SOURCE glue.  A src overlap fence is dated on
-	 * the path the node is on NOW, and only @d_src describes that path.
-	 * This is inert for a cross-trie merge: @fence_src stays false because
-	 * the source is exclusive.  It is set so that the two glues answer
-	 * from the same rule.
-	 */
-	gs.lock_d = d_src;
 	if (ft_glue_reserve(&gd, cnt.nb + 8, cnt.nd + 8,
 				cnt.nf_dst + 8, cnt.ns + 8) ||
 	    ft_glue_reserve(&gs, 0, 0, cnt.nf_src + 8, 0)) {

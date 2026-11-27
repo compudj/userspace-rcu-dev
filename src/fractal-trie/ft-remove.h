@@ -1183,55 +1183,7 @@ void ft_detach_freeze_orphans(struct cds_ft *ft, struct ft_flip_txn *txn,
  * fenced {LOCK|s -> TOMBSTONE|s} tombstone at freeze.
  */
 /*
- * Byte-depth of @parent_nf's immediate child: one key byte past a bitmap node,
- * the whole run past a compressed one.
- */
-static inline
-unsigned int ft_child_depth_of(const struct cds_ft *ft,
-		struct cds_ft_inode_flag *parent_nf, unsigned int parent_depth)
-{
-	return parent_depth + ft_node_span(ft, parent_nf);
-}
-
-/*
- * Extend the descent over one step of a writer walk.  Position the cursor on
- * @nf at @depth, then enter it, so that the anchor table covers the levels its
- * span crosses.  The next node down is then anchored by plain
- * ft_descent_anchor, exactly as if the original descent had walked here.
- * Return the next node's byte-depth.
- *
- * This is a no-op where no descent ran.
- *
- * ☠ It is not a no-op under per-node granularity any more.
- * ft_descent_enter_node returns early there for the anchor table, but the
- * ancestor-ledger push sits before that return.  So this extends the ledger
- * at every spacing.  The descent it is handed must therefore be one that is
- * allowed to write (see ft_detach_node's copy, which is not).
- */
-static inline
-unsigned int ft_walk_extend(struct ft_descent *d, bool valid,
-		struct cds_ft_inode_flag *nf, unsigned int depth,
-		unsigned int span)
-{
-	if (valid) {
-		d->nf = nf;
-		d->depth = depth;
-#ifdef FT_DEBUG_ANC_LEDGER
-		if (d->anc_rec)
-			uatomic_inc(&ft_anc_rec_copy_push);
-#endif
-		ft_descent_enter_node(d, nf, depth, span);
-		d->depth = depth + span;
-	}
-	return depth + span;
-}
-
-/*
  * Acquire an orphan the detach's downward walk collected.
- *
- * The walk moves below the descent's cursor, so @depth comes from the walk
- * itself.  ft_walk_extend has entered every node above this one, so the
- * anchor table covers it.
  *
  * ☞ An -EAGAIN from here is no longer the whole call failing.  This comment
  * used to say it was: "remove_all has NO retry loop ... so an -EAGAIN from
@@ -3262,17 +3214,6 @@ int ft_detach_node(struct cds_ft *ft,
 	 */
 	struct ft_lock_ctx lctx;
 	/*
-	 * The op's descent, COPIED so the orphan walks below may EXTEND it.
-	 * Those walks move DOWN a chain past the descent's cursor, and their
-	 * nodes' depths exist nowhere else.  Feeding each step through
-	 * ft_descent_enter_node keeps ONE depth-tracking mechanism and ONE
-	 * anchor table for the whole op.  That is what agreement wants
-	 * (doc/design/ft-dlm-lock-coarseness.md §9).  It is a copy, not the
-	 * caller's, because the extension is this op's business alone.
-	 */
-	struct ft_descent wd;
-	bool wd_valid = false;
-	/*
 	 * The trailing skip-target's mark, IN @orphan_held (never a copy).
 	 * The held set is what the next acquire consults, and the freeze
 	 * needs the same entry the release sweep will clear.  NULL until it
@@ -3443,24 +3384,7 @@ int ft_detach_node(struct cds_ft *ft,
 	if (!pub)
 		pub = &local_pub;
 
-	if (ft_lock_ctx_descent(op_ctx)) {
-		wd = *ft_lock_ctx_descent(op_ctx);
-		wd_valid = true;
-		/*
-		 * ☠ A COPY MAY READ THE LEDGER, NEVER APPEND TO IT.  The
-		 * orphan walk below extends this copy (ft_walk_extend).
-		 * ft_descent_enter_node pushes BEFORE its per-node early
-		 * return.  So a copy that kept @anc_rec would file the
-		 * ORPHANED SUBTREE onto the key path, under the original
-		 * generation.  ft_anc_ledger_valid would still vouch for
-		 * the result.  @anc_gen is deliberately kept: reading is
-		 * exactly what a copy is for.
-		 */
-#ifdef FT_ANC_LEDGER
-		wd.anc_rec = false;
-#endif
-	}
-	ft_lock_ctx_init(&lctx, wd_valid ? &wd : NULL, NULL,
+	ft_lock_ctx_init(&lctx, NULL,
 		op_ctx ? op_ctx->op : NULL);
 	lctx.held.extra = orphan_held;
 	/*
@@ -4527,22 +4451,8 @@ int ft_detach_node(struct cds_ft *ft,
 		 */
 		if (free_detached_subtree || nr_elevated > 0) {
 			struct cds_ft_inode_flag *walk_nf = elevated_old_child;
-			unsigned int walk_depth = ft_child_depth_of(ft,
-				iter_node_flag, cur_depth);
 			bool phase2_first = true;
-			/*
-			 * ☞ ITS OWN DESCENT, EXTENDED PER ORPHAN, and the depth
-			 * ADVANCED with it.  The op's descent stays on the KEY
-			 * path for the acquires that resolve after it.  (Under
-			 * the coarse lock spacings, since removed, this walk
-			 * also dated each orphan.)
-			 */
-			struct ft_descent fwd;
 			struct ft_lock_ctx flctx = lctx;
-
-			if (wd_valid)
-				fwd = wd;
-			flctx.d = wd_valid ? &fwd : NULL;
 
 			while (walk_nf &&
 			       !ft_node_external(walk_nf) &&
@@ -4591,27 +4501,6 @@ int ft_detach_node(struct cds_ft *ft,
 						(unsigned int) nr_orphan_locked;
 					flctx.held.txn = lctx.held.txn;
 					flctx.held.nr_extra = lctx.held.nr_extra;
-					/*
-					 * The copy anchors the walk only because the
-					 * op's descent already ENTERED the node the
-					 * walk starts under.  A cursor still ON it
-					 * would leave its levels uncrossed (skeptic,
-					 * 2026-09-17).
-					 *
-					 * ☠ THAT IS A PLAN, NOT AN INVARIANT.
-					 * @walk_depth comes from the climb
-					 * (key_len minus the spans it reads
-					 * LIVE).  A peer split or merge between
-					 * the descent and the climb can leave
-					 * the two out of step.  Re-descend, as
-					 * the acquire's own refusal below does.
-					 */
-					if (caa_unlikely(wd_valid &&
-							fwd.depth < walk_depth)) {
-						ret = -EAGAIN;
-						goto end;
-					}
-					assert(!wd_valid || fwd.depth >= walk_depth);
 					if (ft_detach_orphan_acquire(ft, &flctx,
 								walk_nf,
 								ometa, &owalk)) {
@@ -4753,8 +4642,6 @@ int ft_detach_node(struct cds_ft *ft,
 				to_free[nr_to_free++] = walk_nf;
 				if (ft->lock_fine)
 					orphan_held[nr_orphan_locked++] = owalk;
-				walk_depth = ft_walk_extend(&fwd, wd_valid, walk_nf,
-					walk_depth, ocn ? ocn->len : 1);
 				walk_nf = next;
 			}
 			/*
@@ -4843,13 +4730,6 @@ int ft_detach_node(struct cds_ft *ft,
 						(unsigned int) nr_orphan_locked;
 					flctx.held.txn = lctx.held.txn;
 					flctx.held.nr_extra = lctx.held.nr_extra;
-					/* A walk the descent never dated: see above. */
-					if (caa_unlikely(wd_valid &&
-							fwd.depth < walk_depth)) {
-						ret = -EAGAIN;
-						goto end;
-					}
-					assert(!wd_valid || fwd.depth >= walk_depth);
 					if (ft_detach_orphan_acquire(ft, &flctx,
 							ft_compressed_node_flag(
 								trailing_skip_cn),
@@ -5076,27 +4956,9 @@ int ft_detach_node(struct cds_ft *ft,
 		 */
 		{
 			struct cds_ft_inode_flag *walk_nf = elevated_old_child;
-			unsigned int walk_depth = ft_child_depth_of(ft,
-				iter_node_flag, cur_depth);
-			/*
-			 * The walk leaves the key path.  It descends the
-			 * elevated chain, then the target's own chain.  So
-			 * it extends a descent OF ITS OWN.
-			 *
-			 * Extending the op's descent would re-answer the
-			 * anchor query for every lock set that resolves after
-			 * it.  Those are the chain-compress fuse and both
-			 * publish guards below.  Their members sit on the KEY
-			 * path.  A level whose boundary node is still pending
-			 * resolves to the descent's CURSOR.  The walk would
-			 * have moved that cursor onto its own branch.
-			 */
-			struct ft_descent wwd;
 			struct ft_lock_ctx wlctx;
 
-			if (wd_valid)
-				wwd = wd;
-			ft_lock_ctx_init(&wlctx, wd_valid ? &wwd : NULL, NULL,
+			ft_lock_ctx_init(&wlctx, NULL,
 				op_ctx ? op_ctx->op : NULL);
 			wlctx.held.extra = orphan_held;
 			/*
@@ -5278,9 +5140,6 @@ int ft_detach_node(struct cds_ft *ft,
 					}
 					to_free[nr_to_free++] =
 						ft_compressed_node_flag(cn);
-					walk_depth = ft_walk_extend(&wwd, wd_valid,
-						ft_compressed_node_flag(cn),
-						walk_depth, cn->len);
 					walk_nf = ft_skip_child_ptr(walk_nf);
 					continue;
 				}
@@ -5367,11 +5226,6 @@ int ft_detach_node(struct cds_ft *ft,
 					goto end;
 				}
 				to_free[nr_to_free++] = walk_nf;
-				walk_depth = ft_walk_extend(&wwd, wd_valid, walk_nf,
-					walk_depth,
-					ft_node_compressed(walk_nf) ?
-						ft_compressed_node_ptr(walk_nf)->len :
-						1);
 				walk_nf = next;
 			}
 
@@ -5552,9 +5406,6 @@ int ft_detach_node(struct cds_ft *ft,
 					if (ft->lock_fine)
 						orphan_held[nr_orphan_locked++] =
 							owalk;
-					walk_depth = ft_walk_extend(&wwd, wd_valid,
-						walk_nf, walk_depth,
-						ocn ? ocn->len : 1);
 					walk_nf = next;
 				}
 				/*
@@ -7413,11 +7264,6 @@ int ft_detach_node(struct cds_ft *ft,
 			 */
 			lctx.held.txn = NULL;
 			lctx.held.nr_extra = (unsigned int) nr_orphan_locked;
-#ifndef FT_DEBUG_NO_FOLD_RENAME
-			if (wd_valid && old_recompacted_node)
-				ft_descent_rename(&wd, old_recompacted_node,
-					iter_node_flag);
-#endif
 			ft_canonicalize_chain_compress(ft, iter_node_flag,
 				cur_depth, &lctx, iter_meta);
 		}
@@ -9316,12 +9162,9 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		struct ft_op *op)
 {
 	/*
-	 * Anchor source for the op's lock-sets, populated only where a descent
-	 * ran (@have_descent).  Under per-node granularity none does: every
-	 * member anchors on itself, so no depth is needed.
+	 * The stale-holder recovery's descent (below).
 	 */
 	struct ft_descent d;
-	bool have_descent = false;
 	unsigned int holder_depth = 0;
 	struct cds_ft_inode_flag *holder_flag;
 	struct cds_ft_metadata *holder_meta;
@@ -9617,7 +9460,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		}
 		holder_flag = fwd;
 		holder_depth = fwd_depth;
-		have_descent = true;
 	}
 
 	/*
@@ -9627,11 +9469,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 */
 	struct ft_lock_ctx lctx;
 
-#ifdef FT_DEBUG_WIDEN_OWNER
-	if (!have_descent && ft_bulk_active(ft))
-		uatomic_inc(&ft_wo_nod_remove_locked);
-#endif
-	ft_lock_ctx_init(&lctx, have_descent ? &d : NULL, NULL, op);
+	ft_lock_ctx_init(&lctx, NULL, op);
 
 	/*
 	 * ★ DERIVE -> SELECT -> COMPARE window (-DFT_DELAY_INJECT only; a no-op
@@ -10822,7 +10660,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			struct ft_lock_ctx rctx;
 			enum ft_lock_or_guard_exit rex;
 
-			ft_lock_ctx_init(&rctx, NULL, root_txn, op);
+			ft_lock_ctx_init(&rctx, root_txn, op);
 			ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__,
 				ft, root_txn, &rctx, root_nf, &rex);
 			if (rex == FT_LOG_EXIT_MISS) {
@@ -11053,7 +10891,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	struct ft_lock_ctx lctx;
 	unsigned int holder_depth = 0;
 
-	ft_lock_ctx_init(&lctx, NULL, NULL, op);
+	ft_lock_ctx_init(&lctx, NULL, op);
 
 	/*
 	 * Ordered list on: the whole key leaves the trie.  So its head's cell

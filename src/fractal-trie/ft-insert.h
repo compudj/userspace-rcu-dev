@@ -380,7 +380,7 @@ void ft_park_live_parent_edge(struct cds_ft *ft,
 		struct ft_lock_ctx hctx;
 
 		(void) ctx;
-		ft_lock_ctx_init(&hctx, NULL, txn, NULL);
+		ft_lock_ctx_init(&hctx, txn, NULL);
 		ft_reparent_record_meta(ft, txn, meta, new_parent, slot,
 			/*child_marked=*/ false, &hctx,
 #ifdef FT_RED_SPLIT_NO_CHILD_LOCK
@@ -1180,7 +1180,7 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 
 static inline
 int ft_insert_dlm_acquire_split(struct cds_ft *ft,
-		const struct ft_descent *d, struct cds_ft_inode_flag *cn_flag,
+		struct cds_ft_inode_flag *cn_flag,
 		struct cds_ft_metadata *cn_meta, struct ft_held_anchor *held,
 		struct ft_insert_commit *ic)
 {
@@ -1233,7 +1233,7 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	 * ft_lock_ctx.op).  @ic->txn is not live at this point (the commit
 	 * is armed later), so the op carries only this txn's records here.
 	 */
-	ft_lock_ctx_init(&lctx, d, NULL, ic ? ic->op : NULL);
+	ft_lock_ctx_init(&lctx, NULL, ic ? ic->op : NULL);
 	dret = ft_dlm_acquire_set(ft, &lctx, set, 3);
 	if (dret)
 		return dret == -ENOMEM ? -ENOMEM : -EAGAIN;
@@ -1439,7 +1439,7 @@ int ft_insert_park_external_nodes(struct cds_ft *ft,
 	 * ft_flip_txn_owns who owns the word it writes, so the registry has
 	 * to name the holder already.
 	 */
-	ft_lock_ctx_init(&lctx, d, ic->txn, ic->op);
+	ft_lock_ctx_init(&lctx, ic->txn, ic->op);
 	ft_flip_txn_lock_or_guard_parent(ft, ic->txn, &lctx, d->nf);
 	/*
 	 * A MISSED TAKE ENDS THE ATTEMPT HERE, through the plan check's exit
@@ -1523,7 +1523,6 @@ void ft_free_unpublished_split_cluster(struct cds_ft *ft,
 
 static
 int ft_split_compressed_insert(struct cds_ft *ft,
-		const struct ft_descent *dsc,	/* anchor source for the lock-set */
 		struct cds_ft_inode_flag **parent_slot,
 		struct cds_ft_inode_flag *compressed_flag,
 		const uint8_t *iter_key,	/* key bytes at compressed node's depth */
@@ -1573,12 +1572,13 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	 * CN lock-acquire (byte-identical).
 	 */
 	if (ft->lock_fine) {
-		fret = ft_insert_dlm_acquire_split(ft, dsc, compressed_flag,
+		fret = ft_insert_dlm_acquire_split(ft, compressed_flag,
 			cn_meta, &held, ic);
 	} else {
 		struct ft_lock_ctx lctx;
 
-		ft_lock_ctx_init(&lctx, dsc, ic ? ic->txn : NULL, ic ? ic->op : NULL);
+		ft_lock_ctx_init(&lctx, ic ? ic->txn : NULL,
+			ic ? ic->op : NULL);
 		fret = ft_acquire_member(ft, &lctx, compressed_flag, cn_meta,
 			&held);
 	}
@@ -2023,7 +2023,8 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 		 * @cur_parent came from CN's back-pointer, so the descent's
 		 * window is what dates it.
 		 */
-		ft_lock_ctx_init(&pctx, dsc, ic ? ic->txn : NULL, ic ? ic->op : NULL);
+		ft_lock_ctx_init(&pctx, ic ? ic->txn : NULL,
+			ic ? ic->op : NULL);
 		ft_insert_publish_or_park(ft, &pctx, cur_parent, parent_slot,
 			top_flag,
 			fwd_expected_old, ic);
@@ -2703,7 +2704,7 @@ int ft_attach_node(struct cds_ft *ft,
 			 * registry AND everything the caller held, as ONE held
 			 * set.
 			 */
-			ft_lock_ctx_init(&rctx, ft_lock_ctx_descent(ctx), ic->txn,
+			ft_lock_ctx_init(&rctx, ic->txn,
 				ctx ? ctx->op : NULL);
 			rctx.held.outer = ctx ? &ctx->held : NULL;
 
@@ -3576,7 +3577,7 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 		struct ft_lock_ctx actx;
 		struct ft_held_anchor held;
 
-		ft_lock_ctx_init(&actx, d, NULL, ic->op);
+		ft_lock_ctx_init(&actx, NULL, ic->op);
 		if (ft_acquire_member(ft, &actx, d->nf,
 				cds_ft_item_to_metadata((struct cds_ft_inode *) cn),
 				&held)) {
@@ -3728,7 +3729,8 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 	{
 		struct ft_lock_ctx pctx;
 
-		ft_lock_ctx_init(&pctx, d, ic ? ic->txn : NULL, ic ? ic->op : NULL);
+		ft_lock_ctx_init(&pctx, ic ? ic->txn : NULL,
+			ic ? ic->op : NULL);
 		ft_insert_publish_or_park(ft, &pctx, d->nf,
 			&cn->child, branch, ic->live_child, ic);
 	}
@@ -3770,7 +3772,7 @@ int ft_insert_compressed_diverge(struct cds_ft *ft,
 {
 	int dret;
 
-	dret = ft_split_compressed_insert(ft, d,
+	dret = ft_split_compressed_insert(ft,
 		d->nfp, d->nf, iter_key, remaining,
 		j, node, d->depth, ic);
 	if (dret)
@@ -3845,12 +3847,13 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	 * lock-acquire (byte-identical).
 	 */
 	if (ft->lock_fine) {
-		sret = ft_insert_dlm_acquire_split(ft, d, d->nf,
+		sret = ft_insert_dlm_acquire_split(ft, d->nf,
 				cn_meta, &held, ic);
 	} else {
 		struct ft_lock_ctx lctx;
 
-		ft_lock_ctx_init(&lctx, d, ic ? ic->txn : NULL, ic ? ic->op : NULL);
+		ft_lock_ctx_init(&lctx, ic ? ic->txn : NULL,
+			ic ? ic->op : NULL);
 		sret = ft_acquire_member(ft, &lctx, d->nf, cn_meta,
 			&held);
 	}
@@ -3981,7 +3984,8 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	{
 		struct ft_lock_ctx pctx;
 
-		ft_lock_ctx_init(&pctx, d, ic ? ic->txn : NULL, ic ? ic->op : NULL);
+		ft_lock_ctx_init(&pctx, ic ? ic->txn : NULL,
+			ic ? ic->op : NULL);
 		ft_insert_publish_or_park(ft, &pctx, d->pnf,
 			d->nfp, top_flag, fwd_expected_old, ic);
 	}
@@ -4372,7 +4376,7 @@ restart_attempt:
 			dbg_printf("cds_ft_insert NULL ppnf %p pnf %p nfp %p nf %p\n",
 					d.ppnf, d.pnf, d.nfp, d.nf);
 
-			ft_lock_ctx_init(&actx, &d, ic.txn, ic.op);
+			ft_lock_ctx_init(&actx, ic.txn, ic.op);
 	ic.ctx = &actx;
 			ret = ft_attach_node(ft, d.pnfp, d.pnf,
 					d.nfp, d.nf, key, key_len, d.depth, node,
@@ -4463,7 +4467,7 @@ restart_attempt:
 						struct ft_lock_ctx hctx;
 						struct ft_held_anchor hh;
 
-						ft_lock_ctx_init(&hctx, &d,
+						ft_lock_ctx_init(&hctx,
 							ic.txn, ic.op);
 						if (ft_acquire_member(ft, &hctx,
 								d.nf, metadata,
@@ -4750,7 +4754,7 @@ restart_attempt:
 						 * descent's parent (§5.2), so
 						 * the window dates it.
 						 */
-						ft_lock_ctx_init(&hctx, &d,
+						ft_lock_ctx_init(&hctx,
 							ic.txn, ic.op);
 						if (ft_acquire_member(ft,
 								&hctx,
@@ -4870,7 +4874,7 @@ restart_attempt:
 		dbg_printf("cds_ft_insert NULL or external ppnf %p pnf %p nfp %p nf %p\n",
 				d.ppnf, d.pnf, d.nfp, d.nf);
 
-		ft_lock_ctx_init(&actx, &d, ic.txn, ic.op);
+		ft_lock_ctx_init(&actx, ic.txn, ic.op);
 	ic.ctx = &actx;
 		ret = ft_attach_node(ft, d.pnfp, d.pnf,
 				d.nfp, d.nf, key, key_len, d.depth, node,
@@ -5616,7 +5620,7 @@ restart_replace_attempt:
 			/* No existing node. Regular attach. */
 			dbg_printf("_cds_ft_insert_replace NULL at end of key\n");
 
-			ft_lock_ctx_init(&actx, &d, ic.txn, ic.op);
+			ft_lock_ctx_init(&actx, ic.txn, ic.op);
 	ic.ctx = &actx;
 			ret = ft_attach_node(ft, d.pnfp, d.pnf,
 					d.nfp, d.nf, key, key_len, d.depth, node,
@@ -5761,7 +5765,7 @@ restart_replace_attempt:
 					 * it writes.  So the registry must
 					 * already name the holder.
 					 */
-					ft_lock_ctx_init(&actx, &d, txn, &optxn);
+					ft_lock_ctx_init(&actx, txn, &optxn);
 					ft_flip_txn_lock_or_guard_parent(ft,
 						txn, &actx, d.nf);
 					/*
@@ -6165,7 +6169,7 @@ restart_replace_attempt:
 					 * it writes.  So the registry must
 					 * already name the holder.
 					 */
-					ft_lock_ctx_init(&actx, &d, txn, &optxn);
+					ft_lock_ctx_init(&actx, txn, &optxn);
 					ft_flip_txn_lock_or_guard_parent(ft,
 						txn, &actx, d.nf);
 					/*
@@ -6638,7 +6642,7 @@ restart_replace_attempt:
 					 * it writes.  So the registry must
 					 * already name the holder.
 					 */
-					ft_lock_ctx_init(&actx, &d, txn, &optxn);
+					ft_lock_ctx_init(&actx, txn, &optxn);
 					ft_flip_txn_lock_or_guard_parent(ft,
 						txn, &actx, d.pnf);
 					/*
@@ -6998,7 +7002,7 @@ restart_replace_attempt:
 					 * it writes.  So the registry must
 					 * already name the holder.
 					 */
-					ft_lock_ctx_init(&actx, &d, txn, &optxn);
+					ft_lock_ctx_init(&actx, txn, &optxn);
 					ft_flip_txn_lock_or_guard_parent(ft,
 						txn, &actx, d.pnf);
 					/*
@@ -7285,7 +7289,7 @@ restart_replace_attempt:
 		 */
 		dbg_printf("_cds_ft_insert_replace: attach before end of key\n");
 
-		ft_lock_ctx_init(&actx, &d, ic.txn, ic.op);
+		ft_lock_ctx_init(&actx, ic.txn, ic.op);
 	ic.ctx = &actx;
 		ret = ft_attach_node(ft, d.pnfp, d.pnf,
 				d.nfp, d.nf, key, key_len, d.depth, node,
@@ -7789,7 +7793,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 			return ft_replace_exit(&hm, s);
 		}
-		ft_lock_ctx_init(&hctx, NULL, NULL, op);
+		ft_lock_ctx_init(&hctx, NULL, op);
 		/*
 		 * @hh.shared is DEAD here, not defensive.  This context is
 		 * built with a NULL txn and fills in no extra / glue / outer.

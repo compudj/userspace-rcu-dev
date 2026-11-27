@@ -158,7 +158,6 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		struct ft_held_anchor sh;
 
 		ft_glue_lock_ctx(glue, &sctx);
-		sctx.d = d;
 		/*
 		 * @outer is the REST of the op's held set.  An EARLIER step of
 		 * the caller may have taken marks that reach no registry: the
@@ -502,12 +501,9 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		memset(&rpub, 0, sizeof(rpub));
 		ft_glue_lock_ctx(glue, &rctx);
 		/*
-		 * The slot being cleared is on the SRC path, so the descent that
-		 * dates BP is the one that walked it.  @outer carries the rest of
-		 * the op's held set, exactly as the fence acquire above uses it.
+		 * @outer carries the rest of the op's held set, exactly as the
+		 * fence acquire above uses it.
 		 */
-		if (glue->lock_d_src)
-			rctx.d = glue->lock_d_src;
 		rctx.held.outer = outer;
 		ret = ft_node_replace_ptr(ft, glue->old_dir_replace.drop_slot,
 				glue->old_dir_replace.drop_expected,
@@ -1065,25 +1061,18 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 	memset(st, 0, sizeof(*st));
 	st->glue = glue;
 	/*
-	 * The recompactions below lock {p, its parent, its grandparent}.  @d
-	 * is their anchor source.  @glue->txn is the registry naming what this
-	 * op already holds.
+	 * The recompactions below lock {p, its parent, its grandparent}.
+	 * @glue->txn is the registry naming what this op already holds.
 	 *
 	 * @outer is the REST of what the op holds.  An EARLIER step of the
 	 * caller may have taken marks that reach no registry: the rekey
-	 * fold's ft_rekey_cow_stop set.  Such a caller chains its frame here.
-	 * The reason is that under a coarse spacing those marks and these
-	 * recompactions collapse onto one word.  @outer is NULL for a caller
-	 * with nothing outstanding.
+	 * fold's ft_rekey_cow_stop set.  Such a caller chains its frame here,
+	 * so that a recompaction of a node the caller already marked dedupes
+	 * against that mark instead of refusing it.  @outer is NULL for a
+	 * caller with nothing outstanding.
 	 */
-	ft_lock_ctx_init(&gctx, d, glue->txn, glue->op);
+	ft_lock_ctx_init(&gctx, glue->txn, glue->op);
 	gctx.held.outer = outer;
-	/*
-	 * The glue's own acquires (its publish parent, its split CN) fire from
-	 * commit helpers that never see @d.  So hand the glue the anchor
-	 * source here, the one place holding both.
-	 */
-	glue->lock_d = d;
 
 	/*
 	 * Skip-mode chain-compress invariant: under SPECULATIVE-mode tries,
@@ -2156,16 +2145,6 @@ enum ft_graft_prep ft_graft_build(struct cds_ft *ft,
 	const uint8_t *ik = key;
 
 	ft_descent_init(d, ft);
-	/*
-	 * Give @glue its anchor source now, as the descent that supplies
-	 * it is created.  The glue's own acquires fire from commit helpers
-	 * that never see @d.  Its publish parent is the main one.  Under a
-	 * coarse spacing, an acquire with no depth MISSES.  The miss aborts
-	 * a commit that the unfailable arms cannot retry.  That is a
-	 * livelock, not a failure.  ft_store_at_graft_point_prepare repeats
-	 * this for the callers that reach it without building.
-	 */
-	glue->lock_d = d;
 	for (; d->depth < key_len; ) {
 		if (ft_node_external(d->nf))
 			break;
@@ -3340,27 +3319,21 @@ retry_attach:
 				struct ft_held_anchor fh;
 
 				/*
-				 * ROUTED, not raw.  Under a coarse spacing
-				 * this fence collided with the glue split's
-				 * own anchor.  The op missed against its OWN
-				 * hold, aborted, and retried into the
-				 * identical shape.  A miss is a clean
+				 * ROUTED, not raw.  @fence_parent is
+				 * routinely the very word the build fenced
+				 * as @split_cn_holder.  A miss is a clean
 				 * re-descend for a PEER's hold, never for
 				 * the op's own.  So the dedupe has to see
 				 * this one.
 				 *
-				 * That takes the GLUE's ctx, not a bare one.
-				 * The glue's marks are part of this op's
-				 * held set.  And @fence_parent is routinely
-				 * the very word the build fenced as
-				 * @split_cn_holder.  ft_lock_ctx_init
-				 * carries no glue.  With it, the dedupe
-				 * cannot see that hold, and the acquire
-				 * refuses the op's own mark after all.  The
-				 * descent stays this site's own.
+				 * That takes the GLUE's ctx, not a bare one:
+				 * the glue's marks are part of this op's
+				 * held set, and ft_lock_ctx_init carries no
+				 * glue.  Without it the acquire refuses the
+				 * op's own mark, aborts, and retries into
+				 * the identical shape.
 				 */
 				ft_glue_lock_ctx(&glue, &fctx);
-				fctx.d = &d;
 				if (ft_acquire_member(dst_ft, &fctx,
 							fence_parent, pp_meta,
 								&fh)) {
@@ -4589,13 +4562,6 @@ retry_swap:
 		glue_insert.op = &optxn;
 		ft_glue_init(&glue_extract);
 		glue_extract.op = &optxn;
-		/*
-		 * @d is the DST graft-point descent, so it dates the insert glue's
-		 * publish parent (that glue's whole cluster hangs off the graft
-		 * point).  The extract glue works the SWAP trie, which this descent
-		 * does not describe, so it gets none -- see its own commit.
-		 */
-		glue_insert.lock_d = &d;
 
 		/* ===== PREP: build clusters A and B (both tries pristine) ===== */
 
@@ -5368,7 +5334,7 @@ retry_swap:
 			cds_ft_alloc_reserve_activate(dst_ft, &gs_reserve);
 			struct ft_lock_ctx lctx;
 
-			ft_lock_ctx_init(&lctx, &d, NULL, &optxn);
+			ft_lock_ctx_init(&lctx, NULL, &optxn);
 			dret = ft_detach_node(dst_ft, &lctx, d.nfp, d.pnfp, d.depth,
 					false, NULL, gs_ord ? &dpub : NULL,
 					gs_ord ? &drun : NULL, NULL, NULL, 0,

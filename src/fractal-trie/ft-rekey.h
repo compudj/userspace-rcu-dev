@@ -751,7 +751,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 * let a future one lose its exclusion silently.
 	 */
 	assert(!ctx || !ctx->held.nr_extra);
-	ft_lock_ctx_init(&cctx, ft_lock_ctx_descent(ctx), txn, ctx ? ctx->op : NULL);
+	ft_lock_ctx_init(&cctx, txn, ctx ? ctx->op : NULL);
 	cctx.held.extra = marks;
 
 	/* <=2 edges/child (parent + pso) + 1 retire; caller reserves its publish. */
@@ -1584,8 +1584,7 @@ int ft_rekey_climb_reaches_graft(struct cds_ft *ft,
 		/*
 		 * ...AND HOW FAR THAT WAS IN BYTES.  This is NOT @steps once a
 		 * run is on the chain.  A node's parent sits at
-		 * @depth - span(PARENT) (ft_child_depth_of states the same
-		 * arithmetic forwards), and a run spans its whole @len.  ONE
+		 * @depth - span(PARENT), and a run spans its whole @len.  ONE
 		 * number is produced here.  The arming's @fold_rest_depth reads
 		 * it, and the freeze walk re-derives it step by step, so the
 		 * two cannot drift.  It is identical to @steps on any all-plain
@@ -2138,8 +2137,7 @@ int ft_rekey_fold_freeze_orphans(struct cds_ft *ft,
 		(void) ft_resolve_parent_slot(m, ft, &n);
 		/*
 		 * ☠ A NODE'S PARENT SITS AT @depth - span(PARENT), not at
-		 * @depth - 1.  A run rises its whole @len in one step
-		 * (ft_child_depth_of states the same arithmetic forwards).
+		 * @depth - 1.  A run rises its whole @len in one step.
 		 * This walk used to be restricted to a plain chain, where
 		 * the two are identical.  This depth DATES the DLM member of
 		 * the next acquire.  So a wrong depth is a wrong anchor, not
@@ -3074,13 +3072,13 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	gp_meta = ft_flag_to_metadata(ft, cow_pnf);
 	if (!gp_meta)
 		return -EAGAIN;
-	ft_lock_ctx_init(&gctx, d_dst, txn, optxn);
+	ft_lock_ctx_init(&gctx, txn, optxn);
 	gctx.held.glue = glue;
 	if (ft_acquire_member(ft, &gctx, cow_pnf, gp_meta, &gph))
 		return -EAGAIN;
 	ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap, gph.shared);
 
-	ft_lock_ctx_init(&cctx, d_dst, txn, optxn);
+	ft_lock_ctx_init(&cctx, txn, optxn);
 	cctx.held.glue = glue;
 	/*
 	 * Fold a GLUE-BUILT top into the copy, in place of the child it
@@ -3195,8 +3193,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
  * off the same slot.  ft_glue_set_publish re-announces the copy's own slot.
  */
 static
-int ft_rekey_merge_cow_after_detach(struct cds_ft *ft,
-		struct ft_descent *d_dst, struct ft_flip_txn *txn,
+int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
 		struct ft_op *optxn, struct ft_glue *glue,
 		const struct ft_rekey_cow_after *after,
 		const struct ft_detach_recompact_out *detach_rc,
@@ -3244,14 +3241,14 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft,
 
 		if (!gp_meta)
 			return -EAGAIN;
-		ft_lock_ctx_init(&gctx, d_dst, txn, optxn);
+		ft_lock_ctx_init(&gctx, txn, optxn);
 		gctx.held.glue = glue;
 		if (ft_acquire_member(ft, &gctx, after->cow_pnf, gp_meta, &gph))
 			return -EAGAIN;
 		ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap,
 			gph.shared);
 	}
-	ft_lock_ctx_init(&cctx, d_dst, txn, optxn);
+	ft_lock_ctx_init(&cctx, txn, optxn);
 	cctx.held.glue = glue;
 	ret = ft_rekey_cow_stop(ft, &cctx, txn, after->cow_nf, /*cut=*/ 0,
 			/*ryw=*/ true, &fresh,
@@ -4757,7 +4754,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 */
 		s_top_prime = s_top;
 	} else if (!merge_dst) {
-		ft_lock_ctx_init(&lctx_src, &d_src, txn, optxn);
+		ft_lock_ctx_init(&lctx_src, txn, optxn);
 		/*
 		 * NOT bound to @optxn.  ft_flip_txn_create_*_on sets t->mtxn =
 		 * op: an "_on" txn shares the handle and does not make its
@@ -5070,31 +5067,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * lock.  Otherwise ft_glue_txn_commit_edges would degrade an
 		 * acquire miss to a §4.B guard.
 		 */
-		/*
-		 * Hand the fold's glue its anchor source here, the single
-		 * place that holds both (ft_merge_spine_copy does the same at
-		 * its own gd.lock_d).  The fold's members are reached from the
-		 * build, a deferred re-parent child above all. So nothing else
-		 * can date them. A glue with no descent leaves every one of
-		 * them undatable. Then the acquire bails and the caller
-		 * re-descends. The next attempt is identical.
-		 */
-		glue.lock_d = &d_dst;
-		/*
-		 * And the SRC path for the members still on it.  The fold's
-		 * deferred re-parents come from both sides: the src children
-		 * being moved and the dst children being absorbed. Each must
-		 * anchor where it is now. That is the only position a peer
-		 * can descend to before this commit lands (§3).
-		 */
-		glue.lock_d_src = &d_src;
 		pp_meta = ft_flag_to_metadata(ft, d_dst.pnf);
 		{
 			struct ft_lock_ctx dctx;
 			struct ft_held_anchor pph;
 
 			/* The DST descent dates this one: it IS its parent slot. */
-			ft_lock_ctx_init(&dctx, &d_dst, txn, optxn);
+			ft_lock_ctx_init(&dctx, txn, optxn);
 			if (!pp_meta || ft_acquire_member(ft, &dctx, d_dst.pnf,
 					pp_meta, &pph)) {
 				pp_meta = NULL;
@@ -5175,7 +5154,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					goto bail_build;
 				}
 				gp_meta = ft_flag_to_metadata(ft, d_dst.ppnf);
-				ft_lock_ctx_init(&gctx, &d_dst, txn, optxn);
+				ft_lock_ctx_init(&gctx, txn, optxn);
 				/*
 				 * ☠ CHAIN THE GLUE, or a COARSE spacing
 				 * livelocks the move.  @publish_parent's mark
@@ -5273,12 +5252,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		/* Size both glues from the read-only pre-pass, with headroom. */
 		ft_glue_init(&src_glue);
 		src_glue.op = optxn;
-		/*
-		 * The merge's SRC glue anchors from the src descent, as the dst
-		 * glue does from @d_dst. Its overlap fences land on nodes still
-		 * sitting under @s_top, and only @d_src dates those.
-		 */
-		src_glue.lock_d = &d_src;
 		src_glue_live = true;
 		/*
 		 * ONE op, ONE held set.  The two glues commit together, so a
@@ -5786,7 +5759,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 */
 		struct ft_lock_ctx bctx;
 
-		ft_lock_ctx_init(&bctx, &d_src, txn, optxn);
+		ft_lock_ctx_init(&bctx, txn, optxn);
 		bctx.held.extra = marks;
 		bctx.held.nr_extra = nr_marks;
 		/*
@@ -7031,7 +7004,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 */
 				struct ft_lock_ctx dctx;
 
-				ft_lock_ctx_init(&dctx, &d_dst, txn, optxn);
+				ft_lock_ctx_init(&dctx, txn, optxn);
 					/*
 				 * The REST of the op's held set:
 				 *   - the cow_stop marks, which reach no
@@ -7290,7 +7263,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * shape refusal.  The merge arm's own overlap fence
 			 * does the same.
 			 */
-			ft_lock_ctx_init(&cctx, &d_src, txn, optxn);
+			ft_lock_ctx_init(&cctx, txn, optxn);
 			/*
 			 * Name the rest of the op's held set, as every other
 			 * acquire in this function does.  That is
@@ -7552,7 +7525,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				goto bail_build;
 			}
 			memset(&rpub, 0, sizeof(rpub));
-			ft_lock_ctx_init(&rctx, &d_src, txn, optxn);
+			ft_lock_ctx_init(&rctx, txn, optxn);
 			rctx.held.extra = marks;
 			rctx.held.nr_extra = nr_marks;
 			ret = ft_node_replace_ptr(ft, fold_drop_slot,
@@ -7667,14 +7640,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			txn->pending_del_expected = fold_top_expected;
 		}
 		cds_ft_alloc_reserve_activate(ft, &reserve);
-		/*
-		 * Hand over THE SRC DESCENT, for the deferred re-parents
-		 * still on the src path.  The fold arm makes the same
-		 * hand-off at its own glue.lock_d_src.  (Under the coarse
-		 * lock spacings, since removed, a member reached from the
-		 * BUILD could only be dated through it.)
-		 */
-		glue.lock_d_src = &d_src;
 		{
 			/*
 			 * The op's outstanding marks are ft_rekey_cow_stop's
@@ -7692,7 +7657,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			struct ft_lock_ctx octx;
 
-			ft_lock_ctx_init(&octx, &d_src, txn, optxn);
+			ft_lock_ctx_init(&octx, txn, optxn);
 			octx.held.extra = marks;
 			octx.held.nr_extra = nr_marks;
 			/*
@@ -7918,7 +7883,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	ret = 0;
 	if (!ft_rekey_move_folded(txn, fold_mode, fold_top_slot) &&
 			!glue.old_dir_dropped && !glue.old_dir_replace.done) {
-		ft_lock_ctx_init(&lctx_src, &d_src, txn, optxn);
+		ft_lock_ctx_init(&lctx_src, txn, optxn);
 		lctx_src.held.extra = marks;
 		lctx_src.held.nr_extra = nr_marks;
 		/*
@@ -8019,7 +7984,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 *     recorded but not yet committed lives only in its
 		 *     registry.
 		 */
-		ft_lock_ctx_init(&fold_octx, &d_src, txn, optxn);
+		ft_lock_ctx_init(&fold_octx, txn, optxn);
 		fold_octx.held.extra = marks;
 		fold_octx.held.nr_extra = nr_marks;
 		fold_octx.held.glue = &glue;
@@ -8035,7 +8000,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * the tombstone has no witness that the op holds the word
 		 * it parks SW.
 		 */
-		ft_lock_ctx_init(&lctx_src, &d_src, txn, optxn);
+		ft_lock_ctx_init(&lctx_src, txn, optxn);
 		lctx_src.held.extra = fold_held;
 		lctx_src.held.nr_extra = 0;
 		lctx_src.held.outer = &fold_octx.held;
@@ -8071,11 +8036,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * Everything else is the fold's arm verbatim, for the
 		 * reasons stated there.
 		 */
-		ft_lock_ctx_init(&fold_octx, &d_src, txn, optxn);
+		ft_lock_ctx_init(&fold_octx, txn, optxn);
 		fold_octx.held.extra = marks;
 		fold_octx.held.nr_extra = nr_marks;
 		fold_octx.held.glue = &glue;
-		ft_lock_ctx_init(&lctx_src, &d_src, txn, optxn);
+		ft_lock_ctx_init(&lctx_src, txn, optxn);
 		lctx_src.held.extra = fold_held;
 		lctx_src.held.nr_extra = 0;
 		lctx_src.held.outer = &fold_octx.held;
@@ -8201,7 +8166,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			ft_rekey_collapse_free_unpublished(ft, &detach_rc.collapse);
 			ret = FT_REKEY_UNCOVERED;
 		} else {
-			ret = ft_rekey_merge_cow_after_detach(ft, &d_dst, txn,
+			ret = ft_rekey_merge_cow_after_detach(ft, txn,
 					optxn, &glue, &cow_after, &detach_rc, marks,
 					&nr_marks, &dst_pp_prime, &dst_pp_old);
 			if (ret) {
