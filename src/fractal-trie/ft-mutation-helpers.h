@@ -11421,44 +11421,6 @@ void ft_flip_txn_set_armed(struct ft_flip_txn *t, bool v)
  * class was already fixed three times (92e27199, e9268e13, 8e8d0232).  Read
  * a miss first as "this record is planted before its owner is registered".
  */
-/*
- * EVERY SPACING is accepted, because the registry remembers the MEMBER that
- * an acquire took its word for (@ft_held_anchor's @member,
- * ft_flip_txn_lock_register_held).
- *
- * This gate used to be `lock_spacing == PER_NODE`.  The reason was the
- * PREDICATE, not the spacing.  ft_flip_txn_owns compared the registry's
- * words against the node that a record names.  Above per-node, the word is
- * that node's ANCHOR ANCESTOR.  So it reported a MISS for a word that IS
- * excluded.  Under an ARM a false miss is fatal.
- *
- * Recomputing the anchor here is impossible.  It comes from the op's
- * DESCENT, which a record helper does not have.  Remembering what the
- * acquire already knew answers the same question exactly, at every spacing.
- *
- * ☠ MEASURED BEFORE LIFTING THE GATE.  Arming on a wrong answer silently
- * erases a peer's write.  It does not abort.  The measurements:
- *   - -DFT_DEBUG_STRUCT_ANCHOR's record-time inventory, which resolves the
- *     anchor by CLIMBING (not by the registry): 0 unheld records over 85.7M at
- *     exponential, 0 at root-only, 0 at per-node;
- *   - the unfinished lanes: 0 that commit uncovered, and every record re-asked
- *     at commit had its covering anchor already held AT THE RECORD;
- *   - the duplicate chain: 0 violations at all three spacings;
- *   - every "build-invisible" raw store: 0 whose target a reader could reach.
- * Doc §11.2-§11.3.
- *
- * The other three refusals stand:
- *   - a COARSE or exclusive trie is armed trie-wide by its constructor
- *     (door 1);
- *   - a non-fine trie has no registry to ask;
- *   - an EMPTY registry owns nothing.
- */
-static inline
-bool ft_txn_per_op_spacing_ok(const struct cds_ft *ft)
-{
-	return ft != NULL;
-}
-
 static inline
 void ft_flip_txn_claim_per_op_armable(const struct cds_ft *ft,
 		struct ft_flip_txn *t)
@@ -11467,8 +11429,6 @@ void ft_flip_txn_claim_per_op_armable(const struct cds_ft *ft,
 		return;		/* the constructor armed it trie-wide */
 	if (!ft || !ft->lock_fine)
 		return;
-	if (!ft_txn_per_op_spacing_ok(ft))
-		return;		/* the claim must refuse what the ARM refuses */
 	/* A bulk window: see ft_flip_txn_arm_per_op_at. */
 	if (t->trie_wide_excl && !t->txn_armed)
 		return;
@@ -11501,7 +11461,7 @@ struct ft_arm_reach_site {
 	const char *file;
 	int line;
 	int linked;
-	unsigned long reach, triewide, nofine, nolocks, spacing, armed;
+	unsigned long reach, triewide, nofine, nolocks, armed;
 	struct ft_arm_reach_site *next;
 };
 
@@ -11528,24 +11488,22 @@ void ft_arm_reach_report(void)
 	struct ft_arm_reach_site *rs;
 
 	fprintf(stderr, "\n=== FT_ARM_REACH: per-op arm, reach vs refusal, "
-		"per CALL SITE ===\n%-46s %10s %10s %10s %10s %10s %10s\n",
-		"site", "reach", "armed", "trie-wide", "!fine", "!nr_locks",
-		"spacing");
+		"per CALL SITE ===\n%-46s %10s %10s %10s %10s %10s\n",
+		"site", "reach", "armed", "trie-wide", "!fine", "!nr_locks");
 	for (rs = uatomic_load(&ft_arm_reach_head, CMM_ACQUIRE); rs;
 			rs = rs->next) {
 		char where[64];
 
 		snprintf(where, sizeof(where), "%s:%d", rs->file, rs->line);
-		fprintf(stderr, "%-46s %10lu %10lu %10lu %10lu %10lu %10lu\n",
+		fprintf(stderr, "%-46s %10lu %10lu %10lu %10lu %10lu\n",
 			where,
 			uatomic_load(&rs->reach, CMM_RELAXED),
 			uatomic_load(&rs->armed, CMM_RELAXED),
 			uatomic_load(&rs->triewide, CMM_RELAXED),
 			uatomic_load(&rs->nofine, CMM_RELAXED),
-			uatomic_load(&rs->nolocks, CMM_RELAXED),
-			uatomic_load(&rs->spacing, CMM_RELAXED));
+			uatomic_load(&rs->nolocks, CMM_RELAXED));
 	}
-	fprintf(stderr, "    reach == armed + the four refusals.  Read `armed` "
+	fprintf(stderr, "    reach == armed + the three refusals.  Read `armed` "
 		"against the site's OK column, never against `created`.\n");
 }
 
@@ -11590,10 +11548,6 @@ void ft_flip_txn_arm_per_op_at(const struct cds_ft *ft, struct ft_flip_txn *t,
 	}
 	if (!t->nr_locks) {
 		FT_ARM_REACH_HIT(rs, nolocks);
-		return;
-	}
-	if (!ft_txn_per_op_spacing_ok(ft)) {
-		FT_ARM_REACH_HIT(rs, spacing);
 		return;
 	}
 	ft_flip_txn_claim_per_op(t);
