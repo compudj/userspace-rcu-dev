@@ -790,6 +790,21 @@ int _cds_ft_debug_ft_skip_compressed(struct cds_ft *ft)
 }
 
 /*
+ * The first bit of the skip-length field (FT_SKIP_LEN_SHIFT), or 0 on a
+ * build without the encoding.  A test which builds a "tagged" node
+ * pointer sets a bit in that field.  Test-only.
+ */
+int _cds_ft_debug_skip_len_shift(void);
+int _cds_ft_debug_skip_len_shift(void)
+{
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+	return FT_SKIP_LEN_SHIFT;
+#else
+	return 0;
+#endif
+}
+
+/*
  * Is the in-place occupancy-bitmap tier compiled in?
  *
  * Test-only.  It must be ASKED OF THE LIBRARY, not reproduced as a test-side

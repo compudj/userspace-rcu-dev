@@ -44,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -79,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (428 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (430 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (375 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (377 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -311,6 +312,7 @@ extern int _cds_ft_debug_flag_is_compressed(void *flag);
 extern int _cds_ft_debug_flag_is_external(void *flag);
 extern int _cds_ft_debug_skip_compressed_enabled(void);
 extern int _cds_ft_debug_ft_skip_compressed(struct cds_ft *ft);
+extern int _cds_ft_debug_skip_len_shift(void);
 extern int _cds_ft_debug_compress_enabled(void);
 extern int _cds_ft_debug_in_place_enabled(void);
 extern int _cds_ft_debug_flag_has_external_chain(struct cds_ft *ft, void *flag);
@@ -9403,6 +9405,346 @@ static int test_lookup_key_outputs(void)
 	rcu_read_unlock();
 	if (drain_and_destroy(ft, group) < 0)
 		ret = -1;
+	return ret;
+}
+
+/*
+ * In a group with the skip-compressed encoding, a node pointer with a
+ * bit set in the skip-length bits must be refused by every insert
+ * entry: the encoder would OR a path length into the same bits.  The
+ * trie must be left as it was.  Bits 57 and 63 are in the skip-length
+ * bits on every architecture which has them.  (A group without the
+ * encoding accepts such a pointer: test_tagged_nodes_in_plain_group.)
+ */
+static int tagged_node_refused(struct cds_ft *ft, const char *what)
+{
+	static const unsigned int tag_bit[] = { 57, 63 };
+	struct ft_test_node *a = node_alloc(1), *b = node_alloc(2);
+	struct cds_ft_iter *iter;
+	struct cds_ft_node *res;
+	enum cds_ft_status s;
+	unsigned int i;
+	int ret = 0;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	if (cds_ft_insert(ft, (const uint8_t *) "ab", 2, &a->node)
+			!= CDS_FT_STATUS_OK)
+		abort();
+	for (i = 0; i < sizeof(tag_bit) / sizeof(tag_bit[0]); i++) {
+		struct cds_ft_node *tagged = (struct cds_ft_node *)
+			((uintptr_t) &b->node | ((uintptr_t) 1 << tag_bit[i]));
+
+		s = cds_ft_insert(ft, (const uint8_t *) "cd", 2, tagged);
+		if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+			fprintf(stderr, "%s: insert, tag bit %u: %s\n", what,
+				tag_bit[i], cds_ft_status_to_string(s));
+			ret = -1;
+		}
+		res = (struct cds_ft_node *) 1;
+		s = cds_ft_insert_unique(ft, (const uint8_t *) "cd", 2, tagged,
+				&res);
+		if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR || res != NULL) {
+			fprintf(stderr, "%s: insert_unique, tag bit %u: %s\n",
+				what, tag_bit[i], cds_ft_status_to_string(s));
+			ret = -1;
+		}
+		res = (struct cds_ft_node *) 1;
+		s = cds_ft_insert_replace(ft, (const uint8_t *) "ab", 2, tagged,
+				&res);
+		if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR || res != NULL) {
+			fprintf(stderr, "%s: insert_replace, tag bit %u: %s\n",
+				what, tag_bit[i], cds_ft_status_to_string(s));
+			ret = -1;
+		}
+		cds_ft_iter_set_key(iter, (const uint8_t *) "ab", 2);
+		if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK)
+			abort();
+		s = cds_ft_replace(ft, iter, &a->node, tagged);
+		if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+			fprintf(stderr, "%s: replace, tag bit %u: %s\n", what,
+				tag_bit[i], cds_ft_status_to_string(s));
+			ret = -1;
+		}
+	}
+	/* The trie still holds "ab" -> a, and nothing else. */
+	cds_ft_iter_set_key(iter, (const uint8_t *) "ab", 2);
+	if (cds_ft_count_keys(ft) != 1 || cds_ft_lookup(ft, iter)
+			!= CDS_FT_STATUS_OK || cds_ft_iter_node(iter) != &a->node) {
+		fprintf(stderr, "%s: the trie changed\n", what);
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	node_free(b);		/* never published */
+	return ret;
+}
+
+static int test_insert_tagged_node_refused(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	int ret = 0;
+
+	if (!_cds_ft_debug_skip_compressed_enabled()) {
+		diag("insert_tagged_node_refused: skipped, skip-compressed "
+			"encoding compiled out (-DNO_FEATURE_FT_SKIP_COMPRESSED)");
+		return 0;
+	}
+	ft = create_varlen_ft(&group);
+	if (!_cds_ft_debug_ft_skip_compressed(ft)) {
+		/* A tagged pointer is legal here, and this one is not mapped. */
+		diag("insert_tagged_node_refused: skipped, the group runs "
+			"without skip-compressed encoding");
+	} else if (tagged_node_refused(ft, "default group") < 0) {
+		ret = -1;
+	}
+	if (drain_and_destroy(ft, group) < 0)
+		ret = -1;
+	return ret;
+}
+
+/*
+ * A group without the skip-compressed encoding must store a node pointer
+ * with an address tag in its high bits, and hand it back unchanged.  The
+ * readers must not take it for a skip pointer, and must not strip the tag
+ * before they access the node.
+ *
+ * Without tagging hardware, map the nodes' page twice: at A, and at
+ * A | (1 << shift), in the skip-length bits.  The second address is the
+ * "tagged" pointer: it reaches the same memory.  This needs an address
+ * space wider than shift bits, which a normal x86-64 build (shift 57)
+ * never has.  So the test runs in a build with -DFT_TEST_SKIP_LEN_SHIFT=52
+ * on a machine with 57-bit addresses, and skips elsewhere.
+ *
+ * The keys share a long prefix, so the trie has compressed nodes above
+ * the leaves: the shape where a skip pointer to an external child would
+ * be, in a group with the encoding.
+ */
+struct tagged_tnode {
+	struct cds_ft_node node;
+	uint8_t key[32];
+	size_t key_len;
+};
+
+#define TAGGED_NR_KEYS	40
+#define TAGGED_NR_DUPS	3	/* extra nodes on key 5 */
+#define TAGGED_NR_NODES	(TAGGED_NR_KEYS + TAGGED_NR_DUPS + 2)
+
+static int tagged_nodes_check(struct cds_ft *ft, const char *what,
+		struct tagged_tnode *tn, uintptr_t tag)
+{
+	struct tagged_tnode *base = (struct tagged_tnode *) ((uintptr_t) tn | tag);
+	struct cds_ft_node *res, *old;
+	struct cds_ft_iter *iter;
+	unsigned int i, nr = 0, nr_total = 0;
+	enum cds_ft_status s;
+	int ret = 0;
+
+#define TAGGED(i)	(&base[i].node)
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	for (i = 0; i < TAGGED_NR_NODES; i++) {
+		cds_ft_node_init(&tn[i].node);
+		tn[i].key_len = (size_t) snprintf((char *) tn[i].key,
+			sizeof(tn[i].key), "tagged-common-prefix-%02u",
+			i < TAGGED_NR_KEYS ? i : 5);
+	}
+	rcu_read_lock();
+	/* Key i -> node i, through each insert entry; three dups on key 5. */
+	for (i = 0; i < TAGGED_NR_KEYS; i++) {
+		if (i % 2)
+			s = cds_ft_insert(ft, tn[i].key, tn[i].key_len, TAGGED(i));
+		else
+			s = cds_ft_insert_unique(ft, tn[i].key, tn[i].key_len,
+					TAGGED(i), &res);
+		if (s != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: insert %u: %s\n", what, i,
+				cds_ft_status_to_string(s));
+			ret = -1;
+			goto out;
+		}
+	}
+	for (i = TAGGED_NR_KEYS; i < TAGGED_NR_KEYS + TAGGED_NR_DUPS; i++)
+		if (cds_ft_insert(ft, tn[i].key, tn[i].key_len, TAGGED(i))
+				!= CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: duplicate insert %u\n", what, i);
+			ret = -1;
+			goto out;
+		}
+	/* Key 7: cds_ft_replace by the next spare node. */
+	i = TAGGED_NR_KEYS + TAGGED_NR_DUPS;
+	tn[i].key_len = (size_t) snprintf((char *) tn[i].key, sizeof(tn[i].key),
+		"tagged-common-prefix-%02u", 7);
+	cds_ft_iter_set_key(iter, tn[7].key, tn[7].key_len);
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != TAGGED(7) ||
+			cds_ft_replace(ft, iter, TAGGED(7), TAGGED(i))
+				!= CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: replace on key 7\n", what);
+		ret = -1;
+		goto out;
+	}
+	/* Key 9: cds_ft_insert_replace by the last spare node. */
+	i++;
+	tn[i].key_len = (size_t) snprintf((char *) tn[i].key, sizeof(tn[i].key),
+		"tagged-common-prefix-%02u", 9);
+	old = NULL;
+	if (cds_ft_insert_replace(ft, tn[i].key, tn[i].key_len, TAGGED(i), &old)
+			!= CDS_FT_STATUS_DUPLICATE_FOUND || old != TAGGED(9)) {
+		fprintf(stderr, "%s: insert_replace on key 9: old %p\n", what,
+			(void *) old);
+		ret = -1;
+		goto out;
+	}
+
+	/* Each key gives back exactly the pointer it was given. */
+	for (i = 0; i < TAGGED_NR_KEYS; i++) {
+		struct cds_ft_node *want = i == 7 ? TAGGED(TAGGED_NR_KEYS + TAGGED_NR_DUPS) :
+			i == 9 ? TAGGED(TAGGED_NR_KEYS + TAGGED_NR_DUPS + 1) :
+			TAGGED(i);
+
+		cds_ft_iter_set_key(iter, tn[i].key, tn[i].key_len);
+		if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+				cds_ft_iter_node(iter) != want) {
+			fprintf(stderr, "%s: lookup %u: %p, want %p\n", what, i,
+				(void *) cds_ft_iter_node(iter), (void *) want);
+			ret = -1;
+		}
+	}
+	/* Lower bound below key 0 finds key 0. */
+	cds_ft_iter_set_key(iter, (const uint8_t *) "tagged-common-prefix-", 21);
+	if (cds_ft_lookup_ge(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != TAGGED(0)) {
+		fprintf(stderr, "%s: lookup_ge: %p\n", what,
+			(void *) cds_ft_iter_node(iter));
+		ret = -1;
+	}
+	/* Both walks, and every chain member, carry the tag. */
+	cds_ft_for_each_rcu(ft, iter) {
+		struct cds_ft_node *pos = cds_ft_iter_node(iter);
+
+		nr++;
+		cds_ft_for_each_duplicate_rcu(pos) {
+			if (!((uintptr_t) pos & tag))
+				ret = -1;
+			nr_total++;
+		}
+	}
+	if (nr != TAGGED_NR_KEYS || nr_total != TAGGED_NR_KEYS + TAGGED_NR_DUPS) {
+		fprintf(stderr, "%s: forward walk: %u keys, %u nodes\n", what,
+			nr, nr_total);
+		ret = -1;
+	}
+	nr = 0;
+	cds_ft_for_each_reverse_rcu(ft, iter) {
+		if (!((uintptr_t) cds_ft_iter_node(iter) & tag))
+			ret = -1;
+		nr++;
+	}
+	if (nr != TAGGED_NR_KEYS) {
+		fprintf(stderr, "%s: reverse walk: %u keys\n", what, nr);
+		ret = -1;
+	}
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: verify\n", what);
+		ret = -1;
+	}
+
+	/* Remove every node through the pointer the lookup hands back. */
+	for (i = 0; i < TAGGED_NR_KEYS; i++) {
+		cds_ft_iter_set_key(iter, tn[i].key, tn[i].key_len);
+		while (cds_ft_lookup(ft, iter) == CDS_FT_STATUS_OK) {
+			s = cds_ft_remove(ft, iter, cds_ft_iter_node(iter));
+			if (s != CDS_FT_STATUS_OK) {
+				fprintf(stderr, "%s: remove %u: %s\n", what, i,
+					cds_ft_status_to_string(s));
+				ret = -1;
+				break;
+			}
+		}
+	}
+	if (cds_ft_count_keys(ft) != 0) {
+		fprintf(stderr, "%s: %lu keys left\n", what, cds_ft_count_keys(ft));
+		ret = -1;
+	}
+out:
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+#undef TAGGED
+	return ret;
+}
+
+static int test_tagged_nodes_in_plain_group(void)
+{
+	size_t len = (TAGGED_NR_NODES * sizeof(struct tagged_tnode) + 4095) & ~4095UL;
+	struct cds_ft_group_attr *gattr;
+	struct cds_ft_group *group;
+	struct tagged_tnode *tn;
+	struct cds_ft *ft;
+	int shift = _cds_ft_debug_skip_len_shift(), fd, ret = 0;
+	uintptr_t tag;
+	void *alias;
+
+	if (!shift) {
+		diag("tagged_nodes_in_plain_group: skipped, skip-compressed "
+			"encoding compiled out");
+		return 0;
+	}
+	tag = (uintptr_t) 1 << shift;
+	fd = memfd_create("ft-tagged", 0);
+	if (fd < 0 || ftruncate(fd, (off_t) len) < 0)
+		abort();
+	tn = (struct tagged_tnode *) mmap(NULL, len, PROT_READ | PROT_WRITE,
+			MAP_SHARED, fd, 0);
+	if ((void *) tn == MAP_FAILED)
+		abort();
+	alias = mmap((void *) ((uintptr_t) tn | tag), len, PROT_READ | PROT_WRITE,
+			MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+	if (alias == MAP_FAILED || alias != (void *) ((uintptr_t) tn | tag)) {
+		diag("tagged_nodes_in_plain_group: skipped, cannot map an alias "
+			"at bit %d (build with -DFT_TEST_SKIP_LEN_SHIFT=52 on a "
+			"machine with 57-bit addresses)", shift);
+		if (alias != MAP_FAILED)
+			munmap(alias, len);
+		goto out_unmap;
+	}
+
+	/* EAGER: never the encoding. */
+	if (cds_ft_group_attr_create(&gattr) < 0 ||
+			cds_ft_group_attr_set_key_len(gattr, CDS_FT_LEN_VARIABLE) < 0 ||
+			cds_ft_group_attr_set_lookup_optimization(gattr,
+				CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0 ||
+			cds_ft_group_create(gattr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(gattr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	if (_cds_ft_debug_ft_skip_compressed(ft)) {
+		fprintf(stderr, "EAGER group has the skip-compressed encoding\n");
+		ret = -1;
+	} else if (tagged_nodes_check(ft, "EAGER group", tn, tag) < 0) {
+		ret = -1;
+	}
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+
+	/* The default group, when the probe turned the encoding off. */
+	if (cds_ft_group_create(NULL, &group) < 0 ||
+			cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	if (_cds_ft_debug_ft_skip_compressed(ft))
+		diag("tagged_nodes_in_plain_group: default group uses the "
+			"encoding, checked EAGER only");
+	else if (tagged_nodes_check(ft, "default group", tn, tag) < 0)
+		ret = -1;
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);	/* waits for the deferred frees */
+	munmap(alias, len);
+out_unmap:
+	munmap(tn, len);
+	close(fd);
 	return ret;
 }
 
@@ -43479,6 +43821,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_lookup_longest_match_root);
 	RUN_TEST(test_lookup_relational);
 	RUN_TEST(test_lookup_key_outputs);
+	RUN_TEST(test_insert_tagged_node_refused);
+	RUN_TEST(test_tagged_nodes_in_plain_group);
 	RUN_TEST(test_lookup_first_last);
 	RUN_TEST(test_lookup_last_all_ff_key);
 	RUN_TEST(test_iter_set_key_drops_cell_cursor);

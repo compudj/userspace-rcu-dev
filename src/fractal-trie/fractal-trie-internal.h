@@ -227,6 +227,20 @@ int ft_op_in_lane(void)
 #define FT_TAG_MASK		(FT_COMPRESSED_MASK | FT_INTERNAL_MASK)	/* 0b011 -- for compressed ptr unmasking */
 
 /*
+ * Bit 2 of an EXTERNAL child pointer marks a skip pointer (see the
+ * skip pointer encoding below).  External nodes are 8-byte
+ * aligned, so the bit is free there.  Internal and compressed pointers
+ * need no mark: they point into the arenas, which are never tagged, so
+ * their high bits are set only by the skip encoding.  An external
+ * pointer is the application's.  Its high bits may carry an address
+ * tag (MTE, HWASan, LAM) in a group without the skip encoding.  So a
+ * pointer is a skip pointer only when its high bits are set AND one of
+ * its low three bits is set.  FT_LOW_TAG_MASK is those three bits.
+ */
+#define FT_EXT_SKIP_MASK	(1U << 2)
+#define FT_LOW_TAG_MASK		(FT_TAG_MASK | FT_EXT_SKIP_MASK)	/* 0b111 */
+
+/*
  * This is followed by a number of bits reserved to represent the child
  * type.
  */
@@ -254,8 +268,12 @@ int ft_op_in_lane(void)
  * skips the compressed node.
  *
  * Encoding: the high bits of a pointer (starting at FT_SKIP_LEN_SHIFT)
- * store the compressed path length.  These bits must be zero in normal
- * userspace pointers.  A non-zero value identifies a skip pointer.
+ * store the compressed path length.  A skip pointer to an external
+ * child also has bit 2 (FT_EXT_SKIP_MASK) set.  A pointer is a skip
+ * pointer when its high bits are non-zero and one of its low three
+ * bits is set.  An external pointer with high bits set and its low
+ * three bits clear is an application pointer with an address tag.  Only
+ * a group without the encoding accepts one (ft_node_ptr_storable).
  * The number of available bits (FT_SKIP_LEN_BITS) and thus the
  * maximum encodable path length (FT_SKIP_LEN_MAX) are architecture-
  * dependent.  Compressed paths longer than FT_SKIP_LEN_MAX keep the
@@ -319,8 +337,20 @@ int ft_op_in_lane(void)
  * for proper ordering.
  */
 
-/* Per-architecture skip-length encoding parameters (64-bit only). */
-#if defined(URCU_ARCH_AMD64)
+/*
+ * Per-architecture skip-length encoding parameters (64-bit only).
+ *
+ * FT_TEST_SKIP_LEN_SHIFT is for tests only, on x86-64.  It moves the
+ * encoding down to bits [FT_TEST_SKIP_LEN_SHIFT, 63].  On a machine
+ * with 57-bit addresses the probe then finds the bits in use, so every
+ * group runs without the encoding.  A test can then map one page twice,
+ * at A and at A | (1 << FT_TEST_SKIP_LEN_SHIFT), and pass the second
+ * address as a "tagged" pointer which the library can dereference.
+ */
+#if defined(URCU_ARCH_AMD64) && defined(FT_TEST_SKIP_LEN_SHIFT)
+# define FT_SKIP_LEN_SHIFT	FT_TEST_SKIP_LEN_SHIFT
+# define FT_SKIP_LEN_BITS	(64 - FT_TEST_SKIP_LEN_SHIFT)
+#elif defined(URCU_ARCH_AMD64)
 # define FT_SKIP_LEN_SHIFT	57	/* Bits 57-63 (7 bits). LA57: 57-bit VA. */
 # define FT_SKIP_LEN_BITS	7
 #elif defined(URCU_ARCH_AARCH64)

@@ -1565,7 +1565,9 @@ enum cds_ft_status cds_ft_prev(struct cds_ft *ft,
  * - > 0: Explicit key length (must not exceed trie's max length).
  * - 0: NIL key (zero-length).
  * - CDS_FT_LEN_DEFAULT: Use the trie's configured fixed length.
- * @node: Node to insert.
+ * @node: Node to insert.  A tag in the top bits of its address is
+ *        refused by a group which uses the skip-compressed encoding
+ *        (see cds_ft_group_attr_set_lookup_optimization()).
  *
  * Returns CDS_FT_STATUS_OK on success, or a negative cds_ft_status
  * on error.  On failure, @node has not been published and is left
@@ -1599,7 +1601,9 @@ enum cds_ft_status cds_ft_insert(struct cds_ft *ft,
  * - > 0: Explicit key length (must not exceed trie's max length).
  * - 0: NIL key (zero-length).
  * - CDS_FT_LEN_DEFAULT: Use the trie's configured fixed length.
- * @node: Node to insert.
+ * @node: Node to insert.  A tag in the top bits of its address is
+ *        refused by a group which uses the skip-compressed encoding
+ *        (see cds_ft_group_attr_set_lookup_optimization()).
  * @result_node: Node output. Set to @node if successfully inserted. Set to
  *               the existing node if a duplicate exists. Set to NULL on
  *               error.
@@ -1660,7 +1664,9 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
  * - > 0: Explicit key length (must not exceed trie's max length).
  * - 0: NIL key (zero-length).
  * - CDS_FT_LEN_DEFAULT: Use the trie's configured fixed length.
- * @node: Node to insert.
+ * @node: Node to insert.  A tag in the top bits of its address is
+ *        refused by a group which uses the skip-compressed encoding
+ *        (see cds_ft_group_attr_set_lookup_optimization()).
  * @result_node: Node output. Set to the head of the previously existing
  *               duplicate chain if a key match existed, or NULL if no
  *               previous node existed at this key. Set to NULL on error.
@@ -1733,6 +1739,9 @@ enum cds_ft_status cds_ft_insert_replace(struct cds_ft *ft,
  *            lock.  It cannot refresh a node you already hold.
  * @new_node: Node to insert in place of @old_node. Must be
  *            initialized with cds_ft_node_init() before this call.
+ *            A tag in the top bits of its address is refused by a
+ *            group which uses the skip-compressed encoding (see
+ *            cds_ft_group_attr_set_lookup_optimization()).
  *
  * Atomically replaces @old_node with @new_node in the duplicate
  * chain at the iterator's key position. The @new_node inherits the
@@ -3031,18 +3040,24 @@ enum cds_ft_status cds_ft_group_attr_set_key_map(struct cds_ft_group_attr *attr,
  *
  * Requirement: on 64-bit architectures, SPECULATIVE may use the
  * skip-compressed encoding, which stores data in unused high pointer
- * bits.  The external node pointers (struct cds_ft_node *) stored in
- * the trie must then not carry metadata in their upper bits.
+ * bits.
  *
  * On Linux the library asks the kernel whether address tagging is on:
  * the tagged address ABI (AArch64 MTE and top byte ignore, HWASan,
  * RISC-V pointer masking) and x86 LAM.  If it is, the group does not
  * use the skip-compressed encoding.  The check runs on the calling
  * thread, in cds_ft_group_attr_create(), in this function, and in
- * cds_ft_group_create() with a NULL attr.  It cannot see tagging turned on later, nor tags the
- * kernel does not know about, such as AArch64 PAC signatures on data
- * pointers.  Strip those before passing the pointer to the insertion
- * API, or select EAGER.
+ * cds_ft_group_create() with a NULL attr.  It cannot see tagging turned
+ * on later, nor tags the kernel does not know about, such as AArch64 PAC
+ * signatures on data pointers.
+ *
+ * A group which uses the encoding cannot store a node pointer
+ * (struct cds_ft_node *) with a bit set in those high bits.
+ * cds_ft_insert(), cds_ft_insert_unique(), cds_ft_insert_replace() and
+ * cds_ft_replace() refuse such a pointer with
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.  A group which does not use it
+ * (EAGER, or tagging detected) stores the pointer as it is, tag
+ * included, and hands it back unchanged.
  *
  * Returns CDS_FT_STATUS_OK on success,
  * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for an unknown @opt value.

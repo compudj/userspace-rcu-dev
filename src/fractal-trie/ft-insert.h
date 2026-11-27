@@ -4189,7 +4189,8 @@ int _cds_ft_insert(struct cds_ft *ft,
 	struct ft_lock_ctx actx;
 	struct ft_op optxn;		/* persistent handle spanning the retry loop */
 
-	if (!valid_external_node(node) || !valid_key_len(ft, key_len))
+	if (!valid_external_node(node) || !ft_node_ptr_storable(ft, node)
+			|| !valid_key_len(ft, key_len))
 		return -EINVAL;
 	if (caa_likely(km->identity)) {
 		key = _key;
@@ -5461,7 +5462,8 @@ int _cds_ft_insert_replace(struct cds_ft *ft,
 	*old_node_ret = NULL;
 	ft_op_retry_init(&op_retry, FT_OP_INSERT_REPLACE, _key, key_len);
 
-	if (!valid_external_node(node) || !valid_key_len(ft, key_len))
+	if (!valid_external_node(node) || !ft_node_ptr_storable(ft, node)
+			|| !valid_key_len(ft, key_len))
 		return -EINVAL;
 	if (caa_likely(km->identity)) {
 		key = _key;
@@ -7661,6 +7663,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	iter_debug_path_check(iter);
 
 	if (!valid_external_node(old_node) || !valid_external_node(new_node)
+			|| !ft_node_ptr_storable(ft, new_node)
 			|| !valid_key_len(ft, key_len)) {
 		s = CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 		return ft_replace_exit(&hm, s);

@@ -1323,12 +1323,14 @@ struct cds_ft_inode *ft_node_ptr(struct cds_ft_inode_flag *node)
 
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 	/*
-	 * Clear the top FT_SKIP_LEN_BITS (7 bits).  In a hot loop
-	 * the compiler hoists FT_ADDR_MASK into a register.  This is
-	 * then a single 1-cycle AND that runs in parallel with the
-	 * mask chain above.
+	 * Clear the skip-length bits, unless the low three bits are all
+	 * clear.  Such a pointer is an external node pointer which is not
+	 * a skip pointer (FT_EXT_SKIP_MASK).  Its high bits, if any, are
+	 * the application's address tag, and must be kept for the access.
+	 * Internal and compressed pointers always have a low bit set.
 	 */
-	v &= FT_ADDR_MASK;
+	if (v & FT_LOW_TAG_MASK)
+		v &= FT_ADDR_MASK;
 #endif
 
 	return (struct cds_ft_inode *) (v & mask);
@@ -1351,7 +1353,8 @@ struct cds_ft_inode *ft_node_ptr_raw(struct cds_ft_inode_flag *node)
 	unsigned long mask = (v & 1) ? mask_internal : ~7UL;
 
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-	v &= FT_ADDR_MASK;
+	if (v & FT_LOW_TAG_MASK)	/* keep an address tag: see ft_node_ptr */
+		v &= FT_ADDR_MASK;
 #endif
 
 	return (struct cds_ft_inode *) (v & mask);
@@ -2426,10 +2429,18 @@ struct cds_ft_inode_flag *ft_get_parent_rcu(struct cds_ft *ft,
 /* Skip-compressed pointer helpers. */
 
 #ifdef FEATURE_FT_SKIP_COMPRESSED
+/*
+ * A skip pointer has its skip-length bits set and one of its low three
+ * bits set (FT_EXT_SKIP_MASK marks one to an external child).  An
+ * external pointer with its low three bits clear is never one: its high
+ * bits are an address tag.
+ */
 static inline
 bool ft_node_skip_compressed(struct cds_ft_inode_flag *node)
 {
-	return ((unsigned long) node >> FT_SKIP_LEN_SHIFT) != 0;
+	unsigned long v = (unsigned long) node;
+
+	return (v >> FT_SKIP_LEN_SHIFT) != 0 && (v & FT_LOW_TAG_MASK) != 0;
 }
 
 static inline
@@ -2440,13 +2451,19 @@ unsigned int ft_skip_len(struct cds_ft_inode_flag *node)
 
 /*
  * ft_skip_child_ptr: extract the child tagged pointer from a skip
- * pointer by clearing the skip-length bits.
+ * pointer by clearing the skip-length bits.  For an external child,
+ * also clear FT_EXT_SKIP_MASK.  In an internal pointer, bit 2 belongs
+ * to the type index and is kept.
  */
 static inline
 struct cds_ft_inode_flag *ft_skip_child_ptr(struct cds_ft_inode_flag *node)
 {
+	unsigned long v = (unsigned long) node & FT_ADDR_MASK;
+
 	ft_assert_resolved(node);
-	return (struct cds_ft_inode_flag *) ((unsigned long) node & FT_ADDR_MASK);
+	if ((v & FT_TAG_MASK) == 0)
+		v &= ~(unsigned long) FT_EXT_SKIP_MASK;
+	return (struct cds_ft_inode_flag *) v;
 }
 
 /*
@@ -2486,6 +2503,17 @@ struct cds_ft_inode_flag *ft_skip_compressed_flag(
 	 * -UNDEBUG smoke tests, instead of silently corrupting the trie.
 	 */
 	assert(((unsigned long) child >> FT_SKIP_LEN_SHIFT) == 0);
+	/*
+	 * An external child gets FT_EXT_SKIP_MASK, so that the result is
+	 * told apart from a tagged application pointer.  An external node
+	 * is 8-byte aligned, so the bit is clear in @child.
+	 */
+	if (((unsigned long) child & FT_TAG_MASK) == 0) {
+		assert(((unsigned long) child & FT_EXT_SKIP_MASK) == 0);
+		return (struct cds_ft_inode_flag *)
+			((unsigned long) child | FT_EXT_SKIP_MASK |
+			 ((unsigned long) len << FT_SKIP_LEN_SHIFT));
+	}
 	return (struct cds_ft_inode_flag *)
 		((unsigned long) child |
 		 ((unsigned long) len << FT_SKIP_LEN_SHIFT));
@@ -4980,6 +5008,30 @@ static
 bool valid_external_node(struct cds_ft_node *node)
 {
 	return node != NULL && ft_node_external((struct cds_ft_inode_flag *) node);
+}
+
+/*
+ * Return false for a node pointer which @ft cannot store: in a group
+ * with the skip encoding, one with a bit set at or above
+ * FT_SKIP_LEN_SHIFT, such as an address tag (MTE, HWASan, LAM).  When
+ * that node becomes the child of a compressed node, the encoder ORs the
+ * path length into those bits (ft_skip_compressed_flag).  The tag and
+ * the length would then mix.  A group without the encoding stores such
+ * a pointer as it is: the readers keep the high bits of an external
+ * pointer whose low three bits are clear (FT_EXT_SKIP_MASK).  The insert
+ * entries refuse the pointer before they touch the node.
+ */
+static inline
+bool ft_node_ptr_storable(const struct cds_ft *ft, const struct cds_ft_node *node)
+{
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+	return !ft_group_skip_compressed(ft->group) ||
+		((uintptr_t) node >> FT_SKIP_LEN_SHIFT) == 0;
+#else
+	(void) ft;
+	(void) node;
+	return true;
+#endif
 }
 
 /*
