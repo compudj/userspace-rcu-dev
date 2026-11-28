@@ -3993,6 +3993,8 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 extern long cds_ft_fault_flip_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
+extern long cds_ft_fault_compact_repeat;
+extern unsigned long cds_ft_fault_compact_refused;
 extern long cds_ft_fault_removeall_countdown;
 #endif
 
@@ -4027,8 +4029,9 @@ void ft_replace_fault_arm_abort(struct ft_flip_txn *t)
 }
 
 /*
- * Refuse the next RELOCATE lock-set acquire, for cds_ft_compact_step's
- * otherwise unexecutable contention bail (cds_ft_fault_compact_countdown).
+ * Refuse the next RELOCATE lock-set acquire, so that a test can run the
+ * contention arm of cds_ft_compact_step on demand
+ * (cds_ft_fault_compact_countdown).
  * Scoped by the mode because FT_RECOMPACT_RELOCATE has exactly one caller --
  * ft_compact_relocate_at -- so no other recompact user is perturbed.
  *
@@ -4088,7 +4091,11 @@ bool ft_recompact_fault_refuse_acquire(enum ft_recompact mode)
 	if (cds_ft_fault_compact_countdown < 0)
 		return false;
 	if (cds_ft_fault_compact_countdown == 0) {
-		cds_ft_fault_compact_countdown = -1;
+		cds_ft_fault_compact_refused++;
+		if (cds_ft_fault_compact_repeat > 1)
+			cds_ft_fault_compact_repeat--;
+		else
+			cds_ft_fault_compact_countdown = -1;
 		return true;
 	}
 	cds_ft_fault_compact_countdown--;

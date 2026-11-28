@@ -225,7 +225,7 @@
  *   - no rank statistics on a trie which needs concurrent writers.  They
  *     turn a FINE group into a COARSE one: see
  *     cds_ft_group_attr_set_rank_stats.
- *   - point writers kept out of compaction: see cds_ft_compact.
+ *   - cds_ft_recompute_stats kept out of compaction: see cds_ft_compact.
  *   - no call to cds_ft_compact inside a read-side critical section, and
  *     no RCU-protected reference held across it.  Each relocation frees
  *     memory only after a grace period.  Under QSBR, the call reports
@@ -1589,10 +1589,8 @@ enum cds_ft_status cds_ft_prev(struct cds_ft *ft,
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
  *   cds_ft_remove and cds_ft_remove_all on the same trie, including on the same
  *   key.
- *   ☐ Mutual exclusion against cds_ft_compact_step is still the caller's
- *   responsibility.  Concurrent compaction is the LAST
- *   step of the transition, by plan.  See "THE FINE-LOCKING TRANSITION IS
- *   INCOMPLETE" at enum cds_ft_writer_strategy.
+ *   It may also run concurrently with cds_ft_compact and
+ *   cds_ft_compact_step.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock, so any mix of update operations may be called concurrently.
@@ -1637,10 +1635,8 @@ enum cds_ft_status cds_ft_insert(struct cds_ft *ft,
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
  *   cds_ft_remove and cds_ft_remove_all on the same trie, including on the same
  *   key.
- *   ☐ Mutual exclusion against cds_ft_compact_step is still the caller's
- *   responsibility.  Concurrent compaction is the LAST
- *   step of the transition, by plan.  See "THE FINE-LOCKING TRANSITION IS
- *   INCOMPLETE" at enum cds_ft_writer_strategy.
+ *   It may also run concurrently with cds_ft_compact and
+ *   cds_ft_compact_step.
  *
  *   ☞ The op takes the duplicate chain's HOLDER lock and derives its routing
  *   under it.  That conversion is deliberately SMALLER than cds_ft_remove's,
@@ -1717,10 +1713,8 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
  *   cds_ft_remove of a node in the displaced chain returns
  *   CDS_FT_STATUS_NOT_FOUND.
  *
- *   ☐ The caller must still ensure mutual exclusion against
- *   cds_ft_compact_step.  Concurrent compaction
- *   is the LAST step of the transition, by plan.  See "THE FINE-LOCKING
- *   TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy.
+ *   It may also run concurrently with cds_ft_compact and
+ *   cds_ft_compact_step.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock, so any mix of update operations may be called concurrently.
@@ -1776,10 +1770,8 @@ enum cds_ft_status cds_ft_insert_replace(struct cds_ft *ft,
  *   commit.  An attempt that loses either one publishes nothing and is
  *   re-derived.
  *
- *   ☐ The caller must still ensure mutual exclusion against
- *   cds_ft_compact_step.  Concurrent compaction
- *   is the LAST step of the transition, by plan.  See "THE FINE-LOCKING
- *   TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy.
+ *   It may also run concurrently with cds_ft_compact and
+ *   cds_ft_compact_step.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock, so any mix of update operations may be called concurrently.
@@ -1828,10 +1820,8 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
  *   cds_ft_remove and cds_ft_remove_all on the same trie, including on the same
  *   key.
  *
- *   ☐ The caller must still ensure mutual exclusion against
- *   cds_ft_compact_step.  Concurrent compaction
- *   is the LAST step of the transition, by plan.  See "THE FINE-LOCKING
- *   TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy.
+ *   It may also run concurrently with cds_ft_compact and
+ *   cds_ft_compact_step.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock, so any mix of update operations may be called concurrently.
@@ -1897,10 +1887,8 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
  *     expected-old as the check.
  *   An attempt that loses either one publishes nothing and is re-derived.
  *
- *   ☐ The caller must still ensure mutual exclusion against
- *   cds_ft_compact_step.  Concurrent compaction
- *   is the LAST step of the transition, by plan.  See "THE FINE-LOCKING
- *   TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy.
+ *   It may also run concurrently with cds_ft_compact and
+ *   cds_ft_compact_step.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock, so any mix of update operations may be called concurrently.
@@ -3394,17 +3382,18 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  * operation can run there.  A second trie-wide lock serializes bulk
  * operations against each other.  It is held across those grace periods.
  *
- * The fine-locking transition is incomplete.  Every point operation is
- * converted.  These may run concurrently with each other on a FINE trie,
- * including on the same key:
+ * Every point operation is converted.  These may run concurrently with each
+ * other on a FINE trie, including on the same key:
  *   - cds_ft_insert, cds_ft_insert_unique and cds_ft_insert_replace;
  *   - cds_ft_replace;
  *   - cds_ft_remove and cds_ft_remove_all;
- *   - cds_ft_recompute_stats.
- * Two functions still need the caller's mutual exclusion against other
- * writers of the same trie: cds_ft_compact and cds_ft_compact_step.  See
- * each function.  By plan, concurrent compaction is the last step of
- * the transition.
+ *   - cds_ft_recompute_stats;
+ *   - cds_ft_compact and cds_ft_compact_step.
+ * One pair still needs the caller's mutual exclusion: cds_ft_compact or
+ * cds_ft_compact_step against cds_ft_recompute_stats.  See cds_ft_compact.
+ * Compaction copies each node's key count with a plain load.  That is sound
+ * beside the point writers because no rank statistics exist on a FINE trie
+ * (see cds_ft_group_attr_set_rank_stats).
  *
  * The transition log and its open design items are in
  * doc/design/mw-to-fine-locking-remainder.md, section "Moved from the
@@ -4328,17 +4317,21 @@ enum cds_ft_compact_status {
  * graft-based population fragmentation cost a trie over time.
  *
  * One-shot convenience wrapper around cds_ft_compact_begin/step/end.  The
- * caller must exclude the point writers of @ft and cds_ft_recompute_stats
- * for the whole call.  Bulk ops need no caller exclusion: on a
- * CDS_FT_WRITER_LOCK_FINE trie the call queues behind a live bulk op.
- * Concurrent RCU readers are permitted throughout.  Other tries sharing the
- * group keep mutating: the group stays online.
+ * caller must exclude cds_ft_recompute_stats on @ft for the whole call.
+ * Point writers and bulk ops need no caller exclusion.  On a
+ * CDS_FT_WRITER_LOCK_FINE trie, a point writer may run beside the call: each
+ * relocation locks the nodes it moves, as a point op does.  A step queues
+ * behind a live bulk op.  On a CDS_FT_WRITER_LOCK_COARSE trie, each step takes
+ * the FT-wide writer lock.  Concurrent RCU readers are permitted throughout.
+ * Other tries sharing the group keep mutating: the group stays online.
  *
  * Returns CDS_FT_COMPACT_DONE once the trie is fully compacted.  Returns
  * CDS_FT_COMPACT_OOM if it stopped early under memory pressure.  An
  * allocation failed, so the one-shot leaves the affected node in place and
  * STOPS rather than walking the rest of the trie into doomed allocations.
  * Returns CDS_FT_COMPACT_BUSY if a step stopped early on writer contention.
+ * Point writers changed the part of the trie that a relocation had planned
+ * on, at each of several attempts.
  * In both early-stop cases the trie stays valid and correct, only partially
  * compacted. A caller that wants to free memory and continue from where it
  * stopped should drive the resumable cds_ft_compact_begin/step/end API
@@ -4369,24 +4362,18 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft);
  * Resumable compaction (cds_ft_compact_begin / _step / _end).
  *
  * Lets a long compaction be interleaved with concurrent mutations of the
- * SAME trie.  The caller drives it.  It excludes the other writers of @ft
- * only around each cds_ft_compact_step, and releases that exclusion between
- * steps.  The library provides no such lock under CDS_FT_WRITER_LOCK_FINE:
- * use an application mutex that the point writers of @ft also take.  Bulk
- * ops need no such exclusion.  Other writers then get a window between
- * steps, and so do the grace periods that drain reclaimed ranges.  Under a
- * quiescent-state flavor (QSBR) that window only opens when the calling
- * thread reports a quiescent state or goes offline between two steps: the
- * library does not do it here.  Each
- * step tolerates the structure changing between steps (a writer may mutate
- * the trie while the lock is dropped).
+ * SAME trie.  The caller drives it.  Point writers and bulk ops of @ft need
+ * no caller exclusion, as for cds_ft_compact.  cds_ft_recompute_stats on @ft
+ * does: keep it out of every step.  The grace periods that drain reclaimed
+ * ranges complete between steps.  Under a quiescent-state flavor (QSBR),
+ * they complete only when the calling thread reports a quiescent state or
+ * goes offline between two steps.  The library does not do it here.  Each
+ * step tolerates the structure changing, during the step and between steps.
  *
  *   struct cds_ft_compact_state *st = cds_ft_compact_begin(ft);
  *   enum cds_ft_compact_status s;
  *   do {
- *           app_writer_lock();
  *           s = cds_ft_compact_step(st, batch);
- *           app_writer_unlock();
  *           if (s == CDS_FT_COMPACT_OOM) {
  *                   ... free memory, then loop to resume from the same key ...
  *           }
@@ -4412,13 +4399,13 @@ struct cds_ft_compact_state *cds_ft_compact_begin(struct cds_ft *ft);
  * @st: State from cds_ft_compact_begin.
  * @batch: Maximum nodes to relocate this step (0 selects a default).
  *
- * The caller must exclude the other writers of @ft (the point ops and
- * cds_ft_recompute_stats) across this call.  Bulk ops need no caller
- * exclusion.  On a
- * CDS_FT_WRITER_LOCK_FINE trie the step also takes part in the bulk-op mode
- * flip on its own, like a point op.  While a bulk op (detach, graft,
- * graft_swap, merge, rekey) is live on @ft, the step queues on the trie-wide
- * writer lock.
+ * The caller must exclude cds_ft_recompute_stats on @ft across this call.
+ * Point writers and bulk ops need no caller exclusion.  On a
+ * CDS_FT_WRITER_LOCK_FINE trie, each relocation locks the nodes it moves, as
+ * a point op does.  If a point writer changed them first, the step walks the
+ * key again.  The step also takes part in the bulk-op mode flip on its own,
+ * like a point op.  While a bulk op (detach, graft, graft_swap, merge, rekey)
+ * is live on @ft, the step queues on the trie-wide writer lock.
  * Returns:
  *   CDS_FT_COMPACT_MORE - more work remains; call again.
  *   CDS_FT_COMPACT_DONE - the trie is fully compacted.

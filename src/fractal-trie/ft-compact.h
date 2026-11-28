@@ -27,10 +27,12 @@
  * BFS+DFS and density-DFS all tie.  The win is to recover the locality lost
  * to churn/graft, so we use plain DFS.
  *
- * Concurrency: the caller excludes the point writers.  A bulk op may run
- * between two steps (see cds_ft_compact_step).  Concurrent RCU readers are
- * fine.  Each
- * node is republished (ft_node_recompact) and its old copy is RCU-freed
+ * Concurrency: point writers may run beside a step.  Each relocation takes
+ * the lock set of the node it moves, like a point op, and checks its plan
+ * under it.  A stale plan returns -EAGAIN, and the descent walks the key
+ * again (FT_COMPACT_DESCEND_RETRIES).  A bulk op may run between two steps
+ * (see cds_ft_compact_step).  Concurrent RCU readers are fine.  Each node is
+ * republished (ft_node_recompact) and its old copy is RCU-freed
  * (cds_ft_free_item).  So a reader observes the old or the new node, never a
  * freed one.
  *
@@ -52,9 +54,14 @@
 /* A relocation publish is at most the forward edge + a compressed parent's SKIP_X dual. */
 #define FT_RELOCATE_COMMIT_MAX_EDGES	2
 /*
- * Relocate the internal node at *@holder into a fresh slot; RCU-free the old.
- * Sets *@bail on a best-effort leave-in-place (allocation failure) so the
- * caller can stop the pass rather than keep walking into doomed allocations.
+ * Relocate the internal node @nf, which the descent read from *@holder, into
+ * a fresh slot.  RCU-free the old one.  On failure, leave the node in place
+ * and set *@bail to the errno:
+ * - -ENOMEM: an allocation failed.  The caller stops the pass rather than
+ *   walk into more failed allocations.
+ * - -EAGAIN: a point writer changed *@holder or a node of the lock set since
+ *   the descent read it (see ft_node_recompact).  The caller walks the key
+ *   again.
  *
  * @ctx carries the walk's held set and op handle into the recompaction's {C, P,
  * GP} acquire.
@@ -62,10 +69,10 @@
 static
 void ft_compact_relocate_at(struct cds_ft *ft,
 		struct cds_ft_inode_flag **holder,
+		struct cds_ft_inode_flag *nf,
 		const struct ft_lock_ctx *ctx,
 		int *bail)
 {
-	struct cds_ft_inode_flag *nf = *holder;
 	unsigned int type_index = ft_node_type(nf);
 	struct cds_ft_inode *node = ft_node_ptr(nf), *old_ret = NULL;
 	struct cds_ft_metadata *meta = cds_ft_item_to_metadata(node);
@@ -120,36 +127,21 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 		 *   any reader-visible store;
 		 * - the copy met a peer's parked flip proxy and abandoned
 		 *   itself;
-		 * - once this walk takes the DLM path: a lock-set acquire
-		 *   that a peer already holds.
+		 * - a lock-set acquire that a peer already holds;
+		 * - under the locks, the slot no longer holds the planned
+		 *   node: a point writer changed it.
 		 *
 		 * Every one of them returns before the child re-parent sweep.
 		 * So nothing was recorded into @rec, no mark is still held and
 		 * no copy is unfreed.  Best-effort: leave the node in place.
 		 * A later compaction pass retries a bailed relocation.
 		 *
-		 * ☞ THE CONTENDED CASE IS LATENT, NOT LIVE.  This comment used
-		 * to state otherwise.  cds_ft_compact_step's contract requires
-		 * the caller to hold its writer exclusion across the call.  So
-		 * no peer can park a proxy, hold a lock-set or move a member
-		 * under this walk.  The -EAGAIN classes listed above cannot
-		 * occur.
-		 *
-		 * This was MEASURED over both suites with fault injection
-		 * armed.  1,798 relocations reached this site.  6 bailed with
-		 * ENOMEM and ZERO with -EAGAIN.  So CDS_FT_COMPACT_OOM is an
-		 * accurate report TODAY, not a mislabel.
-		 *
-		 * It becomes a mislabel the moment compact is converted to
-		 * fine-grained locking.  So both halves are in place AHEAD of
-		 * that:
-		 * - @bail carries the errno rather than a bool;
-		 * - cds_ft_compact_step reports -EAGAIN as
-		 *   CDS_FT_COMPACT_BUSY instead of _OOM.
-		 *
-		 * A caller told OOM frees memory.  A caller told BUSY just
-		 * resumes.  cds_ft_fault_compact_countdown executes this arm
-		 * until a real peer can.
+		 * Point writers run beside the step, so the contended causes
+		 * do occur.  @bail keeps -EAGAIN apart from -ENOMEM.
+		 * cds_ft_compact_step reports -EAGAIN as CDS_FT_COMPACT_BUSY,
+		 * not _OOM.  A caller told OOM frees memory.  A caller told
+		 * BUSY only resumes.  Before that, the descent walks the key
+		 * again (FT_COMPACT_REPLAN_OR_STOP).
 		 */
 		if (txn)
 			ft_flip_txn_destroy(txn);	/* reserved, unused */
@@ -166,26 +158,30 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 	 * *holder and the old copy is frozen dead.
 	 */
 	/*
-	 * This commit cannot fail.  The caller excludes every peer writer, so
-	 * nothing can abort it.  Every acquire ran before it, and a failed one
-	 * bailed above.  No bail is written for a failed commit.
-	 *
-	 * If it fails anyway, the forward publish never landed.  *@holder
-	 * still names the OLD copy, and the free below would reclaim a live
-	 * node.  So report it and abort, in every build, as
-	 * ft_flip_txn_commit_unfailable does.  Write a bail here when
-	 * compaction moves to fine-grained locking.
+	 * Every word this commit records is owned by a node of the acquired
+	 * set {C, P, GP}, or by the root lock.  So a point writer cannot make
+	 * it abort, and this check is defensive.  A failed commit installs
+	 * nothing and consumes @txn, as for a point op (see
+	 * ft_remove_commit_rec).  *@holder still names the OLD copy, so do not
+	 * free it.  Free the fresh copy, which was never published, as the
+	 * point ops do.  On an abort, the descent then walks this key again.
+	 * A memory error stops the pass as -ENOMEM.
 	 */
 	{
-		enum urcu_txn_status st = ft_remove_commit_rec(ft, &rec, NULL,
-				NULL, txn, false);
+		struct cds_ft_inode_flag *fresh = NULL;
+		enum urcu_txn_status st;
+		unsigned int i;
 
+		for (i = 0; i < rec.n; i++)
+			if (rec.slot[i] == (void **) holder)
+				fresh = rec.new_val[i];
+		st = ft_remove_commit_rec(ft, &rec, NULL, NULL, txn, false);
 		if (caa_unlikely(st != URCU_TXN_STATUS_OK)) {
-			fprintf(stderr, "FT UNFAILABLE COMMIT FAILED: status %d "
-				"in a compaction relocation -- its writer "
-				"exclusion premise is false\n", (int) st);
-			fflush(stderr);
-			abort();
+			if (fresh)
+				free_cds_ft_node_unpublished(ft,
+					ft_node_ptr(fresh));
+			*bail = st == URCU_TXN_STATUS_ABORT ? -EAGAIN : -ENOMEM;
+			return;
 		}
 	}
 	/*
@@ -238,6 +234,15 @@ void ft_compact_unlock_set(const struct ft_dlm_member *set, unsigned int nr)
 			ft_meta_lock_release(set[i].held.lock);
 }
 
+/* Does the slot word @w hold a skip word whose compressed node is @cn? */
+static inline
+bool ft_compact_skip_names(struct cds_ft *ft, struct cds_ft_inode_flag *w,
+		struct cds_ft_compressed_node *cn)
+{
+	return w && !ft_node_flip_proxy(w) && ft_node_skip_compressed(w) &&
+		ft_skip_to_compressed(ft, w) == cn;
+}
+
 /*
  * Relocate a compressed node @cn into a fresh slot, keeping the same length.
  *
@@ -256,9 +261,12 @@ void ft_compact_unlock_set(const struct ft_dlm_member *set, unsigned int nr)
  * needs no change.
  *
  * @gp_slot: grandparent slot holding the cn flag (traditional), or NULL (skip).
- * @gp_nf:   the node that CONTAINS @gp_slot -- the dual's owner.  Passed so the
- *           record can NAME it; see the record below for why that is worth
- *           plumbing and why it changes no behaviour.
+ * @skip_slot: in the skip form, the grandparent slot holding the skip word
+ *           that resolves to @cn; NULL in the traditional form.
+ * @gp_nf:   the grandparent: the node whose slot names @cn, directly or by a
+ *           skip pointer.  It owns the back edge of @cn.  In the traditional
+ *           form, it contains @gp_slot.  On a fine trie, this function locks
+ *           it.
  * Returns the new compressed node.  On failure, returns @cn unchanged and
  * sets *@bail so the caller can stop the pass.
  */
@@ -266,6 +274,7 @@ static
 struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		struct cds_ft_compressed_node *cn,
 		struct cds_ft_inode_flag **gp_slot,
+		struct cds_ft_inode_flag **skip_slot,
 		struct cds_ft_inode_flag *gp_nf,
 		unsigned int cn_depth,
 		const struct ft_lock_ctx *ctx,
@@ -309,9 +318,16 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		set[0] = (struct ft_dlm_member){
 			.nf = ft_compressed_node_flag(cn), .node = cn_meta,
 			/* validates @cn is still the grandparent's child */
-			.guard_child = gp_slot ? cn_meta : NULL,
-			.guard_pf = gp_slot ? gp_nf : NULL };
-		if (gp_slot && gp_nf) {
+			.guard_child = gp_nf ? cn_meta : NULL,
+			.guard_pf = gp_nf };
+		/*
+		 * The grandparent owns the back edge of @cn (FT-SLOT-3),
+		 * which the copy below takes over.  So lock it in the skip
+		 * form too, where @gp_slot is NULL.  Otherwise a point writer
+		 * may move @cn under a new grandparent meanwhile, and the
+		 * copy would name the retired one.
+		 */
+		if (gp_nf) {
 			unsigned int gp_span = ft_node_span(ft, gp_nf);
 
 			if (gp_span > cn_depth) {
@@ -341,6 +357,22 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 				*bail = -EAGAIN;
 				return cn;
 			}
+		}
+		/*
+		 * The walk may have found @cn through its child's back-pointer,
+		 * which a point writer can move.  So check under the
+		 * grandparent's lock that the parent of @cn is still the
+		 * grandparent.  In the skip form, check also that the skip word
+		 * still resolves to @cn.
+		 */
+		if ((gp_nf && ft_parent_node_resolved(
+				rcu_dereference(cn_meta->parent_word))
+				!= gp_nf) ||
+				(skip_slot && !ft_compact_skip_names(ft,
+					rcu_dereference(*skip_slot), cn))) {
+			ft_compact_unlock_set(set, 2);
+			*bail = -EAGAIN;
+			return cn;
 		}
 	}
 	len = cn->len;
@@ -465,7 +497,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		 * tombstone flip together, and the lock's release is the
 		 * commit's.
 		 */
-		struct ft_flip_txn *t = ft_flip_txn_create_bounded(ft, 5);
+		struct ft_flip_txn *t = ft_flip_txn_create_bounded(ft, 6);
 
 		if (!t) {
 			free_compressed_node_unpublished(ft, cn2);
@@ -556,9 +588,10 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
  *
  * The head's UPWARD reference (head->prev) is then re-pointed with a PLAIN
  * RCU store.  An up-walk reader resolves the old or the new cell.  Both
- * carry an IDENTICAL parent: compaction runs under writer exclusion, so
- * @old->parent is settled.  @old stays live until its grace period.  So no
- * multi-edge flip is needed: the lone-edge store installs no proxy.
+ * carry an IDENTICAL parent: @old->parent is settled under the holder's
+ * lock, which the relocation takes on a fine trie.  @old stays live until
+ * its grace period.  So no multi-edge flip is needed: the lone-edge store
+ * installs no proxy.
  *
  * head-prev readers now resolve a parked proxy at the load, via
  * ft_dereference_prev_resolved.  So a proxy there would be legal, but this
@@ -875,7 +908,8 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 			cds_ft_item_to_metadata(cell)))
 		return;
 	ft_compact_relocate_cell(ft, cell, holder_nf, ctx, bail);
-	(*relocated)++;
+	if (!*bail)
+		(*relocated)++;
 }
 
 /*
@@ -901,6 +935,32 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
  * ordered cell is relocated from HERE (ft_compact_cell_at).  This is the one
  * frame that knows the chain's holder.  The cell's lock is taken on it.
  */
+/* How many times one key's walk restarts after a point writer's change. */
+#define FT_COMPACT_DESCEND_RETRIES	8
+
+/*
+ * A relocation found its plan stale, or ran out of memory.  On -EAGAIN, a
+ * point writer changed that part of the trie since the walk read it: walk
+ * the key again from the root while retries are left.  Otherwise return
+ * with *bail set.  The step then reports BUSY, or OOM for -ENOMEM, and the
+ * next step resumes at this key.  This uses the locals of
+ * ft_compact_descend, and jumps to its restart label.
+ */
+#define FT_COMPACT_REPLAN_OR_STOP()					\
+	do {								\
+		if (*bail == -EAGAIN && retries) {			\
+			ft_op_conflict(op);	/* age it, like a retry */\
+			retries--;					\
+			*bail = 0;					\
+			holder = &ft->root;				\
+			holder_owner = NULL;				\
+			depth = 0;					\
+			goto restart;					\
+		}							\
+		if (*bail)						\
+			return;						\
+	} while (0)
+
 static
 void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 		size_t key_len, struct cds_ft_node *cell_head,
@@ -912,6 +972,8 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 	struct cds_ft_inode_flag *holder_owner = NULL;
 	struct ft_lock_ctx ctx;
 	size_t depth = 0;
+	/* Walks of this key that a point writer's change may restart. */
+	unsigned int retries = FT_COMPACT_DESCEND_RETRIES;
 
 	/*
 	 * No outer held set.  Each relocation acquires, commits and releases
@@ -919,9 +981,10 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 	 * one, which ft_dlm_acquire_set already does.
 	 */
 	/*
-	 * @op has no retry loop behind it: a refused acquire here reaches the
-	 * caller as -EAGAIN.  So @op is carried for DEFERENCE, not aging.
-	 * The caller's ft_op_begin() honours lane->active.  A peer starving
+	 * On a stale plan, the descent walks the key again, up to
+	 * FT_COMPACT_DESCEND_RETRIES times (FT_COMPACT_REPLAN_OR_STOP).
+	 * Each re-plan ages @op, as a point op's retry does.  The caller's
+	 * ft_op_begin() honours lane->active.  A peer starving
 	 * on one of these anchors is queued in front of this pass rather
 	 * than barged past.
 	 *
@@ -930,12 +993,26 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 	 */
 	ft_lock_ctx_init(&ctx, NULL, op);
 
+restart:
 	for (;;) {
 		struct cds_ft_inode_flag *nf = rcu_dereference(*holder);
 		struct cds_ft_inode_flag **child_slot = NULL;
 		struct cds_ft_inode_flag *raw;
 		uint8_t ord;
 
+		if (!nf)
+			return;		/* the key was removed */
+		if (ft_node_flip_proxy(nf) || ft_node_compressed(nf) ||
+				ft_node_skip_compressed(nf)) {
+			/*
+			 * *@holder held a plain child when the walk chose it.
+			 * Now a point writer's commit is in flight on it (a
+			 * parked proxy), or has put a compressed node there.
+			 * The plan is stale: walk this key again.
+			 */
+			*bail = -EAGAIN;
+			FT_COMPACT_REPLAN_OR_STOP();
+		}
 		if (ft_node_external(nf)) {
 			/* reached a leaf: is it the chain the lookup landed on? */
 			if (cell_head && holder_owner &&
@@ -944,16 +1021,20 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 				ft_compact_cell_at(ft, cell_head, holder_owner,
 					&ctx, relocated,
 					bail);
+			FT_COMPACT_REPLAN_OR_STOP();
 			return;
 		}
 		if (!cds_ft_metadata_in_recompact_private(
 				cds_ft_item_to_metadata(ft_node_ptr(nf)))) {
-			ft_compact_relocate_at(ft, holder,
-				&ctx, bail);
+			ft_compact_relocate_at(ft, holder, nf, &ctx, bail);
+			FT_COMPACT_REPLAN_OR_STOP();
 			(*relocated)++;
-			if (*bail)
-				return;		/* memory pressure: stop the descent */
 			nf = rcu_dereference(*holder);	/* the relocated node */
+			if (!nf || ft_node_flip_proxy(nf) ||
+					ft_node_external(nf) ||
+					ft_node_compressed(nf) ||
+					ft_node_skip_compressed(nf))
+				goto restart;	/* changed again */
 		}
 		/*
 		 * Enter the node before descending past it, so that its
@@ -973,6 +1054,7 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 				ft_compact_cell_at(ft, cell_head, nf, &ctx,
 					relocated,
 					bail);
+			FT_COMPACT_REPLAN_OR_STOP();
 			return;
 		}
 		ord = key_to_ordinal(key[depth], km);
@@ -987,13 +1069,26 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 			unsigned int span = ft_skip_len(raw);
 
 			/*
+			 * A stale skip word can resolve to a node that is no
+			 * longer its compressed node.  Check the length the
+			 * skip word encodes before trusting it, here and on the
+			 * already-relocated shortcut below.
+			 */
+			if (!cn || cn->len != span) {
+				*bail = -EAGAIN;
+				FT_COMPACT_REPLAN_OR_STOP();
+			}
+
+			/*
 			 * Relocate the compressed node carrying the skip.
 			 *
 			 * ft_skip_to_compressed recovers it through the
 			 * child's back-pointer.  So a skip whose target is
 			 * an external leaf is handled too.  The parent of
-			 * such a leaf is cell-indirect.  Compaction's writer
-			 * exclusion keeps the back-pointer settled.
+			 * such a leaf is cell-indirect.  A point writer may
+			 * move that back-pointer: the relocation checks
+			 * under its locks that the skip still resolves to
+			 * cn, and re-plans otherwise.
 			 *
 			 * The grandparent slot is a skip pointer addressing
 			 * the target, not cn.  So it needs no repoint (NULL).
@@ -1006,10 +1101,10 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 			if (!cds_ft_metadata_in_recompact_private(
 					cds_ft_item_to_metadata((struct cds_ft_inode *) cn))) {
 				cn = ft_compact_relocate_compressed(ft, cn, NULL,
-					NULL, (unsigned int) depth, &ctx, bail);
+					child_slot, nf, (unsigned int) depth,
+					&ctx, bail);
+				FT_COMPACT_REPLAN_OR_STOP();
 				(*relocated)++;
-				if (*bail)
-					return;		/* memory pressure: stop the descent */
 			}
 			/*
 			 * Enter the LIVE compressed node by its own flag.
@@ -1029,10 +1124,10 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 			if (!cds_ft_metadata_in_recompact_private(
 					cds_ft_item_to_metadata((struct cds_ft_inode *) cn))) {
 				cn = ft_compact_relocate_compressed(ft, cn, child_slot,
-					nf, (unsigned int) depth, &ctx, bail);
+					NULL, nf, (unsigned int) depth, &ctx,
+					bail);
+				FT_COMPACT_REPLAN_OR_STOP();
 				(*relocated)++;
-				if (*bail)
-					return;		/* memory pressure: stop the descent */
 			}
 			holder_owner = ft_compressed_node_flag(cn);
 			/* The grandparent slot now holds the relocated node's flag. */

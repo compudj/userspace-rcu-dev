@@ -36385,34 +36385,23 @@ static int test_remove_moved_at_bulk_seam(void)
 
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_compact_countdown;
+extern long cds_ft_fault_compact_repeat;
+extern unsigned long cds_ft_fault_compact_refused;
 
 /*
- * COMPACT CONTENTION BAIL (cds_ft_fault_compact_countdown).
+ * COMPACT CONTENTION (cds_ft_fault_compact_*).
  *
- * WHY THIS EXISTS, as a count rather than an argument.  ft_compact_relocate_at
- * bails on -ENOMEM and on -EAGAIN and reports BOTH through one bool (*@oom).
- * The -EAGAIN half cannot occur today -- cds_ft_compact_step requires the
- * caller to hold writer exclusion, so no peer can refuse a lock-set -- and it
- * was measured never to: 1,798 relocations reaching the bail across both
- * suites, -ENOMEM 6, -EAGAIN ZERO.  The unwind that the fine-grained
- * conversion depends on was therefore unexecutable.
- *
- * The knob refuses ONE relocation lock-set acquire, which is the real -EAGAIN
- * class: it returns with nothing acquired and nothing published.
- *
- * ☠ NOT the relocation's COMMIT.  That commit is contractually infallible --
- * ft_node_recompact eagerly re-parents the rebuilt node's children ahead of it,
- * a point of no return -- and ft_compact_relocate_at asserts its success.
- * Arming the commit crashes on that assert; this is why the fault sits before
- * the acquire instead.
- *
- * ★ AND IT PINS THE REPORT: forced contention must surface as
- * CDS_FT_COMPACT_BUSY, never CDS_FT_COMPACT_OOM.  The two are both "stopped
- * early, resume from the interrupted key", but a caller told OOM frees memory
- * it does not need to free.  This assertion is what would catch the report
- * regressing to the old bool that could not tell them apart.
+ * A point writer beside a compaction step makes a relocation's lock-set
+ * acquire fail, or its plan stale.  The relocation returns -EAGAIN, and the
+ * descent walks the key again (FT_COMPACT_DESCEND_RETRIES re-plans).  The
+ * knob refuses @repeat acquires in a row, on the first relocation of a step:
+ * - one refusal is absorbed by a re-plan.  The step must not stop;
+ * - more refusals than the re-plans must stop the step with
+ *   CDS_FT_COMPACT_BUSY, never CDS_FT_COMPACT_OOM.  A caller told OOM frees
+ *   memory it does not need to free.
+ * Either way no key is lost and the trie verifies.
  */
-static int test_compact_contended_bail(void)
+static int compact_contended_run(long repeat, bool expect_busy)
 {
 	const unsigned int N = 2000;
 	struct cds_ft_group *group;
@@ -36441,33 +36430,35 @@ static int test_compact_contended_bail(void)
 		goto out;
 	}
 	/*
-	 * Refuse one acquire per step until the knob actually fires, then drive
-	 * the pass to completion.  Coverage is read from the KNOB (it
-	 * self-clears to -1 when it arms), never from the returned status --
-	 * that status is exactly the thing under suspicion here.
+	 * Arm the knob for the first step only, then drive the pass to
+	 * completion.  Coverage is read from the refusal count, never from the
+	 * returned status: that status is what is under test.
 	 */
 	do {
-		if (!fired)
+		unsigned long refused = cds_ft_fault_compact_refused;
+
+		if (!fired) {
+			cds_ft_fault_compact_repeat = repeat;
 			cds_ft_fault_compact_countdown = 0;
+		}
 		s = cds_ft_compact_step(st, 64);
-		if (!fired && cds_ft_fault_compact_countdown == -1) {
+		if (!fired && cds_ft_fault_compact_refused != refused) {
 			fired = 1;
-			/*
-			 * THE POINT OF THE TEST: the refusal is contention, so
-			 * the step must say BUSY.  OOM here would be the old
-			 * bool's conflation back again.
-			 */
-			if (s != CDS_FT_COMPACT_BUSY) {
-				fprintf(stderr, "compact contended: forced "
-					"contention reported %d, expected "
-					"CDS_FT_COMPACT_BUSY (%d)\n",
-					(int) s, (int) CDS_FT_COMPACT_BUSY);
+			if (expect_busy ? s != CDS_FT_COMPACT_BUSY :
+					s == CDS_FT_COMPACT_BUSY) {
+				fprintf(stderr, "compact contended: %ld "
+					"refusals reported %d, expected %s "
+					"BUSY (%d)\n",
+					repeat, (int) s,
+					expect_busy ? "" : "not",
+					(int) CDS_FT_COMPACT_BUSY);
 				ret = -1;
-				cds_ft_fault_compact_countdown = -1;
-				break;
 			}
 		}
 		cds_ft_fault_compact_countdown = -1;
+		cds_ft_fault_compact_repeat = 1;
+		if (ret)
+			break;
 
 		if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
 			fprintf(stderr, "compact contended: verify failed\n");
@@ -36492,6 +36483,7 @@ static int test_compact_contended_bail(void)
 	} while (s == CDS_FT_COMPACT_MORE || s == CDS_FT_COMPACT_BUSY);
 	cds_ft_compact_end(st);
 	cds_ft_fault_compact_countdown = -1;
+	cds_ft_fault_compact_repeat = 1;
 
 	keys_after = cds_ft_count_keys(ft);
 	if (!ret && keys_after != keys_before) {
@@ -36506,7 +36498,7 @@ static int test_compact_contended_bail(void)
 	/* A sweep that never refused an acquire proves nothing -- say so. */
 	if (!ret && !fired) {
 		fprintf(stderr, "compact contended: the knob never refused an "
-			"acquire -- the contention bail did not run\n");
+			"acquire -- the contention arm did not run\n");
 		ret = -1;
 	}
 out:
@@ -36515,6 +36507,15 @@ out:
 	cds_ft_destroy(ft);
 	cds_ft_group_destroy(group);
 	return ret;
+}
+
+static int test_compact_contended_bail(void)
+{
+	/* One refusal: a re-plan absorbs it. */
+	if (compact_contended_run(1, false))
+		return -1;
+	/* Far more refusals than re-plans: the step reports BUSY. */
+	return compact_contended_run(64, true);
 }
 #endif	/* FEATURE_FT_FAULT_INJECT */
 

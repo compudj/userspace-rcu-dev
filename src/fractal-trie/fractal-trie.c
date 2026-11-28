@@ -104,7 +104,7 @@
  *   - LOCK_COARSE: every update takes the trie-wide writer lock.
  *   - EXTERNAL_SYNC: the caller serializes the writers.
  * CDS_FT_SCOPED_WRITER is where an update enters that scheme.  Compaction
- * and cds_ft_recompute_stats still need the caller's exclusion.
+ * against cds_ft_recompute_stats still needs the caller's exclusion.
  *
  * Every change to published state follows a build-invisibly -> publish
  * -> reclaim discipline:

@@ -1948,6 +1948,28 @@ int ft_node_recompact(enum ft_recompact mode,
 				return -EAGAIN;
 			}
 		}
+		/*
+		 * ☠ A RELOCATION PUBLISHES INTO THE SLOT ITS DESCENT WALKED.
+		 * The other modes hand back a local and let their caller
+		 * publish.  A point writer may have changed that slot, or
+		 * retired the node holding it, since the descent read it.
+		 * Under P's lock the slot is stable.  So check it now: it must
+		 * be P's slot for C, and it must still hold the planned node.
+		 * Otherwise return -EAGAIN, and the descent re-plans.  Without
+		 * this check, the publish would land in a retired copy of P,
+		 * while the live P keeps pointing at the node this relocation
+		 * frees.
+		 */
+		if (mode == FT_RECOMPACT_RELOCATE &&
+				(p_slot != old_node_flag_ptr ||
+				 rcu_dereference(*old_node_flag_ptr) !=
+					set[0].nf ||
+				 ft_node_ptr(set[0].nf) != old_node)) {
+			ft_unlock_held(rel_held, nr_rel);
+			if (!c_held.shared)
+				ft_meta_lock_release(c_held.lock);
+			return -EAGAIN;
+		}
 	} else
 	if (retire_txn && !cluster_leaf && metadata && old_node) {
 		ret = ft_acquire_member(ft, ctx, *old_node_flag_ptr, metadata,

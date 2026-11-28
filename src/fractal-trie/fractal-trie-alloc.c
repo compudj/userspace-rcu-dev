@@ -1476,26 +1476,22 @@ long cds_ft_fault_commit_countdown = -1;
 long cds_ft_fault_replace_countdown = -1;
 
 /*
- * Test-only refused-acquire injection for cds_ft_compact_step's relocations.
+ * Test-only refused-acquire injection for the relocations of
+ * cds_ft_compact_step.
  *
- * WHY THIS EXISTS.  ft_compact_relocate_at bails on -ENOMEM and on -EAGAIN.
- * It reports both through one bool (*@oom).  So a contention refusal is
- * announced as CDS_FT_COMPACT_OOM, "free memory and resume".  That is the
- * wrong remedy for a peer.
- *
- * The -EAGAIN half cannot occur while compact requires caller
- * writer-exclusion.  Measured: 1,798 relocations reached the bail, 6 with
- * -ENOMEM and 0 with -EAGAIN.  So the arm that the fine-grained conversion
- * must have has no way to run.  This forces it.
- *
- * ☠ IT FIRES BEFORE ft_node_recompact's LOCK-SET ACQUIRE, not on its commit.
- * The commit is contractually INFALLIBLE: the eager child re-parent ahead
- * of it is a point of no return.  ft_compact_relocate_at ASSERTS its
- * success, so arming that commit crashes on the assert.  Refusing the
- * acquire is the real -EAGAIN class.  It returns with nothing acquired and
- * nothing published.
+ * It refuses the lock-set acquire of ft_node_recompact before the acquire
+ * starts, as a point writer beside the step can.  ft_node_recompact then
+ * returns -EAGAIN with nothing held and nothing published.  Three variables
+ * drive it:
+ * - cds_ft_fault_compact_countdown: the number of acquires to let pass
+ *   before the first refusal (-1: off);
+ * - cds_ft_fault_compact_repeat: the number of acquires then refused in a
+ *   row, so that a test can outlast the descent's re-plans;
+ * - cds_ft_fault_compact_refused: the number of refusals so far.
  */
 long cds_ft_fault_compact_countdown = -1;
+long cds_ft_fault_compact_repeat = 1;
+unsigned long cds_ft_fault_compact_refused;
 
 /*
  * Test-only seam hook, called by ft_writer_lock_gp_wait between releasing the

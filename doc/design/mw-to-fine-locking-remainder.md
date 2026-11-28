@@ -5097,6 +5097,32 @@ its commit. The header now has a FINE paragraph, and the call refuses a
 caller inside a read-side section. herd7 checks the window in
 `doc/litmus/FT-floor+gp*.litmus`. So only compaction is left here.
 
+Status 2026-11-28: compaction runs beside FINE point writers. Each
+relocation already took the lock set of the node C it moves. What still
+assumed exclusion was the plan: the slots and nodes which the descent read
+before the relocation took its locks. These four places relied on it:
+
+- `ft_compact_relocate_at` re-read the slot the descent walked, and the
+  RELOCATE publish went into that slot. A point writer could have changed
+  the slot, or retired the node P holding it. Now `ft_node_recompact`
+  checks under the locks that the slot is P's slot for C and still holds
+  the planned node.
+- The descent loaded each slot without checking for a point writer. It
+  now re-plans, up to `FT_COMPACT_DESCEND_RETRIES` times, in these cases:
+  - the slot holds a parked proxy;
+  - the slot holds a compressed node where a plain child was;
+  - a relocation returned `-EAGAIN`.
+- The skip form of `ft_compact_relocate_compressed` locked only `cn`, but
+  copied `cn`'s back edge, which the grandparent owns. It now locks the
+  grandparent too and checks that the skip word still resolves to `cn`.
+- A failed relocation commit no longer calls `abort()`. No point writer is
+  known to make it fail. If it fails anyway, the relocation frees its
+  unpublished copy and the descent re-plans.
+
+`inv_walk_complete_vs_writers` runs its compactor arm by default. One pair
+still needs the caller's exclusion: compaction against
+`cds_ft_recompute_stats`. No test drives the two together.
+
 #### M1.2 ☠ "Every point op is converted" is not "the transition is done"
 
 The per-op notes are the wrong place to look for the difference. A converted
@@ -5118,14 +5144,6 @@ The order is not an accident of what got done first:
 2. bulk;
 3. rekey;
 4. concurrent compaction, as the final step.
-
-Until then `cds_ft_compact` / `cds_ft_compact_step` require the caller's
-exclusion and are NOT in the validated set. This lets a conversion land
-while a compaction producer of the same word is still MW. The two never run
-concurrently, so they cannot disagree on a word's kind.
-
-⇒ Do NOT hold a conversion back on account of a compaction-only producer.
-Do NOT read "compaction still CASes it MW" as a blocker.
 
 #### M1.4 ☠ Read those sentences as a TODO, not as a contract
 

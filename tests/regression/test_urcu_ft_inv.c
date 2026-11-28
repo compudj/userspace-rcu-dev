@@ -31511,17 +31511,14 @@ static int inv_walk_complete_one(const char *name,
 
 	/*
 	 * Controls, from the environment:
-	 *   - FT_INV_WC_COMPACT=1 adds the compaction thread;
+	 *   - FT_INV_WC_NO_COMPACT=1 removes the compaction thread;
 	 *   - FT_INV_WC_NO_WRITERS=1 removes the point writers;
 	 *   - FT_INV_WC_NO_WALKER=1 removes the walker;
 	 *   - FT_INV_WC_ARM=<text> runs only the arms whose name contains it.
 	 *
-	 * The compactor is OFF by default.  cds_ft_compact_step still needs
-	 * the caller to exclude point writers (see ft_compact_relocate_at), so
-	 * running it beside them is out of contract.  It is kept for when
-	 * compaction supports FINE point writers.
+	 * The compactor runs beside the FINE point writers.
 	 */
-	bool no_compact = getenv("FT_INV_WC_COMPACT") == NULL;
+	bool no_compact = getenv("FT_INV_WC_NO_COMPACT") != NULL;
 	bool no_walker = getenv("FT_INV_WC_NO_WALKER") != NULL;
 	const char *arm = getenv("FT_INV_WC_ARM");
 	unsigned int nr_writers = getenv("FT_INV_WC_NO_WRITERS") ? 0 : WC_WRITERS;
