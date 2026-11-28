@@ -10544,6 +10544,12 @@ struct inv_lookup_ctx {
 	struct cds_ft *ft;
 	const char *test_name;
 	pthread_mutex_t lock;
+	/*
+	 * If non-zero, inv_lookup_consistency_writer never touches a key k
+	 * with k % stable_mod == stable_mod - 1.  A test which inserts those
+	 * keys first can then check that no lookup skips them.
+	 */
+	unsigned int stable_mod;
 };
 
 static void *inv_lookup_consistency_reader(void *arg)
@@ -10604,6 +10610,9 @@ static void *inv_lookup_consistency_writer(void *arg)
 		uint64_t key = (uint64_t)(rand_r(&seed) % WRITER_POOL_SIZE);
 		int do_insert = rand_r(&seed) & 1;
 
+		if (ctx->stable_mod &&
+				key % ctx->stable_mod == ctx->stable_mod - 1)
+			key--;		/* a stable key: leave it alone */
 		rcu_read_lock();
 		if (do_insert) {
 			struct ft_test_node *n = node_alloc(key);
@@ -10645,7 +10654,7 @@ static int inv_lookup_consistency(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
@@ -10773,7 +10782,7 @@ static int inv_insert_splice_window(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
@@ -10914,7 +10923,7 @@ static int inv_insert_replace_splice_window(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
@@ -11112,7 +11121,7 @@ static int inv_insert_replace_skipx_splice_window(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
@@ -11253,7 +11262,7 @@ static int inv_replace_skipx(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
@@ -11452,7 +11461,7 @@ static int run_remove_cross_view(struct cds_ft *ft, struct cds_ft_group *group,
 		const char *test_name,
 		void *(*reader_fn)(void *), void *(*drainer_fn)(void *))
 {
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], drainer;
 	unsigned int i;
@@ -12552,7 +12561,7 @@ static int inv_graft_cross_view(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_ord_ft(&group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct timespec t0;
 	unsigned int i, k;
@@ -12855,7 +12864,7 @@ static int inv_graft_no_list_diverge(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_nolist_ft(&group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct ft_test_node *sn;
 	struct timespec t0;
@@ -12985,7 +12994,7 @@ static int inv_graft_displaced_external(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_nolist_ft(&group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct ft_test_node *sn;
 	struct timespec t0;
@@ -18128,7 +18137,7 @@ static int inv_merge_cross_view(void)
 	INV_NEED_MERGE("inv_merge_cross_view");
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_ord_ft(&group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct timespec t0;
 	unsigned int i, k;
@@ -18225,7 +18234,7 @@ static int inv_merge_spinecopy_cross_view(void)
 	INV_NEED_MERGE("inv_merge_spinecopy_cross_view");
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_ord_ft(&group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct timespec t0;
 	unsigned int i, k;
@@ -18316,7 +18325,7 @@ static int inv_detach_cross_view(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_ord_ft(&group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct timespec t0;
 	unsigned int i, p, s;
@@ -18417,7 +18426,7 @@ static int inv_detach_root_cross_view(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_ord_ft(&group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[DETACH_ROOT_XVIEW_READERS];
 	struct timespec t0;
 	unsigned int i, k;
@@ -18511,7 +18520,7 @@ static int inv_merge_src_cross_view(void)
 	struct cds_ft_group *group;
 	struct cds_ft *src = create_varlen_ord_ft(&group);
 	struct cds_ft *dst;
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct timespec t0;
 	unsigned int i, p, s;
@@ -18625,7 +18634,7 @@ static int inv_merge_src_spinecopy_cross_view(void)
 	struct cds_ft_group *group;
 	struct cds_ft *src = create_varlen_ord_ft(&group);
 	struct cds_ft *dst;
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct timespec t0;
 	unsigned int i, p, s;
@@ -18783,7 +18792,7 @@ static int inv_dup_chain_acyclicity(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
@@ -18965,7 +18974,7 @@ static int inv_dup_chain_skipx_head_promotion(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
@@ -19047,7 +19056,7 @@ static int inv_no_ordered_list_consistency(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_nolist_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
@@ -19780,7 +19789,7 @@ static int inv_graft_swap_empty_cross_view(void)
 	struct cds_ft_group *group;
 	struct cds_ft *live = create_varlen_ord_ft(&group);
 	struct cds_ft *swap;
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	pthread_t readers[NR_READERS_DEFAULT];
 	struct timespec t0;
 	unsigned int i, p, s;
@@ -19864,6 +19873,34 @@ cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
 /*                                                                    */
 /* ================================================================== */
 
+/*
+ * The stable keys of inv_relational_lookup: every k < WRITER_POOL_SIZE with
+ * k % INV_RELATIONAL_STABLE_MOD == INV_RELATIONAL_STABLE_MOD - 1.  The test
+ * inserts them first, and the writers never touch them.  They share nodes
+ * with the keys the writers churn.
+ */
+#define INV_RELATIONAL_STABLE_MOD	8
+
+/* Return the greatest stable key <= @key, or -1 if there is none. */
+
+static int64_t inv_relational_stable_le(uint64_t key)
+{
+	const uint64_t m = INV_RELATIONAL_STABLE_MOD;
+
+	if (key >= WRITER_POOL_SIZE)
+		return WRITER_POOL_SIZE - 1;
+	return (int64_t) ((key + 1) / m * m) - 1;
+}
+
+/* Return the smallest stable key >= @key, or -1 if there is none. */
+static int64_t inv_relational_stable_ge(uint64_t key)
+{
+	const uint64_t m = INV_RELATIONAL_STABLE_MOD;
+	uint64_t s = key + (m - 1 - key % m);
+
+	return s < WRITER_POOL_SIZE ? (int64_t) s : -1;
+}
+
 static void *inv_relational_reader(void *arg)
 {
 	struct inv_lookup_ctx *ctx = (struct inv_lookup_ctx *) arg;
@@ -19887,10 +19924,15 @@ static void *inv_relational_reader(void *arg)
 		size_t rk_len;
 		uint64_t found_val;
 		struct cds_ft_node *node;
+		int64_t stable;
 
 		rcu_read_lock();
 
-		/* Test lookup_le. */
+		/*
+		 * Test lookup_le.  A stable key s <= key is present for the
+		 * whole run, so the result must exist and be >= s.
+		 */
+		stable = inv_relational_stable_le(key);
 		cds_ft_u64_to_key(ctx->ft, key, k, CDS_FT_LEN_DEFAULT);
 		cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
 		cds_ft_lookup_le(ctx->ft, iter);
@@ -19903,15 +19945,39 @@ static void *inv_relational_reader(void *arg)
 					"lookup_le(%" PRIu64 ") returned %" PRIu64,
 					key, found_val);
 			}
+			if (stable >= 0 && found_val < (uint64_t) stable)
+				report_violation(ctx->test_name,
+					"lookup_le(%" PRIu64 ") returned %"
+					PRIu64 ", skipping stable key %" PRId64,
+					key, found_val, stable);
+		} else if (stable >= 0) {
+			report_violation(ctx->test_name,
+				"lookup_le(%" PRIu64 ") found nothing, but "
+				"stable key %" PRId64 " is present",
+				key, stable);
 		}
 
-		/* Test lookup_ge. */
+		/*
+		 * Test lookup_ge.  The same bound from above: the result
+		 * must exist and be <= the smallest stable key >= key.
+		 */
+		stable = inv_relational_stable_ge(key);
 		cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
 		cds_ft_lookup_ge(ctx->ft, iter);
 		node = cds_ft_iter_node(iter);
+		if (!node && stable >= 0)
+			report_violation(ctx->test_name,
+				"lookup_ge(%" PRIu64 ") found nothing, but "
+				"stable key %" PRId64 " is present",
+				key, stable);
 		if (node) {
 			cds_ft_iter_get_key(iter, rk, sizeof(rk), &rk_len);
 			found_val = cds_ft_key_to_u64(ctx->ft, rk, CDS_FT_LEN_DEFAULT);
+			if (stable >= 0 && found_val > (uint64_t) stable)
+				report_violation(ctx->test_name,
+					"lookup_ge(%" PRIu64 ") returned %"
+					PRIu64 ", skipping stable key %" PRId64,
+					key, found_val, stable);
 			if (found_val < key) {
 				FT_TEST_TP(violation, key, found_val);
 				report_violation(ctx->test_name,
@@ -19928,6 +19994,23 @@ static void *inv_relational_reader(void *arg)
 				_exit(99);
 #endif
 			}
+		}
+
+		/* An exact lookup of a stable key must find that key. */
+		stable = inv_relational_stable_le(key % WRITER_POOL_SIZE);
+		if (stable >= 0) {
+			cds_ft_u64_to_key(ctx->ft, (uint64_t) stable, k,
+					CDS_FT_LEN_DEFAULT);
+			cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+			cds_ft_lookup(ctx->ft, iter);
+			node = cds_ft_iter_node(iter);
+			if (!node || to_test_node(node)->key !=
+					(uint64_t) stable)
+				report_violation(ctx->test_name,
+					"lookup(%" PRId64 ") of a stable key "
+					"returned %s %" PRIu64, stable,
+					node ? "the node of" : "nothing",
+					node ? to_test_node(node)->key : 0);
 		}
 
 		/*
@@ -19958,18 +20041,25 @@ static int inv_relational_lookup(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_fixed_ft(4, &group);
-	struct inv_lookup_ctx ctx;
+	struct inv_lookup_ctx ctx = { 0 };
 	struct timespec t0;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
 
 	ctx.ft = ft;
 	ctx.test_name = "inv_relational_lookup";
+	ctx.stable_mod = INV_RELATIONAL_STABLE_MOD;
 	pthread_mutex_init(&ctx.lock, NULL);
 
+	/* The lower half of the pool, plus every stable key. */
 	rcu_read_lock();
-	for (i = 0; i < WRITER_POOL_SIZE / 2; i++) {
-		struct ft_test_node *n = node_alloc(i);
+	for (i = 0; i < WRITER_POOL_SIZE; i++) {
+		struct ft_test_node *n;
+
+		if (i >= WRITER_POOL_SIZE / 2 &&
+				inv_relational_stable_ge(i) != (int64_t) i)
+			continue;
+		n = node_alloc(i);
 		insert_u64(ft, i, n);
 	}
 	rcu_read_unlock();
@@ -25595,6 +25685,16 @@ static void *inv_prefix_reader(void *arg)
 	struct inv_prefix_ctx *ctx = arg;
 	struct cds_ft_iter *iter;
 	unsigned long keys = 0;
+	uint64_t all_static = 0;
+	unsigned int i;
+
+	/*
+	 * The static keys of the universe stay in the trie for the whole run.
+	 * A complete walk must deliver each of them.
+	 */
+	for (i = 0; ctx->universe[i].key; i++)
+		if (ctx->universe[i].tag != INV_PREFIX_CHURN_TAG)
+			all_static |= 1ULL << i;
 
 	rcu_register_thread();
 	if (cds_ft_iter_create(ctx->ft, &iter) < 0)
@@ -25603,6 +25703,7 @@ static void *inv_prefix_reader(void *arg)
 		caa_cpu_relax();
 	while (!test_stop_load()) {
 		enum cds_ft_status status;
+		uint64_t seen = 0;
 
 		rcu_read_lock();
 		for (status = cds_ft_lookup_first(ctx->ft, iter);
@@ -25623,6 +25724,11 @@ static void *inv_prefix_reader(void *arg)
 			carried = to_test_node(node)->value;
 			expected = inv_prefix_expected_tag(ctx->universe,
 					kbuf, klen);
+			for (i = 0; ctx->universe[i].key; i++)
+				if (strlen(ctx->universe[i].key) == klen &&
+						!memcmp(ctx->universe[i].key,
+							kbuf, klen))
+					seen |= 1ULL << i;
 			/*
 			 * TWO distinct failures, reported apart because they
 			 * name different halves of the walk: a key that is not
@@ -25645,6 +25751,13 @@ static void *inv_prefix_reader(void *arg)
 					(unsigned long long) carried,
 					(unsigned long long) expected);
 		}
+		if (status == CDS_FT_STATUS_NOT_FOUND &&
+				(seen & all_static) != all_static)
+			report_violation(ctx->test_name,
+				"a complete walk skipped static key(s): "
+				"mask 0x%llx of 0x%llx",
+				(unsigned long long) (seen & all_static),
+				(unsigned long long) all_static);
 		rcu_read_unlock();
 		rcu_quiescent_state();
 	}
