@@ -392,7 +392,7 @@ void ft_descent_init(struct ft_descent *d, struct cds_ft *ft)
 	 * resolved (mirrors ft_node_get_nth).
 	 */
 	d->nf_raw = rcu_dereference(ft->root);
-	d->nf = ft_resolve_flip_proxy(d->nf_raw);
+	d->nf = ft_resolve_flip_proxy_slot(&ft->root, d->nf_raw);
 	d->nfp = &ft->root;
 	d->skip_conflict = false;
 }
@@ -448,7 +448,8 @@ void ft_descent_traverse_compressed(struct cds_ft *ft, struct ft_descent *d,
 	 * re-descend.
 	 */
 	d->nf_raw = rcu_dereference(cn->child);
-	d->nf    = ft_reanchor_flag(ft, ft_resolve_flip_proxy(d->nf_raw), &rewind);
+	d->nf    = ft_reanchor_flag(ft,
+		ft_resolve_flip_proxy_slot(&cn->child, d->nf_raw), &rewind);
 	MRG_REANCHOR_PROBE(0, rewind);
 	if (caa_unlikely(rewind != 0))
 		d->skip_conflict = true;
@@ -4637,7 +4638,7 @@ void ft_seam_check_root(struct cds_ft *h, const void *site)
 		uatomic_inc(&ft_sr_empty);	/* empty trie: nothing to descend */
 		return;
 	}
-	r = ft_resolve_flip_proxy(raw);
+	r = ft_resolve_flip_proxy_slot(&h->root, raw);
 	if (r != raw)
 		uatomic_inc(&ft_sr_proxy);	/* a commit in flight over &ft->root */
 	if (!r) {
@@ -4654,7 +4655,7 @@ void ft_seam_check_root(struct cds_ft *h, const void *site)
 		uatomic_inc(&ft_sr_tomb);	/* a RETIRED node published as root */
 		FT_SEAM_ROOT_STOP(h, site, "a RETIRED node is published as the root");
 	}
-	pw = ft_resolve_flip_proxy(rcu_dereference(m->parent_word));
+	pw = ft_load_resolved(m->parent_word);
 	if (!ft_parent_is_root_position(pw))
 		uatomic_inc(&ft_sr_parent_node);	/* its back edge names a NODE */
 	else if (pw && ft_parent_trie(pw) != h)
@@ -5748,8 +5749,7 @@ static int ft_ch_head_reachable(const struct cds_ft *ft,
 	if (!prev)
 		return 0;
 	pw = ft->ordered_list ?
-		ft_resolve_flip_proxy(rcu_dereference(
-			ft_ord_cell_ptr(prev)->parent)) :
+		ft_load_resolved(ft_ord_cell_ptr(prev)->parent) :
 		(struct cds_ft_inode_flag *) prev;
 	ft_ch_head_why = 1;
 	if (!pw)
@@ -5787,8 +5787,8 @@ static int ft_ch_head_reachable(const struct cds_ft *ft,
 			(struct cds_ft *) ft, holder)->external_nodes) == en;
 	if (ft_node_compressed(holder)) {
 		/* One child slot, not addressed by byte. */
-		struct cds_ft_inode_flag *v = ft_resolve_flip_proxy(
-			ft_compressed_node_ptr(holder)->child);
+		struct cds_ft_inode_flag *v = ft_load_resolved(
+				ft_compressed_node_ptr(holder)->child);
 
 		return v && (struct cds_ft_node *) ft_node_ptr(v) == en;
 	}
@@ -6155,7 +6155,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 		 * Without either one, it crashes.
 		 */
 		struct cds_ft_inode_flag *af = 
-			ft_parent_node_resolved(hm->parent_word);
+			ft_parent_node(ft_load_resolved(hm->parent_word));
 		unsigned int guard = 0;
 
 		while (af && guard++ < FT_MAX_DEPTH && !ft_node_external(af)) {
@@ -6172,7 +6172,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 				s->un_anc_held++;
 				break;
 			}
-			af = ft_parent_node_resolved(am->parent_word);
+			af = ft_parent_node(ft_load_resolved(am->parent_word));
 		}
 	}
 	if (!ft_hold_trace_count())
@@ -8585,7 +8585,7 @@ static unsigned int ft_sa_held_path(const struct ft_flip_txn *t,
 
 		if (n < max && ft_sa_witness(t, ctx, m))
 			out[n++] = m;
-		pw = ft_resolve_flip_proxy(rcu_dereference(m->parent_word));
+		pw = ft_load_resolved(m->parent_word);
 		if (!pw || ft_parent_is_root_position(pw))
 			break;
 		parent = ft_parent_node(ft_parent_prefix_strip(pw));
@@ -10311,19 +10311,42 @@ bool ft_back_edge_word_is_proxy(const void *parent_word)
 }
 
 static inline __attribute__((unused))
-struct cds_ft_metadata *ft_back_edge_owner(void *parent_word)
+struct cds_ft_metadata *ft_back_edge_owner_of(struct cds_ft_inode_flag *pw)
 {
 	struct cds_ft_inode_flag *nf;
 
-	nf = ft_parent_prefix_strip(ft_parent_node(ft_resolve_flip_proxy(
-		(struct cds_ft_inode_flag *) parent_word)));
-
+	nf = ft_parent_prefix_strip(ft_parent_node(pw));
 	if (!nf || ft_node_external(nf))
 		return NULL;		/* root position, or not a node */
 	assert(!ft_node_skip_compressed(nf));
 	return cds_ft_item_to_metadata(ft_node_compressed(nf) ?
 		(struct cds_ft_inode *) ft_compressed_node_ptr(nf) :
 		ft_node_ptr(nf));
+}
+
+/*
+ * Return the owner of back-edge word @parent_word, loaded from @slot.  A
+ * parked proxy is resolved through @slot, within a resolve section.
+ */
+static inline __attribute__((unused))
+struct cds_ft_metadata *ft_back_edge_owner_slot(void *slot, void *parent_word)
+{
+	return ft_back_edge_owner_of(ft_resolve_flip_proxy_slot(
+		(struct cds_ft_inode_flag **) slot,
+		(struct cds_ft_inode_flag *) parent_word));
+}
+
+/*
+ * Return the owner of a back-edge value which has no slot to load it from:
+ * a record's old or new value.  Return NULL for a proxy, without
+ * dereferencing it.
+ */
+static inline __attribute__((unused))
+struct cds_ft_metadata *ft_back_edge_owner(void *parent_word)
+{
+	if (ft_node_flip_proxy((struct cds_ft_inode_flag *) parent_word))
+		return NULL;
+	return ft_back_edge_owner_of((struct cds_ft_inode_flag *) parent_word);
 }
 
 /*
@@ -11877,8 +11900,7 @@ bool ft_dlm_member_linked(const struct cds_ft *ft,
 	slot = ft_resolve_parent_slot(node, (struct cds_ft *) ft, &parent);
 	if (!slot)
 		return false;
-	v = ft_resolve_flip_proxy((struct cds_ft_inode_flag *)
-			rcu_dereference(*slot));
+	v = ft_load_resolved(*slot);
 	if (!v)
 		return false;
 	/*
@@ -12988,11 +13010,10 @@ bool ft_trace_miswire_observe(struct cds_ft *ft,
 
 	state = (uintptr_t) ft_txn_read((void **) &meta->state,
 			FT_STATE_PROXY);
-	rt_parent = ft_parent_node_resolved(
-			rcu_dereference(meta->parent_word));
+	rt_parent = ft_parent_node(ft_load_resolved(meta->parent_word));
 	rt_slotp = rt_parent ? ft_get_parent_slot(meta, ft) : NULL;
 	if (rt_slotp)
-		rt_val = ft_resolve_flip_proxy(rcu_dereference(*rt_slotp));
+		rt_val = ft_load_resolved(*rt_slotp);
 	/*
 	 * A LIVE legit cn round-trips to ITSELF: its parent's slot holds its
 	 * plain flag or its SKIP form.  The SKIP form names the external head,
@@ -14191,7 +14212,7 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		 * here.)
 		 */
 		struct cds_ft_inode_flag *root =
-			ft_resolve_flip_proxy(rcu_dereference(dst_ft->root));
+			ft_load_resolved(dst_ft->root);
 		struct cds_ft_metadata *rmeta =
 			cds_ft_item_to_metadata(ft_node_ptr(root));
 		uintptr_t snap;
@@ -14223,7 +14244,7 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		 * event, so this converges.  Bound the turns anyway, and report
 		 * -EAGAIN rather than spin against a stream of peers.
 		 */
-		if (ft_resolve_flip_proxy(rcu_dereference(dst_ft->root)) != root) {
+		if (ft_load_resolved(dst_ft->root) != root) {
 			ft_meta_lock_release(rmeta);
 			continue;
 		}
@@ -23306,7 +23327,7 @@ struct cds_ft_inode_flag *ft_glue_publish_expected_old(const struct ft_glue *g)
 		return g->publish_old;
 	/* SETTLED, not raw.  A parked engine proxy is a marker, never a value
 	 * the slot holds.  See ft_graft_swap_settle. */
-	return ft_resolve_flip_proxy(*g->publish_slot);
+	return ft_load_resolved(*g->publish_slot);
 }
 
 /*

@@ -1474,42 +1474,72 @@ struct ft_txn_parked *ft_flip_proxy_ptr(struct cds_ft_inode_flag *node)
 	return (struct ft_txn_parked *) _ft_node_mask_ptr(node);
 }
 
+
 /*
- * Resolve a possibly-proxied flag to its current target.  This sits right
- * after a parent / root pointer load on the read side.  In the common case
- * no mutation is in flight, and the cost is a single predicted-not-taken
- * mask-compare (ft_node_flip_proxy).  The parked-record dereference is
- * reached only during a commit's brief install-to-settle window.  A parked
- * record carries FT's own 0xF tag (see URCU_TXN_PROXY_* in
+ * Resolve a possibly-proxied flag to its current target, for a caller which
+ * holds a value and no slot to load again.  Readers use
+ * ft_resolve_flip_proxy_slot() or ft_load_resolved() instead.
+ *
+ * Such a caller holds the lock that excludes every writer of the slot the
+ * value came from, so no proxy of a peer can be there.  A descriptor is read
+ * only within a resolve section (ft_txn_parked_resolve() asserts it in debug
+ * builds), so this must never meet a proxy at all.
+ *
+ * In the common case no mutation is in flight, and the cost is a single
+ * predicted-not-taken mask-compare (ft_node_flip_proxy).  The parked-record
+ * dereference is reached only during a commit's brief install-to-settle
+ * window.  A parked record carries FT's own 0xF tag (see URCU_TXN_PROXY_* in
  * fractal-trie-internal.h).  So this masks the tag off and resolves the proxy
  * through its commit's decision.
  */
 static inline_lookup
 struct cds_ft_inode_flag *ft_resolve_flip_proxy(struct cds_ft_inode_flag *node)
 {
-	if (caa_unlikely(ft_node_flip_proxy(node)))
+	if (caa_unlikely(ft_node_flip_proxy(node))) {
+#ifdef FT_DEBUG_NOSLOT_RESOLVE
+		uatomic_inc(&ft_noslot_proxy_seen[0]);
+#endif
 		return (struct cds_ft_inode_flag *)
 			ft_txn_parked_resolve(ft_flip_proxy_ptr(node));
+	}
 	return node;
 }
 
 /*
- * A parent word, proxy-resolved, as a NODE -- NULL at a root.
- *
- * RESOLVE FIRST, THEN LAUNDER.  ft_parent_node() maps a root's trie stamp to
- * NULL, but it passes a parked flip proxy through untouched.  So the reverse
- * order hands back whatever the record holds.  That is a trie stamp when the
- * record moves a node into or out of a root position.  A stamp passes
- * ft_node_external() (its tag bits are 0), so the caller walks a struct
- * cds_ft as a node.  A stamp is never a proxy, so resolving first is the
- * identity for it.  (No test reaches a proxied stamp today; this is the
- * order that stays right when one does.)
+ * Resolve @v, loaded from @slot, within a resolve section of the descriptor
+ * domain (urcu_txn_sw_resolve).  For a proxy, the slot is loaded again
+ * inside the section, so the descriptor is only dereferenced while the
+ * section protects it.  ft_resolve_flip_proxy() dereferences the proxy it is
+ * given, which is only safe while descriptors are reclaimed through the
+ * caller's flavor.  Call within the read-side section that @v was loaded in.
  */
 static inline_lookup
-struct cds_ft_inode_flag *ft_parent_node_resolved(struct cds_ft_inode_flag *raw)
+struct cds_ft_inode_flag *ft_resolve_flip_proxy_slot(
+		struct cds_ft_inode_flag **slot, struct cds_ft_inode_flag *v)
 {
-	return ft_parent_node(ft_resolve_flip_proxy(raw));
+	return (struct cds_ft_inode_flag *) urcu_txn_sw_resolve(
+		(void **) slot, v, FT_FLIP_PROXY_TAG);
 }
+
+/* Load slot @p with rcu_dereference(), and resolve a proxy through &(@p). */
+#define ft_load_resolved(p)						\
+	({								\
+		__typeof__(p) *__ft_slot = &(p);			\
+		(__typeof__(p)) ft_resolve_flip_proxy_slot(		\
+			(struct cds_ft_inode_flag **) __ft_slot,	\
+			(struct cds_ft_inode_flag *)			\
+				rcu_dereference(*__ft_slot));		\
+	})
+
+/* As ft_load_resolved(), with an acquire load. */
+#define ft_load_acquire_resolved(p)					\
+	({								\
+		__typeof__(p) *__ft_slot = &(p);			\
+		(__typeof__(p)) ft_resolve_flip_proxy_slot(		\
+			(struct cds_ft_inode_flag **) __ft_slot,	\
+			(struct cds_ft_inode_flag *)			\
+				uatomic_load(__ft_slot, CMM_ACQUIRE));	\
+	})
 
 /*
  * Return true if @meta hangs below a node, false if it is at the root
@@ -1522,7 +1552,7 @@ struct cds_ft_inode_flag *ft_parent_node_resolved(struct cds_ft_inode_flag *raw)
 static inline
 bool ft_meta_has_parent_node(struct cds_ft_metadata *meta)
 {
-	return ft_parent_node_resolved(rcu_dereference(meta->parent_word)) !=
+	return ft_parent_node(ft_load_resolved(meta->parent_word)) !=
 		NULL;
 }
 
@@ -1625,9 +1655,7 @@ void ft_maybe_prefetch_nta(const void *ptr)
 		__ft_tmp;					\
 	})
 
-#define ft_dereference_external(p)					\
-	((__typeof__(p)) ft_resolve_flip_proxy(				\
-		(struct cds_ft_inode_flag *) rcu_dereference(p)))
+#define ft_dereference_external(p)	ft_load_resolved(p)
 
 #define ft_dereference_acquire_prefetch(p)	\
 	({							\
@@ -1652,9 +1680,7 @@ void ft_maybe_prefetch_nta(const void *ptr)
  * external head.  The common case (no splice in flight, tag clear) is one
  * predicted-not-taken test.
  */
-#define ft_dereference_external_acquire(p)				\
-	((__typeof__(p)) ft_resolve_flip_proxy(				\
-		(struct cds_ft_inode_flag *) ft_dereference_acquire(p)))
+#define ft_dereference_external_acquire(p)	ft_load_acquire_resolved(p)
 
 /*
  * Root-slot dereference for read-side descents.  It is like
@@ -1684,13 +1710,15 @@ void ft_maybe_prefetch_nta(const void *ptr)
  */
 #define ft_root_dereference_prefetch(ft)				\
 	ft_root_assert_not_compressed(					\
-		ft_resolve_flip_proxy(ft_dereference_prefetch((ft)->root)))
+		ft_resolve_flip_proxy_slot(&(ft)->root,			\
+			ft_dereference_prefetch((ft)->root)))
 #define ft_root_dereference_acquire_prefetch(ft)			\
 	ft_root_assert_not_compressed(					\
-		ft_resolve_flip_proxy(ft_dereference_acquire_prefetch((ft)->root)))
+		ft_resolve_flip_proxy_slot(&(ft)->root,			\
+			ft_dereference_acquire_prefetch((ft)->root)))
 #define ft_root_dereference(ft)						\
 	ft_root_assert_not_compressed(					\
-		ft_resolve_flip_proxy(rcu_dereference((ft)->root)))
+		ft_load_resolved((ft)->root))
 
 /*
  * cn->child dereference for read-side descents.  It is like
@@ -1703,7 +1731,8 @@ void ft_maybe_prefetch_nta(const void *ptr)
  * predicted-not-taken mask-compare.
  */
 #define ft_cn_child_dereference_acquire_prefetch(cn)			\
-	ft_resolve_flip_proxy(ft_dereference_acquire_prefetch((cn)->child))
+	ft_resolve_flip_proxy_slot(&(cn)->child,			\
+		ft_dereference_acquire_prefetch((cn)->child))
 
 /*
  * Per-caller prefetch hint for ft_node_get_nth_skip / ft_node_get_nth
@@ -1903,8 +1932,8 @@ struct cds_ft_inode_flag *ft_node_holder(struct cds_ft *ft,
 	 * external/cell classification of the proxy value would mis-derive the
 	 * holder.
 	 */
-	void *prev = (void *) ft_resolve_flip_proxy((struct cds_ft_inode_flag *)
-			rcu_dereference(((struct cds_ft_node *) node)->prev));
+	void *prev = (void *) ft_load_resolved(
+			((struct cds_ft_node *) node)->prev);
 
 	if (ft_node_external((struct cds_ft_inode_flag *) prev))
 		return (struct cds_ft_inode_flag *) prev;
@@ -1944,9 +1973,7 @@ bool ft_chain_head_is_removed(struct cds_ft_node *node)
 	struct cds_ft_node *cur = node;
 
 	for (;;) {
-		void *prev = (void *) ft_resolve_flip_proxy(
-			(struct cds_ft_inode_flag *)
-			rcu_dereference(cur->prev));
+		void *prev = (void *) ft_load_resolved(cur->prev);
 
 		if (!prev)
 			return false;
@@ -1987,9 +2014,7 @@ struct cds_ft_inode_flag *ft_chain_head_holder(struct cds_ft *ft,
 	struct cds_ft_node *cur = node;
 
 	for (;;) {
-		void *prev = (void *) ft_resolve_flip_proxy(
-			(struct cds_ft_inode_flag *)
-			rcu_dereference(cur->prev));
+		void *prev = (void *) ft_load_resolved(cur->prev);
 
 		if (!prev)
 			return NULL;
@@ -2061,8 +2086,8 @@ bool ft_head_is_prefix(const struct cds_ft *ft, struct cds_ft_node *head)
 	prev = ft_dereference_prev_resolved(head);
 	if (!ft->ordered_list)
 		return ft_parent_prefix_head((struct cds_ft_inode_flag *) prev);
-	return ft_parent_prefix_head(ft_resolve_flip_proxy(
-		rcu_dereference(ft_ord_cell_ptr(prev)->parent)));
+	return ft_parent_prefix_head(ft_load_resolved(ft_ord_cell_ptr(
+			prev)->parent));
 }
 
 /*
@@ -2367,8 +2392,7 @@ struct cds_ft_inode_flag *ft_ext_head_word(const struct cds_ft *ft,
 	if (!prev)
 		return NULL;
 	if (ft->ordered_list)
-		return ft_resolve_flip_proxy(rcu_dereference(
-			ft_ord_cell_ptr(prev)->parent));
+		return ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
 	return (struct cds_ft_inode_flag *) prev;
 }
 
@@ -2383,7 +2407,8 @@ struct cds_ft_inode_flag *ft_get_parent_rcu(struct cds_ft *ft,
 	 * to the parent this reader's view sees.  ft_ext_head_word resolves
 	 * before the prefix strip.  The other two resolve before
 	 * ft_parent_node: a resolved word can be a trie stamp, which must
-	 * become NULL (see ft_parent_node_resolved).
+	 * become NULL.  ft_parent_node() passes a proxy through as is, so it
+	 * would not see a stamp behind one.
 	 */
 	if (ft_node_external(node))
 		parent = ft_parent_prefix_strip(ft_ext_head_word(ft,
@@ -2396,12 +2421,14 @@ struct cds_ft_inode_flag *ft_get_parent_rcu(struct cds_ft *ft,
 		 * here.  The caller first resolves any skip form to its raw
 		 * compressed flag.
 		 */
-		parent = ft_parent_node_resolved(rcu_dereference(
-			cds_ft_item_to_metadata((struct cds_ft_inode *)
-				ft_compressed_node_ptr(node))->parent_word));
+		parent = ft_parent_node(ft_load_resolved(
+				cds_ft_item_to_metadata(
+				(struct cds_ft_inode *) ft_compressed_node_ptr(
+				node))->parent_word));
 	else
-		parent = ft_parent_node_resolved(rcu_dereference(
-			cds_ft_item_to_metadata(ft_node_ptr(node))->parent_word));
+		parent = ft_parent_node(ft_load_resolved(
+				cds_ft_item_to_metadata(ft_node_ptr(
+				node))->parent_word));
 #ifdef FT_ENABLE_TRACING
 	/*
 	 * FIRE AT DETECTION, not from a signal handler.  The prior rig recorded
@@ -2603,21 +2630,23 @@ struct cds_ft_compressed_node *ft_skip_to_compressed(const struct cds_ft *ft,
 		parent = ft_parent_prefix_strip(ft_ext_head_word(ft,
 			(struct cds_ft_node *) child, NULL, false));
 	else
-		parent = ft_parent_node(rcu_dereference(cds_ft_item_to_metadata(
+		parent = ft_parent_node(ft_load_resolved(
+				cds_ft_item_to_metadata(
 			ft_node_ptr(child))->parent_word));
 	/*
 	 * The recovered back-pointer may transiently be a flip proxy during a
 	 * cds_ft_merge_at commit.  A dst-origin subtree root wrapped under a
 	 * freshly-built compressed node in the merged cluster has its parent
-	 * staged through the latch.  Resolve the proxy before masking to the
-	 * compressed node.  Otherwise the proxy's tag bits fold into a bogus
-	 * pointer.  This mirrors ft_get_parent_rcu and the descent's
-	 * resolve-then-skip order.  A concurrent reader up-walking through the
-	 * merge's flip window resolves via the shared selector.  It gets the
-	 * consistent old-or-merged view.  The resolve is a no-op when no merge
-	 * is in flight.
+	 * staged through the latch.  So both branches above resolve the proxy
+	 * at the load, where the slot is known, before the mask below.
+	 * Otherwise the proxy's tag bits fold into a bogus pointer.  This
+	 * mirrors ft_get_parent_rcu and the descent's resolve-then-skip order.
+	 * A concurrent reader up-walking through the merge's flip window
+	 * resolves via the shared selector.  It gets the consistent
+	 * old-or-merged view.  The resolve is a no-op when no merge is in
+	 * flight.
 	 */
-	return ft_compressed_node_ptr(ft_resolve_flip_proxy(parent));
+	return ft_compressed_node_ptr(parent);
 }
 
 
@@ -2762,12 +2791,11 @@ struct cds_ft_inode_flag *ft_skip_reanchor_impl(struct cds_ft *ft,
 			cur = (struct cds_ft_inode_flag *) head;
 			parent = ft_parent_prefix_strip(head_word);
 		} else {
-			parent = ft_parent_node(rcu_dereference(
+			/* It may be a flip-proxy mid-merge: resolve it. */
+			parent = ft_parent_node(ft_load_resolved(
 				cds_ft_item_to_metadata(
 				ft_node_ptr(cur))->parent_word));
 		}
-		/* A picked child's parent may be a flip-proxy mid-merge. */
-		parent = ft_resolve_flip_proxy(parent);
 		FT_TP(reanchor_walk, (const void *) cur, (const void *) parent, acc);
 		if (caa_unlikely(!parent)) {
 			/*
@@ -2814,8 +2842,8 @@ struct cds_ft_inode_flag *ft_skip_reanchor_impl(struct cds_ft *ft,
 			if (at_pos)
 				*at_pos = parent;
 			/* Same flip-proxy resolve as the up-walk read above. */
-			holder = ft_parent_node_resolved(
-				rcu_dereference(cds_ft_item_to_metadata(
+			holder = ft_parent_node(ft_load_resolved(
+				cds_ft_item_to_metadata(
 				(struct cds_ft_inode *) pitem)->parent_word));
 			/*
 			 * The holder is NULL only if @parent is the root.
@@ -3655,8 +3683,7 @@ void ft_trace_pub_check(struct cds_ft *ft,
 	meta = cds_ft_item_to_metadata((struct cds_ft_inode *) cn);
 	state = (uintptr_t) ft_txn_read((void **) &meta->state,
 			FT_STATE_PROXY);
-	rt_parent = ft_parent_node_resolved(
-			rcu_dereference(meta->parent_word));
+	rt_parent = ft_parent_node(ft_load_resolved(meta->parent_word));
 	rt_slotp = rt_parent ? ft_get_parent_slot(meta, ft) : NULL;
 	if (caa_likely(cn->len != 0 && !(state & FT_STATE_TOMBSTONE) &&
 			rt_slotp == slot))
@@ -5108,7 +5135,7 @@ struct cds_ft_metadata *ft_root_metadata(const struct cds_ft *ft)
 	 * the tag and return a RECORD address as a node.
 	 */
 	return cds_ft_item_to_metadata(ft_node_ptr(
-		ft_resolve_flip_proxy(rcu_dereference(ft->root))));
+		ft_load_resolved(ft->root)));
 }
 
 static

@@ -1808,6 +1808,28 @@ struct cds_ft_inode_flag *ft_node_get_nth_skip(struct cds_ft_inode_flag *node_fl
 }
 
 /*
+ * Resolve @child, the child at byte @n of @node_flag, through its slot
+ * (ft_resolve_flip_proxy_slot()).  @slot is that slot, or NULL when the
+ * caller does not have it.  A plain child costs one tag test.  Only a parked
+ * proxy looks the slot up again.  It finds the same slot: an in-place insert
+ * never moves the rank of an existing byte while its node is reachable.  See
+ * "WHY THE POINT-OP TIER IS SOUND AGAINST READERS" in ft-helpers.h.
+ */
+static inline_lookup
+struct cds_ft_inode_flag *ft_resolve_child_at(
+		struct cds_ft_inode_flag *node_flag,
+		uint8_t n, struct cds_ft_inode_flag *child,
+		struct cds_ft_inode_flag **slot)
+{
+	if (caa_likely(!ft_node_flip_proxy(child)))
+		return child;
+	if (!slot)
+		(void) ft_node_get_nth_skip(node_flag, &slot, n, FT_PF_NONE);
+	assert(slot);
+	return ft_resolve_flip_proxy_slot(slot, child);
+}
+
+/*
  * ft_node_get_nth_skip_pretyped: same dispatch as ft_node_get_nth_skip,
  * but the caller has already extracted @type_index from the tag bits
  * and verified the FT_INTERNAL_MASK bit was set.  The parent pointer
@@ -1929,7 +1951,8 @@ struct cds_ft_inode_flag *ft_node_get_nth(const struct cds_ft *ft, struct cds_ft
 	 * skip-encoded, hence resolve-then-skip order.  Mirrors
 	 * ft_node_get_nth_reanchor's leading resolve.
 	 */
-	child = ft_resolve_flip_proxy(child);
+	child = ft_resolve_child_at(node_flag, n, child,
+		node_flag_ptr ? *node_flag_ptr : NULL);
 	return ft_resolve_skip_compressed(ft, child);
 }
 
@@ -1998,7 +2021,8 @@ struct cds_ft_inode_flag *ft_node_get_nth_reanchor_slot(struct cds_ft *ft,
 	 * Predicted-not-taken when no flip is in flight.  The resolved value
 	 * may itself be skip-encoded, hence resolve-then-skip order.
 	 */
-	child = ft_resolve_flip_proxy(child);
+	child = ft_resolve_child_at(node_flag, n, child,
+		slot_ret ? *slot_ret : NULL);
 	return ft_reanchor_flag(ft, child, rewind_ret);
 }
 
@@ -2158,7 +2182,8 @@ struct cds_ft_inode_flag *ft_node_get_direction(struct cds_ft *ft, struct cds_ft
 		 * silently drop every child beyond the parked slot.
 		 */
 		if (caa_unlikely(ft_node_flip_proxy(child))) {
-			child = ft_resolve_flip_proxy(child);
+			child = ft_resolve_child_at(node_flag, *result_key,
+				child, NULL);
 			if (!child) {
 				/*
 				 * Skip the parked slot: directional scans pivot

@@ -173,7 +173,7 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 		unsigned int i;
 
 		for (i = 0; i < rec.n; i++)
-			if (rec.slot[i] == (void **) holder)
+			if (rec.slot[i] == holder)
 				fresh = rec.new_val[i];
 		st = ft_remove_commit_rec(ft, &rec, NULL, NULL, txn, false);
 		if (caa_unlikely(st != URCU_TXN_STATUS_OK)) {
@@ -365,8 +365,8 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		 * grandparent.  In the skip form, check also that the skip word
 		 * still resolves to @cn.
 		 */
-		if ((gp_nf && ft_parent_node_resolved(
-				rcu_dereference(cn_meta->parent_word))
+		if ((gp_nf && ft_parent_node(ft_load_resolved(
+				cn_meta->parent_word))
 				!= gp_nf) ||
 				(skip_slot && !ft_compact_skip_names(ft,
 					rcu_dereference(*skip_slot), cn))) {

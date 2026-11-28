@@ -572,7 +572,8 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 				ft_flip_txn_record_head_back_edge_owned(txn,
 					field, ft_txn_rec_new(pr),
 					ft_head_parent_word_slot(new_flag, slot),
-					ft_back_edge_owner(ft_txn_rec_new(pr))
+					ft_back_edge_owner_slot(field,
+						ft_txn_rec_new(pr))
 					FT_BE_SITE(FT_BE_REPARENT_META, ctx));
 				return 0;
 			}
@@ -1570,7 +1571,7 @@ static
 bool ft_rekey_cell_is_nil_key(struct cds_ft *ft, struct ft_ord_cell *cell)
 {
 	struct cds_ft_inode_flag *root =
-		ft_resolve_flip_proxy(rcu_dereference(ft->root));
+		ft_load_resolved(ft->root);
 	struct cds_ft_node *head = ft_dereference_external(
 		cds_ft_item_to_metadata(ft_node_ptr(root))->external_nodes);
 	void *prev;

@@ -2327,7 +2327,7 @@ int ft_node_recompact(enum ft_recompact mode,
 					bc_slot, bc_old,
 					ft_head_parent_word(new_node_flag,
 						/*prefix=*/ true),
-					ft_back_edge_owner(bc_old)
+					ft_back_edge_owner_slot(bc_slot, bc_old)
 					FT_BE_SITE(FT_BE_RECOMPACT, ctx));
 #endif
 			} else {
@@ -2875,7 +2875,7 @@ skip_copy:
 		ft_flip_txn_record_head_back_edge_owned(retire_txn,
 			bc_rec_slot, bc_rec_old,
 			ft_head_parent_word(new_node_flag, /*prefix=*/ true),
-			ft_back_edge_owner(bc_rec_old)
+			ft_back_edge_owner_slot(bc_rec_slot, bc_rec_old)
 			FT_BE_SITE(FT_BE_RECOMPACT, ctx));
 
 #ifdef FT_DEBUG_DEL_TOMB
@@ -3088,8 +3088,7 @@ skip_copy:
 		 */
 		struct cds_ft_inode_flag *old_parent = inh_hint ?
 			inh_hint->parent :
-			ft_resolve_flip_proxy((struct cds_ft_inode_flag *)
-				rcu_dereference(old_meta->parent_word));
+			ft_load_resolved(old_meta->parent_word);
 
 		/*
 		 * Inherit (parent, offset) ONLY for a dest with no @metadata.

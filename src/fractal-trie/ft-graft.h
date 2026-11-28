@@ -267,7 +267,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 	 * @sfx->child would publish it.  Resolving yields the value the slot
 	 * denotes, and the commit still ratifies the plan.
 	 */
-	struct cds_ft_inode_flag *cn_child = ft_resolve_flip_proxy(cn->child);
+	struct cds_ft_inode_flag *cn_child = ft_load_resolved(cn->child);
 
 	(void) branch_cluster_leaf;	/* documents intent; both set_nth defer */
 
@@ -1611,7 +1611,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 */
 			_ft_publish_to_parent_meta(ft, st->dest,
 				pub_slot, st->dest,
-				ft_resolve_flip_proxy(*pub_slot),
+				ft_load_resolved(*pub_slot),
 				NULL, NULL, &st->reserve_rec,
 				/*slot_owner_nf=*/ pub_parent, false);
 			ft_flip_txn_record_pub_rec(st->glue->txn,
@@ -3970,7 +3970,8 @@ bool ft_graft_swap_settle(struct cds_ft *ft, struct ft_descent *d,
 	 * It yields the FT-form value (SKIP_X included) that the CAS must
 	 * compare against.
 	 */
-	struct cds_ft_inode_flag *settled = ft_resolve_flip_proxy(raw);
+	struct cds_ft_inode_flag *settled =
+		ft_resolve_flip_proxy_slot(d->nfp, raw);
 	unsigned int rewind = 0;
 
 	if (caa_unlikely(ft_reanchor_flag(ft, settled,
@@ -4710,7 +4711,7 @@ retry_swap:
 				 */
 				/* SETTLED, not raw: a parked engine proxy is not a
 				 * value this slot has (see ft_graft_swap_settle). */
-				pub_old = ft_resolve_flip_proxy(*pub_slot);
+				pub_old = ft_load_resolved(*pub_slot);
 				/*
 				 * ★ THE EXPECTED-OLD CANNOT ARBITRATE THIS ON ITS OWN.
 				 * @merged encodes @pcn's bytes and length, read above;

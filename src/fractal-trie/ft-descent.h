@@ -401,7 +401,8 @@ descend_loop:
 			 * proxy tag 0xF never matches an internal / external /
 			 * compressed / skip child.
 			 */
-			node_flag = ft_resolve_flip_proxy(node_flag);
+			node_flag = ft_resolve_child_at(parent_node_flag,
+					iter_key, node_flag, NULL);
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 			if (skip_compressed && !descend_cand
 			    && caa_unlikely(ft_node_skip_compressed(node_flag))) {

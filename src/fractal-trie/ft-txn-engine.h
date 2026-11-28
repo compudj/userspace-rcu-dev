@@ -78,20 +78,50 @@ void *ft_txn_parked_resolve(const struct ft_txn_parked *p)
 	return urcu_txn_sw_proxy_get((const struct urcu_txn_sw_proxy *) p);
 }
 
-/* A value loaded from a slot parked under @tag, proxy resolved. */
+#ifdef FT_DEBUG_NOSLOT_RESOLVE
+/*
+ * Counters of -DFT_DEBUG_NOSLOT_RESOLVE.  Each one counts the proxies
+ * resolved from a value, with no slot to load again:
+ *  - [0]: node flip proxies, in ft_resolve_flip_proxy();
+ *  - [1]: state, list and hlist words, in ft_txn_resolve().
+ * Both must stay 0: a descriptor is read only within a resolve section.
+ * The destructor prints both at exit.
+ */
+static unsigned long ft_noslot_proxy_seen[2];
+
+static __attribute__((destructor))
+void ft_noslot_proxy_report(void)
+{
+	fprintf(stderr, "FT NOSLOT RESOLVE: node %lu, word %lu\n",
+		uatomic_load(&ft_noslot_proxy_seen[0]),
+		uatomic_load(&ft_noslot_proxy_seen[1]));
+}
+#endif
+
+/*
+ * Resolve @v, a value loaded from a slot parked under @tag, when the caller
+ * has no slot to load again.  Prefer ft_txn_read(), which loads the slot
+ * again within a resolve section.
+ */
 FT_TXN_INLINE
 void *ft_txn_resolve(const void *v, uintptr_t tag)
 {
 	if (caa_likely(!ft_txn_is_proxy(v, tag)))
 		return (void *) (uintptr_t) v;
+#ifdef FT_DEBUG_NOSLOT_RESOLVE
+	uatomic_inc(&ft_noslot_proxy_seen[1]);
+#endif
 	return ft_txn_parked_resolve(ft_txn_parked_of(v, tag));
 }
 
-/* Acquire-load @slot, parked under @tag, and resolve it. */
+/*
+ * Acquire-load @slot, parked under @tag, and resolve it within a resolve
+ * section (urcu_txn_sw_resolve).
+ */
 FT_TXN_INLINE
 void *ft_txn_read(void **slot, uintptr_t tag)
 {
-	return ft_txn_resolve(uatomic_load(slot, CMM_ACQUIRE), tag);
+	return urcu_txn_sw_resolve(slot, uatomic_load(slot, CMM_ACQUIRE), tag);
 }
 
 /*

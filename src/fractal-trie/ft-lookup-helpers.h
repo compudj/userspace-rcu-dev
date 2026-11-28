@@ -86,8 +86,7 @@ struct ft_ord_cell *ft_ord_cell_ptr(const void *prev)
 static inline_lookup
 void *ft_dereference_prev_resolved(struct cds_ft_node *node)
 {
-	return ft_resolve_flip_proxy((struct cds_ft_inode_flag *)
-			rcu_dereference(node->prev));
+	return ft_load_resolved(node->prev);
 }
 
 /*
@@ -120,8 +119,7 @@ struct cds_ft_inode_flag *ft_head_parent_word_raw(const struct cds_ft *ft,
 
 	if (!ft->ordered_list)
 		return (struct cds_ft_inode_flag *) prev;
-	return ft_resolve_flip_proxy(
-		rcu_dereference(ft_ord_cell_ptr(prev)->parent));
+	return ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
 }
 
 static inline_lookup
@@ -146,8 +144,8 @@ struct cds_ft_inode_flag *ft_resolve_head_prev(const struct cds_ft *ft, void *pr
 		 * wants the node.  ft_rebuild_key_upwalk / ft_upwalk_edge_bytes
 		 * read the word itself: the bit is their answer.
 		 */
-		return ft_parent_prefix_strip(ft_resolve_flip_proxy(
-			rcu_dereference(ft_ord_cell_ptr(prev)->parent)));
+		return ft_parent_prefix_strip(ft_load_resolved(ft_ord_cell_ptr(
+				prev)->parent));
 	return ft_parent_prefix_strip((struct cds_ft_inode_flag *) prev);
 }
 

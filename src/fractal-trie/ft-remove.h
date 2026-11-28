@@ -334,8 +334,8 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * here, under the lock.
 			 */
 			if (!record_only &&
-					ft_resolve_flip_proxy(rcu_dereference(
-						cn->child)) != elevated_old_child) {
+					ft_load_resolved(cn->child) !=
+						elevated_old_child) {
 				FT_DBG_RETRY_SITE();
 				ft_flip_txn_destroy(txn);
 				return -EAGAIN;
@@ -412,13 +412,15 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 				ft_flip_txn_record_head_back_edge_owned(txn,
 					(void **) &cell->parent,
 					cell->parent, cn_flag,
-					ft_back_edge_owner(cell->parent)
+					ft_back_edge_owner_slot(&cell->parent,
+						cell->parent)
 					FT_BE_SITE(FT_BE_DETACH_CN_PARENT, ctx));
 			} else {
 				ft_flip_txn_record_head_back_edge_owned(txn,
 					(void **) &topmost_external_nodes->prev,
 					topmost_external_nodes->prev, cn_flag,
-					ft_back_edge_owner(
+					ft_back_edge_owner_slot(
+						&topmost_external_nodes->prev,
 						topmost_external_nodes->prev)
 					FT_BE_SITE(FT_BE_DETACH_CN_PARENT, ctx));
 			}
@@ -800,8 +802,8 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * its child is still the one the climb condemned.
 			 */
 			if (!record_only &&
-					ft_resolve_flip_proxy(rcu_dereference(
-						src_cn->child)) != elevated_old_child) {
+					ft_load_resolved(src_cn->child) !=
+						elevated_old_child) {
 				FT_DBG_RETRY_SITE();
 				free_cds_ft_node_unpublished(ft, fresh);
 				ft_flip_txn_destroy(txn);
@@ -3323,8 +3325,7 @@ int ft_detach_node(struct cds_ft *ft,
 		 * compressed -> the removed leaf).
 		 */
 		struct cds_ft_inode_flag *detach_child =
-			ft_resolve_flip_proxy(
-			rcu_dereference(*detach_node_flag_ptr));
+			ft_load_resolved(*detach_node_flag_ptr);
 
 		/*
 		 * ☠ THE SLOT MUST STILL HOLD THE CALLER'S LEAF.  Every
@@ -3466,7 +3467,8 @@ int ft_detach_node(struct cds_ft *ft,
 		entry_holder_raw = (struct cds_ft_inode_flag *)
 			rcu_dereference(*detach_parent_flag_ptr);
 		cur = ft_reanchor_flag(ft,
-			ft_resolve_flip_proxy(entry_holder_raw),
+			ft_resolve_flip_proxy_slot(detach_parent_flag_ptr,
+				entry_holder_raw),
 			&cur_rewind);
 	}
 	entry_holder_slot = detach_parent_flag_ptr;
@@ -3512,7 +3514,8 @@ int ft_detach_node(struct cds_ft *ft,
 	/* Plan expected-old for a detach that never elevates (see @plan_old_child). */
 	plan_old_child = (struct cds_ft_inode_flag *)
 		rcu_dereference(*detach_node_flag_ptr);
-	entry_target = ft_resolve_flip_proxy(plan_old_child);
+	entry_target = ft_resolve_flip_proxy_slot(detach_node_flag_ptr,
+		plan_old_child);
 	FT_DT_INC(ft_dt_cap0_reach);
 	if (!plan_old_child)
 		FT_DT_INC(ft_dt_cap0_null);
@@ -3557,7 +3560,8 @@ int ft_detach_node(struct cds_ft *ft,
 	 */
 #ifndef FT_DEBUG_NO_LEAF_IDENTITY
 	if (freeze_leaf && caa_unlikely((struct cds_ft_node *)
-			ft_node_ptr(ft_resolve_flip_proxy(plan_old_child)) !=
+			ft_node_ptr(ft_resolve_flip_proxy_slot(
+				detach_node_flag_ptr, plan_old_child)) !=
 				freeze_leaf))
 		return -EAGAIN;
 #endif
@@ -3609,8 +3613,8 @@ int ft_detach_node(struct cds_ft *ft,
 		 * mask-compare when no re-home is in flight, so
 		 * single-writer is unchanged.
 		 */
-		resolved_parent = ft_parent_node_resolved(
-				rcu_dereference(metadata->parent_word));
+		resolved_parent = ft_parent_node(ft_load_resolved(
+				metadata->parent_word));
 		is_root = (resolved_parent == NULL);
 		boundary_parent_nf = resolved_parent;	/* always names @cur */
 		/*
@@ -3713,19 +3717,22 @@ int ft_detach_node(struct cds_ft *ft,
 					struct cds_ft_inode_flag **fresh_slot =
 						ft_resolve_parent_slot(metadata, ft,
 							&fresh_parent);
+					struct cds_ft_inode_flag **pw =
+						(struct cds_ft_inode_flag **)
+						&metadata->parent_word;
 
 					if (fresh_parent && ft_slot_in_node(
-							ft_resolve_flip_proxy(fresh_parent),
-							fresh_slot))
+						ft_resolve_flip_proxy_slot(pw,
+							fresh_parent),
+						fresh_slot))
 						FT_DT_INC(ft_dt_pair_fresh_ok);
 					else
 						FT_DT_INC(ft_dt_pair_fresh_bad);
 				}
 #endif
 			} else {
-				held = ft_resolve_flip_proxy(
-					(struct cds_ft_inode_flag *)
-					rcu_dereference(*detach_parent_flag_ptr));
+				held = ft_load_resolved(
+						*detach_parent_flag_ptr);
 				/*
 				 * A compressed @cur is named by its parent through
 				 * the SKIP_X form of ITS child (an external head's
@@ -6403,8 +6410,9 @@ int ft_detach_node(struct cds_ft *ft,
 							(void **) pub->head_parent_field,
 							pub->head_parent_old,
 							pub->head_parent_new,
-							ft_back_edge_owner(
-								pub->head_parent_old)
+							ft_back_edge_owner_slot(
+							pub->head_parent_field,
+							pub->head_parent_old)
 							FT_BE_SITE(FT_BE_DETACH_UNCHAIN, &lctx));
 					} else {
 						rcu_assign_pointer(*pub->head_parent_field,
@@ -7665,7 +7673,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 */
 #ifndef FT_DEBUG_NO_CELL_PARENT_RESOLVE
 		void *new_cell_flag = ft_ord_cell_alloc(ft, next_node,
-			ft_resolve_flip_proxy(rcu_dereference(old_cell->parent)));
+			ft_load_resolved(old_cell->parent));
 #else
 		void *new_cell_flag = ft_ord_cell_alloc(ft, next_node,
 			old_cell->parent);
@@ -8408,9 +8416,8 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 				 */
 				if (head_slot && kind != FT_UNCHAIN_INTERIOR &&
 				    (struct cds_ft_node *) ft_node_ptr(
-					ft_resolve_flip_proxy(
 					(struct cds_ft_inode_flag *)
-					rcu_dereference(*head_slot))) != node) {
+					ft_load_resolved(*head_slot)) != node) {
 					if (!h.shared && !h.txn_owned)
 						ft_meta_lock_release(h.lock);
 					return -EAGAIN;
@@ -8910,8 +8917,8 @@ bool ft_rm_slot_regained(const struct cds_ft *ft, const struct cds_ft_node *node
 	if (!head_slot || ft_node_is_removed((struct cds_ft_node *) node) ||
 			ft_flag_tombstoned(ft, holder_flag))
 		return false;
-	return (const struct cds_ft_node *) ft_node_ptr(ft_resolve_flip_proxy(
-			rcu_dereference(*head_slot))) == node;
+	return (const struct cds_ft_node *) ft_node_ptr(ft_load_resolved(
+			*head_slot)) == node;
 #endif
 }
 
@@ -9000,12 +9007,14 @@ bool ft_rm_miss_unconfirmed(struct cds_ft *ft, const struct ft_lock_ctx *lctx,
 	if (ft_node_is_removed((struct cds_ft_node *) node)) {
 		retry = false;
 	} else {
-		if (key_byte < 0)
-			cur = ft_compressed_node_ptr(lock_flag)->child;
-		else
+		if (key_byte < 0) {
+			slot = &ft_compressed_node_ptr(lock_flag)->child;
+			cur = rcu_dereference(*slot);
+		} else {
 			cur = ft_node_get_nth_skip(holder_flag, &slot,
 				(uint8_t) key_byte, FT_PF_NONE);
-		cur = ft_resolve_flip_proxy(cur);
+		}
+		cur = slot ? ft_resolve_flip_proxy_slot(slot, cur) : cur;
 		if (cur && (ft_node_skip_compressed(cur) ||
 				!ft_node_external(cur) ||
 				(const struct cds_ft_node *) ft_node_ptr(cur) ==
@@ -9494,8 +9503,8 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		 * mismatch (a peer republished the holder) is caught by the
 		 * commit's expected-value CAS / §4.B guard as ABORT -> retry.
 		 */
-		if ((struct cds_ft_node *) ft_node_ptr(ft_resolve_flip_proxy(
-				rcu_dereference(*head_slot))) != node) {
+		if ((struct cds_ft_node *) ft_node_ptr(ft_load_resolved(
+				*head_slot)) != node) {
 			dbg_printf("cds_ft_remove: node %p not at compressed child slot\n", node);
 			/* Drop the pre-reserved unsplice txn (nothing published yet). */
 			if (unsplice_txn)
@@ -9854,7 +9863,8 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		child = ft_node_get_nth_skip(holder_flag, &head_slot,
 			iter_key[key_len - 1], FT_PF_NONE);
 		/* Resolve a peer's mid-commit proxy before the identity compare (§9). */
-		child = ft_resolve_flip_proxy(child);
+		child = head_slot ?
+			ft_resolve_flip_proxy_slot(head_slot, child) : child;
 		if (!child ||
 		    (struct cds_ft_node *) ft_node_ptr(child) != node) {
 			dbg_printf("cds_ft_remove: node %p not at key slot\n", node);
@@ -10419,8 +10429,7 @@ bool ft_locate_chain_head(struct cds_ft *ft, struct cds_ft_node *head,
 	 * be in flight must not decide it.
 	 */
 	return (struct cds_ft_node *) ft_node_ptr(
-			ft_resolve_flip_proxy(
-				rcu_dereference(**head_slot_p))) == head;
+			ft_load_resolved(**head_slot_p)) == head;
 }
 
 
@@ -10465,7 +10474,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		struct ft_flip_txn *root_txn = NULL;
 		unsigned int nr_frozen;
 
-		root_nf = ft_resolve_flip_proxy(rcu_dereference(ft->root));
+		root_nf = ft_load_resolved(ft->root);
 		metadata = cds_ft_item_to_metadata(ft_node_ptr(root_nf));
 		/*
 		 * Resolve: a peer insert of the NIL key parks a flip proxy in
@@ -10536,7 +10545,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				*need_retry = true;
 				return CDS_FT_STATUS_OK;
 			}
-			if (ft_resolve_flip_proxy(rcu_dereference(ft->root)) !=
+			if (ft_load_resolved(ft->root) !=
 						root_nf ||
 					ft_dereference_external(
 						metadata->external_nodes) !=

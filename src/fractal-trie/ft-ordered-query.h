@@ -589,7 +589,7 @@ enum ft_descent_action ft_lookup_nth_last_compressed(
 	unsigned long child_keys;
 
 	assert(cn->child != NULL);	/* compressed node always has a live child */
-	child_keys = ft_child_key_count(ft_resolve_flip_proxy(cn->child));
+	child_keys = ft_child_key_count(ft_load_resolved(cn->child));
 
 	if (*remaining_p < child_keys) {
 		ft_fill_compressed_path(cn,
@@ -1098,14 +1098,15 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 
 				assert(cn->child != NULL);	/* compressed node always has a live child */
 				ck = ft_wit_child_key_count(wit,
-					ft_resolve_flip_proxy(cn->child));
+					ft_load_resolved(cn->child));
 				if (remaining < ck) {
 					for (j = 0; j < cn->len; j++) {
 						ordinal_key[depth + j] =
 							cn->key_bytes[j];
 					}
 					level = depth + cn->len;
-					descend_from = ft_resolve_flip_proxy(cn->child);
+					descend_from = ft_load_resolved(
+							cn->child);
 					goto descend_forward;
 				}
 				remaining -= ck;
@@ -1475,7 +1476,7 @@ enum ft_descent_action ft_skip_reverse_compressed(
 	unsigned long ck;
 
 	assert(cn->child != NULL);	/* compressed node always has a live child */
-	ck = ft_child_key_count(ft_resolve_flip_proxy(cn->child));
+	ck = ft_child_key_count(ft_load_resolved(cn->child));
 
 	if (*remaining_p < ck) {
 		int j;

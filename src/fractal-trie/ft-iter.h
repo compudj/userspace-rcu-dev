@@ -302,7 +302,7 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 	 * byte before it publishes the parent (ft_set_parent_at), so only an
 	 * acquire here orders the byte read after this load.
 	 */
-	nf = ft_parent_node_resolved(ft_dereference_acquire(cell->parent));
+	nf = ft_parent_node(ft_load_acquire_resolved(cell->parent));
 	/*
 	 * A PREFIX head's parent word says so on the word itself, with
 	 * FT_PARENT_PREFIX_HEAD.  The flag was set when the head was installed
@@ -493,8 +493,8 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 		{
 			/* ACQUIRE: see the head's parent load above. */
 			struct cds_ft_inode_flag *parent =
-				ft_parent_node_resolved(
-					ft_dereference_acquire(meta->parent_word));
+				ft_parent_node(ft_load_acquire_resolved(
+						meta->parent_word));
 
 			if (parent && !ft_node_compressed(
 					ft_resolve_skip_compressed(ft, parent))) {

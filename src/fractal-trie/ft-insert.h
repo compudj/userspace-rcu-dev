@@ -424,7 +424,7 @@ void ft_park_live_parent_edge(struct cds_ft *ft,
 
 		ft_flip_txn_record_head_back_edge_owned(txn, (void **) field,
 			old_pw, ft_head_parent_word_slot(new_parent, slot),
-			ft_back_edge_owner(old_pw)
+			ft_back_edge_owner_slot(field, old_pw)
 			FT_BE_SITE_R(FT_BE_SRC_USE, ctx, FT_BE_SRC_RELOC));
 	}
 }
@@ -1171,7 +1171,7 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	 * adjacent compressed nodes), so only an internal child qualifies.
 	 * It is planned from a racy read and re-read under CN's lock below.
 	 */
-	child_plan = ft_resolve_flip_proxy(rcu_dereference(cn->child));
+	child_plan = ft_load_resolved(cn->child);
 	set[2] = (struct ft_dlm_member){ .nf = NULL };
 #ifndef FT_RED_SPLIT_NO_CHILD_LOCK
 	if (child_plan && ft_node_internal(child_plan)) {
@@ -1200,7 +1200,7 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	 * would otherwise be re-homed unlocked.  The live check would then
 	 * be its only exclusion.
 	 */
-	if (ft_resolve_flip_proxy(rcu_dereference(cn->child)) != child_plan) {
+	if (ft_load_resolved(cn->child) != child_plan) {
 		for (i = 0; i < 3; i++)
 			if (set[i].nf && !set[i].held.shared)
 				ft_meta_lock_release(set[i].held.lock);
@@ -1542,7 +1542,7 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	 *   - re-reading at publish time would ratify a peer that raced
 	 *     @cn's grandparent slot during the build.
 	 */
-	fwd_expected_old = ft_resolve_flip_proxy(*parent_slot);
+	fwd_expected_old = ft_load_resolved(*parent_slot);
 
 	/*
 	 * Compressed metadata never carries external_nodes
@@ -3799,7 +3799,7 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	 * passing it would livelock.  Capturing pre-build also avoids
 	 * ratifying a peer that raced the slot during the split builder.
 	 */
-	fwd_expected_old = ft_resolve_flip_proxy(*d->nfp);
+	fwd_expected_old = ft_load_resolved(*d->nfp);
 
 	sret = ft_split_compressed_key_shorter(ft,
 		d->nf, d->nfp, remaining, &top_flag, &jct_flag, d->depth,
@@ -3978,7 +3978,7 @@ enum ft_descent_action ft_insert_compressed(struct cds_ft *ft,
 		 * "internal" whatever it resolves to.
 		 */
 		struct cds_ft_inode_flag *child =
-			ft_resolve_flip_proxy(rcu_dereference(cn->child));
+			ft_load_resolved(cn->child);
 
 		/* Full match.  Traverse through if child is internal,
 		 * compressed or skip-compressed.  A skip-compressed child
@@ -5197,7 +5197,7 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 			sedges[0].owner_held = gp_held && sedges[0].owner;
 			sedges[0].slot = (struct ft_ord_cell **) sslot;
 			sedges[0].old_target = (struct ft_ord_cell *)
-				ft_resolve_flip_proxy(rcu_dereference(*sslot));
+				ft_load_resolved(*sslot);
 			sedges[0].new_target = (struct ft_ord_cell *)
 				ft_skip_compressed_flag(
 					(struct cds_ft_inode_flag *) node,
@@ -5208,7 +5208,7 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 			sedges[1].owner_held = true;
 			sedges[1].slot = (struct ft_ord_cell **) &cn->child;
 			sedges[1].old_target = (struct ft_ord_cell *)
-				ft_resolve_flip_proxy(cn->child);
+				ft_load_resolved(cn->child);
 			sedges[1].new_target = (struct ft_ord_cell *) node;
 			return 2;
 		}
@@ -5294,7 +5294,7 @@ static inline void ft_irh_probe(struct cds_ft *ft, unsigned int arm,
 
 		if (slot)
 			sn = (struct cds_ft_node *) ft_node_ptr(
-				ft_resolve_flip_proxy(rcu_dereference(*slot)))
+				ft_load_resolved(*slot))
 				== displaced;
 		uatomic_inc(&ft_irh_cls[arm][lr][hr][sn]);
 		if (!lr && !hr) {
@@ -7942,8 +7942,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			/* Resolved, not raw: see ft_promote_head's copy. */
 #ifndef FT_DEBUG_NO_CELL_PARENT_RESOLVE
 			new_cell_flag = ft_ord_cell_alloc(ft, new_node,
-				ft_resolve_flip_proxy(
-					rcu_dereference(old_cell->parent)));
+				ft_load_resolved(old_cell->parent));
 #else
 			new_cell_flag = ft_ord_cell_alloc(ft, new_node,
 				old_cell->parent);

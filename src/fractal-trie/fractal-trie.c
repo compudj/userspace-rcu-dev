@@ -1044,8 +1044,8 @@ void cds_ft_debug_ext_violation(unsigned int kind, struct cds_ft *ft,
 
 			if (cn)
 				hext = (struct cds_ft_node *)
-					ft_node_ptr(ft_resolve_flip_proxy(
-						rcu_dereference(cn->child)));
+					ft_node_ptr(ft_load_resolved(
+							cn->child));
 		} else if (hm) {
 			hext = hm->external_nodes;
 		}
