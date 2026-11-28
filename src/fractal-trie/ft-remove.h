@@ -7748,8 +7748,10 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		ft_flip_txn_claim_per_op_armable(ft, txn);
 #endif
 		new_cell = ft_ord_cell_ptr(new_cell_flag);
+		/* @old_cell is live: read its byte as readers do. */
 		cds_ft_item_to_metadata(new_cell)->incoming_byte =
-			cds_ft_item_to_metadata(old_cell)->incoming_byte;
+			ft_meta_incoming_byte(
+				cds_ft_item_to_metadata(old_cell));
 		/*
 		 * Back-pointer (next_node->prev: the promoted successor's
 		 * node->cell link).  It is FOLDED into the swap commit as a

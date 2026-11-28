@@ -8095,8 +8095,10 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			ft_replace_cover_hold(txn, hm, &hh);
 			if (new_node->next)
 				new_node->next->prev = new_node;
+			/* @old_cell is live: read its byte as readers do. */
 			cds_ft_item_to_metadata(new_cell)->incoming_byte =
-				cds_ft_item_to_metadata(old_cell)->incoming_byte;
+				ft_meta_incoming_byte(
+					cds_ft_item_to_metadata(old_cell));
 			/* Fresh @new_node -> cell: build-invisible. */
 			new_node->prev = new_cell_flag;
 			/*
