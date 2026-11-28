@@ -128,12 +128,14 @@ void urcu_txn_domain_read_begin(struct urcu_txn_domain *d,
 	period = uatomic_load(&d->period, CMM_RELAXED);
 	rs->count = &d->percpu[cpu].count[period];
 	/*
-	 * seq_cst: the contents of the read-side critical section do not
-	 * leak before the "begin" increment, and the "begin" increment is
-	 * before the "end" increment.  Pairs with the fences of the grace
-	 * period.
+	 * A full fence after the "begin" increment: the contents of the
+	 * read-side critical section do not leak before it.  A C11 seq_cst
+	 * read-modify-write alone does not order a later non-seq_cst load,
+	 * such as the slot reload of urcu_txn_sw_resolve_slow().  The grace
+	 * period could then miss this reader while it reloads a proxy.  Pairs
+	 * with the fences of the grace period.
 	 */
-	(void) uatomic_add_return(&rs->count->begin, 1, CMM_SEQ_CST);
+	(void) uatomic_add_return(&rs->count->begin, 1, CMM_SEQ_CST_FENCE);
 }
 
 static inline
@@ -146,11 +148,13 @@ void urcu_txn_domain_read_end(struct urcu_txn_domain *d,
 	if (caa_unlikely(!rs->count))
 		return;
 	/*
-	 * seq_cst: the contents of the read-side critical section do not
-	 * leak after the "end" increment, and the increment is ordered
-	 * before the load of the futex word in the wake-up.
+	 * A full fence around the "end" increment: the contents of the
+	 * read-side critical section do not leak after it, and it is ordered
+	 * before the load of the futex word in the wake-up.  Without the
+	 * fence, the load can miss a waiter that just set the futex word, and
+	 * the waiter sleeps with nobody to wake it.
 	 */
-	(void) uatomic_add_return(&rs->count->end, 1, CMM_SEQ_CST);
+	(void) uatomic_add_return(&rs->count->end, 1, CMM_SEQ_CST_FENCE);
 	urcu_txn_domain_wake_up_gp(d);
 }
 
