@@ -50,10 +50,12 @@
  *       - an "appendinflight" state that returns NULL (legitimate);
  *       - the fully-published new entry.
  *     See the publish-stores below for the detailed ordering
- *     reasoning.  The new pointer store is a release.  Each bitmap
- *     publish is relaxed.  The reader derives its index from the
- *     bitmap, then loads the pointer.  That address dependency keeps
- *     the loads ordered on weakly-ordered architectures.
+ *     reasoning.  The new pointer store is a release, and so is each
+ *     bitmap store.  The bitmap release orders the bitmap stores of
+ *     earlier inserts before it (ft_pc_bm64_acquire).  The reader
+ *     derives its index from the bitmap, then loads the pointer.  That
+ *     address dependency keeps the loads ordered on weakly-ordered
+ *     architectures.
  *
  *   - otherwise: -ERANGE, forcing the caller to recompact.
  */
@@ -288,7 +290,7 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 			rcu_assign_pointer(qp_pointers[qp_ptr_idx], child_node_flag);
 			uatomic_store((uint64_t *) &node->data[8],
 				qp_bms | (((uint64_t)(1U << qp_lo)) << (qp_slot1 * 8)),
-				CMM_RELAXED);
+				CMM_RELEASE);
 			ft_node_count_add(metadata, defer_parent,
 					deferred_count);
 			if (_replace_old_ptr)
@@ -312,10 +314,10 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		 */
 		uatomic_store((uint64_t *) &node->data[8],
 			qp_bms | (((uint64_t)(1U << qp_lo)) << (qp_slot1 * 8)),
-			CMM_RELAXED);
+			CMM_RELEASE);
 		rcu_assign_pointer(qp_pointers[qp_ptr_idx], child_node_flag);
 		uatomic_store((uint32_t *) &node->data[0],
-			qp_root | (1U << qp_hi), CMM_RELAXED);
+			qp_root | (1U << qp_hi), CMM_RELEASE);
 		ft_node_count_add(metadata, defer_parent,
 				deferred_count);
 		if (_replace_old_ptr)
@@ -482,7 +484,7 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 			rcu_assign_pointer(qp_pointers[qp_ptr_idx], child_node_flag);
 			uatomic_store((uint64_t *) &node->data[8],
 				qp_bms | (((uint64_t)(1U << qp_lo)) << (qp_slot1 * 4)),
-				CMM_RELAXED);
+				CMM_RELEASE);
 			ft_node_count_add(metadata, defer_parent,
 					deferred_count);
 			if (_replace_old_ptr)
@@ -507,10 +509,10 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		 */
 		uatomic_store((uint64_t *) &node->data[8],
 			qp_bms | (((uint64_t)(1U << qp_lo)) << (qp_slot1 * 4)),
-			CMM_RELAXED);
+			CMM_RELEASE);
 		rcu_assign_pointer(qp_pointers[qp_ptr_idx], child_node_flag);
 		uatomic_store((uint64_t *) &node->data[0],
-			qp_root | (1ULL << qp_hi), CMM_RELAXED);
+			qp_root | (1ULL << qp_hi), CMM_RELEASE);
 		ft_node_count_add(metadata, defer_parent,
 				deferred_count);
 		if (_replace_old_ptr)
@@ -694,7 +696,7 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 			uatomic_store(ft_popcount_2l_sub_bm_addr(node,
 					qp_max_lc, qp_slot1),
 					(uint16_t) (qp_sub | (1U << qp_lo)),
-					CMM_RELAXED);
+					CMM_RELEASE);
 			ft_node_count_add(metadata, defer_parent,
 					deferred_count);
 			if (_replace_old_ptr)
@@ -719,11 +721,11 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 			return -ENOSPC;
 		uatomic_store(ft_popcount_2l_sub_bm_addr(node,
 				qp_max_lc, qp_slot1),
-				(uint16_t) (1U << qp_lo), CMM_RELAXED);
+				(uint16_t) (1U << qp_lo), CMM_RELEASE);
 		rcu_assign_pointer(qp_pointers[qp_ptr_idx], child_node_flag);
 		uatomic_store(ft_popcount_2l_root_bm_addr(node, qp_max_lc),
 				(uint16_t) (qp_root | (1U << qp_hi)),
-				CMM_RELAXED);
+				CMM_RELEASE);
 		ft_node_count_add(metadata, defer_parent,
 				deferred_count);
 		if (_replace_old_ptr)
@@ -862,16 +864,20 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		 * They must be visible to readers that follow the pointer.
 		 * The matching acquire is on the scanner's pointer load.
 		 *
-		 * Bitmap bit set is relaxed: it is only a reachability flag
-		 * for this slot.  A reader may observe the bit set while the
-		 * pointer-store is not yet visible (still NULL).  The lookup
-		 * then returns NULL.  That is a legitimate not-found result
-		 * for an append that hasn't fully propagated.  No reader can
-		 * compute ptr_idx == this new slot without also seeing the
-		 * bit set, so the slot is invisible until the bit is.
+		 * The bitmap bit is only a reachability flag for this slot.
+		 * No reader can compute ptr_idx == this new slot without also
+		 * seeing the bit set, so the slot is invisible until the bit
+		 * is.  The pointer is stored first, and the bitmap store is a
+		 * release.  A reader which loads the bit with an acquire also
+		 * sees the pointer.  A reader of bm[0], which loads it
+		 * relaxed, relies on the address dependency of its pointer
+		 * load.
+		 *
+		 * A reader which sees the new bit also counts the bits of
+		 * every earlier insert (see ft_pc_bm64_acquire).
 		 */
 		rcu_assign_pointer(bp_pointers[ptr_idx], child_node_flag);
-		uatomic_store(&bm[word_idx], word | bit, CMM_RELAXED);
+		uatomic_store(&bm[word_idx], word | bit, CMM_RELEASE);
 		ft_node_count_add(metadata, defer_parent,
 				deferred_count);
 		if (_replace_old_ptr)

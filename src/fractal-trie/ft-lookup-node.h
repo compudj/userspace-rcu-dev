@@ -289,12 +289,14 @@ void ft_prefetch_neighbor(struct cds_ft_inode_flag **slot)
 }
 
 /*
- * Load a popcount bitmap word of a node that readers can reach.  An
- * in-place insert changes it concurrently, with relaxed stores, so load it
- * with a relaxed atomic load.  The bitmap orders nothing: an in-place insert
- * only appends at the highest rank, into a slot that is still NULL, and
- * publishes the child with a release store.  A reader which sees the new
- * bit before the child reads NULL, and finds the key absent.
+ * Load a popcount bitmap word of a node that readers can reach.
+ *
+ * An in-place insert (FEATURE_FT_INSERT_IN_PLACE) sets a bitmap bit while
+ * lockless readers scan the bitmap.  Each store sets one bit, above every
+ * set bit.  No bit is cleared while the node is reachable.  The ordering of
+ * these loads is described at ft_pc_bm64_acquire.
+ *
+ * Every bitmap word is naturally aligned, as atomic accesses require.
  */
 static inline
 uint16_t ft_pc_bm16(const struct cds_ft_inode *node, unsigned int off)
@@ -318,6 +320,51 @@ static inline
 uint16_t ft_pc_bm(const uint16_t *bm)
 {
 	return uatomic_load(bm, CMM_RELAXED);
+}
+
+/*
+ * A reader must not see a later insert without an earlier one.  For
+ * example, insert A sets a bit in a low word, then insert B sets a bit in
+ * a higher word:
+ *
+ *   insert A             insert B             reader
+ *                                             w_lo = load(low word)
+ *   set bit a in w_lo
+ *                        set bit b in w_hi
+ *                                             w_hi = load(high word)
+ *                                             tests b: set
+ *                                             counts w_lo: a missing
+ *
+ * The rank of b is then one too small, and the reader returns the child
+ * of another key.
+ *
+ * So each in-place bitmap store is a release.  A reader loads the word
+ * holding its bit with an acquire.  It loads the words below after that,
+ * with relaxed loads.  The bits below its bit in the same word come from
+ * the same load, so they need no ordering.  ft_popcount_1l_scan_28()
+ * loads all four words before it knows which one holds the bit.  So there
+ * every load but the last is an acquire.
+ *
+ * Without in-place inserts, a bitmap never changes once the node is
+ * published, and the acquire is a relaxed load.
+ */
+#ifdef FEATURE_FT_INSERT_IN_PLACE
+# define FT_PC_BM_ACQUIRE	CMM_ACQUIRE
+#else
+# define FT_PC_BM_ACQUIRE	CMM_RELAXED
+#endif
+
+static inline
+uint64_t ft_pc_bm64_acquire(const struct cds_ft_inode *node, unsigned int off)
+{
+	return uatomic_load((const uint64_t *) &node->data[off],
+			FT_PC_BM_ACQUIRE);
+}
+
+static inline
+uint16_t ft_pc_bm_acquire(const uint16_t *bm)
+{
+	return uatomic_load(bm, FT_PC_BM_ACQUIRE);
 }
 
 static inline_lookup
@@ -451,7 +498,8 @@ struct cds_ft_inode_flag *ft_popcount_2l_scan_16_16_max_5(
 
 	slot1 = (unsigned int) __builtin_popcount(
 			root & (uint16_t) ((1U << hi) - 1U));
-	sub = subs[slot1];
+	/* Load the sub-bitmap of the bit first, then the ones below it. */
+	sub = ft_pc_bm_acquire(&subs[slot1]);
 
 	if (caa_unlikely(!((sub >> lo) & 1U)))
 		goto not_found;
@@ -459,7 +507,8 @@ struct cds_ft_inode_flag *ft_popcount_2l_scan_16_16_max_5(
 	ptr_idx = (unsigned int) __builtin_popcount(
 			sub & (uint16_t) ((1U << lo) - 1U));
 	for (k = 0; k < slot1; k++)
-		ptr_idx += (unsigned int) __builtin_popcount(subs[k]);
+		ptr_idx += (unsigned int) __builtin_popcount(
+				ft_pc_bm(&subs[k]));
 
 	pointers = (struct cds_ft_inode_flag **) ((uint8_t *) node + 12);
 	if (caa_unlikely(node_flag_ptr))
@@ -1154,11 +1203,14 @@ struct cds_ft_inode_flag **ft_popcount_1l_pointers(
 /*
  * Lookup primitive: 1-level byte popcount, 256-bit bitmap.
  *
- * Four 64-bit loads bring the entire bitmap.  word_idx selects which
- * 64-bit chunk holds bit n; ptr_idx is the popcount of all chunks
- * before plus the masked prefix of the current chunk.  All four
- * popcountll calls can issue in parallel; the dependency chain is
- * load -> popcount -> add chain.
+ * Four 64-bit loads bring the entire bitmap.  word_idx selects the word
+ * which holds bit n.  ptr_idx is the popcount of the words before it plus
+ * the masked prefix of that word.  All four popcountll calls can issue in
+ * parallel; the dependency chain is load -> popcount -> add chain.
+ *
+ * The words are loaded from the highest down, each with an acquire but the
+ * last.  Whichever word holds bit n, the words below it are loaded after it
+ * (ft_pc_bm64_acquire).  The offsets are constant, so no load depends on n.
  */
 static inline_lookup
 struct cds_ft_inode_flag *ft_popcount_1l_scan_28(
@@ -1166,17 +1218,18 @@ struct cds_ft_inode_flag *ft_popcount_1l_scan_28(
 		struct cds_ft_inode_flag ***node_flag_ptr,
 		uint8_t n, enum ft_pf_target pf_hint)
 {
-	/* Relaxed loads: an in-place insert sets a bit concurrently (ft_pc_bm64). */
-	uint64_t w0 = ft_pc_bm64(node, 0);
-	uint64_t w1 = ft_pc_bm64(node, 8);
-	FT_INTERLEAVE(FT_IL_PC1L_SCAN);
-	uint64_t w2 = ft_pc_bm64(node, 16);
-	uint64_t w3 = ft_pc_bm64(node, 24);
+	uint64_t w3 = ft_pc_bm64_acquire(node, 24);
+	uint64_t w2 = ft_pc_bm64_acquire(node, 16);
+	uint64_t w1, w0;
 	unsigned int word_idx = (unsigned int) n >> 6;
 	unsigned int bit_idx = (unsigned int) n & 63U;
 	uint64_t word, prefix_mask;
 	unsigned int ptr_idx;
 	struct cds_ft_inode_flag **pointers;
+
+	FT_INTERLEAVE(FT_IL_PC1L_SCAN);
+	w1 = ft_pc_bm64_acquire(node, 8);
+	w0 = ft_pc_bm64(node, 0);
 
 	switch (word_idx) {
 	case 0:

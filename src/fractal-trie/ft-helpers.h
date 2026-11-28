@@ -48,7 +48,7 @@ void (*cds_ft_dbg_interleave_hook)(int point);
 /* The delete tier's leaf hoist: planned (PRE the acquire), holding (POST). */
 #define FT_IL_LEAF_HOIST_PRE	1
 #define FT_IL_LEAF_HOIST_POST	2
-/* ft_popcount_1l_scan_28(): after the load of bm[1], before bm[2]. */
+/* ft_popcount_1l_scan_28(): after the load of bm[2], before bm[1]. */
 #define FT_IL_PC1L_SCAN		4
 
 /*
@@ -290,6 +290,10 @@ void static_array_size_check(void)
  *   - The delete leaves the bit STICKY and only NULLs the slot.  Every reader
  *     already treats a set bit over a NULL slot as "not present".  A reserved
  *     byte reads as the same hole between its reserve and its commit.
+ *   - Each bitmap store is a release.  A reader loads the word holding the
+ *     bit it tests with an acquire, and the words below it after that.  So
+ *     a reader which sees a new bit also counts the bits of earlier inserts
+ *     (ft_pc_bm64_acquire).
  *
  * Concurrent readers were supported with exactly this protocol before the
  * MW-with-CAS model withdrew it.  The MW model needed a whole-node

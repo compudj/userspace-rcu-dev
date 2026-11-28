@@ -18,8 +18,11 @@
  *   {P,130}, but counted bm[1] from a load made before {P,70} was
  *   inserted.
  *
- * ft_popcount_1l_scan_28() loads bm[0] and bm[1] before the point, and
- * bm[2] after it.  So this rig prints the wrong child.
+ * ft_popcount_1l_scan_28() loads bm[3] and bm[2] before the point, and
+ * bm[1] and bm[0] after it.  The parked reader holds the old bm[2], so
+ * this rig prints NOT_FOUND.  The scanner used to load bm[0] and bm[1]
+ * before the point, and bm[2] after it.  The rig then printed the wrong
+ * child.
  *
  * Exit status: 0 correct, 1 wrong child, 2 setup failure.
  *
