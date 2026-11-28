@@ -44,7 +44,7 @@ test_urcu_fork_cxx_tap_LDADD = $(URCU_LIB) $(TAP_LIB)
 
 test_urcu_ft_SOURCES = test_urcu_ft.c
 test_urcu_ft_CFLAGS = -DRCU_QSBR $(AM_CFLAGS)
-test_urcu_ft_LDADD = $(URCU_QSBR_LIB) $(URCU_CDS_LIB)
+test_urcu_ft_LDADD = $(URCU_QSBR_LIB) $(URCU_CDS_LIB) $(URCU_COMMON_LIB)
 
 test_urcu_ft_inv_SOURCES = test_urcu_ft_inv.c
 test_urcu_ft_inv_CFLAGS = -DRCU_QSBR $(AM_CFLAGS)

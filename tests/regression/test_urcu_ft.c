@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <getopt.h>
+#include <urcu/rcu-txn-sw.h>
 
 #define key_len_split(var)	var, sizeof(var)
 
@@ -106,7 +107,36 @@ static uint64_t key_mul = 1ULL;
 
 static int insert_unique, insert_replace;
 
-static int leak_detection, show_stats;
+static int leak_detection, show_stats, latency_hist;
+
+static inline uint64_t lat_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+static inline unsigned int lat_bucket(uint64_t ns)
+{
+	unsigned int e;
+
+	if (ns < (1U << LAT_SUB_BITS))
+		return (unsigned int) ns;
+	e = 63 - __builtin_clzll(ns);
+	return (e << LAT_SUB_BITS) |
+		(unsigned int) ((ns >> (e - LAT_SUB_BITS)) & ((1U << LAT_SUB_BITS) - 1));
+}
+
+/* Return the exclusive upper bound of bucket @b, in ns. */
+static uint64_t lat_bucket_top(unsigned int b)
+{
+	unsigned int e = b >> LAT_SUB_BITS, m = b & ((1U << LAT_SUB_BITS) - 1);
+
+	if (e < LAT_SUB_BITS)
+		return b + 1;
+	return (uint64_t) ((1U << LAT_SUB_BITS) + m + 1) << (e - LAT_SUB_BITS);
+}
 static unsigned long test_nodes_allocated, test_nodes_freed;
 
 static void set_affinity(void)
@@ -261,6 +291,7 @@ void show_usage(char **argv)
 	printf("\n");
 	printf("  -l, --leak-detection          Memory leak detection.\n");
 	printf("  -Z, --show-stats              Show statistics.\n");
+	printf("      --latency-hist            Writer latency percentiles (ns).\n");
 	printf("  -D, --dictionary              Dictionary (stdin) test.\n");
 	printf("  -q, --reverse-sort            Reverse sort dictionary.\n");
 	printf("  -o, --torture-test-string     Torture test strings.\n");
@@ -1646,6 +1677,10 @@ void *test_ft_rw_thr_writer(void *_count)
 	cmm_smp_mb();
 
 	for (;;) {
+		uint64_t lat_t0 = 0;
+
+		if (latency_hist)
+			lat_t0 = lat_now_ns();
 		if ((insertremove == AR_INSERT)
 				|| (insertremove == AR_RANDOM && is_insert())) {
 			struct ft_test_node *node = node_alloc();
@@ -1718,6 +1753,13 @@ void *test_ft_rw_thr_writer(void *_count)
 				URCU_TLS(nr_removenoent)++;
 			}
 			rcu_read_unlock();
+		}
+		if (latency_hist) {
+			uint64_t d = lat_now_ns() - lat_t0;
+
+			count->lat_hist[lat_bucket(d)]++;
+			if (d > count->lat_max)
+				count->lat_max = d;
 		}
 
 		URCU_TLS(nr_writes)++;
@@ -1802,7 +1844,7 @@ int do_mt_test(void)
 	tid_reader = malloc(sizeof(*tid_reader) * nr_readers);
 	tid_writer = malloc(sizeof(*tid_writer) * nr_writers);
 	count_reader = malloc(sizeof(*count_reader) * nr_readers);
-	count_writer = malloc(sizeof(*count_writer) * nr_writers);
+	count_writer = calloc(nr_writers, sizeof(*count_writer));
 
 	if (cds_ft_group_attr_create(&attr) < 0)
 		abort();
@@ -1886,6 +1928,32 @@ int do_mt_test(void)
 		nr_readers, nr_writers, duration,
 		tot_reads, tot_writes, tot_insert, tot_insert_exist,
 		tot_remove);
+	if (latency_hist) {
+		static const double pct[] = { 50.0, 90.0, 99.0, 99.9, 99.99 };
+		unsigned long long n = 0, acc = 0;
+		uint64_t max = 0;
+		unsigned int b, k = 0;
+
+		for (i = 0; i < nr_writers; i++) {
+			if (count_writer[i].lat_max > max)
+				max = count_writer[i].lat_max;
+			for (b = 0; b < LAT_BUCKETS; b++)
+				n += count_writer[i].lat_hist[b];
+		}
+		printf("WRITE_LATENCY_NS ops=%llu", n);
+		for (b = 0; b < LAT_BUCKETS && k < 5; b++) {
+			for (i = 0; i < nr_writers; i++)
+				acc += count_writer[i].lat_hist[b];
+			while (k < 5 && (double) acc >= pct[k] / 100.0 * (double) n) {
+				printf(" p%g=%" PRIu64, pct[k], lat_bucket_top(b));
+				k++;
+			}
+		}
+		printf(" max=%" PRIu64 "\n", max);
+	}
+	printf("TXN_CACHE limit=%zu steals=%lu pending=%zu\n",
+		urcu_txn_cache_get_limit(), urcu_txn_cache_steal_count(),
+		urcu_txn_cache_pending());
 
 	if (show_stats)
 		cds_ft_show_stats(test_ft, stderr);
@@ -2076,6 +2144,7 @@ enum {
 	OPT_YIELD_READER = 256,
 	OPT_YIELD_WRITER,
 	OPT_VERIFY_AT_MUTATION_PERIOD,
+	OPT_LATENCY_HIST,
 };
 
 int main(int argc, char **argv)
@@ -2106,6 +2175,7 @@ int main(int argc, char **argv)
 		{ "insert-replace",		no_argument,		NULL, 's' },
 		{ "leak-detection",		no_argument,		NULL, 'l' },
 		{ "show-stats",			no_argument,		NULL, 'Z' },
+		{ "latency-hist",		no_argument,		NULL, OPT_LATENCY_HIST },
 		{ "dictionary",			no_argument,		NULL, 'D' },
 		{ "reverse-sort",		no_argument,		NULL, 'q' },
 		{ "torture-test-string",	no_argument,		NULL, 'o' },
@@ -2226,6 +2296,9 @@ int main(int argc, char **argv)
 			break;
 		case 'Z':
 			show_stats = 1;
+			break;
+		case OPT_LATENCY_HIST:
+			latency_hist = 1;
 			break;
 		case 'D':
 			test_dictionary = 1;

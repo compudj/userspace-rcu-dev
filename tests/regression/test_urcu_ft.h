@@ -48,11 +48,22 @@
 #include <urcu/fractal-trie.h>
 #include <urcu-call-rcu.h>
 
+/*
+ * Writer latency histogram (--latency-hist): log2 buckets of nanoseconds,
+ * each split in 8 linear sub-buckets (LAT_SUB_BITS is 3).  Bucket b < 8
+ * holds b ns.  For e >= 3, bucket (e << 3) | m holds the latencies in
+ * [(8 + m) << (e - 3), (9 + m) << (e - 3)).
+ */
+#define LAT_SUB_BITS	3
+#define LAT_BUCKETS	(64 << LAT_SUB_BITS)
+
 struct wr_count {
 	unsigned long update_ops;
 	unsigned long insert;
 	unsigned long insert_exist;
 	unsigned long remove;
+	unsigned long lat_hist[LAT_BUCKETS];
+	uint64_t lat_max;
 };
 
 extern DECLARE_URCU_TLS(unsigned int, rand_lookup);
