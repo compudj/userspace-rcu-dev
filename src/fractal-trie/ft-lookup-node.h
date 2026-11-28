@@ -1169,6 +1169,7 @@ struct cds_ft_inode_flag *ft_popcount_1l_scan_28(
 	/* Relaxed loads: an in-place insert sets a bit concurrently (ft_pc_bm64). */
 	uint64_t w0 = ft_pc_bm64(node, 0);
 	uint64_t w1 = ft_pc_bm64(node, 8);
+	FT_INTERLEAVE(FT_IL_PC1L_SCAN);
 	uint64_t w2 = ft_pc_bm64(node, 16);
 	uint64_t w3 = ft_pc_bm64(node, 24);
 	unsigned int word_idx = (unsigned int) n >> 6;

@@ -29,28 +29,6 @@
 #error "ft-mutation-helpers.h is an implementation unit; #include it from fractal-trie.c only"
 #endif
 
-#ifdef FT_DEBUG_INTERLEAVE
-/*
- * -DFT_DEBUG_INTERLEAVE: a TEST-ONLY hook.  The op calls it on its own thread
- * at named points.  A test can then park an op between two steps and
- * interleave a peer deterministically (doc/design/ft-lockset-inventory.md §5).
- * The hook is NULL unless a test sets it.  Without the flag, the points
- * compile out.
- */
-void (*cds_ft_dbg_interleave_hook)(int point);
-# define FT_INTERLEAVE(point)						\
-	do {								\
-		void (*_ft_il)(int) =					\
-			uatomic_load(&cds_ft_dbg_interleave_hook);	\
-		if (_ft_il)						\
-			_ft_il(point);					\
-	} while (0)
-#else
-# define FT_INTERLEAVE(point)	do { } while (0)
-#endif
-/* The delete tier's leaf hoist: planned (PRE the acquire), holding (POST). */
-#define FT_IL_LEAF_HOIST_PRE	1
-#define FT_IL_LEAF_HOIST_POST	2
 
 /*
  * Number of ancestors a descent cursor keeps.  A rekey frame that climbs
