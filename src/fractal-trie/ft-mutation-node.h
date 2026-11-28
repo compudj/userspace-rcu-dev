@@ -1700,15 +1700,14 @@ int ft_node_recompact(enum ft_recompact mode,
 	 *
 	 * The member is remembered by NODE identity: "set[2] named this node
 	 * and took its lock".  Per-node locking makes it the matching
-	 * @rel_held[].lock.  The field dates from the coarse lock spacings,
-	 * where the lock word could be an ancestor's.
+	 * @rel_held[].lock as well.  The field saves the dual site a search of
+	 * @rel_held[].
 	 */
 	struct cds_ft_metadata *acq_gp_meta = NULL;
 	/*
 	 * The PARENT member this op actually acquired, recorded by NODE
-	 * identity.  Per-node locking makes it the matching @rel_held[].lock.
-	 * The field dates from the coarse lock spacings, where the lock word
-	 * could be an ancestor's.
+	 * identity.  Per-node locking makes it the matching @rel_held[].lock
+	 * as well.  The field saves the holder test a search of @rel_held[].
 	 */
 	struct cds_ft_metadata *acq_p_meta = NULL;
 #ifdef FT_DEBUG_DUAL_SITE

@@ -7922,29 +7922,10 @@ unsigned int ft_node_span(const struct cds_ft *ft,
  *
  * ☠ A WALK THAT RAISED @skip_conflict IS WALKED AGAIN.  A reanchoring step may
  * land shallower, when a peer chain-merge moved the encoded position up.  It
- * then leaves @d->nf and @d->depth at different levels.  The step still
- * advances the depth.  So every node from there on is dated too deep.  Under
- * exponential spacing (a lock spacing since removed) that picked a DIFFERENT
- * anchor than every correctly dated op picked for the same node.  Two ops that
- * lock different words for one node exclude nothing.
- *
- * This was LTTng-traced under that spacing.  The remover is a prefix-key
- * remove.  The result was a removed key found again:
- *
- *   remover                               peers
- *                                         collapse a chain above the
- *                                         remover's holder
- *   descend across that collapse
- *   date the holder one level deep
- *   coarsen the holder onto the new
- *   compressed node above it, with a
- *   plain state guard
- *                                         detach: take the holder's OWN lock
- *                                         rewrite a child slot
- *                                         release the lock
- *   the guard sees the same clean word
- *   the collapse republishes the child
- *   that detach had just unlinked
+ * then leaves @d->nf and @d->depth at different levels: the step still
+ * advances the depth.  The caller picks the holder from @d->nf, @d->depth and
+ * @d->up[0].nf (a prefix key ends AT @d->nf).  With the levels apart, it can
+ * pick the wrong node.
  *
  * The mutating descents re-descend on the flag (cds_ft_insert,
  * cds_ft_insert_replace).  This walk takes no lock and records nothing, so it
@@ -7969,9 +7950,6 @@ void ft_anchor_descend(struct cds_ft *ft, struct ft_descent *d,
 			}
 			ft_descent_step(ft, d, *(ik++));
 		}
-#ifdef FT_DEBUG_ANCHOR_DESCEND_IGNORE_CONFLICT
-		break;
-#endif
 	} while (caa_unlikely(d->skip_conflict));
 	*ik_ret = ik;
 }
@@ -17734,54 +17712,17 @@ void ft_flip_txn_guard_installed_child(struct cds_ft *ft, struct ft_flip_txn *t,
 	if (ft_flip_txn_excludes_all(t, ft))
 		return;
 	/*
-	 * ☠ And skip it when this commit already writes that word.  The hold
-	 * test above cannot tell you that.
+	 * And skip it when this commit already writes that word, or releases
+	 * it after the commit.  A record already there carries a real
+	 * expected-old (a release, a retire, a fused count).  That constrains
+	 * the word at least as tightly as the guard would.
 	 *
-	 * The hold test is word-keyed, and coverage is not.  ft_flip_txn_holds
-	 * asks whether @meta itself is in the registry.  Under a coarse lock
-	 * spacing (since removed) the op held the word's anchor ancestor
-	 * instead.  So a word could be excluded, and already recorded by this
-	 * same txn, and still read as unheld here.  A guard was then planted
-	 * beside that record.  Under the MCAS engine the guard was always MW by
-	 * design.  The record it lands beside is SW on an armed txn.
-	 *
-	 * Under the MCAS engine that put one slot under two kinds:
-	 *  - --enable-rcu-debug aborted at urcu_txn_record_chain's
-	 *    `r->kind == kind`.
-	 *  - A release build took the MW-domination fail-safe, which turned
-	 *    the park into a CAS whose expected-old could not match.  The
-	 *    commit aborted, the op re-descended, and the next attempt was
-	 *    identical.
-	 * The single-writer engine has no kinds.  A guard that masks the lock
-	 * out would chain onto the record with a mismatched old, which
-	 * urcu_txn_sw_record_chain() asserts in a DEBUG_RCU build.
-	 *
-	 * Measured under the MCAS engine: ft_unit
-	 * test_rekey_collapse_one_slot_two_kinds at
-	 * CDS_FT_LOCK_SPACING_ROOT_ONLY spun 50,001 attempts on one move
-	 * (-DFT_DEBUG_REKEY_RETRY_CAP), with a final ret of -EAGAIN.  It
-	 * aborted on that engine assert under --enable-rcu-debug.  The SW
-	 * side is ft_chain_compress_fused's fused nr_child, via
-	 * ft_detach_node out of the rekey fold.  This guard arrives from
-	 * ft_remove_commit_rec one frame below it.  ☞ That pairing is Phase
-	 * E's named residual γ.
-	 *
-	 * Ask the descriptor, not the registry.  "Does this commit already
-	 * write this slot" is the right question anyway.  A record already
-	 * there carries a real expected-old (a release, a retire, a fused
-	 * count).  Each of those constrains the word at least as tightly as a
-	 * {live -> live} validate.  So the guard is redundant, not merely
-	 * unsafe.  ft_flip_txn_record_nr_child_inc states that rule for its own
-	 * fused edge: "THIS EDGE *IS* THE §4.B GUARD -- do not plant one beside
-	 * it".  ft_flip_txn_record_release_lock states it for the release.
-	 *
-	 * Skipping also costs nothing.  The load below is a
-	 * read-your-writes load.  Beside an existing record, the guard's old
-	 * would resolve to that record's pending new, and the edge would
-	 * chain to a no-op.  That pays a second touch of the slot for
-	 * nothing.  A same-slot coincidence is exactly what the engine's
-	 * age-0 fast path refuses to resolve.  So the no-op would force an
-	 * extra commit attempt too.
+	 * Under per-node locking both tests are a BACKSTOP.  A record needs its
+	 * word held or excluded (ft_flip_txn_licensed), and a registry entry
+	 * stays until the txn ends.  So a word this txn already wrote has made
+	 * one of the tests above return, and the suites never reach this
+	 * point.  A word whose release is staged after the commit
+	 * (@rel_after) is held until then too.
 	 */
 	{
 		if (ft_txn_recorded(t->mtxn, (void **) &meta->state))

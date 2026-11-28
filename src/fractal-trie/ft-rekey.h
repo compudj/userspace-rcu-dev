@@ -7539,16 +7539,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			/*
 			 * AND THE GLUE's named fences.  The climb-rest /
 			 * survivor fences above are filed into @glue before
-			 * this prepare runs.  Under the root-only and
-			 * exponential lock spacings (since removed), the
-			 * store's recompaction could map onto the SAME word.  A
-			 * frame naming only @marks then refused the op's own
-			 * fence on every attempt.  That was a single-threaded
-			 * livelock at the -EIO retry below.
+			 * this prepare runs.  If the store's recompaction
+			 * acquires a node the glue already fenced, this frame
+			 * lets that acquire see the op's own fence.  A frame
+			 * naming only @marks would refuse it on every attempt:
+			 * a single-threaded livelock at the -EIO retry below.
+			 * The suites never build that shape under per-node
+			 * locking, but nothing rules it out.
 			 */
-#ifndef FT_DEBUG_GRAFT_OCTX_NO_GLUE
 			octx.held.glue = &glue;
-#endif
 			gst = ft_store_at_graft_point_prepare(ft, dst_ord,
 				dst_len, &d_dst, s_top_prime, cnt, &glue,
 				&octx.held, &gst_st);
@@ -8737,9 +8736,11 @@ cells_done:
 	 * `marks_consumed` below claims the commit consumed every mark.  Its
 	 * two justifications are a child's {live_state -> live_state} re-parent
 	 * edge and @stop's retire.  Both are claims about each NODE's OWN word.
-	 * Under per-node locking that is the word the acquire took.  The loop
-	 * dates from the coarse lock spacings (since removed).  There the word
-	 * taken could be an ancestor's, which no node terminal touches.
+	 * Under per-node locking that is the word the acquire took, so the loop
+	 * records no release: every mark's word is settled by its node's own
+	 * terminal, or retired.  It still hands each mark to the commit.  It
+	 * drops the mark's hold-ledger entry, and it marks a retired word's
+	 * registry entry as retiring.
 	 *
 	 * It is placed here because this is past the LAST acquire: @nr_marks is
 	 * still growing up to the displaced-child mark above.  The place does
