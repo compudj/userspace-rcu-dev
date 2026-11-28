@@ -169,7 +169,7 @@ struct ft_ord_cell *ft_ord_cell_resolve_ord(
 {
 	struct urcu_txn_sw_list_node *p = rcu_dereference(*slot);
 
-	p = ft_txn_list_resolve((void *) p);
+	p = ft_txn_list_resolve_slot((void *) slot, (void *) p);
 	/*
 	 * Circular topology: a link "off the end" resolves to the per-trie
 	 * sentinel node, NOT NULL.  The returned value is then a pseudo-cell

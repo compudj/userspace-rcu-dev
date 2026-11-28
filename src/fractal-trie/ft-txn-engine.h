@@ -114,6 +114,12 @@ void *ft_txn_resolve(const void *v, uintptr_t tag)
 	return ft_txn_parked_resolve(ft_txn_parked_of(v, tag));
 }
 
+/* Load @meta->state and resolve it within a resolve section. */
+#define ft_meta_state_read(meta)					\
+	((uintptr_t) urcu_txn_sw_resolve(				\
+		(void **) (uintptr_t) &(meta)->state,			\
+		(void *) ft_meta_state_load(meta), FT_STATE_PROXY))
+
 /*
  * Acquire-load @slot, parked under @tag, and resolve it within a resolve
  * section (urcu_txn_sw_resolve).
@@ -170,19 +176,34 @@ struct urcu_txn_sw_list_node *ft_txn_list_resolve(void *raw)
 	return (struct urcu_txn_sw_list_node *) raw;
 }
 
+/*
+ * As ft_txn_list_resolve(), for @raw loaded from @slot: a proxy is resolved
+ * through @slot, within a resolve section (urcu_txn_sw_resolve).
+ */
+static inline
+struct urcu_txn_sw_list_node *ft_txn_list_resolve_slot(void *slot, void *raw)
+{
+	if (caa_unlikely((uintptr_t) raw & (FT_TXN_TAG | FT_LIST_MARK)))
+		return ft_list_unmark(urcu_txn_sw_resolve((void **) slot, raw,
+			FT_TXN_TAG));
+	return (struct urcu_txn_sw_list_node *) raw;
+}
+
 /* The resolved next and previous links of @node, in a read-side section. */
 static inline
 struct urcu_txn_sw_list_node *ft_txn_list_next_rcu(
 		struct urcu_txn_sw_list_node *node)
 {
-	return ft_txn_list_resolve((void *) rcu_dereference(node->next));
+	return ft_txn_list_resolve_slot(&node->next,
+		(void *) rcu_dereference(node->next));
 }
 
 static inline
 struct urcu_txn_sw_list_node *ft_txn_list_prev_rcu(
 		struct urcu_txn_sw_list_node *node)
 {
-	return ft_txn_list_resolve((void *) rcu_dereference(node->prev));
+	return ft_txn_list_resolve_slot(&node->prev,
+		(void *) rcu_dereference(node->prev));
 }
 
 /*

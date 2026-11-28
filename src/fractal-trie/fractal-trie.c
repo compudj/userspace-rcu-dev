@@ -342,9 +342,10 @@ extern long cds_ft_fault_commit_countdown;
 urcu_static_assert(CDS_FT_NODE_TXN_PROXY_TAG == FT_TXN_TAG,
 		"FT public duplicate-next proxy tag must equal the engine proxy tag",
 		ft_node_next_proxy_tag_matches_engine);
-struct cds_ft_node *cds_ft_node_next_resolve(void *raw)
+struct cds_ft_node *cds_ft_node_next_resolve(struct cds_ft_node *node,
+		void *raw)
 {
-	return ft_hlist_resolve(raw);
+	return ft_hlist_resolve_slot(&node->next, raw);
 }
 
 /*

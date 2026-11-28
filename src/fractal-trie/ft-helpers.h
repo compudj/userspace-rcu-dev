@@ -3144,6 +3144,8 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 	void *state;
 
 	for (;;) {
+		struct urcu_txn_domain_read_state rs;
+		bool retry = false;
 		/*
 		 * ACQUIRE, not rcu_dereference.  The offset load below does not
 		 * depend on this value, so only an acquire orders it after this
@@ -3158,6 +3160,26 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 				(void **) (uintptr_t) &meta->parent_slot_offset,
 				CMM_ACQUIRE);
 
+		if (caa_likely(!ft_node_flip_proxy(praw) &&
+				!ft_txn_is_proxy(sraw, FT_STATE_PROXY))) {
+			/* Neither word is parked: nothing to dereference. */
+			parent = praw;
+			state = sraw;
+			if (caa_likely(rcu_dereference(meta->parent_word) ==
+					praw))
+				break;
+			continue;
+		}
+		/*
+		 * A word is parked.  Dereference its descriptor only within a
+		 * resolve section, and load both words again inside it, so
+		 * that the section covers the descriptors they name.
+		 */
+		urcu_txn_domain_read_begin(&urcu_txn_domain, &rs);
+		praw = ft_dereference_acquire(meta->parent_word);
+		sraw = uatomic_load(
+				(void **) (uintptr_t) &meta->parent_slot_offset,
+				CMM_ACQUIRE);
 		if (caa_likely(!ft_node_flip_proxy(praw))) {
 			/*
 			 * No re-home parking @meta->parent.  The state word may
@@ -3167,7 +3189,9 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 			 * re-read below.
 			 */
 			parent = praw;
-			state = ft_txn_resolve(sraw, FT_STATE_PROXY);
+			state = ft_txn_is_proxy(sraw, FT_STATE_PROXY) ?
+				ft_txn_parked_resolve(ft_txn_parked_of(sraw,
+					FT_STATE_PROXY)) : sraw;
 		} else {
 			struct ft_txn_parked *rp = ft_flip_proxy_ptr(praw);
 			const struct ft_txn_decision *t =
@@ -3177,12 +3201,16 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 			parent = (struct cds_ft_inode_flag *)
 				ft_txn_parked_value(rp, committed);
 			if (caa_likely(ft_txn_is_proxy(sraw, FT_STATE_PROXY))) {
-				struct ft_txn_parked *rs =
+				struct ft_txn_parked *rs_park =
 					ft_txn_parked_of(sraw, FT_STATE_PROXY);
 
-				if (caa_unlikely(ft_txn_parked_decision(rs) != t))
-					continue;	/* stale offset edge: re-snapshot */
-				state = ft_txn_parked_value(rs, committed);
+				/* A stale offset edge: re-snapshot. */
+				if (caa_unlikely(ft_txn_parked_decision(
+						rs_park) != t))
+					retry = true;
+				else
+					state = ft_txn_parked_value(rs_park,
+						committed);
 			} else {
 				/*
 				 * Parent parked, offset plain.  The commit parks
@@ -3192,7 +3220,7 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 				 * None of these can be told from here, so wait
 				 * for the parent word.
 				 */
-				continue;
+				retry = true;
 			}
 		}
 		/*
@@ -3200,7 +3228,10 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 		 * on @meta->parent between the two loads above.  A stable parent
 		 * edge means (parent, offset) came from one consistent view.
 		 */
-		if (caa_likely(rcu_dereference(meta->parent_word) == praw))
+		if (!retry && rcu_dereference(meta->parent_word) != praw)
+			retry = true;
+		urcu_txn_domain_read_end(&urcu_txn_domain, &rs);
+		if (!retry)
 			break;
 	}
 

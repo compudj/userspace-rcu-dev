@@ -2189,9 +2189,10 @@ void ft_sh_stall_dump(struct cds_ft *ft, const char *who)
 	fprintf(stderr, "FT SLOT HIST STALL: %s (tid %ld) retried > 2 s on trie %p\n",
 		who, (long) syscall(SYS_gettid), (void *) ft);
 	if (ft->ordered_list) {
-		h = ft_txn_list_resolve(rcu_dereference(s->next));
-		f = h && h != s ?
-			ft_txn_list_resolve(rcu_dereference(h->next)) : NULL;
+		h = ft_txn_list_resolve_slot(&s->next,
+			rcu_dereference(s->next));
+		f = h && h != s ? ft_txn_list_resolve_slot(&h->next,
+			rcu_dereference(h->next)) : NULL;
 		fprintf(stderr, "FT SLOT HIST head: sentinel %p {next %p prev %p} "
 			"first %p {next %p prev %p} succ %p {next %p prev %p}\n",
 			(void *) s, rcu_dereference(s->next),
@@ -8782,8 +8783,7 @@ static void ft_sa_anchor_props(const struct ft_flip_txn *t,
 				FT_SA_RV_P_PARENT_SHARES, false);
 		}
 	}
-	st = (uintptr_t) ft_txn_resolve((void *) ft_meta_state_load(node),
-			FT_STATE_PROXY);
+	st = ft_meta_state_read(node);
 	if (st & FT_STATE_LOCK)
 		ft_sa_rec_count(site, pc0, pc1, FT_SA_RV_P_WORD_LOCKED, false);
 	if ((!held || self || pdiff) &&
@@ -9185,9 +9185,7 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 	unsigned int sa_i;
 
 	for (sa_i = 0; sa_i < t->sa_ntpend; sa_i++)
-		sa_tstate[sa_i] = (uintptr_t) ft_txn_resolve((void *)
-			ft_meta_state_load(t->sa_tpend[sa_i].owner),
-			FT_STATE_PROXY);
+		sa_tstate[sa_i] = ft_meta_state_read(t->sa_tpend[sa_i].owner);
 
 	enum ft_sa_rv sa_cv[CAA_ARRAY_SIZE(t->sa_pend)];
 	struct cds_ft_metadata *sa_anc[CAA_ARRAY_SIZE(t->sa_pend)];
@@ -9321,9 +9319,7 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 				(void *) sp->owner, (int) sp->rv,
 				(int) sa_cv[sa_i], sp->nlocks, t->nr_locks,
 				sp->nhold, sa_nhold, anc, arec,
-				(unsigned long) ft_txn_resolve((void *)
-					ft_meta_state_load(sp->owner),
-					FT_STATE_PROXY));
+				(unsigned long) ft_meta_state_read(sp->owner));
 		}
 	}
 	if (st == URCU_TXN_STATUS_OK && t->sa_ntpend)
@@ -12774,9 +12770,7 @@ e2_closing:
 
 		if (!set[i].nf)
 			continue;
-		if (!((uintptr_t) ft_txn_resolve(
-				(void *) ft_meta_state_load(set[i].node),
-				FT_STATE_PROXY) & FT_STATE_TOMBSTONE))
+		if (!(ft_meta_state_read(set[i].node) & FT_STATE_TOMBSTONE))
 			continue;
 		arm = set[i].held.shared ? 1 : 0;
 		if (uatomic_add_return(&ft_sa_member_dead[arm], 1) <= 4)
@@ -15087,11 +15081,12 @@ void ft_cell_torn(const struct cds_ft *ft, const char *what,
 static inline
 bool ft_cell_deleted(const struct ft_ord_cell *c)
 {
-	void *raw = (void *) rcu_dereference(
-		ft_ord_cell_lnode((struct ft_ord_cell *) (uintptr_t) c)->next);
+	void **slot = (void **) &ft_ord_cell_lnode(
+		(struct ft_ord_cell *) (uintptr_t) c)->next;
+	void *raw = (void *) rcu_dereference(*slot);
 
 	if (ft_txn_is_proxy(raw, FT_TXN_TAG))
-		raw = ft_txn_resolve(raw, FT_TXN_TAG);
+		raw = urcu_txn_sw_resolve(slot, raw, FT_TXN_TAG);
 	return ft_list_is_marked(raw);
 }
 

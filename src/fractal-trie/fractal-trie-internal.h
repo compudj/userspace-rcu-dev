@@ -117,6 +117,7 @@
  */
 #include <urcu/fair-mutex.h>	/* MW coarse lock-mode FT-wide writer lock */
 #include <urcu/rcu-txn-sw.h>	/* the commit engine */
+#include <urcu/rcu-txn-domain.h>	/* resolve sections */
 #include <urcu/rcu-txn-sw-list.h>	/* ordered-cell list links */
 #include "ft-txn-engine.h"	/* FT's view of the parked-slot format */
 

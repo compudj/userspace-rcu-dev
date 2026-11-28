@@ -638,9 +638,9 @@ struct cds_ft_node {
 
 /*
  * Library-internal back-end for the proxy path of cds_ft_node_next_rcu().
- * @raw is a raw successor value that carries the engine proxy tag (an
- * in-flight commit).  Resolve it to the committed successor, then strip the
- * removal tombstone.
+ * @raw is the value of @node->next, and it carries the engine proxy tag (an
+ * in-flight commit).  Load @node->next again within a resolve section,
+ * resolve it to the committed successor, then strip the removal tombstone.
  *
  * Deliberately NOT inlined, for two reasons:
  *
@@ -650,13 +650,14 @@ struct cds_ft_node {
  *
  * Reach it only through cds_ft_node_next_rcu().
  */
-extern struct cds_ft_node *cds_ft_node_next_resolve(void *raw);
+extern struct cds_ft_node *cds_ft_node_next_resolve(struct cds_ft_node *node,
+		void *raw);
 
 static inline
-struct cds_ft_node *_cds_ft_node_next_rcu(void *raw)
+struct cds_ft_node *_cds_ft_node_next_rcu(struct cds_ft_node *node, void *raw)
 {
 	if (caa_unlikely((uintptr_t) raw & CDS_FT_NODE_TXN_PROXY_TAG))
-		return cds_ft_node_next_resolve(raw);
+		return cds_ft_node_next_resolve(node, raw);
 	return (struct cds_ft_node *) ((uintptr_t) raw & ~CDS_FT_NODE_REMOVED_FLAG);
 }
 
@@ -667,7 +668,11 @@ struct cds_ft_node *_cds_ft_node_next_rcu(void *raw)
  * out of line via cds_ft_node_next_resolve().
  */
 #define cds_ft_node_next_rcu(node)					\
-	_cds_ft_node_next_rcu((void *) rcu_dereference((node)->next))
+	__extension__ ({						\
+		struct cds_ft_node *__cds_ft_n = (node);		\
+		_cds_ft_node_next_rcu(__cds_ft_n,			\
+			(void *) rcu_dereference(__cds_ft_n->next));	\
+	})
 
 #define cds_ft_entry(ptr, type, member)		caa_container_of(ptr, type, member)
 

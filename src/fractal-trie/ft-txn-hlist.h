@@ -602,11 +602,27 @@ struct cds_ft_node *ft_hlist_resolve(void *raw)
 	return (struct cds_ft_node *) raw;
 }
 
+/*
+ * As ft_hlist_resolve(), for @raw loaded from @slot: a proxy is resolved
+ * through @slot, within a resolve section (urcu_txn_sw_resolve).
+ */
+static inline
+struct cds_ft_node *ft_hlist_resolve_slot(void *slot, void *raw)
+{
+	uintptr_t v = (uintptr_t) raw;
+
+	if (caa_unlikely(v & (FT_HLIST_TAG | FT_HLIST_MARK)))
+		return ft_hlist_unmark(urcu_txn_sw_resolve((void **) slot, raw,
+			FT_HLIST_TAG));
+	return (struct cds_ft_node *) raw;
+}
+
 /* Resolved forward step (call within an RCU read-side section). */
 static inline
 struct cds_ft_node *ft_hlist_next_rcu(struct cds_ft_node *node)
 {
-	return ft_hlist_resolve((void *) rcu_dereference(node->next));
+	return ft_hlist_resolve_slot(&node->next,
+		(void *) rcu_dereference(node->next));
 }
 
 #ifdef FT_DEBUG_MARK_REFUSAL
@@ -1387,7 +1403,8 @@ unsigned int ft_hlist_chain_len_at(struct cds_ft_node *head)
 
 	while (head) {
 		n++;
-		head = ft_hlist_resolve((void *) rcu_dereference(head->next));
+		head = ft_hlist_resolve_slot(&head->next,
+			(void *) rcu_dereference(head->next));
 	}
 	return n;
 }

@@ -7762,7 +7762,9 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 
 			uatomic_inc(&ft_ls_checked);
 			if (ft_txn_is_proxy(raw, FT_HLIST_TAG)) {
-				void *res = ft_txn_resolve(raw, FT_HLIST_TAG);
+				void *res = urcu_txn_sw_resolve(
+					(void **) &old_node->next, raw,
+					FT_HLIST_TAG);
 				unsigned long c = uatomic_add_return(
 					&ft_ls_proxy, 1);
 
