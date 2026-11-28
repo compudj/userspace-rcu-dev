@@ -56,16 +56,8 @@
  * Sets *@bail on a best-effort leave-in-place (allocation failure) so the
  * caller can stop the pass rather than keep walking into doomed allocations.
  *
- * @node_depth is the node's absolute byte depth.  @ctx carries the walk's
- * descent.  Together they let the recompaction's acquire DATE its {C, P, GP}
- * members.  They also let it resolve each member's anchor under a coarse
- * spacing.
- *
- * Passing neither refuses every member that is not the root.  The one-hop
- * rule dates a parent as @node_depth - span(parent), which underflows at
- * depth 0.  The refusal is a -EAGAIN that this best-effort caller reports
- * through *@bail.  The pass then makes no progress and its driver loops
- * forever.
+ * @ctx carries the walk's held set and op handle into the recompaction's {C, P,
+ * GP} acquire.
  */
 static
 void ft_compact_relocate_at(struct cds_ft *ft,
@@ -128,9 +120,8 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 		 *   any reader-visible store;
 		 * - the copy met a peer's parked flip proxy and abandoned
 		 *   itself;
-		 * - once a coarse spacing puts this walk on the DLM path: a
-		 *   member it cannot date, or a lock-set acquire that a peer
-		 *   already holds.
+		 * - once this walk takes the DLM path: a lock-set acquire
+		 *   that a peer already holds.
 		 *
 		 * Every one of them returns before the child re-parent sweep.
 		 * So nothing was recorded into @rec, no mark is still held and

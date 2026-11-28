@@ -1656,13 +1656,11 @@ int ft_node_recompact(enum ft_recompact mode,
 	 */
 	struct cds_ft_inode_flag *nullify_val = NULL;
 	/*
-	 * F2 node lock state: set when this recompact retires a LIVE
-	 * published node (@retire_txn arm).  A coarse spacing splits two
-	 * words apart, and @c_held names BOTH:
-	 *  - the word the acquire CAS'd;
-	 *  - C's own clean pre-mark state word.
-	 * The second is the ONE snapshot the whole copy plan derives from
-	 * (type sizing, tombstone expected-old).
+	 * F2 node lock state: set when this recompact retires a LIVE published
+	 * node (@retire_txn arm).  @c_held names the word the acquire CAS'd and
+	 * C's own clean pre-mark state.  Per-node locking makes them one word.
+	 * That state is the ONE snapshot the whole copy plan derives from (type
+	 * sizing, tombstone expected-old).
 	 */
 	struct ft_held_anchor c_held = { 0 };
 	/* The prefix head's back edge, recorded at skip_copy (see there). */
@@ -1700,29 +1698,24 @@ int ft_node_recompact(enum ft_recompact mode,
 	 * told.  It NEVER says that the word is unheld.  The note at
 	 * ft_lock_ctx_holds says to read a miss exactly that way.
 	 *
-	 * The member is remembered by NODE identity, not found by scanning
-	 * @rel_held, because @rel_held carries the ANCHOR.  At a coarse
-	 * spacing the acquired member is an ancestor.  A pointer compare
-	 * against @rel_held[].lock would miss a word the op genuinely holds.
-	 * Node identity is spacing-independent: "set[2] named this node and
-	 * took a lock that protects it".
+	 * The member is remembered by NODE identity: "set[2] named this node
+	 * and took its lock".  Per-node locking makes it the matching
+	 * @rel_held[].lock.  The field dates from the coarse lock spacings,
+	 * where the lock word could be an ancestor's.
 	 */
 	struct cds_ft_metadata *acq_gp_meta = NULL;
 	/*
 	 * The PARENT member this op actually acquired, recorded by NODE
-	 * identity for the same reason @acq_gp_meta is.  @rel_held[].lock is
-	 * the LOCK WORD, which a coarse spacing maps to an ANCHOR ANCESTOR.
-	 * Comparing a holder against it answers no on every trie above
-	 * per-node.  That is a blind query, not an absent hold.
+	 * identity.  Per-node locking makes it the matching @rel_held[].lock.
+	 * The field dates from the coarse lock spacings, where the lock word
+	 * could be an ancestor's.
 	 */
 	struct cds_ft_metadata *acq_p_meta = NULL;
 #ifdef FT_DEBUG_DUAL_SITE
 	/*
 	 * ☞ The GP the PLAN named at the top, and whether set[2] actually took
 	 * it.  The pair is compared by IDENTITY against the dual site's derived
-	 * owner below.  @rel_held carries the ANCHOR (an ancestor under a
-	 * coarse spacing), so a rel_held miss is not by itself "different
-	 * node".  This pair says which of the two it is.
+	 * owner below.  It says whether set[2] took the GP the plan named.
 	 */
 	struct cds_ft_metadata *dbg_acq_gp = NULL;
 	bool dbg_acq_gp_taken = false;
@@ -3892,11 +3885,8 @@ skip_copy:
 	/*
 	 * ☞ AND THE FRESH COPY IS PUBLISHED LOCKED (ft_flip_txn_lock_born).
 	 * The sweep above re-homed every surviving child into it.  Those back
-	 * edges settle only after this commit's decide, so the fresh copy
-	 * must not be lockable before then.  Its lock word is its OWN exactly
-	 * when C's was (same position, same depth).  Under a coarser spacing
-	 * it is the ancestor anchor C already shares, held above until after
-	 * the commit.
+	 * edges settle only after this commit's decide, so the fresh copy must
+	 * not be lockable before then.  Its lock word is its own, as C's was.
 	 */
 	if (fenced && new_node_flag && c_held.lock == metadata) {
 		ft_flip_txn_lock_born(retire_txn, new_metadata);

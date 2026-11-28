@@ -163,14 +163,8 @@
  *    that EAGER clears, and a rekey requires EAGER.  Asserted, not handled.
  */
 /*
- * Lock one child of the COW'd stop node -- the §7.2 fan-out.  Every child of
- * one node sits at the SAME byte-depth.  So under a coarse spacing there are
- * two cases:
- *  - they all share one anchor on the path above.  This op frequently holds
- *    it already, so the collapse is 256 -> 0;
- *  - each child is its own anchor, and no two can collide.
- * Either way the dedupe in the choke point decides it.  No set is needed
- * here.
+ * Lock one child of the COW'd stop node -- the §7.2 fan-out.  Each child is
+ * locked on its own word, so no two children collide.  No set is needed here.
  */
 static inline
 int ft_rekey_cow_lock_child(const struct cds_ft *ft,
@@ -182,26 +176,17 @@ int ft_rekey_cow_lock_child(const struct cds_ft *ft,
 }
 
 /*
- * Does this op hold @cm's OWN word, or did coarsening land the acquire on an
- * ANCHOR above it?  @h is the mark ft_rekey_cow_lock_child just took for @cm.
+ * Does this op hold @cm's OWN word?  @h is the mark ft_rekey_cow_lock_child
+ * just took for @cm.
  *
  * This predicate decides the re-parent's state-edge KIND.  It is the SAME one
- * ft_glue_acquire_reparent_marks computes for @held_lock.  See the law
- * written there (ft-mutation-helpers.h): the SW park is a plain store that
- * validates nothing.  It is legal only because the op holds the very word it
- * parks.  Suppose the op holds an ANCESTOR's word instead.  Then a peer's
- * ft_meta_nr_child_inc from an insert BELOW the child sees a CLEAN word and
- * does not honour FT_STATE_INPLACE_WAIT_MASK.  The park would CLOBBER the
- * peer's count.  So a coarsened member gets no state record.  The move holds
- * the FT-wide lock as the bulk op, so no peer can touch the child's word.
- * Outside that exclusion, the re-parent stops the process.
+ * ft_glue_acquire_reparent_marks computes for @held_lock.  See the law written
+ * there (ft-mutation-helpers.h): the SW park is a plain store that validates
+ * nothing.  It is legal only because the op holds the very word it parks.
  *
- * Under the MCAS engine, a coarsened member kept the MW guard instead, and
- * the peer aborted the commit.
- *
- * ☞ Under per-node locking, anchor and node are ONE word.  So this is true
- * whenever a mark was taken, and the arms below are byte-identical to the
- * unconditional form they replace.
+ * ☞ Under per-node locking, each mark is taken on the member's own word.  So
+ * this is true whenever a mark was taken, and the arms below are byte-identical
+ * to the unconditional form they replace.
  */
 static inline
 bool ft_rekey_mark_holds_child_word(const struct ft_held_anchor *h,
@@ -680,13 +665,11 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	unsigned int nm = 0, i;
 	int ret;
 	/*
-	 * THIS function's held set.  @marks is where its acquires live -- @stop's
-	 * fence and one per child -- and none of them reaches a txn registry until
-	 * the caller's sweep, so a child acquire consulting the CALLER's context
-	 * cannot see them.  Under a coarse spacing every child of @stop anchors on
-	 * the path above, which is frequently @stop itself, and the op then refuses
-	 * its own fence.  @nr_extra is refreshed at each acquire because the fan-out
-	 * is still growing it.
+	 * THIS function's held set.  @marks is where its acquires live --
+	 * @stop's fence and one per child -- and none of them reaches a txn
+	 * registry until the caller's sweep, so a child acquire consulting the
+	 * CALLER's context cannot see them.  @nr_extra is refreshed at each
+	 * acquire because the fan-out is still growing it.
 	 */
 	struct ft_lock_ctx cctx;
 	/*
@@ -3058,14 +3041,6 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * (@publish_parent_txn_owned was set for it), and its release is
 	 * already recorded.  cow_stop's retire chains onto that same word
 	 * behind the same fence.
-	 *
-	 * ☠ CHAIN THE GLUE, or a COARSE spacing livelocks the move.  This is
-	 * the same reading as the compressed-dual acquire above.  @pnf's
-	 * mark reaches no txn registry until ft_glue_txn_commit_edges, so
-	 * the glue is the only witness that this op holds it.  Without the
-	 * glue, a spacing that collapses @pnf and @ppnf onto ONE word would
-	 * read the op's OWN fence as contention.  The op would then
-	 * re-derive the identical plan forever.
 	 */
 	gp_meta = ft_flag_to_metadata(ft, cow_pnf);
 	if (!gp_meta)
@@ -4825,34 +4800,31 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * mark lands with the unlink or not at all.
 	 *
 	 * MEASURED, and it is a livelock, not a cosmetic window. The mark is
-	 * one-way, and ft_dlm_lock hard-refuses a tombstoned word with no
-	 * bail. So a mark left by an attempt that then aborted makes that
-	 * word unlockable forever.  Above per-node, the lock-set maps onto
-	 * an anchor ancestor. So the retired node is the very word the next
-	 * attempt's acquire needs. ft_unit
+	 * one-way, and ft_dlm_lock hard-refuses a tombstoned word with no bail.
+	 * So a mark left by an attempt that then aborted makes that word
+	 * unlockable forever.  Under the exponential lock spacing (a lock
+	 * spacing since removed), the retired node could be the very word the
+	 * next attempt's acquire needed.  ft_unit
 	 * test_rekey_compressed_bp_atomic_or_refused at
-	 * CDS_FT_LOCK_SPACING_EXPONENTIAL wedged in 45 s, with no peer in
-	 * the test at all. It counted 16.6M immediate marks against 8.3M
-	 * acquires refusing on a word this thread had marked.  Per-node
-	 * reaches the same store and is a contract violation there too. It
-	 * just anchors on the node itself, so the retired node is never the
-	 * one a retry re-locks.
+	 * CDS_FT_LOCK_SPACING_EXPONENTIAL wedged in 45 s, with no peer in the
+	 * test at all. It counted 16.6M immediate marks against 8.3M acquires
+	 * refusing on a word this thread had marked.  Under per-node, the same
+	 * store is a contract violation too.  Each member locks its own word,
+	 * so the retired node is never the one a retry re-locks.
 	 *
-	 * ☞ THE FLAG IS ONLY LEGAL BECAUSE EVERY ENTRY IS HELD.  A fused
-	 * entry parks its tombstone SW. The STATE-WORD PROTOCOL permits that
-	 * for step 2 only because step 1 took the word. An unheld entry here
-	 * would be a blind store on a word this op does not own, able to
-	 * strip a peer's LOCK bit. The record-time owner assert refuses it
-	 * (-DFT_REKEY_CLAIM aborts at __ft_flip_txn_record_tag_ctx,
-	 * single-threaded).  The fold's two unheld producers are both
-	 * acquired now: the COLLAPSE arm's resting node, and the survivor
-	 * run its build absorbs.  ☞ Under the MCAS engine, recording them MW
-	 * instead was tried and refuted. It satisfied the assert and then
-	 * failed to converge at exponential. Measured: a descriptor leaked
-	 * per attempt and RSS grew to 13.8 GB, with the commit returning OK
-	 * throughout.  Do not
-	 * re-introduce a kind dispatch here. Hold the word or do not retire
-	 * it.
+	 * ☞ THE FLAG IS ONLY LEGAL BECAUSE EVERY ENTRY IS HELD.  A fused entry
+	 * parks its tombstone SW. The STATE-WORD PROTOCOL permits that for step
+	 * 2 only because step 1 took the word. An unheld entry here would be a
+	 * blind store on a word this op does not own, able to strip a peer's
+	 * LOCK bit. The record-time owner assert refuses it (-DFT_REKEY_CLAIM
+	 * aborts at __ft_flip_txn_record_tag_ctx, single-threaded).  The fold's
+	 * two unheld producers are both acquired now: the COLLAPSE arm's
+	 * resting node, and the survivor run its build absorbs.  ☞ Under the
+	 * MCAS engine, recording them MW instead was tried and refuted. It
+	 * satisfied the assert and then failed to converge at exponential.
+	 * Measured: a descriptor leaked per attempt and RSS grew to 13.8 GB,
+	 * with the commit returning OK throughout.  Do not re-introduce a kind
+	 * dispatch here. Hold the word or do not retire it.
 	 */
 	glue.fuse_free_list = true;
 	/*
@@ -5153,22 +5125,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				}
 				gp_meta = ft_flag_to_metadata(ft, d_dst.ppnf);
 				ft_lock_ctx_init(&gctx, txn, optxn);
-				/*
-				 * ☠ CHAIN THE GLUE, or a COARSE spacing
-				 * livelocks the move.  @publish_parent's mark
-				 * is set a few lines up. It reaches no txn
-				 * registry until ft_glue_txn_commit_edges
-				 * runs: the one decide has not happened yet.
-				 * So the glue is the only witness that this op
-				 * holds it.  Some spacings collapse the
-				 * compressed parent and its own parent onto
-				 * one word. There, an acquire that cannot see
-				 * that witness reads the op's own fence as
-				 * contention and bails -EAGAIN. Every retry
-				 * re-derives the identical plan.  This is
-				 * single-threaded, so no peer can ever clear
-				 * it.
-				 */
 				gctx.held.glue = &glue;
 				if (!gp_meta || ft_acquire_member(ft, &gctx,
 						d_dst.ppnf, gp_meta, &gph)) {
@@ -5183,24 +5139,23 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 */
 				glue.publish_gp_scrubbed = false;
 				/*
-				 * Coarsening routinely collapses GP onto the
-				 * publish parent's word: they are adjacent
-				 * levels. The fence is in force either way,
-				 * but only the first acquire owes the release.
+				 * If this op already held GP's word, the
+				 * fence is in force, but only the first
+				 * acquire owes the release.
 				 */
 				glue.publish_gp_shared = gph.shared;
 				/*
 				 * HAND THE FENCE TO THE TXN HERE, not at
 				 * ft_glue_txn_commit_edges. The two lines are
 				 * the same two that the held arm of
-				 * ft_flip_txn_hold_or_lock_parent runs. This
-				 * is the moment they become true.  Between
-				 * here and commit_edges, the fold's detach
+				 * ft_flip_txn_hold_or_lock_parent runs. This is
+				 * the moment they become true.  Between here
+				 * and commit_edges, the fold's detach
 				 * recompacts under this very word and
 				 * republishes into its body
 				 * (ft_chain_compress_fused -> the forward
-				 * slot). A record-time owner check has only
-				 * the txn's locks[]. A fence that arrives
+				 * slot). A record-time owner check has only the
+				 * txn's locks[]. A fence that arrives
 				 * afterwards reads as unowned at every record
 				 * in between. -DFT_REKEY_CLAIM aborts on that.
 				 *
@@ -5210,9 +5165,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * That is right, since this acquire owes the
 				 * release.  After the transfer, that dedupe
 				 * answers from the registry, which
-				 * ft_held_set_snap reads first. So the coarse
-				 * spacing that the glue-chaining above
-				 * protects is unaffected.
+				 * ft_held_set_snap reads first.
 				 *
 				 * The release is recorded, not deferred. The
 				 * early placement is the one its own contract
@@ -5254,10 +5207,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		/*
 		 * ONE op, ONE held set.  The two glues commit together, so a
 		 * mark either takes is a mark the other's dedupe must see.
-		 * Under coarsening they do meet. A src child anchors on the
-		 * src node the merge build fenced as an overlap. So the
-		 * re-parent mark refuses against this op's own fence, and
-		 * every retry rebuilds it.
 		 */
 		glue.peer = &src_glue;
 		src_glue.peer = &glue;
@@ -5748,12 +5697,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * the sweep below.  So the build's own acquires can only see
 		 * them through this frame.  The store-prepare arm passes the
 		 * same frame.
-		 *
-		 * This is an IN-TRIE move: src and dst share a root.  Under a
-		 * coarse spacing those marks and the split-CN fence are ONE
-		 * word.  Without the frame the build refuses the op's own
-		 * fence.  The caller then re-descends onto the identical
-		 * shape forever.
 		 */
 		struct ft_lock_ctx bctx;
 
@@ -6809,13 +6752,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * cap_free is exactly FT_GLUE_FLOOR_FREE, which is
 			 * also what ft_glue_defer_free asserts against.
 			 *
-			 * DOUBLED, because a FENCED entry costs two records
-			 * where the spacing splits its terminal:
+			 * DOUBLED.  Under the coarse lock spacings (since
+			 * removed), a FENCED entry cost two records:
 			 *   - the tombstone on the retired node;
 			 *   - the {LOCK|s -> s} release of the anchor that
 			 *     carried it.
-			 * Under per-node the two words are one, so it costs
-			 * one record.
+			 * Under per-node the two words are one, so it costs one
+			 * record.
 			 *
 			 * Counted unconditionally, on the GLUE term's own
 			 * reasoning.  It overlaps that term by one floor.  A
@@ -6928,10 +6871,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 *     take;
 			 *   - the split-CN fence, which the glue holds
 			 *     (ft_glue_lock_ctx carries that one).
-			 * Under a coarse spacing this publish parent anchors
-			 * onto one of them: the trie root, for an in-trie
-			 * move.  A frame naming neither refuses the op's own
-			 * fence.
 			 */
 			ppctx.held.extra = marks;
 			ppctx.held.nr_extra = nr_marks;
@@ -7009,10 +6948,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 *     registry until the sweep;
 				 *   - the split-CN fence, which the glue
 				 *     holds.
-				 * Under a coarse spacing this child anchors
-				 * onto one of them.  A frame naming neither
-				 * refuses a word the op took two steps
-				 * earlier.  @nr_extra is read at the acquire
+				 * @nr_extra is read at the acquire
 				 * because this same array is still growing
 				 * (the mark lands at @nr_marks).
 				 */
@@ -7041,38 +6977,23 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * ft_glue_acquire_reparent_marks' @held_lock
 				 * reads it through ft_lock_ctx_holds, and
 				 * @held_lock picks the re-parent's record
-				 * KIND.  Under a coarse spacing this acquire
-				 * lands on an ANCESTOR anchor and the child's
-				 * own word stays unheld.  The law at
-				 * ft_rekey_mark_holds_child_word then applies
-				 * unchanged: a coarsened member gets no state
-				 * record.  The move holds the FT-wide lock as
-				 * the bulk op, so no peer can touch the
-				 * child's word.
+				 * KIND.  Under per-node locking the mark is on
+				 * the child, so the predicate is true.
 				 *
 				 * Under the MCAS engine, the blanket handoff
-				 * overclaimed it.  On one fold, two records
-				 * of this same child then
-				 * disagreed:
+				 * overclaimed it.  On one fold, two records of
+				 * this same child then disagreed:
 				 *   - ft_rekey_cow_stop's re-parent recorded
 				 *     MW (its own predicate is honest);
 				 *   - the glue's deferred re-parent recorded
 				 *     SW.
 				 * ONE slot, TWO kinds: the contradiction the
 				 * MCAS engine's record police refused.
-				 * Measured on ft_unit 114 at root-only: the
-				 * child's parent_word chain hit
-				 * `r->kind == kind`, and release fail-safed
-				 * it into an MW promotion nothing audited.
-				 *
-				 * The glue does not need the handoff for
-				 * exclusion there.  The ANCHOR is registered
-				 * on the shared fold txn
-				 * (ft_rekey_marks_to_txn just above).  So its
-				 * own acquire dedupes through the registry
-				 * instead of self-refusing.  Per-node is
-				 * byte-identical: the mark is on the child
-				 * and the predicate is true.
+				 * Measured on ft_unit 114 at root-only (a lock
+				 * spacing since removed): the child's
+				 * parent_word chain hit `r->kind == kind`, and
+				 * release fail-safed it into an MW promotion
+				 * nothing audited.
 				 */
 				if (ft_rekey_mark_holds_child_word(
 						&marks[nr_marks - 1], cm))
@@ -7266,9 +7187,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * Name the rest of the op's held set, as every other
 			 * acquire in this function does.  That is
 			 * ft_rekey_cow_stop's marks plus the glue's own named
-			 * fences.  Under a coarse spacing these two nodes
-			 * anchor onto one of them.  A frame naming neither
-			 * refuses the op's OWN fence.
+			 * fences.
 			 */
 			cctx.held.extra = marks;
 			cctx.held.nr_extra = nr_marks;
@@ -7661,12 +7580,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			/*
 			 * AND THE GLUE's named fences.  The climb-rest /
 			 * survivor fences above are filed into @glue before
-			 * this prepare runs.  At root-only the store's
-			 * recompaction maps onto the SAME word.  So does
-			 * exponential, when they share an anchor.  A frame
-			 * naming only @marks refused the op's own fence on
-			 * every attempt.  That was a single-threaded livelock
-			 * at the -EIO retry below.
+			 * this prepare runs.  Under the root-only and
+			 * exponential lock spacings (since removed), the
+			 * store's recompaction could map onto the SAME word.  A
+			 * frame naming only @marks then refused the op's own
+			 * fence on every attempt.  That was a single-threaded
+			 * livelock at the -EIO retry below.
 			 */
 #ifndef FT_DEBUG_GRAFT_OCTX_NO_GLUE
 			octx.held.glue = &glue;
@@ -7850,15 +7769,14 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * The op's marks so far are ft_rekey_cow_stop's @stop fence and one
 	 * per COW'd child.  They reach no txn registry until the sweep
 	 * below.  So the detach's own acquires see THOSE through @extra on
-	 * this frame instead.  Under a coarse spacing S_top's fence lands on
-	 * BP.  BP is exactly the node this detach recompacts.
+	 * this frame instead.
 	 */
 	/*
-	 * SKIP THE DETACH ENTIRELY when its slot drop already rode the
-	 * graft's recompaction of BP (@pending_del_slot).  BP == graft_c
-	 * means the src slot and the grafted slot are BOTH IN BP.  So the
-	 * move is a slot rename inside one node, and that one copy is the
-	 * whole structural edit:
+	 * SKIP THE DETACH ENTIRELY when its slot drop already rode the graft's
+	 * recompaction of BP (@pending_del_slot).  BP == graft_c means the src
+	 * slot and the grafted slot are BOTH IN BP.  So the move is a slot
+	 * rename inside one node, and that one copy is the whole structural
+	 * edit:
 	 *   - BP is superseded ONCE;
 	 *   - its child set is right at birth;
 	 *   - there is no second recompaction left to size a shape from.
@@ -7886,21 +7804,19 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		lctx_src.held.nr_extra = nr_marks;
 		/*
 		 * And the GLUE, which holds the rest: the publish-parent
-		 * fence above all.  Under a coarse spacing that fence and
-		 * BP's recompaction are ONE word.  Without this, the detach
-		 * refuses a fence this op took three steps earlier.
+		 * fence above all.
 		 */
 		lctx_src.held.glue = &glue;
 		/*
 		 * ☠ A ROOT-LEVEL BP-PARENT HAS NO WORD TO PARK THE REPUBLISH UNDER.
 		 *
-		 * The shape gate admits @graft_p == NULL only for the
-		 * FOLDED move.  So reaching here with it NULL means the drop
-		 * was ARMED and NOT consumed.  The detach would then be
-		 * handed @parent == NULL with @parent_held TRUE.  It is true
-		 * only because @src_parent_held compares two NULLs.  The
-		 * recompaction would then park a republish into &ft->root
-		 * as an unguarded plain store.
+		 * The shape gate admits @graft_p == NULL only for the FOLDED
+		 * move.  So reaching here with it NULL means the drop was ARMED
+		 * and NOT consumed.  The detach would then be handed @parent ==
+		 * NULL with @parent_held TRUE.  It is true only because
+		 * @src_parent_held compares two NULLs.  The recompaction would
+		 * then park a republish into &ft->root as an unguarded plain
+		 * store.
 		 *
 		 * FT_REKEY_UNCOVERED, NEVER -EAGAIN.  The retry loop re-runs
 		 * -EAGAIN unconditionally.  Whatever made the copy loop skip
@@ -7975,9 +7891,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 *   - @marks: ft_rekey_cow_stop's fence and one per COW'd
 		 *     child.  None of them reach a registry until the
 		 *     sweep.
-		 *   - the GLUE: the publish-parent fence above all.  Under
-		 *     a coarse spacing that fence and a chain node's anchor
-		 *     are ONE word.
+		 *   - the GLUE: the publish-parent fence above all.
 		 *   - the content txn: every acquire whose RELEASE is
 		 *     recorded but not yet committed lives only in its
 		 *     registry.
@@ -8858,25 +8772,23 @@ cells_done:
 	}
 #endif
 	/*
-	 * The marks' anchor releases.
+	 * The marks' releases.
 	 *
 	 * `marks_consumed` below claims the commit consumed every mark.  Its
-	 * two justifications are a child's {live_state -> live_state}
-	 * re-parent edge and @stop's retire.  Both are claims about each
-	 * NODE's OWN word.  Under a coarse spacing the word the acquire TOOK
-	 * is the node's ANCHOR, and no node terminal touches it.  Without
-	 * this the LOCK survives the commit and leaks.  The next op to anchor
-	 * there then refuses it forever, and a later release of it asserts.
+	 * two justifications are a child's {live_state -> live_state} re-parent
+	 * edge and @stop's retire.  Both are claims about each NODE's OWN word.
+	 * Under per-node locking that is the word the acquire took.  The loop
+	 * dates from the coarse lock spacings (since removed).  There the word
+	 * taken could be an ancestor's, which no node terminal touches.
 	 *
-	 * It is placed here because this is past the LAST acquire: @nr_marks
-	 * is still growing up to the displaced-child mark above.  It is NOT
-	 * placed here for ordering.  ft_flip_txn_record_anchor_release_held
-	 * reads the word through the txn.  So it chains onto whatever the op
-	 * has already recorded there, and is order-independent by
-	 * construction.  Measured: recording it right after
-	 * ft_rekey_cow_stop is equally green.  It is self-guarding too.  An
-	 * UNcoarsened mark, whose node terminal IS its release, records
-	 * nothing.  The default granularity stays byte-identical.
+	 * It is placed here because this is past the LAST acquire: @nr_marks is
+	 * still growing up to the displaced-child mark above.  It is NOT placed
+	 * here for ordering.  ft_flip_txn_record_anchor_release_held reads the
+	 * word through the txn.  So it chains onto whatever the op has already
+	 * recorded there, and is order-independent by construction.  Measured:
+	 * recording it right after ft_rekey_cow_stop is equally green.  It is
+	 * self-guarding too.  A mark whose node terminal IS its release records
+	 * nothing.
 	 */
 	for (i = 0; i < nr_marks; i++) {
 		if (marks[i].shared)
@@ -8924,7 +8836,8 @@ cells_done:
 		 * consumed their fences and freed the txn's descriptor.  An
 		 * entry left answering holds() is finding A's RECORD-LESS
 		 * stale frame.  The glue keeps acquiring below, and a stale
-		 * "held" there is the measured exponential-MW livelock.
+		 * "held" there is the measured exponential-MW livelock
+		 * (exponential: a lock spacing since removed).
 		 */
 		glue.caller_holder = NULL;
 		glue.publish_gp_holder = NULL;

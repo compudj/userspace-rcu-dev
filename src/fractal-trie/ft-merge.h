@@ -549,8 +549,7 @@ int ft_merge_lock_overlap(const struct cds_ft *ft,
 	/*
 	 * Hand the WHOLE held anchor back, not just @node's clean word.  The
 	 * fenced retire this fence pays for is recorded against the word the
-	 * acquire LOCKED.  With coarsening, that word belongs to an ancestor
-	 * of @node.
+	 * acquire LOCKED, with the acquire's own shared flag.
 	 */
 	return ft_acquire_member(ft, ctx, nf, m, held);
 }
@@ -2314,13 +2313,12 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		/*
 		 * A SHARED acquire owes no release.  The claim above is that
 		 * @pub_parent is above the overlap spine and so never in the
-		 * fenced set.  It holds for the NODE and not for its ANCHOR.
-		 * Coarsening can put that anchor on an overlap node this op has
-		 * already fenced, and root-only puts EVERY member on one word.
-		 * Claiming it here would record a second terminal on a word
-		 * whose fenced retire already owns one.  A DEBUG_RCU build
-		 * asserts on that in urcu_txn_sw_record_chain().  Under the
-		 * MCAS engine it poisoned the descriptor.
+		 * fenced set.  An acquire that still comes back shared found a
+		 * word this op already holds.  Claiming it here would record a
+		 * second terminal on a word whose fenced retire already owns
+		 * one.  A DEBUG_RCU build asserts on that in
+		 * urcu_txn_sw_record_chain().  Under the MCAS engine it
+		 * poisoned the descriptor.
 		 */
 		if (!took && ph.shared) {
 			gd.publish_parent_holder = NULL;

@@ -308,12 +308,12 @@ struct ft_held_anchor {
 	uintptr_t lock_snap;
 	uintptr_t node_snap;
 	/*
-	 * The op ALREADY held @lock when this member asked for it: coarsening
-	 * collapsed two of its members onto one word.  The op's own earlier
-	 * acquire protects the member.  That earlier acquire also recorded
-	 * the release and the terminal, so this member owes neither.  A
-	 * second release would drop the word while the op still writes under
-	 * it.  A second terminal would record the single word twice.
+	 * The op ALREADY held @lock when this member asked for it: an earlier
+	 * acquire of this op took the same word.  That acquire protects the
+	 * member.  That earlier acquire also recorded the release and the
+	 * terminal, so this member owes neither.  A second release would drop
+	 * the word while the op still writes under it.  A second terminal would
+	 * record the single word twice.
 	 */
 	bool shared;
 #ifdef FEATURE_FT_HOLD_TRACE
@@ -321,10 +321,9 @@ struct ft_held_anchor {
 	bool oracle_skip;
 #endif
 	/*
-	 * The op already holds @node's OWN word.  An EARLIER member of this op
-	 * anchored ON @node, so a coarsened member arrives at a node its own
-	 * op has marked.  This differs from @shared, which is about the
-	 * ANCHOR.  @node_held says two things:
+	 * The op already holds @node's OWN word: an EARLIER acquire of this op
+	 * marked @node.  Per-node locking makes @lock that same word, so a
+	 * dedupe sets both @shared and @node_held.  @node_held says two things:
 	 *  - The RETIRE must take the fused shape (drop LOCK, set TOMBSTONE).
 	 *    It must not expect a clean word.
 	 *  - The acquire's node guard is redundant.  Holding the word already
@@ -892,12 +891,12 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
  * (ft_merge_build -> ft_glue_defer_free_fenced) and registers each one.  So
  * the count tracks the OVERLAP SIZE.
  *
- * Measured at per-node spacing, which is the shipping default.  254
- * overlapping internal nodes overflow it: highwater 257/257 at 253, assert at
- * 254.  The assert is compiled out under NDEBUG.  There, @nr_locks is the
- * field immediately after the array.  The first overflowing store clobbers
- * the COUNT with a pointer's low word.  The release sweep then CASes through
- * garbage.  See fractal-trie-review-2026-06/cap_merge.c.
+ * Measured at per-node spacing.  254 overlapping internal nodes overflow it:
+ * highwater 257/257 at 253, assert at 254.  The assert is compiled out under
+ * NDEBUG.  There, @nr_locks is the field immediately after the array.  The
+ * first overflowing store clobbers the COUNT with a pointer's low word.  The
+ * release sweep then CASes through garbage.  See
+ * fractal-trie-review-2026-06/cap_merge.c.
  *
  * So the array grows, as this file's own note above already prescribed: a
  * small embedded array with a heap overflow for the rare wide set.  The floor
@@ -2780,10 +2779,10 @@ struct ft_flip_txn {
 	 * can leak a lock.
 	 *
 	 * Each entry carries the CLEAN word the acquire captured, because the
-	 * registry is half of the op's HELD SET.  A later member that
-	 * coarsens onto a registered word deduplicates against it, and has
-	 * no snapshot of its own.  But its plan re-validation and its retire
-	 * both need the value the FIRST acquire ratified.
+	 * registry is half of the op's HELD SET.  A later member that names a
+	 * registered word deduplicates against it, and has no snapshot of its
+	 * own.  But its plan re-validation and its retire both need the value
+	 * the FIRST acquire ratified.
 	 */
 	struct ft_flip_txn_lock {
 		struct cds_ft_metadata *meta;
@@ -2871,13 +2870,12 @@ struct ft_flip_txn {
 	 */
 	struct ft_flip_txn_lock locks_floor[FT_FLIP_TXN_FLOOR_LOCKS];
 	/*
-	 * LOCK-SET MEMBERS THIS OP ACQUIRED WHOSE WORD IT REGISTERED UNDER
-	 * ANOTHER NAME, or not at all.  A coarse spacing maps several members
-	 * onto ONE anchor word, and the second and later ones dedupe.  They
-	 * owe no release and no terminal, so nothing files them.  The
-	 * registry could not answer "excluded by something I hold?" for them.
-	 * The acquire itself files them (ft_dlm_acquire_set_at).  It is the
-	 * one place that knows both the member and the word it resolved to.
+	 * LOCK-SET MEMBERS THIS OP HOLDS BUT DID NOT REGISTER IN @locks[].  A
+	 * member that dedupes onto a word the op already holds owes no release
+	 * and no terminal, so nothing files it there.  The registry could not
+	 * answer "excluded by something I hold?" for it.  The acquire itself
+	 * files them (ft_dlm_acquire_set_at).  It is the one place that knows
+	 * both the member and the word it resolved to.
 	 *
 	 * ☞ NOT a second registry.  These entries own NO mark and NO release,
 	 * so no release, drop or scrub loop walks them.  They answer holds()
@@ -3115,12 +3113,10 @@ struct ft_flip_txn {
 	 */
 	bool txn_armed;
 	/*
-	 * The trie this txn commits into, for the ROOT-ONLY ownership answer
-	 * below (ft_flip_txn_owns).  At that spacing every node's anchor IS the
-	 * trie's root, which needs no descent to resolve.  Exponential differs:
-	 * there the anchor comes from the op's descent, and a record helper
-	 * has none.  A cross-trie op names one side; the other is covered by
-	 * the FT-wide lock, which the assert tests separately.
+	 * The trie this txn commits into.  ft_flip_txn_excludes_all and the
+	 * owner asserts (ft_bulk_window_owner) read it.  A cross-trie op names
+	 * one side; the other is covered by the FT-wide lock, which the assert
+	 * tests separately.
 	 */
 	const struct cds_ft *ft;
 	/*
@@ -4562,16 +4558,15 @@ bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
 /*
  * ☠ THE BASE IS WHAT THE TXN OWES, NEVER THE HANDLE'S CAPACITY.  The capacity
  * is the ALLOCATED size, not the promise: a grow DOUBLES it, and the slab
- * rounds that up.  So widening from the capacity re-inflates the
- * reservation by the whole slack on every call.  Three widens per attempt
- * then multiply it ~8x per attempt.  When the promise lived on the OP
- * handle, it was reset only AT COMMIT.  So an op whose attempts kept
- * failing ratcheted EXPONENTIALLY.  A two-key rekey_merge under
- * exponential lock spacing reached cap == 2.8 BILLION records.  Every later
- * attempt spent its whole time zeroing gigabytes.  That reads as a hang.  It
- * also HIDES the real non-convergence underneath: attempt N costs 2^N.  So a
- * retry cap counted in attempts is never reached, and the livelock detector
- * stays silent.
+ * rounds that up.  So widening from the capacity re-inflates the reservation by
+ * the whole slack on every call.  Three widens per attempt then multiply it ~8x
+ * per attempt.  When the promise lived on the OP handle, it was reset only AT
+ * COMMIT.  So an op whose attempts kept failing ratcheted EXPONENTIALLY.  A
+ * two-key rekey_merge under exponential lock spacing (a lock spacing since
+ * removed) reached cap == 2.8 BILLION records.  Every later attempt spent its
+ * whole time zeroing gigabytes.  That reads as a hang.  It also HIDES the real
+ * non-convergence underneath: attempt N costs 2^N.  So a retry cap counted in
+ * attempts is never reached, and the livelock detector stays silent.
  *
  * @t->resv is the outstanding reservation: it still covers records
  * promised but not yet recorded.  @nr is what is already recorded.  The
@@ -4741,8 +4736,7 @@ static __attribute__((destructor)) void ft_seam_root_report(void)
 /*
  * TEST-ONLY LEDGER of the words this thread currently holds, with the SITE that
  * took each one.  It answers the one question the -EAGAIN cannot.  A refused
- * acquire says the word is LOCKed, never by WHOM.  Under a coarse spacing
- * the "whom" is usually the refusing op itself.
+ * acquire says the word is LOCKed, never by WHOM.
  *
  * The ledger is maintained at the primitives, not at the choke point.  So it
  * sees every hold, whichever registry (if any) the op filed it in.  That
@@ -4837,7 +4831,7 @@ bool ft_hold_trace_report_ok(void)
  *   anchors DIFFER vs agree
  *		differ = the two ops excluded on two words (a derivation
  *		disagreement); agree = one word arbitrated both, which is a
- *		hold-system defect, not a spacing one.
+ *		hold-system defect.
  *   LANE	which hold system vouched for the claimant -- a glue-* lane
  *		names finding-B residue in a hand-off the terminal scrub does
  *		not reach.
@@ -5419,11 +5413,10 @@ void ft_hold_trace_refused(const struct cds_ft_metadata *lock, const char *fn,
 
 /*
  * Report a RELEASE that names a word this thread never took.  This is the
- * MIRROR of a self-collision.  Coarsening produces it when a site re-derives
- * the release target from the NODE.  The site must instead name the word
- * that the acquire actually CAS'd (its ANCHOR).  The bare assert below only
- * says that some word was not locked.  This report says WHICH word, and what
- * this thread holds instead.  That is the whole diagnosis.
+ * MIRROR of a self-collision.  A release must name the word that the acquire
+ * actually CAS'd.  The bare assert below only says that some word was not
+ * locked.  This report says WHICH word, and what this thread holds instead.
+ * That is the whole diagnosis.
  */
 static inline
 void ft_hold_trace_bad_release(const struct cds_ft_metadata *lock,
@@ -5649,16 +5642,14 @@ struct ft_ch_site {
 		 */
 		un_noextra, un_shared, un_absent,
 		/*
-		 * ☞ AND THE QUESTION THE PER-NODE ARM NEVER ASKED.  Above
-		 * per-node, this audit already walks ancestors and buckets a
-		 * hit as @anchored.  AT per-node it asks only whether the op
-		 * holds the holder of the chain ITSELF, then says UNHELD.
-		 * But the design for this class is SW under the NEAREST
-		 * ANCESTOR LOCK.  An op that holds an ancestor already has
-		 * the exclusion the flip wants.  For it, "UNHELD" is the
-		 * wrong question, not a gap.  @un_anc_held counts those.  It
-		 * is kept OUT of @anchored so that the existing column keeps
-		 * its meaning.
+		 * ☞ AND THE QUESTION THE LADDER ABOVE NEVER ASKS.  It asks only
+		 * whether the op holds the holder of the chain ITSELF, then
+		 * says UNHELD.  But the design for this class is SW under the
+		 * NEAREST ANCESTOR LOCK.  An op that holds an ancestor already
+		 * has the exclusion the flip wants.  For it, "UNHELD" is the
+		 * wrong question, not a gap.  @un_anc_held counts those.  It is
+		 * kept OUT of @anchored so that the existing column keeps its
+		 * meaning.
 		 */
 		un_anc_held,
 		/*
@@ -5676,12 +5667,12 @@ struct ft_ch_site {
 	 * -DFT_DEBUG_STRUCT_ANCHOR: the SAME question the record-side inventory
 	 * asks, for the words that never reach a record helper (hlist stores,
 	 * raw stores, in-place body writes).  The ladder above matches owners
-	 * by EXACT identity, and above per-node it walks "any ancestor".
-	 * This asks whether the op holds the STRUCTURAL anchor of the owner.
-	 * It asks one more question separately (SELF_ONLY): does the op hold
-	 * only the owner's own word where the anchor is an ancestor?  The
-	 * ladder scores that case as HELD.  Both are asked before the
-	 * declaration switch: a HIDDEN claim is counted, not believed.
+	 * by EXACT identity.  This asks whether the op holds the STRUCTURAL
+	 * anchor of the owner.  It asks one more question separately
+	 * (SELF_ONLY): does the op hold only the owner's own word where the
+	 * anchor is an ancestor?  The ladder scores that case as HELD.  Both
+	 * are asked before the declaration switch: a HIDDEN claim is counted,
+	 * not believed.
 	 */
 	unsigned long sa_asked, sa_noowner, sa_self, sa_anc, sa_selfonly,
 		sa_undated, sa_undated_held, sa_nolocks, sa_unheld;
@@ -6245,11 +6236,10 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 	}
 	{
 		/*
-		 * Does the op hold an ANCESTOR?  This is the same walk as the
-		 * coarse arm above, with the same two required guards.  It
-		 * resolves the proxy and it stops at an external.  This walk
-		 * crashed with SIGSEGV before each guard was added.  ASK
-		 * before prescribing a lock.
+		 * Does the op hold an ANCESTOR?  The walk has two required
+		 * guards: it resolves the proxy and it stops at an external.
+		 * This walk crashed with SIGSEGV before each guard was added.
+		 * ASK before prescribing a lock.
 		 */
 		struct cds_ft_inode_flag *af = 
 			ft_parent_node_resolved(hm->parent_word);
@@ -6924,13 +6914,13 @@ void ft_meta_lock_release(struct cds_ft_metadata *meta)
  *   2. A peer takes it.  The word reads {LOCK|s} again, which cannot be told
  *      from "still ours".
  *   3. The sweep clears it and steals a live fence.
- * Measured before removal: thousands per ft_inv leg at every spacing, while
- * the suite stayed green.
+ * Measured before removal: thousands per ft_inv leg, while the suite
+ * stayed green.
  *
  * The deeper point is that the question was unanswerable by construction.  A
- * thread either KNOWS it holds a lock or it does not.  If it does not, the
- * lock word cannot tell it: a bit set by us and a bit set by a peer are the
- * same bit.
+ * thread either KNOWS it holds a lock or it does not.  If it does not, the lock
+ * word cannot tell it: a bit set by us and a bit set by a peer are the same
+ * bit.
  *
  * Every caller already had the answer.  All ~55 of them passed a pointer out
  * of their own bookkeeping.  They only lacked the op's own commit OUTCOME.
@@ -6984,7 +6974,7 @@ void ft_flip_txn_claim_per_op(struct ft_flip_txn *t)
  * when the op hands the outcome to the txn.
  *
  * @snap is the CLEAN word the acquire captured.  The registry doubles as half
- * the op's held set.  A later member that coarsens onto this word carries no
+ * the op's held set.  A later member that names this word carries no
  * snapshot of its own.
  */
 /*
@@ -7111,10 +7101,10 @@ void ft_flip_txn_lock_register(struct ft_flip_txn *t,
 }
 
 /*
- * FILE A MEMBER THE OP HOLDS BUT REGISTERED UNDER ANOTHER WORD (see @covered).
- * Idempotent.  A full @covered calls abort(): an unfiled member would make
- * its next record stop far from the cause.  (Under the MCAS engine a miss
- * cost an MW record, so a full array was silently tolerated.)
+ * FILE A MEMBER THE OP HOLDS BUT DID NOT REGISTER IN @locks[] (see @covered).
+ * Idempotent.  A full @covered calls abort(): an unfiled member would make its
+ * next record stop far from the cause.  (Under the MCAS engine a miss cost an
+ * MW record, so a full array was silently tolerated.)
  */
 static inline
 void ft_flip_txn_cover_member(struct ft_flip_txn *t,
@@ -7632,9 +7622,9 @@ extern long cds_ft_fault_lock_countdown;
  * The anchors an OP currently holds -- the set every acquire must consult
  * before taking another one.
  *
- * Coarsening maps several lock-set members onto ONE word, so an op reaches its
- * second, third and fourth acquire already holding the word they resolve to.
- * If an acquire does not consult the set, the op waits on ITSELF, forever:
+ * An op can reach an acquire already holding the word: an earlier acquire of
+ * the same op took it.  If an acquire does not consult the set, the op waits on
+ * ITSELF, forever:
  *   1. A second acquire on a held word returns -EAGAIN.  ft_meta_lock_acquire
  *      refuses FT_STATE_LOCK and cannot tell the op's own mark from a peer's.
  *   2. The site reads that as contention and re-plans.
@@ -7737,22 +7727,20 @@ struct ft_lock_ctx {
 /*
  * Does the op hold @meta, and with WHAT snapshot?
  *
- * Coarsening maps several members onto ONE anchor, and a second acquire on a
- * word the op already holds aborts -EAGAIN.  So a site with more than one
- * member must test before acquiring, and record the terminal ONCE (§7.3:
- * dedupe the LOCKS, keep ALL the guards).
+ * A second acquire on a word the op already holds fails with -EAGAIN.  So a
+ * site with more than one member must test before acquiring, and record the
+ * terminal ONCE (§7.3: dedupe the LOCKS, keep ALL the guards).
  *
- * The scans are linear because a lock-set is small.  The path members number
- * <= 5.  A fan-out either collapses to ONE anchor for every child or gives
- * each child its own.  Neither shape wants a hash.
+ * The scans are linear because a lock-set is small.  The path members number <=
+ * 5.
  *
  * ★ The word alone is not enough.  A member that deduped onto a word the op
- * already holds has no snapshot of its own, because the acquire never ran.
- * Yet it still needs the CLEAN pre-mark value:
+ * already holds has no snapshot of its own, because the acquire never ran.  Yet
+ * it still needs the CLEAN pre-mark value:
  *   - to re-validate its plan against the word (a boundary's nr_child);
- *   - to retire against it, where the word IS its own node.
- * Only the FIRST acquire has that value, so the held set must carry it.
- * @snap is left untouched when the word is not held.
+ *   - to retire against it.
+ * Only the FIRST acquire has that value, so the held set must carry it.  @snap
+ * is left untouched when the word is not held.
  *
  * Entries in @extra that are themselves deduped (`shared`) carry no snapshot
  * and are skipped: the one non-shared entry for a word is the acquire.
@@ -8023,24 +8011,20 @@ unsigned int ft_node_span(const struct cds_ft *ft,
 /*
  * Key-guided walk to @key_len, stopping at an external or a short path.
  *
- * The handle-derived entry points are node-handle remove, remove-all and
- * replace.  They reach their holder through a back-pointer and never walk.  So
- * this walk is their only source of per-level BYTE-DEPTHS.  The byte-depth is
- * what selects each lock-set member's anchor.  (Remove's stale-holder recovery
- * arm uses the same walk to re-derive a tombstoned holder from the
- * authoritative forward path.)  @ik_ret receives the key cursor the walk
- * consumed.
+ * Remove's stale-holder recovery arm uses this walk to re-derive a tombstoned
+ * holder from the authoritative forward path.  @ik_ret receives the key cursor
+ * the walk consumed.
  *
  * ☠ A WALK THAT RAISED @skip_conflict IS WALKED AGAIN.  A reanchoring step may
  * land shallower, when a peer chain-merge moved the encoded position up.  It
  * then leaves @d->nf and @d->depth at different levels.  The step still
- * advances the depth.  So every node from there on is dated too deep, and
- * enters the anchor table at the wrong level.  Under exponential spacing that
- * picks a DIFFERENT anchor than every correctly dated op picks for the same
- * node.  Two ops that lock different words for one node exclude nothing.
+ * advances the depth.  So every node from there on is dated too deep.  Under
+ * exponential spacing (a lock spacing since removed) that picked a DIFFERENT
+ * anchor than every correctly dated op picked for the same node.  Two ops that
+ * lock different words for one node exclude nothing.
  *
- * This was LTTng-traced.  The remover is a prefix-key remove.  The result was
- * a removed key found again:
+ * This was LTTng-traced under that spacing.  The remover is a prefix-key
+ * remove.  The result was a removed key found again:
  *
  *   remover                               peers
  *                                         collapse a chain above the
@@ -8090,11 +8074,8 @@ void ft_anchor_descend(struct cds_ft *ft, struct ft_descent *d,
 /*
  * Return the reserved edges a FREEZE of @n anchored nodes costs.
  *
- * Per-node granularity fuses each retire into the single
- * {LOCK|s -> TOMBSTONE|s}, so one edge per node.  Coarsening splits that in
- * two: a release on the surviving ancestor plus a plain tombstone on the node.
- * Dedupe can only remove releases, never add them.  So twice is an upper bound
- * (§7.3: the reservation stays safe, merely loose).
+ * Per-node locking fuses each retire into the single
+ * {LOCK|s -> TOMBSTONE|s}, so one edge per node.
  */
 static inline
 unsigned int ft_freeze_reserve(const struct cds_ft *ft, unsigned int n)
@@ -8106,10 +8087,9 @@ unsigned int ft_freeze_reserve(const struct cds_ft *ft, unsigned int n)
 /*
  * Extra edges a GLUE build's split-retire terminal costs beyond its per-node
  * form.  Per-node fuses the terminal into one {LOCK|s -> TOMBSTONE|s}.  That
- * record is on the one word that @cn's lock and @cn's body share.  Coarsening
- * splits it into a tombstone on @cn plus a release on its anchor.  A glue that
- * sets @fence_split_cn budgets this.  Its post-detach publish then stays the
- * infallible step it is documented to be.
+ * record is on the one word that @cn's lock and @cn's body share.  So the
+ * terminal costs no extra edge.  A glue that sets @fence_split_cn still adds
+ * this to its budget.
  */
 static inline
 unsigned int ft_glue_split_cn_reserve(const struct cds_ft *ft)
@@ -8119,18 +8099,14 @@ unsigned int ft_glue_split_cn_reserve(const struct cds_ft *ft)
 }
 
 /*
- * THE ACQUIRE CHOKE POINT.  Take the lock-set member @nf, a node at byte-depth
- * @depth, for this op:
- * - resolve it to the word its acquire must actually CAS.  That is its own
- *   word under per-node granularity, its ANCHOR's under a coarser one;
+ * THE ACQUIRE CHOKE POINT.  Take the lock-set member @nf for this op:
+ * - its acquire CASes @nf's own word;
  * - refuse to take that word TWICE;
  * - mark it;
  * - ratify @nf's own state word.
  *
  * Every acquire in the library goes through here or through its transacted
- * sibling ft_dlm_acquire_set.  That is not tidiness.  Agreement is the
- * property that every op computes the SAME anchor for a node.  40 independent
- * derivations cannot be trusted to preserve it.  And the dedupe above is only
+ * sibling ft_dlm_acquire_set.  That is not tidiness.  The dedupe above is only
  * sound when the op's held set sees EVERY word the op took.  One site left
  * outside collides with the converted ones and livelocks
  * (doc/design/ft-dlm-lock-coarseness.md §1, §9).
@@ -8144,10 +8120,10 @@ unsigned int ft_glue_split_cn_reserve(const struct cds_ft *ft)
  *   NO release and NO terminal: the acquire that first took it recorded both.
  *
  * Return -EAGAIN when a peer holds the word, or when @nf's own word is dirty
- * (PROXY | TOMBSTONE | LOCK).  Per-node granularity gets that second check for
- * free, because the two words are one.  Coarsening must not lose it.  The op
- * retires @nf against @node_snap, so a dirty value there is a retire that
- * could only ever abort.  Nothing is held on failure.
+ * (PROXY | TOMBSTONE | LOCK).  Per-node locking gets that second check for
+ * free, because the two words are one.  The op retires @nf against @node_snap,
+ * so a dirty value there is a retire that could only ever abort.  Nothing is
+ * held on failure.
  *
  * @nf's word is sampled AFTER the mark lands.  It is stable there: from that
  * point every mutator of @nf must first take the word we now hold.  The
@@ -8165,9 +8141,9 @@ struct ft_dlm_member {
 	 *
 	 * An ordered cell and the sentinel's two list ends own their own lock
 	 * words.  They are lock-bearing without being reachable through a
-	 * parent edge.  So there is no @nf to name them, no depth to date them
-	 * and no parent edge to guard.  @anchor IS the word.  The acquire takes
-	 * it directly and the sort keys on it.
+	 * parent edge.  So there is no @nf to name them and no parent edge to
+	 * guard.  @anchor IS the word.  The acquire takes it directly and the
+	 * sort keys on it.
 	 *
 	 * ☠ THE DISCRIMINATOR IS @lock_only, NOT `!nf`.  A NULL @nf already
 	 * means a HOLE.  ft_dlm_acquire_set_at counts @nr_present by it and
@@ -10490,15 +10466,14 @@ struct cds_ft_metadata *ft_back_edge_owner(void *parent_word)
  * population this claim is about (measured 26-65% of back-edge records).  A
  * predicate that excuses it would be green and meaningless.
  *
- * ☠ ft_flip_txn_owns is EXACT ONLY AT PER-NODE SPACING -- coarser spacing puts
- * the word's lock on an anchor ANCESTOR the registry holds while @owner itself
- * is absent, so read `peer` as an UPPER bound anywhere else.
+ * ft_flip_txn_owns is exact: per-node locking puts @owner's lock on its own
+ * word.
  */
 /*
- * WHICH SITE produced a back-edge record.  Each caller names the population
- * it joins.  The class is required in the instrumented build and absent from
- * every other one.  One number for the whole lane is what a decomposition
- * exists to stop.  The lane's 57.8% "op holds nothing" needs a site breakdown before
+ * WHICH SITE produced a back-edge record.  Each caller names the population it
+ * joins.  The class is required in the instrumented build and absent from every
+ * other one.  One number for the whole lane is what a decomposition exists to
+ * stop.  The lane's 57.8% "op holds nothing" needs a site breakdown before
  * anyone can say whether it is one path or eleven.
  */
 #ifdef FT_DEBUG_BACK_EDGE_OWNER
@@ -11079,18 +11054,19 @@ void ft_flip_txn_set_armed(struct ft_flip_txn *t, bool v)
  * conversion.  It points the record-time assert at tries the arm REFUSES:
  *   - a COARSE or exclusive trie, armed on the constructor's wider argument;
  *   - a non-FINE trie.
- * Every record there reports a gap that the site does not have.  Measured:
- * the ungated form aborts inside test_lifecycle_lock_spacing.  That is a
- * single-threaded trie, which no per-op arm would ever touch.
+ * Every record there reports a gap that the site does not have.  Measured: the
+ * ungated form aborted inside test_lifecycle_lock_spacing (a test since
+ * removed).  That is a single-threaded trie, which no per-op arm would ever
+ * touch.
  *
  * ☠ IT CANNOT REPRODUCE THE @nr_locks REFUSAL.  This is a real limit, not an
  * oversight.  The arm belongs after the op's LAST lock_register.  There, an
- * empty registry means "this commit owns nothing".  A dry run must claim
- * BEFORE the records it wants checked.  For most sites that is before the
- * acquires finish.  So a site whose records precede its own acquires still
- * reports misses here.  Those are ORDERING findings, not false alarms.  This
- * class was already fixed three times (92e27199, e9268e13, 8e8d0232).  Read
- * a miss first as "this record is planted before its owner is registered".
+ * empty registry means "this commit owns nothing".  A dry run must claim BEFORE
+ * the records it wants checked.  For most sites that is before the acquires
+ * finish.  So a site whose records precede its own acquires still reports
+ * misses here.  Those are ORDERING findings, not false alarms.  This class was
+ * already fixed three times (92e27199, e9268e13, 8e8d0232).  Read a miss first
+ * as "this record is planted before its owner is registered".
  */
 static inline
 void ft_flip_txn_claim_per_op_armable(const struct cds_ft *ft,
@@ -11568,14 +11544,12 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
 
 /*
  * Order @set by the address of the word that each member will actually lock.
- * That word is the member's ANCHOR, not the member.  At a coarse spacing
- * several members resolve to ONE anchor (the dedupe downstream exists for
- * this).  So sorting by set[i].node would order the wrong thing.
+ * That word is @node's own, or @anchor for a lock-only member.
  *
- * This is an insertion sort: a lock set is a handful of members, and this
- * runs on the acquire path.  Return false when @nr exceeds the scratch
- * bound.  The caller then keeps the recorded path.  Correctness never
- * depends on which path runs.  Only the reclaim cost does.
+ * This is an insertion sort: a lock set is a handful of members, and this runs
+ * on the acquire path.  Return false when @nr exceeds the scratch bound.  The
+ * caller then keeps the recorded path.  Correctness never depends on which path
+ * runs.  Only the reclaim cost does.
  */
 #define FT_LOCK_ORDER_MAX	16
 /*
@@ -11999,20 +11973,16 @@ bool ft_acq_guards_ok(const struct ft_acq_guard *g, int nr)
 
 
 /*
- * One member of a DLM lock-set.  @nf is the node to protect, at byte-depth
- * @depth.  An OPTIONAL read-set guard checks that @guard_child's back-edge
- * still resolves to @guard_pf.  It validates the racy plan read of @nf's
- * position.
+ * One member of a DLM lock-set.  @nf is the node to protect.  An OPTIONAL
+ * read-set guard checks that @guard_child's back-edge still resolves to
+ * @guard_pf.  It validates the racy plan read of @nf's position.
  *
- * @nf is the node, NOT the word to lock.  Coarsening sends the acquire to
- * @nf's ANCHOR.  Only ft_dlm_acquire_set may make that mapping (§1:
- * agreement is lost when two sites derive it independently).  @held returns
- * the result and names both words:
- *   - the word the acquire CAS'd, for the release;
- *   - @nf's own word, for a retire.
+ * The acquire locks @nf's own word.  @held returns the result.  Its @lock is
+ * the word the acquire CAS'd, for the release.  Its @node_snap is @nf's clean
+ * word, for a retire.
  *
- * @nf == NULL skips the member and leaves @held untouched.  Such a member is
- * an absent optional lock-set node.  Examples: a root with no parent, or a
+ * @nf == NULL skips the member and leaves @held untouched.  Such a member is an
+ * absent optional lock-set node.  Examples: a root with no parent, or a
  * compressed parent that a given shape does not have.
  */
 
@@ -12074,26 +12044,25 @@ bool ft_dlm_member_linked(const struct cds_ft *ft,
  * circular-wait constraint.  Today this path has no transaction: each take is
  * a CAS, and the guards are checked once after the last take.
  *
- * Each present member is resolved to its anchor, deduped, guarded and locked.
+ * Each present member is deduped, guarded and locked on its own word.
  *
- * On success, every DISTINCT anchor in the set holds LOCK and every guard was
- * validated.  The caller then registers each held word in its CONTENT txn.
- * It records the release/retire terminal from @set[i].held, exactly as
- * ft_insert_dlm_acquire_split does.  A member that deduped onto an anchor the
- * set (or the op) already took comes back @held.shared.  It is protected, but
- * it owes no release and no terminal.
+ * On success, every DISTINCT word in the set holds LOCK and every guard was
+ * validated.  The caller then registers each held word in its CONTENT txn.  It
+ * records the release/retire terminal from @set[i].held, exactly as
+ * ft_insert_dlm_acquire_split does.  A member that deduped onto a word the set
+ * (or the op) already took comes back @held.shared.  It is protected, but it
+ * owes no release and no terminal.
  *
  * Return 0 when the whole set is acquired, or -ENOMEM.  Return -EAGAIN, with
  * NOTHING acquired, in three cases:
  *   - a member is held by a PEER or is dirty;
- *   - a coarsened member's own word is dirty;
  *   - a guarded back-edge re-homed.
  * The caller then aborts and regrows.  Deadlock-free: a conflict refuses the
  * set and never blocks.
  *
- * @ctx supplies the anchors and the op's already-held words.  Passing NULL
- * while the op does hold something is the self-collision livelock
- * ft_held_set documents, not an optimisation.
+ * @ctx supplies the op's already-held words.  Passing NULL while the op does
+ * hold something is the self-collision livelock ft_held_set documents, not an
+ * optimisation.
  */
 /*
  * Return true when a RELEASE of @lock is already recorded in any frame of the
@@ -12488,18 +12457,17 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 #endif
 	}
 	/*
-	 * Up to one back-edge guard + one lock + one coarsened-node guard per
-	 * present member.  Dedupe only ever removes records.  So this bound
-	 * holds whatever the granularity.  §7.3: the reservation stays safe,
-	 * merely loose.
+	 * Up to one back-edge guard and one lock per present member.  Dedupe
+	 * only ever removes records, so this bound holds.  §7.3: the
+	 * reservation stays safe, merely loose.
 	 */
 	/*
 	 * The acquire txn is STANDALONE.  A retry loop needs one thing from a
-	 * refused acquire: the CONTENTION AGE (see the eagain path).  That
-	 * does not require sharing the op's handle.  Binding to the handle
-	 * would also share its descriptor and its install lane.  That
-	 * measured WORSE: median 9.5 starving removes against 4 for aging
-	 * alone, complete separation.
+	 * refused acquire: the CONTENTION AGE (see the eagain path).  That does
+	 * not require sharing the op's handle.  Binding to the handle would
+	 * also share its descriptor and its install lane.  That measured WORSE:
+	 * median 9.5 starving removes against 4 for aging alone, complete
+	 * separation.
 	 */
 	/*
 	 * ASCENDING ANCHOR ORDER WITHIN ONE TAKE.  This is the PROGRESS
@@ -12571,14 +12539,11 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 		 * It has no parent edge.  So it skips the link gate and the
 		 * structural-anchor check below.  Both ask what a member's
 		 * PARENT says, and a cell or sentinel end has no parent word.
-		 * It needs neither guard either:
-		 *   - @lock == @node makes @coarsened false, so no node-state
-		 *     guard is added;
-		 *   - @guard_child is NULL.
-		 * It KEEPS the dedupe and the take.  That is the whole point
-		 * of putting it in the same set and not in a second one.  A
-		 * separate take gets a fresh taken[] and cannot dedupe
-		 * against this one's holds.
+		 * It needs no guard either: @guard_child is NULL.  It KEEPS the
+		 * dedupe and the take.  That is the whole point of putting it
+		 * in the same set and not in a second one.  A separate take
+		 * gets a fresh taken[] and cannot dedupe against this one's
+		 * holds.
 		 */
 		if (set[i].lock_only) {
 			node = set[i].anchor;
@@ -12655,9 +12620,9 @@ take:
 		/*
 		 * Dedupe against the op's held set AND against this set's own
 		 * earlier members.  Take the CLEAN word from whichever holds
-		 * it.  An uncoarsened member's word IS @node's.  A deduped
-		 * member has no acquire of its own to sample it: a fresh read
-		 * would return the op's own LOCK.
+		 * it.  A member's word IS @node's.  A deduped member has no
+		 * acquire of its own to sample it: a fresh read would return
+		 * the op's own LOCK.
 		 */
 		if (!ft_lock_ctx_holds(ctx, lock, &held_snap, &held_ratified)) {
 			unsigned int k;
@@ -12742,15 +12707,16 @@ take:
 			 * DEDUPE VALIDATION (finding A): a RECORD-LESS stale
 			 * frame.  A mark swept by an immediate-CAS release
 			 * stays listed, and nothing owns the word.  Deduping
-			 * would leave this member UNCOVERED: the word is
-			 * free, so a peer can take it.  Taking it for real is
-			 * ALSO unsound.  At coarse anchoring several frames
-			 * can list one word, and a sibling sweep strips the
-			 * fresh take.  That was measured twice, as
-			 * ft_meta_lock_release's LOCK assert on exponential
-			 * MW.  So REFUSE the set.  Nothing is acquired.  The
-			 * refusal ages the op through the normal eagain path,
-			 * and the re-plan re-derives its frames.
+			 * would leave this member UNCOVERED: the word is free,
+			 * so a peer can take it.  Taking it for real is ALSO
+			 * unsound.  Under coarse anchoring (a lock spacing
+			 * since removed) several frames could list one word,
+			 * and a sibling sweep stripped the fresh take.  That
+			 * was measured twice, as ft_meta_lock_release's LOCK
+			 * assert on exponential MW.  So REFUSE the set.
+			 * Nothing is acquired.  The refusal ages the op through
+			 * the normal eagain path, and the re-plan re-derives
+			 * its frames.
 			 */
 #ifdef FEATURE_FT_HOLD_TRACE
 			if (ft_hold_trace_report_ok()) {
@@ -13593,8 +13559,7 @@ static void ft_cow_report(void)
 	 *   - `holder has no metadata`.
 	 * The lock is now the cell's OWN word (or the sentinel end's).  So
 	 * there is no holder to name, no depth to date and no descent to need.
-	 * This is also why the conversion is identical at fine and at
-	 * exponential.  It used to be 0%% at exponential.
+	 * It used to be 0%% at exponential (a lock spacing since removed).
 	 */
 #if FT_COW_SITES
 	if (ft_cow_notheld || ft_cow_ok) {
@@ -13764,12 +13729,10 @@ bool ft_cell_word_held(const struct ft_flip_txn *t,
 	if (e->ctx)
 		return ft_lock_ctx_holds(e->ctx, lock, &snap, &ratified);
 	/*
-	 * ☠ ft_flip_txn_HOLDS, NOT ft_flip_txn_OWNS.  owns() carries a
-	 * ROOT-ONLY SHORTCUT.  At that spacing, once the txn holds the root's
-	 * metadata, it answers true for ANY queried owner: every trie node's
-	 * ANCHOR is the root there.  That is sound for a node, whose lock is
-	 * derived from the spacing.  It is WRONG for a cell, whose lock is its
-	 * own word and is not derived from anything.
+	 * ☠ ft_flip_txn_HOLDS, NOT ft_flip_txn_OWNS.  owns() once carried a
+	 * ROOT-ONLY SHORTCUT (a lock spacing since removed).  Once the txn held
+	 * the root's metadata, it answered true for ANY queried owner.  That
+	 * was WRONG for a cell, whose lock is its own word.
 	 *
 	 * Left as owns(), root-only read 100%% "would hold" (82,839 of 82,839)
 	 * while nothing had taken a single cell lock.  An op holding the ROOT
@@ -13778,8 +13741,7 @@ bool ft_cell_word_held(const struct ft_flip_txn *t,
 	 * defect as "take the anchor if held, else the cell's own lock".  Here
 	 * the code does the substituting, not the design.
 	 *
-	 * A cell lock admits no coarsening, at any spacing.  So the query must
-	 * be the exact one.
+	 * A cell lock is its own word.  So the query must be the exact one.
 	 */
 	return t && ft_flip_txn_holds(t, lock);
 }
@@ -13840,14 +13802,12 @@ struct cds_ft_metadata *ft_cell_edge_owner(const struct cds_ft *ft,
  * still disagree on one term.  This trie has already paid for that defect
  * (@7692ad8f).
  *
- * ☞ NO SPACING TEST, NO DEPTH, NO @ctx.  The lock is the CELL'S OWN word (or
- * the sentinel end's).  So there is nothing to date and nothing to descend
- * for: it is identical at fine and exponential.  That is the whole reason the
- * cell owns its lock instead of borrowing its holder's anchor.
+ * ☞ NO DEPTH, NO @ctx.  The lock is the CELL'S OWN word (or the sentinel
+ * end's).  So there is nothing to descend for.
  *
- * @side_slot names WHICH word of the pair is being taken.  A sentinel
- * neighbour then resolves to the begin lock or to the end lock, not to one
- * lock for both.  Pass NULL when the member is the cell itself.
+ * @side_slot names WHICH word of the pair is being taken.  A sentinel neighbour
+ * then resolves to the begin lock or to the end lock, not to one lock for both.
+ * Pass NULL when the member is the cell itself.
  *
  * Returns false only when there is no cell at all.
  */
@@ -14357,10 +14317,6 @@ static inline
  * paths, which dropped the OUTER frame's fence.  One owner per fence: the
  * acquire that first took the word owns its release.
  *
- * It is worst under root-only spacing.  Every word's anchor IS the root there,
- * so an op already holding any anchor holds this one.  That spacing carries
- * several times the stolen locks of the others.
- *
  * Reported rather than detected: a release that must not happen is better NOT
  * ISSUED than issued and audited.  The caller either took the fence or it did
  * not, and it now knows which.
@@ -14391,16 +14347,15 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		struct ft_held_anchor held;
 
 		/*
-		 * The root is its own anchor under every spacing, so this fence
-		 * needs no descent.  But it still goes through the choke point,
-		 * for the dedupe and so the machine check stays total.
+		 * The fence takes the root's own word, so it needs no descent.
+		 * But it still goes through the choke point, for the dedupe and
+		 * so the machine check stays total.
 		 */
 		/*
 		 * @op reaches the acquire through a ctx built here.  The fence
 		 * takes ONE member and needs no descent, so it had been passing
 		 * a literal NULL ctx.  That also meant the dst ROOT metadata
-		 * could never age its op on a refusal.  That word is the most
-		 * contended one under root-only spacing.
+		 * could never age its op on a refusal.
 		 */
 		struct ft_lock_ctx fctx;
 
@@ -15856,13 +15811,12 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
  * ft_flip_txn_record_retire_anchored, and it exists for the same reason.
  *
  * ft_flip_txn_record_anchor_release carries the mark's acquire-time CLEAN
- * snapshot as its expected old.  That makes the record a read-set guard on
- * the anchor.  It is right when the anchor is a word the op does not
- * otherwise touch (a graft's publish parent, acquired late).  It is UNUSABLE
- * for an anchor the op keeps WRITING.  Under a coarse spacing the anchor is
- * an ancestor's state word (under root-only, the trie root's).  The op
- * records its own counts, re-parents and terminals there.  A fixed expected
- * old then matches at NO point in the chain:
+ * snapshot as its expected old.  That makes the record a read-set guard on the
+ * anchor.  It is right when the anchor is a word the op does not otherwise
+ * touch (a graft's publish parent, acquired late).  It is UNUSABLE for an
+ * anchor the op keeps WRITING: the op records its own counts, re-parents and
+ * terminals on that state word.  A fixed expected old then matches at NO point
+ * in the chain:
  *   - recorded first, the op's later edges expect the committed value while
  *     pending has already moved;
  *   - recorded last, the earlier edges have moved pending off the snapshot.
@@ -15881,8 +15835,8 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
  *   - a pending value with LOCK already clear means a node terminal has
  *     settled it (a retire's fused transition, a re-parent's
  *     {live_state -> live_state}).
- * Both return without recording.  So an UNcoarsened mark, whose node terminal
- * IS its release, costs nothing here.
+ * Both return without recording.  So a mark whose node terminal IS its
+ * release costs nothing here.
  *
  * It is ORDER-INDEPENDENT, which is the point of the RYW load:
  *   - recorded before the op's other edges on the word, it drops LOCK and
@@ -15913,12 +15867,12 @@ void ft_flip_txn_record_anchor_release_held(struct ft_flip_txn *t,
 	 * CONTENTION then finds the stale entry.  It reports a SELF-COLLISION,
 	 * fatally, against a lock the peer legitimately holds.  That is a
 	 * detector fault reported as a code fault.  It needs a peer to show up
-	 * at all.  Measured: every spacing aborts under FT_INV_MW with the
-	 * ledger armed, and passes 111/111 with it compiled out.
+	 * at all.  Measured: ft_inv aborted under FT_INV_MW with the ledger
+	 * armed, and passed 111/111 with it compiled out.
 	 *
 	 * Dropping here cannot lose a real release: if the commit aborts, the
-	 * caller's sweep still runs ft_meta_lock_release_if_held over the marks,
-	 * which clears the word regardless of the ledger.
+	 * caller's sweep still releases the marks, which clears the word
+	 * regardless of the ledger.
 	 */
 	ft_hold_trace_drop(lock);
 	if (caa_unlikely(pending & FT_STATE_TOMBSTONE)) {
@@ -15968,9 +15922,7 @@ void ft_flip_txn_record_anchor_release_held(struct ft_flip_txn *t,
  * release is recorded NOW, read-your-writes.  So the release precedes any
  * later guard on the word (the ordering rule at
  * ft_flip_txn_record_release_lock), and later records on the word chain.
- * @meta must be the fresh node's lock word as a peer computes it.  That is
- * its own word, unless the spacing anchors it on an ancestor the re-homer
- * already holds.
+ * @meta must be the fresh node's own lock word.
  */
 #ifdef FT_DEBUG_BORN_COUNT
 /*
@@ -16072,41 +16024,31 @@ void ft_flip_txn_lock_born_spine(struct cds_ft *ft, struct ft_flip_txn *t,
 }
 
 /*
- * A retire terminal whose lock-set member was ANCHORED has TWO halves on TWO
- * words.  The lock sits on an ancestor that SURVIVES the commit.  The retired
- * node's own word was never locked.  Per-node granularity puts both on one
- * word, and the fused {LOCK|s -> TOMBSTONE|s} transition above expresses that
- * in a single record.  Recording that fused form across two words would
- * tombstone a LIVE ancestor.  It would also carry the ancestor's word as the
- * node's expected old.  Those values are unrelated.  (Under the MCAS engine
- * the commit could only ever abort.)  The two halves are recorded at
- * DIFFERENT times, hence two functions.
+ * The RELEASE half of a retire terminal.  Per-node locking puts the lock on the
+ * retired node's own word.  The fused {LOCK|s -> TOMBSTONE|s} transition above
+ * expresses both halves in a single record.  So this is a no-op when the lock
+ * IS @node's word: the fused terminal covers it, unchanged.  It records {LOCK|s
+ * -> s} only when @h->lock is not @node's word.
  *
- * THE RELEASE half is recorded when the op REGISTERS the lock, not at the
- * commit.  The surviving ancestor can also be the publish target's own word.
- * A §4.B guard planted on a word BEFORE its release breaks the ordering
- * rule on ft_flip_txn_record_release_lock.  A DEBUG_RCU build asserts.
- * Recording the release first makes the later guard the harmless no-op that
- * rule describes.  This is a no-op when the lock IS the retired node's word:
- * the fused terminal covers it, unchanged.
+ * THE RELEASE is recorded when the op REGISTERS the lock, not at the commit.  A
+ * §4.B guard planted on a word BEFORE its release breaks the ordering rule on
+ * ft_flip_txn_record_release_lock.  A DEBUG_RCU build asserts.  Recording the
+ * release first makes the later guard the harmless no-op that rule describes.
  *
- * ★ ONE WORD TAKES ONE TERMINAL, AND A RETIRE OUTRANKS A RELEASE.  Coarsening
- * lets a member anchor on a node the SAME op retires.  This member wants the
- * anchor to survive, and that one kills it.  A node's fate belongs to the
- * op's PLAN, not to the order its members were acquired.  Recording both
- * is wrong in either order.  {LOCK|s -> s} and {LOCK|s -> TOMBSTONE|s} carry
- * the same expected old.  So whichever lands second mismatches the first's
- * pending new (the ordering rule on ft_flip_txn_record_release_lock).
- * urcu_txn_sw_record_chain() asserts on that in a DEBUG_RCU build.  So the
- * release YIELDS.
- * If this txn's own pending view of the word already shows TOMBSTONE, the op
- * has retired the anchor and that record is the terminal.  The other order
- * needs nothing here: the later retire chains onto the release's clean
- * pending value.
+ * ★ ONE WORD TAKES ONE TERMINAL, AND A RETIRE OUTRANKS A RELEASE.  A node's
+ * fate belongs to the op's PLAN, not to the order its members were acquired.
+ * Recording both is wrong in either order.  {LOCK|s -> s} and {LOCK|s ->
+ * TOMBSTONE|s} carry the same expected old.  So whichever lands second
+ * mismatches the first's pending new (the ordering rule on
+ * ft_flip_txn_record_release_lock).  urcu_txn_sw_record_chain() asserts on that
+ * in a DEBUG_RCU build.  So the release YIELDS.  If this txn's own pending view
+ * of the word already shows TOMBSTONE, the op has retired the word and that
+ * record is the terminal.  The other order needs nothing here: the later retire
+ * chains onto the release's clean pending value.
  *
  * The read is READ-YOUR-OWN-WRITES, for the reason given on
- * ft_flip_txn_record_tombstone.  The word is in this record's own write set,
- * so the engine's read policy requires that it be read through the txn.  A
+ * ft_flip_txn_record_tombstone.  The word is in this record's own write set, so
+ * the engine's read policy requires that it be read through the txn.  A
  * TOMBSTONE seen here can only be OURS: a peer's would have failed the acquire
  * that gave us @h.
  *
@@ -16369,21 +16311,20 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 		return;
 #endif
 	/*
-	 * A word this txn already covers with a LIVE lock-protocol record
-	 * needs no guard.  The held per-node lock IS the exclusion the guard
+	 * A word this txn already covers with a LIVE lock-protocol record needs
+	 * no guard.  The held per-node lock IS the exclusion the guard
 	 * approximates (the LOCK_FINE rule below, and ft_dlm_acquire_set_at's
-	 * node_held skip state the same).  A peer can neither retire nor
-	 * freeze the holder while the word carries this op's lock, since its
-	 * CAS expects a clean word.  At the dev-only coarse spacings the
-	 * anchor coarsening makes the coincidence ROUTINE: the guarded parent
-	 * anchors on the very word this op holds.  Under the MCAS engine, the
-	 * MW validate would then fuse onto the armed SW release.  That was
-	 * benign at commit (the engine kept the original expected old and
-	 * fail-safed SW->MW).  But it was exactly the mixed-kind shape the
-	 * engine's record police refused (S9.5 class 2).  Ask the DESCRIPTOR,
-	 * never a fresh read.  A record whose NEW value carries the tombstone
-	 * is NOT exempt: publishing into a parent this txn itself retires must
-	 * keep failing loudly through the guard.
+	 * node_held skip state the same).  A peer can neither retire nor freeze
+	 * the holder while the word carries this op's lock, since its CAS
+	 * expects a clean word.  The coincidence arises when the op already
+	 * holds the guarded parent.  Under the MCAS engine, the MW validate
+	 * would then fuse onto the armed SW release.  That was benign at commit
+	 * (the engine kept the original expected old and fail-safed SW->MW).
+	 * But it was exactly the mixed-kind shape the engine's record police
+	 * refused (S9.5 class 2).  Ask the DESCRIPTOR, never a fresh read.  A
+	 * record whose NEW value carries the tombstone is NOT exempt:
+	 * publishing into a parent this txn itself retires must keep failing
+	 * loudly through the guard.
 	 */
 	{
 		struct cds_ft_metadata *pm = ft_flag_to_metadata(ft, parent_nf);
@@ -16529,12 +16470,11 @@ extern long cds_ft_fault_lock_countdown;
  * (which no-ops on NULL), so behaviour is identical.
  *
  *
- * ALREADY HELD: a coarser spacing maps several lock-set members onto ONE word.
- * So an op can arrive here already holding this publish target's lock, taken
- * for a DIFFERENT member of its own set.  Re-acquiring then misses against the
- * op's OWN hold.  That sets @acquire_miss and aborts the commit.  The caller
- * retries into the identical shape: the op waits on itself, forever.  The
- * choke point dedupes against @ctx's held set instead and leaves only the
+ * ALREADY HELD: an op can arrive here already holding this publish target's
+ * lock, taken by an earlier acquire of the same op.  Re-acquiring then misses
+ * against the op's OWN hold.  That sets @acquire_miss and aborts the commit.
+ * The caller retries into the identical shape: the op waits on itself, forever.
+ * The choke point dedupes against @ctx's held set instead and leaves only the
  * guard owed.
  */
 /*
@@ -16779,11 +16719,11 @@ void ft_flip_txn_lock_or_guard_parent_at(const char *fn, int line,
  * The dual lives in the grandparent's body, so §8.2 makes GP its owner.  The
  * op must therefore hold GP, not merely write through it.
  *
- * ☠ Why a §4.B guard on GP is not enough (measured).
+ * ☠ Why a §4.B guard on GP was not enough (measured under a coarse lock
+ * spacing, since removed).
  *
- * The guard validates GP's own state word.  The DLM resolves every lock-set
- * member to its anchor.  So at any spacing but per-node, a peer holds GP
- * through an ancestor, and GP's own word reads clean.  The sequence is then:
+ * The guard validates GP's own state word.  A coarse spacing locked GP on an
+ * ancestor's word, so GP's own word read clean.  The sequence was then:
  *  1. ft_node_recompact copies GP's body under that anchor.  Its reparent
  *     sweep drops the per-slot COPY_SLOT read-set on exactly that strength
  *     ("the node-level node lock already froze every source slot of the
@@ -16795,13 +16735,10 @@ void ft_flip_txn_lock_or_guard_parent_at(const char *fn, int line,
  * records an expected-old that the word can never hold.  The result is an
  * obstruction-free retry that allocates a descriptor per attempt.
  *
- * The acquire has §1's agreement property, and the guard does not.  An op
- * that could retire GP resolves it to the same anchor.  So the two contend
- * for one word at every spacing.  ft_flip_txn_lock_or_guard_parent_at is the
- * choke point that provides it:
- *  - it dedupes against the op's whole held set (not the txn registry alone,
- *    which is exact only at per-node);
- *  - it derives the byte-depth from the descent;
+ * The acquire takes GP's own word.  An op that could retire GP takes the
+ * same word.  So the two contend for one word.
+ * ft_flip_txn_lock_or_guard_parent_at is the choke point that provides it:
+ *  - it dedupes against the op's whole held set (not the txn registry alone);
  *  - it records the release terminal on a hit;
  *  - it keeps its all-or-none abort on a miss.
  *
@@ -17084,12 +17021,11 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 #ifdef FT_DEBUG_DUAL_DROP
 	{
 		/*
-		 * The arm yield.  It belongs here rather than at the
-		 * detector.  It counts every dual whose owner this op now
-		 * contends for, at every spacing.  So a green run cannot be
-		 * read as "the fix works" when it is really "the site never
-		 * ran".  Zero means the workload does not reach §9.3's third
-		 * member.
+		 * The arm yield.  It belongs here rather than at the detector.
+		 * It counts every dual whose owner this op now contends for.
+		 * So a green run cannot be read as "the fix works" when it is
+		 * really "the site never ran".  Zero means the workload does
+		 * not reach §9.3's third member.
 		 */
 		uatomic_inc(&ft_dual_gp_acq_remove);
 	}
@@ -17102,26 +17038,21 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 	 * spacing.  Per-node locking reads no depth.)
 	 */
 	{
-		/*
-		 * Per-node locking anchors every member on itself, so GP
-		 * needs no depth.  (A coarser spacing once had to date it,
-		 * and refused when it could not.)
-		 */
-
 		ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__, ft, txn,
 			ctx, gp_nf, &ex);
 	}
 	FT_DUAL_EXIT_TALLY(ex);
 	/*
-	 * ☠ "I CALLED THE ACQUIRE" IS NOT "THE TXN OWNS THE WORD", and returning
-	 * the former is what @6f2e49f8 did.  ft_flip_txn_lock_or_guard_parent
-	 * has THREE exits.  The REGISTERED exit registers the lock.  The
-	 * SHARED exit means the op already holds it.  The MISS exit sets
-	 * acquire_miss and plants a GUARD, and the commit is due to abort.
-	 * The caller feeds this answer to ft_pub_rec_add's @owner_held.  That
-	 * routes the dual to the DISPATCHING recorder.  On a word the txn does
-	 * not own, its FT_OWNER_ASSERT_OWNED fires: silent in a release build,
-	 * an abort under --enable-rcu-debug.
+	 * ☠ "I CALLED THE ACQUIRE" IS NOT "THE TXN OWNS THE WORD", and
+	 * returning the former is what @6f2e49f8 did.
+	 * ft_flip_txn_lock_or_guard_parent has THREE exits.  The REGISTERED
+	 * exit registers the lock.  The SHARED exit means the op already holds
+	 * it.  The MISS exit sets acquire_miss and plants a GUARD, and the
+	 * commit is due to abort.  The caller feeds this answer to
+	 * ft_pub_rec_add's @owner_held.  That routes the dual to the
+	 * DISPATCHING recorder.  On a word the txn does not own, its
+	 * FT_OWNER_ASSERT_OWNED fires: silent in a release build, an abort
+	 * under --enable-rcu-debug.
 	 *
 	 * So answer true only for the two exits that own GP.  A SHARED exit
 	 * is always in this txn's registry:
@@ -17182,16 +17113,14 @@ void ft_flip_txn_hold_or_lock_parent_at(const char *fn, int line,
 		 * form rather than the fixed-snapshot
 		 * ft_flip_txn_record_release_lock.
 		 *
-		 * The publish parent's anchor can be a word the same op
-		 * retires.  Coarsening puts it on an ancestor.  Root-only
-		 * puts every member on one word.  Then {LOCK|s -> s} and
-		 * {LOCK|s -> TOMBSTONE|s} carry the same expected old.
-		 * Whichever lands second mismatches the first's pending new.
-		 * urcu_txn_sw_record_chain() asserts on that in a DEBUG_RCU
-		 * build.  Under the MCAS engine record_chain poisoned the
-		 * descriptor, permanently: every commit aborted and the retry
-		 * rebuilt the identical shape.  That was a livelock with no
-		 * contention (measured single-threaded at the rekey's retry
+		 * Say the publish parent's word is one the same op retires.
+		 * Then {LOCK|s -> s} and {LOCK|s -> TOMBSTONE|s} carry the same
+		 * expected old.  Whichever lands second mismatches the first's
+		 * pending new.  urcu_txn_sw_record_chain() asserts on that in a
+		 * DEBUG_RCU build.  Under the MCAS engine record_chain poisoned
+		 * the descriptor, permanently: every commit aborted and the
+		 * retry rebuilt the identical shape.  That was a livelock with
+		 * no contention (measured single-threaded at the rekey's retry
 		 * cap).
 		 *
 		 * The RYW form yields:
@@ -17942,27 +17871,23 @@ void ft_flip_txn_guard_installed_child(struct cds_ft *ft, struct ft_flip_txn *t,
 		return;
 	}
 	/*
-	 * ...and when the op's lock covers the word without naming it:
-	 *  - at ROOT-ONLY, a txn holding the root's word excludes every
-	 *    writer of every word (ft_flip_txn_owns' root arm);
-	 *  - under trie-wide exclusion, there is no peer to retire the node
-	 *    at all.
-	 * Per-node keeps the guard.  There, no lock in {C,P,(GP)} reaches
-	 * the installed node.
+	 * ...and under trie-wide exclusion, where there is no peer to
+	 * retire the node at all.  Otherwise keep the guard: no lock in
+	 * {C,P,(GP)} reaches the installed node.
 	 */
 	if (ft_flip_txn_owns(t, meta) || ft_flip_txn_excludes_all(t, ft))
 		return;
 	/*
-	 * ☠ And skip it when this commit already writes that word.  The
-	 * hold test above cannot tell you that.
+	 * ☠ And skip it when this commit already writes that word.  The hold
+	 * test above cannot tell you that.
 	 *
-	 * The hold test is word-keyed, and coverage is not.
-	 * ft_flip_txn_holds asks whether @meta itself is in the registry.
-	 * Above per-node spacing the op holds the word's anchor ancestor
-	 * instead.  So a word can be excluded, and already recorded by this
-	 * same txn, and still read as unheld here.  A guard is then planted
-	 * beside that record.  Under the MCAS engine the guard was always MW
-	 * by design.  The record it lands beside is SW on an armed txn.
+	 * The hold test is word-keyed, and coverage is not.  ft_flip_txn_holds
+	 * asks whether @meta itself is in the registry.  Under a coarse lock
+	 * spacing (since removed) the op held the word's anchor ancestor
+	 * instead.  So a word could be excluded, and already recorded by this
+	 * same txn, and still read as unheld here.  A guard was then planted
+	 * beside that record.  Under the MCAS engine the guard was always MW by
+	 * design.  The record it lands beside is SW on an armed txn.
 	 *
 	 * Under the MCAS engine that put one slot under two kinds:
 	 *  - --enable-rcu-debug aborted at urcu_txn_record_chain's
@@ -17986,15 +17911,13 @@ void ft_flip_txn_guard_installed_child(struct cds_ft *ft, struct ft_flip_txn *t,
 	 * E's named residual γ.
 	 *
 	 * Ask the descriptor, not the registry.  "Does this commit already
-	 * write this slot" is spacing-independent: it needs no anchor
-	 * resolution and no descent.  It is the right question anyway.  A
-	 * record already there carries a real expected-old (a release, a
-	 * retire, a fused count).  Each of those constrains the word at
-	 * least as tightly as a {live -> live} validate.  So the guard is
-	 * redundant, not merely unsafe.  ft_flip_txn_record_nr_child_inc
-	 * states that rule for its own fused edge: "THIS EDGE *IS* THE §4.B
-	 * GUARD -- do not plant one beside it".
-	 * ft_flip_txn_record_release_lock states it for the release.
+	 * write this slot" is the right question anyway.  A record already
+	 * there carries a real expected-old (a release, a retire, a fused
+	 * count).  Each of those constrains the word at least as tightly as a
+	 * {live -> live} validate.  So the guard is redundant, not merely
+	 * unsafe.  ft_flip_txn_record_nr_child_inc states that rule for its own
+	 * fused edge: "THIS EDGE *IS* THE §4.B GUARD -- do not plant one beside
+	 * it".  ft_flip_txn_record_release_lock states it for the release.
 	 *
 	 * Skipping also costs nothing.  The load below is a
 	 * read-your-writes load.  Beside an existing record, the guard's old
@@ -19186,20 +19109,17 @@ freeze_done:
 			 * THE STATE-WORD PROTOCOL'S THIRD STEP, on a word the op
 			 * may already HOLD: ask the registry.
 			 *
-			 * Held: the holder's lock is registered in @txn.  At
-			 * a coarse spacing, this is the anchor that lock
-			 * collapses onto (root-only: the ROOT's own word).
-			 * Its release {LOCK|s -> s} is then already recorded
-			 * SW on this very word.  Under the MCAS engine, an MW
-			 * count chained after it was the SW-then-MW order that
-			 * the engine's kind check trapped.  Measured: ft_unit
-			 * test_rekey_known_nonterminating, an exclusive
-			 * trie's in-place delete at ROOT-ONLY spacing.
-			 * So the count is step 3 of the protocol.  Record it
-			 * through the state-word recorder.  That recorder
-			 * parks it like the release, under the same
-			 * licence.  It chains the count onto that
-			 * release ({LOCK|s -> s-1}).
+			 * Held: the holder's lock is registered in @txn.  Its
+			 * release {LOCK|s -> s} is then already recorded SW on
+			 * this very word.  Under the MCAS engine, an MW count
+			 * chained after it was the SW-then-MW order that the
+			 * engine's kind check trapped.  Measured: ft_unit
+			 * test_rekey_known_nonterminating, an exclusive trie's
+			 * in-place delete at ROOT-ONLY spacing.  So the count
+			 * is step 3 of the protocol.  Record it through the
+			 * state-word recorder.  That recorder parks it like the
+			 * release, under the same licence.  It chains the count
+			 * onto that release ({LOCK|s -> s-1}).
 			 *
 			 * ☠ NOT through @edges[] with an owner.  The
 			 * ordered-cell tag FT_TXN_TAG and FT_STATE_PROXY
@@ -19224,8 +19144,8 @@ freeze_done:
 			 * always-MW census read it as part of the cell
 			 * sibling list (MW by design).  Here it gets its own
 			 * class, NR_CHILD_DEC.
-			 * Above per-node the op holds the holder's anchor.
-			 * ft_sa_anchor_props:
+			 * Under the coarse lock spacings (since removed) the
+			 * op held the holder's anchor.  ft_sa_anchor_props:
 			 *   - exponential: 481,980 of 481,980;
 			 *   - root-only: 2,084,317 of 2,084,321;
 			 *   - 4 undatable.
@@ -19444,13 +19364,10 @@ void ft_record_child_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		 * NO LIVE CHECK.  The chain-compress fuse is this helper's
 		 * only caller.  It moves boundaries only by REMOVING them:
 		 * the boundary node, and a fused compressed child.  It
-		 * retires and holds each of these.  A node whose anchor was
-		 * one of those is excluded by the fuse's own lock.  A plan
-		 * made before the fuse hits the tombstone.  A node anchored
-		 * on this child or below keeps its anchor.  Contrast the
-		 * split: it ADDS a boundary above a child it does not retire,
-		 * and so takes that child's lock
-		 * (ft_insert_dlm_acquire_split).
+		 * retires and holds each of these.  A plan made before the
+		 * fuse hits the tombstone.  Contrast the split: it ADDS a
+		 * boundary above a child it does not retire, and so takes that
+		 * child's lock (ft_insert_dlm_acquire_split).
 		 * doc/design/ft-lockset-inventory.md §8.
 		 */
 		ft_reparent_record_meta(ft, txn, meta, new_parent, slot,
@@ -21313,11 +21230,9 @@ struct ft_glue_deferred_edge {
 	 */
 	bool held_lock;
 	/*
-	 * The word the acquire actually CAS'd for this child -- its ANCHOR
-	 * under a coarse spacing, its own metadata under per-node.  Stored
-	 * rather than re-derived, because the release sweep must lift the word
-	 * this op TOOK, and a re-derivation names the node instead.  Doubles as
-	 * the dedupe key: two deferred entries mapping to one anchor must be
+	 * The word the acquire actually CAS'd for this child: its own
+	 * metadata.  The release sweep must lift the word this op TOOK.
+	 * Doubles as the dedupe key: two deferred entries on one word must be
 	 * acquired ONCE.
 	 */
 	struct cds_ft_metadata *lock_word;
@@ -21378,18 +21293,9 @@ struct ft_glue_free_item {
 	bool fenced;
 	uintptr_t snap;
 	/*
-	 * The word the acquire actually LOCKED, which is @node's ANCHOR, with
-	 * its own clean snapshot.
-	 *
-	 * Under per-node granularity it IS @node's metadata.  The terminal then
-	 * fuses to the single {LOCK|s -> TOMBSTONE|s}.  Coarsening splits the
-	 * two: @node takes the TOMBSTONE while the anchor takes a RELEASE.
-	 *
-	 * Recording the fenced terminal against the NODE alone would name a
-	 * LOCK the node does not carry.  The single-writer engine would store
-	 * the tombstone blind and never release the anchor's lock.  (Under the
-	 * MCAS engine the install mismatched, the commit aborted, and the merge
-	 * reported OK on top of it.)
+	 * The word the acquire actually LOCKED, with its own clean snapshot.
+	 * Per-node locking makes it @node's metadata.  The terminal then fuses
+	 * to the single {LOCK|s -> TOMBSTONE|s}.
 	 *
 	 * @holder_shared: the op ALREADY held that word.  So this entry owes
 	 * no release: the acquire that first took the word recorded one.
@@ -21404,9 +21310,9 @@ struct ft_glue_free_item {
 	 *
 	 * ONE OWNER PER FENCE, by the same argument as ft_held_anchor's
 	 * @txn_owned.  A SURVIVING anchor is clean and re-lockable as soon as
-	 * the release settles.  Under a coarse spacing every op wants that
-	 * same ancestor.  So a later "release it if it is still held" reads
-	 * back a PEER's fresh mark and strips it.
+	 * the release settles.  A peer may then take it.  So a later "release
+	 * it if it is still held" reads back that PEER's fresh mark and strips
+	 * it.
 	 *
 	 * ☞ An anchor that IS the retired node cannot be stolen that way.  The
 	 * acquire refuses a TOMBSTONE, so a LOCK still set on that word can
@@ -21568,16 +21474,17 @@ struct ft_glue {
 	 * same two marks in the same order and refuses again
 	 * ([[feedback_self_refusal_is_not_contention]]).
 	 *
-	 * Coarsening is what makes the two meet: a src child's anchor is the src
-	 * node the merge build already fenced as an overlap.  The link is
+	 * Under a coarse lock spacing (since removed) the two met when a src
+	 * child's anchor was the src node the merge build already fenced as an
+	 * overlap.  The link is
 	 * symmetric and set once on both glues.  It is followed exactly ONE
 	 * level, never as a chain.
 	 *
 	 * ft_glue_fini tears it down from BOTH ends, which is why it is not
-	 * const.  fini frees the very arrays a dedupe scans, and the two
-	 * halves do NOT die together.  The fold aborts its src side on paths
-	 * its dst side survives.  A surviving @peer would then scan a freed
-	 * list against a count fini leaves standing.
+	 * const.  fini frees the very arrays a dedupe scans, and the two halves
+	 * do NOT die together.  The fold aborts its src side on paths its dst
+	 * side survives.  A surviving @peer would then scan a freed list
+	 * against a count fini leaves standing.
 	 */
 	struct ft_glue *peer;
 	struct cds_ft_inode_flag **publish_slot;
@@ -21694,8 +21601,7 @@ struct ft_glue {
 	 * whenever its parent P is compressed.
 	 *
 	 * @publish_gp_shared says the acquire deduped onto a word the op
-	 * already held.  Coarsening routinely collapses GP onto the same word
-	 * as @publish_parent.  The fence is in force, but the FIRST acquire
+	 * already held.  The fence is in force, but the FIRST acquire
 	 * owns both the release and the registry entry.  So this commit
 	 * records neither.
 	 */
@@ -21787,22 +21693,20 @@ struct ft_glue {
 	 * flips atomically with the forward publish.  NULL = not pre-acquired
 	 * (non-lock_fine, or a NOSPLIT / root-splice publish).
 	 *
-	 * @split_cn_holder is the word the acquire LOCKED, which is @cn's
-	 * ANCHOR.  @split_cn_node is @cn's OWN word, the one the retire
-	 * tombstones.  Under per-node granularity they are the same word and
-	 * the terminal is the single fused {LOCK|s -> TOMBSTONE|s}.
-	 * Coarsening splits them: the anchor takes a RELEASE while the
-	 * tombstone lands on @cn.  Retiring the anchor instead would tombstone
-	 * a LIVE ancestor, the very node this graft publishes into.
+	 * @split_cn_holder is the word the acquire LOCKED.  @split_cn_node is
+	 * @cn's OWN word, the one the retire tombstones.  Per-node locking
+	 * makes them the same word, and the terminal is the single fused
+	 * {LOCK|s -> TOMBSTONE|s}.
 	 */
 	struct cds_ft_metadata *split_cn_holder;
 	/*
-	 * @split_cn_holder deduped onto a word the op ALREADY held (its caller's
-	 * out-of-registry marks, chained in as @outer).  The fence is in force,
-	 * but this member owes NO release and NO anchor terminal.  The acquire
-	 * that first took the word recorded both.  Settling it twice drops a
-	 * word the op still writes under.  @cn's OWN retire is unaffected: the
-	 * tombstone lands on @split_cn_node, never on the shared anchor.
+	 * @split_cn_holder deduped onto a word the op ALREADY held (its
+	 * caller's out-of-registry marks, chained in as @outer).  The fence is
+	 * in force, but this member owes NO release and NO anchor terminal.
+	 * The acquire that first took the word recorded both.  Settling it
+	 * twice drops a word the op still writes under.  @cn's OWN retire is
+	 * unaffected: the tombstone lands on @split_cn_node, never on the
+	 * shared anchor.
 	 */
 	bool split_cn_shared;
 	struct cds_ft_metadata *split_cn_node;
@@ -21974,8 +21878,7 @@ struct ft_glue {
 	 *
 	 * @split_cn is the node handed to ft_glue_defer_free.  It is neither
 	 * of these two:
-	 *   - @split_cn_holder, which is @cn's ANCHOR and is a DIFFERENT node
-	 *     under a coarser lock spacing;
+	 *   - @split_cn_holder, the word the acquire locked;
 	 *   - @split_cn_node, which the lock_fine fence leaves NULL on a
 	 *     txn-less build.
 	 * It is recorded unconditionally, so the predicate is a property of
@@ -22303,8 +22206,8 @@ static unsigned long ft_glue_own[3];
  *
  * Without this counter the arm build cannot speak at all.  Its zero
  * consultations may mean "never asked" or "asked, and the scrub did its job".
- * The control build cannot answer for the one spacing that matters either: a
- * scrub-OFF run at root-only ABORTS before the freeze-heavy tests.
+ * The control build could not answer either: a scrub-OFF run at root-only (a
+ * lock spacing since removed) aborted before the freeze-heavy tests.
  */
 static unsigned long ft_glue_saved[3];
 static const char * const ft_glue_reach_name[3] = {
@@ -23310,43 +23213,29 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 			 * ☞ A HOLD CANCELS THE GUARD.  The {live -> live}
 			 * validate was the MCAS engine's arbitration.  Under
 			 * lock-before-write, the op's lock on @meta IS the
-			 * exclusion.  Here the lock is held through its
-			 * ANCHOR (a member or covered entry in @txn's
-			 * registry).  The node's own word is taken only
-			 * where the node is itself an anchor.
+			 * exclusion.  Here the lock is @meta's own word (a
+			 * member or covered entry in @txn's registry).
 			 *
-			 * Planted anyway, the guard expects @meta's word
-			 * clean at commit.  A LATER take of that word by
-			 * the same op then makes the op's own commit fail
-			 * every attempt.  That take is in
-			 * ft_glue_acquire_reparent_marks, where @meta
-			 * anchors a deeper member.
+			 * Planted anyway, the guard expects @meta's word clean
+			 * at commit.  A LATER take of that word by the same op
+			 * then makes the op's own commit fail every attempt.
+			 * That take is in ft_glue_acquire_reparent_marks.
 			 *
-			 * MEASURED under the MCAS engine (exponential
-			 * spacing, single-threaded):
-			 * {a, abbbbaabaa, babbbaaaba, abba, aabbb, abbabab}
-			 * + rekey_merge(dst "baabaaba", src "ab") never
-			 * returned.  The one MW record, this guard
+			 * MEASURED under the MCAS engine (exponential spacing,
+			 * single-threaded): {a, abbbbaabaa, babbbaaaba, abba,
+			 * aabbb, abbabab} + rekey_merge(dst "baabaaba", src
+			 * "ab") never returned.  The one MW record, this guard
 			 * {0x8 -> 0x8}, lost to its own 0x80008.  The retry
 			 * loop allocated until killed.
 			 */
 			&& !ft_flip_txn_holds(txn, meta)
 #endif
 			/*
-			 * ...and a word the op's lock covers without
-			 * naming it:
-			 *  - at ROOT-ONLY every word anchors on the root's.
-			 *    So a txn holding that word excludes every
-			 *    writer of this child's (ft_flip_txn_owns' root
-			 *    arm);
-			 *  - under trie-wide exclusion there is no peer at
-			 *    all.
-			 * The per-node validate stays.  It is the defence
-			 * against a child retired while still linked (the
-			 * forward-edge twin at
-			 * ft_flip_txn_guard_installed_child).  EXPONENTIAL
-			 * stays exact: its anchor comes from a dating a
-			 * record helper does not have.
+			 * ...and under trie-wide exclusion, where there is
+			 * no peer at all.  Otherwise the validate stays.  It
+			 * is the defence against a child retired while still
+			 * linked (the forward-edge twin at
+			 * ft_flip_txn_guard_installed_child).
 			 */
 			&& !ft_flip_txn_owns(txn, meta)
 			&& !ft_flip_txn_excludes_all(txn, ft)
@@ -23360,9 +23249,8 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 * that could freeze or retire the child must rewrite its slot in the
 	 * node being copied, and this op holds that node's lock.  The live
 	 * check would observe what that lock already excludes.  See
-	 * doc/design/ft-lockset-inventory.md §8: about 1M checks per ft_inv
-	 * leg dropped, 0 exclusion violations, dead members or dead-owner
-	 * writes.
+	 * doc/design/ft-lockset-inventory.md §8: about 1M checks per ft_inv leg
+	 * dropped, 0 exclusion violations, dead members or dead-owner writes.
 	 */
 	/*
 	 * THE OFFSET IS THE THIRD WORD OF THE SAME CHILD, and it follows the
@@ -23723,17 +23611,8 @@ void ft_glue_defer_free_fenced(struct ft_glue *g,
 /*
  * Release every node lock this glue's overlap-spine plan-lock still holds AND
  * still owns.  Call at the op's terminal on BOTH the committing and the aborting
- * path: ft_meta_lock_release_if_held no-ops on an entry whose fenced retire the
- * commit already turned TOMBSTONE, and releases one left {LOCK|s} by an abort --
- * so no per-outcome bookkeeping is needed, which is the same reason the detach's
- * orphan chain sweeps unconditionally.
- *
- * ★ THAT ARGUMENT IS THE RETIRED NODE'S OWN WORD SPEAKING, and it holds only
- * while the mark sits on it: a TOMBSTONE is un-lockable, so a LOCK still set
- * there is ours.  A COARSENED mark sits on an ancestor that SURVIVES, whose
- * terminal leaves it clean, LIVE and immediately re-lockable -- asking that word
- * "are you still locked?" gets YES from a PEER and strips its mark.  Such a mark
- * is handed to the txn at the freeze (@holder_txn_owned) and skipped here.
+ * path, with the commit's outcome (@committed, below).  An entry handed to the
+ * txn at the freeze (@holder_txn_owned) is skipped here.
  *
  * The nodes are still addressable at both call points: on success they are
  * call_rcu-deferred (the writer's own read-side section holds the grace period
@@ -23743,8 +23622,8 @@ void ft_glue_defer_free_fenced(struct ft_glue *g,
 /*
  * Does this glue's overlap-spine plan-lock ALREADY hold @meta's node lock?
  *
- * The dup-chain splice acquire needs this.  A collided key's chain hangs off
- * a dst overlap node.  That is exactly the node ft_merge_build fences before
+ * The dup-chain splice acquire needs this.  A collided key's chain hangs off a
+ * dst overlap node.  That is exactly the node ft_merge_build fences before
  * copying it.  Re-marking a word the SAME op already fenced returns -EAGAIN
  * forever.  The caller's re-descend then rebuilds into the identical state.
  * That is a self-deadlock across two individually-correct lock sets.
@@ -23764,8 +23643,7 @@ bool ft_glue_fence_holds(const struct ft_glue *g,
 			continue;
 		/*
 		 * The caller asks about the word it would ACQUIRE, so compare
-		 * the word this entry HOLDS.  Comparing the node instead makes
-		 * a coarsened entry answer for a word it never took.
+		 * the word this entry HOLDS.
 		 */
 		if (g->free_list[i].holder == meta)
 			return true;
@@ -23778,15 +23656,13 @@ bool ft_glue_fence_holds(const struct ft_glue *g,
  *
  * The splice-holder acquire needs this IDENTITY answer.  The holder it
  * derived (a chain head's prev) is very often a node this op already fenced.
- * The fence's LOCK sits on the node or on a coarsened ancestor.  In both
- * cases the fence is the exclusion the acquire wants.  Taking a second lock
- * against it self-refuses forever.
+ * The fence's LOCK sits on the node's own word.  The fence is the exclusion
+ * the acquire wants.  Taking a second lock against it self-refuses forever.
  *
- * Matching by the ANCHOR (ft_glue_fence_holds) is not enough.  The anchor is
- * a derived answer, and a site that dates the node differently derives a
- * different word.  This is the measured splice storm.  A merge-relative
- * depth landed the anchor on the node itself, while the fence coarsened to
- * the ancestor.  The result: one op, two exclusion words, endless refusal.
+ * Under a coarse lock spacing (since removed), matching by the anchor
+ * (ft_glue_fence_holds) was not enough.  A site that dated the node
+ * differently derived a different word.  That was the measured splice storm:
+ * one op, two exclusion words, endless refusal.
  */
 static
 bool ft_glue_fence_holds_node(const struct ft_glue *g,
@@ -23826,9 +23702,8 @@ void ft_glue_clear_fenced(struct ft_glue *g, bool committed)
 		if (!g->free_list[i].fenced)
 			continue;
 		/*
-		 * Release the word the acquire TOOK.  Coarsening makes that
-		 * an ancestor rather than the node itself.  Two kinds of
-		 * entry release nothing:
+		 * Release the word the acquire TOOK.  Two kinds of entry
+		 * release nothing:
 		 *  - a shared entry took no word.  The entry that first held
 		 *    the word owns that release;
 		 *  - a txn-owned entry was handed away.
@@ -23995,8 +23870,8 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 	 * onto a word the op already held.  A deduped member's lock_snap is
 	 * 0 by construction (ft_dlm_acquire_set: "a deduped member has no
 	 * acquire of its own to sample it").  So answering with it hands
-	 * every later dedupe a clean value of ZERO.  An uncoarsened member
-	 * takes that as its node_snap.  The revalidation under the lock then
+	 * every later dedupe a clean value of ZERO.  A deduped member takes
+	 * that as its node_snap.  The revalidation under the lock then
 	 * reads nr_child 0.
 	 *
 	 * MEASURED as a single-threaded exponential rekey livelock.  The
@@ -24004,12 +23879,11 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 	 * SAME glue (snap 0 vs 0x8).  ft_chain_compress_fused's plan
 	 * re-check refused on every attempt.
 	 *
-	 * @extra and the freelist-holder arm below already skip a shared
-	 * entry for exactly this reason.  The named fences now do too.  The
-	 * acquire that first took the word owns its value, so keep looking
-	 * for it.  Answer HELD-BUT-UNRATIFIED only when no owning arm names
-	 * the word.  That is the caller-held reading: dedupe mandatory, no
-	 * value.
+	 * @extra and the freelist-holder arm below already skip a shared entry
+	 * for exactly this reason.  The named fences now do too.  The acquire
+	 * that first took the word owns its value, so keep looking for it.
+	 * Answer HELD-BUT-UNRATIFIED only when no owning arm names the word.
+	 * That is the caller-held reading: dedupe mandatory, no value.
 	 */
 	bool shared_hit = false;
 	int i;
@@ -24138,11 +24012,10 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 			return true;
 		}
 		/*
-		 * ★ And the word the acquire actually LOCKED, which
-		 * coarsening makes an ANCESTOR of @node.  Asking only about
-		 * @node answers "not held" for the very word this op holds.
-		 * At per-node the two ARE one word and this arm never fires.
-		 * A @holder_shared entry carries no snapshot of its own,
+		 * ★ And the word the acquire actually LOCKED (@holder).
+		 * Per-node locking makes it @node's own word, so the arm
+		 * above answers first and this arm never fires.  A
+		 * @holder_shared entry carries no snapshot of its own,
 		 * exactly as @extra's shared entries.  The acquire that
 		 * first took the word owns its value.
 		 */
@@ -24150,11 +24023,10 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 				!g->free_list[i].holder_shared &&
 				!g->free_list[i].consumed) {
 			/*
-			 * Past our terminal this entry answers only for a
-			 * DEAD word.  A released word came back LIVE and
-			 * re-lockable, and a peer may already hold it
-			 * (finding B).  A TOMBSTONE is dedupe-on-dead
-			 * whoever set it.
+			 * Past our terminal this entry answers only for a DEAD
+			 * word.  A released word came back LIVE and
+			 * re-lockable, and a peer may already hold it (finding
+			 * B).  A TOMBSTONE is dedupe-on-dead whoever set it.
 			 */
 			if (caa_unlikely(g->freeze_terminal_done) &&
 					!(ft_meta_state_load(meta) &
@@ -24228,9 +24100,7 @@ bool ft_glue_op_holds(const struct ft_glue *g,
  * A LATER step of the same op asks this when it is about to edit @cn.  The
  * answer decides whether that edit is an ordinary publish, or a write into a
  * node the same commit destroys.  The test is identity, not lock state:
- * @split_cn is the node the build handed to ft_glue_defer_free.  So the
- * question is answered the same way at every lock spacing.  The held-set
- * sources are not: an anchor is a different node once the spacing coarsens.
+ * @split_cn is the node the build handed to ft_glue_defer_free.
  *
  * ☠ THE CHAIN, not the frame.  MEASURED: the detach runs on a NESTED frame
  * whose own @glue is NULL.  The glue that split @cn is the CALLER's, one
@@ -24414,10 +24284,8 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 			 * frames.  That is where ft_rekey_marks_to_txn put
 			 * cow_stop's fence.
 			 *
-			 * It asks about the CHILD'S OWN word, never an
-			 * anchor.  An ancestor's lock does not make the
-			 * child's park safe, and coarsening is exactly what
-			 * splits the two.
+			 * It asks about the CHILD'S OWN word.  An ancestor's
+			 * lock does not make the child's park safe.
 			 */
 			ft_glue_lock_ctx(g, &gctx);
 			g->deferred[i].held_lock = ft_lock_ctx_holds(&gctx, cm,
@@ -24444,13 +24312,10 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 			continue;
 		}
 		/*
-		 * Two deferred entries can resolve to ONE word:
-		 *  - a skip flag and the plain flag of the same compressed
-		 *    node;
-		 *  - under coarsening, two distinct children sharing an
-		 *    anchor.
-		 * The dedup in ft_glue_defer_edge_origin keys on the FLAG,
-		 * so it does not catch either.  A second mark on our own
+		 * Two deferred entries can resolve to ONE word: a skip flag
+		 * and the plain flag of the same compressed node.  The dedup
+		 * in ft_glue_defer_edge_origin keys on the FLAG, so it does
+		 * not catch that.  A second mark on our own
 		 * word is the same self-deadlock as above.
 		 */
 		for (j = 0; j < i; j++)
@@ -24943,7 +24808,7 @@ void ft_glue_tombstone_free_list(struct ft_glue *g)
 				g->free_list[i].holder_txn_owned = true;
 			}
 			/*
-			 * @meta takes the TOMBSTONE, its anchor the RELEASE.  The
+			 * @meta takes the fused retire terminal.  The
 			 * @h.lock == @meta arm consults no ctx, so the
 			 * registration above cannot have moved which arm this
 			 * takes.
@@ -24999,20 +24864,21 @@ void ft_glue_tombstone_free_list(struct ft_glue *g)
 			 * glue whose committer has not run, it publishes a lie
 			 * that no abort can retract.  ft_dlm_lock hard-refuses
 			 * a tombstoned word, so the marked node becomes
-			 * unlockable FOREVER.  That is a livelock at any
-			 * spacing that anchors a lock-set member on it.  It was
-			 * measured exactly that way once (ft-rekey.h's fold,
-			 * 16.6M marks vs 8.3M self-refusals).  The cure was to
-			 * FENCE the retires and fuse them.  So the one caller
-			 * that sets @record_only no longer reaches here.
+			 * unlockable FOREVER.  Under a coarse lock spacing
+			 * (since removed), which anchored lock-set members on
+			 * it, that was a livelock.  It was measured that way
+			 * once (ft-rekey.h's fold, 16.6M marks vs 8.3M
+			 * self-refusals).  The cure was to FENCE the retires
+			 * and fuse them.  So the one caller that sets
+			 * @record_only no longer reaches here.
 			 *
 			 * @record_only is that caller's own flag.  It means "my
 			 * txn is the CALLER's and its single commit is still
 			 * ahead".  It is set at exactly one site, so this says
 			 * what it means and cannot fire for anyone else.  Keep
-			 * it: the defect is invisible at per-node (nothing
-			 * re-locks a retired node there) and the suite only
-			 * fails above it.
+			 * it: per-node locking hides the defect (nothing
+			 * re-locks a retired node), so only this assert would
+			 * catch it.
 			 */
 			urcu_assert_debug(!g->record_only);
 			ft_meta_tombstone_set_flip(meta);
@@ -25578,13 +25444,10 @@ publish_done:
 	 */
 	if (g->split_cn_holder) {
 		/*
-		 * The two words the acquire distinguished: @cn takes the
-		 * TOMBSTONE, its anchor the RELEASE.
-		 * ft_flip_txn_record_retire_anchored fuses them into the single
-		 * {LOCK|s -> TOMBSTONE|s} whenever the anchor IS @cn (always,
-		 * under per-node).  ft_flip_txn_record_anchor_release is then a
-		 * no-op.  So the default granularity records byte-identically
-		 * to before.
+		 * Per-node locking makes the lock @cn's own word.
+		 * ft_flip_txn_record_retire_anchored records the single fused
+		 * {LOCK|s -> TOMBSTONE|s}.  ft_flip_txn_record_anchor_release
+		 * is then a no-op.
 		 */
 		struct ft_held_anchor sh = {
 			.lock = g->split_cn_holder,
@@ -25619,12 +25482,8 @@ publish_done:
 		/*
 		 * The RELEASE half belongs to that same first acquire: a deduped
 		 * member records none (ft_flip_txn_record_anchor_release asserts
-		 * it).  It stays BELOW the retire, which is where it has always
-		 * been:
-		 *   - at per-node granularity it is a no-op, because the
-		 *     retire already settled @cn's own word;
-		 *   - under coarsening it lands on the ANCHOR, a different
-		 *     word entirely.
+		 * it).  It stays BELOW the retire.  It is a no-op there,
+		 * because the retire already settled @cn's own word.
 		 */
 		if (!g->split_cn_shared)
 			ft_flip_txn_record_anchor_release(g->txn, &sh,
@@ -25636,10 +25495,10 @@ publish_done:
 		 * CAS-clears it back to LIVE through
 		 * ft_flip_txn_lock_release_all.
 		 *
-		 * NULL the holder so the caller's post-abort ft_glue_abort
-		 * does NOT clear it a SECOND time.  A double clear asserts
-		 * (clean word) in a debug build.  A commit-abort also implies
-		 * live peers, and under them the double clear STEALS a peer's
+		 * NULL the holder so the caller's post-abort ft_glue_abort does
+		 * NOT clear it a SECOND time.  A double clear asserts (clean
+		 * word) in a debug build.  A commit-abort also implies live
+		 * peers, and under them the double clear STEALS a peer's
 		 * re-mark of @cn (fence theft -> double-free / torn publish).
 		 *
 		 * ft_glue_tombstone_free_list already ran (apply_deferred,
@@ -26151,18 +26010,15 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 		assert(hf);
 		hm = ft_flag_to_metadata(ft, hf);
 		/*
-		 * The holder was reached by walking a chain head's prev.  So
-		 * the descent's window dates it (§5.2: a head's holder IS the
-		 * descent's parent).  A holder the descent never passed cannot
-		 * be anchored here.  Bail to the caller's re-descend, as a
-		 * contended holder does.
+		 * The holder was reached by walking a chain head's prev
+		 * (§5.2: a head's holder IS the descent's parent).
 		 */
 		ft_glue_lock_ctx(g, &sctx);
 		/*
 		 * IDENTITY FIRST.  A holder this op already fenced is covered
-		 * by that fence wherever its LOCK sits (node or coarsened
-		 * ancestor).  Reuse it: take no second lock, record no holder.
-		 * Matching by the DERIVED anchor alone let a mis-dated
+		 * by that fence.  Reuse it: take no second lock, record no
+		 * holder.  Under a coarse lock spacing (since removed),
+		 * matching by the DERIVED anchor alone let a mis-dated
 		 * holder_depth split one node across two exclusion words:
 		 * - the derivation put the anchor on the node itself;
 		 * - the fence held the ancestor;
@@ -26696,20 +26552,16 @@ void ft_glue_free_old(struct cds_ft *ft, struct ft_glue *g)
  * COMPLETENESS IS A MACHINE CHECK, NOT AN AUDIT
  * (doc/design/ft-dlm-lock-coarseness.md §9).
  *
- * Anchoring is all-or-nothing.  As soon as ONE site locks a node directly
- * while the rest resolve to its anchor, a coarser spacing excludes nothing.
- * A mostly single-writer suite still reports green.  That is a false green
- * on the one invariant the design rests on.  Worse, the two collide inside a
- * SINGLE op:
- * - the raw site takes a word the op already holds as some other member's
- *   anchor;
+ * The dedupe is only sound when EVERY acquire goes through it.  One raw site
+ * collides with the choke points inside a SINGLE op:
+ * - the raw site takes a word the op already holds;
  * - it reads its own hold as contention;
  * - it retries into the identical shape.
  *
  * "Did we convert them all" is therefore answered by the BUILD.  Past this
  * point the raw primitives do not exist under the validate build.  A new
  * acquire must come through ft_acquire_member or ft_dlm_acquire_set, where
- * the mapping and the dedupe live.  Both choke points are defined ABOVE, so
+ * the dedupe lives.  Both choke points are defined ABOVE, so
  * they keep their access.
  */
 #ifdef FEATURE_FT_ANCHOR_VALIDATE

@@ -212,15 +212,13 @@ struct ft_insert_commit {
 	 * pre-publish bail releases the holder explicitly.
 	 *
 	 * @parent_lock_shared marks a THIRD state, which a NULL holder would
-	 * otherwise hide.  P was a lock-set member, but coarsening mapped it
-	 * onto the SAME anchor as CN.  The op holds P's lock already, and
-	 * the release was recorded once, with CN's.  publish_or_park must
-	 * then only guard:
+	 * otherwise hide: P's acquire deduped onto a word the op already held.
+	 * publish_or_park must then only guard:
 	 *   - an acquire would fail against the op's OWN hold and self-abort;
 	 *   - a second release would double-record the one word.
 	 *
-	 * Never set at per-node granularity, where two distinct nodes cannot
-	 * share a word.
+	 * Per-node locking gives two distinct nodes two words.  So the split
+	 * acquire, with an empty held set, never sets it.
 	 */
 	struct cds_ft_metadata *parent_locked_holder;
 	uintptr_t parent_locked_snap;
@@ -658,14 +656,13 @@ spliced:;
 	 */
 	if (ic->free_old_cn)
 		/*
-		 * FENCED retire (F2 split extension).  The expected old is
-		 * the builder's entry-mark snapshot.  The commit therefore
-		 * ratifies exactly the cn state the split plan was derived
-		 * from.  The fence itself was registered with @txn at arm
-		 * time.  Every non-commit outcome clears it.  On commit,
-		 * this transition consumes it.  One record while the lock
-		 * sits on the cn itself, two once coarsening moved it to a
-		 * surviving ancestor.
+		 * FENCED retire (F2 split extension).  The expected old is the
+		 * builder's entry-mark snapshot.  The commit therefore ratifies
+		 * exactly the cn state the split plan was derived from.  The
+		 * fence itself was registered with @txn at arm time.  Every
+		 * non-commit outcome clears it.  On commit, this transition
+		 * consumes it.  The lock sits on the cn itself, so this is one
+		 * record.
 		 */
 		/*
 		 * NULL ledger: the commit runs past the split's lock context.
@@ -1022,20 +1019,19 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	 * shapes) routes to the incremental lock_or_guard.  That route
 	 * behaves exactly as non-DLM does.
 	 *
-	 * Coarsening adds the SHARED case.  P's lock rode CN's anchor, so
-	 * the op holds it.  Its release is already recorded (with CN's, at
-	 * registration).  Only the §4.B guard is left to plant:
+	 * The SHARED case: P's acquire deduped onto a word the op already held.
+	 * Its release is already recorded.  Only the §4.B guard is left to
+	 * plant:
 	 *   - a re-acquire would miss on the op's own hold, exactly as a
 	 *     re-mark would;
 	 *   - a second release would double-record the one word.
 	 */
 	if (ic->parent_lock_shared) {
 		/*
-		 * P's word deduped onto CN's anchor, so the acquire filed
-		 * nothing for P.  That acquire ran before @txn existed, so
-		 * it could not cover P either.  Say so here: the op DOES
-		 * hold the word that excludes P's writers (ft_flip_txn's
-		 * @covered).
+		 * P's word deduped onto a held word, so the acquire filed
+		 * nothing for P.  That acquire ran before @txn existed, so it
+		 * could not cover P either.  Say so here: the op DOES hold the
+		 * word that excludes P's writers (ft_flip_txn's @covered).
 		 */
 		ft_flip_txn_cover_member(ic->txn,
 			ft_flag_to_metadata(ft, parent_nf));
@@ -1051,7 +1047,7 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	 * arm below: the arm must follow the op's last register.  The field
 	 * is cleared, so no bail releases the child twice.
 	 */
-	/* Held since the lock set, whether or not its word was its own. */
+	/* Held since the lock set. */
 	ft_flip_txn_cover_member(ic->txn, ic->child_locked_member);
 	if (ic->child_locked_holder) {
 		ft_flip_txn_lock_register(ic->txn,
@@ -1156,16 +1152,12 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
  * aborts the acquire, and the caller re-plans.
  *
  * On OK:
- *   - @*held names the word the acquire actually CAS'd for CN.  That is
- *     CN's own metadata under per-node granularity, and its ANCHOR's under
- *     a coarser one.  @*held also carries the clean snapshots the caller's
+ *   - @*held names the word the acquire actually CAS'd for CN: CN's own
+ *     metadata.  @*held also carries the clean snapshots the caller's
  *     release and retire terminals need (struct ft_held_anchor).
  *   - ic->parent_locked_holder/_snap carry P's held release.
  *     ft_insert_publish_or_park then records it
  *     (ft_flip_txn_hold_or_lock_parent) instead of re-marking.
- *
- * Under coarsening CN's own word was never locked.  The caller must
- * therefore name @held->lock, never @cn_meta, on every bail and registration.
  *
  * P == NULL (CN at the root): the lock-set is {CN} only, with no guard.
  * publish_or_park's NULL @parent_nf then no-ops as today.
@@ -1195,11 +1187,8 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 
 	set[0] = (struct ft_dlm_member){ .nf = cn_flag, .node = cn_meta,
 		/*
-		 * The guard is a read-set validation of CN's OWN back-edge:
-		 * the plan resolved P through it.  It therefore names
-		 * @cn_meta even where the lock goes to an ancestor.
-		 * Anchoring moves the exclusion, not the edge being
-		 * validated.
+		 * The guard is a read-set validation of CN's OWN back-edge: the
+		 * plan resolved P through it.
 		 */
 		.guard_child = pf_p ? cn_meta : NULL, .guard_pf = pf_p };
 	set[1] = (struct ft_dlm_member){ .nf = pf_p,
@@ -1222,15 +1211,11 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 
 	/*
 	 * ACQUIRE {CN, P} + the read-set guard CN.parent==P in ONE MCAS.
-	 * The set primitive does two more things:
-	 *   - it samples and guards CN's OWN word where coarsening left it
-	 *     unlocked.  The split still RETIRES CN against that word;
-	 *   - it dedupes the two members where one anchor covers both.
 	 *
-	 * The acquire is bound to the op's PERSISTENT handle when there is
-	 * one.  It then ages and takes its lane turn (struct
-	 * ft_lock_ctx.op).  @ic->txn is not live at this point (the commit
-	 * is armed later), so the op carries only this txn's records here.
+	 * The acquire is bound to the op's PERSISTENT handle when there is one.
+	 * It then ages and takes its lane turn (struct ft_lock_ctx.op).
+	 * @ic->txn is not live at this point (the commit is armed later), so
+	 * the op carries only this txn's records here.
 	 */
 	ft_lock_ctx_init(&lctx, NULL, ic ? ic->op : NULL);
 	dret = ft_dlm_acquire_set(ft, &lctx, set, 3);
@@ -1253,10 +1238,10 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 
 	*held = set[0].held;
 	/*
-	 * P's held release, threaded to ft_insert_publish_or_park.  A P that
-	 * shares CN's anchor was acquired WITH it, and its release is
-	 * already recorded.  The publish is therefore told that P is held
-	 * and accounted for, not absent.
+	 * P's held release, threaded to ft_insert_publish_or_park.  A P whose
+	 * acquire deduped onto a held word has its release already recorded.
+	 * The publish is therefore told that P is held and accounted for, not
+	 * absent.
 	 */
 	ic->parent_lock_shared = pf_p && set[1].held.shared;
 	ic->parent_locked_holder = (pf_p && !set[1].held.shared) ?
@@ -1274,12 +1259,10 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
  * on a PRE-PUBLISH bail.  At that point CN's parent P is held but not yet
  * registered into ic->txn: publish_or_park registers it.
  *
- * The caller clears the CN fence itself, by ft_meta_lock_release(held.lock)
- * or the ic->txn drain, exactly as the incremental scheme did.  This
- * function only lifts the EXTRA word the DLM hoist acquired for P.  Where
- * coarsening mapped P onto CN's anchor there is no extra word: the caller's
- * own release lifts the one they share.  The shared marker is then simply
- * dropped.
+ * The caller clears the CN fence itself, by ft_meta_lock_release(held.lock) or
+ * the ic->txn drain, exactly as the incremental scheme did.  This function only
+ * lifts the EXTRA word the DLM hoist acquired for P.  It also drops the shared
+ * marker.
  */
 static inline
 void ft_insert_dlm_release_parent(struct ft_insert_commit *ic)
@@ -2718,10 +2701,9 @@ int ft_attach_node(struct cds_ft *ft,
 			 * down.  Measured there with all three witnesses: held
 			 * 0 of 4,040,923 at the reserve.  Take it FIRST.
 			 *
-			 *  - FINE strategy: the node's own DLM lock (per-node
-			 *    spacing) or its ANCHOR (exponential / root-only).
-			 *    It is REGISTERED in ic->txn with its
-			 *    {LOCK|s -> s} release.  So the commit that
+			 *  - FINE strategy: the node's own DLM lock.  It is
+			 *    REGISTERED in ic->txn with its {LOCK|s -> s}
+			 *    release.  So the commit that
 			 *    publishes the edge is the one that drops the lock.
 			 *    A MISS (a peer holds it) bails -EAGAIN right here,
 			 *    BEFORE anything is written.  The commit would only
@@ -2734,38 +2716,29 @@ int ft_attach_node(struct cds_ft *ft,
 			 *
 			 * ☞ THE RELOCATION ARM IS WHY @rctx EXISTS.  The
 			 * reserve cannot always stay in place (-ERANGE non-tail
-			 * byte, -ENOSPC).  Then ft_node_recompact acquires
-			 * {C, P, GP} with C = this very node.  Through @rctx
-			 * that dedupes SHARED.  The fused arm of
-			 * ft_flip_txn_record_retire_anchored then does one of
-			 * two things:
-			 *  - at per-node spacing, it chains C's tombstone onto
-			 *    the release recorded here:
-			 *    {LOCK|s -> s} + {s -> TOMBSTONE|s} = one
-			 *    {LOCK|s -> TOMBSTONE|s} record;
-			 *  - at a coarser spacing, it tombstones C's own word
-			 *    beside the anchor's release.
-			 * So the hoisted lock is either the in-place store's
-			 * protection or the retire's fence.  It is never a
-			 * second acquire on a word this op holds.
+			 * byte, -ENOSPC).  Then ft_node_recompact acquires {C,
+			 * P, GP} with C = this very node.  Through @rctx that
+			 * dedupes SHARED.  The fused arm of
+			 * ft_flip_txn_record_retire_anchored then chains C's
+			 * tombstone onto the release recorded here: {LOCK|s ->
+			 * s} + {s -> TOMBSTONE|s} = one {LOCK|s -> TOMBSTONE|s}
+			 * record.  So the hoisted lock is either the in-place
+			 * store's protection or the retire's fence.  It is
+			 * never a second acquire on a word this op holds.
 			 *
 			 * ☞ ONE ACQUIRE, NOT TWO.  The later lock_or_guard that
 			 * this acquire replaces is GONE for the fine strategy.
-			 * When it was kept, its SHARED exit at a coarse spacing
-			 * planted an MW {s -> s} guard on C's OWN word.  The SW
-			 * nr_child++ that follows sits beside it: one slot, two
-			 * kinds (@898c08ce's control).  The guard only ever
-			 * stood for two things, and both remain covered:
+			 * Its guard stood for two things, and both remain
+			 * covered:
 			 *  - the count edge's own expected-old validates C's
 			 *    word at commit;
-			 *  - the anchor excludes every point-op peer of C.
+			 *  - C's lock excludes every point-op peer of C.
 			 *
 			 * @ctx, NOT @rctx, is handed to lock_or_guard.
-			 * lock_or_guard builds its own lctx with
-			 * .held.txn = ic->txn, and copies .extra/.glue/.outer
-			 * from what it is given.  So @ctx already carries every
-			 * frame, and @rctx would only add this txn a second
-			 * time.
+			 * lock_or_guard builds its own lctx with .held.txn =
+			 * ic->txn, and copies .extra/.glue/.outer from what it
+			 * is given.  So @ctx already carries every frame, and
+			 * @rctx would only add this txn a second time.
 			 */
 			if (!old_node_flag && ft_in_place_insert_ok(ft)) {
 				/*
@@ -2808,12 +2781,11 @@ int ft_attach_node(struct cds_ft *ft,
 				 * node.  Until now this op recorded and
 				 * committed it holding nothing but the
 				 * grandparent it acquires later (~13k commits
-				 * per ft_inv run, every spacing).  The attach
-				 * node is the slot's owner.  So it is acquired
-				 * here, before the record, whatever the
-				 * in-place feature says.  No store happens in
-				 * place on this path; the lock is owed by the
-				 * record.
+				 * per ft_inv run).  The attach node is the
+				 * slot's owner.  So it is acquired here, before
+				 * the record, whatever the in-place feature
+				 * says.  No store happens in place on this
+				 * path; the lock is owed by the record.
 				 *
 				 * Derive, acquire, RE-VALIDATE.  The descent
 				 * sampled @old_node_flag with nothing held.  So
@@ -5109,7 +5081,8 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
  * the lock.  The order is derive, acquire, RE-VALIDATE.  ft_attach_node's
  * occupied-slot arm does exactly the same.
  *
- * MEASURED without it (SW on held owners), two failures:
+ * MEASURED without it (SW on held owners), two failures.  Exponential and
+ * root-only were lock spacings then, since removed:
  *  - This was the SW stale-old audit's only site on a non-in-place ft_inv
  *    leg: 742 (per-node) / 473 (exponential) records whose expected-old was
  *    not the live child.
@@ -5185,11 +5158,11 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 	/*
 	 * ☞ NAME THE OWNER OF EVERY EDGE.  These were the last DUAL_UNNAMED
 	 * records in the tree.  This producer alone filed 338,783 / 346,689 /
-	 * 324,799 per ft_inv leg at the three spacings.  The class legend
-	 * says what that means: "owner UNNAMED (NULL) ... PLUMBING, not a
-	 * lock."  The owners were already derived HERE, but only inside the
-	 * debug-only FT_IR_SEDGE_LANE_ASK below.  Production filed NULL and
-	 * took the hardcoded-MW arm.
+	 * 324,799 per ft_inv leg at the three spacings (two since removed).
+	 * The class legend says what that means: "owner UNNAMED (NULL) ...
+	 * PLUMBING, not a lock."  The owners were already derived HERE, but
+	 * only inside the debug-only FT_IR_SEDGE_LANE_ASK below.  Production
+	 * filed NULL and took the hardcoded-MW arm.
 	 *
 	 * ☞ AND NAMING IS SAFE BY CONSTRUCTION: ft_flip_txn_record_tag routes
 	 * to the per-record gate, which RE-ASKS ft_flip_txn_owns.  A named
@@ -7531,9 +7504,6 @@ bool ft_replace_hold_covers(struct cds_ft *ft, const struct cds_ft_metadata *hm,
  *  - the routing was derived UNDER {L}, so the plan needs no re-validation;
  *  - ft_replace_exit releases {L} only after the commit returned, settle
  *    included.
- *
- * Cover only the member: under a coarse spacing the anchor ancestor's own
- * words keep their CAS.
  */
 static inline
 void ft_replace_cover_hold(struct ft_flip_txn *txn,
@@ -7618,21 +7588,16 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	struct cds_ft_inode_flag *lock_nf = NULL;	/* the word {L} holds */
 	struct cds_ft_metadata *hm = NULL;		/* the hold, released once */
 	/*
-	 * {L}'s descent, context and held anchor.  They are at FUNCTION scope
-	 * because the PUBLISH needs them.  §9.3's third lock-set member (the
-	 * SKIP_X dual's grandparent, below) is acquired down in the two publish
-	 * arms.  That acquire needs BOTH of the things this block already
-	 * derives.
+	 * {L}'s context and held anchor.  They are at FUNCTION scope because
+	 * the PUBLISH needs them.  §9.3's third lock-set member (the SKIP_X
+	 * dual's grandparent, below) is acquired down in the two publish arms,
+	 * through @hctx.
 	 *
-	 *  - @hctx carries the DESCENT.
-	 *  - @hh must be REACHABLE AS AN EXTRA, so the dual acquire can dedupe
-	 *    against {L}.  At ROOT_ONLY spacing every member anchors on the root,
-	 *    so the dual's anchor IS {L}'s word.  An acquire that cannot see
-	 *    the op's own hold misses against itself.  That is the same
-	 *    livelock, reached another way.  (The note at the acquire below
-	 *    predicted precisely this case: "should this path ever gain a
-	 *    registry ...
-	 *    @shared must then become the 'held, owing no release' arm".)
+	 * @hh must be REACHABLE there AS AN EXTRA.  An acquire that cannot see
+	 * the op's own hold misses against itself.  That is the same livelock,
+	 * reached another way.  (The note at the acquire below predicted this
+	 * case: "should this path ever gain a registry ... @shared must then
+	 * become the 'held, owing no release' arm".)
 	 */
 	struct ft_lock_ctx hctx;
 	struct ft_held_anchor hh;
@@ -8211,11 +8176,6 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			 * refused a TOMBSTONE.  So neither case the guard
 			 * exists for can arise: "retired during the window"
 			 * and "already retired".
-			 *
-			 * At a COARSER spacing the hold anchors on an
-			 * ANCESTOR, so @hm names a different word.
-			 * ft_replace_hold_covers answers whether it still
-			 * covers this one.
 			 */
 			if (!ft_replace_hold_covers(ft, hm, parent_nf))
 				ft_flip_txn_guard_parent_ctx(ft, txn, parent_nf,
@@ -8234,11 +8194,10 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			 * answer is true at publish time rather than at plan
 			 * time.
 			 *
-			 * @hctx supplies the descent (a depth at EXPONENTIAL
-			 * spacing) and {L} as an extra (the dedupe at ROOT_ONLY);
-			 * see their declaration.  A non-compressed parent, a
-			 * non-skip slot, a root dual or a coarse trie all return
-			 * false having planted nothing.
+			 * @hctx supplies {L} as an extra; see its declaration.
+			 * A non-compressed parent, a non-skip slot, a root dual
+			 * or a coarse trie all return false having planted
+			 * nothing.
 			 *
 			 * The kind stays MW here: a slot is SW xor MW GLOBALLY,
 			 * so every producer of this word flips in one commit or
@@ -8359,11 +8318,6 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			 * refused a TOMBSTONE.  So neither case the guard
 			 * exists for can arise: "retired during the window"
 			 * and "already retired".
-			 *
-			 * At a COARSER spacing the hold anchors on an
-			 * ANCESTOR, so @hm names a different word.
-			 * ft_replace_hold_covers answers whether it still
-			 * covers this one.
 			 */
 			if (!ft_replace_hold_covers(ft, hm, parent_nf))
 				ft_flip_txn_guard_parent_ctx(ft, txn, parent_nf,
@@ -8382,11 +8336,10 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			 * answer is true at publish time rather than at plan
 			 * time.
 			 *
-			 * @hctx supplies the descent (a depth at EXPONENTIAL
-			 * spacing) and {L} as an extra (the dedupe at ROOT_ONLY);
-			 * see their declaration.  A non-compressed parent, a
-			 * non-skip slot, a root dual or a coarse trie all return
-			 * false having planted nothing.
+			 * @hctx supplies {L} as an extra; see its declaration.
+			 * A non-compressed parent, a non-skip slot, a root dual
+			 * or a coarse trie all return false having planted
+			 * nothing.
 			 *
 			 * The kind stays MW here: a slot is SW xor MW GLOBALLY,
 			 * so every producer of this word flips in one commit or

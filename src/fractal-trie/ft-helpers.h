@@ -230,8 +230,7 @@ void static_array_size_check(void)
  *   must HOLD the node before it writes.  What it holds depends on the
  *   strategy:
  *
- *     - FINE, per-node spacing: the node's own DLM lock;
- *     - FINE, exponential or root-only spacing: the node's anchor;
+ *     - FINE: the node's own DLM lock;
  *     - COARSE: the FT-wide writer lock, which every point op already holds.
  *
  *   Under FINE the lock is taken BEFORE the reserve.  The same commit that
@@ -666,11 +665,11 @@ void ft_iter_drop_position_keep_key(struct cds_ft_iter *iter)
 	 * So any site that drops the position INTENDING to re-descend from the
 	 * key must materialize first.
 	 *
-	 * MEASURED: cds_ft_remove_all's exponential retriable bail dropped the
-	 * cache "so the next attempt re-seeds through a fresh lookup".  The
-	 * next attempt re-seeded from key 0.  It reported NOT_FOUND for a key
-	 * that was present and reachable (inv_compact_keycopy_terminates, key
-	 * 248 of 2000, exponential only).
+	 * MEASURED: cds_ft_remove_all's retriable bail dropped the cache "so
+	 * the next attempt re-seeds through a fresh lookup".  The next attempt
+	 * re-seeded from key 0.  It reported NOT_FOUND for a key that was
+	 * present and reachable (inv_compact_keycopy_terminates, key 248 of
+	 * 2000, under the exponential lock spacing, since removed).
 	 *
 	 * iter_auto_invalidate_cache does the same materialize-then-clear for
 	 * the UNCACHED contract.  The reason is identical, so the order is
@@ -3893,12 +3892,12 @@ static void ft_dual_site_report(void)
  * every slot is serialised.  This INCLUDES &ft->root.  The root slot owns no
  * node.  Its lock is @root_lock.
  *
- * ☠ FINE / EXPONENTIAL: the FT-wide lock is dropped all-at-once.  So
- * exclusion comes only from a lock the op took.  &ft->root has no node to
- * take.  Its lock is @root_lock, and ft_flip_txn_record_root parks the root
- * under it.  So this function does not vouch for the root slot.  (Under the
- * MCAS engine the root slot stayed MW there.)  Every other word answers with
- * the op's own acquire (@owner_held).
+ * ☠ FINE: the FT-wide lock is dropped all-at-once.  So exclusion comes only
+ * from a lock the op took.  &ft->root has no node to take.  Its lock is
+ * @root_lock, and ft_flip_txn_record_root parks the root under it.  So this
+ * function does not vouch for the root slot.  (Under the MCAS engine the root
+ * slot stayed MW there.)  Every other word answers with the op's own acquire
+ * (@owner_held).
  *
  * Passing this answer, and not a constant, lets the producers convert one by
  * one.  That holds ONLY because of what it ASKS.  Under the MCAS engine,
@@ -4146,13 +4145,8 @@ bool ft_dual_home_is_private(struct cds_ft *ft, const struct ft_pub_rec *rec,
  * probe ABORTS, because that is the shape a regression takes and a livelock
  * reports nothing.
  *
- * ☞ THIS PREDICATE IS SPACING-INDEPENDENT: it reads the DUAL WORD itself, not
- * a lock word.  An earlier version of this probe also counted "the dual was
- * recorded while GP's own state word carried FT_STATE_LOCK" as the exposure
- * figure.  That IS a wrong zero above per-node spacing.  There, the lock the
- * op would contend for lives on GP's ANCHOR, and GP's own word reads clean.
- * The arm yield for the exclusion now lives where the exclusion does:
- * ft_lock_skip_dual_gp.
+ * ☞ THIS PREDICATE reads the DUAL WORD itself, not a lock word.  The arm yield
+ * for the exclusion lives where the exclusion does: ft_lock_skip_dual_gp.
  */
 # include <stdio.h>
 # include <stdlib.h>

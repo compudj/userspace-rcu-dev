@@ -59,9 +59,8 @@
  *     fresh allocation failed.
  */
 /*
- * @iter_depth is the byte-depth of @iter_node_flag.  @ctx is the op's lock
- * context.  Both acquires below are lock-set members, and a member's acquire
- * goes to its anchor (doc/design/ft-dlm-lock-coarseness.md §2).
+ * @ctx is the op's lock context.  Both acquires below are lock-set members.
+ * Each takes its node's own word.
  *
  * @freeze_leaf (@freeze_len entries), when set, is the removed external leaf
  * whose chain freezes in @txn.  It is recorded here, after each arm's
@@ -69,9 +68,9 @@
  * leaf straight under the compressed parent), and only these acquires take
  * that node.
  *
- * History: the caller used to record it first.  -DFT_DEBUG_CHAIN_HOLD then
- * read it holding nothing 4 / 19 / 1 times per ft_inv leg (per-node /
- * exponential / root-only), all in the retiring arm below.
+ * History: the caller used to record it first.  -DFT_DEBUG_CHAIN_HOLD then read
+ * it holding nothing 4 / 19 / 1 times per ft_inv leg (per-node / exponential /
+ * root-only, two lock spacings since removed), all in the retiring arm below.
  */
 static
 int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
@@ -729,12 +728,6 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		struct ft_held_anchor src_held;
 		bool dlm_a2 = false;
 
-		/*
-		 * @pub_parent came from src_cn's back-pointer, which carries no
-		 * depth.  The descent's window is what dates it.  A parent this
-		 * descent never passed cannot be anchored here at all.  Re-plan
-		 * in that case; do not anchor it by another node's depth.
-		 */
 		if (ft->lock_fine) {
 			struct ft_dlm_member set[2];
 			int dret;
@@ -764,19 +757,15 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			}
 			src_held = set[0].held;
 			/*
-			 * Coarsening put src_cn's lock on an ancestor that
-			 * survives this retire.  So the fused
-			 * {LOCK|s -> TOMBSTONE|s} splits.  The ancestor is
-			 * released here, before any guard lands on it (the
-			 * ordering rule).  The node is tombstoned below.  This
-			 * is a no-op where the two words coincide.
+			 * Per-node locking took src_cn's own word.  So
+			 * ft_flip_txn_record_anchor_release() below is a no-op:
+			 * the tombstone below is the fused {LOCK|s ->
+			 * TOMBSTONE|s} terminal.
 			 */
 			/*
 			 * ☠ Not for a shared hold.  set[0] dedupes onto a word
-			 * this op already holds.  At root-only, that is an
-			 * orphan whose anchor is the root, and on this arm the
-			 * root is src_cn.  ft_detach_freeze_one has then
-			 * already registered that word in the orphan txn.
+			 * this op already holds.  The acquire that first took
+			 * that word has already registered it.
 			 *
 			 * Registering it again here made every pre-commit
 			 * terminal release one word twice:
@@ -913,13 +902,10 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * ft_inv, both list modes).  So the freeze-on-free
 			 * audit never exercises it.
 			 *
-			 * DLM: src_cn was LOCK-acquired up front, so record
-			 * the fenced terminal: a peer state change aborts.
-			 * The terminal has two forms:
-			 *  - fused with the release, where the acquire took
-			 *    src_cn's own word;
-			 *  - plain against src_cn's clean word, where
-			 *    coarsening sent the lock to a surviving ancestor.
+			 * DLM: src_cn was LOCK-acquired up front, so record the
+			 * fenced terminal: a peer state change aborts.  The
+			 * terminal is fused with the release: the acquire took
+			 * src_cn's own word.
 			 */
 			if (dlm_a2)
 				ft_flip_txn_record_retire_anchored(txn, ctx,
@@ -1240,7 +1226,10 @@ int ft_detach_orphan_planlock(const struct cds_ft *ft,
  */
 unsigned long ft_dbg_ra_unsplice_arm, ft_dbg_ra_unsplice_abort;
 unsigned long ft_dbg_ra_unsplice_fused;
-/* ...and the back-pointer/descent disagreement the exponential bail refuses. */
+/*
+ * ...and the back-pointer/descent disagreement the exponential bail refused (a
+ * lock spacing since removed).  Nothing increments it now.
+ */
 unsigned long ft_dbg_ra_stale_descent;
 
 __attribute__((destructor))
@@ -1514,7 +1503,7 @@ bool ft_chain_compress_deep_pending(struct cds_ft_inode_flag *survivor,
 
 /*
  * @iter_depth is the boundary's byte-depth.  @ctx is the op's lock context.
- * The whole collapsed chain is a lock-set, and its members anchor by depth.
+ * The whole collapsed chain is a lock-set.  Each member takes its own word.
  * The set straddles the boundary: parent_CN and pp lie ABOVE it, and the
  * surviving child lies ONE hop below.  That is exactly the shape §7.1
  * describes.
@@ -1623,25 +1612,21 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	/*
 	 * The publish target is the CALLER's fresh, unpublished body (see the
 	 * arm below).  The forward edge is then a plain interior store, not a
-	 * txn record.  Neither the §4.B guard nor the dating applies to it.
+	 * txn record.  The §4.B guard does not apply to it.
 	 */
 	bool pub_home_private = false;
 	struct cds_ft_inode_flag *publish_parent;
 	/*
-	 * The boundary's parent and ITS parent, dated once.  The acquire arm
-	 * needs both as lock-set members.  The publish below needs whichever of
-	 * them it republishes into.
+	 * The boundary's parent and ITS parent.  The acquire arm needs both as
+	 * lock-set members.  The publish below needs whichever of them it
+	 * republishes into.
 	 */
 	unsigned int parent_depth = 0;
 	struct cds_ft_inode_flag *iter_parent;
 	struct ft_flip_txn *txn;
 	/*
-	 * The three RETIRE members of the collapsed chain.  Each names TWO words
-	 * once a coarse spacing splits them:
-	 *  - the word its acquire took.  It is released at registration, since
-	 *    it is an ancestor that SURVIVES.
-	 *  - the node's own word.  It is tombstoned at the commit.  Every plan
-	 *    re-validation below must read this one.
+	 * The three RETIRE members of the collapsed chain.  Each acquire takes
+	 * the node's own word.  It is tombstoned at the commit.
 	 */
 	struct ft_held_anchor iter_held, pcn_held, ccn_held;
 	/*
@@ -2338,16 +2323,14 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			 *
 			 * A private home wants the PLAIN store that the SKIP_X
 			 * dual arm makes for exactly this case
-			 * (ft_dual_home_is_private).  The §4.B guard and the
-			 * publish-parent dating are dropped with it.  Neither
-			 * has anything to say about a node no reader can
-			 * reach.  That publish is NOT WRITTEN YET.
+			 * (ft_dual_home_is_private).  The §4.B guard is dropped
+			 * with it.  It has nothing to say about a node no
+			 * reader can reach.  That publish is NOT WRITTEN YET.
 			 *
 			 * Until it is, REFUSE THE MOVE TERMINALLY.  Use the
-			 * rekey's carve-out code, for its stated meaning:
-			 * "this writer cannot express this shape".  Never
-			 * return -EAGAIN, which would spin on a deterministic
-			 * shape.
+			 * rekey's carve-out code, for its stated meaning: "this
+			 * writer cannot express this shape".  Never return
+			 * -EAGAIN, which would spin on a deterministic shape.
 			 *
 			 * ☠ THIS IS NOT THE "BEFORE ANY SIDE-EFFECT" REFUSAL
 			 * THE TWO -EDOM ARMS IN ft_detach_node MAKE.  The
@@ -2397,19 +2380,17 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			 *
 			 * The txn publishes REACHABILITY, NOT INTERIORS.  A
 			 * word inside a private body is an interior write, so
-			 * it wants the bare store.  The §4.B guard and the
-			 * publish-parent DATING both fall away with it.
-			 * Neither has anything to say about a node no reader
-			 * can reach.  The dating would also refuse outright,
-			 * because the descent never saw that node.
+			 * it wants the bare store.  The §4.B guard falls away
+			 * with it.  It has nothing to say about a node no
+			 * reader can reach.
 			 *
 			 * ☞ THIS IS THE ANSWER THE SKIP_X DUAL ALREADY GIVES
-			 * ONE ARM OVER.  Passing @rec = NULL is how it is
-			 * said.  _ft_publish_to_parent_meta's forward edge and
-			 * its dual BOTH fall to their `else` store.  That is
-			 * the same dispatch ft_dual_home_is_private makes for
-			 * the dual alone.  The refusal here was the last piece
-			 * of that argument left unwritten.
+			 * ONE ARM OVER.  Passing @rec = NULL is how it is said.
+			 * _ft_publish_to_parent_meta's forward edge and its
+			 * dual BOTH fall to their `else` store.  That is the
+			 * same dispatch ft_dual_home_is_private makes for the
+			 * dual alone.  The refusal here was the last piece of
+			 * that argument left unwritten.
 			 *
 			 * On ABORT the caller frees the fresh copy and the
 			 * store dies with it.  A RECORDED edge could not say
@@ -2500,17 +2481,6 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			ft_parent_node(new_cn_meta->parent_word), publish_slot);
 
 	/*
-	 * The publish target is a lock-set member (the value-swap RELEASE
-	 * half).  It was resolved through a back-pointer, so the descent's
-	 * window is what dates it.  The check is here rather than at the
-	 * acquire below: nothing is reader-visible yet, so a target this
-	 * descent cannot date is a clean re-plan.  The target is the parent
-	 * of whichever node this publish REPLACES: the compressed parent,
-	 * else the boundary.  So the one-hop derivation dates it where the
-	 * window cannot.  Under the DLM arm the same node was already
-	 * anchored as @pp.
-	 */
-	/*
 	 * ★ VALIDATE THE FREEZE'S PLAN UNDER THE LOCK.  This is the fused
 	 * detach's check (ft_detach_node), owed here since the chain parked SW.
 	 *
@@ -2525,10 +2495,10 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 * UNMARKED: a lost insert.
 	 *
 	 * MEASURED under preemption (2 cpus, 2 competing spinners), per-node
-	 * and root-only: 9 stale plans here of ~5.9M.  That is one per lost
-	 * node.  0 with the MW chain arm (since removed).  The comment that
-	 * stood at the freeze said "MEASURED 0 of 279,029".  That was a fact
-	 * about unpreempted load.
+	 * and root-only (a lock spacing since removed): 9 stale plans here of
+	 * ~5.9M.  That is one per lost node.  0 with the MW chain arm (since
+	 * removed).  The comment that stood at the freeze said "MEASURED 0 of
+	 * 279,029".  That was a fact about unpreempted load.
 	 *
 	 * @freeze_leaf's chain holder is HELD here, so the word can be asked:
 	 *   - On the prefix arms (cds_ft_remove, cds_ft_remove_all) the leaf
@@ -2749,11 +2719,8 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * All three are FENCED (marked LOCK above), so each expected
 		 * old is its mark's clean snapshot.  The commit ratifies
 		 * exactly the chain state this merge was built from.  The
-		 * fence is consumed in one of two ways:
-		 *   - by the fused {LOCK|s -> TOMBSTONE|s}, where the member
-		 *     carries its own lock;
-		 *   - by the release recorded at registration, where coarsening
-		 *     left the lock on a surviving ancestor.
+		 * fused {LOCK|s -> TOMBSTONE|s} consumes the fence: each
+		 * member carries its own lock.
 		 */
 		ft_flip_txn_record_retire_anchored(txn, ctx, &iter_held,
 			iter_meta);
@@ -2764,24 +2731,17 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			ft_flip_txn_record_retire_anchored(txn, ctx, &ccn_held,
 				cds_ft_item_to_metadata(
 					(struct cds_ft_inode *) child_cn));
-		/*
-		 * @orphan_held is only ever ft_detach_node's own array, and
-		 * under @record_only @txn is its caller's: the array's frame
-		 * returns before this txn's terminal.
-		 */
 		ft_detach_freeze_orphans(ft, txn, ctx, orphans, nr_orphans,
 			trailing_orphan, orphan_held, trailing_orphan_held);
 		/*
 		 * PHASE B, STEP B3 -- THE ARM.  ft_detach_freeze_orphans above
-		 * holds this op's LAST ft_flip_txn_lock_register.  That
-		 * register is an orphan chain anchor, where the anchor is not
-		 * the retired node itself.  Under lock_fine everything else
-		 * was taken in the ONE all-or-none acquire far above.  The
-		 * incremental lock_or_guard beside the publish is the
-		 * !lock_fine arm, which this helper refuses anyway.  So this
-		 * is where ft_flip_txn_arm_per_op's "after the op's last
-		 * register" contract puts it.  ft_remove_commit_rec below
-		 * plants the first record after it.
+		 * holds this op's LAST ft_flip_txn_lock_register.  Under
+		 * lock_fine everything else was taken in the ONE all-or-none
+		 * acquire far above.  The incremental lock_or_guard beside the
+		 * publish is the !lock_fine arm, which this helper refuses
+		 * anyway.  So this is where ft_flip_txn_arm_per_op's "after the
+		 * op's last register" contract puts it.  ft_remove_commit_rec
+		 * below plants the first record after it.
 		 *
 		 * ☞ READINESS: the dry run (-DFT_COLLAPSE_CLAIM) claims at txn
 		 * CREATION, which is strictly earlier.  It is clean on both
@@ -3144,11 +3104,7 @@ int ft_detach_node(struct cds_ft *ft,
 	 *
 	 * Sized for the chain PLUS the trailing skip-target, which is one
 	 * more orphan and belongs in the same array.  A mark kept in a
-	 * variable of its own is a mark no later acquire can see.  A coarse
-	 * spacing then lands the next member's anchor on it, and the op
-	 * waits on itself.  A self-refusal is the one -EAGAIN no peer will
-	 * ever clear.  So under remove_all's retry loop it does not surface
-	 * as an error at all: it SPINS.
+	 * variable of its own is a mark no later acquire can see.
 	 */
 	struct ft_held_anchor orphan_held[FT_MAX_DEPTH + 1];
 	int nr_orphan_locked = 0;
@@ -3345,8 +3301,7 @@ int ft_detach_node(struct cds_ft *ft,
 	/*
 	 * This frame keeps its OWN out-of-registry array (@orphan_held), so the
 	 * caller's would be lost: CHAIN to it.  The rekey fold arrives here
-	 * holding ft_rekey_cow_stop's marks, and under a coarse spacing S_top's
-	 * fence lands on the very node this detach recompacts.
+	 * holding ft_rekey_cow_stop's marks.
 	 */
 	lctx.held.outer = op_ctx ? &op_ctx->held : NULL;
 
@@ -3704,7 +3659,7 @@ int ft_detach_node(struct cds_ft *ft,
 		 *     slot it WRITES.
 		 *
 		 * MEASURED on inv_concurrent_remove_all_nolist, per-node AND
-		 * root-only:
+		 * root-only (a lock spacing since removed):
 		 *   - the parent word resolved to a 32-byte node, while the
 		 *     offset read 6 (an order-6 body's);
 		 *   - so the elevated clear NULLed a word of the NEIGHBOURING
@@ -4017,9 +3972,10 @@ int ft_detach_node(struct cds_ft *ft,
 			 *
 			 * MEASURED on a build that widens the miss-to-scan
 			 * window: a 10,000-iteration cpu_relax on the miss
-			 * path, nothing else.  Exponential spacing, two arms
-			 * that differ by this bail alone.  64 of 96 runs SEGV
-			 * without it, 0 of 96 with it.
+			 * path, nothing else.  Exponential spacing (a lock
+			 * spacing since removed), two arms that differ by this
+			 * bail alone.  64 of 96 runs SEGV without it, 0 of 96
+			 * with it.
 			 */
 			if (!ft_node_compressed(cur) &&
 					caa_unlikely(!ft_node_find_child(ft, cur,
@@ -4191,10 +4147,8 @@ int ft_detach_node(struct cds_ft *ft,
 			/*
 			 * One hop up moves the byte-depth by the PARENT's span,
 			 * never by one.  A compressed parent consumes its whole
-			 * run.  Dating the climb by one per ancestor puts every
-			 * node it reports at a depth the descent disagrees with.
-			 * A lock-set member is then anchored at a level that is
-			 * not its own.
+			 * run.  Counting one per ancestor puts every node the
+			 * climb reports at a depth the descent disagrees with.
 			 */
 			cur_span = ft_node_span(ft, parent_nf);
 			if (caa_unlikely(cur_span > cur_depth))
@@ -4245,15 +4199,14 @@ int ft_detach_node(struct cds_ft *ft,
 	 *   - It reaches cds_ft_item_to_metadata(NULL).  That indexes the
 	 *     metadata array of the range that would contain address 0, and
 	 *     FAULTS.
-	 * MEASURED on release root-only, inv_concurrent_remove_all_list.  It
-	 * gave SIGSEGV at 0x200010, with iter_node_flag = 0x0 in the frame.
-	 * That address is the NULL page base plus the range's metadata
-	 * offset.  This is the same
-	 * failure the flip-proxy bail above prevents, reached by the other
-	 * bad value.
+	 * MEASURED on release root-only (a lock spacing since removed),
+	 * inv_concurrent_remove_all_list.  It gave SIGSEGV at 0x200010, with
+	 * iter_node_flag = 0x0 in the frame.  That address is the NULL page
+	 * base plus the range's metadata offset.  This is the same failure the
+	 * flip-proxy bail above prevents, reached by the other bad value.
 	 *
-	 * Nothing is built, locked or reserved yet.  So re-descend, exactly
-	 * as the two guards either side of this one do.
+	 * Nothing is built, locked or reserved yet.  So re-descend, exactly as
+	 * the two guards either side of this one do.
 	 */
 	FT_DT_INC(ft_dt_holder_reach);
 	if (caa_unlikely(!iter_node_flag)) {
@@ -4789,12 +4742,6 @@ int ft_detach_node(struct cds_ft *ft,
 			 */
 			if (freeze_leaf)
 				freeze_leaf_fused = true;
-			/*
-			 * @cur_depth dates @iter_node_flag.  The climb tracks
-			 * the holder's byte-depth alongside the node itself.
-			 * @iter_node_flag is that same holder, re-read from
-			 * its slot.
-			 */
 			lctx.held.txn = orphan_txn;
 			lctx.held.nr_extra = (unsigned int) nr_orphan_locked;
 			ret = ft_detach_node_replace_compressed_parent(ft,
@@ -6029,13 +5976,12 @@ int ft_detach_node(struct cds_ft *ft,
 			 * acquires the holder, but AFTER the plan.  The leaf
 			 * arm never did.
 			 *
-			 * So take the holder here, ahead of the decision: its
-			 * own word at per-node, its ANCHOR above.  The insert
-			 * tier's hoist takes the attach node ahead of its
-			 * reserve in the same way.  The count replace_ptr
-			 * reads is then the count under the lock.  The
-			 * freeze_leaf chain word recorded below is under its
-			 * nearest ancestor lock.
+			 * So take the holder's own word here, ahead of the
+			 * decision.  The insert tier's hoist takes the attach
+			 * node ahead of its reserve in the same way.  The count
+			 * replace_ptr reads is then the count under the lock.
+			 * The freeze_leaf chain word recorded below is under
+			 * its nearest ancestor lock.
 			 *
 			 * The lock is registered in @commit_txn with its
 			 * {LOCK|s -> s} release, so every exit reaches a
@@ -6147,15 +6093,16 @@ int ft_detach_node(struct cds_ft *ft,
 				 * the 1-child keyless internal that skip
 				 * mode refuses.  Measured on the in-place
 				 * build's owned-key row: 5 of 96 runs left
-				 * one at root-only and exponential spacing,
-				 * 0 of 96 with this re-plan.
+				 * one at root-only and exponential spacing
+				 * (two lock spacings since removed), 0 of 96
+				 * with this re-plan.
 				 *
 				 * Nothing is recorded yet and the lock rides
-				 * @commit_txn, so re-plan.  The next plan
-				 * reads the node keyless and collapses it.
-				 * As below, re-plan only where this plan did
-				 * NOT choose the collapse.  An out-of-bound
-				 * shape-D then cannot send it round forever.
+				 * @commit_txn, so re-plan.  The next plan reads
+				 * the node keyless and collapses it.  As below,
+				 * re-plan only where this plan did NOT choose
+				 * the collapse.  An out-of-bound shape-D then
+				 * cannot send it round forever.
 				 */
 				if (!shape_d_plan &&
 				    ft_group_skip_compressed(ft->group)) {
@@ -6195,16 +6142,15 @@ int ft_detach_node(struct cds_ft *ft,
 		 * the recompaction's lock changes the answer.  The copy the
 		 * recompaction just built from the LOCKED state has one
 		 * child and no key.  That is the 1-child keyless internal
-		 * which cds_ft_verify refuses in skip mode.  A later remove
-		 * below it cannot date its plan on such a node: it livelocks
-		 * at exponential spacing.  Measured: 143 such copies in 24
+		 * which cds_ft_verify refuses in skip mode.  Measured: 143 such
+		 * copies in 24
 		 * owned-key runs, every one planned with nr_child 2 and a
 		 * key.
 		 *
 		 * Nothing is committed yet: the copy is unpublished, and its
 		 * re-parent sweep and retire ride @commit_txn.  So re-plan.
-		 * The next attempt sees the node without its key and
-		 * collapses it.
+		 * The next attempt sees the node without its key and collapses
+		 * it.
 		 *
 		 * Two limits apply:
 		 * - re-plan only where this plan did NOT choose the
@@ -6325,8 +6271,9 @@ int ft_detach_node(struct cds_ft *ft,
 				 * window.  The freeze's derived NULL has
 				 * been standing in for the exclusion the
 				 * count did not have.  MEASURED: 10,157
-				 * (per-node) / 16,219 (exponential)
-				 * disagreements per ft_inv leg.  The txn
+				 * (per-node) / 16,219 (exponential, a lock
+				 * spacing since removed) disagreements per
+				 * ft_inv leg.  The txn
 				 * registry owned the holder at 100% of them.
 				 *
 				 * We hold it HERE, so ask the word before any
@@ -6550,7 +6497,8 @@ int ft_detach_node(struct cds_ft *ft,
 					 * owner assert catches that.
 					 * MEASURED on:
 					 * - inv_prefix_shape_zoo, in-place
-					 *   rcu-debug at exponential,
+					 *   rcu-debug at exponential (a
+					 *   lock spacing since removed),
 					 *   remove_all's detach;
 					 * - 2 of 128 pinned runs.
 					 * The dump showed the holder's state
@@ -6576,21 +6524,20 @@ int ft_detach_node(struct cds_ft *ft,
 				 * first record after it.  So
 				 * ft_flip_txn_arm_per_op's "after the op's
 				 * last register" contract puts the arm here.
-				 * The helper applies the lock_fine,
-				 * per-node-spacing and empty-registry
-				 * refusals itself.
+				 * The helper applies the lock_fine and
+				 * empty-registry refusals itself.
 				 *
 				 * ☞ WHAT IT CONVERTS IS THE TAIL.  That is a
 				 * property of this op, not a gap.
 				 * ft_detach_node interleaves registers and
 				 * records.  The orphan freezes and the
-				 * recompact/collapse edges are planted
-				 * EARLIER on this same txn.  They stay MW,
-				 * which is stricter and always sound.
-				 * Converting them needs their own arm
-				 * points.  Each must sit after its own last
-				 * register.  That is a later step, not
-				 * something this one leaves half-done.
+				 * recompact/collapse edges are planted EARLIER
+				 * on this same txn.  They stay MW, which is
+				 * stricter and always sound.  Converting them
+				 * needs their own arm points.  Each must sit
+				 * after its own last register.  That is a later
+				 * step, not something this one leaves
+				 * half-done.
 				 *
 				 * ☞ The dry run (-DFT_REMOVE_CLAIM) claims at
 				 * txn CREATION, strictly earlier than here.
@@ -7262,11 +7209,6 @@ end:
 	 *   - the trailing skip-target (an entry of @orphan_held like any
 	 *     other);
 	 *   - every commit outcome (in-place / recompaction / shape-D).
-	 *
-	 * A mark whose anchor SURVIVES the retire is NOT here.
-	 * ft_detach_freeze_one handed it to the freezing txn (@txn_owned).  On
-	 * that still-lockable word, only that txn can tell a consumed mark from
-	 * a peer's fresh one.
 	 */
 	{
 		int oi;
@@ -7319,9 +7261,7 @@ end:
 				 * Measured (-DURCU_TXN_DEBUG_PARK_CLOBBER): the
 				 * parks that clobbered {old 0x80004, found 0x4}
 				 * were all this case.  It was worst at per-node
-				 * spacing.  There the orphan's lock IS its own
-				 * word, and the existing hand-off
-				 * (h->lock != m) never fires.
+				 * spacing, now the only one.
 				 */
 #ifdef FT_RED_ORPHAN_RELEASE_EARLY
 				pend = NULL;	/* red control: release anyway */
@@ -7738,8 +7678,9 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * stays a proxy for ever.
 		 *
 		 * MEASURED: inv_prefix_dup_promote_vs_extension at
-		 * exponential spacing hit the rcu-debug "FT CELL PARENT COPY"
-		 * abort in 2 of 4 full-suite runs.  A probe at this line saw:
+		 * exponential spacing (a lock spacing since removed) hit the
+		 * rcu-debug "FT CELL PARENT COPY" abort in 2 of 4 full-suite
+		 * runs.  A probe at this line saw:
 		 *   - the holder live and held;
 		 *   - the head slot naming @node;
 		 *   - the record re-homing the head from the compressed node
@@ -7877,8 +7818,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		/*
 		 * §9.3's THIRD MEMBER: this publish's SKIP_X dual lands in the
 		 * GRANDPARENT's body, so acquire GP.  The promote lane never
-		 * took it.  Above per-node spacing, a §4.B guard on GP's OWN
-		 * word does not replace the acquire.  ☞ ft_lock_skip_dual_gp.
+		 * took it.  ☞ ft_lock_skip_dual_gp.
 		 *
 		 * A no-op unless a dual will actually be recorded.  @mtxn NULL
 		 * mirrors this producer's @rec, which carries none.
@@ -7973,12 +7913,13 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			 * word.
 			 *
 			 * MEASURED AFTER IT (-DFT_DEBUG_DUAL_SITE, ft_inv,
-			 * per-node AND exponential): named_unheld = 0 for
-			 * EVERY producer.  6304 misses per per-node leg took
-			 * the bail instead of entering the engine.
-			 * ⇒ Every record on this slot class is made by an op
-			 * that holds it.  That is provable HERE, not from what
-			 * a later commit does with it.
+			 * per-node AND exponential, a lock spacing since
+			 * removed): named_unheld = 0 for EVERY producer.  6304
+			 * misses per per-node leg took the bail instead of
+			 * entering the engine.  ⇒ Every record on this slot
+			 * class is made by an op that holds it.  That is
+			 * provable HERE, not from what a later commit does with
+			 * it.
 			 */
 			NULL, new_cell_flag, &rec, /*slot_owner_nf=*/ parent_nf,
 			/* see above */ dual_gp_held);
@@ -8070,8 +8011,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		/*
 		 * §9.3's THIRD MEMBER: this publish's SKIP_X dual lands in the
 		 * GRANDPARENT's body, so acquire GP.  The promote lane never
-		 * took it.  Above per-node spacing, a §4.B guard on GP's OWN
-		 * word does not replace the acquire.  ☞ ft_lock_skip_dual_gp.
+		 * took it.  ☞ ft_lock_skip_dual_gp.
 		 *
 		 * A no-op unless a dual will actually be recorded.  @mtxn NULL
 		 * mirrors this producer's @rec, which carries none.
@@ -8157,12 +8097,13 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			 * word.
 			 *
 			 * MEASURED AFTER IT (-DFT_DEBUG_DUAL_SITE, ft_inv,
-			 * per-node AND exponential): named_unheld = 0 for
-			 * EVERY producer.  6304 misses per per-node leg took
-			 * the bail instead of entering the engine.
-			 * ⇒ Every record on this slot class is made by an op
-			 * that holds it.  That is provable HERE, not from what
-			 * a later commit does with it.
+			 * per-node AND exponential, a lock spacing since
+			 * removed): named_unheld = 0 for EVERY producer.  6304
+			 * misses per per-node leg took the bail instead of
+			 * entering the engine.  ⇒ Every record on this slot
+			 * class is made by an op that holds it.  That is
+			 * provable HERE, not from what a later commit does with
+			 * it.
 			 */
 			/*slot_owner_nf=*/ parent_nf, /* see above */ dual_gp_held);
 		(void) dual_gp_held;
@@ -8236,9 +8177,9 @@ enum ft_unchain_kind {
  * nr_child, its parent).  A peer may have removed the holder's second child,
  * or may have been re-parenting the holder while the plan read.  Clearing the
  * holder's last external then leaves a 1-child keyless internal.
- * cds_ft_verify refuses that in skip mode, and a later remove beneath it
- * livelocks on it.  Seen at exponential spacing, owned-key row.  LTTng: five
- * fused attempts were refused on a peer's lock, the sixth took this arm.
+ * cds_ft_verify refuses that in skip mode.  Seen at exponential spacing (a
+ * lock spacing since removed), owned-key row.  LTTng: five fused attempts
+ * were refused on a peer's lock, the sixth took this arm.
  *
  * Under the holder's lock nr_child is exact.  Re-route, and the retry's plan
  * takes the fused collapse.
@@ -8733,15 +8674,15 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * a grandparent they never acquire.  A clean dry run did not
 		 * catch that there, so this lane's arm does not rely on one
 		 * either.  Armed under --enable-rcu-debug, which the gate
-		 * runs at three spacings across four configs.
+		 * runs.
 		 */
 		urcu_assert_debug(n_s < 2);
 		/*
 		 * PHASE B, STEP B5 -- THE ARM.  ft_flip_txn_hold_or_lock_parent
 		 * above is this lane's LAST ft_flip_txn_lock_register.  Its
 		 * held arm registers @hmeta and records the release.  Its
-		 * unheld arm acquires-or-guards @parent_nf.  The publish
-		 * below plants the first record after it.
+		 * unheld arm acquires-or-guards @parent_nf.  The publish below
+		 * plants the first record after it.
 		 *
 		 * ☞ WHAT IT CONVERTS is the head-slot clear, owned by
 		 * @parent_nf: the word the fence above holds.  The detector
@@ -9860,21 +9801,20 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 #if defined(FEATURE_FT_SKIP_COMPRESSED) && !defined(FT_DEBUG_PREFIX_CLEAR_RESIDUE)
 					/*
 					 * The collapse the plan did not see.
-					 * The fused arm above is chosen from
-					 * an unheld nr_child.  This plan saw a
+					 * The fused arm above is chosen from an
+					 * unheld nr_child.  This plan saw a
 					 * second child, so a plain clear would
 					 * leave a legal keyless node with two.
-					 * A peer that removed that second
-					 * child before our take changes the
-					 * answer.  Clearing the last external
-					 * of a 1-child node leaves a 1-child
-					 * keyless internal, which
-					 * cds_ft_verify refuses in skip mode.
-					 * The post-prune below is a separate
-					 * flip that loses under contention.
-					 * That leaves the residue on which a
-					 * later remove beneath it livelocks
-					 * (exponential spacing, owned-key
+					 * A peer that removed that second child
+					 * before our take changes the answer.
+					 * Clearing the last external of a
+					 * 1-child node leaves a 1-child keyless
+					 * internal, which cds_ft_verify refuses
+					 * in skip mode.  The post-prune below
+					 * is a separate flip that loses under
+					 * contention.  That leaves the residue
+					 * (seen at exponential spacing, a lock
+					 * spacing since removed, owned-key
 					 * row).  Under the holder's lock
 					 * nr_child is exact.  Re-plan, and the
 					 * next attempt takes the fused
@@ -10581,11 +10521,10 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		 *
 		 * Both commits below clear the ROOT's @external_nodes and freeze
 		 * the chain it heads.  Until now they did it holding nothing.
-		 * That was ~58k commits per ft_inv run, at every spacing.
+		 * That was ~58k commits per ft_inv run.
 		 *
-		 * The root is the word's owner.  At depth 0 it is also its own
-		 * anchor under every spacing.  So this is one acquire with no
-		 * descent.  It is registered in @root_txn with its release.
+		 * The root is the word's owner.  So this is one acquire of its
+		 * own word.  It is registered in @root_txn with its release.
 		 * The commit consumes that release, and an early destroy
 		 * releases it.
 		 *
@@ -10688,14 +10627,13 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			/*
 			 * ☑ AND THE CHAIN'S FREEZE RIDES THIS FLIP, like the
 			 * leaf and prefix arms.  It used to be a post-commit
-			 * ft_ra_sweep_held.  The acquire of that sweep is gated
-			 * on `lock_spacing == PER_NODE`.  So above per-node it
-			 * never fired, and the marks were bare CASes holding
-			 * NOTHING.  MEASURED: UNHELD=1 at exponential AND
-			 * root-only on inv_remove_cross_view_prefix_siblings_all,
-			 * 0 at per-node.  Folding the freeze in is
-			 * spacing-INDEPENDENT.  That is why it is the cure, and
-			 * widening the acquire is not.
+			 * ft_ra_sweep_held (since removed).  That sweep took
+			 * its lock only at per-node spacing.  At the
+			 * exponential and root-only spacings (since removed)
+			 * its marks were bare CASes holding NOTHING.  MEASURED:
+			 * UNHELD=1 at exponential AND root-only on
+			 * inv_remove_cross_view_prefix_siblings_all, 0 at
+			 * per-node.
 			 */
 			ft_ch_audit(ft, txn, external_nodes);
 			ft_chain_store_check(ft, txn, external_nodes);
@@ -10742,9 +10680,9 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				ft_ord_cell_free(ft, dead);
 		} else {
 			/*
-			 * List off AND rank off.  This was a bare lone flip with
-			 * the tombstones swept afterwards.  The sweep could not
-			 * hold anything above per-node (see above).  So take a
+			 * List off AND rank off.  This was a bare lone flip
+			 * with the tombstones swept afterwards.  The sweep did
+			 * not always hold its word (see above).  So take a
 			 * pre-reserved bounded txn here too, and commit the
 			 * clear WITH the chain's marks.  The prefix clear uses
 			 * the same shape for exactly this reason ("no bare lone
@@ -10837,7 +10775,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 
 	/*
 	 * The holder comes from the cached node's back-pointer.  Per-node
-	 * locking anchors every member on itself.  So no descent (and no
+	 * locking takes every member's own word.  So no descent (and no
 	 * depth) is needed.
 	 */
 	struct ft_lock_ctx lctx;

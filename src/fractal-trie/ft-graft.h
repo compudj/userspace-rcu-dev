@@ -164,12 +164,10 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		 * rekey fold's ft_rekey_cow_stop set.  Such a caller chains its
 		 * frame here, exactly as ft_store_at_graft_point_prepare does.
 		 *
-		 * Under a coarse spacing those marks and @cn's fence collapse
-		 * onto one word.  For an in-trie move that word is the trie
-		 * root.  Without the frame this acquire refuses a word the op
-		 * itself holds.  That refusal is not a failure but a SPIN: the
-		 * caller re-descends, rebuilds the identical shape and refuses
-		 * again.
+		 * When one of those marks is on @cn's own word, this acquire
+		 * would refuse, without the frame, a word the op itself holds.
+		 * That refusal is not a failure but a SPIN: the caller
+		 * re-descends, rebuilds the identical shape and refuses again.
 		 */
 		sctx.held.outer = outer;
 		if (ft_acquire_member(ft, &sctx, d->nf, cn_meta, &sh))
@@ -2334,11 +2332,11 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		struct cds_ft *src_ft)
 {
 	/*
-	 * FUNCTION SCOPE on purpose.  The retry loop used to own this
-	 * handle.  But the key_len == 0 root-attach path below returns
-	 * before that loop.  Its root fence takes the dst ROOT's lock, the
-	 * most contended word under root-only spacing.  With the handle
-	 * scoped to the retry loop, that acquire had nothing to age.
+	 * FUNCTION SCOPE on purpose.  The retry loop used to own this handle.
+	 * But the key_len == 0 root-attach path below returns before that loop.
+	 * Its root fence takes the dst ROOT's lock, which every root-level op
+	 * contends for.  With the handle scoped to the retry loop, that acquire
+	 * had nothing to age.
 	 */
 	struct ft_op optxn;
 	struct cds_ft_metadata *src_rmeta;
