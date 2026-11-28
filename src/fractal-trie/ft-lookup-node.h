@@ -324,7 +324,7 @@ static inline_lookup
 unsigned int ft_popcount_2l_header_bytes(unsigned int max_lc)
 {
 	if (max_lc == 6)
-		return 12;	/* 5+3 split: 4B root + 8B packed_bms */
+		return 16;	/* 5+3: 4B root + 4B pad + 8B packed_bms */
 	if (max_lc == 12 || max_lc == 14 || max_lc == 16)
 		return 16;	/* 6+2 FLAT: 8B root + 8B packed_bms */
 	return (unsigned int) (sizeof(uint16_t) * (1U + max_lc));
@@ -479,8 +479,8 @@ not_found:
  * Layout in the 64-byte order-6 node.  It is a FLAT layout, NOT shared
  * with scan_16_16_max_3, which uses the 4+4 sub_bm[] layout.
  *   [0..3]   root_bm (32-bit; bit set per populated hi = n >> 3)
- *   [4..11]  packed_bms (8 bytes = 8 x 8-bit sub_bm; only first 6 used)
- *   [12..15] padding
+ *   [4..7]   padding, so that packed_bms is naturally aligned
+ *   [8..15]  packed_bms (8 bytes = 8 x 8-bit sub_bm; only first 6 used)
  *   [16..63] 6 x cds_ft_inode_flag *
  *
  * The byte split is 5-bit hi + 3-bit lo.  It departs from the
@@ -506,7 +506,7 @@ struct cds_ft_inode_flag *ft_popcount_2l_scan_32_8(
 		uint8_t n, enum ft_pf_target pf_hint)
 {
 	uint32_t root = ft_pc_bm32(node, 0);
-	uint64_t bms  = ft_pc_bm64(node, 4);
+	uint64_t bms  = ft_pc_bm64(node, 8);
 	unsigned int hi = (unsigned int) n >> 3;
 	unsigned int lo = (unsigned int) n & 0x7U;
 	unsigned int slot1, p, ptr_idx;
@@ -612,7 +612,7 @@ uint8_t ft_popcount_2l_node_get_nr_child(const struct cds_ft_type *type,
 
 	if (max_lc == 6) {
 		/* Flat 5+3 layout: nr_child = popcount of packed_bms. */
-		uint64_t bms = ft_pc_bm64(node, 4);
+		uint64_t bms = ft_pc_bm64(node, 8);
 		return (uint8_t) __builtin_popcountll(bms);
 	}
 	if (max_lc == 12 || max_lc == 14 || max_lc == 16) {
@@ -651,7 +651,7 @@ void ft_popcount_2l_node_get_ith_pos(const struct cds_ft_type *type,
 	if (max_lc == 6) {
 		/* Flat 5+3 layout: find i-th set bit in packed_bms. */
 		uint32_t root = ft_pc_bm32(node, 0);
-		uint64_t bms  = ft_pc_bm64(node, 4);
+		uint64_t bms  = ft_pc_bm64(node, 8);
 		unsigned int slot1, lo, hi, p, j;
 		uint64_t walk = bms;
 		uint32_t r_walk;
@@ -859,7 +859,7 @@ struct cds_ft_inode_flag *ft_popcount_2l_node_get_direction(
 
 	if (max_lc == 6) {			/* scan_32_8: 5+3 */
 		root = ft_pc_bm32(node, 0);
-		subs_lo = ft_pc_bm64(node, 4);
+		subs_lo = ft_pc_bm64(node, 8);
 		lo_bits = 3;
 	} else if (max_lc == 3) {		/* scan_16_16_max_3: 4+4 packed */
 		uint64_t bms = ft_pc_bm64(node, 0);
@@ -975,14 +975,14 @@ int ft_popcount_2l_node_set_nth(const struct cds_ft_type *type,
 		if (is_init) {
 			/* Alloc returned zeroed memory; just write new state. */
 			*(uint32_t *) &node->data[0] = (uint32_t) (1U << hi);
-			*(uint64_t *) &node->data[4] = (uint64_t) (1ULL << lo);
+			*(uint64_t *) &node->data[8] = (uint64_t) (1ULL << lo);
 			pointers[0] = child_node_flag;
 			ft_meta_nr_child_inc(metadata);
 			return 0;
 		}
 
 		root = *(const uint32_t *) &node->data[0];
-		bms  = *(const uint64_t *) &node->data[4];
+		bms  = *(const uint64_t *) &node->data[8];
 		nr_child = (unsigned int) __builtin_popcountll(bms);
 		assert(nr_child < max_lc);
 
@@ -1012,7 +1012,7 @@ int ft_popcount_2l_node_set_nth(const struct cds_ft_type *type,
 		pointers[ptr_idx] = child_node_flag;
 
 		*(uint32_t *) &node->data[0] = root;
-		*(uint64_t *) &node->data[4] = bms;
+		*(uint64_t *) &node->data[8] = bms;
 		ft_meta_nr_child_inc(metadata);
 		return 0;
 	}

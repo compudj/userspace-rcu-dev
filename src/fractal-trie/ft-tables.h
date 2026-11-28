@@ -94,7 +94,7 @@
  * the sub_bm.  A "5+3 byte-split" is 5 high bits + 3 low bits, etc.
  *   - scan_32_8 uses a 5+3 byte-split with u8 nibbles;
  *   - scan_64_4 uses a 6+2 byte-split with u4 nibbles.
- * Both pack root_bm + packed_bms into a fixed 12 B or 16 B header.  So the
+ * Both pack root_bm + packed_bms into a fixed 16 B header.  So the
  * ptr offset is constant (+16 after alignment), and one function serves
  * multiple max_child values.
  *
@@ -196,7 +196,8 @@ static const struct cds_ft_type ft_types[] = {
 /*
  * scan_32_8 (per-slot 5+3 byte-split, max_child=6) puts the following
  * into the 64B order-6 node:
- *   - a 12-byte popcount header (4B root + 8B packed sub_bms);
+ *   - a 16-byte popcount header: 4B root, 4B padding, then 8B packed
+ *     sub_bms, so that each bitmap word is naturally aligned;
  *   - 6 x 8-byte pointers.
  *
  * scan_64_4 (flat 6+2 byte-split, max_child=14) puts the following

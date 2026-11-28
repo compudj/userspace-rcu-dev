@@ -136,7 +136,7 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 			return ret;
 		}
 		qp_root = *(const uint32_t *) &node->data[0];
-		qp_bms  = *(const uint64_t *) &node->data[4];
+		qp_bms  = *(const uint64_t *) &node->data[8];
 		qp_slot1 = (unsigned int) __builtin_popcount(
 				qp_root & ((1U << qp_hi) - 1U));
 		qp_p = (qp_slot1 << 3) | qp_lo;
@@ -286,7 +286,7 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 			if (qp_ptr_idx >= type->max_child)
 				return -ENOSPC;
 			rcu_assign_pointer(qp_pointers[qp_ptr_idx], child_node_flag);
-			uatomic_store((uint64_t *) &node->data[4],
+			uatomic_store((uint64_t *) &node->data[8],
 				qp_bms | (((uint64_t)(1U << qp_lo)) << (qp_slot1 * 8)),
 				CMM_RELAXED);
 			ft_node_count_add(metadata, defer_parent,
@@ -310,7 +310,7 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		 * The byte at slot1 position is guaranteed zero (alloc-zeroed
 		 * or recompact-into; never written for an unpopulated slot).
 		 */
-		uatomic_store((uint64_t *) &node->data[4],
+		uatomic_store((uint64_t *) &node->data[8],
 			qp_bms | (((uint64_t)(1U << qp_lo)) << (qp_slot1 * 8)),
 			CMM_RELAXED);
 		rcu_assign_pointer(qp_pointers[qp_ptr_idx], child_node_flag);
