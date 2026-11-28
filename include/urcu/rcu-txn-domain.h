@@ -50,9 +50,21 @@
 #include <urcu/arch.h>
 #include <urcu/uatomic.h>
 #include <urcu/futex.h>
+#include <urcu/config.h>
+#include <urcu/tls-compat.h>
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+/*
+ * Debug builds count the resolve sections each thread is inside, so that a
+ * dereference of a transaction descriptor can check it runs within one
+ * (urcu_txn_domain_read_held()).
+ */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+# define URCU_TXN_DOMAIN_READ_NEST
+extern DECLARE_URCU_TLS(unsigned int, urcu_txn_domain_read_nest);
 #endif
 
 /* Keep each CPU's counters off the lines the hardware prefetches together. */
@@ -103,6 +115,9 @@ void urcu_txn_domain_read_begin(struct urcu_txn_domain *d,
 	unsigned int period;
 	int cpu;
 
+#ifdef URCU_TXN_DOMAIN_READ_NEST
+	URCU_TLS(urcu_txn_domain_read_nest)++;
+#endif
 	if (caa_unlikely(!d->percpu)) {
 		rs->count = NULL;
 		return;
@@ -125,6 +140,9 @@ static inline
 void urcu_txn_domain_read_end(struct urcu_txn_domain *d,
 		struct urcu_txn_domain_read_state *rs)
 {
+#ifdef URCU_TXN_DOMAIN_READ_NEST
+	URCU_TLS(urcu_txn_domain_read_nest)--;
+#endif
 	if (caa_unlikely(!rs->count))
 		return;
 	/*
@@ -134,6 +152,20 @@ void urcu_txn_domain_read_end(struct urcu_txn_domain *d,
 	 */
 	(void) uatomic_add_return(&rs->count->end, 1, CMM_SEQ_CST);
 	urcu_txn_domain_wake_up_gp(d);
+}
+
+/*
+ * Is the calling thread within a resolve section?  Always true in a build
+ * without the debug count.
+ */
+static inline
+bool urcu_txn_domain_read_held(void)
+{
+#ifdef URCU_TXN_DOMAIN_READ_NEST
+	return URCU_TLS(urcu_txn_domain_read_nest) != 0;
+#else
+	return true;
+#endif
 }
 
 /*

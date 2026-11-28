@@ -307,7 +307,12 @@ static __attribute__((noinline, cold, noreturn))
 void ft_cell_parent_copy_fail(struct cds_ft_inode_flag *parent, const void *site)
 {
 	struct ft_txn_parked *r = ft_flip_proxy_ptr(parent);
-	const struct ft_txn_decision *d = ft_txn_parked_decision(r);
+	struct urcu_txn_domain_read_state rs;
+	const struct ft_txn_decision *d;
+
+	/* The report reads the descriptor: hold a resolve section for it. */
+	urcu_txn_domain_read_begin(&urcu_txn_domain, &rs);
+	d = ft_txn_parked_decision(r);
 
 	fprintf(stderr, "FT CELL PARENT COPY: fresh cell built with a parked "
 		"proxy %p (old %p new %p, decision %p committed %d) "

@@ -30,6 +30,10 @@
 
 #include <urcu/rcu-txn-domain.h>
 #include "compat-smp.h"
+
+#ifdef URCU_TXN_DOMAIN_READ_NEST
+DEFINE_URCU_TLS(unsigned int, urcu_txn_domain_read_nest);
+#endif
 #include "urcu-wait.h"
 
 struct urcu_txn_domain urcu_txn_domain;
