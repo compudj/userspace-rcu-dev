@@ -115,6 +115,39 @@ bool ft_addr_tagging_enabled(void)
 	return false;
 }
 
+/*
+ * Map, or unmap, the probe page at 1UL << FT_SKIP_LEN_SHIFT.  Under
+ * ThreadSanitizer, call the kernel directly.  ThreadSanitizer intercepts
+ * mmap() and refuses a fixed mapping outside its application range with
+ * EPERM.  The probe would then never see the kernel's ENOMEM, and no group
+ * would use the skip-compressed encoding under ThreadSanitizer.  The probe
+ * page is never accessed, so the sanitizer has nothing to track.
+ */
+static
+void *ft_skip_probe_mmap(void *addr, size_t len)
+{
+#ifdef CMM_SANITIZE_THREAD
+	/* syscall() returns -1 and sets errno on failure, as mmap() does. */
+	long ret = syscall(SYS_mmap, addr, len, PROT_NONE,
+		MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+	return ret == -1 ? MAP_FAILED : (void *) ret;
+#else
+	return mmap(addr, len, PROT_NONE,
+		MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+#endif
+}
+
+static
+void ft_skip_probe_munmap(void *addr, size_t len)
+{
+#ifdef CMM_SANITIZE_THREAD
+	(void) syscall(SYS_munmap, addr, len);
+#else
+	munmap(addr, len);
+#endif
+}
+
 static
 bool ft_skip_compressed_validate(void)
 {
@@ -123,11 +156,10 @@ bool ft_skip_compressed_validate(void)
 
 	if (ft_addr_tagging_enabled())
 		return false;
-	p = mmap((void *)(1UL << FT_SKIP_LEN_SHIFT), page, PROT_NONE,
-		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	p = ft_skip_probe_mmap((void *)(1UL << FT_SKIP_LEN_SHIFT), page);
 	if (p != MAP_FAILED) {
 		/* Mapping succeeded: the bit is within the VA range. */
-		munmap(p, page);
+		ft_skip_probe_munmap(p, page);
 		return false;
 	}
 	if (errno != ENOMEM)
