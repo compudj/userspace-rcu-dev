@@ -31,7 +31,7 @@
 
 #include "tap.h"
 
-#define NR_TESTS 36
+#define NR_TESTS 37
 
 /* Per-record tag: bit 0 of the proxy pointer (latches are 16B-aligned). */
 #define TEST_TAG	1UL
@@ -83,8 +83,8 @@ int main(void)
 
 	rcu_register_thread();
 	plan_tests(NR_TESTS);
-	if (urcu_txn_sw_setup()) {
-		diag("urcu_txn_sw_setup: cannot allocate the engine's state");
+	if (urcu_txn_cache_get()) {
+		diag("urcu_txn_cache_get: cannot allocate the engine's state");
 		return 1;
 	}
 
@@ -233,8 +233,14 @@ int main(void)
 		struct urcu_txn_sw_txn _t, *t = &_t;
 		enum urcu_txn_status st = URCU_TXN_STATUS_OK;
 		bool settled = true;
+		size_t old_limit = urcu_txn_cache_get_limit();
 		int i;
 
+		/*
+		 * No limit, so no steal.  A steal would free the open batch
+		 * before it fills, and no batch would reach counting_call_rcu.
+		 */
+		urcu_txn_cache_set_limit(0);
 		reclaim_calls = 0;
 		for (i = 0; i < 32; i++) {
 			s1 = (void *) 0x10;
@@ -251,6 +257,7 @@ int main(void)
 					s3 != (void *) 0x31)
 				settled = false;
 		}
+		urcu_txn_cache_set_limit(old_limit);
 		ok(st == URCU_TXN_STATUS_OK, "commit_flavor multi-edge returns OK");
 		ok(settled, "commit_flavor slots all settled to new");
 		ok(reclaim_calls == 1,
@@ -436,10 +443,39 @@ int main(void)
 	}
 
 	/*
-	 * Run the pending batch callbacks.  A partial batch stays in its pool
-	 * until the next retire there (urcu_txn_sw_retire).
+	 * 13. Teardown drain: a partial batch stays in its pool, and
+	 * rcu_barrier() does not free it.  urcu_txn_cache_drain() does.
 	 */
+	{
+		size_t old_limit = urcu_txn_cache_get_limit();
+		void *s1, *s2;
+		struct urcu_txn_sw_txn _t, *t = &_t;
+		size_t before;
+		int i;
+
+		urcu_txn_cache_set_limit(0);
+		rcu_barrier();
+		urcu_txn_cache_drain();
+		for (i = 0; i < 3; i++) {
+			s1 = (void *) 0x10;
+			s2 = (void *) 0x20;
+			urcu_txn_sw_init(t);
+			urcu_txn_sw_record(t, &s1, (void *) 0x10, (void *) 0x11, TEST_TAG);
+			urcu_txn_sw_record(t, &s2, (void *) 0x20, (void *) 0x21, TEST_TAG);
+			(void) urcu_txn_sw_commit_flavor(t, counting_call_rcu);
+		}
+		rcu_barrier();
+		before = urcu_txn_cache_pending();
+		urcu_txn_cache_drain();
+		ok(before > 0 && urcu_txn_cache_pending() == 0,
+			"drain frees a partial batch that rcu_barrier() leaves "
+			"(%zu bytes pending before, %zu after)", before,
+			urcu_txn_cache_pending());
+		urcu_txn_cache_set_limit(old_limit);
+	}
+
 	rcu_barrier();
+	urcu_txn_cache_put();
 	rcu_unregister_thread();
 	free_all_cpu_call_rcu_data();
 	return exit_status();

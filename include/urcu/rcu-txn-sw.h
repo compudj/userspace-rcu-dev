@@ -809,24 +809,41 @@ void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
 		void (*call_rcu_fn)(struct rcu_head *, void (*)(struct rcu_head *)));
 
 /*
- * Allocate the engine's per-CPU state: the descriptor cache's read side and
- * its retire pools.  Returns 0, or -ENOMEM.  It is idempotent and thread-safe,
- * and the library tries it at load time.  An embedder calls it before its
- * first commit and stops on an error: the engine has no mode without this
+ * Take a reference on the shared descriptor cache: its read side and its
+ * per-CPU retire pools.  The first reference allocates them.  Return 0, or
+ * -ENOMEM with no reference taken.  An embedder takes one before its first
+ * commit, and stops on an error: the engine cannot commit without this
  * state.
+ *
+ * urcu_txn_cache_put() drops it.  The last one drains the cache (see
+ * urcu_txn_cache_drain()) and frees the state.  By then no commit may run,
+ * and no reader may be in a resolve section.  Call the flavor's
+ * rcu_barrier() first, so that the pending batch callbacks have run.
  */
-int urcu_txn_sw_setup(void);
+int urcu_txn_cache_get(void);
+void urcu_txn_cache_put(void);
 
 /*
  * The cache limit: bytes of retired descriptor blocks that one CPU may hold
  * before it waits for a cache grace period to reuse them.  0 means no limit.
- * The default is 1 MiB, or URCU_TXN_CACHE_LIMIT from the environment.
+ * It limits mutation bursts: a retire that crosses it waits for readers.
+ * The default is 16 KiB, or URCU_TXN_CACHE_LIMIT from the environment.
  */
 size_t urcu_txn_cache_get_limit(void);
 void urcu_txn_cache_set_limit(size_t bytes);
 /* Statistics: how many times a pool stole, and the bytes still pending. */
 unsigned long urcu_txn_cache_steal_count(void);
 size_t urcu_txn_cache_pending(void);
+
+/*
+ * Wait for one grace period of the descriptor cache, then free every
+ * retired descriptor block and the spare batch records.  This is for
+ * teardown.  Otherwise a partial batch waits for the next retire on its CPU,
+ * and rcu_barrier() does not free it.  A pending callback still owns its
+ * batch record and frees it.  So call the flavor's rcu_barrier() first to
+ * free those too.  Must not be called within a resolve section.
+ */
+void urcu_txn_cache_drain(void);
 
 /*
  * call_rcu callback: free a committed transaction's persistent group block and

@@ -156,8 +156,8 @@ int main(void)
 	int i, k;
 
 	plan_tests(NR_TESTS);
-	if (urcu_txn_sw_setup()) {
-		diag("urcu_txn_sw_setup: cannot allocate the engine's state");
+	if (urcu_txn_cache_get()) {
+		diag("urcu_txn_cache_get: cannot allocate the engine's state");
 		return 1;
 	}
 	if (create_all_cpu_call_rcu_data(0))
@@ -228,6 +228,7 @@ int main(void)
 		"forward/reverse walks stayed monotone (coherent both directions)");
 
 	rcu_barrier();
+	urcu_txn_cache_put();
 	rcu_unregister_thread();
 	free_all_cpu_call_rcu_data();
 	return exit_status();

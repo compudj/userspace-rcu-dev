@@ -149,7 +149,7 @@ int main(void)
 	red = getenv("TXN_CACHE_RED") != NULL;
 	plan_tests(NR_TESTS);
 
-	ok(urcu_txn_cache_rcu_init() == 0 && urcu_txn_cache_rcu.percpu != NULL,
+	ok(urcu_txn_cache_rcu_get() == 0 && urcu_txn_cache_rcu.percpu != NULL,
 		"cache read side initialized (%d CPUs)", urcu_txn_cache_rcu.nr_cpus);
 	t0 = now_ms();
 	urcu_txn_cache_synchronize();
@@ -187,5 +187,6 @@ int main(void)
 	ok(red || gp0 < nr_calls, "concurrent callers shared grace periods");
 	ok(nr_bad == 0, "no reader saw a poisoned object (%lu bad loads)",
 		nr_bad);
+	urcu_txn_cache_rcu_put();
 	return exit_status();
 }

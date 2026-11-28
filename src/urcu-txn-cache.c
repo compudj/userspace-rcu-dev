@@ -27,6 +27,7 @@
 #include <poll.h>		/* urcu-wait.h */
 #include <stdbool.h>
 #include <stdlib.h>
+#include <urcu/assert.h>
 #include <string.h>
 #include <pthread.h>
 
@@ -276,19 +277,18 @@ void urcu_txn_cache_synchronize(void)
 	urcu_wake_all_waiters(&waiters);
 }
 
-static pthread_mutex_t urcu_txn_cache_rcu_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t urcu_txn_cache_rcu_ref_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long urcu_txn_cache_rcu_refcount;	/* under ref_lock */
 
-int urcu_txn_cache_rcu_init(void)
+int urcu_txn_cache_rcu_get(void)
 {
 	struct urcu_txn_cache_rcu *d = &urcu_txn_cache_rcu;
 	struct urcu_txn_cache_rcu_cpu *percpu;
 	int n, ret = 0;
 
-	if (caa_likely(uatomic_load(&d->percpu, CMM_ACQUIRE)))
-		return 0;
-	pthread_mutex_lock(&urcu_txn_cache_rcu_init_lock);
-	if (d->percpu)
-		goto end;
+	pthread_mutex_lock(&urcu_txn_cache_rcu_ref_lock);
+	if (urcu_txn_cache_rcu_refcount)
+		goto take;
 	n = get_possible_cpus_array_len();
 	if (n < 1)
 		n = 1;
@@ -301,17 +301,25 @@ int urcu_txn_cache_rcu_init(void)
 	memset(percpu, 0, (size_t) n * sizeof(*percpu));
 	d->nr_cpus = n;
 	uatomic_store(&d->percpu, percpu, CMM_RELEASE);
+take:
+	urcu_txn_cache_rcu_refcount++;
 end:
-	pthread_mutex_unlock(&urcu_txn_cache_rcu_init_lock);
+	pthread_mutex_unlock(&urcu_txn_cache_rcu_ref_lock);
 	return ret;
 }
 
-/*
- * Try at load time, so that a process which never checks pays nothing more.
- * A failure is reported to whoever calls urcu_txn_cache_rcu_init() next.
- */
-static __attribute__((constructor))
-void urcu_txn_cache_rcu_ctor(void)
+void urcu_txn_cache_rcu_put(void)
 {
-	(void) urcu_txn_cache_rcu_init();
+	struct urcu_txn_cache_rcu *d = &urcu_txn_cache_rcu;
+	struct urcu_txn_cache_rcu_cpu *percpu = NULL;
+
+	pthread_mutex_lock(&urcu_txn_cache_rcu_ref_lock);
+	urcu_posix_assert(urcu_txn_cache_rcu_refcount);
+	if (!--urcu_txn_cache_rcu_refcount) {
+		percpu = d->percpu;
+		uatomic_store(&d->percpu, NULL, CMM_RELAXED);
+		d->nr_cpus = 0;
+	}
+	pthread_mutex_unlock(&urcu_txn_cache_rcu_ref_lock);
+	free(percpu);
 }

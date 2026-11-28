@@ -607,11 +607,6 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 	       max_key_len = FT_MAX_KEY_LEN;
 
 	ft_specialized_scan_layout_assert();
-	/* The commit engine's per-CPU state: fail here, not at a commit. */
-	if (urcu_txn_sw_setup()) {
-		*result_ft_group = NULL;
-		return CDS_FT_STATUS_MEMORY_ERROR;
-	}
 	if (attr) {
 		key_len = attr->key_len;
 		max_key_len = attr->max_key_len;
@@ -623,6 +618,15 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 	}
 	ft_group = calloc(1, sizeof(*ft_group));
 	if (!ft_group) {
+		*result_ft_group = NULL;
+		return CDS_FT_STATUS_MEMORY_ERROR;
+	}
+	/*
+	 * Each group holds a reference on the commit engine's per-CPU state.
+	 * Fail here, not at a commit.
+	 */
+	if (urcu_txn_cache_get()) {
+		free(ft_group);
 		*result_ft_group = NULL;
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
@@ -756,6 +760,12 @@ enum cds_ft_status cds_ft_group_destroy(struct cds_ft_group *ft_group)
 	cds_ft_free_all_arenas(ft_group);
 	pthread_mutex_destroy(&ft_group->arena_lock);
 	free(ft_group);
+	/*
+	 * Drop the group's reference on the commit engine's state.  The last
+	 * group drains the retired descriptors; the barrier above ran their
+	 * batch callbacks.
+	 */
+	urcu_txn_cache_put();
 	return CDS_FT_STATUS_OK;
 }
 

@@ -125,7 +125,7 @@ void urcu_txn_cache_read_begin(struct urcu_txn_cache_rcu *d,
 #ifdef URCU_TXN_CACHE_READ_NEST
 	URCU_TLS(urcu_txn_cache_read_nest)++;
 #endif
-	/* urcu_txn_cache_rcu_init() must have succeeded first. */
+	/* Some user must hold a reference (urcu_txn_cache_rcu_get()). */
 	urcu_assert_debug(d->percpu);
 	cpu = sched_getcpu();
 	if (caa_unlikely(cpu < 0 || cpu >= d->nr_cpus))
@@ -188,12 +188,17 @@ bool urcu_txn_cache_read_held(void)
 void urcu_txn_cache_synchronize(void);
 
 /*
- * Allocate the per-CPU counters of the cache's read side.  Returns 0, or
- * -ENOMEM.  It is idempotent and thread-safe.  The library tries it at load
- * time.  Call it before the first read section, and stop on an error: the
- * read side has no other mode.  urcu_txn_sw_setup() calls it.
+ * Take a reference on the cache's read side.  The first reference allocates
+ * its per-CPU counters.  Return 0, or -ENOMEM with no reference taken.
+ * There is no fallback without the counters, so the caller must stop on an
+ * error.  urcu_txn_cache_get() calls this.
+ *
+ * urcu_txn_cache_rcu_put() drops the reference.  The last one frees the
+ * counters.  By then, no thread may be in a read section of the cache or
+ * waiting for its grace period.
  */
-int urcu_txn_cache_rcu_init(void);
+int urcu_txn_cache_rcu_get(void);
+void urcu_txn_cache_rcu_put(void);
 
 #ifdef __cplusplus
 }
