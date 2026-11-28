@@ -6715,22 +6715,20 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * cap_free is exactly FT_GLUE_FLOOR_FREE, which is
 			 * also what ft_glue_defer_free asserts against.
 			 *
-			 * DOUBLED.  Under the coarse lock spacings (since
-			 * removed), a FENCED entry cost two records:
-			 *   - the tombstone on the retired node;
-			 *   - the {LOCK|s -> s} release of the anchor that
-			 *     carried it.
-			 * Under per-node the two words are one, so it costs one
-			 * record.
+			 * Each entry costs one record.  A FENCED entry's retire
+			 * fuses the tombstone and the release into one
+			 * {LOCK|s -> TOMBSTONE|s} record, because the lock is
+			 * the retired node's own word
+			 * (ft_glue_tombstone_free_list).
 			 *
 			 * Counted unconditionally, on the GLUE term's own
-			 * reasoning.  It overlaps that term by one floor.  A
+			 * reasoning, so the GLUE arm counts it twice.  A
 			 * reservation is where OOM gets ANSWERED.  Once the
 			 * publish has landed, the op is past the point where
 			 * there is an answer.  A shortfall then surfaces as a
 			 * sticky -ENOMEM at the commit instead.
 			 */
-			2 * FT_GLUE_FLOOR_FREE +
+			FT_GLUE_FLOOR_FREE +
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 			/*
 			 * A FOLDED COLLAPSE.  Dropping S_top can leave BP with
