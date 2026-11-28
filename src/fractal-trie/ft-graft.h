@@ -5281,8 +5281,13 @@ retry_swap:
 					(const void *) swap_ft->root);
 				/*
 				 * The childless root whose key chain went into
-				 * dst on its own: nothing names it any more, and
-				 * the exclusive swap_ft has no reader inside it.
+				 * dst on its own: nothing names it any more.
+				 * So free it without a grace period.  No dst
+				 * reader ever reached it: the head's back edge
+				 * moved to its dst parent in the same commit as
+				 * the forward publish
+				 * (ft_glue_set_publish_old).  And the exclusive
+				 * swap_ft has no reader inside it.
 				 */
 				if (swap_nil_only) {
 					ft_meta_tombstone_set_flip(swap_rmeta);
