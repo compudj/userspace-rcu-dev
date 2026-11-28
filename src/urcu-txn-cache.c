@@ -101,13 +101,22 @@ void check_active_readers(struct urcu_txn_cache_rcu *d, bool *active_readers)
 	uintptr_t sum[2] = { 0, 0 };	/* begin - end */
 	int i;
 
+	/*
+	 * Acquire: a reader's "end" increment releases its section.  Seeing
+	 * it here orders the section before whatever follows the grace
+	 * period, such as the reuse of a block.  The fences of the grace
+	 * period already give that order, but ThreadSanitizer does not model
+	 * fences.  It would report each reuse as a race with the reader.  The
+	 * acquire costs only on the grace period's slow path, not on the read
+	 * side.
+	 */
 	for (i = 0; i < d->nr_cpus; i++) {
 		struct urcu_txn_cache_rcu_cpu *c = &d->percpu[i];
 
 		if (active_readers[0])
-			sum[0] -= uatomic_load(&c->count[0].end, CMM_RELAXED);
+			sum[0] -= uatomic_load(&c->count[0].end, CMM_ACQUIRE);
 		if (active_readers[1])
-			sum[1] -= uatomic_load(&c->count[1].end, CMM_RELAXED);
+			sum[1] -= uatomic_load(&c->count[1].end, CMM_ACQUIRE);
 	}
 
 	/*
