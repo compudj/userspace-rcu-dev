@@ -3691,8 +3691,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * it carries. A group whose keys all have one length cannot express
 	 * that. The refusal is a shape code, not an argument answer, for the
 	 * same reason as the overflow one. ft_rekey_refuse_uncovered owns
-	 * the "a rekey needs a variable-length group" contract and returns
-	 * INVALID_ARGUMENT for it.
+	 * the rule that prefixes of different lengths need a variable-length
+	 * group, and returns INVALID_ARGUMENT for it.
 	 *
 	 * ☠ THE JUNCTION GATE BELOW IS WHAT KEEPS THIS HONEST. With the
 	 * lengths free, the src and dst junctions no longer sit on the same
@@ -9623,9 +9623,10 @@ static enum cds_ft_status ft_rekey_refuse_uncovered(struct cds_ft *ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	/*
-	 * A fixed-length group is refused here, as the public contract says.
-	 * The atomic writer serves it, and reaching here means its cut did not
-	 * cover the shape.
+	 * The atomic writer serves a fixed-length group.  Reaching here means
+	 * its cut did not cover the shape, or the prefixes differ in length.
+	 * The public contract refuses both with INVALID_ARGUMENT, before the
+	 * check for an absent @src_key.
 	 */
 	if (ft->group->key_len != CDS_FT_LEN_VARIABLE) {
 		FT_TP(merge_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);

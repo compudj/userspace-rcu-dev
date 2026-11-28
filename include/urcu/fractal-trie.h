@@ -2457,7 +2457,8 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
  * prefixes of different lengths would change it, so it is refused with
  * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR and the trie is left untouched.  So
  * is, on such a group, a shape which the atomic writer does not cover (see
- * below).  A VARIABLE-length group takes prefixes of any two lengths.
+ * below).  Both refusals come before the check for an absent @src_key.  A
+ * VARIABLE-length group takes prefixes of any two lengths.
  *
  * COMPILED IN ON EVERY BUILD, including -DNO_FEATURE_FT_MERGE.  An empty
  * destination makes this a graft, not a union.  So none of the merge
@@ -2469,16 +2470,19 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
  * nothing to do with the build.  A same-trie move is served by the atomic
  * writer or not at all.  Staging one through a detached subtree would hide
  * live keys from readers for a grace period.  So a SHAPE outside that
- * writer's cut is refused with NOT_SUPPORTED on every configuration alike.
+ * writer's cut is refused with NOT_SUPPORTED on every build alike.  On a
+ * fixed-length group it is refused with INVALID_ARGUMENT_ERROR instead (see
+ * above).
  *
  * Returns CDS_FT_STATUS_OK (including when @src_key is absent -- a no-op),
  * CDS_FT_STATUS_POPULATED_ERROR if @dst_key is occupied, CDS_FT_STATUS_MEMORY_ERROR,
  * or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR (NULL @ft, a key length exceeding the
- * group maximum, prefixes of different lengths on a fixed-length group,
- * overlapping keys, or a speculative trie),
+ * group maximum, prefixes of different lengths or an uncovered shape on a
+ * fixed-length group, overlapping keys, or a speculative trie),
  * CDS_FT_STATUS_OVERFLOW_ERROR (a moved key would exceed the group maximum
  * length), or CDS_FT_STATUS_NOT_SUPPORTED (the group did not opt in with
- * cds_ft_group_attr_set_rekey(), or an uncovered shape, see above).
+ * cds_ft_group_attr_set_rekey(), or an uncovered shape on a variable-length
+ * group, see above).
  *
  * Update concurrency: this is a bulk op, like cds_ft_graft.  Under
  * CDS_FT_WRITER_LOCK_FINE or _COARSE the caller needs no mutex of its own.
@@ -2505,8 +2509,8 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
  *
  * This is the merge (occupied-destination) counterpart of
  * cds_ft_rekey_graft.  It is to cds_ft_rekey_graft what cds_ft_merge_at is
- * to cds_ft_graft.  It has the same disjoint-key, EAGER and
- * fixed-length-group requirements.  It returns the same statuses as
+ * to cds_ft_graft.  It has the same disjoint-key and EAGER requirements, and
+ * the same rules on a fixed-length group.  It returns the same statuses as
  * cds_ft_rekey_graft, except that it never returns
  * CDS_FT_STATUS_POPULATED_ERROR: an occupied @dst_key is merged into.
  *
