@@ -206,8 +206,8 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 
 		ft_lock_ctx_init(&lctx, NULL,
 			retire_glue ? retire_glue->op : NULL);
-		ret = ft_detach_node(src_ft, &lctx, d.nfp, d.pnfp, d.depth,
-				/*free_detached_subtree=*/ false, NULL, pubp, run,
+		ret = ft_detach_node(src_ft, &lctx, d.nfp, d.up[0].slot,
+				d.depth, /*free_detached_subtree=*/ false, NULL, pubp, run,
 				retire_glue, NULL, 0,
 				/*
 				 * Fold the whole-subtree count removal onto
@@ -1699,7 +1699,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	struct cds_ft_inode_flag *S = d_src->nf;
 	struct cds_ft_inode_flag *D = d_dst->nf;
 	struct cds_ft_inode_flag *M, *M_slot = NULL, *pub, *D_old;
-	struct cds_ft_inode_flag *pub_parent = d_dst->pnf, **pub_slot = d_dst->nfp;
+	struct cds_ft_inode_flag *pub_parent = d_dst->up[0].nf, **pub_slot = d_dst->nfp;
 	struct cds_ft_inode *fresh_root = NULL;
 	struct cds_ft_metadata *fresh_meta;
 	struct ft_flip_txn *txn;
@@ -1728,18 +1728,19 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * Edge D: the merge point's PARENT is a COMPRESSED node cn_p, reached
 	 * via a grandparent skip slot.  cn_p's own parent cannot be compressed
 	 * ("no two adjacent compressed" invariant).  So the grandparent slot
-	 * d_dst->pnfp is a plain internal slot that merely *holds* skip(cn_p).
-	 * Handle it one level up:
+	 * d_dst->up[0].slot is a plain internal slot that merely *holds*
+	 * skip(cn_p).  Handle it one level up:
 	 * - the merge is EXACT at d_dst->nf (off_dst == 0);
 	 * - M is wrapped under a fresh copy of the WHOLE cn_p;
-	 * - that copy is published into d_dst->pnfp in place of skip(cn_p).
+	 * - that copy is published into d_dst->up[0].slot in place of
+	 *   skip(cn_p).
 	 * This is the machinery of a KEY_SHORTER dst wrap, with cn_p as the
 	 * wrapped node and the grandparent as the publish point.  ks_dst and
 	 * ed are mutually exclusive: a KEY_SHORTER merge point sits inside
 	 * cn_d, whose parent is internal.
 	 */
-	ed = (d_dst->pnf &&
-	      ft_node_compressed(ft_resolve_skip_compressed(dst_ft, d_dst->pnf)));
+	ed = (d_dst->up[0].nf &&
+	      ft_node_compressed(ft_resolve_skip_compressed(dst_ft, d_dst->up[0].nf)));
 
 	/* Size both glues from a read-only pre-pass (with headroom). */
 	ft_merge_count(dst_ft, S, off_src, D, off_dst, &cnt);
@@ -1813,7 +1814,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 *
 	 * Edge D (ed): the merge point's parent is the compressed node cn_p.
 	 * Wrap M under the WHOLE cn_p and replace cn_p at the grandparent slot
-	 * d_dst->pnfp (pub_parent = d_dst->ppnf).
+	 * d_dst->up[0].slot (pub_parent = d_dst->up[1].nf).
 	 *
 	 * Either way, reclaim the replaced compressed node.  ft_merge_build
 	 * entered it (or, for Edge D, did not touch it) without recording the
@@ -1830,8 +1831,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * via the glue.  Only the TOP M can hit this.  Its lone child is always
 	 * a FRESH recursion result, so the deferred child edge carries
 	 * dst_origin=false correctly and disturbs no flip edge.  A root dst
-	 * merge point (d_dst->pnf == NULL) is exempt: a 1-child internal is
-	 * canonical at the root.
+	 * merge point (d_dst->up[0].nf == NULL) is exempt: a 1-child internal
+	 * is canonical at the root.
 	 */
 	if (ks_dst || ed) {
 		struct cds_ft_compressed_node *wrap_cn;
@@ -1840,11 +1841,12 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 
 		if (ed) {
 			wrap_cn = ft_compressed_node_ptr(
-				ft_resolve_skip_compressed(dst_ft, d_dst->pnf));
+				ft_resolve_skip_compressed(dst_ft,
+					d_dst->up[0].nf));
 			wrap_len = wrap_cn->len;
 			wrap_depth = (unsigned int) d_dst->depth - wrap_len;
-			pub_parent = d_dst->ppnf;
-			pub_slot = d_dst->pnfp;
+			pub_parent = d_dst->up[1].nf;
+			pub_slot = d_dst->up[0].slot;
 		} else {	/* ks_dst */
 			wrap_cn = ft_compressed_node_ptr(D);
 			wrap_len = off_dst;
@@ -1965,10 +1967,10 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 *
 	 * @D_old is the flip proxy's old target: the value @pub_slot currently
 	 * holds.  Read it from the live slot.  For the compressed shapes the
-	 * descent resolved d->nf / d->pnf to the PLAIN flag, while the slot
-	 * holds the SKIP form.  And *pub_slot is untouched until the flip.  The
-	 * build is invisible, and apply_deferred wires back-pointers, not this
-	 * forward slot.
+	 * descent resolved d->nf / d->up[0].nf to the PLAIN flag, while the
+	 * slot holds the SKIP form.  And *pub_slot is untouched until the flip.
+	 * The build is invisible, and apply_deferred wires back-pointers, not
+	 * this forward slot.
 	 */
 	if (ft_node_compressed(pub))
 		M_slot = ft_publish_compressed(dst_ft,
@@ -3540,9 +3542,9 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 merge_spine_retry:
 	/*
 	 * The spine-copy path below descends the live dst here.  It then node
-	 * locks descent-captured dst nodes (@d_dst->pnf / ->ppnf, the dup-chain
-	 * holders) inside ft_merge_spine_copy.  Two things keep them from being
-	 * freed in between:
+	 * locks descent-captured dst nodes (@d_dst->up[0].nf and up[1].nf, the
+	 * dup-chain holders) inside ft_merge_spine_copy.  Two things keep them
+	 * from being freed in between:
 	 * - the dst writer scope holds the FT-wide lock, so no peer writer
 	 *   runs;
 	 * - on a shared dst, the attempt's op handle holds a read section

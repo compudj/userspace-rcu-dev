@@ -9274,9 +9274,9 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		 * coarse arm below states and applies (its `prefix` test).  The
 		 * key can end AT an internal node whose external_nodes carry
 		 * the leaf.  That is a PREFIX KEY.  The holder is then @d.nf at
-		 * @d.depth, not @d.pnf.
+		 * @d.depth, not @d.up[0].nf.
 		 *
-		 * ☠ Taking @d.pnf unconditionally loses a key.  A peer may
+		 * ☠ Taking @d.up[0].nf unconditionally loses a key.  A peer may
 		 * insert a key that extends @node's.  It converts @node's leaf
 		 * into a prefix head in place and retires nothing.  It chains
 		 * @node into that head's external_nodes (ft-insert.h,
@@ -9295,7 +9295,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		 */
 		prefix = d.nf && !ft_node_external(d.nf) &&
 			d.depth == key_len;
-		fwd = prefix ? d.nf : d.pnf;
+		fwd = prefix ? d.nf : d.up[0].nf;
 		/*
 		 * ☞ A DEAD FORWARD HOLDER IS A RETRY, NOT A MISS -- the second
 		 * half of the same two-arm inconsistency.  The coarse arm below

@@ -2150,16 +2150,16 @@ int ft_node_recompact(enum ft_recompact mode,
 
 			if (inh_hint) {
 				/*
-				 * §11 cross-trie graft: the caller's reanchoring
-				 * descent captured (parent, slot) coherently at the
-				 * LIVE level (d->ppnf, d->pnfp).  Use it verbatim
-				 * instead of
-				 * ft_resolve_parent_slot(@metadata).  That
-				 * call reads @metadata's own back-pointer,
-				 * which is stale.  Once a shared-spine peer
-				 * frees the old parent, it dangles to a
-				 * reclaimed node (Defect C).  A NULL
-				 * hint->parent is a publish into &ft->root.
+				 * §11 cross-trie graft: the caller's
+				 * reanchoring descent captured (parent, slot)
+				 * coherently at the LIVE level (d->up[1].nf,
+				 * d->up[0].slot).  Use it verbatim instead of
+				 * ft_resolve_parent_slot(@metadata).  That call
+				 * reads @metadata's own back-pointer, which is
+				 * stale.  Once a shared-spine peer frees the
+				 * old parent, it dangles to a reclaimed node
+				 * (Defect C).  A NULL hint->parent is a publish
+				 * into &ft->root.
 				 */
 				inh_parent = ft_parent_node(inh_hint->parent);
 				inh_slot = inh_hint->slot;
@@ -3050,7 +3050,7 @@ skip_copy:
 		 * below rewrites the GRANDPARENT's skip pointer.  So it must
 		 * name the SAME coherent grandparent the forward publish
 		 * uses.  That is the LIVE reanchored @inh_hint->parent
-		 * (== d->ppnf).  It is NOT old_meta->parent, which is the
+		 * (== d->up[1].nf).  It is NOT old_meta->parent, which is the
 		 * very stale/dangling back-pointer the hint exists to avoid.
 		 * Without this the SKIP_X store lands in a relocated (or
 		 * freed/reclaimed) grandparent: the wild store merely moves
@@ -3100,13 +3100,14 @@ skip_copy:
 				cds_ft_item_to_metadata(
 					(struct cds_ft_inode *) cn);
 			/*
-			 * §11 cross-trie graft (Defect C, SKIP_X level): the dual
-			 * slot is a slot in cn's parent (the great-grandparent).
-			 * ft_get_parent_slot(cn_meta) recovers it from cn's OWN raw
-			 * back-pointer, which dangles to a freed great-grandparent
-			 * once a peer relocates it (lazy reanchor).  When the
-			 * caller supplied a descent hint, use its coherent
-			 * slot (d->ppnfp).  The descent captured it by
+			 * §11 cross-trie graft (Defect C, SKIP_X level): the
+			 * dual slot is a slot in cn's parent (the
+			 * great-grandparent).  ft_get_parent_slot(cn_meta)
+			 * recovers it from cn's OWN raw back-pointer, which
+			 * dangles to a freed great-grandparent once a peer
+			 * relocates it (lazy reanchor).  When the caller
+			 * supplied a descent hint, use its coherent slot
+			 * (d->up[1].slot).  The descent captured it by
 			 * navigating the CURRENT tree.  It names the live
 			 * relocated great-grandparent, not cn's stale
 			 * back-edge.

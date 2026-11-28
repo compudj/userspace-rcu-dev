@@ -88,9 +88,9 @@ struct ft_insert_commit {
 	struct cds_ft_inode_flag **slot;	/* forward-publish sentinel (one-commit
 						 * parked) -- the txn settles the edges */
 	/*
-	 * Base of the count propagation for the post-commit +1.  The key
-	 * counts only once it is reachable.  This is the deepest node whose
-	 * nr_keys must reflect the fresh key.  NULL = the caller's *d.pnfp.
+	 * Base of the count propagation for the post-commit +1.  The key counts
+	 * only once it is reachable.  This is the deepest node whose nr_keys
+	 * must reflect the fresh key.  NULL = the caller's *d.up[0].slot.
 	 */
 	struct cds_ft_inode_flag *count_from;
 	/*
@@ -1832,13 +1832,13 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	 * and fresh new subtree), both -> branch_flag.
 	 */
 	/*
-	 * I3 count fold reservation.  The diverge caller records the +1
-	 * count walk from the STABLE parent of the split compressed node up
-	 * to the root.  That parent is d->pnf, and its slot @parent_slot is
-	 * what this commit flips.  The walk takes at most @node_depth
-	 * ancestor edges.  Every fresh split node already carries its full
-	 * post-commit count, so the walk never touches one.  Reserve by the
-	 * actual node depth (0 when rank stats are off).
+	 * I3 count fold reservation.  The diverge caller records the +1 count
+	 * walk from the STABLE parent of the split compressed node up to the
+	 * root.  That parent is d->up[0].nf, and its slot @parent_slot is what
+	 * this commit flips.  The walk takes at most @node_depth ancestor
+	 * edges.  Every fresh split node already carries its full post-commit
+	 * count, so the walk never touches one.  Reserve by the actual node
+	 * depth (0 when rank stats are off).
 	 */
 	/*
 	 * Concurrent-writer conflict check (Phase 4.3).  @parent_slot was
@@ -2198,7 +2198,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		 * junction.  The junction and the prefix below are both
 		 * built full, so the fresh cluster is off the count walk.
 		 * The +1 rides the commit as edges on the STABLE ancestors
-		 * from d->pnf up.
+		 * from d->up[0].nf up.
 		 */
 		ft_nr_keys_store(ft,jct_meta, child_nr_keys + 1,
 			CMM_RELAXED);
@@ -3147,9 +3147,9 @@ int ft_attach_node(struct cds_ft *ft,
 			 * relocation is single-level: ft_node_set_nth_rec
 			 * rebuilds only the attach node, and the grandparent is
 			 * not relocated.  This is equivalent to the old
-			 * post-commit walk from *d.pnfp.  Post-commit, that
-			 * walk is exactly this relocated copy (+1), then its
-			 * stable ancestors.
+			 * post-commit walk from *d.up[0].slot.  Post-commit,
+			 * that walk is exactly this relocated copy (+1), then
+			 * its stable ancestors.
 			 *
 			 * Reader-safety of this pre-commit +1.  Before the
 			 * commit, the fresh copy is reachable ONLY as an
@@ -3305,15 +3305,14 @@ int ft_attach_node(struct cds_ft *ft,
 			 * key's reserved forward slot.  The count then flips
 			 * ATOMICALLY with the structural publish, and
 			 * insert_done skips the standalone post-commit
-			 * root-ward count walk.  The fresh branch below
-			 * carries its +1 from build (build-invisible plain
-			 * stores).  So the recorded walk never touches it.
-			 * Under the retained writer exclusion, the behaviour
-			 * is identical to the old post-commit walk from
-			 * *d.pnfp, which in place is exactly attach_node_flag.
-			 * The relocation branch above (I7) also sets
-			 * count_folded: it records its walk from the
-			 * grandparent.
+			 * root-ward count walk.  The fresh branch below carries
+			 * its +1 from build (build-invisible plain stores).  So
+			 * the recorded walk never touches it.  Under the
+			 * retained writer exclusion, the behaviour is identical
+			 * to the old post-commit walk from *d.up[0].slot, which
+			 * in place is exactly attach_node_flag.  The relocation
+			 * branch above (I7) also sets count_folded: it records
+			 * its walk from the grandparent.
 			 */
 			ic->count_from = attach_node_flag;
 			ic->count_folded = true;
@@ -3714,14 +3713,14 @@ int ft_insert_compressed_diverge(struct cds_ft *ft,
 	 * live parent before publishing the cluster's forward slot, so the
 	 * caller does not need to set the parent here.
 	 *
-	 * I3 count fold: @d->pnf is the STABLE parent.  This commit flips its
-	 * child slot (d->nfp) to the fresh split cluster.  Every fresh split
-	 * node was built with its full post-commit count.  So the +1 count
-	 * walk starts at d->pnf and touches only commit-invariant ancestors.
-	 * Record it into the commit txn (reserved at arm) and skip the
-	 * post-commit propagate.
+	 * I3 count fold: @d->up[0].nf is the STABLE parent.  This commit flips
+	 * its child slot (d->nfp) to the fresh split cluster.  Every fresh
+	 * split node was built with its full post-commit count.  So the +1
+	 * count walk starts at d->up[0].nf and touches only commit-invariant
+	 * ancestors.  Record it into the commit txn (reserved at arm) and skip
+	 * the post-commit propagate.
 	 */
-	ic->count_from = d->pnf;
+	ic->count_from = d->up[0].nf;
 	ic->count_folded = true;
 	return 0;
 }
@@ -3774,7 +3773,7 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	/*
 	 * DLM Step 1: under LOCK_FINE, acquire the whole split lock-set
 	 * {CN, P} up front, in one all-or-none MCAS.  P is CN's parent
-	 * @d->pnf, the value-swap publish target below.  This mirrors the
+	 * @d->up[0].nf, the value-swap publish target below.  This mirrors the
 	 * diverge builder.  Non-DLM / non-lock_fine keeps the single CN
 	 * lock-acquire (byte-identical).
 	 */
@@ -3826,11 +3825,11 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	jct_meta->external_nodes = node;
 	/*
 	 * Reserve the I4 count-fold edges.  The +1 key-count walk climbs from
-	 * the STABLE parent d->pnf up to the root.  This commit flips d->pnf's
-	 * child slot d->nfp to the fresh split cluster.  The walk takes at
-	 * most d->depth + 2 ancestor edges (actual descent depth, never
-	 * FT_MAX_DEPTH).  The reserve is a no-op (0) when order statistics
-	 * are off.
+	 * the STABLE parent d->up[0].nf up to the root.  This commit flips
+	 * d->up[0].nf's child slot d->nfp to the fresh split cluster.  The walk
+	 * takes at most d->depth + 2 ancestor edges (actual descent depth,
+	 * never FT_MAX_DEPTH).  The reserve is a no-op (0) when order
+	 * statistics are off.
 	 */
 	sret = ft_insert_commit_arm(ft, ic,
 		ft->rank_stats ? d->depth + 2 : 0);
@@ -3918,20 +3917,20 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 
 		ft_lock_ctx_init(&pctx, ic ? ic->txn : NULL,
 			ic ? ic->op : NULL);
-		ft_insert_publish_or_park(ft, &pctx, d->pnf,
+		ft_insert_publish_or_park(ft, &pctx, d->up[0].nf,
 			d->nfp, top_flag, fwd_expected_old, ic);
 	}
 	/*
-	 * I4 count fold: @d->pnf is the STABLE parent.  This commit flips its
-	 * child slot (d->nfp) from the old compressed node to the fresh split
-	 * cluster.  Every fresh split node (junction + prefix) was built
+	 * I4 count fold: @d->up[0].nf is the STABLE parent.  This commit flips
+	 * its child slot (d->nfp) from the old compressed node to the fresh
+	 * split cluster.  Every fresh split node (junction + prefix) was built
 	 * above with its full post-commit count.  So the +1 walk starts at
-	 * d->pnf and touches only commit-invariant ancestors.  Record it into
-	 * the commit txn (reserved at arm) and skip the post-commit
+	 * d->up[0].nf and touches only commit-invariant ancestors.  Record it
+	 * into the commit txn (reserved at arm) and skip the post-commit
 	 * propagate.  The old compressed node's free follows the commit at
 	 * insert_done.  Until then a reader resolves the parked proxy to it.
 	 */
-	ic->count_from = d->pnf;
+	ic->count_from = d->up[0].nf;
 	ic->count_folded = true;
 	ic->free_old_cn = ft_compressed_node_ptr(d->nf);
 	return 0;
@@ -3998,7 +3997,7 @@ enum ft_descent_action ft_insert_compressed(struct cds_ft *ft,
 			 * with the key continuing.  This is the past-child
 			 * shape, which only this dispatcher can route.
 			 * Returned as CONTINUE, it makes the caller's loop
-			 * break on the external and attach under d->pnf,
+			 * break on the external and attach under d->up[0].nf,
 			 * which is this COMPRESSED node.  A compressed node
 			 * has no byte slot (ft_attach_node's `slot_ptr`
 			 * assert, MEASURED under two sibling-extension
@@ -4276,8 +4275,8 @@ restart_attempt:
 				break;
 			continue;
 		}
-		dbg_printf("cds_ft_insert iter ppnf %p pnf %p nfp %p nf %p\n",
-				d.ppnf, d.pnf, d.nfp, d.nf);
+		dbg_printf("cds_ft_insert iter up1 %p up0 %p nfp %p nf %p\n",
+				d.up[1].nf, d.up[0].nf, d.nfp, d.nf);
 		ft_snapshot_push(snapshot, snapshot_depth,
 			nr_snapshot, d.nf, d.depth);
 		key_value = *(iter_key++);
@@ -4305,12 +4304,12 @@ restart_attempt:
 	if (d.depth == key_depth - 1) {
 		/* Found either an internal, external node or NULL at end of key. */
 		if (!d.nf) {
-			dbg_printf("cds_ft_insert NULL ppnf %p pnf %p nfp %p nf %p\n",
-					d.ppnf, d.pnf, d.nfp, d.nf);
+			dbg_printf("cds_ft_insert NULL up1 %p up0 %p nfp %p nf %p\n",
+					d.up[1].nf, d.up[0].nf, d.nfp, d.nf);
 
 			ft_lock_ctx_init(&actx, ic.txn, ic.op);
 	ic.ctx = &actx;
-			ret = ft_attach_node(ft, d.pnfp, d.pnf,
+			ret = ft_attach_node(ft, d.up[0].slot, d.up[0].nf,
 					d.nfp, d.nf, key, key_len, d.depth, node,
 					NULL, &ic, &actx);
 			if (ret == 0) {
@@ -4325,10 +4324,10 @@ restart_attempt:
 				assert(ic.slot || !ft->rank_stats);
 				if (d.depth >= 2)
 					FT_TP(tree_edge_set, (const void *) ft,
-						(const void *) d.ppnf,
+						(const void *) d.up[1].nf,
 						(unsigned int) (d.depth - 2),
 						(uint8_t) key[d.depth - 2],
-						(const void *) *d.pnfp);
+						(const void *) *d.up[0].slot);
 			}
 
 		} else if (ft_node_compressed(d.nf)) {
@@ -4531,8 +4530,8 @@ restart_attempt:
 				cds_ft_for_each_duplicate(iter_node)
 					last_node = iter_node;
 
-				dbg_printf("cds_ft_insert duplicate internal ppnf %p pnf %p nfp %p nf %p\n",
-						d.ppnf, d.pnf, d.nfp, d.nf);
+				dbg_printf("cds_ft_insert duplicate internal up1 %p up0 %p nfp %p nf %p\n",
+					d.up[1].nf, d.up[0].nf, d.nfp, d.nf);
 
 				/* Adding duplicate at existing key: no key count change. */
 				ret = ft_chain_node(ft, last_node, node,
@@ -4776,8 +4775,8 @@ restart_attempt:
 			cds_ft_for_each_duplicate(iter_node)
 				last_node = iter_node;
 
-			dbg_printf("cds_ft_insert duplicate external ppnf %p pnf %p nfp %p nf %p\n",
-					d.ppnf, d.pnf, d.nfp, d.nf);
+			dbg_printf("cds_ft_insert duplicate external up1 %p up0 %p nfp %p nf %p\n",
+					d.up[1].nf, d.up[0].nf, d.nfp, d.nf);
 
 			/* Adding duplicate at existing key: no key count change. */
 			ret = ft_chain_node(ft, last_node, node,
@@ -4803,12 +4802,12 @@ restart_attempt:
 		 * chain any external node.
 		 */
 
-		dbg_printf("cds_ft_insert NULL or external ppnf %p pnf %p nfp %p nf %p\n",
-				d.ppnf, d.pnf, d.nfp, d.nf);
+		dbg_printf("cds_ft_insert NULL or external up1 %p up0 %p nfp %p nf %p\n",
+				d.up[1].nf, d.up[0].nf, d.nfp, d.nf);
 
 		ft_lock_ctx_init(&actx, ic.txn, ic.op);
 	ic.ctx = &actx;
-		ret = ft_attach_node(ft, d.pnfp, d.pnf,
+		ret = ft_attach_node(ft, d.up[0].slot, d.up[0].nf,
 				d.nfp, d.nf, key, key_len, d.depth, node,
 				(struct cds_ft_node *) ft_node_ptr(d.nf), &ic,
 				&actx);
@@ -4817,10 +4816,10 @@ restart_attempt:
 			assert(ic.slot || !ft->rank_stats);
 			if (d.depth >= 2)
 				FT_TP(tree_edge_set, (const void *) ft,
-					(const void *) d.ppnf,
+					(const void *) d.up[1].nf,
 					(unsigned int) (d.depth - 2),
 					(uint8_t) key[d.depth - 2],
-					(const void *) *d.pnfp);
+					(const void *) *d.up[0].slot);
 		}
 	}
 
@@ -5032,15 +5031,15 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
  * that the lock set holds, not the one seen by a plan made before the acquire.
  */
 /*
- * THE LEAF SLOT, RE-READ UNDER THE LOCK.  @nf is the DESCENT's sample of
- * *@nfp, taken holding nothing.  ft_insert_replace_leaf_sedges plans the
- * forward edge {@nf -> node} from it.  It names @d.pnf, held by now, as the
- * edge's owner.  A held owner records SW (__ft_flip_txn_record_tag_ctx's
- * @held_sw): a plain store with no expected-old check.  The install CAS used
- * to reject a peer's republish of this slot between the descent and the
- * acquire.  That CAS is gone.  So the plan has to be the slot's value UNDER
- * the lock.  The order is derive, acquire, RE-VALIDATE.  ft_attach_node's
- * occupied-slot arm does exactly the same.
+ * THE LEAF SLOT, RE-READ UNDER THE LOCK.  @nf is the DESCENT's sample of *@nfp,
+ * taken holding nothing.  ft_insert_replace_leaf_sedges plans the forward edge
+ * {@nf -> node} from it.  It names @d.up[0].nf, held by now, as the edge's
+ * owner.  A held owner records SW (__ft_flip_txn_record_tag_ctx's @held_sw): a
+ * plain store with no expected-old check.  The install CAS used to reject a
+ * peer's republish of this slot between the descent and the acquire.  That CAS
+ * is gone.  So the plan has to be the slot's value UNDER the lock.  The order
+ * is derive, acquire, RE-VALIDATE.  ft_attach_node's occupied-slot arm does
+ * exactly the same.
  *
  * MEASURED without it (SW on held owners), two failures.  Exponential and
  * root-only were lock spacings then, since removed:
@@ -5525,8 +5524,8 @@ restart_replace_attempt:
 				break;
 			continue;
 		}
-		dbg_printf("_cds_ft_insert_replace iter ppnf %p pnf %p nfp %p nf %p\n",
-				d.ppnf, d.pnf, d.nfp, d.nf);
+		dbg_printf("_cds_ft_insert_replace iter up1 %p up0 %p nfp %p nf %p\n",
+				d.up[1].nf, d.up[0].nf, d.nfp, d.nf);
 		ft_snapshot_push(snapshot, snapshot_depth,
 			nr_snapshot, d.nf, d.depth);
 		key_value = *(iter_key++);
@@ -5555,7 +5554,7 @@ restart_replace_attempt:
 
 			ft_lock_ctx_init(&actx, ic.txn, ic.op);
 	ic.ctx = &actx;
-			ret = ft_attach_node(ft, d.pnfp, d.pnf,
+			ret = ft_attach_node(ft, d.up[0].slot, d.up[0].nf,
 					d.nfp, d.nf, key, key_len, d.depth, node,
 					NULL, &ic, &actx);
 			if (ret == 0) {
@@ -5563,10 +5562,10 @@ restart_replace_attempt:
 				assert(ic.slot || !ft->rank_stats);
 				if (d.depth >= 2)
 					FT_TP(tree_edge_set, (const void *) ft,
-						(const void *) d.ppnf,
+						(const void *) d.up[1].nf,
 						(unsigned int) (d.depth - 2),
 						(uint8_t) key[d.depth - 2],
-						(const void *) *d.pnfp);
+						(const void *) *d.up[0].slot);
 			}
 		} else if (ft_node_compressed(d.nf)) {
 			/*
@@ -6450,11 +6449,11 @@ restart_replace_attempt:
 			 * Replace the head of an EXTERNAL chain.  @node takes
 			 * the old head's place, whichever shape that was.
 			 * So INHERIT the old head's own answer.  Do not
-			 * derive it again from @d.pnf mid-op
+			 * derive it again from @d.up[0].nf mid-op
 			 * (FT_PARENT_PREFIX_HEAD).
 			 */
 			head_prefix = ft_head_is_prefix(ft, displaced);
-			ft_external_head_set_parent(ft, node, d.pnf, head_prefix);
+			ft_external_head_set_parent(ft, node, d.up[0].nf, head_prefix);
 			node->next = NULL;
 			{
 				/*
@@ -6496,18 +6495,18 @@ restart_replace_attempt:
 					 *
 					 * The forward edge stores into the
 					 * child slot of the LIVE holder
-					 * @d.pnf.  The op holds @d.pnf (the
-					 * take below).  Under that lock it
-					 * re-reads the leaf slot, the head's
-					 * prefix shape and the chain length.
-					 * Nothing aborts at commit.  The
-					 * grandparent slot of the SKIP dual
-					 * resolves off @d.pnf.
+					 * @d.up[0].nf.  The op holds
+					 * @d.up[0].nf (the take below).  Under
+					 * that lock it re-reads the leaf slot,
+					 * the head's prefix shape and the chain
+					 * length.  Nothing aborts at commit.
+					 * The grandparent slot of the SKIP dual
+					 * resolves off @d.up[0].nf.
 					 *
 					 * Under the MCAS engine, a §4.B
-					 * {live->live} VALIDATE on @d.pnf
+					 * {live->live} VALIDATE on @d.up[0].nf
 					 * rode the same flip.  A peer that
-					 * relocated or froze @d.pnf then
+					 * relocated or froze @d.up[0].nf then
 					 * aborted this commit.
 					 *
 					 * Pre-reserve the txn (guard +
@@ -6577,7 +6576,7 @@ restart_replace_attempt:
 					 */
 					ft_lock_ctx_init(&actx, txn, &optxn);
 					ft_flip_txn_lock_or_guard_parent(ft,
-						txn, &actx, d.pnf);
+						txn, &actx, d.up[0].nf);
 					/*
 					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
 					 * HERE.  The acquire latches
@@ -6610,15 +6609,15 @@ restart_replace_attempt:
 					/*
 					 * §9.3's THIRD LOCK-SET MEMBER, as
 					 * cds_ft_replace takes it.  Under a
-					 * compressed @d.pnf the SKIP_X dual
-					 * lives in the GRANDPARENT's body.
+					 * compressed @d.up[0].nf the SKIP_X
+					 * dual lives in the GRANDPARENT's body.
 					 * {P} does not cover that body.
-					 * -DFT_DEBUG_STRUCT_ANCHOR measured
-					 * it: 15,729 (per-node) / 10,279
-					 * (exponential) dual records per
-					 * ft_inv leg committed with GP not
-					 * held.  A GP recompact copies that
-					 * slot and trusts its own lock.
+					 * -DFT_DEBUG_STRUCT_ANCHOR measured it:
+					 * 15,729 (per-node) / 10,279
+					 * (exponential) dual records per ft_inv
+					 * leg committed with GP not held.  A GP
+					 * recompact copies that slot and trusts
+					 * its own lock.
 					 *
 					 * The edges are derived after both
 					 * acquires, by
@@ -6629,7 +6628,7 @@ restart_replace_attempt:
 					 * The per-record gate then decides
 					 * the kind.
 					 */
-					gp_held = ft_lock_skip_dual_gp(ft, &actx, txn, d.pnf,
+					gp_held = ft_lock_skip_dual_gp(ft, &actx, txn, d.up[0].nf,
 						txn->mtxn);
 					/* The pre-commit terminal, as the chain-plan bail below. */
 					if (!ft_insert_replace_leaf_plan_ok(ft, d.nfp,
@@ -6649,7 +6648,7 @@ restart_replace_attempt:
 					}
 #endif
 					n_sedge = ft_insert_replace_leaf_sedges(ft,
-						txn->mtxn, d.pnf, d.nfp, d.nf, node, sedges,
+						txn->mtxn, d.up[0].nf, d.nfp, d.nf, node, sedges,
 						gp_held);
 					ft_replace_fault_arm_abort(txn);
 					/*
@@ -6799,7 +6798,7 @@ restart_replace_attempt:
 						 * against an untouched
 						 * structure.
 						 */
-						FT_IRH_PROBE(ft, 2, d.pnf, displaced, d.nfp);
+						FT_IRH_PROBE(ft, 2, d.up[0].nf, displaced, d.nfp);
 						if (!ft_hlist_chain_plan_ok(ft,
 								ft_flip_txn_handle(txn),
 								displaced, nr_disp)) {
@@ -6855,7 +6854,7 @@ restart_replace_attempt:
 							displaced, nr_disp);
 					}
 #ifdef FT_DEBUG_STRUCT_ANCHOR
-					FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.pnf,
+					FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.up[0].nf,
 						n_sedge);
 #endif
 					if (ft_ord_cell_swap_publish_multi(ft, old_cell,
@@ -6867,16 +6866,16 @@ restart_replace_attempt:
 					ft_ord_cell_free(ft, old_cell);
 				} else {
 					/*
-					 * List off: no cell.  The forward
-					 * edge stores into the child slot of
-					 * the LIVE holder @d.pnf.  Guard it
+					 * List off: no cell.  The forward edge
+					 * stores into the child slot of the
+					 * LIVE holder @d.up[0].nf.  Guard it
 					 * §4.B.  Force the edge through a
 					 * PRE-RESERVED txn, even when it is
-					 * alone.  The guard can then ABORT
-					 * on a peer conflict.  A bare lone
-					 * store commits infallibly but
-					 * cannot detect one (the not-yet-MW
-					 * lone-store residue).
+					 * alone.  The guard can then ABORT on a
+					 * peer conflict.  A bare lone store
+					 * commits infallibly but cannot detect
+					 * one (the not-yet-MW lone-store
+					 * residue).
 					 *
 					 * Pre-reserve BEFORE any live store.
 					 * On create failure nothing is
@@ -6937,7 +6936,7 @@ restart_replace_attempt:
 					 */
 					ft_lock_ctx_init(&actx, txn, &optxn);
 					ft_flip_txn_lock_or_guard_parent(ft,
-						txn, &actx, d.pnf);
+						txn, &actx, d.up[0].nf);
 					/*
 					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
 					 * HERE.  The acquire latches
@@ -6970,15 +6969,15 @@ restart_replace_attempt:
 					/*
 					 * §9.3's THIRD LOCK-SET MEMBER, as
 					 * cds_ft_replace takes it.  Under a
-					 * compressed @d.pnf the SKIP_X dual
-					 * lives in the GRANDPARENT's body.
+					 * compressed @d.up[0].nf the SKIP_X
+					 * dual lives in the GRANDPARENT's body.
 					 * {P} does not cover that body.
-					 * -DFT_DEBUG_STRUCT_ANCHOR measured
-					 * it: 15,729 (per-node) / 10,279
-					 * (exponential) dual records per
-					 * ft_inv leg committed with GP not
-					 * held.  A GP recompact copies that
-					 * slot and trusts its own lock.
+					 * -DFT_DEBUG_STRUCT_ANCHOR measured it:
+					 * 15,729 (per-node) / 10,279
+					 * (exponential) dual records per ft_inv
+					 * leg committed with GP not held.  A GP
+					 * recompact copies that slot and trusts
+					 * its own lock.
 					 *
 					 * The edges are derived after both
 					 * acquires, by
@@ -6989,7 +6988,7 @@ restart_replace_attempt:
 					 * The per-record gate then decides
 					 * the kind.
 					 */
-					gp_held = ft_lock_skip_dual_gp(ft, &actx, txn, d.pnf,
+					gp_held = ft_lock_skip_dual_gp(ft, &actx, txn, d.up[0].nf,
 						txn->mtxn);
 					/* The pre-commit terminal, as the chain-plan bail below. */
 					if (!ft_insert_replace_leaf_plan_ok(ft, d.nfp,
@@ -6999,7 +6998,7 @@ restart_replace_attempt:
 						goto insert_replace_done;
 					}
 					n_sedge = ft_insert_replace_leaf_sedges(ft,
-						txn->mtxn, d.pnf, d.nfp, d.nf, node, sedges,
+						txn->mtxn, d.up[0].nf, d.nfp, d.nf, node, sedges,
 						gp_held);
 					ft_replace_fault_arm_abort(txn);
 					/* -EAGAIN on a peer-conflict ABORT (nothing
@@ -7140,7 +7139,7 @@ restart_replace_attempt:
 						 * against an untouched
 						 * structure.
 						 */
-						FT_IRH_PROBE(ft, 3, d.pnf, displaced, d.nfp);
+						FT_IRH_PROBE(ft, 3, d.up[0].nf, displaced, d.nfp);
 						if (!ft_hlist_chain_plan_ok(ft,
 								ft_flip_txn_handle(txn),
 								displaced, nr_disp)) {
@@ -7202,7 +7201,7 @@ restart_replace_attempt:
 #endif
 					}
 #ifdef FT_DEBUG_STRUCT_ANCHOR
-					FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.pnf,
+					FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.up[0].nf,
 						n_sedge);
 #endif
 					if (ft_ord_cell_flip_into(ft, txn, sedges,
@@ -7224,7 +7223,7 @@ restart_replace_attempt:
 
 		ft_lock_ctx_init(&actx, ic.txn, ic.op);
 	ic.ctx = &actx;
-		ret = ft_attach_node(ft, d.pnfp, d.pnf,
+		ret = ft_attach_node(ft, d.up[0].slot, d.up[0].nf,
 				d.nfp, d.nf, key, key_len, d.depth, node,
 				(struct cds_ft_node *) ft_node_ptr(d.nf), &ic,
 				&actx);
@@ -7233,10 +7232,10 @@ restart_replace_attempt:
 			assert(ic.slot || !ft->rank_stats);
 			if (d.depth >= 2)
 				FT_TP(tree_edge_set, (const void *) ft,
-					(const void *) d.ppnf,
+					(const void *) d.up[1].nf,
 					(unsigned int) (d.depth - 2),
 					(uint8_t) key[d.depth - 2],
-					(const void *) *d.pnfp);
+					(const void *) *d.up[0].slot);
 		}
 	}
 

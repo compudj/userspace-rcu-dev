@@ -1447,7 +1447,7 @@ int ft_rekey_run_vs_region(struct cds_ft *ft,
  *    (ft_rekey_fold_freeze_orphans).
  *  - @steps stops equalling the BYTE depth the climb rises: a run of length
  *    L spans L depths in one step.  The walk steps by ft_node_span.
- *    `climb_steps <= d_src.pdepth` survives as the range guard it always
+ *    `climb_steps <= d_src.up[0].depth` survives as the range guard it always
  *    was, because every node spans at least one byte.
  * It is now a REPORT, not a verdict.  The staleness terms only ask WHETHER
  * the climb arrives, and they always used the honest count.
@@ -1458,7 +1458,7 @@ int ft_rekey_run_vs_region(struct cds_ft *ft,
  * NOSPLIT arm's reserve recompaction (ft_node_set_nth_rec ->
  * ft_node_recompact).  The GLUE arm does not relocate the attach node: it
  * builds a fresh cluster.  The gate below already carries its own term for
- * that shape (`d_src.pnf == graft_c && prep != NOSPLIT`).
+ * that shape (`d_src.up[0].nf == graft_c && prep != NOSPLIT`).
  *
  * ☠ MEASURED, and it is why this is a switch and not always-on.  Walking
  * runs unconditionally REFUSED test_rekey_promote_into_split_cn's first arm
@@ -2585,7 +2585,7 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
 				ft_node_external(merged_plain) ||
 				!ft_glue_is_fresh(ft, glue, merged_plain))
 			return FT_REKEY_UNCOVERED;
-		ft_set_parent(ft, merged_plain, d_dst->pnf, d_dst->nfp);
+		ft_set_parent(ft, merged_plain, d_dst->up[0].nf, d_dst->nfp);
 	} else if (!ft_node_external(merged_pub))
 		return FT_REKEY_UNCOVERED;
 	after->armed = true;
@@ -2598,13 +2598,13 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
 /*
  * W5: the destination attach point did not move, so MOVE ITS PARENT.
  *
- * COW @d_dst->pnf to a fresh address.  @d_dst->pnf is the immediate internal
- * parent of the node the merge attached to.  Republish the copy one level up,
- * at (@d_dst->ppnf, @d_dst->pnfp).  Every child keeps its address.  The copy
- * is verbatim, except that a glue-built top replaces the child in the attach
- * slot.  Only one thing changes for a reader: the identity of the node a
- * descent passes THROUGH on its way to the merged chain.  That identity is
- * the whole product.  It is what the two-descent witness of the
+ * COW @d_dst->up[0].nf to a fresh address.  @d_dst->up[0].nf is the immediate
+ * internal parent of the node the merge attached to.  Republish the copy one
+ * level up, at (@d_dst->up[1].nf, @d_dst->up[0].slot).  Every child keeps its
+ * address.  The copy is verbatim, except that a glue-built top replaces the
+ * child in the attach slot.  Only one thing changes for a reader: the identity
+ * of the node a descent passes THROUGH on its way to the merged chain.  That
+ * identity is the whole product.  It is what the two-descent witness of the
  * rekey-coherent reader observes.
  *
  * ☞ WHY THE WITNESS IS OWED HERE AT ALL.  The caller's exit is taken exactly
@@ -2674,11 +2674,12 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 */
 	struct cds_ft_inode_flag *cow_nf, *cow_pnf, **cow_slot;
 	unsigned int cow_depth;
+	unsigned int fk;	/* The frame is d_dst->up[fk]. */
 	bool via_run, on_src_path, fold_top;
 	int ret;
 
 	*frame_above_pnf = false;
-	if (!d_dst->pnf || !d_dst->nfp || !d_dst->pnfp)
+	if (!d_dst->up[0].nf || !d_dst->nfp || !d_dst->up[0].slot)
 		return FT_REKEY_UNCOVERED;
 	/*
 	 * ☞ THE NODE THAT MOVES IS THE NEAREST PLAIN ANCESTOR OF THE ATTACH
@@ -2696,23 +2697,17 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * an ordinary child of the copied node.  Its re-parent (parent word
 	 * plus skip anchor) is the same kind-dispatched record every other
 	 * child takes in ft_rekey_cow_stop's sweep.  Everything below is
-	 * written against this frame, never against @pnf directly.
+	 * written against this frame, never against the parent up[0] directly.
 	 */
-	via_run = ft_node_compressed(d_dst->pnf);
+	via_run = ft_node_compressed(d_dst->up[0].nf);
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-	via_run = via_run || ft_node_skip_compressed(d_dst->pnf);
+	via_run = via_run || ft_node_skip_compressed(d_dst->up[0].nf);
 #endif
-	if (via_run) {
-		cow_nf = d_dst->ppnf;
-		cow_depth = d_dst->ppdepth;
-		cow_pnf = d_dst->pppnf;
-		cow_slot = d_dst->ppnfp;
-	} else {
-		cow_nf = d_dst->pnf;
-		cow_depth = d_dst->pdepth;
-		cow_pnf = d_dst->ppnf;
-		cow_slot = d_dst->pnfp;
-	}
+	fk = via_run ? 1 : 0;
+	cow_nf = d_dst->up[fk].nf;
+	cow_depth = d_dst->up[fk].depth;
+	cow_pnf = d_dst->up[fk + 1].nf;
+	cow_slot = d_dst->up[fk].slot;
 	if (!cow_nf || !cow_slot)
 		return FT_REKEY_UNCOVERED;
 	/*
@@ -2723,12 +2718,10 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * may have relocated that parent.  But nothing requires THIS frame:
 	 * the witness is any plain node on the dst path getting a fresh
 	 * address.  So climb once more, past the run, to the run's parent.
-	 * The window holds that node, its slot and the slot's owner:
-	 *  - for a frame at @pnf: @pppnf, @pppnfp and @ppppnf;
-	 *  - for a frame at @ppnf (@via_run): @ppppnf, @ppppnfp and
-	 *    @pppppnf.
-	 * The owner is NULL when the slot is &ft->root.  A run's parent is
-	 * never a run, so the copy is a plain node.  Its own parent may still
+	 * The window holds that node and its slot at up[fk + 2], and the
+	 * slot's owner at up[fk + 3].  The owner is NULL when the slot is
+	 * &ft->root.  A run's parent is never a run, so the copy is a plain
+	 * node.  Its own parent may still
 	 * be a run.  A copy of it is then refused (ft_rekey_cow_frame_ok).
 	 * Corpus seed 1424 is `{acc,cbc,ac,b}` dst acc src b.  There the dst
 	 * head's parent is under a run off the root, and the src junction is
@@ -2744,20 +2737,11 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 			|| ft_node_skip_compressed(cow_pnf)
 #endif
 			)) {
-		struct cds_ft_inode_flag *up_nf, **up_slot, *up_pnf;
-		unsigned int up_depth;
+		struct cds_ft_inode_flag *up_nf = d_dst->up[fk + 2].nf;
+		struct cds_ft_inode_flag **up_slot = d_dst->up[fk + 2].slot;
+		struct cds_ft_inode_flag *up_pnf = d_dst->up[fk + 3].nf;
+		unsigned int up_depth = d_dst->up[fk + 2].depth;
 
-		if (via_run) {
-			up_nf = d_dst->ppppnf;
-			up_depth = d_dst->ppppdepth;
-			up_slot = d_dst->ppppnfp;
-			up_pnf = d_dst->pppppnf;
-		} else {
-			up_nf = d_dst->pppnf;
-			up_depth = d_dst->pppdepth;
-			up_slot = d_dst->pppnfp;
-			up_pnf = d_dst->ppppnf;
-		}
 		if (!up_nf || !up_slot ||
 				(up_slot != &ft->root && !up_pnf))
 			return FT_REKEY_UNCOVERED;
@@ -2766,7 +2750,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		cow_slot = up_slot;
 		cow_pnf = up_slot == &ft->root ? NULL : up_pnf;
 	}
-	*frame_above_pnf = cow_nf != d_dst->pnf;
+	*frame_above_pnf = cow_nf != d_dst->up[0].nf;
 	/*
 	 * ☑ A ROOT FRAME (@cow_pnf NULL, the slot &ft->root) IS NOT REFUSED
 	 * HERE.  It is on every source path, so it takes the post-detach arm
@@ -2803,11 +2787,11 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 			!ft_glue_is_fresh(ft, glue, merged_plain)))
 		return FT_REKEY_UNCOVERED;
 	/*
-	 * A frame above @pnf does not hold the attach slot, which is in @pnf.
-	 * The copy folds the announced publish only into its own slots.  So a
-	 * glue-built top is refused here, for the copy before the detach and
-	 * for the copy after it.  A splice leaves the slot as it is and needs
-	 * no fold.
+	 * A frame above the parent does not hold the attach slot, which is in
+	 * the parent.  The copy folds the announced publish only into its own
+	 * slots.  So a glue-built top is refused here, for the copy before the
+	 * detach and for the copy after it.  A splice leaves the slot as it is
+	 * and needs no fold.
 	 */
 	if (merged_pub != d_dst->nf && *frame_above_pnf)
 		return FT_REKEY_UNCOVERED;
@@ -2828,35 +2812,35 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * a sample, not a cover.
 	 *
 	 * The test is the KEYS, not the nodes.  A descent is deterministic.
-	 * So the src path reaches @pnf exactly when both hold:
-	 *   - the src key is long enough to get to @pnf's depth;
+	 * So the src path reaches the parent exactly when both hold:
+	 *   - the src key is long enough to get to the parent's depth;
 	 *   - it agrees with the dst key on every byte down to that depth.
-	 * That subsumes the same-parent case (@d_src.pnf == @d_dst.pnf).  It
-	 * also catches the deeper src that only PASSES THROUGH @pnf on its
-	 * way down.
+	 * That subsumes the same-parent case (@d_src.up[0].nf ==
+	 * @d_dst.up[0].nf).  It also catches the deeper src that only PASSES
+	 * THROUGH the parent on its way down.
 	 *
-	 * A src ENDING above @pnf is left in.  Its junction is an ancestor,
-	 * and the detach climbs AWAY from @pnf.  A recompaction of the
-	 * publish grandparent is already handled: ft_glue_set_publish
+	 * A src ENDING above the parent is left in.  Its junction is an
+	 * ancestor, and the detach climbs AWAY from the parent.  A recompaction
+	 * of the publish grandparent is already handled: ft_glue_set_publish
 	 * announces the pending publish so that copy carries it
 	 * (@pending_pub_slot).
 	 */
 	if (on_src_path) {
 		/*
 		 * ☑ THE SAME-PARENT SPLICE IS SERVED BY THE DETACH, NOT BY A
-		 * COW.  This is the case where the src junction IS @pnf
+		 * COW.  This is the case where the src junction IS the parent
 		 * (last-byte move: {ab, ac}, dst "ac", src "ab").  The detach
-		 * removes the src byte from @pnf.  With in-place mutation
-		 * off, it also relocates @pnf, in one of two ways:
+		 * removes the src byte from the parent.  With in-place mutation
+		 * off, it also relocates the parent, in one of two ways:
 		 *   - a DEL recompaction to a fresh copy;
 		 *   - the skip-mode COLLAPSE into a fresh run, for a node
 		 *     left with one child and no keys.
-		 * Either is the address-witness the two-descent scheme
-		 * needs.  Both FOLD the caller's pending forward publish into
-		 * the fresh node (@pending_pub_slot).  So the caller just
-		 * publishes normally and verifies @pending_pub_folded after
-		 * the detach.  A COW of @pnf on top of that is the measured
-		 * HANG (two owners relocating one node in one commit).
+		 * Either is the address-witness the two-descent scheme needs.
+		 * Both FOLD the caller's pending forward publish into the fresh
+		 * node (@pending_pub_slot).  So the caller just publishes
+		 * normally and verifies @pending_pub_folded after the detach.
+		 * A COW of the parent on top of that is the measured HANG (two
+		 * owners relocating one node in one commit).
 		 *
 		 * ☠ BOTH EASY READINGS OF THIS ARM WERE WRONG ONCE.
 		 * Publishing normally was tried, and verify went red in all
@@ -2898,7 +2882,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		 *        identity).
 		 *    A live METADATA-bearing top is not a shape any armer
 		 *    produces.  Refuse it rather than find out.
-		 *  - @pnf IS A PLAIN INTERNAL.  A same-parent junction has
+		 *  - THE PARENT IS A PLAIN INTERNAL.  A same-parent junction has
 		 *    at least two children, so it cannot be a run or a run's
 		 *    skip word.  This is vacuous today.  It is stated so
 		 *    that the widening is visible.
@@ -3005,14 +2989,14 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	/*
 	 * ☠ THE PUBLISH PARENT MOVES UP WITH THE PUBLISH.  The forward store
 	 * now lands in a slot of the GRANDPARENT.  That store PARKS, like
-	 * every record, and a park does not arbitrate.  The op must
-	 * hold the word behind the slot it parks.  That word is now @ppnf's
-	 * and no longer @pnf's.  ft_glue_take_publish_parent is re-made here
-	 * and not amended: it is the one place that owns the fence into the
-	 * txn and links the terminal silencer.
+	 * every record, and a park does not arbitrate.  The op must hold the
+	 * word behind the slot it parks.  That word is now @cow_pnf's, and no
+	 * longer the parent's (@d_dst->up[0].nf).  ft_glue_take_publish_parent
+	 * is re-made here and not amended: it is the one place that owns the
+	 * fence into the txn and links the terminal silencer.
 	 *
-	 * @pnf's own fence stays exactly where it is.  The caller took it
-	 * when @pnf WAS the publish parent.  The txn owns it
+	 * The parent's own fence stays exactly where it is.  The caller took
+	 * it when the parent WAS the publish parent.  The txn owns it
 	 * (@publish_parent_txn_owned was set for it), and its release is
 	 * already recorded.  cow_stop's retire chains onto that same word
 	 * behind the same fence.
@@ -3176,12 +3160,12 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
 			return -ENOMEM;
 	}
 	/*
-	 * The ROOT frame takes no grandparent fence.  The glue's
-	 * publish-parent fields then keep what the merge lane's take of
-	 * @d_dst.pnf left (@publish_parent_txn_owned / _shared).  For a frame
-	 * above a run they describe the RUN's fence.  They are inert: the
-	 * commit's NULL-parent arm neither acquires nor guards.  They must
-	 * NOT be reset, because they also say who CLEARS that fence.
+	 * The ROOT frame takes no grandparent fence.  The glue's publish-parent
+	 * fields then keep what the merge lane's take of @d_dst.up[0].nf left
+	 * (@publish_parent_txn_owned / _shared).  For a frame above a run they
+	 * describe the RUN's fence.  They are inert: the commit's NULL-parent
+	 * arm neither acquires nor guards.  They must NOT be reset, because
+	 * they also say who CLEARS that fence.
 	 */
 	if (after->cow_pnf) {
 		struct cds_ft_metadata *gp_meta =
@@ -3726,7 +3710,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 
 	/*
 	 * Descend src to S_top through plain internal nodes. Capture nfp,
-	 * pnfp and depth. ft_detach_node needs them to bootstrap the
+	 * up[0].slot and depth. ft_detach_node needs them to bootstrap the
 	 * src-slot clear + BP nr_child--.
 	 */
 	ft_descent_init(&d_src, ft);
@@ -3880,22 +3864,22 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * The detach's trailing-skip arm is a second retire that the fold
 	 * has no owner for.
 	 */
-	if (!d_src.pnf || ft_node_flip_proxy(d_src.pnf) ||
-			ft_node_external(d_src.pnf))
+	if (!d_src.up[0].nf || ft_node_flip_proxy(d_src.up[0].nf) ||
+			ft_node_external(d_src.up[0].nf))
 		return FT_REKEY_UNCOVERED;
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-	if (ft_node_skip_compressed(d_src.pnf))
+	if (ft_node_skip_compressed(d_src.up[0].nf))
 		return FT_REKEY_UNCOVERED;
 #endif
-	bp_meta = ft_node_compressed(d_src.pnf) ?
+	bp_meta = ft_node_compressed(d_src.up[0].nf) ?
 		cds_ft_item_to_metadata((struct cds_ft_inode *)
-			ft_compressed_node_ptr(d_src.pnf)) :
-		cds_ft_item_to_metadata(ft_node_ptr(d_src.pnf));
+			ft_compressed_node_ptr(d_src.up[0].nf)) :
+		cds_ft_item_to_metadata(ft_node_ptr(d_src.up[0].nf));
 	/*
 	 * RACE-WINDOW INJECTION for the descent->detach ABA hypothesis
 	 * (-DFT_DELAY_INJECT, FT_DELAY_MODE=writer, FT_DELAY_US=N).
 	 *
-	 * @d_src.pnfp is an address into a node body. The descent above
+	 * @d_src.up[0].slot is an address into a node body. The descent above
 	 * captures it. It is not dereferenced until ft_detach_node's climb
 	 * loads *detach_parent_flag_ptr far below.  The node that owns that
 	 * slot may be retired, freed and reallocated in between. Then the
@@ -4975,7 +4959,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 				ft_node_skip_compressed(d_dst.nf) ||
 #endif
-				!d_dst.pnf || !d_dst.nfp) {
+				!d_dst.up[0].nf || !d_dst.nfp) {
 			ret = FT_REKEY_UNCOVERED;
 			goto bail_build;
 		}
@@ -5012,15 +4996,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * lock.  Otherwise ft_glue_txn_commit_edges would degrade an
 		 * acquire miss to a §4.B guard.
 		 */
-		pp_meta = ft_flag_to_metadata(ft, d_dst.pnf);
+		pp_meta = ft_flag_to_metadata(ft, d_dst.up[0].nf);
 		{
 			struct ft_lock_ctx dctx;
 			struct ft_held_anchor pph;
 
 			/* The DST descent dates this one: it IS its parent slot. */
 			ft_lock_ctx_init(&dctx, txn, optxn);
-			if (!pp_meta || ft_acquire_member(ft, &dctx, d_dst.pnf,
-					pp_meta, &pph)) {
+			if (!pp_meta || ft_acquire_member(ft, &dctx,
+					d_dst.up[0].nf, pp_meta, &pph)) {
 				pp_meta = NULL;
 				ret = -EAGAIN;
 				goto bail_build;
@@ -5054,9 +5038,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * ft_node_recompact takes whenever its own parent is
 		 * compressed (§9.3).
 		 */
-		if (ft_node_compressed(d_dst.pnf)) {
+		if (ft_node_compressed(d_dst.up[0].nf)) {
 			struct cds_ft_compressed_node *pcn =
-				ft_compressed_node_ptr(d_dst.pnf);
+				ft_compressed_node_ptr(d_dst.up[0].nf);
 			struct cds_ft_metadata *pcn_meta =
 				cds_ft_item_to_metadata(
 					(struct cds_ft_inode *) pcn);
@@ -5079,7 +5063,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * re-home of @pcn parks @pcn's state word, and it
 			 * cannot do that behind this fence.)
 			 */
-			if (dual != d_dst.pnfp) {
+			if (dual != d_dst.up[0].slot) {
 				ret = -EAGAIN;
 				goto bail_build;
 			}
@@ -5094,15 +5078,17 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * junction gate below makes for a root-level
 				 * junction, and for the same reason.
 				 */
-				if (!d_dst.ppnf) {
+				if (!d_dst.up[1].nf) {
 					ret = FT_REKEY_UNCOVERED;
 					goto bail_build;
 				}
-				gp_meta = ft_flag_to_metadata(ft, d_dst.ppnf);
+				gp_meta = ft_flag_to_metadata(ft,
+						d_dst.up[1].nf);
 				ft_lock_ctx_init(&gctx, txn, optxn);
 				gctx.held.glue = &glue;
 				if (!gp_meta || ft_acquire_member(ft, &gctx,
-						d_dst.ppnf, gp_meta, &gph)) {
+						d_dst.up[1].nf, gp_meta,
+						&gph)) {
 					ret = -EAGAIN;
 					goto bail_build;
 				}
@@ -5453,14 +5439,14 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * last byte hangs off a run of its own. The node the
 			 * detach relocates is that run's parent, not the run.
 			 */
-			struct cds_ft_inode_flag *src_plain = d_src.pnf;
+			struct cds_ft_inode_flag *src_plain = d_src.up[0].nf;
 
 			if (src_plain && (ft_node_compressed(src_plain)
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 					|| ft_node_skip_compressed(src_plain)
 #endif
 					))
-				src_plain = d_src.ppnf;
+				src_plain = d_src.up[1].nf;
 			ret = ft_rekey_merge_cow_publish_parent(ft, &d_dst, txn,
 					optxn, &glue, merged_pub, src_ord,
 					src_len, dst_ord, src_plain, merged_plain,
@@ -5484,9 +5470,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			} else if (ret == FT_REKEY_WITNESS_BY_DETACH) {
 				/*
 				 * SAME-PARENT SPLICE: the src detach relocates
-				 * @d_dst.pnf itself and folds this publish into
-				 * the fresh node.  Publish normally; the fold is
-				 * verified right after the detach (see
+				 * @d_dst.up[0].nf itself and folds this publish
+				 * into the fresh node.  Publish normally; the
+				 * fold is verified right after the detach (see
 				 * @witness_by_detach at detach_bail).
 				 */
 				FT_REKEY_DST_FRESH_REACH(2);
@@ -5502,16 +5488,16 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					 * recompaction's sweep re-homes it
 					 * through @pending_pub_plain.
 					 */
-					glue.publish_parent = d_dst.pnf;
+					glue.publish_parent = d_dst.up[0].nf;
 					glue.publish_slot = d_dst.nfp;
 					glue.top = merged_pub;
 					txn->pending_pub_slot = d_dst.nfp;
 					txn->pending_pub_val = merged_pub;
 					txn->pending_pub_plain = merged_plain;
-					ft_set_parent(ft, merged_plain, d_dst.pnf,
+					ft_set_parent(ft, merged_plain, d_dst.up[0].nf,
 						d_dst.nfp);
 				} else
-					ft_glue_set_publish(ft, &glue, d_dst.pnf,
+					ft_glue_set_publish(ft, &glue, d_dst.up[0].nf,
 						d_dst.nfp, merged_pub);
 				witness_by_detach = true;
 				ret = 0;
@@ -5538,7 +5524,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * is recorded, not stored. ft_glue_txn_commit_edges runs at
 		 * step 3c below, after the detach, like the GLUE arm.
 		 */
-		ft_glue_set_publish(ft, &glue, d_dst.pnf, d_dst.nfp, merged_pub);
+		ft_glue_set_publish(ft, &glue, d_dst.up[0].nf, d_dst.nfp, merged_pub);
 		}
 		glue.attached_nf = merged_pub;
 		/*
@@ -5707,7 +5693,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * compressed node, so a plain BP can never match and needs no
 		 * test here.
 		 */
-		glue.drop_old_dir_of = src_cut ? d_src.nf : d_src.pnf;
+		glue.drop_old_dir_of = src_cut ? d_src.nf : d_src.up[0].nf;
 		/*
 		 * ARM THE OLD-DIRECTION REPLACE.  It is the drop's sibling,
 		 * for a run whose child KEEPS siblings.  Like the drop:
@@ -5735,12 +5721,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * The remaining terms skip a CUT source, which has no BP to
 		 * recompact.
 		 */
-		if (d_src.pnf && d_src.nfp &&
-				ft_node_internal(d_src.pnf) &&
-				!ft_node_compressed(d_src.pnf) &&
-				!ft_node_skip_compressed(d_src.pnf)) {
+		if (d_src.up[0].nf && d_src.nfp &&
+				ft_node_internal(d_src.up[0].nf) &&
+				!ft_node_compressed(d_src.up[0].nf) &&
+				!ft_node_skip_compressed(d_src.up[0].nf)) {
 			struct cds_ft_metadata *bpm =
-				ft_flag_to_metadata(ft, d_src.pnf);
+				ft_flag_to_metadata(ft, d_src.up[0].nf);
 			unsigned int nc = ft_meta_nr_child(bpm);
 
 			/*
@@ -5756,12 +5742,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * this only says the shape is expressible.
 			 */
 			if (nc == 1 && bpm->external_nodes) {
-				glue.old_dir_replace.of = d_src.pnf;
+				glue.old_dir_replace.of = d_src.up[0].nf;
 				glue.old_dir_replace.drop_slot = d_src.nfp;
 				glue.old_dir_replace.drop_expected = d_src.nf_raw;
 				glue.old_dir_replace.drop_child = d_src.nf_raw;
 			} else if (nc >= 2) {
-				glue.old_dir_replace.of = d_src.pnf;
+				glue.old_dir_replace.of = d_src.up[0].nf;
 				glue.old_dir_replace.drop_slot = d_src.nfp;
 				glue.old_dir_replace.drop_expected = d_src.nf_raw;
 				/*
@@ -5783,9 +5769,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * ☑ ...AND THE SAME THREE ARMS ONE LEVEL UP, when the drop EMPTIES
 		 * BP and the split's run holds the node the climb RESTS on.
 		 *
-		 * Everything above names BP (@d_src.pnf) as the child whose
-		 * copy the split wires under its fresh suffix.  That is the
-		 * whole shape only while BP SURVIVES the drop.
+		 * Everything above names BP (@d_src.up[0].nf) as the child
+		 * whose copy the split wires under its fresh suffix.  That is
+		 * the whole shape only while BP SURVIVES the drop.
 		 *
 		 * When BP is one-child and keyless, the drop empties it and
 		 * the detach's walk ELEVATES.  The node the split actually
@@ -5822,13 +5808,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * CORRECTLY.  The discriminator was @prep itself.
 		 * Nothing here may reach the staleness terms.
 		 */
-		if (!src_cut && d_src.pnf && d_src.nfp &&
-				(ft_node_internal(d_src.pnf) ||
-					ft_node_compressed(d_src.pnf)) &&
-				!ft_node_skip_compressed(d_src.pnf) &&
+		if (!src_cut && d_src.up[0].nf && d_src.nfp &&
+				(ft_node_internal(d_src.up[0].nf) ||
+					ft_node_compressed(d_src.up[0].nf)) &&
+				!ft_node_skip_compressed(d_src.up[0].nf) &&
 				!glue.old_dir_replace.of) {
 			struct cds_ft_metadata *bpm2 =
-				ft_flag_to_metadata(ft, d_src.pnf);
+				ft_flag_to_metadata(ft, d_src.up[0].nf);
 
 			if (ft_meta_nr_child(bpm2) == 1 && !bpm2->external_nodes) {
 				bool reach2 = false;
@@ -5836,14 +5822,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				bool comp2 = false;
 				unsigned int bytes2 = 0;
 				int steps2 = ft_rekey_climb_reaches_graft(ft,
-					d_src.pnf, NULL, &reach2, &rest2, &top2,
-					&comp2, &bytes2, /*walk_runs=*/ true);
+					d_src.up[0].nf, NULL, &reach2, &rest2,
+					&top2, &comp2, &bytes2,
+					/*walk_runs=*/ true);
 
 				if (steps2 >= 1 && rest2 && top2 && !reach2 &&
 						ft_node_internal(rest2) &&
 						!ft_node_compressed(rest2) &&
 						!ft_node_skip_compressed(rest2) &&
-						bytes2 < d_src.pdepth) {
+						bytes2 < d_src.up[0].depth) {
 					struct cds_ft_inode_flag *tp2 = NULL;
 					struct cds_ft_inode_flag **dslot2 =
 						ft_resolve_parent_slot(
@@ -5926,10 +5913,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * WHICH TWO NODES the graft locks:
 	 *
 	 *  - NOSPLIT: an absent, append-in-place dst point.  The reserve
-	 *    recompaction retires and RELOCATES the dst parent d_dst.pnf.
-	 *    It holds its parent d_dst.ppnf and releases it at the flip.
+	 *    recompaction retires and RELOCATES the dst parent d_dst.up[0].nf.
+	 *    It holds its parent d_dst.up[1].nf and releases it at the flip.
 	 *    An optional third member is the SKIP_X great-grandparent.
-	 *    The same reserve recompaction takes it whenever d_dst.ppnf is
+	 *    The same reserve recompaction takes it whenever d_dst.up[1].nf is
 	 *    COMPRESSED (ft_store_at_graft_point_prepare's hint names it).
 	 *    The dual it records there is announced as @pending_dual_slot
 	 *    at the commit.  So a src detach that recompacts the
@@ -5950,7 +5937,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *    parent above).  It announces the dual through
 	 *    ft_glue_txn_commit_edges.
 	 *
-	 * Against that pair, the src junction BP (= d_src.pnf) and its parent:
+	 * Against that pair, the src junction BP (= d_src.up[0].nf) and its
+	 * parent:
 	 *   - BP's parent IS the graft-held node: REUSE the held lock
 	 *     (@src_parent_held).  This is the shape the hook started with.
 	 *   - BP's parent is any other node: the detach ACQUIRES it itself,
@@ -5969,7 +5957,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *     that a relaxation of the length rule cannot silently reach
 	 *     them.)
 	 *
-	 * For both, the junctions must also be BELOW the root: d_src.ppnf
+	 * For both, the junctions must also be BELOW the root: d_src.up[1].nf
 	 * and the graft's own publish target are non-NULL.  A root-level
 	 * junction republishes into &ft->root, a slot with no node word to
 	 * lock.  So its SW park would be an unguarded plain store.
@@ -5986,7 +5974,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * detach's junctions clear of them.
 		 */
 		graft_c = d_dst.nf;
-		graft_p = d_dst.pnf;
+		graft_p = d_dst.up[0].nf;
 	} else if (prep == FT_GRAFT_PREP_GLUE) {
 		cn_flag = d_dst.nf;		/* the compressed node the build split */
 		graft_c = cn_flag;
@@ -5999,21 +5987,21 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * LEAF: a key ending on the destination path.  The attach
 		 * DISPLACES it into the fresh branch's metadata
 		 * (ft_store_at_graft_point_prepare's displaced arm).  That arm
-		 * publishes the branch INTO @d_dst.pnf's existing slot.  The
-		 * slot is already occupied.  So nothing is resized, nothing
-		 * is recompacted, and @d_dst.ppnf is never touched.
+		 * publishes the branch INTO @d_dst.up[0].nf's existing slot.
+		 * The slot is already occupied.  So nothing is resized, nothing
+		 * is recompacted, and @d_dst.up[1].nf is never touched.
 		 *
 		 * ☠ WHICH IS WHY THE PAIR MUST SHIFT.  @graft_p is not
 		 * decoration.  @src_parent_held below is DERIVED from it
-		 * (`d_src.ppnf == graft_p`).  It tells the src detach: "your
-		 * recompaction's parent is already LOCK-held by an earlier
-		 * step of this op, so do not acquire it".  Name @d_dst.ppnf
-		 * here and that claim is FALSE for this arm: no step of the
-		 * op ever takes it.  The detach's recompaction then
-		 * republishes into a node it does not hold.  That is an SW
-		 * park on an unowned word.
+		 * (`d_src.up[1].nf == graft_p`).  It tells the src detach:
+		 * "your recompaction's parent is already LOCK-held by an
+		 * earlier step of this op, so do not acquire it".  Name
+		 * @d_dst.up[1].nf here and that claim is FALSE for this arm: no
+		 * step of the op ever takes it.  The detach's recompaction then
+		 * republishes into a node it does not hold.  That is an SW park
+		 * on an unowned word.
 		 *
-		 * MEASURED with @d_dst.ppnf (the arm below's pair) and this
+		 * MEASURED with @d_dst.up[1].nf (the arm below's pair) and this
 		 * shape served.  The case is {aaca, aaacb, bc, baabaa, b,
 		 * bbbb} + rekey_merge(dst "bcccaa", src "bbb").
 		 * --enable-rcu-debug ABORTS at __ft_flip_txn_record_tag_ctx's
@@ -6025,16 +6013,16 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * once read this shape as served.
 		 *
 		 * @graft_c is the EXTERNAL, and it is not a retire.  The leaf
-		 * stays LIVE, re-parented under the fresh branch by a
-		 * recorded edge.  It is named because the gates below ask
-		 * whether the detach's junctions ARE the node the graft
-		 * supersedes at that slot.  An external answers no to all of
-		 * them: @d_src.pnf and @d_src.ppnf are internal nodes, and
-		 * nothing hangs under a leaf.  This arm CAN meet one junction
-		 * alias: BP == the graft's publish parent.  It is the
-		 * supported one.  The pending publish rides the detach's
-		 * recompaction (@pending_pub_slot, announced by hand in
-		 * ft-graft.h's displaced arm).
+		 * stays LIVE, re-parented under the fresh branch by a recorded
+		 * edge.  It is named because the gates below ask whether the
+		 * detach's junctions ARE the node the graft supersedes at that
+		 * slot.  An external answers no to all of them: @d_src.up[0].nf
+		 * and @d_src.up[1].nf are internal nodes, and nothing hangs
+		 * under a leaf.  This arm CAN meet one junction alias: BP ==
+		 * the graft's publish parent.  It is the supported one.  The
+		 * pending publish rides the detach's recompaction
+		 * (@pending_pub_slot, announced by hand in ft-graft.h's
+		 * displaced arm).
 		 *
 		 * ☞ MEASURED, 4 modes x 3000 generated shapes, on the
 		 * --enable-rcu-debug default and nocompress builds and on
@@ -6047,10 +6035,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * ☞ [[project_ft_rekey_displaced_external_refusal]]
 		 */
 		graft_c = d_dst.nf;
-		graft_p = d_dst.pnf;
+		graft_p = d_dst.up[0].nf;
 	} else {
-		graft_c = d_dst.pnf;
-		graft_p = d_dst.ppnf;
+		graft_c = d_dst.up[0].nf;
+		graft_p = d_dst.up[1].nf;
 		/*
 		 * A SHORT landing is IN SCOPE.  The descent stopped above
 		 * @dst_len on an empty slot.
@@ -6081,7 +6069,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			goto bail_build;
 		}
 	}
-	src_parent_held = d_src.ppnf == graft_p;
+	src_parent_held = d_src.up[1].nf == graft_p;
 	/*
 	 * BP IS THE NODE THE NOSPLIT GRAFT RECOMPACTS.  So the move is a slot
 	 * RENAME inside ONE node.  BP is superseded exactly once: its copy is
@@ -6098,7 +6086,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 */
 	del_folds_into_graft = !merge_dst &&
 		prep == FT_GRAFT_PREP_NOSPLIT &&
-		d_src.pnf == graft_c;
+		d_src.up[0].nf == graft_c;
 	/*
 	 * ...and may that folded shape publish into &ft->root?  Only where ARMED
 	 * also means FOLDED, which now always holds.  The graft's reserve
@@ -6119,7 +6107,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * test_rekey_cut_run_dst_split_keeps_keys pins as SERVED.
 	 */
 	climb_steps = del_folds_into_graft ? 0 :
-		ft_rekey_climb_reaches_graft(ft, d_src.pnf, graft_c,
+		ft_rekey_climb_reaches_graft(ft, d_src.up[0].nf, graft_c,
 			&climb_reaches_graft, &climb_rest, &climb_top,
 			&climb_compressed, &climb_bytes,
 			/*walk_runs=*/ prep == FT_GRAFT_PREP_NOSPLIT);
@@ -6183,8 +6171,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *   - Its node-kind tests are implied by the climb's own loop
 	 *     condition: it walks internal flags only, and a compressed flag
 	 *     has FT_INTERNAL_MASK clear.
-	 *   - `climb_steps <= @d_src.pdepth` is implied by a climb that rests
-	 *     on a live node.
+	 *   - `climb_steps <= @d_src.up[0].depth` is implied by a climb that
+	 *     rests on a live node.
 	 * Two of them guard code below: the metadata deref here, and the
 	 * walk's depth arithmetic.  So they are NULL/range guards rather than
 	 * shape tests.  The other two say the same thing the freeze walk says
@@ -6200,7 +6188,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				merge_dst, src_cut,
 				true /*@climb_top is DROPPED, not edited*/,
 				false /*a cut is not this arm's shape*/) &&
-			climb_bytes <= d_src.pdepth) {
+			climb_bytes <= d_src.up[0].depth) {
 		struct cds_ft_inode_flag *top_parent = NULL;
 		struct cds_ft_inode_flag **slot = ft_resolve_parent_slot(
 			ft_flag_to_metadata(ft, climb_top), ft, &top_parent);
@@ -6213,7 +6201,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			fold_mode = FT_REKEY_FOLD_DROP;
 			fold_top_slot = slot;
 			fold_top_expected = raw;
-			fold_bp_depth = d_src.pdepth;
+			fold_bp_depth = d_src.up[0].depth;
 		}
 	}
 	/*
@@ -6257,7 +6245,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				merge_dst, src_cut,
 				false /*@climb_rest is EDITED*/,
 				climb_steps == 0 /*BP itself: see @cut_ok*/) &&
-			climb_bytes < d_src.pdepth) {
+			climb_bytes < d_src.up[0].depth) {
 		struct cds_ft_metadata *rm = cds_ft_item_to_metadata(
 			ft_node_ptr(climb_rest));
 		struct cds_ft_inode_flag *rest_parent = NULL;
@@ -6345,7 +6333,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				fold_mode = fold_surv ? FT_REKEY_FOLD_COLLAPSE :
 					FT_REKEY_FOLD_REPLACE;
 				fold_top_slot = slot;
-				fold_bp_depth = d_src.pdepth;
+				fold_bp_depth = d_src.up[0].depth;
 				fold_drop_child = dchild;
 				fold_drop_slot = dslot;
 				fold_drop_expected = dexp;
@@ -6367,7 +6355,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				bp_folds_into_graft_c = true;
 				fold_mode = FT_REKEY_FOLD_PROMOTE;
 				fold_top_slot = slot;
-				fold_bp_depth = d_src.pdepth;
+				fold_bp_depth = d_src.up[0].depth;
 				fold_promote_val =
 					(struct cds_ft_inode_flag *) head;
 			}
@@ -6387,11 +6375,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *     FT_ROOT_ASSERT_NOT_ROOT aborts a debug build that routes a
 	 *     root slot through the tag path instead.
 	 *   - The write that needs a node word is the SRC DETACH's
-	 *     republish.  That one lands in BP's own parent.  @d_src.ppnf
+	 *     republish.  That one lands in BP's own parent.  @d_src.up[1].nf
 	 *     names it, and it is a real node whenever it is non-NULL.
 	 * So the folded move is not the only safe shape.  An UNFOLDED move
 	 * whose src junction hangs off a real node is equally safe.  It is
-	 * the same @d_src.ppnf the detach arm below hands the detach as its
+	 * the same @d_src.up[1].nf the detach arm below hands the detach as its
 	 * parent hint.
 	 *
 	 * ☞ MEASURED, 3000 shapes x rank on/off x list on/off, on
@@ -6412,7 +6400,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * on FINE too, which is out of contract and reported only as a note.)
 	 */
 	root_pub_ok = del_folds_into_graft || bp_folds_into_graft_c ||
-		d_src.ppnf;
+		d_src.up[1].nf;
 	/*
 	 * A ROOT-LEVEL JUNCTION is a SHAPE this cut declines, and it owes
 	 * FT_REKEY_UNCOVERED rather than -EINVAL.  The two are not
@@ -6520,7 +6508,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * refuses on -DNO_FEATURE_FT_COMPRESS and SUCCEEDS on the default
 	 * build.  Compression collapses the one-child chain, so the src
 	 * junction sits one level below the boundary.  Without it the detach
-	 * must elevate, and term 4 (d_src.ppnf == graft_c) fires.  The
+	 * must elevate, and term 4 (d_src.up[1].nf == graft_c) fires.  The
 	 * condition is a property of the SHAPE, not of the arguments.
 	 *
 	 * -ENOTSUP is the code that carries both halves:
@@ -6567,11 +6555,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * one commit.
 	 */
 	/*
-	 * ☠ THE ARRIVAL AT @graft_c HAS NO HEIGHT BOUND, and `d_src.ppnf ==
-	 * graft_c` sees only the climb that gets there in ONE step.  Two steps up,
-	 * the same arrival used to be admitted.  On a build where a one-child
-	 * chain survives as plain interiors (-DNO_FEATURE_FT_COMPRESS) it
-	 * DESTROYED THE TRIE:
+	 * ☠ THE ARRIVAL AT @graft_c HAS NO HEIGHT BOUND, and `d_src.up[1].nf ==
+	 * graft_c` sees only the climb that gets there in ONE step.  Two steps
+	 * up, the same arrival used to be admitted.  On a build where a
+	 * one-child chain survives as plain interiors
+	 * (-DNO_FEATURE_FT_COMPRESS) it DESTROYED THE TRIE:
 	 *
 	 *     cds_ft_insert(ft, "zwabcd", 6, n);
 	 *     cds_ft_rekey_merge(ft, "zwe", 3, "zwabc", 5);   -> STATUS_OK
@@ -6636,11 +6624,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * pending forward value.
 	 */
 	if (ft_node_skip_compressed(graft_p) ||
-			(d_src.pnf == graft_c &&
+			(d_src.up[0].nf == graft_c &&
 				prep != FT_GRAFT_PREP_NOSPLIT &&
 				!glue.old_dir_dropped) ||
 			(!bp_folds_into_graft_c && !glue.old_dir_replace.done &&
-				(d_src.ppnf == graft_c ||
+				(d_src.up[1].nf == graft_c ||
 				 (climb_reaches_graft && climb_steps >= 2) ||
 				 climb_rest_under_graft))) {
 		ret = -ENOTSUP;		/* shape, terminal -- see above */
@@ -7836,13 +7824,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			ret = FT_REKEY_UNCOVERED;
 			goto detach_bail;
 		}
-		ret = ft_detach_node(ft, &lctx_src, d_src.nfp, d_src.pnfp, d_src.depth,
+		ret = ft_detach_node(ft, &lctx_src, d_src.nfp, d_src.up[0].slot, d_src.depth,
 				false /*free_detached_subtree: S_top is retired by cow_stop*/,
 				NULL /*fuse_cell: list off*/, &pub, NULL /*run*/,
 				NULL /*retire_glue*/, NULL /*freeze_leaf*/, 0,
 				-(long) cnt, txn /*shared_txn*/, true /*record_only*/,
 				&(const struct ft_parent_hint){	/* BP's parent: held or acquired */
-					.parent = d_src.ppnf, .slot = d_src.pnfp,
+					.parent = d_src.up[1].nf, .slot = d_src.up[0].slot,
 					.gp = NULL, .gp_slot = NULL,
 					.parent_held = src_parent_held,
 					.parent_guard = true },
@@ -7890,7 +7878,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		lctx_src.held.nr_extra = 0;
 		lctx_src.held.outer = &fold_octx.held;
 		ret = ft_rekey_fold_freeze_orphans(ft, &lctx_src, txn,
-				d_src.pnf, fold_bp_depth, climb_top,
+				d_src.up[0].nf, fold_bp_depth, climb_top,
 				fold_mode == FT_REKEY_FOLD_PROMOTE ?
 					climb_rest : NULL,
 				fold_promote_val,
@@ -7930,7 +7918,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		lctx_src.held.nr_extra = 0;
 		lctx_src.held.outer = &fold_octx.held;
 		ret = ft_rekey_fold_freeze_orphans(ft, &lctx_src, txn,
-				d_src.pnf, d_src.pdepth, climb_split_top,
+				d_src.up[0].nf, d_src.up[0].depth,
+				climb_split_top,
 				NULL /*promoted: the split owns R*/,
 				NULL /*promote_val*/,
 				climb_split_top /*edited: the dropped chain top*/,
@@ -8007,7 +7996,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * either way.  That is the witness the same-path
 			 * class already rests on.
 			 */
-			glue.publish_parent = d_dst.pnf;
+			glue.publish_parent = d_dst.up[0].nf;
 			glue.publish_slot = d_dst.nfp;
 			glue.top = merged_pub;
 		} else if (!pub.armed && !detach_rc.new_flag &&

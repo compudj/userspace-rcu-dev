@@ -53,33 +53,41 @@ void (*cds_ft_dbg_interleave_hook)(int point);
 #define FT_IL_LEAF_HOIST_POST	2
 
 /*
- * Descent cursor.  It tracks the current, parent and grandparent
- * positions during a key-guided traversal of the trie.
+ * Number of ancestors a descent cursor keeps.  A rekey frame that climbs
+ * past a run (ft_rekey_merge_cow_publish_parent) reads the deepest one.
+ */
+#define FT_DESCENT_WINDOW	5
+
+/*
+ * One ancestor of the descent cursor.  @nf is NULL when the descent is not
+ * that deep yet.  The top node's @slot is &ft->root.
+ */
+struct ft_descent_anc {
+	struct cds_ft_inode_flag *nf;		/* The ancestor's node flag. */
+	struct cds_ft_inode_flag **slot;	/* Slot that holds @nf. */
+	/*
+	 * Byte-depth @nf starts at.  The cursor's @depth cannot recover it: a
+	 * compressed ancestor starts cn->len bytes back, not one.  Meaningful
+	 * only where @nf is non-NULL.
+	 */
+	unsigned int depth;
+};
+
+/*
+ * Descent cursor.  It tracks the current position of a key-guided traversal
+ * of the trie, and the last FT_DESCENT_WINDOW ancestors.
  *
  * Each level stores two things:
- *  - the flagged-pointer value (nf / pnf / ppnf);
- *  - the address of the slot that holds it (nfp / pnfp / ppnfp).
- * A caller that does not need a field may leave it NULL.  The struct
- * carries the superset, so one descent helper serves the graft, insert,
- * remove and detach paths.
+ *  - the flagged-pointer value (@nf, @up[k].nf);
+ *  - the address of the slot that holds it (@nfp, @up[k].slot).
+ * up[0] is the parent, up[1] the grandparent, and so on.  A caller that does
+ * not need a field may leave it NULL.  The struct carries the superset, so
+ * one descent helper serves the graft, insert, remove and detach paths.
  */
 struct ft_descent {
 	unsigned int depth;			/* Levels traversed (0 .. key_len). */
-	/*
-	 * Record the path into the per-thread ancestor ledger?  Sampled ONCE at
-	 * ft_descent_init from the packed bulk word.  The steady state then
-	 * pays one load per DESCENT and one predictable branch per level.  It
-	 * never pays a metadata read.
-	 *
-	 * Sampling once also keeps the recorded path self-consistent.  A
-	 * mid-descent flip would leave a ledger that covers only part of the
-	 * path.  That is the silent truncation the parent_word walk was
-	 * refuted for.
-	 */
 	struct cds_ft_inode_flag *nf;		/* Current node-flag value. */
 	struct cds_ft_inode_flag **nfp;		/* Slot that holds @nf. */
-	struct cds_ft_inode_flag *pnf;		/* Parent node-flag value. */
-	struct cds_ft_inode_flag **pnfp;	/* Slot that holds @pnf. */
 	/*
 	 * The RAW word @nfp held at the load that produced @nf.
 	 *
@@ -91,32 +99,7 @@ struct ft_descent {
 	 * comes from the SAME load as @nf, so the pair is coherent.
 	 */
 	struct cds_ft_inode_flag *nf_raw;
-	struct cds_ft_inode_flag *ppnf;		/* Grandparent node-flag value. */
-	struct cds_ft_inode_flag **ppnfp;	/* Slot that holds @ppnf. */
-	struct cds_ft_inode_flag *pppnf;	/* Great-grandparent node-flag value. */
-	struct cds_ft_inode_flag **pppnfp;	/* Slot that holds @pppnf. */
-	/*
-	 * Two more levels, for a rekey frame that climbs past a run
-	 * (ft_rekey_merge_cow_publish_parent).  A node is NULL when the slot it
-	 * would hold is &ft->root, or when the descent is not that deep yet.
-	 */
-	struct cds_ft_inode_flag *ppppnf;	/* Node that holds @pppnfp. */
-	struct cds_ft_inode_flag **ppppnfp;	/* Slot that holds @ppppnf. */
-	struct cds_ft_inode_flag *pppppnf;	/* Node that holds @ppppnfp. */
-	/*
-	 * Byte-depth each window slot STARTS at, rotated with the slot itself.
-	 * @depth alone cannot recover them.  A compressed ancestor starts
-	 * cn->len bytes back, not one.  The span is not derivable from the
-	 * flag.  An acquire site anchors a lock-set member by its OWN depth
-	 * (ft_descent_anchor).  So a member taken from the window needs the
-	 * depth that came with it.  Meaningful only where the matching slot is
-	 * non-NULL.
-	 */
-	unsigned int pdepth;			/* Byte-depth of @pnf. */
-	unsigned int ppdepth;			/* Byte-depth of @ppnf. */
-	unsigned int pppdepth;			/* Byte-depth of @pppnf. */
-	unsigned int ppppdepth;			/* Byte-depth of @ppppnf. */
-	unsigned int pppppdepth;		/* Byte-depth of @pppppnf. */
+	struct ft_descent_anc up[FT_DESCENT_WINDOW];	/* up[0]: parent. */
 	/*
 	 * A reanchoring descent step (ft_descent_step) landed the live node
 	 * SHALLOWER than the dispatched child.  This is ft_skip_reanchor with
@@ -139,9 +122,9 @@ struct ft_descent {
  * Optional (parent, slot) override for a recompact's inherited edge.
  *
  * A cross-trie graft passes the coherent grandparent pair of its reanchoring
- * descent (d->ppnf, d->pnfp).  ft_node_recompact then homes the fresh copy
- * under the LIVE reanchored parent.  It does NOT use the recompacted node's
- * lazily-updated back-pointer.
+ * descent (d->up[1].nf, d->up[0].slot).  ft_node_recompact then homes the fresh
+ * copy under the LIVE reanchored parent.  It does NOT use the recompacted
+ * node's lazily-updated back-pointer.
  *
  * That back-pointer dangles once a shared-spine peer FREES the old parent.
  * The children reanchor lazily via the parked proxy, but a freed parent leaves
@@ -155,11 +138,12 @@ struct ft_descent {
  * acquire rejects it, and the op re-descends on -EAGAIN.
  *
  * A NULL @parent degrades to a publish into &ft->root.  This is a root-level
- * graft point: d->ppnf == NULL and d->pnfp == &ft->root by the descent shift.
+ * graft point: d->up[1].nf == NULL and d->up[0].slot == &ft->root by the
+ * descent shift.
  */
 struct ft_parent_hint {
-	struct cds_ft_inode_flag *parent;	/* d->ppnf (NULL => &ft->root). */
-	struct cds_ft_inode_flag **slot;	/* d->pnfp (a slot in @parent). */
+	struct cds_ft_inode_flag *parent;	/* d->up[1].nf (NULL => &ft->root). */
+	struct cds_ft_inode_flag **slot;	/* d->up[0].slot (a slot in @parent). */
 	/*
 	 * SKIP_X dual coherence (§11 cross-trie Defect C, one level up).
 	 *
@@ -176,14 +160,14 @@ struct ft_parent_hint {
 	 * great-grandparent leaves cn's back-edge dangling.  The result is a
 	 * wild SKIP_X store into a reclaimed node.
 	 *
-	 * So carry the LIVE reanchored great-grandparent (d->pppnf) and cn's
-	 * coherent slot in it (d->ppnfp).  The dual re-encode and its GP-lock
-	 * then stay coherent.  Both are NULL when @parent is not compressed
-	 * or is at the root.  The recompact then keeps its raw derivation
-	 * (build-invisible / non-SKIP_X shapes).
+	 * So carry the LIVE reanchored great-grandparent (d->up[2].nf) and cn's
+	 * coherent slot in it (d->up[1].slot).  The dual re-encode and its
+	 * GP-lock then stay coherent.  Both are NULL when @parent is not
+	 * compressed or is at the root.  The recompact then keeps its raw
+	 * derivation (build-invisible / non-SKIP_X shapes).
 	 */
-	struct cds_ft_inode_flag *gp;		/* d->pppnf: @parent's parent. */
-	struct cds_ft_inode_flag **gp_slot;	/* d->ppnfp: @parent's slot in @gp. */
+	struct cds_ft_inode_flag *gp;		/* d->up[2].nf: @parent's parent. */
+	struct cds_ft_inode_flag **gp_slot;	/* d->up[1].slot: @parent's slot in @gp. */
 	/*
 	 * FOLD (coherent rekey one-decide writer): an EARLIER step of the same
 	 * op ALREADY holds @parent's LOCK.  The graft's dst-parent
@@ -236,16 +220,14 @@ void ft_descent_anchor_validate(const struct ft_descent *d)
 	 * Every node spans at least one key byte, so a slot can never start
 	 * where the one below it does.
 	 */
-	if (d->pnf)
-		assert(d->pdepth < d->depth);
-	if (d->ppnf)
-		assert(d->ppdepth < d->pdepth);
-	if (d->pppnf)
-		assert(d->pppdepth < d->ppdepth);
-	if (d->ppppnf)
-		assert(d->ppppdepth < d->pppdepth);
-	if (d->pppppnf)
-		assert(d->pppppdepth < d->ppppdepth);
+	unsigned int k;
+
+	for (k = 0; k < FT_DESCENT_WINDOW; k++) {
+		if (!d->up[k].nf)
+			continue;
+		assert(d->up[k].depth <
+			(k == 0 ? d->depth : d->up[k - 1].depth));
+	}
 }
 #else
 static inline
@@ -268,6 +250,8 @@ static inline
 void ft_descent_rename(struct ft_descent *d, const struct cds_ft_inode *old,
 		struct cds_ft_inode_flag *new_flag)
 {
+	unsigned int k;
+
 #define FT_DESCENT_RENAME(f)						\
 	do {								\
 		if ((f) && !ft_node_external(f) &&			\
@@ -277,11 +261,8 @@ void ft_descent_rename(struct ft_descent *d, const struct cds_ft_inode *old,
 	} while (0)
 	FT_DESCENT_RENAME(d->nf);
 	FT_DESCENT_RENAME(d->nf_raw);
-	FT_DESCENT_RENAME(d->pnf);
-	FT_DESCENT_RENAME(d->ppnf);
-	FT_DESCENT_RENAME(d->pppnf);
-	FT_DESCENT_RENAME(d->ppppnf);
-	FT_DESCENT_RENAME(d->pppppnf);
+	for (k = 0; k < FT_DESCENT_WINDOW; k++)
+		FT_DESCENT_RENAME(d->up[k].nf);
 #undef FT_DESCENT_RENAME
 }
 
@@ -418,11 +399,7 @@ static
 void ft_descent_init(struct ft_descent *d, struct cds_ft *ft)
 {
 	d->depth = 0;
-	d->pdepth = 0;
-	d->ppdepth = 0;
-	d->pppdepth = 0;
-	d->ppppdepth = 0;
-	d->pppppdepth = 0;
+	memset(d->up, 0, sizeof(d->up));
 	/*
 	 * A peer may have parked a transient type-7 flip proxy on the ROOT
 	 * slot (Phase 4.3: a root recompact's forward edge mid-commit).
@@ -439,16 +416,21 @@ void ft_descent_init(struct ft_descent *d, struct cds_ft *ft)
 	d->nf_raw = rcu_dereference(ft->root);
 	d->nf = ft_resolve_flip_proxy(d->nf_raw);
 	d->nfp = &ft->root;
-	d->pnf = NULL;
-	d->pnfp = NULL;
-	d->ppnf = NULL;
-	d->ppnfp = NULL;
-	d->pppnf = NULL;
-	d->pppnfp = NULL;
-	d->ppppnf = NULL;
-	d->ppppnfp = NULL;
-	d->pppppnf = NULL;
 	d->skip_conflict = false;
+}
+
+/*
+ * Shift the window one level up: the cursor becomes the parent up[0], and
+ * the oldest ancestor drops out.
+ */
+static inline
+void ft_descent_push(struct ft_descent *d)
+{
+	memmove(&d->up[1], &d->up[0],
+		(FT_DESCENT_WINDOW - 1) * sizeof(d->up[0]));
+	d->up[0].nf = d->nf;
+	d->up[0].slot = d->nfp;
+	d->up[0].depth = d->depth;
 }
 
 /*
@@ -464,20 +446,7 @@ void ft_descent_traverse_compressed(struct cds_ft *ft, struct ft_descent *d,
 {
 	unsigned int rewind;
 
-	d->pppppnf = d->ppppnf;
-	d->pppppdepth = d->ppppdepth;
-	d->ppppnf = d->pppnf;
-	d->ppppnfp = d->pppnfp;
-	d->ppppdepth = d->pppdepth;
-	d->pppnf  = d->ppnf;
-	d->pppnfp = d->ppnfp;
-	d->pppdepth = d->ppdepth;
-	d->ppnf  = d->pnf;
-	d->ppnfp = d->pnfp;
-	d->ppdepth = d->pdepth;
-	d->pnf   = d->nf;
-	d->pnfp  = d->nfp;
-	d->pdepth = d->depth;
+	ft_descent_push(d);
 	d->nfp   = &cn->child;
 	/*
 	 * Resolve a transient type-7 flip proxy a peer parked on cn->child
@@ -523,20 +492,7 @@ struct cds_ft_inode_flag *ft_descent_step(struct cds_ft *ft, struct ft_descent *
 {
 	unsigned int rewind;
 
-	d->pppppnf = d->ppppnf;
-	d->pppppdepth = d->ppppdepth;
-	d->ppppnf = d->pppnf;
-	d->ppppnfp = d->pppnfp;
-	d->ppppdepth = d->pppdepth;
-	d->pppnf  = d->ppnf;
-	d->pppnfp = d->ppnfp;
-	d->pppdepth = d->ppdepth;
-	d->ppnf  = d->pnf;
-	d->ppnfp = d->pnfp;
-	d->ppdepth = d->pdepth;
-	d->pnf   = d->nf;
-	d->pnfp  = d->nfp;
-	d->pdepth = d->depth;
+	ft_descent_push(d);
 	/*
 	 * Navigate through the read side's robust reanchor primitive.  Do not
 	 * use the pre-MW unvalidated one-hop skip resolve (ft_node_get_nth).
@@ -548,7 +504,7 @@ struct cds_ft_inode_flag *ft_descent_step(struct cds_ft *ft, struct ft_descent *
 	 * chain-merge) leaves d->nfp at the wrong level.  Flag it so a
 	 * mutating caller re-descends (see struct ft_descent.skip_conflict).
 	 */
-	d->nf    = ft_node_get_nth_reanchor_slot(ft, d->pnf, &d->nfp,
+	d->nf    = ft_node_get_nth_reanchor_slot(ft, d->up[0].nf, &d->nfp,
 			&d->nf_raw, key_value, FT_PF_NONE, &rewind);
 	MRG_REANCHOR_PROBE(1, rewind);
 	if (caa_unlikely(rewind != 0))
@@ -21740,7 +21696,7 @@ struct ft_glue {
 	 *   - the node it still reached through was retired by the same
 	 *     commit.
 	 * That is the shape ft_rekey_graft_simple_attempt refused as
-	 * `d_src.ppnf == graft_c`.
+	 * `d_src.up[1].nf == graft_c`.
 	 *
 	 * ☠ THE RECOMPACTION RUNS INSIDE THE SPLIT, NOT BEFORE IT.  Only the
 	 * split knows whether it will actually split @cn.  Building BP' up

@@ -218,7 +218,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 			canon, moved_keys, false, glue);
 		if (!top)
 			return -ENOMEM;
-		ft_glue_set_publish(ft, glue, d->pnf, d->nfp, top);
+		ft_glue_set_publish(ft, glue, d->up[0].nf, d->nfp, top);
 		ft_glue_defer_free(glue, cn, true);
 		/*
 		 * Name @cn for the SAME reason the two-armed split names it
@@ -955,12 +955,12 @@ old_dir_built:
 	}
 
 	/*
-	 * 5. Record the single publish (top -> d->pnf's slot) and the old
+	 * 5. Record the single publish (top -> d->up[0].nf's slot) and the old
 	 * compressed node to free at commit.  attached_nf == new_dir: it
 	 * carries the payload's key count, and the propagate starts from its
 	 * parent.
 	 */
-	ft_glue_set_publish(ft, glue, d->pnf, d->nfp, top_flag);
+	ft_glue_set_publish(ft, glue, d->up[0].nf, d->nfp, top_flag);
 	ft_glue_defer_free(glue, cn, true);
 	glue->attached_nf = new_dir;
 	return 0;
@@ -1095,7 +1095,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 		if (graft_payload == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 			return CDS_FT_STATUS_MEMORY_ERROR;
 
-		pmeta = cds_ft_item_to_metadata(ft_node_ptr(d->pnf));
+		pmeta = cds_ft_item_to_metadata(ft_node_ptr(d->up[0].nf));
 
 		/*
 		 * R8 ordering (reserved-byte model).  The slot store and its
@@ -1118,7 +1118,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			slot_value = ft_publish_compressed(ft,
 				ft_compressed_node_ptr(graft_payload),
 				graft_payload);
-		dest = d->pnf;
+		dest = d->up[0].nf;
 		/*
 		 * @glue->txn is passed as the retire txn.  A reserve that
 		 * RECOMPACTS the live dst attach node has two things to wire:
@@ -1136,13 +1136,14 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			&st->old_recompacted_node, pmeta, false,
 			&st->reserve_rec, glue->txn,
 			/* §11: recompact {p} under its LIVE reanchored parent
-			 * (d->ppnf, d->pnfp), not under {p}'s stale
+			 * (d->up[1].nf, d->up[0].slot), not under {p}'s stale
 			 * back-pointer.  For the SKIP_X dual one level up, also
-			 * pass the LIVE great-grandparent (d->pppnf) and the
-			 * coherent slot of {p}'s parent in it (d->ppnfp). */
+			 * pass the LIVE great-grandparent (d->up[2].nf) and the
+			 * coherent slot of {p}'s parent in it (d->up[1].slot).
+			 * */
 			&(const struct ft_parent_hint){
-				.parent = d->ppnf, .slot = d->pnfp,
-				.gp = d->pppnf, .gp_slot = d->ppnfp,
+				.parent = d->up[1].nf, .slot = d->up[0].slot,
+				.gp = d->up[2].nf, .gp_slot = d->up[1].slot,
 				/*
 				 * An ordinary hint deliberately skips the
 				 * C.parent == P read-set guard.  The MW
@@ -1186,7 +1187,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 		st->attached_depth = (unsigned int) key_len;
 		st->dest = dest;
 		st->publish_pmeta = pmeta;
-		st->pnfp = d->pnfp;
+		st->pnfp = d->up[0].slot;
 		st->slot_value = slot_value;
 		st->slot_byte = key[key_len - 1];
 	} else {
@@ -1212,12 +1213,13 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 				ft_flag_to_metadata(ft, branch);
 			/*
 			 * Phase 1 (build-invisible): wire branch's own
-			 * back-pointer into d->pnf and the cluster-internal
-			 * external_nodes pointer.  The back-channel publish
-			 * (displaced->prev = branch) and the deferred live
-			 * flips are applied in commit, fresh-before-live.
+			 * back-pointer into d->up[0].nf and the
+			 * cluster-internal external_nodes pointer.  The
+			 * back-channel publish (displaced->prev = branch) and
+			 * the deferred live flips are applied in commit,
+			 * fresh-before-live.
 			 */
-			ft_set_parent(ft, branch, d->pnf, d->nfp);
+			ft_set_parent(ft, branch, d->up[0].nf, d->nfp);
 			ft_metadata_set_external_nodes(branch, bm, displaced);
 			ft_nr_keys_store(ft, bm, ft_nr_keys_get(bm) + 1,
 				CMM_RELAXED);
@@ -1226,16 +1228,17 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			st->attached = branch;
 			st->attached_depth = d->depth;
 			st->displaced = displaced;
-			st->pnf = d->pnf;
+			st->pnf = d->up[0].nf;
 			st->nfp = d->nfp;
 			st->tp_key = key;
 			st->tp_i = i;
 		} else {
-			struct cds_ft_inode_flag *dest = d->pnf;
+			struct cds_ft_inode_flag *dest = d->up[0].nf;
 			struct cds_ft_metadata *pmeta;
 			int ret;
 
-			pmeta = cds_ft_item_to_metadata(ft_node_ptr(d->pnf));
+			pmeta = cds_ft_item_to_metadata(
+					ft_node_ptr(d->up[0].nf));
 
 			/*
 			 * Same R8 + fresh-before-live discipline as the
@@ -1252,16 +1255,17 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 					&st->reserve_rec,
 				glue->txn,
 				/* §11: recompact {p} under its LIVE reanchored
-				 * parent (d->ppnf, d->pnfp), not under the
-				 * stale back-pointer.  For the SKIP_X dual one
-				 * level up, also pass the LIVE
-				 * great-grandparent (d->pppnf) and the coherent
-				 * slot of {p}'s parent in it (d->ppnfp). */
+				 * parent (d->up[1].nf, d->up[0].slot), not
+				 * under the stale back-pointer.  For the SKIP_X
+				 * dual one level up, also pass the LIVE
+				 * great-grandparent (d->up[2].nf) and the
+				 * coherent slot of {p}'s parent in it
+				 * (d->up[1].slot). */
 				&(const struct ft_parent_hint){
-					.parent = d->ppnf,
-					.slot = d->pnfp,
-					.gp = d->pppnf,
-					.gp_slot = d->ppnfp,
+					.parent = d->up[1].nf,
+					.slot = d->up[0].slot,
+					.gp = d->up[2].nf,
+					.gp_slot = d->up[1].slot,
 					/* Fold republish parks SW into
 					 * @parent's slot: guard the identity.
 					 * See the depth == key_len arm. */
@@ -1280,7 +1284,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			st->attached_depth = d->depth;
 			st->dest = dest;
 			st->publish_pmeta = pmeta;
-			st->pnfp = d->pnfp;
+			st->pnfp = d->up[0].slot;
 			st->slot_value = branch;
 			st->slot_byte = key[i - 1];
 		}
@@ -1773,8 +1777,9 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 				ft_flip_txn_record_nr_child_inc(st->glue->txn,
 					dest_meta);
 			/*
-			 * Order-statistics fold (BULK): @st->dest (== d->pnf, a
-			 * stable existing node) gains +count_delta; walk from it up.
+			 * Order-statistics fold (BULK): @st->dest
+			 * (== d->up[0].nf, a stable existing node) gains
+			 * +count_delta; walk from it up.
 			 */
 			if (count_delta)
 				count_base = st->dest;
@@ -2076,7 +2081,7 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 		 *    glue-tracked.
 		 *
 		 * An in-place recompact leaves @st.dest == the LIVE
-		 * d->pnf: do NOT free it.  Signal the caller to re-descend
+		 * d->up[0].nf: do NOT free it.  Signal the caller to re-descend
 		 * and retry.
 		 */
 		ft_glue_abort(ft, glue);
@@ -2995,11 +3000,10 @@ retry_attach:
 		}
 		/*
 		 * Reanchor level-move (ft_descent skip_conflict): a peer
-		 * chain-merge moved an encoded position SHALLOWER
-		 * mid-descent.  The captured publish chain is then at the
-		 * wrong level.  That chain is @d->pnf / @d->pnfp, and the
-		 * coherent graft-point parent @d->ppnf that the recompact
-		 * inherits.
+		 * chain-merge moved an encoded position SHALLOWER mid-descent.
+		 * The captured publish chain is then at the wrong level.  That
+		 * chain is @d->up[0].nf / @d->up[0].slot, and the coherent
+		 * graft-point parent @d->up[1].nf that the recompact inherits.
 		 *
 		 * A mutating caller must re-descend against the now-current
 		 * tree.  Insert takes the same bail (ft-insert.h
@@ -3165,7 +3169,7 @@ retry_attach:
 		 * nothing.
 		 *
 		 * Staleness guard: a NOSPLIT graft point is an INTERNAL slot
-		 * owner.  A compressed d.pnf means the descent raced a
+		 * owner.  A compressed d.up[0].nf means the descent raced a
 		 * concurrent chain-compress / relocation
 		 * (ft_node_set_nth_rec cannot target a compressed node).
 		 * Re-descend.
@@ -3180,11 +3184,11 @@ retry_attach:
 			 * Displaced-external shape: the descent broke on an
 			 * external d.nf.  The store re-parents that external
 			 * under a fresh branch.  It publishes the branch at
-			 * d.pnf's CHILD slot
+			 * d.up[0].nf's CHILD slot
 			 * (ft_store_at_graft_point_prepare's displaced arm).
-			 * It never targets d.pnf's byte-slots.
+			 * It never targets d.up[0].nf's byte-slots.
 			 *
-			 * A compressed d.pnf is then the STABLE, expected
+			 * A compressed d.up[0].nf is then the STABLE, expected
 			 * structure: the graft key runs through a compressed
 			 * path to an external leaf.  It is NOT a transient
 			 * race.  So the store handles it as-is.
@@ -3193,7 +3197,7 @@ retry_attach:
 
 			/*
 			 * A BYTE-SLOT store is depth==key_len, or a
-			 * non-displaced diverge.  A compressed d.pnf there
+			 * non-displaced diverge.  A compressed d.up[0].nf there
 			 * means the descent raced a concurrent chain-compress
 			 * / relocation.  ft_node_set_nth_rec cannot target a
 			 * compressed node, so re-descend.
@@ -3203,8 +3207,8 @@ retry_attach:
 			 * un-compress a stable compressed parent, so the
 			 * re-descend never made progress.
 			 */
-			if ((ft_node_compressed(d.pnf)
-					|| ft_node_skip_compressed(d.pnf))
+			if ((ft_node_compressed(d.up[0].nf)
+					|| ft_node_skip_compressed(d.up[0].nf))
 					&& !displaced_shape) {
 				pstatus = CDS_FT_STATUS_MEMORY_ERROR;
 			} else {
@@ -3250,8 +3254,8 @@ retry_attach:
 		/*
 		 * MW LOCK_FINE drop (§11, cross-trie): the commit does a
 		 * forward publish into the captured dst spine parent
-		 * @fence_parent.  That parent is d.pnf, a LIVE node from the
-		 * descent.  The commit runs AFTER the src-root swap below.
+		 * @fence_parent.  That parent is d.up[0].nf, a LIVE node from
+		 * the descent.  The commit runs AFTER the src-root swap below.
 		 *
 		 * Under the FT-wide-lock drop a concurrent peer can RETIRE
 		 * that spine node between this graft's descent and its
@@ -3276,11 +3280,11 @@ retry_attach:
 		 * did NOT set the fence.  So only the invisible dst build
 		 * needs unwinding.
 		 *
-		 * TWO shapes reach an unfenced forward publish into d.pnf:
+		 * TWO shapes reach an unfenced forward publish into d.up[0].nf:
 		 *  - the GLUE diverge (@glue.publish_parent set at build);
 		 *  - the NOSPLIT DISPLACED-external attach.  Its commit
-		 *    publishes the fresh branch into d.pnf's child slot
-		 *    (st.pnf == d.pnf).  @st is valid once
+		 *    publishes the fresh branch into d.up[0].nf's child slot
+		 *    (st.pnf == d.up[0].nf).  @st is valid once
 		 *    @nosplit_prepared.
 		 *
 		 * The in-place NOSPLIT store needs no fence here.  Its
@@ -3699,7 +3703,7 @@ retry_attach:
 			 * ft_node_recompact allocated it directly, so it is
 			 * NOT glue-tracked.  An IN-PLACE recompact
 			 * (old_recompacted_node == NULL) leaves @st.dest ==
-			 * the LIVE d->pnf: do NOT free it.
+			 * the LIVE d->up[0].nf: do NOT free it.
 			 *
 			 * Never ft_glue_free_old here.  Those OLD nodes stay
 			 * LIVE, because the abort rolled their retire back.
@@ -3991,8 +3995,8 @@ bool ft_graft_swap_settle(struct cds_ft *ft, struct ft_descent *d,
  *   FT_GRAFT_SWAP_EXACT:       d->depth == key_len and d->nf is the existing
  *                              subtree at @key (the displaced old-child).
  *   FT_GRAFT_SWAP_KEY_SHORTER: @key ends inside the compressed node d->nf
- *                              (d->depth is the node's start depth, d->pnf /
- *                              d->nfp hold it).
+ *                              (d->depth is the node's start depth,
+ *                              d->up[0].nf / d->nfp hold it).
  *   FT_GRAFT_SWAP_DELEGATE:    the path diverges, dead-ends, or the slot at
  *                              @key is empty -- there is nothing to extract, so
  *                              the swap reduces to an insert (the caller routes
@@ -4623,10 +4627,11 @@ retry_swap:
 			struct cds_ft_compressed_node *pcn = NULL, *ccn = NULL;
 
 			if (!swap_empty && kase == FT_GRAFT_SWAP_EXACT) {
-				if (ft_node_skip_compressed(d.pnf))
-					pcn = ft_skip_to_compressed(dst_ft, d.pnf);
-				else if (ft_node_compressed(d.pnf))
-					pcn = ft_compressed_node_ptr(d.pnf);
+				if (ft_node_skip_compressed(d.up[0].nf))
+					pcn = ft_skip_to_compressed(dst_ft, d.up[0].nf);
+				else if (ft_node_compressed(d.up[0].nf))
+					pcn = ft_compressed_node_ptr(
+							d.up[0].nf);
 				if (ft_node_compressed(canon))
 					ccn = ft_compressed_node_ptr(canon);
 			}
@@ -4764,7 +4769,7 @@ retry_swap:
 				ft_glue_set_publish_old(dst_ft, &glue_insert,
 					pub_parent, pub_slot, merged_skip, pub_old);
 				ft_glue_defer_free(&glue_insert, pcn, true);
-				d.pnf = merged_flag;	/* structural edits target @merged */
+				d.up[0].nf = merged_flag;	/* structural edits target @merged */
 				have_insert = true;
 #ifdef FEATURE_FT_PROBE_GRAFT_SWAP
 				gs_top = merged_skip;
@@ -4779,10 +4784,12 @@ retry_swap:
 
 			if (kase == FT_GRAFT_SWAP_KEY_SHORTER) {
 				/*
-				 * Replace the whole compressed node with a fresh prefix
-				 * [d.depth, key_len) wrapping @canon (the chain-merge folds the
-				 * prefix bytes into @canon when it is compressed).  d.pnf is the
-				 * cn's parent (never compressed), so no grandparent fuse.
+				 * Replace the whole compressed node with a
+				 * fresh prefix [d.depth, key_len) wrapping
+				 * @canon (the chain-merge folds the prefix
+				 * bytes into @canon when it is compressed).
+				 * d.up[0].nf is the cn's parent (never
+				 * compressed), so no grandparent fuse.
 				 */
 				top_A = ft_build_branch(dst_ft, key, d.depth, key_len,
 						canon, swap_count, false, &glue_insert);
@@ -4798,15 +4805,15 @@ retry_swap:
 			 * the live parent slot.  Its child's back-pointer is
 			 * deferred.  So the skip only resolves once
 			 * ft_glue_apply_deferred has run.  At commit, it runs
-			 * before the forward publish.  The set_publish
-			 * deferred edge (top -> d.pnf) is recorded LAST.  So
-			 * the child back-pointer is already in place by the
-			 * time that edge is applied.
+			 * before the forward publish.  The set_publish deferred
+			 * edge (top -> d.up[0].nf) is recorded LAST.  So the
+			 * child back-pointer is already in place by the time
+			 * that edge is applied.
 			 */
 			if (ft_node_compressed(top_A))
 				top_A = ft_publish_compressed(dst_ft,
 					ft_compressed_node_ptr(top_A), top_A);
-			ft_glue_set_publish_old(dst_ft, &glue_insert, d.pnf, d.nfp,
+			ft_glue_set_publish_old(dst_ft, &glue_insert, d.up[0].nf, d.nfp,
 				top_A, gs_pub_old);
 			have_insert = true;
 #ifdef FEATURE_FT_PROBE_GRAFT_SWAP
@@ -5221,7 +5228,7 @@ retry_swap:
 						(void *) (d.nfp ? *d.nfp : NULL),
 						(void *) d2.nfp,
 						(void *) (d2.nfp ? *d2.nfp : NULL),
-						(void *) d.pnf, (void *) d2.pnf);
+						(void *) d.up[0].nf, (void *) d2.up[0].nf);
 				} else if (d2.nfp != d.nfp) {
 					FT_GS_PROBE_INC(cds_ft_probe_gs_slot_moved);
 				}
@@ -5291,7 +5298,7 @@ retry_swap:
 			 * parent's bookkeeping is then correct for EVERY
 			 * graft-point shape:
 			 * - a sole-child prune (compressed / single-child
-			 *   internal): frees @d.pnf and the chain to a
+			 *   internal): frees @d.up[0].nf and the chain to a
 			 *   surviving ancestor;
 			 * - a multi-child in-place delete: clears the parent's
 			 *   pigeon bitmap bit / popcount slot, which a raw
@@ -5300,8 +5307,8 @@ retry_swap:
 			 *
 			 * free_detached_subtree == false preserves @old_child
 			 * for the extract side below.  Propagate -@old_count
-			 * FIRST (undercount ordering, while @d.pnf is still
-			 * live).  Then detach from the reserve secured in PREP,
+			 * FIRST (undercount ordering, while @d.up[0].nf is
+			 * still live).  Then detach from the reserve secured in PREP,
 			 * so that the detach cannot fail.  The detach owns the
 			 * parent nr_child + any prune.  So the post-publish
 			 * nr_child-- / propagate are skipped (empty_pruned).
@@ -5333,7 +5340,7 @@ retry_swap:
 			struct ft_lock_ctx lctx;
 
 			ft_lock_ctx_init(&lctx, NULL, &optxn);
-			dret = ft_detach_node(dst_ft, &lctx, d.nfp, d.pnfp, d.depth,
+			dret = ft_detach_node(dst_ft, &lctx, d.nfp, d.up[0].slot, d.depth,
 					false, NULL, gs_ord ? &dpub : NULL,
 					gs_ord ? &drun : NULL, NULL, NULL, 0,
 					-(long) old_count /* fold -old_count onto the detach commit */,
@@ -5393,24 +5400,26 @@ retry_swap:
 
 		/*
 		 * graft_swap edits the subtree at @key via ft_publish_to_parent
-		 * directly (no ft_node_set_nth), so emit the structural edge for
-		 * consumers.  The pruned case freed @d.pnf and emits its own
-		 * detach tracepoints.
+		 * directly (no ft_node_set_nth), so emit the structural edge
+		 * for consumers.  The pruned case freed @d.up[0].nf and emits
+		 * its own detach tracepoints.
 		 */
 		if (d.depth >= 1 && !empty_pruned)
 			FT_TP(tree_edge_set, (const void *) dst_ft,
-				(const void *) d.pnf,
+				(const void *) d.up[0].nf,
 				(unsigned int) (d.depth - 1),
 				(uint8_t) _key[d.depth - 1],
 				(const void *) (have_insert ? glue_insert.top : NULL));
 
 		/*
 		 * Parent nr_child on the non-NULL -> NULL transition (remove) +
-		 * external-count propagation.  Skipped for @empty_pruned: the detach
-		 * above owns nr_child and propagated the count first (@d.pnf is freed).
+		 * external-count propagation.  Skipped for @empty_pruned: the
+		 * detach above owns nr_child and propagated the count first
+		 * (@d.up[0].nf is freed).
 		 */
 		if (!empty_pruned) {
-			pmeta = cds_ft_item_to_metadata(ft_node_ptr(d.pnf));
+			pmeta = cds_ft_item_to_metadata(
+					ft_node_ptr(d.up[0].nf));
 			if (!have_insert)
 				ft_meta_nr_child_dec_flip(pmeta);
 			/* NET count delta folded onto the replace publish above. */

@@ -498,7 +498,7 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				 */
 				ft_op_begin(&optxn);
 				ft_lock_ctx_init(&lctx, NULL, &optxn);
-				ret = ft_detach_node(ft, &lctx, d.nfp, d.pnfp, d.depth,
+				ret = ft_detach_node(ft, &lctx, d.nfp, d.up[0].slot, d.depth,
 						false, NULL, pubp, runp, NULL, NULL, 0,
 						-(long) detached_count, NULL, false,
 						NULL, NULL,
