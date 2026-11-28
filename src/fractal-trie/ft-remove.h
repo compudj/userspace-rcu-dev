@@ -1226,11 +1226,6 @@ int ft_detach_orphan_planlock(const struct cds_ft *ft,
  */
 unsigned long ft_dbg_ra_unsplice_arm, ft_dbg_ra_unsplice_abort;
 unsigned long ft_dbg_ra_unsplice_fused;
-/*
- * ...and the back-pointer/descent disagreement the exponential bail refused (a
- * lock spacing since removed).  Nothing increments it now.
- */
-unsigned long ft_dbg_ra_stale_descent;
 
 __attribute__((destructor))
 static void ft_dbg_ra_unsplice_report(void)
@@ -1238,18 +1233,14 @@ static void ft_dbg_ra_unsplice_report(void)
 	fprintf(stderr, "FT RA UNSPLICE: two_commit_arm=%lu abort=%lu fused=%lu\n",
 		ft_dbg_ra_unsplice_arm, ft_dbg_ra_unsplice_abort,
 		ft_dbg_ra_unsplice_fused);
-	fprintf(stderr, "FT RA STALE DESCENT: exponential_bail=%lu\n",
-		ft_dbg_ra_stale_descent);
 }
 # define FT_DBG_RA_UNSPLICE_ARM()	uatomic_inc(&ft_dbg_ra_unsplice_arm)
 # define FT_DBG_RA_UNSPLICE_ABORT()	uatomic_inc(&ft_dbg_ra_unsplice_abort)
 # define FT_DBG_RA_UNSPLICE_FUSED()	uatomic_inc(&ft_dbg_ra_unsplice_fused)
-# define FT_DBG_RA_STALE_DESCENT()	uatomic_inc(&ft_dbg_ra_stale_descent)
 #else
 # define FT_DBG_RA_UNSPLICE_ARM()	do { } while (0)
 # define FT_DBG_RA_UNSPLICE_ABORT()	do { } while (0)
 # define FT_DBG_RA_UNSPLICE_FUSED()	do { } while (0)
-# define FT_DBG_RA_STALE_DESCENT()	do { } while (0)
 #endif
 
 #ifdef FT_ENABLE_TRACING
@@ -1579,7 +1570,6 @@ bool ft_chain_compress_deep_pending(struct cds_ft_inode_flag *survivor,
 static
 int ft_chain_compress_fused(struct cds_ft *ft,
 		struct cds_ft_inode_flag *iter_node_flag,
-		unsigned int iter_depth,
 		const struct ft_lock_ctx *ctx,
 		struct cds_ft_metadata *iter_meta,
 		struct cds_ft_inode_flag *surviving_child,
@@ -1621,7 +1611,6 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 * lock-set members.  The publish below needs whichever of them it
 	 * republishes into.
 	 */
-	unsigned int parent_depth = 0;
 	struct cds_ft_inode_flag *iter_parent;
 	struct ft_flip_txn *txn;
 	/*
@@ -1864,17 +1853,6 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			(void) ft_resolve_parent_slot(parent_cn_meta_l, ft, &pp_flag);
 		else
 			pp_flag = iter_parent;
-
-		/*
-		 * Both members above the boundary were reached by back-pointer, so
-		 * neither carries a depth.  Date each from the node BELOW it:
-		 *  - the boundary is at @iter_depth;
-		 *  - where @pp_flag is the compressed parent's own parent,
-		 *    it is one hop above that.
-		 * (Where there is no compressed parent, @pp_flag IS
-		 * @iter_parent and shares its depth.)  If neither the window
-		 * nor the hop can date a member, the plan is void.
-		 */
 
 		set[nr_set++] = (struct ft_dlm_member){ .nf = iter_node_flag,
 			.node = iter_meta,
@@ -2674,19 +2652,18 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			ft_record_child_back_edge(ft, txn, new_cn->child,
 				new_cn_flag, &new_cn->child, ctx);
 			/*
-			 * ...so @new_cn, the fresh parent that edge now names, is
-			 * published LOCKED (ft_flip_txn_lock_born_spine).  The
-			 * edge settles after the decide.  It starts where the
-			 * node it replaces started.  This is not done on the
-			 * FOLD (@record_only).  That is the rekey's bulk
-			 * writer, whose FT-wide lock keeps every point writer
-			 * out of the commit.
+			 * ...so @new_cn, the fresh parent that edge now names,
+			 * is published LOCKED (ft_flip_txn_lock_born_spine).
+			 * The edge settles after the decide.  A one-node spine
+			 * is always locked, so its start does not matter.  This
+			 * is not done on the FOLD (@record_only).  That is the
+			 * rekey's bulk writer, whose FT-wide lock keeps every
+			 * point writer out of the commit.
 			 */
 			if (!record_only && ft->lock_fine && !ft->exclusive) {
 				struct ft_born_spine_node sp = {
 					.meta = new_cn_meta,
-					.start = parent_cn ? parent_depth :
-						iter_depth,
+					.start = 0,
 					.span = merged_len,
 				};
 
@@ -2915,7 +2892,6 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 static
 void ft_canonicalize_chain_compress(struct cds_ft *ft,
 		struct cds_ft_inode_flag *iter_node_flag,
-		unsigned int iter_depth,
 		const struct ft_lock_ctx *ctx,
 		struct cds_ft_metadata *iter_meta)
 {
@@ -2941,7 +2917,7 @@ void ft_canonicalize_chain_compress(struct cds_ft *ft,
 			.detach_byte = 0,
 		};
 
-		(void) ft_chain_compress_fused(ft, iter_node_flag, iter_depth, ctx,
+		(void) ft_chain_compress_fused(ft, iter_node_flag, ctx,
 			iter_meta,
 			surviving_child, surviving_byte,
 			1 /* already-committed 1-child boundary */, NULL, NULL,
@@ -5658,7 +5634,7 @@ int ft_detach_node(struct cds_ft *ft,
 						.detach_byte = n,
 					};
 					int cret = ft_chain_compress_fused(ft,
-						iter_node_flag, cur_depth, &lctx,
+						iter_node_flag, &lctx,
 						bmeta,
 						s_child, s_byte,
 						2 /* shape-D: survivor + the child this commit detaches */,
@@ -7165,7 +7141,7 @@ int ft_detach_node(struct cds_ft *ft,
 			lctx.held.txn = NULL;
 			lctx.held.nr_extra = (unsigned int) nr_orphan_locked;
 			ft_canonicalize_chain_compress(ft, iter_node_flag,
-				cur_depth, &lctx, iter_meta);
+				&lctx, iter_meta);
 		}
 #endif
 	}
@@ -9056,7 +9032,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 * The stale-holder recovery's descent (below).
 	 */
 	struct ft_descent d;
-	unsigned int holder_depth = 0;
 	struct cds_ft_inode_flag *holder_flag;
 	struct cds_ft_metadata *holder_meta;
 	struct cds_ft_inode_flag **head_slot = NULL;
@@ -9290,7 +9265,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	if (caa_unlikely(ft_flag_tombstoned(ft, holder_flag))) {
 		const uint8_t *ik = iter_key;
 		struct cds_ft_inode_flag *fwd;
-		unsigned int fwd_depth;
 		bool prefix;
 
 		ft_anchor_descend(ft, &d, iter_key, key_len, &ik);
@@ -9322,7 +9296,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		prefix = d.nf && !ft_node_external(d.nf) &&
 			d.depth == key_len;
 		fwd = prefix ? d.nf : d.pnf;
-		fwd_depth = prefix ? d.depth : d.pdepth;
 		/*
 		 * ☞ A DEAD FORWARD HOLDER IS A RETRY, NOT A MISS -- the second
 		 * half of the same two-arm inconsistency.  The coarse arm below
@@ -9350,7 +9323,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			return CDS_FT_STATUS_NOT_FOUND;
 		}
 		holder_flag = fwd;
-		holder_depth = fwd_depth;
 	}
 
 	/*
@@ -9685,7 +9657,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 					cret = -EAGAIN;
 				else
 					cret = ft_chain_compress_fused(ft,
-						holder_flag, holder_depth, &lctx,
+						holder_flag, &lctx,
 						holder_meta,
 						s_child, s_byte,
 						1 /* sole body child; the removed entry is external */,
@@ -9859,8 +9831,9 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				    !holder_meta->external_nodes &&
 				    ft_meta_nr_child(holder_meta) == 1 &&
 				    ft_parent_node(holder_meta->parent_word) != NULL) {
-					ft_canonicalize_chain_compress(ft, holder_flag,
-						holder_depth, &lctx, holder_meta);
+					ft_canonicalize_chain_compress(
+						ft, holder_flag, &lctx,
+						holder_meta);
 				}
 #endif
 			}
@@ -10777,7 +10750,6 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	 * depth) is needed.
 	 */
 	struct ft_lock_ctx lctx;
-	unsigned int holder_depth = 0;
 
 	ft_lock_ctx_init(&lctx, NULL, op);
 
@@ -10936,7 +10908,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					cret = -EAGAIN;
 				else
 					cret = ft_chain_compress_fused(ft,
-						holder_flag, holder_depth, &lctx,
+						holder_flag, &lctx,
 						holder_meta,
 						s_child, s_byte,
 						1 /* sole body child; the removed entry is external */,
@@ -11192,8 +11164,9 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					if (ft_group_skip_compressed(ft->group) &&
 					    ft_meta_nr_child(holder_meta) == 1 &&
 					    ft_parent_node(holder_meta->parent_word) != NULL) {
-						ft_canonicalize_chain_compress(ft, holder_flag,
-							holder_depth, &lctx, holder_meta);
+						ft_canonicalize_chain_compress(
+						ft, holder_flag, &lctx,
+						holder_meta);
 					}
 #endif
 				}

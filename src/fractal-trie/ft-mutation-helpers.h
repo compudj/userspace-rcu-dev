@@ -5012,30 +5012,6 @@ void ft_owner_stamp_claim(struct cds_ft_metadata *member,
 		abort();
 #endif
 	}
-#ifdef FT_ANCHOR_AGREE_PROBE
-	/*
-	 * THE ANCHOR-DERIVATION PROBE, and ☠ ITS MEASURED NOISE FLOOR.  It
-	 * reports every SEQUENTIAL anchor change on a node.  A legitimate
-	 * re-parent produces these in bulk: ~5,600 per exponential-MW run.
-	 * So its Poisson floor is sqrt(5600) ~ 75 events.  It CANNOT exclude
-	 * anything rarer than that.  For example, take an arm-vs-control
-	 * delta of 87 with n=1 a side.  It says nothing about an event that
-	 * occurs 0.125 times per run (~600x below the floor).  Use the probe
-	 * to find a derivation disagreement, never to argue one away.  The
-	 * powered instrument to argue one away is FT_EXCL_REPORT_ONLY: it
-	 * counts the COLLISIONS themselves.
-	 */
-	{
-		const struct cds_ft_metadata *la = member->dbg_last_anchor;
-
-		if (la && la != anchor && ft_hold_trace_report_ok())
-			fprintf(stderr, "FT ANCHOR DISAGREE: node %p was "
-				"anchored %p, now %p at %s:%d\n",
-				(void *) member, (const void *) la,
-				(const void *) anchor, fn, line);
-		member->dbg_last_anchor = anchor;
-	}
-#endif
 	member->dbg_owner_fn = fn;
 	member->dbg_owner_line = line;
 	member->dbg_owner_anchor = anchor;
@@ -5606,7 +5582,7 @@ struct ft_ch_site {
 	unsigned long total, wlock, held, led, unheld, nolocks, noholder,
 		coarse_mode, excl_trie, aborting, some, ctxheld,
 		ctx_txn, ctx_extra, ctx_glue, ctx_outer,
-		wlock_pernode, wlock_bare, anchored, headword,
+		wlock_pernode, wlock_bare, headword,
 		/*
 		 * The head parent-word class, split by the regime the CALLER
 		 * DECLARED (enum ft_word_excl).  @headword stays the UNDECLARED
@@ -5647,9 +5623,7 @@ struct ft_ch_site {
 		 * says UNHELD.  But the design for this class is SW under the
 		 * NEAREST ANCESTOR LOCK.  An op that holds an ancestor already
 		 * has the exclusion the flip wants.  For it, "UNHELD" is the
-		 * wrong question, not a gap.  @un_anc_held counts those.  It is
-		 * kept OUT of @anchored so that the existing column keeps its
-		 * meaning.
+		 * wrong question, not a gap.  @un_anc_held counts those.
 		 */
 		un_anc_held,
 		/*
@@ -6526,9 +6500,9 @@ static void ft_ch_audit_report(void)
 		"(rebuild with -DFEATURE_FT_HOLD_TRACE)", ft_ch_site_n,
 		FT_CH_SITE_MAX);
 #endif
-	fprintf(stderr, "%-34s %-8s %6s %10s %9s %8s %8s %8s %8s %8s %7s %8s %8s %8s %8s %6s %7s %8s %7s %8s\n",
+	fprintf(stderr, "%-34s %-8s %6s %10s %9s %8s %8s %8s %8s %7s %8s %8s %8s %8s %6s %7s %8s %7s %8s\n",
 		"site (fn:line)", "word", "kind", "total", "WLOCK", "HELD(reg)",
-		"HELD(led)", "HELD(ctx)", "anchored", "UNHELD", "nolocks",
+		"HELD(led)", "HELD(ctx)", "UNHELD", "nolocks",
 		"noholder", "coarseFT", "exclTrie", "aborting", "SOME", "UNDECL",
 		"hidden", "lockOK", "lockVIOL");
 	for (i = 0; i < ft_ch_site_n; i++) {
@@ -6538,10 +6512,10 @@ static void ft_ch_audit_report(void)
 		if (!s->total)
 			continue;
 		snprintf(nm, sizeof(nm), "%s:%d", s->fn, s->line);
-		fprintf(stderr, "%-34s %-8s %6s %10lu %9lu %8lu %8lu %8lu %8lu %8lu %7lu %8lu %8lu %8lu %8lu %6lu %7lu %8lu %7lu %8lu\n",
+		fprintf(stderr, "%-34s %-8s %6s %10lu %9lu %8lu %8lu %8lu %8lu %7lu %8lu %8lu %8lu %8lu %6lu %7lu %8lu %7lu %8lu\n",
 			nm, ft_ch_wkind_name[s->wkind],
 			s->coarse ? "COARSE" : "FULL", s->total, s->wlock,
-			s->held, s->led, s->ctxheld, s->anchored, s->unheld,
+			s->held, s->led, s->ctxheld, s->unheld,
 			s->nolocks, s->noholder, s->coarse_mode, s->excl_trie,
 			s->aborting,
 			s->some, s->headword, s->hw_hidden,

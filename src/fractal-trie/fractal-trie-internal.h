@@ -2034,16 +2034,6 @@ struct cds_ft_metadata {
 	 * anchors distinguish that class from a genuine two-system collision.
 	 */
 	const struct cds_ft_metadata *dbg_owner_anchor;
-	/*
-	 * The last anchor ANY op derived for this node, kept across yields.
-	 * At a fixed spacing the anchor is a function of the node and its
-	 * DEPTH.  So two ops deriving different words for one node is a
-	 * derivation disagreement.  That class leaves each op excluding on a
-	 * word the other never takes.  Detecting it here needs no collision.
-	 * So it measures the DISAGREEMENT RATE, instead of waiting for two ops
-	 * to lose the race on the same node.
-	 */
-	const struct cds_ft_metadata *dbg_last_anchor;
 #endif
 };
 
