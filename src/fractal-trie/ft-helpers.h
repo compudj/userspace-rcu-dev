@@ -1506,14 +1506,11 @@ struct cds_ft_inode_flag *ft_resolve_flip_proxy(struct cds_ft_inode_flag *node)
 }
 
 /*
- * Resolve @v, loaded from @slot, within a resolve section of the descriptor
- * domain (urcu_txn_sw_resolve).  For a proxy, the slot is loaded again
- * inside the section, so the descriptor is only dereferenced while the
- * section protects it.  ft_resolve_flip_proxy() dereferences the proxy it is
- * given, outside any section.  A retired descriptor can be reused after a
- * grace period of the domain alone, so its caller must hold the lock that
- * excludes every writer of the slot: then no peer's proxy can be there.
- * Call within the read-side section that @v was loaded in.
+ * Resolve @v, loaded from @slot, within a resolve section: a read section
+ * of the descriptor cache (urcu_txn_sw_resolve()).  For a proxy, the slot
+ * is loaded again inside the section.  So the descriptor is only
+ * dereferenced while the section protects it.  Call within the read-side
+ * critical section that @v was loaded in.
  */
 static inline_lookup
 struct cds_ft_inode_flag *ft_resolve_flip_proxy_slot(
@@ -3146,7 +3143,7 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 	void *state;
 
 	for (;;) {
-		struct urcu_txn_domain_read_state rs;
+		struct urcu_txn_cache_read_state rs;
 		bool retry = false;
 		/*
 		 * ACQUIRE, not rcu_dereference.  The offset load below does not
@@ -3177,7 +3174,7 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 		 * resolve section, and load both words again inside it, so
 		 * that the section covers the descriptors they name.
 		 */
-		urcu_txn_domain_read_begin(&urcu_txn_domain, &rs);
+		urcu_txn_cache_read_begin(&urcu_txn_cache_rcu, &rs);
 		praw = ft_dereference_acquire(meta->parent_word);
 		sraw = uatomic_load(
 				(void **) (uintptr_t) &meta->parent_slot_offset,
@@ -3232,7 +3229,7 @@ struct cds_ft_inode_flag **ft_resolve_parent_slot(
 		 */
 		if (!retry && rcu_dereference(meta->parent_word) != praw)
 			retry = true;
-		urcu_txn_domain_read_end(&urcu_txn_domain, &rs);
+		urcu_txn_cache_read_end(&urcu_txn_cache_rcu, &rs);
 		if (!retry)
 			break;
 	}

@@ -389,7 +389,7 @@ int main(void)
 	 * 12. The cache limit bounds retired blocks while grace periods stall.
 	 * This thread is a QSBR reader that reports no quiescent state here, so
 	 * no grace period of the flavor can complete and no batch callback runs.
-	 * Only the domain steal can reclaim.  With a 64 KiB limit, the pending
+	 * Only the cache steal can reclaim.  With a 64 KiB limit, the pending
 	 * bytes must stay within the limit plus one batch, and the pool must
 	 * steal.  With no limit (the negative control), they must grow past it.
 	 */

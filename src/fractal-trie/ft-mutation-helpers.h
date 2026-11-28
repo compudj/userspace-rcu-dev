@@ -1551,9 +1551,9 @@ static void ft_sw_stale_check(const struct ft_rec_dbg *r)
 				/* Name the peer: its proxy and its commit's state. */
 				const struct ft_txn_parked *pp =
 					ft_txn_parked_of(cur, r->tag);
-				struct urcu_txn_domain_read_state rs;
+				struct urcu_txn_cache_read_state rs;
 
-				urcu_txn_domain_read_begin(&urcu_txn_domain,
+				urcu_txn_cache_read_begin(&urcu_txn_cache_rcu,
 					&rs);
 				fprintf(stderr, "FT SW STALE-OLD AT DETECTION: the "
 					"peer's proxy: old %p new %p, committed %d\n",
@@ -1561,7 +1561,7 @@ static void ft_sw_stale_check(const struct ft_rec_dbg *r)
 					ft_txn_parked_value(pp, true),
 					(int) ft_txn_decision_committed(
 						ft_txn_parked_decision(pp)));
-				urcu_txn_domain_read_end(&urcu_txn_domain, &rs);
+				urcu_txn_cache_read_end(&urcu_txn_cache_rcu, &rs);
 			}
 			nbt = backtrace(bt, FT_SWS_DEPTH);
 			backtrace_symbols_fd(bt, nbt, 2);

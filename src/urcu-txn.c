@@ -39,7 +39,7 @@
 #include <pthread.h>
 #include <urcu/rcu-txn-sw.h>
 #include <urcu/rcu-txn-mcas.h>	/* engine layer only (flavor-free) */
-#include <urcu/rcu-txn-domain.h>
+#include <urcu/rcu-txn-cache.h>
 #include "compat-smp.h"
 
 struct urcu_slab urcu_txn_sw_slab;
@@ -80,15 +80,15 @@ __thread int urcu_txn_fb_depth;
  */
 void *urcu_txn_sw_resolve_slow(void **slot, uintptr_t tag)
 {
-	struct urcu_txn_domain_read_state rs;
+	struct urcu_txn_cache_read_state rs;
 	void *v;
 
-	urcu_txn_domain_read_begin(&urcu_txn_domain, &rs);
+	urcu_txn_cache_read_begin(&urcu_txn_cache_rcu, &rs);
 	v = uatomic_load(slot, CMM_ACQUIRE);
 	if (urcu_txn_sw_is_proxy(v, tag))
 		v = urcu_txn_sw_proxy_get((const struct urcu_txn_sw_proxy *)
 				((uintptr_t) v & ~tag));
-	urcu_txn_domain_read_end(&urcu_txn_domain, &rs);
+	urcu_txn_cache_read_end(&urcu_txn_cache_rcu, &rs);
 	return v;
 }
 
@@ -97,7 +97,7 @@ void *urcu_txn_sw_resolve_slow(void **slot, uintptr_t tag)
  *
  * A committed transaction that parked proxies retires its block: a reader may
  * still hold one of its proxies.  Readers only dereference a proxy within a
- * resolve section of the descriptor domain, and every resolve section sits
+ * read section of the cache (<urcu/rcu-txn-cache.h>), and every one sits
  * inside a read-side critical section of the caller's flavor.  So either
  * grace period makes the block reusable:
  *
@@ -109,7 +109,7 @@ void *urcu_txn_sw_resolve_slow(void **slot, uintptr_t tag)
  *
  *   - Burst: when a pool holds more pending bytes than the limit, the
  *     retiring thread steals.  It waits for one grace period of the
- *     descriptor domain, then frees every pending block of the pool at once.
+ *     cache's read side, then frees every pending block of the pool at once.
  *     A stolen batch's shell stays queued until its callback has run.  This
  *     bounds the memory that retired descriptors hold when the caller
  *     flavor's grace periods are slow, e.g. under QSBR with a thread that
@@ -200,7 +200,7 @@ end:
 
 int urcu_txn_sw_setup(void)
 {
-	int ret = urcu_txn_domain_init();
+	int ret = urcu_txn_cache_rcu_init();
 
 	if (ret)
 		return ret;
@@ -321,14 +321,14 @@ static void urcu_txn_sw_pool_reap(struct urcu_txn_sw_pool *p)
 
 /*
  * The pool holds more than the limit: wait for a grace period of the
- * descriptor domain, then free every pending block.  No reader can still be
+ * cache's read side, then free every pending block.  No reader can still be
  * dereferencing them: each was retired before the grace period started.
  */
 static void urcu_txn_sw_pool_steal(struct urcu_txn_sw_pool *p)
 {
 	struct urcu_txn_sw_batch *b, *next;
 
-	urcu_txn_domain_synchronize();
+	urcu_txn_cache_synchronize();
 	uatomic_inc(&urcu_txn_cache_steals);
 	if (p->open)
 		urcu_txn_sw_batch_free_blocks(p, p->open);
@@ -363,7 +363,7 @@ void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
 	 * retire that waits for the pool lock inside one would deadlock with
 	 * the stealer that holds it.
 	 */
-	urcu_assert_debug(!urcu_txn_domain_read_held());
+	urcu_assert_debug(!urcu_txn_cache_read_held());
 	/* urcu_txn_sw_setup() must have succeeded first. */
 	urcu_assert_debug(urcu_txn_sw_pools);
 	cpu = sched_getcpu();

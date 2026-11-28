@@ -3,15 +3,17 @@
 // SPDX-License-Identifier: MIT
 
 /*
- * The RCU domain of the transaction descriptors: grace period and
- * initialization.  See <urcu/rcu-txn-domain.h>.
+ * The read side of the shared transaction descriptor cache: grace period
+ * and per-CPU counters.  See <urcu/rcu-txn-cache.h>.
  *
  * Ported from libside (src/lib/librcu/rcu.c), atomic mode only: the read side
- * increments its counters with seq_cst atomics, and every barrier of the grace
- * period below is a seq_cst fence (cmm_smp_mb).  The letters (A) to (H) name
- * the same barriers as in libside.  (A) and (B) are the seq_cst increments of
- * urcu_txn_domain_read_begin() and urcu_txn_domain_read_end(); (F) is the
- * seq_cst "end" increment, ahead of the futex load of the wake-up.
+ * increments its counters with an atomic and a full fence, and every barrier
+ * of the grace period below is a seq_cst fence (cmm_smp_mb).  The letters (A)
+ * to (H) name the same barriers as in libside.  (A) is the fence after the
+ * "begin" increment of urcu_txn_cache_read_begin().  (B) and (F) are both
+ * the fence after the "end" increment of urcu_txn_cache_read_end().  (B)
+ * orders the section before the increment, and (F) orders the increment
+ * before the futex load of the wake-up.
  */
 
 #ifndef _GNU_SOURCE
@@ -28,21 +30,21 @@
 #include <string.h>
 #include <pthread.h>
 
-#include <urcu/rcu-txn-domain.h>
+#include <urcu/rcu-txn-cache.h>
 #include "compat-smp.h"
 
-#ifdef URCU_TXN_DOMAIN_READ_NEST
-DEFINE_URCU_TLS(unsigned int, urcu_txn_domain_read_nest);
+#ifdef URCU_TXN_CACHE_READ_NEST
+DEFINE_URCU_TLS(unsigned int, urcu_txn_cache_read_nest);
 #endif
 #include "urcu-wait.h"
 
-struct urcu_txn_domain urcu_txn_domain = {
+struct urcu_txn_cache_rcu urcu_txn_cache_rcu = {
 	.gp_lock = PTHREAD_MUTEX_INITIALIZER,
 };
 
 /* Wait/wakeup scheme with single waiter/many wakers. */
 static
-void wait_gp_prepare(struct urcu_txn_domain *d)
+void wait_gp_prepare(struct urcu_txn_cache_rcu *d)
 {
 	uatomic_store(&d->futex, -1, CMM_RELAXED);
 	/*
@@ -54,7 +56,7 @@ void wait_gp_prepare(struct urcu_txn_domain *d)
 }
 
 static
-void wait_gp_end(struct urcu_txn_domain *d)
+void wait_gp_end(struct urcu_txn_cache_rcu *d)
 {
 	/*
 	 * This memory barrier (G) pairs with memory barrier (F).  It orders
@@ -65,7 +67,7 @@ void wait_gp_end(struct urcu_txn_domain *d)
 }
 
 static
-void wait_gp(struct urcu_txn_domain *d)
+void wait_gp(struct urcu_txn_cache_rcu *d)
 {
 	/*
 	 * This memory barrier (G) pairs with memory barrier (F).  It orders
@@ -93,13 +95,13 @@ void wait_gp(struct urcu_txn_domain *d)
 
 /* @active_readers is an input/output parameter. */
 static
-void check_active_readers(struct urcu_txn_domain *d, bool *active_readers)
+void check_active_readers(struct urcu_txn_cache_rcu *d, bool *active_readers)
 {
 	uintptr_t sum[2] = { 0, 0 };	/* begin - end */
 	int i;
 
 	for (i = 0; i < d->nr_cpus; i++) {
-		struct urcu_txn_domain_cpu *c = &d->percpu[i];
+		struct urcu_txn_cache_rcu_cpu *c = &d->percpu[i];
 
 		if (active_readers[0])
 			sum[0] -= uatomic_load(&c->count[0].end, CMM_RELAXED);
@@ -118,7 +120,7 @@ void check_active_readers(struct urcu_txn_domain *d, bool *active_readers)
 	cmm_smp_mb();
 
 	for (i = 0; i < d->nr_cpus; i++) {
-		struct urcu_txn_domain_cpu *c = &d->percpu[i];
+		struct urcu_txn_cache_rcu_cpu *c = &d->percpu[i];
 
 		if (active_readers[0])
 			sum[0] += uatomic_load(&c->count[0].begin, CMM_RELAXED);
@@ -137,7 +139,7 @@ void check_active_readers(struct urcu_txn_domain *d, bool *active_readers)
  * @active_readers is an input/output parameter.
  */
 static
-void wait_for_prev_period_readers(struct urcu_txn_domain *d,
+void wait_for_prev_period_readers(struct urcu_txn_cache_rcu *d,
 		bool *active_readers)
 {
 	unsigned int prev_period = d->period ^ 1;
@@ -174,7 +176,7 @@ void wait_for_prev_period_readers(struct urcu_txn_domain *d,
  * which point it becomes false.  Called with gp_lock held.
  */
 static
-void urcu_txn_domain_gp(struct urcu_txn_domain *d)
+void urcu_txn_cache_gp(struct urcu_txn_cache_rcu *d)
 {
 	bool active_readers[2] = { true, true };
 
@@ -229,9 +231,9 @@ end:
  */
 static DEFINE_URCU_WAIT_QUEUE(gp_waiters);
 
-void urcu_txn_domain_synchronize(void)
+void urcu_txn_cache_synchronize(void)
 {
-	struct urcu_txn_domain *d = &urcu_txn_domain;
+	struct urcu_txn_cache_rcu *d = &urcu_txn_cache_rcu;
 	DEFINE_URCU_WAIT_NODE(wait, URCU_WAIT_WAITING);
 	struct urcu_waiters waiters;
 	bool active_readers[2] = { true, true };
@@ -268,30 +270,30 @@ void urcu_txn_domain_synchronize(void)
 	 * waiter's call, so its result does not cover that waiter.
 	 */
 	urcu_move_waiters(&waiters, &gp_waiters);
-	urcu_txn_domain_gp(d);
+	urcu_txn_cache_gp(d);
 	pthread_mutex_unlock(&d->gp_lock);
 
 	urcu_wake_all_waiters(&waiters);
 }
 
-static pthread_mutex_t urcu_txn_domain_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t urcu_txn_cache_rcu_init_lock = PTHREAD_MUTEX_INITIALIZER;
 
-int urcu_txn_domain_init(void)
+int urcu_txn_cache_rcu_init(void)
 {
-	struct urcu_txn_domain *d = &urcu_txn_domain;
-	struct urcu_txn_domain_cpu *percpu;
+	struct urcu_txn_cache_rcu *d = &urcu_txn_cache_rcu;
+	struct urcu_txn_cache_rcu_cpu *percpu;
 	int n, ret = 0;
 
 	if (caa_likely(uatomic_load(&d->percpu, CMM_ACQUIRE)))
 		return 0;
-	pthread_mutex_lock(&urcu_txn_domain_init_lock);
+	pthread_mutex_lock(&urcu_txn_cache_rcu_init_lock);
 	if (d->percpu)
 		goto end;
 	n = get_possible_cpus_array_len();
 	if (n < 1)
 		n = 1;
 	/* Aligned, so that each CPU's counters sit on lines of their own. */
-	if (posix_memalign((void **) &percpu, URCU_TXN_DOMAIN_LINE_SIZE,
+	if (posix_memalign((void **) &percpu, URCU_TXN_CACHE_LINE_SIZE,
 			(size_t) n * sizeof(*percpu))) {
 		ret = -ENOMEM;
 		goto end;
@@ -300,16 +302,16 @@ int urcu_txn_domain_init(void)
 	d->nr_cpus = n;
 	uatomic_store(&d->percpu, percpu, CMM_RELEASE);
 end:
-	pthread_mutex_unlock(&urcu_txn_domain_init_lock);
+	pthread_mutex_unlock(&urcu_txn_cache_rcu_init_lock);
 	return ret;
 }
 
 /*
  * Try at load time, so that a process which never checks pays nothing more.
- * A failure is reported to whoever calls urcu_txn_domain_init() next.
+ * A failure is reported to whoever calls urcu_txn_cache_rcu_init() next.
  */
 static __attribute__((constructor))
-void urcu_txn_domain_ctor(void)
+void urcu_txn_cache_rcu_ctor(void)
 {
-	(void) urcu_txn_domain_init();
+	(void) urcu_txn_cache_rcu_init();
 }

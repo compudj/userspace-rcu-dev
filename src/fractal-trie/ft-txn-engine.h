@@ -48,7 +48,7 @@ FT_TXN_INLINE
 const struct ft_txn_decision *ft_txn_parked_decision(
 		const struct ft_txn_parked *p)
 {
-	urcu_assert_debug(urcu_txn_domain_read_held());
+	urcu_assert_debug(urcu_txn_cache_read_held());
 	return (const struct ft_txn_decision *)
 		((const struct urcu_txn_sw_proxy *) p)->group;
 }
@@ -69,7 +69,7 @@ bool ft_txn_decision_committed(const struct ft_txn_decision *d)
 FT_TXN_INLINE
 void *ft_txn_parked_value(const struct ft_txn_parked *p, bool committed)
 {
-	urcu_assert_debug(urcu_txn_domain_read_held());
+	urcu_assert_debug(urcu_txn_cache_read_held());
 	return ((const struct urcu_txn_sw_proxy *) p)->ptr[committed];
 }
 
@@ -78,7 +78,7 @@ FT_TXN_INLINE
 void *ft_txn_parked_resolve(const struct ft_txn_parked *p)
 {
 	/* A descriptor is dereferenced only within a resolve section. */
-	urcu_assert_debug(urcu_txn_domain_read_held());
+	urcu_assert_debug(urcu_txn_cache_read_held());
 	return urcu_txn_sw_proxy_get((const struct urcu_txn_sw_proxy *) p);
 }
 

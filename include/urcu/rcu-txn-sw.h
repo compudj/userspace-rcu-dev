@@ -172,10 +172,10 @@ void urcu_txn_sw_proxy_init(struct urcu_txn_sw_proxy *proxy,
  * reclaim" below).  The transaction that owns the proxy may call it on its
  * own proxies.
  *
- * A reader may call it only within a resolve section, on a proxy loaded from
- * its slot inside that section: a retired block can be reused after a grace
- * period of the descriptor domain alone (urcu_txn_sw_retire).  @proxy must
- * have been obtained by dereferencing (rcu_dereference) the slot that holds
+ * Within a resolve section, @proxy must be loaded from its slot inside that
+ * section: a retired block can be reused after a grace period of the
+ * descriptor cache alone (urcu_txn_sw_retire).  @proxy must have been
+ * obtained by dereferencing (rcu_dereference) the slot that holds
  * the tagged proxy pointer, so the dependency chain makes the proxy's
  * immutable fields (old_ptr, new_ptr, group) visible.  The selector is
  * the only mutable field: load it with acquire so the new target's contents --
@@ -405,13 +405,13 @@ bool urcu_txn_sw_is_proxy(const void *v, uintptr_t tag)
 /*
  * Readers and reclaim
  * -------------------
- * A reader dereferences a proxy only within a resolve section: a read-side
- * critical section of the descriptor domain (<urcu/rcu-txn-domain.h>).
+ * A reader dereferences a proxy only within a resolve section: a read
+ * section of the descriptor cache (<urcu/rcu-txn-cache.h>).
  * urcu_txn_sw_resolve() enters one when the value it is given is a proxy.
  *
  *  1. The resolve section protects the transaction block that holds the
- *     proxy.  The block can then be reused once a grace period of that
- *     domain has passed, without a grace period of the caller's flavor.
+ *     proxy.  The block can then be reused once a grace period of the
+ *     cache has passed, without a grace period of the caller's flavor.
  *
  *  2. The proxy is loaded and dereferenced within that section.  The
  *     section loads the slot again and resolves what the slot holds then.
@@ -801,7 +801,7 @@ void urcu_txn_sw_discard(struct urcu_txn_sw_txn *t)
 /*
  * Retire @blk, the block of a committed transaction that parked proxies, and
  * reuse it once no reader can hold one of them.  It waits for a grace period
- * of @call_rcu_fn's flavor, or of the descriptor domain when retired blocks
+ * of @call_rcu_fn's flavor, or of the descriptor cache when retired blocks
  * on this CPU exceed the cache limit.  Defined in liburcu-common
  * (src/urcu-txn.c).
  */
@@ -809,16 +809,17 @@ void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
 		void (*call_rcu_fn)(struct rcu_head *, void (*)(struct rcu_head *)));
 
 /*
- * Allocate the engine's per-CPU state: the descriptor domain and the retire
- * pools.  Returns 0, or -ENOMEM.  It is idempotent and thread-safe, and the
- * library tries it at load time.  An embedder calls it before its first
- * commit and stops on an error: the engine has no mode without this state.
+ * Allocate the engine's per-CPU state: the descriptor cache's read side and
+ * its retire pools.  Returns 0, or -ENOMEM.  It is idempotent and thread-safe,
+ * and the library tries it at load time.  An embedder calls it before its
+ * first commit and stops on an error: the engine has no mode without this
+ * state.
  */
 int urcu_txn_sw_setup(void);
 
 /*
  * The cache limit: bytes of retired descriptor blocks that one CPU may hold
- * before it waits for a domain grace period to reuse them.  0 means no limit.
+ * before it waits for a cache grace period to reuse them.  0 means no limit.
  * The default is 1 MiB, or URCU_TXN_CACHE_LIMIT from the environment.
  */
 size_t urcu_txn_cache_get_limit(void);

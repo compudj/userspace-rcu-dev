@@ -45,11 +45,11 @@ lib_LTLIBRARIES = liburcu-common.la \
 # as futex fallbacks.  urcu-txn.c holds the transaction engines' shared
 # state (the single strong definition of the per-CPU descriptor slabs the
 # header-inline engines in <urcu/rcu-txn-mcas.h> / <urcu/rcu-txn-sw.h> use).
-# urcu-txn-domain.c is the RCU domain of the descriptors
-# (<urcu/rcu-txn-domain.h>).
+# urcu-txn-cache.c is the read side of the shared descriptor cache
+# (<urcu/rcu-txn-cache.h>).
 #
 liburcu_common_la_SOURCES = wfqueue.c wfcqueue.c wfstack.c urcu-txn.c \
-	urcu-txn-domain.c $(COMPAT)
+	urcu-txn-cache.c $(COMPAT)
 
 liburcu_la_SOURCES = urcu.c urcu-pointer.c $(COMPAT)
 liburcu_la_CFLAGS = -DRCU_MEMBARRIER $(AM_CFLAGS)
