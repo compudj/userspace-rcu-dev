@@ -937,7 +937,9 @@ void ft_iter_set_key_ordinals(struct cds_ft_iter *iter, const uint8_t *ordinals,
 	 * Setting a new key invalidates the cached position: the next
 	 * operation re-descends from the root by the new key.
 	 */
-	memcpy(iter_key(iter), ordinals, key_len);
+	/* The zero-length key may come with a NULL @ordinals. */
+	if (key_len)
+		memcpy(iter_key(iter), ordinals, key_len);
 	iter->cache_valid = false;
 	iter_debug_path_clear(iter);
 	iter->path_len = 0;

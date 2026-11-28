@@ -2109,9 +2109,12 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 					ms_src_pool = np;
 					pool_cap = ncap;
 				}
-				memcpy(ms_src_pool + pool_len,
-					sbuf + (s_max_len - sfl) + src_key_len,
-					suf_len);
+				/* Empty suffixes leave the pool NULL. */
+				if (suf_len)
+					memcpy(ms_src_pool + pool_len,
+						sbuf + (s_max_len - sfl) +
+							src_key_len,
+						suf_len);
 				ms_src_caps[ms_nsrc].cell = sc;
 				ms_src_caps[ms_nsrc].suffix_off = pool_len;
 				ms_src_caps[ms_nsrc].suffix_len = suf_len;
