@@ -225,7 +225,6 @@
  *   - no rank statistics on a trie which needs concurrent writers.  They
  *     turn a FINE group into a COARSE one: see
  *     cds_ft_group_attr_set_rank_stats.
- *   - cds_ft_recompute_stats kept out of compaction: see cds_ft_compact.
  *   - no call to cds_ft_compact inside a read-side critical section, and
  *     no RCU-protected reference held across it.  Each relocation frees
  *     memory only after a grace period.  Under QSBR, the call reports
@@ -3389,11 +3388,13 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  *   - cds_ft_remove and cds_ft_remove_all;
  *   - cds_ft_recompute_stats;
  *   - cds_ft_compact and cds_ft_compact_step.
- * One pair still needs the caller's mutual exclusion: cds_ft_compact or
- * cds_ft_compact_step against cds_ft_recompute_stats.  See cds_ft_compact.
  * Compaction copies each node's key count with a plain load.  That is sound
  * beside the point writers because no rank statistics exist on a FINE trie
- * (see cds_ft_group_attr_set_rank_stats).
+ * (see cds_ft_group_attr_set_rank_stats).  cds_ft_recompute_stats writes
+ * only the key-length hint (max_used_key_len and max_used_key_len_walked),
+ * which compaction neither reads nor writes.  Its walk is an RCU reader,
+ * and compaction keeps every key reachable for readers: the old copy of a
+ * node or the new one.
  *
  * The transition log and its open design items are in
  * doc/design/mw-to-fine-locking-remainder.md, section "Moved from the
@@ -4316,9 +4317,8 @@ enum cds_ft_compact_status {
  * Recovers the descent locality and resident memory that churn or
  * graft-based population fragmentation cost a trie over time.
  *
- * One-shot convenience wrapper around cds_ft_compact_begin/step/end.  The
- * caller must exclude cds_ft_recompute_stats on @ft for the whole call.
- * Point writers and bulk ops need no caller exclusion.  On a
+ * One-shot convenience wrapper around cds_ft_compact_begin/step/end.  Point
+ * writers, bulk ops and cds_ft_recompute_stats need no caller exclusion.  On a
  * CDS_FT_WRITER_LOCK_FINE trie, a point writer may run beside the call: each
  * relocation locks the nodes it moves, as a point op does.  A step queues
  * behind a live bulk op.  On a CDS_FT_WRITER_LOCK_COARSE trie, each step takes
@@ -4362,13 +4362,13 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft);
  * Resumable compaction (cds_ft_compact_begin / _step / _end).
  *
  * Lets a long compaction be interleaved with concurrent mutations of the
- * SAME trie.  The caller drives it.  Point writers and bulk ops of @ft need
- * no caller exclusion, as for cds_ft_compact.  cds_ft_recompute_stats on @ft
- * does: keep it out of every step.  The grace periods that drain reclaimed
- * ranges complete between steps.  Under a quiescent-state flavor (QSBR),
- * they complete only when the calling thread reports a quiescent state or
- * goes offline between two steps.  The library does not do it here.  Each
- * step tolerates the structure changing, during the step and between steps.
+ * SAME trie.  The caller drives it.  No other writer of @ft needs the
+ * caller's exclusion, as for cds_ft_compact.  The grace periods that drain
+ * reclaimed ranges complete between steps.  Under a quiescent-state flavor
+ * (QSBR), they complete only when the calling thread reports a quiescent
+ * state or goes offline between two steps.  The library does not do it
+ * here.  Each step tolerates the structure changing, during the step and
+ * between steps.
  *
  *   struct cds_ft_compact_state *st = cds_ft_compact_begin(ft);
  *   enum cds_ft_compact_status s;
@@ -4399,8 +4399,7 @@ struct cds_ft_compact_state *cds_ft_compact_begin(struct cds_ft *ft);
  * @st: State from cds_ft_compact_begin.
  * @batch: Maximum nodes to relocate this step (0 selects a default).
  *
- * The caller must exclude cds_ft_recompute_stats on @ft across this call.
- * Point writers and bulk ops need no caller exclusion.  On a
+ * No writer of @ft needs the caller's exclusion.  On a
  * CDS_FT_WRITER_LOCK_FINE trie, each relocation locks the nodes it moves, as
  * a point op does.  If a point writer changed them first, the step walks the
  * key again.  The step also takes part in the bulk-op mode flip on its own,

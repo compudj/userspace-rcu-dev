@@ -5119,9 +5119,12 @@ before the relocation took its locks. These four places relied on it:
   known to make it fail. If it fails anyway, the relocation frees its
   unpublished copy and the descent re-plans.
 
-`inv_walk_complete_vs_writers` runs its compactor arm by default. One pair
-still needs the caller's exclusion: compaction against
-`cds_ft_recompute_stats`. No test drives the two together.
+`inv_walk_complete_vs_writers` runs its compactor arm by default.
+`inv_recompute_vs_writers` now also runs a compactor beside the recompute
+and the writers. The recompute writes only the key-length hint
+(`max_used_key_len` and `max_used_key_len_walked`), which compaction does
+not touch. Its walk is an RCU reader, which compaction keeps safe. So no
+caller exclusion is left for compaction.
 
 #### M1.2 ☠ "Every point op is converted" is not "the transition is done"
 

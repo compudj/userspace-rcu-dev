@@ -31517,6 +31517,8 @@ static int inv_walk_complete_one(const char *name,
 	 *   - FT_INV_WC_ARM=<text> runs only the arms whose name contains it.
 	 *
 	 * The compactor runs beside the FINE point writers.
+	 * inv_recompute_vs_writers also runs one, beside
+	 * cds_ft_recompute_stats.
 	 */
 	bool no_compact = getenv("FT_INV_WC_NO_COMPACT") != NULL;
 	bool no_walker = getenv("FT_INV_WC_NO_WALKER") != NULL;
@@ -31818,6 +31820,16 @@ static int inv_recompute_one(const char *name,
 	const char *env = getenv("FT_INV_RECOMPUTE_MS");
 	struct rc_writer_arg wa[RC_WRITERS];
 	struct rc_recompute_arg ra;
+	/*
+	 * A compaction thread runs beside the recompute and the writers.
+	 * Compaction moves nodes but no key.  So a recompute walk beside it
+	 * must still see every long key, and cds_ft_recompute_stats must not
+	 * fail.  FT_INV_RC_NO_COMPACT=1 removes the thread.
+	 */
+	bool compact = getenv("FT_INV_RC_NO_COMPACT") == NULL;
+	struct wc_compactor_arg ca;
+	struct wc_ctx wc;
+	pthread_t ct;
 	unsigned long ms = RC_MS, ins = 0, checks = 0;
 	pthread_t wt[RC_WRITERS], rt;
 	struct cds_ft_group *group;
@@ -31854,6 +31866,12 @@ static int inv_recompute_one(const char *name,
 	}
 	if (pthread_create(&rt, NULL, rc_recompute, &ra))
 		abort();
+	memset(&ca, 0, sizeof(ca));
+	wc.ft = c.ft;
+	wc.name = name;
+	ca.c = &wc;
+	if (compact && pthread_create(&ct, NULL, wc_compactor, &ca))
+		abort();
 	uatomic_store(&rc_quiet, 0, CMM_RELAXED);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	test_go_set(1);
@@ -31869,6 +31887,8 @@ static int inv_recompute_one(const char *name,
 	for (i = 0; i < RC_WRITERS; i++)
 		pthread_join(wt[i], NULL);
 	pthread_join(rt, NULL);
+	if (compact)
+		pthread_join(ct, NULL);
 	rcu_thread_online();
 	for (i = 0; i < RC_WRITERS; i++) {
 		ins += wa[i].ins;
@@ -31880,14 +31900,17 @@ static int inv_recompute_one(const char *name,
 		report_violation(name, "cds_ft_verify failed after the run");
 		ret = -1;
 	}
-	if (!ret && (!ins || ra.calls < 2 || !ra.lowered)) {
-		report_violation(name, "no coverage: ins %lu, recomputes %lu, lowered %lu",
-			ins, ra.calls, ra.lowered);
+	if (!ret && (!ins || ra.calls < 2 || !ra.lowered ||
+			(compact && !ca.passes))) {
+		report_violation(name, "no coverage: ins %lu, recomputes %lu, "
+			"lowered %lu, compact passes %lu",
+			ins, ra.calls, ra.lowered, ca.passes);
 		ret = -1;
 	}
 	fprintf(stderr, "# %s: long inserts %lu, checks %lu, recomputes %lu "
-		"(lowered %lu) -> %s\n", name, ins, checks, ra.calls,
-		ra.lowered, ret ? "RED" : "ok");
+		"(lowered %lu), compact passes %lu steps %lu busy %lu -> %s\n",
+		name, ins, checks, ra.calls, ra.lowered, ca.passes, ca.steps,
+		ca.busy, ret ? "RED" : "ok");
 	if (drain_and_destroy(c.ft, group))
 		ret = -1;
 	return ret;
