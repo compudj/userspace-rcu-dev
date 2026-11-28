@@ -509,6 +509,7 @@ static int test_rekey_walk_gp_progress(enum cds_ft_writer_strategy strategy,
 	struct cds_ft *ft = create_rekey_ft(strategy, &group);
 	uint8_t long_key[LONG_KEY_LEN] = { 9 };
 	enum cds_ft_status s;
+	enum cds_ft_compact_status cs;
 	pthread_t gp;
 	uint64_t t0, t1;
 	int ret = 0;
@@ -536,6 +537,20 @@ static int test_rekey_walk_gp_progress(enum cds_ft_writer_strategy strategy,
 		if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
 			fprintf(stderr, "%s: recompute_stats in a read-side section: %s\n",
 				name, cds_ft_status_to_string(s));
+			ret = -1;
+			goto out;
+		}
+		/*
+		 * So must a compaction pass: it reports quiescent states
+		 * between its steps.  The refusal leaves the trie untouched.
+		 */
+		rcu_read_lock();
+		cs = cds_ft_compact(ft);
+		rcu_read_unlock();
+		if (cs != CDS_FT_COMPACT_INVALID_ARGUMENT) {
+			fprintf(stderr,
+				"%s: compact in a read-side section: %d\n",
+				name, (int) cs);
 			ret = -1;
 			goto out;
 		}

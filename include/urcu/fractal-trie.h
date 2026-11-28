@@ -4303,7 +4303,7 @@ enum cds_ft_status cds_ft_verify_disjoint(struct cds_ft *const *fts,
  * enum cds_ft_compact_status - Drive/result status for the compaction API.
  *
  * Returned by cds_ft_compact_step (DONE / MORE / OOM / BUSY) and
- * cds_ft_compact (DONE / OOM / BUSY, never MORE).
+ * cds_ft_compact (DONE / OOM / BUSY / INVALID_ARGUMENT, never MORE).
  *
  * OOM and BUSY BOTH mean "stopped early, resume from the interrupted key".
  * They are distinct because the caller's remedy differs:
@@ -4318,6 +4318,7 @@ enum cds_ft_compact_status {
 	CDS_FT_COMPACT_MORE	= 1,	/* more work remains; call cds_ft_compact_step again */
 	CDS_FT_COMPACT_OOM	= 2,	/* stopped on memory pressure; free memory and resume */
 	CDS_FT_COMPACT_BUSY	= 3,	/* stopped on writer contention; just resume */
+	CDS_FT_COMPACT_INVALID_ARGUMENT = 4,	/* refused, nothing done */
 };
 
 /*
@@ -4341,7 +4342,9 @@ enum cds_ft_compact_status {
  * In both early-stop cases the trie stays valid and correct, only partially
  * compacted. A caller that wants to free memory and continue from where it
  * stopped should drive the resumable cds_ft_compact_begin/step/end API
- * instead (cds_ft_compact does not resume).
+ * instead (cds_ft_compact does not resume).  Returns
+ * CDS_FT_COMPACT_INVALID_ARGUMENT, with nothing done, for a NULL @ft or a
+ * call from inside a read-side critical section (see below).
  *
  * Memory reclaim is deferred (RCU grace period): resident memory does not
  * drop synchronously when this returns, but once a grace period has
@@ -4353,7 +4356,10 @@ enum cds_ft_compact_status {
  * keeps every retired item until it returns.  So do not call this inside a
  * read-side critical section, and do not hold an RCU-protected reference
  * across it.  Under a quiescent-state flavor (QSBR) the calling thread
- * reports quiescent states between the steps of the pass.
+ * reports quiescent states between the steps of the pass.  A call from
+ * inside a read-side critical section is refused, under every flavor but
+ * QSBR.  QSBR cannot tell a read-side section from an online thread: there
+ * the caller must make sure it holds no reference.
  *
  * To defragment a whole group, call this on each trie the group contains.
  */

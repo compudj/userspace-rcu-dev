@@ -1268,9 +1268,17 @@ void cds_ft_compact_end(struct cds_ft_compact_state *st)
 
 enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft)
 {
-	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	const struct rcu_flavor_struct *flavor;
 	struct cds_ft_compact_state *st;
 	enum cds_ft_compact_status s;
+
+	/*
+	 * The pass reports quiescent states between its steps.  A caller
+	 * inside a read-side section would lose its protection there.
+	 */
+	if (!ft || ft_in_read_section(ft->group->flavor))
+		return CDS_FT_COMPACT_INVALID_ARGUMENT;
+	flavor = ft->group->flavor;
 
 	/*
 	 * No writer scope here: each step enters its own (see
