@@ -420,8 +420,8 @@ void ft_descent_init(struct ft_descent *d, struct cds_ft *ft)
 }
 
 /*
- * Shift the window one level up: the cursor becomes the parent up[0], and
- * the oldest ancestor drops out.
+ * Make the current node the parent up[0], before the cursor steps one level
+ * down.  Each older ancestor moves one index up, and the oldest drops out.
  */
 static inline
 void ft_descent_push(struct ft_descent *d)
@@ -4517,12 +4517,11 @@ bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
  * rounds that up.  So widening from the capacity re-inflates the reservation by
  * the whole slack on every call.  Three widens per attempt then multiply it ~8x
  * per attempt.  When the promise lived on the OP handle, it was reset only AT
- * COMMIT.  So an op whose attempts kept failing ratcheted EXPONENTIALLY.  A
- * two-key rekey_merge under exponential lock spacing (a lock spacing since
- * removed) reached cap == 2.8 BILLION records.  Every later attempt spent its
- * whole time zeroing gigabytes.  That reads as a hang.  It also HIDES the real
- * non-convergence underneath: attempt N costs 2^N.  So a retry cap counted in
- * attempts is never reached, and the livelock detector stays silent.
+ * COMMIT.  So an op whose attempts kept failing ratcheted EXPONENTIALLY.  Each
+ * attempt then spent its whole time zeroing gigabytes.  That reads as a hang.
+ * It also HIDES the real non-convergence underneath: attempt N costs 2^N.  So a
+ * retry cap counted in attempts is never reached, and the livelock detector
+ * stays silent.
  *
  * @t->resv is the outstanding reservation: it still covers records
  * promised but not yet recorded.  @nr is what is already recorded.  The
@@ -5574,12 +5573,12 @@ struct ft_ch_site {
 		 */
 		un_noextra, un_shared, un_absent,
 		/*
-		 * ☞ AND THE QUESTION THE LADDER ABOVE NEVER ASKS.  It asks only
-		 * whether the op holds the holder of the chain ITSELF, then
-		 * says UNHELD.  But the design for this class is SW under the
-		 * NEAREST ANCESTOR LOCK.  An op that holds an ancestor already
-		 * has the exclusion the flip wants.  For it, "UNHELD" is the
-		 * wrong question, not a gap.  @un_anc_held counts those.
+		 * ☞ AND THE QUESTION THE CLASSES ABOVE NEVER ASK.  They ask
+		 * only whether the op holds the holder of the chain ITSELF, and
+		 * else count UNHELD.  But the design for this class is SW under
+		 * the NEAREST ANCESTOR LOCK.  An op that holds an ancestor
+		 * already has the exclusion the flip wants.  For it, "UNHELD"
+		 * is the wrong question, not a gap.  @un_anc_held counts those.
 		 */
 		un_anc_held,
 		/*
@@ -6168,8 +6167,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 		/*
 		 * Does the op hold an ANCESTOR?  The walk has two required
 		 * guards: it resolves the proxy and it stops at an external.
-		 * This walk crashed with SIGSEGV before each guard was added.
-		 * ASK before prescribing a lock.
+		 * Without either one, it crashes.
 		 */
 		struct cds_ft_inode_flag *af = 
 			ft_parent_node_resolved(hm->parent_word);
@@ -7639,8 +7637,7 @@ struct ft_lock_ctx {
  * site with more than one member must test before acquiring, and record the
  * terminal ONCE (§7.3: dedupe the LOCKS, keep ALL the guards).
  *
- * The scans are linear because a lock-set is small.  The path members number <=
- * 5.
+ * The scans are linear: a lock set has at most 5 path members.
  *
  * ★ The word alone is not enough.  A member that deduped onto a word the op
  * already holds has no snapshot of its own, because the acquire never ran.  Yet
@@ -10378,11 +10375,10 @@ struct cds_ft_metadata *ft_back_edge_owner(void *parent_word)
  * word.
  */
 /*
- * WHICH SITE produced a back-edge record.  Each caller names the population it
- * joins.  The class is required in the instrumented build and absent from every
- * other one.  One number for the whole lane is what a decomposition exists to
- * stop.  The lane's 57.8% "op holds nothing" needs a site breakdown before
- * anyone can say whether it is one path or eleven.
+ * WHICH SITE produced a back-edge record.  Each caller names its class.  The
+ * class is required in the instrumented build and absent from every other one.
+ * It splits the lane's "op holds nothing" records by site, to tell whether
+ * they come from one path or from many.
  */
 #ifdef FT_DEBUG_BACK_EDGE_OWNER
 enum ft_be_site {
@@ -12373,9 +12369,8 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 	 * The acquire txn is STANDALONE.  A retry loop needs one thing from a
 	 * refused acquire: the CONTENTION AGE (see the eagain path).  That does
 	 * not require sharing the op's handle.  Binding to the handle would
-	 * also share its descriptor and its install lane.  That measured WORSE:
-	 * median 9.5 starving removes against 4 for aging alone, complete
-	 * separation.
+	 * also share its descriptor and its install lane.  In testing, that
+	 * starved about twice as many removes as aging alone.
 	 */
 	/*
 	 * ASCENDING ANCHOR ORDER WITHIN ONE TAKE.  This is the PROGRESS
@@ -13636,21 +13631,7 @@ bool ft_cell_word_held(const struct ft_flip_txn *t,
 
 	if (e->ctx)
 		return ft_lock_ctx_holds(e->ctx, lock, &snap, &ratified);
-	/*
-	 * ☠ ft_flip_txn_HOLDS, NOT ft_flip_txn_OWNS.  owns() once carried a
-	 * ROOT-ONLY SHORTCUT (a lock spacing since removed).  Once the txn held
-	 * the root's metadata, it answered true for ANY queried owner.  That
-	 * was WRONG for a cell, whose lock is its own word.
-	 *
-	 * Left as owns(), root-only read 100%% "would hold" (82,839 of 82,839)
-	 * while nothing had taken a single cell lock.  An op holding the ROOT
-	 * would have parked SW on a word a peer holding THAT WORD was inside.
-	 * Two writers, two different locks, no exclusion.  It is the same
-	 * defect as "take the anchor if held, else the cell's own lock".  Here
-	 * the code does the substituting, not the design.
-	 *
-	 * A cell lock is its own word.  So the query must be the exact one.
-	 */
+	/* A cell lock is its own word, so ask about that exact word. */
 	return t && ft_flip_txn_holds(t, lock);
 }
 
@@ -14838,7 +14819,7 @@ void ft_flip_txn_record_nr_child_inc(struct ft_flip_txn *t,
 	uintptr_t live = old & ~(uintptr_t) (FT_STATE_TOMBSTONE | FT_STATE_LOCK);
 
 	assert(ft_state_nr_child(live) < FT_STATE_NR_CHILD_VALMASK);
-	/* SW only on a word this commit holds: its own lock is that word. */
+	/* SW only on a word this commit holds: @meta's lock is @meta. */
 	if (!ft_flip_txn_owns(t, meta)) {
 		ft_flip_txn_record_state_excluded(t, meta,
 			(void *) live, (void *) (live + FT_STATE_NR_CHILD_ONE));
@@ -15933,8 +15914,8 @@ void ft_flip_txn_lock_born_spine(struct cds_ft *ft, struct ft_flip_txn *t,
  * The RELEASE half of a retire terminal.  Per-node locking puts the lock on the
  * retired node's own word.  So the fused {LOCK|s -> TOMBSTONE|s} retire record
  * carries both halves, and nothing is left to record here.  A hold on any other
- * word would need its own {LOCK|s -> s}.  No caller passes one, so stop rather
- * than record it untested.
+ * word would need its own {LOCK|s -> s}.  No caller passes one, so abort()
+ * rather than record it untested.
  */
 static inline
 bool ft_flip_txn_record_anchor_release(struct ft_flip_txn *t,
@@ -16197,11 +16178,7 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 	 * node_held skip state the same).  A peer can neither retire nor freeze
 	 * the holder while the word carries this op's lock, since its CAS
 	 * expects a clean word.  The coincidence arises when the op already
-	 * holds the guarded parent.  Under the MCAS engine, the MW validate
-	 * would then fuse onto the armed SW release.  That was benign at commit
-	 * (the engine kept the original expected old and fail-safed SW->MW).
-	 * But it was exactly the mixed-kind shape the engine's record police
-	 * refused (S9.5 class 2).  Ask the DESCRIPTOR, never a fresh read.  A
+	 * holds the guarded parent.  Ask the DESCRIPTOR, never a fresh read.  A
 	 * record whose NEW value carries the tombstone is NOT exempt:
 	 * publishing into a parent this txn itself retires must keep failing
 	 * loudly through the guard.
@@ -16901,11 +16878,10 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 #ifdef FT_DEBUG_DUAL_DROP
 	{
 		/*
-		 * The arm yield.  It belongs here rather than at the detector.
-		 * It counts every dual whose owner this op now contends for.
-		 * So a green run cannot be read as "the fix works" when it is
-		 * really "the site never ran".  Zero means the workload does
-		 * not reach §9.3's third member.
+		 * Count every dual whose owner this op now contends for.  It
+		 * is counted here rather than at the detector.  A zero means
+		 * the workload never reaches §9.3's third member, so a clean
+		 * run tests nothing here.
 		 */
 		uatomic_inc(&ft_dual_gp_acq_remove);
 	}
@@ -16923,16 +16899,16 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 	}
 	FT_DUAL_EXIT_TALLY(ex);
 	/*
-	 * ☠ "I CALLED THE ACQUIRE" IS NOT "THE TXN OWNS THE WORD", and
-	 * returning the former is what @6f2e49f8 did.
-	 * ft_flip_txn_lock_or_guard_parent has THREE exits.  The REGISTERED
-	 * exit registers the lock.  The SHARED exit means the op already holds
-	 * it.  The MISS exit sets acquire_miss and plants a GUARD, and the
-	 * commit is due to abort.  The caller feeds this answer to
-	 * ft_pub_rec_add's @owner_held.  That routes the dual to the
-	 * DISPATCHING recorder.  On a word the txn does not own, its
-	 * FT_OWNER_ASSERT_OWNED fires: silent in a release build, an abort
-	 * under --enable-rcu-debug.
+	 * ☠ Return whether the txn OWNS GP, not whether this op called the
+	 * acquire.  ft_flip_txn_lock_or_guard_parent has THREE exits:
+	 *  - REGISTERED: it registers the lock;
+	 *  - SHARED: the op already holds the lock;
+	 *  - MISS: it sets acquire_miss and plants a GUARD, and the commit
+	 *    will abort.
+	 * The caller feeds this answer to ft_pub_rec_add's @owner_held, which
+	 * routes the dual to the DISPATCHING recorder.  On a word the txn does
+	 * not own, that recorder's FT_OWNER_ASSERT_OWNED aborts under
+	 * --enable-rcu-debug, and checks nothing in a release build.
 	 *
 	 * So answer true only for the two exits that own GP.  A SHARED exit
 	 * is always in this txn's registry:
@@ -17751,9 +17727,9 @@ void ft_flip_txn_guard_installed_child(struct cds_ft *ft, struct ft_flip_txn *t,
 		return;
 	}
 	/*
-	 * ...and under trie-wide exclusion, where there is no peer to
-	 * retire the node at all.  Otherwise keep the guard: no lock in
-	 * {C,P,(GP)} reaches the installed node.
+	 * Skip the guard under trie-wide exclusion too: no peer can retire
+	 * the node.  Otherwise keep it: no lock in {C,P,(GP)} reaches the
+	 * installed node.
 	 */
 	if (ft_flip_txn_excludes_all(t, ft))
 		return;

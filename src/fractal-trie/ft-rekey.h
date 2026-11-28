@@ -8742,13 +8742,11 @@ cells_done:
 	 * taken could be an ancestor's, which no node terminal touches.
 	 *
 	 * It is placed here because this is past the LAST acquire: @nr_marks is
-	 * still growing up to the displaced-child mark above.  It is NOT placed
-	 * here for ordering.  ft_flip_txn_record_anchor_release_held reads the
-	 * word through the txn.  So it chains onto whatever the op has already
-	 * recorded there, and is order-independent by construction.  Measured:
-	 * recording it right after ft_rekey_cow_stop is equally green.  It is
-	 * self-guarding too.  A mark whose node terminal IS its release records
-	 * nothing.
+	 * still growing up to the displaced-child mark above.  The place does
+	 * not matter for ordering.  ft_flip_txn_record_anchor_release_held
+	 * reads the word through the txn, so it chains onto whatever the op has
+	 * already recorded there.  A mark whose node terminal IS its release
+	 * records nothing.
 	 */
 	for (i = 0; i < nr_marks; i++) {
 		if (marks[i].shared)

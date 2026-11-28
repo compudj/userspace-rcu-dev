@@ -1714,8 +1714,8 @@ int ft_node_recompact(enum ft_recompact mode,
 #ifdef FT_DEBUG_DUAL_SITE
 	/*
 	 * ☞ The GP the PLAN named at the top, and whether set[2] actually took
-	 * it.  The pair is compared by IDENTITY against the dual site's derived
-	 * owner below.  It says whether set[2] took the GP the plan named.
+	 * it.  The dual site compares the pair by IDENTITY with its derived
+	 * owner below.
 	 */
 	struct cds_ft_metadata *dbg_acq_gp = NULL;
 	bool dbg_acq_gp_taken = false;

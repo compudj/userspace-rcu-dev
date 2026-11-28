@@ -2337,11 +2337,10 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		struct cds_ft *src_ft)
 {
 	/*
-	 * FUNCTION SCOPE on purpose.  The retry loop used to own this handle.
-	 * But the key_len == 0 root-attach path below returns before that loop.
-	 * Its root fence takes the dst ROOT's lock, which every root-level op
-	 * contends for.  With the handle scoped to the retry loop, that acquire
-	 * had nothing to age.
+	 * FUNCTION SCOPE on purpose.  The key_len == 0 root-attach path below
+	 * returns before the retry loop.  Its root fence takes the dst ROOT's
+	 * lock, which every root-level op contends for.  That acquire needs
+	 * this handle to age the op when it is refused.
 	 */
 	struct ft_op optxn;
 	struct cds_ft_metadata *src_rmeta;

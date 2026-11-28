@@ -1100,13 +1100,12 @@ unsigned long ft_hlist_plan_bail;
 extern unsigned long ft_hlist_plan_why[3];
 unsigned long ft_hlist_plan_why[3];
 /*
- * ☞ OBSERVE-ONLY ARM.  It is for the fold / glue / merge freeze sites.  Their
- * @len is their CALLER's.  A bail there would need its own pre-commit terminal.
- * Adding four more bails is the change that already wedged this tree once by
- * leaking a lock.  Before adding them, ASK WHETHER THEY CAN EVER FIRE.  The
- * tree's own gate for the SW flip is a counter reading ZERO across the gate.
- * It is never an argument that a path is safe.  So this is the measurement that
- * gate wants.  Indices:
+ * ☞ OBSERVE-ONLY ARM for the fold, glue and merge freeze sites.  Their @len is
+ * their caller's, so a bail there would need its own pre-commit terminal.
+ * Adding such bails once leaked a lock and wedged the tree.  So first ask
+ * whether these sites can ever fire.  The answer is a counter that reads zero
+ * across the gate, not an argument that a path is safe.  These are the
+ * counters.  Indices:
  *   0 = the bulk fold
  *   1 = the external-promote arm
  *   2 = the src_cn retire arm

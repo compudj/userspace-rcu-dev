@@ -5044,8 +5044,7 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
  * MEASURED without it (SW on held owners), two failures.  Exponential and
  * root-only were lock spacings then, since removed:
  *  - This was the SW stale-old audit's only site on a non-in-place ft_inv
- *    leg: 742 (per-node) / 473 (exponential) records whose expected-old was
- *    not the live child.
+ *    leg: 742 records whose expected-old was not the live child.
  *  - inv_concurrent_insert_replace_nolist WEDGED at root-only.  A peer
  *    replace looped in ft_anchor_descend over the structure the blind store
  *    left.
@@ -5117,8 +5116,8 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 {
 	/*
 	 * ☞ NAME THE OWNER OF EVERY EDGE.  These were the last DUAL_UNNAMED
-	 * records in the tree.  This producer alone filed 338,783 / 346,689 /
-	 * 324,799 per ft_inv leg at the three spacings (two since removed).
+	 * records in the tree.  This producer alone filed more than 320,000 per
+	 * ft_inv leg.
 	 * The class legend says what that means: "owner UNNAMED (NULL) ...
 	 * PLUMBING, not a lock."  The owners were already derived HERE, but
 	 * only inside the debug-only FT_IR_SEDGE_LANE_ASK below.  Production
@@ -5866,10 +5865,9 @@ restart_replace_attempt:
 						 * stood in for it.
 						 * MEASURED at this arm's
 						 * derivation site: 13,683
-						 * (per-node) / 14,337
-						 * (exponential) tail
-						 * disagreements per ft_inv
-						 * leg, the largest of them.
+						 * tail disagreements per
+						 * ft_inv leg, the largest
+						 * of them.
 						 *
 						 * The holder is held HERE.
 						 * So ask the word before
@@ -6263,10 +6261,9 @@ restart_replace_attempt:
 						 * stood in for it.
 						 * MEASURED at this arm's
 						 * derivation site: 13,683
-						 * (per-node) / 14,337
-						 * (exponential) tail
-						 * disagreements per ft_inv
-						 * leg, the largest of them.
+						 * tail disagreements per
+						 * ft_inv leg, the largest
+						 * of them.
 						 *
 						 * The holder is held HERE.
 						 * So ask the word before
@@ -6613,9 +6610,8 @@ restart_replace_attempt:
 					 * dual lives in the GRANDPARENT's body.
 					 * {P} does not cover that body.
 					 * -DFT_DEBUG_STRUCT_ANCHOR measured it:
-					 * 15,729 (per-node) / 10,279
-					 * (exponential) dual records per ft_inv
-					 * leg committed with GP not held.  A GP
+					 * 15,729 dual records per ft_inv leg
+					 * committed with GP not held.  A GP
 					 * recompact copies that slot and trusts
 					 * its own lock.
 					 *
@@ -6765,10 +6761,9 @@ restart_replace_attempt:
 						 * stood in for it.
 						 * MEASURED at this arm's
 						 * derivation site: 13,683
-						 * (per-node) / 14,337
-						 * (exponential) tail
-						 * disagreements per ft_inv
-						 * leg, the largest of them.
+						 * tail disagreements per
+						 * ft_inv leg, the largest
+						 * of them.
 						 *
 						 * The holder is held HERE.
 						 * So ask the word before
@@ -6973,9 +6968,8 @@ restart_replace_attempt:
 					 * dual lives in the GRANDPARENT's body.
 					 * {P} does not cover that body.
 					 * -DFT_DEBUG_STRUCT_ANCHOR measured it:
-					 * 15,729 (per-node) / 10,279
-					 * (exponential) dual records per ft_inv
-					 * leg committed with GP not held.  A GP
+					 * 15,729 dual records per ft_inv leg
+					 * committed with GP not held.  A GP
 					 * recompact copies that slot and trusts
 					 * its own lock.
 					 *
@@ -7106,10 +7100,9 @@ restart_replace_attempt:
 						 * stood in for it.
 						 * MEASURED at this arm's
 						 * derivation site: 13,683
-						 * (per-node) / 14,337
-						 * (exponential) tail
-						 * disagreements per ft_inv
-						 * leg, the largest of them.
+						 * tail disagreements per
+						 * ft_inv leg, the largest
+						 * of them.
 						 *
 						 * The holder is held HERE.
 						 * So ask the word before

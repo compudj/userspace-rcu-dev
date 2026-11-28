@@ -9782,10 +9782,8 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 					 * internal, which cds_ft_verify refuses
 					 * in skip mode.  The post-prune below
 					 * is a separate flip that loses under
-					 * contention.  That leaves the residue
-					 * (seen at exponential spacing, a lock
-					 * spacing since removed, owned-key
-					 * row).  Under the holder's lock
+					 * contention.  That leaves the
+					 * residue.  Under the holder's lock
 					 * nr_child is exact.  Re-plan, and the
 					 * next attempt takes the fused
 					 * collapse.
@@ -10597,14 +10595,9 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			ft_flip_txn_record_count_parent(ft, txn, ft->root, -1);
 			/*
 			 * ☑ AND THE CHAIN'S FREEZE RIDES THIS FLIP, like the
-			 * leaf and prefix arms.  It used to be a post-commit
-			 * ft_ra_sweep_held (since removed).  That sweep took
-			 * its lock only at per-node spacing.  At the
-			 * exponential and root-only spacings (since removed)
-			 * its marks were bare CASes holding NOTHING.  MEASURED:
-			 * UNHELD=1 at exponential AND root-only on
-			 * inv_remove_cross_view_prefix_siblings_all, 0 at
-			 * per-node.
+			 * leaf and prefix arms, so its marks commit with the
+			 * clear.  It used to be a post-commit sweep, whose
+			 * marks did not always hold their word.
 			 */
 			ft_ch_audit(ft, txn, external_nodes);
 			ft_chain_store_check(ft, txn, external_nodes);
