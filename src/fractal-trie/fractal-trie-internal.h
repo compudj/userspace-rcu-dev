@@ -1578,7 +1578,7 @@ struct ft_pub_rec {
  *     on the RECORD path only.
  *     ☞ Under the MCAS engine, nr_child-- and {live->live} were MW [DESIGN].
  *     Now nr_child-- parks SW when the op owns the exact word
- *     (ft_flip_txn_owns_state_word).  Otherwise it goes through
+ *     (ft_flip_txn_owns).  Otherwise it goes through
  *     ft_flip_txn_record_tag_excluded: it parks on a trie that excludes
  *     writers, and calls abort() on a fine, shared one.  A {live->live}
  *     validate is never recorded.  The parent guard

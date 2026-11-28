@@ -7522,28 +7522,6 @@ bool ft_flip_txn_excludes_all(const struct ft_flip_txn *t,
 	return ft_bulk_window_owner(ft);
 }
 
-/*
- * May a record on @meta's STATE WORD be parked SW?  That is: does this commit
- * hold THAT WORD?  A state word is @meta's content (nr_child, TOMBSTONE) plus
- * its LOCK bit.  Per-node locking makes @meta's lock that very word.  So
- * holding the lock is holding the word, and ft_flip_txn_owns is exact.
- *
- * This is kept as its own question because a coarser lock mapping would have
- * to answer it differently.  There, a peer anchoring a deeper member on @meta
- * takes the LOCK bit without being excluded by @meta's lock.  A park would
- * erase that bit.
- *
- * A miss sends the record to ft_flip_txn_record_tag_excluded.  That lane
- * records only on a trie that excludes writers, and calls abort() otherwise
- * (FT LANE UNLICENSED).
- */
-static inline
-bool ft_flip_txn_owns_state_word(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *meta)
-{
-	return ft_flip_txn_owns(t, meta);
-}
-
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_lock_countdown;
 #endif
@@ -14860,14 +14838,12 @@ void ft_flip_txn_record_nr_child_inc(struct ft_flip_txn *t,
 	uintptr_t live = old & ~(uintptr_t) (FT_STATE_TOMBSTONE | FT_STATE_LOCK);
 
 	assert(ft_state_nr_child(live) < FT_STATE_NR_CHILD_VALMASK);
-#ifndef FT_DEBUG_COUNT_SW_ON_ANCHOR
-	/* SW only on a word this commit holds itself: see ft_flip_txn_owns_state_word. */
-	if (!ft_flip_txn_owns_state_word(t, meta)) {
+	/* SW only on a word this commit holds: its own lock is that word. */
+	if (!ft_flip_txn_owns(t, meta)) {
 		ft_flip_txn_record_state_excluded(t, meta,
 			(void *) live, (void *) (live + FT_STATE_NR_CHILD_ONE));
 		return;
 	}
-#endif
 	ft_flip_txn_record_state(t, meta,
 			(void *) live, (void *) (live + FT_STATE_NR_CHILD_ONE));
 }
@@ -17779,7 +17755,7 @@ void ft_flip_txn_guard_installed_child(struct cds_ft *ft, struct ft_flip_txn *t,
 	 * retire the node at all.  Otherwise keep the guard: no lock in
 	 * {C,P,(GP)} reaches the installed node.
 	 */
-	if (ft_flip_txn_owns(t, meta) || ft_flip_txn_excludes_all(t, ft))
+	if (ft_flip_txn_excludes_all(t, ft))
 		return;
 	/*
 	 * ☠ And skip it when this commit already writes that word.  The hold
@@ -19054,12 +19030,8 @@ freeze_done:
 			 *   - root-only: 2,084,317 of 2,084,321;
 			 *   - 4 undatable.
 			 */
-			/* The exact word, not the anchor: ft_flip_txn_owns_state_word. */
-#ifndef FT_DEBUG_COUNT_SW_ON_ANCHOR
-			if (ft_flip_txn_owns_state_word(txn, state_meta)) {
-#else
+			/* SW only on a word this commit holds. */
 			if (ft_flip_txn_owns(txn, state_meta)) {
-#endif
 				ft_flip_txn_record_state(txn, state_meta,
 					(void *) live,
 					(void *) (live - FT_STATE_NR_CHILD_ONE));
@@ -23112,7 +23084,6 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 		ft_flip_txn_record_state(txn, meta,
 			(void *) live_state, (void *) live_state);
 	} else if (check_child
-#ifndef FT_DEBUG_REPARENT_GUARD_WHEN_HELD
 			/*
 			 * ☞ A HOLD CANCELS THE GUARD.  The {live -> live}
 			 * validate was the MCAS engine's arbitration.  Under
@@ -23133,7 +23104,6 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 			 * loop allocated until killed.
 			 */
 			&& !ft_flip_txn_holds(txn, meta)
-#endif
 			/*
 			 * ...and under trie-wide exclusion, where there is
 			 * no peer at all.  Otherwise the validate stays.  It
@@ -23141,7 +23111,6 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 			 * linked (the forward-edge twin at
 			 * ft_flip_txn_guard_installed_child).
 			 */
-			&& !ft_flip_txn_owns(txn, meta)
 			&& !ft_flip_txn_excludes_all(txn, ft)
 			) {
 		FT_GUARD_STOP("re-parent guard", &meta->state);
