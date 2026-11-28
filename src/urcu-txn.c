@@ -33,10 +33,14 @@
 #define _LGPL_SOURCE
 #endif
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
 #include <urcu/rcu-txn-sw.h>
 #include <urcu/rcu-txn-mcas.h>	/* engine layer only (flavor-free) */
 #include <urcu/rcu-txn-domain.h>
+#include "compat-smp.h"
 
 struct urcu_slab urcu_txn_sw_slab;
 struct urcu_slab urcu_txn_slab;
@@ -86,6 +90,305 @@ void *urcu_txn_sw_resolve_slow(void **slot, uintptr_t tag)
 				((uintptr_t) v & ~tag));
 	urcu_txn_domain_read_end(&urcu_txn_domain, &rs);
 	return v;
+}
+
+/*
+ * Retired descriptor blocks (urcu_txn_sw_retire).
+ *
+ * A committed transaction that parked proxies retires its block: a reader may
+ * still hold one of its proxies.  Readers only dereference a proxy within a
+ * resolve section of the descriptor domain, and every resolve section sits
+ * inside a read-side critical section of the caller's flavor.  So either
+ * grace period makes the block reusable:
+ *
+ *   - Steady state: a per-CPU pool gathers retired blocks into batches.  A
+ *     full batch is handed to the caller flavor's call_rcu().  The callback
+ *     only marks the batch done.  The next retire on that pool frees the
+ *     blocks of every done batch to the slab.  The callback never frees, so
+ *     it never races with a steal.
+ *
+ *   - Burst: when a pool holds more pending bytes than the limit, the
+ *     retiring thread steals.  It waits for one grace period of the
+ *     descriptor domain, then frees every pending block of the pool at once.
+ *     A stolen batch's shell stays queued until its callback has run.  This
+ *     bounds the memory that retired descriptors hold when the caller
+ *     flavor's grace periods are slow, e.g. under QSBR with a thread that
+ *     does not report quiescent states.
+ *
+ * A batch holds blocks retired with one call_rcu() function only: a grace
+ * period of one flavor does not cover the readers of another.
+ *
+ * Bounds.  Each pool holds, besides the pending bytes the limit caps:
+ *   - an open batch of at most URCU_TXN_SW_BATCH - 1 blocks, until a retire
+ *     fills it or a steal runs.  rcu_barrier() does not drain it;
+ *   - batches whose callback ran, until the next retire on that pool reaps
+ *     them;
+ *   - the shell of each stolen batch, about 300 bytes per 32 blocks, until
+ *     its callback runs and frees it.  While the caller flavor's grace
+ *     periods stall, these shells accumulate: the steal bounds the blocks,
+ *     not the callbacks.
+ */
+#define URCU_TXN_SW_BATCH	32
+
+/* urcu_txn_sw_batch.state */
+enum {
+	URCU_TXN_SW_BATCH_QUEUED = 0,	/* handed to call_rcu(), on pool->queued */
+	URCU_TXN_SW_BATCH_DONE,		/* the callback ran */
+	URCU_TXN_SW_BATCH_STOLEN,	/* blocks freed by a steal, unlinked */
+};
+
+struct urcu_txn_sw_batch {
+	struct rcu_head head;
+	struct urcu_txn_sw_batch *next;	/* on queued or free_batches */
+	void (*call_rcu_fn)(struct rcu_head *, void (*)(struct rcu_head *));
+	int state;				/* URCU_TXN_SW_BATCH_* */
+	unsigned int nr;
+	size_t bytes;
+	struct urcu_txn_sw_block *blk[URCU_TXN_SW_BATCH];
+};
+
+struct urcu_txn_sw_pool {
+	pthread_mutex_t lock;
+	struct urcu_txn_sw_batch *open;		/* being filled */
+	struct urcu_txn_sw_batch *queued;	/* handed to call_rcu() */
+	struct urcu_txn_sw_batch *shells;	/* free batch shells */
+	size_t pending;				/* bytes of blocks not yet freed */
+} __attribute__((aligned(CAA_CACHE_LINE_SIZE)));
+
+static struct urcu_txn_sw_pool *urcu_txn_sw_pools;
+static int urcu_txn_sw_nr_pools;
+static size_t urcu_txn_cache_limit = 1UL << 20;	/* bytes per CPU; 0: none */
+static unsigned long urcu_txn_cache_steals;
+
+static pthread_mutex_t urcu_txn_sw_pool_init_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int urcu_txn_sw_pool_init(void)
+{
+	struct urcu_txn_sw_pool *pools;
+	const char *env;
+	int i, n, ret = 0;
+
+	if (caa_likely(uatomic_load(&urcu_txn_sw_pools, CMM_ACQUIRE)))
+		return 0;
+	pthread_mutex_lock(&urcu_txn_sw_pool_init_lock);
+	if (urcu_txn_sw_pools)
+		goto end;
+	env = getenv("URCU_TXN_CACHE_LIMIT");
+	if (env)
+		urcu_txn_cache_limit = strtoul(env, NULL, 0);
+	n = get_possible_cpus_array_len();
+	if (n < 1)
+		n = 1;
+	if (posix_memalign((void **) &pools, CAA_CACHE_LINE_SIZE,
+			(size_t) n * sizeof(*pools))) {
+		ret = -ENOMEM;
+		goto end;
+	}
+	for (i = 0; i < n; i++) {
+		struct urcu_txn_sw_pool *p = &pools[i];
+
+		pthread_mutex_init(&p->lock, NULL);
+		p->open = p->queued = p->shells = NULL;
+		p->pending = 0;
+	}
+	urcu_txn_sw_nr_pools = n;
+	uatomic_store(&urcu_txn_sw_pools, pools, CMM_RELEASE);
+end:
+	pthread_mutex_unlock(&urcu_txn_sw_pool_init_lock);
+	return ret;
+}
+
+int urcu_txn_sw_setup(void)
+{
+	int ret = urcu_txn_domain_init();
+
+	if (ret)
+		return ret;
+	return urcu_txn_sw_pool_init();
+}
+
+/* Try at load time; a failure is reported by urcu_txn_sw_setup(). */
+static __attribute__((constructor))
+void urcu_txn_sw_pool_ctor(void)
+{
+	(void) urcu_txn_sw_setup();
+}
+
+size_t urcu_txn_cache_get_limit(void)
+{
+	return uatomic_load(&urcu_txn_cache_limit, CMM_RELAXED);
+}
+
+void urcu_txn_cache_set_limit(size_t bytes)
+{
+	uatomic_store(&urcu_txn_cache_limit, bytes, CMM_RELAXED);
+}
+
+unsigned long urcu_txn_cache_steal_count(void)
+{
+	return uatomic_load(&urcu_txn_cache_steals, CMM_RELAXED);
+}
+
+size_t urcu_txn_cache_pending(void)
+{
+	struct urcu_txn_sw_pool *pools =
+		uatomic_load(&urcu_txn_sw_pools, CMM_ACQUIRE);
+	size_t sum = 0;
+	int i;
+
+	if (!pools)
+		return 0;	/* before a successful setup */
+	for (i = 0; i < urcu_txn_sw_nr_pools; i++)
+		sum += uatomic_load(&pools[i].pending, CMM_RELAXED);
+	return sum;
+}
+
+/*
+ * call_rcu() callback: the batch's grace period has elapsed.  Mark it done,
+ * for the pool's next reap.  A steal may have taken the batch first: then
+ * its blocks are already freed, the pool no longer knows it, and the shell
+ * is the callback's to free.
+ */
+static void urcu_txn_sw_batch_done(struct rcu_head *head)
+{
+	struct urcu_txn_sw_batch *b = caa_container_of(head,
+			struct urcu_txn_sw_batch, head);
+
+	if (uatomic_xchg(&b->state, URCU_TXN_SW_BATCH_DONE) ==
+			URCU_TXN_SW_BATCH_STOLEN)
+		free(b);
+}
+
+/* Free the blocks of @b to the slab.  Its shell is left as is. */
+static void urcu_txn_sw_batch_free_blocks(struct urcu_txn_sw_pool *p,
+		struct urcu_txn_sw_batch *b)
+{
+	unsigned int i;
+
+	for (i = 0; i < b->nr; i++)
+		urcu_txn_sw__block_free(b->blk[i]);
+	uatomic_store(&p->pending, p->pending - b->bytes, CMM_RELAXED);
+	b->nr = 0;
+	b->bytes = 0;
+}
+
+static struct urcu_txn_sw_batch *urcu_txn_sw_batch_get(
+		struct urcu_txn_sw_pool *p,
+		void (*call_rcu_fn)(struct rcu_head *, void (*)(struct rcu_head *)))
+{
+	struct urcu_txn_sw_batch *b = p->shells;
+
+	if (b)
+		p->shells = b->next;
+	else if (!(b = malloc(sizeof(*b))))
+		return NULL;
+	b->next = NULL;
+	b->call_rcu_fn = call_rcu_fn;
+	b->state = URCU_TXN_SW_BATCH_QUEUED;
+	b->nr = 0;
+	b->bytes = 0;
+	return b;
+}
+
+/* Hand the open batch to its flavor's call_rcu(). */
+static void urcu_txn_sw_batch_queue(struct urcu_txn_sw_pool *p)
+{
+	struct urcu_txn_sw_batch *b = p->open;
+
+	p->open = NULL;
+	b->next = p->queued;
+	p->queued = b;
+	b->call_rcu_fn(&b->head, urcu_txn_sw_batch_done);
+}
+
+/* Free the blocks of every done batch, and recycle its shell. */
+static void urcu_txn_sw_pool_reap(struct urcu_txn_sw_pool *p)
+{
+	struct urcu_txn_sw_batch **pb = &p->queued, *b;
+
+	while ((b = *pb) != NULL) {
+		if (uatomic_load(&b->state, CMM_ACQUIRE) !=
+				URCU_TXN_SW_BATCH_DONE) {
+			pb = &b->next;
+			continue;
+		}
+		urcu_txn_sw_batch_free_blocks(p, b);
+		*pb = b->next;
+		b->next = p->shells;
+		p->shells = b;
+	}
+}
+
+/*
+ * The pool holds more than the limit: wait for a grace period of the
+ * descriptor domain, then free every pending block.  No reader can still be
+ * dereferencing them: each was retired before the grace period started.
+ */
+static void urcu_txn_sw_pool_steal(struct urcu_txn_sw_pool *p)
+{
+	struct urcu_txn_sw_batch *b, *next;
+
+	urcu_txn_domain_synchronize();
+	uatomic_inc(&urcu_txn_cache_steals);
+	if (p->open)
+		urcu_txn_sw_batch_free_blocks(p, p->open);
+	/*
+	 * Free the blocks of every queued batch, and unlink it.  A batch whose
+	 * callback has run keeps its shell for reuse.  Any other is now the
+	 * callback's: it frees the shell when it sees STOLEN.  So the queued
+	 * list holds only batches whose blocks are still pending.
+	 */
+	b = p->queued;
+	p->queued = NULL;
+	for (; b; b = next) {
+		next = b->next;
+		urcu_txn_sw_batch_free_blocks(p, b);
+		if (uatomic_xchg(&b->state, URCU_TXN_SW_BATCH_STOLEN) ==
+				URCU_TXN_SW_BATCH_DONE) {
+			b->next = p->shells;
+			p->shells = b;
+		}
+	}
+}
+
+void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
+		void (*call_rcu_fn)(struct rcu_head *, void (*)(struct rcu_head *)))
+{
+	struct urcu_txn_sw_pool *p;
+	size_t limit;
+	int cpu;
+
+	/*
+	 * Never within a resolve section: a steal waits for every section.  A
+	 * retire that waits for the pool lock inside one would deadlock with
+	 * the stealer that holds it.
+	 */
+	urcu_assert_debug(!urcu_txn_domain_read_held());
+	/* urcu_txn_sw_setup() must have succeeded first. */
+	urcu_assert_debug(urcu_txn_sw_pools);
+	cpu = sched_getcpu();
+	if (caa_unlikely(cpu < 0 || cpu >= urcu_txn_sw_nr_pools))
+		cpu = 0;
+	p = &urcu_txn_sw_pools[cpu];
+	pthread_mutex_lock(&p->lock);
+	urcu_txn_sw_pool_reap(p);
+	if (p->open && p->open->call_rcu_fn != call_rcu_fn)
+		urcu_txn_sw_batch_queue(p);
+	if (!p->open && !(p->open = urcu_txn_sw_batch_get(p, call_rcu_fn))) {
+		pthread_mutex_unlock(&p->lock);
+		call_rcu_fn(&blk->rcu_head, urcu_txn_sw_free_rcu);
+		return;
+	}
+	p->open->blk[p->open->nr++] = blk;
+	p->open->bytes += urcu_txn_sw_blocksize(blk->cap);
+	uatomic_store(&p->pending,
+		p->pending + urcu_txn_sw_blocksize(blk->cap), CMM_RELAXED);
+	if (p->open->nr == URCU_TXN_SW_BATCH)
+		urcu_txn_sw_batch_queue(p);
+	limit = urcu_txn_cache_get_limit();
+	if (limit && p->pending > limit)
+		urcu_txn_sw_pool_steal(p);
+	pthread_mutex_unlock(&p->lock);
 }
 
 /*

@@ -118,10 +118,8 @@ void urcu_txn_domain_read_begin(struct urcu_txn_domain *d,
 #ifdef URCU_TXN_DOMAIN_READ_NEST
 	URCU_TLS(urcu_txn_domain_read_nest)++;
 #endif
-	if (caa_unlikely(!d->percpu)) {
-		rs->count = NULL;
-		return;
-	}
+	/* urcu_txn_domain_init() must have succeeded first. */
+	urcu_assert_debug(d->percpu);
 	cpu = sched_getcpu();
 	if (caa_unlikely(cpu < 0 || cpu >= d->nr_cpus))
 		cpu = 0;
@@ -145,8 +143,6 @@ void urcu_txn_domain_read_end(struct urcu_txn_domain *d,
 #ifdef URCU_TXN_DOMAIN_READ_NEST
 	URCU_TLS(urcu_txn_domain_read_nest)--;
 #endif
-	if (caa_unlikely(!rs->count))
-		return;
 	/*
 	 * A full fence around the "end" increment: the contents of the
 	 * read-side critical section do not leak after it, and it is ordered
@@ -174,11 +170,22 @@ bool urcu_txn_domain_read_held(void)
 
 /*
  * Wait for every read-side critical section of the domain begun before the
- * call.  Concurrent callers share one grace period.  Return false, without waiting, when the domain is disabled (its
- * initialization failed): the caller must then not reuse what it retired.
- * Must not be called from inside a read-side critical section of the domain.
+ * call.  Concurrent callers share one grace period.  Must not be called from
+ * inside a read-side critical section of the domain.
+ *
+ * A read-side critical section of the domain must not block, nor wait for a
+ * lock that a caller of this function can hold: a retire that steals calls
+ * it while holding its pool lock and the caller's own locks.
  */
-bool urcu_txn_domain_synchronize(void);
+void urcu_txn_domain_synchronize(void);
+
+/*
+ * Allocate the domain's per-CPU counters.  Returns 0, or -ENOMEM.  It is
+ * idempotent and thread-safe.  The library tries it at load time.  Call it
+ * before the domain's first use, and stop on an error: the domain has no
+ * other mode.  urcu_txn_sw_setup() calls it.
+ */
+int urcu_txn_domain_init(void);
 
 #ifdef __cplusplus
 }

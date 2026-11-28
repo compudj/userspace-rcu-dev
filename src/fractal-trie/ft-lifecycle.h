@@ -607,6 +607,11 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 	       max_key_len = FT_MAX_KEY_LEN;
 
 	ft_specialized_scan_layout_assert();
+	/* The commit engine's per-CPU state: fail here, not at a commit. */
+	if (urcu_txn_sw_setup()) {
+		*result_ft_group = NULL;
+		return CDS_FT_STATUS_MEMORY_ERROR;
+	}
 	if (attr) {
 		key_len = attr->key_len;
 		max_key_len = attr->max_key_len;

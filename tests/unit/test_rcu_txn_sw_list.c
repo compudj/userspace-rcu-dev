@@ -465,6 +465,10 @@ int main(void)
 
 	rcu_register_thread();
 	plan_tests(NR_TESTS);
+	if (urcu_txn_sw_setup()) {
+		diag("urcu_txn_sw_setup: cannot allocate the engine's state");
+		return 1;
+	}
 
 	test_empty();
 	test_add_head();

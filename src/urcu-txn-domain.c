@@ -36,7 +36,9 @@ DEFINE_URCU_TLS(unsigned int, urcu_txn_domain_read_nest);
 #endif
 #include "urcu-wait.h"
 
-struct urcu_txn_domain urcu_txn_domain;
+struct urcu_txn_domain urcu_txn_domain = {
+	.gp_lock = PTHREAD_MUTEX_INITIALIZER,
+};
 
 /* Wait/wakeup scheme with single waiter/many wakers. */
 static
@@ -227,15 +229,13 @@ end:
  */
 static DEFINE_URCU_WAIT_QUEUE(gp_waiters);
 
-bool urcu_txn_domain_synchronize(void)
+void urcu_txn_domain_synchronize(void)
 {
 	struct urcu_txn_domain *d = &urcu_txn_domain;
 	DEFINE_URCU_WAIT_NODE(wait, URCU_WAIT_WAITING);
 	struct urcu_waiters waiters;
 	bool active_readers[2] = { true, true };
 
-	if (!d->percpu)
-		return false;
 	/*
 	 * Fast path, from libside: with memory barriers (D) and (E) around
 	 * one scan of all CPUs for both periods, no reader accounted for is
@@ -245,7 +245,7 @@ bool urcu_txn_domain_synchronize(void)
 	check_active_readers(d, active_readers);
 	if (!active_readers[0] && !active_readers[1]) {
 		cmm_smp_mb();				/* (E) */
-		return true;
+		return;
 	}
 
 	/*
@@ -257,7 +257,7 @@ bool urcu_txn_domain_synchronize(void)
 	 */
 	if (urcu_wait_add(&gp_waiters, &wait) != 0) {
 		urcu_adaptative_busy_wait(&wait);
-		return true;
+		return;
 	}
 	urcu_wait_set_state(&wait, URCU_WAIT_RUNNING);
 
@@ -272,25 +272,44 @@ bool urcu_txn_domain_synchronize(void)
 	pthread_mutex_unlock(&d->gp_lock);
 
 	urcu_wake_all_waiters(&waiters);
-	return true;
 }
 
-static __attribute__((constructor))
-void urcu_txn_domain_init(void)
+static pthread_mutex_t urcu_txn_domain_init_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int urcu_txn_domain_init(void)
 {
 	struct urcu_txn_domain *d = &urcu_txn_domain;
 	struct urcu_txn_domain_cpu *percpu;
-	int n;
+	int n, ret = 0;
 
-	pthread_mutex_init(&d->gp_lock, NULL);
+	if (caa_likely(uatomic_load(&d->percpu, CMM_ACQUIRE)))
+		return 0;
+	pthread_mutex_lock(&urcu_txn_domain_init_lock);
+	if (d->percpu)
+		goto end;
 	n = get_possible_cpus_array_len();
 	if (n < 1)
 		n = 1;
 	/* Aligned, so that each CPU's counters sit on lines of their own. */
 	if (posix_memalign((void **) &percpu, URCU_TXN_DOMAIN_LINE_SIZE,
-			(size_t) n * sizeof(*percpu)))
-		return;			/* stays disabled */
+			(size_t) n * sizeof(*percpu))) {
+		ret = -ENOMEM;
+		goto end;
+	}
 	memset(percpu, 0, (size_t) n * sizeof(*percpu));
 	d->nr_cpus = n;
-	d->percpu = percpu;
+	uatomic_store(&d->percpu, percpu, CMM_RELEASE);
+end:
+	pthread_mutex_unlock(&urcu_txn_domain_init_lock);
+	return ret;
+}
+
+/*
+ * Try at load time, so that a process which never checks pays nothing more.
+ * A failure is reported to whoever calls urcu_txn_domain_init() next.
+ */
+static __attribute__((constructor))
+void urcu_txn_domain_ctor(void)
+{
+	(void) urcu_txn_domain_init();
 }

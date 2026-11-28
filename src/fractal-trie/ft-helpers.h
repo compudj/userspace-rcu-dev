@@ -1510,8 +1510,10 @@ struct cds_ft_inode_flag *ft_resolve_flip_proxy(struct cds_ft_inode_flag *node)
  * domain (urcu_txn_sw_resolve).  For a proxy, the slot is loaded again
  * inside the section, so the descriptor is only dereferenced while the
  * section protects it.  ft_resolve_flip_proxy() dereferences the proxy it is
- * given, which is only safe while descriptors are reclaimed through the
- * caller's flavor.  Call within the read-side section that @v was loaded in.
+ * given, outside any section.  A retired descriptor can be reused after a
+ * grace period of the domain alone, so its caller must hold the lock that
+ * excludes every writer of the slot: then no peer's proxy can be there.
+ * Call within the read-side section that @v was loaded in.
  */
 static inline_lookup
 struct cds_ft_inode_flag *ft_resolve_flip_proxy_slot(

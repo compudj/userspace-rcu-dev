@@ -172,9 +172,12 @@ void urcu_txn_sw_proxy_init(struct urcu_txn_sw_proxy *proxy,
  * reclaim" below).  The transaction that owns the proxy may call it on its
  * own proxies.
  *
- * @proxy must have been obtained by dereferencing (rcu_dereference) the slot
- * that holds the tagged proxy pointer, so the dependency chain makes the
- * proxy's immutable fields (old_ptr, new_ptr, group) visible.  The selector is
+ * A reader may call it only within a resolve section, on a proxy loaded from
+ * its slot inside that section: a retired block can be reused after a grace
+ * period of the descriptor domain alone (urcu_txn_sw_retire).  @proxy must
+ * have been obtained by dereferencing (rcu_dereference) the slot that holds
+ * the tagged proxy pointer, so the dependency chain makes the proxy's
+ * immutable fields (old_ptr, new_ptr, group) visible.  The selector is
  * the only mutable field: load it with acquire so the new target's contents --
  * published before urcu_txn_sw_group_commit()'s release store -- are visible
  * whenever selector == 1 is observed.
@@ -796,6 +799,35 @@ void urcu_txn_sw_discard(struct urcu_txn_sw_txn *t)
 }
 
 /*
+ * Retire @blk, the block of a committed transaction that parked proxies, and
+ * reuse it once no reader can hold one of them.  It waits for a grace period
+ * of @call_rcu_fn's flavor, or of the descriptor domain when retired blocks
+ * on this CPU exceed the cache limit.  Defined in liburcu-common
+ * (src/urcu-txn.c).
+ */
+void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
+		void (*call_rcu_fn)(struct rcu_head *, void (*)(struct rcu_head *)));
+
+/*
+ * Allocate the engine's per-CPU state: the descriptor domain and the retire
+ * pools.  Returns 0, or -ENOMEM.  It is idempotent and thread-safe, and the
+ * library tries it at load time.  An embedder calls it before its first
+ * commit and stops on an error: the engine has no mode without this state.
+ */
+int urcu_txn_sw_setup(void);
+
+/*
+ * The cache limit: bytes of retired descriptor blocks that one CPU may hold
+ * before it waits for a domain grace period to reuse them.  0 means no limit.
+ * The default is 1 MiB, or URCU_TXN_CACHE_LIMIT from the environment.
+ */
+size_t urcu_txn_cache_get_limit(void);
+void urcu_txn_cache_set_limit(size_t bytes);
+/* Statistics: how many times a pool stole, and the bytes still pending. */
+unsigned long urcu_txn_cache_steal_count(void);
+size_t urcu_txn_cache_pending(void);
+
+/*
  * call_rcu callback: free a committed transaction's persistent group block and
  * the record array it carries, once the grace period has retired any proxy a
  * reader may still have held.
@@ -1318,7 +1350,7 @@ enum urcu_txn_status urcu_txn_sw_commit_flavor(struct urcu_txn_sw_txn *t,
 		urcu_txn_sw__excl_slot_ours(l);
 		uatomic_store(l->slot, l->proxy.ptr[1], CMM_RELEASE);
 	}
-	call_rcu_fn(&blk->rcu_head, urcu_txn_sw_free_rcu);	/* a reader may hold a proxy */
+	urcu_txn_sw_retire(blk, call_rcu_fn);	/* a reader may hold a proxy */
 	t->block = NULL;		/* handle consumed */
 	t->latches = NULL;
 	return URCU_TXN_STATUS_OK;

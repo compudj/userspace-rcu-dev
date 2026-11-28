@@ -156,6 +156,10 @@ int main(void)
 	int i, k;
 
 	plan_tests(NR_TESTS);
+	if (urcu_txn_sw_setup()) {
+		diag("urcu_txn_sw_setup: cannot allocate the engine's state");
+		return 1;
+	}
 	if (create_all_cpu_call_rcu_data(0))
 		diag("Per-CPU call_rcu() workers unavailable, using default.");
 	rcu_register_thread();
@@ -217,6 +221,8 @@ int main(void)
 	diag("%d readers performed %ld directional walks, %ld violations",
 		NR_READERS, total_walks, total_violations);
 
+	diag("%lu descriptor steals (URCU_TXN_CACHE_LIMIT=%zu)",
+		urcu_txn_cache_steal_count(), urcu_txn_cache_get_limit());
 	ok(total_walks > 0, "readers iterated concurrently with the writer");
 	ok(total_violations == 0,
 		"forward/reverse walks stayed monotone (coherent both directions)");

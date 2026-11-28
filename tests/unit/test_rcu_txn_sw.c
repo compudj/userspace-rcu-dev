@@ -22,6 +22,7 @@
 #endif
 
 #include <stdbool.h>
+#include <sched.h>
 
 #include <urcu/compiler.h>
 #include <urcu-qsbr.h>
@@ -30,7 +31,7 @@
 
 #include "tap.h"
 
-#define NR_TESTS 33
+#define NR_TESTS 36
 
 /* Per-record tag: bit 0 of the proxy pointer (latches are 16B-aligned). */
 #define TEST_TAG	1UL
@@ -82,6 +83,10 @@ int main(void)
 
 	rcu_register_thread();
 	plan_tests(NR_TESTS);
+	if (urcu_txn_sw_setup()) {
+		diag("urcu_txn_sw_setup: cannot allocate the engine's state");
+		return 1;
+	}
 
 	/*
 	 * 1. Single-edge fast path: a commit reached in PREPARE with exactly one
@@ -202,27 +207,55 @@ int main(void)
 	}
 
 	/*
-	 * 6. commit_flavor routes parked-block reclaim through the SUPPLIED fn: a
-	 * multi-edge commit defers exactly one block, through counting_call_rcu,
-	 * which a later rcu_barrier() drains.  Confirms a flavor-agnostic embedder
-	 * controls the deferral rather than the header's compile-time call_rcu.
+	 * Pin this thread to one CPU, so that every retire below lands in the
+	 * same per-CPU pool.
+	 */
+	{
+		cpu_set_t set;
+		int cpu = sched_getcpu();
+
+		CPU_ZERO(&set);
+		CPU_SET(cpu < 0 ? 0 : cpu, &set);
+		if (sched_setaffinity(0, sizeof(set), &set))
+			diag("cannot pin the test thread; test 6 may miscount");
+	}
+
+	/*
+	 * 6. commit_flavor routes parked-block reclaim through the SUPPLIED fn.
+	 * Retired blocks gather in batches of 32.  A full batch goes through
+	 * its call_rcu_fn.  So 32 multi-edge commits make exactly one call to
+	 * counting_call_rcu, which a later rcu_barrier() drains.  This checks
+	 * that the call_rcu_fn passed by the embedder defers the reclaim, not
+	 * the call_rcu() the header was compiled with.
 	 */
 	{
 		void *s1 = (void *) 0x10, *s2 = (void *) 0x20, *s3 = (void *) 0x30;
 		struct urcu_txn_sw_txn _t, *t = &_t;
-		enum urcu_txn_status st;
+		enum urcu_txn_status st = URCU_TXN_STATUS_OK;
+		bool settled = true;
+		int i;
 
 		reclaim_calls = 0;
-		urcu_txn_sw_init(t);
-		urcu_txn_sw_record(t, &s1, (void *) 0x10, (void *) 0x11, TEST_TAG);
-		urcu_txn_sw_record(t, &s2, (void *) 0x20, (void *) 0x21, TEST_TAG);
-		urcu_txn_sw_record(t, &s3, (void *) 0x30, (void *) 0x31, TEST_TAG);
-		st = urcu_txn_sw_commit_flavor(t, counting_call_rcu);
+		for (i = 0; i < 32; i++) {
+			s1 = (void *) 0x10;
+			s2 = (void *) 0x20;
+			s3 = (void *) 0x30;
+			urcu_txn_sw_init(t);
+			urcu_txn_sw_record(t, &s1, (void *) 0x10, (void *) 0x11, TEST_TAG);
+			urcu_txn_sw_record(t, &s2, (void *) 0x20, (void *) 0x21, TEST_TAG);
+			urcu_txn_sw_record(t, &s3, (void *) 0x30, (void *) 0x31, TEST_TAG);
+			if (urcu_txn_sw_commit_flavor(t, counting_call_rcu) !=
+					URCU_TXN_STATUS_OK)
+				st = URCU_TXN_STATUS_MEMORY_ERROR;
+			if (s1 != (void *) 0x11 || s2 != (void *) 0x21 ||
+					s3 != (void *) 0x31)
+				settled = false;
+		}
 		ok(st == URCU_TXN_STATUS_OK, "commit_flavor multi-edge returns OK");
-		ok(s1 == (void *) 0x11 && s2 == (void *) 0x21 &&
-			s3 == (void *) 0x31, "commit_flavor slots all settled to new");
+		ok(settled, "commit_flavor slots all settled to new");
 		ok(reclaim_calls == 1,
-			"commit_flavor routed reclaim through the supplied call_rcu_fn");
+			"commit_flavor routed reclaim through the supplied call_rcu_fn "
+			"(%lu calls for one batch)", reclaim_calls);
 	}
 
 	/*
@@ -352,7 +385,61 @@ int main(void)
 			"inline txn records and commits after a discard");
 	}
 
-	rcu_barrier();			/* drain deferred txn reclaim callbacks */
+	/*
+	 * 12. The cache limit bounds retired blocks while grace periods stall.
+	 * This thread is a QSBR reader that reports no quiescent state here, so
+	 * no grace period of the flavor can complete and no batch callback runs.
+	 * Only the domain steal can reclaim.  With a 64 KiB limit, the pending
+	 * bytes must stay within the limit plus one batch, and the pool must
+	 * steal.  With no limit (the negative control), they must grow past it.
+	 */
+	{
+		const size_t limit = 64 * 1024;
+		unsigned long steals = urcu_txn_cache_steal_count();
+		size_t old_limit = urcu_txn_cache_get_limit();
+		size_t peak = 0, base;
+		int i, j;
+
+		for (j = 0; j < 2; j++) {
+			urcu_txn_cache_set_limit(j == 0 ? limit : 0);
+			base = urcu_txn_cache_pending();
+			peak = 0;
+			for (i = 0; i < 4000; i++) {
+				void *s1 = (void *) 0x10, *s2 = (void *) 0x20,
+					*s3 = (void *) 0x30;
+				struct urcu_txn_sw_txn _t, *t = &_t;
+				size_t pend;
+
+				urcu_txn_sw_init(t);
+				urcu_txn_sw_record(t, &s1, s1, (void *) 0x11, TEST_TAG);
+				urcu_txn_sw_record(t, &s2, s2, (void *) 0x21, TEST_TAG);
+				urcu_txn_sw_record(t, &s3, s3, (void *) 0x31, TEST_TAG);
+				(void) urcu_txn_sw_commit(t);
+				pend = urcu_txn_cache_pending();
+				if (pend > peak)
+					peak = pend;
+			}
+			if (j == 0) {
+				ok(peak <= limit + 64 * 1024,
+					"with a 64 KiB limit, pending stays bounded "
+					"(peak %zu bytes)", peak);
+				ok(urcu_txn_cache_steal_count() > steals,
+					"the pool stole (%lu times)",
+					urcu_txn_cache_steal_count() - steals);
+			} else {
+				ok(peak - base > limit,
+					"red control: with no limit, pending grows "
+					"past 64 KiB (%zu bytes)", peak - base);
+			}
+		}
+		urcu_txn_cache_set_limit(old_limit);
+	}
+
+	/*
+	 * Run the pending batch callbacks.  A partial batch stays in its pool
+	 * until the next retire there (urcu_txn_sw_retire).
+	 */
+	rcu_barrier();
 	rcu_unregister_thread();
 	free_all_cpu_call_rcu_data();
 	return exit_status();
