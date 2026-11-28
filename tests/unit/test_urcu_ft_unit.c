@@ -22433,19 +22433,19 @@ static int test_bulk_move_key_end_byte(void)
 	if (cds_ft_iter_create(src, &iter) < 0)
 		abort();
 	rcu_read_lock();
-	keb_insert(src, "babc");
-	keb_insert(src, "babcca");
+	keb_insert(src, "b");
+	keb_insert(src, "bca");
 	rcu_read_unlock();
 	cds_ft_make_exclusive(src);
 	if (cds_ft_merge_at(dst, (const uint8_t *) "xyzwv", 5, src,
-			(const uint8_t *) "babc", 4)
+			(const uint8_t *) "b", 1)
 			!= CDS_FT_STATUS_OVERFLOW_ERROR) {
 		fprintf(stderr, "bulk_move_key_end_byte: the over-long merge "
 			"was not refused\n");
 	} else {
 		rcu_read_lock();
-		if (!keb_remove(src, iter, "babcca"))
-			ret = keb_only_key(src, iter, "refused merge", "babc");
+		if (!keb_remove(src, iter, "bca"))
+			ret = keb_only_key(src, iter, "refused merge", "b");
 		rcu_read_unlock();
 	}
 	cds_ft_iter_destroy(iter);
