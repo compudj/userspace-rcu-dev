@@ -5188,13 +5188,16 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 			 * parent, not @pnf.  @gp_held is what
 			 * ft_lock_skip_dual_gp answered for exactly that
 			 * node.
+			 *
+			 * A peer's commit may write cn_meta->parent_word and
+			 * *sslot meanwhile, so load both atomically.
 			 */
 			sedges[0].owner = ft_owner_of_parent_word(ft,
-				cn_meta->parent_word);
+				rcu_dereference(cn_meta->parent_word));
 			sedges[0].owner_held = gp_held && sedges[0].owner;
 			sedges[0].slot = (struct ft_ord_cell **) sslot;
 			sedges[0].old_target = (struct ft_ord_cell *)
-				ft_resolve_flip_proxy(*sslot);
+				ft_resolve_flip_proxy(rcu_dereference(*sslot));
 			sedges[0].new_target = (struct ft_ord_cell *)
 				ft_skip_compressed_flag(
 					(struct cds_ft_inode_flag *) node,

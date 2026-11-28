@@ -1512,6 +1512,21 @@ struct cds_ft_inode_flag *ft_parent_node_resolved(struct cds_ft_inode_flag *raw)
 }
 
 /*
+ * Return true if @meta hangs below a node, false if it is at the root
+ * slot.  A plan may call this before it holds the owner of
+ * @meta->parent_word.  A peer's commit may then be writing that word, or
+ * have parked a proxy in it.  So load the word atomically and resolve it.  A
+ * plain load would be a data race, and a parked proxy would read as a
+ * parent.
+ */
+static inline
+bool ft_meta_has_parent_node(struct cds_ft_metadata *meta)
+{
+	return ft_parent_node_resolved(rcu_dereference(meta->parent_word)) !=
+		NULL;
+}
+
+/*
  * Explicit acquire-load for child pointer dereference.
  *
  * Count-based readers (lookup_nth, skip, count_keys) need acquire

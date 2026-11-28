@@ -5389,8 +5389,8 @@ int ft_detach_node(struct cds_ft *ft,
 			shape_d_plan = ft_group_skip_compressed(ft->group) &&
 			    !topmost_external_nodes &&
 			    ft_meta_nr_child_load(bmeta) == 2 &&
-			    !bmeta->external_nodes &&
-			    ft_parent_node(bmeta->parent_word) != NULL;
+			    !ft_dereference_external(bmeta->external_nodes) &&
+			    ft_meta_has_parent_node(bmeta);
 			if (shape_d_plan) {
 				struct cds_ft_inode_flag *s_child = NULL;
 				struct cds_ft_inode_flag **s_slot = NULL;
@@ -6087,7 +6087,7 @@ int ft_detach_node(struct cds_ft *ft,
 
 					if (ft_meta_nr_child_load(bm) == 2 &&
 					    !bm->external_nodes &&
-					    ft_parent_node(bm->parent_word) != NULL) {
+					    ft_meta_has_parent_node(bm)) {
 						ret = -EAGAIN;
 						goto end;
 					}
@@ -6146,7 +6146,7 @@ int ft_detach_node(struct cds_ft *ft,
 
 			if (ft_meta_nr_child_load(nm) == 1 &&
 			    !nm->external_nodes &&
-			    ft_parent_node(nm->parent_word) != NULL)
+			    ft_meta_has_parent_node(nm))
 				ret = -EAGAIN;
 		}
 #endif
@@ -8174,7 +8174,7 @@ bool ft_unchain_clear_leaves_residue(struct cds_ft *ft,
 		return false;
 	hm = ft_flag_to_metadata(ft, holder);
 	return ft_meta_nr_child_load(hm) == 1 &&
-		ft_parent_node(hm->parent_word) != NULL;
+		ft_meta_has_parent_node(hm);
 #else
 	(void) ft; (void) kind; (void) holder;
 	return false;
@@ -9604,7 +9604,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			 */
 			if (ft_group_skip_compressed(ft->group) &&
 			    ft_meta_nr_child(holder_meta) == 1 &&
-			    ft_parent_node(holder_meta->parent_word) != NULL) {
+			    ft_meta_has_parent_node(holder_meta)) {
 				uint8_t s_byte = 0;
 				struct cds_ft_inode_flag *s_child =
 					ft_node_get_minmax(ft, holder_flag,
@@ -9793,8 +9793,8 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 					if (!fused_declined &&
 					    ft_group_skip_compressed(ft->group) &&
 					    ft_meta_nr_child_load(holder_meta) == 1 &&
-					    ft_parent_node(holder_meta->parent_word) !=
-							NULL) {
+					    ft_meta_has_parent_node(
+							holder_meta)) {
 						ft_flip_txn_destroy(txn);
 						ret = -EAGAIN;
 					} else
@@ -9830,7 +9830,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				if (ret == 0 && ft_group_skip_compressed(ft->group) &&
 				    !holder_meta->external_nodes &&
 				    ft_meta_nr_child(holder_meta) == 1 &&
-				    ft_parent_node(holder_meta->parent_word) != NULL) {
+				    ft_meta_has_parent_node(holder_meta)) {
 					ft_canonicalize_chain_compress(
 						ft, holder_flag, &lctx,
 						holder_meta);
@@ -10866,7 +10866,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			 */
 			if (ft_group_skip_compressed(ft->group) &&
 			    ft_meta_nr_child(holder_meta) == 1 &&
-			    ft_parent_node(holder_meta->parent_word) != NULL) {
+			    ft_meta_has_parent_node(holder_meta)) {
 				uint8_t s_byte = 0;
 				struct cds_ft_inode_flag *s_child =
 					ft_node_get_minmax(ft, holder_flag,
@@ -11042,7 +11042,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				if (!fused_declined &&
 				    ft_group_skip_compressed(ft->group) &&
 				    ft_meta_nr_child_load(holder_meta) == 1 &&
-				    ft_parent_node(holder_meta->parent_word) != NULL) {
+				    ft_meta_has_parent_node(holder_meta)) {
 					ft_flip_txn_destroy(txn);
 					if (unsplice_txn)
 						ft_flip_txn_destroy(unsplice_txn);
@@ -11158,7 +11158,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					 */
 					if (ft_group_skip_compressed(ft->group) &&
 					    ft_meta_nr_child(holder_meta) == 1 &&
-					    ft_parent_node(holder_meta->parent_word) != NULL) {
+					    ft_meta_has_parent_node(
+							holder_meta)) {
 						ft_canonicalize_chain_compress(
 						ft, holder_flag, &lctx,
 						holder_meta);
