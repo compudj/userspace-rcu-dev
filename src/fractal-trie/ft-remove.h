@@ -7193,10 +7193,10 @@ int ft_detach_node(struct cds_ft *ft,
 	}
 end:
 	/*
-	 * DLM orphan plan-lock cleanup (§9.2): release every orphan lock acquire the
-	 * op still holds AND still owns.  What is left here marks the orphan's OWN
-	 * word.  So its terminal is the fenced {LOCK|s -> TOMBSTONE|s}
-	 * tombstone.
+	 * DLM orphan plan-lock cleanup (§9.2): release every orphan lock
+	 * acquire the op took itself (not a shared dedupe).  What is left here
+	 * marks the orphan's OWN word.  So its terminal is the fenced
+	 * {LOCK|s -> TOMBSTONE|s} tombstone.
 	 *   - A successful detach committed it.  LOCK is dropped.  An acquire
 	 *     refuses a TOMBSTONE, so the bit cannot come back.  clear_if_held
 	 *     no-ops.
@@ -7214,8 +7214,7 @@ end:
 		int oi;
 
 		for (oi = 0; oi < nr_orphan_locked; oi++)
-			if (!orphan_held[oi].shared &&
-					!orphan_held[oi].txn_owned) {
+			if (!orphan_held[oi].shared) {
 				/*
 				 * ☠ ONLY A TXN THIS DETACH DOES NOT COMMIT is
 				 * safe to ask.  A commit CONSUMES the flip-txn
@@ -7305,7 +7304,6 @@ end:
 								tombstone_terminal =
 								true;
 					}
-					orphan_held[oi].txn_owned = true;
 					continue;
 				}
 				/*

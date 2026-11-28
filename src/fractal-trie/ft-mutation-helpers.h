@@ -16025,41 +16025,16 @@ void ft_flip_txn_lock_born_spine(struct cds_ft *ft, struct ft_flip_txn *t,
 
 /*
  * The RELEASE half of a retire terminal.  Per-node locking puts the lock on the
- * retired node's own word.  The fused {LOCK|s -> TOMBSTONE|s} transition above
- * expresses both halves in a single record.  So this is a no-op when the lock
- * IS @node's word: the fused terminal covers it, unchanged.  It records {LOCK|s
- * -> s} only when @h->lock is not @node's word.
- *
- * THE RELEASE is recorded when the op REGISTERS the lock, not at the commit.  A
- * §4.B guard planted on a word BEFORE its release breaks the ordering rule on
- * ft_flip_txn_record_release_lock.  A DEBUG_RCU build asserts.  Recording the
- * release first makes the later guard the harmless no-op that rule describes.
- *
- * ★ ONE WORD TAKES ONE TERMINAL, AND A RETIRE OUTRANKS A RELEASE.  A node's
- * fate belongs to the op's PLAN, not to the order its members were acquired.
- * Recording both is wrong in either order.  {LOCK|s -> s} and {LOCK|s ->
- * TOMBSTONE|s} carry the same expected old.  So whichever lands second
- * mismatches the first's pending new (the ordering rule on
- * ft_flip_txn_record_release_lock).  urcu_txn_sw_record_chain() asserts on that
- * in a DEBUG_RCU build.  So the release YIELDS.  If this txn's own pending view
- * of the word already shows TOMBSTONE, the op has retired the word and that
- * record is the terminal.  The other order needs nothing here: the later retire
- * chains onto the release's clean pending value.
- *
- * The read is READ-YOUR-OWN-WRITES, for the reason given on
- * ft_flip_txn_record_tombstone.  The word is in this record's own write set, so
- * the engine's read policy requires that it be read through the txn.  A
- * TOMBSTONE seen here can only be OURS: a peer's would have failed the acquire
- * that gave us @h.
- *
- * Costs ONE MORE reserved edge than the fused form; @t must have budgeted it.
+ * retired node's own word.  So the fused {LOCK|s -> TOMBSTONE|s} retire record
+ * carries both halves, and nothing is left to record here.  A hold on any other
+ * word would need its own {LOCK|s -> s}.  No caller passes one, so stop rather
+ * than record it untested.
  */
 static inline
 bool ft_flip_txn_record_anchor_release(struct ft_flip_txn *t,
 		const struct ft_held_anchor *h, const struct cds_ft_metadata *node)
 {
-	uintptr_t pending;
-
+	(void) t;
 	/*
 	 * A member that deduped onto a word the op already holds owes no
 	 * release.  The acquire that first took the word recorded one.  A
@@ -16067,14 +16042,13 @@ bool ft_flip_txn_record_anchor_release(struct ft_flip_txn *t,
 	 * @h->shared; asserting keeps that from being forgotten silently.
 	 */
 	assert(!h->shared);
-	if (h->lock == node)
-		return true;		/* fused: @node's own retire is the terminal */
-	pending = (uintptr_t) ft_txn_load(t->mtxn, (void **) &h->lock->state,
-			FT_STATE_PROXY);
-	if (caa_unlikely(pending & FT_STATE_TOMBSTONE))
-		return true;		/* the op retires the anchor itself */
-	ft_flip_txn_record_release_lock(t, h->lock, h->lock_snap);
-	return false;			/* {LOCK|s -> s}: the word comes back LIVE */
+	if (caa_unlikely(h->lock != node)) {
+		fprintf(stderr, "FT ANCHOR RELEASE: hold on %p, retire of %p "
+			"-- per-node locking puts the lock on the node\n",
+			(void *) h->lock, (const void *) node);
+		abort();
+	}
+	return true;		/* fused: @node's own retire is the terminal */
 }
 
 /*
@@ -23620,7 +23594,7 @@ void ft_glue_defer_free_fenced(struct ft_glue *g,
  * (src side, graft until converted, non-lock_fine).
  */
 /*
- * Does this glue's overlap-spine plan-lock ALREADY hold @meta's node lock?
+ * Does this glue hold a LIVE (un-consumed) fence on @meta's NODE itself?
  *
  * The dup-chain splice acquire needs this.  A collided key's chain hangs off a
  * dst overlap node.  That is exactly the node ft_merge_build fences before
@@ -23631,38 +23605,6 @@ void ft_glue_defer_free_fenced(struct ft_glue *g,
  * The fence is the stronger exclusion: it also makes the node un-retirable
  * by a peer.  It covers exactly what the chain append needs.  So the splice
  * reuses it instead of taking a second lock on the same word.
- */
-static
-bool ft_glue_fence_holds(const struct ft_glue *g,
-		const struct cds_ft_metadata *meta)
-{
-	int i;
-
-	for (i = 0; i < g->nr_free; i++) {
-		if (!g->free_list[i].fenced || g->free_list[i].consumed)
-			continue;
-		/*
-		 * The caller asks about the word it would ACQUIRE, so compare
-		 * the word this entry HOLDS.
-		 */
-		if (g->free_list[i].holder == meta)
-			return true;
-	}
-	return false;
-}
-
-/*
- * Does this glue hold a LIVE (un-consumed) fence on @meta's NODE itself?
- *
- * The splice-holder acquire needs this IDENTITY answer.  The holder it
- * derived (a chain head's prev) is very often a node this op already fenced.
- * The fence's LOCK sits on the node's own word.  The fence is the exclusion
- * the acquire wants.  Taking a second lock against it self-refuses forever.
- *
- * Under a coarse lock spacing (since removed), matching by the anchor
- * (ft_glue_fence_holds) was not enough.  A site that dated the node
- * differently derived a different word.  That was the measured splice storm:
- * one op, two exclusion words, endless refusal.
  */
 static
 bool ft_glue_fence_holds_node(const struct ft_glue *g,
@@ -24009,36 +23951,6 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 			}
 #endif
 			*snap = g->free_list[i].snap;
-			return true;
-		}
-		/*
-		 * ★ And the word the acquire actually LOCKED (@holder).
-		 * Per-node locking makes it @node's own word, so the arm
-		 * above answers first and this arm never fires.  A
-		 * @holder_shared entry carries no snapshot of its own,
-		 * exactly as @extra's shared entries.  The acquire that
-		 * first took the word owns its value.
-		 */
-		if (g->free_list[i].holder == meta &&
-				!g->free_list[i].holder_shared &&
-				!g->free_list[i].consumed) {
-			/*
-			 * Past our terminal this entry answers only for a DEAD
-			 * word.  A released word came back LIVE and
-			 * re-lockable, and a peer may already hold it (finding
-			 * B).  A TOMBSTONE is dedupe-on-dead whoever set it.
-			 */
-			if (caa_unlikely(g->freeze_terminal_done) &&
-					!(ft_meta_state_load(meta) &
-						FT_STATE_TOMBSTONE)) {
-				FT_GLUE_SAVED_COUNT(2, g->free_list[i]
-					.holder_txn_owned);
-				continue;
-			}
-			FT_GLUE_ARM("freelist_holder");
-			ft_glue_stale_check(2, meta,
-				g->free_list[i].holder_txn_owned);
-			*snap = g->free_list[i].holder_snap;
 			return true;
 		}
 	}
@@ -26002,7 +25914,7 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 	for (i = 0; i < g->nr_splices; i++) {
 		struct cds_ft_node *dst_head = g->splices[i].dst_head;
 		struct cds_ft_inode_flag *hf = ft_chain_head_holder(ft, dst_head);
-		struct cds_ft_metadata *hm, *anchor;
+		struct cds_ft_metadata *hm;
 		struct ft_lock_ctx sctx;
 		struct ft_held_anchor sh;
 		bool held = false;
@@ -26015,30 +25927,14 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 		 */
 		ft_glue_lock_ctx(g, &sctx);
 		/*
-		 * IDENTITY FIRST.  A holder this op already fenced is covered
-		 * by that fence.  Reuse it: take no second lock, record no
-		 * holder.  Under a coarse lock spacing (since removed),
-		 * matching by the DERIVED anchor alone let a mis-dated
-		 * holder_depth split one node across two exclusion words:
-		 * - the derivation put the anchor on the node itself;
-		 * - the fence held the ancestor;
-		 * - neither matched the other.
-		 * The acquire then refused this op's own fence forever.
+		 * A holder this op already fenced is covered by that fence.
+		 * Reuse it: take no second lock and record no holder.
+		 * ft_glue_clear_fenced owns that fence's release.
 		 */
 		if (ft_glue_fence_holds_node(g, hm))
 			continue;
-		anchor = hm;
-		/*
-		 * Already fenced by the overlap-spine plan-lock.  Reuse it:
-		 * take no second lock and record no holder.
-		 * ft_glue_clear_fenced owns that fence's release.  See
-		 * ft_glue_fence_holds for why re-marking it is a self-deadlock
-		 * rather than a miss.
-		 */
-		if (ft_glue_fence_holds(g, anchor))
-			continue;
 		for (j = 0; j < i; j++) {
-			if (g->splices[j].holder == anchor) {
+			if (g->splices[j].holder == hm) {
 				held = true;
 				break;
 			}
@@ -26067,16 +25963,16 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 		 * DEDUPED ONTO A MARK THIS OP ALREADY HOLDS.  @shared is the
 		 * acquire's "protected, owing no release and no terminal"
 		 * answer.  So the chain is excluded as in the
-		 * ft_glue_fence_holds arm above.  Take no second lock and
+		 * ft_glue_fence_holds_node arm above.  Take no second lock and
 		 * record no holder.  Leave the release to whichever registry
 		 * owns the mark.
 		 *
 		 * Treating it as a MISS is a SELF-REFUSAL, not contention: the
 		 * caller re-descends onto the identical shape and asks again
-		 * forever.  ft_glue_fence_holds only scans the glue's FENCED
-		 * free list.  The acquire dedupes against the whole held set:
-		 * the txn's locks[], the frame chain and the glue.  So a mark
-		 * filed in any other registry reaches here as @shared.
+		 * forever.  ft_glue_fence_holds_node only scans the glue's
+		 * FENCED free list.  The acquire dedupes against the whole held
+		 * set: the txn's locks[], the frame chain and the glue.  So a
+		 * mark filed in any other registry reaches here as @shared.
 		 */
 		if (sh.shared)
 			continue;

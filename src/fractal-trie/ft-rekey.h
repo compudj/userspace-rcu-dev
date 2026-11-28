@@ -175,26 +175,6 @@ int ft_rekey_cow_lock_child(const struct cds_ft *ft,
 	return ft_acquire_member(ft, ctx, child, cm, held);
 }
 
-/*
- * Does this op hold @cm's OWN word?  @h is the mark ft_rekey_cow_lock_child
- * just took for @cm.
- *
- * This predicate decides the re-parent's state-edge KIND.  It is the SAME one
- * ft_glue_acquire_reparent_marks computes for @held_lock.  See the law written
- * there (ft-mutation-helpers.h): the SW park is a plain store that validates
- * nothing.  It is legal only because the op holds the very word it parks.
- *
- * ☞ Under per-node locking, each mark is taken on the member's own word.  So
- * this is true whenever a mark was taken, and the arms below are byte-identical
- * to the unconditional form they replace.
- */
-static inline
-bool ft_rekey_mark_holds_child_word(const struct ft_held_anchor *h,
-		const struct cds_ft_metadata *cm)
-{
-	return h->lock == cm || h->node_held;
-}
-
 /* Defined below; ft_rekey_cow_stop hands it the marks it takes. */
 static
 void ft_rekey_marks_to_txn(struct ft_flip_txn *txn,
@@ -612,14 +592,11 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 	}
 	if (ryw_meta)
 		ft_reparent_record_meta(ft, txn, cm, new_flag, slot,
-			/*child_marked=*/ ft_rekey_mark_holds_child_word(
-				&marks[*nm - 1], cm),
+			/*child_marked=*/ true,
 			/*hold_ctx=*/ NULL, /*check_child=*/ true);
 	else
 		ft_reparent_record(ft, txn, iter, new_flag, slot,
-			/*child_marked=*/ cm != NULL &&
-				ft_rekey_mark_holds_child_word(&marks[*nm - 1],
-					cm),
+			/*child_marked=*/ cm != NULL,
 			/*hold_ctx=*/ NULL, /*check_child=*/ true);
 	return 0;
 }
@@ -804,9 +781,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			ft_rekey_marks_to_txn(txn, marks, nm);
 		}
 		ft_reparent_record(ft, txn, child, new_flag, &new_cn->child,
-			/*child_marked=*/ cm != NULL &&
-				ft_rekey_mark_holds_child_word(&marks[nm - 1],
-					cm),
+			/*child_marked=*/ cm != NULL,
 			/*hold_ctx=*/ NULL, /*check_child=*/ true);
 		/*
 		 * 5'. Retire @stop and hand back the NODE flag, not the skip-encoded
@@ -6972,13 +6947,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * every attempt.  Read-only to the glue:
 				 * @marks below stays its sole release.
 				 *
-				 * ☠ ONLY when the mark holds the CHILD'S OWN word.
-				 * @caller_holder claims exactly that.
+				 * @caller_holder claims the CHILD'S OWN word.
+				 * The mark is on that word: per-node locking
+				 * takes each member's own word.
 				 * ft_glue_acquire_reparent_marks' @held_lock
 				 * reads it through ft_lock_ctx_holds, and
 				 * @held_lock picks the re-parent's record
-				 * KIND.  Under per-node locking the mark is on
-				 * the child, so the predicate is true.
+				 * KIND.
 				 *
 				 * Under the MCAS engine, the blanket handoff
 				 * overclaimed it.  On one fold, two records of
@@ -6995,9 +6970,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * release fail-safed it into an MW promotion
 				 * nothing audited.
 				 */
-				if (ft_rekey_mark_holds_child_word(
-						&marks[nr_marks - 1], cm))
-					glue.caller_holder = cm;
+				glue.caller_holder = cm;
 			}
 		}
 		/*

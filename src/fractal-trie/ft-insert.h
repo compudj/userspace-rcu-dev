@@ -211,18 +211,11 @@ struct ft_insert_commit {
 	 * publish_or_park then takes the incremental lock_or_guard.  A
 	 * pre-publish bail releases the holder explicitly.
 	 *
-	 * @parent_lock_shared marks a THIRD state, which a NULL holder would
-	 * otherwise hide: P's acquire deduped onto a word the op already held.
-	 * publish_or_park must then only guard:
-	 *   - an acquire would fail against the op's OWN hold and self-abort;
-	 *   - a second release would double-record the one word.
-	 *
-	 * Per-node locking gives two distinct nodes two words.  So the split
-	 * acquire, with an empty held set, never sets it.
+	 * P's acquire cannot dedupe: the acquire starts from an empty held
+	 * set, and per-node locking gives CN, P and CN's child three words.
 	 */
 	struct cds_ft_metadata *parent_locked_holder;
 	uintptr_t parent_locked_snap;
-	bool parent_lock_shared;
 	/*
 	 * The split's LIVE CHILD is CN's only child.  The split re-homes it
 	 * under its fresh junction or suffix.  It is held the same way as P:
@@ -242,8 +235,6 @@ struct ft_insert_commit {
 	 * not a fan.
 	 */
 	struct cds_ft_metadata *child_locked_holder;
-	/* The child's word, held either way (also when the hold is shared). */
-	struct cds_ft_metadata *child_locked_member;
 	uintptr_t child_locked_snap;
 };
 
@@ -1018,29 +1009,9 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	 * via the guard fallback.  A NULL holder (past-child {CN}, non-split
 	 * shapes) routes to the incremental lock_or_guard.  That route
 	 * behaves exactly as non-DLM does.
-	 *
-	 * The SHARED case: P's acquire deduped onto a word the op already held.
-	 * Its release is already recorded.  Only the §4.B guard is left to
-	 * plant:
-	 *   - a re-acquire would miss on the op's own hold, exactly as a
-	 *     re-mark would;
-	 *   - a second release would double-record the one word.
 	 */
-	if (ic->parent_lock_shared) {
-		/*
-		 * P's word deduped onto a held word, so the acquire filed
-		 * nothing for P.  That acquire ran before @txn existed, so it
-		 * could not cover P either.  Say so here: the op DOES hold the
-		 * word that excludes P's writers (ft_flip_txn's @covered).
-		 */
-		ft_flip_txn_cover_member(ic->txn,
-			ft_flag_to_metadata(ft, parent_nf));
-		ft_flip_txn_guard_parent_ctx(ft, ic->txn, parent_nf, ctx);
-	}
-	else
-		ft_flip_txn_hold_or_lock_parent(ft, ic->txn, ctx, parent_nf,
-			ic->parent_locked_holder,
-			ic->parent_locked_snap);
+	ft_flip_txn_hold_or_lock_parent(ft, ic->txn, ctx, parent_nf,
+		ic->parent_locked_holder, ic->parent_locked_snap);
 	/*
 	 * The split's live child has been held since the lock set.  Hand its
 	 * release to the txn, whose terminals now own it.  Do this BEFORE the
@@ -1048,7 +1019,7 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	 * is cleared, so no bail releases the child twice.
 	 */
 	/* Held since the lock set. */
-	ft_flip_txn_cover_member(ic->txn, ic->child_locked_member);
+	ft_flip_txn_cover_member(ic->txn, ic->child_locked_holder);
 	if (ic->child_locked_holder) {
 		ft_flip_txn_lock_register(ic->txn,
 			ic->child_locked_holder, ic->child_locked_snap);
@@ -1237,19 +1208,12 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	}
 
 	*held = set[0].held;
-	/*
-	 * P's held release, threaded to ft_insert_publish_or_park.  A P whose
-	 * acquire deduped onto a held word has its release already recorded.
-	 * The publish is therefore told that P is held and accounted for, not
-	 * absent.
-	 */
-	ic->parent_lock_shared = pf_p && set[1].held.shared;
-	ic->parent_locked_holder = (pf_p && !set[1].held.shared) ?
-		set[1].held.lock : NULL;
+	/* P's held release, threaded to ft_insert_publish_or_park. */
+	assert(!(pf_p && set[1].held.shared));
+	assert(!(set[2].nf && set[2].held.shared));
+	ic->parent_locked_holder = pf_p ? set[1].held.lock : NULL;
 	ic->parent_locked_snap = pf_p ? set[1].held.lock_snap : 0;
-	ic->child_locked_holder = (set[2].nf && !set[2].held.shared) ?
-		set[2].held.lock : NULL;
-	ic->child_locked_member = set[2].nf ? set[2].held.lock : NULL;
+	ic->child_locked_holder = set[2].nf ? set[2].held.lock : NULL;
 	ic->child_locked_snap = set[2].nf ? set[2].held.lock_snap : 0;
 	return 0;
 }
@@ -1261,8 +1225,7 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
  *
  * The caller clears the CN fence itself, by ft_meta_lock_release(held.lock) or
  * the ic->txn drain, exactly as the incremental scheme did.  This function only
- * lifts the EXTRA word the DLM hoist acquired for P.  It also drops the shared
- * marker.
+ * lifts the EXTRA word the DLM hoist acquired for P.
  */
 static inline
 void ft_insert_dlm_release_parent(struct ft_insert_commit *ic)
@@ -1271,7 +1234,6 @@ void ft_insert_dlm_release_parent(struct ft_insert_commit *ic)
 		ft_meta_lock_release(ic->parent_locked_holder);
 		ic->parent_locked_holder = NULL;
 	}
-	ic->parent_lock_shared = false;
 	/* The live child's lock, taken in the same set (see the field). */
 	if (ic->child_locked_holder) {
 		ft_meta_lock_release(ic->child_locked_holder);
@@ -3558,13 +3520,12 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 		old_child_flag = ft_cn_child_dereference_acquire_prefetch(cn);
 		if (!old_child_flag || ft_node_skip_compressed(old_child_flag) ||
 				!ft_node_external(old_child_flag)) {
-			if (!held.shared)
-				ft_meta_lock_release(held.lock);
+			ft_meta_lock_release(held.lock);
 			ret = -EAGAIN;
 			goto arm_unwind;	/* stale plan: re-descend */
 		}
-		ic->parent_lock_shared = held.shared;
-		ic->parent_locked_holder = held.shared ? NULL : held.lock;
+		assert(!held.shared);	/* an empty held set: no dedupe */
+		ic->parent_locked_holder = held.lock;
 		ic->parent_locked_snap = held.lock_snap;
 	} else
 #endif
