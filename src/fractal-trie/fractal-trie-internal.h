@@ -3025,12 +3025,11 @@ struct cds_ft {
 	 * COARSE deliberately derives no lock-set (§10.5 -- one FT-wide lock, no
 	 * per-node locks), so a per-node acquire there would be pure cost.
 	 *
-	 * ☠ STALE AS WRITTEN -- a FINE trie NO LONGER takes the FT-wide writer
-	 * lock: ft_writer_lock_scope_enter drops it ALL-AT-ONCE for FINE, and has
-	 * since the §11 drop landed.  What remains true is the reason it once
-	 * did.  ☑ The ONE case that takes it back is a live BULK op (G5.25): the
-	 * refcount decides, so point ops keep the lock-free fast path in steady
-	 * state and re-serialize only inside a bulk window.
+	 * A FINE trie does not take the FT-wide writer lock:
+	 * ft_writer_lock_scope_enter skips it.  The one exception is a live
+	 * BULK op (G5.25).  While one is in flight, point ops take the lock
+	 * again.  So point ops keep the lock-free fast path in steady state,
+	 * and serialize only inside a bulk window.
 	 */
 	bool lock_fine;
 	/*

@@ -966,10 +966,10 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
  *
  * This preserves the "no two adjacent compresseds" invariant: the new
  * node absorbs adjacent compressed neighbours.  The merged length is
- * bounded by FT_SKIP_LEN_MAX (uint8_t cn->len).  When it would exceed
- * the bound, the function leaves non-canonical residue.  Subsequent
- * inserts may rebuild canonical form.  Allocation failure takes the
- * same fallback.
+ * bounded by the node's 8-bit len.  No run below the root reaches that
+ * bound (see the static bounds after struct cds_ft_compressed_node).
+ * On an allocation failure the function leaves non-canonical residue.
+ * Subsequent inserts may rebuild canonical form.
  *
  * Preconditions (caller asserts):
  *   - iter_meta nr_child == 1
@@ -2939,8 +2939,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
  * and fuse no ordered-cell edge.
  *
  * The fused-merge primitive above is the preferred path: the prune rides
- * the removal's own flip.  This thin wrapper remains for the out-of-bound
- * (>FT_SKIP_LEN_MAX) residue case, where the boundary stays a 1-child
+ * the removal's own flip.  This wrapper runs when that path left a 1-child
  * internal.  An allocation failure is silently skipped: the prune is
  * best-effort once the removal has already published.
  */
