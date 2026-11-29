@@ -8171,6 +8171,40 @@ void ft_flip_txn_destroy(struct ft_flip_txn *t)
 	ft_flip_txn_free(t);
 }
 
+#if defined(FT_DEBUG_STRUCT_ANCHOR) || defined(FT_DEBUG_SLOT3)
+/*
+ * Evaluate to the return address of the current function's caller, as
+ * __builtin_return_address(1) does.  Evaluate to NULL when the stack has
+ * fewer than three frames.
+ *
+ * __builtin_return_address(1) follows the frame-pointer chain.  Without
+ * -fno-omit-frame-pointer, the caller uses that register for other data.
+ * The load through it then reads garbage or faults.
+ *
+ * backtrace() unwinds from the .eh_frame tables, so it needs no frame
+ * pointer.  _frames[0] is in the current function, _frames[1] in its
+ * caller, _frames[2] in the caller's caller.  Expand the macro only in a
+ * function that is not inlined, so that each index is a real frame.
+ */
+#define FT_DEBUG_CALLER_PC1()						\
+	({								\
+		void *_frames[3];					\
+		backtrace(_frames, 3) == 3 ? _frames[2] : NULL;		\
+	})
+
+/*
+ * The first backtrace() call loads libgcc_s, under the loader lock.  Make
+ * that call here, before any thread of the test runs.
+ */
+static __attribute__((constructor))
+void ft_debug_caller_pc1_init(void)
+{
+	void *frame;
+
+	(void) backtrace(&frame, 1);
+}
+#endif
+
 #ifdef FT_DEBUG_STRUCT_ANCHOR
 #ifndef FT_DEBUG_TXN_KIND
 #error "-DFT_DEBUG_STRUCT_ANCHOR needs -DFT_DEBUG_TXN_KIND (txn site + always-MW class)"
@@ -8180,18 +8214,9 @@ void ft_flip_txn_destroy(struct ft_flip_txn *t)
 
 /*
  * ONE FRAME ABOVE the recorder's caller, so a row names the primitive and not
- * the shared helper the record was inlined into.  ☠ Build the probe with
- * -fno-omit-frame-pointer.  Without it this reads a caller-saved register as a
- * frame, and the pc1 column is noise.  The pc0 column stays exact.
+ * the shared helper the record was inlined into.
  */
-#define FT_SA_CALLER_PC()						\
-	({								\
-		_Pragma("GCC diagnostic push")				\
-		_Pragma("GCC diagnostic ignored \"-Wframe-address\"")	\
-		void *_pc = __builtin_return_address(1);		\
-		_Pragma("GCC diagnostic pop")				\
-		_pc;							\
-	})
+#define FT_SA_CALLER_PC()	FT_DEBUG_CALLER_PC1()
 
 #define FT_SA_PATH_MAX	(FT_MAX_DEPTH + 2)
 
@@ -22373,7 +22398,8 @@ static struct ft_slot3_site {
 static unsigned int ft_slot3_n;
 static pthread_mutex_t ft_slot3_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void ft_slot3_count(const char *fn, int line, int child, int oldp,
+static __attribute__((noinline))
+void ft_slot3_count(const char *fn, int line, int child, int oldp,
 		int newp, const struct ft_flip_txn *txn)
 {
 	unsigned int i;
@@ -22404,12 +22430,8 @@ static void ft_slot3_count(const char *fn, int line, int child, int oldp,
 		 */
 		if (uatomic_add_return(&nr, 1) <= 8) {
 			void *ra0 = __builtin_return_address(0);
-			void *ra1;
+			void *ra1 = FT_DEBUG_CALLER_PC1();
 
-			_Pragma("GCC diagnostic push")
-			_Pragma("GCC diagnostic ignored \"-Wframe-address\"")
-			ra1 = __builtin_return_address(1);
-			_Pragma("GCC diagnostic pop")
 			fprintf(stderr, "FT_SLOT3 NEITHER at %s:%d txn=%s:%d ra0=%p ra1=%p nr_locks=%u nr_covered=%u\n",
 				fn, line,
 				FT_TK_TXN_SITE(txn) ?
