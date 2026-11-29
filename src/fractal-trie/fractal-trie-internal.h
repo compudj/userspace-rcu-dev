@@ -384,7 +384,14 @@ int ft_op_in_lane(void)
  * fuse exists to remove: the one-child internal node, or the adjacent
  * compressed nodes.
  *
- * -DFT_DEBUG_OVERLONG_BULK_CAP restores the old cap (red control).
+ * -DFT_DEBUG_OVERLONG_BULK_CAP sets the cap back to FT_SKIP_LEN_MAX
+ * (red control).  On x86-64 that is 127, below the longest run of
+ * FT_MAX_KEY_LEN - 1 bytes.  A fuse over a run longer than 127 bytes
+ * then declines and leaves one of these two shapes.  This breaks the
+ * third bound checked after struct cds_ft_compressed_node, so its
+ * static assert is skipped there.  Where FT_SKIP_LEN_MAX is 255, the
+ * red control changes nothing.  Without skip-compression FT_SKIP_LEN_MAX
+ * is 0, so every fuse declines.
  */
 #ifndef FT_DEBUG_OVERLONG_BULK_CAP
 # define FT_CN_LEN_MAX		UINT8_MAX
@@ -2305,6 +2312,34 @@ struct cds_ft_compressed_node {
 	uint8_t len;				/* Number of key bytes in path (1-255). */
 	uint8_t key_bytes[];			/* Compressed key path (flexible array). */
 };
+
+/*
+ * Static bounds of a compressed run.
+ *
+ * The root is never compressed, and it spells byte 0 of every key.  So a
+ * run below it spells at most FT_MAX_KEY_LEN - 1 bytes, whatever keys the
+ * trie holds.  A fuse merges nodes along one path, so its result is at
+ * most that long too.
+ *
+ * The static asserts below check three bounds:
+ * - cds_ft_compressed_node.len must hold the longest run.
+ * - FT_CN_LEN_MAX must fit in that field.
+ * - FT_CN_LEN_MAX must be at least the longest run.  Otherwise a fuse can
+ *   decline for length, and it leaves two adjacent compressed nodes or
+ *   a one-child internal node.  The red control
+ *   -DFT_DEBUG_OVERLONG_BULK_CAP breaks this bound on purpose, so this
+ *   assert is skipped there.
+ */
+#define FT_CN_LEN_FIELD_MAX						\
+	((1ULL << (8 * sizeof(((struct cds_ft_compressed_node *) 0)->len))) - 1)
+_Static_assert(FT_MAX_KEY_LEN - 1 <= FT_CN_LEN_FIELD_MAX,
+	"cds_ft_compressed_node.len cannot hold the longest run");
+_Static_assert(FT_CN_LEN_MAX <= FT_CN_LEN_FIELD_MAX,
+	"FT_CN_LEN_MAX does not fit in cds_ft_compressed_node.len");
+#ifndef FT_DEBUG_OVERLONG_BULK_CAP
+_Static_assert(FT_CN_LEN_MAX >= FT_MAX_KEY_LEN - 1,
+	"FT_CN_LEN_MAX is below the longest run: a fuse could decline");
+#endif
 
 struct cds_ft_bitmap {
 	/*
