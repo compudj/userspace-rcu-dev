@@ -2043,6 +2043,10 @@ struct cds_ft_metadata {
 	 */
 	const struct cds_ft_metadata *dbg_owner_anchor;
 #endif
+#ifdef FT_DEBUG_LANE_HOLDS
+	/* Bumped by ft_lh_note_take: see THE LANE-HOLDS DETECTOR. */
+	unsigned long dbg_lock_gen;
+#endif
 };
 
 /*

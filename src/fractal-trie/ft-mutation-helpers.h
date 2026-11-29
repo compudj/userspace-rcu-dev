@@ -1975,6 +1975,107 @@ static __attribute__((constructor)) void ft_dt_selftest_engine(void)
 #endif
 
 
+#ifdef FT_DEBUG_LANE_HOLDS
+/*
+ * THE LANE-HOLDS DETECTOR.  A thread may queue on the FIFO lane only when it
+ * holds no lock (ft_lock_ctx_holds_nothing).  That guard asks the op's lock
+ * context, so it misses a hold which the context does not name.  This
+ * detector asks the lock words instead.
+ *
+ * ft_meta_lock_acquire and ft_dlm_lock_now bump the word's @dbg_lock_gen.
+ * They record the word and the new gen in a per-thread ring.  A born lock
+ * (ft_flip_txn_lock_born) is not recorded: its node is unpublished, so no
+ * peer can wait on it.
+ *
+ * ft_op_begin empties the ring, before the attempt takes anything.  So the
+ * ring names only words this attempt took, inside its read-side section,
+ * and a check can read them safely.  ft_acq_lane_backoff checks the ring
+ * before it queues.  A recorded word is still held by this thread when
+ * FT_STATE_LOCK is set and the gen is unchanged.  A release clears the
+ * bit.  A peer's take sets it again, but a few instructions before it bumps
+ * the gen.  So the check re-reads for about 10 ms, and reports only a word
+ * that stays locked with the same gen.  The ring keeps the attempt's last
+ * 256 takes.  An older take is not checked.
+ *
+ * The op's own lane entry (ft_op_lane_enter) is not checked: it runs in
+ * ft_op_begin, before the attempt takes anything.
+ *
+ * -DFT_RED_LANE_HOLDS removes the guard in ft_acq_lane_backoff.  The
+ * detector must then abort.
+ */
+#define FT_LH_RING	256
+struct ft_lh_entry {
+	struct cds_ft_metadata *meta;
+	unsigned long gen;
+};
+static __thread struct ft_lh_entry ft_lh_ring[FT_LH_RING];
+static __thread unsigned long ft_lh_next;
+__attribute__((weak)) unsigned long ft_lh_checks, ft_lh_suspects,
+	ft_lh_reported;
+
+static inline
+void ft_lh_note_take(struct cds_ft_metadata *meta)
+{
+	struct ft_lh_entry *e = &ft_lh_ring[ft_lh_next++ % FT_LH_RING];
+
+	e->meta = meta;
+	e->gen = uatomic_add_return(&meta->dbg_lock_gen, 1);
+}
+
+static inline
+bool ft_lh_still_held(const struct ft_lh_entry *e)
+{
+	return (uatomic_load(&e->meta->state) & FT_STATE_LOCK) &&
+		uatomic_load(&e->meta->dbg_lock_gen) == e->gen;
+}
+
+static void ft_lh_check(const char *door)
+{
+	unsigned long i, n = ft_lh_next < FT_LH_RING ? ft_lh_next : FT_LH_RING;
+
+	uatomic_inc(&ft_lh_checks);
+	for (i = 0; i < n; i++) {
+		const struct ft_lh_entry *e = &ft_lh_ring[i];
+		int tries;
+
+		if (!e->meta || !ft_lh_still_held(e))
+			continue;
+		uatomic_inc(&ft_lh_suspects);
+		for (tries = 0; tries < 100 && ft_lh_still_held(e); tries++) {
+			struct timespec ts = { 0, 100000 };	/* 100 us */
+
+			nanosleep(&ts, NULL);
+		}
+		if (tries < 100)
+			continue;	/* a peer's fresh take: its gen moved */
+		fprintf(stderr, "FT LANE HOLDS: queueing on the lane (%s) "
+			"while holding word %p (state %lx, gen %lu)\n", door,
+			(void *) e->meta,
+			(unsigned long) uatomic_load(&e->meta->state), e->gen);
+		fflush(stderr);
+		abort();
+	}
+}
+
+static void ft_lh_report(void) __attribute__((destructor));
+static void ft_lh_report(void)
+{
+	if (!ft_lh_checks ||
+			__atomic_fetch_add(&ft_lh_reported, 1,
+				__ATOMIC_RELAXED))
+		return;
+	fprintf(stderr, "FT LANE HOLDS: %lu lane entries checked, %lu brief "
+		"suspects, 0 held\n", ft_lh_checks, ft_lh_suspects);
+}
+# define FT_LH_TAKE(meta)	ft_lh_note_take(meta)
+# define FT_LH_CHECK(door)	ft_lh_check(door)
+# define FT_LH_RESET()		do { ft_lh_next = 0; } while (0)
+#else
+# define FT_LH_TAKE(meta)	do { } while (0)
+# define FT_LH_CHECK(door)	do { } while (0)
+# define FT_LH_RESET()		do { } while (0)
+#endif
+
 #if !defined(FT_DEBUG_LOCK_LEAK) && defined(FT_ENABLE_TRACING)
 /*
  * Trace-only incarnation marks: the ring is absent, so these emit the same
@@ -3416,6 +3517,7 @@ void ft_op_begin(struct ft_op *op)
 {
 	FT_OP_LANE_STAT(begin);
 	ft_acq_refused_word = NULL;
+	FT_LH_RESET();
 #ifdef FT_DEBUG_LANE
 	if (op->retry > ft_op_lane_maxretry)
 		ft_op_lane_maxretry = op->retry;	/* racy max, diagnosis only */
@@ -6669,6 +6771,7 @@ int ft_meta_lock_acquire(struct cds_ft_metadata *meta,
 	ft_born_forget(meta);
 #endif
 	FT_DT_TAKE(meta);
+	FT_LH_TAKE(meta);
 	FT_LL_LOG(FT_LL_TAKE, meta, NULL, s, 0);
 	/* Hold longer, so a peer's already-sampled record settles inside it. */
 	ft_delay_seam(FT_DELAY_SITE_HELD);
@@ -11452,6 +11555,7 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
 	ft_born_forget(meta);
 #endif
 	FT_DT_TAKE(meta);
+	FT_LH_TAKE(meta);
 	FT_LL_LOG(FT_LL_TAKE, meta, NULL, s, 0);
 	ft_delay_seam(FT_DELAY_SITE_HELD);
 
@@ -11778,9 +11882,13 @@ void ft_acq_lane_backoff(const struct cds_ft *ft,
 	 */
 	if (ft_op_in_lane())
 		{ FT_LANE(in_fallback); return; }
+	/* RED CONTROL for FT_DEBUG_LANE_HOLDS, never shipping. */
+#ifndef FT_RED_LANE_HOLDS
 	if (!ft_lock_ctx_holds_nothing(ctx))
 		{ FT_LANE(holds_something); return; }		/* see ft_lock_ctx_holds_nothing: lane cycle */
+#endif
 	FT_LANE(engaged);
+	FT_LH_CHECK("ft_acq_lane_backoff");
 	flavor = ft->group->flavor;
 	(void) flavor;
 #ifdef FT_DEBUG_LANE_GP
