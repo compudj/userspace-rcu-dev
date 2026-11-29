@@ -9912,7 +9912,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 */
 				if (ret == 0 && ft_group_skip_compressed(ft->group) &&
 				    !holder_meta->external_nodes &&
-				    ft_meta_nr_child(holder_meta) == 1 &&
+				    ft_meta_nr_child_load(holder_meta) == 1 &&
 				    ft_meta_has_parent_node(holder_meta)) {
 					ft_canonicalize_chain_compress(
 						ft, holder_flag, &lctx,
@@ -11248,7 +11248,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					 * 1-child internal stays.
 					 */
 					if (ft_group_skip_compressed(ft->group) &&
-					    ft_meta_nr_child(holder_meta) == 1 &&
+					    ft_meta_nr_child_load(
+							holder_meta) == 1 &&
 					    ft_meta_has_parent_node(
 							holder_meta)) {
 						ft_canonicalize_chain_compress(
