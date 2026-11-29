@@ -3,11 +3,20 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 /*
- * Fractal Trie tests on the urcu-memb flavor.
+ * Fractal Trie tests on flavors with real read-side sections.
  *
  * The other FT suites use QSBR.  There a read-side section is a no-op, so
- * they cannot see how long the library holds one.  These tests use real
- * read-side sections.
+ * they cannot see how long the library holds one.  This file builds twice:
+ *
+ * - test_urcu_ft_mb (RCU_MB) runs the grace-period progress tests.  They
+ *   count the grace periods that complete while one op runs.  A memb grace
+ *   period makes at least two expedited membarrier() calls.  The kernel
+ *   serializes these across all processes on one mutex
+ *   (membarrier_ipi_mutex).  With other memb processes busy, a memb grace
+ *   period took 0.4 ms instead of 0.05 ms in testing.  The count then
+ *   measured the machine, not the op.  The mb flavor has the same read-side
+ *   semantics, with no membarrier().
+ * - test_urcu_ft_memb runs the other tests on memb readers.
  */
 
 #ifndef _GNU_SOURCE
@@ -30,7 +39,11 @@
 
 #include "tap.h"
 
-#define NR_TESTS	14
+#ifdef RCU_MB
+#define NR_TESTS	8
+#else
+#define NR_TESTS	6
+#endif
 
 #define KEY_LEN		8
 /*
@@ -48,6 +61,18 @@
  * its end.  Require more than that.
  */
 #define MIN_GP_INSIDE	8
+
+/*
+ * An op that holds one section throughout lets only a few grace periods
+ * complete inside it (see MIN_GP_INSIDE and MIN_GP_INSIDE_REKEY).  A
+ * correct op lets many more through.  But one attempt can still fall
+ * short.  In testing, one graft run in 32 saw 15 grace periods of the 24
+ * required.  Its next attempt saw 65.  So a test that falls below its
+ * threshold (GP_BELOW) runs again, up to GP_ATTEMPTS times in all.  Any
+ * other failure is final.
+ */
+#define GP_BELOW	-2
+#define GP_ATTEMPTS	3
 
 struct test_node {
 	struct cds_ft_node node;
@@ -194,9 +219,42 @@ static int verify_all_keys(struct cds_ft *ft)
 static int op_phase;
 static unsigned long gp_inside, gp_total;
 
+/*
+ * Negative control: FT_GP_RED_HOLD_MS=N starts a reader that holds one
+ * read-side section from the start of the op, until the op ends or N ms
+ * pass.  This is what an op that holds its own section would do.  The
+ * compaction tests and the COARSE graft must then fail.  The rekey and the
+ * FINE graft first wait for a grace period of their own.  The held section
+ * only delays them there, so they still pass (in testing): this control
+ * does not test them.
+ */
+static unsigned long red_hold_ms;
+
+static void *red_holder(void *arg)
+{
+	uint64_t t0;
+
+	(void) arg;
+	rcu_register_thread();
+	while (uatomic_read(&op_phase) != 1 && uatomic_read(&op_phase) != 2)
+		caa_cpu_relax();
+	rcu_read_lock();
+	t0 = now_ns();
+	while (now_ns() - t0 < red_hold_ms * 1000000ULL &&
+			uatomic_read(&op_phase) == 1)
+		caa_cpu_relax();
+	rcu_read_unlock();
+	rcu_unregister_thread();
+	return NULL;
+}
+
 static void *gp_thread(void *arg)
 {
+	pthread_t red;
+
 	(void) arg;
+	if (red_hold_ms && pthread_create(&red, NULL, red_holder, NULL))
+		abort();
 	while (uatomic_read(&op_phase) != 2) {
 		int before = uatomic_read(&op_phase);
 		int after;
@@ -207,6 +265,8 @@ static void *gp_thread(void *arg)
 		if (before == 1 && after == 1)
 			gp_inside++;
 	}
+	if (red_hold_ms && pthread_join(red, NULL))
+		abort();
 	return NULL;
 }
 
@@ -254,7 +314,8 @@ static int test_compact_gp_progress(enum cds_ft_writer_strategy strategy,
 	if (gp_inside < MIN_GP_INSIDE) {
 		fprintf(stderr, "%s: only %lu grace periods completed inside the pass\n",
 			name, gp_inside);
-		ret = -1;
+		if (!ret)
+			ret = GP_BELOW;
 	}
 	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
 		ret = -1;
@@ -304,7 +365,8 @@ static void *reader_thread(void *arg)
  * passes here, so a node freed while a reader still holds it would show
  * as a miss or a crash.
  */
-static int test_compact_memb_readers(enum cds_ft_writer_strategy strategy,
+static __attribute__((unused))
+int test_compact_memb_readers(enum cds_ft_writer_strategy strategy,
 		const char *name)
 {
 	struct cds_ft_group *group;
@@ -593,7 +655,8 @@ static int test_rekey_walk_gp_progress(enum cds_ft_writer_strategy strategy,
 	if (gp_inside < MIN_GP_INSIDE_REKEY) {
 		fprintf(stderr, "%s: only %lu grace periods completed inside the rekey\n",
 			name, gp_inside);
-		ret = -1;
+		if (!ret)
+			ret = GP_BELOW;
 	}
 	if (walk == REKEY_WALK_REPAIR &&
 			cds_ft_max_used_key_len(ft) == LONG_KEY_LEN) {
@@ -670,7 +733,8 @@ static int test_graft_walk_gp_progress(enum cds_ft_writer_strategy strategy,
 	if (gp_inside < MIN_GP_INSIDE_REKEY) {
 		fprintf(stderr, "%s: only %lu grace periods completed inside the graft\n",
 			name, gp_inside);
-		ret = -1;
+		if (!ret)
+			ret = GP_BELOW;
 	}
 	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK)
 		ret = -1;
@@ -740,7 +804,8 @@ static void *hang_watchdog(void *arg)
 	_exit(2);	/* no core file */
 }
 
-static int test_graft_swap_delegate_vs_rekey(enum cds_ft_writer_strategy strategy,
+static __attribute__((unused))
+int test_graft_swap_delegate_vs_rekey(enum cds_ft_writer_strategy strategy,
 		const char *name)
 {
 	struct cds_ft_group *group;
@@ -837,7 +902,8 @@ static void *hint_inserter(void *arg)
 	return NULL;
 }
 
-static int test_max_used_key_len_concurrent(void)
+static __attribute__((unused))
+int test_max_used_key_len_concurrent(void)
 {
 	pthread_t th[NR_HINT_THREADS];
 	unsigned int i, round, low = 0;
@@ -892,7 +958,8 @@ static uint32_t node_index(struct cds_ft_node *n)
 	return caa_container_of(n, struct test_node, node)->key;
 }
 
-static int test_iter_cell_cache_across_compact(void)
+static __attribute__((unused))
+int test_iter_cell_cache_across_compact(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_ft(CDS_FT_WRITER_LOCK_FINE, &group);
@@ -965,43 +1032,80 @@ static int test_iter_cell_cache_across_compact(void)
 	return ret;
 }
 
+static __attribute__((unused))
+int compact_gp_progress(enum cds_ft_writer_strategy strategy,
+		const char *name)
+{
+	int i, ret = GP_BELOW;
+
+	for (i = 0; i < GP_ATTEMPTS && ret == GP_BELOW; i++)
+		ret = test_compact_gp_progress(strategy, name);
+	return ret;
+}
+
+static __attribute__((unused))
+int rekey_walk_gp_progress(enum cds_ft_writer_strategy strategy,
+		enum rekey_walk walk, const char *name)
+{
+	int i, ret = GP_BELOW;
+
+	for (i = 0; i < GP_ATTEMPTS && ret == GP_BELOW; i++)
+		ret = test_rekey_walk_gp_progress(strategy, walk, name);
+	return ret;
+}
+
+static __attribute__((unused))
+int graft_walk_gp_progress(enum cds_ft_writer_strategy strategy,
+		const char *name)
+{
+	int i, ret = GP_BELOW;
+
+	for (i = 0; i < GP_ATTEMPTS && ret == GP_BELOW; i++)
+		ret = test_graft_walk_gp_progress(strategy, name);
+	return ret;
+}
+
 int main(void)
 {
 	if (create_all_cpu_call_rcu_data(0))
 		diag("Per-CPU call_rcu() workers unavailable, using default.");
 	rcu_register_thread();
 	plan_tests(NR_TESTS);
+	if (getenv("FT_GP_RED_HOLD_MS"))
+		red_hold_ms = strtoul(getenv("FT_GP_RED_HOLD_MS"), NULL, 0);
 
-	ok(test_compact_gp_progress(CDS_FT_WRITER_LOCK_FINE,
+#ifdef RCU_MB
+	ok(compact_gp_progress(CDS_FT_WRITER_LOCK_FINE,
 			"gp_progress_fine") == 0,
 		"compact: grace periods complete during a pass (FINE)");
-	ok(test_compact_gp_progress(CDS_FT_WRITER_LOCK_COARSE,
+	ok(compact_gp_progress(CDS_FT_WRITER_LOCK_COARSE,
 			"gp_progress_coarse") == 0,
 		"compact: grace periods complete during a pass (COARSE)");
+	ok(rekey_walk_gp_progress(CDS_FT_WRITER_LOCK_FINE,
+			REKEY_WALK_REPAIR, "rekey_repair_fine") == 0,
+		"rekey: grace periods complete during the hint repair walk (FINE)");
+	ok(rekey_walk_gp_progress(CDS_FT_WRITER_LOCK_COARSE,
+			REKEY_WALK_REPAIR, "rekey_repair_coarse") == 0,
+		"rekey: grace periods complete during the hint repair walk (COARSE)");
+	ok(rekey_walk_gp_progress(CDS_FT_WRITER_LOCK_FINE,
+			REKEY_WALK_MOVED_KEYS, "rekey_moved_fine") == 0,
+		"rekey: grace periods complete during the moved-keys walk (FINE)");
+	ok(rekey_walk_gp_progress(CDS_FT_WRITER_LOCK_COARSE,
+			REKEY_WALK_MOVED_KEYS, "rekey_moved_coarse") == 0,
+		"rekey: grace periods complete during the moved-keys walk (COARSE)");
+	ok(graft_walk_gp_progress(CDS_FT_WRITER_LOCK_FINE,
+			"graft_repair_fine") == 0,
+		"graft: grace periods complete during the hint repair walk (FINE)");
+	ok(graft_walk_gp_progress(CDS_FT_WRITER_LOCK_COARSE,
+			"graft_repair_coarse") == 0,
+		"graft: grace periods complete during the hint repair walk (COARSE)");
+#else
 	ok(test_compact_memb_readers(CDS_FT_WRITER_LOCK_FINE,
 			"readers_fine") == 0,
 		"compact: memb readers find every key (FINE)");
 	ok(test_compact_memb_readers(CDS_FT_WRITER_LOCK_COARSE,
 			"readers_coarse") == 0,
 		"compact: memb readers find every key (COARSE)");
-	ok(test_rekey_walk_gp_progress(CDS_FT_WRITER_LOCK_FINE,
-			REKEY_WALK_REPAIR, "rekey_repair_fine") == 0,
-		"rekey: grace periods complete during the hint repair walk (FINE)");
-	ok(test_rekey_walk_gp_progress(CDS_FT_WRITER_LOCK_COARSE,
-			REKEY_WALK_REPAIR, "rekey_repair_coarse") == 0,
-		"rekey: grace periods complete during the hint repair walk (COARSE)");
-	ok(test_rekey_walk_gp_progress(CDS_FT_WRITER_LOCK_FINE,
-			REKEY_WALK_MOVED_KEYS, "rekey_moved_fine") == 0,
-		"rekey: grace periods complete during the moved-keys walk (FINE)");
-	ok(test_rekey_walk_gp_progress(CDS_FT_WRITER_LOCK_COARSE,
-			REKEY_WALK_MOVED_KEYS, "rekey_moved_coarse") == 0,
-		"rekey: grace periods complete during the moved-keys walk (COARSE)");
-	ok(test_graft_walk_gp_progress(CDS_FT_WRITER_LOCK_FINE,
-			"graft_repair_fine") == 0,
-		"graft: grace periods complete during the hint repair walk (FINE)");
-	ok(test_graft_walk_gp_progress(CDS_FT_WRITER_LOCK_COARSE,
-			"graft_repair_coarse") == 0,
-		"graft: grace periods complete during the hint repair walk (COARSE)");
 	ok(test_graft_swap_delegate_vs_rekey(CDS_FT_WRITER_LOCK_FINE,
 			"swap_vs_rekey_fine") == 0,
 		"graft_swap: a delegate beside a rekey completes (FINE)");
@@ -1012,6 +1116,7 @@ int main(void)
 		"insert: concurrent inserts keep max_used_key_len at the longest key");
 	ok(test_iter_cell_cache_across_compact() == 0,
 		"iter: a point lookup after compaction does not walk from a stale cell");
+#endif
 
 	rcu_unregister_thread();
 	return exit_status();
