@@ -1,0 +1,106 @@
+C TXN-recycle
+
+(*
+ * Result: Never
+ *
+ * A descriptor that is not stolen is freed one grace period of the
+ * caller's flavor after its settle.  The pool of the retiring CPU gathers
+ * retired descriptors in a batch, and hands the batch to the flavor's
+ * call_rcu() once.  The callback, urcu_txn_sw_batch_done(), may run on
+ * another CPU.  It only marks the batch done, with an xchg() of its state.
+ * The next retire on the pool finds this mark with an acquire load
+ * (urcu_txn_sw_pool_reap()).  It then frees the descriptors to the slab,
+ * and a new transaction may reuse them.  A reader resolves the proxy
+ * within a read section of the cache, as in TXN-steal.  It never reads the
+ * record reused.
+ *
+ * The record's proxy is installed in slot a when the writer starts, and
+ * the selector holds 0.  call_rcu() is not in the model.  P0 is the
+ * writer, then the callback: it flips and settles, waits for the grace
+ * period itself, then marks the batch done.  P2 is a later retire on the
+ * owning pool.  If it finds the batch done, it stores junk into the
+ * record, as urcu_slab_free() and a new transaction may.  These are plain
+ * stores, as in the code.
+ *
+ * The result relies on the grace period: see TXN-recycle+nosync.  It also
+ * relies on how the batch is marked: see TXN-recycle+once-mark.  The
+ * kernel's test marks it with a store-release.  The xchg() here is fully
+ * ordered, which is stronger.
+ *
+ * Port of the kernel's RCU-txn+recycle.litmus, in
+ * Documentation/litmus-tests/rcu, from the patch "Documentation/litmus-tests:
+ * Add RCU pseudo-transaction tests".  SRCU stands for the read side of the
+ * descriptor cache (<urcu/rcu-txn-cache.h>): srcu_read_lock() and
+ * srcu_read_unlock() for urcu_txn_cache_read_begin() and _read_end(), and
+ * synchronize_srcu() for urcu_txn_cache_synchronize().  The model's SRCU
+ * waits for the same readers.  The TXN-cache-* tests check that the
+ * cache's counters and fences give it that guarantee.
+ *)
+
+{
+int junk = 9;
+int sel = 0;
+int o = 1;
+int n = 1;
+int *rg = &sel;
+int *ro = &o;
+int *rn = &n;
+int *a = &rg;
+int done = 0;
+}
+
+P0(int **a, int *sel, int *n, int *done)
+{
+	int rx;
+
+	smp_store_release(sel, 1);	// urcu_txn_sw_group_commit()
+	rcu_assign_pointer(*a, n);	// settle; the batch goes to call_rcu()
+	synchronize_rcu();		// the flavor's grace period
+	rx = xchg(done, 1);	// urcu_txn_sw_batch_done(): xchg()
+}
+
+P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
+{
+	int *v;
+	int *r0;
+	int *r1;
+	int r2;
+	int *t;
+	int idx;
+
+	rcu_read_lock();
+	v = rcu_dereference(*a);
+	if (v == rg) {
+		idx = srcu_read_lock(s);	// urcu_txn_cache_read_begin()
+		r0 = smp_load_acquire(a);	// urcu_txn_sw_resolve_slow(): load the slot again
+		if (r0 == rg) {
+			r1 = READ_ONCE(*r0);
+			r2 = smp_load_acquire(r1);
+			if (r2) {
+				t = *rn;
+			} else {
+				t = *ro;
+			}
+		} else {
+			t = r0;
+		}
+		srcu_read_unlock(s, idx);	// urcu_txn_cache_read_end()
+	} else {
+		t = v;
+	}
+	rcu_read_unlock();
+}
+
+P2(int **rg, int **ro, int **rn, int *junk, int *done)
+{
+	int r0;
+
+	r0 = smp_load_acquire(done);	// urcu_txn_sw_pool_reap(): acquire
+	if (r0) {			// URCU_TXN_SW_BATCH_DONE
+		*rg = junk;		// urcu_slab_free(), reused
+		*ro = junk;
+		*rn = junk;
+	}
+}
+
+exists (1:r0=rg /\ (1:r1=junk \/ 1:t=junk))

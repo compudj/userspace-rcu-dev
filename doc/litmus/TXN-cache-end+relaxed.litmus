@@ -1,0 +1,30 @@
+C TXN-cache-end+relaxed
+
+(*
+ * Result: Never
+ *
+ * The end count loaded relaxed, as before commit "urcu-txn-cache: load
+ * the end counts with acquire in the grace period".  The fence (E) still
+ * orders the read before the free: in C11, a relaxed load that reads a
+ * release, followed by a fence, synchronizes with it.  So the code was
+ * race-free.  ThreadSanitizer does not model fences, and reported this
+ * pattern as a race.
+ *
+ * Variant of TXN-cache-end: the scan's load is relaxed.  The rest is the
+ * same.
+ *)
+
+{ blk=0; end=0; }
+P0(int *blk, atomic_int *end) {
+  int r0 = *blk;                                          // urcu_txn_sw_proxy_get()
+  int r1 = atomic_fetch_add_explicit(end, 1, memory_order_seq_cst); // "end" increment
+  atomic_thread_fence(memory_order_seq_cst);              // (B), (F)
+}
+P1(int *blk, atomic_int *end) {
+  int r2 = atomic_load_explicit(end, memory_order_relaxed); // scan: end count
+  if (r2 == 1) {
+    atomic_thread_fence(memory_order_seq_cst);            // (E)
+    *blk = 1;                                             // urcu_slab_free()
+  }
+}
+exists (0:r0=1)

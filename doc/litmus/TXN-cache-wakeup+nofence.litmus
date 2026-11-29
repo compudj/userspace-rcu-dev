@@ -1,0 +1,24 @@
+C TXN-cache-wakeup+nofence
+
+(*
+ * Result: Sometimes
+ *
+ * The "end" increment without its fence (F), as before commit
+ * "urcu-txn-domain: fence the read-side counter increments".  The load of
+ * the futex word can pass the increment: a lost wakeup.
+ *
+ * Error injection into TXN-cache-wakeup: (F) is dropped.  The rest is the
+ * same.
+ *)
+
+{ futex=0; end=0; }
+P0(atomic_int *futex, atomic_int *end) {
+  atomic_store_explicit(futex, -1, memory_order_relaxed); // prepare to wait
+  atomic_thread_fence(memory_order_seq_cst);              // (H)
+  int r0 = atomic_load_explicit(end, memory_order_relaxed); // scan: end count
+}
+P1(atomic_int *futex, atomic_int *end) {
+  int r1 = atomic_fetch_add_explicit(end, 1, memory_order_seq_cst); // "end" increment
+  int r2 = atomic_load_explicit(futex, memory_order_relaxed); // wake-up: futex word
+}
+exists (0:r0=0 /\ 1:r2=0)

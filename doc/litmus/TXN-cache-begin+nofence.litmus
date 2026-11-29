@@ -1,0 +1,33 @@
+C TXN-cache-begin+nofence
+
+(*
+ * Result: Sometimes
+ *
+ * The "begin" increment without its fence (A), as before commit
+ * "urcu-txn-domain: fence the read-side counter increments".  A C11 seq_cst
+ * read-modify-write does not order the later acquire load of the slot.
+ * The scan can miss the increment while P1's reload still finds the proxy.
+ * P1 then reads the freed block.
+ *
+ * Error injection into TXN-cache-begin: (A) is dropped.  The rest is the
+ * same.
+ *)
+
+{ slot=1; blk=0; cnt=0; }
+P0(atomic_int *slot, atomic_int *cnt, atomic_int *blk) {
+  atomic_store_explicit(slot, 2, memory_order_release);   // settle
+  atomic_thread_fence(memory_order_seq_cst);              // (D)
+  int r0 = atomic_load_explicit(cnt, memory_order_relaxed); // scan: begin count
+  if (r0 == 0) {
+    atomic_thread_fence(memory_order_seq_cst);            // (E)
+    atomic_store_explicit(blk, 1, memory_order_relaxed);  // free and reuse
+  }
+}
+P1(atomic_int *slot, atomic_int *cnt, atomic_int *blk) {
+  int r1 = atomic_fetch_add_explicit(cnt, 1, memory_order_seq_cst); // "begin" increment
+  int r2 = atomic_load_explicit(slot, memory_order_acquire); // load the slot again
+  int r3 = -1;
+  if (r2 == 1)
+    r3 = atomic_load_explicit(blk, memory_order_relaxed); // urcu_txn_sw_proxy_get()
+}
+exists (1:r2=1 /\ 1:r3=1)

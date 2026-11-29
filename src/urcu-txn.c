@@ -128,6 +128,10 @@ void *urcu_txn_sw_resolve_slow(void **slot, uintptr_t tag)
  * A batch holds blocks retired with one call_rcu() function only: a grace
  * period of one flavor does not cover the readers of another.
  *
+ * doc/litmus/TXN-recycle.litmus checks the steady state, and
+ * TXN-steal.litmus the burst.  TXN-reuse+monotonic.litmus checks that a
+ * reused block is reset before its install.
+ *
  * Bounds.  Each pool holds, besides the pending bytes the limit caps:
  *   - an open batch of at most URCU_TXN_SW_BATCH - 1 blocks, until a retire
  *     fills it, a steal runs, or the last reference drains the cache

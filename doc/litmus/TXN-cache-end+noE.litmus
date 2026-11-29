@@ -1,0 +1,24 @@
+C TXN-cache-end+noE
+
+(*
+ * Result: Never
+ *
+ * No fence (E) after the scan.  The acquire load of the end count alone
+ * orders the reader's read before the free.
+ *
+ * Variant of TXN-cache-end: (E) is dropped.  The rest is the same.
+ *)
+
+{ blk=0; end=0; }
+P0(int *blk, atomic_int *end) {
+  int r0 = *blk;                                          // urcu_txn_sw_proxy_get()
+  int r1 = atomic_fetch_add_explicit(end, 1, memory_order_seq_cst); // "end" increment
+  atomic_thread_fence(memory_order_seq_cst);              // (B), (F)
+}
+P1(int *blk, atomic_int *end) {
+  int r2 = atomic_load_explicit(end, memory_order_acquire); // scan: end count
+  if (r2 == 1) {
+    *blk = 1;                                             // urcu_slab_free()
+  }
+}
+exists (0:r0=1)

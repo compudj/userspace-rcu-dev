@@ -1,0 +1,45 @@
+C TXN-cache-end
+
+(*
+ * Result: Never
+ *
+ * The end side of a grace period of the descriptor cache, as the code is.
+ * P0 is a reader: within its read section it reads the block, then leaves
+ * the section with the "end" increment of urcu_txn_cache_read_end().  P1
+ * is a grace period which sees that increment, then frees the block.  The
+ * bad outcome: the read sees the free, or herd7 flags a data race between
+ * the two (Flag *undef*).  blk is a plain int, as the block is to the
+ * reader and to the slab.
+ *
+ * The increment is a seq_cst read-modify-write, so it releases the
+ * section.  check_active_readers() loads the end count with acquire, and
+ * the grace period then issues the fence (E) before it returns.  Either
+ * one orders the read before the free.  TXN-cache-end+noE keeps only the
+ * acquire, and TXN-cache-end+relaxed keeps only (E).
+ * TXN-cache-end+relaxed+noE drops both, and herd7 then flags the race.
+ *
+ * C11 model (herd7 -model rc11.cat).  The uatomic API maps onto the
+ * compiler's __atomic builtins (include/urcu/uatomic/builtins-generic.h):
+ * a uatomic_add_return(..., CMM_SEQ_CST_FENCE) is a seq_cst fetch-add
+ * followed by a seq_cst fence, and cmm_smp_mb() is a seq_cst fence.  The
+ * kernel model would hide the question: its atomic_add_return() is fully
+ * ordered, which a C11 seq_cst read-modify-write is not.
+ *
+ * Left out: the begin-count half of the scan, the two periods, and the
+ * wait loop, modelled as one sample that sees the reader's increment.
+ *)
+
+{ blk=0; end=0; }
+P0(int *blk, atomic_int *end) {
+  int r0 = *blk;                                          // urcu_txn_sw_proxy_get()
+  int r1 = atomic_fetch_add_explicit(end, 1, memory_order_seq_cst); // "end" increment
+  atomic_thread_fence(memory_order_seq_cst);              // (B), (F)
+}
+P1(int *blk, atomic_int *end) {
+  int r2 = atomic_load_explicit(end, memory_order_acquire); // scan: end count
+  if (r2 == 1) {
+    atomic_thread_fence(memory_order_seq_cst);            // (E)
+    *blk = 1;                                             // urcu_slab_free()
+  }
+}
+exists (0:r0=1)

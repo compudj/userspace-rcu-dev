@@ -1,7 +1,9 @@
-# Litmus tests for the Fractal Trie
+# Litmus tests for the Fractal Trie and the transaction engine
 
-These tests run under the Linux kernel memory model (LKMM), with herd7.
-They model userspace-rcu code through the primitives the two share:
+Most of these tests run under the Linux kernel memory model (LKMM),
+with herd7. The TXN-cache tests use the C11 model instead: see their
+section below. The LKMM tests model userspace-rcu code through the
+primitives the two share:
 
 - `uatomic_cmpxchg` is `cmpxchg`, a full barrier when it succeeds;
 - a relaxed `uatomic_load` or `uatomic_store` is `READ_ONCE` or
@@ -60,3 +62,86 @@ scope's read-side section is what that grace period waits for.
 
 Checked with herd7 7.58 and the memory model of the Linux tree, on
 2026-11-26. Each test takes about 25 s.
+
+## TXN-steal, TXN-recycle, TXN-reuse: reuse of a descriptor block
+
+These are ports of the kernel's RCU-txn tests
+(Documentation/litmus-tests/rcu/RCU-txn+*.litmus, from the patch
+"Documentation/litmus-tests: Add RCU pseudo-transaction tests") to the
+single-writer engine of <urcu/rcu-txn-sw.h>. They run under the kernel
+model, like the FT tests. SRCU stands for the read side of the
+descriptor cache (<urcu/rcu-txn-cache.h>):
+
+- `srcu_read_lock` and `srcu_read_unlock` are
+  `urcu_txn_cache_read_begin` and `urcu_txn_cache_read_end`;
+- `synchronize_srcu` is `urcu_txn_cache_synchronize`.
+
+The TXN-cache tests below check that the cache's counters give it that
+guarantee.
+
+A retired block comes back in one of two ways (src/urcu-txn.c). The
+pool steals it after a grace period of the cache, or it recycles it
+after a grace period of the caller's flavor. A reader that finds a
+proxy loads its slot again within a read section of the cache. The bad
+outcome of every test: a reader mixes two uses of one block. In
+TXN-steal and TXN-recycle, it reads what the next use stored. In
+TXN-steal+reuse and TXN-reuse, it resolves a proxy through a selector
+or a target that the other use left in the block.
+
+| Test | What it models | Result |
+|------|----------------|--------|
+| TXN-steal | the steal waits for the cache's readers, then the block is reused | Never |
+| TXN-steal+noreload | the reader does not load the slot again within its section | Sometimes DATARACE |
+| TXN-steal+nosync | the steal does not wait | Sometimes DATARACE |
+| TXN-steal+reuse | the reuse is a whole second transaction on the same block | Never |
+| TXN-steal+reuse+nosync | the same, and the steal does not wait | Sometimes DATARACE |
+| TXN-recycle | a flavor grace period, then the batch is marked done (xchg), then the reap (acquire) | Never |
+| TXN-recycle+nosync | the batch is marked done with no grace period | Sometimes DATARACE |
+| TXN-recycle+once-mark | the mark is a relaxed store, read with a relaxed load | Sometimes DATARACE |
+| TXN-reuse+monotonic | a reused block's selector is reset before the install | Never |
+| TXN-reuse+monotonic+once-install | the install is a relaxed store | Sometimes DATARACE |
+
+The kernel's recycle test marks the batch with a store-release. Here
+the mark is an xchg(), as in urcu_txn_sw_batch_done(), which is fully
+ordered.
+
+## TXN-cache: the counters and fences of the cache's read side
+
+The read side of the descriptor cache (src/urcu-txn-cache.c) is a
+per-CPU counter RCU, ported from libside. These tests check its fences.
+They use the C11 model, because the code uses the compiler's atomic
+builtins. The kernel model would hide the question: its
+`atomic_add_return` is fully ordered, which a C11 seq_cst
+read-modify-write is not. Run them with:
+
+    herd7 -model rc11.cat <path>/TXN-cache-begin.litmus
+
+The letters (A) to (H) name the fences of src/urcu-txn-cache.c.
+
+| Test | What it models | Result |
+|------|----------------|--------|
+| TXN-cache-begin | a reader enters, loads the slot again; a writer settles, then steals: it waits, then frees | Never |
+| TXN-cache-begin+nofence | no fence (A) after the "begin" increment | Sometimes |
+| TXN-cache-begin+noD | no fence (D) at the start of the grace period | Sometimes |
+| TXN-cache-peer | another writer retired the block; the pool lock hands it to the steal | Never |
+| TXN-cache-peer+nofence | the same, with no fence (A) | Sometimes |
+| TXN-cache-end | a reader leaves; the grace period loads the end count (acquire), then frees | Never |
+| TXN-cache-end+noE | no fence (E); the acquire alone orders the free | Never |
+| TXN-cache-end+relaxed | the end count is loaded relaxed; the fence (E) still orders the free | Never |
+| TXN-cache-end+relaxed+noE | relaxed, and no fence (E) | Never DATARACE |
+| TXN-cache-wakeup | a leaving reader sees a sleeping grace period, or the scan sees the reader | Never |
+| TXN-cache-wakeup+nofence | no fence (F) after the "end" increment: a lost wakeup | Sometimes |
+
+TXN-cache-begin+nofence, TXN-cache-peer+nofence and
+TXN-cache-wakeup+nofence are the code as it was before commit
+"urcu-txn-domain: fence the read-side counter increments".
+TXN-cache-end+relaxed is the code before commit "urcu-txn-cache: load
+the end counts with acquire in the grace period". It was already
+race-free; the acquire is there for ThreadSanitizer, which does not
+model fences. In TXN-cache-end+relaxed+noE, herd7 finds no execution
+where the read sees the free. It flags a data race instead
+(`Flag *undef*`), which is the bad outcome there.
+
+Checked with herd7 7.58 on 2026-11-28: the TXN tests with the memory
+model of the Linux tree, the TXN-cache tests with rc11.cat. Every
+result matches its header.

@@ -138,7 +138,8 @@ void urcu_txn_cache_read_begin(struct urcu_txn_cache_rcu *d,
 	 * alone does not order a later non-seq_cst load, such as the slot
 	 * reload of urcu_txn_sw_resolve_slow().  The grace period could then
 	 * miss this reader while it reloads a proxy.  Pairs with the fences
-	 * of urcu_txn_cache_synchronize().
+	 * of urcu_txn_cache_synchronize().  See
+	 * doc/litmus/TXN-cache-begin.litmus.
 	 */
 	(void) uatomic_add_return(&rs->count->begin, 1, CMM_SEQ_CST_FENCE);
 }
@@ -155,7 +156,8 @@ void urcu_txn_cache_read_end(struct urcu_txn_cache_rcu *d,
 	 * the read section do not leak after it.  The increment is ordered
 	 * before the load of the futex word in the wake-up.  Without the
 	 * fence, that load can miss a waiter which just set the futex word: a
-	 * lost wakeup.
+	 * lost wakeup.  See doc/litmus/TXN-cache-end.litmus for (B), and
+	 * TXN-cache-wakeup.litmus for (F).
 	 */
 	(void) uatomic_add_return(&rs->count->end, 1, CMM_SEQ_CST_FENCE);
 	urcu_txn_cache_wake_up_gp(d);

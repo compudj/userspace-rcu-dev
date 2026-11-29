@@ -108,7 +108,8 @@ void check_active_readers(struct urcu_txn_cache_rcu *d, bool *active_readers)
 	 * period already give that order, but ThreadSanitizer does not model
 	 * fences.  It would report each reuse as a race with the reader.  The
 	 * acquire costs only on the grace period's slow path, not on the read
-	 * side.
+	 * side.  See doc/litmus/TXN-cache-end.litmus and
+	 * TXN-cache-end+relaxed.litmus.
 	 */
 	for (i = 0; i < d->nr_cpus; i++) {
 		struct urcu_txn_cache_rcu_cpu *c = &d->percpu[i];

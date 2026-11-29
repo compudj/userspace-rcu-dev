@@ -1,0 +1,50 @@
+C TXN-cache-peer
+
+(*
+ * Result: Never
+ *
+ * As TXN-cache-begin, but another writer settled the slot and retired the
+ * block.  P0 settles, then unlocks the pool lock in urcu_txn_sw_retire().
+ * P1 steals: it takes the pool lock, then runs the grace period and frees.
+ * The lock hand-off orders P0's settle before P1's (D).  So the grace
+ * period covers a block that another thread retired.
+ *
+ * The pool lock is modelled as a release store and an acquire load.
+ *
+ * C11 model (herd7 -model rc11.cat).  The uatomic API maps onto the
+ * compiler's __atomic builtins (include/urcu/uatomic/builtins-generic.h):
+ * a uatomic_add_return(..., CMM_SEQ_CST_FENCE) is a seq_cst fetch-add
+ * followed by a seq_cst fence, and cmm_smp_mb() is a seq_cst fence.  The
+ * kernel model would hide the question: its atomic_add_return() is fully
+ * ordered, which a C11 seq_cst read-modify-write is not.
+ *
+ * Left out: the two periods and the period flip, the end-count half of
+ * check_active_readers() with its fence (C), the waiter queue, and the
+ * wait loop, modelled as one sample.  The slab is one store to blk.
+ *)
+
+{ slot=1; blk=0; cnt=0; lk=0; }
+P0(atomic_int *slot, atomic_int *lk) {
+  atomic_store_explicit(slot, 2, memory_order_release);   // settle
+  atomic_store_explicit(lk, 1, memory_order_release);     // pool unlock
+}
+P1(atomic_int *cnt, atomic_int *blk, atomic_int *lk) {
+  int r4 = atomic_load_explicit(lk, memory_order_acquire); // pool lock, in the steal
+  if (r4 == 1) {
+    atomic_thread_fence(memory_order_seq_cst);            // (D)
+    int r0 = atomic_load_explicit(cnt, memory_order_relaxed); // scan: begin count
+    if (r0 == 0) {
+      atomic_thread_fence(memory_order_seq_cst);          // (E)
+      atomic_store_explicit(blk, 1, memory_order_relaxed); // free and reuse
+    }
+  }
+}
+P2(atomic_int *slot, atomic_int *cnt, atomic_int *blk) {
+  int r1 = atomic_fetch_add_explicit(cnt, 1, memory_order_seq_cst); // "begin" increment
+  atomic_thread_fence(memory_order_seq_cst);              // (A)
+  int r2 = atomic_load_explicit(slot, memory_order_acquire); // load the slot again
+  int r3 = -1;
+  if (r2 == 1)
+    r3 = atomic_load_explicit(blk, memory_order_relaxed); // urcu_txn_sw_proxy_get()
+}
+exists (1:r4=1 /\ 2:r2=1 /\ 2:r3=1)
