@@ -741,13 +741,28 @@ lookup_u64(struct cds_ft *ft, uint64_t v, struct cds_ft_node **out)
  */
 static int test_go, test_stop;
 
+/*
+ * Poll with a relaxed load, and return the result of an acquire load once
+ * the flag is set.  The caller sees the same ordering as with an acquire
+ * load alone.
+ *
+ * This matters under TSan.  There, an acquire load takes a TSan-internal
+ * lock of the flag for reading.  The release store of the flag takes that
+ * lock for writing.  When many threads poll with acquire loads, as in
+ * inv_widen_deep_junction, one of them always holds the lock.  The store
+ * in test_go_set() then waits forever.  A relaxed load takes no lock.
+ */
 static inline int test_go_load(void)
 {
+	if (!uatomic_load(&test_go, CMM_RELAXED))
+		return 0;
 	return uatomic_load(&test_go, CMM_ACQUIRE);
 }
 
 static inline int test_stop_load(void)
 {
+	if (!uatomic_load(&test_stop, CMM_RELAXED))
+		return 0;
 	return uatomic_load(&test_stop, CMM_ACQUIRE);
 }
 
