@@ -159,10 +159,10 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 
 		ft_glue_lock_ctx(glue, &sctx);
 		/*
-		 * @outer is the REST of the op's held set.  An EARLIER step of
-		 * the caller may have taken marks that reach no registry: the
-		 * rekey fold's ft_rekey_cow_stop set.  Such a caller chains its
-		 * frame here, exactly as ft_store_at_graft_point_prepare does.
+		 * @outer names marks which the op holds outside @glue->txn
+		 * and which this acquire can meet.  A caller with such marks
+		 * chains its frame here, exactly as
+		 * ft_store_at_graft_point_prepare does.
 		 *
 		 * When one of those marks is on @cn's own word, this acquire
 		 * would refuse, without the frame, a word the op itself holds.
@@ -1059,15 +1059,15 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 	memset(st, 0, sizeof(*st));
 	st->glue = glue;
 	/*
-	 * The recompactions below lock {p, its parent, its grandparent}.
-	 * @glue->txn is the registry naming what this op already holds.
+	 * The recompactions below lock {p, its parent, and its grandparent
+	 * when the parent is compressed}.  @glue->txn is the registry naming
+	 * what this op already holds.
 	 *
-	 * @outer is the REST of what the op holds.  An EARLIER step of the
-	 * caller may have taken marks that reach no registry: the rekey
-	 * fold's ft_rekey_cow_stop set.  Such a caller chains its frame here,
-	 * so that a recompaction of a node the caller already marked dedupes
-	 * against that mark instead of refusing it.  @outer is NULL for a
-	 * caller with nothing outstanding.
+	 * @outer names marks which the op holds outside @glue->txn and which
+	 * a recompaction here can meet.  A caller with such marks chains its
+	 * frame here.  Then a recompaction of a node the caller already
+	 * marked dedupes against that mark instead of refusing it.  @outer is
+	 * NULL for a caller with nothing outstanding.
 	 */
 	ft_lock_ctx_init(&gctx, glue->txn, glue->op);
 	gctx.held.outer = outer;

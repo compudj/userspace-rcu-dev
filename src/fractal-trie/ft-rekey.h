@@ -159,8 +159,10 @@
  *    recovered through that child's back-pointer, which still names the
  *    original.  So a caller that frees the copy on a later bail would free
  *    the live original.
- *  - A SKIP-encoded @stop never arrives.  The encoding is a group property
- *    that EAGER clears, and a rekey requires EAGER.  Asserted, not handled.
+ *  - A SKIP-encoded @stop never arrives.  Every caller refuses it before
+ *    the copy: ft_rekey_graft_simple_attempt for S_top (FT_REKEY_UNCOVERED),
+ *    and ft_rekey_cow_frame_ok for the merge arm's COWs.  Asserted, not
+ *    handled.
  */
 /*
  * Lock one child of the COW'd stop node -- the §7.2 fan-out.  Each child is
@@ -7144,8 +7146,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			ft_lock_ctx_init(&cctx, txn, optxn);
 			/*
-			 * Name the rest of the op's held set, as every other
-			 * acquire in this function does.  That is
+			 * Name the rest of the op's held set:
 			 * ft_rekey_cow_stop's marks plus the glue's own named
 			 * fences.
 			 */
@@ -7520,13 +7521,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		{
 			/*
 			 * The op's outstanding marks are ft_rekey_cow_stop's
-			 * @stop fence and one per COW'd child.  They reach no
-			 * registry until the sweep below.  So the store's own
-			 * recompactions can only see them through this frame.
+			 * @stop fence and one per COW'd child.
+			 * ft_rekey_marks_to_txn registered them in @txn, which
+			 * is also @glue->txn.  So the store's recompactions see
+			 * them through @glue->txn.  Naming @marks in this frame
+			 * as well is redundant, and harmless.
 			 *
-			 * ☞ This frame prevents the STORE's own-fence refusal.
-			 * That is NOT what the failure branch below catches on
-			 * the shape measured here.  There the failure arrives
+			 * ☞ A refusal of the STORE's own fence is NOT what the
+			 * failure branch below catches on the shape measured
+			 * here.  There the failure arrives
 			 * with gst == CDS_FT_STATUS_OK and
 			 * gcst == URCU_TXN_STATUS_ABORT.  It comes from the
 			 * re-parent acquire above, not as a BUSY_ERROR from
@@ -7538,29 +7541,28 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			octx.held.extra = marks;
 			octx.held.nr_extra = nr_marks;
 			/*
-			 * The frame does not name @glue.  Nothing the store
-			 * does in this arm needs it:
-			 *  - Its recompaction locks @graft_c and the nodes
-			 *    above it that hold its slot (ft_node_recompact).
-			 *    Where @graft_c is an external leaf, the prepare
-			 *    recompacts nothing.
-			 *  - Every fence in @glue is below @graft_c: the
-			 *    collapse fold's climb-rest node (a child of
-			 *    @graft_c) and survivor (its child), and the
-			 *    payload the store's own chain compress absorbs.
-			 *  - The recompaction also asks the frame about each
-			 *    child it re-homes.  The climb-rest node is not one
-			 *    of them: the copy loop puts the collapsed run in
-			 *    its slot (@pending_del_replace).  A fold that
-			 *    fences a child of @graft_c without that
-			 *    substitution must name @glue here.
+			 * The frame names @txn and @marks, not the fences
+			 * in @glue.  No acquire or query of the store meets
+			 * one of them:
+			 *  - Its recompaction locks @graft_c, its parent,
+			 *    and its grandparent when the parent is
+			 *    compressed (ft_node_recompact).  When @graft_c
+			 *    is an external leaf, nothing is recompacted.
+			 *    @glue fences none of these nodes.  It fences
+			 *    @climb_rest (a child of @graft_c), @fold_surv
+			 *    (its child), and the compressed node which the
+			 *    store's chain compress absorbs from the moved
+			 *    subtree.
+			 *  - The recompaction also asks the frame about
+			 *    each child it re-parents.  @climb_rest is not
+			 *    re-parented: the copy loop puts
+			 *    @pending_del_replace in its slot instead.
 			 *
-			 * The frame named @glue while the root-only and
-			 * exponential lock spacings existed (6f090f51).  There
-			 * an ancestor could share its lock word with a fenced
-			 * node.  Each node now has its own lock word.  A change
-			 * that makes nodes share one again must name @glue
-			 * here again.
+			 * Name @glue here again if a fold fences a child of
+			 * @graft_c without that substitution.  Do the same
+			 * if two nodes can share a lock word again, as at
+			 * the root-only and exponential lock spacings
+			 * (6f090f51).
 			 */
 			gst = ft_store_at_graft_point_prepare(ft, dst_ord,
 				dst_len, &d_dst, s_top_prime, cnt, &glue,

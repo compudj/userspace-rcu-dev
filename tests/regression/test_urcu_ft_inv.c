@@ -3830,11 +3830,15 @@ static struct cds_ft *create_fixed_rekey_coherent_ft(size_t klen,
 	if (cds_ft_attr_create(&attr) < 0)
 		abort();
 	/*
-	 * Rekey coherence needs no opt-in: it is automatic on an EAGER ordered-list
-	 * trie, gated at runtime by the per-trie MOVE GATE.  EAGER is the only
-	 * requirement, so that is all this asks for.
+	 * Rekey coherence needs the group's rekey opt-in (above) and no active
+	 * speculative key offset on the trie (cds_ft_create).  The per-trie
+	 * MOVE GATE then gates it at runtime.  This group sets no key offset,
+	 * so the opt-out below changes nothing today.  It keeps the trie
+	 * rekey-capable if the group gains a key offset.  The group keeps the
+	 * default SPECULATIVE lookup, so skip-compressed stays on when the
+	 * build supports it.
 	 */
-	if (cds_ft_attr_set_speculative_keys(attr, false) < 0)	/* rekey needs EAGER keys */
+	if (cds_ft_attr_set_speculative_keys(attr, false) < 0)
 		abort();
 	if (cds_ft_create(group, attr, &ft) < 0)
 		abort();

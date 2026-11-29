@@ -965,11 +965,19 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
  *      new_cn.child = child_cn.child.
  *
  * This preserves the "no two adjacent compresseds" invariant: the new
- * node absorbs adjacent compressed neighbours.  The merged length is
- * bounded by the node's 8-bit len.  No run below the root reaches that
- * bound (see the static bounds after struct cds_ft_compressed_node).
- * On an allocation failure the function leaves non-canonical residue.
- * Subsequent inserts may rebuild canonical form.
+ * node absorbs adjacent compressed neighbours.  The merged length must
+ * fit in the node's 8-bit len.  A run below the root never exceeds it
+ * (see the static bounds after struct cds_ft_compressed_node).
+ *
+ * If the merge fails, the 1-child internal stays.  The merge fails on an
+ * allocation failure, or with -EAGAIN when its lock-set acquire loses to
+ * another writer.  In a group with skip-compressed on, cds_ft_verify
+ * rejects that node.  So each removal in such a group re-checks the
+ * holder under its lock.  If the removal would leave a 1-child internal,
+ * it re-plans and folds the collapse into its own commit.  The re-plans
+ * are in ft_unchain_clear_leaves_residue, ft_detach_node,
+ * _cds_ft_remove_locked and _cds_ft_remove_all_locked.  In testing, no
+ * group with skip-compressed on has reached this function.
  *
  * Preconditions (caller asserts):
  *   - iter_meta nr_child == 1
@@ -2939,8 +2947,11 @@ int ft_chain_compress_fused(struct cds_ft *ft,
  * and fuse no ordered-cell edge.
  *
  * The fused-merge primitive above is the preferred path: the prune rides
- * the removal's own flip.  This wrapper runs when that path left a 1-child
- * internal.  An allocation failure is silently skipped: the prune is
+ * the removal's own flip.  This wrapper runs after a removal that did not
+ * take that path and left a 1-child internal.  With skip-compressed on, no
+ * removal is expected to commit such a node (see the comment on the 4-case
+ * merge, after ft_detach_node_replace_compressed_parent).  An allocation
+ * failure or a lost race (-EAGAIN) is skipped silently: the prune is
  * best-effort once the removal has already published.
  */
 static
@@ -5420,8 +5431,12 @@ int ft_detach_node(struct cds_ft *ft,
 		 * detached, read from pre-commit state.  If the merged-node
 		 * allocation fails, the whole detach aborts before any
 		 * reader-visible store (the caller rolls back the count).
-		 * Out of bound (merged_len > FT_SKIP_LEN_MAX) falls through
-		 * to replace_ptr.
+		 * A merged run longer than FT_SKIP_LEN_MAX is written with a
+		 * plain compressed flag.  Only a run over 255 bytes would fall
+		 * through to replace_ptr, and the static bounds after struct
+		 * cds_ft_compressed_node rule that out.
+		 * FT_DEBUG_OVERLONG_COLLAPSE_FALLBACK makes every run over
+		 * FT_SKIP_LEN_MAX fall through (red control).
 		 */
 		{
 			struct cds_ft_metadata *bmeta =
@@ -5753,7 +5768,10 @@ int ft_detach_node(struct cds_ft *ft,
 						ret = cret;
 						goto end;
 					}
-					/* cret > 0: out of bound -- replace_ptr below. */
+					/*
+					 * cret > 0: a run over 255 bytes.
+					 * Fall back to replace_ptr below.
+					 */
 				}
 			}
 		}
@@ -7173,20 +7191,17 @@ int ft_detach_node(struct cds_ft *ft,
 		 * ft_skip_reanchor's assert(0), the up-walk landing on a
 		 * mid-plan parent chain.
 		 *
-		 * On the fold, this is reachable only through the
-		 * out-of-bound residue: merged_len > FT_SKIP_LEN_MAX falls
-		 * back to the recompaction above.  The pending-publish
-		 * sibling shape does not reach it: it is either FUSED with
-		 * the @pending_child substitution or refused whole.
-		 *
-		 * That rare geometry is a near-max compressed parent run
-		 * over a 2-child boundary.  It then keeps its 1-child
-		 * internal past the op.  Skip mode's verifier flags that at
-		 * the writer-scope exit.
-		 *
-		 * KNOWN INCOMPLETE: closing it needs the caller to own a
-		 * post-commit canonicalize.  That is a rekey-side change,
-		 * not a change to this frame.
+		 * This canonicalization has nothing to do on the fold.  The
+		 * fold leaves no 1-child internal:
+		 * - a merged run longer than FT_SKIP_LEN_MAX is written with
+		 *   a plain compressed flag;
+		 * - the pending and deep-fold shapes refuse such a run
+		 *   (-EDOM);
+		 * - the pending-publish sibling shape is either FUSED with
+		 *   the @pending_child substitution or refused whole.
+		 * Only a run over 255 bytes would fall back to the
+		 * recompaction above, and the static bounds after struct
+		 * cds_ft_compressed_node rule that out.
 		 */
 		if (!record_only &&
 		    ft_meta_nr_child(iter_meta) == 1 &&
@@ -9745,7 +9760,10 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 					ret = cret;
 					last_fused = true;
 				}
-				/* cret > 0: merge out of bound -- fall back to plain clear. */
+				/*
+				 * cret > 0: a run over 255 bytes.
+				 * Fall back to the plain clear.
+				 */
 				if (cret > 0)
 					fused_declined = true;
 			}
@@ -9881,12 +9899,16 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				}
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 				/*
-				 * Out-of-bound residue: the merge above did not
-				 * apply because merged_len exceeds the
-				 * compressed bound.  Post-prune it,
-				 * best-effort, via the standalone second flip.
-				 * This leaves a 1-child internal if it still
-				 * cannot merge.  Only on a successful unlink.
+				 * Prune a 1-child holder left by this removal,
+				 * best-effort, with the standalone second flip.
+				 * Only on a successful unlink.  No known case
+				 * reaches it.  The merge above declines only
+				 * for a run over 255 bytes, which the static
+				 * bounds rule out.  A peer whose removal would
+				 * leave the holder with one child re-checks
+				 * under its lock.  It folds the collapse into
+				 * its own commit.  If the prune cannot merge,
+				 * the 1-child internal stays.
 				 */
 				if (ret == 0 && ft_group_skip_compressed(ft->group) &&
 				    !holder_meta->external_nodes &&
@@ -11212,10 +11234,18 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					assert(ft_meta_nr_child(holder_meta) > 0);
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 					/*
-					 * Out-of-bound residue: best-effort post-prune
-					 * via the standalone second flip.
-					 * If it still cannot merge, it
-					 * leaves a 1-child internal.
+					 * Prune a 1-child holder left by this
+					 * removal, best-effort, with the
+					 * standalone second flip.  No known
+					 * case reaches it.  The merge above
+					 * declines only for a run over 255
+					 * bytes, which the static bounds rule
+					 * out.  A peer whose removal would
+					 * leave the holder with one child
+					 * re-checks under its lock.  It folds
+					 * the collapse into its own commit.
+					 * If the prune cannot merge, the
+					 * 1-child internal stays.
 					 */
 					if (ft_group_skip_compressed(ft->group) &&
 					    ft_meta_nr_child(holder_meta) == 1 &&

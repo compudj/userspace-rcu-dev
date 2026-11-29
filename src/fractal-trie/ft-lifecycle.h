@@ -1078,11 +1078,9 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	if (attr)
 		ft->exclusive = attr->exclusive;
 	/*
-	 * MW lock-mode gate.  A COARSE trie takes the FT-wide writer lock at
-	 * every mutation, in the writer-scope hook.  A FINE trie takes per-node
-	 * lock-sets instead.  It takes the FT-wide lock only while a bulk op is
-	 * live (ft_writer_lock_scope_enter).  This field mirrors the group
-	 * strategy, so the hooks read one trie field.
+	 * Mirror the group's writer strategy, so that the writer-scope hook
+	 * (ft_writer_lock_scope_enter) reads one trie field.  @lock_fine in
+	 * struct cds_ft says which locks a FINE trie takes.
 	 */
 	ft->lock_fine = (ft_group->writer_strategy == CDS_FT_WRITER_LOCK_FINE);
 	/*

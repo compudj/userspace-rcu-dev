@@ -17442,14 +17442,15 @@ out:
  * the one re-parent, which is also what re-points the skip back-channel -- the
  * copy loop is the same shape as the bitmap arms with a single child.
  *
- * WHY NO SKIP-ENCODED CASE IS NEEDED HERE, and the group is EAGER on purpose.  The
- * skip encoding -- which names a run's CHILD rather than the run itself -- is a
- * property of the GROUP, and cds_ft_group_attr_set_lookup_optimization CLEARS
- * CDS_FT_FLAG_SKIP_COMPRESSED for EAGER.  A rekey requires EAGER (it cannot rewrite
- * an app-owned stored key), so every compressed run a rekey can ever meet is
- * published PLAIN.  The refusal cow_stop's caller keeps for the skip form is
- * therefore a guard on an unreachable shape, not a scope limit -- which is also why
- * this test needs one arm rather than one per build.
+ * WHY THE GROUP IS EAGER.  The skip encoding names a run's CHILD rather
+ * than the run itself.  It is a property of the GROUP, and
+ * cds_ft_group_attr_set_lookup_optimization clears
+ * CDS_FT_FLAG_SKIP_COMPRESSED for EAGER.  So this group publishes the run
+ * PLAIN, which is the encoding cow_stop copies.  A rekey does not need an
+ * EAGER group.  A SPECULATIVE group rekeys too when it sets no
+ * speculative key offset, and skip-compressed then stays on.  There, a
+ * skip-encoded source run is refused (FT_REKEY_UNCOVERED) before any
+ * copy.  This test covers only the plain encoding.
  *
  * The COW's own purpose is asserted: the value at the destination must not be the
  * one that was at the source.  A fresh address is what the coherent reader's
