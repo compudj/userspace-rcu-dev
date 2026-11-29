@@ -7524,8 +7524,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * @stop fence and one per COW'd child.
 			 * ft_rekey_marks_to_txn registered them in @txn, which
 			 * is also @glue->txn.  So the store's recompactions see
-			 * them through @glue->txn.  Naming @marks in this frame
-			 * as well is redundant, and harmless.
+			 * them through @glue->txn, and no outer frame is
+			 * needed (@outer NULL).
 			 *
 			 * ☞ A refusal of the STORE's own fence is NOT what the
 			 * failure branch below catches on the shape measured
@@ -7534,16 +7534,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * gcst == URCU_TXN_STATUS_ABORT.  It comes from the
 			 * re-parent acquire above, not as a BUSY_ERROR from
 			 * this prepare.
-			 */
-			struct ft_lock_ctx octx;
-
-			ft_lock_ctx_init(&octx, txn, optxn);
-			octx.held.extra = marks;
-			octx.held.nr_extra = nr_marks;
-			/*
-			 * The frame names @txn and @marks, not the fences
-			 * in @glue.  No acquire or query of the store meets
-			 * one of them:
+			 *
+			 * The store's frame is built from @glue, but it does
+			 * not name the fences in @glue.  No acquire or query of
+			 * the store meets one of them:
 			 *  - Its recompaction locks @graft_c, its parent,
 			 *    and its grandparent when the parent is
 			 *    compressed (ft_node_recompact).  When @graft_c
@@ -7566,7 +7560,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			gst = ft_store_at_graft_point_prepare(ft, dst_ord,
 				dst_len, &d_dst, s_top_prime, cnt, &glue,
-				&octx.held, &gst_st);
+				NULL, &gst_st);
 		}
 		if (gst == CDS_FT_STATUS_OK)
 			/*
