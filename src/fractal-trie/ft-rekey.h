@@ -7538,17 +7538,30 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			octx.held.extra = marks;
 			octx.held.nr_extra = nr_marks;
 			/*
-			 * AND THE GLUE's named fences.  The climb-rest /
-			 * survivor fences above are filed into @glue before
-			 * this prepare runs.  If the store's recompaction
-			 * acquires a node the glue already fenced, this frame
-			 * lets that acquire see the op's own fence.  A frame
-			 * naming only @marks would refuse it on every attempt:
-			 * a single-threaded livelock at the -EIO retry below.
-			 * The suites never build that shape under per-node
-			 * locking, but nothing rules it out.
+			 * The frame does not name @glue.  Nothing the store
+			 * does in this arm needs it:
+			 *  - Its recompaction locks @graft_c and the nodes
+			 *    above it that hold its slot (ft_node_recompact).
+			 *    Where @graft_c is an external leaf, the prepare
+			 *    recompacts nothing.
+			 *  - Every fence in @glue is below @graft_c: the
+			 *    collapse fold's climb-rest node (a child of
+			 *    @graft_c) and survivor (its child), and the
+			 *    payload the store's own chain compress absorbs.
+			 *  - The recompaction also asks the frame about each
+			 *    child it re-homes.  The climb-rest node is not one
+			 *    of them: the copy loop puts the collapsed run in
+			 *    its slot (@pending_del_replace).  A fold that
+			 *    fences a child of @graft_c without that
+			 *    substitution must name @glue here.
+			 *
+			 * The frame named @glue while the root-only and
+			 * exponential lock spacings existed (6f090f51).  There
+			 * an ancestor could share its lock word with a fenced
+			 * node.  Each node now has its own lock word.  A change
+			 * that makes nodes share one again must name @glue
+			 * here again.
 			 */
-			octx.held.glue = &glue;
 			gst = ft_store_at_graft_point_prepare(ft, dst_ord,
 				dst_len, &d_dst, s_top_prime, cnt, &glue,
 				&octx.held, &gst_st);
