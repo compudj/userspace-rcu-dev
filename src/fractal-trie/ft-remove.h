@@ -1495,6 +1495,50 @@ bool ft_chain_compress_deep_pending(struct cds_ft_inode_flag *survivor,
 }
 
 /*
+ * Stop if the run above the boundary is two adjacent compressed nodes.
+ *
+ * A legal trie never holds a compressed node whose child is another
+ * compressed node: cds_ft_verify() refuses it.  Only a bug in an earlier
+ * op can build it.  On that shape the collapse cannot finish.  Its lock
+ * set takes @pp, the parent of @parent_cn, as the publish parent.  But
+ * the edge it records lands in a node above the set.  The commit aborts
+ * on that unheld edge, and every retry plans the same set.  So
+ * cds_ft_remove_all() would spin for ever.  Report the shape and stop.
+ *
+ * The check cannot fire on a legal trie, whenever its loads run.  @pp
+ * is a committed value of @parent_cn's parent word.  No legal commit
+ * gives a live compressed node a compressed parent, so @pp is not
+ * compressed.  A fire therefore means that an illegal shape existed at
+ * some commit, possibly on a chain this op has since retired.
+ *
+ * This rests on one rule: no path stores a live node's parent word
+ * outside a commit.  A path that broke it with a compressed value would
+ * make this check fire on a legal trie.  The check is then the detector
+ * of that bug.
+ */
+static inline
+void ft_chain_compress_check_adjacent(struct cds_ft_inode_flag *pp,
+		const struct cds_ft_compressed_node *parent_cn)
+{
+	struct cds_ft_compressed_node *pp_cn;
+	struct cds_ft_inode_flag *child;
+
+	if (!pp || !parent_cn || !ft_node_compressed(pp))
+		return;
+	pp_cn = ft_compressed_node_ptr(pp);
+	child = ft_cn_child_dereference_acquire_prefetch(pp_cn);
+	if (!child || !ft_node_compressed(child) ||
+			ft_compressed_node_ptr(child) != parent_cn)
+		return;
+	fprintf(stderr, "FT ADJACENT COMPRESSED: compressed node %p has "
+		"compressed child %p -- an earlier op built an illegal shape, "
+		"and this remove cannot collapse it\n",
+		(void *) pp_cn, (const void *) parent_cn);
+	fflush(stderr);
+	abort();
+}
+
+/*
  * @iter_depth is the boundary's byte-depth.  @ctx is the op's lock context.
  * The whole collapsed chain is a lock-set.  Each member takes its own word.
  * The set straddles the boundary: parent_CN and pp lie ABOVE it, and the
@@ -1882,6 +1926,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			return dret;	/* -EAGAIN / -ENOMEM; nothing acquired */
 		}
 		parent_cn_meta = parent_cn_meta_l;
+		ft_chain_compress_check_adjacent(pp_flag, parent_cn);
 		iter_held = set[si++].held;
 		ft_chain_compress_register_retire(txn, &iter_held, iter_meta);
 		if (parent_cn_meta_l) {
@@ -1954,6 +1999,14 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			}
 			ft_chain_compress_register_retire(txn, &pcn_held,
 				parent_cn_meta);
+			{
+				struct cds_ft_inode_flag *pp = NULL;
+
+				(void) ft_resolve_parent_slot(parent_cn_meta,
+					ft, &pp);
+				ft_chain_compress_check_adjacent(pp,
+					parent_cn);
+			}
 		}
 		/* BUILD child, as in the DLM arm above. */
 		/* BUILD child, and never the pending top -- see the DLM arm. */
