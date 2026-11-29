@@ -7124,9 +7124,16 @@ void ft_flip_txn_lock_register(struct ft_flip_txn *t,
 
 /*
  * FILE A MEMBER THE OP HOLDS BUT DID NOT REGISTER IN @locks[] (see @covered).
- * Idempotent.  A full @covered calls abort(): an unfiled member would make its
- * next record stop far from the cause.  (Under the MCAS engine a miss cost an
- * MW record, so a full array was silently tolerated.)
+ * The entry makes holds() answer yes, so this txn may park its records on
+ * the member's words.  It owns no release.  So it is sound only while two
+ * things hold:
+ * - the holder's release comes after this txn's commit;
+ * - the holder's own txn records no write to a word this txn parks.
+ * The ops that reach this order that today.  Nothing here checks it.
+ *
+ * Idempotent.  A full @covered calls abort(): an unfiled member would make
+ * its next record stop far from the cause.  (Under the MCAS engine a miss
+ * cost an MW record, so a full array was silently tolerated.)
  */
 static inline
 void ft_flip_txn_cover_member(struct ft_flip_txn *t,
@@ -15461,7 +15468,7 @@ int ft_root_lock_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
  *   0        @t holds the root's lock (taken here or already);
  *   -EAGAIN  @t does not hold it and @acquire_miss is set (missed, or the root
  *            moved);
- *   1        an outer frame holds it.
+ * Another frame of the op holding the lock calls abort() (see below).
  * A failable caller may ignore the result: the commit discards.  An
  * UNFAILABLE caller must not (ft_flip_txn_lock_root_unfailable).
  */
@@ -15510,7 +15517,24 @@ int ft_flip_txn_lock_root(struct ft_flip_txn *t,
 	}
 	if (set[0].held.shared) {
 		FT_COW_RTAKE(SHARED);
-		return 1;	/* an outer frame holds it: the guard will say so */
+		/*
+		 * Another frame of this op holds the root lock.  That frame's
+		 * txn owns the release, and nothing orders the release after
+		 * @t's commit.  If the release comes first, a peer can publish
+		 * a new root, and @t's root record would overwrite it.  No
+		 * caller gets here today: each passes a frame whose txn is @t,
+		 * so the lock answers HELD above.  No outer frame or glue holds
+		 * it either: the root lock is only ever taken into a txn's
+		 * registry.  Abort here, with the cause, instead of later with
+		 * FT ROOT UNHELD.
+		 */
+		fprintf(stderr, "FT ROOT LOCK SHARED: slot %p lock %p producer "
+			"%p -- the root lock is held by another frame of this "
+			"op, whose release is not ordered after this txn\n",
+			(void *) slot, (void *) &rft->root_lock,
+			__builtin_return_address(0));
+		fflush(stderr);
+		abort();
 	}
 	FT_COW_RTAKE(TOOK);
 	ft_flip_txn_lock_register_held(t, &set[0].held);
