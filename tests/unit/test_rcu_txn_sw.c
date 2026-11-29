@@ -31,7 +31,7 @@
 
 #include "tap.h"
 
-#define NR_TESTS 37
+#define NR_TESTS 42
 
 /* Per-record tag: bit 0 of the proxy pointer (latches are 16B-aligned). */
 #define TEST_TAG	1UL
@@ -71,6 +71,83 @@ static void sync_call_rcu(struct rcu_head *head,
 		void (*func)(struct rcu_head *))
 {
 	func(head);
+}
+
+/*
+ * A flavor whose grace periods stall: keep each callback, and run them all
+ * only when the test says so (stash_run).
+ */
+#define STASH_MAX	4096
+static struct rcu_head *stash_head[STASH_MAX];
+static void (*stash_func[STASH_MAX])(struct rcu_head *);
+static unsigned int stash_nr;
+
+static void stash_call_rcu(struct rcu_head *head,
+		void (*func)(struct rcu_head *))
+{
+	if (stash_nr == STASH_MAX)
+		abort();
+	stash_head[stash_nr] = head;
+	stash_func[stash_nr] = func;
+	stash_nr++;
+}
+
+static void stash_run(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < stash_nr; i++)
+		stash_func[i](stash_head[i]);
+	stash_nr = 0;
+}
+
+static void stash_commit(void (*call_rcu_fn)(struct rcu_head *,
+		void (*)(struct rcu_head *)))
+{
+	void *s1 = (void *) 0x10, *s2 = (void *) 0x20;
+	struct urcu_txn_sw_txn _t, *t = &_t;
+
+	urcu_txn_sw_init(t);
+	urcu_txn_sw_record(t, &s1, s1, (void *) 0x11, TEST_TAG);
+	urcu_txn_sw_record(t, &s2, s2, (void *) 0x21, TEST_TAG);
+	(void) urcu_txn_sw_commit_flavor(t, call_rcu_fn);
+}
+
+/*
+ * Called from test 14, while the in-flight limit is reached.  Check a
+ * retire whose flavor differs from the open batch's.  This thread is pinned
+ * (test 6), so every commit retires into one pool.
+ */
+static void test_in_flight_mismatch(void)
+{
+	unsigned long s0, f0;
+	int i;
+
+	/* A stash block in the open batch, then one of another flavor. */
+	stash_commit(stash_call_rcu);
+	s0 = urcu_txn_cache_steal_count();
+	f0 = urcu_txn_cache_in_flight();
+	stash_commit(sync_call_rcu);
+	ok(urcu_txn_cache_steal_count() == s0 + 1 &&
+			urcu_txn_cache_in_flight() == f0,
+		"at the limit, a retire of another flavor steals the open "
+		"batch (steals +%lu, in flight %lu -> %lu)",
+		urcu_txn_cache_steal_count() - s0, f0,
+		urcu_txn_cache_in_flight());
+	/*
+	 * The next stash commit meets the sync block in the open batch, and
+	 * steals it too.  Then fill that batch until it steals: a full-batch
+	 * steal leaves the open record empty.
+	 */
+	stash_commit(stash_call_rcu);
+	s0 = urcu_txn_cache_steal_count();
+	for (i = 0; i < 64 && urcu_txn_cache_steal_count() == s0; i++)
+		stash_commit(stash_call_rcu);
+	s0 = urcu_txn_cache_steal_count();
+	stash_commit(sync_call_rcu);
+	ok(urcu_txn_cache_steal_count() == s0,
+		"an empty open batch takes another flavor with no steal "
+		"(steals +%lu)", urcu_txn_cache_steal_count() - s0);
 }
 
 int main(void)
@@ -439,6 +516,57 @@ int main(void)
 					"past 64 KiB (%zu bytes)", peak - base);
 			}
 		}
+		urcu_txn_cache_set_limit(old_limit);
+	}
+
+	/*
+	 * 14. The in-flight limit bounds the batch records while callbacks
+	 * stall.  stash_call_rcu() runs no callback until stash_run().
+	 * With the byte limit off, only the in-flight limit can steal.
+	 * 40000 commits make 1250 batches.  With a limit of 1024, at most
+	 * 1024 wait for their callback.  With none (the negative control),
+	 * all 1250 do.
+	 */
+	{
+		size_t old_limit = urcu_txn_cache_get_limit();
+		unsigned long old_max = urcu_txn_cache_get_in_flight_max();
+		unsigned long steals[2] = { 0, 0 };
+		long peak[2] = { 0, 0 }, base;
+		int i, j;
+
+		rcu_barrier();	/* earlier callbacks: count from 0 */
+		urcu_txn_cache_set_limit(0);
+		for (j = 0; j < 2; j++) {
+			urcu_txn_cache_set_in_flight_max(j == 0 ? 1024 : 0);
+			base = (long) urcu_txn_cache_in_flight();
+			steals[j] = urcu_txn_cache_steal_count();
+			for (i = 0; i < 40000; i++) {
+				void *s1 = (void *) 0x10, *s2 = (void *) 0x20;
+				struct urcu_txn_sw_txn _t, *t = &_t;
+				long n;
+
+				urcu_txn_sw_init(t);
+				urcu_txn_sw_record(t, &s1, s1, (void *) 0x11, TEST_TAG);
+				urcu_txn_sw_record(t, &s2, s2, (void *) 0x21, TEST_TAG);
+				(void) urcu_txn_sw_commit_flavor(t, stash_call_rcu);
+				n = (long) urcu_txn_cache_in_flight() - base;
+				if (n > peak[j])
+					peak[j] = n;
+			}
+			steals[j] = urcu_txn_cache_steal_count() - steals[j];
+			if (j == 0)
+				test_in_flight_mismatch();
+			stash_run();
+		}
+		ok(peak[0] <= 1024,
+			"with an in-flight limit of 1024, at most 1024 "
+			"batch records wait (peak %ld)", peak[0]);
+		ok(peak[1] > 1024,
+			"negative control: with no limit, %ld wait", peak[1]);
+		ok(steals[0] > 0 && steals[1] == 0,
+			"at the limit the pool steals (%lu), with none it does "
+			"not (%lu)", steals[0], steals[1]);
+		urcu_txn_cache_set_in_flight_max(old_max);
 		urcu_txn_cache_set_limit(old_limit);
 	}
 

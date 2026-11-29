@@ -238,7 +238,7 @@ void urcu_txn_sw_group_commit(struct urcu_txn_sw_group *group)
  * each slot to its direct new value.  commit() OWNS reclaim:
  *   - nr >= 2 (proxies parked): a reader may hold a proxy, whose old/new
  *     targets and selector live in the record array and the group block; both
- *     are deferred through one call_rcu(urcu_txn_sw_free_rcu) and reclaimed
+ *     are retired together through urcu_txn_sw_retire() and reclaimed
  *     together after a grace period.
  *   - nr <= 1 / sticky OOM (no proxy ever published): the record array is freed
  *     at once and no group block is ever allocated.
@@ -800,10 +800,14 @@ void urcu_txn_sw_discard(struct urcu_txn_sw_txn *t)
 
 /*
  * Retire @blk, the block of a committed transaction that parked proxies, and
- * reuse it once no reader can hold one of them.  It waits for a grace period
- * of @call_rcu_fn's flavor, or of the descriptor cache when retired blocks
- * on this CPU exceed the cache limit.  Defined in liburcu-common
- * (src/urcu-txn.c).
+ * reuse it once no reader can hold one of them, after a grace period of
+ * @call_rcu_fn's flavor or of the descriptor cache.  The retire itself waits
+ * for a cache grace period when:
+ *  - the retired blocks on this CPU exceed the cache limit;
+ *  - the in-flight limit is reached, and the open batch fills or holds
+ *    blocks of another flavor;
+ *  - no batch record can be allocated.
+ * Defined in liburcu-common (src/urcu-txn.c).
  */
 void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
 		void (*call_rcu_fn)(struct rcu_head *, void (*)(struct rcu_head *)));
@@ -827,6 +831,7 @@ void urcu_txn_cache_put(void);
  * The cache limit: bytes of retired descriptor blocks that one CPU may hold
  * before it waits for a cache grace period to reuse them.  0 means no limit.
  * It limits mutation bursts: a retire that crosses it waits for readers.
+ * The in-flight limit below can make a retire wait too.
  * The default is 16 KiB, or URCU_TXN_CACHE_LIMIT from the environment.
  */
 size_t urcu_txn_cache_get_limit(void);
@@ -834,6 +839,21 @@ void urcu_txn_cache_set_limit(size_t bytes);
 /* Statistics: how many times a pool stole, and the bytes still pending. */
 unsigned long urcu_txn_cache_steal_count(void);
 size_t urcu_txn_cache_pending(void);
+
+/*
+ * The in-flight limit caps the batch records handed to call_rcu() whose
+ * callback has not run yet, process-wide.  At the limit, the retire steals a
+ * full batch instead: it waits for a cache grace period and frees the blocks
+ * itself.  So the records stay bounded even while the flavor's grace
+ * periods stall.  The limit is soft: it can be passed by less than one
+ * record per pool.  It is shared by every flavor.  So one flavor whose
+ * callbacks stall makes the retires of all flavors steal.  0 means no limit.
+ * The default is 1024 records (about 300 KB).  urcu_txn_cache_in_flight()
+ * reads the current count.
+ */
+unsigned long urcu_txn_cache_get_in_flight_max(void);
+void urcu_txn_cache_set_in_flight_max(unsigned long records);
+unsigned long urcu_txn_cache_in_flight(void);
 
 /*
  * Wait for one grace period of the descriptor cache, then free every
@@ -1284,21 +1304,23 @@ void urcu_txn_sw_install(struct urcu_txn_sw_txn *t)
  * contention, so ABORT is never returned.
  *
  * @call_rcu_fn is the reclaim deferral: when proxies are parked (nr >= 2), the
- * group block (carrying the record array) is handed to call_rcu_fn(block,
- * urcu_txn_sw_free_rcu) so it is freed after a grace period retires any proxy a
- * reader may still hold.  It has the flavor call_rcu signature, so an embedder
- * passes its RCU flavor's call_rcu directly -- letting a FLAVOR-AGNOSTIC
- * embedder (one that selects its flavor at runtime, e.g. through a
- * rcu_flavor_struct vtable: flavor->update_call_rcu) drive reclaim without this
- * header binding a compile-time flavor.  An embedder that KNOWS no reader can
- * hold a proxy (a single-threaded / exclusive build) may pass a synchronous
- * shim -- void f(head, func){ func(head); } -- to free in place with no grace
- * period.  The convenience wrapper urcu_txn_sw_commit() passes the
- * compile-time-selected call_rcu (hence its include-after-flavor requirement).
+ * group block (carrying the record array) is retired through
+ * urcu_txn_sw_retire(), which batches it and hands the batch to call_rcu_fn,
+ * or steals it after a cache grace period.  So it is freed only once no reader
+ * can still hold one of its proxies.  It has the flavor call_rcu signature, so
+ * an embedder passes its RCU flavor's call_rcu directly -- letting a
+ * FLAVOR-AGNOSTIC embedder (one that selects its flavor at runtime, e.g.
+ * through a rcu_flavor_struct vtable: flavor->update_call_rcu) drive reclaim
+ * without this header binding a compile-time flavor.  An embedder that KNOWS
+ * no reader can hold a proxy (a single-threaded / exclusive build) may pass a
+ * synchronous shim -- void f(head, func){ func(head); } -- to free in place
+ * with no grace period.  The convenience wrapper urcu_txn_sw_commit() passes
+ * the compile-time-selected call_rcu (hence its include-after-flavor
+ * requirement).
  *
  * Reclaim:
  *   - nr >= 2 (proxies parked): the group block (carrying the record array) is
- *     deferred through call_rcu_fn(.., urcu_txn_sw_free_rcu).
+ *     retired through urcu_txn_sw_retire().
  *   - nr <= 1 / sticky OOM (no proxy ever published): the record array is freed
  *     at once (caller-owned inline storage is left untouched); no group block
  *     was allocated, and @call_rcu_fn is never invoked.

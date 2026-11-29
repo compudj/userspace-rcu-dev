@@ -139,9 +139,22 @@ void *urcu_txn_sw_resolve_slow(void **slot, uintptr_t tag)
  *   - batches whose callback ran, until the next retire on that pool reaps
  *     them;
  *   - the batch record of each stolen batch, about 300 bytes per 32
- *     blocks, until its callback runs and frees it.  While the caller
- *     flavor's grace periods stall, these records accumulate: the steal
- *     bounds the blocks, not the callbacks.
+ *     blocks, until its callback runs and frees it.
+ *
+ * The records that wait for a callback are capped process-wide (the
+ * in-flight limit, 1024 by default).  At the cap, a retire steals instead
+ * of handing a batch to call_rcu().  It does so when the open batch fills,
+ * and when the open batch holds blocks of another flavor.  So while the
+ * caller flavor's grace periods stall, the steal bounds the blocks and the
+ * cap bounds the records.  The count is global, not per pool: a callback
+ * may run after the last urcu_txn_cache_put() freed the pools.
+ *
+ * The cap is soft.  Each pool tests and raises the count under its own
+ * lock.  Pools that test it at once can each pass it by one record, so the
+ * count can exceed the cap by nr_pools - 1.  The cap also couples the
+ * flavors.  Once one flavor whose callbacks stall fills it, every full
+ * batch of every flavor steals.  That costs one cache grace period per 32
+ * retires on each pool.
  */
 #define URCU_TXN_SW_BATCH	32
 
@@ -174,6 +187,9 @@ static struct urcu_txn_sw_pool *urcu_txn_sw_pools;
 static int urcu_txn_sw_nr_pools;
 static size_t urcu_txn_cache_limit = 16UL << 10;	/* bytes per CPU; 0: none */
 static unsigned long urcu_txn_cache_steals;
+/* Batch records handed to call_rcu() whose callback has not run yet. */
+static unsigned long urcu_txn_cache_in_flight_records;
+static unsigned long urcu_txn_cache_in_flight_max = 1024;	/* 0: none */
 
 static pthread_mutex_t urcu_txn_cache_ref_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long urcu_txn_cache_refcount;	/* under ref_lock */
@@ -292,6 +308,7 @@ static void urcu_txn_sw_batch_done(struct rcu_head *head)
 	struct urcu_txn_sw_batch *b = caa_container_of(head,
 			struct urcu_txn_sw_batch, head);
 
+	uatomic_dec(&urcu_txn_cache_in_flight_records);
 	if (uatomic_xchg(&b->state, URCU_TXN_SW_BATCH_DONE) ==
 			URCU_TXN_SW_BATCH_STOLEN)
 		free(b);
@@ -357,6 +374,11 @@ static void urcu_txn_sw_batch_queue(struct urcu_txn_sw_pool *p)
 	p->open = NULL;
 	b->next = p->queued;
 	p->queued = b;
+	/*
+	 * Count the record before the call.  A synchronous call_rcu_fn runs
+	 * the callback inside the call, and the callback drops the count.
+	 */
+	uatomic_inc(&urcu_txn_cache_in_flight_records);
 	b->call_rcu_fn(&b->head, urcu_txn_sw_batch_done);
 }
 
@@ -466,6 +488,30 @@ void urcu_txn_cache_drain(void)
 	}
 }
 
+static bool urcu_txn_sw_in_flight_full(void)
+{
+	unsigned long max = uatomic_load(&urcu_txn_cache_in_flight_max,
+			CMM_RELAXED);
+
+	return max && uatomic_load(&urcu_txn_cache_in_flight_records,
+			CMM_RELAXED) >= max;
+}
+
+unsigned long urcu_txn_cache_get_in_flight_max(void)
+{
+	return uatomic_load(&urcu_txn_cache_in_flight_max, CMM_RELAXED);
+}
+
+void urcu_txn_cache_set_in_flight_max(unsigned long records)
+{
+	uatomic_store(&urcu_txn_cache_in_flight_max, records, CMM_RELAXED);
+}
+
+unsigned long urcu_txn_cache_in_flight(void)
+{
+	return uatomic_load(&urcu_txn_cache_in_flight_records, CMM_RELAXED);
+}
+
 void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
 		void (*call_rcu_fn)(struct rcu_head *, void (*)(struct rcu_head *)))
 {
@@ -487,8 +533,20 @@ void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
 	p = &urcu_txn_sw_pools[cpu];
 	pthread_mutex_lock(&p->lock);
 	urcu_txn_sw_pool_reap(p);
-	if (p->open && p->open->call_rcu_fn != call_rcu_fn)
-		urcu_txn_sw_batch_queue(p);
+	if (p->open && p->open->call_rcu_fn != call_rcu_fn) {
+		/*
+		 * An empty batch needs no grace period of either flavor: give
+		 * it the new flavor.  A steal leaves the open batch empty.
+		 */
+		if (!p->open->nr) {
+			p->open->call_rcu_fn = call_rcu_fn;
+		} else if (urcu_txn_sw_in_flight_full()) {
+			urcu_txn_sw_pool_steal(p);	/* empties p->open */
+			p->open->call_rcu_fn = call_rcu_fn;
+		} else {
+			urcu_txn_sw_batch_queue(p);
+		}
+	}
 	if (!p->open && !(p->open = urcu_txn_sw_batch_get(p, call_rcu_fn))) {
 		/*
 		 * No memory for a batch record: steal instead.  A steal
@@ -504,8 +562,16 @@ void urcu_txn_sw_retire(struct urcu_txn_sw_block *blk,
 	p->open->bytes += urcu_txn_sw_blocksize(blk->cap);
 	uatomic_store(&p->pending,
 		p->pending + urcu_txn_sw_blocksize(blk->cap), CMM_RELAXED);
-	if (p->open->nr == URCU_TXN_SW_BATCH)
-		urcu_txn_sw_batch_queue(p);
+	if (p->open->nr == URCU_TXN_SW_BATCH) {
+		/*
+		 * At the in-flight cap, steal instead of queueing, so that no
+		 * new record waits for a callback.
+		 */
+		if (urcu_txn_sw_in_flight_full())
+			urcu_txn_sw_pool_steal(p);
+		else
+			urcu_txn_sw_batch_queue(p);
+	}
 	limit = urcu_txn_cache_get_limit();
 	if (limit && p->pending > limit)
 		urcu_txn_sw_pool_steal(p);
