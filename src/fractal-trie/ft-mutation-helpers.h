@@ -4001,6 +4001,7 @@ extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
 extern long cds_ft_fault_compact_repeat;
 extern unsigned long cds_ft_fault_compact_refused;
+extern unsigned long cds_ft_cov_rekey_single_canon;
 extern long cds_ft_fault_removeall_countdown;
 #endif
 

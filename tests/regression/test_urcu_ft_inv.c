@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(154 + NR_TESTS_REKEY_DLM)	/* +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(155 + NR_TESTS_REKEY_DLM)	/* +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -16112,6 +16112,336 @@ retry:
 	if (inv_detach_orphan_shape_one(true))
 		ret = -1;
 	if (inv_detach_orphan_shape_one(false))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * INVARIANT: a rekey whose source is a residue keeps every key and leaves a
+ * trie that verifies.  FINE writers, skip-compressed on (when the build
+ * supports it).  It runs twice: ordered list off, then on.
+ *
+ * A residue is a non-root internal with one child and no key.
+ * cds_ft_verify refuses it in skip-compressed mode.  The rekey copies its
+ * source.  When the source is a residue, the copy has one child, and
+ * ft_compress_single_child_if_needed canonicalizes it with a record-only
+ * glue.  In skip-compressed mode no known path leaves a residue:
+ * - a remove folds the collapse into its own commit;
+ * - when that collapse loses its race or fails to allocate, the whole
+ *   remove fails and retries;
+ * - the merged run cannot exceed its length bound with keys of at most
+ *   FT_MAX_KEY_LEN bytes.
+ * A single-threaded test cannot build a residue either.  So this test
+ * races removes against rekeys of the same junction, and counts whether
+ * the input occurred.  If a future change opens a window, the count shows
+ * it, and the oracle checks what the rekey does with it.
+ *
+ * Each key has this layout:
+ *
+ *   'k' | prefix p (0..7) | side 'A' or 'B' | 16 x 'r' | writer id
+ *
+ * The 16-byte run is a compressed node.  Below it, the junction has one
+ * child per writer key present.
+ *
+ * - Each writer owns one key per prefix.  It inserts the key on side A.
+ *   Then it removes it from whichever side holds it.
+ * - Mover m owns the prefixes p with p % RR_MOVERS == m.  It merges a
+ *   junction into the junction on the other side (cds_ft_rekey_merge).
+ *   The junction path is the source key.
+ *
+ * Oracle: every insert of a writer's own key succeeds.  The trie verifies.
+ * Its key count equals the number of keys the writers hold.  At least one
+ * remove and one move succeed.  The run prints how often the rekey met a
+ * one-child copy (cds_ft_cov_rekey_single_canon).  It counts only with
+ * FEATURE_FT_FAULT_INJECT, and the test does not check it.
+ */
+#define RR_WRITERS	6
+#define RR_MOVERS	2
+#define RR_PREFIXES	8
+#define RR_RUN		16
+#define RR_KLEN		(3 + RR_RUN + 1)
+#define RR_MS		3000
+#ifdef FEATURE_FT_FAULT_INJECT
+extern unsigned long cds_ft_cov_rekey_single_canon;
+#endif
+static unsigned long rr_bad;
+struct rr_writer_arg {
+	struct cds_ft *ft;
+	unsigned int id;
+	unsigned long inserts, removes, present, relooks;
+	struct ft_test_node *own[RR_PREFIXES];
+};
+struct rr_mover_arg {
+	struct cds_ft *ft;
+	unsigned int m;
+	unsigned long ok, notfound, busy, other;
+};
+
+/*
+ * Write the path of junction @p on @side into @k, without the writer byte.
+ * A mover uses it as the rekey key.
+ */
+static void rr_junction(uint8_t *k, unsigned int p, char side)
+{
+	k[0] = 'k';
+	k[1] = (uint8_t) p;
+	k[2] = (uint8_t) side;
+	memset(&k[3], 'r', RR_RUN);
+}
+
+static void *rr_writer(void *arg)
+{
+	struct rr_writer_arg *a = (struct rr_writer_arg *) arg;
+	unsigned int seed = 0x7e5d0000u + a->id;
+	struct cds_ft_iter *iter;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(a->ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	while (!test_stop_load()) {
+		unsigned int p = (unsigned int) rand_r(&seed) % RR_PREFIXES;
+		struct ft_test_node *n = a->own[p];
+		uint8_t key[RR_KLEN];
+
+		rr_junction(key, p, 'A');
+		key[RR_KLEN - 1] = (uint8_t) a->id;
+		if (!n) {
+			n = node_alloc(((uint64_t) a->id << 32) | p);
+			n->value = RR_KLEN;
+			rcu_read_lock();
+			if (cds_ft_insert(a->ft, key, RR_KLEN, &n->node)
+					!= CDS_FT_STATUS_OK) {
+				rcu_read_unlock();
+				node_free(n);
+				uatomic_inc(&rr_bad);
+				break;
+			}
+			rcu_read_unlock();
+			a->own[p] = n;
+			a->present++;
+			a->inserts++;
+		} else {
+			/*
+			 * A mover can carry the key to the other side between
+			 * the lookup and the remove.  So try side A and side B
+			 * in turn until the remove succeeds.  The key is this
+			 * writer's alone, so it is always on one of the two
+			 * sides.
+			 */
+			unsigned int tries;
+			bool done = false;
+
+			for (tries = 0; !done && !test_stop_load(); tries++) {
+				char side = (tries & 1) ? 'B' : 'A';
+
+				key[2] = (uint8_t) side;
+				rcu_read_lock();
+				cds_ft_iter_set_key(iter, key, RR_KLEN);
+				if (cds_ft_lookup(a->ft, iter) ==
+						CDS_FT_STATUS_OK &&
+						cds_ft_iter_node(iter) == &n->node &&
+						cds_ft_remove(a->ft, iter, &n->node)
+						== CDS_FT_STATUS_OK)
+					done = true;
+				rcu_read_unlock();
+				if (!done) {
+					a->relooks++;
+					rcu_quiescent_state();
+				}
+			}
+			if (!done)
+				break;	/* stopped: the key stays, still owned */
+			node_free_rcu(n);
+			a->own[p] = NULL;
+			a->present--;
+			a->removes++;
+		}
+		rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *rr_mover(void *arg)
+{
+	struct rr_mover_arg *a = (struct rr_mover_arg *) arg;
+	unsigned int seed = 0x30fe0000u + a->m;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	while (!test_stop_load()) {
+		unsigned int p = a->m + RR_MOVERS *
+			((unsigned int) rand_r(&seed) %
+				(RR_PREFIXES / RR_MOVERS));
+		bool to_b = rand_r(&seed) & 1;
+		uint8_t src[3 + RR_RUN], dst[3 + RR_RUN];
+		enum cds_ft_status st;
+
+		rr_junction(src, p, to_b ? 'A' : 'B');
+		rr_junction(dst, p, to_b ? 'B' : 'A');
+		/*
+		 * Call the rekey outside a read-side section: it can wait
+		 * for a grace period.
+		 */
+		st = cds_ft_rekey_merge(a->ft, dst, sizeof(dst), src,
+			sizeof(src));
+		if (st == CDS_FT_STATUS_OK)
+			a->ok++;
+		else if (st == CDS_FT_STATUS_NOT_FOUND)
+			a->notfound++;
+		else if (st == CDS_FT_STATUS_BUSY_ERROR ||
+				st == CDS_FT_STATUS_MEMORY_ERROR)
+			a->busy++;
+		else
+			a->other++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static struct cds_ft *rr_create(struct cds_ft_group **group_out,
+		bool list_on)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	/*
+	 * SPECULATIVE turns on skip-compressed when the build supports it.
+	 * This test needs it.
+	 */
+	if (cds_ft_group_attr_set_lookup_optimization(attr,
+			CDS_FT_LOOKUP_OPTIMIZE_SPECULATIVE) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, list_on) < 0 ||
+			cds_ft_group_attr_set_writer_strategy(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	*group_out = group;
+	return ft;
+}
+
+static int inv_rekey_from_residue_one(bool list_on)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = rr_create(&group, list_on);
+	pthread_t wth[RR_WRITERS], mth[RR_MOVERS];
+	static struct rr_writer_arg w[RR_WRITERS];
+	static struct rr_mover_arg m[RR_MOVERS];
+	const char *env = getenv("FT_INV_REKEY_RESIDUE_MS");
+	unsigned long long ms = env ? strtoull(env, NULL, 10) : RR_MS;
+	unsigned long present = 0, removes = 0, relooks = 0, nr_keys;
+	unsigned long mok = 0, mnf = 0, mbusy = 0, mother = 0, canon = 0;
+	struct timespec t0;
+	unsigned int i;
+	int ret = 0;
+
+	rr_bad = 0;
+#ifdef FEATURE_FT_FAULT_INJECT
+	canon = uatomic_read(&cds_ft_cov_rekey_single_canon);
+#endif
+	test_go_set(0);
+	test_stop_set(0);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	for (i = 0; i < RR_WRITERS; i++) {
+		memset(&w[i], 0, sizeof(w[i]));
+		w[i].ft = ft;
+		w[i].id = i;
+		pthread_create(&wth[i], NULL, rr_writer, &w[i]);
+	}
+	for (i = 0; i < RR_MOVERS; i++) {
+		memset(&m[i], 0, sizeof(m[i]));
+		m[i].ft = ft;
+		m[i].m = i;
+		pthread_create(&mth[i], NULL, rr_mover, &m[i]);
+	}
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	test_go_set(1);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (elapsed_ms(&t0) < ms)
+		rcu_quiescent_state();
+	test_stop_set(1);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	rcu_thread_offline();
+	for (i = 0; i < RR_WRITERS; i++) {
+		pthread_join(wth[i], NULL);
+		present += w[i].present;
+		removes += w[i].removes;
+		relooks += w[i].relooks;
+	}
+	for (i = 0; i < RR_MOVERS; i++) {
+		pthread_join(mth[i], NULL);
+		mok += m[i].ok;
+		mnf += m[i].notfound;
+		mbusy += m[i].busy;
+		mother += m[i].other;
+	}
+	rcu_thread_online();
+#ifdef FEATURE_FT_FAULT_INJECT
+	canon = uatomic_read(&cds_ft_cov_rekey_single_canon) - canon;
+#endif
+
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "inv_rekey_from_residue: verify failed "
+			"(list %s)\n", list_on ? "on" : "off");
+		ret = -1;
+	}
+	rcu_read_lock();
+	nr_keys = cds_ft_count_keys(ft);
+	rcu_read_unlock();
+	fprintf(stderr, "# inv_rekey_from_residue list %s: %lu removes "
+		"(%lu re-looks), %lu present, %lu keys; moves %lu ok, "
+		"%lu empty, %lu busy, %lu other; one-child copies %lu%s\n",
+		list_on ? "on" : "off", removes, relooks, present, nr_keys,
+		mok, mnf, mbusy, mother, canon,
+#ifdef FEATURE_FT_FAULT_INJECT
+		""
+#else
+		" (not counted: no FEATURE_FT_FAULT_INJECT)"
+#endif
+		);
+	if (rr_bad) {
+		fprintf(stderr, "inv_rekey_from_residue: %lu insert(s) of a "
+			"writer's own key failed\n", rr_bad);
+		ret = -1;
+	}
+	if (nr_keys != present) {
+		fprintf(stderr, "inv_rekey_from_residue: trie holds %lu keys, "
+			"writers hold %lu\n", nr_keys, present);
+		ret = -1;
+	}
+	if (removes == 0 || mok == 0) {
+		fprintf(stderr, "inv_rekey_from_residue: no removes (%lu) or "
+			"no moves (%lu)\n", removes, mok);
+		ret = -1;
+	}
+	drain_trie_keep_group(ft);
+	rcu_barrier();
+	cds_ft_group_destroy(group);
+	return ret;
+}
+
+static int inv_rekey_from_residue(void)
+{
+	int ret = 0;
+
+	if (inv_rekey_from_residue_one(false))
+		ret = -1;
+	if (inv_rekey_from_residue_one(true))
 		ret = -1;
 	return ret;
 }
@@ -32477,6 +32807,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_prefix_siblings_compressed_holder);
 	RUN_TEST(inv_concurrent_insert_unique_prefix);
 	RUN_TEST(inv_detach_orphan_shape);
+	RUN_TEST(inv_rekey_from_residue);
 	RUN_TEST(inv_compact_vs_rekey);
 	RUN_TEST(inv_compact_vs_graft);
 	RUN_TEST(inv_walk_complete_vs_writers);

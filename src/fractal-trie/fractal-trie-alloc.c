@@ -1494,6 +1494,16 @@ long cds_ft_fault_compact_repeat = 1;
 unsigned long cds_ft_fault_compact_refused;
 
 /*
+ * Count of the one-child copies which the rekey canonicalizes, in
+ * ft_compress_single_child_if_needed with a record-only glue.  A copy has
+ * one child only when the rekey source is a residue.  A residue is a
+ * non-root internal with one child and no key.  In skip-compressed mode no
+ * known path leaves one (see inv_rekey_from_residue).  So a test reads this
+ * count to know whether its run reached the path.
+ */
+unsigned long cds_ft_cov_rekey_single_canon;
+
+/*
  * Test-only seam hook, called by ft_writer_lock_gp_wait between releasing the
  * FT-wide lock and waiting for the grace period.  A test uses it to park a
  * bulk op at its seam, where point writers may run.

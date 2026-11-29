@@ -391,6 +391,10 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 	ft_nr_keys_store(ft,cn_meta, ft_nr_keys_get(meta), CMM_RELAXED);
 	cflag = ft_compressed_node_flag(cn);
 	if (glue) {
+#ifdef FEATURE_FT_FAULT_INJECT
+		if (glue->record_only)
+			uatomic_inc(&cds_ft_cov_rekey_single_canon);
+#endif
 		/*
 		 * Build-invisible path (graft transaction).  @node and
 		 * @single_cn are LIVE source data that must survive an OOM
