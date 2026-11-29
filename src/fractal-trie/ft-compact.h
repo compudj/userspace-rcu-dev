@@ -758,9 +758,26 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 					&old->lnode.next),
 			};
 			struct ft_ord_cell_edge edges[4] = { 0 };
+			/*
+			 * The holder's lock is registered in @t, and @ctx does
+			 * not name @t.  A refused take queues on the FIFO lane
+			 * only when the op holds nothing
+			 * (ft_lock_ctx_holds_nothing).  So pass @cctx, which
+			 * names @t and chains @ctx.  A refused take then sees
+			 * the holder's lock and returns without queueing.  When
+			 * @h.shared, the op already held the holder through
+			 * @ctx, and @cctx still sees that hold.
+			 */
+			struct ft_lock_ctx cctx = {
+				.held = {
+					.txn = t,
+					.outer = ctx ? &ctx->held : NULL,
+				},
+				.op = ctx ? ctx->op : NULL,
+			};
 			unsigned int n;
 
-			sret = ft_cell_lockset_take(ft, ctx, t, &plan);
+			sret = ft_cell_lockset_take(ft, &cctx, t, &plan);
 			if (!sret) {
 				n = ft_ord_cell_swap_edges(ft, old, new_cell,
 					edges, 0);
