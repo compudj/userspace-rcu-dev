@@ -11690,9 +11690,12 @@ void ft_acq_guard_add(struct ft_acq_guard *g, int *nr, void **slot,
 	(*nr)++;
 }
 
+/* Defined after struct ft_glue. */
+static bool ft_glue_holds_any(const struct ft_glue *g);
+
 /*
- * ☞ DOES THE OP HOLD ANYTHING AT ALL?  Check the whole ctx chain, in both
- * registries.
+ * ☞ DOES THE OP HOLD ANYTHING AT ALL?  Check each frame of the ctx chain:
+ * its extras, its txn and its glue.
  *
  * This is a required precondition for touching the FIFO lane below.  A
  * thread that queues on the lane WHILE HOLDING A LOCK closes a cycle.  The
@@ -11713,6 +11716,14 @@ bool ft_lock_ctx_holds_nothing(const struct ft_lock_ctx *ctx)
 		if (hs->nr_extra)
 			return false;
 		if (hs->txn && hs->txn->nr_locks)
+			return false;
+		/*
+		 * A glue can hold a fence that no registry names, for
+		 * example a publish parent taken while the glue has no txn.
+		 * ft_held_set_snap answers holds() through @glue, so this
+		 * guard asks it too.
+		 */
+		if (hs->glue && ft_glue_holds_any(hs->glue))
 			return false;
 	}
 	return true;
@@ -22014,6 +22025,50 @@ struct ft_glue {
 	struct cds_ft_inode_flag *built_floor[FT_GLUE_FLOOR_BUILT];
 	struct ft_glue_splice splices_floor[FT_GLUE_FLOOR_SPLICE];
 };
+
+/*
+ * Return true if @g holds any lock word.  Check the sources which
+ * ft_glue_held_snap_one answers holds() from:
+ * - a publish parent or grandparent holder that is not scrubbed;
+ * - the split and caller holders;
+ * - a dup-chain splice holder, which is not in the txn registry;
+ * - a fenced free-list entry not yet consumed by a commit.
+ * Check also two sources which ft_glue_held_snap_one does not read:
+ * - a fence the caller took for the next absorb (@absorb_node);
+ * - a lock in the glue's own txn.
+ * A shared hold counts: it is still a word this op holds.  A yes that is
+ * stale only keeps the op off the lane.  Keep the first list in step with
+ * ft_glue_held_snap_one.
+ */
+static bool ft_glue_holds_any_one(const struct ft_glue *g)
+{
+	int i;
+
+	if (g->txn && g->txn->nr_locks)
+		return true;
+	if (g->publish_parent_holder && !g->publish_parent_scrubbed)
+		return true;
+	if (g->publish_gp_holder && !g->publish_gp_scrubbed)
+		return true;
+	if (g->split_cn_holder || g->caller_holder)
+		return true;
+	for (i = 0; i < g->nr_splices; i++)
+		if (g->splices[i].holder)
+			return true;
+	if (g->absorb_node && g->absorb_held.lock)
+		return true;
+	for (i = 0; i < g->nr_free; i++)
+		if (g->free_list[i].fenced && !g->free_list[i].consumed)
+			return true;
+	return false;
+}
+
+/* Ask @g and, for a cross-trie op, its peer glue. */
+static bool ft_glue_holds_any(const struct ft_glue *g)
+{
+	return ft_glue_holds_any_one(g) ||
+		(g->peer && ft_glue_holds_any_one(g->peer));
+}
 
 /*
  * Build the op's lock context, as a glue op carries it.  It has two parts:
