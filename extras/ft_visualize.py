@@ -522,6 +522,11 @@ def consume_trace(args, m):
             key_byte = int(pf['key_byte'])
             child = int(pf['child'])
             parent_level = int(pf['parent_level'])
+            # UINT_MAX: the emitting function does not know the depth
+            # (ft_node_set_nth_rec, ft_node_replace_ptr).  Record the
+            # edge, but neither set a level nor kill on a level
+            # conflict; derive_levels fills the levels in.
+            level_known = parent_level != 0xFFFFFFFF
             parent_kind = enum_label(pf['parent_kind'])
             child_kind = enum_label(pf['child_kind'])
             try:
@@ -560,13 +565,15 @@ def consume_trace(args, m):
             is_internal_parent = not (
                 parent_kind in ('COMPRESSED', 'COLLAPSED'))
             existing = m.cur_life.get(parent)
-            if existing is not None and is_internal_parent:
+            if existing is not None and is_internal_parent and level_known:
                 prev_lvl = m.nodes[existing].get('level')
                 if prev_lvl is not None and prev_lvl != parent_level:
                     m.kill(parent)
             p_life = m.birth(parent, ts, parent_kind)
             m.set_kind(p_life, parent_kind)
-            if is_internal_parent:
+            if not level_known:
+                pass
+            elif is_internal_parent:
                 m.set_level(p_life, parent_level, force=True)
             else:
                 # For compressed/collapsed parents, only seed the
@@ -591,8 +598,9 @@ def consume_trace(args, m):
                 # holds a skip pointer whose skip_len bytes are
                 # absorbed by the virtual compressed node before
                 # the real child's level.
-                m.set_level(c_life,
-                    parent_level + 1 + child_skip_len, force=True)
+                if level_known:
+                    m.set_level(c_life,
+                        parent_level + 1 + child_skip_len, force=True)
                 # Slot replacement: rewire the edge to the new child.
                 # We deliberately do NOT kill the previous child's
                 # lifetime here — in graft / graft_swap, a slot

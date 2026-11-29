@@ -4132,7 +4132,7 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 	if (ret == 0)
 		FT_TP(tree_edge_set, (const void *) ft,
 			(const void *) *node_flag,
-			(unsigned int) node_depth, (uint8_t) n,
+			UINT_MAX /* depth not known here */, (uint8_t) n,
 			(const void *) child_node_flag);
 	return ret;
 }
@@ -4266,7 +4266,7 @@ int ft_node_replace_ptr(struct cds_ft *ft,
 	if (ret == 0)
 		FT_TP(tree_edge_set, (const void *) ft,
 			(const void *) *parent_node_flag_ptr,
-			(unsigned int) node_depth, (uint8_t) n,
+			UINT_MAX /* depth not known here */, (uint8_t) n,
 			(const void *) newptr);
 	return ret;
 }

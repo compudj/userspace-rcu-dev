@@ -372,11 +372,16 @@ LTTNG_UST_TRACEPOINT_EVENT(cds_ft, root_publish,
 
 /*
  * Structural edge change: a parent node's child slot at ordinal
- * byte `key_byte` is now `child`.  Fired after ft_node_set_nth()
- * and ft_node_replace_ptr() succeed.  These are the functions
- * where the real (parent, key_byte, child, parent_level) is
- * unambiguously known.  child == NULL means the slot was cleared
+ * byte `key_byte` is now `child`.  It fires after
+ * ft_node_set_nth_rec() and ft_node_replace_ptr() succeed.  The
+ * insert and graft paths which publish an edge without these two
+ * functions fire it too.  child == NULL means the slot was cleared
  * (detach / removal).
+ *
+ * parent_level is UINT_MAX when the caller does not know the
+ * parent's depth.  ft_node_set_nth_rec() and ft_node_replace_ptr()
+ * always pass UINT_MAX.  extras/ft_visualize.py then sets no level
+ * from the event.
  *
  * A consumer should use this tracepoint to reconstruct the trie
  * topology.  publish_to_parent is a lower-level event about the
