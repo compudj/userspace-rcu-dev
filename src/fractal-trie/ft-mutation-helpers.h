@@ -15478,11 +15478,14 @@ int ft_flip_txn_lock_root(struct ft_flip_txn *t,
 		/* Carry the op and the outer frames, as the parent lane does. */
 		struct ft_lock_ctx lctx = {
 			.op = ctx ? ctx->op : NULL,
+			/*
+			 * Chain the caller's whole frame.  Its @txn may not
+			 * be @t, and the locks registered there are still
+			 * held.  The dedupe and the lane guard must both see
+			 * them.
+			 */
 			.held = { .txn = t,
-				.extra = ctx ? ctx->held.extra : NULL,
-				.nr_extra = ctx ? ctx->held.nr_extra : 0,
-				.glue = ctx ? ctx->held.glue : NULL,
-				.outer = ctx ? ctx->held.outer : NULL },
+				.outer = ctx ? &ctx->held : NULL },
 		};
 
 		set[0].anchor = &rft->root_lock;
@@ -16526,9 +16529,9 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 #endif
 	if (ft->lock_fine && t && parent_nf) {
 		/*
-		 * @t is the registry this record joins, so it is authoritative
-		 * for the dedupe.  @ctx contributes the anchor source and any
-		 * marks the op keeps outside a txn.
+		 * @t is the registry this record joins.  @ctx contributes the
+		 * anchor source and every lock the op already holds, in its
+		 * own txn or outside one.
 		 */
 		struct ft_lock_ctx lctx = {
 			/*
@@ -16542,18 +16545,16 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 			 */
 			.op = ctx ? ctx->op : NULL,
 			/*
-			 * Carry the outer frame too.  An op's held set is a
-			 * chain of frames.  A frame that names a subset of
-			 * it refuses the op's own fence
+			 * Chain the caller's whole frame as @outer.  An op's
+			 * held set is a chain of frames.  A frame that names
+			 * a subset of it refuses the op's own fence
 			 * (ft-dlm-lock-coarseness.md, "a carrier the frame
 			 * does not name").  Dropping @outer here made a word
-			 * held by the caller's frame read as a peer's.
+			 * held by the caller's frame read as a peer's.  The
+			 * caller's @txn counts too: it may not be @t.
 			 */
 			.held = { .txn = t,
-				.extra = ctx ? ctx->held.extra : NULL,
-				.nr_extra = ctx ? ctx->held.nr_extra : 0,
-				.glue = ctx ? ctx->held.glue : NULL,
-				.outer = ctx ? ctx->held.outer : NULL },
+				.outer = ctx ? &ctx->held : NULL },
 		};
 		struct ft_held_anchor held;
 
