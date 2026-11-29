@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (430 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (431 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (377 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (378 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -18215,6 +18215,116 @@ static int test_rekey_promote_skipx_dual_coherent(void)
 		return -1;
 	return rekey_promote_skipx_dual_coherent("zhab", "zhabbb", "zwe",
 			"zhabb", "zweb");
+}
+
+/*
+ * Rekey a source whose top is a plain interior node, over many shapes.
+ *
+ * Each row builds one trie and moves @src to @dst with cds_ft_rekey_merge().
+ * Then it checks four things:
+ *  - the rekey returns CDS_FT_STATUS_OK;
+ *  - cds_ft_verify() accepts the trie;
+ *  - the trie holds as many keys as before;
+ *  - the key @moved is present, and its old name is gone.
+ *
+ * The name of a row says its shape.  A comment after a row says what its
+ * name does not.
+ */
+struct rekey_pi_shape {
+	const char *name;
+	const char *keys[6];
+	const char *dst, *src, *moved;
+};
+
+static const struct rekey_pi_shape rekey_pi_shapes[] = {
+	{ "internal-child", { "zhelloa", "zhellob", "zq", "za" },
+		"zwe", "zhe", "zwelloa" },
+	{ "leaf", { "zhello", "zq", "za" }, "zwe", "zhe", "zwello" },
+	/* "zwa" exists, so @dst lands below the existing node "zw". */
+	{ "deepened-dst", { "zhello", "zq", "zwa" }, "zwe", "zhe", "zwello" },
+	{ "colocated", { "zh", "zhello", "zq" }, "zwe", "zhe", "zwello" },
+	{ "colocated-deeper", { "zha", "zhabbb", "zq" },
+		"zwe", "zhab", "zwebb" },
+	/* @src is a branch of two leaves, and "zw" exists. */
+	{ "bare-onechild", { "zhex", "zhey", "zq", "zwa" },
+		"zwe", "zhe", "zwex" },
+	{ "root-junction", { "hello", "q", "wa" }, "we", "he", "wello" },
+	{ "root-junction-colocated", { "h", "hello", "q" },
+		"we", "he", "wello" },
+	{ "deep-chain", { "zq", "zwabcd" }, "zwe", "zwabc", "zwed" },
+	{ "branch2", { "zhea", "zhfb", "zq" }, "zwe", "zhe", "zwea" },
+	{ "branch3", { "zhea", "zhfb", "zhgc", "zq" }, "zwe", "zhe", "zwea" },
+	{ "branch2-colocated", { "zh", "zhea", "zhfb", "zq" },
+		"zwe", "zhe", "zwea" },
+	{ "root-branch2", { "hea", "hfb", "q" }, "we", "he", "wea" },
+	/* The trie that moving "ax" to "az" leaves, then a move at the root. */
+	{ "root-after-move", { "azm", "azn", "ayp", "hello" },
+		"we", "he", "wello" },
+	{ "split-dst-run", { "zabxm", "zabxn", "zaby", "zq" },
+		"zac", "zabx", "zacm" },
+	{ "onechild-leaf", { "zhe", "zq" }, "zwe", "zhe", "zwe" },
+};
+
+static int rekey_pi_shape(const struct rekey_pi_shape *r)
+{
+	char old[32];
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	unsigned long before, after;
+	enum cds_ft_status s;
+	int ret = -1, i;
+
+	/* The old name of @moved: @src, then what follows @dst in @moved. */
+	snprintf(old, sizeof(old), "%s%s", r->src, r->moved + strlen(r->dst));
+	ft = create_varlen_ft(&group);
+	rcu_read_lock();
+	for (i = 0; i < 6 && r->keys[i]; i++) {
+		struct ft_test_node *n = node_alloc(i + 1);
+
+		if (cds_ft_insert(ft, (const uint8_t *) r->keys[i],
+				strlen(r->keys[i]), &n->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	before = cds_ft_count_entries(ft);
+	s = ft_rekey(ft, r->dst, r->src);
+	after = cds_ft_count_entries(ft);
+	if (s != CDS_FT_STATUS_OK)
+		diag("rekey shape %s: %s<-%s answers %s", r->name, r->dst,
+			r->src, cds_ft_status_to_string(s));
+	else if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+		diag("rekey shape %s: cds_ft_verify refuses the trie", r->name);
+	else if (after != before)
+		diag("rekey shape %s: %lu keys before, %lu after", r->name,
+			before, after);
+	else if (!ft_test_has_key(ft, r->moved) || ft_test_has_key(ft, old))
+		diag("rekey shape %s: %s missing or %s still there", r->name,
+			r->moved, old);
+	else
+		ret = 0;
+	rcu_read_unlock();
+	if (drain_trie(ft))
+		ret = -1;
+	rcu_barrier();
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	return ret;
+}
+
+static int test_rekey_plain_interior_shapes(void)
+{
+	unsigned int i;
+	int ret = 0;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_rekey_plain_interior_shapes: skipped, merge "
+			"compiled out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (i = 0; i < CAA_ARRAY_SIZE(rekey_pi_shapes); i++)
+		if (rekey_pi_shape(&rekey_pi_shapes[i]))
+			ret = -1;
+	return ret;
 }
 
 /*
@@ -43917,6 +44027,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_graft_vs_merge);
 	RUN_TEST(test_rekey_skip_slot_bp_atomic_or_refused);
 	RUN_TEST(test_rekey_promote_skipx_dual_coherent);
+	RUN_TEST(test_rekey_plain_interior_shapes);
 	RUN_TEST(test_rekey_promote_into_split_cn);
 	RUN_TEST(test_rekey_cut_run_dst_split_keeps_keys);
 	RUN_TEST(test_rekey_graft_publish_survives_detach);
