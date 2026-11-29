@@ -449,8 +449,8 @@ static unsigned long ft_interleave_next_chunk;
  * @base.  There are three policies.  The CDS_FT_NUMA_INTERLEAVE=0 env
  * var forces a skip of all three.
  *
- *   - CDS_FT_NUMA_INTERLEAVE: per-2 MiB-chunk mbind(MPOL_BIND) round-
- *     robin across the calling thread's allowed nodes.  Binding whole
+ *   - CDS_FT_NUMA_INTERLEAVE: per-2 MiB-chunk mbind(MPOL_PREFERRED)
+ *     round-robin across the calling thread's allowed nodes.  Placing whole
  *     2 MiB spans keeps contiguous virtual ranges node-local, unlike
  *     the kernel's 4 KiB-fine interleave.  The hardware prefetcher and
  *     NUMA locality favour this.  This coarse granularity is the
@@ -472,7 +472,7 @@ static unsigned long ft_interleave_next_chunk;
  *
  *   - CDS_FT_NUMA_DEFAULT: query the process / libnuma policy via
  *     get_mempolicy().  If the process policy is DEFAULT or INTERLEAVE,
- *     treat this group as INTERLEAVE (apply 2 MiB-chunk MPOL_BIND).
+ *     treat this group as INTERLEAVE (apply 2 MiB-chunk MPOL_PREFERRED).
  *     For a process INTERLEAVE policy, this gives the kernel's intent a
  *     THP-friendly placement.  For any other process policy
  *     (PREFERRED/BIND/LOCAL), skip mbind and let the kernel honor the
@@ -541,7 +541,7 @@ void ft_apply_interleave(void *base, size_t size,
 		return;
 	}
 
-	/* CDS_FT_NUMA_INTERLEAVE -- per-2 MiB-chunk MPOL_BIND round-robin. */
+	/* CDS_FT_NUMA_INTERLEAVE: per-2 MiB-chunk MPOL_PREFERRED rotation. */
 	r = syscall(__NR_get_mempolicy, NULL, nodemask, (unsigned long) FT_MAX_NUMA_NODES,
 			NULL, FT_MPOL_F_MEMS_ALLOWED);
 	if (r < 0)
@@ -558,11 +558,18 @@ void ft_apply_interleave(void *base, size_t size,
 			allowed_nodes[nr_allowed++] = (int) i;
 	}
 	/*
-	 * Per-2MB-chunk MPOL_BIND fast path.  It needs:
+	 * Per-2 MiB-chunk MPOL_PREFERRED fast path.  It needs:
 	 *
 	 *   - 2 MiB alignment;
 	 *   - at least one hugepage of room;
 	 *   - multiple allowed nodes, for round-robin to do anything useful.
+	 *
+	 * PREFERRED, not BIND: when the chunk's node is full, the kernel
+	 * puts the page on another node.  BIND fails the fault instead,
+	 * and the OOM killer runs while other nodes have free memory.
+	 * An explicit PREFERRED policy has no MPOL_F_MOF, so
+	 * auto-NUMA-balancing does not migrate these pages, as for BIND
+	 * and INTERLEAVE.
 	 */
 	if (nr_allowed > 1 &&
 	    ((uintptr_t) base & (FT_HUGEPAGE_SIZE - 1)) == 0 &&
@@ -579,7 +586,7 @@ void ft_apply_interleave(void *base, size_t size,
 				1UL << (node % FT_NODEMASK_BITS_PER_LONG);
 			(void) syscall(__NR_mbind,
 				(char *) base + off, FT_HUGEPAGE_SIZE,
-				FT_MPOL_BIND, single,
+				FT_MPOL_PREFERRED, single,
 				(unsigned long) FT_MAX_NUMA_NODES, 0);
 		}
 		/*
@@ -614,7 +621,7 @@ static inline void ft_apply_thp_policy(void *base __attribute__((unused)),
  *
  * NUMA placement: if @numa_policy is INTERLEAVE/DEFAULT (and not
  * overridden by CDS_FT_NUMA_INTERLEAVE=0), apply per-2 MiB-chunk
- * mbind(MPOL_BIND) round-robin across the calling thread's allowed
+ * mbind(MPOL_PREFERRED) round-robin across the calling thread's allowed
  * NUMA nodes.
  *
  * The 2 MiB granularity keeps each contiguous 2 MiB virtual span on a
@@ -2695,7 +2702,7 @@ ft_ext_arena_range_create(int huge)
 	 * process policy:
 	 *  - MPOL_DEFAULT (no process policy): interleave the range.
 	 *  - MPOL_INTERLEAVE (typical numactl --interleave wrapper):
-	 *    promote it to 2 MiB-chunk MPOL_BIND for NUMA-local
+	 *    promote it to 2 MiB-chunk MPOL_PREFERRED for NUMA-local
 	 *    contiguous spans.
 	 *  - LOCAL/PREFERRED/BIND: no mbind.  The kernel honors the
 	 *    process choice at fault time.

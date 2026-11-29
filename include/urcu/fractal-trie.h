@@ -470,8 +470,9 @@ enum cds_ft_numa_policy {
 	 * NUMA nodes.  Every reader sees the same balanced cross-node
 	 * access pattern.  So the worst-case cross-NUMA cost is bounded
 	 * by (NR_NODES - 1) / NR_NODES of accesses.  Each 2 MiB chunk
-	 * stays on a single node, which enables transparent hugepage
-	 * collapse.
+	 * prefers a single node, which enables transparent hugepage
+	 * collapse.  When that node is full, the chunk's pages go to
+	 * another node.
 	 */
 	CDS_FT_NUMA_INTERLEAVE,
 
@@ -709,7 +710,8 @@ void cds_ft_node_init(struct cds_ft_node *node)
  *
  * NUMA: each range is placed with CDS_FT_NUMA_DEFAULT.  With no process
  * policy, the range is interleaved across the allowed nodes: each 2 MiB
- * chunk is bound (MPOL_BIND) to one node.  A process interleave policy
+ * chunk prefers (MPOL_PREFERRED) one node.  When that node is full, its
+ * pages go to another node.  A process interleave policy
  * (e.g. numactl --interleave) gets the same 2 MiB interleave.  A process
  * BIND, PREFERRED or LOCAL policy is left to the kernel at fault time.
  * CDS_FT_NUMA_INTERLEAVE=0 in the environment skips all of this, so pages
@@ -3303,8 +3305,8 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  *                 across NUMA nodes.  Single-threaded performance is within
  *                 noise of LOCAL on modern x86 (the L2/L3 prefetcher works
  *                 fine over 2 MiB chunks of contiguous physical memory).
- *                 Enables transparent hugepage collapse by keeping each
- *                 2 MiB chunk on a single node.
+ *                 Enables transparent hugepage collapse by having each
+ *                 2 MiB chunk prefer a single node.
  *   - LOCAL:      explicit first-touch (skip mbind).  Forces first-touch
  *                 even when no process policy is set, whereas DEFAULT
  *                 interleaves in that case.  Use when you specifically
