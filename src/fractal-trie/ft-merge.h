@@ -2367,6 +2367,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 				ft_ord_first(src_ft), NULL,
 				ft_ord_last(src_ft), NULL, NULL, false);
 			src_side_txn = NULL;	/* consumed */
+			/* Consumed: ft_glue_holds_any must not read it. */
+			gs.txn = NULL;
 		} else if (gs.nr_free) {
 			/*
 			 * List-off root with retires: fuse the gs free-list
@@ -2389,6 +2391,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			ft_glue_tombstone_free_list(&gs);
 			ft_flip_txn_commit_unfailable(src_ft, src_side_txn);
 			src_side_txn = NULL;	/* consumed */
+			/* Consumed: ft_glue_holds_any must not read it. */
+			gs.txn = NULL;
 		} else {
 			/*
 			 * No ordered list, no retires: src->root is the only
