@@ -29,8 +29,9 @@ There are three reasons.
    writers that both record the root's `nr_keys` would both store their own
    `N + 1`.  One update is lost.  The MCAS engine compared the old value, so
    one of the two aborted.  The single-writer engine relies on locks instead.
-   A FINE point op locks only {C, P, GP}: the node it changes, its parent and
-   its grandparent.  No lock covers the ancestors above GP.
+   A FINE point op locks only {C, P}: the node it changes and its parent,
+   plus GP, its grandparent, when P is compressed.  No lock covers the
+   ancestors above them.
 3. A relocation copies the count.  A recompaction copies `nr_keys` into the
    new body of the node.  Under FINE a peer can relocate an ancestor while
    this op's delta still targets the old body.  The delta then lands where no
