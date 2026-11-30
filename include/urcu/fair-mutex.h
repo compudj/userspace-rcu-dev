@@ -98,9 +98,11 @@
  * for the link of a preempted enqueuer (see above).  It sleeps, so the
  * enqueuer can run, but it lasts until the enqueuer links.
  *
- * Compat futex.  Without a futex system call, FUTEX_WAIT returns at once
- * when the word differs, as a real sleep would.  A grant which lands just
- * before the wait then counts as late, so the window grows more often.
+ * Futexes.  Only threads of one process may use the lock, so it uses
+ * private futexes.  Without a futex system call, FUTEX_WAIT returns 0
+ * even when the word already differs.  A real sleep also returns 0, so the
+ * waiter cannot tell the two apart.  So it checks its word just before
+ * the call: a grant which lands before that check does not count as late.
  */
 
 #include <errno.h>
@@ -144,6 +146,10 @@ enum cds_fair_mutex_state {
 	 */
 	CDS_FAIR_MUTEX_WOKEN	= (1 << 5),
 };
+
+/* Private futexes: only threads of this process use the lock. */
+#define CDS_FAIR_MUTEX_FUTEX_WAIT	(FUTEX_WAIT | FUTEX_PRIVATE_FLAG)
+#define CDS_FAIR_MUTEX_FUTEX_WAKE	(FUTEX_WAKE | FUTEX_PRIVATE_FLAG)
 
 #ifndef CDS_FAIR_MUTEX_WINDOW_MAX
 #define CDS_FAIR_MUTEX_WINDOW_MAX	8
@@ -219,6 +225,44 @@ void cds_fair_mutex_init(struct cds_fair_mutex *t)
 }
 
 /*
+ * Return the number of CPUs this thread may run on, or 2 if it cannot
+ * tell.  A cpu_set_t holds CPU_SETSIZE CPUs.  With more possible CPUs,
+ * sched_getaffinity() fails with EINVAL: retry with larger sets.
+ */
+static inline
+long __cds_fair_mutex_nr_cpus(void)
+{
+	cpu_set_t set;
+
+	if (!sched_getaffinity(0, sizeof(set), &set))
+		return CPU_COUNT(&set);
+#ifdef CPU_ALLOC
+	{
+		int err = errno;
+		size_t n;
+
+		for (n = 2 * CPU_SETSIZE; err == EINVAL && n <= (1U << 20);
+				n *= 2) {
+			size_t size = CPU_ALLOC_SIZE(n);
+			cpu_set_t *s = CPU_ALLOC(n);
+			long count = -1;
+
+			if (!s)
+				break;
+			if (!sched_getaffinity(0, size, s))
+				count = CPU_COUNT_S(size, s);
+			else
+				err = errno;	/* before CPU_FREE() */
+			CPU_FREE(s);
+			if (count >= 0)
+				return count;
+		}
+	}
+#endif
+	return 2;
+}
+
+/*
  * Return the window cap: half the CPUs this thread may run on, between
  * 1 and CDS_FAIR_MUTEX_WINDOW_MAX.  Each thread computes it at its first
  * call, so a later change of its affinity is not seen.
@@ -229,11 +273,8 @@ unsigned long cds_fair_mutex_window_cap(void)
 	static __thread long cap = -1;
 
 	if (cap < 0) {
-		cpu_set_t set;
-		long n = 2;
+		long n = __cds_fair_mutex_nr_cpus();
 
-		if (!sched_getaffinity(0, sizeof(set), &set))
-			n = CPU_COUNT(&set);
 		cap = n / 2;
 		if (cap > CDS_FAIR_MUTEX_WINDOW_MAX)
 			cap = CDS_FAIR_MUTEX_WINDOW_MAX;
@@ -370,7 +411,11 @@ int __cds_fair_mutex_park(struct cds_fair_mutex *t,
 	if (!thr || !__cds_fair_mutex_has_seq(seq) ||
 			(long) (seq - uatomic_load(&t->served)) > (long) thr) {
 		for (;;) {
-			if (!futex_noasync(&w->state, FUTEX_WAIT, parked,
+			/* Changed already: no sleep, so not late. */
+			if (uatomic_load(&w->state) != parked)
+				break;
+			if (!futex_noasync(&w->state,
+					CDS_FAIR_MUTEX_FUTEX_WAIT, parked,
 					NULL, NULL, 0)) {
 				slept = true;	/* a real sleep, not EAGAIN */
 				break;
@@ -475,7 +520,10 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 		/*
 		 * The node before us cannot be dequeued before our link, so
 		 * we may read it.  Our number must be stored before the link:
-		 * the releaser reads it once it reaches us.
+		 * the releaser reads it once it reaches us.  Its thread cannot
+		 * reuse that node before our read either: our link, a release
+		 * store, orders the read before it.  So the read can be
+		 * relaxed.
 		 */
 		struct cds_fair_mutex_node *pred = caa_container_of(pred_node,
 				struct cds_fair_mutex_node, node);
@@ -492,7 +540,7 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 		 * spin does not grow with the number of lockers before us.
 		 */
 		for (i = 0; i < CDS_FAIR_MUTEX_SEQ_ATTEMPTS; i++) {
-			seq = uatomic_load(&pred->seq, CMM_ACQUIRE);
+			seq = uatomic_load(&pred->seq, CMM_RELAXED);
 			if (seq)
 				break;
 			caa_cpu_relax();
@@ -559,7 +607,8 @@ bool __cds_fair_mutex_pin(struct cds_fair_mutex_node *n)
 static inline
 void __cds_fair_mutex_kick(struct cds_fair_mutex_node *n)
 {
-	(void) futex_noasync(&n->state, FUTEX_WAKE, 1, NULL, NULL, 0);
+	(void) futex_noasync(&n->state, CDS_FAIR_MUTEX_FUTEX_WAKE, 1,
+			NULL, NULL, 0);
 	uatomic_add_mo(&n->state, CDS_FAIR_MUTEX_KICKED, CMM_RELEASE);
 }
 
@@ -643,7 +692,8 @@ bool cds_fair_mutex_unlock(struct cds_fair_mutex *t, struct cds_fair_mutex_node 
 	} while (uatomic_cmpxchg(&sn->state, old, CDS_FAIR_MUTEX_GRANTED |
 			(old & CDS_FAIR_MUTEX_KICKED)) != old);
 	if (old & CDS_FAIR_MUTEX_PARKED) {
-		if (futex_noasync(&sn->state, FUTEX_WAKE, 1, NULL, NULL, 0) < 0)
+		if (futex_noasync(&sn->state, CDS_FAIR_MUTEX_FUTEX_WAKE, 1,
+				NULL, NULL, 0) < 0)
 			abort();
 		uatomic_or_mo(&sn->state, CDS_FAIR_MUTEX_TEARDOWN, CMM_RELEASE);
 	}
