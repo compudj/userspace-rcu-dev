@@ -590,8 +590,8 @@ void ft_op_retry_tick(const struct cds_ft *ft, struct ft_op_retry *r, int last_r
 	 * converge.  The refusal stamps say WHICH word it keeps losing.
 	 * Neither says what the trie LOOKS LIKE.  A single-threaded replay
 	 * needs that.  Under COARSE this dump is safe by construction.  The
-	 * spinning writer HOLDS the FT-wide mutex.  So every peer is parked
-	 * in cds_fair_mutex_park, and the structure cannot move under the
+	 * spinning writer HOLDS the FT-wide mutex.  So every peer waits
+	 * in cds_fair_mutex_lock, and the structure cannot move under the
 	 * walk.  COARSE is exactly the arm a self-refusal lives on.
 	 */
 	fprintf(stderr, "FT OP RETRY SHAPE:\n");

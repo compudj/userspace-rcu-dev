@@ -8,41 +8,97 @@
 /*
  * Fair (FIFO) mutex: an MCS-style queue lock built on wfcqueue.
  *
- * cds_fair_mutex_lock() acquires the lock in strict arrival order;
- * cds_fair_mutex_unlock() hands it to the next waiter.  The caller supplies a
- * cds_fair_mutex_node (typically on the stack) that lives from lock to unlock --
- * it is this thread's place in the queue.  Acquisition is wait-free (a single
- * xchg appends the node); the holder is the queue's first node and runs the
- * critical section, then on unlock dequeues itself and grants its successor.
- * Only the current holder runs a dequeue-class wfcqueue operation, so mutual
- * exclusion follows from the single-holder invariant -- no internal lock.
+ * cds_fair_mutex_lock() takes the lock in arrival order, and
+ * cds_fair_mutex_unlock() hands it to the next waiter.  The caller
+ * supplies a struct cds_fair_mutex_node, usually on its stack.  The node
+ * is the thread's place in the queue.  It must stay valid from the lock
+ * until the unlock returns.  The holder is the first node of the queue.
+ * Only the holder dequeues, so no internal lock is needed.
  *
- *   - was-empty append  -> acquire at once (no predecessor to grant us)
- *   - non-empty append  -> park until the predecessor grants us
- *   - unlock: dequeue self; if last, the lock is now free (the next arrival
- *     self-elects); else grant the new first node.
+ * Positions.  Each node carries a sequence number, one more than the one
+ * of the node before it.  @served is the number of the holder.  So a
+ * waiter knows its position: its number minus @served, where 1 is next.
  *
- * The park/grant layer (WAITING/GRANTED/RUNNING/TEARDOWN/PARKED + futex)
- * mirrors urcu-wait.h's adaptative wait/wake, including the teardown handshake
- * that prevents the granter's futex_wake from touching a node the woken thread
- * may already have reused.
+ * Spin or sleep.  A waiter within the window (position <= @window)
+ * spins.  It polls its own node and @served, for a budget which grows
+ * with its position.  Past the budget, or beyond the window, it sleeps
+ * on its node's futex word.
  *
- * The append xchg->link window can still be preempted; an unlock may then
- * busy-wait in wfcqueue's sync_next for a bounded preemption delay.  That window
- * is left for a possible later rseq (time-slice extension) pass.
+ * Early wake.  A wake-up takes microseconds, often longer than a hold.  If
+ * a sleeping waiter were woken only by its grant, each hand-off would pay
+ * a whole wake-up, and the lock would convoy.  So at each hand-off, the
+ * releaser also wakes the sleeping waiters which enter the window, at
+ * most CDS_FAIR_MUTEX_MAX_PINS of them.  They spin again.  The releaser
+ * wakes them after the grant, so that the next holder does not wait for
+ * the wake-up system call.
+ *
+ * The releaser touches these nodes after the grant.  So it pins them
+ * before the grant: it sets KICKED on each of them.  The thread of a
+ * node does not return from its unlock while KICKED is set.  So the node
+ * cannot be reused while the releaser still touches it.
+ *
+ * Window size.  The window starts at CDS_FAIR_MUTEX_WINDOW_INIT.  It grows
+ * by one each time a waiter slept and found its grant on waking (a late
+ * grant).  It shrinks by one after CDS_FAIR_MUTEX_DECAY acquisitions in a
+ * row which were not late.  It stays between 1 and the cap of the holder:
+ * min(CDS_FAIR_MUTEX_WINDOW_MAX, half the CPUs which the holder may run
+ * on).  A waiter also limits the window to its own cap.  So a waiter
+ * which may run on few CPUs spins only near the head of the queue.
+ *
+ * The walk.  Each release walks the queue from the window edge to the
+ * end of the window.  It pins the sleepers which it passes.  The edge is
+ * the last node which a walk reached.  The next release starts after it.
+ * The walk follows the window of the lock, not the cap of each waiter.
+ * So the edge may pass a waiter whose cap is smaller.  That waiter may
+ * then sleep until its grant.
+ *
+ * The edge only moves forward.  So two cases would leave sleepers in the
+ * window which no release wakes:
+ *   - the window shrinks: the edge may then be past waiters which now
+ *     sleep beyond the window.  The holder then clears the edge.  So its
+ *     release walks again from its successor.
+ *   - a release has no pin left for a sleeper: its walk stops before
+ *     that sleeper.  So the next release pins it.
+ *
+ * Lifetime.  The releaser touches the lock only while it holds it.  It
+ * touches another node only while the thread of that node cannot return
+ * from its unlock:
+ *   - the releaser has not granted the lock yet, so the node is queued;
+ *   - the node is pinned (KICKED);
+ *   - the node is the new holder, it announced a sleep (PARKED), and
+ *     TEARDOWN is not set yet.
+ * Waiters read the lock without holding it.  So the holder may unlock
+ * the lock and free it at once, when no other thread is queued on it or
+ * will lock it.
+ *
+ * The enqueue can be preempted between its tail exchange and its link.
+ * Until the enqueuer runs again:
+ *   - if it has not stored its number yet, the threads which lock after
+ *     it spin, then yield the CPU;
+ *   - the unlock of the node before it spins, then sleeps in growing
+ *     steps, until the link.
+ *
+ * Real-time threads.  Two waits never sleep: the wait for the number of
+ * a preempted enqueuer, and the spin of a pinned waiter while its
+ * releaser is preempted.  For a real-time thread, a yield gives the CPU
+ * only to threads of the same priority.  So a real-time locker may keep
+ * a preempted thread of lower priority off its CPU, and spin with no end.
+ *
+ * Compat futex.  Without a futex system call, FUTEX_WAIT returns at once
+ * when the word differs, as a real sleep would.  A grant which lands just
+ * before the wait then counts as late, so the window grows more often.
  */
 
-#include <poll.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <sched.h>
 
 #include <urcu/wfcqueue.h>
 #include <urcu/uatomic.h>
 #include <urcu/wait-ladder.h>
 #include <urcu/futex.h>
-#include <sched.h>
 
 #include <urcu/compiler.h>
 #include <urcu/arch.h>
@@ -57,305 +113,469 @@ extern "C" {
 static __thread unsigned long cds_fmtx_dbg_polls __attribute__((unused));
 #endif
 
-#define CDS_FAIR_MUTEX_WAIT_ATTEMPTS	1000
-/*
- * Grant-side confirm budget: after publishing GRANTED, the granter briefly
- * waits for the successor to acknowledge with RUNNING before falling back to
- * futex_wake.  A SPINNING successor sets RUNNING within a cross-core round-trip,
- * so we skip the (wasted) wake syscall entirely; a PARKED successor never sets
- * RUNNING, the budget expires, and we wake it.  Lost-wakeup-safe: a successor
- * parks via FUTEX_WAIT(state == WAITING | PARKED), which returns EAGAIN once
- * we have stored GRANTED, so it cannot miss the grant no matter how this
- * races.  Sized to the cross-core RUNNING-ack round-trip so a parked
- * successor pays little.
- */
-#ifndef CDS_FAIR_MUTEX_GRANT_CONFIRM_ATTEMPTS
-#define CDS_FAIR_MUTEX_GRANT_CONFIRM_ATTEMPTS	500
-#endif
-
 enum cds_fair_mutex_state {
-	/* WAITING | PARKED: the value a parked waiter sleeps on. */
 	CDS_FAIR_MUTEX_WAITING	= 0,
 	CDS_FAIR_MUTEX_GRANTED	= (1 << 0),
-	CDS_FAIR_MUTEX_RUNNING	= (1 << 1),
-	CDS_FAIR_MUTEX_TEARDOWN	= (1 << 2),
-	CDS_FAIR_MUTEX_PARKED	= (1 << 3),	/* waiter sleeps in FUTEX_WAIT */
+	CDS_FAIR_MUTEX_TEARDOWN	= (1 << 2),	/* the granter left this node */
+	CDS_FAIR_MUTEX_PARKED	= (1 << 3),	/* waiter announced a sleep */
+	CDS_FAIR_MUTEX_KICKED	= (1 << 4),	/* pinned by an early waker */
+	/*
+	 * Set by the unpin, in the same atomic add which clears KICKED: the
+	 * add carries KICKED into WOKEN.  A waiter sets PARKED, then calls
+	 * FUTEX_WAIT.  The pin, the wake and the unpin may all come between
+	 * these two steps.  Without WOKEN, the word would then be PARKED
+	 * again: the value it sleeps on.  The early wake would be lost.  With
+	 * WOKEN, the word differs, so its FUTEX_WAIT returns at once.  The
+	 * unpark, the next sleep announcement and the grant clear WOKEN.
+	 */
+	CDS_FAIR_MUTEX_WOKEN	= (1 << 5),
 };
 
-/*
- * EARLY WAKE.  Without it, a parked waiter is woken only by its grant.  When
- * a hold is shorter than a futex wake-up, every hand-off then pays a whole
- * wake-up.  The lock convoys: about one context switch per hold in testing.
- * So each new holder wakes the parked waiters among the next
- * CDS_FAIR_MUTEX_EARLY_WAKE_DEPTH in the queue
- * (__cds_fair_mutex_wake_ahead).  They spin again.  In testing, below the
- * CPU count, they were then spinning when their grant came.  Only those few
- * waiters spin, so the CPU cost stays bounded.
- *
- * The wake is a hint.  Ownership still moves only by grant, in queue order.
- * Under the compat futex (no futex system call), FUTEX_WAIT returns only
- * once the word has changed, so an early wake cannot end it.  There the
- * early wake has no effect, and the lock behaves as without it.
- */
-#ifndef CDS_FAIR_MUTEX_EARLY_WAKE_DEPTH
-#define CDS_FAIR_MUTEX_EARLY_WAKE_DEPTH	4
+#ifndef CDS_FAIR_MUTEX_WINDOW_MAX
+#define CDS_FAIR_MUTEX_WINDOW_MAX	8
 #endif
+#ifndef CDS_FAIR_MUTEX_WINDOW_INIT
+#define CDS_FAIR_MUTEX_WINDOW_INIT	2
+#endif
+#define CDS_FAIR_MUTEX_DECAY		1024
+/*
+ * Spin budget of a waiter in the window, in caa_cpu_relax() calls:
+ * CDS_FAIR_MUTEX_SPIN_PER_POS times its position, at most
+ * CDS_FAIR_MUTEX_SPIN_MAX.
+ */
+#define CDS_FAIR_MUTEX_SPIN_PER_POS	4096
+#define CDS_FAIR_MUTEX_SPIN_MAX		11000
+/* Pins one release may hold. */
+#define CDS_FAIR_MUTEX_MAX_PINS		4
+/*
+ * caa_cpu_relax() calls before a wait stops spinning.  The unlock's
+ * waits for TEARDOWN and for the unpin then sleep.  The wait for the
+ * number of our predecessor then yields.
+ */
+#define CDS_FAIR_MUTEX_WAIT_ATTEMPTS	1000
+
+struct cds_fair_mutex_node;
 
 struct cds_fair_mutex {
-	struct __cds_wfcq_head head;	/* non-locking head */
-	struct cds_wfcq_tail tail;
-	int owner_cpu;			/* sched_getcpu() of the current holder, or -1 */
+	/* Written by every locker. */
+	struct cds_wfcq_tail tail __attribute__((aligned(CAA_CACHE_LINE_SIZE)));
+	/* The head and the fields below: written by the holder only. */
+	struct __cds_wfcq_head head __attribute__((aligned(CAA_CACHE_LINE_SIZE)));
+	unsigned long served;		/* sequence number of the holder */
+	unsigned long window;
+	unsigned long ontime;		/* acquisitions in a row, none late */
+	/*
+	 * The window edge: the last node which a walk reached, and its
+	 * number.  The holders move it, about one step per hand-off.  An
+	 * edge at or before the new holder may have left the queue.  The
+	 * releaser then restarts the walk from the new holder, without
+	 * reading the old edge.
+	 */
+	unsigned long edge_seq;
+	struct cds_fair_mutex_node *edge;
 };
 
 struct cds_fair_mutex_node {
 	struct cds_wfcq_node node;
 	int32_t state;			/* enum cds_fair_mutex_state */
-	int cpu;			/* sched_getcpu() at lock time; the granter
-					 * publishes it into owner_cpu at hand-off so
-					 * owner_cpu names the INCOMING holder, never a
-					 * departed one's stale CPU. */
+	int late;			/* slept, found the grant on waking */
+	int teardown;			/* the granter may still touch us */
+	unsigned long seq;		/* 0 until known */
 };
 
 static inline
 void cds_fair_mutex_init(struct cds_fair_mutex *t)
 {
 	__cds_wfcq_init(&t->head, &t->tail);
-	uatomic_store(&t->owner_cpu, -1, CMM_RELAXED);
+	t->served = 0;
+	t->window = CDS_FAIR_MUTEX_WINDOW_INIT;
+	t->ontime = 0;
+	t->edge_seq = 0;
+	t->edge = NULL;
 }
 
 /*
- * Grant the lock to a successor. Mirrors urcu_adaptative_wake_up: the RUNNING
- * check lets us skip the futex_wake if the successor is already spinning, and
- * the unconditional TEARDOWN store releases it to reuse its node once we are
- * done touching its state word.
+ * Return the window cap: half the CPUs this thread may run on, between
+ * 1 and CDS_FAIR_MUTEX_WINDOW_MAX.  Each thread computes it at its first
+ * call, so a later change of its affinity is not seen.
  */
 static inline
-void cds_fair_mutex_grant(struct cds_fair_mutex_node *w)
+unsigned long cds_fair_mutex_window_cap(void)
 {
+	static __thread long cap = -1;
+
+	if (cap < 0) {
+		cpu_set_t set;
+		long n = 2;
+
+		if (!sched_getaffinity(0, sizeof(set), &set))
+			n = CPU_COUNT(&set);
+		cap = n / 2;
+		if (cap > CDS_FAIR_MUTEX_WINDOW_MAX)
+			cap = CDS_FAIR_MUTEX_WINDOW_MAX;
+		if (cap < 1)
+			cap = 1;
+	}
+	return (unsigned long) cap;
+}
+
+/* Wait until @bit is set (@set) or clear (!@set) in our own state word. */
+static inline
+void __cds_fair_mutex_wait_bit(struct cds_fair_mutex_node *w, int32_t bit,
+		bool set)
+{
+	struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
 	unsigned int i;
 
-	urcu_posix_assert((uatomic_load(&w->state) & ~CDS_FAIR_MUTEX_PARKED) ==
-			CDS_FAIR_MUTEX_WAITING);
-	uatomic_store(&w->state, CDS_FAIR_MUTEX_GRANTED, CMM_RELEASE);
-	/*
-	 * Briefly confirm a spinning successor's RUNNING ack before waking, to
-	 * elide the wasted futex_wake syscall on a user-space hand-off (see
-	 * CDS_FAIR_MUTEX_GRANT_CONFIRM_ATTEMPTS).
-	 */
-	for (i = 0; i < CDS_FAIR_MUTEX_GRANT_CONFIRM_ATTEMPTS; i++) {
-		if (uatomic_load(&w->state) & CDS_FAIR_MUTEX_RUNNING)
-			goto running;
+	for (i = 0; i < CDS_FAIR_MUTEX_WAIT_ATTEMPTS; i++) {
+		if (!!(uatomic_load(&w->state, CMM_ACQUIRE) & bit) == set)
+			return;
 		caa_cpu_relax();
 	}
-	if (!(uatomic_load(&w->state) & CDS_FAIR_MUTEX_RUNNING)) {
-		if (futex_noasync(&w->state, FUTEX_WAKE, 1, NULL, NULL, 0) < 0)
-			abort();
+	while (!!(uatomic_load(&w->state, CMM_ACQUIRE) & bit) != set) {
+#ifdef CDS_FAIR_MUTEX_DBG_POLL
+		cds_fmtx_dbg_polls++;
+#endif
+		urcu_wait_ladder_wait(&wl, 0);
 	}
-running:
-	/* Allow the successor to tear down / reuse its node. */
-	uatomic_or_mo(&w->state, CDS_FAIR_MUTEX_TEARDOWN, CMM_RELEASE);
 }
 
 /*
- * Park until granted. Mirrors urcu_adaptative_busy_wait.
+ * Announce a sleep (PARKED), then sleep once on our futex word.  With
+ * @thr 0, sleep at any position.  Otherwise, sleep only if our position
+ * is beyond the current window: a non-zero @thr only says that our caller
+ * found us beyond it.  While we are pinned (KICKED), return 0 at once.
+ * Return 0 if not granted.  Return 1 if granted before we announced the
+ * sleep: the granter will not touch our node again.  Return 2 if granted
+ * after it: the granter wakes us, then sets TEARDOWN.  Set @w->late if a
+ * real sleep ended in the grant.
  */
 static inline
-void cds_fair_mutex_park(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w)
+int __cds_fair_mutex_park(struct cds_fair_mutex *t,
+		struct cds_fair_mutex_node *w, unsigned long thr)
 {
-	unsigned int i, attempts;
-	int owner = uatomic_load(&t->owner_cpu, CMM_RELAXED);
+	bool slept = false;
+	int32_t st, parked;
 
-	/*
-	 * If the current holder runs on OUR CPU, spinning would only steal the
-	 * core it needs to finish and hand off -- park at once and yield.  Any
-	 * other case (remote or unknown holder) uses the normal spin budget.
-	 */
-	attempts = (owner >= 0 && owner == sched_getcpu())
-			? 0 : CDS_FAIR_MUTEX_WAIT_ATTEMPTS;
-
-	cmm_smp_rmb();
 	for (;;) {
-		for (i = 0; i < attempts; i++) {
-			if (uatomic_load(&w->state, CMM_ACQUIRE) !=
-					CDS_FAIR_MUTEX_WAITING)
-				goto granted;
+		st = uatomic_load(&w->state);
+		if (st & CDS_FAIR_MUTEX_GRANTED)
+			return 1;
+		/*
+		 * Still pinned: do not announce a sleep.  Return, and let our
+		 * caller spin until the unpin.  There are two reasons:
+		 *   - the announce below would erase KICKED.  The unpin would
+		 *     then add a KICKED which nobody clears, and our unlock
+		 *     would wait for it forever.
+		 *   - the kicker may already have sent its wake.  A sleep
+		 *     would then last until our grant.
+		 * The pin lasts from the releaser's walk to its unpin: the
+		 * grant and up to CDS_FAIR_MUTEX_MAX_PINS + 1 wake-up system
+		 * calls.  If the releaser is preempted, we spin for as long.
+		 */
+		if (st & CDS_FAIR_MUTEX_KICKED) {
 			caa_cpu_relax();
+			return 0;
 		}
 		/*
-		 * Announce the park, so that a holder ahead can wake us
-		 * early.  The compare-and-swap fails only when the grant
-		 * came first.
+		 * The word is 0 or WOKEN here.  Clear WOKEN: its kick is over,
+		 * and only a word of exactly PARKED can be pinned again.
 		 */
-		if (uatomic_cmpxchg(&w->state, CDS_FAIR_MUTEX_WAITING,
-				CDS_FAIR_MUTEX_WAITING | CDS_FAIR_MUTEX_PARKED) !=
-				CDS_FAIR_MUTEX_WAITING)
-			goto granted;
+		urcu_posix_assert(!(st & ~CDS_FAIR_MUTEX_WOKEN));
+		parked = CDS_FAIR_MUTEX_PARKED;
+		if (uatomic_cmpxchg(&w->state, st, parked) == st)
+			break;
+	}
+	/*
+	 * The cmpxchg is a full barrier: PARKED before the read of @served.
+	 * The releaser stores @served, then reads our state.  So either we
+	 * see the new @served, or the releaser sees PARKED and can wake us.
+	 *
+	 * If our caller found us beyond the window (@thr non-zero), read the
+	 * window again too.  It may have grown
+	 * since our caller read it.  The walk may then have passed us while
+	 * we were awake.  With the old window, we would then sleep unpinned
+	 * inside the new one until our grant.
+	 */
+	if (thr) {
+		thr = uatomic_load(&t->window, CMM_RELAXED);
+		if (thr > cds_fair_mutex_window_cap())
+			thr = cds_fair_mutex_window_cap();
+	}
+	if ((long) (w->seq - uatomic_load(&t->served)) > (long) thr) {
 		for (;;) {
-			if (!futex_noasync(&w->state, FUTEX_WAIT,
-					CDS_FAIR_MUTEX_WAITING | CDS_FAIR_MUTEX_PARKED,
-					NULL, NULL, 0))
-				break;		/* woken: a grant, or an early wake */
+			if (!futex_noasync(&w->state, FUTEX_WAIT, parked,
+					NULL, NULL, 0)) {
+				slept = true;	/* a real sleep, not EAGAIN */
+				break;
+			}
 			if (errno == EAGAIN)
-				break;		/* the word changed: granted */
+				break;
 			if (errno != EINTR)
 				abort();
 		}
-		/* Unpark.  It fails only when the grant overwrote the word. */
-		if (uatomic_cmpxchg(&w->state,
-				CDS_FAIR_MUTEX_WAITING | CDS_FAIR_MUTEX_PARKED,
-				CDS_FAIR_MUTEX_WAITING) !=
-				(CDS_FAIR_MUTEX_WAITING | CDS_FAIR_MUTEX_PARKED))
-			goto granted;
-		/* An early (or spurious) wake, not a grant: spin again. */
-		owner = uatomic_load(&t->owner_cpu, CMM_RELAXED);
-		attempts = (owner >= 0 && owner == sched_getcpu())
-				? 0 : CDS_FAIR_MUTEX_WAIT_ATTEMPTS;
 	}
-granted:
-	/* Tell granter we are running (it may then skip the futex_wake). */
-	uatomic_or(&w->state, CDS_FAIR_MUTEX_RUNNING);
-
-	/*
-	 * Wait until granter is done touching our state word.  The bounded spin
-	 * breaks (rather than returns) so it always falls through to the acquire
-	 * load below: that CMM_ACQUIRE is what synchronizes with the granter's
-	 * TEARDOWN release, ordering the lock hand-off and the granter's writes to
-	 * our node before we return and reuse it.  Returning straight from the
-	 * (relaxed) spin would skip the acquire on the common path.  Mirrors
-	 * urcu-wait.h's urcu_adaptative_busy_wait().
-	 */
-	for (i = 0; i < CDS_FAIR_MUTEX_WAIT_ATTEMPTS; i++) {
-		if (uatomic_load(&w->state) & CDS_FAIR_MUTEX_TEARDOWN)
-			break;
-		caa_cpu_relax();
-	}
-	/*
-	 * The graduated wait: the granter's GRANTED->TEARDOWN window is
-	 * microseconds, and this transition is UNWAKEABLE by design --
-	 * after TEARDOWN the granter must never touch our node again, so
-	 * there is no futex to wake.  Spin budget 0: the bounded spin
-	 * above already ran.
-	 */
-	{
-		struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
-
-		while (!(uatomic_load(&w->state, CMM_ACQUIRE) &
-				CDS_FAIR_MUTEX_TEARDOWN)) {
-#ifdef CDS_FAIR_MUTEX_DBG_POLL
-			cds_fmtx_dbg_polls++;
-#endif
-			urcu_wait_ladder_wait(&wl, 0);
+	for (;;) {
+		st = uatomic_load(&w->state);
+		if (st & CDS_FAIR_MUTEX_GRANTED) {
+			if (slept)
+				w->late = 1;
+			return 2;
 		}
+		/* Unpark.  Keep a pin, clear WOKEN. */
+		if (uatomic_cmpxchg(&w->state, st, st & CDS_FAIR_MUTEX_KICKED) == st)
+			return 0;
 	}
-	urcu_posix_assert(uatomic_load(&w->state) & CDS_FAIR_MUTEX_TEARDOWN);
 }
 
 /*
- * Wake the parked waiters among the next CDS_FAIR_MUTEX_EARLY_WAKE_DEPTH
- * behind @w (see CDS_FAIR_MUTEX_EARLY_WAKE_DEPTH).  Internal: call it only
- * from the holder @w, before its cds_fair_mutex_unlock().
- *
- * The walk is safe because no node behind @w can leave the queue during it:
- *  - a node leaves the queue only when its own thread unlocks, after its
- *    grant;
- *  - only the unlock of @w grants the node right behind it.
- * So the walk must end before that grant.  Run after it, it could read or
- * wake a node whose owner has returned and reused it.  A trylock, timed or
- * cancellable lock that unlinks its own node would break this too.
+ * Wait for our grant.  Within the window, spin, then sleep past the
+ * budget.  Beyond the window, sleep.
  */
 static inline
-void __cds_fair_mutex_wake_ahead(struct cds_fair_mutex *t,
-		struct cds_fair_mutex_node *w)
+void __cds_fair_mutex_wait(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w)
 {
-	struct cds_wfcq_node *n = &w->node;
-	int d;
+	unsigned long budget = 0;
 
-	for (d = 0; d < CDS_FAIR_MUTEX_EARLY_WAKE_DEPTH; d++) {
-		struct cds_fair_mutex_node *sn;
+	for (;;) {
+		long pos;
+		unsigned long k;
+		int r;
 
-		n = __cds_wfcq_next_nonblocking(&t->head, &t->tail, n);
-		if (!n || n == CDS_WFCQ_WOULDBLOCK)
+		if (uatomic_load(&w->state, CMM_ACQUIRE) & CDS_FAIR_MUTEX_GRANTED)
+			return;		/* granted while not parked: no TEARDOWN */
+		pos = (long) (w->seq - uatomic_load(&t->served, CMM_RELAXED));
+		if (pos < 1)
+			pos = 1;
+		k = uatomic_load(&t->window, CMM_RELAXED);
+		if (k > cds_fair_mutex_window_cap())
+			k = cds_fair_mutex_window_cap();	/* our own cap */
+		if ((unsigned long) pos <= k) {
+			if (budget < CDS_FAIR_MUTEX_SPIN_MAX &&
+					budget < CDS_FAIR_MUTEX_SPIN_PER_POS *
+						(unsigned long) pos) {
+				unsigned long j, pause = (unsigned long) (pos - 1) * 8 + 1;
+
+				for (j = 0; j < pause; j++)
+					caa_cpu_relax();
+				budget += pause;
+				continue;
+			}
+			r = __cds_fair_mutex_park(t, w, 0);
+		} else {
+			r = __cds_fair_mutex_park(t, w, k);
+		}
+		if (r == 1)
 			return;
-		sn = caa_container_of(n, struct cds_fair_mutex_node, node);
-		if (uatomic_load(&sn->state, CMM_RELAXED) & CDS_FAIR_MUTEX_PARKED)
-			(void) futex_noasync(&sn->state, FUTEX_WAKE, 1,
-					NULL, NULL, 0);
+		if (r == 2) {
+			/*
+			 * The granter may still be waking us.  It sets TEARDOWN
+			 * once it is done with our node.  Only the reuse of our
+			 * node must wait for that, so our unlock waits for
+			 * TEARDOWN at its end.
+			 */
+			w->teardown = 1;
+			return;
+		}
+		budget = 0;
 	}
 }
 
 /*
- * Acquire the lock: append our node and wait our turn.
+ * Take the lock: append @w to the queue, and wait for our turn.
  */
 static inline
 void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w)
 {
-	int mycpu = sched_getcpu();
+	struct cds_wfcq_node *pred_node;
 
 	cds_wfcq_node_init(&w->node);
 	uatomic_store(&w->state, CDS_FAIR_MUTEX_WAITING, CMM_RELAXED);
-	uatomic_store(&w->cpu, mycpu, CMM_RELAXED);	/* for our granter to publish */
+	w->late = 0;
+	w->teardown = 0;
+	/* Our successor waits for our number while it is 0. */
+	uatomic_store(&w->seq, 0, CMM_RELAXED);
+	pred_node = cds_wfcq_enqueue_begin(&t->head, &t->tail, &w->node);
+	if (!pred_node) {
+		/* The queue was empty: we hold the lock. */
+		unsigned long seq = uatomic_load(&t->served, CMM_RELAXED) + 1;
 
+		if (!seq)
+			seq = 1;
+		uatomic_store(&w->seq, seq, CMM_RELEASE);
+		uatomic_store(&t->served, seq, CMM_RELAXED);
+		cds_wfcq_enqueue_end(&t->head, NULL, &w->node);
+	} else {
+		/*
+		 * The node before us cannot be dequeued before our link, so
+		 * we may read it.  Our number must be stored before the link:
+		 * the releaser reads it once it reaches us.
+		 */
+		struct cds_fair_mutex_node *pred = caa_container_of(pred_node,
+				struct cds_fair_mutex_node, node);
+		unsigned int i = 0;
+		unsigned long seq;
+
+		/*
+		 * Its thread stores its number before its link.  Before that,
+		 * it may wait for the number of its own predecessor.  So these
+		 * waits form a chain, and a sleep here would delay every locker
+		 * behind us.  So spin, then yield the CPU, but never sleep.
+		 */
+		while (!(seq = uatomic_load(&pred->seq, CMM_ACQUIRE))) {
+			if (i < CDS_FAIR_MUTEX_WAIT_ATTEMPTS) {
+				i++;
+				caa_cpu_relax();
+			} else {
+				(void) sched_yield();
+			}
+		}
+		if (!++seq)
+			seq = 1;
+		uatomic_store(&w->seq, seq, CMM_RELEASE);
+		cds_wfcq_enqueue_end(&t->head, pred_node, &w->node);
+		__cds_fair_mutex_wait(t, w);
+	}
 	/*
-	 * Wait-free enqueue. Returns true if there was a predecessor in the
-	 * queue (so we must wait to be granted), false if the queue was empty
-	 * (so we are the head and self-elect as holder).
+	 * Order the critical section after the grant: park() may have seen
+	 * GRANTED with a relaxed load.  Pairs with the grant's cmpxchg.
 	 */
-	if (cds_wfcq_enqueue(&t->head, &t->tail, &w->node))
-		cds_fair_mutex_park(t, w);	/* granted path: our granter already
-						 * published our CPU into owner_cpu */
-	else
-		uatomic_store(&t->owner_cpu, mycpu, CMM_RELAXED);	/* self-elected */
-	__cds_fair_mutex_wake_ahead(t, w);	/* holder, before unlock */
+	cmm_smp_mb();
+	/* Holder only: adapt the window. */
+	{
+		unsigned long k = t->window, nk = k;
+		unsigned long cap = cds_fair_mutex_window_cap();
+
+		if (w->late) {
+			if (k < cap)
+				nk = k + 1;
+			t->ontime = 0;
+		} else if (++t->ontime >= CDS_FAIR_MUTEX_DECAY) {
+			t->ontime = 0;
+			if (k > 1)
+				nk = k - 1;
+		}
+		if (nk > cap)
+			nk = cap;
+		if (nk != k) {
+			uatomic_store(&t->window, nk, CMM_RELAXED);
+			/*
+			 * After a shrink, the edge may be past waiters which
+			 * now sleep beyond the window.  The edge never moves
+			 * back, so restart the walk from the next holder.
+			 */
+			if (nk < k)
+				t->edge = NULL;
+		}
+	}
 }
 
 /*
- * Release the lock and hand off to the FIFO successor.  Returns true if we
- * were the last holder (the queue is now empty), false if a successor was
- * granted the lock.  The "last" return lets a caller tear down episode-scoped
- * shared state exactly when the lock drains.
+ * Pin @n if its state is exactly PARKED: it announced a sleep, and holds
+ * no pin and no WOKEN.  Return true if we pinned it.
+ */
+static inline
+bool __cds_fair_mutex_pin(struct cds_fair_mutex_node *n)
+{
+	const int32_t parked = CDS_FAIR_MUTEX_WAITING | CDS_FAIR_MUTEX_PARKED;
+
+	return uatomic_load(&n->state, CMM_RELAXED) == parked &&
+		uatomic_cmpxchg(&n->state, parked,
+			parked | CDS_FAIR_MUTEX_KICKED) == parked;
+}
+
+/*
+ * After the release: wake @n, then unpin it.  The unpin turns KICKED into
+ * WOKEN.  WOKEN is clear at this point: only an unpin sets it, and only
+ * one pin can be held on a node.
+ */
+static inline
+void __cds_fair_mutex_kick(struct cds_fair_mutex_node *n)
+{
+	(void) futex_noasync(&n->state, FUTEX_WAKE, 1, NULL, NULL, 0);
+	uatomic_add_mo(&n->state, CDS_FAIR_MUTEX_KICKED, CMM_RELEASE);
+}
+
+/*
+ * Release the lock and hand it to the next node.  Return true if the
+ * queue was empty after us: the lock is then free.  Before it returns,
+ * the unlock waits until no other thread touches @w any more.
  */
 static inline
 bool cds_fair_mutex_unlock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w)
 {
+	struct cds_fair_mutex_node *pins[CDS_FAIR_MUTEX_MAX_PINS];
+	struct cds_fair_mutex_node *sn, *e, *ne;
 	struct cds_wfcq_node *self, *succ;
-	int state = 0;
+	unsigned long target, es;
+	int state = 0, npin = 0, i;
+	int32_t old;
 
-	/*
-	 * We are the holder == first node. Dequeue ourselves. Only the holder
-	 * runs dequeue-class ops, so this is serialized by the single-holder
-	 * invariant; no internal lock required.
-	 */
 	self = __cds_wfcq_dequeue_with_state_blocking(&t->head, &t->tail,
 			&state);
 	urcu_posix_assert(self == &w->node);
 	(void) self;
-
-	if (state & CDS_WFCQ_STATE_LAST) {
-		/*
-		 * We were the last node: dequeue's cmpxchg reset the tail and
-		 * released the lock. The next enqueuer will find the queue
-		 * empty and self-elect. Nobody to grant.
-		 */
-		return true;
-	}
-
-	/*
-	 * A successor exists; dequeue's sync_next has already linked it as the
-	 * new first node. Grant it the lock.
-	 */
+	if (state & CDS_WFCQ_STATE_LAST)
+		goto out;		/* the lock is free: touch it no more */
 	succ = __cds_wfcq_first_blocking(&t->head, &t->tail);
 	urcu_posix_assert(succ != NULL);
-	{
-		struct cds_fair_mutex_node *sn =
-			caa_container_of(succ, struct cds_fair_mutex_node, node);
-		/* Publish the INCOMING holder's CPU before granting, so a waiter
-		 * (incl. the just-released former holder re-enqueuing) reads the
-		 * successor's CPU -- not this departing holder's stale one. */
-		uatomic_store(&t->owner_cpu, uatomic_load(&sn->cpu, CMM_RELAXED),
-				CMM_RELAXED);
-		cds_fair_mutex_grant(sn);
+	sn = caa_container_of(succ, struct cds_fair_mutex_node, node);
+	uatomic_store(&t->served, sn->seq, CMM_RELAXED);
+	cmm_smp_mb();	/* @served before the states of the nodes behind */
+
+	/* Move the window edge, and pin the sleepers which enter the window. */
+	target = sn->seq + uatomic_load(&t->window, CMM_RELAXED);
+	e = t->edge;
+	es = t->edge_seq;
+	/* Signed differences: the numbers wrap. */
+	if (!e || (long) (es - sn->seq) <= 0) {
+		e = sn;
+		es = sn->seq;
 	}
-	return false;
+	while ((long) (target - es) > 0) {
+		struct cds_wfcq_node *n;
+
+		n = __cds_wfcq_next_nonblocking(&t->head, &t->tail, &e->node);
+		if (!n || n == CDS_WFCQ_WOULDBLOCK)
+			break;
+		ne = caa_container_of(n, struct cds_fair_mutex_node, node);
+		if (npin < CDS_FAIR_MUTEX_MAX_PINS) {
+			if (__cds_fair_mutex_pin(ne))
+				pins[npin++] = ne;
+		} else if (uatomic_load(&ne->state, CMM_RELAXED) ==
+				CDS_FAIR_MUTEX_PARKED) {
+			/*
+			 * No pin left for a sleeper: stop the edge before it,
+			 * so that the next releaser wakes it.
+			 */
+			break;
+		}
+		e = ne;
+		es = e->seq;
+	}
+	t->edge = e;
+	t->edge_seq = es;
+
+	/* Grant.  Keep a pin, drop every other bit. */
+	do {
+		old = uatomic_load(&sn->state);
+	} while (uatomic_cmpxchg(&sn->state, old, CDS_FAIR_MUTEX_GRANTED |
+			(old & CDS_FAIR_MUTEX_KICKED)) != old);
+	if (old & CDS_FAIR_MUTEX_PARKED) {
+		if (futex_noasync(&sn->state, FUTEX_WAKE, 1, NULL, NULL, 0) < 0)
+			abort();
+		uatomic_or_mo(&sn->state, CDS_FAIR_MUTEX_TEARDOWN, CMM_RELEASE);
+	}
+	/* After the release: wake the pinned nodes, then unpin them. */
+	for (i = 0; i < npin; i++)
+		__cds_fair_mutex_kick(pins[i]);
+out:
+	/* Our node may be reused once our granter and any pin are done. */
+	if (w->teardown)
+		__cds_fair_mutex_wait_bit(w, CDS_FAIR_MUTEX_TEARDOWN, true);
+	if (uatomic_load(&w->state, CMM_ACQUIRE) & CDS_FAIR_MUTEX_KICKED)
+		__cds_fair_mutex_wait_bit(w, CDS_FAIR_MUTEX_KICKED, false);
+	return state & CDS_WFCQ_STATE_LAST;
 }
 
 #ifdef __cplusplus
