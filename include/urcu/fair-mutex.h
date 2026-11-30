@@ -389,7 +389,8 @@ int __cds_fair_mutex_park(struct cds_fair_mutex *t,
 	 * The cmpxchg is a full barrier: PARKED before the read of @served
 	 * and of our number.  The releaser stores @served, and the walk
 	 * stores a missing number, then reads our state.  So either we see
-	 * the new value, or the releaser sees PARKED and can wake us.
+	 * the new value, or the releaser sees PARKED and can wake us.  See
+	 * doc/litmus/FM-served+parked.litmus and FM-seqfill.litmus.
 	 *
 	 * With a non-zero @thr, read the window again too.  It may have
 	 * grown since our caller read it.  The walk may then have passed us
@@ -523,7 +524,8 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 		 * the releaser reads it once it reaches us.  Its thread cannot
 		 * reuse that node before our read either: our link, a release
 		 * store, orders the read before it.  So the read can be
-		 * relaxed.
+		 * relaxed.  See doc/litmus/FM-predseq+reuse.litmus and
+		 * FM-predseq+reuse+relaxed-link.litmus.
 		 */
 		struct cds_fair_mutex_node *pred = caa_container_of(pred_node,
 				struct cds_fair_mutex_node, node);
@@ -553,7 +555,8 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 	}
 	/*
 	 * Order the critical section after the grant: park() may have seen
-	 * GRANTED with a relaxed load.  Pairs with the grant's cmpxchg.
+	 * GRANTED with a relaxed load.  Pairs with the grant's cmpxchg.  See
+	 * doc/litmus/FM-grant+mb.litmus.
 	 */
 	cmm_smp_mb();
 	/* Holder only: adapt the window. */
@@ -640,7 +643,11 @@ bool cds_fair_mutex_unlock(struct cds_fair_mutex *t, struct cds_fair_mutex_node 
 		uatomic_store(&sn->seq, __cds_fair_mutex_next_seq(w->seq),
 				CMM_RELAXED);
 	uatomic_store(&t->served, sn->seq, CMM_RELAXED);
-	cmm_smp_mb();	/* @served and sn->seq before the state reads */
+	/*
+	 * @served and sn->seq before the state reads.  See
+	 * doc/litmus/FM-served+parked.litmus.
+	 */
+	cmm_smp_mb();
 
 	/* Move the window edge, and pin the sleepers which enter the window. */
 	target = sn->seq + uatomic_load(&t->window, CMM_RELAXED);
@@ -664,6 +671,7 @@ bool cds_fair_mutex_unlock(struct cds_fair_mutex *t, struct cds_fair_mutex_node 
 			 * Linked with no number: give it one, before we read
 			 * its state.  Pairs with the cmpxchg of
 			 * __cds_fair_mutex_park() which announces its sleep.
+			 * See doc/litmus/FM-seqfill.litmus.
 			 */
 			uatomic_store(&ne->seq, __cds_fair_mutex_next_seq(es),
 					CMM_RELAXED);

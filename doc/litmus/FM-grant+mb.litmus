@@ -1,0 +1,44 @@
+C FM-grant+mb
+
+(*
+ * Result: Never
+ *
+ * The hand-off of the critical section through a grant.  The releaser
+ * writes in its critical section, then grants with a cmpxchg
+ * (cds_fair_mutex_unlock()).  The new holder sees GRANTED with a relaxed
+ * load in __cds_fair_mutex_park().  Then cds_fair_mutex_lock() issues
+ * cmm_smp_mb() before its critical section.  Bad outcome: the new holder
+ * sees GRANTED, then reads the data of the critical section before the
+ * releaser's write.  The grant loop (a load, then a cmpxchg) is modelled
+ * as one cmpxchg.
+ *
+ * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg -> cmpxchg (full
+ * barrier on success), cmm_smp_mb -> smp_mb, relaxed uatomic_load and
+ * uatomic_store -> READ_ONCE and WRITE_ONCE, CMM_ACQUIRE and CMM_RELEASE
+ * -> smp_load_acquire and smp_store_release.
+ *)
+
+{
+	state=8;
+	data=0;
+}
+
+P0(int *state, int *data)
+{
+	int r9;
+
+	WRITE_ONCE(*data, 1);			// critical section of the releaser
+	r9 = cmpxchg(state, 8, 1);		// cds_fair_mutex_unlock(): grant
+}
+
+P1(int *state, int *data)
+{
+	int r0;
+	int r1;
+
+	r0 = READ_ONCE(*state);			// park(): sees GRANTED
+	smp_mb();				// cds_fair_mutex_lock(): cmm_smp_mb()
+	r1 = READ_ONCE(*data);			// critical section of the new holder
+}
+
+exists (1:r0=1 /\ 1:r1=0)

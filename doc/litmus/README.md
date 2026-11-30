@@ -1,4 +1,4 @@
-# Litmus tests for the Fractal Trie and the transaction engine
+# Litmus tests for the Fractal Trie, the transaction engine and the fair mutex
 
 Most of these tests run under the Linux kernel memory model (LKMM),
 with herd7. The TXN-cache tests use the C11 model instead: see their
@@ -145,3 +145,39 @@ where the read sees the free. It flags a data race instead
 Checked with herd7 7.58 on 2026-11-28: the TXN tests with the memory
 model of the Linux tree, the TXN-cache tests with rc11.cat. Every
 result matches its header.
+
+## FM: the orderings of the fair mutex
+
+These tests check the orderings which include/urcu/fair-mutex.h relies
+on.  They run under the LKMM, with the mapping above.  Two more
+primitives map too: `cmm_smp_mb` is `smp_mb`, and a release
+`uatomic_store` is `smp_store_release`.
+
+| Test | What it models | Result |
+|------|----------------|--------|
+| FM-served+parked | the releaser stores @served, then reads a waiter's state; the waiter announces PARKED, then reads @served | Never |
+| FM-served+parked+nomb | no cmm_smp_mb() after the store of @served | Sometimes |
+| FM-served+parked+relaxed-announce | the waiter announces PARKED with a relaxed cmpxchg | Sometimes |
+| FM-seqfill | the walk numbers a waiter which linked with no number, then reads its state; the waiter announces PARKED, then reads its number | Never |
+| FM-seqfill+nomb | no cmm_smp_mb() after the walk's store of the number | Sometimes |
+| FM-grant+mb | the new holder sees GRANTED with a relaxed load, then cmm_smp_mb(), then reads the critical section's data | Never |
+| FM-grant+mb+nomb | no cmm_smp_mb() in cds_fair_mutex_lock() | Sometimes |
+| FM-predseq+reuse | a locker reads the number of the node before it (relaxed), then links (release); that node's thread dequeues, then reuses the node | Never |
+| FM-predseq+reuse+nomb | no full barrier between the dequeue and the reuse | Sometimes |
+| FM-predseq+reuse+relaxed-link | the link is a relaxed store | Sometimes |
+
+The variants are error injections.  Each drops one ordering, and herd7
+then finds the bad outcome.  So each of those orderings is needed, with
+one exception.  FM-predseq+reuse+nomb drops every full barrier between
+the dequeue and the reuse.  The unlock has two there, so it needs one of
+them, not each.
+
+FM-served+parked and FM-seqfill are store buffering.  If either full
+barrier is missing, the waiter can sleep while its releaser sees no
+sleeper to wake.
+
+FM-predseq+reuse+relaxed-link shows why the read of pred->seq can be
+relaxed: the release store of the link orders it.
+
+Checked with herd7 7.58 on 2026-11-30, with the memory model of the Linux
+tree.  Every result matches its header.

@@ -1,0 +1,50 @@
+C FM-predseq+reuse+relaxed-link
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into FM-predseq+reuse: the link is a relaxed store, not
+ * a release.  The rest is the same.  It shows that the release of the
+ * link is what orders the relaxed read of pred->seq.
+ *
+ * A locker reads the number of the node before it, then links behind
+ * that node.  The thread of that node may then reuse it.  The locker
+ * reads pred->seq with a relaxed load (cds_fair_mutex_lock()).  Then it
+ * links itself: cds_wfcq_enqueue_end() does a release store.  The thread
+ * of the node before it is in its unlock.  Its dequeue finds the link.
+ * It issues cmm_smp_mb() and returns.  Its next cds_fair_mutex_lock()
+ * reuses the node and stores 0 in its number.  Bad outcome: the locker
+ * reads that 0, not the number of the node it linked behind.  The dequeue
+ * reads the link with CMM_CONSUME, modelled as READ_ONCE: no dependency
+ * reaches the later store.  Left out: the grant's cmpxchg, a second full
+ * barrier between the dequeue and the reuse.
+ *
+ * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg -> cmpxchg (full
+ * barrier on success), cmm_smp_mb -> smp_mb, relaxed uatomic_load and
+ * uatomic_store -> READ_ONCE and WRITE_ONCE, CMM_ACQUIRE and CMM_RELEASE
+ * -> smp_load_acquire and smp_store_release.
+ *)
+
+{
+	seq=5;
+	next=0;
+}
+
+P0(int *seq, int *next)
+{
+	int r0;
+
+	r0 = READ_ONCE(*seq);			// cds_fair_mutex_lock(): pred->seq
+	WRITE_ONCE(*next, 1);			// cds_wfcq_enqueue_end()
+}
+
+P1(int *seq, int *next)
+{
+	int r1;
+
+	r1 = READ_ONCE(*next);			// unlock(): the dequeue finds the link
+	smp_mb();				// cds_fair_mutex_unlock(): cmm_smp_mb()
+	WRITE_ONCE(*seq, 0);			// next cds_fair_mutex_lock(): seq = 0
+}
+
+exists (0:r0=0 /\ 1:r1=1)

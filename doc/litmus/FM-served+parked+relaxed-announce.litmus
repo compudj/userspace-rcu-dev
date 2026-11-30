@@ -1,0 +1,48 @@
+C FM-served+parked+relaxed-announce
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into FM-served+parked: the waiter announces PARKED with
+ * a relaxed cmpxchg.  The rest is the same.
+ *
+ * The releaser and a waiter which announces a sleep.  The releaser
+ * stores @served for the new holder (cds_fair_mutex_unlock()).  It issues
+ * cmm_smp_mb(), then reads the state of a node behind the new holder
+ * (__cds_fair_mutex_pin()).  If that node sleeps, the releaser pins and
+ * wakes it.  The waiter announces PARKED with a cmpxchg
+ * (__cds_fair_mutex_park()), then reads @served to decide whether to
+ * sleep.  Bad outcome: the waiter reads the old @served (so it sleeps),
+ * and the releaser sees no PARKED (so it does not wake it).  Left out:
+ * the futex, and t->window, which the same barriers order.
+ *
+ * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg -> cmpxchg (full
+ * barrier on success), cmm_smp_mb -> smp_mb, relaxed uatomic_load and
+ * uatomic_store -> READ_ONCE and WRITE_ONCE, CMM_ACQUIRE and CMM_RELEASE
+ * -> smp_load_acquire and smp_store_release.
+ *)
+
+{
+	served=0;
+	state=0;
+}
+
+P0(int *served, int *state)
+{
+	int r0;
+
+	WRITE_ONCE(*served, 1);			// cds_fair_mutex_unlock(): @served
+	smp_mb();				// @served before the state reads
+	r0 = READ_ONCE(*state);			// __cds_fair_mutex_pin()
+}
+
+P1(int *served, int *state)
+{
+	int r1;
+	int r2;
+
+	r1 = cmpxchg_relaxed(state, 0, 8);	// __cds_fair_mutex_park(): announce PARKED
+	r2 = READ_ONCE(*served);		// then read @served
+}
+
+exists (0:r0=0 /\ 1:r1=0 /\ 1:r2=0)

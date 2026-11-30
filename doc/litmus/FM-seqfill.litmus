@@ -1,0 +1,44 @@
+C FM-seqfill
+
+(*
+ * Result: Never
+ *
+ * The walk numbers a waiter which linked with no number.  The walk of
+ * cds_fair_mutex_unlock() finds a node with CDS_FAIR_MUTEX_NOSEQ.  It
+ * gives the node a number, issues cmm_smp_mb(), then reads its state.  If
+ * the waiter sleeps, the walk pins and wakes it.  The waiter announces
+ * PARKED with a cmpxchg (__cds_fair_mutex_park()), then reads its own
+ * number.  With no number, it sleeps.  Bad outcome: the waiter reads no
+ * number (so it sleeps), and the walk sees no PARKED (so it does not wake
+ * it).  CDS_FAIR_MUTEX_NOSEQ is modelled as 0.  Left out: the futex.
+ *
+ * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg -> cmpxchg (full
+ * barrier on success), cmm_smp_mb -> smp_mb, relaxed uatomic_load and
+ * uatomic_store -> READ_ONCE and WRITE_ONCE, CMM_ACQUIRE and CMM_RELEASE
+ * -> smp_load_acquire and smp_store_release.
+ *)
+
+{
+	seq=0;
+	state=0;
+}
+
+P0(int *seq, int *state)
+{
+	int r0;
+
+	WRITE_ONCE(*seq, 5);			// unlock() walk: give it a number
+	smp_mb();				// the number before the state read
+	r0 = READ_ONCE(*state);			// __cds_fair_mutex_pin()
+}
+
+P1(int *seq, int *state)
+{
+	int r1;
+	int r2;
+
+	r1 = cmpxchg(state, 0, 8);		// __cds_fair_mutex_park(): announce PARKED
+	r2 = READ_ONCE(*seq);			// then read our number
+}
+
+exists (0:r0=0 /\ 1:r1=0 /\ 1:r2=0)
