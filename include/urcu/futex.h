@@ -49,6 +49,15 @@ extern "C" {
 #endif
 
 /*
+ * OR FUTEX_PRIVATE_FLAG into FUTEX_WAIT or FUTEX_WAKE when only threads
+ * of this process use the futex word.  The kernel then skips the lookup
+ * of a shared key.  Where there is no private futex, the flag is ignored.
+ */
+#ifndef FUTEX_PRIVATE_FLAG
+# define FUTEX_PRIVATE_FLAG	128
+#endif
+
+/*
  * sys_futex compatibility header.
  * Use *only* *either of* futex_noasync OR futex_async on a given address.
  *
@@ -138,10 +147,11 @@ static inline int futex_async(int32_t *uaddr, int op, int32_t val,
 	urcu_posix_assert(!uaddr2);
 	urcu_posix_assert(!val3);
 
-	switch (op) {
+	switch (op & ~FUTEX_PRIVATE_FLAG) {
 	case FUTEX_WAIT:
 		/* On FreeBSD, a "u_int" is a 32-bit integer. */
-		umtx_op = UMTX_OP_WAIT_UINT;
+		umtx_op = (op & FUTEX_PRIVATE_FLAG) ?
+			UMTX_OP_WAIT_UINT_PRIVATE : UMTX_OP_WAIT_UINT;
 		if (timeout != NULL) {
 			umtx_timeout._timeout = *timeout;
 			umtx_uaddr = (void *) sizeof(umtx_timeout);
@@ -149,7 +159,8 @@ static inline int futex_async(int32_t *uaddr, int op, int32_t val,
 		}
 		break;
 	case FUTEX_WAKE:
-		umtx_op = UMTX_OP_WAKE;
+		umtx_op = (op & FUTEX_PRIVATE_FLAG) ?
+			UMTX_OP_WAKE_PRIVATE : UMTX_OP_WAKE;
 		break;
 	default:
 		errno = EINVAL;

@@ -63,7 +63,8 @@ int compat_futex_noasync(int32_t *uaddr, int op, int32_t val,
 		ret = -1;
 		goto end;
 	}
-	switch (op) {
+	/* A private futex needs nothing more here: ignore the flag. */
+	switch (op & ~FUTEX_PRIVATE_FLAG) {
 	case FUTEX_WAIT:
 		/*
 		 * Wait until *uaddr is changed to something else than "val".
@@ -121,7 +122,8 @@ int compat_futex_async(int32_t *uaddr, int op, int32_t val,
 	 */
 	cmm_smp_mb();
 
-	switch (op) {
+	/* A private futex needs nothing more here: ignore the flag. */
+	switch (op & ~FUTEX_PRIVATE_FLAG) {
 	case FUTEX_WAIT:
 	{
 		/*
