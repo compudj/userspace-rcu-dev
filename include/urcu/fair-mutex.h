@@ -18,6 +18,7 @@
  * Positions.  Each node carries a sequence number, one more than the one
  * of the node before it.  @served is the number of the holder.  So a
  * waiter knows its position: its number minus @served, where 1 is next.
+ * A node may also have no number for a while: see "Missing numbers".
  *
  * Spin or sleep.  A waiter within the window (position <= @window)
  * spins.  It polls its own node and @served, for a budget which grows
@@ -60,6 +61,17 @@
  *   - a release has no pin left for a sleeper: its walk stops before
  *     that sleeper.  So the next release pins it.
  *
+ * Missing numbers.  A locker reads the number of the node before it,
+ * and stores its own number before its link.  The thread of the node
+ * before it may be preempted before it stores its number.  Then the
+ * locker spins for CDS_FAIR_MUTEX_SEQ_ATTEMPTS, and links with no
+ * number (CDS_FAIR_MUTEX_NOSEQ).  If the node before it has no number,
+ * the locker links with no number at once.  A holder fills the number
+ * in later: the releaser for its successor, and the walk for each node
+ * which it passes.  Until then, the waiter sleeps, as it does beyond
+ * the window.  So a locker waits for the locker before it only within
+ * its own budget, and these waits do not add up along the queue.
+ *
  * Lifetime.  The releaser touches the lock only while it holds it.  It
  * touches another node only while the thread of that node cannot return
  * from its unlock:
@@ -73,16 +85,18 @@
  *
  * The enqueue can be preempted between its tail exchange and its link.
  * Until the enqueuer runs again:
- *   - if it has not stored its number yet, the threads which lock after
- *     it spin, then yield the CPU;
+ *   - if it has not stored its number yet, the next locker spins for a
+ *     budget, then links with no number;
  *   - the unlock of the node before it spins, then sleeps in growing
  *     steps, until the link.
  *
- * Real-time threads.  Two waits never sleep: the wait for the number of
- * a preempted enqueuer, and the spin of a pinned waiter while its
- * releaser is preempted.  For a real-time thread, a yield gives the CPU
- * only to threads of the same priority.  So a real-time locker may keep
- * a preempted thread of lower priority off its CPU, and spin with no end.
+ * Real-time threads.  No wait in the lock spins without end.  The wait
+ * of a locker for the number of the node before it spins for a budget,
+ * then gives up.  Every other wait spins at most for a budget, then
+ * sleeps.  So a real-time locker does not keep a preempted thread of
+ * lower priority off its CPU.  One wait has no bound: the unlock waits
+ * for the link of a preempted enqueuer (see above).  It sleeps, so the
+ * enqueuer can run, but it lasts until the enqueuer links.
  *
  * Compat futex.  Without a futex system call, FUTEX_WAIT returns at once
  * when the word differs, as a real sleep would.  A grant which lands just
@@ -145,12 +159,22 @@ enum cds_fair_mutex_state {
  */
 #define CDS_FAIR_MUTEX_SPIN_PER_POS	4096
 #define CDS_FAIR_MUTEX_SPIN_MAX		11000
+/*
+ * caa_cpu_relax() calls of a locker which waits for the number of the
+ * node before it.  Past them, it links with no number.  A test build may
+ * set it to 0, to test the numbering by the holders.  Then every locker
+ * which has a predecessor links with no number.
+ */
+#ifndef CDS_FAIR_MUTEX_SEQ_ATTEMPTS
+#define CDS_FAIR_MUTEX_SEQ_ATTEMPTS	1000
+#endif
 /* Pins one release may hold. */
 #define CDS_FAIR_MUTEX_MAX_PINS		4
 /*
- * caa_cpu_relax() calls before a wait stops spinning.  The unlock's
- * waits for TEARDOWN and for the unpin then sleep.  The wait for the
- * number of our predecessor then yields.
+ * caa_cpu_relax() calls before these waits stop spinning, and sleep in
+ * growing steps:
+ *   - the waits of the unlock for TEARDOWN and for the unpin;
+ *   - the wait of a pinned waiter for its unpin.
  */
 #define CDS_FAIR_MUTEX_WAIT_ATTEMPTS	1000
 
@@ -180,7 +204,7 @@ struct cds_fair_mutex_node {
 	int32_t state;			/* enum cds_fair_mutex_state */
 	int late;			/* slept, found the grant on waking */
 	int teardown;			/* the granter may still touch us */
-	unsigned long seq;		/* 0 until known */
+	unsigned long seq;		/* number, 0 or CDS_FAIR_MUTEX_NOSEQ */
 };
 
 static inline
@@ -219,6 +243,29 @@ unsigned long cds_fair_mutex_window_cap(void)
 	return (unsigned long) cap;
 }
 
+/*
+ * Special values of a node's sequence number.  It is 0 while its thread
+ * waits for the number of the node before it.  It is CDS_FAIR_MUTEX_NOSEQ
+ * if its thread linked it with no number.  A holder then gives it a real
+ * number.
+ */
+#define CDS_FAIR_MUTEX_NOSEQ	(~0UL)
+
+/* Return the number after @seq.  Skip 0 and CDS_FAIR_MUTEX_NOSEQ. */
+static inline
+unsigned long __cds_fair_mutex_next_seq(unsigned long seq)
+{
+	seq++;
+	return seq == CDS_FAIR_MUTEX_NOSEQ || !seq ? 1 : seq;
+}
+
+/* Return true if @seq is neither 0 nor CDS_FAIR_MUTEX_NOSEQ. */
+static inline
+bool __cds_fair_mutex_has_seq(unsigned long seq)
+{
+	return seq && seq != CDS_FAIR_MUTEX_NOSEQ;
+}
+
 /* Wait until @bit is set (@set) or clear (!@set) in our own state word. */
 static inline
 void __cds_fair_mutex_wait_bit(struct cds_fair_mutex_node *w, int32_t bit,
@@ -242,9 +289,10 @@ void __cds_fair_mutex_wait_bit(struct cds_fair_mutex_node *w, int32_t bit,
 
 /*
  * Announce a sleep (PARKED), then sleep once on our futex word.  With
- * @thr 0, sleep at any position.  Otherwise, sleep only if our position
- * is beyond the current window: a non-zero @thr only says that our caller
- * found us beyond it.  While we are pinned (KICKED), return 0 at once.
+ * @thr 0, sleep at any position.  A non-zero @thr says that our caller
+ * found us beyond the window, or with no number.  Then sleep only if
+ * this is still true.  While we are pinned (KICKED), first wait for the
+ * unpin or our grant.
  * Return 0 if not granted.  Return 1 if granted before we announced the
  * sleep: the granter will not touch our node again.  Return 2 if granted
  * after it: the granter wakes us, then sets TEARDOWN.  Set @w->late if a
@@ -256,26 +304,36 @@ int __cds_fair_mutex_park(struct cds_fair_mutex *t,
 {
 	bool slept = false;
 	int32_t st, parked;
+	unsigned long seq;
 
 	for (;;) {
 		st = uatomic_load(&w->state);
 		if (st & CDS_FAIR_MUTEX_GRANTED)
 			return 1;
 		/*
-		 * Still pinned: do not announce a sleep.  Return, and let our
-		 * caller spin until the unpin.  There are two reasons:
+		 * Still pinned: do not announce a sleep on the futex.  There
+		 * are two reasons:
 		 *   - the announce below would erase KICKED.  The unpin would
 		 *     then add a KICKED which nobody clears, and our unlock
 		 *     would wait for it forever.
-		 *   - the kicker may already have sent its wake.  A sleep
-		 *     would then last until our grant.
+		 *   - the kicker may already have sent its wake.  A futex
+		 *     sleep would then last until our grant.
 		 * The pin lasts from the releaser's walk to its unpin: the
 		 * grant and up to CDS_FAIR_MUTEX_MAX_PINS + 1 wake-up system
-		 * calls.  If the releaser is preempted, we spin for as long.
+		 * calls.  So wait for the unpin or our grant.  Spin first.
+		 * If the releaser is preempted, the wait then sleeps in
+		 * growing steps.
 		 */
 		if (st & CDS_FAIR_MUTEX_KICKED) {
-			caa_cpu_relax();
-			return 0;
+			struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
+
+			while ((uatomic_load(&w->state) &
+					(CDS_FAIR_MUTEX_KICKED |
+					 CDS_FAIR_MUTEX_GRANTED)) ==
+					CDS_FAIR_MUTEX_KICKED)
+				urcu_wait_ladder_wait(&wl,
+						CDS_FAIR_MUTEX_WAIT_ATTEMPTS);
+			continue;
 		}
 		/*
 		 * The word is 0 or WOKEN here.  Clear WOKEN: its kick is over,
@@ -287,22 +345,30 @@ int __cds_fair_mutex_park(struct cds_fair_mutex *t,
 			break;
 	}
 	/*
-	 * The cmpxchg is a full barrier: PARKED before the read of @served.
-	 * The releaser stores @served, then reads our state.  So either we
-	 * see the new @served, or the releaser sees PARKED and can wake us.
+	 * The cmpxchg is a full barrier: PARKED before the read of @served
+	 * and of our number.  The releaser stores @served, and the walk
+	 * stores a missing number, then reads our state.  So either we see
+	 * the new value, or the releaser sees PARKED and can wake us.
 	 *
-	 * If our caller found us beyond the window (@thr non-zero), read the
-	 * window again too.  It may have grown
-	 * since our caller read it.  The walk may then have passed us while
-	 * we were awake.  With the old window, we would then sleep unpinned
-	 * inside the new one until our grant.
+	 * With a non-zero @thr, read the window again too.  It may have
+	 * grown since our caller read it.  The walk may then have passed us
+	 * while we were awake.  With the old window, we would then sleep
+	 * unpinned inside the new one until our grant.
 	 */
 	if (thr) {
 		thr = uatomic_load(&t->window, CMM_RELAXED);
 		if (thr > cds_fair_mutex_window_cap())
 			thr = cds_fair_mutex_window_cap();
 	}
-	if ((long) (w->seq - uatomic_load(&t->served)) > (long) thr) {
+	/*
+	 * With @thr 0, sleep even at position 0.  At position 0, the
+	 * releaser has stored @served for us, but has not granted us yet.
+	 * If it is preempted there, a spin would last as long as the
+	 * preemption.  Its grant wakes us.
+	 */
+	seq = uatomic_load(&w->seq);
+	if (!thr || !__cds_fair_mutex_has_seq(seq) ||
+			(long) (seq - uatomic_load(&t->served)) > (long) thr) {
 		for (;;) {
 			if (!futex_noasync(&w->state, FUTEX_WAIT, parked,
 					NULL, NULL, 0)) {
@@ -330,7 +396,7 @@ int __cds_fair_mutex_park(struct cds_fair_mutex *t,
 
 /*
  * Wait for our grant.  Within the window, spin, then sleep past the
- * budget.  Beyond the window, sleep.
+ * budget.  Beyond the window, or with no number, sleep.
  */
 static inline
 void __cds_fair_mutex_wait(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w)
@@ -339,18 +405,19 @@ void __cds_fair_mutex_wait(struct cds_fair_mutex *t, struct cds_fair_mutex_node 
 
 	for (;;) {
 		long pos;
-		unsigned long k;
+		unsigned long k, seq;
 		int r;
 
 		if (uatomic_load(&w->state, CMM_ACQUIRE) & CDS_FAIR_MUTEX_GRANTED)
 			return;		/* granted while not parked: no TEARDOWN */
-		pos = (long) (w->seq - uatomic_load(&t->served, CMM_RELAXED));
+		seq = uatomic_load(&w->seq, CMM_RELAXED);
+		pos = (long) (seq - uatomic_load(&t->served, CMM_RELAXED));
 		if (pos < 1)
 			pos = 1;
 		k = uatomic_load(&t->window, CMM_RELAXED);
 		if (k > cds_fair_mutex_window_cap())
 			k = cds_fair_mutex_window_cap();	/* our own cap */
-		if ((unsigned long) pos <= k) {
+		if (__cds_fair_mutex_has_seq(seq) && (unsigned long) pos <= k) {
 			if (budget < CDS_FAIR_MUTEX_SPIN_MAX &&
 					budget < CDS_FAIR_MUTEX_SPIN_PER_POS *
 						(unsigned long) pos) {
@@ -393,15 +460,14 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 	uatomic_store(&w->state, CDS_FAIR_MUTEX_WAITING, CMM_RELAXED);
 	w->late = 0;
 	w->teardown = 0;
-	/* Our successor waits for our number while it is 0. */
+	/* 0 until we store our number below.  Our successor may read it. */
 	uatomic_store(&w->seq, 0, CMM_RELAXED);
 	pred_node = cds_wfcq_enqueue_begin(&t->head, &t->tail, &w->node);
 	if (!pred_node) {
 		/* The queue was empty: we hold the lock. */
-		unsigned long seq = uatomic_load(&t->served, CMM_RELAXED) + 1;
+		unsigned long seq = __cds_fair_mutex_next_seq(
+				uatomic_load(&t->served, CMM_RELAXED));
 
-		if (!seq)
-			seq = 1;
 		uatomic_store(&w->seq, seq, CMM_RELEASE);
 		uatomic_store(&t->served, seq, CMM_RELAXED);
 		cds_wfcq_enqueue_end(&t->head, NULL, &w->node);
@@ -413,25 +479,26 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 		 */
 		struct cds_fair_mutex_node *pred = caa_container_of(pred_node,
 				struct cds_fair_mutex_node, node);
-		unsigned int i = 0;
-		unsigned long seq;
+		unsigned int i;
+		unsigned long seq = 0;
 
 		/*
-		 * Its thread stores its number before its link.  Before that,
-		 * it may wait for the number of its own predecessor.  So these
-		 * waits form a chain, and a sleep here would delay every locker
-		 * behind us.  So spin, then yield the CPU, but never sleep.
+		 * The thread of the node before us stores its number, or
+		 * CDS_FAIR_MUTEX_NOSEQ, before its link.  That thread may be
+		 * preempted before the store.  So spin at most
+		 * CDS_FAIR_MUTEX_SEQ_ATTEMPTS times, then link with no
+		 * number.  If the node before us has no number, link with no
+		 * number at once.  A holder gives us a number later.  So this
+		 * spin does not grow with the number of lockers before us.
 		 */
-		while (!(seq = uatomic_load(&pred->seq, CMM_ACQUIRE))) {
-			if (i < CDS_FAIR_MUTEX_WAIT_ATTEMPTS) {
-				i++;
-				caa_cpu_relax();
-			} else {
-				(void) sched_yield();
-			}
+		for (i = 0; i < CDS_FAIR_MUTEX_SEQ_ATTEMPTS; i++) {
+			seq = uatomic_load(&pred->seq, CMM_ACQUIRE);
+			if (seq)
+				break;
+			caa_cpu_relax();
 		}
-		if (!++seq)
-			seq = 1;
+		seq = __cds_fair_mutex_has_seq(seq) ?
+			__cds_fair_mutex_next_seq(seq) : CDS_FAIR_MUTEX_NOSEQ;
 		uatomic_store(&w->seq, seq, CMM_RELEASE);
 		cds_wfcq_enqueue_end(&t->head, pred_node, &w->node);
 		__cds_fair_mutex_wait(t, w);
@@ -520,8 +587,11 @@ bool cds_fair_mutex_unlock(struct cds_fair_mutex *t, struct cds_fair_mutex_node 
 	succ = __cds_wfcq_first_blocking(&t->head, &t->tail);
 	urcu_posix_assert(succ != NULL);
 	sn = caa_container_of(succ, struct cds_fair_mutex_node, node);
+	if (!__cds_fair_mutex_has_seq(uatomic_load(&sn->seq, CMM_RELAXED)))
+		uatomic_store(&sn->seq, __cds_fair_mutex_next_seq(w->seq),
+				CMM_RELAXED);
 	uatomic_store(&t->served, sn->seq, CMM_RELAXED);
-	cmm_smp_mb();	/* @served before the states of the nodes behind */
+	cmm_smp_mb();	/* @served and sn->seq before the state reads */
 
 	/* Move the window edge, and pin the sleepers which enter the window. */
 	target = sn->seq + uatomic_load(&t->window, CMM_RELAXED);
@@ -539,6 +609,17 @@ bool cds_fair_mutex_unlock(struct cds_fair_mutex *t, struct cds_fair_mutex_node 
 		if (!n || n == CDS_WFCQ_WOULDBLOCK)
 			break;
 		ne = caa_container_of(n, struct cds_fair_mutex_node, node);
+		if (!__cds_fair_mutex_has_seq(uatomic_load(&ne->seq,
+				CMM_RELAXED))) {
+			/*
+			 * Linked with no number: give it one, before we read
+			 * its state.  Pairs with the cmpxchg of
+			 * __cds_fair_mutex_park() which announces its sleep.
+			 */
+			uatomic_store(&ne->seq, __cds_fair_mutex_next_seq(es),
+					CMM_RELAXED);
+			cmm_smp_mb();
+		}
 		if (npin < CDS_FAIR_MUTEX_MAX_PINS) {
 			if (__cds_fair_mutex_pin(ne))
 				pins[npin++] = ne;
