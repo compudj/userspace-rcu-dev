@@ -84,6 +84,27 @@ static void test_wfcqueue(void)
 	ok(cds_wfcq_empty(&head, &tail), "cds_wfcq_empty");
 }
 
+static void test_wfcqueue_enqueue_split(void)
+{
+	struct cds_wfcq_head head;
+	struct cds_wfcq_tail tail;
+	struct cds_wfcq_node a, b, *pa, *pb;
+
+	cds_wfcq_init(&head, &tail);
+	cds_wfcq_node_init(&a);
+	cds_wfcq_node_init(&b);
+	pa = cds_wfcq_enqueue_begin(&head, &tail, &a);
+	cds_wfcq_enqueue_end(&head, pa, &a);
+	pb = cds_wfcq_enqueue_begin(&head, &tail, &b);
+	cds_wfcq_enqueue_end(&head, pb, &b);
+	ok(pa == NULL && pb == &a &&
+		cds_wfcq_dequeue_blocking(&head, &tail) == &a &&
+		cds_wfcq_dequeue_blocking(&head, &tail) == &b &&
+		cds_wfcq_empty(&head, &tail),
+		"cds_wfcq_enqueue_begin/end");
+	cds_wfcq_destroy(&head, &tail);
+}
+
 static
 void test_build_cds_list_head_init(void)
 {
@@ -128,11 +149,12 @@ void test_build_rcu_dereference(void)
 
 int main(void)
 {
-	plan_tests(3);
+	plan_tests(4);
 
 	test_lfstack();
 	test_wfstack();
 	test_wfcqueue();
+	test_wfcqueue_enqueue_split();
 	test_build_cds_list_head_init();
 	test_urcu_tls();
 	test_build_rcu_dereference();

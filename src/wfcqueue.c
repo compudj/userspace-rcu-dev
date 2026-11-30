@@ -52,6 +52,20 @@ bool cds_wfcq_enqueue(cds_wfcq_head_ptr_t head,
 	return _cds_wfcq_enqueue(head, tail, node);
 }
 
+struct cds_wfcq_node *cds_wfcq_enqueue_begin(cds_wfcq_head_ptr_t head,
+		struct cds_wfcq_tail *tail,
+		struct cds_wfcq_node *node)
+{
+	return _cds_wfcq_enqueue_begin(head, tail, node);
+}
+
+void cds_wfcq_enqueue_end(cds_wfcq_head_ptr_t head,
+		struct cds_wfcq_node *pred,
+		struct cds_wfcq_node *node)
+{
+	_cds_wfcq_enqueue_end(head, pred, node);
+}
+
 void cds_wfcq_dequeue_lock(struct cds_wfcq_head *head,
 		struct cds_wfcq_tail *tail)
 {

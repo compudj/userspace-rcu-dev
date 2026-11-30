@@ -182,6 +182,8 @@ struct cds_wfcq_tail {
 #define cds_wfcq_destroy		_cds_wfcq_destroy
 #define cds_wfcq_empty			_cds_wfcq_empty
 #define cds_wfcq_enqueue		_cds_wfcq_enqueue
+#define cds_wfcq_enqueue_begin		_cds_wfcq_enqueue_begin
+#define cds_wfcq_enqueue_end		_cds_wfcq_enqueue_end
 
 /* Dequeue locking */
 #define cds_wfcq_dequeue_lock		_cds_wfcq_dequeue_lock
@@ -227,7 +229,7 @@ struct cds_wfcq_tail {
  * required between pairs marked with "-".
  *
  * Legend:
- * [1] cds_wfcq_enqueue
+ * [1] cds_wfcq_enqueue (and cds_wfcq_enqueue_begin/end)
  * [2] __cds_wfcq_splice (destination queue)
  * [3] __cds_wfcq_dequeue
  * [4] __cds_wfcq_splice (source queue)
@@ -309,6 +311,39 @@ extern void cds_wfcq_dequeue_unlock(struct cds_wfcq_head *head,
  */
 extern bool cds_wfcq_enqueue(cds_wfcq_head_ptr_t head,
 		struct cds_wfcq_tail *tail,
+		struct cds_wfcq_node *node);
+
+/*
+ * cds_wfcq_enqueue_begin / cds_wfcq_enqueue_end: enqueue a node in two
+ * steps, so that the caller can act between them.
+ *
+ * cds_wfcq_enqueue_begin() issues a full memory barrier, then makes
+ * @node the tail.  It returns the node before @node, or NULL if the
+ * queue was empty.  cds_wfcq_enqueue_end() links @node behind @pred,
+ * the value which cds_wfcq_enqueue_begin() returned.
+ *
+ * Between the two calls, @node cannot be reached from the head.  A
+ * dequeue or a traversal which reaches @pred waits for the link
+ * (blocking forms), or returns CDS_WFCQ_WOULDBLOCK (nonblocking forms).
+ * A splice may move @pred and @node to another queue.  The link then
+ * completes in that queue.
+ *
+ * So @pred cannot be dequeued before the link, and the caller may read
+ * it.  Content written into @pred before it became the tail is
+ * consistent.  No other memory ordering is ensured.  Stores to @node
+ * before cds_wfcq_enqueue_end() are visible to whoever reaches @node
+ * through the link.
+ *
+ * Call cds_wfcq_enqueue_end() exactly once after each
+ * cds_wfcq_enqueue_begin().  Keep the time between the two calls short:
+ * dequeues and traversals which reach @pred wait for it.  No mutual
+ * exclusion is required.
+ */
+extern struct cds_wfcq_node *cds_wfcq_enqueue_begin(cds_wfcq_head_ptr_t head,
+		struct cds_wfcq_tail *tail,
+		struct cds_wfcq_node *node);
+extern void cds_wfcq_enqueue_end(cds_wfcq_head_ptr_t head,
+		struct cds_wfcq_node *pred,
 		struct cds_wfcq_node *node);
 
 /*
@@ -568,6 +603,18 @@ template<typename T> static inline bool cds_wfcq_enqueue(T head,
 		struct cds_wfcq_node *node)
 {
 	return cds_wfcq_enqueue(cds_wfcq_head_cast_cpp(head), tail, node);
+}
+
+template<typename T> static inline struct cds_wfcq_node *cds_wfcq_enqueue_begin(
+		T head, struct cds_wfcq_tail *tail, struct cds_wfcq_node *node)
+{
+	return cds_wfcq_enqueue_begin(cds_wfcq_head_cast_cpp(head), tail, node);
+}
+
+template<typename T> static inline void cds_wfcq_enqueue_end(T head,
+		struct cds_wfcq_node *pred, struct cds_wfcq_node *node)
+{
+	cds_wfcq_enqueue_end(cds_wfcq_head_cast_cpp(head), pred, node);
 }
 
 template<typename T> static inline struct cds_wfcq_node *__cds_wfcq_dequeue_blocking(

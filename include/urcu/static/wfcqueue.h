@@ -42,7 +42,7 @@ extern "C" {
  * required between pairs marked with "-".
  *
  * Legend:
- * [1] cds_wfcq_enqueue
+ * [1] cds_wfcq_enqueue (and cds_wfcq_enqueue_begin/end)
  * [2] __cds_wfcq_splice (destination queue)
  * [3] __cds_wfcq_dequeue
  * [4] __cds_wfcq_splice (source queue)
@@ -216,6 +216,60 @@ static inline bool _cds_wfcq_enqueue(cds_wfcq_head_ptr_t head,
 	cmm_emit_legacy_smp_mb();
 
 	return ___cds_wfcq_append(head, tail, new_tail, new_tail);
+}
+
+/*
+ * cds_wfcq_enqueue_begin / cds_wfcq_enqueue_end: enqueue a node in two
+ * steps, so that the caller can act between them.
+ *
+ * cds_wfcq_enqueue_begin() issues a full memory barrier, then makes
+ * @node the tail.  It returns the node before @node, or NULL if the
+ * queue was empty.  cds_wfcq_enqueue_end() links @node behind @pred,
+ * the value which cds_wfcq_enqueue_begin() returned.
+ *
+ * Between the two calls, @node cannot be reached from the head.  A
+ * dequeue or a traversal which reaches @pred waits for the link
+ * (blocking forms), or returns CDS_WFCQ_WOULDBLOCK (nonblocking forms).
+ * A splice may move @pred and @node to another queue.  The link then
+ * completes in that queue.
+ *
+ * So @pred cannot be dequeued before the link, and the caller may read
+ * it.  Content written into @pred before it became the tail is
+ * consistent.  No other memory ordering is ensured.  Stores to @node
+ * before cds_wfcq_enqueue_end() are visible to whoever reaches @node
+ * through the link.
+ *
+ * Call cds_wfcq_enqueue_end() exactly once after each
+ * cds_wfcq_enqueue_begin().  Keep the time between the two calls short:
+ * dequeues and traversals which reach @pred wait for it.  No mutual
+ * exclusion is required.
+ */
+static inline struct cds_wfcq_node *_cds_wfcq_enqueue_begin(
+		cds_wfcq_head_ptr_t u_head,
+		struct cds_wfcq_tail *tail,
+		struct cds_wfcq_node *node)
+{
+	struct __cds_wfcq_head *head = u_head._h;
+	struct cds_wfcq_node *old_tail;
+
+	cmm_emit_legacy_smp_mb();
+	/*
+	 * Implicit memory barrier before uatomic_xchg() orders earlier
+	 * stores to the node before its publication as the tail.
+	 */
+	old_tail = uatomic_xchg_mo(&tail->p, node, CMM_SEQ_CST);
+	return old_tail == &head->node ? NULL : old_tail;
+}
+
+static inline void _cds_wfcq_enqueue_end(cds_wfcq_head_ptr_t u_head,
+		struct cds_wfcq_node *pred,
+		struct cds_wfcq_node *node)
+{
+	struct __cds_wfcq_head *head = u_head._h;
+
+	if (!pred)
+		pred = &head->node;
+	uatomic_store(&pred->next, node, CMM_RELEASE);
 }
 
 /*
