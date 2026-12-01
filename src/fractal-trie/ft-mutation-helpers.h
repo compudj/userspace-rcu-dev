@@ -20595,9 +20595,11 @@ bool ft_rank_own_counted(struct cds_ft *ft, struct ft_flip_txn *t,
 	/*
 	 * A FINE count walk must carry the op's whole lock context.  Without
 	 * it, a lock the op holds in another frame would refuse the take
-	 * below on every retry.  The callers without a context are the bulk
-	 * ops, which an uncounted-depth group refuses, and the NIL-key remove
-	 * of remove_all, whose walk stops at the uncounted root.
+	 * below on every retry.  Two kinds of callers pass no context.  The
+	 * bulk ops exclude every writer, so they return above.  The NIL-key
+	 * remove of remove_all already holds the root node in @t, so it
+	 * returns above too.  A future caller without a context must do the
+	 * same.
 	 */
 	urcu_assert_debug(ctx);
 	if (ctx) {
@@ -20654,9 +20656,9 @@ bool ft_rank_lock_count_chain(struct cds_ft *ft, struct ft_flip_txn *t,
 	struct cds_ft_metadata *below = NULL;
 	unsigned int depth;
 
-	if (!ft->rank_stats || !ft_rank_uncounted_on(ft) || !cur)
+	if (!ft_rank_walk_locks(ft) || !cur)
 		return true;
-	depth = ft_rank_start_depth(ft, cur);
+	depth = ft_rank_uncounted_on(ft) ? ft_rank_start_depth(ft, cur) : 0;
 	while (cur && !ft_rank_uncounted_at(ft, depth)) {
 		struct cds_ft_metadata *m =
 			cds_ft_item_to_metadata(ft_node_ptr(cur));
@@ -20781,9 +20783,11 @@ bool ft_rank_lock_count_chain(struct cds_ft *ft, struct ft_flip_txn *t,
  * A chain hop always has charged nodes below it, so a head below the run
  * cannot carry them.  Its back-channel (head->prev / cell->parent) also has
  * mode-dependent indirection that this walk must not decode.  A parked peer
- * proxy on the physical fallback is refused the same way.  Rank-stats tries
- * run COARSE (writer exclusion, ft-lifecycle.h), so none is expected.
- * Falling through is better than resolving through a word mid-flip.
+ * proxy on the physical fallback is refused the same way.  None is
+ * expected: this txn records into the slot of m's parent, so it holds
+ * that parent, and a peer parks on the parent word only at its own commit,
+ * under that lock.  Falling through is better than resolving through a
+ * word mid-flip.
  */
 static
 struct cds_ft_metadata *ft_count_walk_survivor_meta(struct cds_ft *ft,
@@ -20819,17 +20823,18 @@ struct cds_ft_metadata *ft_count_walk_survivor_meta(struct cds_ft *ft,
 }
 
 /*
- * Climb one step of the count walk.  With an uncounted depth, read the
- * back-edge resolved (it may hold a peer's parked proxy), and lower @depth
- * by the parent's span.  Otherwise read it raw, as before.
+ * Climb one step of the count walk.  When the walk locks
+ * (ft_rank_walk_locks), read the back-edge resolved: it may hold a peer's
+ * parked proxy.  Then lower @depth by the parent's span.  Otherwise no
+ * peer can park on the back-edge, so read it raw.
  */
 #define FT_RANK_CLIMB()							\
 	do {								\
 		below = m;						\
-		cur = ft_parent_node(unc ?				\
+		cur = ft_parent_node(locks ?				\
 			ft_load_resolved(m->parent_word) :		\
 			m->parent_word);				\
-		if (unc && cur) {					\
+		if (locks && cur) {					\
 			unsigned int sp__ = ft_node_span(ft, cur);	\
 									\
 			depth = depth >= sp__ ? depth - sp__ : 0;	\
@@ -20850,18 +20855,19 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 	struct cds_ft_metadata *charged[FT_MAX_DEPTH];
 	unsigned int nr_charged = 0, ci;
 	/*
-	 * Uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth): @unc
-	 * stops the climb below the first uncounted node, and locks each
-	 * counted one first.  @depth is
-	 * @cur's start byte depth; @below the node the climb came from.
+	 * @locks: the climb owns each counted node before it records into
+	 * it (ft_rank_walk_locks).  With an uncounted depth, it also stops
+	 * below the first uncounted node, and @depth is @cur's start byte
+	 * depth.  Without one, @depth stays 0.  @below is the node the climb
+	 * came from.
 	 */
-	bool unc = ft_rank_uncounted_on(ft);
+	bool locks = ft_rank_walk_locks(ft);
 	unsigned int depth = 0;
 	struct cds_ft_metadata *below = NULL;
 
 	if (!ft->rank_stats)
 		return;
-	if (unc && cur)
+	if (ft_rank_uncounted_on(ft) && cur)
 		depth = ft_rank_start_depth(ft, cur);
 	while (cur) {
 		struct cds_ft_metadata *m =
@@ -20869,7 +20875,7 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 		unsigned long base;
 		unsigned long old_raw, new_raw;
 
-		if (unc) {
+		if (locks) {
 			if (ft_rank_uncounted_at(ft, depth))
 				break;
 			if (!ft_rank_own_counted(ft, t, ctx, cur, below))
@@ -21131,9 +21137,10 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 		new_raw = (base + delta) << 1;
 
 		/*
-		 * The count propagates up UNLOCKED ancestors, so a peer writer
-		 * may race a count on the same word.  An SW park there would
-		 * clobber the peer's delta.
+		 * A FINE walk owns each node before it records into it
+		 * (ft_rank_own_counted).  Its record is an owned SW park.  A
+		 * walk which excludes every writer records through the
+		 * _excluded lane.  No peer can write the word meanwhile.
 		 *
 		 * ☞ "NEVER AN SW PARK" IS A STATEMENT ABOUT A TRIE WITH PEERS.
 		 * ft_flip_txn_record_tag_excluded parks on a COARSE or EXCLUSIVE
@@ -21157,8 +21164,8 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 		 * A DECLARED FOLD: another walk of this txn may already carry a
 		 * delta on this ancestor, and this one chains onto it.
 		 */
-		if (unc && !ft_flip_txn_excludes_all(t, ft))
-			/* Uncounted depth: @t owns @m (ft_rank_own_counted). */
+		if (locks && !ft_flip_txn_excludes_all(t, ft))
+			/* @t owns @m (ft_rank_own_counted). */
 			ft_flip_txn_record_tag(t, m, (void **) &m->nr_keys,
 				(void *) old_raw, (void *) new_raw,
 				FT_NR_KEYS_PROXY_TAG);
@@ -21173,9 +21180,9 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 
 /*
  * The count walk without a lock context.  Its callers are the bulk ops,
- * which an uncounted-depth group refuses, and the NIL-key remove of
- * remove_all.  That remove starts the walk at the root, which is always
- * uncounted, so the walk takes no lock.
+ * which exclude every writer, and the NIL-key remove of remove_all.  That
+ * remove starts the walk at the root, and its txn already holds the root
+ * node.  So neither takes a lock in the walk (ft_rank_own_counted).
  */
 static inline
 void ft_flip_txn_record_count_parent(struct cds_ft *ft, struct ft_flip_txn *t,

@@ -8976,9 +8976,9 @@ cells_done:
 		 * ENTRY STAYS @retired.  ft_rekey_cow_stop above already
 		 * recorded S_top's retire.  Under FINE locking the split fences
 		 * S_top, and the glue's tombstone pass skips it.  Without that
-		 * fence (COARSE, which rank stats force), the pass reads this
-		 * txn's own tombstone as a peer's and clears @retired.  So ask
-		 * the glue, and free S_top here when the glue will not.
+		 * fence (COARSE), the pass reads this txn's own tombstone as a
+		 * peer's and clears @retired.  So ask the glue, and free S_top
+		 * here when the glue will not.
 		 */
 		if ((!merge_dst || src_cut) && !s_top_external) {
 			bool glue_frees = src_cut && glue.old_dir_dropped &&

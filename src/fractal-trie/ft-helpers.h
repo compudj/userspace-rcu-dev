@@ -1165,6 +1165,32 @@ bool ft_rank_uncounted_at(const struct cds_ft *ft, unsigned int start_depth)
 }
 
 /*
+ * Return true when the count walk must own each counted node before it
+ * records into it (ft_rank_own_counted).  On a FINE trie, point writers
+ * run beside the walk.  With an uncounted depth, the walk must also track
+ * the depth, to stop below the first uncounted node.  A txn which excludes
+ * every writer owns each node without a take (ft_flip_txn_excludes_all).
+ */
+static inline
+bool ft_rank_walk_locks(const struct cds_ft *ft)
+{
+	return ft->rank_stats && (ft->lock_fine || ft->rank_uncounted_depth);
+}
+
+/*
+ * Return the txn records to reserve for a count walk over up to @nodes
+ * nodes: one count record each, and one lock release each when the walk
+ * locks (ft_rank_walk_locks).  0 without rank stats.
+ */
+static inline
+unsigned int ft_rank_walk_reserve(const struct cds_ft *ft, unsigned int nodes)
+{
+	if (!ft->rank_stats)
+		return 0;
+	return ft_rank_walk_locks(ft) ? 2 * nodes : nodes;
+}
+
+/*
  * Reader-side read of a node's live-child count.  It resolves a mid-commit
  * proxy on the state word.
  *

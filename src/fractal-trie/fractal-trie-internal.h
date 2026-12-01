@@ -1512,7 +1512,7 @@ struct ft_pub_rec {
  *   metadata.state  {live->live}  --                  not recorded (2)
  *   metadata.parent_word          the PARENT (3)      SW if parent held
  *   metadata.parent_slot_offset   the PARENT (3)      SW if parent held
- *   metadata.nr_keys              FT-wide lock (9)    SW (9)
+ *   metadata.nr_keys              the node (9)        SW if held (9)
  *   metadata.incoming_byte        not transacted (7)
  *   metadata.alloc_index          ALLOCATOR-PRIVATE (7) -- never transacted
  *   cds_ft_node.next              the chain HOLDER    SW (4)
@@ -1679,15 +1679,15 @@ struct ft_pub_rec {
  *     No site writes a LIVE cell's @node, so it never needed a kind.  It is
  *     listed because "absent from the register" and "cannot be written" are
  *     different claims, and only the second one is true here.
- * (9) Decided 2026-09-17.  This row was [DESIGN] on "the count climbs
- *     ancestors nobody locked".  That is true only of a FINE writer, and
- *     ft-lifecycle.h never lets a rank-stats trie be one: the group is
- *     coerced to CDS_FT_WRITER_LOCK_COARSE.  Every writer of the word
- *     therefore holds the FT-wide writer lock (door 1 above).  So the word
- *     may be SW under that condition, and under no other.  The recorder is
- *     ft_flip_txn_record_tag_excluded.  On a rank-stats trie that ever runs
- *     FINE, it would call abort().  (Under the MCAS engine, it put the word
- *     back to MW.)
+ * (9) Decided 2026-09-17, changed 2026-12-01.  The owner of a node's
+ *     nr_keys is the node.  Two writers record into it:
+ *       - a FINE count walk takes the node's lock first
+ *         (ft_rank_own_counted), then records with ft_flip_txn_record_tag;
+ *       - a writer that holds the FT-wide writer lock (door 1 above)
+ *         records with ft_flip_txn_record_tag_excluded.
+ *     ft_rank_walk_locks and ft_flip_txn_excludes_all choose per walk.
+ *     Until 2026-12-01, a rank-stats trie was always COARSE, and only the
+ *     second writer existed.
  *
  * ----------------------------------------------------------------------------
  * OPEN DEFECTS AND OPEN QUESTIONS IN THIS TABLE, tagged so they can be found:
@@ -2584,8 +2584,8 @@ struct cds_ft_group {
 	 * start byte depth is below L is UNCOUNTED: its nr_keys is ignored,
 	 * and readers sum its children.  A writer locks each counted ancestor
 	 * of its change and stops below the first uncounted one.  0 (the
-	 * default): a FINE rank-stats group is coerced to COARSE.  Always 0
-	 * when rank stats are off.
+	 * default): every node is counted.  Always 0 when rank stats are
+	 * off.
 	 */
 	unsigned int rank_uncounted_depth;
 	/*

@@ -467,19 +467,19 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 	struct ft_lock_ctx cctx;
 	const struct ft_lock_ctx *count_ctx = ic->ctx;
 
-	if (!count_ctx && ft_rank_uncounted_on(ft)) {
+	if (!count_ctx && ft_rank_walk_locks(ft)) {
 		ft_lock_ctx_init(&cctx, ic->txn, ic->op);
 		count_ctx = &cctx;
 	}
 
 	/*
-	 * Uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth): take
-	 * the counted chain of the +1 walk now, before the class-1 take of
-	 * the splice below (Rule C).
+	 * When the count walk locks (ft_rank_walk_locks): take the counted
+	 * chain of the +1 walk now, before the class-1 take of the splice
+	 * below (Rule C).
 	 * The walk at the end then finds every counted node held.  A refused
 	 * take leaves @acquire_miss set, and the commit discards the attempt.
 	 */
-	if (ic->count_folded && ft_rank_uncounted_on(ft))
+	if (ic->count_folded && ft_rank_walk_locks(ft))
 		(void) ft_rank_lock_count_chain(ft, ic->txn, count_ctx,
 			ic->count_from);
 
@@ -1320,7 +1320,9 @@ int ft_insert_commit_arm(struct cds_ft *ft, struct ft_insert_commit *ic,
 	 *   - @count_edges nr_keys count edges (rank-stats-ON count fold),
 	 *     one per STABLE ancestor from the count base to the root.  The
 	 *     caller sizes it to the ACTUAL descent depth (0 when the shape
-	 *     does not fold its count);
+	 *     does not fold its count).  When the count walk locks
+	 *     (ft_rank_walk_locks), each node it takes adds a lock release:
+	 *     @count_edges more;
 	 *   - 1 for the live re-parent's paired state edge.
 	 *     ft_reparent_record_meta records parent AND slot-offset, two
 	 *     records, when the parked live child bears metadata;
@@ -1343,6 +1345,8 @@ int ft_insert_commit_arm(struct cds_ft *ft, struct ft_insert_commit *ic,
 	 * op still carries @ic->op for enrolment.  It must not commit
 	 * through it.
 	 */
+	if (ft_rank_walk_locks(ft))
+		count_edges *= 2;
 	ic->txn = ft_flip_txn_create_bounded(ft, 15 + count_edges
 			+ FT_ROOT_LOCK_MAX_RECORDS + 2);
 	if (!ic->txn)

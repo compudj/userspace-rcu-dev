@@ -677,48 +677,13 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		ft_group->writer_sync = attr->writer_sync_set ?
 			attr->writer_sync : CDS_FT_WRITER_LOCK_FINE;
 		/*
-		 * Order statistics maintain ONE global count on the root's
-		 * nr_keys word.  EVERY count-changing mutation walks up to the
-		 * root and updates it (ft_flip_txn_record_count_parent).  So no
-		 * two count-changing writers are ever disjoint.
-		 *
-		 * FINE exploits disjointness it does not have here.  Its
-		 * per-node lock-sets let would-be-disjoint writers proceed
-		 * without the FT-wide lock.  But with rank stats all writers
-		 * collide on the root count, so FINE buys no concurrency over
-		 * the single lock.
-		 *
-		 * Worse, the count-parent walk assumes WRITER EXCLUSION for a
-		 * stable, proxy-free ancestor chain
-		 * (ft_flip_txn_record_count_parent).  FINE breaks that
-		 * assumption under the FT-wide-lock drop.
-		 *
-		 * A rank-stats trie is therefore the COARSE single-lock target
-		 * (§10.5).  Coerce the strategy to COARSE so the trie keeps the
-		 * FT-wide lock (writer exclusion).
-		 */
-		/*
-		 * ☞ ONLY *FINE* IS COERCED.  COARSE is already the target.
-		 * CDS_FT_WRITER_EXTERNAL_SYNC already serializes every
-		 * structural writer, by the caller's contract rather than by
-		 * the FT-wide mutex.  So the count walk has the exclusion it
-		 * requires.  Coercing EXTERNAL_SYNC would silently hand back a
-		 * lock the caller explicitly asked the library not to take.
-		 */
-		/*
-		 * Uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth):
-		 * with L > 0 the count climb stops below depth L and locks each
-		 * counted ancestor, so FINE is kept.  It means nothing without
-		 * rank stats.  0: the coercion below.
+		 * Rank stats keep the requested writer sync
+		 * (cds_ft_group_attr_set_rank_stats).  The uncounted depth
+		 * means nothing without rank stats.
 		 */
 		if (ft_group->rank_stats_set)
 			ft_group->rank_uncounted_depth =
 				attr->rank_uncounted_depth;
-		if (ft_group->rank_stats_set
-				&& !ft_group->rank_uncounted_depth
-				&& ft_group->writer_sync
-					== CDS_FT_WRITER_LOCK_FINE)
-			ft_group->writer_sync = CDS_FT_WRITER_LOCK_COARSE;
 	} else {
 		/*
 		 * NULL attr: mirror the defaults set by

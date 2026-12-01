@@ -222,9 +222,10 @@
  *     freed only after a grace period.
  *   - per-CPU call_rcu workers (create_all_cpu_call_rcu_data()).  One
  *     default worker cannot keep up with concurrent writers.
- *   - no rank statistics on a trie which needs concurrent writers.  They
- *     turn a FINE group into a COARSE one: see
- *     cds_ft_group_attr_set_rank_stats.
+ *   - rank statistics only where the count queries need them.  Every
+ *     count-changing writer then updates the root count, so writers
+ *     serialize on the root.  An uncounted depth avoids this: see
+ *     cds_ft_group_attr_set_rank_uncounted_depth.
  *   - no call to cds_ft_compact inside a read-side critical section, and
  *     no RCU-protected reference held across it.  Each relocation frees
  *     memory only after a grace period.  Under QSBR, the call reports
@@ -3284,16 +3285,17 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  *   - the select / skip queries are O(depth).
  * This costs a root-ward count propagation on every insert / remove.
  *
- * Every count-changing mutation updates the root count.  So no two such
- * writers are ever disjoint, and order statistics imply a COARSE writer
- * sync.  A CDS_FT_WRITER_LOCK_FINE group that enables rank stats is
- * silently coerced to CDS_FT_WRITER_LOCK_COARSE, for two reasons:
- *   - FINE parallelizes disjoint writers, of which there are none here;
- *   - FINE would run the root-ward count walk without the FT-wide-lock
- *     exclusion it requires.
- * A group with an uncounted depth keeps no root count, and is not coerced
- * (cds_ft_group_attr_set_rank_uncounted_depth).  Its count queries are
- * slower, and it refuses the bulk ops.
+ * Every count-changing mutation updates the root count.  So these writers
+ * serialize on the root.  Rank stats work with every writer sync:
+ *   - a CDS_FT_WRITER_LOCK_FINE writer locks each node whose count it
+ *     changes, up to the root.  It holds these locks from their take to
+ *     the end of its commit, not for its whole op.
+ *   - a CDS_FT_WRITER_LOCK_COARSE writer holds the FT-wide lock for its
+ *     whole op.
+ * A group with an uncounted depth keeps no root count
+ * (cds_ft_group_attr_set_rank_uncounted_depth).  Its writers do not meet
+ * at the root.  Its count queries are slower, and it refuses the bulk
+ * ops.
  *
  * When DISABLED (the default), the library maintains no count.  Those
  * queries stay correct but fall back to enumeration / iteration:
@@ -3315,8 +3317,9 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
 		struct cds_ft_group_attr *attr, bool rank_stats);
 
 /*
- * cds_ft_group_attr_set_rank_uncounted_depth - Keep order statistics with
- *   fine-grained writers, by not counting the top @depth key bytes.
+ * cds_ft_group_attr_set_rank_uncounted_depth - Keep writers of a
+ *   rank-stats group off the root count, by not counting the top @depth
+ *   key bytes.
  * @attr: Fractal Trie group attributes.
  * @depth: The uncounted depth L, in key bytes.  0 (the default) turns the
  *   feature off.
@@ -3330,8 +3333,7 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  * A writer updates the count of each counted node between its change and
  * depth L.  It takes the lock of each of these nodes, and updates their
  * counts atomically with the structure.  Writers then no longer meet on
- * the root count.  So a CDS_FT_WRITER_LOCK_FINE group is not coerced to
- * CDS_FT_WRITER_LOCK_COARSE.
+ * the root count.
  *
  * Choosing L.  Writers still meet on the counted nodes just below depth L.
  * A larger L spreads them over more nodes, and shortens the chain of locks
@@ -3455,9 +3457,10 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  * CDS_FT_WRITER_LOCK_FINE (the DEFAULT): writers coordinate through
  *   fine-grained per-node lock-sets.  Writers on disjoint subtrees proceed in
  *   parallel.  Only structural collisions serialize.  There is no FT-wide
- *   writer mutex.  A trie that also maintains order statistics is coerced to
- *   CDS_FT_WRITER_LOCK_COARSE.  Every count-changing writer updates the shared
- *   root, so there are no disjoint writers for fine locking to parallelize.
+ *   writer mutex.  On a trie that also maintains order statistics, every
+ *   count-changing writer also locks the root, unless the group sets an
+ *   uncounted depth.  These writers serialize there (see
+ *   cds_ft_group_attr_set_rank_stats).
  *
  * CDS_FT_WRITER_EXTERNAL_SYNC: the application serializes its own writers.
  *   See the enumerator below.
@@ -3549,19 +3552,9 @@ enum cds_ft_writer_sync {
  *   CDS_FT_WRITER_LOCK_FINE.  Returns CDS_FT_STATUS_OK, or
  *   CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for an unknown @sync.
  *
- * CDS_FT_WRITER_LOCK_FINE combined with order statistics
- * (cds_ft_group_attr_set_rank_stats) is coerced to CDS_FT_WRITER_LOCK_COARSE,
- * unless the group sets an uncounted depth
- * (cds_ft_group_attr_set_rank_uncounted_depth).
- * There are two reasons:
- *   - rank stats serialize every count-changing writer on the root count, so
- *     fine-grained locking buys no parallelism there;
- *   - fine-grained locking would run the count walk without the FT-wide-lock
- *     exclusion the walk requires.
- * COARSE and CDS_FT_WRITER_EXTERNAL_SYNC are left ALONE.  Both already
- * serialize every structural writer, the latter by the caller's own contract.
- * So the walk has the exclusion it requires without the library coercing
- * anything.
+ * Every strategy can be combined with order statistics
+ * (cds_ft_group_attr_set_rank_stats).  Under CDS_FT_WRITER_LOCK_FINE, a
+ * writer locks each node whose count it changes.
  */
 enum cds_ft_status cds_ft_group_attr_set_writer_sync(
 		struct cds_ft_group_attr *attr,

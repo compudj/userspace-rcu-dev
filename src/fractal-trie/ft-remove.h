@@ -4734,7 +4734,7 @@ int ft_detach_node(struct cds_ft *ft,
 					+ ft_freeze_reserve(ft, (unsigned int) nr_to_free
 						+ (trailing_skip_cn ? 1 : 0))
 					+ (topmost_external_nodes ? 1 : 0) /* folded external back-edge */
-					+ (ft->rank_stats ? detach_depth + 1 : 0) /* nr_keys fold walk */
+					+ ft_rank_walk_reserve(ft, detach_depth + 1) /* nr_keys fold walk */
 					+ freeze_len * FT_HLIST_FREEZE_MAX_EDGES);
 
 			if (!orphan_txn) {
@@ -5719,7 +5719,7 @@ int ft_detach_node(struct cds_ft *ft,
 						orphan_trailing_held,
 						freeze_leaf, freeze_len,
 						count_delta,
-						ft->rank_stats ? detach_depth + 1 : 0,
+						ft_rank_walk_reserve(ft, detach_depth + 1),
 				/*
 				 * FOLD the collapse into the caller's txn
 				 * when this detach is itself being folded.
@@ -5870,7 +5870,7 @@ int ft_detach_node(struct cds_ft *ft,
 					+ ft_freeze_reserve(ft, (unsigned int) nr_to_free
 						+ (trailing_skip_cn_flag ? 1 : 0))
 					+ (retire_glue ? retire_glue->cap_free : 0)
-					+ (ft->rank_stats ? detach_depth + 1 : 0) /* nr_keys fold walk */
+					+ ft_rank_walk_reserve(ft, detach_depth + 1) /* nr_keys fold walk */
 					+ freeze_len * FT_HLIST_FREEZE_MAX_EDGES);
 				if (!commit_txn) {
 					ret = -ENOMEM;
@@ -9749,7 +9749,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 						fuse_cell, NULL,
 						NULL, 0, NULL, NULL, 0 /* no orphan chain */, node,
 						1 /* @node is this key's SOLE entry */,
-						-1, ft->rank_stats ? key_len + 1 : 0,
+						-1, ft_rank_walk_reserve(ft, key_len + 1),
 						NULL, false,
 						NULL /* no pending publish */, &intent, NULL);
 
@@ -9823,7 +9823,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				if (ft->ordered_list || ft->rank_stats) {
 					struct ft_flip_txn *txn = ft_flip_txn_create_bounded(ft,
 						FT_REMOVE_COMMIT_REC_MAX_EDGES + 1 +
-						(ft->rank_stats ? key_len + 1 : 0));
+						(ft_rank_walk_reserve(ft, key_len + 1)));
 
 					if (!txn) {
 						if (unsplice_txn)
@@ -11000,7 +11000,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 						ft->ordered_list ? dead_cell : NULL,
 						NULL, NULL, 0, NULL, NULL, 0 /* no orphan chain */,
 						chain_head, nr_frozen,
-						-1, ft->rank_stats ? key_len + 1 : 0,
+						-1, ft_rank_walk_reserve(ft, key_len + 1),
 						NULL, false,
 						NULL /* no pending publish */, &intent, NULL);
 
@@ -11069,7 +11069,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 */
 				struct ft_flip_txn *txn = ft_flip_txn_create_bounded(ft,
 					FT_REMOVE_COMMIT_REC_MAX_EDGES + 1 +
-					(ft->rank_stats ? key_len + 1 : 0) +
+					ft_rank_walk_reserve(ft, key_len + 1) +
 					nr_frozen * FT_HLIST_FREEZE_MAX_EDGES);
 
 				if (!txn) {

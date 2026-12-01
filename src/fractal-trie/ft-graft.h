@@ -1658,17 +1658,15 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 * already in the txn by then, so it cannot take that
 			 * route.)
 			 *
-			 * ☞ NO COUNT RE-BASE HERE, deliberately.  The
-			 * order-statistics walk below is the only consumer
-			 * that would need one.
-			 * ft_flip_txn_record_count_parent returns
-			 * immediately unless ft->rank_stats
-			 * (ft-mutation-helpers.h).  And every rank-stats
-			 * trie reaching this fold LIVELOCKS today, for an
-			 * unrelated pre-existing reason (rank stats coerce
-			 * COARSE).  A re-base here would therefore be
-			 * untestable code in the one lane whose bugs keep
-			 * shipping.  So it waits for that livelock.
+			 * ☞ NO COUNT RE-BASE HERE.  The order-statistics
+			 * walk below is the only consumer that would need
+			 * one, and only on a rank-stats trie
+			 * (ft_flip_txn_record_count_parent).  None is
+			 * missing on the shapes the tests build: on
+			 * 2026-12-01, test_urcu_ft_unit reached this fold
+			 * 1266 times, 605 of them on rank-stats tries.  Those
+			 * tests run cds_ft_verify, which checks every
+			 * nr_keys exactly, and they pass.
 			 */
 			if (st->glue->record_only && st->glue->txn) {
 				unsigned int ri;

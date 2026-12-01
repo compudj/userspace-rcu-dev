@@ -18709,7 +18709,7 @@ static int rekey_keeps_keys(const char *what, const char *const *keys,
 	return rekey_keeps_keys_cfg(what, keys, nw, old, 0, 0);
 }
 
-/* Rank stats coerce COARSE, which is a different writer path entirely. */
+/* Rank stats add the count walk to each rekey. */
 static int rekey_rankstats_keeps_keys(const char *what, const char *const *keys,
 		const char *nw, const char *old)
 {
@@ -18919,10 +18919,10 @@ static int test_rekey_graft_publish_survives_detach(void)
  * families abort at 50001 under it.  The detector is NOT missing from the
  * gate -- the SHAPES are, which is what these legs exist to fix.
  *
- * The last two legs are the SAME shapes the publish pin exercises, with rank
- * stats ON: rank stats coerce COARSE, and there the shapes that merely lose
- * keys with rank OFF hang instead.  That is what makes the count half of any
- * publish-fold fix untestable today.
+ * The last two legs run the same shapes as the publish pin, with rank
+ * stats on.  Until 2026-12-01, rank stats forced COARSE writers.  On
+ * COARSE, the shapes which only lose keys with rank stats off hung
+ * instead.  So the count half of a publish-fold fix could not be tested.
  *
  * ☞ Registered unconditionally, never #ifdef'd: a test that vanishes reads as
  * coverage.
@@ -19749,9 +19749,9 @@ static int test_rekey_rankstats_sibling(void)
  * the same commit retires.  Either half strands the subtree alone: the move
  * returned OK with "wbm"/"wbn" simply GONE.  It also collided with the attach's
  * retire on the old child's state word, which -- depending only on lock mode
- * and build -- committed the strand (order statistics coerce COARSE), poisoned
- * the descriptor into an unbounded retry, tripped the engine's kind assert, or
- * surfaced as an ASAN leak.  One defect, four faces.
+ * and build -- committed the strand (order statistics forced COARSE at
+ * the time), poisoned the descriptor into an unbounded retry, tripped the
+ * engine's kind assert, or surfaced as an ASAN leak.  One defect, four faces.
  *
  * ★ ONE CHILD OF THE ADJACENT SHAPE.  test_rekey_rankstats_sibling runs the
  * same move with the parent at arity THREE, which takes the recompaction path
@@ -43885,14 +43885,14 @@ static int test_rank_uncounted_attr(void)
 		ret = -1;
 	}
 	cds_ft_group_destroy(group);
-	/* L = 0 with rank stats: FINE is coerced to COARSE. */
+	/* L = 0 with rank stats: FINE is kept. */
 	if (cds_ft_group_attr_set_rank_uncounted_depth(attr, 0) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
-	if (cds_ft_group_writer_sync(group) != CDS_FT_WRITER_LOCK_COARSE ||
+	if (cds_ft_group_writer_sync(group) != CDS_FT_WRITER_LOCK_FINE ||
 			cds_ft_group_rank_uncounted_depth(group) != 0) {
-		fprintf(stderr, "L=0: strategy %d depth %u, want COARSE, 0\n",
+		fprintf(stderr, "L=0: strategy %d depth %u, want FINE, 0\n",
 			(int) cds_ft_group_writer_sync(group),
 			cds_ft_group_rank_uncounted_depth(group));
 		ret = -1;

@@ -9769,21 +9769,22 @@ static int inv_concurrent_crosstrie_graft_ord_fine_lock(void)
 }
 
 /*
- * Rank-stats cross-trie graft: a rank-stats trie maintains one global count on
- * the root nr_keys word that every count-changing writer updates, so it is the
- * §10.5 COARSE target -- the group coerces the requested FINE strategy to COARSE
- * (ft-lifecycle.h), keeping the FT-wide lock so the count-parent walk runs under
- * writer exclusion (correct).  Without that coercion this over-counted nr_keys
- * under the drop (the walk climbed a stale ancestor chain, losing remove
- * decrements).  This is the regression guard for the coercion: 16 writers graft
- * into one rank-stats dst, and count_keys / cds_ft_verify's exact nr_keys check
- * must hold.
+ * Rank-stats cross-trie graft on a FINE trie.  16 writers graft into one
+ * rank-stats dst, and 8 point writers insert and remove keys beside them.
+ * Every count-changing writer updates the root's nr_keys.  count_keys must
+ * equal the live total, and cds_ft_verify's exact nr_keys check must hold.
+ *
+ * The grafts run in a bulk window, which excludes the point writers.  The
+ * point writers' count walks lock each node they count into
+ * (ft_rank_walk_locks).  Without the FT-wide lock and without per-node
+ * locks, the count walk once climbed a stale ancestor chain.  It lost
+ * remove decrements, and nr_keys came out too high.
  */
-static int inv_concurrent_crosstrie_graft_rank_coarse_lock(void)
+static int inv_concurrent_crosstrie_graft_rank_fine_lock(void)
 {
-	return mw_xt_oracle("inv_concurrent_crosstrie_graft_rank_coarse_lock",
+	return mw_xt_oracle("inv_concurrent_crosstrie_graft_rank_fine_lock",
 		MW_XT_ATTACH_GRAFT, /*list_on=*/ false, /*rank_on=*/ true,
-		/*nr_point=*/ 0, /*detach_teardown=*/ false,
+		/*nr_point=*/ MW_XT_NR_POINT, /*detach_teardown=*/ false,
 		/*overlap=*/ false);
 }
 
@@ -32859,10 +32860,10 @@ static void *rnth_compactor(void *arg)
 /*
  * Run the writers and readers above for @ms ms on a fresh rank-stats
  * group.  Report failures under @name.
- * @depth > 0 sets an uncounted depth
- * (cds_ft_group_attr_set_rank_uncounted_depth) and asks for FINE writers.
- * The run fails if the group does not keep them.
- * @depth == 0 sets no uncounted depth, so the group runs COARSE writers.
+ * @depth is the uncounted depth
+ * (cds_ft_group_attr_set_rank_uncounted_depth).  0 counts every node.
+ * The group asks for FINE writers.  The run fails if it does not keep
+ * them.
  * @compact != 0 also runs rnth_compactor().
  */
 static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
@@ -32894,10 +32895,9 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 			offsetof(struct ft_test_node, okey)) < 0 ||
 	    cds_ft_group_attr_set_rank_stats(attr, true) < 0)
 		abort();
-	if (depth && (cds_ft_group_attr_set_rank_uncounted_depth(attr,
-				depth) < 0 ||
+	if (cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
 			cds_ft_group_attr_set_writer_sync(attr,
-				CDS_FT_WRITER_LOCK_FINE) < 0))
+				CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	if (getenv("FT_INV_NO_ORDERED_LIST") &&
 			cds_ft_group_attr_set_ordered_list(attr, false) < 0)
@@ -32905,9 +32905,9 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
 	cds_ft_group_attr_destroy(attr);
-	if (depth && (cds_ft_group_rank_uncounted_depth(group) != depth ||
+	if (cds_ft_group_rank_uncounted_depth(group) != depth ||
 			cds_ft_group_writer_sync(group) !=
-				CDS_FT_WRITER_LOCK_FINE)) {
+				CDS_FT_WRITER_LOCK_FINE) {
 		fprintf(stderr, "%s: L=%u: the group did not keep FINE writers "
 			"(depth %u, strategy %d)\n", name, depth,
 			cds_ft_group_rank_uncounted_depth(group),
@@ -32994,13 +32994,15 @@ static int inv_rank_nth_vs_writers(void)
 
 /*
  * Run the writers and readers of inv_rank_nth_vs_writers, plus one
- * compactor thread, on groups with an uncounted depth L
- * (cds_ft_group_attr_set_rank_uncounted_depth).  The group must keep FINE
- * writers.  So writers change counts under per-node locks.  Each rank
- * query adds up the counts kept by the counted nodes under the uncounted
- * top.
+ * compactor thread, on groups at each uncounted depth L
+ * (cds_ft_group_attr_set_rank_uncounted_depth).  At every L, the group
+ * must keep FINE writers, so writers change counts under per-node locks.
+ * Each rank query adds up the counts kept by the counted nodes under the
+ * uncounted top.  At L = 0, there is no uncounted top: it reads the root
+ * count.
  *
- * The default depths are L = 1, 2 and 3.  L = 1 leaves only the root
+ * The default depths are L = 0, 1, 2 and 3.  L = 0 counts every node, so
+ * every count-changing writer locks the root.  L = 1 leaves only the root
  * uncounted.  L = 2 also leaves uncounted the nodes that start at the
  * second key byte, and L = 3 those that start at the third.
  *
@@ -33016,7 +33018,7 @@ static int inv_rank_uncounted_vs_writers(void)
 	char *tok, *save = NULL;
 	int ret = 0;
 
-	snprintf(buf, sizeof(buf), "%s", ds ? ds : "1,2,3");
+	snprintf(buf, sizeof(buf), "%s", ds ? ds : "0,1,2,3");
 	for (tok = strtok_r(buf, ",", &save); tok && !ret;
 			tok = strtok_r(NULL, ",", &save))
 		ret = rnth_run("inv_rank_uncounted_vs_writers",
@@ -33093,7 +33095,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_concurrent_crosstrie_graft_nilkey_fine_lock);
 	RUN_TEST(inv_concurrent_crosstrie_merge_nilkey_fine_lock);
 	RUN_TEST(inv_concurrent_crosstrie_graft_ord_fine_lock);
-	RUN_TEST(inv_concurrent_crosstrie_graft_rank_coarse_lock);
+	RUN_TEST(inv_concurrent_crosstrie_graft_rank_fine_lock);
 	RUN_TEST(inv_concurrent_crosstrie_graft_swap_fine_lock);
 	RUN_TEST(inv_concurrent_point_vs_bulk_graft);
 	RUN_TEST(inv_concurrent_point_vs_bulk_detach);
