@@ -3335,10 +3335,9 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  *
  * Choosing L.  Writers still meet on the counted nodes just below depth L.
  * A larger L spreads them over more nodes, and shortens the chain of locks
- * each writer takes.  It also makes the count queries slower.  With
- * uniformly spread keys that share a prefix of P bytes, choose L = P + 1.
- * The node which branches on the first byte after the prefix is then
- * uncounted.
+ * each writer takes.  It also makes the count queries slower.  Where
+ * writers meet depends on the keys.  So choose L by measuring with the
+ * application's own keys.
  *
  * Read-side cost.  These queries compute the count of an uncounted node
  * by adding the counts of its children:
@@ -3346,10 +3345,15 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
  *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
  * So cds_ft_count_keys reads one count per counted node whose parent is
- * uncounted, instead of the root count.  In one benchmark (65536 4-byte
- * keys, L = 3), cds_ft_count_keys was about 350 times slower than with
- * L = 0, and cds_ft_lookup_nth about 2.5 times slower.  Point lookups and
- * cds_ft_next / cds_ft_prev are unaffected.
+ * uncounted, instead of the root count.  One benchmark ran on one NUMA
+ * node, with 65536 4-byte keys which share their first 2 bytes.
+ * Compared with L = 0:
+ *   - at L = 1, cds_ft_count_keys was about 5 times slower, and
+ *     cds_ft_lookup_nth about 1.3 times slower;
+ *   - at L = 3, cds_ft_count_keys was about 400 times slower, and
+ *     cds_ft_lookup_nth about 3 times slower.
+ * Writers ran as fast at L = 1 as at L = 3, and as fast as without order
+ * statistics.  Point lookups and cds_ft_next / cds_ft_prev are unaffected.
  *
  * Under concurrent writers, the sum of the children's counts is not
  * atomic.  For example, a key is removed from a child already read.  Then
