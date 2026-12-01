@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (434 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused} */
+#define NR_TESTS (436 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote} */
 #else
-#define NR_TESTS (381 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused} */
+#define NR_TESTS (383 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -324,6 +324,10 @@ extern int _cds_ft_debug_rekey_graft_simple(struct cds_ft *ft,
 extern int _cds_ft_debug_empty_holder(struct cds_ft *ft, struct cds_ft_node *leaf,
 		struct cds_ft_node **out, unsigned int out_max,
 		unsigned int *out_n);
+extern void _cds_ft_debug_rank_force_demote(unsigned int n);
+extern unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
 #ifdef __cplusplus
 }
 #endif
@@ -44056,8 +44060,8 @@ static int runc_check_all(struct cds_ft *ft, const char *what)
 	return ret;
 }
 
-static struct cds_ft *runc_create(unsigned int depth, size_t klen,
-		struct cds_ft_group **group_out)
+static struct cds_ft *runc_create_ex(unsigned int depth, size_t klen,
+		bool dynamic, struct cds_ft_group **group_out)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft *ft;
@@ -44073,6 +44077,7 @@ static struct cds_ft *runc_create(unsigned int depth, size_t klen,
 	}
 	if (cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
 	    cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
+	    cds_ft_group_attr_set_rank_dynamic(attr, dynamic) < 0 ||
 	    cds_ft_group_attr_set_rekey(attr, true) < 0)
 		abort();
 	if (cds_ft_group_create(attr, group_out) < 0)
@@ -44081,6 +44086,12 @@ static struct cds_ft *runc_create(unsigned int depth, size_t klen,
 	if (cds_ft_create(*group_out, NULL, &ft) < 0)
 		abort();
 	return ft;
+}
+
+static struct cds_ft *runc_create(unsigned int depth, size_t klen,
+		struct cds_ft_group **group_out)
+{
+	return runc_create_ex(depth, klen, false, group_out);
 }
 
 /* Empty @ft and destroy it, leaving its group. */
@@ -44279,6 +44290,240 @@ static int test_rank_uncounted_bulk_refused(void)
 	return ret;
 }
 
+/*
+ * Check cds_ft_group_attr_set_rank_dynamic and cds_ft_group_rank_dynamic.
+ * A NULL attr is refused.  With rank stats, the group keeps FINE writers
+ * at depth 0 and at depth 2.  Without rank stats, the attribute is
+ * ignored.
+ */
+static int test_rank_dynamic_attr(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	unsigned int depth;
+	int ret = 0;
+
+	if (cds_ft_group_attr_set_rank_dynamic(NULL, true) !=
+			CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "NULL attr accepted\n");
+		return -1;
+	}
+	for (depth = 0; depth <= 2 && !ret; depth += 2) {
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		if (cds_ft_group_attr_set_key_len(attr, 4) < 0 ||
+		    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+		    cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
+		    cds_ft_group_attr_set_rank_dynamic(attr, true) < 0 ||
+		    cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+		    cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (!cds_ft_group_rank_dynamic(group) ||
+				cds_ft_group_rank_uncounted_depth(group) != depth ||
+				cds_ft_group_writer_sync(group) !=
+					CDS_FT_WRITER_LOCK_FINE) {
+			fprintf(stderr, "depth %u: dynamic %d depth %u sync %d\n",
+				depth, cds_ft_group_rank_dynamic(group),
+				cds_ft_group_rank_uncounted_depth(group),
+				(int) cds_ft_group_writer_sync(group));
+			ret = -1;
+		}
+		cds_ft_group_destroy(group);
+	}
+	/* Without rank stats the attribute is ignored. */
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 4) < 0 ||
+	    cds_ft_group_attr_set_rank_dynamic(attr, true) < 0 ||
+	    cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_group_rank_dynamic(group)) {
+		fprintf(stderr, "dynamic without rank stats\n");
+		ret = -1;
+	}
+	cds_ft_group_destroy(group);
+	return ret;
+}
+
+/*
+ * Insert the 4-byte key of @v, or the variable-length key @k of @len bytes
+ * when @k is not NULL.  Return the status.
+ */
+static enum cds_ft_status rdyn_insert(struct cds_ft *ft, uint64_t v,
+		const uint8_t *k, size_t len)
+{
+	struct ft_test_node *n = node_alloc(v);
+	enum cds_ft_status st;
+
+	rcu_read_lock();
+	st = k ? cds_ft_insert(ft, k, len, &n->node) : insert_u64(ft, v, n);
+	rcu_read_unlock();
+	if (st != CDS_FT_STATUS_OK)
+		node_free(n);
+	return st;
+}
+
+static unsigned long rdyn_uncounted(struct cds_ft *ft)
+{
+	unsigned long n;
+
+	rcu_read_lock();
+	n = _cds_ft_debug_rank_uncounted_nodes(ft);
+	rcu_read_unlock();
+	return n;
+}
+
+/*
+ * Test demotion (cds_ft_group_attr_set_rank_dynamic) in one thread.  A
+ * test hook (_cds_ft_debug_rank_force_demote) makes a node due without
+ * refused takes.  The next count walk then demotes the top counted node on
+ * its path.  Every few steps, runc_check_all runs cds_ft_verify and checks
+ * the rank queries against a walk.  cds_ft_verify checks the counts, and
+ * that the parent of an uncounted node is uncounted.  The test runs three
+ * groups:
+ *   - Dynamic, no depth: only the root starts uncounted.  400 inserts of
+ *     4-byte keys without the hook must demote nothing.  Then more inserts
+ *     run with the hook, until 10 demotions or 400 inserts.  Then a third
+ *     of the first 400 keys are removed, some with the hook.  An insert
+ *     whose count walk starts at an uncounted node demotes nothing.  So
+ *     the test asks for one demotion at least.
+ *   - Dynamic, depth 2, variable-length keys with many prefixes.
+ *   - Static, depth 2: the hook must demote nothing.
+ */
+static int test_rank_dynamic_demote(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	unsigned long dem, unc;
+	unsigned int i, seed = 4242;
+	int ret = 0;
+
+	/* Dynamic, no depth, fixed-length keys. */
+	ft = runc_create_ex(0, 4, true, &group);
+	if (rdyn_uncounted(ft) != 1) {
+		fprintf(stderr, "fresh trie: %lu uncounted nodes, want 1\n",
+			rdyn_uncounted(ft));
+		ret = -1;
+	}
+	for (i = 0; i < 400; i++) {
+		uint64_t v = i < 300 ? i :
+			(uint32_t) (i * 2654435761u) | 0x10000u;
+
+		if (rdyn_insert(ft, v, NULL, 0) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	if (!ret)
+		ret = runc_check_all(ft, "dyn L=0 before");
+	if (_cds_ft_debug_rank_demotions(ft) || rdyn_uncounted(ft) != 1) {
+		fprintf(stderr, "demoted without refusals\n");
+		ret = -1;
+	}
+	for (i = 0; i < 400 && !ret &&
+			_cds_ft_debug_rank_demotions(ft) < 10; i++) {
+		uint64_t v = 1000 + (uint64_t) rand_r(&seed) % 100000;
+
+		_cds_ft_debug_rank_force_demote(1);
+		(void) rdyn_insert(ft, v, NULL, 0);
+		_cds_ft_debug_rank_force_demote(0);
+		if (!(i % 8))
+			ret = runc_check_all(ft, "dyn L=0 demoting");
+	}
+	dem = _cds_ft_debug_rank_demotions(ft);
+	unc = rdyn_uncounted(ft);
+	rcu_read_lock();
+	if (!ret && !_cds_ft_debug_rank_demoted_nodes(ft)) {
+		fprintf(stderr, "dyn L=0: no committed demotion\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	if (!ret && (!dem || unc < 2)) {
+		fprintf(stderr, "dyn L=0: %lu demotions, %lu uncounted nodes\n",
+			dem, unc);
+		ret = -1;
+	}
+	if (!ret)
+		ret = runc_check_all(ft, "dyn L=0 demoted");
+	for (i = 0; i < 400 && !ret; i += 3) {
+		uint8_t k[8] = { 0 };
+
+		cds_ft_u64_to_key(ft, i < 300 ? i :
+			(uint32_t) (i * 2654435761u) | 0x10000u, k,
+			CDS_FT_LEN_DEFAULT);
+		if (!(i % 9))
+			_cds_ft_debug_rank_force_demote(1);
+		runc_remove(ft, k, 4);
+		_cds_ft_debug_rank_force_demote(0);
+	}
+	if (!ret)
+		ret = runc_check_all(ft, "dyn L=0 removed");
+	diag("dyn L=0: %lu demotions, %lu uncounted nodes after removes",
+		_cds_ft_debug_rank_demotions(ft), rdyn_uncounted(ft));
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+
+	/* Dynamic, depth 2, variable-length keys. */
+	if (!ret) {
+		ft = runc_create_ex(2, CDS_FT_LEN_VARIABLE, true, &group);
+		for (i = 0; i < 600; i++) {
+			uint8_t k[RUNC_KLEN];
+			size_t len = 1 + rand_r(&seed) % RUNC_KLEN, j;
+
+			for (j = 0; j < len; j++)
+				k[j] = (uint8_t) ('a' + rand_r(&seed) % 3);
+			if (!(i % 5))
+				_cds_ft_debug_rank_force_demote(1);
+			(void) rdyn_insert(ft, i, k, len);
+			_cds_ft_debug_rank_force_demote(0);
+			if (!(i % 50))
+				ret = runc_check_all(ft, "dyn varlen inserting");
+			if (ret)
+				break;
+		}
+		if (!ret && !_cds_ft_debug_rank_demotions(ft)) {
+			fprintf(stderr, "dyn varlen: no demotion\n");
+			ret = -1;
+		}
+		for (i = 0; i < 300 && !ret; i++) {
+			uint8_t k[RUNC_KLEN];
+			size_t len = 1 + rand_r(&seed) % 4, j;
+
+			for (j = 0; j < len; j++)
+				k[j] = (uint8_t) ('a' + rand_r(&seed) % 3);
+			runc_remove(ft, k, len);
+		}
+		if (!ret)
+			ret = runc_check_all(ft, "dyn varlen removed");
+		diag("dyn varlen L=2: %lu demotions, %lu uncounted nodes",
+			_cds_ft_debug_rank_demotions(ft), rdyn_uncounted(ft));
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+
+	/* Static, depth 2: the hook is ignored. */
+	if (!ret) {
+		ft = runc_create(2, 4, &group);
+		for (i = 0; i < 300; i++) {
+			_cds_ft_debug_rank_force_demote(1);
+			if (rdyn_insert(ft, i * 7, NULL, 0) != CDS_FT_STATUS_OK)
+				abort();
+		}
+		_cds_ft_debug_rank_force_demote(0);
+		if (_cds_ft_debug_rank_demotions(ft)) {
+			fprintf(stderr, "static group demoted\n");
+			ret = -1;
+		}
+		if (!ret)
+			ret = runc_check_all(ft, "static L=2");
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	_cds_ft_debug_rank_force_demote(0);
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -44322,6 +44567,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_uncounted_attr);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_uncounted_bulk_refused);
+	RUN_TEST(test_rank_dynamic_attr);
+	RUN_TEST(test_rank_dynamic_demote);
 
 	/* Key count (cds_ft_count_keys) tests */
 	diag("Key count tests");

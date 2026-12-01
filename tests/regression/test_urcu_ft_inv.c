@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(157 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(158 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -32588,7 +32588,31 @@ static int inv_graft_swap_delegate_vs_rekey(void)
  * is narrow: with level -= rewind + 1, the readers hit it about
  * 5 times a second in testing.
  */
+/* Test hooks (fractal-trie.c). */
+extern unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_demoted_carries(struct cds_ft *ft);
+extern int _cds_ft_debug_in_place_enabled(void);
+
 #define RNTH_DENSE	1024
+/*
+ * The dense keys of a dynamic run form RNTH_BLOCKS blocks of RNTH_BLOCK
+ * keys.  In block b, a key has these bytes:
+ * - the first byte is 0x80 + b;
+ * - the second byte takes 4 values, the third 4 and the fourth 8.
+ *
+ * A writer locks the node that branches on the fourth byte.  Without
+ * in-place updates, it also locks the parent of that node: the node that
+ * branches on the third byte.  So the writers of a block take the node
+ * that branches on the second byte only on their count walks.
+ */
+#define RNTH_BLOCKS	8
+#define RNTH_BLOCK	(RNTH_DENSE / RNTH_BLOCKS)
+#define rnth_block_key(i)						\
+	((uint32_t) (0x80 + (i) / RNTH_BLOCK) << 24 |			\
+	 (uint32_t) ((i) % RNTH_BLOCK / 32) << 16 |			\
+	 (uint32_t) ((i) % 32 / 8) << 8 | (uint32_t) ((i) % 8))
 #define RNTH_SPREAD	1024
 #define RNTH_POOL	(RNTH_DENSE + RNTH_SPREAD)
 #define RNTH_WRITERS	4
@@ -32607,15 +32631,21 @@ struct rnth_ctx {
 	unsigned int wid, rid;
 	const char *name;	/* the test, for the reports */
 	unsigned int depth;	/* uncounted depth, 0 = off */
+	int dynamic;		/* cds_ft_group_attr_set_rank_dynamic */
+	/* The round number.  A dynamic run's hot block is hot % RNTH_BLOCKS. */
+	unsigned int hot;
+	unsigned long max_uncounted;	/* most uncounted nodes in a round */
+	/* Most uncounted nodes past the initial set in a round. */
+	unsigned long max_demoted;
 };
 
 static int rnth_in_pool(const struct rnth_ctx *c, uint64_t v)
 {
 	unsigned int i;
 
-	if (v < RNTH_DENSE)
+	if (!c->dynamic && v < RNTH_DENSE)
 		return 1;
-	for (i = RNTH_DENSE; i < RNTH_POOL; i++)
+	for (i = c->dynamic ? 0 : RNTH_DENSE; i < RNTH_POOL; i++)
 		if (c->pool[i] == v)
 			return 1;
 	return 0;
@@ -32644,7 +32674,14 @@ static void *rnth_writer(void *arg)
 			uatomic_dec(&c->parked);
 		}
 		{
-			uint64_t v = c->pool[rand_r(&seed) % RNTH_POOL];
+			/*
+			 * In a dynamic run, 7 writes in 8 go to the hot block
+			 * of the round.
+			 */
+			uint64_t v = c->pool[c->dynamic && (rand_r(&seed) & 7) ?
+				(uatomic_load(&c->hot) % RNTH_BLOCKS) *
+					RNTH_BLOCK + rand_r(&seed) % RNTH_BLOCK :
+				rand_r(&seed) % RNTH_POOL];
 
 			if (rand_r(&seed) & 1) {
 				struct ft_test_node *n = node_alloc(v);
@@ -32741,6 +32778,20 @@ static int rnth_check(struct rnth_ctx *c, unsigned int round)
 	if (cds_ft_iter_create(ft, &it) < 0 || cds_ft_iter_create(ft, &q) < 0)
 		abort();
 	rcu_read_lock();
+	{
+		/*
+		 * Record the most uncounted and demoted nodes, for the summary
+		 * line.  On a static leg, the uncounted nodes are the initial
+		 * set, and none is demoted.
+		 */
+		unsigned long unc = _cds_ft_debug_rank_uncounted_nodes(ft);
+		unsigned long dem = _cds_ft_debug_rank_demoted_nodes(ft);
+
+		if (unc > c->max_uncounted)
+			c->max_uncounted = unc;
+		if (dem > c->max_demoted)
+			c->max_demoted = dem;
+	}
 	cds_ft_for_each_rcu(ft, it) {
 		uint8_t k[8];
 		size_t kl;
@@ -32865,9 +32916,12 @@ static void *rnth_compactor(void *arg)
  * The group asks for FINE writers.  The run fails if it does not keep
  * them.
  * @compact != 0 also runs rnth_compactor().
+ * @dynamic != 0 sets cds_ft_group_attr_set_rank_dynamic.  The dense keys
+ * are then the blocks of rnth_block_key, and most writes go to one block
+ * per round.  @depth 0 then leaves the root uncounted.
  */
 static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
-		int compact)
+		int compact, int dynamic)
 {
 	static struct rnth_ctx c;
 	struct cds_ft_group_attr *attr;
@@ -32882,8 +32936,9 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	c.name = name;
 	c.depth = depth;
 	c.compact = compact;
+	c.dynamic = dynamic;
 	for (i = 0; i < RNTH_DENSE; i++)
-		c.pool[i] = i;
+		c.pool[i] = dynamic ? rnth_block_key(i) : i;
 	for (i = 0; i < RNTH_SPREAD; i++)
 		c.pool[RNTH_DENSE + i] =
 			(uint32_t) ((i + 1) * 2654435761u) | 0x10000u;
@@ -32896,6 +32951,7 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	    cds_ft_group_attr_set_rank_stats(attr, true) < 0)
 		abort();
 	if (cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
+			cds_ft_group_attr_set_rank_dynamic(attr, dynamic) < 0 ||
 			cds_ft_group_attr_set_writer_sync(attr,
 				CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
@@ -32906,6 +32962,7 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		abort();
 	cds_ft_group_attr_destroy(attr);
 	if (cds_ft_group_rank_uncounted_depth(group) != depth ||
+			cds_ft_group_rank_dynamic(group) != !!dynamic ||
 			cds_ft_group_writer_sync(group) !=
 				CDS_FT_WRITER_LOCK_FINE) {
 		fprintf(stderr, "%s: L=%u: the group did not keep FINE writers "
@@ -32950,6 +33007,7 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		if (rnth_check(&c, round) < 0)
 			ret = -1;
 		round++;
+		uatomic_store(&c.hot, round);
 		uatomic_store(&c.run, 1);
 	}
 	uatomic_store(&c.stop, 1);
@@ -32973,10 +33031,32 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	}
 	if (atomic_load(&violation_count))
 		ret = -1;
-	fprintf(stderr, "# %s: L=%u rounds=%u inserts=%lu "
+	/*
+	 * A dynamic run without a committed demotion did not test the dynamic
+	 * mode.  _cds_ft_debug_rank_demotions also counts a demotion whose
+	 * commit aborted.  So check c.max_demoted, which rnth_check reads at
+	 * each parked round.
+	 *
+	 * Without in-place updates, a writer already holds the node that
+	 * branches on the third byte (see RNTH_BLOCKS).  At L >= 2 every node
+	 * above it is uncounted.  So no count walk is refused a take, and
+	 * nothing is demoted.
+	 */
+	if (dynamic && !c.max_demoted &&
+			(depth < 2 || _cds_ft_debug_in_place_enabled())) {
+		fprintf(stderr, "%s: L=%u: no demotion committed\n", name,
+			depth);
+		ret = -1;
+	}
+	fprintf(stderr, "# %s: L=%u%s rounds=%u inserts=%lu "
 		"removes=%lu reads=%lu nth_notfound=%lu compactions=%lu "
+		"demotions=%lu demoted_nodes=%lu carries=%ld max_uncounted=%lu "
 		"violations=%lu -> %s\n",
-		name, depth, round, tins, trem, treads, tnf, c.compactions,
+		name, depth, dynamic ? " dynamic" : "", round, tins, trem,
+		treads, tnf, c.compactions,
+		_cds_ft_debug_rank_demotions(c.ft), c.max_demoted,
+		(long) _cds_ft_debug_rank_demoted_carries(c.ft),
+		c.max_uncounted,
 		(unsigned long) atomic_load(&violation_count),
 		ret ? "RED" : "ok");
 	if (drain_and_destroy(c.ft, group))
@@ -32989,7 +33069,7 @@ static int inv_rank_nth_vs_writers(void)
 	const char *ms_s = getenv("FT_INV_RANK_NTH_MS");
 
 	return rnth_run("inv_rank_nth_vs_writers", 0,
-		ms_s ? strtoul(ms_s, NULL, 0) : 1500, 0);
+		ms_s ? strtoul(ms_s, NULL, 0) : 1500, 0, 0);
 }
 
 /*
@@ -33022,7 +33102,41 @@ static int inv_rank_uncounted_vs_writers(void)
 	for (tok = strtok_r(buf, ",", &save); tok && !ret;
 			tok = strtok_r(NULL, ",", &save))
 		ret = rnth_run("inv_rank_uncounted_vs_writers",
-			(unsigned int) strtoul(tok, NULL, 0), ms, 1);
+			(unsigned int) strtoul(tok, NULL, 0), ms, 1, 0);
+	return ret;
+}
+
+/*
+ * Run the writers, readers and compactor of inv_rank_uncounted_vs_writers
+ * on dynamic groups (cds_ft_group_attr_set_rank_dynamic), with FINE
+ * writers.  The dense keys form RNTH_BLOCKS blocks (rnth_block_key).  7
+ * writes in 8 go to one block, and the block changes each round.  So the
+ * hot counted nodes move each round, and the writers demote them.
+ *
+ * Every 40 ms the writers park.  The main thread then runs cds_ft_verify.
+ * It checks the counts, and that the parent of an uncounted node is
+ * uncounted.  The main thread also checks the rank queries against a walk.
+ * The run fails when no demotion committed.  The exception is L >= 2
+ * without in-place updates (see rnth_run).
+ *
+ * The default depths are 0 (only the root starts uncounted) and 2.  Each
+ * runs for FT_INV_RANK_DYN_MS ms (default 1000).
+ * FT_INV_RANK_DYN_DEPTHS="a,b" sets other depths.
+ */
+static int inv_rank_dynamic_vs_writers(void)
+{
+	const char *ms_s = getenv("FT_INV_RANK_DYN_MS");
+	const char *ds = getenv("FT_INV_RANK_DYN_DEPTHS");
+	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 1000;
+	char buf[64];
+	char *tok, *save = NULL;
+	int ret = 0;
+
+	snprintf(buf, sizeof(buf), "%s", ds ? ds : "0,2");
+	for (tok = strtok_r(buf, ",", &save); tok && !ret;
+			tok = strtok_r(NULL, ",", &save))
+		ret = rnth_run("inv_rank_dynamic_vs_writers",
+			(unsigned int) strtoul(tok, NULL, 0), ms, 1, 1);
 	return ret;
 }
 
@@ -33312,6 +33426,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_compact_one_shot_grace_period);
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
+	RUN_TEST(inv_rank_dynamic_vs_writers);
 
 	rcu_barrier();
 	rcu_unregister_thread();
