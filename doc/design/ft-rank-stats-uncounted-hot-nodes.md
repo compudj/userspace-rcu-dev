@@ -80,10 +80,15 @@ domains, beside 1,000,000 other names.  Its writers pick their keys
 uniformly, or with a Zipf distribution over the domains.  On 16 CPUs of
 one NUMA node, with 16 writers, writes per second:
 
-| keys                  | FINE, counted root | FINE, best static L | FINE, dynamic | FINE, no rank |
-|-----------------------|--------------------|---------------------|---------------|---------------|
-| uniform               | 369,000            | 1,373,000 (L = 16)  | 1,573,000     | 1,636,000     |
-| Zipf over domains, 2.0 | 306,000           | 661,000 (L = 16)    | 1,127,000     | 1,387,000     |
+| keys                   | FINE, counted root | FINE, best static L | FINE, dynamic | FINE, no rank |
+|------------------------|--------------------|---------------------|---------------|---------------|
+| uniform                | 383,000            | 1,373,000 (L = 16)  | 1,541,000     | 1,616,000     |
+| Zipf over domains, 1.2 | 349,000            | not measured        | 1,459,000     | 1,486,000     |
+| Zipf over domains, 2.0 | 320,000            | 661,000 (L = 16)    | 1,337,000     | 1,403,000     |
+
+The library was built with `-O2 -DNDEBUG -march=native`, with the code
+this note describes.  The static L column comes from an earlier run,
+before the promotion existed.
 
 These keys are deep, so a writer locks a long counted chain.  A counted
 root then costs FINE writers 75%.  A static depth helps while the writers
@@ -417,17 +422,21 @@ with a counted root:
 On the DNS benchmark of section 1, measured at rest after the writers
 ran, a call took:
 
-| form                 | `cds_ft_count_keys` | `cds_ft_lookup_nth` |
-|----------------------|---------------------|---------------------|
-| counted root         | 30 ns               | 4 us                |
-| static, L = 8 to 12  | 2.5 to 6 us         | 4.5 to 8 us         |
-| static, L = 16       | 470 us              | 390 us              |
-| dynamic              | 25 to 90 us         | 25 to 65 us         |
+| form                   | `cds_ft_count_keys` | `cds_ft_lookup_nth` |
+|------------------------|---------------------|---------------------|
+| counted root           | 30 ns               | 3.5 us              |
+| static, L = 8 to 12    | 2.5 to 6 us         | 4.5 to 8 us         |
+| static, L = 16         | 470 us              | 390 us              |
+| dynamic                | 17 to 54 us         | 14 to 34 us         |
+| dynamic, then recount  | 23 to 27 ns         | 2.3 to 3.6 us       |
 
-The dynamic form demoted 100 to 350 nodes in a 3-second run, deep in the
-trie.  These dynamic figures were measured before the promotion, and
-have not been redone.  An optional split counter at the root would make
-`cds_ft_count_keys` cheap again (section 9).
+The dynamic form left 90 to 320 nodes uncounted after a 3-second run,
+deep in the trie.  The writers' follow-on promotes a node only once its
+writes cool down, and these writers never stop.  The last row runs
+`cds_ft_rank_stats_recount` once the writers stopped.  It took 0.2 to
+0.7 ms, and left no node uncounted.  The static rows come from an
+earlier run, before the promotion existed.  An optional split counter at
+the root would make `cds_ft_count_keys` cheap again (section 9).
 
 ## 7. Bulk ops
 
@@ -472,9 +481,8 @@ carries across a seam a count which they can still reach.
   79b3760, with liburcu at 1d96ed43.  With its per-node writer strategy,
   FINE measured 425,000 writes per second with one writer.  It reached
   1,108,000 with 8 writers, and fell to 580,000 with 16.  This design
-  cannot go above that curve.  Section 1 measures FINE and COARSE with
-  rank stats on `test_urcu_ft`.  The DNS benchmark has not run with rank
-  stats yet (section 10).
+  cannot go above that curve.  Section 1 measures FINE with rank stats on
+  this benchmark.
 
 ## 9. Why not split counters
 
