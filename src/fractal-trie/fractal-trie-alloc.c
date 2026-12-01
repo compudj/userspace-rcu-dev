@@ -2182,6 +2182,7 @@ void cds_ft_free_item_rcu(struct rcu_head *rcu_head)
  */
 void cds_ft_free_item(struct cds_ft *ft, struct cds_ft_metadata *metadata)
 {
+	ft_rank_fo_forget(ft, metadata);
 #ifdef FT_IMMEDIATE_FREE
 	/*
 	 * Immediate free for use-after-free detection by mutation
@@ -2467,9 +2468,10 @@ void ft_free_item_account(struct cds_ft_metadata *metadata)
 		uatomic_inc(&group->nr_internal_freed);
 }
 
-void cds_ft_free_item_deferred(struct cds_ft *ft __attribute__((unused)),
+void cds_ft_free_item_deferred(struct cds_ft *ft,
 		struct cds_ft_metadata *metadata)
 {
+	ft_rank_fo_forget(ft, metadata);
 	ft_free_item_account(metadata);
 #ifdef FT_IMMEDIATE_FREE
 	cds_ft_do_free_item(metadata);

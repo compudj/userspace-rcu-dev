@@ -261,9 +261,14 @@ FIFO mutex and raises `active`, as an op that earned the lane does.
 Every op then queues at the start of its next attempt, and only the
 attempts already in flight run on.  So a lock the promotion wants can
 be held only by an attempt in flight, which commits or aborts, then
-releases it, then queues.  The promotion retries a refused take a
-bounded number of times (spins, then yields), and past that gives up:
-a lock held across a wait costs a give-up, never a deadlock.  The lane
+releases it, then queues.  The promotion retries a refused take for
+at most 20 us, spinning without a yield.  It gives up once 50 us
+have passed in all.  A promotion by a recount step also gives up at
+the end of the step (100 us).  When a writer's follow-on gives up,
+it saturates the node's heat.  So writers do not start another
+episode against the same held lock at once.  A recount does not
+change the heat: it counts the node as refused.  So a lock held
+across a wait costs a give-up, never a deadlock.  The lane
 plays no part in the count's exactness; it bounds the retries.  No
 point op waits for a grace period while it holds node locks (the bulk
 ops, which do, are refused on these groups; `ft_writer_lock_gp_wait`

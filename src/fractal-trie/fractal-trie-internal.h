@@ -2829,6 +2829,8 @@ struct cds_ft {
 	unsigned int rank_initial_depth;
 	/* Nodes made counted by a promotion (design 5.3).  Test use. */
 	unsigned long rank_promotions;
+	/* Promotions given up on a held lock or a miss (ft_rank_promote). */
+	unsigned long rank_gaveup;
 	/* A stepped recount is in flight (cds_ft_rank_recount_begin). */
 	int rank_recount_active;
 
@@ -3952,6 +3954,8 @@ static inline bool ft_bulk_active(const struct cds_ft *ft);
  * period outside a bulk gate (cds_ft_make_exclusive) would wait for itself.
  */
 static __thread unsigned long ft_wscope_rcu_held;
+/* How many writer scopes this thread is in (ft_excl_writer_scope_enter). */
+static __thread unsigned long ft_wscope_depth;
 static __thread const struct rcu_flavor_struct *ft_wscope_rcu_flavor;
 
 /*
@@ -5779,18 +5783,38 @@ struct ft_writer_scope ft_excl_writer_scope_enter(struct cds_ft *ft)
 	struct ft_writer_scope scope = { .ft = ft };
 
 	scope.rcu = ft_excl_writer_enter(ft);
+	ft_wscope_depth++;
 	return scope;
 }
 
-/* The writers' follow-on of the promotion (fractal-trie.c). */
+/*
+ * Run the writers' follow-on of the promotion (fractal-trie.c), when
+ * the outermost writer scope of @ft exits.  @rcu is true when that
+ * scope holds a read-side section.
+ */
 __attribute__((visibility("hidden")))
-void ft_rank_scope_follow_on_ext(struct cds_ft *ft);
+void ft_rank_scope_follow_on_ext(struct cds_ft *ft, bool rcu);
+/* The node @metadata is retired: drop it if it is a pending candidate. */
+__attribute__((visibility("hidden")))
+void ft_rank_fo_forget(struct cds_ft *ft, struct cds_ft_metadata *metadata);
 
 static inline
 void ft_excl_writer_scope_exit(struct ft_writer_scope *scope)
 {
 	struct cds_ft *ft = scope->ft;
 
+	/*
+	 * At the outermost scope, run the writers' follow-on.  The op has
+	 * ended, so the thread holds no node lock and is not in the lane.
+	 * The writer claim is still held here: it is released below.  So
+	 * on a COARSE trie, the writer exclusion still covers the
+	 * promotion, and so does the writer claim of
+	 * FEATURE_FT_EXCL_VALIDATE (ft_excl_writer_exit).  On a FINE trie,
+	 * the read-side section of this scope covers the node.  The
+	 * follow-on clears the candidate in every case.
+	 */
+	if (!--ft_wscope_depth)
+		ft_rank_scope_follow_on_ext(ft, scope->rcu);
 #ifdef FEATURE_FT_VERIFY_AT_MUTATION
 	/*
 	 * Verify before releasing the writer claim so a concurrent
@@ -5806,13 +5830,6 @@ void ft_excl_writer_scope_exit(struct ft_writer_scope *scope)
 	 * it.  No-op on an optimistic trie.
 	 */
 	ft_writer_lock_scope_exit(ft);
-	/*
-	 * The outermost FINE scope: the op has ended, so the thread holds
-	 * no lock and no lane, and this section still covers the node a
-	 * count walk noted for promotion.
-	 */
-	if (scope->rcu && ft_wscope_rcu_held == 1)
-		ft_rank_scope_follow_on_ext(ft);
 	/* Last out: the section the enter took first. */
 	if (scope->rcu) {
 		ft_wscope_rcu_held--;

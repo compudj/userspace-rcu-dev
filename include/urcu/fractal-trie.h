@@ -2971,8 +2971,18 @@ enum cds_ft_rank_recount_status {
  * Under a quiescent-state flavor (QSBR), the caller may report a
  * quiescent state or go offline between two steps; the library does
  * not do it within the step API.  On a CDS_FT_WRITER_LOCK_FINE shared
- * trie, every writer of the trie queues while a step runs: @batch
- * bounds that stall.  Each step tolerates the trie changing,
+ * trie, every writer of the trie queues while a step runs.  A step
+ * stops after it visits @batch nodes, or once 100 us have passed
+ * since it began, at the end of the node it is visiting.  A step
+ * does not wait long for a lock which a writer holds.  It tries to
+ * take the lock for at most 20 us, then counts the node as refused.
+ * So one step stalls the writers for at most 100 us of its own work,
+ * plus the descent to its cursor and the end of its last node.
+ * Preemption of the step's thread adds to that.  Outside a step, a
+ * writer may promote a cold uncounted node which its own op found.
+ * It does so after its op ends.  The other writers queue meanwhile,
+ * for at most 50 us plus one lock attempt.  Each step tolerates the
+ * trie changing,
  * during the step and between steps: its cursor is a key, and each step
  * descends from the root to it again.
  *
@@ -2989,9 +2999,10 @@ enum cds_ft_rank_recount_status {
  * below the uncounted depth and, without force, the hot ones and their
  * uncounted ancestors.
  *
- *   struct cds_ft_rank_recount_state *st =
- *           cds_ft_rank_recount_begin(ft, false);
+ *   struct cds_ft_rank_recount_state *st;
  *   enum cds_ft_rank_recount_status s;
+ *   if (cds_ft_rank_recount_begin(ft, false, &st) != CDS_FT_STATUS_OK)
+ *           return;   // see cds_ft_rank_recount_begin for the causes
  *   do {
  *           s = cds_ft_rank_recount_step(st, batch);
  *           // On CDS_FT_RANK_RECOUNT_BUSY, loop: a new pass tries
@@ -3036,16 +3047,24 @@ struct cds_ft_rank_recount_pass {
  * uncounted node is promoted, whatever its heat: the form for a quiet
  * period, which cds_ft_rank_stats_recount uses.
  *
- * Returns an opaque state to drive with cds_ft_rank_recount_step.
- * Returns NULL for a NULL @ft, for a group without the dynamic rank mode,
- * on allocation failure, or if a recount is already in flight on @ft.
- * Only one may be in flight per trie at a time.  The returned state must
+ * @stp: Receives an opaque state to drive with cds_ft_rank_recount_step,
+ *       or NULL on failure.
+ *
+ * Only one recount may be in flight per trie at a time.  The state must
  * be released with cds_ft_rank_recount_end, before cds_ft_destroy of @ft
  * (which aborts otherwise), and before this thread calls
  * cds_ft_rank_stats_recount on @ft.
+ *
+ * Returns:
+ *   CDS_FT_STATUS_OK: *@stp is a new state;
+ *   CDS_FT_STATUS_INVALID_ARGUMENT_ERROR: @ft or @stp is NULL;
+ *   CDS_FT_STATUS_NOT_SUPPORTED: the group of @ft does not have the
+ *     dynamic rank mode, so there is nothing to recount;
+ *   CDS_FT_STATUS_MEMORY_ERROR: allocation failure;
+ *   CDS_FT_STATUS_BUSY_ERROR: a recount of @ft is already in flight.
  */
-struct cds_ft_rank_recount_state *cds_ft_rank_recount_begin(struct cds_ft *ft,
-		bool force);
+enum cds_ft_status cds_ft_rank_recount_begin(struct cds_ft *ft, bool force,
+		struct cds_ft_rank_recount_state **stp);
 
 /*
  * cds_ft_rank_recount_step - Promote up to @batch uncounted nodes.

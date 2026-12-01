@@ -1228,10 +1228,17 @@ void _cds_ft_debug_rank_promote_off(int off)
 	uatomic_store(&ft_rank_promote_off, off);
 }
 
-void ft_rank_scope_follow_on_ext(struct cds_ft *ft)
+void ft_rank_scope_follow_on_ext(struct cds_ft *ft, bool rcu)
 {
 	if (caa_unlikely(ft_rank_fo_nf != NULL))
-		ft_rank_scope_follow_on(ft);
+		ft_rank_scope_follow_on(ft, rcu);
+}
+
+void ft_rank_fo_forget(struct cds_ft *ft, struct cds_ft_metadata *metadata)
+{
+	if (caa_unlikely(ft_rank_fo_nf != NULL) && ft_rank_fo_ft == ft &&
+			ft_flag_to_metadata(ft, ft_rank_fo_nf) == metadata)
+		ft_rank_fo_nf = NULL;
 }
 
 /*
@@ -1240,8 +1247,16 @@ void ft_rank_scope_follow_on_ext(struct cds_ft *ft)
  *
  * _cds_ft_debug_rank_promotions: the nodes @ft promoted.
  * _cds_ft_debug_rank_promote_root: promote @ft's root as a writer's
- * follow-on would, whatever its heat; from a read-side section, outside
- * any writer op.  Return an enum ft_rank_promote_ret.
+ * follow-on would, whatever its heat, in a writer scope of its own; from
+ * a read-side section, outside any writer op.  Return an enum
+ * ft_rank_promote_ret.
+ * _cds_ft_debug_rank_take_gaveup: the takes of the process given up at
+ * their time bound.  _cds_ft_debug_rank_lane_max: the longest lane
+ * episode of a promotion, and of a recount step, in ns.
+ * _cds_ft_debug_rank_gaveup: the promotions of @ft given up on a held
+ * lock or a miss.
+ * _cds_ft_debug_rank_fo_pending: true when this thread holds a writer's
+ * follow-on candidate not consumed yet.
  * _cds_ft_debug_rank_set_commit_hook: call @fn at the start of every
  * commit of a dynamic trie, with the txn's locks held; NULL removes it.
  * _cds_ft_debug_rank_lane: the lane episodes of the process, and the time
@@ -1260,8 +1275,21 @@ unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft)
 
 int _cds_ft_debug_rank_promote_root(struct cds_ft *ft)
 {
+	/*
+	 * Run in a writer scope of its own, as a writer's follow-on does.
+	 * The scope excludes COARSE writers.  On an exclusive trie, the
+	 * caller is the only writer.  The exit runs no follow-on, since no
+	 * commit in this scope noted a candidate.
+	 */
+	CDS_FT_SCOPED_WRITER(ft);
+
 	return ft_rank_promote(ft, ft_root_dereference_acquire_prefetch(ft),
 		true);
+}
+
+unsigned long _cds_ft_debug_rank_gaveup(struct cds_ft *ft)
+{
+	return uatomic_read(&ft->rank_gaveup);
 }
 
 void _cds_ft_debug_rank_set_commit_hook(void (*fn)(struct cds_ft *))
@@ -1275,6 +1303,17 @@ void _cds_ft_debug_rank_lane(unsigned long *episodes, unsigned long *ns,
 	*episodes = uatomic_read(&ft_rank_lane_episodes);
 	*ns = uatomic_read(&ft_rank_lane_ns);
 	*ns_max = uatomic_read(&ft_rank_lane_ns_max);
+}
+
+unsigned long _cds_ft_debug_rank_take_gaveup(void)
+{
+	return uatomic_read(&ft_rank_take_gaveup);
+}
+
+void _cds_ft_debug_rank_lane_max(unsigned long *prom, unsigned long *step)
+{
+	*prom = uatomic_read(&ft_rank_lane_prom_ns_max);
+	*step = uatomic_read(&ft_rank_lane_step_ns_max);
 }
 
 unsigned long _cds_ft_debug_rank_recount_passes(
@@ -1312,4 +1351,13 @@ long ft_debug_rank_height(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 long _cds_ft_debug_rank_uncounted_height(struct cds_ft *ft)
 {
 	return ft_debug_rank_height(ft, ft_root_dereference_acquire_prefetch(ft));
+}
+
+/*
+ * TEST/DEBUG (NOT public API): true when this thread holds a writer's
+ * follow-on candidate not consumed yet.
+ */
+int _cds_ft_debug_rank_fo_pending(void)
+{
+	return ft_rank_fo_nf != NULL;
 }

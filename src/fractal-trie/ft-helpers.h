@@ -4015,6 +4015,12 @@ void ft_rank_build_state(const struct cds_ft *ft, struct cds_ft_metadata *m,
 
 	if (!ft->rank_state)
 		return;
+	/*
+	 * A copy (@depth is UINT_MAX, from ft_rank_copy_state) has no
+	 * @below.  An uncounted @below would give the copy a fresh word,
+	 * and no depth would decide whether that word is pinned.
+	 */
+	urcu_assert_debug(depth != UINT_MAX || !below);
 	if (src)
 		sw = ft_rank_word_load(src);
 	if (src && ft_rank_word_uncounted(sw)) {

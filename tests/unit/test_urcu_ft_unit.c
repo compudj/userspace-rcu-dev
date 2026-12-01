@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (445 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +9: test_rank_promote_*, test_rank_recount* */
+#define NR_TESTS (446 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
 #else
-#define NR_TESTS (392 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +9: test_rank_promote_*, test_rank_recount* */
+#define NR_TESTS (393 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -339,6 +339,8 @@ extern unsigned long _cds_ft_debug_rank_recount_passes(
 		struct cds_ft_rank_recount_state *st);
 extern void _cds_ft_debug_rank_recount_miss(unsigned int n);
 extern long _cds_ft_debug_rank_uncounted_height(struct cds_ft *ft);
+extern int _cds_ft_debug_rank_fo_pending(void);
+#define RLN_BEGIN(ft, force)	rrc_begin(ft, force)
 #ifdef __cplusplus
 }
 #endif
@@ -44719,6 +44721,20 @@ static int test_rank_promote_lane(void)
 	return ret;
 }
 
+static int rrw_run(struct cds_ft_rank_recount_state *st, size_t batch,
+		int max);
+
+/* Begin a recount of @ft; NULL on any failure. */
+static struct cds_ft_rank_recount_state *rrc_begin(struct cds_ft *ft,
+		bool force)
+{
+	struct cds_ft_rank_recount_state *st;
+
+	if (cds_ft_rank_recount_begin(ft, force, &st) != CDS_FT_STATUS_OK)
+		return NULL;
+	return st;
+}
+
 /*
  * A writer below the child 0x20 blocks in its commit, holding 0x20's
  * lock; it read the root uncounted, so it changes 0x20's count only.
@@ -44736,9 +44752,30 @@ static int test_rank_promote_refused(void)
 	int ret = 0, r;
 
 	ft = rln_fill(0, true, 1, &group);
+	_cds_ft_debug_rank_epoch_advance(8);	/* the root is cold */
 	rln_block(&w, ft, rln_key(0x20, 30));
 	r = rln_promote_root(ft);
 	rln_unblock(&w);
+	/*
+	 * The give-up saturates the root's heat, so that writers do not
+	 * start a lane episode against the same held lock at once: a
+	 * recount without force finds it hot.
+	 */
+	{
+		struct cds_ft_rank_recount_state *st =
+			RLN_BEGIN(ft, false);
+		struct cds_ft_rank_recount_pass p;
+
+		(void) rrw_run(st, 64, 100);
+		if (!cds_ft_rank_recount_last_pass(st, &p, NULL) ||
+				p.hot != 1 || p.promoted) {
+			fprintf(stderr, "refused: the give-up did not mark "
+				"the root hot (hot %lu, promoted %lu)\n", p.hot,
+				p.promoted);
+			ret = -1;
+		}
+		cds_ft_rank_recount_end(st);
+	}
 	if (r != RLN_REFUSED && r != RLN_DONE)
 		ret = -1;
 	if (!ret)
@@ -44755,6 +44792,42 @@ static int test_rank_promote_refused(void)
 	}
 	if (!ret)
 		ret = runc_check_all(ft, "promote after refused");
+	if (rln_finish(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * A writer's follow-on candidate must not outlive the read-side section
+ * of the writer scope that noted it.  With the bulk gate raised, a FINE
+ * scope takes the FT-wide lock and no read-side section: no candidate
+ * may be kept then, since nothing would consume it before a grace period
+ * frees the node.  The root is demoted and cold.  64 inserts below it
+ * run with the gate raised.  No candidate may be pending after any of
+ * them.
+ */
+static int test_rank_promote_follow_on_gate(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	unsigned int i;
+	int ret = 0;
+
+	ft = rln_fill(0, true, 1, &group);
+	_cds_ft_debug_rank_promote_off(0);
+	_cds_ft_debug_bulk_gate_enter(ft);
+	for (i = 0; i < 64 && !ret; i++) {
+		_cds_ft_debug_rank_epoch_advance(8);
+		(void) rdyn_insert(ft, rln_key(0x20, 30 + i), NULL, 0);
+		if (_cds_ft_debug_rank_fo_pending()) {
+			fprintf(stderr, "follow-on gate: a candidate kept "
+				"after insert %u\n", i);
+			ret = -1;
+		}
+	}
+	_cds_ft_debug_bulk_gate_exit(ft);
+	if (!ret)
+		ret = runc_check_all(ft, "follow-on gate");
 	if (rln_finish(ft, group))
 		ret = -1;
 	return ret;
@@ -44874,7 +44947,7 @@ static int rrw_run(struct cds_ft_rank_recount_state *st, size_t batch,
 static int rht_recount(struct cds_ft *ft, bool force)
 {
 	struct cds_ft_rank_recount_state *st =
-		cds_ft_rank_recount_begin(ft, force);
+		rrc_begin(ft, force);
 	int n;
 
 	if (!st)
@@ -44953,10 +45026,22 @@ static int test_rank_recount_steps(void)
 	unsigned int pass, seed = 99;
 	int ret = 0, n;
 
-	if (cds_ft_rank_recount_begin(NULL, true) ||
+	if (cds_ft_rank_recount_begin(NULL, true, &st) !=
+				CDS_FT_STATUS_INVALID_ARGUMENT_ERROR || st ||
 			cds_ft_rank_recount_step(NULL, 1) !=
 				CDS_FT_RANK_RECOUNT_INVALID_ARGUMENT)
 		return -1;
+	/* A caller tells the three failures apart. */
+	ft = runc_create_ex(0, 4, false, &group);
+	if (cds_ft_rank_recount_begin(ft, true, &st) !=
+			CDS_FT_STATUS_NOT_SUPPORTED || st) {
+		fprintf(stderr, "steps: begin on a static trie\n");
+		ret = -1;
+	}
+	if (rln_finish(ft, group))
+		ret = -1;
+	if (ret)
+		return ret;
 	for (pass = 0; pass < 4 && !ret; pass++) {
 		size_t batch = pass & 1 ? 1000 : 1;
 		bool shared = pass < 2;
@@ -44967,9 +45052,14 @@ static int test_rank_recount_steps(void)
 		rcu_read_lock();
 		h = _cds_ft_debug_rank_uncounted_height(ft);
 		rcu_read_unlock();
-		st = cds_ft_rank_recount_begin(ft, true);
-		if (!st || cds_ft_rank_recount_begin(ft, true))
-			ret = -1;
+		st = rrc_begin(ft, true);
+		{
+			struct cds_ft_rank_recount_state *st2;
+
+			if (!st || cds_ft_rank_recount_begin(ft, true, &st2) !=
+					CDS_FT_STATUS_BUSY_ERROR || st2)
+				ret = -1;
+		}
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		n = rrw_run(st, batch, 100000);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -45000,7 +45090,7 @@ static int test_rank_recount_steps(void)
 		unsigned int i = 0;
 
 		ft = rrc_fill(0, true, 120, 77, &group);
-		st = cds_ft_rank_recount_begin(ft, true);
+		st = rrc_begin(ft, true);
 		do {
 			uint8_t k[RUNC_KLEN];
 			size_t len = 1 + rand_r(&seed) % RUNC_KLEN, j;
@@ -45037,9 +45127,9 @@ static int test_rank_recount_steps(void)
 		}
 		cds_ft_rank_recount_end(st);
 		/* An early end, a second begin refused, then a begin. */
-		st = cds_ft_rank_recount_begin(ft, true);
+		st = rrc_begin(ft, true);
 		(void) cds_ft_rank_recount_step(st, 1);
-		st2 = cds_ft_rank_recount_begin(ft, true);
+		st2 = rrc_begin(ft, true);
 		if (!st || st2) {
 			if (st2)
 				cds_ft_rank_recount_end(st2);
@@ -45110,7 +45200,7 @@ static int test_rank_recount_counts(void)
 	int ret = 0;
 
 	ft = rln_fill(0, true, 3, &group);
-	st = cds_ft_rank_recount_begin(ft, true);
+	st = rrc_begin(ft, true);
 	if (cds_ft_rank_recount_last_pass(st, NULL, NULL))
 		ret = -1;
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
@@ -45137,7 +45227,7 @@ static int test_rank_recount_counts(void)
 	/* A refused take: a writer holds a counted child of Z. */
 	ft = rln_fill(0, true, 3, &group);
 	rln_block(&w, ft, rln_key(0x10, 60));
-	st = cds_ft_rank_recount_begin(ft, true);
+	st = rrc_begin(ft, true);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_BUSY ||
 		rcn_expect(st, "refused", 0, 2, 1, 0, 0);
 	rln_unblock(&w);
@@ -45155,7 +45245,7 @@ static int test_rank_recount_counts(void)
 		return ret;
 	/* A miss: the pass cannot end the recount. */
 	ft = rln_fill(0, true, 3, &group);
-	st = cds_ft_rank_recount_begin(ft, true);
+	st = rrc_begin(ft, true);
 	_cds_ft_debug_rank_recount_miss(1);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
 		rcn_expect(st, "missed", 0, 2, 0, 0, 1);
@@ -45170,7 +45260,7 @@ static int test_rank_recount_counts(void)
 		return ret;
 	/* Without force: three hot nodes. */
 	ft = rln_fill(0, true, 3, &group);
-	st = cds_ft_rank_recount_begin(ft, false);
+	st = rrc_begin(ft, false);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_DONE ||
 		rcn_expect(st, "hot", 0, 0, 0, 3, 0);
 	cds_ft_rank_recount_end(st);
@@ -45197,7 +45287,7 @@ static int test_rank_recount_behind(void)
 	for (depth = 0; depth < 2 && !ret; depth++) {
 		/* At depth 1 the root is pinned: two demotions reach Z. */
 		ft = rln_fill(depth, true, depth ? 2 : 3, &group);
-		st = cds_ft_rank_recount_begin(ft, true);
+		st = rrc_begin(ft, true);
 		for (n = 0; n < 100 && rdyn_uncounted(ft) > 1; n++)
 			(void) cds_ft_rank_recount_step(st, 1);
 		_cds_ft_debug_rank_force_demote(1);
@@ -45301,7 +45391,7 @@ static int test_rank_recount_in_flight(void)
 	int ret = 0, i;
 
 	ft = rln_fill(0, true, 3, &group);
-	st = cds_ft_rank_recount_begin(ft, true);
+	st = rrc_begin(ft, true);
 	(void) cds_ft_rank_recount_step(st, 1);
 	if (cds_ft_rank_stats_recount(ft) != CDS_FT_STATUS_BUSY_ERROR)
 		ret = -1;
@@ -45383,6 +45473,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);
+	RUN_TEST(test_rank_promote_follow_on_gate);
 	RUN_TEST(test_rank_recount);
 	RUN_TEST(test_rank_recount_steps);
 	RUN_TEST(test_rank_recount_counts);

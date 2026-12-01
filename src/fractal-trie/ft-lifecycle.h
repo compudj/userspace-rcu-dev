@@ -1489,7 +1489,10 @@ bool ft_in_read_section(const struct rcu_flavor_struct *flavor)
  * survives a step.  Whatever a writer changes behind the cursor, the next
  * pass sees.  On a FINE shared trie, each step is one episode of the
  * escalation lane (see THE PROMOTION): every writer of the trie queues
- * for the step's length, which @batch bounds in nodes visited.
+ * for the step's length.  @batch bounds it in nodes visited, and
+ * FT_RANK_STEP_NS bounds it in time.  Once FT_RANK_STEP_NS has
+ * passed, the step stops after the node it is visiting.  A promotion
+ * of the step gives up a take which is still refused at that time.
  *
  * A step that meets a retired node, a skip slot that does not re-anchor
  * at its own depth, or a path too long for its buffer, counts a miss and
@@ -1511,6 +1514,7 @@ struct cds_ft_rank_recount_state {
 	bool force;		/* promote hot nodes too */
 	bool started;		/* the cursor is set (else: a pass begins) */
 	bool done;		/* the recount is over */
+	uint64_t deadline;	/* the step's end (FT_RANK_STEP_NS) */
 	unsigned int kind;	/* the cursor's kind: see ft_rank_rc_after */
 	size_t len;		/* the cursor's path length */
 	uint8_t key[FT_RANK_RC_KEYMAX];	/* the cursor's path */
@@ -1567,6 +1571,7 @@ enum ft_rank_promote_ret ft_rank_rc_promote(
 		struct cds_ft_rank_recount_state *st, struct cds_ft_inode_flag *nf)
 {
 	struct cds_ft *ft = st->ft;
+	uint64_t deadline;
 
 	if (ft_test_rc_miss) {
 		ft_test_rc_miss--;
@@ -1574,7 +1579,10 @@ enum ft_rank_promote_ret ft_rank_rc_promote(
 	}
 	if (!ft->lock_fine || ft->exclusive)
 		return ft_rank_promote_excl(ft, nf);
-	return ft_rank_promote_locked(ft, nf);
+	deadline = ft_rank_ns() + FT_RANK_PROMOTE_NS;
+	if (deadline > st->deadline)
+		deadline = st->deadline;
+	return ft_rank_promote_locked(ft, nf, deadline);
 }
 
 /*
@@ -1679,7 +1687,7 @@ bool ft_rank_rc_visit(struct cds_ft_rank_recount_state *st,
 		st->len = len;
 		st->kind = kind;
 		st->started = true;
-		if (!--*budget)
+		if (!--*budget || ft_rank_ns() >= st->deadline)
 			return false;
 	}
 	/* Then its children, in key order. */
@@ -1724,14 +1732,23 @@ struct cds_ft_rank_recount_state *ft_rank_recount_begin_ex(struct cds_ft *ft,
 	return st;
 }
 
-struct cds_ft_rank_recount_state *cds_ft_rank_recount_begin(struct cds_ft *ft,
-		bool force)
+enum cds_ft_status cds_ft_rank_recount_begin(struct cds_ft *ft, bool force,
+		struct cds_ft_rank_recount_state **stp)
 {
 	int err;
 
-	if (!ft || !ft->rank_dynamic)
-		return NULL;
-	return ft_rank_recount_begin_ex(ft, force, &err);
+	if (!stp)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	*stp = NULL;
+	if (!ft)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	if (!ft->rank_dynamic)
+		return CDS_FT_STATUS_NOT_SUPPORTED;
+	*stp = ft_rank_recount_begin_ex(ft, force, &err);
+	if (*stp)
+		return CDS_FT_STATUS_OK;
+	return err == -EBUSY ? CDS_FT_STATUS_BUSY_ERROR :
+		CDS_FT_STATUS_MEMORY_ERROR;
 }
 
 enum cds_ft_rank_recount_status cds_ft_rank_recount_step(
@@ -1764,11 +1781,12 @@ enum cds_ft_rank_recount_status cds_ft_rank_recount_step(
 			ft_txn_op_init(ft, &st->op);
 			ft_rank_lane_enter(&st->op, &t0);
 		}
+		st->deadline = ft_rank_ns() + FT_RANK_STEP_NS;
 		more = !ft_rank_rc_visit(st,
 			ft_root_dereference_acquire_prefetch(ft), buf, 0, -1,
 			&batch);
 		if (lane)
-			ft_rank_lane_exit(&st->op, t0);
+			ft_rank_lane_exit(&st->op, t0, true);
 		if (!ft->exclusive)
 			flavor->read_unlock();
 	}

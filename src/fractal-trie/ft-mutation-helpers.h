@@ -3480,10 +3480,20 @@ void ft_op_lane_publish(struct ft_op *op)
 	op->lane_published = 1;
 }
 
+static inline unsigned int ft_hold_trace_count(void);
+
 static inline
 void ft_op_lane_enter(struct ft_op *op)
 {
 	int was_online = 0;
+
+	/*
+	 * An op must not hold a node lock while it waits on the lane.  A
+	 * lane holder (a promotion or a recount step) would spin on that
+	 * lock until its time bound.  The check needs the hold ledger of
+	 * FEATURE_FT_HOLD_TRACE.
+	 */
+	urcu_assert_debug(!ft_hold_trace_count());
 
 	FT_OP_LANE_STAT(enter);
 	ft_op_lane_depth++;
@@ -20827,7 +20837,10 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  * (struct ft_lane): it takes the lane's FIFO mutex and raises @active,
  * as an op that earned the lane does.  Every op then queues on the lane
  * at the start of its next attempt (ft_op_begin), and only the attempts
- * already in flight run on.  Under the lane, the promotion takes N's
+ * already in flight run on.  An op parks on the lane only at the
+ * start of an attempt, with no node lock held (ft_op_lane_enter
+ * checks this under FEATURE_FT_HOLD_TRACE).  Under the lane, the
+ * promotion takes N's
  * lock, then the lock of each child of N in key order, through the
  * writers' own mapping (ft_rank_next_slot: a skip slot names the node at
  * its encoded position).  A child that is UNCOUNTED makes it give up.
@@ -20846,18 +20859,20 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  * no part in that argument: it only bounds the retries below.
  *
  * Why the retries end: under the lane, a lock the promotion wants can be
- * held only by an attempt that was already in flight, or by an op that
- * keeps a lock across attempts.  The first commits or aborts, and then
- * releases; its next attempt queues on the lane.  Each take is a CAS
- * (ft_dlm_lock_now) retried up to FT_RANK_TAKE_TRIES times, yielding
- * after the first FT_RANK_TAKE_SPINS: past that, the promotion gives up.
- * So a lock held across a wait (an op parked with a lock, or an attempt
- * that waits for something the lane holder holds) costs a give-up, never
- * a deadlock.  No point op waits for a grace period while it holds node
- * locks: the bulk ops, which do, are refused on these groups, and
- * ft_writer_lock_gp_wait drops the FT-wide lock around every grace
- * period.  The lane holder itself waits for no grace period: it runs in
- * a read-side section (the writer scope's, or the recount step's).
+ * held only by an attempt that was already in flight.  That attempt
+ * commits or aborts, and then releases; its next attempt queues on the
+ * lane.  Each take is a CAS (ft_dlm_lock_now) retried for at most
+ * FT_RANK_TAKE_NS.  The whole promotion gives up past
+ * FT_RANK_PROMOTE_NS.  A writer's follow-on which gives up
+ * (ft_rank_promote) also marks N hot, on a miss too.  So writers do not
+ * start another episode against the same held lock at once.  A recount
+ * step only counts N as refused.  So an attempt that waits for a lock
+ * the lane holder holds costs a give-up, never a deadlock.  No point
+ * op waits for a grace period while it holds node locks: the bulk ops,
+ * which do, are refused on these groups, and ft_writer_lock_gp_wait
+ * drops the FT-wide lock around every grace period.  The lane holder
+ * itself waits for no grace period: it runs in a read-side section (the
+ * writer scope's, or the recount step's).
  *
  * The lane is FIFO (cds_fair_mutex): a promotion queues behind ops that
  * starved, and ops that queue behind it wait one episode.  An episode
@@ -20868,11 +20883,23 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  * locks and the lane.  On an exclusive trie, no other thread runs.  The
  * promotion is then one step, with no lock (ft_rank_promote_excl).
  */
-#ifndef FT_RANK_TAKE_SPINS
-# define FT_RANK_TAKE_SPINS	1000
+/*
+ * The stall bounds, in time.  A refused take spins for at most
+ * FT_RANK_TAKE_NS.  A promotion gives up once FT_RANK_PROMOTE_NS has
+ * passed in all.  So one promotion holds the writers back on the lane
+ * for at most FT_RANK_PROMOTE_NS, plus one take and the stores.  The
+ * retry does not call sched_yield(): every writer of the trie queues
+ * while it runs, and a yield could extend that stall to a time slice.
+ */
+#ifndef FT_RANK_TAKE_NS
+# define FT_RANK_TAKE_NS	20000ULL
 #endif
-#ifndef FT_RANK_TAKE_TRIES
-# define FT_RANK_TAKE_TRIES	(FT_RANK_TAKE_SPINS + 1000)
+#ifndef FT_RANK_PROMOTE_NS
+# define FT_RANK_PROMOTE_NS	50000ULL
+#endif
+/* A recount step stops visiting past FT_RANK_STEP_NS (ft-lifecycle.h). */
+#ifndef FT_RANK_STEP_NS
+# define FT_RANK_STEP_NS	100000ULL
 #endif
 
 /* Outcomes of a promotion. */
@@ -20900,7 +20927,8 @@ enum ft_rank_promote_ret {
  * (sum and most).  Debug and test use.
  */
 static unsigned long ft_rank_lane_episodes, ft_rank_lane_ns,
-	ft_rank_lane_ns_max;
+	ft_rank_lane_ns_max, ft_rank_take_gaveup, ft_rank_lane_prom_ns_max,
+	ft_rank_lane_step_ns_max;
 
 /*
  * Return the next child slot of @nf at or after @pos (0 to 256, the
@@ -20990,23 +21018,42 @@ bool ft_rank_take(struct cds_ft_metadata *m)
 	return ft_dlm_lock_now(m, &snap) == 0;
 }
 
-/* Take @m's lock, retrying a refusal (see THE PROMOTION). */
-static
-bool ft_rank_take_retry(struct cds_ft_metadata *m)
+static inline
+uint64_t ft_rank_ns(void)
 {
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+/*
+ * Take @m's lock, retrying a refusal for at most FT_RANK_TAKE_NS, and
+ * not past @deadline (see THE PROMOTION).
+ */
+static
+bool ft_rank_take_retry(struct cds_ft_metadata *m, uint64_t deadline)
+{
+	uint64_t now, end;
 	unsigned int i;
 
-	for (i = 0; i < FT_RANK_TAKE_TRIES; i++) {
+	if (ft_rank_take(m))
+		return true;
+	now = ft_rank_ns();
+	end = now + FT_RANK_TAKE_NS;
+	if (end > deadline)
+		end = deadline;
+	for (i = 1;; i++) {
 		if (ft_rank_take(m))
 			return true;
 		if (ft_meta_state_load(m) & FT_STATE_TOMBSTONE)
 			return false;
-		if (i < FT_RANK_TAKE_SPINS)
-			caa_cpu_relax();
-		else
-			(void) sched_yield();
+		caa_cpu_relax();
+		if (!(i & 63) && ft_rank_ns() >= end) {
+			uatomic_inc(&ft_rank_take_gaveup);
+			return false;
+		}
 	}
-	return false;
 }
 
 /*
@@ -21033,11 +21080,12 @@ enum ft_rank_promote_ret ft_rank_promote_excl(struct cds_ft *ft,
 
 /*
  * Promote @nf under the lane (the caller holds an episode), on a FINE
- * shared trie: take N, then each child, sum, store, release.
+ * shared trie: take N, then each child, sum, store, release.  Give up
+ * (REFUSED) on a take still refused at @deadline (CLOCK_MONOTONIC, ns).
  */
 static
 enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
-		struct cds_ft_inode_flag *nf)
+		struct cds_ft_inode_flag *nf, uint64_t deadline)
 {
 	struct cds_ft_metadata *m = ft_flag_to_metadata(ft, nf);
 	struct cds_ft_metadata *held[257];
@@ -21047,7 +21095,7 @@ enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
 	unsigned long w, sum = 0;
 	int slot;
 
-	if (!ft_rank_take_retry(m))
+	if (!ft_rank_take_retry(m, deadline))
 		return FT_RANK_PROMOTE_REFUSED;
 	w = ft_rank_word_load(m);
 	if (!ft_rank_word_uncounted(w) || ft_rank_word_pinned(w)) {
@@ -21069,7 +21117,7 @@ enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
 		}
 		cm = ft_flag_to_metadata(ft, c);
 		if (!FT_RANK_RED_NO_CHILD_LOCK) {
-			if (!ft_rank_take_retry(cm)) {
+			if (!ft_rank_take_retry(cm, deadline)) {
 				ret = FT_RANK_PROMOTE_REFUSED;
 				goto release;
 			}
@@ -21113,10 +21161,28 @@ void ft_rank_lane_enter(struct ft_op *op, uint64_t *t0)
 }
 
 static
-void ft_rank_lane_exit(struct ft_op *op, uint64_t t0)
+void ft_rank_ns_max(unsigned long *maxp, unsigned long ns)
+{
+	unsigned long max = uatomic_load(maxp, CMM_RELAXED);
+
+	while (ns > max) {
+		unsigned long old = uatomic_cmpxchg(maxp, max, ns);
+
+		if (old == max)
+			break;
+		max = old;
+	}
+}
+
+/*
+ * End the lane episode which began at @t0.  @step selects the
+ * statistic: true for a recount step, false for a promotion.
+ */
+static
+void ft_rank_lane_exit(struct ft_op *op, uint64_t t0, bool step)
 {
 	struct timespec ts;
-	unsigned long ns, max;
+	unsigned long ns;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	ns = (unsigned long) ((uint64_t) ts.tv_sec * 1000000000ULL +
@@ -21124,15 +21190,9 @@ void ft_rank_lane_exit(struct ft_op *op, uint64_t t0)
 	ft_op_lane_exit(op);
 	uatomic_inc(&ft_rank_lane_episodes);
 	uatomic_add(&ft_rank_lane_ns, ns);
-	max = uatomic_load(&ft_rank_lane_ns_max, CMM_RELAXED);
-	while (ns > max) {
-		unsigned long old = uatomic_cmpxchg(&ft_rank_lane_ns_max, max,
-			ns);
-
-		if (old == max)
-			break;
-		max = old;
-	}
+	ft_rank_ns_max(&ft_rank_lane_ns_max, ns);
+	ft_rank_ns_max(step ? &ft_rank_lane_step_ns_max :
+		&ft_rank_lane_prom_ns_max, ns);
 }
 
 /*
@@ -21172,22 +21232,40 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
 		return FT_RANK_PROMOTE_NONE;
 	ft_txn_op_init(ft, &op);
 	ft_rank_lane_enter(&op, &t0);
-	r = ft_rank_promote_locked(ft, nf);
-	ft_rank_lane_exit(&op, t0);
+	r = ft_rank_promote_locked(ft, nf, ft_rank_ns() + FT_RANK_PROMOTE_NS);
+	ft_rank_lane_exit(&op, t0, false);
+	if (r == FT_RANK_PROMOTE_REFUSED || r == FT_RANK_PROMOTE_MISS) {
+		/* Mark N hot, so writers do not retry at once (THE PROMOTION). */
+		ft_rank_heat_saturate(m);
+		uatomic_inc(&ft->rank_gaveup);
+	}
 	return r;
 }
 
 /*
- * The writers' follow-on.  A count walk that stopped at a cold uncounted
- * node notes it in @t->rank_cand.  After a successful commit:
- *   - on a COARSE, external-sync or exclusive trie, the writer promotes
- *     it at once, still under the writer exclusion
- *     (ft_rank_txn_follow_on, in ft_flip_txn_commit);
- *   - on a FINE trie, the writer keeps it in thread-local storage, and
- *     promotes it when its outermost writer scope exits
- *     (ft_rank_scope_follow_on): its op has ended then, so it holds no
- *     lock and is not in the lane, and the scope's read-side section
- *     still covers the node.
+ * The writers' follow-on.  A count walk that stopped at a cold
+ * uncounted node notes it in @t->rank_cand.  After a successful
+ * commit, the writer keeps it in thread-local storage.  It promotes
+ * it when its outermost writer scope exits
+ * (ft_excl_writer_scope_exit).  The op has ended then.  The writer
+ * holds no node lock and no list lock, and is not in the lane.
+ * Every txn of the op is published.  A writer keeps a candidate only
+ * inside a writer scope, because the scope exit consumes it.  The
+ * exit clears it in every case.
+ *
+ * The candidate must stay live until then:
+ *   - on a FINE shared trie, every point commit runs inside a writer
+ *     scope that holds a read-side section (ft_wscope_rcu_held).  The
+ *     section covers the node.  A scope that found the bulk gate
+ *     raised takes the FT-wide lock and no section, so it keeps no
+ *     candidate;
+ *   - on a COARSE, external-sync or exclusive trie, the scope
+ *     excludes every other writer.  Only this thread can retire the
+ *     node before the exit.  An exclusive trie frees a retired node
+ *     at once.  A shared trie frees it after a grace period, and the
+ *     scope may hold no read-side section to delay it.  So retiring a
+ *     node drops it as a candidate (ft_rank_fo_forget, from
+ *     cds_ft_free_item and cds_ft_free_item_deferred).
  * One attempt; giving up is fine.
  */
 static __thread struct cds_ft *ft_rank_fo_ft;
@@ -21198,16 +21276,21 @@ void ft_rank_txn_follow_on(struct cds_ft *ft, struct cds_ft_inode_flag *cand)
 {
 	if (uatomic_load(&ft_rank_promote_off, CMM_RELAXED))
 		return;
-	if (ft->lock_fine && !ft->exclusive) {
-		ft_rank_fo_ft = ft;
-		ft_rank_fo_nf = cand;
+	if (!ft_wscope_depth)
 		return;
-	}
-	(void) ft_rank_promote(ft, cand, false);
+	if (ft->lock_fine && !ft->exclusive && !ft_wscope_rcu_held)
+		return;
+	ft_rank_fo_ft = ft;
+	ft_rank_fo_nf = cand;
 }
 
+/*
+ * Called when the outermost writer scope of @ft exits.  @rcu is true
+ * when that scope holds a read-side section.  Clear the candidate in
+ * every case.  Promote it, except on a FINE shared trie without @rcu.
+ */
 static
-void ft_rank_scope_follow_on(struct cds_ft *ft)
+void ft_rank_scope_follow_on(struct cds_ft *ft, bool rcu)
 {
 	struct cds_ft_inode_flag *nf = ft_rank_fo_nf;
 
@@ -21215,9 +21298,10 @@ void ft_rank_scope_follow_on(struct cds_ft *ft)
 	if (!nf || ft_rank_fo_ft != ft || ft_op_lane_depth ||
 			ft_list_locked_txns)
 		return;
+	if (ft->lock_fine && !ft->exclusive && !rcu)
+		return;
 	(void) ft_rank_promote(ft, nf, false);
 }
-
 
 /*
  * Make @t own the counted node @nf before a count edge parks on its

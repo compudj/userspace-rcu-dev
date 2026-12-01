@@ -32596,6 +32596,10 @@ extern unsigned long _cds_ft_debug_rank_demoted_carries(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft);
 extern void _cds_ft_debug_rank_lane(unsigned long *episodes,
 		unsigned long *ns, unsigned long *ns_max);
+extern unsigned long _cds_ft_debug_rank_take_gaveup(void);
+extern void _cds_ft_debug_rank_lane_max(unsigned long *prom,
+		unsigned long *step);
+extern unsigned long _cds_ft_debug_rank_gaveup(struct cds_ft *ft);
 extern int _cds_ft_debug_in_place_enabled(void);
 
 #define RNTH_DENSE	1024
@@ -32923,14 +32927,15 @@ static void *rnth_compactor(void *arg)
 		 */
 		if (c->dynamic && (uatomic_load(&c->hot) & 1)) {
 			bool force = (uatomic_load(&c->hot) & 3) == 3;
-			struct cds_ft_rank_recount_state *st =
-				cds_ft_rank_recount_begin(c->ft, force);
+			struct cds_ft_rank_recount_state *st;
+			enum cds_ft_status bs =
+				cds_ft_rank_recount_begin(c->ft, force, &st);
 			enum cds_ft_rank_recount_status rs =
 				CDS_FT_RANK_RECOUNT_MORE;
 			struct cds_ft_rank_recount_pass tot;
 			unsigned int n = 0;
 
-			if (!st)
+			if (bs != CDS_FT_STATUS_OK)
 				report_violation(c->name, "recount begin");
 			while (st && rs != CDS_FT_RANK_RECOUNT_DONE &&
 					n++ < (force ? 2U : 256U)) {
@@ -33115,9 +33120,15 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		ret = -1;
 	}
 	{
-		unsigned long ep, ns, nsmax;
+		unsigned long ep, ns, nsmax, pmax, smax;
 
 		_cds_ft_debug_rank_lane(&ep, &ns, &nsmax);
+		_cds_ft_debug_rank_lane_max(&pmax, &smax);
+		fprintf(stderr, "# %s: L=%u lane: promote_ns_max=%lu "
+			"step_ns_max=%lu take_gaveup=%lu promote_gaveup=%lu\n",
+			name, depth, pmax, smax,
+			_cds_ft_debug_rank_take_gaveup(),
+			_cds_ft_debug_rank_gaveup(c.ft));
 		fprintf(stderr, "# %s: L=%u%s rounds=%u inserts=%lu "
 			"removes=%lu reads=%lu nth_notfound=%lu "
 			"compactions=%lu demotions=%lu demoted_nodes=%lu "
