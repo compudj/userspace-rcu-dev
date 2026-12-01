@@ -1274,6 +1274,18 @@ bool cds_ft_group_rank_stats(const struct cds_ft_group *group)
 	return group->rank_stats_set;
 }
 
+unsigned int cds_ft_group_rank_uncounted_depth(
+		const struct cds_ft_group *group)
+{
+	return group->rank_uncounted_depth;
+}
+
+enum cds_ft_writer_sync cds_ft_group_writer_sync(
+		const struct cds_ft_group *group)
+{
+	return group->writer_sync;
+}
+
 enum cds_ft_status cds_ft_iter_set_cache_mode(struct cds_ft_iter *iter,
 		enum cds_ft_iter_cache_mode mode)
 {

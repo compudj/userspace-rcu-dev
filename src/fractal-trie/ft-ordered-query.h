@@ -30,6 +30,83 @@
 #endif
 
 /*
+ * Uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth): return the
+ * key count of @nf, whose start byte depth is @depth.  An external leaf is
+ * one key.  A counted node reads its nr_keys.  An uncounted node adds the
+ * counts of its children, and the key that ends at it if there is one.  It
+ * walks down through uncounted children.  Each addend is exact.  The sum
+ * is not atomic while writers run: a key can be removed from a child
+ * already read, and another inserted in a child not yet read.
+ * @nf must be resolved (never a skip-encoded slot value).
+ */
+static
+unsigned long ft_rank_count_at(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf, unsigned int depth)
+{
+	struct cds_ft_inode_flag *child;
+	unsigned long count = 0;
+	uint8_t child_key = 0;
+	int pivot;
+
+	if (!nf)
+		return 0;
+	if (ft_node_external(nf))
+		return 1;
+	if (!ft_rank_uncounted_at(ft, depth))
+		return ft_nr_keys_load(cds_ft_item_to_metadata(ft_node_ptr(nf)));
+	if (ft_node_compressed(nf)) {
+		struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(nf);
+
+		return ft_rank_count_at(ft,
+			ft_cn_child_dereference_acquire_prefetch(cn),
+			depth + cn->len);
+	}
+	if (ft_dereference_external_acquire(
+			cds_ft_item_to_metadata(ft_node_ptr(nf))->external_nodes))
+		count++;
+	pivot = -1;
+	child = ft_node_get_direction(ft, nf, pivot, &child_key, FT_RIGHT, true);
+	while (child) {
+		struct cds_ft_inode_flag *rchild = child;
+		unsigned int cdepth = depth + 1;
+
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+		if (caa_unlikely(ft_node_skip_compressed(child))) {
+			unsigned int rewind;
+			struct cds_ft_inode_flag *at_pos;
+
+			/*
+			 * As ft_subtree_key_count: count the live node at the
+			 * encoded position.  On a concurrent merge (rewind >
+			 * 0) it starts @rewind bytes higher.
+			 */
+			(void) ft_skip_reanchor(ft, child, &rewind, &at_pos);
+			rchild = at_pos;
+			cdepth = rewind <= cdepth ? cdepth - rewind : 0;
+		}
+#endif
+		count += ft_rank_count_at(ft, rchild, cdepth);
+		pivot = child_key;
+		child = ft_node_get_direction(ft, nf, pivot, &child_key,
+				FT_RIGHT, true);
+	}
+	return count;
+}
+
+/*
+ * Return the count of @nf, whose start byte depth is @depth, for the rank
+ * queries.  It is its nr_keys, or ft_rank_count_at for an uncounted node.
+ */
+static inline
+unsigned long ft_rank_node_count(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf, unsigned int depth)
+{
+	if (caa_likely(!ft_rank_uncounted_on(ft)))
+		return ft_nr_keys_load(cds_ft_item_to_metadata(ft_node_ptr(nf)));
+	return ft_rank_count_at(ft, nf, depth);
+}
+
+/*
  * When order statistics are off, the count falls back to a structural walk
  * of the subtree with ft_subtree_key_count.  That function is defined in
  * ft-mutation-helpers.h.  The bulk ops share it: they also need on-demand
@@ -70,7 +147,9 @@ enum ft_descent_action ft_count_prefix_compressed(
 		 * Prefix ends inside this compressed path: the keys under the
 		 * prefix are exactly those in the compressed node's subtree.
 		 */
-		*count_ret = ft->rank_stats ? ft_nr_keys_load(cn_meta) :
+		(void) cn_meta;
+		*count_ret = ft->rank_stats ?
+			ft_rank_node_count(ft, node_flag, i) :
 			ft_subtree_key_count(ft, node_flag);
 		return FT_DESCENT_END;
 	}
@@ -151,14 +230,19 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
 	if (ft_node_internal(node_flag)) {
 		struct cds_ft_metadata *metadata =
 			cds_ft_item_to_metadata(ft_node_ptr(node_flag));
-		count = ft->rank_stats ? ft_nr_keys_load(metadata) :
+		(void) metadata;
+		/* The loop consumed @prefix_len bytes: that is the depth. */
+		count = ft->rank_stats ?
+			ft_rank_node_count(ft, node_flag, prefix_len) :
 			ft_subtree_key_count(ft, node_flag);
 		goto out;
 	}
 	if (ft_node_compressed(node_flag)) {
 		struct cds_ft_metadata *cn_meta =
 			cds_ft_item_to_metadata(ft_node_ptr(node_flag));
-		count = ft->rank_stats ? ft_nr_keys_load(cn_meta) :
+		(void) cn_meta;
+		count = ft->rank_stats ?
+			ft_rank_node_count(ft, node_flag, prefix_len) :
 			ft_subtree_key_count(ft, node_flag);
 		goto out;
 	}
@@ -178,13 +262,11 @@ unsigned long cds_ft_count_keys(struct cds_ft *ft)
  * Count keys in a child node (nr_keys if internal, 1 if external).
  */
 static inline
-unsigned long ft_child_key_count(struct cds_ft_inode_flag *child)
+unsigned long ft_child_key_count(struct cds_ft *ft,
+		struct cds_ft_inode_flag *child, unsigned int depth)
 {
-	if (!ft_node_external(child)) {
-		struct cds_ft_metadata *m =
-			cds_ft_item_to_metadata(ft_node_ptr(child));
-		return ft_nr_keys_load(m);
-	}
+	if (!ft_node_external(child))
+		return ft_rank_node_count(ft, child, depth);
 	return 1;
 }
 
@@ -484,7 +566,7 @@ enum cds_ft_status ft_lookup_nth_rank_pass(struct cds_ft *ft,
 #endif
 			if (wit)
 				ft_witness_visit(wit, ft_node_ptr(child));
-			child_keys = ft_child_key_count(child);
+			child_keys = ft_child_key_count(ft, child, level);
 
 			if (remaining < child_keys) {
 				/* Target is in this child's subtree. Descend. */
@@ -581,7 +663,7 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
  *   is updated.  The caller falls through to check_ext_nth_last.
  */
 static
-enum ft_descent_action ft_lookup_nth_last_compressed(
+enum ft_descent_action ft_lookup_nth_last_compressed(struct cds_ft *ft,
 		struct cds_ft_inode_flag **node_flag_p,
 		int *level_p, unsigned long *remaining_p,
 		uint8_t *ordinal_key)
@@ -594,7 +676,8 @@ enum ft_descent_action ft_lookup_nth_last_compressed(
 	unsigned long child_keys;
 
 	assert(cn->child != NULL);	/* compressed node always has a live child */
-	child_keys = ft_child_key_count(ft_load_resolved(cn->child));
+	child_keys = ft_child_key_count(ft, ft_load_resolved(cn->child),
+			level - 1 + cn->len);
 
 	if (*remaining_p < child_keys) {
 		ft_fill_compressed_path(cn,
@@ -660,7 +743,7 @@ enum cds_ft_status ft_lookup_nth_last_rank_pass(struct cds_ft *ft,
 		if (ft_node_compressed(node_flag)) {
 			enum ft_descent_action act;
 
-			act = ft_lookup_nth_last_compressed(
+			act = ft_lookup_nth_last_compressed(ft,
 				&node_flag, &level, &remaining,
 				ordinal_key);
 			if (act == FT_DESCENT_BREAK)
@@ -707,7 +790,7 @@ enum cds_ft_status ft_lookup_nth_last_rank_pass(struct cds_ft *ft,
 #endif
 			if (wit)
 				ft_witness_visit(wit, ft_node_ptr(child));
-			child_keys = ft_child_key_count(child);
+			child_keys = ft_child_key_count(ft, child, level);
 
 			if (remaining < child_keys) {
 				/* Target is in this child's subtree. Descend. */
@@ -982,21 +1065,24 @@ void ft_iter_restart(struct cds_ft_iter *iter, const uint8_t *key, size_t len,
 
 /* Read a key count for a rank pass, and record its node in @wit. */
 static inline
-unsigned long ft_wit_child_key_count(struct ft_visit_witness *wit,
-		struct cds_ft_inode_flag *child)
+unsigned long ft_wit_child_key_count(struct cds_ft *ft,
+		struct ft_visit_witness *wit,
+		struct cds_ft_inode_flag *child, unsigned int depth)
 {
 	if (wit)
 		ft_witness_visit(wit, ft_node_ptr(child));
-	return ft_child_key_count(child);
+	return ft_child_key_count(ft, child, depth);
 }
 
 static inline
-unsigned long ft_wit_nr_keys_load(struct ft_visit_witness *wit,
-		const struct cds_ft_metadata *m)
+unsigned long ft_wit_nr_keys_load(struct cds_ft *ft,
+		struct ft_visit_witness *wit,
+		struct cds_ft_inode_flag *nf, unsigned int depth)
 {
 	if (wit)
-		ft_witness_visit(wit, m);
-	return ft_nr_keys_load(m);
+		ft_witness_visit(wit,
+			cds_ft_item_to_metadata(ft_node_ptr(nf)));
+	return ft_rank_node_count(ft, nf, depth);
 }
 
 /*
@@ -1081,11 +1167,16 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 	 */
 	if (at_external_nodes) {
 		struct cds_ft_inode_flag *parent = deepest;
-		struct cds_ft_metadata *pmeta =
-			cds_ft_item_to_metadata(ft_node_ptr(parent));
-		/* Exclude self. */
+		/*
+		 * Exclude self.  A summed uncounted node reads the children
+		 * it has now.  So a concurrent remove can bring its count to
+		 * 0 after the path rebuild.  Do not wrap below 0.
+		 */
 		unsigned long right_keys =
-			ft_wit_nr_keys_load(wit, pmeta) - 1;
+			ft_wit_nr_keys_load(ft, wit, parent, depth);
+
+		if (right_keys)
+			right_keys--;
 
 		if (remaining <= right_keys) {
 			/*
@@ -1102,8 +1193,9 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 				int j;
 
 				assert(cn->child != NULL);	/* compressed node always has a live child */
-				ck = ft_wit_child_key_count(wit,
-					ft_load_resolved(cn->child));
+				ck = ft_wit_child_key_count(ft, wit,
+					ft_load_resolved(cn->child),
+					depth + cn->len);
 				if (remaining < ck) {
 					for (j = 0; j < cn->len; j++) {
 						ordinal_key[depth + j] =
@@ -1149,7 +1241,8 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 						continue;
 					}
 #endif
-					ck = ft_wit_child_key_count(wit, child);
+					ck = ft_wit_child_key_count(ft, wit, child,
+						depth + 1);
 					if (remaining < ck) {
 						ordinal_key[depth] = child_key;
 						level = depth + 1;
@@ -1238,7 +1331,7 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 					continue;
 				}
 	#endif
-				ck = ft_wit_child_key_count(wit, child);
+				ck = ft_wit_child_key_count(ft, wit, child, level + 1);
 				if (remaining <= ck) {
 					remaining--;  /* enter this subtree (1-indexed within) */
 					ordinal_key[level] = child_key;
@@ -1367,7 +1460,7 @@ descend_forward:
 					goto next_forward_level;
 				}
 #endif
-				ck = ft_wit_child_key_count(wit, child);
+				ck = ft_wit_child_key_count(ft, wit, child, level + 1);
 				if (remaining < ck) {
 					ordinal_key[level] = child_key;
 					level++;
@@ -1468,7 +1561,7 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
  *   check_ext_descend_reverse.
  */
 static inline_lookup
-enum ft_descent_action ft_skip_reverse_compressed(
+enum ft_descent_action ft_skip_reverse_compressed(struct cds_ft *ft,
 		struct cds_ft_inode_flag **node_flag_p,
 		int *level_p, unsigned long *remaining_p,
 		uint8_t *ordinal_key)
@@ -1481,7 +1574,8 @@ enum ft_descent_action ft_skip_reverse_compressed(
 	unsigned long ck;
 
 	assert(cn->child != NULL);	/* compressed node always has a live child */
-	ck = ft_child_key_count(ft_load_resolved(cn->child));
+	ck = ft_child_key_count(ft, ft_load_resolved(cn->child),
+			level + cn->len);
 
 	if (*remaining_p < ck) {
 		int j;
@@ -1696,7 +1790,8 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 					continue;
 				}
 	#endif
-				left_keys += ft_wit_child_key_count(wit, child);
+				left_keys += ft_wit_child_key_count(ft, wit, child,
+					level + 1);
 				pivot = child_key;
 				child = ft_node_get_direction(ft, ancestor, pivot,
 						&child_key, FT_LEFT, true);
@@ -1753,8 +1848,8 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 							continue;
 						}
 	#endif
-						ck = ft_wit_child_key_count(wit,
-							child);
+						ck = ft_wit_child_key_count(ft, wit,
+							child, level + 1);
 						if (remaining <= ck) {
 							remaining--;
 							ordinal_key[level] = child_key;
@@ -1829,7 +1924,7 @@ descend_reverse:
 			if (ft_node_compressed(node_flag)) {
 				enum ft_descent_action act;
 
-				act = ft_skip_reverse_compressed(
+				act = ft_skip_reverse_compressed(ft,
 					&node_flag, &level, &remaining,
 					ordinal_key);
 				if (act == FT_DESCENT_BREAK)
@@ -1873,7 +1968,7 @@ descend_reverse:
 					goto next_reverse_level;
 				}
 #endif
-				ck = ft_wit_child_key_count(wit, child);
+				ck = ft_wit_child_key_count(ft, wit, child, level + 1);
 				if (remaining < ck) {
 					ordinal_key[level] = child_key;
 					level++;

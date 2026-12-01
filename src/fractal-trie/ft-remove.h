@@ -435,7 +435,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		 * skipped) for a count-neutral move detach / !rank_stats.
 		 */
 		if (count_delta)
-			ft_flip_txn_record_count_parent(ft, txn,
+			ft_flip_txn_record_count_parent_ctx(ft, txn, ctx,
 				ft_compressed_node_flag(cn), count_delta);
 		/*
 		 * External-promote publish into cn->child.  This is the moment
@@ -925,7 +925,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * count changes.
 			 */
 			if (count_delta)
-				ft_flip_txn_record_count_parent(ft, txn,
+				ft_flip_txn_record_count_parent_ctx(ft, txn, ctx,
 					pub_parent, count_delta);
 			if (ft_remove_commit_rec(ft, &rec, NULL, NULL, txn,
 					record_only) != URCU_TXN_STATUS_OK) {
@@ -2863,7 +2863,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * no count change.
 		 */
 		if (count_delta)
-			ft_flip_txn_record_count_parent(ft, txn, publish_parent,
+			ft_flip_txn_record_count_parent_ctx(ft, txn, ctx, publish_parent,
 				count_delta);
 		/*
 		 * The predicate's word, re-read at the LAST instant before the
@@ -6430,7 +6430,7 @@ int ft_detach_node(struct cds_ft *ft,
 				 * !rank_stats.
 				 */
 				if (count_delta && commit_txn) {
-					ft_flip_txn_record_count_parent(ft, commit_txn,
+					ft_flip_txn_record_count_parent_ctx(ft, commit_txn, &lctx,
 						iter_node_flag, count_delta);
 					count_folded = true;
 				}
@@ -6717,13 +6717,20 @@ int ft_detach_node(struct cds_ft *ft,
 		 * post-removal count here.  This is a build-invisible plain
 		 * store on the not-yet-published fresh copy.
 		 *
-		 * Reader-safety.  The fresh copy is reachable via up-walk
-		 * pre-commit, because recompact re-parents children to it.  But
-		 * a node's own nr_keys is only ever read at a root-DESCENDED
-		 * position.  That lands on the OLD node via the not-yet-flipped
-		 * parent slot.  So the transiently-shifted count is never
-		 * observed.  This is the same invariant as the insert I7
+		 * Reader-safety.  A reader reads a node's own nr_keys only at
+		 * a root-DESCENDED position.  That lands on the OLD node via
+		 * the not-yet-flipped parent slot.  So the shifted count is
+		 * never observed.  This is the same invariant as the insert I7
 		 * relocation fold.
+		 *
+		 * ☞ The children are re-parented to the copy by txn records
+		 * (ft_reparent_record).  Those resolve to the old node until
+		 * the decide.  The copy is published locked: ft_node_recompact
+		 * takes its lock at birth (ft_flip_txn_lock_born).  So the
+		 * count walk of an uncounted-depth group cannot take the copy
+		 * and read its nr_keys before the commit (see the insert
+		 * relocation fold).  This plain store is sound only while
+		 * that born lock is held.
 		 *
 		 * The -1 walk from the STABLE grandparent iter_meta->parent
 		 * rides the republish below.
@@ -6918,7 +6925,7 @@ int ft_detach_node(struct cds_ft *ft,
 			 * commit.  The rebuilt copy itself was baked above.
 			 */
 			if (count_delta) {
-				ft_flip_txn_record_count_parent(ft, commit_txn,
+				ft_flip_txn_record_count_parent_ctx(ft, commit_txn, &lctx,
 					ft_parent_node(iter_meta->parent_word),
 					count_delta);
 				count_folded = true;
@@ -7135,7 +7142,7 @@ int ft_detach_node(struct cds_ft *ft,
 			 * @iter_node_flag).
 			 */
 			if (old_recompacted_node && count_delta) {
-				ft_flip_txn_record_count_parent(ft, commit_txn,
+				ft_flip_txn_record_count_parent_ctx(ft, commit_txn, &lctx,
 					ft_parent_node(iter_meta->parent_word),
 					count_delta);
 				count_folded = true;
@@ -9879,7 +9886,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 					} else
 #endif
 					{
-						ft_flip_txn_record_count_parent(ft, txn,
+						ft_flip_txn_record_count_parent_ctx(ft, txn, &lctx,
 							holder_flag, -1);
 						ret = ft_remove_one_commit(ft,
 							(struct cds_ft_inode_flag **) &holder_meta->external_nodes,
@@ -11137,7 +11144,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 #else
 				(void) fused_declined;
 #endif
-				ft_flip_txn_record_count_parent(ft, txn,
+				ft_flip_txn_record_count_parent_ctx(ft, txn, &lctx,
 					holder_flag, -1);
 				/*
 				 * ☑ AND THE CHAIN'S FREEZE RIDES THIS SAME

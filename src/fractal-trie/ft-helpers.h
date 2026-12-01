@@ -1136,6 +1136,35 @@ void ft_nr_keys_store(const struct cds_ft *ft, struct cds_ft_metadata *m,
 }
 
 /*
+ * UNCOUNTED DEPTH (cds_ft_group_attr_set_rank_uncounted_depth, the static
+ * form of doc/design/ft-rank-stats-uncounted-hot-nodes.md).
+ *
+ * With ft->rank_uncounted_depth = L > 0, a node is UNCOUNTED when its
+ * START byte depth (the key bytes consumed above it) is below L.  Its
+ * nr_keys word is then meaningless.  No writer keeps it, and a reader
+ * sums its children instead.  Every other node keeps an exact count.  It
+ * is written only under the node's own lock, or by a txn which excludes
+ * every writer.
+ *
+ * The predicate is a function of the node's position, not a stored state.
+ * A node's start depth is fixed for its life, because such a group refuses
+ * the bulk ops that move subtrees.  The start depth also grows going down.
+ * So the uncounted nodes are the top of the trie, and a fresh node needs
+ * no state at build.
+ */
+static inline
+bool ft_rank_uncounted_on(const struct cds_ft *ft)
+{
+	return ft->rank_uncounted_depth != 0;
+}
+
+static inline
+bool ft_rank_uncounted_at(const struct cds_ft *ft, unsigned int start_depth)
+{
+	return start_depth < ft->rank_uncounted_depth;
+}
+
+/*
  * Reader-side read of a node's live-child count.  It resolves a mid-commit
  * proxy on the state word.
  *

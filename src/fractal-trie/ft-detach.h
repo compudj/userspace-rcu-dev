@@ -697,6 +697,14 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
 		FT_TP(detach_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
+	/*
+	 * An uncounted-depth group refuses bulk ops: they move subtrees to
+	 * another depth (cds_ft_group_attr_set_rank_uncounted_depth).
+	 */
+	if (ft_rank_uncounted_on(ft)) {
+		FT_TP(detach_exit, (int) CDS_FT_STATUS_NOT_SUPPORTED);
+		return CDS_FT_STATUS_NOT_SUPPORTED;
+	}
 
 	/*
 	 * Root-level detach (key_len == 0) is valid for both

@@ -20501,6 +20501,180 @@ void ft_set_parent_raw(struct cds_ft *ft, struct cds_ft_inode_flag *child,
 }
 
 /*
+ * UNCOUNTED DEPTH (cds_ft_group_attr_set_rank_uncounted_depth,
+ * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  See ft_rank_uncounted_at.
+ *
+ * -DFT_DEBUG_RANK_UNCOUNTED counts, and prints at exit:
+ *   @acq     counted nodes the walk had to take (not held by the op);
+ *   @covered counted nodes the op held in another frame of its context;
+ *   @miss    takes refused: the commit aborts and the op retries;
+ *   @moved   a held child no longer names the taken node: the op retries;
+ *   @rulec   takes made while the thread held a class-1 (list) word.
+ * Off by default: the counters are shared lines on the writers' path.
+ */
+#ifdef FT_DEBUG_RANK_UNCOUNTED
+static unsigned long ft_rank_unc_acq, ft_rank_unc_covered, ft_rank_unc_miss,
+	ft_rank_unc_moved, ft_rank_unc_rulec;
+# define FT_RANK_UNC_COUNT(c)	uatomic_inc(&ft_rank_unc_##c)
+static void ft_rank_unc_report(void) __attribute__((destructor));
+static void ft_rank_unc_report(void)
+{
+	fprintf(stderr, "FT RANK-UNCOUNTED acq=%lu covered=%lu miss=%lu "
+		"moved=%lu rulec=%lu\n", uatomic_read(&ft_rank_unc_acq),
+		uatomic_read(&ft_rank_unc_covered),
+		uatomic_read(&ft_rank_unc_miss),
+		uatomic_read(&ft_rank_unc_moved),
+		uatomic_read(&ft_rank_unc_rulec));
+}
+#else
+# define FT_RANK_UNC_COUNT(c)	do { } while (0)
+#endif
+
+/*
+ * The start byte depth of @nf: the key bytes consumed above it.  Climb the
+ * resolved back-edges and add each parent's span.  A node's start depth is
+ * fixed for its life (the group refuses bulk ops), and each parent read is
+ * a node that was @nf's parent at some point.  So a concurrent restructure
+ * above does not change the sum.  The caller must hold the RCU read-side
+ * lock.
+ */
+static
+unsigned int ft_rank_start_depth(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf)
+{
+	unsigned int d = 0;
+	int guard;
+
+	for (guard = 0; nf && guard < (int) FT_MAX_DEPTH + 2; guard++) {
+		struct cds_ft_inode_flag *p = ft_parent_node(ft_load_resolved(
+			cds_ft_item_to_metadata(ft_node_ptr(nf))->parent_word));
+
+		if (!p)
+			break;
+		d += ft_node_span(ft, p);
+		nf = p;
+	}
+	return d;
+}
+
+/*
+ * Make @t own the counted node @nf before a count edge parks on its
+ * nr_keys.  A count is protected by its node's lock
+ * (doc/design/ft-rank-stats-uncounted-hot-nodes.md, section 3).
+ * @ctx is the op's lock context, or NULL.  @below is the node the climb came
+ * from, which @t holds, or NULL.
+ *
+ * A node the op already holds in another frame of @ctx is FILED in @t
+ * (ft_flip_txn_cover_member), not taken again: a second take would be
+ * refused by the op's own lock, on every retry.  Filing is sound only under
+ * the condition ft_flip_txn_cover_member states: that frame releases after
+ * this commit, and records no write to this node's nr_keys.  A review of
+ * the current callers found it true: the covering frame's release is staged
+ * on this txn's commit, or the node is a tombstone.  Nothing checks it at
+ * run time.  The test suites never reach this path: the
+ * -DFT_DEBUG_RANK_UNCOUNTED counter @covered stays 0.
+ *
+ * Return true when @t owns @nf, or the trie excludes every writer.  Return
+ * false when the op must not commit: the take was refused, or @below moved
+ * away from @nf before the take.  @t->acquire_miss is then set, and
+ * ft_flip_txn_commit discards the attempt.  The op retries.
+ */
+static
+bool ft_rank_own_counted(struct cds_ft *ft, struct ft_flip_txn *t,
+		const struct ft_lock_ctx *ctx, struct cds_ft_inode_flag *nf,
+		struct cds_ft_metadata *below)
+{
+	struct cds_ft_metadata *m = cds_ft_item_to_metadata(ft_node_ptr(nf));
+	enum ft_lock_or_guard_exit ex = FT_LOG_EXIT_NOT_FINE;
+	struct ft_lock_ctx lctx;
+
+	if (t->acquire_miss)
+		return false;
+	if (ft_flip_txn_excludes_all(t, ft) || ft_flip_txn_owns(t, m))
+		return true;
+	/*
+	 * A FINE count walk must carry the op's whole lock context.  Without
+	 * it, a lock the op holds in another frame would refuse the take
+	 * below on every retry.  The callers without a context are the bulk
+	 * ops, which an uncounted-depth group refuses, and the NIL-key remove
+	 * of remove_all, whose walk stops at the uncounted root.
+	 */
+	urcu_assert_debug(ctx);
+	if (ctx) {
+		uintptr_t snap = 0;
+		bool ratified = false;
+
+		if (ft_lock_ctx_holds(ctx, m, &snap, &ratified)) {
+			FT_RANK_UNC_COUNT(covered);
+			ft_flip_txn_cover_member(t, m);
+			return true;
+		}
+	}
+	FT_RANK_UNC_COUNT(acq);
+	if (ft_list_locked_txns)
+		FT_RANK_UNC_COUNT(rulec);
+	ft_lock_ctx_init(&lctx, t, ctx && ctx->op ? ctx->op : t->op);
+	ft_flip_txn_lock_or_guard_parent_ex(__func__, __LINE__, ft, t, &lctx,
+		nf, &ex);
+	if (ex != FT_LOG_EXIT_REGISTERED && ex != FT_LOG_EXIT_SHARED) {
+		FT_RANK_UNC_COUNT(miss);
+		t->acquire_miss = true;
+		return false;
+	}
+	/*
+	 * @below's back-edge changes only under its parent's lock, or with
+	 * that parent retired (a tombstone refuses the take).  A
+	 * split of a compressed parent also holds the child it re-parents
+	 * (ft_insert_dlm_acquire_split's third member).  So once @nf is held,
+	 * this re-read is stable.
+	 */
+	if (below && ft_parent_node(ft_load_resolved(below->parent_word)) != nf) {
+		FT_RANK_UNC_COUNT(moved);
+		t->acquire_miss = true;
+		FT_MISS_NOTE(t, __func__, __LINE__);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Lock the counted chain from @stable_base up to, not including, the first
+ * uncounted node, without recording counts.  The insert calls it before
+ * its class-1 (list) take.  So the count walk at commit only finds nodes
+ * the op holds (Rule C of doc/design/ft-cell-list-locking-scheme-PROPOSAL.md:
+ * no class-0 take after a class-1 take).  Return false when the attempt is
+ * doomed (see ft_rank_own_counted).
+ */
+static
+bool ft_rank_lock_count_chain(struct cds_ft *ft, struct ft_flip_txn *t,
+		const struct ft_lock_ctx *ctx,
+		struct cds_ft_inode_flag *stable_base)
+{
+	struct cds_ft_inode_flag *cur = stable_base;
+	struct cds_ft_metadata *below = NULL;
+	unsigned int depth;
+
+	if (!ft->rank_stats || !ft_rank_uncounted_on(ft) || !cur)
+		return true;
+	depth = ft_rank_start_depth(ft, cur);
+	while (cur && !ft_rank_uncounted_at(ft, depth)) {
+		struct cds_ft_metadata *m =
+			cds_ft_item_to_metadata(ft_node_ptr(cur));
+
+		if (!ft_rank_own_counted(ft, t, ctx, cur, below))
+			return false;
+		below = m;
+		cur = ft_parent_node(ft_load_resolved(m->parent_word));
+		if (cur) {
+			unsigned int sp = ft_node_span(ft, cur);
+
+			depth = depth >= sp ? depth - sp : 0;
+		}
+	}
+	return true;
+}
+
+/*
  * ft_flip_txn_record_count_parent: fold the order-statistics count
  * propagation into a flip-txn.  It used to be walked as a separate
  * post-commit RMW loop (the former ft_propagate_external_count_parent, now
@@ -20529,6 +20703,14 @@ void ft_set_parent_raw(struct cds_ft *ft, struct cds_ft_inode_flag *child,
  * this invariant: nr_keys <= actual reachable keys.  A transient undercount
  * is safe.  A reader may briefly miss a boundary key, but it must never
  * descend expecting a key that is not there.
+ * ☞ It holds for each stored count, NOT for a count an uncounted-depth
+ * group computes by adding its children's counts (ft_rank_count_at).
+ * That sum reads the children at different instants.  For example, a key
+ * is removed from a child already read, then another key is inserted in a
+ * child not yet read.  The sum counts both keys.  It is then above the key
+ * count at every instant.  A rank pass over it can answer NOT_FOUND for an
+ * n below the key count.  The API documents this as an approximation under
+ * concurrent writers (cds_ft_group_attr_set_rank_uncounted_depth).
  *
  * The acquire loads still matter for any path the reader observes across a
  * flip boundary.  The case is the Pattern-3 remove: nr_keys is read before
@@ -20636,8 +20818,27 @@ struct cds_ft_metadata *ft_count_walk_survivor_meta(struct cds_ft *ft,
 	return ft_flag_to_metadata(ft, nf);
 }
 
+/*
+ * Climb one step of the count walk.  With an uncounted depth, read the
+ * back-edge resolved (it may hold a peer's parked proxy), and lower @depth
+ * by the parent's span.  Otherwise read it raw, as before.
+ */
+#define FT_RANK_CLIMB()							\
+	do {								\
+		below = m;						\
+		cur = ft_parent_node(unc ?				\
+			ft_load_resolved(m->parent_word) :		\
+			m->parent_word);				\
+		if (unc && cur) {					\
+			unsigned int sp__ = ft_node_span(ft, cur);	\
+									\
+			depth = depth >= sp__ ? depth - sp__ : 0;	\
+		}							\
+	} while (0)
+
 static
-void ft_flip_txn_record_count_parent(struct cds_ft *ft, struct ft_flip_txn *t,
+void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
+		struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
 		struct cds_ft_inode_flag *stable_base, long delta)
 {
 	struct cds_ft_inode_flag *cur = stable_base;
@@ -20648,14 +20849,32 @@ void ft_flip_txn_record_count_parent(struct cds_ft *ft, struct ft_flip_txn *t,
 	 */
 	struct cds_ft_metadata *charged[FT_MAX_DEPTH];
 	unsigned int nr_charged = 0, ci;
+	/*
+	 * Uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth): @unc
+	 * stops the climb below the first uncounted node, and locks each
+	 * counted one first.  @depth is
+	 * @cur's start byte depth; @below the node the climb came from.
+	 */
+	bool unc = ft_rank_uncounted_on(ft);
+	unsigned int depth = 0;
+	struct cds_ft_metadata *below = NULL;
 
 	if (!ft->rank_stats)
 		return;
+	if (unc && cur)
+		depth = ft_rank_start_depth(ft, cur);
 	while (cur) {
 		struct cds_ft_metadata *m =
 			cds_ft_item_to_metadata(ft_node_ptr(cur));
 		unsigned long base;
 		unsigned long old_raw, new_raw;
+
+		if (unc) {
+			if (ft_rank_uncounted_at(ft, depth))
+				break;
+			if (!ft_rank_own_counted(ft, t, ctx, cur, below))
+				return;		/* the commit aborts */
+		}
 
 		/*
 		 * Per level: the previous level's record can have given the
@@ -20814,7 +21033,7 @@ void ft_flip_txn_record_count_parent(struct cds_ft *ft, struct ft_flip_txn *t,
 						if (nr_charged < FT_MAX_DEPTH)
 							charged[nr_charged++] = sm;
 					}
-					cur = ft_parent_node(m->parent_word);
+					FT_RANK_CLIMB();
 					continue;
 				}
 			}
@@ -20863,7 +21082,7 @@ void ft_flip_txn_record_count_parent(struct cds_ft *ft, struct ft_flip_txn *t,
 					if (nr_charged < FT_MAX_DEPTH)
 						charged[nr_charged++] = sm;
 				}
-				cur = ft_parent_node(m->parent_word);
+				FT_RANK_CLIMB();
 				continue;
 			}
 		}
@@ -20938,11 +21157,31 @@ void ft_flip_txn_record_count_parent(struct cds_ft *ft, struct ft_flip_txn *t,
 		 * A DECLARED FOLD: another walk of this txn may already carry a
 		 * delta on this ancestor, and this one chains onto it.
 		 */
-		ft_flip_txn_record_tag_excluded(t, (void **) &m->nr_keys,
-			(void *) old_raw, (void *) new_raw,
-			FT_NR_KEYS_PROXY_TAG);
-		cur = ft_parent_node(m->parent_word);
+		if (unc && !ft_flip_txn_excludes_all(t, ft))
+			/* Uncounted depth: @t owns @m (ft_rank_own_counted). */
+			ft_flip_txn_record_tag(t, m, (void **) &m->nr_keys,
+				(void *) old_raw, (void *) new_raw,
+				FT_NR_KEYS_PROXY_TAG);
+		else
+			ft_flip_txn_record_tag_excluded(t,
+				(void **) &m->nr_keys,
+				(void *) old_raw, (void *) new_raw,
+				FT_NR_KEYS_PROXY_TAG);
+		FT_RANK_CLIMB();
 	}
+}
+
+/*
+ * The count walk without a lock context.  Its callers are the bulk ops,
+ * which an uncounted-depth group refuses, and the NIL-key remove of
+ * remove_all.  That remove starts the walk at the root, which is always
+ * uncounted, so the walk takes no lock.
+ */
+static inline
+void ft_flip_txn_record_count_parent(struct cds_ft *ft, struct ft_flip_txn *t,
+		struct cds_ft_inode_flag *stable_base, long delta)
+{
+	ft_flip_txn_record_count_parent_ctx(ft, t, NULL, stable_base, delta);
 }
 
 /*

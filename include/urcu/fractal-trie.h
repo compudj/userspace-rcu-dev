@@ -2091,6 +2091,9 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock per trie, so any mix of update operations may be called
  *   concurrently.
+ *
+ * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
+ * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
  */
 enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 		const uint8_t *key, size_t key_len,
@@ -2185,6 +2188,9 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock per trie, so any mix of update operations may be called
  *   concurrently.
+ *
+ * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
+ * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
  */
 enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		const uint8_t *key, size_t key_len,
@@ -2247,6 +2253,9 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock per trie, so any mix of update operations may be called
  *   concurrently.
+ *
+ * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
+ * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
  */
 enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len,
@@ -2327,6 +2336,9 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock per trie, so any mix of update operations may be called
  *   concurrently.
+ *
+ * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
+ * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
  */
 enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
 		const uint8_t *key, size_t key_len,
@@ -2420,6 +2432,9 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock per trie, so any mix of update operations may be called
  *   concurrently.
+ *
+ * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
+ * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
  */
 enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2485,6 +2500,9 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
  * trie-wide writer lock, and readers take the slower coherent lookup path.
  * Under CDS_FT_WRITER_EXTERNAL_SYNC the caller's writer exclusion must be
  * held.
+ *
+ * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
+ * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
  */
 enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2517,6 +2535,9 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
  * either entry can also return that for an uncovered SHAPE.
  *
  * Update concurrency: the same as cds_ft_rekey_graft.
+ *
+ * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
+ * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
  */
 enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2953,6 +2974,17 @@ bool cds_ft_group_ordered_list(const struct cds_ft_group *group);
 bool cds_ft_group_rank_stats(const struct cds_ft_group *group);
 
 /*
+ * cds_ft_group_rank_uncounted_depth - Get the uncounted depth of a group.
+ * @group: The Fractal Trie group.
+ *
+ * Return the depth set with cds_ft_group_attr_set_rank_uncounted_depth.
+ * Return 0 when the feature is off, which includes a group without order
+ * statistics.  Immutable for the life of the group.
+ */
+unsigned int cds_ft_group_rank_uncounted_depth(
+		const struct cds_ft_group *group);
+
+/*
  * Attributes
  */
 
@@ -3252,13 +3284,16 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  *   - the select / skip queries are O(depth).
  * This costs a root-ward count propagation on every insert / remove.
  *
- * Every count-changing mutation updates the single root count.  So no two
- * such writers are ever disjoint, and order statistics imply a COARSE
- * writer sync.  A CDS_FT_WRITER_LOCK_FINE group that enables rank stats
- * is silently coerced to CDS_FT_WRITER_LOCK_COARSE, for two reasons:
+ * Every count-changing mutation updates the root count.  So no two such
+ * writers are ever disjoint, and order statistics imply a COARSE writer
+ * sync.  A CDS_FT_WRITER_LOCK_FINE group that enables rank stats is
+ * silently coerced to CDS_FT_WRITER_LOCK_COARSE, for two reasons:
  *   - FINE parallelizes disjoint writers, of which there are none here;
  *   - FINE would run the root-ward count walk without the FT-wide-lock
  *     exclusion it requires.
+ * A group with an uncounted depth keeps no root count, and is not coerced
+ * (cds_ft_group_attr_set_rank_uncounted_depth).  Its count queries are
+ * slower, and it refuses the bulk ops.
  *
  * When DISABLED (the default), the library maintains no count.  Those
  * queries stay correct but fall back to enumeration / iteration:
@@ -3278,6 +3313,66 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  */
 enum cds_ft_status cds_ft_group_attr_set_rank_stats(
 		struct cds_ft_group_attr *attr, bool rank_stats);
+
+/*
+ * cds_ft_group_attr_set_rank_uncounted_depth - Keep order statistics with
+ *   fine-grained writers, by not counting the top @depth key bytes.
+ * @attr: Fractal Trie group attributes.
+ * @depth: The uncounted depth L, in key bytes.  0 (the default) turns the
+ *   feature off.
+ *
+ * Only matters when order statistics are on
+ * (cds_ft_group_attr_set_rank_stats).  It is ignored otherwise.
+ *
+ * The start depth of a node is the number of key bytes consumed above it.
+ * With @depth = L > 0, a node whose start depth is below L keeps no count.
+ * The root is always such a node.  Every other node keeps an exact count.
+ * A writer updates the count of each counted node between its change and
+ * depth L.  It takes the lock of each of these nodes, and updates their
+ * counts atomically with the structure.  Writers then no longer meet on
+ * the root count.  So a CDS_FT_WRITER_LOCK_FINE group is not coerced to
+ * CDS_FT_WRITER_LOCK_COARSE.
+ *
+ * Choosing L.  Writers still meet on the counted nodes just below depth L.
+ * A larger L spreads them over more nodes, and shortens the chain of locks
+ * each writer takes.  It also makes the count queries slower.  With
+ * uniformly spread keys that share a prefix of P bytes, choose L = P + 1.
+ * The node which branches on the first byte after the prefix is then
+ * uncounted.
+ *
+ * Read-side cost.  These queries compute the count of an uncounted node
+ * by adding the counts of its children:
+ *   - cds_ft_count_keys and cds_ft_count_keys_prefix;
+ *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
+ *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
+ * So cds_ft_count_keys reads one count per counted node whose parent is
+ * uncounted, instead of the root count.  In one benchmark (65536 4-byte
+ * keys, L = 3), cds_ft_count_keys was about 350 times slower than with
+ * L = 0, and cds_ft_lookup_nth about 2.5 times slower.  Point lookups and
+ * cds_ft_next / cds_ft_prev are unaffected.
+ *
+ * Under concurrent writers, the sum of the children's counts is not
+ * atomic.  For example, a key is removed from a child already read.  Then
+ * another key is inserted in a child not yet read.  The sum counts both
+ * keys, so it is above the key count at every instant.  The results of
+ * these queries are then approximate.  They are exact when no writer runs.
+ *
+ * Bulk ops move subtrees to another depth, so such a group refuses them.
+ * These return CDS_FT_STATUS_NOT_SUPPORTED and change nothing:
+ *   - cds_ft_graft and cds_ft_graft_swap;
+ *   - cds_ft_detach;
+ *   - cds_ft_merge and cds_ft_merge_at;
+ *   - cds_ft_rekey_graft and cds_ft_rekey_merge.
+ *
+ * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a
+ * NULL @attr or a @depth above 256 (the longest key).  With order
+ * statistics on, cds_ft_group_create also returns
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR when @depth is not below the
+ * group's key length: every node would then be uncounted.  For
+ * variable-length keys, the bound is the maximum key length.
+ */
+enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
+		struct cds_ft_group_attr *attr, unsigned int depth);
 
 /*
  * cds_ft_group_attr_set_numa_policy - Select the trie group's NUMA
@@ -3445,13 +3540,15 @@ enum cds_ft_writer_sync {
 };
 
 /*
- * cds_ft_group_attr_set_writer_sync - Select the group's structural-writer
- *   concurrency strategy (enum cds_ft_writer_sync); the default is
+ * cds_ft_group_attr_set_writer_sync - Select the group's writer
+ *   synchronization strategy (enum cds_ft_writer_sync).  The default is
  *   CDS_FT_WRITER_LOCK_FINE.  Returns CDS_FT_STATUS_OK, or
  *   CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for an unknown @sync.
  *
  * CDS_FT_WRITER_LOCK_FINE combined with order statistics
- * (cds_ft_group_attr_set_rank_stats) is coerced to CDS_FT_WRITER_LOCK_COARSE.
+ * (cds_ft_group_attr_set_rank_stats) is coerced to CDS_FT_WRITER_LOCK_COARSE,
+ * unless the group sets an uncounted depth
+ * (cds_ft_group_attr_set_rank_uncounted_depth).
  * There are two reasons:
  *   - rank stats serialize every count-changing writer on the root count, so
  *     fine-grained locking buys no parallelism there;
@@ -3465,6 +3562,20 @@ enum cds_ft_writer_sync {
 enum cds_ft_status cds_ft_group_attr_set_writer_sync(
 		struct cds_ft_group_attr *attr,
 		enum cds_ft_writer_sync sync);
+
+/*
+ * cds_ft_group_writer_sync - Get the writer synchronization strategy
+ *   a group runs with.
+ * @group: The Fractal Trie group.
+ *
+ * Return the writer synchronization strategy the group runs with.  It can
+ * differ from the one requested with cds_ft_group_attr_set_writer_sync.
+ * A CDS_FT_WRITER_LOCK_FINE request runs as CDS_FT_WRITER_LOCK_COARSE when
+ * order statistics are on and no uncounted depth is set.  Immutable for
+ * the life of the group.
+ */
+enum cds_ft_writer_sync cds_ft_group_writer_sync(
+		const struct cds_ft_group *group);
 
 /*
  * cds_ft_attr_create - Create a per-instance Fractal Trie attribute

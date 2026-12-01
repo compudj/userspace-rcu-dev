@@ -405,6 +405,15 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
 	return CDS_FT_STATUS_OK;
 }
 
+enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
+		struct cds_ft_group_attr *attr, unsigned int depth)
+{
+	if (!attr || depth > FT_MAX_KEY_LEN)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	attr->rank_uncounted_depth = depth;
+	return CDS_FT_STATUS_OK;
+}
+
 enum cds_ft_status cds_ft_group_attr_set_numa_policy(
 		struct cds_ft_group_attr *attr,
 		enum cds_ft_numa_policy policy)
@@ -616,6 +625,16 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		*result_ft_group = NULL;
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
+	/*
+	 * At an uncounted depth of the key length or more, every node is
+	 * uncounted, and every count query walks the whole trie.  The depth
+	 * is ignored without rank stats.
+	 */
+	if (attr && attr->rank_stats_set && attr->rank_uncounted_depth >=
+			(key_len != CDS_FT_LEN_VARIABLE ? key_len : max_key_len)) {
+		*result_ft_group = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
 	ft_group = calloc(1, sizeof(*ft_group));
 	if (!ft_group) {
 		*result_ft_group = NULL;
@@ -686,7 +705,17 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		 * requires.  Coercing EXTERNAL_SYNC would silently hand back a
 		 * lock the caller explicitly asked the library not to take.
 		 */
+		/*
+		 * Uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth):
+		 * with L > 0 the count climb stops below depth L and locks each
+		 * counted ancestor, so FINE is kept.  It means nothing without
+		 * rank stats.  0: the coercion below.
+		 */
+		if (ft_group->rank_stats_set)
+			ft_group->rank_uncounted_depth =
+				attr->rank_uncounted_depth;
 		if (ft_group->rank_stats_set
+				&& !ft_group->rank_uncounted_depth
 				&& ft_group->writer_sync
 					== CDS_FT_WRITER_LOCK_FINE)
 			ft_group->writer_sync = CDS_FT_WRITER_LOCK_COARSE;
@@ -987,6 +1016,7 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	ft->ordered_list = ft_group->ordered_list_set;
 	/* Cache the group's order-statistics mode (per-node nr_keys upkeep). */
 	ft->rank_stats = ft_group->rank_stats_set;
+	ft->rank_uncounted_depth = ft_group->rank_uncounted_depth;
 	/*
 	 * A fresh trie's ordinal-cell list is empty.  Init the circular
 	 * sentinel so it points at itself.  The zeroed struct would leave it

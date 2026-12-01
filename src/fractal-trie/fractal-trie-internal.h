@@ -2578,6 +2578,17 @@ struct cds_ft_group {
 	 */
 	bool rank_stats_set;
 	/*
+	 * @rank_uncounted_depth = L > 0 keeps rank stats with FINE writers
+	 * (cds_ft_group_attr_set_rank_uncounted_depth; the static form of
+	 * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  A node whose
+	 * start byte depth is below L is UNCOUNTED: its nr_keys is ignored,
+	 * and readers sum its children.  A writer locks each counted ancestor
+	 * of its change and stops below the first uncounted one.  0 (the
+	 * default): a FINE rank-stats group is coerced to COARSE.  Always 0
+	 * when rank stats are off.
+	 */
+	unsigned int rank_uncounted_depth;
+	/*
 	 * @numa_policy: NUMA placement policy for the group's internal
 	 *   allocator superblocks.  See
 	 *   cds_ft_group_attr_set_numa_policy.  Default: INTERLEAVE at
@@ -2772,6 +2783,8 @@ struct cds_ft {
 	 * enumeration / iteration fallback.
 	 */
 	bool rank_stats;
+	/* Mirror of group->rank_uncounted_depth (0 = off). */
+	unsigned int rank_uncounted_depth;
 
 	/*
 	 * Effective per-trie speculative-leaf-key state.  It is true when
@@ -6623,6 +6636,8 @@ struct cds_ft_group_attr {
 	 * (select / skip).  See cds_ft_group_attr_set_rank_stats.
 	 */
 	bool rank_stats_set;
+	/* See cds_ft_group_attr_set_rank_uncounted_depth.  0 = off. */
+	unsigned int rank_uncounted_depth;
 	/*
 	 * Distinguishes "the caller never chose a strategy" from "the caller
 	 * explicitly chose a strategy", which calloc-zero alone cannot: unset

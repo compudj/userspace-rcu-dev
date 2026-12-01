@@ -457,6 +457,31 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 		struct ft_insert_commit *ic)
 {
 	enum urcu_txn_status st;
+	/*
+	 * The count walk's lock context.  @ic->ctx is NULL on the shapes that
+	 * built no lock context.  Those shapes register every lock they hold
+	 * in @ic->txn: the split's set, the publish parent, and the
+	 * relocation's {C, P, GP}.  So a context naming only that txn sees
+	 * all of them.
+	 */
+	struct ft_lock_ctx cctx;
+	const struct ft_lock_ctx *count_ctx = ic->ctx;
+
+	if (!count_ctx && ft_rank_uncounted_on(ft)) {
+		ft_lock_ctx_init(&cctx, ic->txn, ic->op);
+		count_ctx = &cctx;
+	}
+
+	/*
+	 * Uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth): take
+	 * the counted chain of the +1 walk now, before the class-1 take of
+	 * the splice below (Rule C).
+	 * The walk at the end then finds every counted node held.  A refused
+	 * take leaves @acquire_miss set, and the commit discards the attempt.
+	 */
+	if (ic->count_folded && ft_rank_uncounted_on(ft))
+		(void) ft_rank_lock_count_chain(ft, ic->txn, count_ctx,
+			ic->count_from);
 
 	if (cell) {
 		struct ft_ord_cell *pred, *pred2, *succ0;
@@ -683,7 +708,8 @@ spliced:;
 	 * did not opt in.  The arm reserved the per-ancestor edges.
 	 */
 	if (ic->count_folded)
-		ft_flip_txn_record_count_parent(ft, ic->txn, ic->count_from, 1);
+		ft_flip_txn_record_count_parent_ctx(ft, ic->txn, count_ctx,
+			ic->count_from, 1);
 	/*
 	 * THE commit.  It installs every recorded edge:
 	 *   - the forward structural publish (the forward slot plus any
@@ -1170,6 +1196,14 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	 * @child_locked_holder).  CN's child is never compressed (no two
 	 * adjacent compressed nodes), so only an internal child qualifies.
 	 * It is planned from a racy read and re-read under CN's lock below.
+	 *
+	 * ☞ AN UNCOUNTED-DEPTH GROUP DEPENDS ON THIS MEMBER
+	 * (cds_ft_group_attr_set_rank_uncounted_depth).  When CN is uncounted
+	 * and its child counted, the split builds a counted suffix from the
+	 * child's count (old_child_nr_keys).  A writer below the child climbs
+	 * to the child and stops below CN, so CN's lock does not exclude it:
+	 * only this lock on the child does.  FT_RED_SPLIT_NO_CHILD_LOCK is a
+	 * red control, never a configuration.
 	 */
 	child_plan = ft_load_resolved(cn->child);
 	set[2] = (struct ft_dlm_member){ .nf = NULL };
@@ -3167,6 +3201,19 @@ int ft_attach_node(struct cds_ft *ft,
 			 *    not the node's own.
 			 * Do not add a reader that reads an up-walked
 			 * ancestor's own nr_keys without revisiting this fold.
+			 *
+			 * ☞ ONE SUCH READER EXISTS: the count walk of an
+			 * uncounted-depth group climbs to an ancestor and
+			 * reads its own nr_keys under its lock
+			 * (ft_flip_txn_record_count_parent_ctx).  It cannot
+			 * meet this copy before the commit, for two reasons:
+			 *  - the children are re-parented to the copy by txn
+			 *    records (ft_reparent_record), which resolve to the
+			 *    old node until the decide;
+			 *  - the copy is published LOCKED
+			 *    (ft_flip_txn_lock_born_spine), so no peer can take
+			 *    it, and so count into it, before then.
+			 * A change to either mechanism re-opens this.
 			 */
 			{
 				struct cds_ft_metadata *reloc_meta =

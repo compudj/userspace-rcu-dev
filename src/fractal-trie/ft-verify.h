@@ -810,7 +810,8 @@ int ft_verify_node_compressed(const struct cds_ft *ft, FILE *out,
 	 * A caller that does check then sees a consistent value.  No caller
 	 * ever will: the gate is group-wide.
 	 */
-	if (ft->rank_stats) {
+	/* Uncounted depth: an uncounted node's nr_keys carries no meaning. */
+	if (ft->rank_stats && !ft_rank_uncounted_at(ft, depth)) {
 		stored_nr_keys = ft_nr_keys_get(cn_meta);
 		if (stored_nr_keys != child_nr_keys + local_keys) {
 			if (out)
@@ -1237,7 +1238,7 @@ int ft_verify_node_recursive(const struct cds_ft *ft, FILE *out,
 		}
 #endif
 		/* Verify nr_keys -- only when the trie maintains order statistics. */
-		if (ft->rank_stats) {
+		if (ft->rank_stats && !ft_rank_uncounted_at(ft, depth)) {
 			unsigned long stored_nr_keys = ft_nr_keys_get(metadata);
 
 			if (stored_nr_keys != total_child_keys + local_keys) {

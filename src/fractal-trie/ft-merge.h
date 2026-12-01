@@ -4050,6 +4050,13 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 		struct cds_ft *src_ft,
 		const uint8_t *src_key, size_t src_key_len)
 {
+	/*
+	 * An uncounted-depth group refuses bulk ops: they move subtrees to
+	 * another depth (cds_ft_group_attr_set_rank_uncounted_depth).
+	 */
+	if ((dst_ft && ft_rank_uncounted_on(dst_ft)) ||
+			(src_ft && ft_rank_uncounted_on(src_ft)))
+		return CDS_FT_STATUS_NOT_SUPPORTED;
 #ifdef FEATURE_FT_MERGE
 	{
 		enum cds_ft_status st__;

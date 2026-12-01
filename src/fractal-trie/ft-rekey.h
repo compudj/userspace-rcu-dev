@@ -9857,6 +9857,12 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 		const uint8_t *src_key, size_t src_key_len)
 {
 	FT_BW_OP(FT_BW_REKEY_GRAFT);
+	/*
+	 * An uncounted-depth group refuses bulk ops: they move subtrees to
+	 * another depth (cds_ft_group_attr_set_rank_uncounted_depth).
+	 */
+	if (ft && ft_rank_uncounted_on(ft))
+		return CDS_FT_STATUS_NOT_SUPPORTED;
 	return ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
 			FT_REKEY_GRAFT);
 }
@@ -9873,6 +9879,12 @@ enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 {
 #ifdef FEATURE_FT_MERGE
 	FT_BW_OP(FT_BW_REKEY_MERGE);
+	/*
+	 * An uncounted-depth group refuses bulk ops: they move subtrees to
+	 * another depth (cds_ft_group_attr_set_rank_uncounted_depth).
+	 */
+	if (ft && ft_rank_uncounted_on(ft))
+		return CDS_FT_STATUS_NOT_SUPPORTED;
 	return ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
 			FT_REKEY_MERGE);
 #else
