@@ -1862,6 +1862,22 @@ int ft_node_recompact(enum ft_recompact mode,
 		 * node's depth.
 		 */
 
+		struct cds_ft_inode_flag *c_nf =
+			rcu_dereference(*old_node_flag_ptr);
+
+		/*
+		 * For a relocation, @old_node_flag_ptr is the live slot.  A
+		 * point writer may have emptied it since the descent read it.
+		 * The acquire skips a NULL member, so C would not be locked.
+		 * Each bail below would then release a lock it never took.
+		 * A slot which holds another node would fail the check under
+		 * the locks anyway.  So give up in both cases before taking
+		 * anything: the descent re-plans.
+		 */
+		if (mode == FT_RECOMPACT_RELOCATE &&
+				(!c_nf || ft_node_ptr(c_nf) != old_node))
+			return -EAGAIN;
+
 		/*
 		 * ACQUIRE {C, (P), (GP)} + read-set guards in one MCAS.
 		 *
@@ -1877,7 +1893,7 @@ int ft_node_recompact(enum ft_recompact mode,
 		 *    skipped.
 		 */
 		set[0] = (struct ft_dlm_member){
-			.nf = *old_node_flag_ptr, .node = metadata,
+			.nf = c_nf, .node = metadata,
 			.guard_child = (p_meta && (p_held || !inh_hint ||
 				inh_hint->parent_guard)) ? metadata : NULL,
 			.guard_pf = pf_p };
