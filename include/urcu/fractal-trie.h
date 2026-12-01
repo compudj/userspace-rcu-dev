@@ -3565,11 +3565,10 @@ enum cds_ft_status cds_ft_group_attr_set_writer_sync(
  *   a group runs with.
  * @group: The Fractal Trie group.
  *
- * Return the writer synchronization strategy the group runs with.  It can
- * differ from the one requested with cds_ft_group_attr_set_writer_sync.
- * A CDS_FT_WRITER_LOCK_FINE request runs as CDS_FT_WRITER_LOCK_COARSE when
- * order statistics are on and no uncounted depth is set.  Immutable for
- * the life of the group.
+ * Return the writer synchronization strategy the group runs with: the one
+ * requested with cds_ft_group_attr_set_writer_sync, or
+ * CDS_FT_WRITER_LOCK_FINE when none was.  Immutable for the life of the
+ * group.
  */
 enum cds_ft_writer_sync cds_ft_group_writer_sync(
 		const struct cds_ft_group *group);

@@ -1894,13 +1894,12 @@ struct cds_ft_metadata {
 	 * Stored with uatomic_store release, loaded with acquire.
 	 */
 	/*
-	 * ☞ Register: the count is propagated up the ancestor chain to the root,
-	 * through nodes a FINE op never acquires.  That is why a rank-stats
-	 * group is COERCED to CDS_FT_WRITER_LOCK_COARSE (ft-lifecycle.h).  So
-	 * every writer of this word holds the FT-wide writer lock.  The word
-	 * may be SW under that condition and that condition only.  It parks SW
-	 * (ft_flip_txn_record_tag_excluded).  Under the MCAS engine it was MW,
-	 * as debt, not design.  It is stored as (count << 1).  Bit 0 is
+	 * ☞ Register: the count is propagated up the ancestor chain to the root.
+	 * Every writer of this word holds the node's lock (a FINE count walk,
+	 * ft_rank_own_counted, parks SW with ft_flip_txn_record_tag), or the
+	 * FT-wide writer lock (ft_flip_txn_record_tag_excluded).  See row (9)
+	 * of the slot register.  Under the MCAS engine it was MW, as debt, not
+	 * design.  It is stored as (count << 1).  Bit 0 is
 	 * FT_NR_KEYS_PROXY_TAG.
 	 * ☠ One txn may walk one ancestor TWICE (-1 then +1).  The expected old
 	 * must come from the txn's own record first.  Otherwise the second
