@@ -45243,14 +45243,26 @@ static int test_rank_recount_counts(void)
 		ret = -1;
 	if (ret)
 		return ret;
-	/* A miss: the pass cannot end the recount. */
+	/*
+	 * A miss: the pass cannot end the recount.  The miss hits pass 3,
+	 * where only the root is left.  That pass promotes, defers and
+	 * refuses nothing, so only the miss keeps it from ending the
+	 * recount.
+	 */
 	ft = rln_fill(0, true, 3, &group);
 	st = rrc_begin(ft, true);
+	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
+		rcn_expect(st, "miss pass 1", 1, 2, 0, 0, 0);
+	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
+		rcn_expect(st, "miss pass 2", 1, 1, 0, 0, 0);
 	_cds_ft_debug_rank_recount_miss(1);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
-		rcn_expect(st, "missed", 0, 2, 0, 0, 1);
+		rcn_expect(st, "missed", 0, 0, 0, 0, 1);
 	_cds_ft_debug_rank_recount_miss(0);
-	ret |= rrw_run(st, 1000, 1000) < 0;
+	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
+		rcn_expect(st, "after missed", 1, 0, 0, 0, 0);
+	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_DONE ||
+		_cds_ft_debug_rank_recount_passes(st) != 5;
 	cds_ft_rank_recount_end(st);
 	if (!ret && rdyn_uncounted(ft))
 		ret = -1;

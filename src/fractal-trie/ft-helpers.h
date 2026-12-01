@@ -1154,7 +1154,7 @@ unsigned long ft_nr_keys_load(const struct cds_ft_metadata *m)
 #define FT_RANK_W_UNCOUNTED	(1UL << (CAA_BITS_PER_LONG - 1))
 #define FT_RANK_W_PINNED	(1UL << 9)
 #define FT_RANK_HEAT_MAX	255UL
-#define FT_RANK_EPOCH_MASK	255UL
+#define FT_RANK_EPOCH_MASK	65535UL
 
 /* True when @ft stores the counted / uncounted state in nr_keys. */
 static inline
@@ -3927,8 +3927,9 @@ bool ft_rank_flag_uncounted(const struct cds_ft *ft,
  * THE EPOCH (design section 5.4).  The heat of an uncounted node halves
  * each epoch.  An epoch is 2^FT_RANK_EPOCH_SHIFT ns of
  * CLOCK_MONOTONIC_COARSE: about 16.8 ms.  No measurement has tuned it.
- * The epoch tag is 8 bits and wraps.  _cds_ft_debug_rank_epoch_advance
- * moves the clock forward, for the tests.
+ * The epoch tag is 16 bits and wraps after 2^16 epochs: about 18 min.
+ * _cds_ft_debug_rank_epoch_advance moves the clock forward, for the
+ * tests.
  */
 #ifndef FT_RANK_EPOCH_SHIFT
 # define FT_RANK_EPOCH_SHIFT	24
@@ -3959,7 +3960,7 @@ static inline
 void ft_rank_heat_store(struct cds_ft_metadata *m, unsigned long heat,
 		unsigned long epoch)
 {
-	uatomic_store(&m->heat_epoch, (uint8_t) epoch, CMM_RELAXED);
+	uatomic_store(&m->heat_epoch, (uint16_t) epoch, CMM_RELAXED);
 	uatomic_store(&m->heat, (uint8_t) heat, CMM_RELAXED);
 }
 

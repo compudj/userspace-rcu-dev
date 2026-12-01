@@ -1214,7 +1214,9 @@ unsigned long _cds_ft_debug_rank_demoted_carries(struct cds_ft *ft)
  * (doc/design/ft-rank-stats-uncounted-hot-nodes.md, section 5.3).
  *
  * _cds_ft_debug_rank_epoch_advance: move the heat clock forward by @n
- * epochs, for every trie.  @n >= 8 cools every node down to a zero heat.
+ * epochs, for every trie.  The epoch wraps at 2^16, so an @n from 8 to
+ * 65000 cools down to a zero heat every node written in the last 500
+ * epochs (about 8 s).
  *
  * _cds_ft_debug_rank_promote_off: while @off, no writer promotes a node.
  */

@@ -2018,18 +2018,19 @@ struct cds_ft_metadata {
 	uint8_t incoming_byte;
 #endif
 	/*
-	 * @heat and @heat_epoch: the heat of an uncounted node of a dynamic
-	 * rank-stats trie, and the 8-bit epoch at which it was last written
-	 * (design section 5.4, ft_rank_heat_at).  A signal, not a state:
-	 * relaxed loads and stores from any thread, without a lock, and a
-	 * lost update is fine.  So they are not in @nr_keys, whose updates
-	 * must not clobber the state, the count or a parked proxy.  Two
-	 * bytes of their own, not bitfields: each is a separate memory
-	 * location.  In the far layout they fill the tail padding, so the
-	 * struct keeps its size.  0 on a fresh node (zeroed allocation).
+	 * @heat_epoch and @heat: the 16-bit epoch at which the heat of an
+	 * uncounted node of a dynamic rank-stats trie was last written, and
+	 * that heat (design section 5.4, ft_rank_heat_at).  The heat is a
+	 * signal, not a state.  Any thread loads and stores it relaxed,
+	 * without a lock, and a lost update is fine.  So these fields are
+	 * not in @nr_keys: its updates must not clobber the state, the
+	 * count or a parked proxy.  They are plain fields, not bitfields,
+	 * so each is a separate memory location.  On a 64-bit build they
+	 * fill tail padding, and the struct keeps its 48 bytes.  Both are 0
+	 * on a fresh node (zeroed allocation).
 	 */
+	uint16_t heat_epoch;
 	uint8_t heat;
-	uint8_t heat_epoch;
 #ifdef FEATURE_FT_HOLD_TRACE
 	/*
 	 * E.2 exclusion-oracle stamp: which thread currently claims this
