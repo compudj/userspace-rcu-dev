@@ -1,20 +1,22 @@
-C FT-rankpro-lockfin-demote
+C FT-rankpro-locks-demote
 
 (*
  * Result: Never
  *
- * A writer demotes N's child C while a finisher promotes N without a
- * grace period.  The demoter takes C's lock, reads N's state, and stores
- * C uncounted only if N is uncounted.  The finisher takes N's lock, then
- * C's lock, and stores N's count only if C is counted; otherwise it gives
- * up.  The bad outcome: N ends counted above an uncounted child, which
- * breaks the top rule.
+ * A writer demotes N's child C (makes it uncounted) while N is promoted.
+ * The uncounted nodes must stay at the top of the trie, so a counted node
+ * may not have an uncounted child.  The demoter takes C's lock and reads
+ * N's state.  It demotes C only if N is uncounted.  The promoter takes
+ * N's lock, then C's lock.  It stores N's count only if C is counted.
+ * Otherwise it gives up.  The bad outcome: N ends counted above an
+ * uncounted C.
  *
- * Values: n and cs are the words of N and C.  0 UNCOUNTED, 10 + k
- * counted with k keys.  C starts counted with 0 keys.
+ * Values: n and cs are the words of N and C: 0 is UNCOUNTED, and 10 + k
+ * is counted with k keys.  C starts counted with 0 keys.  clk and nlk are
+ * the locks of C and N.
  *
- * Stand-ins as in FT-rankpro-lockfin.  The demotion is a record in the
- * demoter's commit: a release store, before it releases C.
+ * Stand-ins as in FT-rankpro-locks.  The demotion is a release store in
+ * the demoter's commit, before it releases C.
  *)
 
 {
@@ -38,7 +40,7 @@ P0(int *n, int *cs, int *clk)		/* demoter of C */
 	}
 }
 
-P1(int *n, int *cs, int *clk, int *nlk)	/* finisher */
+P1(int *n, int *cs, int *clk, int *nlk)	/* promoter */
 {
 	int r2;
 	int r3;

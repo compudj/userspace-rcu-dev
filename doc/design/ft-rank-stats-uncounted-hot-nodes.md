@@ -16,7 +16,7 @@ These parts are a design only:
 - The cap on the number of uncounted nodes (section 4.2).
 - An optional split counter at the root (section 9).
 
-The herd7 tests `doc/litmus/FT-rankpro-lockfin*.litmus` check the
+The herd7 tests `doc/litmus/FT-rankpro-locks*.litmus` check the
 orderings of the promotion.
 
 This note builds on `ft-rank-stats-count-domains.md`.  It replaces an
@@ -252,7 +252,7 @@ when the promotion gets C, and C's count includes its change.  One that
 takes C after the promotion released it finds N counted, and climbs to
 N.  A writer that changes N itself holds N.  A demotion of C holds C,
 and reads N: the promotion finds C uncounted and gives up.  The herd7
-tests `doc/litmus/FT-rankpro-lockfin*.litmus` check these orderings,
+tests `doc/litmus/FT-rankpro-locks*.litmus` check these orderings,
 with one error injection for each.
 
 The escalation lane.  On a FINE trie the promotion runs as an episode
@@ -498,7 +498,7 @@ Still to measure:
    and a sample of 1 stop in 16.  No measurement has tuned them.
 3. Done, as history: Spin models of the earlier promotion designs
    (section 5.3).  The lane design rests on the lock orderings of the
-   FT-rankpro-lockfin herd7 tests, and on the bound of the lane's
+   FT-rankpro-locks herd7 tests, and on the bound of the lane's
    retries; it has no model of its own.
 4. Done: writers and the recount promote; readers store nothing.
 5. Done: the audit of the builder sites (section 5.5).

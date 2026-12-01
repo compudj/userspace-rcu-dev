@@ -238,54 +238,60 @@ doc/design/ft-rank-stats-uncounted-hot-nodes.md (section 5.3). In a
 rank-stats group, a counted node stores the number of keys below it. A
 writer below it locks it and updates that count. An uncounted node
 stores no count, and readers sum its children instead. The promotion
-makes an uncounted node N counted again while writers run, with no
-grace period: it takes N's lock, then the lock of each child of N,
-sums the children's counts, stores N's count, and releases them all.
-It runs under the trie's escalation lane, which keeps new writer
-attempts out; that only bounds its retries, and plays no part in the
-orderings below.
+makes an uncounted node N counted again while writers run. It takes
+N's lock, then the lock of each child of N. It sums the children's
+counts and stores the sum as N's count. Then it releases all the
+locks.
 
-A writer below N holds the child C, and reads N's state only after
-that take. So either the writer's change is in the count the
-promotion reads from C, or the writer sees N counted and locks N.
+The promotion runs in the trie's escalation lane, which keeps new
+writer attempts out. The lane only bounds the promotion's retries. The
+orderings below do not depend on it.
 
-Stand-ins, common to these tests:
+A writer below N takes the lock of N's child C first. It reads N's
+state only after that take. So either the writer's change is in the
+count which the promotion reads from C, or the writer sees N counted
+and locks N.
 
-- a node lock is taken with `cmpxchg_acquire` and released with
+Two stand-ins are common to these tests:
+
+- A node lock is taken with `cmpxchg_acquire` and released with
   `smp_store_release`. The code takes it with a fully ordered
-  `uatomic_cmpxchg` (`ft_dlm_lock_now`) and releases it with a CAS
-  loop (`ft_meta_lock_release`), so the model is weaker than the code;
-- a writer's commit is one store, or release stores, before it
-  releases its locks.
+  `uatomic_cmpxchg` (`ft_dlm_lock_now`). It releases it with a CAS
+  loop (`ft_meta_lock_release`). So the model is weaker than the code.
+- A writer's commit is one release store per word it changes. It comes
+  before the writer releases its locks.
 
-The bad outcome of FT-rankpro-lockfin: N ends counted, with a count
-that misses a writer's change to C.
-
-| Test | What it changes | Result |
-|------|-----------------|--------|
-| FT-rankpro-lockfin | nothing: the protocol as it is | Never |
-| FT-rankpro-lockfin+readfirst | the writer reads N's state before it takes C | Sometimes |
-| FT-rankpro-lockfin+nochildlock | the promotion does not take C's lock | Sometimes |
-| FT-rankpro-lockfin+relaxedtake | the writer takes C with a relaxed cmpxchg | Sometimes |
-| FT-rankpro-lockfin+relaxedrelease | the promotion releases C with a relaxed store | Sometimes |
-
-The bad outcome of FT-rankpro-lockfin-demote: a writer demotes C while
-N is promoted, and N ends counted above an uncounted C. That breaks
-the top rule.
+The bad outcome of FT-rankpro-locks: N ends counted, with a count that
+misses a writer's change to C.
 
 | Test | What it changes | Result |
 |------|-----------------|--------|
-| FT-rankpro-lockfin-demote | nothing: the protocol as it is | Never |
-| FT-rankpro-lockfin-demote+readfirst | the demoter reads N's state before it takes C | Sometimes |
-| FT-rankpro-lockfin-demote+nochildlock | the promotion does not take C's lock | Sometimes |
+| FT-rankpro-locks | nothing: the protocol as it is | Never |
+| FT-rankpro-locks+readfirst | the writer reads N's state before it takes C | Sometimes |
+| FT-rankpro-locks+nochildlock | the promotion does not take C's lock | Sometimes |
+| FT-rankpro-locks+relaxedtake | the writer takes C with a relaxed cmpxchg | Sometimes |
+| FT-rankpro-locks+relaxedrelease | the promotion releases C with a relaxed store | Sometimes |
+| FT-rankpro-locks+storeafterrelease | the promotion stores N's count after it releases C | Sometimes |
 
-So these orderings are needed:
+The bad outcome of FT-rankpro-locks-demote: a writer demotes C (makes
+it uncounted) while N is promoted, and N ends counted above an
+uncounted C. The uncounted nodes must stay at the top of the trie, so a
+counted node may not have an uncounted child.
 
-- a writer, or a demoter, reads N's state only after it holds C;
-- the promotion reads C's count, and C's state, only while it holds
-  C's lock, and stores N's count before it releases them;
-- the lock take and release order memory at least as acquire and
-  release do.
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-rankpro-locks-demote | nothing: the protocol as it is | Never |
+| FT-rankpro-locks-demote+readfirst | the demoter reads N's state before it takes C | Sometimes |
+| FT-rankpro-locks-demote+nochildlock | the promotion does not take C's lock | Sometimes |
+
+The variants are error injections. Each changes one thing, and herd7
+then finds the bad outcome. So each of these orderings is needed:
+
+- a writer, or a demoter, reads N's state only after it holds C's lock;
+- the promotion reads C's count and C's state only while it holds C's
+  lock, and stores N's count before it releases C's lock;
+- the writer's take of C is at least an acquire, and the promotion's
+  release of C is at least a release.
 
 Checked with herd7 7.58 on 2026-12-01, with the memory model of the
 Linux tree. Every result matches its header.

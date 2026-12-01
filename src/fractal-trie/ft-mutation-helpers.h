@@ -20855,7 +20855,7 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  * includes its change.  One that takes C after the promotion released it
  * finds N counted, and climbs to N.  A writer that changes N itself holds
  * N.  A demotion of C holds C and reads N.  The herd7 tests
- * doc/litmus/FT-rankpro-lockfin* check these orderings.  The lane plays
+ * doc/litmus/FT-rankpro-locks* check these orderings.  The lane plays
  * no part in that argument: it only bounds the retries below.
  *
  * Why the retries end: under the lane, a lock the promotion wants can be

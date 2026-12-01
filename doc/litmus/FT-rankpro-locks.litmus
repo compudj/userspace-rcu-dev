@@ -1,18 +1,19 @@
-C FT-rankpro-lockfin
+C FT-rankpro-locks
 
 (*
  * Result: Never
  *
- * The promotion of an uncounted node N without a grace period.  The
- * finisher takes N's lock, then the lock of N's child C, sums C, stores
- * N's count, and releases both.  A writer below N takes C's lock, then
- * reads N's state.  If N is uncounted, it changes C's count and stops its
- * climb below N.  If N is counted, it also takes N's lock and adds its
- * change to N's count.  The bad outcome: N ends counted with a count that
- * misses the writer's change to C.
+ * A promoter makes an uncounted node N counted, while a writer below N
+ * runs.  The promoter takes N's lock, then the lock of N's child C.  It
+ * reads C's count, stores it as N's count, and releases both locks.  The
+ * writer takes C's lock, then reads N's state.  If N is uncounted, it
+ * changes only C's count.  If N is counted, it also takes N's lock and
+ * adds its change to N's count.  The bad outcome: N ends counted with a
+ * count that misses the writer's change to C.
  *
- * Values: n is N's word, 0 UNCOUNTED, 10 + k counted with k keys.  c is
- * C's count, 0 at the start.  clk and nlk are the locks of C and N.
+ * Values: n is N's word: 0 is UNCOUNTED, and 10 + k is counted with k
+ * keys.  c is C's count, 0 at the start.  clk and nlk are the locks of C
+ * and N.
  *
  * Stand-ins:
  * - A lock take is cmpxchg_acquire; a refused take ends the attempt
@@ -21,9 +22,8 @@ C FT-rankpro-lockfin
  * - The writer's commit publishes C's count and N's count with release
  *   stores (the rcu-txn-sw.h flip), before it releases its locks.
  *
- * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg -> cmpxchg_acquire
- * (weaker), relaxed uatomic loads and stores -> READ_ONCE / WRITE_ONCE,
- * release stores -> smp_store_release.
+ * Mapping (userspace-rcu onto LKMM): relaxed uatomic loads and stores
+ * -> READ_ONCE / WRITE_ONCE, release stores -> smp_store_release.
  *)
 
 {
@@ -58,7 +58,7 @@ P0(int *n, int *c, int *clk, int *nlk)	/* writer below N */
 	}
 }
 
-P1(int *n, int *c, int *clk, int *nlk)	/* finisher */
+P1(int *n, int *c, int *clk, int *nlk)	/* promoter */
 {
 	int r2;
 	int r3;
