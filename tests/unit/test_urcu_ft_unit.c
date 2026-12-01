@@ -400,7 +400,7 @@ static struct cds_ft *create_fixed_coarse_lock_ft(size_t klen,
 		abort();
 	if (cds_ft_group_attr_set_rank_stats(attr, true) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_COARSE) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
@@ -490,7 +490,7 @@ static struct cds_ft *create_fixed_fine_lock_ft(size_t klen,
 		abort();
 	if (cds_ft_group_attr_set_key_len(attr, klen) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	/*
@@ -528,7 +528,7 @@ static struct cds_ft *create_fixed_fine_lock_listoff_ft(size_t klen,
 		abort();
 	if (cds_ft_group_attr_set_key_len(attr, klen) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, false) < 0)
@@ -566,7 +566,7 @@ static struct cds_ft *create_varlen_fine_lock_ft(struct cds_ft_group **group_out
 
 	if (cds_ft_group_attr_create(&attr) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	/*
@@ -1432,7 +1432,7 @@ static int test_rekey_merge_colocated_chain_refused(void)
 		if (cds_ft_group_attr_set_max_key_len(gattr, 4) < 0 ||
 				cds_ft_group_attr_set_lookup_optimization(gattr,
 					CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0 ||
-				cds_ft_group_attr_set_writer_strategy(gattr,
+				cds_ft_group_attr_set_writer_sync(gattr,
 					CDS_FT_WRITER_LOCK_FINE) < 0 ||
 				cds_ft_group_attr_set_ordered_list(gattr, false) < 0)
 			abort();
@@ -17307,7 +17307,7 @@ static int test_rekey_colocated_external(void)
 	if (cds_ft_group_attr_set_max_key_len(gattr, 8) < 0 ||
 			cds_ft_group_attr_set_lookup_optimization(gattr,
 				CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0 ||
-			cds_ft_group_attr_set_writer_strategy(gattr,
+			cds_ft_group_attr_set_writer_sync(gattr,
 				CDS_FT_WRITER_LOCK_FINE) < 0 ||
 			cds_ft_group_attr_set_ordered_list(gattr, true) < 0)
 		abort();
@@ -17482,7 +17482,7 @@ static int test_rekey_compressed_stop(void)
 		if (cds_ft_group_attr_set_key_len(gattr, 4) < 0 ||
 				cds_ft_group_attr_set_lookup_optimization(gattr,
 					CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0 ||
-				cds_ft_group_attr_set_writer_strategy(gattr,
+				cds_ft_group_attr_set_writer_sync(gattr,
 					CDS_FT_WRITER_LOCK_FINE) < 0 ||
 				cds_ft_group_attr_set_ordered_list(gattr, false) < 0)
 			abort();
@@ -17756,7 +17756,7 @@ static int test_rekey_varlen_ordered_splice(void)
 	if (cds_ft_group_attr_set_max_key_len(gattr, 8) < 0 ||
 			cds_ft_group_attr_set_lookup_optimization(gattr,
 				CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0 ||
-			cds_ft_group_attr_set_writer_strategy(gattr,
+			cds_ft_group_attr_set_writer_sync(gattr,
 				CDS_FT_WRITER_LOCK_FINE) < 0 ||
 			cds_ft_group_attr_set_ordered_list(gattr, true) < 0)
 		abort();
@@ -19988,7 +19988,7 @@ static int test_rekey_external_sync_always_coherent(void)
 
 	if (cds_ft_group_attr_create(&gattr) < 0)
 		return -1;
-	if (cds_ft_group_attr_set_writer_strategy(gattr,
+	if (cds_ft_group_attr_set_writer_sync(gattr,
 			CDS_FT_WRITER_EXTERNAL_SYNC) < 0)
 		abort();
 	if (cds_ft_group_attr_set_lookup_optimization(gattr,
@@ -32277,7 +32277,7 @@ static void *external_sync_writer(void *arg)
  * key; 8 cds_ft_verify.  Never returns.
  */
 __attribute__((noreturn))
-static void external_sync_run(enum cds_ft_writer_strategy strategy,
+static void external_sync_run(enum cds_ft_writer_sync strategy,
 		bool caller_excl, bool verify)
 {
 	pthread_mutex_t caller_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -32293,9 +32293,9 @@ static void external_sync_run(enum cds_ft_writer_strategy strategy,
 		_exit(3);
 	if (cds_ft_group_attr_set_key_len(attr, 4) < 0)
 		_exit(3);
-	if (cds_ft_group_attr_set_writer_strategy(attr, strategy) !=
+	if (cds_ft_group_attr_set_writer_sync(attr, strategy) !=
 			CDS_FT_STATUS_OK) {
-		fprintf(stderr, "external_sync: set_writer_strategy(%d) refused\n",
+		fprintf(stderr, "external_sync: set_writer_sync(%d) refused\n",
 			(int) strategy);
 		_exit(4);
 	}
@@ -37851,7 +37851,7 @@ static int test_merge_shape_corpus(void)
  * {bab, aaba} holds "bab" under a run "ab".  Moving "ba" to "bbababaa"
  * cuts that run, and the destination branches off it.  So the rekey
  * copies the run (ft_rekey_cow_stop) and the split drops its old
- * direction.  Rank stats force the COARSE writer strategy.  Before the
+ * direction.  Rank stats force the COARSE writer sync.  Before the
  * fix, the glue's tombstone pass cleared the run's @retired, and the
  * rekey still left the free to the glue: one compressed node leaked per
  * move.  The node balance is a weak symbol, so a build without
@@ -38153,7 +38153,7 @@ static int test_walk_past_deep_empty_internal(void)
 	 */
 	if (cds_ft_group_attr_create(&attr) < 0 ||
 	    cds_ft_group_attr_set_max_key_len(attr, 8) < 0 ||
-	    cds_ft_group_attr_set_writer_strategy(attr,
+	    cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0 ||
 	    cds_ft_group_attr_set_ordered_list(attr, false) < 0 ||
 	    cds_ft_group_create(attr, &group) < 0)

@@ -399,7 +399,7 @@ int main(void)
 		const char *w = getenv("WRITER"), *sp = getenv("CDS_FT_LOCK_SPACING");
 
 		if (w && !strcmp(w, "coarse")) {
-			if (cds_ft_group_attr_set_writer_strategy(at,
+			if (cds_ft_group_attr_set_writer_sync(at,
 					CDS_FT_WRITER_LOCK_COARSE) != CDS_FT_STATUS_OK)
 				_exit(5);
 		} else if (w && strcmp(w, "fine")) {

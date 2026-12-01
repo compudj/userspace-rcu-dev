@@ -10,7 +10,7 @@ it stands.
 
 ## The one axis
 
-**RUNTIME — writer strategy** (`enum cds_ft_writer_strategy`, 2 values):
+**RUNTIME — writer strategy** (`enum cds_ft_writer_sync`, 2 values):
 * `CDS_FT_WRITER_LOCK_COARSE` — one FT-wide writer mutex.
 * `CDS_FT_WRITER_LOCK_FINE` — **the documented default**; per-node lock sets.
 * (order statistics coerces FINE -> COARSE, an effective third behaviour.)

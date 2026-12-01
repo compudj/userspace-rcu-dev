@@ -578,7 +578,7 @@ static struct cds_ft *create_fixed_coarse_lock_ft(size_t klen,
 		abort();
 	if (cds_ft_group_attr_set_rank_stats(attr, true) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_COARSE) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
@@ -613,7 +613,7 @@ static struct cds_ft *create_fixed_fine_lock_ft(size_t klen,
 		abort();
 	if (cds_ft_group_attr_set_key_len(attr, klen) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	/*
@@ -675,7 +675,7 @@ static struct cds_ft *create_fixed_fine_lock_listoff_ft(size_t klen,
 		abort();
 	if (cds_ft_group_attr_set_key_len(attr, klen) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, false) < 0)
@@ -3812,7 +3812,7 @@ static struct cds_ft *create_fixed_rekey_coherent_ft(size_t klen,
 		abort();
 	if (cds_ft_group_attr_set_key_len(gattr, klen) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(gattr,
+	if (cds_ft_group_attr_set_writer_sync(gattr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(gattr, true) < 0)	/* up-walk cell source */
@@ -5573,7 +5573,7 @@ static struct cds_ft *create_rekey_coherent_ft(enum rkp_mode mode,
 	if (cds_ft_group_attr_set_lookup_optimization(gattr,
 			CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(gattr,
+	if (cds_ft_group_attr_set_writer_sync(gattr,
 			mode == RKP_COARSE ? CDS_FT_WRITER_LOCK_COARSE :
 				CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
@@ -6865,7 +6865,7 @@ static int inv_widen_deep_junction(void)
 	if (cds_ft_group_attr_set_max_key_len(gattr, WDJ_KLEN) < 0 ||
 			cds_ft_group_attr_set_lookup_optimization(gattr,
 				CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0 ||
-			cds_ft_group_attr_set_writer_strategy(gattr,
+			cds_ft_group_attr_set_writer_sync(gattr,
 				CDS_FT_WRITER_LOCK_FINE) < 0 ||
 			cds_ft_group_attr_set_ordered_list(gattr, false) < 0)
 		abort();
@@ -9020,7 +9020,7 @@ static struct cds_ft *create_varlen_fine_lock_ft(struct cds_ft_group **group_out
 	/* Isolate the structural attach path: no ordered-list cell splices. */
 	if (cds_ft_group_attr_set_ordered_list(attr, false) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	/*
@@ -9070,7 +9070,7 @@ static struct cds_ft *create_varlen_fine_lock_cfg_ft(
 		abort();
 	if (cds_ft_group_attr_set_rank_stats(attr, rank_on) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr,
+	if (cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	/*
@@ -9791,7 +9791,7 @@ static int inv_concurrent_crosstrie_graft_rank_coarse_lock(void)
  * INVARIANT (G5.25 bulk gate): POINT writers and BULK writers mutate one shared
  * LIVE FINE trie concurrently without losing a key or corrupting the structure.
  *
- * This is the bulk-vs-point half of the writer-strategy contract, and it is the
+ * This is the bulk-vs-point half of the writer-sync contract, and it is the
  * one the rows above do NOT cover.  They pair a bulk ATTACH with a point REMOVE
  * inside the SAME writer, so every writer is serialized against itself and the
  * only cross-writer pair soaked is attach-vs-attach (plus attach-vs-remove of a
@@ -11607,7 +11607,7 @@ static int inv_remove_cross_view_compressed(void)
  * coerced.  The parameter is live -- do not retire it as unused.
  */
 static struct cds_ft *create_varlen_ord_ft_ws(struct cds_ft_group **group_out,
-		const enum cds_ft_writer_strategy *ws)
+		const enum cds_ft_writer_sync *ws)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
@@ -11623,7 +11623,7 @@ static struct cds_ft *create_varlen_ord_ft_ws(struct cds_ft_group **group_out,
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, true) < 0)
 		abort();
-	if (ws && cds_ft_group_attr_set_writer_strategy(attr, *ws) < 0)
+	if (ws && cds_ft_group_attr_set_writer_sync(attr, *ws) < 0)
 		abort();
 	/*
 	 * REKEY OPT-IN (cds_ft_group_attr_set_rekey, default OFF).  Tries built
@@ -11665,7 +11665,7 @@ static struct cds_ft *create_varlen_ord_ft(struct cds_ft_group **group_out)
  */
 static struct cds_ft *create_varlen_nolist_ft_ws_spec(
 		struct cds_ft_group **group_out,
-		const enum cds_ft_writer_strategy *ws)
+		const enum cds_ft_writer_sync *ws)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
@@ -11678,7 +11678,7 @@ static struct cds_ft *create_varlen_nolist_ft_ws_spec(
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, false) < 0)
 		abort();
-	if (ws && cds_ft_group_attr_set_writer_strategy(attr, *ws) < 0)
+	if (ws && cds_ft_group_attr_set_writer_sync(attr, *ws) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
@@ -11691,7 +11691,7 @@ static struct cds_ft *create_varlen_nolist_ft_ws_spec(
 
 static struct cds_ft *create_varlen_ord_ft_ws_spec(
 		struct cds_ft_group **group_out,
-		const enum cds_ft_writer_strategy *ws)
+		const enum cds_ft_writer_sync *ws)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
@@ -11704,7 +11704,7 @@ static struct cds_ft *create_varlen_ord_ft_ws_spec(
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, true) < 0)
 		abort();
-	if (ws && cds_ft_group_attr_set_writer_strategy(attr, *ws) < 0)
+	if (ws && cds_ft_group_attr_set_writer_sync(attr, *ws) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
@@ -11716,7 +11716,7 @@ static struct cds_ft *create_varlen_ord_ft_ws_spec(
 }
 
 static struct cds_ft *create_varlen_nolist_ft_ws(struct cds_ft_group **group_out,
-		const enum cds_ft_writer_strategy *ws)
+		const enum cds_ft_writer_sync *ws)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
@@ -11729,7 +11729,7 @@ static struct cds_ft *create_varlen_nolist_ft_ws(struct cds_ft_group **group_out
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, false) < 0)
 		abort();
-	if (ws && cds_ft_group_attr_set_writer_strategy(attr, *ws) < 0)
+	if (ws && cds_ft_group_attr_set_writer_sync(attr, *ws) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
@@ -11899,7 +11899,7 @@ static int inv_concurrent_merge_colliding_chains(void)
 	INV_NEED_MERGE("inv_concurrent_merge_colliding_chains");
 	{
 	const char *tname = "inv_concurrent_merge_colliding_chains";
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	const uint8_t pfx[1] = { MCC_PREFIX };
 	struct cds_ft_group *group;
 	struct cds_ft *probe, *src;
@@ -13738,7 +13738,7 @@ static void empty_dst_drain_keys(struct cds_ft *ft)
 static int empty_dst_oracle(const char *tname, enum empty_dst_mode mode,
 		bool list_on)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct cds_ft *probe;
 	struct empty_dst_ctx ctx;
@@ -14039,7 +14039,7 @@ static void *prefix_park_writer(void *arg)
 
 static int inv_prefix_key_park_vs_holder_churn(void)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_nolist_ft_ws(&group, &ws);
 	pthread_t th[PREFIX_PARK_PAIRS * 2];
@@ -14288,7 +14288,7 @@ static void *prefix_pair_writer(void *arg)
 
 static int prefix_pair_run(const char *name, bool siblings)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_ord_ft_ws(&group, &ws);
 	pthread_t th[PREFIX_PAIR_PAIRS_MAX * 2];
@@ -14500,7 +14500,7 @@ static void *dup_promote_writer(void *arg)
 
 static int inv_prefix_dup_promote_vs_extension(void)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_ord_ft_ws(&group, &ws);
 	const char *env = getenv("FT_INV_PREFIX_PAIR_MS");
@@ -14739,7 +14739,7 @@ unpublished:
 
 static int inv_prefix_shape_zoo(void)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	/* FT_INV_ZOO_NOLIST: the ordered-list-off arms (no cell to re-validate). */
 	struct cds_ft *ft = getenv("FT_INV_ZOO_NOLIST") ?
@@ -15823,7 +15823,7 @@ static void *unique_prefix_writer(void *arg)
 
 static int inv_concurrent_insert_unique_prefix(void)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct cds_ft *ft = create_varlen_ord_ft_ws(&group, &ws);
 	pthread_t th[UNIQUE_PREFIX_WRITERS];
@@ -15998,7 +15998,7 @@ static void *detach_orphan_writer(void *arg)
 
 static int inv_detach_orphan_shape_one(bool list_on)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct cds_ft *ft = list_on ? create_varlen_ord_ft_ws(&group, &ws)
 		: create_varlen_fine_lock_ft(&group);
@@ -16326,7 +16326,7 @@ static struct cds_ft *rr_create(struct cds_ft_group **group_out,
 	if (cds_ft_group_attr_set_lookup_optimization(attr,
 			CDS_FT_LOOKUP_OPTIMIZE_SPECULATIVE) < 0 ||
 			cds_ft_group_attr_set_ordered_list(attr, list_on) < 0 ||
-			cds_ft_group_attr_set_writer_strategy(attr,
+			cds_ft_group_attr_set_writer_sync(attr,
 				CDS_FT_WRITER_LOCK_FINE) < 0 ||
 			cds_ft_group_attr_set_rekey(attr, true) < 0)
 		abort();
@@ -16589,7 +16589,7 @@ static int cr_insert(struct cds_ft *ft, const uint8_t *k, size_t len,
 
 static int inv_compact_vs_bulk_one(bool list_on, bool graft)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct cds_ft *ft;
 	pthread_t th[CR_MOVERS];
@@ -17190,7 +17190,7 @@ static int gs_reseed(struct gs_shared_ctx *c, const struct gs_layout *lay)
 static int gs_shared_oracle(const char *tname, bool list_on,
 		const struct gs_layout *lay)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct cds_ft *probe;
 	struct gs_shared_ctx ctx;
@@ -17896,7 +17896,7 @@ static int gss_check(struct cds_ft *ft, unsigned long round)
 
 static int inv_graft_swap_whole_seam_points(void)
 {
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cds_ft_group *group;
 	struct gss_ctx c;
 	struct gss_arg args[GSS_W_MAX];
@@ -18204,7 +18204,7 @@ static int inv_writer_progress_chainmerge(void)
 {
 	INV_NEED_MERGE("inv_writer_progress_chainmerge");
 	const char *tname = "inv_writer_progress_chainmerge";
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct cm_ctx c;
 	struct ft_test_node *anchor_node;
 	uint8_t anchor[CM_SPAN + 8];
@@ -24227,7 +24227,7 @@ static void rkn_insert(struct cds_ft *ft, const char *a, const char *b,
 }
 
 static int rkn_run(const struct rkn_shape *sh, bool rank,
-		enum cds_ft_writer_strategy ws)
+		enum cds_ft_writer_sync ws)
 {
 	struct cds_ft_group_attr *gattr;
 	struct cds_ft_group *group;
@@ -24247,7 +24247,7 @@ static int rkn_run(const struct rkn_shape *sh, bool rank,
 		return -1;
 	if (cds_ft_group_attr_set_max_key_len(gattr, 32) < 0 ||
 	    cds_ft_group_attr_set_ordered_list(gattr, true) < 0 ||
-	    cds_ft_group_attr_set_writer_strategy(gattr, ws) !=
+	    cds_ft_group_attr_set_writer_sync(gattr, ws) !=
 			CDS_FT_STATUS_OK ||
 	    (!sh->alt && cds_ft_group_attr_set_rekey(gattr, true) < 0) ||
 	    (rank && cds_ft_group_attr_set_rank_stats(gattr, true) < 0))
@@ -27533,7 +27533,7 @@ static int inv_concurrent_same_key_append_run(bool ordered_list, bool coarse,
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, ordered_list) < 0)
 		abort();
-	if (coarse && cds_ft_group_attr_set_writer_strategy(attr,
+	if (coarse && cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_COARSE) < 0)
 		abort();
 	inv_maybe_set_rank_stats(attr);
@@ -28001,7 +28001,7 @@ static int inv_concurrent_same_key_inserts_run(bool ordered_list, bool coarse,
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, ordered_list) < 0)
 		abort();
-	if (coarse && cds_ft_group_attr_set_writer_strategy(attr,
+	if (coarse && cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_COARSE) < 0)
 		abort();
 	inv_maybe_set_rank_stats(attr);
@@ -28376,7 +28376,7 @@ static int inv_concurrent_insert_unique_run(bool coarse, const char *name)
 		abort();
 	if (cds_ft_group_attr_set_key_len(attr, 8) < 0)
 		abort();
-	if (coarse && cds_ft_group_attr_set_writer_strategy(attr,
+	if (coarse && cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_COARSE) < 0)
 		abort();
 	inv_maybe_set_rank_stats(attr);
@@ -28798,7 +28798,7 @@ static int inv_concurrent_insert_unique_dense(void)
  * ☞ WHY THE FINE ARM, for an op whose header says "NOT concurrency-safe.  Mutual
  * exclusion ... is the caller's responsibility".  That sentence is a TODO
  * recording an unfinished transition, not a property anyone wants (see "THE
- * FINE-LOCKING TRANSITION IS INCOMPLETE" at enum cds_ft_writer_strategy).  A
+ * FINE-LOCKING TRANSITION IS INCOMPLETE" at enum cds_ft_writer_sync).  A
  * COARSE-only row would bless the gap as the contract and witness nothing.  So
  * this row runs where the conversion is owed, and its RESULT is the information:
  *
@@ -28912,7 +28912,7 @@ static int inv_concurrent_same_key_replace_run(bool coarse, const char *name)
 		abort();
 	if (cds_ft_group_attr_set_key_len(attr, 8) < 0)
 		abort();
-	if (coarse && cds_ft_group_attr_set_writer_strategy(attr,
+	if (coarse && cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_COARSE) < 0)
 		abort();
 	inv_maybe_set_rank_stats(attr);
@@ -29165,7 +29165,7 @@ static int inv_concurrent_same_key_append_coarse(void)
  *
  * WHY THIS ROW EXISTS.  remove_all is the fourth point op of the fine-locking
  * transition (see "THE FINE-LOCKING TRANSITION IS INCOMPLETE" at enum
- * cds_ft_writer_strategy) and the one whose gap is PROGRESS rather than
+ * cds_ft_writer_sync) and the one whose gap is PROGRESS rather than
  * derivation: cds_ft_remove_all called _cds_ft_remove_all_locked exactly ONCE,
  * so every contention event surfaced to the caller as CDS_FT_STATUS_BUSY_ERROR
  * with no aging and no escalation into the per-trie FIFO lane.  Its failure tail
@@ -29395,7 +29395,7 @@ static int inv_concurrent_remove_all_run(bool ordered_list, bool coarse,
 		 * strict prefix needs per-call key lengths, and the two-commit
 		 * tail this shape exists to reach only exists with the list on.
 		 */
-		enum cds_ft_writer_strategy ws = coarse ?
+		enum cds_ft_writer_sync ws = coarse ?
 			CDS_FT_WRITER_LOCK_COARSE : CDS_FT_WRITER_LOCK_FINE;
 
 		c.ft = create_varlen_ord_ft_ws(&group, &ws);
@@ -29409,7 +29409,7 @@ static int inv_concurrent_remove_all_run(bool ordered_list, bool coarse,
 			abort();
 		if (cds_ft_group_attr_set_ordered_list(attr, ordered_list) < 0)
 			abort();
-		if (coarse && cds_ft_group_attr_set_writer_strategy(attr,
+		if (coarse && cds_ft_group_attr_set_writer_sync(attr,
 				CDS_FT_WRITER_LOCK_COARSE) < 0)
 			abort();
 		inv_maybe_set_rank_stats(attr);
@@ -30227,7 +30227,7 @@ static int inv_concurrent_insert_replace_run(bool coarse, const char *name)
 		abort();
 	if (cds_ft_group_attr_set_ordered_list(attr, false) < 0)
 		abort();
-	if (coarse && cds_ft_group_attr_set_writer_strategy(attr,
+	if (coarse && cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_COARSE) < 0)
 		abort();
 	inv_maybe_set_rank_stats(attr);
@@ -30648,7 +30648,7 @@ static int inv_guard_compressed_publish(void)
 	uint8_t key[GCP_KLEN];
 	unsigned int round;
 	int ret = 0;
-	enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 
 	memset(&c, 0, sizeof(c));
 	c.ft = create_varlen_ord_ft_ws(&group, &ws);
@@ -31225,7 +31225,7 @@ static int inv_rekey_shape_concurrent(void)
 /*                                                                    */
 /*   The zero-length key is stored in the root's external_nodes       */
 /*   word.  One thread inserts duplicates of it while another         */
-/*   removes the whole chain, under the default writer strategy.      */
+/*   removes the whole chain, under the default writer sync.          */
 /*   Each inserted node must be handed back by exactly one            */
 /*   remove_all, or still be in the trie at the end.                  */
 /*                                                                    */
@@ -31841,9 +31841,9 @@ static void *wc_gate(void *arg)
 
 static int inv_walk_complete_one(const char *name,
 		struct cds_ft *(*create)(struct cds_ft_group **,
-			const enum cds_ft_writer_strategy *), bool gate)
+			const enum cds_ft_writer_sync *), bool gate)
 {
-	const enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	const enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	struct wc_writer_arg wa[WC_WRITERS];
 	struct wc_compactor_arg ca;
 	struct wc_walker_arg ra;
@@ -32162,9 +32162,9 @@ static void *rc_recompute(void *arg)
 
 static int inv_recompute_one(const char *name,
 		struct cds_ft *(*create)(struct cds_ft_group **,
-			const enum cds_ft_writer_strategy *))
+			const enum cds_ft_writer_sync *))
 {
-	const enum cds_ft_writer_strategy ws = CDS_FT_WRITER_LOCK_FINE;
+	const enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
 	unsigned long base_violations = atomic_load(&violation_count);
 	const char *env = getenv("FT_INV_RECOMPUTE_MS");
 	struct rc_writer_arg wa[RC_WRITERS];
@@ -32450,7 +32450,7 @@ static void *gd_point(void *arg)
 }
 
 static int inv_graft_swap_delegate_one(const char *name,
-		enum cds_ft_writer_strategy ws)
+		enum cds_ft_writer_sync ws)
 {
 	unsigned long base_violations = atomic_load(&violation_count);
 	const char *env = getenv("FT_INV_GSDEL_MS");

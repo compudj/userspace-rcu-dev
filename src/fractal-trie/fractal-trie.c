@@ -96,8 +96,8 @@
  *
  * Mutation and concurrency model
  * ------------------------------
- * How writers exclude each other is the group's writer strategy (enum
- * cds_ft_writer_strategy, documented in the header):
+ * How writers exclude each other is the group's writer sync (enum
+ * cds_ft_writer_sync, documented in the header):
  *   - LOCK_FINE, the default: the point updates run concurrently, and
  *     coordinate through per-node lock-sets.  A bulk op flips the trie to
  *     its trie-wide writer lock for as long as it runs.

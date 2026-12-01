@@ -99,7 +99,7 @@ DEFINE_URCU_TLS(unsigned long long, nr_writes);
 DEFINE_URCU_TLS(unsigned long long, nr_reads);
 
 unsigned int nr_readers;
-static enum cds_ft_writer_strategy writer_strategy = CDS_FT_WRITER_LOCK_FINE;
+static enum cds_ft_writer_sync writer_sync = CDS_FT_WRITER_LOCK_FINE;
 unsigned int nr_writers;
 
 static unsigned int insert_ratio = 50;
@@ -181,7 +181,7 @@ static
 bool mutex_mt_needed(void)
 {
 	return nr_writers > 1 &&
-		writer_strategy == CDS_FT_WRITER_EXTERNAL_SYNC;
+		writer_sync == CDS_FT_WRITER_EXTERNAL_SYNC;
 }
 
 static
@@ -1850,7 +1850,7 @@ int do_mt_test(void)
 		abort();
 	if (cds_ft_group_attr_set_key_len(attr, key_len) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr, writer_strategy)
+	if (cds_ft_group_attr_set_writer_sync(attr, writer_sync)
 			!= CDS_FT_STATUS_OK)
 		abort();
 
@@ -2211,7 +2211,7 @@ int main(int argc, char **argv)
 			break;
 		case 'W':
 			/*
-			 * E.4: writer strategy, "fine" (default), "coarse", or
+			 * E.4: writer sync, "fine" (default), "coarse", or
 			 * "external-sync".
 			 *
 			 * ☠ "external-sync" IS A CONTRACT, AND THIS HARNESS CAN
@@ -2224,11 +2224,11 @@ int main(int argc, char **argv)
 			 * non-fine trie and reports the overlap.
 			 */
 			if (!strcmp(optarg, "coarse"))
-				writer_strategy = CDS_FT_WRITER_LOCK_COARSE;
+				writer_sync = CDS_FT_WRITER_LOCK_COARSE;
 			else if (!strcmp(optarg, "fine"))
-				writer_strategy = CDS_FT_WRITER_LOCK_FINE;
+				writer_sync = CDS_FT_WRITER_LOCK_FINE;
 			else if (!strcmp(optarg, "external-sync"))
-				writer_strategy = CDS_FT_WRITER_EXTERNAL_SYNC;
+				writer_sync = CDS_FT_WRITER_EXTERNAL_SYNC;
 			else
 				goto usage_error;
 			break;

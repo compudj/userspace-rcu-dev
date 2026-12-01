@@ -1124,7 +1124,7 @@ switches off writer CONCURRENCY, and everything moves at once.
 
 `CDS_FT_WRITER_LOCK_COARSE` serialises every structural writer on the one
 FT-wide lock; readers stay fully concurrent.  Selected through the SUPPORTED
-attribute `cds_ft_group_attr_set_writer_strategy` (the rig gained a `WRITER=`
+attribute `cds_ft_group_attr_set_writer_sync` (the rig gained a `WRITER=`
 knob and now echoes an `ARM writer=... spacing_env=...` line so an arm cannot be
 mislabelled).  160 seeds per arm, same rig binary, same seeds, same workload,
 same concurrency (4) and same 6G cap -- the ONLY difference is the strategy.

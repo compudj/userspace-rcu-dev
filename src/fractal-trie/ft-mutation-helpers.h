@@ -6004,7 +6004,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 		 * a writer scope was never asked whether it ALSO holds the
 		 * per-node lock of the chain.  It was simply excused.  The
 		 * bulk ops sit almost entirely in this bucket.  The design
-		 * note at enum cds_ft_writer_strategy forbids resting an
+		 * note at enum cds_ft_writer_sync forbids resting an
 		 * exclusion argument on the FT-wide hold.  That hold is meant
 		 * to narrow to a dual-descent mode flip.
 		 * ft_writer_lock_gp_wait already drops it at seven drain
@@ -10352,7 +10352,7 @@ void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 		 * Now an SW park here would race that writer blind.  So name
 		 * the producer and stop.
 		 *
-		 * FINE, SHARED tries only.  Every other writer strategy is
+		 * FINE, SHARED tries only.  Every other writer sync is
 		 * fixed at creation.  It excludes EVERY writer of the trie
 		 * with one lock: the FT-wide one, or the application's.  So
 		 * the root's lock there is that one.  It is still a function

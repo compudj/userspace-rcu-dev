@@ -1728,7 +1728,7 @@ Not implemented; recorded so the flip does not silently decide them.
 ### 12.1 An application-provided writer exclusion mode -- ☑ LANDED @f6ab074d
 
 ☑ **RESTORED as `CDS_FT_WRITER_EXTERNAL_SYNC`**, the third
-`cds_ft_writer_strategy`. Named for the CONTRACT, not a lock (Mathieu). The
+`cds_ft_writer_sync`. Named for the CONTRACT, not a lock (Mathieu). The
 other two are named for the lock the LIBRARY takes. Here it takes none. The
 caller meets the contract however it likes: a single mutating thread, or its
 own mutex around every mutating call.

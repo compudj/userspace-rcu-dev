@@ -114,7 +114,7 @@ fi
 ALL_CONFIGS=(
 	# DLM (per-node lock-sets) is no longer a build flag: it is the ONLY
 	# multi-writer implementation, selected at RUNTIME by ft->lock_fine
-	# (the writer strategy).  The former "dlm" / "dlm-fault" configs folded
+	# (the writer sync).  The former "dlm" / "dlm-fault" configs folded
 	# into "default" / "fault-audit" -- every config now exercises the one
 	# MW implementation, so a failure no longer has to be attributed to a
 	# build mode first.  "default" keeps imw because the concurrent-writer

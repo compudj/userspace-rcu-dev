@@ -432,16 +432,16 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
 	return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 }
 
-enum cds_ft_status cds_ft_group_attr_set_writer_strategy(
+enum cds_ft_status cds_ft_group_attr_set_writer_sync(
 		struct cds_ft_group_attr *attr,
-		enum cds_ft_writer_strategy strategy)
+		enum cds_ft_writer_sync sync)
 {
-	switch (strategy) {
+	switch (sync) {
 	case CDS_FT_WRITER_LOCK_COARSE:
 	case CDS_FT_WRITER_LOCK_FINE:
 	case CDS_FT_WRITER_EXTERNAL_SYNC:
-		attr->writer_strategy = strategy;
-		attr->writer_strategy_set = true;
+		attr->writer_sync = sync;
+		attr->writer_sync_set = true;
 		return CDS_FT_STATUS_OK;
 	}
 	return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
@@ -652,11 +652,11 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		/*
 		 * DLM (per-node lock-sets) is the default.  calloc-zero is not a
 		 * valid strategy any more: the enumerator that occupied 0 is
-		 * gone.  Hence @writer_strategy_set.  Unset means "no choice
+		 * gone.  Hence @writer_sync_set.  Unset means "no choice
 		 * made", which resolves to LOCK_FINE.
 		 */
-		ft_group->writer_strategy = attr->writer_strategy_set ?
-			attr->writer_strategy : CDS_FT_WRITER_LOCK_FINE;
+		ft_group->writer_sync = attr->writer_sync_set ?
+			attr->writer_sync : CDS_FT_WRITER_LOCK_FINE;
 		/*
 		 * Order statistics maintain ONE global count on the root's
 		 * nr_keys word.  EVERY count-changing mutation walks up to the
@@ -687,9 +687,9 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		 * lock the caller explicitly asked the library not to take.
 		 */
 		if (ft_group->rank_stats_set
-				&& ft_group->writer_strategy
+				&& ft_group->writer_sync
 					== CDS_FT_WRITER_LOCK_FINE)
-			ft_group->writer_strategy = CDS_FT_WRITER_LOCK_COARSE;
+			ft_group->writer_sync = CDS_FT_WRITER_LOCK_COARSE;
 	} else {
 		/*
 		 * NULL attr: mirror the defaults set by
@@ -710,7 +710,7 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		ft_group->rekey_set = false;		/* OFF by default: opt-in */
 		ft_group->numa_policy = CDS_FT_NUMA_DEFAULT;
 		ft_group->optimize = CDS_FT_OPTIMIZE_THROUGHPUT;
-		ft_group->writer_strategy = CDS_FT_WRITER_LOCK_FINE;	/* DLM default */
+		ft_group->writer_sync = CDS_FT_WRITER_LOCK_FINE;	/* DLM default */
 	}
 	*result_ft_group = ft_group;
 	FT_TP(group_create, (const void *) ft_group);
@@ -1063,7 +1063,7 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	 * exact thing this flag exists for.
 	 */
 	ft->rekey_always_coherent = ft->rekey_coherence &&
-			ft_group->writer_strategy == CDS_FT_WRITER_EXTERNAL_SYNC;
+			ft_group->writer_sync == CDS_FT_WRITER_EXTERNAL_SYNC;
 	ft_install_lookup_ops(ft);
 #ifdef FEATURE_FT_VERIFY_AT_MUTATION
 	/*
@@ -1078,18 +1078,18 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	if (attr)
 		ft->exclusive = attr->exclusive;
 	/*
-	 * Mirror the group's writer strategy, so that the writer-scope hook
+	 * Mirror the group's writer sync, so that the writer-scope hook
 	 * (ft_writer_lock_scope_enter) reads one trie field.  @lock_fine in
 	 * struct cds_ft says which locks a FINE trie takes.
 	 */
-	ft->lock_fine = (ft_group->writer_strategy == CDS_FT_WRITER_LOCK_FINE);
+	ft->lock_fine = (ft_group->writer_sync == CDS_FT_WRITER_LOCK_FINE);
 	/*
 	 * The caller's contract replaces the FT-wide writer mutex, and NOTHING
 	 * else.  @lock_fine is false here.  So every kind, lock-set and door
 	 * decision reads exactly as it does on a COARSE trie.  @exclusive
 	 * stays false, so the reader-visible discipline is untouched.
 	 */
-	ft->external_sync = (ft_group->writer_strategy
+	ft->external_sync = (ft_group->writer_sync
 			== CDS_FT_WRITER_EXTERNAL_SYNC);
 	cds_fair_mutex_init(&ft->writer_lock);
 	cds_fair_mutex_init(&ft->bulk_lock);

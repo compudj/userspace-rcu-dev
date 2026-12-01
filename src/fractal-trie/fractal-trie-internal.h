@@ -193,7 +193,7 @@ int ft_op_in_lane(void)
  * This is now UNCONDITIONAL.  The drop was the only shipping behaviour.  Its
  * opt-out (-DFEATURE_FT_MW_LOCK_FINE_KEEP) had no gate config, so the retained
  * mutex was untested by construction.  Both flags are gone.  The group's
- * writer strategy decides at RUNTIME: FINE always drops the FT-wide mutex,
+ * writer sync decides at RUNTIME: FINE always drops the FT-wide mutex,
  * and COARSE always keeps it.
  */
 /*
@@ -2446,9 +2446,9 @@ struct cds_ft_group {
 	 * lock-escalation model).  Copied to each trie at create; a locking
 	 * strategy (COARSE or FINE) makes the trie take the FT-wide writer lock
 	 * at every mutation.  Default CDS_FT_WRITER_LOCK_FINE (DLM), resolved at
-	 * group create from @writer_strategy_set.
+	 * group create from @writer_sync_set.
 	 */
-	enum cds_ft_writer_strategy writer_strategy;
+	enum cds_ft_writer_sync writer_sync;
 	/* Allocation arenas. */
 	struct cds_ft_alloc_arena *arena_order[FT_ALLOC_ORDER_MAX + 1];
 	/*
@@ -3024,7 +3024,7 @@ struct cds_ft {
 	 */
 	struct cds_fair_mutex bulk_lock;
 	/*
-	 * Hot-path gate: writer_strategy == CDS_FT_WRITER_LOCK_FINE.  The
+	 * Hot-path gate: writer_sync == CDS_FT_WRITER_LOCK_FINE.  The
 	 * fine-grained (per-node lock-set) conversions read THIS:
 	 * COARSE deliberately derives no lock-set (§10.5 -- one FT-wide lock, no
 	 * per-node locks), so a per-node acquire there would be pure cost.
@@ -6628,16 +6628,16 @@ struct cds_ft_group_attr {
 	 * explicitly chose a strategy", which calloc-zero alone cannot: unset
 	 * resolves to the DLM default.
 	 */
-	bool writer_strategy_set;
+	bool writer_sync_set;
 	enum cds_ft_numa_policy numa_policy;	/* See cds_ft_group_attr_set_numa_policy. */
 	enum cds_ft_optimize optimize;		/* See cds_ft_group_attr_set_optimize. */
 	/*
 	 * Structural-writer concurrency strategy (MW lock-escalation model).
-	 * Meaningful only when @writer_strategy_set; otherwise the group takes
+	 * Meaningful only when @writer_sync_set; otherwise the group takes
 	 * the CDS_FT_WRITER_LOCK_FINE default.  See
-	 * cds_ft_group_attr_set_writer_strategy.
+	 * cds_ft_group_attr_set_writer_sync.
 	 */
-	enum cds_ft_writer_strategy writer_strategy;
+	enum cds_ft_writer_sync writer_sync;
 };
 
 struct cds_ft_attr {

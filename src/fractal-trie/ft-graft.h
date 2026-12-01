@@ -2375,7 +2375,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 	 * So past this check the source is always an exclusive, distinct
 	 * trie, and this function has no shared-source path.
 	 *
-	 * The check applies under every writer strategy.
+	 * The check applies under every writer sync.
 	 */
 	if (!src_ft->exclusive)
 		return CDS_FT_STATUS_BUSY_ERROR;
@@ -4104,7 +4104,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * A LIVE (lock-mode, non-exclusive) @swap_ft is REJECTED with BUSY
 	 * before anything is touched.  The caller makes it exclusive first
 	 * (cds_ft_make_exclusive).  @dst_ft may be a live concurrent trie.
-	 * The check applies under every writer strategy.
+	 * The check applies under every writer sync.
 	 *
 	 * On success @swap_ft inherits @dst_ft's access discipline (see the
 	 * header).  So it may end up concurrent again.

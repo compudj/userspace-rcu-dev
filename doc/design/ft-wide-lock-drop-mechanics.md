@@ -451,7 +451,7 @@ increment) — structure fine, only the maintained aggregate wrong.
 Mathieu's resolution: **a rank-stats trie always updates the ROOT `nr_keys`, so
 there are no disjoint writers — every count-changing op serialises on the root
 regardless of lock granularity. Fine buys no measured concurrency, so coerce it to
-COARSE.** `group_create` maps `rank_stats_set && writer_strategy != LOCK_COARSE →
+COARSE.** `group_create` maps `rank_stats_set && writer_sync != LOCK_COARSE →
 LOCK_COARSE` (universal: FINE **and** OPTIMISTIC, since OPTIMISTIC+rank has the
 same walk-without-exclusion hazard). A rank-stats trie thus keeps the FT-wide lock
 and the walk runs under exclusion = correct. Cost: coercion sets `lock_mode`, which

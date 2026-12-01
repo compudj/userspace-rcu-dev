@@ -107,7 +107,7 @@ static uint64_t now_ns(void)
 	return (uint64_t) ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
-static struct cds_ft *create_ft(enum cds_ft_writer_strategy strategy,
+static struct cds_ft *create_ft(enum cds_ft_writer_sync strategy,
 		struct cds_ft_group **group_out)
 {
 	struct cds_ft_group_attr *attr;
@@ -118,7 +118,7 @@ static struct cds_ft *create_ft(enum cds_ft_writer_strategy strategy,
 		abort();
 	if (cds_ft_group_attr_set_key_len(attr, KEY_LEN) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr, strategy) < 0)
+	if (cds_ft_group_attr_set_writer_sync(attr, strategy) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
@@ -276,7 +276,7 @@ static void *gp_thread(void *arg)
  * hold a section across the whole pass: that would delay reclaim, every
  * bulk-op gate and every synchronize_rcu caller until the pass ends.
  */
-static int test_compact_gp_progress(enum cds_ft_writer_strategy strategy,
+static int test_compact_gp_progress(enum cds_ft_writer_sync strategy,
 		const char *name)
 {
 	struct cds_ft_group *group;
@@ -366,7 +366,7 @@ static void *reader_thread(void *arg)
  * as a miss or a crash.
  */
 static __attribute__((unused))
-int test_compact_memb_readers(enum cds_ft_writer_strategy strategy,
+int test_compact_memb_readers(enum cds_ft_writer_sync strategy,
 		const char *name)
 {
 	struct cds_ft_group *group;
@@ -430,7 +430,7 @@ out:
  */
 #define MIN_GP_INSIDE_REKEY	24
 
-static struct cds_ft *create_rekey_ft(enum cds_ft_writer_strategy strategy,
+static struct cds_ft *create_rekey_ft(enum cds_ft_writer_sync strategy,
 		struct cds_ft_group **group_out)
 {
 	struct cds_ft_group_attr *attr;
@@ -445,7 +445,7 @@ static struct cds_ft *create_rekey_ft(enum cds_ft_writer_strategy strategy,
 		abort();
 	if (cds_ft_group_attr_set_rekey(attr, true) < 0)
 		abort();
-	if (cds_ft_group_attr_set_writer_strategy(attr, strategy) < 0)
+	if (cds_ft_group_attr_set_writer_sync(attr, strategy) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
@@ -563,7 +563,7 @@ enum rekey_walk {
  * the rekey must walk.  The walk must not hold one read-side section
  * throughout.
  */
-static int test_rekey_walk_gp_progress(enum cds_ft_writer_strategy strategy,
+static int test_rekey_walk_gp_progress(enum cds_ft_writer_sync strategy,
 		enum rekey_walk walk, const char *name)
 {
 	static const uint8_t src[] = { 0 }, dst[] = { 7, 7 };
@@ -680,7 +680,7 @@ out:
  * overflow by the hint alone, so the graft walks the whole source.  No read
  * section may span the graft, or the walk cannot yield.
  */
-static int test_graft_walk_gp_progress(enum cds_ft_writer_strategy strategy,
+static int test_graft_walk_gp_progress(enum cds_ft_writer_sync strategy,
 		const char *name)
 {
 	static const uint8_t dst_key[] = { 7, 7 };
@@ -805,7 +805,7 @@ static void *hang_watchdog(void *arg)
 }
 
 static __attribute__((unused))
-int test_graft_swap_delegate_vs_rekey(enum cds_ft_writer_strategy strategy,
+int test_graft_swap_delegate_vs_rekey(enum cds_ft_writer_sync strategy,
 		const char *name)
 {
 	struct cds_ft_group *group;
@@ -1033,7 +1033,7 @@ int test_iter_cell_cache_across_compact(void)
 }
 
 static __attribute__((unused))
-int compact_gp_progress(enum cds_ft_writer_strategy strategy,
+int compact_gp_progress(enum cds_ft_writer_sync strategy,
 		const char *name)
 {
 	int i, ret = GP_BELOW;
@@ -1044,7 +1044,7 @@ int compact_gp_progress(enum cds_ft_writer_strategy strategy,
 }
 
 static __attribute__((unused))
-int rekey_walk_gp_progress(enum cds_ft_writer_strategy strategy,
+int rekey_walk_gp_progress(enum cds_ft_writer_sync strategy,
 		enum rekey_walk walk, const char *name)
 {
 	int i, ret = GP_BELOW;
@@ -1055,7 +1055,7 @@ int rekey_walk_gp_progress(enum cds_ft_writer_strategy strategy,
 }
 
 static __attribute__((unused))
-int graft_walk_gp_progress(enum cds_ft_writer_strategy strategy,
+int graft_walk_gp_progress(enum cds_ft_writer_sync strategy,
 		const char *name)
 {
 	int i, ret = GP_BELOW;

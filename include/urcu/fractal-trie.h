@@ -1588,8 +1588,8 @@ enum cds_ft_status cds_ft_prev(struct cds_ft *ft,
  * reusable: the same node may be passed to a subsequent insert
  * attempt.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): may run concurrently with
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
@@ -1634,8 +1634,8 @@ enum cds_ft_status cds_ft_insert(struct cds_ft *ft,
  *   - the caller wraps the operation in its own RCU read-side critical
  *     section.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): may run concurrently with
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
@@ -1696,8 +1696,8 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
  * CDS_FT_STATUS_MEMORY_ERROR on error.  On error, @node has not been
  * published and is left reusable for a subsequent insert attempt.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): may run concurrently with
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
@@ -1763,8 +1763,8 @@ enum cds_ft_status cds_ft_insert_replace(struct cds_ft *ft,
  * is absorbed internally: the call re-derives and re-attempts.  So
  * success is never reported without @new_node installed.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): may run concurrently with
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
@@ -1818,8 +1818,8 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
  * the lookup to the remove.  To empty a whole subtree, detach it first:
  * see "Efficient bulk-removal pattern" under "Graft and detach API".
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): may run concurrently with
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
@@ -1880,8 +1880,8 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
  * ages the conflict, so a contended caller escalates into the trie's
  * FIFO writer lane instead of spinning.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): may run concurrently with
  *   cds_ft_insert, cds_ft_insert_unique, cds_ft_insert_replace, cds_ft_replace,
@@ -1958,7 +1958,7 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *
  * Both source and destination tries must belong to the same group.
  * Update concurrency is documented per operation below and depends on
- * the group's writer strategy (cds_ft_group_attr_set_writer_strategy).
+ * the group's writer sync (cds_ft_group_attr_set_writer_sync).
  * Do NOT call these operations from within an RCU read-side critical
  * section. They can block internally on synchronize_rcu() to drain
  * readers. Inside a read-side critical section, that deadlocks or
@@ -2005,7 +2005,7 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  * - > 0: Explicit key length.
  * - 0: Graft at the root (NIL prefix).
  * @src_ft: Source Fractal Trie. Must be in the same group as @dst_ft.
- *          Under every writer strategy, @src_ft must be EXCLUSIVE
+ *          Under every writer sync, @src_ft must be EXCLUSIVE
  *          (cds_ft_make_exclusive): it has no
  *          concurrent readers or writers. A live concurrent source is
  *          rejected with CDS_FT_STATUS_BUSY_ERROR (see below). On
@@ -2026,7 +2026,7 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  * variable-length key groups. Non-root graft (@key_len > 0)
  * requires a variable-length key group (CDS_FT_LEN_VARIABLE).
  *
- * Source-exclusivity requirement.  It holds under every writer strategy.
+ * Source-exclusivity requirement.  It holds under every writer sync.
  * A cross-trie graft consumes @src_ft's whole content.  It holds only
  * @dst_ft's writer lock.  An exclusive @src_ft is private,
  * so no second lock is taken and there is no cross-trie deadlock.  A LIVE
@@ -2052,8 +2052,8 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  * in the same group, or if @src_ft is the same object as @dst_ft.
  * Returns a negative cds_ft_status on other errors.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): the DESTINATION may be a live
  *   trie carrying concurrent writers.  NO caller-side mutex is needed,
@@ -2104,7 +2104,7 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  * - > 0: Explicit key length.
  * - 0: Graft at the root (NIL prefix).
  * @swap_ft: Fractal Trie to exchange content with. Must be in the same
- *           group as @dst_ft. Under every writer strategy, @swap_ft
+ *           group as @dst_ft. Under every writer sync, @swap_ft
  *           must be EXCLUSIVE
  *           (cds_ft_make_exclusive): it has no concurrent readers or
  *           writers. A live concurrent @swap_ft is rejected with
@@ -2134,7 +2134,7 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  *
  * Source-exclusivity requirement.  @swap_ft is the consumed source of the
  * exchange.  Like the source of cds_ft_graft, it must be EXCLUSIVE under
- * every writer strategy.  The op then holds only
+ * every writer sync.  The op then holds only
  * @dst_ft's writer lock, with no cross-trie deadlock.  A LIVE (concurrent,
  * non-exclusive) @swap_ft is rejected with CDS_FT_STATUS_BUSY_ERROR before
  * anything is modified.  Make it exclusive first with
@@ -2157,8 +2157,8 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  * in the same group, or if @swap_ft is the same object as @dst_ft.
  * Returns a negative cds_ft_status on other errors.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): the DESTINATION may be a live
  *   trie carrying concurrent writers.  NO caller-side mutex is needed,
@@ -2227,8 +2227,8 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
  * Returns a negative cds_ft_status on error (including memory
  * allocation failure for the result trie).
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): no caller-side mutex is needed
  *   on @ft.  The whole body runs inside the BULK GATE (see cds_ft_graft).
@@ -2242,7 +2242,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
  *   This op waits for grace periods inside its body (drain seams).  A
  *   point op on @ft may run at a seam, between two of its commits.  Bulk
  *   ops on @ft serialize on a second lock, held across those seams.  See
- *   enum cds_ft_writer_strategy.
+ *   enum cds_ft_writer_sync.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock per trie, so any mix of update operations may be called
@@ -2261,7 +2261,7 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  *           @src_ft into @dst_ft (whole-trie merge).
  * @src_ft: Source Fractal Trie.  Must belong to the same group as
  *          @dst_ft and must not equal @dst_ft.  Under every writer
- *          strategy it must be EXCLUSIVE
+ *          sync it must be EXCLUSIVE
  *          (cds_ft_make_exclusive), exactly as for cds_ft_merge_at and
  *          cds_ft_graft.  A live concurrent source would need a second
  *          trie's writer lock with no lock order.  It is rejected with
@@ -2311,8 +2311,8 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  * So the source unlink is the last fallible step.  Any allocation shortfall
  * rolls the whole operation back cleanly: the merge never leaks.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): identical to cds_ft_merge_at.
  *   This function is a one-line wrapper over it, with the same key on both
@@ -2322,7 +2322,7 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  *
  *   A point op on @dst_ft may run at a drain seam, between two commits of
  *   this op.  Bulk ops serialize on a second lock, held across those
- *   seams.  See enum cds_ft_writer_strategy.
+ *   seams.  See enum cds_ft_writer_sync.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock per trie, so any mix of update operations may be called
@@ -2342,7 +2342,7 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  *          @dst_ft and must NOT equal @dst_ft -- a same-trie move is a
  *          REKEY (see cds_ft_rekey_graft / cds_ft_rekey_merge).  Must be
  *          EXCLUSIVE (cds_ft_make_exclusive), under every writer
- *          strategy.  A live source is rejected with
+ *          sync.  A live source is rejected with
  *          CDS_FT_STATUS_BUSY_ERROR.
  * @src_key: Source-side prefix selecting which @src_ft sub-trie to
  *           move.  May be NULL if @src_key_len is 0.
@@ -2381,8 +2381,8 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  * - @src_ft == @dst_ft.  A same-trie move must use cds_ft_rekey_graft /
  *   cds_ft_rekey_merge.
  *
- * Update concurrency depends on the group's writer strategy
- * (cds_ft_group_attr_set_writer_strategy):
+ * Update concurrency depends on the group's writer sync
+ * (cds_ft_group_attr_set_writer_sync):
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): the DESTINATION may be a live
  *   trie carrying concurrent writers.  NO caller-side mutex is needed,
@@ -3218,7 +3218,7 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *    _last and cds_ft_iter_skip_forward / _reverse step through the keys
  *    one at a time.  A move that commits during the walk makes it count
  *    the moved keys twice or not at all.  Under the other writer
- *    strategies, the library takes its writer lock for the walk while a
+ *    sync, the library takes its writer lock for the walk while a
  *    move is in flight.  Here it has no lock to take.  With rank stats, a
  *    rank query takes two passes like an exact lookup, so it needs no such
  *    care.
@@ -3254,7 +3254,7 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  *
  * Every count-changing mutation updates the single root count.  So no two
  * such writers are ever disjoint, and order statistics imply a COARSE
- * writer strategy.  A CDS_FT_WRITER_LOCK_FINE group that enables rank stats
+ * writer sync.  A CDS_FT_WRITER_LOCK_FINE group that enables rank stats
  * is silently coerced to CDS_FT_WRITER_LOCK_COARSE, for two reasons:
  *   - FINE parallelizes disjoint writers, of which there are none here;
  *   - FINE would run the root-ward count walk without the FT-wide-lock
@@ -3407,7 +3407,7 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  * doc/design/mw-to-fine-locking-remainder.md, section "Moved from the
  * public header (2026-11-19)".
  */
-enum cds_ft_writer_strategy {
+enum cds_ft_writer_sync {
 	CDS_FT_WRITER_LOCK_COARSE = 1,
 	CDS_FT_WRITER_LOCK_FINE = 2,
 	/*
@@ -3445,10 +3445,10 @@ enum cds_ft_writer_strategy {
 };
 
 /*
- * cds_ft_group_attr_set_writer_strategy - Select the group's structural-writer
- *   concurrency strategy (enum cds_ft_writer_strategy); the default is
+ * cds_ft_group_attr_set_writer_sync - Select the group's structural-writer
+ *   concurrency strategy (enum cds_ft_writer_sync); the default is
  *   CDS_FT_WRITER_LOCK_FINE.  Returns CDS_FT_STATUS_OK, or
- *   CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for an unknown @strategy.
+ *   CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for an unknown @sync.
  *
  * CDS_FT_WRITER_LOCK_FINE combined with order statistics
  * (cds_ft_group_attr_set_rank_stats) is coerced to CDS_FT_WRITER_LOCK_COARSE.
@@ -3462,9 +3462,9 @@ enum cds_ft_writer_strategy {
  * So the walk has the exclusion it requires without the library coercing
  * anything.
  */
-enum cds_ft_status cds_ft_group_attr_set_writer_strategy(
+enum cds_ft_status cds_ft_group_attr_set_writer_sync(
 		struct cds_ft_group_attr *attr,
-		enum cds_ft_writer_strategy strategy);
+		enum cds_ft_writer_sync sync);
 
 /*
  * cds_ft_attr_create - Create a per-instance Fractal Trie attribute

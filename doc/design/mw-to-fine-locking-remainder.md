@@ -5053,7 +5053,7 @@ and names are those of the header text. A line that starts with "Status
 longer true. File names are relative to `src/fractal-trie/` unless they
 start with `include/` or `tests/`.
 
-### M1. `enum cds_ft_writer_strategy`: the transition log
+### M1. `enum cds_ft_writer_sync`: the transition log
 
 The header comment had a block titled "☐ TODO -- THE FINE-LOCKING
 TRANSITION IS INCOMPLETE, BUT EVERY POINT OPERATION IS NOW CONVERTED". All
@@ -5547,7 +5547,7 @@ only that the caller does not need to call it first. The recompute of the
 source is in `ft-graft.h` (the call to
 `ft_recompute_max_used_key_len(src_ft)`).
 
-#### M3.4 `cds_ft_group_attr_set_writer_strategy`: the optimistic engine
+#### M3.4 `cds_ft_group_attr_set_writer_sync`: the optimistic engine
 
 The paragraph on the coercion of FINE with order statistics ended with:
 "(The optimistic engine this sentence also weighed no longer exists.)"

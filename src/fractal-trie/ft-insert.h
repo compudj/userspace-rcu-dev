@@ -1083,7 +1083,7 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	 *
 	 * Compaction is NOT in the validated set.  Its concurrency is the
 	 * LAST step of the transition, after rekey (see enum
-	 * cds_ft_writer_strategy).  It requires the caller's exclusion
+	 * cds_ft_writer_sync).  It requires the caller's exclusion
 	 * today.  It therefore never runs beside this op, and the two cannot
 	 * disagree about a word's kind.
 	 *
@@ -7600,7 +7600,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * CDS_FT_WRITER_LOCK_FINE: the FT-wide mutex is dropped for a FINE trie,
 	 * this op acquires NO node lock, and cds_ft_replace is one of the point
 	 * ops the fine-locking transition has not converted (see the TODO at
-	 * enum cds_ft_writer_strategy).  So @old_node->prev is a LIVE word with
+	 * enum cds_ft_writer_sync).  So @old_node->prev is a LIVE word with
 	 * concurrent writers, and the only safe reads of it are (a) through
 	 * ft_dereference_prev_resolved, which strips a parked flip proxy, and
 	 * (b) ONCE -- two observations of a live re-home disagree.  Both rules
@@ -7637,7 +7637,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * DERIVED UNDER IT AND NEEDS NO RE-VALIDATION.
 	 *
 	 * This is the fine-locking conversion the header TODO at
-	 * enum cds_ft_writer_strategy owed for cds_ft_replace.  It is
+	 * enum cds_ft_writer_sync owed for cds_ft_replace.  It is
 	 * DELIBERATELY SMALLER THAN cds_ft_remove's.
 	 *
 	 * Remove re-validates its ROUTING under the lock (★ RE-VALIDATE THE
@@ -7687,7 +7687,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * Bulk peers need nothing here.  G5.25 has a FINE trie RE-TAKE the
 	 * FT-wide lock for the whole window a bulk op is live.  So
 	 * bulk-vs-point is already arbitrated (see the
-	 * enum cds_ft_writer_strategy TODO).
+	 * enum cds_ft_writer_sync TODO).
 	 */
 	if (ft->lock_fine) {
 
