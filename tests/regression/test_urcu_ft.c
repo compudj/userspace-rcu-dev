@@ -109,6 +109,18 @@ static int insert_unique, insert_replace;
 
 static int leak_detection, show_stats, latency_hist;
 
+/*
+ * --rank-stats: create the group with order statistics on
+ * (cds_ft_group_attr_set_rank_stats).
+ * --rank-read=count|nth: each reader iteration calls cds_ft_count_keys()
+ * or cds_ft_lookup_nth() instead of a point lookup.  For lookup_nth, n is
+ * random below the init pool size (-O).  So it can miss after removes.
+ */
+static int rank_stats, rank_check_bad;
+static unsigned int rank_uncounted_depth;	/* --rank-uncounted-depth */
+enum rank_read_mode { RANK_READ_NONE = 0, RANK_READ_COUNT, RANK_READ_NTH };
+static enum rank_read_mode rank_read;
+
 static inline uint64_t lat_now_ns(void)
 {
 	struct timespec ts;
@@ -260,6 +272,9 @@ void show_usage(char **argv)
 	printf("\n");
 #endif
 	printf("  -d, --writer-delay <us>       Writer period (us).\n");
+	printf("      --rank-stats              Turn order statistics on (rank stats).\n");
+	printf("      --rank-read=count|nth     Readers call cds_ft_count_keys / cds_ft_lookup_nth.\n");
+	printf("      --rank-uncounted-depth=L  Keep no count in the top L key bytes (keeps FINE).\n");
 	printf("  -c, --reader-duration <n>     Reader C.S. duration (in loops).\n");
 	printf("  -v, --verbose                 Verbose output.\n");
 	printf("  -a, --affinity <cpu#>         Set CPU affinity (use multiple times).\n");
@@ -1586,6 +1601,8 @@ static
 void *test_ft_rw_thr_reader(void *_count)
 {
 	unsigned long long *count = _count;
+	struct cds_ft_iter *rank_iter = NULL;
+	volatile unsigned long rank_sink = 0;	/* on the stack: not shared */
 	struct cds_ft_node *ft_node;
 	enum cds_ft_status status;
 	uint64_t key;
@@ -1604,11 +1621,28 @@ void *test_ft_rw_thr_reader(void *_count)
 	}
 	cmm_smp_mb();
 
+	if (rank_read != RANK_READ_NONE && cds_ft_iter_create(test_ft, &rank_iter) < 0)
+		abort();
 	for (;;) {
 		uint8_t ftkey[8];
 
 		rcu_read_lock();
 
+		if (rank_read != RANK_READ_NONE) {
+			if (rank_read == RANK_READ_COUNT) {
+				rank_sink += cds_ft_count_keys(test_ft);
+				URCU_TLS(lookup_ok)++;
+			} else {
+				unsigned long n = (unsigned long) rand_r(&URCU_TLS(rand_lookup)) %
+					(init_pool_size ? init_pool_size : 1);
+
+				if (cds_ft_lookup_nth(test_ft, rank_iter, n) == CDS_FT_STATUS_OK)
+					URCU_TLS(lookup_ok)++;
+				else
+					URCU_TLS(lookup_fail)++;
+			}
+			goto read_done;
+		}
 		/* note: only looking up ulong keys */
 		key = ((unsigned long) rand_r(&URCU_TLS(rand_lookup)) % lookup_pool_size) + lookup_pool_offset;
 		key *= key_mul;
@@ -1623,6 +1657,7 @@ void *test_ft_rw_thr_reader(void *_count)
 		} else {
 			URCU_TLS(lookup_ok)++;
 		}
+read_done:
 		rcu_debug_yield_read();
 		if (caa_unlikely(rduration))
 			loop_sleep(rduration);
@@ -1634,6 +1669,8 @@ void *test_ft_rw_thr_reader(void *_count)
 			rcu_quiescent_state();
 	}
 
+	if (rank_iter)
+		cds_ft_iter_destroy(rank_iter);
 	rcu_unregister_thread();
 
 	*count = URCU_TLS(nr_reads);
@@ -1853,6 +1890,13 @@ int do_mt_test(void)
 	if (cds_ft_group_attr_set_writer_sync(attr, writer_sync)
 			!= CDS_FT_STATUS_OK)
 		abort();
+	if (rank_stats && cds_ft_group_attr_set_rank_stats(attr, true)
+			!= CDS_FT_STATUS_OK)
+		abort();
+	if (rank_uncounted_depth &&
+			cds_ft_group_attr_set_rank_uncounted_depth(attr,
+				rank_uncounted_depth) != CDS_FT_STATUS_OK)
+		abort();
 
 	printf("Allocating Fractal Trie for %u-byte keys\n", key_len);
 	if (cds_ft_group_create(attr, &test_ft_group) < 0) {
@@ -1862,6 +1906,13 @@ int do_mt_test(void)
 		goto end;
 	}
 	cds_ft_group_attr_destroy(attr);
+	printf("GROUP writer_sync=%s rank_stats=%d rank_uncounted_depth=%u\n",
+		cds_ft_group_writer_sync(test_ft_group) ==
+			CDS_FT_WRITER_LOCK_FINE ? "fine" :
+		cds_ft_group_writer_sync(test_ft_group) ==
+			CDS_FT_WRITER_LOCK_COARSE ? "coarse" : "external-sync",
+		(int) cds_ft_group_rank_stats(test_ft_group),
+		cds_ft_group_rank_uncounted_depth(test_ft_group));
 	if (cds_ft_create(test_ft_group, NULL, &test_ft) < 0) {
 		cds_ft_group_destroy(test_ft_group);
 		printf("Error allocating Fractal Trie.\n");
@@ -1922,6 +1973,35 @@ int do_mt_test(void)
 	}
 	urcu_qsbr_thread_online();
 
+	if (rank_stats) {
+		/*
+		 * All threads are joined.  cds_ft_verify() must pass, and it
+		 * checks the count of each counted node.  cds_ft_count_keys()
+		 * must equal the number of keys a walk finds.
+		 */
+		struct cds_ft_iter *vit;
+		unsigned long nwalk = 0, ncount;
+		enum cds_ft_status vs;
+
+		rcu_read_lock();
+		vs = cds_ft_verify(test_ft, stderr);
+		ncount = cds_ft_count_keys(test_ft);
+		if (cds_ft_iter_create(test_ft, &vit) < 0)
+			abort();
+		if (cds_ft_lookup_first(test_ft, vit) == CDS_FT_STATUS_OK) {
+			do {
+				nwalk++;
+			} while (cds_ft_next(test_ft, vit) == CDS_FT_STATUS_OK);
+		}
+		cds_ft_iter_destroy(vit);
+		rcu_read_unlock();
+		printf("RANK-CHECK verify=%s count_keys=%lu walk=%lu %s\n",
+			cds_ft_status_to_string(vs), ncount, nwalk,
+			(vs == CDS_FT_STATUS_OK && ncount == nwalk) ? "OK" : "BAD");
+		if (vs != CDS_FT_STATUS_OK || ncount != nwalk)
+			rank_check_bad = 1;
+	}
+
 	printf("SUMMARY nr_readers=%u nr_writers=%u duration=%lu "
 		"reads=%llu writes=%llu inserts=%llu insert_exists=%llu "
 		"removes=%llu\n",
@@ -1970,7 +2050,7 @@ int do_mt_test(void)
 	free(tid_writer);
 	free(count_reader);
 	free(count_writer);
-	ret = 0;
+	ret = rank_check_bad ? -1 : 0;
 end:
 	return ret;
 }
@@ -2145,6 +2225,9 @@ enum {
 	OPT_YIELD_WRITER,
 	OPT_VERIFY_AT_MUTATION_PERIOD,
 	OPT_LATENCY_HIST,
+	OPT_RANK_STATS,
+	OPT_RANK_READ,
+	OPT_RANK_UNCOUNTED_DEPTH,
 };
 
 int main(int argc, char **argv)
@@ -2176,6 +2259,9 @@ int main(int argc, char **argv)
 		{ "leak-detection",		no_argument,		NULL, 'l' },
 		{ "show-stats",			no_argument,		NULL, 'Z' },
 		{ "latency-hist",		no_argument,		NULL, OPT_LATENCY_HIST },
+		{ "rank-stats",			no_argument,		NULL, OPT_RANK_STATS },
+		{ "rank-read",			required_argument,	NULL, OPT_RANK_READ },
+		{ "rank-uncounted-depth",	required_argument,	NULL, OPT_RANK_UNCOUNTED_DEPTH },
 		{ "dictionary",			no_argument,		NULL, 'D' },
 		{ "reverse-sort",		no_argument,		NULL, 'q' },
 		{ "torture-test-string",	no_argument,		NULL, 'o' },
@@ -2299,6 +2385,20 @@ int main(int argc, char **argv)
 			break;
 		case OPT_LATENCY_HIST:
 			latency_hist = 1;
+			break;
+		case OPT_RANK_STATS:
+			rank_stats = 1;
+			break;
+		case OPT_RANK_UNCOUNTED_DEPTH:
+			rank_uncounted_depth = (unsigned int) strtoul(optarg, NULL, 0);
+			break;
+		case OPT_RANK_READ:
+			if (!strcmp(optarg, "count"))
+				rank_read = RANK_READ_COUNT;
+			else if (!strcmp(optarg, "nth"))
+				rank_read = RANK_READ_NTH;
+			else
+				goto usage_error;
 			break;
 		case 'D':
 			test_dictionary = 1;
