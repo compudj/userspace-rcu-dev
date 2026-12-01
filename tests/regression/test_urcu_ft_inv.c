@@ -32593,6 +32593,9 @@ extern unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_demoted_carries(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft);
+extern void _cds_ft_debug_rank_lane(unsigned long *episodes,
+		unsigned long *ns, unsigned long *ns_max);
 extern int _cds_ft_debug_in_place_enabled(void);
 
 #define RNTH_DENSE	1024
@@ -32637,6 +32640,15 @@ struct rnth_ctx {
 	unsigned long max_uncounted;	/* most uncounted nodes in a round */
 	/* Most uncounted nodes past the initial set in a round. */
 	unsigned long max_demoted;
+	/*
+	 * Uncounted nodes at the previous parked round, and the rounds
+	 * which found fewer than that: the uncounted set shrank.
+	 */
+	unsigned long prev_uncounted;
+	unsigned long shrinks;
+	/* Recount passes of the compactor, and their counts. */
+	struct cds_ft_rank_recount_pass rc_total;
+	unsigned long recount_busy;
 };
 
 static int rnth_in_pool(const struct rnth_ctx *c, uint64_t v)
@@ -32791,6 +32803,9 @@ static int rnth_check(struct rnth_ctx *c, unsigned int round)
 			c->max_uncounted = unc;
 		if (dem > c->max_demoted)
 			c->max_demoted = dem;
+		if (round && unc < c->prev_uncounted)
+			c->shrinks++;
+		c->prev_uncounted = unc;
 	}
 	cds_ft_for_each_rcu(ft, it) {
 		uint8_t k[8];
@@ -32900,6 +32915,43 @@ static void *rnth_compactor(void *arg)
 		}
 		if (cds_ft_compact(c->ft) == CDS_FT_COMPACT_DONE)
 			c->compactions++;
+		/*
+		 * A dynamic run also recounts beside the writers, without
+		 * force (it skips hot nodes), on odd rounds; one round in
+		 * four, forced, for two steps only.  Each step is a lane
+		 * episode: the writers queue for it.
+		 */
+		if (c->dynamic && (uatomic_load(&c->hot) & 1)) {
+			bool force = (uatomic_load(&c->hot) & 3) == 3;
+			struct cds_ft_rank_recount_state *st =
+				cds_ft_rank_recount_begin(c->ft, force);
+			enum cds_ft_rank_recount_status rs =
+				CDS_FT_RANK_RECOUNT_MORE;
+			struct cds_ft_rank_recount_pass tot;
+			unsigned int n = 0;
+
+			if (!st)
+				report_violation(c->name, "recount begin");
+			while (st && rs != CDS_FT_RANK_RECOUNT_DONE &&
+					n++ < (force ? 2U : 256U)) {
+				rs = cds_ft_rank_recount_step(st, 64);
+				if (rs == CDS_FT_RANK_RECOUNT_INVALID_ARGUMENT)
+					report_violation(c->name,
+						"recount step refused");
+				rcu_quiescent_state();
+			}
+			if (st && rs != CDS_FT_RANK_RECOUNT_DONE && !force)
+				c->recount_busy++;
+			if (st && cds_ft_rank_recount_last_pass(st, NULL,
+					&tot)) {
+				c->rc_total.promoted += tot.promoted;
+				c->rc_total.deferred += tot.deferred;
+				c->rc_total.refused += tot.refused;
+				c->rc_total.hot += tot.hot;
+				c->rc_total.missed += tot.missed;
+			}
+			cds_ft_rank_recount_end(st);
+		}
 		rcu_quiescent_state();
 	}
 	if (parked)
@@ -33048,17 +33100,44 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 			depth);
 		ret = -1;
 	}
-	fprintf(stderr, "# %s: L=%u%s rounds=%u inserts=%lu "
-		"removes=%lu reads=%lu nth_notfound=%lu compactions=%lu "
-		"demotions=%lu demoted_nodes=%lu carries=%ld max_uncounted=%lu "
-		"violations=%lu -> %s\n",
-		name, depth, dynamic ? " dynamic" : "", round, tins, trem,
-		treads, tnf, c.compactions,
-		_cds_ft_debug_rank_demotions(c.ft), c.max_demoted,
-		(long) _cds_ft_debug_rank_demoted_carries(c.ft),
-		c.max_uncounted,
-		(unsigned long) atomic_load(&violation_count),
-		ret ? "RED" : "ok");
+	/*
+	 * The promotion (design section 5.3).  The hot block moves each
+	 * round, so the nodes demoted in an old block cool down, and the
+	 * writers that still stop there, and the compactor's recounts,
+	 * promote them.  A run that demoted must also have promoted, and
+	 * its uncounted set must have shrunk at a parked round.
+	 */
+	if (dynamic && c.max_demoted &&
+			(!_cds_ft_debug_rank_promotions(c.ft) || !c.shrinks)) {
+		fprintf(stderr, "%s: L=%u: %lu promotions, the uncounted set "
+			"shrank %lu times\n", name, depth,
+			_cds_ft_debug_rank_promotions(c.ft), c.shrinks);
+		ret = -1;
+	}
+	{
+		unsigned long ep, ns, nsmax;
+
+		_cds_ft_debug_rank_lane(&ep, &ns, &nsmax);
+		fprintf(stderr, "# %s: L=%u%s rounds=%u inserts=%lu "
+			"removes=%lu reads=%lu nth_notfound=%lu "
+			"compactions=%lu demotions=%lu demoted_nodes=%lu "
+			"carries=%ld max_uncounted=%lu final_uncounted=%lu "
+			"shrinks=%lu promotions=%lu recount: promoted=%lu "
+			"deferred=%lu refused=%lu hot=%lu missed=%lu "
+			"busy=%lu lane: episodes=%lu ns_avg=%lu ns_max=%lu "
+			"violations=%lu -> %s\n",
+			name, depth, dynamic ? " dynamic" : "", round, tins,
+			trem, treads, tnf, c.compactions,
+			_cds_ft_debug_rank_demotions(c.ft), c.max_demoted,
+			(long) _cds_ft_debug_rank_demoted_carries(c.ft),
+			c.max_uncounted, c.prev_uncounted, c.shrinks,
+			_cds_ft_debug_rank_promotions(c.ft),
+			c.rc_total.promoted, c.rc_total.deferred,
+			c.rc_total.refused, c.rc_total.hot, c.rc_total.missed,
+			c.recount_busy, ep, ep ? ns / ep : 0, nsmax,
+			(unsigned long) atomic_load(&violation_count),
+			ret ? "RED" : "ok");
+	}
 	if (drain_and_destroy(c.ft, group))
 		ret = -1;
 	return ret;
