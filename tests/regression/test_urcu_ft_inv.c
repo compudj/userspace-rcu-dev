@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(155 + NR_TESTS_REKEY_DLM)	/* +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(156 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -32552,6 +32552,368 @@ static int inv_graft_swap_delegate_vs_rekey(void)
 	return ret;
 }
 
+/*
+ * Check lookup_nth and lookup_nth_last while writers change a
+ * rank-stats trie.
+ *
+ * Writers call cds_ft_insert_unique and remove on random keys of a
+ * fixed pool of 4-byte keys.  The pool has two parts:
+ *   - a dense block, keys 0 to 1023.  They share their first two
+ *     bytes, so compressed runs split and merge;
+ *   - keys spread over the whole 32-bit space, so that the root
+ *     fans out.
+ * Half the pool is present at the start.  Readers loop on
+ * cds_ft_count_keys, then on cds_ft_lookup_nth or
+ * cds_ft_lookup_nth_last.
+ *
+ * Concurrent invariants:
+ *   - count_keys never exceeds the pool size;
+ *   - a key returned by lookup_nth / _last is a 4-byte key of the pool.
+ *     This catches a rank walk which re-anchors on a merged
+ *     compressed node (rewind > 0 in ft_lookup_nth_rank_pass()).
+ *     With level -= rewind + 1 there, the walk entered the merged
+ *     node one byte too shallow.  It then returned a 3-byte key
+ *     with shifted bytes.
+ * Every 40 ms the writers park, and the main thread checks these
+ * (the readers keep running):
+ *   - cds_ft_verify;
+ *   - count_keys == forward iteration count;
+ *   - lookup_nth(i) and lookup_nth_last(i) return the i-th key of the
+ *     forward / reverse iteration, for every i;
+ *   - count_keys_prefix on the first 1, 2 and 3 bytes of a few
+ *     present keys == the number of iterated keys with that prefix.
+ * The merge case needs a build with FEATURE_FT_SKIP_COMPRESSED.
+ * Runs for FT_INV_RANK_NTH_MS ms (default 1500).  The merge window
+ * is narrow: with level -= rewind + 1, the readers hit it about
+ * 5 times a second in testing.
+ */
+#define RNTH_DENSE	1024
+#define RNTH_SPREAD	1024
+#define RNTH_POOL	(RNTH_DENSE + RNTH_SPREAD)
+#define RNTH_WRITERS	4
+#define RNTH_READERS	2
+
+struct rnth_ctx {
+	struct cds_ft *ft;
+	uint64_t pool[RNTH_POOL];
+	int run;		/* writers run while set */
+	int parked;		/* number of parked writers */
+	int stop;
+	unsigned long ins[RNTH_WRITERS], rem[RNTH_WRITERS];
+	unsigned long reads[RNTH_READERS], nth_nf[RNTH_READERS];
+	unsigned int wid, rid;
+};
+
+static int rnth_in_pool(const struct rnth_ctx *c, uint64_t v)
+{
+	unsigned int i;
+
+	if (v < RNTH_DENSE)
+		return 1;
+	for (i = RNTH_DENSE; i < RNTH_POOL; i++)
+		if (c->pool[i] == v)
+			return 1;
+	return 0;
+}
+
+static void *rnth_writer(void *arg)
+{
+	struct rnth_ctx *c = (struct rnth_ctx *) arg;
+	unsigned int id = uatomic_add_return(&c->wid, 1) - 1;
+	unsigned int seed = 0x9e3779b9u * (id + 1);
+	unsigned long nops = 0;
+	bool parked = false;
+
+	rcu_register_thread();
+	while (!uatomic_load(&c->stop)) {
+		if (!uatomic_load(&c->run)) {
+			if (!parked) {
+				parked = true;
+				uatomic_inc(&c->parked);
+			}
+			rcu_quiescent_state();
+			continue;
+		}
+		if (parked) {
+			parked = false;
+			uatomic_dec(&c->parked);
+		}
+		{
+			uint64_t v = c->pool[rand_r(&seed) % RNTH_POOL];
+
+			if (rand_r(&seed) & 1) {
+				struct ft_test_node *n = node_alloc(v);
+				struct cds_ft_node *dup = NULL;
+				uint8_t k[8] = { 0 };
+				enum cds_ft_status st;
+
+				cds_ft_u64_to_key(c->ft, v, k, CDS_FT_LEN_DEFAULT);
+				memcpy(n->okey, k, sizeof(k));
+				rcu_read_lock();
+				st = cds_ft_insert_unique(c->ft, k,
+					CDS_FT_LEN_DEFAULT, &n->node, &dup);
+				rcu_read_unlock();
+				if (st == CDS_FT_STATUS_OK)
+					c->ins[id]++;
+				else
+					node_free(n);
+			} else if (remove_u64(c->ft, v) == CDS_FT_STATUS_OK) {
+				c->rem[id]++;
+			}
+		}
+		if ((++nops & 0x1f) == 0)
+			rcu_quiescent_state();
+	}
+	if (parked)
+		uatomic_dec(&c->parked);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *rnth_reader(void *arg)
+{
+	struct rnth_ctx *c = (struct rnth_ctx *) arg;
+	unsigned int id = uatomic_add_return(&c->rid, 1) - 1;
+	unsigned int seed = 0x85ebca6bu * (id + 1);
+	struct cds_ft_iter *iter;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(c->ft, &iter) < 0)
+		abort();
+	while (!uatomic_load(&c->stop)) {
+		unsigned long cnt, n;
+		enum cds_ft_status st;
+		int last;
+
+		rcu_read_lock();
+		cnt = cds_ft_count_keys(c->ft);
+		if (cnt > RNTH_POOL)
+			report_violation("inv_rank_nth_vs_writers",
+				"count_keys %lu > pool %u", cnt,
+				(unsigned int) RNTH_POOL);
+		n = rand_r(&seed) % (cnt ? cnt : 1);
+		last = rand_r(&seed) & 1;
+		st = last ? cds_ft_lookup_nth_last(c->ft, iter, n) :
+			cds_ft_lookup_nth(c->ft, iter, n);
+		if (st == CDS_FT_STATUS_OK) {
+			uint8_t k[8];
+			size_t kl;
+			uint64_t v;
+
+			cds_ft_iter_get_key(iter, k, sizeof(k), &kl);
+			v = cds_ft_key_to_u64(c->ft, k, CDS_FT_LEN_DEFAULT);
+			if (kl != 4 || !rnth_in_pool(c, v)) {
+				report_violation("inv_rank_nth_vs_writers",
+					"lookup_nth%s(%lu) returned a key not "
+					"in the pool (%" PRIu64 ", len %zu)",
+					last ? "_last" : "", n, v, kl);
+			}
+		} else {
+			c->nth_nf[id]++;
+		}
+		rcu_read_unlock();
+		c->reads[id]++;
+		if ((c->reads[id] & 0x3f) == 0)
+			rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/* Quiescent checks.  Writers are parked.  Readers keep running. */
+static int rnth_check(struct rnth_ctx *c, unsigned int round)
+{
+	struct cds_ft *ft = c->ft;
+	static uint64_t fwd[RNTH_POOL];
+	struct cds_ft_iter *it, *q;
+	unsigned long nf = 0, i, cnt;
+	int ret = 0;
+	unsigned int p;
+
+	if (quiescent_count_check(ft, "inv_rank_nth_vs_writers", "round") < 0)
+		return -1;
+	if (cds_ft_iter_create(ft, &it) < 0 || cds_ft_iter_create(ft, &q) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(ft, it) {
+		uint8_t k[8];
+		size_t kl;
+
+		cds_ft_iter_get_key(it, k, sizeof(k), &kl);
+		if (nf < RNTH_POOL)
+			fwd[nf] = cds_ft_key_to_u64(ft, k, CDS_FT_LEN_DEFAULT);
+		nf++;
+	}
+	cnt = cds_ft_count_keys(ft);
+	for (i = 0; i < nf && i < RNTH_POOL && !ret; i++) {
+		uint8_t k[8];
+		size_t kl;
+
+		if (cds_ft_lookup_nth(ft, q, i) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "inv_rank_nth_vs_writers: round "
+				"%u: lookup_nth(%lu) not found (count %lu)\n",
+				round, i, cnt);
+			ret = -1;
+			break;
+		}
+		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
+		if (cds_ft_key_to_u64(ft, k, CDS_FT_LEN_DEFAULT) != fwd[i]) {
+			fprintf(stderr, "inv_rank_nth_vs_writers: round "
+				"%u: lookup_nth(%lu) = %" PRIu64 ", walk %"
+				PRIu64 "\n", round, i,
+				cds_ft_key_to_u64(ft, k, CDS_FT_LEN_DEFAULT),
+				fwd[i]);
+			ret = -1;
+			break;
+		}
+		if (cds_ft_lookup_nth_last(ft, q, i) != CDS_FT_STATUS_OK) {
+			ret = -1;
+			fprintf(stderr, "inv_rank_nth_vs_writers: round "
+				"%u: lookup_nth_last(%lu) not found\n",
+				round, i);
+			break;
+		}
+		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
+		if (cds_ft_key_to_u64(ft, k, CDS_FT_LEN_DEFAULT) !=
+				fwd[nf - 1 - i]) {
+			fprintf(stderr, "inv_rank_nth_vs_writers: round "
+				"%u: lookup_nth_last(%lu) mismatch\n",
+				round, i);
+			ret = -1;
+			break;
+		}
+	}
+	/* count_keys_prefix on 1..3 bytes of a few present keys. */
+	for (p = 1; p <= 3 && !ret && nf; p++) {
+		unsigned long s;
+
+		for (s = 0; s < nf && !ret; s += 1 + nf / 5) {
+			uint8_t pk[8] = { 0 };
+			unsigned long want = 0, got, j;
+
+			cds_ft_u64_to_key(ft, fwd[s], pk, CDS_FT_LEN_DEFAULT);
+			for (j = 0; j < nf; j++) {
+				uint8_t jk[8] = { 0 };
+
+				cds_ft_u64_to_key(ft, fwd[j], jk,
+					CDS_FT_LEN_DEFAULT);
+				if (!memcmp(jk, pk, p))
+					want++;
+			}
+			got = cds_ft_count_keys_prefix(ft, pk, p);
+			if (got != want) {
+				fprintf(stderr, "inv_rank_nth_vs_writers: "
+					"round %u: count_keys_prefix(len %u) "
+					"%lu, walk %lu\n", round, p, got,
+					want);
+				ret = -1;
+			}
+		}
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	cds_ft_iter_destroy(q);
+	return ret;
+}
+
+static int inv_rank_nth_vs_writers(void)
+{
+	static struct rnth_ctx c;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	pthread_t w[RNTH_WRITERS], r[RNTH_READERS];
+	struct timespec t0;
+	unsigned long tins = 0, trem = 0, treads = 0, tnf = 0;
+	unsigned int i, round = 0;
+	const char *ms_s = getenv("FT_INV_RANK_NTH_MS");
+	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 1500;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	for (i = 0; i < RNTH_DENSE; i++)
+		c.pool[i] = i;
+	for (i = 0; i < RNTH_SPREAD; i++)
+		c.pool[RNTH_DENSE + i] =
+			(uint32_t) ((i + 1) * 2654435761u) | 0x10000u;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 4) < 0 ||
+	    cds_ft_group_attr_set_speculative_key_offset(attr,
+			offsetof(struct ft_test_node, okey)) < 0 ||
+	    cds_ft_group_attr_set_rank_stats(attr, true) < 0)
+		abort();
+	if (getenv("FT_INV_NO_ORDERED_LIST") &&
+			cds_ft_group_attr_set_ordered_list(attr, false) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &c.ft) < 0)
+		abort();
+	cds_ft_make_shared(c.ft);
+
+	/* Half the pool present at start. */
+	rcu_read_lock();
+	for (i = 0; i < RNTH_POOL; i += 2) {
+		struct ft_test_node *n = node_alloc(c.pool[i]);
+
+		if (insert_u64(c.ft, c.pool[i], n) != CDS_FT_STATUS_OK)
+			node_free(n);
+	}
+	rcu_read_unlock();
+
+	uatomic_store(&c.run, 1);
+	for (i = 0; i < RNTH_WRITERS; i++)
+		pthread_create(&w[i], NULL, rnth_writer, &c);
+	for (i = 0; i < RNTH_READERS; i++)
+		pthread_create(&r[i], NULL, rnth_reader, &c);
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (!ret && elapsed_ms(&t0) < ms) {
+		struct timespec t1;
+
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		while (elapsed_ms(&t1) < 40)
+			rcu_quiescent_state();
+		uatomic_store(&c.run, 0);
+		while (uatomic_load(&c.parked) != RNTH_WRITERS)
+			rcu_quiescent_state();
+		if (rnth_check(&c, round) < 0)
+			ret = -1;
+		round++;
+		uatomic_store(&c.run, 1);
+	}
+	uatomic_store(&c.stop, 1);
+	rcu_thread_offline();
+	for (i = 0; i < RNTH_WRITERS; i++)
+		pthread_join(w[i], NULL);
+	for (i = 0; i < RNTH_READERS; i++)
+		pthread_join(r[i], NULL);
+	rcu_thread_online();
+	if (!ret && rnth_check(&c, round) < 0)
+		ret = -1;
+	for (i = 0; i < RNTH_WRITERS; i++) {
+		tins += c.ins[i];
+		trem += c.rem[i];
+	}
+	for (i = 0; i < RNTH_READERS; i++) {
+		treads += c.reads[i];
+		tnf += c.nth_nf[i];
+	}
+	if (atomic_load(&violation_count))
+		ret = -1;
+	fprintf(stderr, "# inv_rank_nth_vs_writers: rounds=%u inserts=%lu "
+		"removes=%lu reads=%lu nth_notfound=%lu violations=%lu -> %s\n",
+		round, tins, trem, treads, tnf,
+		(unsigned long) atomic_load(&violation_count),
+		ret ? "RED" : "ok");
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -32836,6 +33198,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_concurrent_insert_replace_coarse);
 	RUN_TEST(inv_nil_key_insert_vs_remove_all);
 	RUN_TEST(inv_compact_one_shot_grace_period);
+	RUN_TEST(inv_rank_nth_vs_writers);
 
 	rcu_barrier();
 	rcu_unregister_thread();

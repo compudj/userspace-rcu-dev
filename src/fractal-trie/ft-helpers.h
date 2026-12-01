@@ -2726,11 +2726,14 @@ unsigned int ft_upwalk_edge_bytes(struct cds_ft_inode_flag *cur,
  *   - merge: the live path was shortened by absorbing the slot's level into a
  *     longer compressed.  The first hop already exceeds skip_len.  The
  *     encoded position is now interior to that compressed.  Re-anchor
- *     shallower (its parent) and have the caller rewind its descent cursor by
- *     @*rewind bytes.
+ *     shallower (its parent).  The compressed starts @*rewind bytes
+ *     above the encoded position.
  *
  * @skip_ptr: the failing skip pointer (encodes child @G + skip_len).
- * @rewind:   out -- bytes the caller must back its descent cursor/level up by.
+ * @rewind:   out -- how many key bytes above the slot's child position
+ *            the node at @at_pos starts (0 for a split).  A caller
+ *            which re-reads the returned holder backs up one byte
+ *            more.
  * @at_pos:   out (may be NULL) -- the live node spanning/at the encoded position
  *            (the merge target for rewind > 0).  Accumulator walkers (nth /
  *            iter_skip) descend INTO it on rewind > 0, because re-scanning the

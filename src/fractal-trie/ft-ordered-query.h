@@ -437,9 +437,14 @@ enum cds_ft_status ft_lookup_nth_rank_pass(struct cds_ft *ft,
 			 *     -1, so nothing is accumulated for it yet.
 			 *     Descend INTO that merged node: re-scanning the
 			 *     shallower holder would double-count.
-			 *     level -= rewind + 1, so that the loop's level++
-			 *     lands the compressed handler at the merged
-			 *     node's depth.  remaining is unchanged.
+			 *     The merged node starts @rewind key bytes
+			 *     above the depth of @child.  So level -=
+			 *     rewind: the loop's level++ then hands the
+			 *     merged node to the compressed handler at
+			 *     its own depth.  remaining is unchanged.
+			 *     The precise lookup backs up by rewind + 1
+			 *     instead: it re-reads the holder, which
+			 *     sits one byte above the merged node.
 			 */
 			if (caa_unlikely(ft_node_skip_compressed(child))) {
 				unsigned int rewind;
@@ -472,7 +477,7 @@ enum cds_ft_status ft_lookup_nth_rank_pass(struct cds_ft *ft,
 					child = merged;
 				} else {
 					node_flag = merged;
-					level -= (int) rewind + 1;
+					level -= (int) rewind;
 					goto next_level;
 				}
 			}
@@ -695,7 +700,7 @@ enum cds_ft_status ft_lookup_nth_last_rank_pass(struct cds_ft *ft,
 					child = merged;
 				} else {
 					node_flag = merged;
-					level -= (int) rewind + 1;
+					level -= (int) rewind;
 					goto next_level;
 				}
 			}
