@@ -517,11 +517,13 @@ int ft_verify_skip_encoding(const struct cds_ft *ft, FILE *out, struct cds_ft_in
 /*
  * Uncounted nodes (ft_rank_uncounted_on): check the stored state of the
  * node @m at start depth @depth, below @expected_parent.  The checks are:
- *   - Top rule: the parent of an uncounted node is uncounted.
- *   - No word has PROMOTING set: no code sets it.
+ *   - Top rule: the parent of an UNCOUNTED node is UNCOUNTED.
+ *   - A node is pinned (FT_RANK_W_PINNED) exactly when its start depth
+ *     is below the initial depth.
  *   - Without the dynamic mode, the uncounted nodes are exactly those
  *     whose start depth is below the initial depth.
- * Return 0 when all of them hold, -1 otherwise.  Set *@uncounted.
+ * Return 0 when all of them hold, -1 otherwise.  Set *@uncounted when
+ * @m holds no count.
  */
 static
 int ft_verify_rank_state(const struct cds_ft *ft, FILE *out,
@@ -537,18 +539,19 @@ int ft_verify_rank_state(const struct cds_ft *ft, FILE *out,
 		return 0;
 	w = ft_rank_word_load(m);
 	*uncounted = ft_rank_word_uncounted(w);
-	if (*uncounted && (w & FT_RANK_W_PROMOTING)) {
-		if (out)
-			fprintf(out, "ft_verify: depth %u: node %p nr_keys %#lx "
-				"is PROMOTING\n", depth, node_flag, w);
-		return -1;
-	}
 	p = ft_parent_node(expected_parent);
 	if (*uncounted && p && !ft_rank_flag_uncounted(ft, p)) {
 		if (out)
 			fprintf(out, "ft_verify: depth %u: uncounted node %p "
 				"below counted parent %p\n", depth, node_flag,
 				p);
+		return -1;
+	}
+	if (ft_rank_word_pinned(w) != (depth < ft->rank_initial_depth)) {
+		if (out)
+			fprintf(out, "ft_verify: depth %u: node %p nr_keys %#lx: "
+				"pinned below the initial depth %u only\n",
+				depth, node_flag, w, ft->rank_initial_depth);
 		return -1;
 	}
 	if (!ft->rank_dynamic &&

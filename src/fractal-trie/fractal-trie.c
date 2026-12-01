@@ -1128,13 +1128,15 @@ void cds_ft_debug_ext_violation(unsigned int kind, struct cds_ft *ft,
  * _cds_ft_debug_rank_demotions: return the number of demotions recorded
  * on @ft.  A record whose commit aborted is counted too.
  *
- * _cds_ft_debug_rank_uncounted_nodes: return the number of uncounted nodes
- * of @ft.  Call it from a read-side critical section.  The answer is
- * exact only when no writer runs.
+ * _cds_ft_debug_rank_uncounted_nodes: return the number of uncounted
+ * nodes of @ft.  Call it from a read-side
+ * critical section.  The answer is exact only when no writer runs.
  *
  * _cds_ft_debug_rank_demoted_nodes: the same, counting only the nodes at a
  * start depth of the initial depth or more.  Only a committed demotion, or
- * a node built from a demoted one, makes them.
+ * a node built from a demoted one, makes them.  Without an uncounted
+ * depth, the initial depth is 0: this counts every uncounted node, the
+ * root included.
  *
  * _cds_ft_debug_rank_demoted_carries: return the number of fresh nodes and
  * copies that took the state of a demoted node.  Return ULONG_MAX on a
@@ -1205,4 +1207,23 @@ unsigned long _cds_ft_debug_rank_demoted_carries(struct cds_ft *ft)
 	(void) ft;
 	return ULONG_MAX;
 #endif
+}
+
+/*
+ * TEST/DEBUG (NOT public API).  Promotion
+ * (doc/design/ft-rank-stats-uncounted-hot-nodes.md, section 5.3).
+ *
+ * _cds_ft_debug_rank_epoch_advance: move the heat clock forward by @n
+ * epochs, for every trie.  @n >= 8 cools every node down to a zero heat.
+ *
+ * _cds_ft_debug_rank_promote_off: while @off, no writer promotes a node.
+ */
+void _cds_ft_debug_rank_epoch_advance(unsigned int n)
+{
+	uatomic_add(&ft_rank_epoch_bias, (unsigned long) n);
+}
+
+void _cds_ft_debug_rank_promote_off(int off)
+{
+	uatomic_store(&ft_rank_promote_off, off);
 }

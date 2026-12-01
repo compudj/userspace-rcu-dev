@@ -3417,16 +3417,15 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
  * keeps its count.  A writer notes each time it fails to take the lock
  * of a counted node because another writer holds it.  When this happens
  * often enough on one node, the writer makes a node uncounted.  That is
- * the refused node when its parent is uncounted.  Otherwise it is the
- * highest counted ancestor of the refused node.  So the uncounted nodes
- * stay the top of the trie.  The rank queries sum the children of an
- * uncounted node, as with cds_ft_group_attr_set_rank_uncounted_depth.
+ * the refused node when it is the root or its parent is uncounted.
+ * Otherwise it is the highest counted ancestor of the refused node.  So
+ * the uncounted nodes stay the top of the trie.  The rank queries sum the
+ * children of an uncounted node, as with
+ * cds_ft_group_attr_set_rank_uncounted_depth.
  *
  * The uncounted depth, when set, gives the initial uncounted nodes.  A node
- * built at a start depth below it starts uncounted.  Without it, only the
- * root starts uncounted.  A node made uncounted stays uncounted.  So the
- * uncounted set only grows, and each new uncounted node makes the rank
- * queries slower.
+ * built at a start depth below it starts uncounted, and stays uncounted.
+ * Without it, every node starts counted, the root included.
  *
  * The bulk ops return CDS_FT_STATUS_NOT_SUPPORTED, as with an uncounted
  * depth.  The results of the rank queries are approximate while writers

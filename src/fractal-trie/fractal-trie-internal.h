@@ -2017,6 +2017,19 @@ struct cds_ft_metadata {
 	 */
 	uint8_t incoming_byte;
 #endif
+	/*
+	 * @heat and @heat_epoch: the heat of an uncounted node of a dynamic
+	 * rank-stats trie, and the 8-bit epoch at which it was last written
+	 * (design section 5.4, ft_rank_heat_at).  A signal, not a state:
+	 * relaxed loads and stores from any thread, without a lock, and a
+	 * lost update is fine.  So they are not in @nr_keys, whose updates
+	 * must not clobber the state, the count or a parked proxy.  Two
+	 * bytes of their own, not bitfields: each is a separate memory
+	 * location.  In the far layout they fill the tail padding, so the
+	 * struct keeps its size.  0 on a fresh node (zeroed allocation).
+	 */
+	uint8_t heat;
+	uint8_t heat_epoch;
 #ifdef FEATURE_FT_HOLD_TRACE
 	/*
 	 * E.2 exclusion-oracle stamp: which thread currently claims this
@@ -2810,7 +2823,8 @@ struct cds_ft {
 	bool rank_state;
 	/*
 	 * A fresh node whose start depth is below this starts uncounted:
-	 * rank_uncounted_depth, or 1 (only the root) without one.
+	 * rank_uncounted_depth.  0 without one: every fresh node, the root
+	 * included, then starts counted.
 	 */
 	unsigned int rank_initial_depth;
 

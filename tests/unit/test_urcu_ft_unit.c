@@ -328,6 +328,7 @@ extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
+extern void _cds_ft_debug_rank_promote_off(int off);
 #ifdef __cplusplus
 }
 #endif
@@ -44384,8 +44385,9 @@ static unsigned long rdyn_uncounted(struct cds_ft *ft)
  * the rank queries against a walk.  cds_ft_verify checks the counts, and
  * that the parent of an uncounted node is uncounted.  The test runs three
  * groups:
- *   - Dynamic, no depth: only the root starts uncounted.  400 inserts of
- *     4-byte keys without the hook must demote nothing.  Then more inserts
+ *   - Dynamic, no depth: every node starts counted, the root included.
+ *     400 inserts of 4-byte keys without the hook must demote nothing.
+ *     The first forced demotion carries up to the root.  Then more inserts
  *     run with the hook, until 10 demotions or 400 inserts.  Then a third
  *     of the first 400 keys are removed, some with the hook.  An insert
  *     whose count walk starts at an uncounted node demotes nothing.  So
@@ -44401,10 +44403,14 @@ static int test_rank_dynamic_demote(void)
 	unsigned int i, seed = 4242;
 	int ret = 0;
 
-	/* Dynamic, no depth, fixed-length keys. */
+	/*
+	 * Dynamic, no depth, fixed-length keys.  The readers of
+	 * runc_check_all must not promote what the test demotes.
+	 */
+	_cds_ft_debug_rank_promote_off(1);
 	ft = runc_create_ex(0, 4, true, &group);
-	if (rdyn_uncounted(ft) != 1) {
-		fprintf(stderr, "fresh trie: %lu uncounted nodes, want 1\n",
+	if (rdyn_uncounted(ft) != 0) {
+		fprintf(stderr, "fresh trie: %lu uncounted nodes, want 0\n",
 			rdyn_uncounted(ft));
 		ret = -1;
 	}
@@ -44417,7 +44423,7 @@ static int test_rank_dynamic_demote(void)
 	}
 	if (!ret)
 		ret = runc_check_all(ft, "dyn L=0 before");
-	if (_cds_ft_debug_rank_demotions(ft) || rdyn_uncounted(ft) != 1) {
+	if (_cds_ft_debug_rank_demotions(ft) || rdyn_uncounted(ft) != 0) {
 		fprintf(stderr, "demoted without refusals\n");
 		ret = -1;
 	}
@@ -44521,6 +44527,7 @@ static int test_rank_dynamic_demote(void)
 			ret = -1;
 	}
 	_cds_ft_debug_rank_force_demote(0);
+	_cds_ft_debug_rank_promote_off(0);
 	return ret;
 }
 

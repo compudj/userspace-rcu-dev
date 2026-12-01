@@ -996,8 +996,12 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	ft->rank_dynamic = ft_group->rank_dynamic;
 	ft->rank_state = ft->rank_stats &&
 		(ft->rank_uncounted_depth || ft->rank_dynamic);
-	ft->rank_initial_depth = ft->rank_uncounted_depth ?
-		ft->rank_uncounted_depth : 1;
+	/*
+	 * Without an uncounted depth, every fresh node starts counted, the
+	 * root included: a dynamic trie demotes its hot nodes, the root
+	 * among them.
+	 */
+	ft->rank_initial_depth = ft->rank_uncounted_depth;
 	/*
 	 * A fresh trie's ordinal-cell list is empty.  Init the circular
 	 * sentinel so it points at itself.  The zeroed struct would leave it
@@ -1137,7 +1141,10 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
 	ft->root = ft_node_flag(root_node, 0);
-	/* The root starts uncounted (start depth 0). */
+	/*
+	 * The root starts uncounted (start depth 0) when an uncounted depth
+	 * is set.  Otherwise it starts counted, with no key.
+	 */
 	ft_rank_build_state(ft, metadata, 0, NULL, NULL);
 	/* The root's back-edge names its owning trie (see ft_trie_parent). */
 	metadata->parent_word = ft_trie_parent(ft);
