@@ -15398,6 +15398,45 @@ bool ft_cell_plan_still_valid(const struct cds_ft *ft,
 }
 
 /*
+ * Report and abort: a take of the root lock deduped onto a hold of
+ * another frame of this op.
+ *
+ * The txn of that frame owns the release.  Nothing orders that
+ * release after the commit of this txn, which records the root.  If
+ * the release came first, a peer could publish a new root, and the
+ * root record of this txn would overwrite it.  This txn has not
+ * registered the lock.  So where the guard in ft_flip_txn_record_root()
+ * is armed, it stops that record first.  It then reports FT ROOT UNHELD,
+ * far from the cause.  Abort here instead, with the cause.
+ *
+ * By reading, no caller reaches this today:
+ *   - ft_root_lock_take(): every caller passes a NULL lock context, so
+ *     nothing dedupes.
+ *   - ft_flip_txn_lock_root(): every caller passes a frame whose
+ *     txn is @t, so ft_flip_txn_holds() answers first.  No outer
+ *     frame or glue mark holds the root lock: it is only ever taken
+ *     into a txn's registry.
+ *   - ft_cell_lockset_take_edges(): two callers pass a lock context.
+ *     ft_merge_take_interleave_locks() passes no root edge.
+ *     ft_ord_cell_flip_rec_replace() can pass one.  Its only caller,
+ *     ft_glue_publish_replace(), leaves rec.ctx NULL.
+ * ft_node_recompact() checks the same case.  No reason found by
+ * reading excludes it, and it did not happen in testing (the ft_unit
+ * and ft_inv suites, release and debug builds).
+ */
+static inline
+void ft_root_lock_shared_abort(void *slot, const void *lock,
+		const void *producer)
+{
+	fprintf(stderr, "FT ROOT LOCK SHARED: slot %p lock %p producer %p -- "
+		"the root lock is held by another frame of this op, whose "
+		"release is not ordered after this txn\n", slot, lock,
+		producer);
+	fflush(stderr);
+	abort();
+}
+
+/*
  * Take @ft->root_lock and hand it to @txn.  The ownership rule is the same as
  * for the cell locks:
  *   - the lock is taken by CAS outside the engine;
@@ -15421,11 +15460,13 @@ int ft_root_lock_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	ret = ft_dlm_acquire_set(ft, ctx, set, 1);
 	if (ret)
 		return ret;
-	if (!set[0].held.shared) {
-		ft_flip_txn_lock_register_held(txn, &set[0].held);
-		ft_flip_txn_record_release_lock(txn, set[0].held.lock,
-			set[0].held.lock_snap);
-	}
+	if (set[0].held.shared)
+		ft_root_lock_shared_abort((void *) &ft->root,
+			(const void *) &ft->root_lock,
+			__builtin_return_address(0));
+	ft_flip_txn_lock_register_held(txn, &set[0].held);
+	ft_flip_txn_record_release_lock(txn, set[0].held.lock,
+		set[0].held.lock_snap);
 	return 0;
 }
 
@@ -15468,7 +15509,8 @@ int ft_root_lock_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
  *   0        @t holds the root's lock (taken here or already);
  *   -EAGAIN  @t does not hold it and @acquire_miss is set (missed, or the root
  *            moved);
- * Another frame of the op holding the lock calls abort() (see below).
+ * Another frame of the op holding the lock calls abort() (see
+ * ft_root_lock_shared_abort()).
  * A failable caller may ignore the result: the commit discards.  An
  * UNFAILABLE caller must not (ft_flip_txn_lock_root_unfailable).
  */
@@ -15518,23 +15560,12 @@ int ft_flip_txn_lock_root(struct ft_flip_txn *t,
 	if (set[0].held.shared) {
 		FT_COW_RTAKE(SHARED);
 		/*
-		 * Another frame of this op holds the root lock.  That frame's
-		 * txn owns the release, and nothing orders the release after
-		 * @t's commit.  If the release comes first, a peer can publish
-		 * a new root, and @t's root record would overwrite it.  No
-		 * caller gets here today: each passes a frame whose txn is @t,
-		 * so the lock answers HELD above.  No outer frame or glue holds
-		 * it either: the root lock is only ever taken into a txn's
-		 * registry.  Abort here, with the cause, instead of later with
-		 * FT ROOT UNHELD.
+		 * Another frame of this op holds the root lock.  No caller
+		 * gets here today.  See ft_root_lock_shared_abort().
 		 */
-		fprintf(stderr, "FT ROOT LOCK SHARED: slot %p lock %p producer "
-			"%p -- the root lock is held by another frame of this "
-			"op, whose release is not ordered after this txn\n",
-			(void *) slot, (void *) &rft->root_lock,
+		ft_root_lock_shared_abort((void *) slot,
+			(const void *) &rft->root_lock,
 			__builtin_return_address(0));
-		fflush(stderr);
-		abort();
 	}
 	FT_COW_RTAKE(TOOK);
 	ft_flip_txn_lock_register_held(t, &set[0].held);
@@ -15668,8 +15699,24 @@ have_lock:
 		return ret;		/* all-or-none: @txn untouched */
 	ft_flip_txn_mark_list_locked(txn);
 	for (i = 0; i < n; i++) {
-		if (set[i].held.shared)
+		if (set[i].held.shared) {
+			/*
+			 * Skip a shared cell lock: the frame which holds it owns
+			 * the release.  Abort on a shared root lock: see
+			 * ft_root_lock_shared_abort().
+			 */
+			for (j = 0; j < n_edges; j++)
+				if (edges[j].root && set[i].anchor ==
+						&caa_container_of(
+						(struct cds_ft_inode_flag **)
+						edges[j].slot, struct cds_ft,
+						root)->root_lock)
+					ft_root_lock_shared_abort(
+						(void *) edges[j].slot,
+						(const void *) set[i].anchor,
+						__builtin_return_address(0));
 			continue;
+		}
 		ft_flip_txn_lock_register_held(txn, &set[i].held);
 		ft_flip_txn_record_release_lock(txn, set[i].held.lock,
 			set[i].held.lock_snap);

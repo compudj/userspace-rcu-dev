@@ -3903,8 +3903,20 @@ skip_copy:
 	 * owns them.
 	 */
 	for (ri = 0; ri < nr_rel; ri++) {
-		if (rel_held[ri].shared)
+		if (rel_held[ri].shared) {
+			/*
+			 * A shared root lock is safe only if @retire_txn,
+			 * which records the root, holds it itself.  See
+			 * ft_root_lock_shared_abort().
+			 */
+			if (rel_held[ri].lock == &ft->root_lock &&
+					!ft_flip_txn_holds(retire_txn,
+						&ft->root_lock))
+				ft_root_lock_shared_abort((void *) &ft->root,
+					(const void *) &ft->root_lock,
+					__builtin_return_address(0));
 			continue;
+		}
 		ft_flip_txn_lock_register_held(retire_txn, &rel_held[ri]);
 		ft_flip_txn_record_release_lock(retire_txn, rel_held[ri].lock,
 				rel_held[ri].lock_snap);
