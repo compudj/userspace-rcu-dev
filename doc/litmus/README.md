@@ -230,3 +230,61 @@ keeps it because it is cheap: one release store per grace period.
 
 Checked with herd7 7.58 on 2026-12-01, with the memory model of the
 Linux tree. Every result matches its header.
+
+## FT-rankdyn: promoting an uncounted node
+
+These tests check the orderings of the promotion of
+doc/design/ft-rank-stats-uncounted-hot-nodes.md (section 5.3). The
+promotion is a design: it is not implemented yet.
+
+In a rank-stats group, a counted node stores the number of keys below
+it. A writer below it locks it and updates that count. An uncounted
+node stores no count, and readers sum its children instead. The
+promotion makes an uncounted node N counted again, while writers run.
+N is marked PROMOTING, a polled grace period runs, and the finish sums
+N's children under N's lock.
+
+Three stand-ins are common to all of them:
+
+- the mark's polled grace period is `synchronize_rcu` followed by a
+  release store of a done flag, in the marking thread;
+- `poll_state_synchronize_rcu` reads the grace-period counter with an
+  acquire load: it is a `smp_load_acquire` of that flag;
+- N's lock is taken with `cmpxchg_acquire` and released with
+  `smp_store_release`. The code uses a full CAS for both, so the model
+  is weaker than the code.
+
+The bad outcome of FT-rankdyn-promote+gp: N ends counted, with a count
+that misses a point writer's change to its child.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-rankdyn-promote+gp | nothing: the design as it is | Never |
+| FT-rankdyn-promote+gp+nosync | no grace period between the mark and the finish | Sometimes |
+| FT-rankdyn-promote+gp+split | the writer reads N in one read-side section and commits in another | Sometimes |
+| FT-rankdyn-promote+gp+noreread | the writer does not read N again under N's lock | Sometimes |
+| FT-rankdyn-promote+gp+unlocked | a writer that reads N promoting does not lock N | Sometimes |
+| FT-rankdyn-promote+gp+relaxed-poll | the finish reads the poll result with a relaxed load | Sometimes |
+
+The bad outcome of FT-rankdyn-demote+gp: N ends counted above a child
+that a writer demoted.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-rankdyn-demote+gp | nothing: the design as it is | Never |
+| FT-rankdyn-demote+gp+nosync | no grace period between the mark and the finish | Sometimes |
+| FT-rankdyn-demote+gp+split | the demoter reads N in one read-side section and commits in another | Sometimes |
+| FT-rankdyn-demote+gp+nocheck | the finish does not check that every child is counted | Sometimes |
+
+The variants are error injections. Each changes one thing, and herd7
+then finds the bad outcome. So each of those orderings is needed:
+
+- a writer reads N's state and commits in one read-side section;
+- a writer that finds N promoting locks N, and reads N's state again
+  under the lock;
+- the finish runs after the grace period of the mark, and reads the
+  poll with acquire ordering;
+- the finish checks that every child is counted.
+
+Checked with herd7 7.58 on 2026-12-01, with the memory model of the
+Linux tree. Every result matches its header.
