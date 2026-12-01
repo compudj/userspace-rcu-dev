@@ -414,6 +414,15 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
 	return CDS_FT_STATUS_OK;
 }
 
+enum cds_ft_status cds_ft_group_attr_set_rank_dynamic(
+		struct cds_ft_group_attr *attr, bool dynamic)
+{
+	if (!attr)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	attr->rank_dynamic = dynamic;
+	return CDS_FT_STATUS_OK;
+}
+
 enum cds_ft_status cds_ft_group_attr_set_numa_policy(
 		struct cds_ft_group_attr *attr,
 		enum cds_ft_numa_policy policy)
@@ -678,12 +687,14 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 			attr->writer_sync : CDS_FT_WRITER_LOCK_FINE;
 		/*
 		 * Rank stats keep the requested writer sync
-		 * (cds_ft_group_attr_set_rank_stats).  The uncounted depth
-		 * means nothing without rank stats.
+		 * (cds_ft_group_attr_set_rank_stats).  The uncounted depth and
+		 * the dynamic mode mean nothing without rank stats.
 		 */
-		if (ft_group->rank_stats_set)
+		if (ft_group->rank_stats_set) {
 			ft_group->rank_uncounted_depth =
 				attr->rank_uncounted_depth;
+			ft_group->rank_dynamic = attr->rank_dynamic;
+		}
 	} else {
 		/*
 		 * NULL attr: mirror the defaults set by
@@ -982,6 +993,11 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	/* Cache the group's order-statistics mode (per-node nr_keys upkeep). */
 	ft->rank_stats = ft_group->rank_stats_set;
 	ft->rank_uncounted_depth = ft_group->rank_uncounted_depth;
+	ft->rank_dynamic = ft_group->rank_dynamic;
+	ft->rank_state = ft->rank_stats &&
+		(ft->rank_uncounted_depth || ft->rank_dynamic);
+	ft->rank_initial_depth = ft->rank_uncounted_depth ?
+		ft->rank_uncounted_depth : 1;
 	/*
 	 * A fresh trie's ordinal-cell list is empty.  Init the circular
 	 * sentinel so it points at itself.  The zeroed struct would leave it
@@ -1121,6 +1137,8 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
 	ft->root = ft_node_flag(root_node, 0);
+	/* The root starts uncounted (start depth 0). */
+	ft_rank_build_state(ft, metadata, 0, NULL, NULL);
 	/* The root's back-edge names its owning trie (see ft_trie_parent). */
 	metadata->parent_word = ft_trie_parent(ft);
 	FT_TP(root_publish, (const void *) ft, (const void *) ft->root);

@@ -166,6 +166,9 @@ struct cds_ft_inode_flag *ft_build_branch(struct cds_ft *ft,
 			}
 			return NULL;
 		}
+		ft_rank_build_state(ft,
+			cds_ft_item_to_metadata(ft_node_ptr(dest)),
+			(unsigned int) i, cur, NULL);
 		ft_nr_keys_store(ft,
 			cds_ft_item_to_metadata(ft_node_ptr(dest)),
 			subtree_external_count, CMM_RELAXED);
@@ -388,6 +391,7 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 		cn->child = single_child;
 	}
 	ft_meta_nr_child_set(cn_meta, 1);
+	ft_rank_copy_state(ft, cn_meta, meta);
 	ft_nr_keys_store(ft,cn_meta, ft_nr_keys_get(meta), CMM_RELAXED);
 	cflag = ft_compressed_node_flag(cn);
 	if (glue) {
@@ -606,6 +610,7 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 			child_cn->key_bytes, child_len);
 	ft_meta_nr_child_set(cn_meta, 1);
 	ft_nr_keys_store(ft,cn_meta, 1, CMM_RELAXED);
+	ft_rank_build_state(ft, cn_meta, level, child, NULL);
 	/* Compressed nodes must not carry external_nodes. */
 	assert(!external_nodes);
 	{

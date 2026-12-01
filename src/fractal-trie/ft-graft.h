@@ -3825,8 +3825,10 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	/*
-	 * An uncounted-depth group refuses bulk ops: they move subtrees to
-	 * another depth (cds_ft_group_attr_set_rank_uncounted_depth).
+	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
+	 * depth, they would move subtrees to another depth.  In the dynamic
+	 * mode, they could place an uncounted node below a counted one
+	 * (design section 7).
 	 */
 	if (ft_rank_uncounted_on(dst_ft) || ft_rank_uncounted_on(src_ft)) {
 		FT_TP(graft_exit, (int) CDS_FT_STATUS_NOT_SUPPORTED);
@@ -4095,8 +4097,10 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	/*
-	 * An uncounted-depth group refuses bulk ops: they move subtrees to
-	 * another depth (cds_ft_group_attr_set_rank_uncounted_depth).
+	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
+	 * depth, they would move subtrees to another depth.  In the dynamic
+	 * mode, they could place an uncounted node below a counted one
+	 * (design section 7).
 	 */
 	if (ft_rank_uncounted_on(dst_ft) || ft_rank_uncounted_on(swap_ft)) {
 		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_NOT_SUPPORTED);

@@ -515,6 +515,55 @@ int ft_verify_skip_encoding(const struct cds_ft *ft, FILE *out, struct cds_ft_in
 }
 
 /*
+ * Uncounted nodes (ft_rank_uncounted_on): check the stored state of the
+ * node @m at start depth @depth, below @expected_parent.  The checks are:
+ *   - Top rule: the parent of an uncounted node is uncounted.
+ *   - No word has PROMOTING set: no code sets it.
+ *   - Without the dynamic mode, the uncounted nodes are exactly those
+ *     whose start depth is below the initial depth.
+ * Return 0 when all of them hold, -1 otherwise.  Set *@uncounted.
+ */
+static
+int ft_verify_rank_state(const struct cds_ft *ft, FILE *out,
+		struct cds_ft_metadata *m, struct cds_ft_inode_flag *node_flag,
+		struct cds_ft_inode_flag *expected_parent, unsigned int depth,
+		bool *uncounted)
+{
+	struct cds_ft_inode_flag *p;
+	unsigned long w;
+
+	*uncounted = false;
+	if (!ft->rank_stats || !ft->rank_state)
+		return 0;
+	w = ft_rank_word_load(m);
+	*uncounted = ft_rank_word_uncounted(w);
+	if (*uncounted && (w & FT_RANK_W_PROMOTING)) {
+		if (out)
+			fprintf(out, "ft_verify: depth %u: node %p nr_keys %#lx "
+				"is PROMOTING\n", depth, node_flag, w);
+		return -1;
+	}
+	p = ft_parent_node(expected_parent);
+	if (*uncounted && p && !ft_rank_flag_uncounted(ft, p)) {
+		if (out)
+			fprintf(out, "ft_verify: depth %u: uncounted node %p "
+				"below counted parent %p\n", depth, node_flag,
+				p);
+		return -1;
+	}
+	if (!ft->rank_dynamic &&
+			*uncounted != (depth < ft->rank_initial_depth)) {
+		if (out)
+			fprintf(out, "ft_verify: depth %u: node %p is %s, the "
+				"initial depth %u says otherwise\n", depth,
+				node_flag, *uncounted ? "uncounted" : "counted",
+				ft->rank_initial_depth);
+		return -1;
+	}
+	return 0;
+}
+
+/*
  * Verify a compressed node's invariants:
  *
  * - cn->len >= 1,
@@ -810,8 +859,17 @@ int ft_verify_node_compressed(const struct cds_ft *ft, FILE *out,
 	 * A caller that does check then sees a consistent value.  No caller
 	 * ever will: the gate is group-wide.
 	 */
-	/* Uncounted depth: an uncounted node's nr_keys carries no meaning. */
-	if (ft->rank_stats && !ft_rank_uncounted_at(ft, depth)) {
+	/* An uncounted node's nr_keys holds no count. */
+	{
+		bool unc;
+
+		if (ft_verify_rank_state(ft, out, cn_meta, node_flag,
+				expected_parent, depth, &unc))
+			return -1;
+		if (unc)
+			goto uncounted;
+	}
+	if (ft->rank_stats) {
 		stored_nr_keys = ft_nr_keys_get(cn_meta);
 		if (stored_nr_keys != child_nr_keys + local_keys) {
 			if (out)
@@ -824,6 +882,7 @@ int ft_verify_node_compressed(const struct cds_ft *ft, FILE *out,
 		}
 		*out_nr_keys = stored_nr_keys;
 	} else {
+uncounted:
 		*out_nr_keys = child_nr_keys + local_keys;
 	}
 	return 0;
@@ -892,6 +951,7 @@ int ft_verify_node_recursive(const struct cds_ft *ft, FILE *out,
 		struct cds_ft_metadata *metadata = cds_ft_item_to_metadata(node);
 		struct cds_ft_node *external_nodes = metadata->external_nodes;
 		unsigned long total_child_keys = 0;
+		bool unc;
 		unsigned long local_keys = 0;
 		unsigned int counted_children = 0;
 		unsigned int key;
@@ -1238,7 +1298,10 @@ int ft_verify_node_recursive(const struct cds_ft *ft, FILE *out,
 		}
 #endif
 		/* Verify nr_keys -- only when the trie maintains order statistics. */
-		if (ft->rank_stats && !ft_rank_uncounted_at(ft, depth)) {
+		if (ft_verify_rank_state(ft, out, metadata, node_flag,
+				expected_parent, depth, &unc))
+			return -1;
+		if (ft->rank_stats && !unc) {
 			unsigned long stored_nr_keys = ft_nr_keys_get(metadata);
 
 			if (stored_nr_keys != total_child_keys + local_keys) {

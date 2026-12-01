@@ -1197,13 +1197,19 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	 * adjacent compressed nodes), so only an internal child qualifies.
 	 * It is planned from a racy read and re-read under CN's lock below.
 	 *
-	 * ☞ AN UNCOUNTED-DEPTH GROUP DEPENDS ON THIS MEMBER
-	 * (cds_ft_group_attr_set_rank_uncounted_depth).  When CN is uncounted
-	 * and its child counted, the split builds a counted suffix from the
-	 * child's count (old_child_nr_keys).  A writer below the child climbs
-	 * to the child and stops below CN, so CN's lock does not exclude it:
-	 * only this lock on the child does.  FT_RED_SPLIT_NO_CHILD_LOCK is a
-	 * red control, never a configuration.
+	 * ☞ A GROUP WITH UNCOUNTED NODES DEPENDS ON THIS MEMBER
+	 * (cds_ft_group_attr_set_rank_uncounted_depth and
+	 * cds_ft_group_attr_set_rank_dynamic).  Two reasons:
+	 *  - When CN is uncounted and its child counted, the split builds a
+	 *    counted suffix from the child's count (old_child_nr_keys).  A
+	 *    writer below the child climbs to the child and stops below CN,
+	 *    so CN's lock does not exclude it: only this lock on the child
+	 *    does.
+	 *  - A demotion of the child (ft_rank_demote_due) holds the child and
+	 *    reads its parent's state.  This lock keeps the split from
+	 *    putting a counted piece above the child meanwhile.  It also
+	 *    keeps the child's state stable for ft_rank_build_state.
+	 * FT_RED_SPLIT_NO_CHILD_LOCK is a red control, never a configuration.
 	 */
 	child_plan = ft_load_resolved(cn->child);
 	set[2] = (struct ft_dlm_member){ .nf = NULL };
@@ -1665,6 +1671,8 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 		sfx->len = suffix_len;
 		memcpy(sfx->key_bytes, &cn->key_bytes[diverge_pos + 1], suffix_len);
 		ft_meta_nr_child_set(sfx_meta, 1);
+		ft_rank_build_state(ft, sfx_meta, node_depth + diverge_pos + 1,
+			old_child_flag, NULL);
 		ft_nr_keys_store(ft,sfx_meta, old_child_nr_keys, CMM_RELAXED);
 		old_suffix_flag = ft_compressed_node_flag(sfx);	/* PLAIN: install + recover sfx directly */
 		sfx_skip_flag = ft_publish_compressed(ft, sfx, old_suffix_flag);	/* skip form for the slot */
@@ -1700,6 +1708,8 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 				nb->key_bytes[k] = iter_key[diverge_pos + 1 + k];
 		}
 		ft_meta_nr_child_set(nb_meta, 1);
+		ft_rank_build_state(ft, nb_meta, node_depth + diverge_pos + 1,
+			NULL, NULL);
 		ft_nr_keys_store(ft,nb_meta, 1, CMM_RELAXED);
 		new_branch_flag = ft_compressed_node_flag(nb);
 		/*
@@ -1746,6 +1756,12 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 		}
 
 		branch_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
+		/*
+		 * At diverge 0 the branch takes the run's position, and its
+		 * count is taken from the run below.
+		 */
+		ft_rank_build_state(ft, branch_meta, node_depth + diverge_pos,
+			old_suffix_flag, diverge_pos ? NULL : cn_meta);
 		ft_nr_keys_store(ft,branch_meta, old_child_nr_keys + 1,
 				CMM_RELAXED);
 		branch_flag = dest;
@@ -1803,6 +1819,8 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 		pfx->len = diverge_pos;
 		memcpy(pfx->key_bytes, cn->key_bytes, diverge_pos);
 		ft_meta_nr_child_set(pfx_meta, 1);
+		ft_rank_build_state(ft, pfx_meta, node_depth, branch_flag,
+			cn_meta);
 		ft_nr_keys_store(ft,pfx_meta, ft_nr_keys_get(cn_meta) + 1, CMM_RELAXED);
 		pfx_child = ft_compressed_node_flag(pfx);
 		/* HIDDEN: @branch_flag is this split's fresh branch and @pfx was
@@ -2170,6 +2188,8 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		sp_sfx_meta = sfx_meta;
 		sp_sfx_span = suffix_len;
 		ft_meta_nr_child_set(sfx_meta, 1);
+		ft_rank_build_state(ft, sfx_meta, node_depth + remaining + 1,
+			old_child_flag, NULL);
 		ft_nr_keys_store(ft,sfx_meta, child_nr_keys,
 			CMM_RELAXED);
 		suffix_flag = ft_compressed_node_flag(sfx);	/* PLAIN: install + recover sfx directly */
@@ -2201,6 +2221,8 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		{
 			struct cds_ft_metadata *m =
 				cds_ft_item_to_metadata(ft_node_ptr(dest));
+			ft_rank_build_state(ft, m, node_depth + remaining + 1,
+				old_child_flag, NULL);
 			ft_nr_keys_store(ft,m, child_nr_keys,
 				CMM_RELAXED);
 		}
@@ -2238,6 +2260,12 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		 * The +1 rides the commit as edges on the STABLE ancestors
 		 * from d->up[0].nf up.
 		 */
+		/*
+		 * With remaining == 0 the junction takes the run's
+		 * position.
+		 */
+		ft_rank_build_state(ft, jct_meta, node_depth + remaining,
+			suffix_flag, remaining ? NULL : cn_meta);
 		ft_nr_keys_store(ft,jct_meta, child_nr_keys + 1,
 			CMM_RELAXED);
 		jct_flag = dest;
@@ -2285,6 +2313,8 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		pfx->len = remaining;
 		memcpy(pfx->key_bytes, cn->key_bytes, remaining);
 		ft_meta_nr_child_set(pfx_meta, 1);
+		ft_rank_build_state(ft, pfx_meta, node_depth, jct_flag,
+			cn_meta);
 		ft_nr_keys_store(ft,pfx_meta, ft_nr_keys_get(cn_meta) + 1,
 			CMM_RELAXED);
 		top_flag = ft_compressed_node_flag(pfx);
@@ -2312,6 +2342,8 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 			pfx->len = 1;
 			pfx->key_bytes[0] = cn->key_bytes[0];
 			ft_meta_nr_child_set(pfx_meta, 1);
+			ft_rank_build_state(ft, pfx_meta, node_depth, jct_flag,
+				cn_meta);
 			ft_nr_keys_store(ft,pfx_meta, ft_nr_keys_get(cn_meta) + 1,
 				CMM_RELAXED);
 			top_flag = ft_compressed_node_flag(pfx);
@@ -2332,6 +2364,8 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 			pfx_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
 			sp_pfx_meta = pfx_meta;
 			sp_pfx_span = 1;
+			ft_rank_build_state(ft, pfx_meta, node_depth, jct_flag,
+				cn_meta);
 			ft_nr_keys_store(ft,pfx_meta, ft_nr_keys_get(cn_meta) + 1,
 				CMM_RELAXED);
 			top_flag = dest;
@@ -2569,6 +2603,9 @@ int ft_attach_node(struct cds_ft *ft,
 			{
 				struct cds_ft_metadata *branch_meta =
 					cds_ft_item_to_metadata(ft_node_ptr(iter_dest_node_flag));
+				ft_rank_build_state(ft, branch_meta,
+					(unsigned int) (iter_key - key),
+					iter_node_flag, NULL);
 				ft_nr_keys_store(ft,branch_meta, 1, CMM_RELAXED);
 			}
 			created_nodes[nr_created_nodes++] = iter_dest_node_flag;
@@ -3206,8 +3243,8 @@ int ft_attach_node(struct cds_ft *ft,
 			 * Do not add a reader that reads an up-walked
 			 * ancestor's own nr_keys without revisiting this fold.
 			 *
-			 * ☞ ONE SUCH READER EXISTS: the count walk of an
-			 * uncounted-depth group climbs to an ancestor and
+			 * ☞ ONE SUCH READER EXISTS: the count walk of a
+			 * group with uncounted nodes climbs to an ancestor and
 			 * reads its own nr_keys under its lock
 			 * (ft_flip_txn_record_count_parent_ctx).  It cannot
 			 * meet this copy before the commit, for two reasons:
@@ -3224,6 +3261,23 @@ int ft_attach_node(struct cds_ft *ft,
 					cds_ft_item_to_metadata(
 						ft_node_ptr(iter_dest_node_flag));
 
+				bool carry = false;
+
+				/*
+				 * Dynamic uncounted nodes: the count walk
+				 * starts at the parent of the attach node
+				 * (ic->count_from), above this copy.  So it
+				 * never meets the attach node.  Demote the
+				 * copy here when the attach node is due
+				 * (ft_rank_demote_survivor).  The +1 below is
+				 * then a no-op.  When the attach node is due
+				 * but its parent is counted, the walk takes
+				 * the carry (@rank_carry), and demotes the top
+				 * counted node above.
+				 */
+				(void) ft_rank_demote_survivor(ft, ic->txn,
+					metadata, reloc_meta, &carry);
+				ic->txn->rank_carry = carry;
 				ft_nr_keys_store(ft, reloc_meta,
 					ft_nr_keys_get(reloc_meta) + 1,
 					CMM_RELAXED);
@@ -3688,6 +3742,8 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 		 * (recorded below).  It is not a post-commit root-ward count
 		 * walk.
 		 */
+		ft_rank_build_state(ft, br_meta, br_start, inner,
+			NULL);
 		ft_nr_keys_store(ft,br_meta, 2, CMM_RELAXED);
 	}
 	/*

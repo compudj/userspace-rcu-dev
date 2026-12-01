@@ -4051,8 +4051,10 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 		const uint8_t *src_key, size_t src_key_len)
 {
 	/*
-	 * An uncounted-depth group refuses bulk ops: they move subtrees to
-	 * another depth (cds_ft_group_attr_set_rank_uncounted_depth).
+	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
+	 * depth, they would move subtrees to another depth.  In the dynamic
+	 * mode, they could place an uncounted node below a counted one
+	 * (design section 7).
 	 */
 	if ((dst_ft && ft_rank_uncounted_on(dst_ft)) ||
 			(src_ft && ft_rank_uncounted_on(src_ft)))

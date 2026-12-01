@@ -2971,6 +2971,12 @@ struct ft_flip_txn {
 	unsigned int nr_hidden;
 #endif
 	bool acquire_miss;
+	/*
+	 * A due node whose demotion fell to the next count walk of this txn:
+	 * ft_attach_node's relocation fold found it due with a counted parent.
+	 * That walk starts with its carry set, and clears this.
+	 */
+	bool rank_carry;
 #ifdef FT_DEBUG_MISS_WASTE
 	/* Who set @acquire_miss first, and the records the txn held then. */
 	const char *miss_fn;
@@ -4050,6 +4056,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->trie_wide_excl = false;
 	t->ft = ft;
 	t->acquire_miss = false;
+	t->rank_carry = false;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -4354,6 +4361,7 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->trie_wide_excl = false;
 	t->ft = ft;
 	t->acquire_miss = false;
+	t->rank_carry = false;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -4481,6 +4489,7 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	t->trie_wide_excl = false;
 	t->ft = ft;
 	t->acquire_miss = false;
+	t->rank_carry = false;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -20501,60 +20510,213 @@ void ft_set_parent_raw(struct cds_ft *ft, struct cds_ft_inode_flag *child,
 }
 
 /*
- * UNCOUNTED DEPTH (cds_ft_group_attr_set_rank_uncounted_depth,
- * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  See ft_rank_uncounted_at.
+ * UNCOUNTED NODES (doc/design/ft-rank-stats-uncounted-hot-nodes.md).  See
+ * ft_rank_uncounted_on.
  *
  * -DFT_DEBUG_RANK_UNCOUNTED counts, and prints at exit:
  *   @acq     counted nodes the walk had to take (not held by the op);
  *   @covered counted nodes the op held in another frame of its context;
  *   @miss    takes refused: the commit aborts and the op retries;
  *   @moved   a held child no longer names the taken node: the op retries;
- *   @rulec   takes made while the thread held a class-1 (list) word.
+ *   @rulec   takes made while the thread held a class-1 (list) word;
+ *   @survdem demotions stored on a survivor copy (ft_rank_demote_survivor).
  * Off by default: the counters are shared lines on the writers' path.
  */
 #ifdef FT_DEBUG_RANK_UNCOUNTED
 static unsigned long ft_rank_unc_acq, ft_rank_unc_covered, ft_rank_unc_miss,
-	ft_rank_unc_moved, ft_rank_unc_rulec;
+	ft_rank_unc_moved, ft_rank_unc_rulec, ft_rank_unc_survdem;
 # define FT_RANK_UNC_COUNT(c)	uatomic_inc(&ft_rank_unc_##c)
 static void ft_rank_unc_report(void) __attribute__((destructor));
 static void ft_rank_unc_report(void)
 {
 	fprintf(stderr, "FT RANK-UNCOUNTED acq=%lu covered=%lu miss=%lu "
-		"moved=%lu rulec=%lu\n", uatomic_read(&ft_rank_unc_acq),
+		"moved=%lu rulec=%lu survdem=%lu\n",
+		uatomic_read(&ft_rank_unc_acq),
 		uatomic_read(&ft_rank_unc_covered),
 		uatomic_read(&ft_rank_unc_miss),
 		uatomic_read(&ft_rank_unc_moved),
-		uatomic_read(&ft_rank_unc_rulec));
+		uatomic_read(&ft_rank_unc_rulec),
+		uatomic_read(&ft_rank_unc_survdem));
 }
 #else
 # define FT_RANK_UNC_COUNT(c)	do { } while (0)
 #endif
 
 /*
- * The start byte depth of @nf: the key bytes consumed above it.  Climb the
- * resolved back-edges and add each parent's span.  A node's start depth is
- * fixed for its life (the group refuses bulk ops), and each parent read is
- * a node that was @nf's parent at some point.  So a concurrent restructure
- * above does not change the sum.  The caller must hold the RCU read-side
- * lock.
+ * DEMOTION (cds_ft_group_attr_set_rank_dynamic, design section 5.2).
+ *
+ * A writer whose take of a counted node on its count walk is refused
+ * notes the node in thread-local storage, with the time.  After
+ * FT_RANK_DEMOTE_K refusals on the same node within FT_RANK_DEMOTE_W_NS,
+ * the node is due.  The next count walk of this thread that owns the node
+ * demotes it in its own commit.  The walk records UNCOUNTED instead of a
+ * count, with the heat saturated.  Then it stops its climb.  The commit
+ * holds the node's lock.  It demotes only a node whose parent is
+ * uncounted, so the uncounted nodes stay the top of the trie.  When the
+ * due node's parent is counted, it demotes the top counted node above it
+ * instead (ft_rank_demote_due).  The detection adds no state to the
+ * node and no write to its cache line.
+ *
+ * K = 8 refusals in W = 10 ms: one writer must be refused on one node
+ * at least 800 times per second.  A retry costs about one op, so the
+ * writer then loses a measurable share of its time.  A rare collision
+ * never reaches 8 in 10 ms.  The short window also keeps old refusals
+ * from adding up.  The notes table (ft_rank_notes) has FT_RANK_NOTE_SLOTS
+ * entries.  A writer rarely meets more than a few hot nodes at once, and
+ * a lost note only delays a demotion.
+ */
+#ifndef FT_RANK_DEMOTE_K
+# define FT_RANK_DEMOTE_K	8
+#endif
+#ifndef FT_RANK_DEMOTE_W_NS
+# define FT_RANK_DEMOTE_W_NS	10000000ULL
+#endif
+#define FT_RANK_NOTE_SLOTS	4
+
+struct ft_rank_note {
+	const struct cds_ft_metadata *m;
+	unsigned int refusals;
+	uint64_t first_ns;
+};
+
+static __thread struct ft_rank_note ft_rank_notes[FT_RANK_NOTE_SLOTS];
+static __thread unsigned int ft_rank_note_victim;
+/* Test hook (_cds_ft_debug_rank_force_demote): demotions to force. */
+static __thread unsigned int ft_rank_force_demote;
+
+static inline
+uint64_t ft_rank_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+/* Note a refused take of the counted node @m. */
+static
+void ft_rank_note_refusal(const struct cds_ft *ft,
+		const struct cds_ft_metadata *m)
+{
+	struct ft_rank_note *n = NULL;
+	uint64_t now;
+	unsigned int i;
+
+	if (!ft->rank_dynamic)
+		return;
+	now = ft_rank_now_ns();
+	for (i = 0; i < FT_RANK_NOTE_SLOTS; i++) {
+		if (ft_rank_notes[i].m == m) {
+			n = &ft_rank_notes[i];
+			break;
+		}
+	}
+	if (n && now - n->first_ns <= FT_RANK_DEMOTE_W_NS) {
+		if (n->refusals < FT_RANK_DEMOTE_K)
+			n->refusals++;
+		return;
+	}
+	if (!n) {
+		n = &ft_rank_notes[ft_rank_note_victim];
+		ft_rank_note_victim = (ft_rank_note_victim + 1) %
+			FT_RANK_NOTE_SLOTS;
+	}
+	n->m = m;
+	n->refusals = 1;
+	n->first_ns = now;
+}
+
+/*
+ * Return true when the count walk of @t must demote the counted node @m
+ * now.  Return false when @t does not own @m.  @m is due when its
+ * refusals reached the threshold, or when the test hook forces it.  A due
+ * note is consumed here.
+ *
+ * Only a node whose parent is uncounted may be demoted.  When a due node
+ * has a counted parent, set *@carry and return false.  The climb then
+ * demotes the first node above whose parent is uncounted.  The writers of
+ * a hot node X hold X while they take the counted nodes above it.  So
+ * they are refused on X, never above it.  Without the carry, X would stay
+ * counted for good.
  */
 static
-unsigned int ft_rank_start_depth(struct cds_ft *ft,
-		struct cds_ft_inode_flag *nf)
+bool ft_rank_demote_due(struct cds_ft *ft, struct ft_flip_txn *t,
+		struct cds_ft_metadata *m, bool *carry)
 {
-	unsigned int d = 0;
-	int guard;
+	struct cds_ft_inode_flag *p;
+	unsigned int i;
 
-	for (guard = 0; nf && guard < (int) FT_MAX_DEPTH + 2; guard++) {
-		struct cds_ft_inode_flag *p = ft_parent_node(ft_load_resolved(
-			cds_ft_item_to_metadata(ft_node_ptr(nf))->parent_word));
+	if (!ft->rank_dynamic || !ft_flip_txn_owns(t, m))
+		return false;
+	if (!*carry) {
+		bool due = ft_rank_force_demote != 0;
 
-		if (!p)
-			break;
-		d += ft_node_span(ft, p);
-		nf = p;
+		for (i = 0; !due && i < FT_RANK_NOTE_SLOTS; i++) {
+			if (ft_rank_notes[i].m == m &&
+					ft_rank_notes[i].refusals >=
+						FT_RANK_DEMOTE_K) {
+				ft_rank_notes[i].m = NULL;
+				due = true;
+			}
+		}
+		if (!due)
+			return false;
 	}
-	return d;
+	/*
+	 * The parent of @m changes only under the lock of that parent or of
+	 * @m.  A copy of the parent keeps its state.  A split above @m holds
+	 * @m (ft_insert_dlm_acquire_split).  So the parent's state read here
+	 * stays valid until this commit.  The root is always uncounted, so a
+	 * counted @m has a parent.  The parent's state is read without its
+	 * lock.  This is sound while nothing promotes a node.  A promotion
+	 * (design section 5.3) will rely on this read and the commit sitting
+	 * in one read-side section (ft_op_begin..ft_op_end): its grace period
+	 * then waits for them.
+	 */
+	p = ft_parent_node(ft_load_resolved(m->parent_word));
+	if (p && ft_rank_flag_uncounted(ft, p))
+		return true;
+	*carry = true;
+	return false;
+}
+
+/*
+ * Demote at a node @m which this txn replaces by a fresh copy @sm.  The
+ * callers are the count walk at a survivor (ft_count_walk_survivor_meta
+ * or the pending publish), and the relocation fold of ft_attach_node.
+ * Both credit such a copy with a plain store, not a record.  So when @m
+ * is due (ft_rank_demote_due), store UNCOUNTED on @sm instead of a record
+ * on @m.  The heat is saturated.  @sm is not published yet, so the store
+ * is build-invisible, like the credit.  The commit which publishes @sm
+ * makes the demotion visible.  @sm must be fresh: a live node would take
+ * the flag without its lock.
+ *
+ * A fused survivor absorbs several chain levels.  The walk visits each
+ * level, and they all name @sm.  A lower level has a counted parent
+ * inside @sm, so it sets the carry.  The top level has its parent outside
+ * @sm.  It demotes @sm once, when that parent is uncounted.
+ *
+ * Return true when @sm is uncounted after the call: the climb then stops.
+ */
+static
+bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
+		struct cds_ft_metadata *m, struct cds_ft_metadata *sm,
+		bool *carry)
+{
+	if (!ft->rank_state)
+		return false;
+	/* @sm was demoted at a lower level of the same fused body. */
+	if (ft_rank_word_uncounted(uatomic_load(&sm->nr_keys, CMM_RELAXED)))
+		return true;
+	if (!ft_rank_demote_due(ft, t, m, carry))
+		return false;
+	uatomic_store(&sm->nr_keys,
+		ft_rank_word_make_uncounted(FT_RANK_HEAT_MAX), CMM_RELAXED);
+	if (ft_rank_force_demote)
+		ft_rank_force_demote--;
+	uatomic_inc(&ft->rank_demotions);
+	FT_RANK_UNC_COUNT(survdem);
+	return true;
 }
 
 /*
@@ -20620,6 +20782,7 @@ bool ft_rank_own_counted(struct cds_ft *ft, struct ft_flip_txn *t,
 		nf, &ex);
 	if (ex != FT_LOG_EXIT_REGISTERED && ex != FT_LOG_EXIT_SHARED) {
 		FT_RANK_UNC_COUNT(miss);
+		ft_rank_note_refusal(ft, m);
 		t->acquire_miss = true;
 		return false;
 	}
@@ -20654,24 +20817,32 @@ bool ft_rank_lock_count_chain(struct cds_ft *ft, struct ft_flip_txn *t,
 {
 	struct cds_ft_inode_flag *cur = stable_base;
 	struct cds_ft_metadata *below = NULL;
-	unsigned int depth;
 
 	if (!ft_rank_walk_locks(ft) || !cur)
 		return true;
-	depth = ft_rank_uncounted_on(ft) ? ft_rank_start_depth(ft, cur) : 0;
-	while (cur && !ft_rank_uncounted_at(ft, depth)) {
+	while (cur) {
 		struct cds_ft_metadata *m =
 			cds_ft_item_to_metadata(ft_node_ptr(cur));
 
+		/*
+		 * Stop at an uncounted node without its lock.  This is sound
+		 * while a node never becomes counted again.  A promotion (design
+		 * section 5.3) will rely on this read and the commit sitting in
+		 * one read-side section (ft_op_begin..ft_op_end): its grace
+		 * period then waits for them.
+		 */
+		if (ft_rank_meta_uncounted(ft, m))
+			break;
 		if (!ft_rank_own_counted(ft, t, ctx, cur, below))
 			return false;
+		/*
+		 * Another writer may have demoted @m before our take.  Then
+		 * stop below @m (design section 5.2).
+		 */
+		if (ft_rank_meta_uncounted(ft, m))
+			break;
 		below = m;
 		cur = ft_parent_node(ft_load_resolved(m->parent_word));
-		if (cur) {
-			unsigned int sp = ft_node_span(ft, cur);
-
-			depth = depth >= sp ? depth - sp : 0;
-		}
 	}
 	return true;
 }
@@ -20825,8 +20996,8 @@ struct cds_ft_metadata *ft_count_walk_survivor_meta(struct cds_ft *ft,
 /*
  * Climb one step of the count walk.  When the walk locks
  * (ft_rank_walk_locks), read the back-edge resolved: it may hold a peer's
- * parked proxy.  Then lower @depth by the parent's span.  Otherwise no
- * peer can park on the back-edge, so read it raw.
+ * parked proxy.  Otherwise no peer can park on the back-edge, so read it
+ * raw.
  */
 #define FT_RANK_CLIMB()							\
 	do {								\
@@ -20834,11 +21005,6 @@ struct cds_ft_metadata *ft_count_walk_survivor_meta(struct cds_ft *ft,
 		cur = ft_parent_node(locks ?				\
 			ft_load_resolved(m->parent_word) :		\
 			m->parent_word);				\
-		if (locks && cur) {					\
-			unsigned int sp__ = ft_node_span(ft, cur);	\
-									\
-			depth = depth >= sp__ ? depth - sp__ : 0;	\
-		}							\
 	} while (0)
 
 static
@@ -20856,19 +21022,20 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 	unsigned int nr_charged = 0, ci;
 	/*
 	 * @locks: the climb owns each counted node before it records into
-	 * it (ft_rank_walk_locks).  With an uncounted depth, it also stops
-	 * below the first uncounted node, and @depth is @cur's start byte
-	 * depth.  Without one, @depth stays 0.  @below is the node the climb
-	 * came from.
+	 * it (ft_rank_walk_locks), and stops below the first uncounted
+	 * node.  @below is the node the climb came from.
 	 */
 	bool locks = ft_rank_walk_locks(ft);
-	unsigned int depth = 0;
 	struct cds_ft_metadata *below = NULL;
+	/*
+	 * Set when a due node has a counted parent.  The climb then demotes
+	 * the top counted node above it (ft_rank_demote_due).
+	 */
+	bool demote_carry = t->rank_carry;
 
+	t->rank_carry = false;
 	if (!ft->rank_stats)
 		return;
-	if (ft_rank_uncounted_on(ft) && cur)
-		depth = ft_rank_start_depth(ft, cur);
 	while (cur) {
 		struct cds_ft_metadata *m =
 			cds_ft_item_to_metadata(ft_node_ptr(cur));
@@ -20876,10 +21043,26 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 		unsigned long old_raw, new_raw;
 
 		if (locks) {
-			if (ft_rank_uncounted_at(ft, depth))
+			/*
+			 * Stop at an uncounted node without its lock.  This
+			 * is sound while a node never becomes counted again.
+			 * A promotion (design section 5.3) will rely on this
+			 * read and the commit sitting in one read-side
+			 * section (ft_op_begin..ft_op_end): its grace period
+			 * then waits for them.
+			 */
+			if (ft_rank_meta_uncounted(ft, m))
 				break;
 			if (!ft_rank_own_counted(ft, t, ctx, cur, below))
 				return;		/* the commit aborts */
+			/*
+			 * Read the state again under the lock.  Another
+			 * writer may have demoted @m between the first
+			 * read and the take.  Then stop the climb below @m
+			 * (design section 5.2).
+			 */
+			if (ft_rank_meta_uncounted(ft, m))
+				break;
 		}
 
 		/*
@@ -21029,6 +21212,9 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 					 * last hit.  The climb itself still
 					 * steps every level.
 					 */
+					if (locks && ft_rank_demote_survivor(ft, t,
+							m, sm, &demote_carry))
+						break;
 					for (ci = 0; ci < nr_charged; ci++)
 						if (charged[ci] == sm)
 							break;
@@ -21077,6 +21263,9 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 				t->pending_pub_val);
 
 			if (sm && sm != m) {
+				if (locks && ft_rank_demote_survivor(ft, t, m,
+						sm, &demote_carry))
+					break;
 				/* the same one-bake-per-body rule as above */
 				for (ci = 0; ci < nr_charged; ci++)
 					if (charged[ci] == sm)
@@ -21126,15 +21315,44 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 		 * describes that fallback exactly.  It was only ever a
 		 * statement about PEERS, never about the op meeting itself.
 		 */
-		if (ryw) {
-			const struct ft_txn_rec *r = ft_txn_find(ryw,
-				(void **) &m->nr_keys);
-
-			if (r)
+		{
+			const struct ft_txn_rec *r = ryw ? ft_txn_find(ryw,
+				(void **) &m->nr_keys) : NULL;
+			if (r) {
+				/* This txn demoted @m in an earlier walk. */
+				if (locks && ft_rank_word_uncounted((unsigned long)
+						ft_txn_rec_new(r)))
+					break;
 				base = (unsigned long) ft_txn_rec_new(r) >> 1;
+			} else if (locks && ft_rank_demote_due(ft, t, m,
+					&demote_carry)) {
+				/*
+				 * Demote @m: record UNCOUNTED instead of a
+				 * count, and stop the climb.  The parent is
+				 * uncounted, so no count above needs this
+				 * op's delta.
+				 */
+				ft_flip_txn_record_tag(t, m,
+					(void **) &m->nr_keys,
+					(void *) (base << 1),
+					(void *) ft_rank_word_make_uncounted(
+						FT_RANK_HEAT_MAX),
+					FT_NR_KEYS_PROXY_TAG);
+				if (ft_rank_force_demote)
+					ft_rank_force_demote--;
+				uatomic_inc(&ft->rank_demotions);
+				break;
+			}
 		}
 		old_raw = base << 1;
 		new_raw = (base + delta) << 1;
+		/*
+		 * The new count is not below zero.  With the stored state, it
+		 * also stays below the flag bits (2^29 keys on a 32-bit
+		 * build).
+		 */
+		urcu_assert_debug((long) (base + delta) >= 0);
+		urcu_assert_debug(!ft->rank_state || !(new_raw & FT_RANK_W_FLAGS));
 
 		/*
 		 * A FINE walk owns each node before it records into it

@@ -1280,6 +1280,11 @@ unsigned int cds_ft_group_rank_uncounted_depth(
 	return group->rank_uncounted_depth;
 }
 
+bool cds_ft_group_rank_dynamic(const struct cds_ft_group *group)
+{
+	return group->rank_dynamic;
+}
+
 enum cds_ft_writer_sync cds_ft_group_writer_sync(
 		const struct cds_ft_group *group)
 {

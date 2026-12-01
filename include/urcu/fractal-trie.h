@@ -224,8 +224,9 @@
  *     default worker cannot keep up with concurrent writers.
  *   - rank statistics only where the count queries need them.  Every
  *     count-changing writer then updates the root count, so writers
- *     serialize on the root.  An uncounted depth avoids this: see
- *     cds_ft_group_attr_set_rank_uncounted_depth.
+ *     serialize on the root.  An uncounted depth or the dynamic mode
+ *     avoids this: see cds_ft_group_attr_set_rank_uncounted_depth and
+ *     cds_ft_group_attr_set_rank_dynamic.
  *   - no call to cds_ft_compact inside a read-side critical section, and
  *     no RCU-protected reference held across it.  Each relocation frees
  *     memory only after a grace period.  Under QSBR, the call reports
@@ -2094,7 +2095,9 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *   concurrently.
  *
  * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
+ * uncounted depth or the dynamic mode
+ * (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).
  */
 enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 		const uint8_t *key, size_t key_len,
@@ -2191,7 +2194,9 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  *   concurrently.
  *
  * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
+ * uncounted depth or the dynamic mode
+ * (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).
  */
 enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		const uint8_t *key, size_t key_len,
@@ -2256,7 +2261,9 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
  *   concurrently.
  *
  * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
+ * uncounted depth or the dynamic mode
+ * (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).
  */
 enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len,
@@ -2339,7 +2346,9 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  *   concurrently.
  *
  * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
+ * uncounted depth or the dynamic mode
+ * (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).
  */
 enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
 		const uint8_t *key, size_t key_len,
@@ -2435,7 +2444,9 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  *   concurrently.
  *
  * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
+ * uncounted depth or the dynamic mode
+ * (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).
  */
 enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2503,7 +2514,9 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
  * held.
  *
  * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
+ * uncounted depth or the dynamic mode
+ * (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).
  */
 enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2538,7 +2551,9 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
  * Update concurrency: the same as cds_ft_rekey_graft.
  *
  * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
+ * uncounted depth or the dynamic mode
+ * (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).
  */
 enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2986,6 +3001,16 @@ unsigned int cds_ft_group_rank_uncounted_depth(
 		const struct cds_ft_group *group);
 
 /*
+ * cds_ft_group_rank_dynamic - Get whether a group uses the dynamic rank mode.
+ * @group: The Fractal Trie group.
+ *
+ * Return the value set with cds_ft_group_attr_set_rank_dynamic.  Return
+ * false for a group without order statistics.  Immutable for the life of
+ * the group.
+ */
+bool cds_ft_group_rank_dynamic(const struct cds_ft_group *group);
+
+/*
  * Attributes
  */
 
@@ -3292,9 +3317,10 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  *     the end of its commit, not for its whole op.
  *   - a CDS_FT_WRITER_LOCK_COARSE writer holds the FT-wide lock for its
  *     whole op.
- * A group with an uncounted depth keeps no root count
- * (cds_ft_group_attr_set_rank_uncounted_depth).  Its writers do not meet
- * at the root.  Its count queries are slower, and it refuses the bulk
+ * A group with an uncounted depth, or with the dynamic mode, keeps no root
+ * count (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).  Its writers do not meet at the
+ * root.  Its count queries are slower, and it refuses the bulk
  * ops.
  *
  * When DISABLED (the default), the library maintains no count.  Those
@@ -3381,6 +3407,38 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
 		struct cds_ft_group_attr *attr, unsigned int depth);
 
 /*
+ * cds_ft_group_attr_set_rank_dynamic - Let writers choose the uncounted
+ *                                      nodes at run time.
+ * @attr: Fractal Trie group attributes.
+ * @dynamic: true to turn the dynamic mode on.
+ *
+ * It applies only with order statistics on
+ * (cds_ft_group_attr_set_rank_stats).  Each node then stores whether it
+ * keeps its count.  A writer notes each time it fails to take the lock
+ * of a counted node because another writer holds it.  When this happens
+ * often enough on one node, the writer makes a node uncounted.  That is
+ * the refused node when its parent is uncounted.  Otherwise it is the
+ * highest counted ancestor of the refused node.  So the uncounted nodes
+ * stay the top of the trie.  The rank queries sum the children of an
+ * uncounted node, as with cds_ft_group_attr_set_rank_uncounted_depth.
+ *
+ * The uncounted depth, when set, gives the initial uncounted nodes.  A node
+ * built at a start depth below it starts uncounted.  Without it, only the
+ * root starts uncounted.  A node made uncounted stays uncounted.  So the
+ * uncounted set only grows, and each new uncounted node makes the rank
+ * queries slower.
+ *
+ * The bulk ops return CDS_FT_STATUS_NOT_SUPPORTED, as with an uncounted
+ * depth.  The results of the rank queries are approximate while writers
+ * run, and exact when none runs.
+ *
+ * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a
+ * NULL @attr.
+ */
+enum cds_ft_status cds_ft_group_attr_set_rank_dynamic(
+		struct cds_ft_group_attr *attr, bool dynamic);
+
+/*
  * cds_ft_group_attr_set_numa_policy - Select the trie group's NUMA
  *                                     placement policy for its internal
  *                                     allocator.
@@ -3458,9 +3516,10 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  *   fine-grained per-node lock-sets.  Writers on disjoint subtrees proceed in
  *   parallel.  Only structural collisions serialize.  There is no FT-wide
  *   writer mutex.  On a trie that also maintains order statistics, every
- *   count-changing writer also locks the root, unless the group sets an
- *   uncounted depth.  These writers serialize there (see
- *   cds_ft_group_attr_set_rank_stats).
+ *   count-changing writer also locks the root, unless the group has
+ *   uncounted nodes (cds_ft_group_attr_set_rank_uncounted_depth or
+ *   cds_ft_group_attr_set_rank_dynamic).  These writers serialize there
+ *   (see cds_ft_group_attr_set_rank_stats).
  *
  * CDS_FT_WRITER_EXTERNAL_SYNC: the application serializes its own writers.
  *   See the enumerator below.

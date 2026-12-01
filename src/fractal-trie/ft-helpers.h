@@ -1114,6 +1114,83 @@ unsigned long ft_nr_keys_load(const struct cds_ft_metadata *m)
 }
 
 /*
+ * UNCOUNTED NODES (doc/design/ft-rank-stats-uncounted-hot-nodes.md).
+ *
+ * With the stored state on (@ft->rank_state), the nr_keys word of a node
+ * says whether it is counted:
+ *
+ *   bit 0          the txn proxy tag (FT_NR_KEYS_PROXY_TAG);
+ *   counted:       the count, shifted left by one;
+ *   uncounted:     FT_RANK_W_UNCOUNTED, plus an 8-bit heat (bits 1-8) and
+ *                  an 8-bit epoch (bits 9-16);
+ *   promoting:     FT_RANK_W_PROMOTING, same heat and epoch.
+ *
+ * A demotion sets the heat to FT_RANK_HEAT_MAX.  No code reads the heat.
+ * No code sets the epoch or PROMOTING.  They are reserved for the
+ * promotion (design sections 5.3 and 5.4).  A count must stay below the
+ * two flag bits.  On a 32-bit build, that is 2^29 keys per node.
+ *
+ * No writer keeps the count of an uncounted node, and a reader sums its
+ * children instead.  Every counted node keeps an exact count, written
+ * under its own lock, or by a txn which excludes every writer.  The
+ * uncounted nodes are the top of the trie: every ancestor of an uncounted
+ * node is uncounted.
+ *
+ * Only ft_rank_build_state, ft_rank_copy_state and the demotions write a
+ * state word: the one in the count walk and ft_rank_demote_survivor.  ft_nr_keys_store leaves a flagged word
+ * alone, so a count fold on an uncounted copy is a no-op.
+ */
+#define FT_RANK_W_UNCOUNTED	(1UL << (CAA_BITS_PER_LONG - 1))
+#define FT_RANK_W_PROMOTING	(1UL << (CAA_BITS_PER_LONG - 2))
+#define FT_RANK_W_FLAGS		(FT_RANK_W_UNCOUNTED | FT_RANK_W_PROMOTING)
+#define FT_RANK_W_HEAT_SHIFT	1
+#define FT_RANK_W_EPOCH_SHIFT	9
+#define FT_RANK_HEAT_MAX	255UL
+
+/* True when @ft stores the counted / uncounted state in nr_keys. */
+static inline
+bool ft_rank_uncounted_on(const struct cds_ft *ft)
+{
+	return ft->rank_state;
+}
+
+/* True when the (resolved) nr_keys word @w holds no count. */
+static inline
+bool ft_rank_word_uncounted(unsigned long w)
+{
+	return (w & FT_RANK_W_FLAGS) != 0;
+}
+
+/*
+ * Return the state word of an uncounted node with @heat.  The epoch is 0:
+ * no code sets it (design section 5.4).
+ */
+static inline
+unsigned long ft_rank_word_make_uncounted(unsigned long heat)
+{
+	return FT_RANK_W_UNCOUNTED | (heat << FT_RANK_W_HEAT_SHIFT);
+}
+
+/* Load the nr_keys word of @m, with a parked proxy resolved. */
+static inline
+unsigned long ft_rank_word_load(const struct cds_ft_metadata *m)
+{
+	return (unsigned long) ft_txn_read((void **) (uintptr_t) &m->nr_keys,
+			FT_NR_KEYS_PROXY_TAG);
+}
+
+/*
+ * Return true when @m is uncounted.  It resolves a parked proxy, so a
+ * reader may call it.  False when the stored state is off.
+ */
+static inline
+bool ft_rank_meta_uncounted(const struct cds_ft *ft,
+		const struct cds_ft_metadata *m)
+{
+	return ft->rank_state && ft_rank_word_uncounted(ft_rank_word_load(m));
+}
+
+/*
  * Store a node's order-statistics key count.  This is a no-op unless the trie
  * maintains order statistics (cds_ft_group_attr_set_rank_stats).
  *
@@ -1124,6 +1201,10 @@ unsigned long ft_nr_keys_load(const struct cds_ft_metadata *m)
  *   - no propagation;
  *   - no root-ward count contention.
  *
+ * It leaves an uncounted node alone (see UNCOUNTED NODES).  The callers
+ * store on a fresh node, or on a node they own, so the word holds no
+ * proxy.
+ *
  * @ft is read-only.  On cross-trie ops src and dst share a group (enforced)
  * and thus the same flag, so any in-scope trie works.
  */
@@ -1131,50 +1212,26 @@ static inline
 void ft_nr_keys_store(const struct cds_ft *ft, struct cds_ft_metadata *m,
 		unsigned long val, int mo)
 {
-	if (ft->rank_stats)
-		uatomic_store(&m->nr_keys, val << 1, mo);
-}
-
-/*
- * UNCOUNTED DEPTH (cds_ft_group_attr_set_rank_uncounted_depth, the static
- * form of doc/design/ft-rank-stats-uncounted-hot-nodes.md).
- *
- * With ft->rank_uncounted_depth = L > 0, a node is UNCOUNTED when its
- * START byte depth (the key bytes consumed above it) is below L.  Its
- * nr_keys word is then meaningless.  No writer keeps it, and a reader
- * sums its children instead.  Every other node keeps an exact count.  It
- * is written only under the node's own lock, or by a txn which excludes
- * every writer.
- *
- * The predicate is a function of the node's position, not a stored state.
- * A node's start depth is fixed for its life, because such a group refuses
- * the bulk ops that move subtrees.  The start depth also grows going down.
- * So the uncounted nodes are the top of the trie, and a fresh node needs
- * no state at build.
- */
-static inline
-bool ft_rank_uncounted_on(const struct cds_ft *ft)
-{
-	return ft->rank_uncounted_depth != 0;
-}
-
-static inline
-bool ft_rank_uncounted_at(const struct cds_ft *ft, unsigned int start_depth)
-{
-	return start_depth < ft->rank_uncounted_depth;
+	if (!ft->rank_stats)
+		return;
+	if (ft->rank_state && ft_rank_word_uncounted(
+			uatomic_load(&m->nr_keys, CMM_RELAXED)))
+		return;
+	uatomic_store(&m->nr_keys, val << 1, mo);
 }
 
 /*
  * Return true when the count walk must own each counted node before it
  * records into it (ft_rank_own_counted).  On a FINE trie, point writers
- * run beside the walk.  With an uncounted depth, the walk must also track
- * the depth, to stop below the first uncounted node.  A txn which excludes
- * every writer owns each node without a take (ft_flip_txn_excludes_all).
+ * run beside the walk.  With uncounted nodes (ft_rank_uncounted_on), the
+ * walk must also stop below the first uncounted node.  A txn which
+ * excludes every writer owns each node without a take
+ * (ft_flip_txn_excludes_all).
  */
 static inline
 bool ft_rank_walk_locks(const struct cds_ft *ft)
 {
-	return ft->rank_stats && (ft->lock_fine || ft->rank_uncounted_depth);
+	return ft->rank_stats && (ft->lock_fine || ft_rank_uncounted_on(ft));
 }
 
 /*
@@ -3826,6 +3883,78 @@ struct cds_ft_metadata *ft_flag_to_metadata(const struct cds_ft *ft,
 	}
 #endif
 	return cds_ft_item_to_metadata(ft_node_ptr(nf));
+}
+
+/*
+ * Return true when the node @nf is uncounted.  NULL and an external leaf
+ * count as counted.
+ */
+static inline
+bool ft_rank_flag_uncounted(const struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf)
+{
+	if (!nf || ft_node_external(nf))
+		return false;
+	return ft_rank_meta_uncounted(ft, ft_flag_to_metadata(ft, nf));
+}
+
+/*
+ * Set the rank state of a fresh node @m (design section 5.5).  @depth is
+ * its start byte depth.  @below is the existing node right below it, or
+ * NULL.  @src is the old node which @m replaces at the same start depth,
+ * or NULL.  @m starts uncounted in three cases:
+ *   - @src is uncounted: @m takes the state word of @src.
+ *   - @below is uncounted: @m takes the state word of @below.
+ *   - @depth is below the initial depth: @m gets a zero heat.
+ * Otherwise the builder's count store sets the word.  The caller owns @m,
+ * which is not published yet.  It holds @below and @src, or built them.
+ * At the split of a compressed run, it holds @below through the split's
+ * child member (ft_insert_dlm_acquire_split).  So no demotion changes
+ * @below meanwhile.
+ *
+ * The states of @src and @below are read committed, not through this
+ * txn's own records.  So no builder may run after a count walk of the
+ * same txn: a demotion that walk recorded would not reach the copy.
+ */
+static inline
+void ft_rank_build_state(const struct cds_ft *ft, struct cds_ft_metadata *m,
+		unsigned int depth, struct cds_ft_inode_flag *below,
+		const struct cds_ft_metadata *src)
+{
+	unsigned long w;
+
+	if (!ft->rank_state)
+		return;
+	if (src && ft_rank_meta_uncounted(ft, src))
+		w = ft_rank_word_load(src);
+	else if (ft_rank_flag_uncounted(ft, below))
+		w = ft_rank_word_load(ft_flag_to_metadata(ft, below));
+	else if (depth < ft->rank_initial_depth)
+		w = ft_rank_word_make_uncounted(0);
+	else
+		return;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	/*
+	 * Only a demotion sets a heat.  So a carried heat means @m takes the
+	 * state of a demoted node, not of the initial set.  Debug builds
+	 * only: it is a shared line on the writers' path.
+	 */
+	if ((w >> FT_RANK_W_HEAT_SHIFT) & FT_RANK_HEAT_MAX)
+		uatomic_inc(&((struct cds_ft *) ft)->rank_demoted_carries);
+#endif
+	uatomic_store(&m->nr_keys, w & ~FT_NR_KEYS_PROXY_TAG, CMM_RELAXED);
+}
+
+/*
+ * A copy @dst of @src, at the same position and above the same children,
+ * keeps the state word of @src when @src is uncounted.  A counted copy
+ * takes its count from the builder.
+ */
+static inline
+void ft_rank_copy_state(const struct cds_ft *ft, struct cds_ft_metadata *dst,
+		const struct cds_ft_metadata *src)
+{
+	ft_rank_build_state(ft, dst, UINT_MAX, NULL, src);
 }
 
 /*

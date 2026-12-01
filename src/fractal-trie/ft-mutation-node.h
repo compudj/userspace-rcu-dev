@@ -2363,6 +2363,7 @@ int ft_node_recompact(enum ft_recompact mode,
 				 */
 				bc_plain = ext_snapshot != NULL;
 			}
+			ft_rank_copy_state(ft, new_metadata, metadata);
 			ft_nr_keys_store(ft,new_metadata,
 				ft_nr_keys_get(metadata), CMM_RELAXED);
 		}

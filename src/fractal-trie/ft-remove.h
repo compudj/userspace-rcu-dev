@@ -850,6 +850,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		 * The -1 walk from the fresh node's stable parent rides the
 		 * publish below.
 		 */
+		ft_rank_copy_state(ft, fresh_meta, src_meta);
 		if (count_delta)
 			ft_nr_keys_store(ft, fresh_meta,
 				ft_nr_keys_get(src_meta) + count_delta, CMM_RELAXED);
@@ -2303,6 +2304,8 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 *    (ft_glue_txn_commit_edges' folded-publish arm).
 	 * Baking the attach's delta here too would double-count it.
 	 */
+	ft_rank_copy_state(ft, new_cn_meta,
+		parent_cn_meta ? parent_cn_meta : iter_meta);
 	ft_nr_keys_store(ft,new_cn_meta,
 		ft_nr_keys_get(parent_cn_meta
 			? parent_cn_meta
@@ -6727,8 +6730,8 @@ int ft_detach_node(struct cds_ft *ft,
 		 * (ft_reparent_record).  Those resolve to the old node until
 		 * the decide.  The copy is published locked: ft_node_recompact
 		 * takes its lock at birth (ft_flip_txn_lock_born).  So the
-		 * count walk of an uncounted-depth group cannot take the copy
-		 * and read its nr_keys before the commit (see the insert
+		 * count walk of a group with uncounted nodes cannot take the
+		 * copy and read its nr_keys before the commit (see the insert
 		 * relocation fold).  This plain store is sound only while
 		 * that born lock is held.
 		 *

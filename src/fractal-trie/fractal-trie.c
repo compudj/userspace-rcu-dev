@@ -1115,3 +1115,94 @@ void cds_ft_debug_ext_violation(unsigned int kind, struct cds_ft *ft,
 	ft_trace_capture();
 }
 #endif
+
+/*
+ * TEST/DEBUG (NOT public API).  Uncounted nodes
+ * (cds_ft_group_attr_set_rank_dynamic).
+ *
+ * _cds_ft_debug_rank_force_demote: make the next @n count walks of the
+ * calling thread that meet a counted node demote the top counted node on
+ * their path, as if its refusals had reached the threshold.  It does
+ * nothing without the dynamic mode.
+ *
+ * _cds_ft_debug_rank_demotions: return the number of demotions recorded
+ * on @ft.  A record whose commit aborted is counted too.
+ *
+ * _cds_ft_debug_rank_uncounted_nodes: return the number of uncounted nodes
+ * of @ft.  Call it from a read-side critical section.  The answer is
+ * exact only when no writer runs.
+ *
+ * _cds_ft_debug_rank_demoted_nodes: the same, counting only the nodes at a
+ * start depth of the initial depth or more.  Only a committed demotion, or
+ * a node built from a demoted one, makes them.
+ *
+ * _cds_ft_debug_rank_demoted_carries: return the number of fresh nodes and
+ * copies that took the state of a demoted node.  Return ULONG_MAX on a
+ * build without RCU debug, which does not keep it.
+ */
+void _cds_ft_debug_rank_force_demote(unsigned int n)
+{
+	ft_rank_force_demote = n;
+}
+
+unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft)
+{
+	return uatomic_read(&ft->rank_demotions);
+}
+
+/*
+ * Count the uncounted nodes at @nf and below, whose start depth is
+ * @min_depth or more.  @depth is the start depth of @nf.
+ */
+static
+unsigned long ft_debug_rank_uncounted_below(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf, unsigned int depth,
+		unsigned int min_depth)
+{
+	struct cds_ft_inode_flag *child;
+	unsigned long n;
+	uint8_t child_key = 0;
+	int pivot = -1;
+
+	if (!nf || ft_node_external(nf) || !ft_rank_flag_uncounted(ft, nf))
+		return 0;
+	nf = ft_resolve_skip_compressed(ft, nf);
+	n = depth >= min_depth;
+	if (ft_node_compressed(nf))
+		return n + ft_debug_rank_uncounted_below(ft,
+			ft_load_resolved(ft_compressed_node_ptr(nf)->child),
+			depth + ft_compressed_node_ptr(nf)->len, min_depth);
+	child = ft_node_get_direction(ft, nf, pivot, &child_key, FT_RIGHT,
+			true);
+	while (child) {
+		n += ft_debug_rank_uncounted_below(ft, child, depth + 1,
+			min_depth);
+		pivot = child_key;
+		child = ft_node_get_direction(ft, nf, pivot, &child_key,
+				FT_RIGHT, true);
+	}
+	return n;
+}
+
+unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft)
+{
+	return ft_debug_rank_uncounted_below(ft,
+		ft_root_dereference_acquire_prefetch(ft), 0, 0);
+}
+
+unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft)
+{
+	return ft_debug_rank_uncounted_below(ft,
+		ft_root_dereference_acquire_prefetch(ft), 0,
+		ft->rank_initial_depth);
+}
+
+unsigned long _cds_ft_debug_rank_demoted_carries(struct cds_ft *ft)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	return uatomic_read(&ft->rank_demoted_carries);
+#else
+	(void) ft;
+	return ULONG_MAX;
+#endif
+}

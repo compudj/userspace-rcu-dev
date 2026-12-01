@@ -2580,13 +2580,19 @@ struct cds_ft_group {
 	 * @rank_uncounted_depth = L > 0 keeps rank stats with FINE writers
 	 * (cds_ft_group_attr_set_rank_uncounted_depth; the static form of
 	 * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  A node whose
-	 * start byte depth is below L is UNCOUNTED: its nr_keys is ignored,
-	 * and readers sum its children.  A writer locks each counted ancestor
+	 * start byte depth is below L is UNCOUNTED: its nr_keys holds the
+	 * UNCOUNTED state word, and readers sum its children.  A writer locks each counted ancestor
 	 * of its change and stops below the first uncounted one.  0 (the
 	 * default): every node is counted.  Always 0 when rank stats are
 	 * off.
 	 */
 	unsigned int rank_uncounted_depth;
+	/*
+	 * @rank_dynamic: the uncounted set changes at run time
+	 * (cds_ft_group_attr_set_rank_dynamic).  Always false when rank stats
+	 * are off.
+	 */
+	bool rank_dynamic;
 	/*
 	 * @numa_policy: NUMA placement policy for the group's internal
 	 *   allocator superblocks.  See
@@ -2784,6 +2790,29 @@ struct cds_ft {
 	bool rank_stats;
 	/* Mirror of group->rank_uncounted_depth (0 = off). */
 	unsigned int rank_uncounted_depth;
+	/* Mirror of group->rank_dynamic. */
+	bool rank_dynamic;
+	/*
+	 * Demotions recorded by count walks (dynamic mode).  A record whose
+	 * commit then aborts is counted too.  Debug and test use.
+	 */
+	unsigned long rank_demotions;
+	/*
+	 * Fresh nodes or copies that took the state of a demoted node
+	 * (ft_rank_build_state).  Kept by debug builds only.
+	 */
+	unsigned long rank_demoted_carries;
+	/*
+	 * The counted / uncounted state is stored in each node's nr_keys
+	 * (ft_rank_uncounted_on).  True when rank_uncounted_depth > 0 or
+	 * rank_dynamic.
+	 */
+	bool rank_state;
+	/*
+	 * A fresh node whose start depth is below this starts uncounted:
+	 * rank_uncounted_depth, or 1 (only the root) without one.
+	 */
+	unsigned int rank_initial_depth;
 
 	/*
 	 * Effective per-trie speculative-leaf-key state.  It is true when
@@ -6637,6 +6666,8 @@ struct cds_ft_group_attr {
 	bool rank_stats_set;
 	/* See cds_ft_group_attr_set_rank_uncounted_depth.  0 = off. */
 	unsigned int rank_uncounted_depth;
+	/* See cds_ft_group_attr_set_rank_dynamic. */
+	bool rank_dynamic;
 	/*
 	 * Distinguishes "the caller never chose a strategy" from "the caller
 	 * explicitly chose a strategy", which calloc-zero alone cannot: unset
