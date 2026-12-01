@@ -1895,10 +1895,9 @@ struct cds_ft_metadata {
 	 */
 	/*
 	 * ☞ Register: the count is propagated up the ancestor chain to the root.
-	 * Every writer of this word holds the node's lock (a FINE count walk,
-	 * ft_rank_own_counted, parks SW with ft_flip_txn_record_tag), or the
-	 * FT-wide writer lock (ft_flip_txn_record_tag_excluded).  See row (9)
-	 * of the slot register.  Under the MCAS engine it was MW, as debt, not
+	 * Every writer of this word holds the node's lock or the FT-wide
+	 * writer lock.  Row (9) of the slot register names the two
+	 * recorders.  Under the MCAS engine it was MW, as debt, not
 	 * design.  It is stored as (count << 1).  Bit 0 is
 	 * FT_NR_KEYS_PROXY_TAG.
 	 * ☠ One txn may walk one ancestor TWICE (-1 then +1).  The expected old
@@ -2018,16 +2017,16 @@ struct cds_ft_metadata {
 	uint8_t incoming_byte;
 #endif
 	/*
-	 * @heat_epoch and @heat: the 16-bit epoch at which the heat of an
-	 * uncounted node of a dynamic rank-stats trie was last written, and
-	 * that heat (design section 5.4, ft_rank_heat_at).  The heat is a
-	 * signal, not a state.  Any thread loads and stores it relaxed,
-	 * without a lock, and a lost update is fine.  So these fields are
-	 * not in @nr_keys: its updates must not clobber the state, the
-	 * count or a parked proxy.  They are plain fields, not bitfields,
-	 * so each is a separate memory location.  On a 64-bit build they
-	 * fill tail padding, and the struct keeps its 48 bytes.  Both are 0
-	 * on a fresh node (zeroed allocation).
+	 * @heat_epoch and @heat: the 16-bit epoch of the last store of the
+	 * heat of an uncounted node of a dynamic rank-stats trie, and that
+	 * heat (design section 5.4, ft_rank_heat_at).  The heat is only a
+	 * signal.  Any thread loads and stores it relaxed, without a lock.
+	 * A lost update is fine.  In @nr_keys, each update would need a CAS
+	 * to keep the state, the count and a parked proxy.  Each field is
+	 * a plain field, not a bitfield, so each is a separate memory
+	 * location.  On 64-bit, they fill the tail padding, so the struct
+	 * keeps its 48 bytes.  On 32-bit, the struct grows by 4 bytes, to
+	 * 28.  Both are 0 on a fresh node (zeroed allocation).
 	 */
 	uint16_t heat_epoch;
 	uint8_t heat;
@@ -2824,8 +2823,8 @@ struct cds_ft {
 	bool rank_state;
 	/*
 	 * A fresh node whose start depth is below this starts uncounted:
-	 * rank_uncounted_depth.  0 without one: every fresh node, the root
-	 * included, then starts counted.
+	 * rank_uncounted_depth, or 0 without one.  With 0, no node starts
+	 * uncounted because of its depth, not even the root.
 	 */
 	unsigned int rank_initial_depth;
 	/* Nodes made counted by a promotion (design 5.3).  Test use. */

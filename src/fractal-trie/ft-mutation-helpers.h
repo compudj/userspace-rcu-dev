@@ -2978,9 +2978,10 @@ struct ft_flip_txn {
 	 */
 	bool rank_carry;
 	/*
-	 * A cold UNCOUNTED node where a count walk of this txn stopped
-	 * (ft_rank_heat_sample): the writer's follow-on promotes it after
-	 * a successful commit (ft_rank_txn_follow_on).
+	 * A cold uncounted node where a count walk of this txn stopped
+	 * (ft_rank_heat_sample).  After a successful commit,
+	 * ft_rank_txn_follow_on keeps it as the candidate of the writers'
+	 * follow-on.
 	 */
 	struct cds_ft_inode_flag *rank_cand;
 #ifdef FT_DEBUG_MISS_WASTE
@@ -9268,6 +9269,10 @@ static __attribute__((destructor)) void ft_hidden_fill_report(void)
 
 static void ft_rank_txn_follow_on(struct cds_ft *ft,
 		struct cds_ft_inode_flag *cand);
+/*
+ * Test hook (_cds_ft_debug_rank_set_commit_hook): called at the start of
+ * every commit of a txn of a dynamic trie, with the txn's locks held.
+ */
 static void (*ft_rank_commit_hook)(struct cds_ft *ft);
 
 static inline
@@ -9600,9 +9605,12 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 
 		ft_flip_txn_free(t);
 		/*
-		 * The writers' follow-on: the commit is published, and every
-		 * lock of @t is released, its list locks too.  Not while the
-		 * thread holds a list lock in another txn (Rule C).
+		 * Hand the candidate to the writers' follow-on
+		 * (ft_rank_txn_follow_on).  The follow-on promotes it when
+		 * the outermost writer scope exits.  Only a successful
+		 * commit hands one over.  Not while the thread holds a list
+		 * lock in another txn (Rule C): that op is still in flight.
+		 * The scope exit checks this again.
 		 */
 		if (caa_unlikely(cand) && st == URCU_TXN_STATUS_OK &&
 				!ft_list_locked_txns)
@@ -20703,13 +20711,15 @@ bool ft_rank_demote_due(struct cds_ft *ft, struct ft_flip_txn *t,
 			return false;
 	}
 	/*
+	 * The root has no parent, so it may be demoted.
+	 *
 	 * The parent of @m changes only under the lock of that parent or of
 	 * @m.  A copy of the parent keeps its state.  A split above @m holds
-	 * @m (ft_insert_dlm_acquire_split).  The root is demotable: it has
-	 * no parent.  The parent's state is read without its lock, after
-	 * the take of @m (design section 5.3).  A promotion of the parent
-	 * takes @m before it stores the parent's count, so it finds @m
-	 * demoted and gives up.
+	 * @m (ft_insert_dlm_acquire_split).  So the parent read here stays
+	 * the parent of @m until this commit.  Its state is read without its
+	 * lock, after the take of @m.  A promotion of the parent (design
+	 * section 5.3) takes @m before it stores the count of the parent.
+	 * So it finds @m demoted, and gives up.
 	 */
 	p = ft_parent_node(ft_load_resolved(m->parent_word));
 	if (!p)
@@ -20767,23 +20777,25 @@ bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
 /*
  * PROMOTION (design sections 5.3 and 5.4).
  *
- * THE HEAT.  A writer whose count walk stops at an UNCOUNTED node samples
- * one stop in 2^FT_RANK_HEAT_SAMPLE_SHIFT (ft_rank_heat_sample).  It
- * loads the heat fields of the node, decays the heat to the current epoch
- * (ft_rank_heat_at), adds one, and stores them, all relaxed.  Two writers
- * that sample at once lose one sample: the heat is a signal.  A saturated
- * heat at the current epoch is left alone, so a hot node costs a shared
- * read, not a write.  A reader computes the decay on load, and never
- * stores the heat.
+ * THE HEAT.  A count walk that stops at an uncounted node samples one
+ * stop in 2^FT_RANK_HEAT_SAMPLE_SHIFT, counted per thread
+ * (ft_rank_heat_sample).  The sample decays the heat to the current epoch
+ * (ft_rank_heat_at), then adds one.  All its loads and stores are
+ * relaxed.  Two writers that sample at once lose one sample: the heat is
+ * only a signal.  A heat already saturated at the current epoch is not
+ * stored again.  So a hot node costs a shared read, not a write.
  *
  * A sampled stop at a node whose heat stays below FT_RANK_PROMOTE_T
- * makes the writer try to promote it, after its commit.
+ * makes the writer try to promote it, once its op ends (the follow-on,
+ * ft_rank_txn_follow_on).
  *
- * FT_RANK_PROMOTE_T = 4 and the epoch of about 16.8 ms: a node just
- * demoted (heat 255) can be promoted after 6 epochs without writes,
- * about 100 ms.  A node keeps a heat of 4 or more while about 2 sampled
- * writes, 32 count walks, stop on it per epoch.  No measurement has
- * tuned either value.
+ * FT_RANK_PROMOTE_T is the heat below which a node may be promoted.  With
+ * 4, and an epoch of about 16.8 ms:
+ *   - a node just demoted (heat 255) falls below 4 after 6 epochs without
+ *     writes, about 100 ms;
+ *   - a node stays at 4 or more while about 2 samples (32 count walks)
+ *     stop on it per epoch.
+ * No measurement has tuned either value.
  */
 #ifndef FT_RANK_HEAT_SAMPLE_SHIFT
 # define FT_RANK_HEAT_SAMPLE_SHIFT	4
@@ -20801,9 +20813,9 @@ static int ft_rank_promote_off;
 
 /*
  * A count walk of a dynamic trie stopped at the UNCOUNTED node @m.
- * Sample the stop into @m's heat.  Return true when this stop was
- * sampled and @m is cold: its writer then tries to promote it after its
- * commit (the follow-on, ft_rank_txn_follow_on).
+ * Sample the stop into @m's heat.  Return true when this stop was sampled
+ * and @m is cold.  The txn then notes the node for the writers' follow-on
+ * (ft_rank_txn_follow_on), which tries to promote it once the op ends.
  */
 static
 bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
@@ -20834,29 +20846,30 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  *
  * A promotion makes an uncounted node N counted again.  On a FINE
  * shared trie it runs as an episode of the trie's escalation lane
- * (struct ft_lane): it takes the lane's FIFO mutex and raises @active,
+ * (struct ft_lane).  It takes the lane's FIFO mutex and raises @active,
  * as an op that earned the lane does.  Every op then queues on the lane
- * at the start of its next attempt (ft_op_begin), and only the attempts
- * already in flight run on.  An op parks on the lane only at the
- * start of an attempt, with no node lock held (ft_op_lane_enter
- * checks this under FEATURE_FT_HOLD_TRACE).  Under the lane, the
- * promotion takes N's
- * lock, then the lock of each child of N in key order, through the
- * writers' own mapping (ft_rank_next_slot: a skip slot names the node at
- * its encoded position).  A child that is UNCOUNTED makes it give up.
- * Holding them all, it stores N's count: the sum of the children's
- * counts, plus the key that ends at N.  Then it releases everything, and
- * leaves the lane.
+ * at the start of its next attempt (ft_op_begin).  Only the attempts
+ * already in flight run on.  An op parks on the lane only at the start
+ * of an attempt, with no node lock held (ft_op_lane_enter checks this
+ * under FEATURE_FT_HOLD_TRACE).  Under the lane, the promotion takes N's
+ * lock.  Then it takes the lock of each child node of N, in key order.
+ * It finds the children as the writers do (ft_rank_next_slot).  A leaf
+ * child needs no lock: N's lock covers its slot.  A child that is
+ * uncounted makes the promotion give up.  With all the locks held, it
+ * stores N's count.  That is the sum of the children's counts, plus one
+ * when a key ends at N.  Then it releases everything, and leaves the
+ * lane.
  *
- * Why the count is exact: a writer that changes a count below a child C
- * holds C (rule 8 of the lock design), and reads N's state only after
- * that take.  While the promotion holds C, no such writer runs; one that
- * held C before has committed when the promotion gets C, and C's count
- * includes its change.  One that takes C after the promotion released it
+ * Why the count is exact.  A writer that changes a count below a child C
+ * holds C (design section 3).  It reads N's state only after that take.
+ * While the promotion holds C, no such writer runs.  A writer that held C
+ * before has committed when the promotion gets C, so C's count includes
+ * its change.  A writer that takes C after the promotion released it
  * finds N counted, and climbs to N.  A writer that changes N itself holds
- * N.  A demotion of C holds C and reads N.  The herd7 tests
- * doc/litmus/FT-rankpro-locks* check these orderings.  The lane plays
- * no part in that argument: it only bounds the retries below.
+ * N.  A demotion of C holds C and reads N, so the promotion finds C
+ * uncounted and gives up.  The herd7 tests doc/litmus/FT-rankpro-locks*
+ * check these orderings.  The lane plays no part in that argument: it
+ * only bounds the retries below.
  *
  * Why the retries end: under the lane, a lock the promotion wants can be
  * held only by an attempt that was already in flight.  That attempt
@@ -20874,10 +20887,11 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  * itself waits for no grace period: it runs in a read-side section (the
  * writer scope's, or the recount step's).
  *
- * The lane is FIFO (cds_fair_mutex): a promotion queues behind ops that
+ * The lane is FIFO (cds_fair_mutex).  A promotion queues behind ops that
  * starved, and ops that queue behind it wait one episode.  An episode
- * lasts one promotion (a writer's follow-on) or one recount step, whose
- * length @batch bounds: that is the stall of every writer of the trie.
+ * lasts one promotion (a writer's follow-on) or one recount step.  Every
+ * writer of the trie waits for that long.  The stall bounds below limit
+ * an episode in time.  @batch also limits a recount step in nodes.
  *
  * On a COARSE or external-sync trie, the writer exclusion replaces the
  * locks and the lane.  On an exclusive trie, no other thread runs.  The
@@ -20911,10 +20925,8 @@ enum ft_rank_promote_ret {
 };
 
 /*
- * Test hooks.  @ft_rank_commit_hook: called at the start of every commit
- * of a txn of a dynamic trie, with the txn's locks held
- * (_cds_ft_debug_rank_set_commit_hook).  @ft_rank_no_child_lock: the red
- * control of the promotion, which then takes no child lock.
+ * Test hook: build with FT_RED_RANK_NO_CHILD_LOCK for the red control of
+ * the promotion, which then takes no child lock.
  */
 #ifdef FT_RED_RANK_NO_CHILD_LOCK
 # define FT_RANK_RED_NO_CHILD_LOCK	1
@@ -20923,19 +20935,22 @@ enum ft_rank_promote_ret {
 #endif
 
 /*
- * Lane statistics: episodes, and the time all writers were held, in ns
- * (sum and most).  Debug and test use.
+ * Debug and test statistics of the lane:
+ *   - the episodes, and the time all writers were held in them, in ns
+ *     (the sum and the most);
+ *   - the most for a promotion, and for a recount step;
+ *   - the takes given up at their time bound.
  */
 static unsigned long ft_rank_lane_episodes, ft_rank_lane_ns,
 	ft_rank_lane_ns_max, ft_rank_take_gaveup, ft_rank_lane_prom_ns_max,
 	ft_rank_lane_step_ns_max;
 
 /*
- * Return the next child slot of @nf at or after @pos (0 to 256, the
- * compressed node's one child is slot 0), and its child, resolved
- * through a skip slot to the node at the encoded position.  Return -1
- * when there is none.  *@child is NULL for a skip slot that did not
- * re-anchor, or re-anchored shallower (rewind > 0).
+ * Return the next child slot of @nf at or after @pos, and set *@child to
+ * that child.  @pos runs from 0 to 256.  A compressed node has one child,
+ * at slot 0.  A skip slot resolves to the node at its encoded position.
+ * Return -1 when there is none.  *@child is NULL for a skip slot that did
+ * not re-anchor, or re-anchored shallower (rewind > 0).
  */
 static
 int ft_rank_next_slot(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
@@ -20972,9 +20987,9 @@ int ft_rank_next_slot(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
 }
 
 /*
- * Return the sum of the counts of @nf's children, and the key that ends
- * at @nf.  Set *@ok to false when a child is UNCOUNTED, or
- * did not resolve.
+ * Return the number of keys below @nf: the sum of its children's counts,
+ * plus one when a key ends at @nf.  Set *@ok to false when a child is
+ * uncounted, or did not resolve.
  */
 static
 unsigned long ft_rank_children_sum(struct cds_ft *ft,
@@ -21144,9 +21159,10 @@ release:
 }
 
 /*
- * A lane episode (see THE PROMOTION): take the lane's mutex, and raise
- * @active, so that every op queues at its next attempt.  @op is a fresh
- * op of @ft, bound to its lane.
+ * Begin a lane episode (see THE PROMOTION).  Take the lane's mutex, and
+ * raise @active, so that every op queues at its next attempt.  @op is a
+ * fresh op (ft_txn_op_init), bound to the lane of its trie.  Set *@t0 to
+ * the start of the episode, in ns.
  */
 static
 void ft_rank_lane_enter(struct ft_op *op, uint64_t *t0)
@@ -21196,11 +21212,12 @@ void ft_rank_lane_exit(struct ft_op *op, uint64_t t0, bool step)
 }
 
 /*
- * Promote the uncounted node @nf: the one entry point, for the writers'
- * follow-on and the recount.  The caller holds a read-side section that
- * spans the call, no node lock, no list lock, and is not in the lane.  On
- * a COARSE or external-sync trie, it excludes every writer.  @force
- * ignores the heat.
+ * Promote the uncounted node @nf, for the writers' follow-on and for
+ * _cds_ft_debug_rank_promote_root.  @force ignores the heat.  The caller
+ * holds no node lock and no list lock, and is not in the lane.  On a FINE
+ * shared trie, it holds a read-side section that spans the call.  On a
+ * COARSE, external-sync or exclusive trie, it excludes every other writer
+ * instead.
  */
 static
 int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
@@ -21409,10 +21426,14 @@ bool ft_rank_lock_count_chain(struct cds_ft *ft, struct ft_flip_txn *t,
 			cds_ft_item_to_metadata(ft_node_ptr(cur));
 
 		/*
-		 * Stop at an UNCOUNTED node without its lock.  The climb
-		 * holds the node below, and reads this state after that take
-		 * (design section 5.3).  A promotion takes that node before
-		 * it makes @m counted, so it cannot miss this op.
+		 * Stop at an uncounted node without its lock.  The climb
+		 * took the node below @m before this read.  When @m is
+		 * @stable_base, the op holds @m, or the node it changes
+		 * below @m.
+		 * A promotion of @m (design section 5.3) takes each child of
+		 * @m before it makes @m counted.  So if this read finds @m
+		 * uncounted, the promotion takes the node below only after
+		 * this commit, and counts the key of this op.
 		 */
 		if (ft_rank_meta_uncounted(ft, m))
 			break;
@@ -21627,12 +21648,16 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 
 		if (locks) {
 			/*
-			 * Stop at an UNCOUNTED node without its lock, and
-			 * sample the stop into its heat.  The climb holds
-			 * the node below, and reads this state after that
-			 * take (design section 5.3).  A promotion takes
-			 * that node before it makes @m counted, so it
-			 * cannot miss this op.
+			 * Stop at an uncounted node without its lock, and
+			 * sample the stop into its heat.  The climb took the
+			 * node below @m before this read.  When @m is the
+			 * start of the climb, the op holds @m, or the node
+			 * it changes below @m.  A promotion of @m (design
+			 * section 5.3) takes each child of @m before it
+			 * makes @m counted.  So if this read finds @m
+			 * uncounted, the promotion takes the node below
+			 * only after this commit, and counts the key of
+			 * this op.
 			 */
 			if (ft_rank_meta_uncounted(ft, m)) {
 				if (ft_rank_heat_sample(ft, m))

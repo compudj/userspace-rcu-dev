@@ -522,8 +522,8 @@ int ft_verify_skip_encoding(const struct cds_ft *ft, FILE *out, struct cds_ft_in
  *     is below the initial depth.
  *   - Without the dynamic mode, the uncounted nodes are exactly those
  *     whose start depth is below the initial depth.
- * Return 0 when all of them hold, -1 otherwise.  Set *@uncounted when
- * @m holds no count.
+ * Return 0 when all of them hold, -1 otherwise.  Set *@uncounted to true
+ * when @m holds no count, false otherwise.
  */
 static
 int ft_verify_rank_state(const struct cds_ft *ft, FILE *out,

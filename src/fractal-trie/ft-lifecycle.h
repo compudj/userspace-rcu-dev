@@ -997,9 +997,9 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	ft->rank_state = ft->rank_stats &&
 		(ft->rank_uncounted_depth || ft->rank_dynamic);
 	/*
-	 * Without an uncounted depth, every fresh node starts counted, the
-	 * root included: a dynamic trie demotes its hot nodes, the root
-	 * among them.
+	 * Without an uncounted depth, no node starts uncounted because of
+	 * its start depth, not even the root.  The dynamic mode demotes the
+	 * hot nodes, the root included.
 	 */
 	ft->rank_initial_depth = ft->rank_uncounted_depth;
 	/*
@@ -1143,7 +1143,8 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	ft->root = ft_node_flag(root_node, 0);
 	/*
 	 * The root starts uncounted (start depth 0) when an uncounted depth
-	 * is set.  Otherwise it starts counted, with no key.
+	 * is set.  Otherwise it starts counted, with no key: there is no
+	 * node to take a state from.
 	 */
 	ft_rank_build_state(ft, metadata, 0, NULL, NULL);
 	/* The root's back-edge names its owning trie (see ft_trie_parent). */
@@ -1586,10 +1587,11 @@ enum ft_rank_promote_ret ft_rank_rc_promote(
 }
 
 /*
- * Visit the node @nf, at slot @slot of a node whose path is @buf[0..@plen)
- * (@slot < 0: the root, or a compressed node's child), and its subtree.
- * Return false when the batch is spent: the cursor names the last node
- * visited.
+ * Visit the node @nf, at slot @slot of a node whose path is
+ * @buf[0..@plen), and its subtree.  @slot < 0 for the root, or for a
+ * compressed node's child.  Return false when the step must stop: the
+ * batch is spent, or FT_RANK_STEP_NS has passed.  The cursor then names
+ * the last node visited.
  */
 static
 bool ft_rank_rc_visit(struct cds_ft_rank_recount_state *st,
@@ -1841,22 +1843,26 @@ void cds_ft_rank_recount_end(struct cds_ft_rank_recount_state *st)
 /*
  * The bound of cds_ft_rank_stats_recount, in passes.  Each pass is
  * finite: it visits each node at most once.  With no writer running, the
- * recount ends after the height of the uncounted region plus two passes;
- * a path has at most FT_RANK_RC_KEYMAX levels.  Writers can keep refusing
- * takes, and keep making nodes uncounted: past the bound, give up.
+ * recount ends after h + 2 passes, where h is the height of the
+ * uncounted region (see below).  A path has at most FT_RANK_RC_KEYMAX
+ * levels.  Writers can keep refusing takes, and keep making nodes
+ * uncounted: past the bound, give up.
  */
 #define FT_RANK_RECOUNT_PASS_MAX	(FT_RANK_RC_KEYMAX + 2)
 
 /*
- * Termination with no writer running.  A pass promotes every uncounted,
- * unpinned node whose children are all counted when the walk reaches it.
- * Take the height of a node in the uncounted region: 0 when all its
- * children are counted, else 1 + the most of its uncounted children.
- * Pass k promotes every unpinned node of height k - 1 or less (by
- * induction: their children were promoted by pass k - 1 at the latest).
- * So with no writer, no take is refused and nothing is missed, pass
- * h + 1 promotes the last nodes, where h is the region's height, and
- * pass h + 2 changes nothing and returns DONE.  Pinned nodes hold up
+ * Termination with no writer running.  The height of a node in the
+ * uncounted region is 0 when all its children are counted, else 1 plus
+ * the most of the heights of its uncounted children.  Let h be the
+ * height of the region: the most height of its nodes.  A pass promotes
+ * every uncounted, unpinned node whose children are all counted when the
+ * walk reaches it.  So pass k promotes every unpinned node of height
+ * k - 1 or less (by induction: their children were promoted by pass
+ * k - 1 at the latest).  With no writer running, no take is refused and
+ * nothing is missed: at rest, a skip slot's encoded length equals the
+ * length of its compressed node (cds_ft_verify checks it), so it
+ * re-anchors at its own depth.  Pass h + 1 promotes the last nodes.  Pass
+ * h + 2 changes nothing and returns DONE.  Pinned nodes hold up
  * nothing: pinned means a start depth below the uncounted depth, which
  * cds_ft_verify checks, so every ancestor of a pinned node is pinned,
  * and no unpinned uncounted node has a pinned child.  With writers

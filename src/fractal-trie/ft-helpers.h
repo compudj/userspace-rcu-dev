@@ -1121,24 +1121,22 @@ unsigned long ft_nr_keys_load(const struct cds_ft_metadata *m)
  *
  *   bit 0          the txn proxy tag (FT_NR_KEYS_PROXY_TAG);
  *   counted:       the count, shifted left by one;
- *   uncounted:     FT_RANK_W_UNCOUNTED.
+ *   uncounted:     FT_RANK_W_UNCOUNTED, and FT_RANK_W_PINNED (bit 9)
+ *                  when pinned.
  *
- * The heat of an uncounted node, and the epoch at which it was last
- * written, are not in this word: they are the @heat and @heat_epoch bytes
- * of struct cds_ft_metadata (design section 5.4).  The heat is a signal:
- * plain relaxed loads and stores, and a lost update is fine.  In this word
- * it would need a CAS, beside the state, the count and the parked
- * proxies.
+ * The heat of an uncounted node is not in this word: see @heat and
+ * @heat_epoch in struct cds_ft_metadata (design section 5.4).
  *
- * An UNCOUNTED node whose start depth is below the initial depth (the
- * uncounted depth of the group) also has FT_RANK_W_PINNED (bit 9).  It
- * is never promoted, so it stays uncounted.  A fresh node at such a
- * depth starts uncounted whatever its parent is (ft_rank_build_state).
- * So its parent must stay uncounted too, for the top rule.  The root of
- * a dynamic group without an uncounted depth is not pinned.
+ * A fresh node whose start depth is below the initial depth (the
+ * uncounted depth of the group) starts uncounted, whatever its parent
+ * (ft_rank_build_state).  By the top rule, its ancestors must then be
+ * uncounted too.  So no node at such a depth may be promoted.  Such a
+ * node is pinned.  The root of a dynamic group without an uncounted
+ * depth is not pinned.
  *
- * A count must stay below the flag bit.  On a 32-bit build, that is 2^30
- * keys per node.
+ * FT_RANK_W_PINNED is a flag only in an uncounted word.  In a counted
+ * word, bit 9 is part of the count.  A count must stay below
+ * FT_RANK_W_UNCOUNTED.  On a 32-bit build, that is 2^30 keys per node.
  *
  * No writer keeps the count of an uncounted node, and a reader sums its
  * children instead.  Every counted node keeps an exact count, written
@@ -1148,7 +1146,7 @@ unsigned long ft_nr_keys_load(const struct cds_ft_metadata *m)
  *
  * The state words are written by ft_rank_build_state, ft_rank_copy_state,
  * the demotions (the count walk and ft_rank_demote_survivor) and the
- * promotion (design section 5.3).  ft_nr_keys_store leaves an uncounted
+ * promotions (design section 5.3).  ft_nr_keys_store leaves an uncounted
  * word alone, so a count fold on an uncounted copy is a no-op.
  */
 #define FT_RANK_W_UNCOUNTED	(1UL << (CAA_BITS_PER_LONG - 1))
@@ -1170,7 +1168,7 @@ bool ft_rank_word_uncounted(unsigned long w)
 	return (w & FT_RANK_W_UNCOUNTED) != 0;
 }
 
-/* True when the (resolved) nr_keys word @w is UNCOUNTED for good. */
+/* True when the (resolved) nr_keys word @w is uncounted and pinned. */
 static inline
 bool ft_rank_word_pinned(unsigned long w)
 {
@@ -3901,8 +3899,8 @@ struct cds_ft_metadata *ft_flag_to_metadata(const struct cds_ft *ft,
 
 /*
  * True when the slot value @nf names a leaf.  A skip-compressed pointer
- * whose target is a leaf also has the leaf's tag bits: test the skip
- * encoding first, or the compressed node behind it is taken for a leaf.
+ * to a leaf also has the leaf's tag bits.  It stands for the compressed
+ * node it skips, so it is not a leaf here.
  */
 static inline
 bool ft_rank_flag_leaf(struct cds_ft_inode_flag *nf)
@@ -3952,9 +3950,10 @@ unsigned long ft_rank_epoch_now(void)
 
 /*
  * THE HEAT FIELDS (@heat and @heat_epoch of struct cds_ft_metadata).
- * Relaxed loads and stores, from any thread.  Two separate bytes: a
- * reader may see the heat of one store with the epoch of another.  That
- * misjudges one decay step, which only moves a promotion in time.
+ * Relaxed loads and stores, from any thread.  Two separate fields: a
+ * reader may see the heat of one store with the epoch of another.  It
+ * then decays the heat by the wrong number of epochs.  That only moves a
+ * promotion in time.
  */
 static inline
 void ft_rank_heat_store(struct cds_ft_metadata *m, unsigned long heat,
@@ -3976,7 +3975,7 @@ unsigned long ft_rank_heat_at(const struct cds_ft_metadata *m,
 	return age >= 8 ? 0 : heat >> age;
 }
 
-/* Store the saturated heat on @m: a demotion, a give-up, a copy. */
+/* Store the saturated heat on @m: a demotion, a give-up. */
 static inline
 void ft_rank_heat_saturate(struct cds_ft_metadata *m)
 {
@@ -3985,22 +3984,23 @@ void ft_rank_heat_saturate(struct cds_ft_metadata *m)
 
 /*
  * Set the rank state of a fresh node @m (design section 5.5).  @depth is
- * its start byte depth.  @below is the existing node right below it, or
- * NULL.  @src is the old node which @m replaces at the same start depth,
- * or NULL.  @m starts uncounted in four cases:
- *   - @src is UNCOUNTED: @m takes the state word and the heat of @src.
- *   - @below is UNCOUNTED: @m takes its heat, as UNCOUNTED.
+ * its start byte depth, or UINT_MAX for a copy.  @below is the existing
+ * node right below it, or NULL.  @src is the old node which @m replaces
+ * at the same start depth, or NULL.  @m starts uncounted in three cases:
+ *   - @src is uncounted: @m takes the state word and the heat of @src.
+ *   - @below is uncounted: @m takes the heat of @below.
  *   - @depth is below the initial depth: @m gets a zero heat.
- * An uncounted @m whose @depth is below the initial depth is pinned
- * (FT_RANK_W_PINNED).  Otherwise the builder's count store sets the
- * word.  The caller owns @m, which is not published yet.  It holds @below
- * and @src, or built them.  At the split of a compressed run, it holds
- * @below through the split's child member (ft_insert_dlm_acquire_split).
- * So no demotion changes @below meanwhile, nor does a promotion: it
- * takes the lock of the node it promotes and of each of its children
- * (design section 5.3).  The copier reads @src's state under @src's
- * lock, and that is load-bearing: a promotion of @src could otherwise
- * make it counted between the read and the copy's publication.
+ * In the other cases, the builder's count store sets the word.  An
+ * uncounted @m is pinned (FT_RANK_W_PINNED) when @depth is below the
+ * initial depth.  A copy keeps the pin of @src.
+ *
+ * The caller owns @m, which is not published yet.  It holds @below and
+ * @src, or built them.  At the split of a compressed run, it holds @below
+ * through the split's child member (ft_insert_dlm_acquire_split).  So no
+ * demotion changes @below or @src meanwhile.  Nor does a promotion (design
+ * section 5.3): it takes the lock of the node it promotes and of each of
+ * its children.  Without the lock of @src, a promotion could make @src
+ * counted between the read here and the publication of @m.
  *
  * The states of @src and @below are read committed, not through this
  * txn's own records.  So no builder may run after a count walk of the
@@ -4039,11 +4039,6 @@ void ft_rank_build_state(const struct cds_ft *ft, struct cds_ft_metadata *m,
 		heat = uatomic_load(&hsrc->heat, CMM_RELAXED);
 		epoch = uatomic_load(&hsrc->heat_epoch, CMM_RELAXED);
 	}
-	/*
-	 * A copy (@depth UINT_MAX) keeps the pin of its source.  A node
-	 * built at a known depth is pinned when that depth is below the
-	 * initial depth.
-	 */
 	if (depth != UINT_MAX) {
 		if (depth < ft->rank_initial_depth)
 			w |= FT_RANK_W_PINNED;
@@ -4052,10 +4047,11 @@ void ft_rank_build_state(const struct cds_ft *ft, struct cds_ft_metadata *m,
 	}
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	/*
-	 * Only a demotion, a give-up and the writers' heat samples set a
-	 * heat.  The initial set starts at zero.  So a carried heat means
-	 * @m takes the state of a demoted or written node.  Debug builds
-	 * only: it is a shared line on the writers' path.
+	 * Only a demotion, a promotion that gives up and the writers' heat
+	 * samples set a heat.  A sample skips a pinned node, so the initial
+	 * set keeps a zero heat.  So a carried heat means @m takes the
+	 * state of a demoted node.  Debug builds only: it is a shared line
+	 * on the writers' path.
 	 */
 	if (heat)
 		uatomic_inc(&((struct cds_ft *) ft)->rank_demoted_carries);

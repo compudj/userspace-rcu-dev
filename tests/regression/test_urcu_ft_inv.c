@@ -32650,7 +32650,11 @@ struct rnth_ctx {
 	 */
 	unsigned long prev_uncounted;
 	unsigned long shrinks;
-	/* Recount passes of the compactor, and their counts. */
+	/*
+	 * The counts of the compactor's recounts, summed over every pass
+	 * they completed, and the recounts without force that did not
+	 * reach DONE in their 256 steps.
+	 */
 	struct cds_ft_rank_recount_pass rc_total;
 	unsigned long recount_busy;
 };
@@ -32920,10 +32924,11 @@ static void *rnth_compactor(void *arg)
 		if (cds_ft_compact(c->ft) == CDS_FT_COMPACT_DONE)
 			c->compactions++;
 		/*
-		 * A dynamic run also recounts beside the writers, without
-		 * force (it skips hot nodes), on odd rounds; one round in
-		 * four, forced, for two steps only.  Each step is a lane
-		 * episode: the writers queue for it.
+		 * On odd rounds, a dynamic run also recounts beside the
+		 * writers.  One round in four (hot & 3 == 3) forces it, for
+		 * two steps only.  The other odd rounds run it without force
+		 * (it skips hot nodes), for up to 256 steps.  Each step is a
+		 * lane episode: the writers queue for it.
 		 */
 		if (c->dynamic && (uatomic_load(&c->hot) & 1)) {
 			bool force = (uatomic_load(&c->hot) & 3) == 3;

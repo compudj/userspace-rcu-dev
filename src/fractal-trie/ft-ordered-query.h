@@ -33,7 +33,7 @@
  * Uncounted nodes (ft_rank_uncounted_on): return the key count of @nf.  An
  * external leaf is one key.  A counted node reads its nr_keys.  An
  * UNCOUNTED node adds the counts of its children, and the key that ends
- * at it if there is one.  It walks down through such children.  Each
+ * at it if there is one.  It walks down through uncounted children.  Each
  * addend is exact.  The sum is not atomic while writers run: a key can be
  * removed from a child already read, and another inserted in a child not
  * yet read.  The state and the count come from one load of the word.

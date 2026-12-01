@@ -44416,8 +44416,8 @@ static int test_rank_dynamic_demote(void)
 	int ret = 0;
 
 	/*
-	 * Dynamic, no depth, fixed-length keys.  The readers of
-	 * runc_check_all must not promote what the test demotes.
+	 * Dynamic, no depth, fixed-length keys.  Stop the writers'
+	 * promotions, so that the nodes the test demotes stay uncounted.
 	 */
 	_cds_ft_debug_rank_promote_off(1);
 	ft = runc_create_ex(0, 4, true, &group);
@@ -44547,8 +44547,8 @@ static int test_rank_dynamic_demote(void)
  * THE PROMOTION, under the escalation lane (design section 5.3 of
  * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  Writers' own
  * promotions are off in these tests (_cds_ft_debug_rank_promote_off),
- * except where a test turns them on.  Each step checks cds_ft_verify and
- * the rank queries against a walk (runc_check_all).
+ * except where a test turns them on.  Each test checks cds_ft_verify and
+ * the rank queries against a walk (runc_check_all) at its end.
  */
 enum {	/* enum ft_rank_promote_ret */
 	RLN_NONE = 0,
@@ -44646,7 +44646,10 @@ static void *rln_writer_thread(void *arg)
 	return NULL;
 }
 
-/* Start a writer of @key that blocks in its commit; wait until it does. */
+/*
+ * Start a writer thread that inserts @key and blocks in its commit hook,
+ * with its locks held.  Return once it blocks.
+ */
 static void rln_block(struct rln_writer *w, struct cds_ft *ft, uint64_t key)
 {
 	memset(w, 0, sizeof(*w));
@@ -44672,8 +44675,9 @@ static void rln_unblock(struct rln_writer *w)
 
 /*
  * Promote the root, shared (a lane episode, with locks) and exclusive
- * (one step).  Then give-up: a root whose child is uncounted stays
- * uncounted.  The lane statistics show the stall of the episodes.
+ * (one step).  Then a root whose child is uncounted: the promotion does
+ * nothing (NONE, not REFUSED), and the root stays uncounted.  The lane
+ * statistics show the stall of the episodes.
  */
 static int test_rank_promote_lane(void)
 {
@@ -44724,7 +44728,7 @@ static int test_rank_promote_lane(void)
 static int rrw_run(struct cds_ft_rank_recount_state *st, size_t batch,
 		int max);
 
-/* Begin a recount of @ft; NULL on any failure. */
+/* Begin a recount of @ft.  Return NULL on any failure. */
 static struct cds_ft_rank_recount_state *rrc_begin(struct cds_ft *ft,
 		bool force)
 {
@@ -44737,12 +44741,12 @@ static struct cds_ft_rank_recount_state *rrc_begin(struct cds_ft *ft,
 
 /*
  * A writer below the child 0x20 blocks in its commit, holding 0x20's
- * lock; it read the root uncounted, so it changes 0x20's count only.
- * The promotion of the root must not get 0x20's lock: it retries, then
- * gives up (refused).  Once the writer committed, the promotion succeeds
- * and counts its key.  (With FT_RED_RANK_NO_CHILD_LOCK, the promotion
- * takes no child lock: it stores a count that misses the writer's key,
- * and cds_ft_verify fails.)
+ * lock.  It read the root uncounted, so it changes only 0x20's count.
+ * The promotion of the root cannot get 0x20's lock: it retries, then
+ * gives up (refused), and marks the root hot.  Once the writer has
+ * committed, the promotion succeeds and counts its key.  (With
+ * FT_RED_RANK_NO_CHILD_LOCK, the promotion takes no child lock.  It
+ * stores a count that misses the writer's key, and cds_ft_verify fails.)
  */
 static int test_rank_promote_refused(void)
 {
@@ -44835,8 +44839,10 @@ static int test_rank_promote_follow_on_gate(void)
 
 /*
  * The writers' follow-on: a writer whose climb stops at the cold root
- * promotes it after its commit, under the lane.  Pinned nodes are never
- * promoted: at depth 2 the root and its children stay uncounted.
+ * promotes it when its outermost writer scope exits.  On a shared trie
+ * the promotion is a lane episode; an exclusive trie has no lane, and
+ * promotes in one step.  Pinned nodes are never promoted: at depth 2 the
+ * root and its three children stay uncounted.
  */
 static int test_rank_promote_follow_on(void)
 {
@@ -44917,7 +44923,7 @@ static struct cds_ft *rrc_fill(unsigned int depth, bool shared,
 	return ft;
 }
 
-/* The uncounted nodes that are not pinned. */
+/* Return the number of uncounted nodes that are not pinned. */
 static unsigned long rrc_left(struct cds_ft *ft)
 {
 	unsigned long n;
@@ -44943,7 +44949,10 @@ static int rrw_run(struct cds_ft_rank_recount_state *st, size_t batch,
 	return -1;
 }
 
-/* Step a recount of @ft, @force or not, to DONE.  Return the steps. */
+/*
+ * Step a recount of @ft, @force or not, to DONE.  Return the number of
+ * steps, or -1 when the recount did not begin or did not reach DONE.
+ */
 static int rht_recount(struct cds_ft *ft, bool force)
 {
 	struct cds_ft_rank_recount_state *st =
@@ -44958,8 +44967,10 @@ static int rht_recount(struct cds_ft *ft, bool force)
 }
 
 /*
- * cds_ft_rank_stats_recount, and its refusals: 150 uncounted nodes at
- * depth 0 and 2 (pinned nodes stay), shared and exclusive, timed.
+ * Time cds_ft_rank_stats_recount on about 150 uncounted nodes.  Run it at
+ * depth 0 and 2, on a shared and on an exclusive trie.  Every node is
+ * counted after it, except the pinned ones.  It refuses a NULL trie and a
+ * static trie.
  */
 static int test_rank_recount(void)
 {
@@ -45010,12 +45021,14 @@ static int test_rank_recount(void)
 }
 
 /*
- * The stepped recount: batch 1 and a large batch reach the same end
- * state, with a QSBR quiescent state between steps; the region changes
- * between steps (demotions, removes, compactions), and the same recount
- * must reach DONE once the writers stop; an early end; a second begin
- * refused while one is in flight.  The pass count with no writer is at
- * most the region's height plus two.
+ * The stepped recount:
+ *   - batch 1 and a large batch reach the same end state, with a QSBR
+ *     quiescent state between steps.  With no change, the pass count is
+ *     at most the region's height plus two;
+ *   - the test changes the region between steps (demotions, removes,
+ *     compactions).  The same recount must reach DONE once the changes
+ *     stop;
+ *   - an early end, and a second begin refused while one is in flight.
  */
 static int test_rank_recount_steps(void)
 {
@@ -45126,7 +45139,7 @@ static int test_rank_recount_steps(void)
 			ret = -1;
 		}
 		cds_ft_rank_recount_end(st);
-		/* An early end, a second begin refused, then a begin. */
+		/* An early end, and a second begin refused meanwhile. */
 		st = rrc_begin(ft, true);
 		(void) cds_ft_rank_recount_step(st, 1);
 		st2 = rrc_begin(ft, true);
@@ -45183,12 +45196,17 @@ static enum cds_ft_rank_recount_status rcn_pass(
 
 /*
  * The counts of each pass, on the uncounted chain root > Y > Z (a region
- * of height 2).  Forced: pass 1 promotes Z, defers Y and the root; pass 2
- * promotes Y; pass 3 the root; pass 4 changes nothing and ends.  A writer
- * that holds Z's child lock in its commit makes Z's promotion refused
- * (BUSY); the next pass promotes it.  A promotion missed (a test hook)
- * keeps the pass from ending the recount.  Without force, the nodes just
- * demoted are hot: one pass counts three and ends.
+ * of height 2):
+ *   - forced: pass 1 promotes Z, and defers Y and the root.  Pass 2
+ *     promotes Y, and defers the root.  Pass 3 promotes the root.  Pass 4
+ *     changes nothing and ends the recount;
+ *   - refused: a writer blocks in its commit, holding the lock of a
+ *     counted child of Z.  The promotion of Z is refused, and the pass
+ *     returns BUSY.  The next pass promotes Z;
+ *   - missed: a promotion missed (a test hook) in pass 3, where only the
+ *     root is left, keeps that pass from ending the recount;
+ *   - without force, the nodes just demoted are hot: one pass counts
+ *     three hot nodes and ends.
  */
 static int test_rank_recount_counts(void)
 {
@@ -45282,11 +45300,12 @@ static int test_rank_recount_counts(void)
 }
 
 /*
- * A passed child demoted behind the cursor: Y (0x10) and Z are
- * uncounted; the recount promotes Z, then Y; Y is demoted again before
- * the root is visited.  A later pass must promote Y, and then the root.
- * At depth 0, and at depth 1 where the root is pinned: Y, a child of a
- * pinned node, must not be left either.
+ * A child demoted again behind the cursor.  Y (0x10) and Z are uncounted
+ * below the root.  The recount steps until it has promoted Z, then Y.
+ * The root, visited first, waits for a later pass.  Then a writer
+ * demotes Y again: the cursor is already past it.  A later pass must
+ * promote Y, and then the root.  At depth 0, and at depth 1, where the
+ * root is pinned: Y, a child of a pinned node, must not be left either.
  */
 static int test_rank_recount_behind(void)
 {
@@ -45326,11 +45345,12 @@ static int test_rank_recount_behind(void)
 }
 
 /*
- * The heat-aware recount.  Nodes just demoted are hot: a recount without
- * force skips them and ends with them uncounted; a forced one promotes
- * them.  After the heat clock moved past their cooling, a recount without
- * force promotes the cold ones, and skips a node demoted since, and the
- * root above it.
+ * The heat-aware recount.  Nodes just demoted are hot.  A recount without
+ * force skips them, and they stay uncounted.  A forced recount promotes
+ * them.  A second trie starts the same.  The epoch then advances by 8, so
+ * those nodes are cold.  A fourth node is then demoted, so it is hot.  A
+ * recount without force promotes the cold nodes.  It skips the hot node,
+ * and the root above it stays uncounted.
  */
 static int test_rank_recount_heat(void)
 {
@@ -45389,9 +45409,10 @@ static void *rrc_recount_thread(void *arg)
 }
 
 /*
- * cds_ft_rank_stats_recount while this thread holds a recount state of
- * the same trie: BUSY_ERROR at once, not a wait.  Two recounts at once:
- * one may get BUSY_ERROR; every node is counted when both are done.
+ * cds_ft_rank_stats_recount, while this thread holds a recount state of
+ * the same trie, returns BUSY_ERROR at once: it does not wait.  Then two
+ * recounts run at once.  One may get BUSY_ERROR.  Every node is counted
+ * when both are done.
  */
 static int test_rank_recount_in_flight(void)
 {

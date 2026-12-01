@@ -1214,9 +1214,9 @@ unsigned long _cds_ft_debug_rank_demoted_carries(struct cds_ft *ft)
  * (doc/design/ft-rank-stats-uncounted-hot-nodes.md, section 5.3).
  *
  * _cds_ft_debug_rank_epoch_advance: move the heat clock forward by @n
- * epochs, for every trie.  The epoch wraps at 2^16, so an @n from 8 to
- * 65000 cools down to a zero heat every node written in the last 500
- * epochs (about 8 s).
+ * epochs, for every trie.  With 8 <= @n <= 65528, a node written in the
+ * last 8 epochs cools down to a zero heat.  The epoch tag wraps at
+ * 65536, so a node written 65528 epochs ago or more can look hot again.
  *
  * _cds_ft_debug_rank_promote_off: while @off, no writer promotes a node.
  */
@@ -1267,8 +1267,10 @@ void ft_rank_fo_forget(struct cds_ft *ft, struct cds_ft_metadata *metadata)
  * _cds_ft_debug_rank_recount_miss: make the next @n promotions of a
  * recount step count as misses.
  * _cds_ft_debug_rank_uncounted_height: the height of the uncounted region
- * of @ft (0 for a node whose children are all counted), -1 when nothing
- * is uncounted; from a read-side section.
+ * of @ft, from a read-side section.  The height of an uncounted node is 0
+ * when all its children are counted, else 1 plus the most height of its
+ * uncounted children.  The region's height is that of the root.  Return
+ * -1 when nothing is uncounted.
  */
 unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft)
 {
