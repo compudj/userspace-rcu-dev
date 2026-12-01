@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (431 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (434 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused} */
 #else
-#define NR_TESTS (378 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (381 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -43825,6 +43825,460 @@ static int test_compact_ordered_list_oom_resume(void)
 }
 #endif /* FEATURE_FT_FAULT_INJECT */
 
+/*
+ * Uncounted depth (cds_ft_group_attr_set_rank_uncounted_depth).
+ */
+
+/*
+ * Check the setter, the getters and group creation for the uncounted
+ * depth, and the writer sync that each group gets.
+ */
+static int test_rank_uncounted_attr(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	enum cds_ft_status s;
+	int ret = 0;
+
+	if (cds_ft_group_attr_set_rank_uncounted_depth(NULL, 1) !=
+			CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "NULL attr accepted\n");
+		return -1;
+	}
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_rank_uncounted_depth(attr, 257) !=
+			CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "depth 257 accepted\n");
+		ret = -1;
+	}
+	if (cds_ft_group_attr_set_rank_uncounted_depth(attr, 256) !=
+			CDS_FT_STATUS_OK) {
+		fprintf(stderr, "depth 256 refused by the setter\n");
+		ret = -1;
+	}
+	/* At the fixed key length: refused at group creation. */
+	if (cds_ft_group_attr_set_key_len(attr, 4) < 0 ||
+	    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_writer_sync(attr,
+			CDS_FT_WRITER_LOCK_FINE) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, 4) < 0)
+		abort();
+	s = cds_ft_group_create(attr, &group);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "depth 4 on 4-byte keys: %s\n",
+			cds_ft_status_to_string(s));
+		if (s == CDS_FT_STATUS_OK)
+			cds_ft_group_destroy(group);
+		ret = -1;
+	}
+	/* L = 2 with rank stats: FINE is kept. */
+	if (cds_ft_group_attr_set_rank_uncounted_depth(attr, 2) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	if (cds_ft_group_writer_sync(group) != CDS_FT_WRITER_LOCK_FINE ||
+			cds_ft_group_rank_uncounted_depth(group) != 2) {
+		fprintf(stderr, "L=2: strategy %d depth %u, want FINE, 2\n",
+			(int) cds_ft_group_writer_sync(group),
+			cds_ft_group_rank_uncounted_depth(group));
+		ret = -1;
+	}
+	cds_ft_group_destroy(group);
+	/* L = 0 with rank stats: FINE is coerced to COARSE. */
+	if (cds_ft_group_attr_set_rank_uncounted_depth(attr, 0) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	if (cds_ft_group_writer_sync(group) != CDS_FT_WRITER_LOCK_COARSE ||
+			cds_ft_group_rank_uncounted_depth(group) != 0) {
+		fprintf(stderr, "L=0: strategy %d depth %u, want COARSE, 0\n",
+			(int) cds_ft_group_writer_sync(group),
+			cds_ft_group_rank_uncounted_depth(group));
+		ret = -1;
+	}
+	cds_ft_group_destroy(group);
+	/*
+	 * Without rank stats the depth is ignored: group creation does not
+	 * check it, and the getter returns 0.
+	 */
+	if (cds_ft_group_attr_set_rank_stats(attr, false) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, 4) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	if (cds_ft_group_writer_sync(group) != CDS_FT_WRITER_LOCK_FINE ||
+			cds_ft_group_rank_uncounted_depth(group) != 0) {
+		fprintf(stderr, "rank off: strategy %d depth %u, want FINE, 0\n",
+			(int) cds_ft_group_writer_sync(group),
+			cds_ft_group_rank_uncounted_depth(group));
+		ret = -1;
+	}
+	cds_ft_group_destroy(group);
+	cds_ft_group_attr_destroy(attr);
+	return ret;
+}
+
+#define RUNC_MAX_KEYS	1200
+#define RUNC_KLEN	8
+
+struct runc_key {
+	uint8_t b[RUNC_KLEN];
+	size_t len;
+};
+
+static int runc_key_cmp(const struct runc_key *a, const uint8_t *b,
+		size_t blen)
+{
+	return a->len == blen && !memcmp(a->b, b, blen) ? 0 : 1;
+}
+
+/*
+ * Check cds_ft_verify() and each rank query of @ft against a walk of its
+ * keys.  lookup_nth / _last are checked at every rank.  The skips and
+ * count_keys_prefix are checked at sampled keys.
+ */
+static int runc_check_all(struct cds_ft *ft, const char *what)
+{
+	static struct runc_key keys[RUNC_MAX_KEYS];
+	struct cds_ft_iter *it, *q;
+	unsigned long n = 0, i, cnt;
+	int ret = 0;
+
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: verify failed\n", what);
+		return -1;
+	}
+	if (cds_ft_iter_create(ft, &it) < 0 || cds_ft_iter_create(ft, &q) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(ft, it) {
+		if (n < RUNC_MAX_KEYS)
+			cds_ft_iter_get_key(it, keys[n].b, RUNC_KLEN,
+				&keys[n].len);
+		n++;
+	}
+	if (n > RUNC_MAX_KEYS)
+		abort();
+	cnt = cds_ft_count_keys(ft);
+	if (cnt != n) {
+		fprintf(stderr, "%s: count_keys %lu, walk %lu\n", what, cnt, n);
+		ret = -1;
+	}
+	for (i = 0; i < n && !ret; i++) {
+		uint8_t k[RUNC_KLEN];
+		size_t kl;
+
+		if (cds_ft_lookup_nth(ft, q, i) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: lookup_nth(%lu) failed\n", what, i);
+			ret = -1;
+			break;
+		}
+		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
+		if (runc_key_cmp(&keys[i], k, kl)) {
+			fprintf(stderr, "%s: lookup_nth(%lu) wrong key\n",
+				what, i);
+			ret = -1;
+			break;
+		}
+		if (cds_ft_lookup_nth_last(ft, q, i) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: lookup_nth_last(%lu) failed\n",
+				what, i);
+			ret = -1;
+			break;
+		}
+		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
+		if (runc_key_cmp(&keys[n - 1 - i], k, kl)) {
+			fprintf(stderr, "%s: lookup_nth_last(%lu) wrong key\n",
+				what, i);
+			ret = -1;
+			break;
+		}
+	}
+	/* Skips from the first key forward and from the last key back. */
+	for (i = 0; i < n && !ret; i += 1 + n / 37) {
+		uint8_t k[RUNC_KLEN];
+		size_t kl;
+
+		if (cds_ft_lookup_first(ft, q) != CDS_FT_STATUS_OK ||
+				(i && cds_ft_iter_skip_forward(ft, q, i) !=
+					CDS_FT_STATUS_OK)) {
+			fprintf(stderr, "%s: skip_forward(%lu) failed\n",
+				what, i);
+			ret = -1;
+			break;
+		}
+		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
+		if (runc_key_cmp(&keys[i], k, kl)) {
+			fprintf(stderr, "%s: skip_forward(%lu) wrong key\n",
+				what, i);
+			ret = -1;
+			break;
+		}
+		if (cds_ft_lookup_last(ft, q) != CDS_FT_STATUS_OK ||
+				(i && cds_ft_iter_skip_reverse(ft, q, i) !=
+					CDS_FT_STATUS_OK)) {
+			fprintf(stderr, "%s: skip_reverse(%lu) failed\n",
+				what, i);
+			ret = -1;
+			break;
+		}
+		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
+		if (runc_key_cmp(&keys[n - 1 - i], k, kl)) {
+			fprintf(stderr, "%s: skip_reverse(%lu) wrong key\n",
+				what, i);
+			ret = -1;
+			break;
+		}
+	}
+	/* count_keys_prefix on 1..3 bytes of sampled keys. */
+	for (i = 0; i < n && !ret; i += 1 + n / 23) {
+		size_t p;
+
+		for (p = 1; p <= 3 && p <= keys[i].len && !ret; p++) {
+			unsigned long want = 0, got, j;
+
+			for (j = 0; j < n; j++)
+				if (keys[j].len >= p &&
+						!memcmp(keys[j].b, keys[i].b, p))
+					want++;
+			got = cds_ft_count_keys_prefix(ft, keys[i].b, p);
+			if (got != want) {
+				fprintf(stderr, "%s: count_keys_prefix(len %zu) "
+					"%lu, walk %lu\n", what, p, got, want);
+				ret = -1;
+			}
+		}
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	cds_ft_iter_destroy(q);
+	return ret;
+}
+
+static struct cds_ft *runc_create(unsigned int depth, size_t klen,
+		struct cds_ft_group **group_out)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (klen == CDS_FT_LEN_VARIABLE) {
+		if (cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE) < 0 ||
+		    cds_ft_group_attr_set_max_key_len(attr, RUNC_KLEN) < 0)
+			abort();
+	} else if (cds_ft_group_attr_set_key_len(attr, klen) < 0) {
+		abort();
+	}
+	if (cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
+	    cds_ft_group_attr_set_rekey(attr, true) < 0)
+		abort();
+	if (cds_ft_group_create(attr, group_out) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(*group_out, NULL, &ft) < 0)
+		abort();
+	return ft;
+}
+
+/* Empty @ft and destroy it, leaving its group. */
+static void runc_drain_trie(struct cds_ft *ft)
+{
+	struct cds_ft_iter *iter;
+	struct cds_ft_node *head, *tmp;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	while (cds_ft_lookup_first(ft, iter) == CDS_FT_STATUS_OK &&
+			cds_ft_remove_all(ft, iter, &head) == CDS_FT_STATUS_OK)
+		cds_ft_for_each_duplicate_safe_rcu(head, tmp)
+			node_free_rcu(to_test_node(head));
+	rcu_read_unlock();
+	rcu_barrier();
+	cds_ft_iter_destroy(iter);
+	cds_ft_destroy(ft);
+}
+
+/* Remove the key @k of @len bytes and free its nodes. */
+static void runc_remove(struct cds_ft *ft, const uint8_t *k, size_t len)
+{
+	struct cds_ft_iter *iter;
+	struct cds_ft_node *head, *tmp;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_iter_set_key(iter, k, len);
+	if (cds_ft_lookup(ft, iter) == CDS_FT_STATUS_OK &&
+			cds_ft_remove_all(ft, iter, &head) == CDS_FT_STATUS_OK) {
+		cds_ft_for_each_duplicate_safe_rcu(head, tmp)
+			node_free_rcu(to_test_node(head));
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+}
+
+/*
+ * Check that counts and order queries stay exact through inserts,
+ * duplicates and removes.  Run it at L = 1, 2 and 3, single-threaded.
+ * It uses two key sets:
+ *   - fixed-length 4-byte keys: a dense block (0 to 299) whose keys share
+ *     their first two bytes, plus 100 spread keys;
+ *   - variable-length keys of 1 to 8 bytes over 3 letters.  Many are
+ *     prefixes of others.  So some keys end at an internal node, on both
+ *     sides of depth L.
+ */
+static int test_rank_uncounted_queries(void)
+{
+	unsigned int L;
+	int ret = 0;
+
+	for (L = 1; L <= 3 && !ret; L++) {
+		struct cds_ft_group *group;
+		struct cds_ft *ft = runc_create(L, 4, &group);
+		unsigned int i;
+		char what[64];
+
+		rcu_read_lock();
+		for (i = 0; i < 400; i++) {
+			uint64_t v = i < 300 ? i :
+				(uint32_t) (i * 2654435761u) | 0x10000u;
+			struct ft_test_node *n = node_alloc(v);
+
+			if (insert_u64(ft, v, n) != CDS_FT_STATUS_OK)
+				abort();
+			if (!(i % 7)) {	/* a duplicate: no count change */
+				n = node_alloc(v);
+				if (insert_u64(ft, v, n) != CDS_FT_STATUS_OK)
+					abort();
+			}
+		}
+		rcu_read_unlock();
+		snprintf(what, sizeof(what), "fixed L=%u inserted", L);
+		ret = runc_check_all(ft, what);
+		for (i = 0; i < 400 && !ret; i += 3) {
+			uint64_t v = i < 300 ? i :
+				(uint32_t) (i * 2654435761u) | 0x10000u;
+			uint8_t k[8] = { 0 };
+
+			cds_ft_u64_to_key(ft, v, k, CDS_FT_LEN_DEFAULT);
+			runc_remove(ft, k, 4);
+		}
+		snprintf(what, sizeof(what), "fixed L=%u removed", L);
+		if (!ret)
+			ret = runc_check_all(ft, what);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	for (L = 1; L <= 3 && !ret; L++) {
+		struct cds_ft_group *group;
+		struct cds_ft *ft = runc_create(L, CDS_FT_LEN_VARIABLE, &group);
+		unsigned int i, seed = 12345 + L;
+		char what[64];
+
+		rcu_read_lock();
+		for (i = 0; i < 600; i++) {
+			uint8_t k[RUNC_KLEN];
+			size_t len = 1 + rand_r(&seed) % RUNC_KLEN, j;
+			struct ft_test_node *n = node_alloc(i);
+
+			/* A small alphabet: many shared prefixes. */
+			for (j = 0; j < len; j++)
+				k[j] = (uint8_t) ('a' + rand_r(&seed) % 3);
+			if (cds_ft_insert(ft, k, len, &n->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		}
+		rcu_read_unlock();
+		snprintf(what, sizeof(what), "varlen L=%u inserted", L);
+		ret = runc_check_all(ft, what);
+		seed = 999 + L;
+		for (i = 0; i < 300 && !ret; i++) {
+			uint8_t k[RUNC_KLEN];
+			size_t len = 1 + rand_r(&seed) % 4, j;
+
+			for (j = 0; j < len; j++)
+				k[j] = (uint8_t) ('a' + rand_r(&seed) % 3);
+			runc_remove(ft, k, len);
+		}
+		snprintf(what, sizeof(what), "varlen L=%u removed", L);
+		if (!ret)
+			ret = runc_check_all(ft, what);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * The bulk ops are refused on a group with an uncounted depth: each returns
+ * CDS_FT_STATUS_NOT_SUPPORTED and leaves both tries as they were.
+ */
+static int test_rank_uncounted_bulk_refused(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = runc_create(2, 4, &group), *src, *det = NULL;
+	uint8_t k1[4] = { 0, 0, 1, 0 }, k2[4] = { 0, 0, 2, 0 };
+	unsigned long before;
+	static const char *const op_name[7] = {
+		"graft", "graft_swap", "detach", "merge", "merge_at",
+		"rekey_graft", "rekey_merge",
+	};
+	enum cds_ft_status s[7];
+	unsigned int i;
+	int ret = 0;
+
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < 100; i++) {
+		struct ft_test_node *n = node_alloc(i);
+
+		if (insert_u64(ft, i, n) != CDS_FT_STATUS_OK)
+			abort();
+		n = node_alloc(1000 + i);
+		if (insert_u64(src, 1000 + i, n) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	before = cds_ft_count_keys(ft);
+	rcu_read_unlock();
+	cds_ft_make_exclusive(src);
+
+	s[0] = cds_ft_graft(ft, k1, 3, src);
+	s[1] = cds_ft_graft_swap(ft, k1, 3, src);
+	s[2] = cds_ft_detach(ft, k1, 3, &det);
+	s[3] = cds_ft_merge(ft, k1, 3, src);
+	s[4] = cds_ft_merge_at(ft, k1, 3, src, k2, 3);
+	s[5] = cds_ft_rekey_graft(ft, k2, 3, k1, 3);
+	s[6] = cds_ft_rekey_merge(ft, k2, 3, k1, 3);
+	for (i = 0; i < 7; i++) {
+		if (s[i] != CDS_FT_STATUS_NOT_SUPPORTED) {
+			fprintf(stderr, "%s: %s, want NOT_SUPPORTED\n",
+				op_name[i], cds_ft_status_to_string(s[i]));
+			ret = -1;
+		}
+	}
+	if (det) {
+		fprintf(stderr, "detach produced a trie\n");
+		ret = -1;
+	}
+	rcu_read_lock();
+	if (cds_ft_count_keys(ft) != before || cds_ft_count_keys(src) != 100) {
+		fprintf(stderr, "a refused bulk op changed a trie\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	if (runc_check_all(ft, "bulk dst") || runc_check_all(src, "bulk src"))
+		ret = -1;
+	runc_drain_trie(src);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -43865,6 +44319,9 @@ int main(int argc, char **argv)
 	RUN_TEST(test_dup_chain_head_promotion);
 	RUN_TEST(test_insert_replace);
 	RUN_TEST(test_count_tracking);
+	RUN_TEST(test_rank_uncounted_attr);
+	RUN_TEST(test_rank_uncounted_queries);
+	RUN_TEST(test_rank_uncounted_bulk_refused);
 
 	/* Key count (cds_ft_count_keys) tests */
 	diag("Key count tests");

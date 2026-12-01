@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(156 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(157 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -32597,11 +32597,15 @@ struct rnth_ctx {
 	struct cds_ft *ft;
 	uint64_t pool[RNTH_POOL];
 	int run;		/* writers run while set */
-	int parked;		/* number of parked writers */
+	int parked;		/* number of parked writers, plus the compactor */
 	int stop;
+	int compact;		/* a compactor thread runs beside the writers */
+	unsigned long compactions;	/* passes the compactor completed */
 	unsigned long ins[RNTH_WRITERS], rem[RNTH_WRITERS];
 	unsigned long reads[RNTH_READERS], nth_nf[RNTH_READERS];
 	unsigned int wid, rid;
+	const char *name;	/* the test, for the reports */
+	unsigned int depth;	/* uncounted depth, 0 = off */
 };
 
 static int rnth_in_pool(const struct rnth_ctx *c, uint64_t v)
@@ -32688,7 +32692,7 @@ static void *rnth_reader(void *arg)
 		rcu_read_lock();
 		cnt = cds_ft_count_keys(c->ft);
 		if (cnt > RNTH_POOL)
-			report_violation("inv_rank_nth_vs_writers",
+			report_violation(c->name,
 				"count_keys %lu > pool %u", cnt,
 				(unsigned int) RNTH_POOL);
 		n = rand_r(&seed) % (cnt ? cnt : 1);
@@ -32703,7 +32707,7 @@ static void *rnth_reader(void *arg)
 			cds_ft_iter_get_key(iter, k, sizeof(k), &kl);
 			v = cds_ft_key_to_u64(c->ft, k, CDS_FT_LEN_DEFAULT);
 			if (kl != 4 || !rnth_in_pool(c, v)) {
-				report_violation("inv_rank_nth_vs_writers",
+				report_violation(c->name,
 					"lookup_nth%s(%lu) returned a key not "
 					"in the pool (%" PRIu64 ", len %zu)",
 					last ? "_last" : "", n, v, kl);
@@ -32731,7 +32735,7 @@ static int rnth_check(struct rnth_ctx *c, unsigned int round)
 	int ret = 0;
 	unsigned int p;
 
-	if (quiescent_count_check(ft, "inv_rank_nth_vs_writers", "round") < 0)
+	if (quiescent_count_check(ft, c->name, "round") < 0)
 		return -1;
 	if (cds_ft_iter_create(ft, &it) < 0 || cds_ft_iter_create(ft, &q) < 0)
 		abort();
@@ -32751,17 +32755,17 @@ static int rnth_check(struct rnth_ctx *c, unsigned int round)
 		size_t kl;
 
 		if (cds_ft_lookup_nth(ft, q, i) != CDS_FT_STATUS_OK) {
-			fprintf(stderr, "inv_rank_nth_vs_writers: round "
+			fprintf(stderr, "%s: L=%u round "
 				"%u: lookup_nth(%lu) not found (count %lu)\n",
-				round, i, cnt);
+				c->name, c->depth, round, i, cnt);
 			ret = -1;
 			break;
 		}
 		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
 		if (cds_ft_key_to_u64(ft, k, CDS_FT_LEN_DEFAULT) != fwd[i]) {
-			fprintf(stderr, "inv_rank_nth_vs_writers: round "
+			fprintf(stderr, "%s: L=%u round "
 				"%u: lookup_nth(%lu) = %" PRIu64 ", walk %"
-				PRIu64 "\n", round, i,
+				PRIu64 "\n", c->name, c->depth, round, i,
 				cds_ft_key_to_u64(ft, k, CDS_FT_LEN_DEFAULT),
 				fwd[i]);
 			ret = -1;
@@ -32769,17 +32773,17 @@ static int rnth_check(struct rnth_ctx *c, unsigned int round)
 		}
 		if (cds_ft_lookup_nth_last(ft, q, i) != CDS_FT_STATUS_OK) {
 			ret = -1;
-			fprintf(stderr, "inv_rank_nth_vs_writers: round "
+			fprintf(stderr, "%s: L=%u round "
 				"%u: lookup_nth_last(%lu) not found\n",
-				round, i);
+				c->name, c->depth, round, i);
 			break;
 		}
 		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
 		if (cds_ft_key_to_u64(ft, k, CDS_FT_LEN_DEFAULT) !=
 				fwd[nf - 1 - i]) {
-			fprintf(stderr, "inv_rank_nth_vs_writers: round "
+			fprintf(stderr, "%s: L=%u round "
 				"%u: lookup_nth_last(%lu) mismatch\n",
-				round, i);
+				c->name, c->depth, round, i);
 			ret = -1;
 			break;
 		}
@@ -32803,9 +32807,10 @@ static int rnth_check(struct rnth_ctx *c, unsigned int round)
 			}
 			got = cds_ft_count_keys_prefix(ft, pk, p);
 			if (got != want) {
-				fprintf(stderr, "inv_rank_nth_vs_writers: "
+				fprintf(stderr, "%s: L=%u "
 					"round %u: count_keys_prefix(len %u) "
-					"%lu, walk %lu\n", round, p, got,
+					"%lu, walk %lu\n", c->name, c->depth,
+					round, p, got,
 					want);
 				ret = -1;
 			}
@@ -32817,20 +32822,65 @@ static int rnth_check(struct rnth_ctx *c, unsigned int round)
 	return ret;
 }
 
-static int inv_rank_nth_vs_writers(void)
+/*
+ * Run cds_ft_compact() passes beside the writers, parked with them for the
+ * quiescent checks.  Compaction keeps every node at its depth, so it is
+ * allowed on an uncounted-depth group.
+ */
+static void *rnth_compactor(void *arg)
+{
+	struct rnth_ctx *c = (struct rnth_ctx *) arg;
+	bool parked = false;
+
+	rcu_register_thread();
+	while (!uatomic_load(&c->stop)) {
+		if (!uatomic_load(&c->run)) {
+			if (!parked) {
+				parked = true;
+				uatomic_inc(&c->parked);
+			}
+			rcu_quiescent_state();
+			continue;
+		}
+		if (parked) {
+			parked = false;
+			uatomic_dec(&c->parked);
+		}
+		if (cds_ft_compact(c->ft) == CDS_FT_COMPACT_DONE)
+			c->compactions++;
+		rcu_quiescent_state();
+	}
+	if (parked)
+		uatomic_dec(&c->parked);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * Run the writers and readers above for @ms ms on a fresh rank-stats
+ * group.  Report failures under @name.
+ * @depth > 0 sets an uncounted depth
+ * (cds_ft_group_attr_set_rank_uncounted_depth) and asks for FINE writers.
+ * The run fails if the group does not keep them.
+ * @depth == 0 sets no uncounted depth, so the group runs COARSE writers.
+ * @compact != 0 also runs rnth_compactor().
+ */
+static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
+		int compact)
 {
 	static struct rnth_ctx c;
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
-	pthread_t w[RNTH_WRITERS], r[RNTH_READERS];
+	pthread_t w[RNTH_WRITERS], r[RNTH_READERS], cth;
 	struct timespec t0;
 	unsigned long tins = 0, trem = 0, treads = 0, tnf = 0;
 	unsigned int i, round = 0;
-	const char *ms_s = getenv("FT_INV_RANK_NTH_MS");
-	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 1500;
 	int ret = 0;
 
 	memset(&c, 0, sizeof(c));
+	c.name = name;
+	c.depth = depth;
+	c.compact = compact;
 	for (i = 0; i < RNTH_DENSE; i++)
 		c.pool[i] = i;
 	for (i = 0; i < RNTH_SPREAD; i++)
@@ -32844,12 +32894,27 @@ static int inv_rank_nth_vs_writers(void)
 			offsetof(struct ft_test_node, okey)) < 0 ||
 	    cds_ft_group_attr_set_rank_stats(attr, true) < 0)
 		abort();
+	if (depth && (cds_ft_group_attr_set_rank_uncounted_depth(attr,
+				depth) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0))
+		abort();
 	if (getenv("FT_INV_NO_ORDERED_LIST") &&
 			cds_ft_group_attr_set_ordered_list(attr, false) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
 	cds_ft_group_attr_destroy(attr);
+	if (depth && (cds_ft_group_rank_uncounted_depth(group) != depth ||
+			cds_ft_group_writer_sync(group) !=
+				CDS_FT_WRITER_LOCK_FINE)) {
+		fprintf(stderr, "%s: L=%u: the group did not keep FINE writers "
+			"(depth %u, strategy %d)\n", name, depth,
+			cds_ft_group_rank_uncounted_depth(group),
+			(int) cds_ft_group_writer_sync(group));
+		cds_ft_group_destroy(group);
+		return -1;
+	}
 	if (cds_ft_create(group, NULL, &c.ft) < 0)
 		abort();
 	cds_ft_make_shared(c.ft);
@@ -32869,6 +32934,8 @@ static int inv_rank_nth_vs_writers(void)
 		pthread_create(&w[i], NULL, rnth_writer, &c);
 	for (i = 0; i < RNTH_READERS; i++)
 		pthread_create(&r[i], NULL, rnth_reader, &c);
+	if (c.compact)
+		pthread_create(&cth, NULL, rnth_compactor, &c);
 
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (!ret && elapsed_ms(&t0) < ms) {
@@ -32878,7 +32945,7 @@ static int inv_rank_nth_vs_writers(void)
 		while (elapsed_ms(&t1) < 40)
 			rcu_quiescent_state();
 		uatomic_store(&c.run, 0);
-		while (uatomic_load(&c.parked) != RNTH_WRITERS)
+		while (uatomic_load(&c.parked) != RNTH_WRITERS + !!c.compact)
 			rcu_quiescent_state();
 		if (rnth_check(&c, round) < 0)
 			ret = -1;
@@ -32891,6 +32958,8 @@ static int inv_rank_nth_vs_writers(void)
 		pthread_join(w[i], NULL);
 	for (i = 0; i < RNTH_READERS; i++)
 		pthread_join(r[i], NULL);
+	if (c.compact)
+		pthread_join(cth, NULL);
 	rcu_thread_online();
 	if (!ret && rnth_check(&c, round) < 0)
 		ret = -1;
@@ -32904,13 +32973,54 @@ static int inv_rank_nth_vs_writers(void)
 	}
 	if (atomic_load(&violation_count))
 		ret = -1;
-	fprintf(stderr, "# inv_rank_nth_vs_writers: rounds=%u inserts=%lu "
-		"removes=%lu reads=%lu nth_notfound=%lu violations=%lu -> %s\n",
-		round, tins, trem, treads, tnf,
+	fprintf(stderr, "# %s: L=%u rounds=%u inserts=%lu "
+		"removes=%lu reads=%lu nth_notfound=%lu compactions=%lu "
+		"violations=%lu -> %s\n",
+		name, depth, round, tins, trem, treads, tnf, c.compactions,
 		(unsigned long) atomic_load(&violation_count),
 		ret ? "RED" : "ok");
 	if (drain_and_destroy(c.ft, group))
 		ret = -1;
+	return ret;
+}
+
+static int inv_rank_nth_vs_writers(void)
+{
+	const char *ms_s = getenv("FT_INV_RANK_NTH_MS");
+
+	return rnth_run("inv_rank_nth_vs_writers", 0,
+		ms_s ? strtoul(ms_s, NULL, 0) : 1500, 0);
+}
+
+/*
+ * Run the writers and readers of inv_rank_nth_vs_writers, plus one
+ * compactor thread, on groups with an uncounted depth L
+ * (cds_ft_group_attr_set_rank_uncounted_depth).  The group must keep FINE
+ * writers.  So writers change counts under per-node locks.  Each rank
+ * query adds up the counts kept by the counted nodes under the uncounted
+ * top.
+ *
+ * The default depths are L = 1, 2 and 3.  L = 1 leaves only the root
+ * uncounted.  L = 2 also leaves uncounted the nodes that start at the
+ * second key byte, and L = 3 those that start at the third.
+ *
+ * Each depth runs for FT_INV_RANK_UNC_MS ms (default 500).
+ * FT_INV_RANK_UNC_DEPTHS="a,b" sets other depths.
+ */
+static int inv_rank_uncounted_vs_writers(void)
+{
+	const char *ms_s = getenv("FT_INV_RANK_UNC_MS");
+	const char *ds = getenv("FT_INV_RANK_UNC_DEPTHS");
+	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 500;
+	char buf[64];
+	char *tok, *save = NULL;
+	int ret = 0;
+
+	snprintf(buf, sizeof(buf), "%s", ds ? ds : "1,2,3");
+	for (tok = strtok_r(buf, ",", &save); tok && !ret;
+			tok = strtok_r(NULL, ",", &save))
+		ret = rnth_run("inv_rank_uncounted_vs_writers",
+			(unsigned int) strtoul(tok, NULL, 0), ms, 1);
 	return ret;
 }
 
@@ -33199,6 +33309,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_nil_key_insert_vs_remove_all);
 	RUN_TEST(inv_compact_one_shot_grace_period);
 	RUN_TEST(inv_rank_nth_vs_writers);
+	RUN_TEST(inv_rank_uncounted_vs_writers);
 
 	rcu_barrier();
 	rcu_unregister_thread();
