@@ -231,60 +231,61 @@ keeps it because it is cheap: one release store per grace period.
 Checked with herd7 7.58 on 2026-12-01, with the memory model of the
 Linux tree. Every result matches its header.
 
-## FT-rankdyn: promoting an uncounted node
+## FT-rankpro: promoting an uncounted node with locks
 
 These tests check the orderings of the promotion of
-doc/design/ft-rank-stats-uncounted-hot-nodes.md (section 5.3). The
-promotion is a design: it is not implemented yet.
+doc/design/ft-rank-stats-uncounted-hot-nodes.md (section 5.3). In a
+rank-stats group, a counted node stores the number of keys below it. A
+writer below it locks it and updates that count. An uncounted node
+stores no count, and readers sum its children instead. The promotion
+makes an uncounted node N counted again while writers run, with no
+grace period: it takes N's lock, then the lock of each child of N,
+sums the children's counts, stores N's count, and releases them all.
+It runs under the trie's escalation lane, which keeps new writer
+attempts out; that only bounds its retries, and plays no part in the
+orderings below.
 
-In a rank-stats group, a counted node stores the number of keys below
-it. A writer below it locks it and updates that count. An uncounted
-node stores no count, and readers sum its children instead. The
-promotion makes an uncounted node N counted again, while writers run.
-N is marked PROMOTING, a polled grace period runs, and the finish sums
-N's children under N's lock.
+A writer below N holds the child C, and reads N's state only after
+that take. So either the writer's change is in the count the
+promotion reads from C, or the writer sees N counted and locks N.
 
-Three stand-ins are common to all of them:
+Stand-ins, common to these tests:
 
-- the mark's polled grace period is `synchronize_rcu` followed by a
-  release store of a done flag, in the marking thread;
-- `poll_state_synchronize_rcu` reads the grace-period counter with an
-  acquire load: it is a `smp_load_acquire` of that flag;
-- N's lock is taken with `cmpxchg_acquire` and released with
-  `smp_store_release`. The code uses a full CAS for both, so the model
-  is weaker than the code.
+- a node lock is taken with `cmpxchg_acquire` and released with
+  `smp_store_release`. The code takes it with a fully ordered
+  `uatomic_cmpxchg` (`ft_dlm_lock_now`) and releases it with a CAS
+  loop (`ft_meta_lock_release`), so the model is weaker than the code;
+- a writer's commit is one store, or release stores, before it
+  releases its locks.
 
-The bad outcome of FT-rankdyn-promote+gp: N ends counted, with a count
-that misses a point writer's change to its child.
-
-| Test | What it changes | Result |
-|------|-----------------|--------|
-| FT-rankdyn-promote+gp | nothing: the design as it is | Never |
-| FT-rankdyn-promote+gp+nosync | no grace period between the mark and the finish | Sometimes |
-| FT-rankdyn-promote+gp+split | the writer reads N in one read-side section and commits in another | Sometimes |
-| FT-rankdyn-promote+gp+noreread | the writer does not read N again under N's lock | Sometimes |
-| FT-rankdyn-promote+gp+unlocked | a writer that reads N promoting does not lock N | Sometimes |
-| FT-rankdyn-promote+gp+relaxed-poll | the finish reads the poll result with a relaxed load | Sometimes |
-
-The bad outcome of FT-rankdyn-demote+gp: N ends counted above a child
-that a writer demoted.
+The bad outcome of FT-rankpro-lockfin: N ends counted, with a count
+that misses a writer's change to C.
 
 | Test | What it changes | Result |
 |------|-----------------|--------|
-| FT-rankdyn-demote+gp | nothing: the design as it is | Never |
-| FT-rankdyn-demote+gp+nosync | no grace period between the mark and the finish | Sometimes |
-| FT-rankdyn-demote+gp+split | the demoter reads N in one read-side section and commits in another | Sometimes |
-| FT-rankdyn-demote+gp+nocheck | the finish does not check that every child is counted | Sometimes |
+| FT-rankpro-lockfin | nothing: the protocol as it is | Never |
+| FT-rankpro-lockfin+readfirst | the writer reads N's state before it takes C | Sometimes |
+| FT-rankpro-lockfin+nochildlock | the promotion does not take C's lock | Sometimes |
+| FT-rankpro-lockfin+relaxedtake | the writer takes C with a relaxed cmpxchg | Sometimes |
+| FT-rankpro-lockfin+relaxedrelease | the promotion releases C with a relaxed store | Sometimes |
 
-The variants are error injections. Each changes one thing, and herd7
-then finds the bad outcome. So each of those orderings is needed:
+The bad outcome of FT-rankpro-lockfin-demote: a writer demotes C while
+N is promoted, and N ends counted above an uncounted C. That breaks
+the top rule.
 
-- a writer reads N's state and commits in one read-side section;
-- a writer that finds N promoting locks N, and reads N's state again
-  under the lock;
-- the finish runs after the grace period of the mark, and reads the
-  poll with acquire ordering;
-- the finish checks that every child is counted.
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-rankpro-lockfin-demote | nothing: the protocol as it is | Never |
+| FT-rankpro-lockfin-demote+readfirst | the demoter reads N's state before it takes C | Sometimes |
+| FT-rankpro-lockfin-demote+nochildlock | the promotion does not take C's lock | Sometimes |
+
+So these orderings are needed:
+
+- a writer, or a demoter, reads N's state only after it holds C;
+- the promotion reads C's count, and C's state, only while it holds
+  C's lock, and stores N's count before it releases them;
+- the lock take and release order memory at least as acquire and
+  release do.
 
 Checked with herd7 7.58 on 2026-12-01, with the memory model of the
 Linux tree. Every result matches its header.

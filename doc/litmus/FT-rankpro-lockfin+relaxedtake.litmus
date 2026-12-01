@@ -1,0 +1,85 @@
+C FT-rankpro-lockfin+relaxedtake
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into FT-rankpro-lockfin: the writer takes C's lock
+ * with a relaxed cmpxchg.  The rest is the same.
+ *
+ * The promotion of an uncounted node N without a grace period.  The
+ * finisher takes N's lock, then the lock of N's child C, sums C, stores
+ * N's count, and releases both.  A writer below N takes C's lock, then
+ * reads N's state.  If N is uncounted, it changes C's count and stops its
+ * climb below N.  If N is counted, it also takes N's lock and adds its
+ * change to N's count.  The bad outcome: N ends counted with a count that
+ * misses the writer's change to C.
+ *
+ * Values: n is N's word, 0 UNCOUNTED, 10 + k counted with k keys.  c is
+ * C's count, 0 at the start.  clk and nlk are the locks of C and N.
+ *
+ * Stand-ins:
+ * - A lock take is cmpxchg_acquire; a refused take ends the attempt
+ *   (the retry is not modelled).  A release is smp_store_release.  The
+ *   code uses a full CAS for both, so this is weaker than the code.
+ * - The writer's commit publishes C's count and N's count with release
+ *   stores (the rcu-txn-sw.h flip), before it releases its locks.
+ *
+ * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg -> cmpxchg_acquire
+ * (weaker), relaxed uatomic loads and stores -> READ_ONCE / WRITE_ONCE,
+ * release stores -> smp_store_release.
+ *)
+
+{
+	n = 0;
+	c = 0;
+	clk = 0;
+	nlk = 0;
+}
+
+P0(int *n, int *c, int *clk, int *nlk)	/* writer below N */
+{
+	int r0;
+	int r1;
+	int rs;
+	int rs2;
+
+	r0 = cmpxchg_relaxed(clk, 0, 1);	/* take C */
+	if (r0 == 0) {
+		rs = READ_ONCE(*n);		/* climb reads N's state */
+		if (rs >= 10) {
+			r1 = cmpxchg_acquire(nlk, 0, 1);	/* take N */
+			if (r1 == 0) {
+				smp_store_release(c, 1);
+				rs2 = READ_ONCE(*n);
+				smp_store_release(n, rs2 + 1);
+				smp_store_release(nlk, 0);
+			}
+		} else {
+			smp_store_release(c, 1);	/* commit: C only */
+		}
+		smp_store_release(clk, 0);	/* release C */
+	}
+}
+
+P1(int *n, int *c, int *clk, int *nlk)	/* finisher */
+{
+	int r2;
+	int r3;
+	int rs;
+	int rc;
+
+	r2 = cmpxchg_acquire(nlk, 0, 1);	/* take N */
+	if (r2 == 0) {
+		r3 = cmpxchg_acquire(clk, 0, 1);	/* try-take C */
+		if (r3 == 0) {
+			rs = READ_ONCE(*n);
+			rc = READ_ONCE(*c);	/* sum the children */
+			if (rs == 0)
+				WRITE_ONCE(*n, 10 + rc);
+			smp_store_release(clk, 0);
+		}
+		smp_store_release(nlk, 0);
+	}
+}
+
+exists (n=10 /\ c=1)
