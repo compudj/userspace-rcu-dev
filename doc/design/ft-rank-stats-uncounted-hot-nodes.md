@@ -6,22 +6,18 @@ Status, 2026-12-01.  Part of this note is implemented:
   it enables rank stats.
 - The static form, a fixed uncounted depth
   (`cds_ft_group_attr_set_rank_uncounted_depth`, section 4.1).
-- The dynamic form without promotion
-  (`cds_ft_group_attr_set_rank_dynamic`).  This is the state word of
-  section 5.1, the demotion of section 5.2 and the fresh nodes of
-  section 5.5.  Only a demotion sets the heat, to its maximum.  No code
-  sets the epoch or PROMOTING.
+- The dynamic form (`cds_ft_group_attr_set_rank_dynamic`): the state
+  word of section 5.1, the demotion of section 5.2, the promotion of
+  section 5.3 with the heat of section 5.4, the fresh nodes of section
+  5.5, and the recount (`cds_ft_rank_stats_recount` and its steps).
 
 These parts are a design only:
 
-- The promotion (section 5.3) and the heat which drives it
-  (section 5.4).  So today an uncounted node stays uncounted, and the
-  uncounted set only grows.
 - The cap on the number of uncounted nodes (section 4.2).
 - An optional split counter at the root (section 9).
 
-The herd7 tests `doc/litmus/FT-rankdyn-*.litmus` check the orderings of
-the promotion.
+The herd7 tests `doc/litmus/FT-rankpro-lockfin*.litmus` check the
+orderings of the promotion.
 
 This note builds on `ft-rank-stats-count-domains.md`.  It replaces an
 earlier version, which proposed per-CPU split counters at every hot node
@@ -177,17 +173,15 @@ A node becomes uncounted when writers meet on it (demotion, section 5.2).
 It becomes counted again when its writes have cooled down (promotion,
 section 5.3).  The uncounted nodes stay the top of the trie:
 
-- demote a node only when its parent is uncounted.  The root is always
-  uncounted, so it is never demoted.
+- demote a node only when it is the root, or its parent is uncounted.
 - promote a node only when all its children are counted.
 
-For the demotion rule, a PROMOTING parent counts as counted: a writer
-which finds it does not demote the child.  For the promotion rule, a
-PROMOTING child does not count as counted.  The promotion then gives up
-(section 5.3, step 3).
-
-The initial set is the static depth L when one is set, and only the root
-otherwise.  A cap on the number of uncounted nodes would bound the read
+The initial set is the static depth L when one is set.  Otherwise it is
+empty: the root starts counted, and the writers demote it when they
+meet there.  A node whose start depth is below L is pinned: it starts
+uncounted and is never promoted.  A fresh node at such a depth starts
+uncounted whatever its parent is, so its parent must stay uncounted
+too, for the top rule.  A cap on the number of uncounted nodes would bound the read
 cost (section 8).  At the cap, a hot node would stay counted, and its
 writers would keep contending.  That is correct, and slower.  No cap is
 implemented yet (open question 6).
@@ -200,9 +194,13 @@ A counted node's `nr_keys` holds its count, shifted left by one.  Bit 0
 carries the txn proxy tag.  An uncounted or promoting node holds no count.
 Its word holds instead:
 
-- a flag: UNCOUNTED or PROMOTING;
-- an 8-bit heat (section 5.4);
-- the 8-bit epoch at which the heat was last written.
+- the UNCOUNTED flag, and a pinned bit (section 4.2).
+
+A PROMOTING flag is reserved in the word; no code sets it.  The heat of
+section 5.4 is not in this word: it lives in two bytes of the node's
+metadata of their own, an 8-bit heat and the 8-bit epoch at which it
+was last written, in the metadata's tail padding.  The heat is a
+signal: relaxed loads and stores, and a lost update is fine.
 
 The flags use the top bits, so a count must fit below them.  On a 32-bit
 build that leaves 2^29 keys per node (open question 7).
@@ -230,9 +228,10 @@ The climb stops there.  When the op replaces the node with a fresh copy,
 the writer stores UNCOUNTED on the copy instead.  The saturated heat
 delays the next promotion: a node just demoted is hot.
 
-The writer reads the parent's state without the parent's lock.  That
-read and the commit fall in one read-side section, so a promotion of the
-parent waits for it (section 5.3, step 2).
+The writer reads the parent's state without the parent's lock, after
+it took the node.  A promotion of the parent takes the node before it
+stores the parent's count, so it finds the node demoted and gives up
+(section 5.3).
 
 A writer that read "counted" just before the change is harmless.  It locks
 the node, reads the word again under the lock, finds UNCOUNTED, and stops
@@ -240,65 +239,72 @@ its climb below the node.
 
 ### 5.3 Uncounted to counted (promotion)
 
-Three steps, online, beside the writers:
+A promotion makes an uncounted node N counted again while writers run.
+It takes N's lock, then the lock of each child of N in key order, and
+gives up if a child is uncounted.  Holding them all, it stores N's
+count: the sum of the children's counts, plus the key that ends at N.
+Then it releases everything.
 
-1. Mark.  CAS the word from UNCOUNTED to PROMOTING.  Start a polled grace
-   period (`update_start_poll_synchronize_rcu` of the flavor).  Store its
-   cookie in a per-trie table of pending promotions, keyed by the node.
-   The cookie is an `unsigned long`, too wide for the word.  If the table
-   is full, do not mark.
-   From then on, writers in the node's subtree lock the node as if it were
-   counted.  They record no count into it.  Readers still compute its count
-   from its children.
-2. Wait for the grace period.  A writer reads the state and commits in one
-   read-side section: each attempt of a point op opens its section in
-   `ft_op_begin()` and closes it in `ft_op_end()`.  So a writer that read
-   UNCOUNTED before step 1 has committed after the grace period.  So has a
-   writer that demoted a child on the strength of that read.
-3. Finish, under the node's lock.  No writer can change a count in the
-   subtree without that lock.  First read the state and the pending slot
-   again under the lock: the node must still be PROMOTING, and the grace
-   period of the slot's own cookie must be over.  Otherwise store nothing.
-   If a child is UNCOUNTED or PROMOTING, store UNCOUNTED back, with the
-   heat saturated.  Then give up.  A child was demoted or marked
-   meanwhile.  The saturated heat keeps readers from marking the node again
-   until it has cooled down.  Otherwise sum the
-   children's counts, add the key that ends at the node if there is one,
-   and store the sum.  The node is counted.
-   Both the finish and the give-up free the pending slot, under the node's
-   lock.
+Why the count is exact.  A writer that changes a count below a child C
+holds C, and reads N's state only after that take.  While the promotion
+holds C, no such writer runs.  One that held C before has committed
+when the promotion gets C, and C's count includes its change.  One that
+takes C after the promotion released it finds N counted, and climbs to
+N.  A writer that changes N itself holds N.  A demotion of C holds C,
+and reads N: the promotion finds C uncounted and gives up.  The herd7
+tests `doc/litmus/FT-rankpro-lockfin*.litmus` check these orderings,
+with one error injection for each.
 
-Who runs each step:
+The escalation lane.  On a FINE trie the promotion runs as an episode
+of the trie's escalation lane (`struct ft_lane`): it takes the lane's
+FIFO mutex and raises `active`, as an op that earned the lane does.
+Every op then queues at the start of its next attempt, and only the
+attempts already in flight run on.  So a lock the promotion wants can
+be held only by an attempt in flight, which commits or aborts, then
+releases it, then queues.  The promotion retries a refused take a
+bounded number of times (spins, then yields), and past that gives up:
+a lock held across a wait costs a give-up, never a deadlock.  The lane
+plays no part in the count's exactness; it bounds the retries.  No
+point op waits for a grace period while it holds node locks (the bulk
+ops, which do, are refused on these groups; `ft_writer_lock_gp_wait`
+drops the FT-wide lock around each grace period), and the lane holder
+waits for none.  On a COARSE or external-sync trie, the writer
+exclusion replaces the locks and the lane; on an exclusive trie, no
+other thread runs.  The promotion is then one step, with no lock.
 
-- A reader that sums the node may mark it (step 1).  It does so when the
-  node is UNCOUNTED, its heat is below a threshold T, and every child it
-  just read is counted.  The sum is needed anyway, so the check costs
-  nothing more.
+Who promotes:
 
-- A reader that finds the node PROMOTING, with its grace period over, may
-  finish it (step 3).  It try-locks the node.  If the take is refused, it
-  stores nothing and sums as usual.  Otherwise it stores the exact sum it
-  computes under the lock, and releases the lock.  A reader has no pending
-  delta, so the sum is stored as it is.  Later readers then read one count
-  instead of summing.
+- A writer whose climb stopped at an uncounted, unpinned node N, on a
+  sampled stop (section 5.4) that finds N cold, promotes N after its
+  op: on a FINE trie when its outermost writer scope exits, holding no
+  lock and not in the lane; on the others right after its commit, under
+  the writer exclusion.  One attempt; it may give up.
+- `cds_ft_rank_stats_recount()` and its steps
+  (`cds_ft_rank_recount_begin` / `_step` / `_end` / `_last_pass`).  The
+  recount runs in passes in key order, as compaction does.  A pass
+  visits the uncounted nodes, a parent before its children, and
+  promotes a node only when all its children are counted; it defers the
+  others.  A step goes on from a key cursor, in one read-side section
+  and one lane episode of its own, and visits at most `batch` uncounted
+  nodes: that bounds the time all writers wait for it.  No node pointer
+  survives a step; the next pass sees whatever writers changed.  A step
+  that meets a retired node, or a skip slot that does not re-anchor,
+  counts a miss, and the pass cannot end the recount.  Each pass
+  reports promoted, deferred, refused, hot and missed counts.  With no
+  writer, pass k promotes the nodes of height k - 1 in the uncounted
+  region, so the recount ends after its height plus two passes; pinned
+  nodes, which have only pinned ancestors, hold up nothing.  Without
+  force, a pass skips hot nodes, and so their ancestors: the form to
+  run beside writers.  `cds_ft_rank_stats_recount` is forced, for its
+  contract, and meant for quiet periods; it passes a quiescent state
+  between steps and gives up with BUSY_ERROR past a bound in passes.
+- Readers store nothing.
 
-  Readers must not store to nodes often.  A reader stores at most twice per
-  promotion: the mark, and the finish.  A reader that finds the node hot,
-  or PROMOTING with its grace period not over, stores nothing.  A
-  promotion that gives up leaves the heat saturated (step 3), so marks
-  cannot repeat at the rate of the sums.  The heat decay is computed on
-  load, never stored by a reader.
-- A writer whose climb reaches a PROMOTING node already holds its lock.  If
-  the grace period of its cookie is over, the writer finishes (step 3)
-  inside its own commit.  Its own delta to a child is still pending in its
-  txn, so it stores the sum plus that delta.  It then frees the table slot.
-- `cds_ft_rank_stats_recount()`, a dedicated call, forces the promotion:
-  mark the frontier nodes, wait one grace period, and finish each under its
-  lock.  It finishes a node only on the cookie of its own mark, not any
-  node it finds PROMOTING.  This is the forced path, outside any hot path.
-
-A PROMOTING node that nobody finishes stays PROMOTING.  Readers keep
-summing it, which is correct.
+History.  An earlier design marked N PROMOTING and finished it after a
+polled grace period; a later one let writers run during the promotion
+with a cursor and an accumulator, checked with a Spin model.  Both
+worked, and both were more machinery than the problem needs: the lane
+already keeps new writer attempts out, so plain locks suffice.
 
 ### 5.4 The heat: a decaying write rate
 
@@ -307,14 +313,16 @@ Only the first uncounted node above a change gains heat: the node where
 the writer's climb stops.  Promotion happens only there (section 4.2).
 
 - A writer samples 1 count-changing op in 16.  A sampled writer loads the
-  word, decays the heat to the current epoch, adds one, and CASes the word.
-  A lost CAS is dropped: this is a heuristic.  At 255 the heat saturates.
-  A saturated heat at the current epoch is left alone, so a hot node costs
-  a shared read, not a write.
+  heat and its epoch, decays the heat to the current epoch, adds one, and
+  stores both, relaxed and with no lock: this is a heuristic, and a lost
+  sample is fine.  At 255 the heat saturates.  A saturated heat at the
+  current epoch is left alone, so a hot node costs a shared read, not a
+  write.  A sampled stop that leaves the heat below T makes the writer
+  promote the node (section 5.3).
+- A demotion stores the saturated heat.
 - Decay is lazy.  An epoch is a coarse time step, read from
-  `CLOCK_MONOTONIC_COARSE` (open question 2).  A reader or writer that
-  loads the word computes `heat >> (now - epoch)`.  So the heat halves
-  each epoch with no sweep, and a node no one writes cools down by itself.
+  `CLOCK_MONOTONIC_COARSE` (open question 2).  The heat halves each
+  epoch with no sweep, and a node no one writes cools down by itself.
 
 The epoch tag is 8 bits and wraps.  A node untouched for 256 epochs or
 more may look hotter than it is.  That delays a promotion; it never breaks
@@ -338,10 +346,9 @@ example, the suffix of a split uncounted run starts counted when the
 child below it is counted.  `ft_rank_build_state` and
 `ft_rank_copy_state` apply this rule at each builder site.
 
-With the promotion, a copy of a PROMOTING node will start UNCOUNTED
-instead, with the heat saturated.  The pending slot is keyed by the node,
-so the copy has no cookie.  The copier holds the node's lock, and frees
-the slot.
+A copy takes the heat of its source too.  The copier reads the
+source's state under the source's lock, so a promotion, which holds
+that lock, cannot change it under the copy.
 
 ## 6. Reads
 
@@ -352,6 +359,8 @@ the slot.
 - `cds_ft_lookup_nth` and the iterator skips already read the count of each
   child at each level, in key order.  An uncounted child adds the sum of its
   own children.
+
+Readers store nothing.
 
 Each addend is exact.  A sum read while writers run is not atomic.  For
 example, a key is removed from a child already read, then another key is
@@ -378,7 +387,7 @@ ran, a call took:
 | dynamic              | 25 to 90 us         | 25 to 65 us         |
 
 The dynamic form demoted 100 to 350 nodes in a 3-second run, deep in the
-trie, and nothing promotes them back yet.  An optional split counter at
+trie.  That run predates the promotion, and has not been redone.  An optional split counter at
 the root would make `cds_ft_count_keys` cheap again (section 9).
 
 ## 7. Bulk ops
@@ -473,29 +482,22 @@ Still to measure:
 1. Rank queries while the writers run, beside the writes.
 2. Writers spread over two NUMA nodes, where a refused take costs more.
 3. For the dynamic form: how often nodes change state under a steady load.
-   A node that flips back and forth costs a grace period each time.
+   A node that flips back and forth costs a lane episode each time.
 
 ## 11. Open questions
 
 1. The demotion threshold K and its window W (section 5.2).  The code
    uses K = 8 and W = 10 ms, which no measurement has tuned.
-2. The epoch length and the promotion threshold T (section 5.4).  Group
-   attributes, or fixed?
-3. Done: a Spin model of sections 5.2 and 5.3.  Without the grace
-   period it finds the lost update.  Under the rules above it holds.  Its
-   searches are complete up to 3 writers or 2 readers.  It does not
-   model:
-   - a node that moves;
-   - the two walks of the insert.  The chain take comes before the list
-     take, then the record walk.  The record walk must treat a node it
-     did not lock in the first walk as a refusal.
-   - memory ordering.  The herd7 tests `doc/litmus/FT-rankdyn-*.litmus`
-     check it.
-4. A reader that finishes a promotion takes a node lock outside any
-   writer op.  How it gets a lock context for the try-lock, and that the
-   take never waits.
+2. The epoch length and the promotion threshold T (section 5.4).  The
+   code uses fixed defines: an epoch of 2^24 ns (about 16.8 ms), T = 4,
+   and a sample of 1 stop in 16.  No measurement has tuned them.
+3. Done, as history: Spin models of the earlier promotion designs
+   (section 5.3).  The lane design rests on the lock orderings of the
+   FT-rankpro-lockfin herd7 tests, and on the bound of the lane's
+   retries; it has no model of its own.
+4. Done: writers and the recount promote; readers store nothing.
 5. Done: the audit of the builder sites (section 5.5).
-6. The cap on uncounted nodes, and the size of the pending table.
+6. The cap on uncounted nodes.
 7. 32-bit builds: the flags leave 2^29 keys per node.
 8. Which consumer needs order queries beside FINE writers?  A consumer that
    needs only the total could keep rank stats off and maintain a per-CPU

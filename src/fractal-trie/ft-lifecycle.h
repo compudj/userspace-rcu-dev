@@ -1198,6 +1198,16 @@ void cds_ft_destroy(struct cds_ft *ft)
 	 * and the internal destroys in merge and detach paid it inside the
 	 * op.
 	 */
+	/*
+	 * A recount state not ended would keep pointing at @ft.  Checked
+	 * in every build, since the state is the caller's.
+	 */
+	if (caa_unlikely(uatomic_load(&ft->rank_recount_active))) {
+		fprintf(stderr, "cds_ft_destroy: trie %p destroyed with a "
+			"recount state not ended (cds_ft_rank_recount_end)\n",
+			(void *) ft);
+		abort();
+	}
 	pthread_cond_destroy(&ft->move_gate_cond);
 	pthread_mutex_destroy(&ft->move_gate_lock);
 	uatomic_dec(&ft->group->nr_ft_instances, CMM_RELAXED);
@@ -1460,6 +1470,418 @@ bool ft_in_read_section(const struct rcu_flavor_struct *flavor)
 	in = flavor->read_ongoing();
 	flavor->thread_online();
 	return in;
+}
+
+/*
+ * THE STEPPED RECOUNT (cds_ft_rank_recount_begin / _step / _end), in
+ * key-order passes, as cds_ft_compact_step walks the keys.
+ *
+ * A pass visits the uncounted nodes in key order: each node is named by
+ * its path, the slot bytes and runs that lead to it, and a parent comes
+ * before its children.  It promotes a node only when all its children are
+ * counted; a node with an uncounted child is deferred to a later pass.  A
+ * pinned node is never promoted, but the walk goes through it to its
+ * children like through any uncounted node.
+ *
+ * A step goes on with the pass from a cursor, the path of the last node
+ * it visited: it descends from the root again, in a read-side section of
+ * its own, and skips the nodes up to the cursor.  No node pointer
+ * survives a step.  Whatever a writer changes behind the cursor, the next
+ * pass sees.  On a FINE shared trie, each step is one episode of the
+ * escalation lane (see THE PROMOTION): every writer of the trie queues
+ * for the step's length, which @batch bounds in nodes visited.
+ *
+ * A step that meets a retired node, a skip slot that does not re-anchor
+ * at its own depth, or a path too long for its buffer, counts a miss and
+ * skips that subtree: the pass then cannot end the recount.
+ */
+
+/*
+ * A path is at most the key bytes above a node, plus one byte per
+ * compressed node, whose run may repeat its slot's byte.
+ */
+#define FT_RANK_RC_KEYMAX	(2 * FT_MAX_KEY_LEN + 2)
+
+/* Test hook (_cds_ft_debug_rank_recount_miss): promotions to miss. */
+static unsigned int ft_test_rc_miss;
+
+struct cds_ft_rank_recount_state {
+	struct cds_ft *ft;
+	struct ft_op op;	/* binds the lane of @ft */
+	bool force;		/* promote hot nodes too */
+	bool started;		/* the cursor is set (else: a pass begins) */
+	bool done;		/* the recount is over */
+	unsigned int kind;	/* the cursor's kind: see ft_rank_rc_after */
+	size_t len;		/* the cursor's path length */
+	uint8_t key[FT_RANK_RC_KEYMAX];	/* the cursor's path */
+	struct cds_ft_rank_recount_pass cur;	/* the pass under way */
+	struct cds_ft_rank_recount_pass last;	/* the last pass completed */
+	struct cds_ft_rank_recount_pass total;	/* every pass completed */
+	unsigned long passes;	/* passes completed */
+};
+
+/*
+ * True when the node at path @q (kind @kind) comes after the cursor of
+ * @st.  A compressed node (kind 0) and its internal child (kind 1) share
+ * a path: the parent comes first.  A path that is a proper prefix of the
+ * cursor's is an ancestor: it comes before.
+ */
+static
+bool ft_rank_rc_after(const struct cds_ft_rank_recount_state *st,
+		const uint8_t *q, size_t qlen, unsigned int kind)
+{
+	size_t n = qlen < st->len ? qlen : st->len;
+	int c;
+
+	if (!st->started)
+		return true;
+	c = n ? memcmp(q, st->key, n) : 0;
+	if (c)
+		return c > 0;
+	if (qlen != st->len)
+		return qlen > st->len;
+	return kind > st->kind;
+}
+
+/*
+ * True when a subtree whose root path is @q may hold a node after the
+ * cursor: @q comes after it, or @q is a prefix of it.
+ */
+static
+bool ft_rank_rc_reaches(const struct cds_ft_rank_recount_state *st,
+		const uint8_t *q, size_t qlen)
+{
+	size_t n = qlen < st->len ? qlen : st->len;
+
+	if (!st->started || qlen <= st->len)
+		return !st->started || !n || memcmp(q, st->key, n) >= 0;
+	return memcmp(q, st->key, n) >= 0;
+}
+
+/*
+ * Promote @nf in a recount step: under the step's lane episode on a FINE
+ * shared trie, else under the writer exclusion or on an exclusive trie.
+ */
+static
+enum ft_rank_promote_ret ft_rank_rc_promote(
+		struct cds_ft_rank_recount_state *st, struct cds_ft_inode_flag *nf)
+{
+	struct cds_ft *ft = st->ft;
+
+	if (ft_test_rc_miss) {
+		ft_test_rc_miss--;
+		return FT_RANK_PROMOTE_MISS;
+	}
+	if (!ft->lock_fine || ft->exclusive)
+		return ft_rank_promote_excl(ft, nf);
+	return ft_rank_promote_locked(ft, nf);
+}
+
+/*
+ * Visit the node @nf, at slot @slot of a node whose path is @buf[0..@plen)
+ * (@slot < 0: the root, or a compressed node's child), and its subtree.
+ * Return false when the batch is spent: the cursor names the last node
+ * visited.
+ */
+static
+bool ft_rank_rc_visit(struct cds_ft_rank_recount_state *st,
+		struct cds_ft_inode_flag *nf, uint8_t *buf, size_t plen, int slot,
+		size_t *budget)
+{
+	struct cds_ft *ft = st->ft;
+	struct cds_ft_inode_flag *child;
+	struct cds_ft_metadata *m;
+	unsigned int kind;
+	size_t len = plen;
+	uint8_t child_key = 0;
+	unsigned long w;
+	int pivot = -1;
+
+	if (!nf || ft_rank_flag_leaf(nf))
+		return true;
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+	if (ft_node_skip_compressed(nf)) {
+		struct cds_ft_inode_flag *at_pos = NULL;
+		unsigned int rewind = 0;
+
+		/* As the readers and ft_rank_next_slot resolve it. */
+		(void) ft_skip_reanchor(ft, nf, &rewind, &at_pos);
+		if (!at_pos || rewind) {
+			st->cur.missed++;
+			return true;
+		}
+		if (ft_node_external(at_pos))
+			return true;
+		nf = at_pos;
+	}
+#endif
+	m = ft_flag_to_metadata(ft, nf);
+	w = ft_rank_word_load(m);
+	/* Below a counted node, every node is counted (the top rule). */
+	if (!ft_rank_word_uncounted(w))
+		return true;
+	if (ft_meta_state_load(m) & FT_STATE_TOMBSTONE) {
+		st->cur.missed++;
+		return true;
+	}
+	if (slot >= 0) {
+		if (len + 1 > FT_RANK_RC_KEYMAX) {
+			st->cur.missed++;
+			return true;
+		}
+		buf[len++] = (uint8_t) slot;
+	}
+	if (ft_node_compressed(nf)) {
+		struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(nf);
+
+		kind = 0;
+		if (len + cn->len > FT_RANK_RC_KEYMAX) {
+			st->cur.missed++;
+			return true;
+		}
+		memcpy(buf + len, cn->key_bytes, cn->len);
+		len += cn->len;
+	} else {
+		kind = 1;
+	}
+	if (!ft_rank_rc_reaches(st, buf, len))
+		return true;
+	if (ft_rank_rc_after(st, buf, len, kind)) {
+		bool ok;
+
+		if (ft_rank_word_pinned(w)) {
+			/* Never promoted: the walk goes through. */
+		} else if (!st->force && ft_rank_heat_at(m,
+				ft_rank_epoch_now()) >= FT_RANK_PROMOTE_T) {
+			/* Hot: writers stop here. */
+			st->cur.hot++;
+		} else if (ft_rank_children_sum(ft, nf, &ok), !ok) {
+			/* A child is uncounted: a later pass may promote it. */
+			st->cur.deferred++;
+		} else {
+			switch (ft_rank_rc_promote(st, nf)) {
+			case FT_RANK_PROMOTE_DONE:
+				st->cur.promoted++;
+				break;
+			case FT_RANK_PROMOTE_REFUSED:
+				st->cur.refused++;
+				break;
+			case FT_RANK_PROMOTE_MISS:
+				st->cur.missed++;
+				break;
+			default:
+				st->cur.deferred++;
+				break;
+			}
+		}
+		/* @nf is visited: move the cursor to it. */
+		memcpy(st->key, buf, len);
+		st->len = len;
+		st->kind = kind;
+		st->started = true;
+		if (!--*budget)
+			return false;
+	}
+	/* Then its children, in key order. */
+	if (!kind)
+		return ft_rank_rc_visit(st, ft_load_resolved(
+				ft_compressed_node_ptr(nf)->child), buf, len,
+				-1, budget);
+	child = ft_node_get_direction(ft, nf, pivot, &child_key, FT_RIGHT,
+		true);
+	while (child) {
+		if (!ft_rank_rc_visit(st, child, buf, len, child_key, budget))
+			return false;
+		pivot = child_key;
+		child = ft_node_get_direction(ft, nf, pivot, &child_key,
+				FT_RIGHT, true);
+	}
+	return true;
+}
+
+/*
+ * Begin a recount of @ft.  On failure, return NULL and set *@err:
+ * -EBUSY when a recount is in flight, -ENOMEM on allocation failure.
+ */
+static
+struct cds_ft_rank_recount_state *ft_rank_recount_begin_ex(struct cds_ft *ft,
+		bool force, int *err)
+{
+	struct cds_ft_rank_recount_state *st;
+
+	st = calloc(1, sizeof(*st));
+	if (!st) {
+		*err = -ENOMEM;
+		return NULL;
+	}
+	if (uatomic_cmpxchg(&ft->rank_recount_active, 0, 1) != 0) {
+		free(st);
+		*err = -EBUSY;
+		return NULL;
+	}
+	st->ft = ft;
+	st->force = force;
+	return st;
+}
+
+struct cds_ft_rank_recount_state *cds_ft_rank_recount_begin(struct cds_ft *ft,
+		bool force)
+{
+	int err;
+
+	if (!ft || !ft->rank_dynamic)
+		return NULL;
+	return ft_rank_recount_begin_ex(ft, force, &err);
+}
+
+enum cds_ft_rank_recount_status cds_ft_rank_recount_step(
+		struct cds_ft_rank_recount_state *st, size_t batch)
+{
+	struct cds_ft *ft;
+	const struct rcu_flavor_struct *flavor;
+	uint8_t buf[FT_RANK_RC_KEYMAX];
+	bool more;
+
+	if (!st)
+		return CDS_FT_RANK_RECOUNT_INVALID_ARGUMENT;
+	ft = st->ft;
+	flavor = ft->group->flavor;
+	if (st->done)
+		return CDS_FT_RANK_RECOUNT_DONE;
+	if (ft_in_read_section(flavor))
+		return CDS_FT_RANK_RECOUNT_INVALID_ARGUMENT;
+	if (!batch)
+		batch = 64;
+	{
+		/* The writer lock or the caller excludes COARSE writers. */
+		CDS_FT_SCOPED_WRITER(ft);
+		bool lane = ft->lock_fine && !ft->exclusive;
+		uint64_t t0 = 0;
+
+		if (!ft->exclusive)
+			flavor->read_lock();
+		if (lane) {
+			ft_txn_op_init(ft, &st->op);
+			ft_rank_lane_enter(&st->op, &t0);
+		}
+		more = !ft_rank_rc_visit(st,
+			ft_root_dereference_acquire_prefetch(ft), buf, 0, -1,
+			&batch);
+		if (lane)
+			ft_rank_lane_exit(&st->op, t0);
+		if (!ft->exclusive)
+			flavor->read_unlock();
+	}
+	if (more)
+		return CDS_FT_RANK_RECOUNT_MORE;
+	/* The end of a pass. */
+	st->last = st->cur;
+	st->total.promoted += st->cur.promoted;
+	st->total.deferred += st->cur.deferred;
+	st->total.refused += st->cur.refused;
+	st->total.hot += st->cur.hot;
+	st->total.missed += st->cur.missed;
+	st->passes++;
+	memset(&st->cur, 0, sizeof(st->cur));
+	st->started = false;
+	if (st->last.promoted || st->last.missed)
+		return CDS_FT_RANK_RECOUNT_MORE;
+	if (st->last.refused)
+		return CDS_FT_RANK_RECOUNT_BUSY;
+	/*
+	 * Nothing promoted, nothing refused.  A deferred node then waits
+	 * for a child the walk did not promote: under force, one it could
+	 * not visit, which another pass reaches; without force, a hot one.
+	 */
+	if (st->force && st->last.deferred)
+		return CDS_FT_RANK_RECOUNT_MORE;
+	st->done = true;
+	return CDS_FT_RANK_RECOUNT_DONE;
+}
+
+bool cds_ft_rank_recount_last_pass(const struct cds_ft_rank_recount_state *st,
+		struct cds_ft_rank_recount_pass *last,
+		struct cds_ft_rank_recount_pass *total)
+{
+	if (!st || !st->passes)
+		return false;
+	if (last)
+		*last = st->last;
+	if (total)
+		*total = st->total;
+	return true;
+}
+
+void cds_ft_rank_recount_end(struct cds_ft_rank_recount_state *st)
+{
+	if (!st)
+		return;
+	uatomic_store(&st->ft->rank_recount_active, 0);
+	free(st);
+}
+
+/*
+ * The bound of cds_ft_rank_stats_recount, in passes.  Each pass is
+ * finite: it visits each node at most once.  With no writer running, the
+ * recount ends after the height of the uncounted region plus two passes;
+ * a path has at most FT_RANK_RC_KEYMAX levels.  Writers can keep refusing
+ * takes, and keep making nodes uncounted: past the bound, give up.
+ */
+#define FT_RANK_RECOUNT_PASS_MAX	(FT_RANK_RC_KEYMAX + 2)
+
+/*
+ * Termination with no writer running.  A pass promotes every uncounted,
+ * unpinned node whose children are all counted when the walk reaches it.
+ * Take the height of a node in the uncounted region: 0 when all its
+ * children are counted, else 1 + the most of its uncounted children.
+ * Pass k promotes every unpinned node of height k - 1 or less (by
+ * induction: their children were promoted by pass k - 1 at the latest).
+ * So with no writer, no take is refused and nothing is missed, pass
+ * h + 1 promotes the last nodes, where h is the region's height, and
+ * pass h + 2 changes nothing and returns DONE.  Pinned nodes hold up
+ * nothing: pinned means a start depth below the uncounted depth, which
+ * cds_ft_verify checks, so every ancestor of a pinned node is pinned,
+ * and no unpinned uncounted node has a pinned child.  With writers
+ * running, the bound in passes ends the loop.
+ */
+enum cds_ft_status cds_ft_rank_stats_recount(struct cds_ft *ft)
+{
+	const struct rcu_flavor_struct *flavor;
+	struct cds_ft_rank_recount_state *st;
+	enum cds_ft_rank_recount_status s;
+	enum cds_ft_status ret = CDS_FT_STATUS_OK;
+	int err;
+
+	if (!ft || ft_in_read_section(ft->group->flavor))
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	if (!ft->rank_dynamic)
+		return CDS_FT_STATUS_NOT_SUPPORTED;
+	flavor = ft->group->flavor;
+	/*
+	 * Forced: the contract is about every node, hot ones included.
+	 * It is meant for quiet periods.  Beside writers, a forced
+	 * promotion of a hot node is demoted again at once: drive the
+	 * steps with force off instead.
+	 */
+	st = ft_rank_recount_begin_ex(ft, true, &err);
+	if (!st)
+		return err == -EBUSY ? CDS_FT_STATUS_BUSY_ERROR :
+			CDS_FT_STATUS_MEMORY_ERROR;
+	for (;;) {
+		s = cds_ft_rank_recount_step(st, 0);
+		if (s == CDS_FT_RANK_RECOUNT_DONE)
+			break;
+		if (st->passes > FT_RANK_RECOUNT_PASS_MAX ||
+				s == CDS_FT_RANK_RECOUNT_INVALID_ARGUMENT) {
+			ret = CDS_FT_STATUS_BUSY_ERROR;
+			break;
+		}
+		/* A quiescent state between steps, under QSBR. */
+		if (!ft->exclusive && flavor->read_ongoing())
+			flavor->read_quiescent_state();
+	}
+	cds_ft_rank_recount_end(st);
+	return ret;
 }
 
 enum cds_ft_status cds_ft_recompute_stats(struct cds_ft *ft)

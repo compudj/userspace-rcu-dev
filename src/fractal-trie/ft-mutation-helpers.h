@@ -2977,6 +2977,12 @@ struct ft_flip_txn {
 	 * That walk starts with its carry set, and clears this.
 	 */
 	bool rank_carry;
+	/*
+	 * A cold UNCOUNTED node where a count walk of this txn stopped
+	 * (ft_rank_heat_sample): the writer's follow-on promotes it after
+	 * a successful commit (ft_rank_txn_follow_on).
+	 */
+	struct cds_ft_inode_flag *rank_cand;
 #ifdef FT_DEBUG_MISS_WASTE
 	/* Who set @acquire_miss first, and the records the txn held then. */
 	const char *miss_fn;
@@ -4057,6 +4063,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->ft = ft;
 	t->acquire_miss = false;
 	t->rank_carry = false;
+	t->rank_cand = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -4362,6 +4369,7 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->ft = ft;
 	t->acquire_miss = false;
 	t->rank_carry = false;
+	t->rank_cand = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -4490,6 +4498,7 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	t->ft = ft;
 	t->acquire_miss = false;
 	t->rank_carry = false;
+	t->rank_cand = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -9247,6 +9256,10 @@ static __attribute__((destructor)) void ft_hidden_fill_report(void)
 }
 #endif
 
+static void ft_rank_txn_follow_on(struct cds_ft *ft,
+		struct cds_ft_inode_flag *cand);
+static void (*ft_rank_commit_hook)(struct cds_ft *ft);
+
 static inline
 
 enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
@@ -9274,6 +9287,9 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 #ifdef FT_DEBUG_HIDDEN_FILL
 	ft_hidden_fill_at_commit(t);
 #endif
+	/* Test hook: the txn's locks are held here. */
+	if (caa_unlikely(ft_rank_commit_hook != NULL) && ft->rank_dynamic)
+		ft_rank_commit_hook(ft);
 	if (caa_unlikely(t->acquire_miss)) {
 #ifdef FT_DEBUG_RESERVE_RATCHET
 		{
@@ -9569,7 +9585,19 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 #endif
 	}
 	t->nr_rel_after = 0;
-	ft_flip_txn_free(t);
+	{
+		struct cds_ft_inode_flag *cand = t->rank_cand;
+
+		ft_flip_txn_free(t);
+		/*
+		 * The writers' follow-on: the commit is published, and every
+		 * lock of @t is released, its list locks too.  Not while the
+		 * thread holds a list lock in another txn (Rule C).
+		 */
+		if (caa_unlikely(cand) && st == URCU_TXN_STATUS_OK &&
+				!ft_list_locked_txns)
+			ft_rank_txn_follow_on(ft, cand);
+	}
 	return st;
 }
 
@@ -20738,8 +20766,8 @@ bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
  * read, not a write.  A reader computes the decay on load, and never
  * stores the heat.
  *
- * The heat will drive the promotion of an uncounted node once its writes
- * cool down: nothing reads it yet.
+ * A sampled stop at a node whose heat stays below FT_RANK_PROMOTE_T
+ * makes the writer try to promote it, after its commit.
  *
  * FT_RANK_PROMOTE_T = 4 and the epoch of about 16.8 ms: a node just
  * demoted (heat 255) can be promoted after 6 epochs without writes,
@@ -20763,30 +20791,433 @@ static int ft_rank_promote_off;
 
 /*
  * A count walk of a dynamic trie stopped at the UNCOUNTED node @m.
- * Sample the stop into @m's heat.
+ * Sample the stop into @m's heat.  Return true when this stop was
+ * sampled and @m is cold: its writer then tries to promote it after its
+ * commit (the follow-on, ft_rank_txn_follow_on).
  */
 static
-void ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
+bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
 {
 	unsigned long w, now, h;
 
 	if (!ft->rank_dynamic)
-		return;
+		return false;
 	if (++ft_rank_heat_tick & ((1U << FT_RANK_HEAT_SAMPLE_SHIFT) - 1))
-		return;
+		return false;
 	w = uatomic_load(&m->nr_keys, CMM_RELAXED);
 	if ((w & FT_NR_KEYS_PROXY_TAG) || !ft_rank_word_uncounted(w) ||
 			ft_rank_word_pinned(w))
-		return;
+		return false;
 	now = ft_rank_epoch_now();
 	h = ft_rank_heat_at(m, now);
 	if (h == FT_RANK_HEAT_MAX &&
 			uatomic_load(&m->heat_epoch, CMM_RELAXED) == now)
-		return;
+		return false;
 	if (h < FT_RANK_HEAT_MAX)
 		h++;
 	ft_rank_heat_store(m, h, now);
+	return h < FT_RANK_PROMOTE_T;
 }
+
+/*
+ * THE PROMOTION (design section 5.3): under the escalation lane.
+ *
+ * A promotion makes an uncounted node N counted again.  On a FINE
+ * shared trie it runs as an episode of the trie's escalation lane
+ * (struct ft_lane): it takes the lane's FIFO mutex and raises @active,
+ * as an op that earned the lane does.  Every op then queues on the lane
+ * at the start of its next attempt (ft_op_begin), and only the attempts
+ * already in flight run on.  Under the lane, the promotion takes N's
+ * lock, then the lock of each child of N in key order, through the
+ * writers' own mapping (ft_rank_next_slot: a skip slot names the node at
+ * its encoded position).  A child that is UNCOUNTED makes it give up.
+ * Holding them all, it stores N's count: the sum of the children's
+ * counts, plus the key that ends at N.  Then it releases everything, and
+ * leaves the lane.
+ *
+ * Why the count is exact: a writer that changes a count below a child C
+ * holds C (rule 8 of the lock design), and reads N's state only after
+ * that take.  While the promotion holds C, no such writer runs; one that
+ * held C before has committed when the promotion gets C, and C's count
+ * includes its change.  One that takes C after the promotion released it
+ * finds N counted, and climbs to N.  A writer that changes N itself holds
+ * N.  A demotion of C holds C and reads N.  The herd7 tests
+ * doc/litmus/FT-rankpro-lockfin* check these orderings.  The lane plays
+ * no part in that argument: it only bounds the retries below.
+ *
+ * Why the retries end: under the lane, a lock the promotion wants can be
+ * held only by an attempt that was already in flight, or by an op that
+ * keeps a lock across attempts.  The first commits or aborts, and then
+ * releases; its next attempt queues on the lane.  Each take is a CAS
+ * (ft_dlm_lock_now) retried up to FT_RANK_TAKE_TRIES times, yielding
+ * after the first FT_RANK_TAKE_SPINS: past that, the promotion gives up.
+ * So a lock held across a wait (an op parked with a lock, or an attempt
+ * that waits for something the lane holder holds) costs a give-up, never
+ * a deadlock.  No point op waits for a grace period while it holds node
+ * locks: the bulk ops, which do, are refused on these groups, and
+ * ft_writer_lock_gp_wait drops the FT-wide lock around every grace
+ * period.  The lane holder itself waits for no grace period: it runs in
+ * a read-side section (the writer scope's, or the recount step's).
+ *
+ * The lane is FIFO (cds_fair_mutex): a promotion queues behind ops that
+ * starved, and ops that queue behind it wait one episode.  An episode
+ * lasts one promotion (a writer's follow-on) or one recount step, whose
+ * length @batch bounds: that is the stall of every writer of the trie.
+ *
+ * On a COARSE or external-sync trie, the writer exclusion replaces the
+ * locks and the lane.  On an exclusive trie, no other thread runs.  The
+ * promotion is then one step, with no lock (ft_rank_promote_excl).
+ */
+#ifndef FT_RANK_TAKE_SPINS
+# define FT_RANK_TAKE_SPINS	1000
+#endif
+#ifndef FT_RANK_TAKE_TRIES
+# define FT_RANK_TAKE_TRIES	(FT_RANK_TAKE_SPINS + 1000)
+#endif
+
+/* Outcomes of a promotion. */
+enum ft_rank_promote_ret {
+	FT_RANK_PROMOTE_NONE = 0,	/* not a candidate, or a child uncounted */
+	FT_RANK_PROMOTE_DONE,		/* N is counted */
+	FT_RANK_PROMOTE_REFUSED,	/* a take stayed refused: gave up */
+	FT_RANK_PROMOTE_MISS,		/* a child did not resolve */
+};
+
+/*
+ * Test hooks.  @ft_rank_commit_hook: called at the start of every commit
+ * of a txn of a dynamic trie, with the txn's locks held
+ * (_cds_ft_debug_rank_set_commit_hook).  @ft_rank_no_child_lock: the red
+ * control of the promotion, which then takes no child lock.
+ */
+#ifdef FT_RED_RANK_NO_CHILD_LOCK
+# define FT_RANK_RED_NO_CHILD_LOCK	1
+#else
+# define FT_RANK_RED_NO_CHILD_LOCK	0
+#endif
+
+/*
+ * Lane statistics: episodes, and the time all writers were held, in ns
+ * (sum and most).  Debug and test use.
+ */
+static unsigned long ft_rank_lane_episodes, ft_rank_lane_ns,
+	ft_rank_lane_ns_max;
+
+/*
+ * Return the next child slot of @nf at or after @pos (0 to 256, the
+ * compressed node's one child is slot 0), and its child, resolved
+ * through a skip slot to the node at the encoded position.  Return -1
+ * when there is none.  *@child is NULL for a skip slot that did not
+ * re-anchor, or re-anchored shallower (rewind > 0).
+ */
+static
+int ft_rank_next_slot(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
+		unsigned int pos, struct cds_ft_inode_flag **child)
+{
+	struct cds_ft_inode_flag *c;
+	uint8_t key = 0;
+
+	*child = NULL;
+	if (ft_node_compressed(nf)) {
+		if (pos > 0)
+			return -1;
+		*child = ft_cn_child_dereference_acquire_prefetch(
+			ft_compressed_node_ptr(nf));
+		return *child ? 0 : -1;
+	}
+	if (pos > 255)
+		return -1;
+	c = ft_node_get_direction(ft, nf, (int) pos - 1, &key, FT_RIGHT,
+		true);
+	if (!c)
+		return -1;
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+	if (caa_unlikely(ft_node_skip_compressed(c))) {
+		struct cds_ft_inode_flag *at_pos = NULL;
+		unsigned int rewind = 0;
+
+		(void) ft_skip_reanchor(ft, c, &rewind, &at_pos);
+		c = rewind ? NULL : at_pos;
+	}
+#endif
+	*child = c;
+	return key;
+}
+
+/*
+ * Return the sum of the counts of @nf's children, and the key that ends
+ * at @nf.  Set *@ok to false when a child is UNCOUNTED, or
+ * did not resolve.
+ */
+static
+unsigned long ft_rank_children_sum(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf, bool *ok)
+{
+	struct cds_ft_inode_flag *c;
+	unsigned long sum = 0, w;
+	unsigned int pos = 0;
+	int slot;
+
+	*ok = true;
+	if (!ft_node_compressed(nf) && ft_dereference_external_acquire(
+			ft_flag_to_metadata(ft, nf)->external_nodes))
+		sum = 1;
+	while ((slot = ft_rank_next_slot(ft, nf, pos, &c)) >= 0) {
+		pos = (unsigned int) slot + 1;
+		if (!c) {
+			*ok = false;
+			return 0;
+		}
+		if (ft_node_external(c)) {
+			sum++;
+			continue;
+		}
+		w = ft_rank_word_load(ft_flag_to_metadata(ft, c));
+		if (ft_rank_word_uncounted(w)) {
+			*ok = false;
+			return 0;
+		}
+		sum += w >> 1;
+	}
+	return sum;
+}
+
+/* Take @m's lock: one CAS, refused by a held lock or a tombstone. */
+static inline
+bool ft_rank_take(struct cds_ft_metadata *m)
+{
+	uintptr_t snap;
+
+	return ft_dlm_lock_now(m, &snap) == 0;
+}
+
+/* Take @m's lock, retrying a refusal (see THE PROMOTION). */
+static
+bool ft_rank_take_retry(struct cds_ft_metadata *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < FT_RANK_TAKE_TRIES; i++) {
+		if (ft_rank_take(m))
+			return true;
+		if (ft_meta_state_load(m) & FT_STATE_TOMBSTONE)
+			return false;
+		if (i < FT_RANK_TAKE_SPINS)
+			caa_cpu_relax();
+		else
+			(void) sched_yield();
+	}
+	return false;
+}
+
+/*
+ * Promote @nf under the writer exclusion, or on an exclusive trie: one
+ * step, no lock.
+ */
+static
+enum ft_rank_promote_ret ft_rank_promote_excl(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf)
+{
+	struct cds_ft_metadata *m = ft_flag_to_metadata(ft, nf);
+	unsigned long w = ft_rank_word_load(m), sum;
+	bool ok;
+
+	if (!ft_rank_word_uncounted(w) || ft_rank_word_pinned(w))
+		return FT_RANK_PROMOTE_NONE;
+	sum = ft_rank_children_sum(ft, nf, &ok);
+	if (!ok)
+		return FT_RANK_PROMOTE_NONE;
+	uatomic_store(&m->nr_keys, sum << 1, CMM_RELEASE);
+	uatomic_inc(&ft->rank_promotions);
+	return FT_RANK_PROMOTE_DONE;
+}
+
+/*
+ * Promote @nf under the lane (the caller holds an episode), on a FINE
+ * shared trie: take N, then each child, sum, store, release.
+ */
+static
+enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf)
+{
+	struct cds_ft_metadata *m = ft_flag_to_metadata(ft, nf);
+	struct cds_ft_metadata *held[257];
+	enum ft_rank_promote_ret ret = FT_RANK_PROMOTE_DONE;
+	struct cds_ft_inode_flag *c;
+	unsigned int nr = 0, pos = 0, i;
+	unsigned long w, sum = 0;
+	int slot;
+
+	if (!ft_rank_take_retry(m))
+		return FT_RANK_PROMOTE_REFUSED;
+	w = ft_rank_word_load(m);
+	if (!ft_rank_word_uncounted(w) || ft_rank_word_pinned(w)) {
+		ret = FT_RANK_PROMOTE_NONE;
+		goto release;
+	}
+	while ((slot = ft_rank_next_slot(ft, nf, pos, &c)) >= 0) {
+		struct cds_ft_metadata *cm;
+
+		pos = (unsigned int) slot + 1;
+		if (!c) {
+			ret = FT_RANK_PROMOTE_MISS;
+			goto release;
+		}
+		/* A leaf child is one key; N's lock covers its slot. */
+		if (ft_node_external(c)) {
+			sum++;
+			continue;
+		}
+		cm = ft_flag_to_metadata(ft, c);
+		if (!FT_RANK_RED_NO_CHILD_LOCK) {
+			if (!ft_rank_take_retry(cm)) {
+				ret = FT_RANK_PROMOTE_REFUSED;
+				goto release;
+			}
+			held[nr++] = cm;
+		}
+		w = ft_rank_word_load(cm);
+		if (ft_rank_word_uncounted(w)) {
+			ret = FT_RANK_PROMOTE_NONE;
+			goto release;
+		}
+		sum += w >> 1;
+	}
+	if (!ft_node_compressed(nf) &&
+			ft_dereference_external_acquire(m->external_nodes))
+		sum++;
+	/* Publish before releasing the locks the writers take next. */
+	uatomic_store(&m->nr_keys, sum << 1, CMM_RELEASE);
+	uatomic_inc(&ft->rank_promotions);
+release:
+	for (i = 0; i < nr; i++)
+		ft_meta_lock_release(held[i]);
+	ft_meta_lock_release(m);
+	return ret;
+}
+
+/*
+ * A lane episode (see THE PROMOTION): take the lane's mutex, and raise
+ * @active, so that every op queues at its next attempt.  @op is a fresh
+ * op of @ft, bound to its lane.
+ */
+static
+void ft_rank_lane_enter(struct ft_op *op, uint64_t *t0)
+{
+	struct timespec ts;
+
+	ft_op_lane_enter(op);
+	if (!op->lane_published)
+		ft_op_lane_publish(op);
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	*t0 = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+static
+void ft_rank_lane_exit(struct ft_op *op, uint64_t t0)
+{
+	struct timespec ts;
+	unsigned long ns, max;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	ns = (unsigned long) ((uint64_t) ts.tv_sec * 1000000000ULL +
+		(uint64_t) ts.tv_nsec - t0);
+	ft_op_lane_exit(op);
+	uatomic_inc(&ft_rank_lane_episodes);
+	uatomic_add(&ft_rank_lane_ns, ns);
+	max = uatomic_load(&ft_rank_lane_ns_max, CMM_RELAXED);
+	while (ns > max) {
+		unsigned long old = uatomic_cmpxchg(&ft_rank_lane_ns_max, max,
+			ns);
+
+		if (old == max)
+			break;
+		max = old;
+	}
+}
+
+/*
+ * Promote the uncounted node @nf: the one entry point, for the writers'
+ * follow-on and the recount.  The caller holds a read-side section that
+ * spans the call, no node lock, no list lock, and is not in the lane.  On
+ * a COARSE or external-sync trie, it excludes every writer.  @force
+ * ignores the heat.
+ */
+static
+int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
+		bool force)
+{
+	struct cds_ft_metadata *m;
+	enum ft_rank_promote_ret r;
+	struct ft_op op;
+	unsigned long w;
+	uint64_t t0;
+	bool ok;
+
+	if (!ft->rank_dynamic || !nf || ft_rank_flag_leaf(nf))
+		return FT_RANK_PROMOTE_NONE;
+	m = ft_flag_to_metadata(ft, nf);
+	if (ft_meta_state_load(m) & FT_STATE_TOMBSTONE)
+		return FT_RANK_PROMOTE_NONE;
+	w = ft_rank_word_load(m);
+	if (!ft_rank_word_uncounted(w) || ft_rank_word_pinned(w))
+		return FT_RANK_PROMOTE_NONE;
+	if (!force && ft_rank_heat_at(m, ft_rank_epoch_now()) >=
+			FT_RANK_PROMOTE_T)
+		return FT_RANK_PROMOTE_NONE;
+	if (!ft->lock_fine || ft->exclusive)
+		return ft_rank_promote_excl(ft, nf);
+	/* A first look without locks: are the children all counted? */
+	(void) ft_rank_children_sum(ft, nf, &ok);
+	if (!ok || ft_bulk_active(ft))
+		return FT_RANK_PROMOTE_NONE;
+	ft_txn_op_init(ft, &op);
+	ft_rank_lane_enter(&op, &t0);
+	r = ft_rank_promote_locked(ft, nf);
+	ft_rank_lane_exit(&op, t0);
+	return r;
+}
+
+/*
+ * The writers' follow-on.  A count walk that stopped at a cold uncounted
+ * node notes it in @t->rank_cand.  After a successful commit:
+ *   - on a COARSE, external-sync or exclusive trie, the writer promotes
+ *     it at once, still under the writer exclusion
+ *     (ft_rank_txn_follow_on, in ft_flip_txn_commit);
+ *   - on a FINE trie, the writer keeps it in thread-local storage, and
+ *     promotes it when its outermost writer scope exits
+ *     (ft_rank_scope_follow_on): its op has ended then, so it holds no
+ *     lock and is not in the lane, and the scope's read-side section
+ *     still covers the node.
+ * One attempt; giving up is fine.
+ */
+static __thread struct cds_ft *ft_rank_fo_ft;
+static __thread struct cds_ft_inode_flag *ft_rank_fo_nf;
+
+static
+void ft_rank_txn_follow_on(struct cds_ft *ft, struct cds_ft_inode_flag *cand)
+{
+	if (uatomic_load(&ft_rank_promote_off, CMM_RELAXED))
+		return;
+	if (ft->lock_fine && !ft->exclusive) {
+		ft_rank_fo_ft = ft;
+		ft_rank_fo_nf = cand;
+		return;
+	}
+	(void) ft_rank_promote(ft, cand, false);
+}
+
+static
+void ft_rank_scope_follow_on(struct cds_ft *ft)
+{
+	struct cds_ft_inode_flag *nf = ft_rank_fo_nf;
+
+	ft_rank_fo_nf = NULL;
+	if (!nf || ft_rank_fo_ft != ft || ft_op_lane_depth ||
+			ft_list_locked_txns)
+		return;
+	(void) ft_rank_promote(ft, nf, false);
+}
+
 
 /*
  * Make @t own the counted node @nf before a count edge parks on its
@@ -21120,7 +21551,8 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 			 * cannot miss this op.
 			 */
 			if (ft_rank_meta_uncounted(ft, m)) {
-				ft_rank_heat_sample(ft, m);
+				if (ft_rank_heat_sample(ft, m))
+					t->rank_cand = cur;
 				break;
 			}
 			if (!ft_rank_own_counted(ft, t, ctx, cur, below))
@@ -21132,7 +21564,8 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 			 * section 5.2).
 			 */
 			if (ft_rank_meta_uncounted(ft, m)) {
-				ft_rank_heat_sample(ft, m);
+				if (ft_rank_heat_sample(ft, m))
+					t->rank_cand = cur;
 				break;
 			}
 		}

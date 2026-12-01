@@ -2911,6 +2911,199 @@ size_t cds_ft_max_used_key_len(const struct cds_ft *ft);
 enum cds_ft_status cds_ft_recompute_stats(struct cds_ft *ft);
 
 /*
+ * cds_ft_rank_stats_recount - Make the uncounted nodes counted again.
+ * @ft: The Fractal Trie instance.
+ *
+ * On a group with the dynamic rank mode
+ * (cds_ft_group_attr_set_rank_dynamic), writers make hot nodes uncounted,
+ * and make them counted again once their writes cool down.  This call
+ * does the second step for every uncounted node, whatever its heat.  It
+ * waits for no grace period.  On a CDS_FT_WRITER_LOCK_FINE shared trie,
+ * each of its steps holds every writer of the trie back, while it takes
+ * a node's lock and the locks of its children and stores the node's
+ * count.  A node whose lock a writer keeps holding stays uncounted.  So
+ * does a node whose child a writer makes uncounted meanwhile.  With no
+ * writer running, every node is counted on return, except the nodes whose start
+ * depth is below the uncounted depth, when the group sets one
+ * (cds_ft_group_attr_set_rank_uncounted_depth): they stay uncounted for
+ * good.
+ *
+ * It drives the steps of cds_ft_rank_recount_begin / _step / _end to
+ * the end, with force on, and a quiescent state between steps under
+ * QSBR.  It gives up with CDS_FT_STATUS_BUSY_ERROR past a bound in
+ * passes: writers can keep refusing it, and keep making nodes
+ * uncounted.  It is meant for a quiet period: beside writers, a hot
+ * node it promotes is demoted again at once.  To recount beside writers, drive the steps with force off.
+ *
+ * Must be called outside any RCU read-side critical section.  Under QSBR
+ * the calling thread must be registered.  Writers may run concurrently on
+ * a CDS_FT_WRITER_LOCK_FINE or COARSE group.  With
+ * CDS_FT_WRITER_EXTERNAL_SYNC, the caller must exclude the writers, as
+ * for a mutating call.
+ *
+ * Returns CDS_FT_STATUS_OK; CDS_FT_STATUS_BUSY_ERROR when another
+ * recount of @ft is in flight (a state of cds_ft_rank_recount_begin not
+ * ended yet: end it first, the call does not wait for it), or when the
+ * writers kept refusing it past the bound, with nodes left uncounted;
+ * CDS_FT_STATUS_MEMORY_ERROR on allocation failure;
+ * CDS_FT_STATUS_NOT_SUPPORTED without the dynamic mode; or
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a NULL @ft or a call inside a
+ * read-side critical section.
+ */
+enum cds_ft_status cds_ft_rank_stats_recount(struct cds_ft *ft);
+
+/*
+ * Status of a cds_ft_rank_recount_step.
+ */
+enum cds_ft_rank_recount_status {
+	CDS_FT_RANK_RECOUNT_DONE	= 0,	/* the walk reached the end */
+	CDS_FT_RANK_RECOUNT_MORE	= 1,	/* more work remains; call again */
+	CDS_FT_RANK_RECOUNT_BUSY	= 2,	/* a writer held a lock; just resume */
+	CDS_FT_RANK_RECOUNT_INVALID_ARGUMENT = 3,	/* refused, nothing done */
+};
+
+/*
+ * Resumable recount (cds_ft_rank_recount_begin / _step / _end).
+ *
+ * Does the work of cds_ft_rank_stats_recount in steps, which the caller
+ * drives.  Each step runs in one read-side critical section of its own,
+ * which ends with the step: no node pointer of the walk survives a step.
+ * Under a quiescent-state flavor (QSBR), the caller may report a
+ * quiescent state or go offline between two steps; the library does
+ * not do it within the step API.  On a CDS_FT_WRITER_LOCK_FINE shared
+ * trie, every writer of the trie queues while a step runs: @batch
+ * bounds that stall.  Each step tolerates the trie changing,
+ * during the step and between steps: its cursor is a key, and each step
+ * descends from the root to it again.
+ *
+ * The recount runs in passes.  A pass visits the uncounted nodes in key
+ * order, and promotes a node only when all its children are counted; it
+ * defers the others, for a later pass.  A step goes on with the pass from
+ * its cursor, up to its batch of promotions.  A pass that reaches the end
+ * of the trie starts the next one at the beginning.  The recount is DONE
+ * when a pass promoted nothing, missed nothing, no writer's lock refused
+ * it, and (under force) it deferred nothing.  cds_ft_rank_recount_last_pass gives the
+ * counts of each pass.  With no
+ * writer running, that takes at most the height of the uncounted region
+ * plus two passes, and every uncounted node is then counted but those
+ * below the uncounted depth and, without force, the hot ones and their
+ * uncounted ancestors.
+ *
+ *   struct cds_ft_rank_recount_state *st =
+ *           cds_ft_rank_recount_begin(ft, false);
+ *   enum cds_ft_rank_recount_status s;
+ *   do {
+ *           s = cds_ft_rank_recount_step(st, batch);
+ *           // On CDS_FT_RANK_RECOUNT_BUSY, loop: a new pass tries
+ *           // the refused nodes again.  A caller may also give up and
+ *           // end the recount.
+ *   } while (s != CDS_FT_RANK_RECOUNT_DONE);
+ *   cds_ft_rank_recount_end(st);
+ */
+struct cds_ft_rank_recount_state;
+
+/*
+ * The counts of one pass of a recount (cds_ft_rank_recount_last_pass).
+ *   @promoted  nodes made counted.
+ *   @deferred  nodes the pass would have promoted (not pinned, and cold
+ *              or under force) but for a child that was not counted
+ *              yet.  Another pass may promote them: it helps when the
+ *              pass promoted something.
+ *   @refused   promotions that failed because a writer held a lock.  A
+ *              later pass may succeed: retry later.
+ *   @hot       nodes skipped as hot, without force only: writers stop
+ *              there often.  Wait for their heat to decay, or force.
+ *   @missed    nodes the pass could not visit: a node retired under the
+ *              walk, a skip slot that did not re-anchor, a path too
+ *              long.  Another pass gets them.
+ */
+struct cds_ft_rank_recount_pass {
+	unsigned long promoted;
+	unsigned long deferred;
+	unsigned long refused;
+	unsigned long hot;
+	unsigned long missed;
+};
+
+/*
+ * cds_ft_rank_recount_begin - Start a resumable recount of @ft.
+ * @force: promote hot nodes too.
+ *
+ * Without @force, the recount skips a node whose recent writes (its heat)
+ * are many: writers that stop there would demote it again at once.  Such
+ * a node, and its uncounted ancestors, may stay uncounted when the walk
+ * ends.  This is the form to run beside writers.  With @force, every
+ * uncounted node is promoted, whatever its heat: the form for a quiet
+ * period, which cds_ft_rank_stats_recount uses.
+ *
+ * Returns an opaque state to drive with cds_ft_rank_recount_step.
+ * Returns NULL for a NULL @ft, for a group without the dynamic rank mode,
+ * on allocation failure, or if a recount is already in flight on @ft.
+ * Only one may be in flight per trie at a time.  The returned state must
+ * be released with cds_ft_rank_recount_end, before cds_ft_destroy of @ft
+ * (which aborts otherwise), and before this thread calls
+ * cds_ft_rank_stats_recount on @ft.
+ */
+struct cds_ft_rank_recount_state *cds_ft_rank_recount_begin(struct cds_ft *ft,
+		bool force);
+
+/*
+ * cds_ft_rank_recount_step - Promote up to @batch uncounted nodes.
+ * @st: State from cds_ft_rank_recount_begin.
+ * @batch: Maximum uncounted nodes to visit this step (0 selects 64).
+ *
+ * Must be called outside any RCU read-side critical section, by a
+ * registered thread which is ONLINE under QSBR: the step's read-side
+ * critical section does nothing for an offline QSBR thread, and that is
+ * not detected.  Writers may run concurrently on a
+ * CDS_FT_WRITER_LOCK_FINE or COARSE group.  With
+ * CDS_FT_WRITER_EXTERNAL_SYNC, the caller must exclude the writers, as
+ * for a mutating call.
+ * Returns:
+ *   CDS_FT_RANK_RECOUNT_MORE - the batch is spent, or a pass ended
+ *                              that promoted or missed a node; call
+ *                              again.
+ *   CDS_FT_RANK_RECOUNT_DONE - a pass ended that promoted nothing and was
+ *                              refused nothing: the recount is over.
+ *   CDS_FT_RANK_RECOUNT_BUSY - a pass ended that promoted nothing, but
+ *                              a writer's lock refused a promotion.  Call
+ *                              again: the next pass retries it.
+ *   CDS_FT_RANK_RECOUNT_INVALID_ARGUMENT - a NULL @st, or a call inside
+ *                              a read-side critical section.
+ * The trie is valid at every step boundary.
+ */
+enum cds_ft_rank_recount_status cds_ft_rank_recount_step(
+		struct cds_ft_rank_recount_state *st, size_t batch);
+
+/*
+ * cds_ft_rank_recount_end - Finish a recount and release its state.
+ * @st: State from cds_ft_rank_recount_begin.
+ *
+ * Must be called exactly once after cds_ft_rank_recount_begin, whether
+ * the recount reached DONE or the caller stopped early.  Stopping early
+ * leaves the nodes not promoted yet as they are.
+ */
+/*
+ * cds_ft_rank_recount_last_pass - The counts of the passes completed.
+ * @st: State from cds_ft_rank_recount_begin.
+ * @last: Out, may be NULL: the counts of the last pass completed.
+ * @total: Out, may be NULL: the sums over every pass completed.
+ *
+ * Returns false, filling nothing, for a NULL @st or before the first
+ * pass completed.  A step that returns CDS_FT_RANK_RECOUNT_BUSY or
+ * CDS_FT_RANK_RECOUNT_DONE has just completed a pass; so may one that
+ * returns CDS_FT_RANK_RECOUNT_MORE.  A caller decides with them whether
+ * another pass is worth it: deferred > 0 after a pass that promoted
+ * something: another pass helps; refused > 0: retry later; hot > 0:
+ * wait for the heat to decay, or force.
+ */
+bool cds_ft_rank_recount_last_pass(const struct cds_ft_rank_recount_state *st,
+		struct cds_ft_rank_recount_pass *last,
+		struct cds_ft_rank_recount_pass *total);
+
+void cds_ft_rank_recount_end(struct cds_ft_rank_recount_state *st);
+
+/*
  * Group queries
  */
 

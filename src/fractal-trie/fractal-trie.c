@@ -1166,7 +1166,7 @@ unsigned long ft_debug_rank_uncounted_below(struct cds_ft *ft,
 	uint8_t child_key = 0;
 	int pivot = -1;
 
-	if (!nf || ft_node_external(nf) || !ft_rank_flag_uncounted(ft, nf))
+	if (!nf || ft_rank_flag_leaf(nf) || !ft_rank_flag_uncounted(ft, nf))
 		return 0;
 	nf = ft_resolve_skip_compressed(ft, nf);
 	n = depth >= min_depth;
@@ -1226,4 +1226,90 @@ void _cds_ft_debug_rank_epoch_advance(unsigned int n)
 void _cds_ft_debug_rank_promote_off(int off)
 {
 	uatomic_store(&ft_rank_promote_off, off);
+}
+
+void ft_rank_scope_follow_on_ext(struct cds_ft *ft)
+{
+	if (caa_unlikely(ft_rank_fo_nf != NULL))
+		ft_rank_scope_follow_on(ft);
+}
+
+/*
+ * TEST/DEBUG (NOT public API).  The promotion
+ * (doc/design/ft-rank-stats-uncounted-hot-nodes.md, section 5.3).
+ *
+ * _cds_ft_debug_rank_promotions: the nodes @ft promoted.
+ * _cds_ft_debug_rank_promote_root: promote @ft's root as a writer's
+ * follow-on would, whatever its heat; from a read-side section, outside
+ * any writer op.  Return an enum ft_rank_promote_ret.
+ * _cds_ft_debug_rank_set_commit_hook: call @fn at the start of every
+ * commit of a dynamic trie, with the txn's locks held; NULL removes it.
+ * _cds_ft_debug_rank_lane: the lane episodes of the process, and the time
+ * all writers were held, in ns: the sum and the most.
+ * _cds_ft_debug_rank_recount_passes: the passes @st completed.
+ * _cds_ft_debug_rank_recount_miss: make the next @n promotions of a
+ * recount step count as misses.
+ * _cds_ft_debug_rank_uncounted_height: the height of the uncounted region
+ * of @ft (0 for a node whose children are all counted), -1 when nothing
+ * is uncounted; from a read-side section.
+ */
+unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft)
+{
+	return uatomic_read(&ft->rank_promotions);
+}
+
+int _cds_ft_debug_rank_promote_root(struct cds_ft *ft)
+{
+	return ft_rank_promote(ft, ft_root_dereference_acquire_prefetch(ft),
+		true);
+}
+
+void _cds_ft_debug_rank_set_commit_hook(void (*fn)(struct cds_ft *))
+{
+	ft_rank_commit_hook = fn;
+}
+
+void _cds_ft_debug_rank_lane(unsigned long *episodes, unsigned long *ns,
+		unsigned long *ns_max)
+{
+	*episodes = uatomic_read(&ft_rank_lane_episodes);
+	*ns = uatomic_read(&ft_rank_lane_ns);
+	*ns_max = uatomic_read(&ft_rank_lane_ns_max);
+}
+
+unsigned long _cds_ft_debug_rank_recount_passes(
+		struct cds_ft_rank_recount_state *st)
+{
+	return st->passes;
+}
+
+void _cds_ft_debug_rank_recount_miss(unsigned int n)
+{
+	ft_test_rc_miss = n;
+}
+
+static
+long ft_debug_rank_height(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
+{
+	struct cds_ft_inode_flag *c;
+	unsigned int pos = 0;
+	long h = -1;
+	int slot;
+
+	if (!nf || ft_rank_flag_leaf(nf) || !ft_rank_flag_uncounted(ft, nf))
+		return -1;
+	nf = ft_resolve_skip_compressed(ft, nf);
+	while ((slot = ft_rank_next_slot(ft, nf, pos, &c)) >= 0) {
+		long ch = ft_debug_rank_height(ft, c);
+
+		pos = (unsigned int) slot + 1;
+		if (ch > h)
+			h = ch;
+	}
+	return h + 1;
+}
+
+long _cds_ft_debug_rank_uncounted_height(struct cds_ft *ft)
+{
+	return ft_debug_rank_height(ft, ft_root_dereference_acquire_prefetch(ft));
 }

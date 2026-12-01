@@ -2827,6 +2827,10 @@ struct cds_ft {
 	 * included, then starts counted.
 	 */
 	unsigned int rank_initial_depth;
+	/* Nodes made counted by a promotion (design 5.3).  Test use. */
+	unsigned long rank_promotions;
+	/* A stepped recount is in flight (cds_ft_rank_recount_begin). */
+	int rank_recount_active;
 
 	/*
 	 * Effective per-trie speculative-leaf-key state.  It is true when
@@ -5778,6 +5782,10 @@ struct ft_writer_scope ft_excl_writer_scope_enter(struct cds_ft *ft)
 	return scope;
 }
 
+/* The writers' follow-on of the promotion (fractal-trie.c). */
+__attribute__((visibility("hidden")))
+void ft_rank_scope_follow_on_ext(struct cds_ft *ft);
+
 static inline
 void ft_excl_writer_scope_exit(struct ft_writer_scope *scope)
 {
@@ -5798,6 +5806,13 @@ void ft_excl_writer_scope_exit(struct ft_writer_scope *scope)
 	 * it.  No-op on an optimistic trie.
 	 */
 	ft_writer_lock_scope_exit(ft);
+	/*
+	 * The outermost FINE scope: the op has ended, so the thread holds
+	 * no lock and no lane, and this section still covers the node a
+	 * count walk noted for promotion.
+	 */
+	if (scope->rcu && ft_wscope_rcu_held == 1)
+		ft_rank_scope_follow_on_ext(ft);
 	/* Last out: the section the enter took first. */
 	if (scope->rcu) {
 		ft_wscope_rcu_held--;

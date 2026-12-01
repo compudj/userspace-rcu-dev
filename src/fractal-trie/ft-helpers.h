@@ -3900,6 +3900,17 @@ struct cds_ft_metadata *ft_flag_to_metadata(const struct cds_ft *ft,
 }
 
 /*
+ * True when the slot value @nf names a leaf.  A skip-compressed pointer
+ * whose target is a leaf also has the leaf's tag bits: test the skip
+ * encoding first, or the compressed node behind it is taken for a leaf.
+ */
+static inline
+bool ft_rank_flag_leaf(struct cds_ft_inode_flag *nf)
+{
+	return ft_node_external(nf) && !ft_node_skip_compressed(nf);
+}
+
+/*
  * Return true when the node @nf is UNCOUNTED.  NULL and an external leaf
  * count as counted.
  */
@@ -3907,7 +3918,7 @@ static inline
 bool ft_rank_flag_uncounted(const struct cds_ft *ft,
 		struct cds_ft_inode_flag *nf)
 {
-	if (!nf || ft_node_external(nf))
+	if (!nf || ft_rank_flag_leaf(nf))
 		return false;
 	return ft_rank_meta_uncounted(ft, ft_flag_to_metadata(ft, nf));
 }
