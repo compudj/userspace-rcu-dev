@@ -1,0 +1,86 @@
+C URCU-poll-start+gp+relaxed-poll
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into URCU-poll-start+gp: poll_state reads the counter
+ * with a relaxed load.  The rest is the same.
+ *
+ * start_poll_synchronize_rcu() on its fast path, then
+ * poll_state_synchronize_rcu().  When the poll succeeds, a full grace
+ * period has passed since the start.  So a reader which did not see a
+ * store made before the start has ended, and the caller sees its stores.
+ *
+ * The caller stores a mark, as an update would, with a plain store.  Then
+ * it starts a poll while the worker is active.  Another starter raised
+ * latest_target already, so this start does no cmpxchg: only the barrier
+ * at the start of the fast path orders the mark.  The target is the
+ * counter the caller reads, plus one.  A reader which does not see the
+ * mark stores data in its read-side section.  The bad outcome: the
+ * caller's poll succeeds, and it then does not see the reader's data.
+ *
+ * Values: current is the grace-period counter, 0 at the start, with a
+ * callback in flight.  latest is latest_target, raised to 1 by another
+ * starter.  mark and data as above.
+ *
+ * Stand-ins: the callback which ends the in-flight grace period bumps
+ * current to 1.  That grace period may have begun before the start, so
+ * it is not modelled.  The callback finds latest >= 1, so it re-queues.
+ * The next grace period is synchronize_rcu(), then the bump to 2.  Each
+ * bump is a release store (uatomic_store CMM_RELEASE).  The poll is an
+ * acquire load of current.  It succeeds when current is above the
+ * target, 1 here.  The starter's checks of active are left out:
+ * URCU-poll-start+idle covers them.
+ *
+ * Mapping (userspace-rcu onto LKMM): uatomic_load(CMM_ACQUIRE) ->
+ * smp_load_acquire, uatomic_store(CMM_RELEASE) -> smp_store_release,
+ * relaxed accesses -> READ_ONCE / WRITE_ONCE, cmm_smp_mb() -> smp_mb(),
+ * the flavor's grace period -> synchronize_rcu().
+ *)
+
+{
+	current = 0;
+	latest = 1;
+	mark = 0;
+	data = 0;
+}
+
+P0(int *current, int *latest, int *mark, int *data)	/* caller */
+{
+	int c;
+	int l;
+	int rp;
+	int rd;
+
+	WRITE_ONCE(*mark, 1);			/* the update */
+	smp_mb();				/* start_poll: entry barrier */
+	c = READ_ONCE(*current);		/* target = c + 1 */
+	l = READ_ONCE(*latest);			/* >= c + 1: no cmpxchg */
+	rp = READ_ONCE(*current);		/* poll_state */
+	rd = READ_ONCE(*data);
+}
+
+P1(int *current, int *latest)		/* urcu_poll_worker_cb */
+{
+	int r2;
+
+	smp_store_release(current, 1);		/* in-flight grace period ends */
+	r2 = READ_ONCE(*latest);
+	if (r2 >= 1) {				/* re-queue */
+		synchronize_rcu();
+		smp_store_release(current, 2);
+	}
+}
+
+P2(int *mark, int *data)		/* reader */
+{
+	int r;
+
+	rcu_read_lock();
+	r = READ_ONCE(*mark);
+	if (r == 0)
+		WRITE_ONCE(*data, 1);
+	rcu_read_unlock();
+}
+
+exists (0:c=0 /\ 0:rp=2 /\ 2:r=0 /\ 0:rd=0)

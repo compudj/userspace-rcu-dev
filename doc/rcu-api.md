@@ -80,6 +80,11 @@ associated grace period has completed.
 registered RCU read-side threads. For the QSBR flavor, the
 caller must be online.
 
+The memory accesses of the caller before `start_poll_synchronize_rcu`
+are ordered before the grace period of the handle. So an object
+removed before the call can be freed once the poll succeeds, as after
+`synchronize_rcu`.
+
 
 ```c
 bool poll_state_synchronize_rcu(struct urcu_gp_poll_state state);
@@ -89,6 +94,10 @@ Checks if the grace period associated with the
 `struct urcu_gp_poll_state` handle has completed. If the grace
 period has completed, the function returns true. Otherwise,
 it returns false.
+
+When it returns true, the memory accesses of the caller after
+`poll_state_synchronize_rcu` are ordered after the grace period. It
+takes no lock and stores nothing, so it can be called in a loop.
 
 
 ```c

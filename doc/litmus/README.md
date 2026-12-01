@@ -181,3 +181,52 @@ relaxed: the release store of the link orders it.
 
 Checked with herd7 7.58 on 2026-11-30, with the memory model of the Linux
 tree.  Every result matches its header.
+
+## URCU-poll: the lock-free fast paths of the polling API
+
+`poll_state_synchronize_rcu` takes no lock: it reads the grace-period
+counter with an acquire load. The worker callback bumps the counter with
+a release store. `start_poll_synchronize_rcu` starts with a full
+barrier. It then takes no lock while the worker is active: it raises
+`latest_target`, then checks that the worker is still active. A worker
+going idle stores `active = false`, then reads `latest_target` again,
+and re-queues itself if a starter raised it.
+
+The bad outcome of URCU-poll-start+idle: a starter returns from its fast
+path, and the worker goes idle without queuing the grace period which
+the starter waits for. The starter's poll would then never succeed.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| URCU-poll-start+idle | nothing: the code as it is | Never |
+| URCU-poll-start+idle+nombstart | no full barrier in the starter | Sometimes |
+| URCU-poll-start+idle+nombworker | no full barrier in the worker | Sometimes |
+| URCU-poll-start+idle+norecheck | the worker does not read the target again | Sometimes |
+
+This is store buffering: each side stores, then reads what the other
+stores. The full barrier on each side is needed.
+
+The bad outcome of URCU-poll-start+gp: the caller stores a mark, then
+starts a poll on the fast path. A reader which does not see the mark
+stores data in its read-side section. The caller's poll succeeds, and
+it then does not see that data. Another starter raised `latest_target`
+already, so the caller's start does no cmpxchg.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| URCU-poll-start+gp | nothing: the code as it is | Never |
+| URCU-poll-start+gp+noentrymb | no barrier at the start of the fast path | Sometimes |
+| URCU-poll-start+gp+relaxed-poll | the poll reads the counter with a relaxed load | Sometimes |
+| URCU-poll-start+gp+relaxed-bump | the bump to 2, after the grace period, is a relaxed store | Never |
+
+The barrier at the start of the fast path is needed. Without it, when
+the start does no cmpxchg, nothing orders the caller's update before
+its load of the counter. The mutex of the slow path gave that order.
+
+URCU-poll-start+gp+relaxed-bump still reports Never. The bump follows
+the grace period, and `synchronize_rcu` ends with a full barrier. So the
+release store of the bump is not needed for this guarantee. The code
+keeps it because it is cheap: one release store per grace period.
+
+Checked with herd7 7.58 on 2026-12-01, with the memory model of the
+Linux tree. Every result matches its header.

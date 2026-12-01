@@ -1,0 +1,80 @@
+C URCU-poll-start+idle+norecheck
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into URCU-poll-start+idle: the worker does not re-read
+ * latest_target after going idle.  The rest is the same.
+ *
+ * start_poll_synchronize_rcu() takes no lock when the poll worker is
+ * active.  It reads the grace-period counter, raises latest_target to
+ * counter + 1, and checks that the worker is still active.  Meanwhile the
+ * worker callback ends a grace period.  It bumps the counter, finds no
+ * target left, and goes idle.  The bad outcome: the starter returns from
+ * its fast path, and the worker goes idle without queuing the grace period
+ * the starter waits for.  That poll would then never succeed.
+ *
+ * This is store buffering.  The starter stores latest_target, then reads
+ * active.  The worker stores active = false, then reads latest_target
+ * again.  A full barrier on each side lets at most one of them miss the
+ * other.  A starter that finds the worker idle takes the mutex instead.
+ *
+ * Values: active 1 at the start (a callback is in flight), current 0,
+ * latest 0.  rq is 1 when the worker queues another grace period.
+ *
+ * Stand-ins: the worker runs under the poll mutex, which no fast-path
+ * starter takes, so the mutex is left out.  The starter's cmpxchg loop
+ * on latest_target is one WRITE_ONCE here: the starter's target is the
+ * largest.  This drops the full barrier of a successful cmpxchg, so
+ * only smp_mb() orders the store before the re-check of active.  The
+ * barrier at the start of the fast path is left out: it orders the
+ * caller's earlier accesses, which this test does not have.  The slow
+ * path is not modelled: a starter which reads active = 0 leaves.
+ *
+ * Mapping (userspace-rcu onto LKMM): relaxed uatomic loads and stores ->
+ * READ_ONCE / WRITE_ONCE, cmm_smp_mb() -> smp_mb().
+ *)
+
+{
+	active = 1;
+	current = 0;
+	latest = 0;
+}
+
+P0(int *active, int *current, int *latest)	/* start_poll fast path */
+{
+	int r0;
+	int r1;
+	int c;
+
+	r0 = READ_ONCE(*active);
+	if (r0 == 1) {
+		c = READ_ONCE(*current);
+		WRITE_ONCE(*latest, c + 1);	/* raise latest_target */
+		smp_mb();
+		r1 = READ_ONCE(*active);	/* still active: done */
+	}
+}
+
+P1(int *active, int *current, int *latest)	/* urcu_poll_worker_cb */
+{
+	int r2;
+	int r3;
+	int rq = 0;
+
+	WRITE_ONCE(*current, 1);		/* a grace period ended */
+	r2 = READ_ONCE(*latest);
+	if (r2 >= 1) {
+		rq = 1;				/* re-queue */
+	} else {
+		WRITE_ONCE(*active, 0);		/* go idle */
+		smp_mb();
+		r3 = r2;			/* no re-read */
+		if (r3 >= 1) {
+			WRITE_ONCE(*active, 1);
+			rq = 1;			/* re-queue after all */
+		}
+	}
+}
+
+exists (0:r0=1 /\ 0:r1=1 /\ 1:rq=0)
