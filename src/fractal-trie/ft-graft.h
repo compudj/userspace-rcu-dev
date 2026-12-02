@@ -5821,6 +5821,23 @@ retry_swap:
 				.ft = swap_ft, .glue = &glue_extract,
 			};
 
+			/*
+			 * On the exact arm, a compressed @old_child is peeled
+			 * at its start (cut 0).  The fresh root starts where
+			 * the run started, and takes its place: rule 1 of
+			 * design section 7.3.  The run is freed only below
+			 * (ft_glue_free_old), so its word is still readable.
+			 */
+			if (kase == FT_GRAFT_SWAP_EXACT && old_child &&
+					!old_child_external) {
+				struct cds_ft_inode_flag *rc =
+					ft_resolve_skip_compressed(dst_ft,
+						old_child);
+
+				if (ft_node_compressed(rc))
+					rs.replaced = ft_flag_to_metadata(dst_ft,
+						rc);
+			}
 			(void) ft_rank_restate_walk(&rs, swap_ft->root, 0, NULL);
 		}
 		ft_glue_free_old(dst_ft, &glue_insert);

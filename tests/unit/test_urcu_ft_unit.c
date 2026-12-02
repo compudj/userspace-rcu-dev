@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (451 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach} */
+#define NR_TESTS (452 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run} */
 #else
-#define NR_TESTS (396 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +3: test_rank_bulk_{graft,graft_swap,detach} */
+#define NR_TESTS (397 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -331,6 +331,7 @@ extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
 extern void _cds_ft_debug_rank_promote_off(int off);
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
 		unsigned long *nodes, unsigned long *records);
+extern unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft);
 extern void _cds_ft_debug_rank_epoch_advance(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_promote_root(struct cds_ft *ft);
@@ -44733,6 +44734,8 @@ static unsigned long rdyn_uncounted(struct cds_ft *ft)
  *   - the rank queries are checked against a walk.
  */
 static unsigned long rb_walks, rb_nodes, rb_records;
+/* A demotion saturates the heat to 255; it halves each epoch after. */
+#define FT_TEST_HOT_HEAT	64
 
 /* Insert @n keys of 1 to @maxlen bytes, over @alpha letters from @base. */
 static void rb_fill(struct cds_ft *ft, unsigned int seed, unsigned int n,
@@ -45056,6 +45059,100 @@ static int test_rank_bulk_graft_swap(void)
 		fprintf(stderr, "graft_swap: the re-state walk did not run\n");
 		ret = -1;
 	}
+	return ret;
+}
+
+/*
+ * Return a trie of @group (dynamic, L = 0) where the root slot 'x' holds
+ * the compressed run "yz", over the node which branches on "A", "B" and
+ * "C".  Forced inserts demote the root, then the run.  So the run is
+ * uncounted and hot, and its child is counted.
+ */
+static struct cds_ft *rb_peel_dest(struct cds_ft_group *group)
+{
+	struct cds_ft *ft;
+
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	rb_ins(ft, "a");
+	rb_ins(ft, "xyzA");
+	rb_ins(ft, "xyzB");
+	_cds_ft_debug_rank_force_demote(1);
+	rb_ins(ft, "xyzC");	/* demotes the root */
+	_cds_ft_debug_rank_force_demote(0);
+	_cds_ft_debug_rank_force_demote(1);
+	rb_ins(ft, "xyzD");	/* demotes the run */
+	_cds_ft_debug_rank_force_demote(0);
+	return ft;
+}
+
+/*
+ * Check the root of @ft, the trie which came out of a peeled run: rule 1
+ * of design section 7.3 makes it take the place of the run.  So it must
+ * be uncounted, with the run's heat.  Return 0, or -1 on a failure.
+ */
+static int rb_peel_check(struct cds_ft *ft, const char *what)
+{
+	unsigned long unc = rdyn_uncounted(ft);
+	unsigned long heat = _cds_ft_debug_rank_root_heat(ft);
+
+	diag("%s: %lu uncounted nodes, root heat %lu", what, unc, heat);
+	if (unc != 1 || heat < FT_TEST_HOT_HEAT) {
+		fprintf(stderr, "%s: the root lost the run's state: %lu "
+			"uncounted nodes, heat %lu\n", what, unc, heat);
+		return -1;
+	}
+	return runc_check_all(ft, what);
+}
+
+/*
+ * A detach or a graft_swap which peels a compressed run at its start
+ * (cut 0) builds a fresh root in its place.  On a dynamic group at
+ * L = 0, the run is uncounted and hot over a counted child.  The fresh
+ * root must keep the run's state and heat (design section 7.3, rule 1),
+ * not become counted by rule 2.
+ */
+static int test_rank_bulk_peeled_run(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *dst = runc_create_ex(0, CDS_FT_LEN_VARIABLE, true,
+		&group), *out = NULL;
+	int ret = 0;
+
+	_cds_ft_debug_rank_promote_off(1);
+	cds_ft_destroy(dst);
+	dst = rb_peel_dest(group);
+	if (runc_check_all(dst, "peel dst") || rdyn_uncounted(dst) != 2) {
+		fprintf(stderr, "peel: %lu uncounted nodes, want 2\n",
+			rdyn_uncounted(dst));
+		ret = -1;
+	}
+	if (!ret && (cds_ft_detach(dst, (const uint8_t *) "x", 1, &out) !=
+			CDS_FT_STATUS_OK || !out))
+		ret = -1;
+	if (!ret)
+		ret = rb_peel_check(out, "peel: detach at \"x\"");
+	if (out)
+		runc_drain_trie(out);
+	runc_drain_trie(dst);
+
+	dst = rb_peel_dest(group);
+	if (cds_ft_create(group, NULL, &out) < 0)
+		abort();
+	rb_ins(out, "q");
+	rb_ins(out, "r");
+	cds_ft_make_exclusive(out);
+	if (!ret && cds_ft_graft_swap(dst, (const uint8_t *) "x", 1, out) !=
+			CDS_FT_STATUS_OK)
+		ret = -1;
+	if (!ret)
+		ret = rb_peel_check(out, "peel: graft_swap at \"x\"");
+	if (!ret)
+		ret = runc_check_all(dst, "peel: graft_swap dst");
+	runc_drain_trie(out);
+	if (drain_and_destroy(dst, group))
+		ret = -1;
+	_cds_ft_debug_rank_promote_off(0);
 	return ret;
 }
 
@@ -46268,6 +46365,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_bulk_graft);
 	RUN_TEST(test_rank_bulk_graft_swap);
 	RUN_TEST(test_rank_bulk_detach);
+	RUN_TEST(test_rank_bulk_peeled_run);
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);

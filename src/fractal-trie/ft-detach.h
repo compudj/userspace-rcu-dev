@@ -500,8 +500,9 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				 * detach does not barge past it.
 				 *
 				 * ★ THE BRACKET IS THIS CALL AND NOTHING MORE.
-				 * ft_detach_keylen waits for three grace periods
-				 * (ft_writer_lock_gp_wait, above and below).  A
+				 * ft_detach_keylen waits for a grace period
+				 * after it (ft_writer_lock_gp_wait, below: one
+				 * on each of the two paths).  A
 				 * writer parked on the escalation lane is an
 				 * ONLINE, non-quiescent QSBR reader.  Such a
 				 * reader stops the grace period the writer
@@ -644,12 +645,36 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				 * no reader of @ft reaches these nodes, no fold
 				 * bakes into them later, and @detached is
 				 * exclusive: the walk uses plain stores.
+				 *
+				 * The walk's preconditions, for any change
+				 * here:
+				 *   - it runs after the last seam, or on an
+				 *     exclusive source, which has no seam and
+				 *     no reader;
+				 *   - no count fold ever runs into @detached;
+				 *   - every fresh node of this path is tracked
+				 *     in glue.built
+				 *     (ft_make_root_internal_glue).
 				 */
 				if (detached->rank_state) {
 					struct ft_rank_restate rs = {
 						.ft = detached, .glue = &glue,
 					};
+					struct cds_ft_inode_flag *rc =
+						ft_resolve_skip_compressed(ft,
+							child);
 
+					/*
+					 * A run peeled at its start (cut 0)
+					 * gives way to a fresh root which
+					 * starts where the run started.  That
+					 * root takes the run's place: rule 1
+					 * of design section 7.3.
+					 */
+					if (!cut && ft_node_compressed(rc))
+						rs.replaced =
+							ft_flag_to_metadata(ft,
+								rc);
 					(void) ft_rank_restate_walk(&rs,
 						detached->root, 0, NULL);
 				}
@@ -679,6 +704,13 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				 */
 				if (!ft->exclusive)
 					ft_writer_lock_gp_wait(ft);
+				/*
+				 * No re-state walk: the detached content is
+				 * one leaf, which has no state.  The root of
+				 * @detached is the one cds_ft_create built,
+				 * with the state of a new root.  The count
+				 * store below leaves an uncounted root alone.
+				 */
 				ft_metadata_set_external_nodes(detached->root, dmeta,
 					(struct cds_ft_node *)
 					ft_node_ptr(child));

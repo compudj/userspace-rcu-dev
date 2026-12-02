@@ -1219,6 +1219,15 @@ void _cds_ft_debug_rank_restate(unsigned long *walks, unsigned long *nodes,
 }
 
 /*
+ * _cds_ft_debug_rank_root_heat: return the heat of the root of @ft,
+ * decayed to the current epoch.  Call it when no writer runs.
+ */
+unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft)
+{
+	return ft_rank_heat_at(ft_root_metadata(ft), ft_rank_epoch_now());
+}
+
+/*
  * _cds_ft_debug_rank_restate_counted_parent: return the number of
  * re-state walks, over all tries, whose publish point is below a counted
  * node.
