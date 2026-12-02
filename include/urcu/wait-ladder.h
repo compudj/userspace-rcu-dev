@@ -88,14 +88,15 @@ unsigned int urcu_wait_ladder_rung_us(unsigned int rung)
 }
 
 /*
- * Sleep @usec microseconds: select below one millisecond, poll above.
- * Returns the underlying call's result with its errno intact (a sleep
- * interrupted by a signal returns -1/EINTR having slept a shorter time
- * -- for a wait loop that is merely an early re-check).
+ * Sleep @usec microseconds: with select() below one millisecond, with
+ * poll() above.  Return the result of that call, with its errno.  A
+ * signal can end the sleep early, with -1 and EINTR.  For a wait loop,
+ * that is only an early re-check.
  *
- * select, not nanosleep: <time.h> declares nanosleep only under a POSIX
- * feature-test macro, so a program built with -std=c99 or -std=c11
- * would not see it.  <sys/select.h> declares select in every mode.
+ * Use select(), not nanosleep().  <time.h> declares nanosleep() only
+ * under a POSIX feature-test macro, so a program built with -std=c99 or
+ * -std=c11 would not see it.  <sys/select.h> declares select() in every
+ * mode.
  */
 static inline
 int urcu_wait_ladder_sleep_us(unsigned int usec)

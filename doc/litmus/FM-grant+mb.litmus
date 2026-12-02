@@ -5,12 +5,14 @@ C FM-grant+mb
  *
  * The hand-off of the critical section through a grant.  The releaser
  * writes in its critical section, then grants with a cmpxchg
- * (cds_fair_mutex_unlock()).  The new holder sees GRANTED with a relaxed
- * load in __cds_fair_mutex_park().  Then cds_fair_mutex_lock() issues
- * cmm_smp_mb() before its critical section.  Bad outcome: the new holder
- * sees GRANTED, then reads the data of the critical section before the
- * releaser's write.  The grant loop (a load, then a cmpxchg) is modelled
- * as one cmpxchg.
+ * (cds_fair_mutex_unlock()).  The new holder sees GRANTED in
+ * __cds_fair_mutex_park().  That load is an acquire load in the code,
+ * for ThreadSanitizer only.  This test models it as a relaxed load, so
+ * that the barrier alone forbids the outcome.  Then cds_fair_mutex_lock()
+ * issues cmm_smp_mb() before its critical section.  Bad outcome: the new
+ * holder sees GRANTED, then reads the data of the critical section
+ * before the releaser's write.  The grant loop (a load, then a cmpxchg)
+ * is modelled as one cmpxchg.
  *
  * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg -> cmpxchg (full
  * barrier on success), cmm_smp_mb -> smp_mb, relaxed uatomic_load and

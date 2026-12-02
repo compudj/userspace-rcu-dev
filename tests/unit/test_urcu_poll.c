@@ -12,18 +12,20 @@
  * updater, which waits for each poll in turn, never runs it.
  *
  * The witness: this program defines pthread_mutex_lock() and
- * pthread_mutex_trylock().  The flavor libraries call the mutex through
- * the dynamic linker, so they call these.  They count the takes of the
+ * pthread_mutex_trylock().  The flavor libraries call both through the
+ * dynamic linker, so they reach these definitions.  (Some builds take
+ * the mutex with trylock in a loop.)  These count the takes of the
  * calling thread while it is inside a start.  The slow path takes the
  * mutex, so a start which took no mutex ran the fast path.
  *
  * Per flavor:
- *   1. One thread starts a poll, waits until it is true, and waits for
- *      the worker callback (barrier).  The worker is then idle, so the
- *      next start takes the slow path.  Every start must count a mutex
- *      take: it shows that the witness sees the library's takes.
+ *   1. One thread starts a poll, and waits until the poll returns true.
+ *      Then it waits for the worker callback with rcu_barrier().  The
+ *      worker is then idle, so the next start takes the slow path.
+ *      Every start must count a mutex take.  This shows that the
+ *      witness sees the takes of the library.
  *   2. Several threads start and poll at once.  Every poll must end
- *      within a bound, and at least one start must take no mutex.
+ *      within POLL_BOUND_MS, and at least one start must take no mutex.
  */
 
 #ifndef _GNU_SOURCE
@@ -202,7 +204,7 @@ static void test_flavor(const char *name, const struct rcu_flavor_struct *f,
 			serial_ok = false;
 			break;
 		}
-		/* Wait for the worker callback to go idle. */
+		/* Wait for the worker callback: the worker is then idle. */
 		if (qsbr)
 			f->thread_offline();
 		f->barrier();
@@ -242,7 +244,7 @@ int main(void)
 	long nr_cpus;
 
 #ifndef __ELF__
-	/* The witness needs the libraries to bind the mutex at run time. */
+	/* The witness needs run-time binding of pthread_mutex_lock(). */
 	plan_skip_all("needs ELF symbol interposition");
 #endif
 	plan_tests(NR_FLAVORS * TESTS_PER_FLAVOR);

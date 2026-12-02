@@ -296,10 +296,10 @@ test_build_dynlink_cxx_SOURCES = \
 test_build_dynlink_cxx_CXXFLAGS = -DDYNAMIC_LINK_TEST $(AM_CXXFLAGS)
 test_build_dynlink_cxx_LDADD = $(URCU_LIB) $(URCU_COMMON_LIB) $(URCU_CDS_LIB) $(TAP_LIB)
 
-# The inline headers in strict ISO C mode.  No AM_CPPFLAGS: it forces
-# config.h in, whose feature-test macros would hide a missing one.  No
-# AM_CFLAGS either: its -pthread defines _REENTRANT, which glibc takes
-# as _POSIX_C_SOURCE=199506L.
+# The inline headers in strict ISO C mode.  Do not use AM_CPPFLAGS: it
+# forces config.h in, and the feature-test macros of config.h would hide
+# a header which needs one.  Do not use AM_CFLAGS either: its -pthread
+# defines _REENTRANT, which glibc takes as _POSIX_C_SOURCE=199506L.
 TEST_BUILD_STRICT_CPPFLAGS = -I$(top_builddir)/include -I$(top_srcdir)/include \
 	-I$(top_srcdir)/tests/utils
 TEST_BUILD_STRICT_CFLAGS = -Wall -Wextra -Werror=implicit-function-declaration

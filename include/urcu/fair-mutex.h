@@ -568,9 +568,9 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 	/*
 	 * Order the critical section after the grant.  Pairs with the
 	 * grant's cmpxchg.  See doc/litmus/FM-grant+mb.litmus.  The loads
-	 * which see the grant are acquire loads now, for ThreadSanitizer
-	 * (see __cds_fair_mutex_park()).  This barrier stays: the litmus
-	 * test models it, not the acquire loads.
+	 * of __cds_fair_mutex_park() which see the grant are acquire loads
+	 * too, but only for ThreadSanitizer.  The litmus test models this
+	 * barrier, not those loads.
 	 */
 	cmm_smp_mb();
 	/* Holder only: adapt the window. */

@@ -3,16 +3,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 /*
- * Build the inline (_LGPL_SOURCE) headers in strict ISO C mode: the
- * Makefile builds this file with -std=c99 and with -std=c11, without
- * config.h and without any feature-test macro.  A function which the C
- * library declares only under such a macro then fails the build.
+ * Build the inline (_LGPL_SOURCE) headers in strict ISO C mode.  The
+ * Makefile builds this file twice, with -std=c99 and with -std=c11.  It
+ * passes no config.h and no feature-test macro.  So a function which
+ * the C library declares only under such a macro fails the build.
  *
- * The headers below include the wait ladder (<urcu/wait-ladder.h>).
- * Some exported headers are left out because they need a feature-test
- * macro today: <urcu/futex.h> calls syscall(), so the flavor headers
- * (<urcu/urcu.h>, ...) and <urcu/fair-mutex.h> fail.  So do the
- * <urcu/rcu-txn*.h> headers (sched_getcpu, posix_memalign).
+ * Each header below includes the wait ladder (<urcu/wait-ladder.h>).
+ * These exported headers are left out, because today they need a
+ * feature-test macro:
+ *   - the flavor headers of memb, mb and qsbr, such as <urcu/urcu.h>:
+ *     <urcu/futex.h> calls syscall();
+ *   - <urcu/fair-mutex.h>, which also calls sched_getaffinity();
+ *   - most <urcu/rcu-txn*.h> headers, which call sched_getcpu() or
+ *     posix_memalign().
+ * <urcu/urcu-bp.h> does not include <urcu/futex.h>, so it is built here.
  */
 
 #define _LGPL_SOURCE
@@ -23,7 +27,11 @@
 
 #include "tap.h"
 
-/* The compiler atomics need C11: <urcu/compiler.h> refuses C99 then. */
+/*
+ * A build with the compiler's atomic builtins needs C11: <urcu/compiler.h>
+ * refuses C99 then.  The C99 build of such a configuration skips the
+ * headers.
+ */
 #if defined(CONFIG_RCU_USE_ATOMIC_BUILTINS) && \
 	!(defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
 # define TEST_BUILD_STRICT_SKIP

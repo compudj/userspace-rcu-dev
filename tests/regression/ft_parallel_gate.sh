@@ -126,10 +126,10 @@ ALL_CONFIGS=(
 	# no-op, so the other legs cannot see one held where it must not be:
 	# around a bulk op, or across a nested bulk gate.  Both happened, and
 	# both only showed on memb.
-	# imw1 sets the descriptor cache limit to 1 byte: every retire then
-	# steals, so a block is reused one cache grace period after its
-	# commit.  At the default limit a steal is rare, and a proxy resolved
-	# from a stale copy crashed 2 runs in 40 (review 3, N-1).
+	# imw1 is imw with a descriptor cache limit of 1 byte.  Every retire
+	# then steals, so a descriptor block is reused right after a cache
+	# grace period.  At the default limit a steal is rare.  A read of a
+	# reused block then seldom crashes.
 	"default||u ion ioff imw imwx imb imw1"
 	# Fault injection drives the acquire bail + re-descend paths: those
 	# acquires never miss single-threaded, and the concurrent oracles merge
@@ -241,16 +241,19 @@ ALL_CONFIGS=(
 	# ioff's 76 s.
 	#
 	# ion1 and imw1 here: DEBUG_RCU arms the check that a proxy is never
-	# resolved through a slot on the caller's stack (a copy of the word).
-	# It fires on the first such resolve, a crash needs a reused block.
+	# resolved through a slot on the stack of the caller (a copy of the
+	# word).  The check fires at the first such resolve.  But it cannot
+	# see a stale copy kept in a heap struct.  The limit of 1 makes a
+	# read through such a copy hit a reused block, and crash.
 	#
 	# inv_rank_skip_vs_writer enforces its rank-pass arm claims only on
 	# a DEBUG_RCU build, so this is the config which checks them.
 	#
 	# tsw and tswl run the engine's own unit tests on this debug build.
-	# They use the engine as the FT does not, e.g. a transacted slot on
-	# the stack.  So an engine assertion written with the FT in mind is
-	# red here, not only in a `make check` nobody runs on this build.
+	# They use the engine in ways the FT does not, e.g. a transacted slot
+	# on the stack.  So an engine assertion which holds only for the FT's
+	# use fails here.  Without these legs it would fail only in a
+	# `make check` of a debug build.
 	"txndbg|-DDEBUG_RCU -DURCU_TXN_SW_EXCL_VALIDATE -DFEATURE_FT_ANCHOR_VALIDATE|u ion ioff imw sp imb ion1 imw1 tsw tswl"
 	# The FT's own resolved-pointer assertion (ft_assert_resolved): a parked
 	# flip proxy handed to an accessor that requires a resolved flag.  It is

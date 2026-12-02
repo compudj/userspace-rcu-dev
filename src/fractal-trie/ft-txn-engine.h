@@ -124,17 +124,19 @@ static __thread bool ft_stack_known;
 
 /*
  * Return true if @p is in the stack of the calling thread, as glibc
- * reports it.  Debug builds only.
+ * reports it.  Debug builds on glibc only.
  *
- * The first call of each thread calls pthread_getattr_np(), which
- * allocates and may read /proc.  So no signal handler may reach this.
+ * The first call in each thread calls pthread_getattr_np().  It
+ * allocates and may read /proc, so never call this from a signal
+ * handler.
  *
- * The range also covers the static TLS of the thread.  No FT slot is
- * there: every one is in a heap node, a cell, or a struct cds_ft.
+ * The range may also cover the static TLS of the thread.  No FT slot is
+ * there: each one is in a heap node, a cell or a struct cds_ft.
  *
- * False negatives only: a copy kept in a heap struct, a copy on a
- * sigaltstack or coroutine stack, and every copy of a thread whose
- * pthread_getattr_np() fails pass the check.
+ * The check has false negatives only.  These copies pass it:
+ *   - a copy kept in a heap struct;
+ *   - a copy on a sigaltstack or a coroutine stack;
+ *   - every copy in a thread whose pthread_getattr_np() fails.
  */
 static inline
 bool ft_on_own_stack(const void *p)
@@ -158,13 +160,15 @@ bool ft_on_own_stack(const void *p)
 #endif
 
 /*
- * urcu_txn_sw_resolve() for the FT: every FT resolve goes through here.
+ * Resolve @v, loaded from @slot, with urcu_txn_sw_resolve().  Every FT
+ * resolve through a slot calls this.
  *
  * For a proxy, the engine loads @slot again within the resolve section.
- * A local copy of the word would give back the stale proxy, whose block
- * may already be reused.  The engine allows a slot on the stack, but no
- * FT slot is there.  So debug builds assert that a proxy's @slot is not
- * on the stack of the calling thread.
+ * So pass the slot itself, never the address of a local copy.  A copy
+ * would give back the stale proxy, whose descriptor block may already
+ * be reused.  The engine allows a slot on the stack, but the FT keeps
+ * none there.  So debug builds on glibc assert that the @slot of a
+ * proxy is not on the stack of the calling thread.
  */
 FT_TXN_INLINE
 void *ft_sw_resolve(void **slot, void *v, uintptr_t tag)

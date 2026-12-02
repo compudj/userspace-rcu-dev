@@ -4053,10 +4053,10 @@ int ft_detach_node(struct cds_ft *ft,
 		 * surviving level.
 		 */
 		/*
-		 * Resolve a parked splice proxy before republish (see above).
-		 * Resolve through the slot, never through a local copy: the
-		 * resolve loads its slot again, so a copy would hand back
-		 * the stale proxy, whose block may be reused.
+		 * Resolve a parked splice proxy before republish.  Pass the
+		 * slot, not a local copy.  The resolve loads its slot again,
+		 * and a copy still holds the stale proxy.  The descriptor
+		 * block of that proxy may already be reused.
 		 */
 		struct cds_ft_node *en =
 			ft_dereference_external(metadata->external_nodes);
@@ -4474,10 +4474,14 @@ int ft_detach_node(struct cds_ft *ft,
 				} else
 					nr_child = ft_meta_nr_child(ometa);
 				/*
-				 * Raw read: the lock of @ometa excludes the
-				 * writers of this word.  A parked proxy here
-				 * would only fail the compares below: a
-				 * spurious -EAGAIN, never a wrong promote.
+				 * Raw read: no writer of this word can run.
+				 * FINE holds the lock of @ometa, taken above.
+				 * The other modes exclude every writer.  A
+				 * raw proxy is never NULL, and never equals
+				 * the resolved @topmost_external_nodes.  So a
+				 * parked proxy here only fails the compares
+				 * below: a spurious -EAGAIN, never a wrong
+				 * accept.
 				 */
 				ext_nodes = ometa->external_nodes;
 				if (ocn) {
@@ -5166,10 +5170,9 @@ int ft_detach_node(struct cds_ft *ft,
 				 * refusal on its first orphan.  The head is
 				 * read here under the mark taken just above:
 				 * the plan-lock validates the child count
-				 * alone.  It is read raw and relies on that
-				 * lock.  A parked proxy would only fail the
-				 * compare: a spurious -EAGAIN, never a wrong
-				 * promote.
+				 * alone.  The raw read relies on that mark.
+				 * A parked proxy would only fail the compare:
+				 * a spurious -EAGAIN, never a wrong accept.
 				 */
 				if ((ometa->external_nodes &&
 						(nr_to_free != 0 ||
@@ -5331,7 +5334,7 @@ int ft_detach_node(struct cds_ft *ft,
 						nr_child = ft_state_nr_child(osnap);
 					} else
 						nr_child = ft_meta_nr_child(ometa);
-					/* Raw read under the lock: see the walk above. */
+					/* Raw read: see the orphaned-chain walk above. */
 					ext_nodes = ometa->external_nodes;
 					if (ocn) {
 						next = ocn->child;
