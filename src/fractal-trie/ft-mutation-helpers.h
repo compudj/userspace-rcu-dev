@@ -16315,11 +16315,14 @@ void ft_flip_txn_lock_born(struct ft_flip_txn *t, struct cds_ft_metadata *meta)
 	FT_DT_TAKE(meta);
 #ifdef FT_DEBUG_BORN_RELEASE
 	/*
-	 * ☞ THE DEFECT WITHOUT THE RACE.  A born lock's release is RECORDED and
-	 * settled by the commit.  So a STRICT ft_meta_lock_release of the same
-	 * word is wrong whether or not the settle got there first.  The assert
-	 * only fires when it did, which is why it is rare.  Remember the word
-	 * and say so at every such release, not just the losing ones.
+	 * A born lock's release is staged after the txn (@rel_after).  It
+	 * runs through ft_meta_lock_release() once the commit has settled,
+	 * with ft_born_rel_after set: that release is the lock's terminal.
+	 * Any other strict ft_meta_lock_release() of the word is a second
+	 * release, and is the defect.  Whether the lock asserts catch it
+	 * depends on the order of the two releases and on a peer's take in
+	 * between.  So remember the word, and report every other strict
+	 * release of it, whatever the order.
 	 */
 	ft_born_note(meta);
 #endif
