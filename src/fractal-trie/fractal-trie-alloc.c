@@ -857,6 +857,18 @@ size_t ft_range_mapped_size(const struct cds_ft_alloc_arena *arena)
 		~(cds_ft_get_page_size() - 1);
 }
 
+/*
+ * Far ranges munmap'd by ft_arena_reclaim_range, for the tests
+ * (_cds_ft_debug_arena_unmaps).
+ */
+static unsigned long ft_arena_unmaps;
+
+unsigned long _cds_ft_debug_arena_unmaps(void);
+unsigned long _cds_ft_debug_arena_unmaps(void)
+{
+	return uatomic_read(&ft_arena_unmaps);
+}
+
 static
 void ft_arena_reclaim_range(struct cds_ft_alloc_arena *arena,
 		struct cds_ft_alloc_range *range)
@@ -906,9 +918,11 @@ void ft_arena_reclaim_range(struct cds_ft_alloc_arena *arena,
 	pthread_mutex_unlock(&arena->lock);
 #ifdef FT_FAR_METADATA
 	/* Unreachable now: it is on no list. */
-	if (!park)
+	if (!park) {
 		(void) munmap((char *) range - FT_FAR_MACRO_SIZE,
 			ft_range_mapped_size(arena));
+		uatomic_inc(&ft_arena_unmaps);
+	}
 #endif
 }
 
@@ -1231,16 +1245,14 @@ bool cds_ft_metadata_in_recompact_private(struct cds_ft_metadata *metadata)
  * Initialize a freshly bump-allocated slot's per-slot kept-mapped state.
  *
  * A fresh mmap range presents zeroed metadata + bitmap.  A recycled range
- * does not.  At reclaim, only its node-body region was returned via
- * MADV_DONTNEED.  Its metadata[] array and its reverse bitmap[] array live
- * in the kept-mapped region, which starts at the range header.  They retain
- * the previous life's contents: the 0xfe poison written on free, or stale
- * counts / occupancy bits.
- *
- * That region is deliberately kept mapped (not MADV_DONTNEED'd).  It holds
- * the range header, which carries the recycle linkage.  It also preserves
- * the range's NUMA / THP policy for a syscall-free reuse.  See
- * ft_arena_reclaim_range.
+ * may not.  At reclaim, its node body and its metadata after the header
+ * page were returned with MADV_DONTNEED (ft_arena_reclaim_range).  Where
+ * that zeroes on refault (FT_MADV_DONTNEED_ZEROES) they come back zero.
+ * The header page stays mapped: it carries the recycle linkage.  Its tail
+ * can hold the first metadata[] entries, and where MADV_DONTNEED does not
+ * zero, all of metadata[] and the reverse bitmap[] can keep the previous
+ * life's contents: the 0xfe poison written on free, or stale counts /
+ * occupancy bits.
  *
  * Clearing them here makes a bump slot from a recycled range equivalent to
  * one from a fresh range.  The freelist path provides the same guarantee

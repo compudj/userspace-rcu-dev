@@ -987,6 +987,67 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 	} while (0)
 
 /*
+ * Counts of the compaction steps of the process, for the tests
+ * (_cds_ft_debug_compact_counts): steps, BUSY steps, the most BUSY steps
+ * in a row on one key, the key attempts which entered the escalation lane
+ * because the op earned it, and those which joined an episode another op
+ * had started (lane->active), and the longest and the total time such an
+ * attempt held the lane, in ns: the time the trie's point writers queue
+ * behind it.  The thread of a pass writes them, never a reader.  Several
+ * passes on several tries can run at once: the maxima are updated with a
+ * cmpxchg.
+ */
+enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
+	FT_CD_LANE_JOINED, FT_CD_LANE_NS_MAX, FT_CD_LANE_NS_SUM, FT_CD_NR };
+static unsigned long ft_compact_dbg[FT_CD_NR];
+
+int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr);
+
+/* Copy up to @nr of the counts above into @counts.  Return 1. */
+int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		counts[i] = i < FT_CD_NR ? uatomic_read(&ft_compact_dbg[i]) : 0;
+	return 1;
+}
+
+/* When this thread's compaction op entered the lane. */
+static __thread struct timespec ft_compact_lane_t0;
+
+/* ft_op_begin() for compaction: count a lane entry, start its clock. */
+static inline
+void ft_compact_op_begin(struct ft_op *op)
+{
+	ft_op_begin(op);
+	if (op->in_lane) {
+		uatomic_inc(&ft_compact_dbg[ft_op_earned_lane(op) ?
+			FT_CD_LANE_EARNED : FT_CD_LANE_JOINED]);
+		clock_gettime(CLOCK_MONOTONIC, &ft_compact_lane_t0);
+	}
+}
+
+/* ft_op_end() for compaction: charge the time the op held the lane. */
+static inline
+void ft_compact_op_end(struct ft_op *op)
+{
+	bool laned = op->in_lane;
+
+	ft_op_end(op);
+	if (laned) {
+		struct timespec t1;
+		unsigned long ns;
+
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		ns = (unsigned long) ((t1.tv_sec - ft_compact_lane_t0.tv_sec) *
+			1000000000L + (t1.tv_nsec - ft_compact_lane_t0.tv_nsec));
+		uatomic_add(&ft_compact_dbg[FT_CD_LANE_NS_SUM], ns);
+		ft_rank_ns_max(&ft_compact_dbg[FT_CD_LANE_NS_MAX], ns);
+	}
+}
+
+/*
  * Between two walks of one key: close the attempt, wait for the lock word
  * which refused it to clear, and open the next attempt.  A point op waits
  * the same way when it held the lane (ft_txn_attempt_bail).  The pass waits
@@ -1005,9 +1066,9 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 static inline
 void ft_compact_replan_wait(struct ft_op *op)
 {
-	ft_op_end(op);
+	ft_compact_op_end(op);
 	ft_lane_refused_wait(op->flavor);
-	ft_op_begin(op);
+	ft_compact_op_begin(op);
 }
 
 static
@@ -1240,29 +1301,6 @@ struct cds_ft_compact_state {
 	unsigned long busy_run;	/* BUSY steps in a row on the current key */
 };
 
-/*
- * Counts of the compaction steps of the process, for the tests
- * (_cds_ft_debug_compact_counts): steps, BUSY steps, the most BUSY steps
- * in a row on one key, the key attempts made in the escalation lane, and
- * the longest and the total time such an attempt held the lane, in ns:
- * the time the trie's point writers queue behind it.  Only the thread of
- * a pass writes them, once per step or key: a writer, never a reader.
- */
-enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE,
-	FT_CD_LANE_NS_MAX, FT_CD_LANE_NS_SUM, FT_CD_NR };
-static unsigned long ft_compact_dbg[FT_CD_NR];
-
-int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr);
-
-/* Copy up to @nr of the counts above into @counts.  Return 1. */
-int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr)
-{
-	unsigned int i;
-
-	for (i = 0; i < nr; i++)
-		counts[i] = i < FT_CD_NR ? uatomic_read(&ft_compact_dbg[i]) : 0;
-	return 1;
-}
 
 /*
  * Start a pass.  Return NULL, with *@busy false on allocation failure, or
@@ -1323,8 +1361,6 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 	unsigned long relocated = 0;
 	bool resume_inclusive;
 	struct ft_op optxn;
-	struct timespec lt0 = { 0, 0 };
-	bool laned;
 
 	ft_txn_op_init(ft, &optxn);
 	if (st->done)
@@ -1420,27 +1456,11 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 			st->done = true;
 			break;
 		}
-		ft_op_begin(&optxn);
-		laned = optxn.in_lane;
-		if (laned) {
-			uatomic_inc(&ft_compact_dbg[FT_CD_LANE]);
-			clock_gettime(CLOCK_MONOTONIC, &lt0);
-		}
+		ft_compact_op_begin(&optxn);
 		ft_compact_descend(ft, key, key_len,
 				ft->group->ordered_list_set ? st->iter->node : NULL,
 				&relocated, &st->bail, &optxn);
-		ft_op_end(&optxn);
-		if (laned) {
-			struct timespec lt1;
-			unsigned long ns;
-
-			clock_gettime(CLOCK_MONOTONIC, &lt1);
-			ns = (unsigned long) ((lt1.tv_sec - lt0.tv_sec) *
-				1000000000L + (lt1.tv_nsec - lt0.tv_nsec));
-			uatomic_add(&ft_compact_dbg[FT_CD_LANE_NS_SUM], ns);
-			if (ns > uatomic_read(&ft_compact_dbg[FT_CD_LANE_NS_MAX]))
-				uatomic_set(&ft_compact_dbg[FT_CD_LANE_NS_MAX], ns);
-		}
+		ft_compact_op_end(&optxn);
 		if (!st->bail) {
 			/* The key is done: the next one starts unaged. */
 			optxn.retry = 0;
@@ -1495,8 +1515,7 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		unsigned long run = ++st->busy_run;
 
 		uatomic_inc(&ft_compact_dbg[FT_CD_BUSY]);
-		if (run > uatomic_read(&ft_compact_dbg[FT_CD_BUSY_RUN_MAX]))
-			uatomic_set(&ft_compact_dbg[FT_CD_BUSY_RUN_MAX], run);
+		ft_rank_ns_max(&ft_compact_dbg[FT_CD_BUSY_RUN_MAX], run);
 	}
 	if (st->bail)
 		return st->bail == -EAGAIN ? CDS_FT_COMPACT_BUSY :
@@ -1581,5 +1600,5 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft)
 			flavor->read_quiescent_state();
 	} while (s == CDS_FT_COMPACT_MORE || s == CDS_FT_COMPACT_BUSY);
 	cds_ft_compact_end(st);
-	return s;	/* DONE, or OOM / BUSY if a step stopped the pass */
+	return s;	/* DONE, or OOM if a step stopped the pass */
 }
