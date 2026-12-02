@@ -4751,13 +4751,17 @@ enum cds_ft_compact_status {
  * CDS_FT_COMPACT_OOM if it stopped early under memory pressure.  An
  * allocation failed, so the one-shot leaves the affected node in place and
  * STOPS rather than walking the rest of the trie into doomed allocations.
- * Returns CDS_FT_COMPACT_BUSY if a step stopped early on writer contention.
- * Point writers changed the part of the trie that a relocation had planned
- * on, at each of several attempts.
- * In both early-stop cases the trie stays valid and correct, only partially
- * compacted. A caller that wants to free memory and continue from where it
- * stopped should drive the resumable cds_ft_compact_begin/step/end API
- * instead (cds_ft_compact does not resume).  Returns
+ * The trie then stays valid and correct, only partially compacted.  A
+ * caller that wants to free memory and continue from where it stopped
+ * should drive the resumable cds_ft_compact_begin/step/end API instead
+ * (cds_ft_compact does not resume across calls).
+ *
+ * Writer contention does not stop the call.  When point writers change the
+ * part of the trie that a relocation planned on, the step stops on that key,
+ * and the call steps again from it.  A key which keeps losing earns the
+ * trie's escalation lane, as a point operation does: the point writers of
+ * the trie then queue behind it for one relocation.  So the call completes
+ * beside steady writers.  Returns
  * CDS_FT_COMPACT_INVALID_ARGUMENT, with nothing done, for a NULL @ft or a
  * call from inside a read-side critical section (see below).  Returns
  * CDS_FT_COMPACT_BUSY, with nothing done, while another compaction of @ft is

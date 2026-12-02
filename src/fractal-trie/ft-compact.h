@@ -1543,6 +1543,16 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft)
 	 * walking the rest of the trie into doomed allocations.  The trie stays
 	 * valid and partially compacted; a caller that wants to free memory and
 	 * continue should drive cds_ft_compact_begin/step/end (which resumes).
+	 *
+	 * On BUSY, step again: the next step resumes at the same key.  The
+	 * call used to stop there, and the next call started again at the
+	 * first key.  Beside steady writers no call completed, and each one
+	 * left the ranges it filled behind (third review, C-1 and C-2).  A
+	 * key which keeps losing earns the lane after a few steps (see
+	 * struct cds_ft_compact_state), so the loop ends.  Stepping again here
+	 * rather than keeping the cursor across calls leaves no pass state on
+	 * the trie between calls, and no private ranges a caller could
+	 * strand by not calling again.
 	 */
 	do {
 		s = cds_ft_compact_step(st, 0);
@@ -1563,7 +1573,7 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft)
 		 */
 		if (flavor->read_ongoing())
 			flavor->read_quiescent_state();
-	} while (s == CDS_FT_COMPACT_MORE);
+	} while (s == CDS_FT_COMPACT_MORE || s == CDS_FT_COMPACT_BUSY);
 	cds_ft_compact_end(st);
 	return s;	/* DONE, or OOM / BUSY if a step stopped the pass */
 }
