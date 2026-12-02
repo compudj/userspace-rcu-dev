@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(164 + NR_TESTS_REKEY_DLM)	/* +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(165 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -34710,6 +34710,489 @@ static int inv_rank_skip_vs_writer(void)
 	return ret;
 }
 
+/*
+ * inv_rank_bulk_vs_writers: cds_ft_graft and cds_ft_graft_swap beside
+ * point writers, on a dynamic group with uncounted nodes and FINE writers
+ * (design section 7 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).
+ *
+ * Every key has 4 bytes.  RBV_WRITERS point writers insert and remove
+ * keys whose first byte is 0x80 + b, for one of 8 blocks b.  7 writes in
+ * 8 go to the hot block of the round.  So the writers make nodes hot,
+ * and demote them.
+ *
+ * The bulk thread owns RBV_SLOTS slots.  Slots below RBV_SLOTS2 have the
+ * 2-byte prefix { 0x20, s }.  The others have the 1-byte prefix
+ * { 0x30 + s - RBV_SLOTS2 }.  The bulk thread takes the slots in turn.
+ * For each slot, it builds a fresh exclusive trie, of keys which
+ * complete the prefix of the slot to 4 bytes.  Then:
+ *   - if the slot is empty, it grafts the trie there (cds_ft_graft);
+ *   - else it swaps the trie with the content of the slot
+ *     (cds_ft_graft_swap).  One swap in three uses an empty trie
+ *     instead, which removes the content.
+ * After each op, it checks the trie which came out: cds_ft_verify, and
+ * its key count (zero after a graft).
+ *
+ * The main thread runs rounds of 40 ms, and moves the hot block at each
+ * round.  At the end of a round, it parks the writers and the bulk
+ * thread, then checks the trie:
+ *   - cds_ft_verify: the counts, and the state rules of the uncounted
+ *     nodes;
+ *   - cds_ft_lookup_nth against a walk;
+ *   - the key count of each slot.
+ * RBV_READERS readers run cds_ft_lookup_nth throughout, and do not park.
+ *
+ * The test runs once for each uncounted depth L in
+ * FT_INV_RANK_BULK_DEPTHS (default "0,2"), for FT_INV_RANK_BULK_MS ms
+ * each (default 1000).
+ */
+extern void _cds_ft_debug_rank_restate(unsigned long *walks,
+		unsigned long *nodes, unsigned long *records);
+
+#define RBV_WRITERS	4
+#define RBV_READERS	2
+#define RBV_SLOTS	12
+#define RBV_SLOTS2	8	/* slots 0..7: 2-byte prefixes; then 1-byte */
+#define RBV_MAXKEYS	8192
+
+struct rbv_ctx {
+	struct cds_ft *ft;
+	struct cds_ft_group *group;
+	const char *name;
+	unsigned int depth;
+	int run, parked, stop;
+	unsigned int hot;
+	unsigned long slot_keys[RBV_SLOTS];	/* the bulk thread's keys */
+	unsigned long grafts, swaps, empties, busy;
+	unsigned long ins[RBV_WRITERS], rem[RBV_WRITERS];
+	unsigned long reads[RBV_READERS], nth_nf[RBV_READERS];
+	unsigned int wid, rid;
+	int failed;
+};
+
+static unsigned int rbv_prefix(unsigned int s, uint8_t *p)
+{
+	if (s < RBV_SLOTS2) {
+		p[0] = 0x20;
+		p[1] = (uint8_t) s;
+		return 2;
+	}
+	p[0] = (uint8_t) (0x30 + s - RBV_SLOTS2);
+	return 1;
+}
+
+/*
+ * Return true while the main thread asks the threads to park.  A parked
+ * thread reports a quiescent state on each call.
+ */
+static bool rbv_park(struct rbv_ctx *c, bool *parked)
+{
+	if (uatomic_load(&c->run)) {
+		if (*parked) {
+			*parked = false;
+			uatomic_dec(&c->parked);
+		}
+		return false;
+	}
+	if (!*parked) {
+		*parked = true;
+		uatomic_inc(&c->parked);
+	}
+	rcu_quiescent_state();
+	return true;
+}
+
+static void *rbv_writer(void *arg)
+{
+	struct rbv_ctx *c = (struct rbv_ctx *) arg;
+	unsigned int id = uatomic_add_return(&c->wid, 1) - 1;
+	unsigned int seed = 0x9e3779b9u * (id + 1);
+	unsigned long nops = 0;
+	struct cds_ft_iter *iter;
+	bool parked = false;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(c->ft, &iter) < 0)
+		abort();
+	while (!uatomic_load(&c->stop)) {
+		uint8_t k[4];
+		unsigned int b;
+
+		if (rbv_park(c, &parked))
+			continue;
+		b = (rand_r(&seed) & 7) ? uatomic_load(&c->hot) % 8 :
+			(unsigned int) rand_r(&seed) % 8;
+		k[0] = (uint8_t) (0x80 + b);
+		k[1] = (uint8_t) (rand_r(&seed) % 4);
+		k[2] = (uint8_t) (rand_r(&seed) % 4);
+		k[3] = (uint8_t) (rand_r(&seed) % 8);
+		rcu_read_lock();
+		if (rand_r(&seed) & 1) {
+			struct ft_test_node *n = node_alloc(b);
+			struct cds_ft_node *dup = NULL;
+
+			if (cds_ft_insert_unique(c->ft, k, 4, &n->node, &dup) ==
+					CDS_FT_STATUS_OK)
+				c->ins[id]++;
+			else
+				node_free(n);
+		} else {
+			struct cds_ft_node *found;
+
+			cds_ft_iter_set_key(iter, k, 4);
+			if (cds_ft_lookup(c->ft, iter) == CDS_FT_STATUS_OK &&
+					(found = cds_ft_iter_node(iter)) &&
+					cds_ft_remove(c->ft, iter, found) ==
+						CDS_FT_STATUS_OK) {
+				node_free_rcu(to_test_node(found));
+				c->rem[id]++;
+			}
+		}
+		rcu_read_unlock();
+		if ((++nops & 0x1f) == 0)
+			rcu_quiescent_state();
+	}
+	if (parked)
+		uatomic_dec(&c->parked);
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *rbv_reader(void *arg)
+{
+	struct rbv_ctx *c = (struct rbv_ctx *) arg;
+	unsigned int id = uatomic_add_return(&c->rid, 1) - 1;
+	unsigned int seed = 0x85ebca6bu * (id + 1);
+	struct cds_ft_iter *iter;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(c->ft, &iter) < 0)
+		abort();
+	while (!uatomic_load(&c->stop)) {
+		unsigned long cnt, n;
+
+		rcu_read_lock();
+		cnt = cds_ft_count_keys(c->ft);
+		n = rand_r(&seed) % (cnt ? cnt : 1);
+		if (cds_ft_lookup_nth(c->ft, iter, n) == CDS_FT_STATUS_OK) {
+			uint8_t k[8];
+			size_t kl;
+
+			cds_ft_iter_get_key(iter, k, sizeof(k), &kl);
+			if (kl != 4)
+				report_violation(c->name, "lookup_nth(%lu) "
+					"returned a key of %zu bytes", n, kl);
+		} else {
+			c->nth_nf[id]++;
+		}
+		rcu_read_unlock();
+		if ((++c->reads[id] & 0x3f) == 0)
+			rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * Return a fresh exclusive trie of @c's group, with keys which complete
+ * the prefix of slot @s.  Set *@nkeys to its key count.
+ */
+static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
+		unsigned int *seed, unsigned long *nkeys)
+{
+	uint8_t p[2];
+	unsigned int plen = rbv_prefix(s, p), i, n = 1 + rand_r(seed) % 64;
+	struct cds_ft *src;
+
+	if (cds_ft_create(c->group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < n; i++) {
+		uint8_t k[3];
+		unsigned int j;
+		struct ft_test_node *nd = node_alloc(i);
+
+		for (j = 0; j < 4 - plen; j++)
+			k[j] = (uint8_t) ('a' + rand_r(seed) % 6);
+		if (cds_ft_insert(src, k, 4 - plen, &nd->node) !=
+				CDS_FT_STATUS_OK)
+			node_free(nd);
+	}
+	*nkeys = cds_ft_count_keys(src);
+	rcu_read_unlock();
+	cds_ft_make_exclusive(src);
+	return src;
+}
+
+static void *rbv_bulk(void *arg)
+{
+	struct rbv_ctx *c = (struct rbv_ctx *) arg;
+	unsigned int seed = 0xc2b2ae35u, step = 0;
+	bool parked = false;
+
+	rcu_register_thread();
+	while (!uatomic_load(&c->stop) && !c->failed) {
+		unsigned int s = step++ % RBV_SLOTS;
+		unsigned long nkeys, out;
+		struct cds_ft *src;
+		enum cds_ft_status st;
+		bool empty, swap;
+		uint8_t p[2];
+		unsigned int plen;
+
+		if (rbv_park(c, &parked)) {
+			step--;
+			continue;
+		}
+		plen = rbv_prefix(s, p);
+		swap = c->slot_keys[s] != 0;
+		empty = swap && rand_r(&seed) % 3 == 0;
+		if (empty) {
+			if (cds_ft_create(c->group, NULL, &src) < 0)
+				abort();
+			cds_ft_make_exclusive(src);
+			nkeys = 0;
+		} else {
+			src = rbv_source(c, s, &seed, &nkeys);
+		}
+		/* No read section: the op waits for a grace period. */
+		do {
+			st = swap ? cds_ft_graft_swap(c->ft, p, plen, src) :
+				cds_ft_graft(c->ft, p, plen, src);
+			if (st == CDS_FT_STATUS_BUSY_ERROR ||
+					st == CDS_FT_STATUS_MEMORY_ERROR) {
+				c->busy++;
+				rcu_quiescent_state();
+			}
+		} while (st == CDS_FT_STATUS_BUSY_ERROR ||
+			st == CDS_FT_STATUS_MEMORY_ERROR);
+		if (st != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: L=%u: %s at slot %u: %s\n",
+				c->name, c->depth, swap ? "graft_swap" :
+				"graft", s, cds_ft_status_to_string(st));
+			uatomic_store(&c->failed, 1);
+		}
+		rcu_read_lock();
+		out = cds_ft_count_keys(src);
+		rcu_read_unlock();
+		if (out != (swap ? c->slot_keys[s] : 0)) {
+			fprintf(stderr, "%s: L=%u: slot %u: %lu keys came out, "
+				"want %lu\n", c->name, c->depth, s, out,
+				swap ? c->slot_keys[s] : 0);
+			uatomic_store(&c->failed, 1);
+		}
+		if (cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: L=%u: slot %u: the trie which "
+				"came out fails cds_ft_verify\n", c->name,
+				c->depth, s);
+			uatomic_store(&c->failed, 1);
+		}
+		c->slot_keys[s] = nkeys;
+		if (empty)
+			c->empties++;
+		else if (swap)
+			c->swaps++;
+		else
+			c->grafts++;
+		drain_trie_keep_group(src);
+		rcu_quiescent_state();
+	}
+	if (parked)
+		uatomic_dec(&c->parked);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/* Check the trie while the writers and the bulk thread are parked. */
+static int rbv_check(struct rbv_ctx *c, unsigned int round)
+{
+	static uint8_t keys[RBV_MAXKEYS][4];
+	struct cds_ft_iter *it, *q;
+	unsigned long n = 0, i;
+	unsigned int s;
+	int ret = 0;
+
+	if (quiescent_count_check(c->ft, c->name, "round") < 0)
+		return -1;
+	if (cds_ft_iter_create(c->ft, &it) < 0 ||
+			cds_ft_iter_create(c->ft, &q) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(c->ft, it) {
+		size_t kl;
+
+		if (n < RBV_MAXKEYS)
+			cds_ft_iter_get_key(it, keys[n], 4, &kl);
+		n++;
+	}
+	for (i = 0; i < n && i < RBV_MAXKEYS && !ret; i++) {
+		uint8_t k[8];
+		size_t kl;
+
+		if (cds_ft_lookup_nth(c->ft, q, i) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: L=%u round %u: lookup_nth(%lu) "
+				"not found\n", c->name, c->depth, round, i);
+			ret = -1;
+			break;
+		}
+		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
+		if (kl != 4 || memcmp(k, keys[i], 4)) {
+			fprintf(stderr, "%s: L=%u round %u: lookup_nth(%lu) "
+				"differs from the walk\n", c->name, c->depth,
+				round, i);
+			ret = -1;
+		}
+	}
+	for (s = 0; s < RBV_SLOTS && !ret; s++) {
+		uint8_t p[2];
+		unsigned int plen = rbv_prefix(s, p);
+		unsigned long got = cds_ft_count_keys_prefix(c->ft, p, plen);
+
+		if (got != c->slot_keys[s]) {
+			fprintf(stderr, "%s: L=%u round %u: slot %u holds %lu "
+				"keys, want %lu\n", c->name, c->depth, round,
+				s, got, c->slot_keys[s]);
+			ret = -1;
+		}
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	cds_ft_iter_destroy(q);
+	return ret;
+}
+
+static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
+{
+	static struct rbv_ctx c;
+	struct cds_ft_group_attr *attr;
+	pthread_t w[RBV_WRITERS], r[RBV_READERS], b;
+	unsigned long w0[3], w1[3], tins = 0, trem = 0, treads = 0;
+	unsigned long max_unc = 0;
+	struct timespec t0;
+	unsigned int i, round = 0;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.name = name;
+	c.depth = depth;
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE) < 0 ||
+	    cds_ft_group_attr_set_max_key_len(attr, 8) < 0 ||
+	    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
+	    cds_ft_group_attr_set_rank_dynamic(attr, true) < 0 ||
+	    cds_ft_group_attr_set_writer_sync(attr,
+			CDS_FT_WRITER_LOCK_FINE) < 0)
+		abort();
+	if (getenv("FT_INV_NO_ORDERED_LIST") &&
+			cds_ft_group_attr_set_ordered_list(attr, false) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &c.group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_group_writer_sync(c.group) != CDS_FT_WRITER_LOCK_FINE ||
+			!cds_ft_group_rank_dynamic(c.group)) {
+		fprintf(stderr, "%s: L=%u: the group is not dynamic with FINE "
+			"writers\n", name, depth);
+		cds_ft_group_destroy(c.group);
+		return -1;
+	}
+	if (cds_ft_create(c.group, NULL, &c.ft) < 0)
+		abort();
+	cds_ft_make_shared(c.ft);
+
+	_cds_ft_debug_rank_restate(&w0[0], &w0[1], &w0[2]);
+	uatomic_store(&c.run, 1);
+	for (i = 0; i < RBV_WRITERS; i++)
+		pthread_create(&w[i], NULL, rbv_writer, &c);
+	for (i = 0; i < RBV_READERS; i++)
+		pthread_create(&r[i], NULL, rbv_reader, &c);
+	pthread_create(&b, NULL, rbv_bulk, &c);
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (!ret && elapsed_ms(&t0) < ms) {
+		struct timespec t1;
+		unsigned long unc;
+
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		while (elapsed_ms(&t1) < 40)
+			rcu_quiescent_state();
+		uatomic_store(&c.run, 0);
+		while (uatomic_load(&c.parked) != RBV_WRITERS + 1 &&
+				!uatomic_load(&c.failed))
+			rcu_quiescent_state();
+		if (uatomic_load(&c.failed) || rbv_check(&c, round) < 0)
+			ret = -1;
+		rcu_read_lock();
+		unc = _cds_ft_debug_rank_uncounted_nodes(c.ft);
+		rcu_read_unlock();
+		if (unc > max_unc)
+			max_unc = unc;
+		round++;
+		uatomic_store(&c.hot, round);
+		uatomic_store(&c.run, 1);
+	}
+	uatomic_store(&c.stop, 1);
+	rcu_thread_offline();
+	for (i = 0; i < RBV_WRITERS; i++)
+		pthread_join(w[i], NULL);
+	for (i = 0; i < RBV_READERS; i++)
+		pthread_join(r[i], NULL);
+	pthread_join(b, NULL);
+	rcu_thread_online();
+	if (c.failed)
+		ret = -1;
+	if (!ret && rbv_check(&c, round) < 0)
+		ret = -1;
+	_cds_ft_debug_rank_restate(&w1[0], &w1[1], &w1[2]);
+	for (i = 0; i < RBV_WRITERS; i++) {
+		tins += c.ins[i];
+		trem += c.rem[i];
+	}
+	for (i = 0; i < RBV_READERS; i++)
+		treads += c.reads[i];
+	if (atomic_load(&violation_count))
+		ret = -1;
+	/* Fail the run unless it did a graft, a swap and a re-state walk. */
+	if (!c.grafts || !c.swaps || w1[0] == w0[0]) {
+		fprintf(stderr, "%s: L=%u: %lu grafts, %lu swaps, %lu walks\n",
+			name, depth, c.grafts, c.swaps, w1[0] - w0[0]);
+		ret = -1;
+	}
+	fprintf(stderr, "# %s: L=%u rounds=%u inserts=%lu removes=%lu "
+		"reads=%lu grafts=%lu swaps=%lu empty_swaps=%lu busy=%lu "
+		"re-state: walks=%lu nodes=%lu records=%lu demotions=%lu "
+		"promotions=%lu max_uncounted=%lu violations=%lu -> %s\n",
+		name, depth, round, tins, trem, treads, c.grafts, c.swaps,
+		c.empties, c.busy, w1[0] - w0[0], w1[1] - w0[1],
+		w1[2] - w0[2], _cds_ft_debug_rank_demotions(c.ft),
+		_cds_ft_debug_rank_promotions(c.ft), max_unc,
+		(unsigned long) atomic_load(&violation_count),
+		ret ? "RED" : "ok");
+	if (drain_and_destroy(c.ft, c.group))
+		ret = -1;
+	return ret;
+}
+
+static int inv_rank_bulk_vs_writers(void)
+{
+	const char *ms_s = getenv("FT_INV_RANK_BULK_MS");
+	const char *ds = getenv("FT_INV_RANK_BULK_DEPTHS");
+	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 1000;
+	char buf[64];
+	char *tok, *save = NULL;
+	int ret = 0;
+
+	snprintf(buf, sizeof(buf), "%s", ds ? ds : "0,2");
+	for (tok = strtok_r(buf, ",", &save); tok && !ret;
+			tok = strtok_r(NULL, ",", &save))
+		ret = rbv_run("inv_rank_bulk_vs_writers",
+			(unsigned int) strtoul(tok, NULL, 0), ms);
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -35006,6 +35489,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
 	RUN_TEST(inv_rank_skip_vs_writer);
+	RUN_TEST(inv_rank_bulk_vs_writers);
 
 	rcu_barrier();
 	rcu_unregister_thread();

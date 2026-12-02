@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (448 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
+#define NR_TESTS (450 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap} */
 #else
-#define NR_TESTS (393 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
+#define NR_TESTS (395 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -329,6 +329,8 @@ extern unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
 extern void _cds_ft_debug_rank_promote_off(int off);
+extern void _cds_ft_debug_rank_restate(unsigned long *walks,
+		unsigned long *nodes, unsigned long *records);
 extern void _cds_ft_debug_rank_epoch_advance(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_promote_root(struct cds_ft *ft);
@@ -44578,8 +44580,9 @@ static int test_rank_uncounted_queries(void)
 }
 
 /*
- * The bulk ops are refused on a group with an uncounted depth: each returns
- * CDS_FT_STATUS_NOT_SUPPORTED and leaves both tries as they were.
+ * The bulk ops other than graft and graft_swap are refused on a group with
+ * an uncounted depth: each returns CDS_FT_STATUS_NOT_SUPPORTED and leaves
+ * both tries as they were.
  */
 static int test_rank_uncounted_bulk_refused(void)
 {
@@ -44587,11 +44590,10 @@ static int test_rank_uncounted_bulk_refused(void)
 	struct cds_ft *ft = runc_create(2, 4, &group), *src, *det = NULL;
 	uint8_t k1[4] = { 0, 0, 1, 0 }, k2[4] = { 0, 0, 2, 0 };
 	unsigned long before;
-	static const char *const op_name[7] = {
-		"graft", "graft_swap", "detach", "merge", "merge_at",
-		"rekey_graft", "rekey_merge",
+	static const char *const op_name[5] = {
+		"detach", "merge", "merge_at", "rekey_graft", "rekey_merge",
 	};
-	enum cds_ft_status s[7];
+	enum cds_ft_status s[5];
 	unsigned int i;
 	int ret = 0;
 
@@ -44611,14 +44613,12 @@ static int test_rank_uncounted_bulk_refused(void)
 	rcu_read_unlock();
 	cds_ft_make_exclusive(src);
 
-	s[0] = cds_ft_graft(ft, k1, 3, src);
-	s[1] = cds_ft_graft_swap(ft, k1, 3, src);
-	s[2] = cds_ft_detach(ft, k1, 3, &det);
-	s[3] = cds_ft_merge(ft, k1, 3, src);
-	s[4] = cds_ft_merge_at(ft, k1, 3, src, k2, 3);
-	s[5] = cds_ft_rekey_graft(ft, k2, 3, k1, 3);
-	s[6] = cds_ft_rekey_merge(ft, k2, 3, k1, 3);
-	for (i = 0; i < 7; i++) {
+	s[0] = cds_ft_detach(ft, k1, 3, &det);
+	s[1] = cds_ft_merge(ft, k1, 3, src);
+	s[2] = cds_ft_merge_at(ft, k1, 3, src, k2, 3);
+	s[3] = cds_ft_rekey_graft(ft, k2, 3, k1, 3);
+	s[4] = cds_ft_rekey_merge(ft, k2, 3, k1, 3);
+	for (i = 0; i < 5; i++) {
 		if (s[i] != CDS_FT_STATUS_NOT_SUPPORTED) {
 			fprintf(stderr, "%s: %s, want NOT_SUPPORTED\n",
 				op_name[i], cds_ft_status_to_string(s[i]));
@@ -44727,6 +44727,341 @@ static unsigned long rdyn_uncounted(struct cds_ft *ft)
 	n = _cds_ft_debug_rank_uncounted_nodes(ft);
 	rcu_read_unlock();
 	return n;
+}
+
+/*
+ * The tests of graft and graft_swap with uncounted nodes (design
+ * section 7 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).  The
+ * helpers below run one op.  Then runc_check_all checks both tries:
+ *   - cds_ft_verify checks the counts and the state rules: the top rule,
+ *     the pin rule and the static depth rule;
+ *   - the rank queries are checked against a walk.
+ */
+static unsigned long rb_walks, rb_nodes, rb_records;
+
+/* Insert @n keys of 1 to @maxlen bytes, over @alpha letters from @base. */
+static void rb_fill(struct cds_ft *ft, unsigned int seed, unsigned int n,
+		unsigned int maxlen, char base, unsigned int alpha)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		uint8_t k[RUNC_KLEN];
+		size_t len = 1 + rand_r(&seed) % maxlen, j;
+
+		for (j = 0; j < len; j++)
+			k[j] = (uint8_t) (base + rand_r(&seed) % alpha);
+		(void) rdyn_insert(ft, i, k, len);
+	}
+}
+
+static void rb_ins(struct cds_ft *ft, const char *s)
+{
+	(void) rdyn_insert(ft, 0, (const uint8_t *) s, strlen(s));
+}
+
+/*
+ * Demote up to @n nodes of a dynamic @ft: each forced insert demotes the
+ * top counted node on its path (_cds_ft_debug_rank_force_demote).
+ */
+static void rb_demote(struct cds_ft *ft, unsigned int n, unsigned int seed,
+		unsigned int maxlen)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		uint8_t k[RUNC_KLEN];
+		size_t len = 1 + rand_r(&seed) % maxlen, j;
+
+		for (j = 0; j < len; j++)
+			k[j] = (uint8_t) ('a' + rand_r(&seed) % 4);
+		_cds_ft_debug_rank_force_demote(1);
+		(void) rdyn_insert(ft, 1000 + i, k, len);
+		_cds_ft_debug_rank_force_demote(0);
+	}
+}
+
+static unsigned long rb_count(struct cds_ft *ft)
+{
+	unsigned long n;
+
+	rcu_read_lock();
+	n = cds_ft_count_keys(ft);
+	rcu_read_unlock();
+	return n;
+}
+
+/*
+ * Return a fresh trie of @group with @n keys of up to @maxlen bytes.  In
+ * the dynamic form, force @demote demotions.
+ */
+static struct cds_ft *rb_source(struct cds_ft_group *group, unsigned int seed,
+		unsigned int n, unsigned int maxlen, unsigned int demote)
+{
+	struct cds_ft *src;
+
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rb_fill(src, seed, n, maxlen, 'a', 4);
+	if (cds_ft_group_rank_dynamic(group))
+		rb_demote(src, demote, seed + 1, maxlen);
+	return src;
+}
+
+static void rb_witness_begin(unsigned long w[3])
+{
+	_cds_ft_debug_rank_restate(&w[0], &w[1], &w[2]);
+}
+
+static void rb_witness_end(const unsigned long w[3], const char *what)
+{
+	unsigned long w1[3];
+
+	_cds_ft_debug_rank_restate(&w1[0], &w1[1], &w1[2]);
+	diag("%s: re-state %lu walks, %lu nodes, %lu records", what,
+		w1[0] - w[0], w1[1] - w[1], w1[2] - w[2]);
+	rb_walks += w1[0] - w[0];
+	rb_nodes += w1[1] - w[1];
+	rb_records += w1[2] - w[2];
+}
+
+/*
+ * Make @src exclusive and graft it at @key into @dst.  Then check both
+ * tries and the key counts, and destroy @src.  Return 0, or -1 on a
+ * failure.
+ */
+static int rb_graft(struct cds_ft *dst, const char *key, struct cds_ft *src,
+		const char *what)
+{
+	unsigned long before = rb_count(dst), scount, w[3];
+	unsigned long unc_d = rdyn_uncounted(dst), unc_s;
+	enum cds_ft_status st;
+	char buf[96];
+	int ret = 0;
+
+	snprintf(buf, sizeof(buf), "%s: graft at \"%s\"", what, key);
+	if (runc_check_all(src, "graft src before"))
+		ret = -1;
+	scount = rb_count(src);
+	unc_s = rdyn_uncounted(src);
+	cds_ft_make_exclusive(src);
+	rb_witness_begin(w);
+	st = cds_ft_graft(dst, (const uint8_t *) key, strlen(key), src);
+	rb_witness_end(w, buf);
+	if (st != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: %s\n", buf, cds_ft_status_to_string(st));
+		ret = -1;
+	}
+	diag("%s: %lu keys, uncounted dst %lu -> %lu, src had %lu", buf,
+		scount, unc_d, rdyn_uncounted(dst), unc_s);
+	if (rb_count(dst) != before + scount || rb_count(src) != 0) {
+		fprintf(stderr, "%s: counts %lu + %lu -> %lu, src %lu\n", buf,
+			before, scount, rb_count(dst), rb_count(src));
+		ret = -1;
+	}
+	if (runc_check_all(dst, buf) || runc_check_all(src, "graft src after"))
+		ret = -1;
+	runc_drain_trie(src);
+	return ret;
+}
+
+/*
+ * Make @swap exclusive and swap it with the content of @dst at @key.  Then
+ * check both tries and the key counts, and destroy @swap.  Return 0, or -1
+ * on a failure.
+ */
+static int rb_swap(struct cds_ft *dst, const char *key, struct cds_ft *swap,
+		const char *what)
+{
+	unsigned long before = rb_count(dst), scount, old, w[3];
+	enum cds_ft_status st;
+	char buf[96];
+	int ret = 0;
+
+	snprintf(buf, sizeof(buf), "%s: graft_swap at \"%s\"", what, key);
+	if (runc_check_all(swap, "swap before"))
+		ret = -1;
+	scount = rb_count(swap);
+	rcu_read_lock();
+	old = *key ? cds_ft_count_keys_prefix(dst, (const uint8_t *) key,
+		strlen(key)) : before;
+	rcu_read_unlock();
+	cds_ft_make_exclusive(swap);
+	rb_witness_begin(w);
+	st = cds_ft_graft_swap(dst, (const uint8_t *) key, strlen(key), swap);
+	rb_witness_end(w, buf);
+	if (st != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: %s\n", buf, cds_ft_status_to_string(st));
+		ret = -1;
+	}
+	diag("%s: %lu keys in, %lu keys out", buf, scount, old);
+	if (rb_count(dst) != before - old + scount || rb_count(swap) != old) {
+		fprintf(stderr, "%s: dst %lu - %lu + %lu -> %lu, swap %lu\n",
+			buf, before, old, scount, rb_count(dst),
+			rb_count(swap));
+		ret = -1;
+	}
+	if (runc_check_all(dst, buf) || runc_check_all(swap, "swap after"))
+		ret = -1;
+	runc_drain_trie(swap);
+	return ret;
+}
+
+/*
+ * Return the destination trie of the bulk tests.  It has random keys of
+ * up to 6 bytes over "abc", and keys which make compressed runs: "pqrs"
+ * is a run below the root, "mn" leads to the run "opqrst", and "k" is a
+ * leaf at depth 1.  In the dynamic form, some nodes are demoted.
+ */
+static struct cds_ft *rb_dest(struct cds_ft_group *group, unsigned int seed,
+		unsigned int demote)
+{
+	struct cds_ft *ft;
+
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	rb_fill(ft, seed, 200, 6, 'a', 3);
+	rb_ins(ft, "pqrstuvw");
+	rb_ins(ft, "pqrsabcd");
+	rb_ins(ft, "pqrstuzz");
+	rb_ins(ft, "mnopqrst");
+	rb_ins(ft, "m");
+	rb_ins(ft, "k");
+	if (cds_ft_group_rank_dynamic(group))
+		rb_demote(ft, demote, seed + 7, 6);
+	return ft;
+}
+
+/* The three group forms of the bulk tests. */
+static const struct {
+	unsigned int depth;
+	bool dynamic;
+	const char *name;
+} rb_forms[] = {
+	{ 2, false, "static L=2" },
+	{ 0, true, "dynamic L=0" },
+	{ 2, true, "dynamic L=2" },
+};
+
+/*
+ * cds_ft_graft on groups with uncounted nodes, in the three forms of
+ * rb_forms.  With L = 2, the grafts land at keys of each kind:
+ *   - shorter than L: "x";
+ *   - of length L: "ay", and "kz" over the leaf "k";
+ *   - deeper: "abcy", and "pqz" and "mnx", which split a compressed run.
+ * In the dynamic forms, each source has demoted nodes at its top:
+ *   - under the demoted destination, the publish point is below an
+ *     uncounted ancestor, so the moved uncounted nodes keep their state;
+ *   - under a destination with no demotion, each moved node at depth L
+ *     or more lands below a counted node, and is made counted.
+ * Then a whole source is grafted at the root of an empty trie.
+ */
+static int test_rank_bulk_graft(void)
+{
+	static const char *const keys[] = {
+		"x", "ay", "kz", "abcy", "pqz", "mnx",
+	};
+	unsigned int f, i;
+	int ret = 0;
+
+	rb_walks = rb_nodes = rb_records = 0;
+	_cds_ft_debug_rank_promote_off(1);
+	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
+		struct cds_ft_group *group;
+		struct cds_ft *dst = runc_create_ex(rb_forms[f].depth,
+			CDS_FT_LEN_VARIABLE, rb_forms[f].dynamic, &group);
+		struct cds_ft *flat, *empty;
+
+		cds_ft_destroy(dst);
+		dst = rb_dest(group, 11 + f, 8);
+		if (runc_check_all(dst, "graft dst before"))
+			ret = -1;
+		for (i = 0; i < CAA_ARRAY_SIZE(keys) && !ret; i++)
+			ret = rb_graft(dst, keys[i], rb_source(group, 100 + i,
+				40, (unsigned int) (RUNC_KLEN - strlen(keys[i])) < 4 ?
+					(unsigned int) (RUNC_KLEN - strlen(keys[i])) :
+					4, 6), rb_forms[f].name);
+		/* A destination with no demotion. */
+		if (cds_ft_create(group, NULL, &flat) < 0)
+			abort();
+		rb_fill(flat, 21 + f, 100, 5, 'a', 3);
+		if (!ret)
+			ret = rb_graft(flat, "abz", rb_source(group, 200, 60, 4,
+				10), rb_forms[f].name);
+		if (!ret)
+			ret = rb_graft(flat, "d", rb_source(group, 201, 60, 4,
+				10), rb_forms[f].name);
+		/* A whole-trie graft, into an empty trie. */
+		if (cds_ft_create(group, NULL, &empty) < 0)
+			abort();
+		if (!ret)
+			ret = rb_graft(empty, "", rb_source(group, 300, 80, 6,
+				10), rb_forms[f].name);
+		runc_drain_trie(empty);
+		runc_drain_trie(flat);
+		if (drain_and_destroy(dst, group))
+			ret = -1;
+	}
+	_cds_ft_debug_rank_promote_off(0);
+	diag("graft: re-state %lu walks, %lu nodes, %lu records", rb_walks,
+		rb_nodes, rb_records);
+	if (!ret && (!rb_walks || !rb_nodes || !rb_records)) {
+		fprintf(stderr, "graft: the re-state walk did not run\n");
+		ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * cds_ft_graft_swap on groups with uncounted nodes, in the three forms of
+ * rb_forms.  The displaced content moves to a smaller depth: from 1 ("a"),
+ * 2 ("ab", which is L in the L = 2 forms) and 3 ("abc") to 0.  "pqr" and
+ * "mno" end inside a compressed run.  "xq" is empty in the destination,
+ * so the swap only inserts.  "b" is swapped with an empty trie, so the
+ * swap only removes.  Then the whole trie is swapped (an empty key).  In
+ * the dynamic forms, the swap tries have demoted nodes at their top.
+ */
+static int test_rank_bulk_graft_swap(void)
+{
+	static const char *const keys[] = {
+		"a", "ab", "abc", "pqr", "mno", "xq",
+	};
+	unsigned int f, i;
+	int ret = 0;
+
+	rb_walks = rb_nodes = rb_records = 0;
+	_cds_ft_debug_rank_promote_off(1);
+	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
+		struct cds_ft_group *group;
+		struct cds_ft *dst = runc_create_ex(rb_forms[f].depth,
+			CDS_FT_LEN_VARIABLE, rb_forms[f].dynamic, &group);
+		struct cds_ft *empty;
+
+		cds_ft_destroy(dst);
+		dst = rb_dest(group, 31 + f, 8);
+		if (runc_check_all(dst, "swap dst before"))
+			ret = -1;
+		for (i = 0; i < CAA_ARRAY_SIZE(keys) && !ret; i++)
+			ret = rb_swap(dst, keys[i], rb_source(group, 400 + i,
+				40, 4, 6), rb_forms[f].name);
+		if (cds_ft_create(group, NULL, &empty) < 0)
+			abort();
+		if (!ret)
+			ret = rb_swap(dst, "b", empty, rb_forms[f].name);
+		if (!ret)
+			ret = rb_swap(dst, "", rb_source(group, 500, 80, 6, 10),
+				rb_forms[f].name);
+		if (drain_and_destroy(dst, group))
+			ret = -1;
+	}
+	_cds_ft_debug_rank_promote_off(0);
+	diag("graft_swap: re-state %lu walks, %lu nodes, %lu records",
+		rb_walks, rb_nodes, rb_records);
+	if (!ret && (!rb_walks || !rb_nodes || !rb_records)) {
+		fprintf(stderr, "graft_swap: the re-state walk did not run\n");
+		ret = -1;
+	}
+	return ret;
 }
 
 /*
@@ -45843,6 +46178,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_uncounted_bulk_refused);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);
+	RUN_TEST(test_rank_bulk_graft);
+	RUN_TEST(test_rank_bulk_graft_swap);
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);
