@@ -21074,7 +21074,13 @@ bool ft_rank_demote_due(struct cds_ft *ft, struct ft_flip_txn *t,
 	unsigned long pw;
 	unsigned int i;
 
-	if (!ft->rank_dynamic || !ft_flip_txn_owns(t, m))
+	/*
+	 * A bulk op demotes nothing (design section 7.4).  The owns test would
+	 * refuse it too, since a bulk op takes no node lock.  This test does
+	 * not rely on that.
+	 */
+	if (!ft->rank_dynamic || ft_bulk_self_depth ||
+			!ft_flip_txn_owns(t, m))
 		return false;
 	if (!*carry) {
 		bool due = ft_rank_force_demote != 0;
@@ -21402,6 +21408,71 @@ unsigned long ft_rank_children_sum(struct cds_ft *ft,
 		sum += w >> 1;
 	}
 	return sum;
+}
+
+/*
+ * Uncounted nodes (ft_rank_uncounted_on): return the key count of @nf.  An
+ * external leaf is one key.  A counted node reads its nr_keys.  An
+ * UNCOUNTED node adds the counts of its children, and the key that ends
+ * at it if there is one.  It walks down through uncounted children.  Each
+ * addend is exact.  The sum is not atomic while writers run: a key can be
+ * removed from a child already read, and another inserted in a child not
+ * yet read.  The state and the count come from one load of the word.
+ * @nf must be resolved (never a skip-encoded slot value).
+ *
+ * The rank queries and the bulk ops use it.  A bulk op reads it between
+ * two seams of its window, where no other writer changes a count (design
+ * section 7.2).  So there the sum is exact.
+ */
+static
+unsigned long ft_rank_count_at(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf)
+{
+	struct cds_ft_inode_flag *child;
+	unsigned long count = 0, w;
+	uint8_t child_key = 0;
+	int pivot;
+
+	if (!nf)
+		return 0;
+	if (ft_node_external(nf))
+		return 1;
+	w = ft_rank_word_load(cds_ft_item_to_metadata(ft_node_ptr(nf)));
+	if (!ft_rank_word_uncounted(w))
+		return w >> 1;
+	if (ft_node_compressed(nf)) {
+		struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(nf);
+
+		return ft_rank_count_at(ft,
+			ft_cn_child_dereference_acquire_prefetch(cn));
+	}
+	if (ft_dereference_external_acquire(
+			cds_ft_item_to_metadata(ft_node_ptr(nf))->external_nodes))
+		count++;
+	pivot = -1;
+	child = ft_node_get_direction(ft, nf, pivot, &child_key, FT_RIGHT, true);
+	while (child) {
+		struct cds_ft_inode_flag *rchild = child;
+
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+		if (caa_unlikely(ft_node_skip_compressed(child))) {
+			unsigned int rewind;
+			struct cds_ft_inode_flag *at_pos;
+
+			/*
+			 * As ft_subtree_key_count: count the live node at the
+			 * encoded position.
+			 */
+			(void) ft_skip_reanchor(ft, child, &rewind, &at_pos);
+			rchild = at_pos;
+		}
+#endif
+		count += ft_rank_count_at(ft, rchild);
+		pivot = child_key;
+		child = ft_node_get_direction(ft, nf, pivot, &child_key,
+				FT_RIGHT, true);
+	}
+	return count;
 }
 
 /* Take @m's lock: one CAS, refused by a held lock or a tombstone. */
@@ -22017,6 +22088,13 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 	 * the top counted node above it (ft_rank_demote_due).
 	 */
 	bool demote_carry = t->rank_carry;
+	/*
+	 * A bulk op samples no heat (design section 7.6).  Bulk ops are rare.
+	 * So the uncounted node where their fold stops says little about how
+	 * often that node is written.  Skipping the sample also queues no
+	 * promotion candidate in a bulk window.
+	 */
+	bool bulk = ft_bulk_self_depth != 0;
 
 	t->rank_carry = false;
 	if (!ft->rank_stats)
@@ -22041,7 +22119,7 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 			 * this op.
 			 */
 			if (ft_rank_meta_uncounted(ft, m)) {
-				if (ft_rank_heat_sample(ft, m))
+				if (!bulk && ft_rank_heat_sample(ft, m))
 					t->rank_cand = cur;
 				break;
 			}
@@ -22054,7 +22132,7 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 			 * section 5.2).
 			 */
 			if (ft_rank_meta_uncounted(ft, m)) {
-				if (ft_rank_heat_sample(ft, m))
+				if (!bulk && ft_rank_heat_sample(ft, m))
 					t->rank_cand = cur;
 				break;
 			}
@@ -22507,6 +22585,8 @@ unsigned long ft_subtree_key_count(struct cds_ft *ft,
  * Return the distinct-key count of a child subtree referenced by @c
  * (possibly skip-encoded).  The count is:
  *   - one for an external leaf;
+ *   - with uncounted nodes, ft_rank_count_at: it sums the children of an
+ *     uncounted node;
  *   - the maintained nr_keys aggregate when the trie keeps order statistics;
  *   - else the structural recount above.
  * The bulk ops use this single accessor wherever they previously read
@@ -22521,6 +22601,8 @@ unsigned long ft_node_key_count(struct cds_ft *ft, struct cds_ft_inode_flag *c)
 
 	if (ft_node_external(nf))
 		return 1;
+	if (ft_rank_uncounted_on(ft))
+		return ft_rank_count_at(ft, nf);
 	if (ft->rank_stats)
 		return ft_nr_keys_get(ft_flag_to_metadata(ft, c));
 	return ft_subtree_key_count(ft, nf);
@@ -24024,6 +24106,375 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
 			return true;
 	}
 	return false;
+}
+
+/*
+ * THE RE-STATE WALK (doc/design/ft-rank-stats-uncounted-hot-nodes.md,
+ * sections 7.3 and 7.4).
+ *
+ * A bulk op moves a subtree to another start depth, and links fresh nodes
+ * above it.  With uncounted nodes (ft_rank_uncounted_on), the state of
+ * each such node depends on its new start depth n, and on the new state
+ * of its parent.  The first rule which applies wins:
+ *   - n below the initial depth L (rank_initial_depth): uncounted and
+ *     pinned, heat zero;
+ *   - the static form, or a counted parent: counted, with its exact
+ *     count;
+ *   - the dynamic form, with an uncounted parent or no parent: an
+ *     existing node keeps its state, and loses its pin.  A fresh node is
+ *     uncounted when it takes the place of an uncounted node (case 1),
+ *     or when one of its children ends uncounted under it (case 2).  It
+ *     then takes the heat of the node it replaces, or the highest heat
+ *     of those children.  Otherwise it is counted.
+ *
+ * The walk runs once the op has built everything, after its last seam
+ * and before its commit.  It starts at the value the commit links at the
+ * publish point, with the final state of the stable node above.  It goes
+ * down, decides each state, and computes each count on the way up.  It
+ * does not go below an existing node which is counted before and after,
+ * nor below an existing node which keeps its depth and its state (@stay).
+ *
+ * It writes each word in one of three ways:
+ *   - a fresh node, unpublished: a plain store;
+ *   - an existing node which is in the trie after the commit: a record
+ *     in that commit, tagged FT_NR_KEYS_PROXY_TAG.  Its old value is
+ *     read through the txn, so a second record on the slot merges onto
+ *     the first;
+ *   - an existing node which left the live trie a grace period ago
+ *     (@t NULL): a plain store.
+ *
+ * How the walk detects case 1.  The top of the walk takes the place of
+ * @replaced, when the caller names one.  Below the top, a copy keeps
+ * the state of the node it copies (ft_rank_copy_state), and the bulk
+ * builders set no other state.  So a fresh node which a builder left
+ * uncounted is a copy of an uncounted node.
+ *
+ * The fresh nodes are those @glue tracks.  The slots of a fresh node can
+ * hold a skip-encoded value whose run is fresh too.  The back-pointer of
+ * that run's child is still the pre-op one: its edge rides the commit.
+ * So the walk finds such a run among the fresh nodes, by its child.  A
+ * run which is not fresh keeps its child, and decodes as usual.
+ */
+/* Red control: build with -DFT_RED_RANK_NO_RESTATE to skip the walk. */
+#ifdef FT_RED_RANK_NO_RESTATE
+# define FT_RANK_RED_NO_RESTATE	1
+#else
+# define FT_RANK_RED_NO_RESTATE	0
+#endif
+
+/* Test witnesses (_cds_ft_debug_rank_restate). */
+static unsigned long ft_rank_restate_walks, ft_rank_restate_nodes,
+	ft_rank_restate_records;
+
+struct ft_rank_restate {
+	struct cds_ft *ft;		/* the trie the content ends in */
+	struct ft_flip_txn *t;		/* NULL: plain stores */
+	struct ft_glue *glue;		/* the fresh nodes, or NULL */
+	struct cds_ft_metadata *replaced;	/* the node the top replaces */
+	struct cds_ft_inode_flag *stay;	/* keeps its depth */
+	unsigned long now;		/* the heat epoch */
+	unsigned int nr_nodes;		/* nodes not cut by the stop rule */
+	unsigned int nr_records;	/* existing nodes whose word changes */
+};
+
+/*
+ * Return the plain flag of the node a child slot value @v names.  @v is
+ * not a leaf.
+ */
+static
+struct cds_ft_inode_flag *ft_rs_resolve(struct ft_rank_restate *rs,
+		struct cds_ft_inode_flag *v)
+{
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+	if (ft_node_skip_compressed(v)) {
+		struct cds_ft_inode_flag *c = ft_skip_child_ptr(v);
+		struct cds_ft_compressed_node *cn;
+		int i;
+
+		for (i = 0; rs->glue && i < rs->glue->nr_built; i++) {
+			struct cds_ft_inode_flag *b = rs->glue->built[i];
+
+			if (ft_node_compressed(b) &&
+					ft_compressed_node_ptr(b)->child == c)
+				return b;
+		}
+		cn = ft_skip_to_compressed(rs->ft, v);
+		urcu_assert_debug(cn->child == c);
+		return ft_compressed_node_flag(cn);
+	}
+#else
+	(void) rs;
+#endif
+	return v;
+}
+
+static
+bool ft_rs_fresh(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf)
+{
+	return rs->glue && ft_glue_is_fresh(rs->ft, rs->glue, nf);
+}
+
+/* Return the state word of @m, with this txn's record on it if any. */
+static
+unsigned long ft_rs_word(struct ft_rank_restate *rs, struct cds_ft_metadata *m)
+{
+	if (rs->t && ft_txn_live(rs->t->mtxn)) {
+		const struct ft_txn_rec *r = ft_txn_find(rs->t->mtxn,
+			(void **) &m->nr_keys);
+
+		if (r)
+			return (unsigned long) ft_txn_rec_new(r);
+	}
+	return ft_rank_word_load(m);
+}
+
+/*
+ * Find the first child of @nf at slot @pos or after.  @n is the new start
+ * depth of @nf.  Set *@c to the plain flag of the child, or to NULL for a
+ * leaf.  Set *@cn_depth to the new start depth of the child.  Return the
+ * slot of the child, or -1 when no child is left.
+ */
+static
+int ft_rs_next_child(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf,
+		int pos, unsigned int n, struct cds_ft_inode_flag **c,
+		unsigned int *cn_depth)
+{
+	struct cds_ft_inode_flag *v;
+	uint8_t key = 0;
+
+	*c = NULL;
+	if (ft_node_compressed(nf)) {
+		struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(nf);
+
+		if (pos > 0)
+			return -1;
+		v = ft_cn_child_dereference_acquire_prefetch(cn);
+		*cn_depth = n + cn->len;
+		if (!v)
+			return -1;
+		if (!ft_rank_flag_leaf(v))
+			*c = ft_rs_resolve(rs, v);
+		return 0;
+	}
+	if (pos > 255)
+		return -1;
+	v = ft_node_get_direction(rs->ft, nf, pos - 1, &key, FT_RIGHT, true);
+	if (!v)
+		return -1;
+	*cn_depth = n + 1;
+	if (!ft_rank_flag_leaf(v))
+		*c = ft_rs_resolve(rs, v);
+	return key;
+}
+
+static
+bool ft_rs_same(struct cds_ft_inode_flag *a, struct cds_ft_inode_flag *b)
+{
+	return a && b && ft_node_ptr(a) == ft_node_ptr(b);
+}
+
+/*
+ * Apply case 1 and case 2 to the fresh node @nf at the new start depth
+ * @n (L or more), under an uncounted parent.  @top is true at the top of
+ * the walk, where @nf takes the place of rs->replaced.  Return true when
+ * @nf ends uncounted, and set *@heat to the heat it takes.
+ */
+static
+bool ft_rs_fresh_unc(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf,
+		unsigned int n, bool top, unsigned long *heat)
+{
+	struct cds_ft_metadata *m = ft_flag_to_metadata(rs->ft, nf);
+	struct cds_ft_inode_flag *c;
+	const struct cds_ft_metadata *src;
+	unsigned int cd;
+	bool unc = false;
+	int pos = 0, slot;
+
+	*heat = 0;
+	src = top && rs->replaced ? rs->replaced : m;
+	if (ft_rank_word_uncounted(src == m ?
+			uatomic_load(&m->nr_keys, CMM_RELAXED) :
+			ft_rank_word_load(src))) {
+		*heat = ft_rank_heat_at(src, rs->now);
+		return true;
+	}
+	while ((slot = ft_rs_next_child(rs, nf, pos, n, &c, &cd)) >= 0) {
+		unsigned long h = 0;
+		bool cu;
+
+		pos = slot + 1;
+		if (!c)
+			continue;
+		if (ft_rs_fresh(rs, c)) {
+			cu = cd < rs->ft->rank_initial_depth ||
+				ft_rs_fresh_unc(rs, c, cd, false, &h);
+		} else {
+			struct cds_ft_metadata *cm =
+				ft_flag_to_metadata(rs->ft, c);
+
+			cu = ft_rank_word_uncounted(ft_rs_word(rs, cm));
+			if (cu)
+				h = ft_rank_heat_at(cm, rs->now);
+		}
+		if (cu) {
+			unc = true;
+			if (h > *heat)
+				*heat = h;
+		}
+	}
+	return unc;
+}
+
+/*
+ * Re-state the node @nf at the new start depth @n.  @parent_unc is true
+ * when the final state of its parent is uncounted, or when @nf has no
+ * parent.  @top is true at the top of the walk.  @stay is true at or
+ * below rs->stay.  Return the count of @nf when it ends counted, else 0.
+ */
+static
+unsigned long ft_rs_node(struct ft_rank_restate *rs,
+		struct cds_ft_inode_flag *nf, unsigned int n, bool parent_unc,
+		bool top, bool stay)
+{
+	struct cds_ft *ft = rs->ft;
+	struct cds_ft_metadata *m = ft_flag_to_metadata(ft, nf);
+	bool fresh = !stay && ft_rs_fresh(rs, nf);
+	unsigned long old_w, new_w = 0, sum = 0, heat = 0;
+	bool unc, old_unc, set_heat = false;
+	struct cds_ft_inode_flag *c;
+	unsigned int cd;
+	int pos = 0, slot;
+
+	old_w = fresh ? uatomic_load(&m->nr_keys, CMM_RELAXED) :
+		ft_rs_word(rs, m);
+	old_unc = ft_rank_word_uncounted(old_w);
+	if (n < ft->rank_initial_depth) {
+		unc = true;
+		new_w = FT_RANK_W_UNCOUNTED | FT_RANK_W_PINNED;
+		set_heat = fresh || !old_unc;
+	} else if (!ft->rank_dynamic || !parent_unc) {
+		unc = false;
+	} else if (!fresh) {
+		unc = old_unc;
+		new_w = old_w & ~FT_RANK_W_PINNED;
+	} else {
+		unc = ft_rs_fresh_unc(rs, nf, n, top, &heat);
+		new_w = FT_RANK_W_UNCOUNTED;
+		set_heat = true;
+	}
+	if (!fresh) {
+		/* The stop rule (design section 7.4, item 5). */
+		if (!old_unc && !unc)
+			return old_w >> 1;
+		if (stay && unc && new_w == old_w)
+			return 0;
+	}
+	urcu_assert_debug(!stay || !fresh);
+	rs->nr_nodes++;
+	if (!ft_node_compressed(nf) && ft_dereference_external_acquire(
+			m->external_nodes))
+		sum = 1;
+	while ((slot = ft_rs_next_child(rs, nf, pos, n, &c, &cd)) >= 0) {
+		pos = slot + 1;
+		if (!c) {
+			sum++;
+			continue;
+		}
+		sum += ft_rs_node(rs, c, cd, unc, false,
+			stay || ft_rs_same(c, rs->stay));
+	}
+	if (!unc)
+		new_w = sum << 1;
+	if (fresh) {
+		if (unc && set_heat)
+			ft_rank_heat_store(m, heat, rs->now);
+		uatomic_store(&m->nr_keys, new_w, CMM_RELAXED);
+	} else if (new_w != old_w) {
+		/*
+		 * A stay node keeps its depth and its state, so the walk
+		 * never records it.  ft_rank_restate_bound counts only the
+		 * moved nodes.
+		 */
+		urcu_assert_debug(!stay);
+		rs->nr_records++;
+		/*
+		 * The word stays counted until the commit, and a heat is
+		 * read only on an uncounted word.  So this early store is
+		 * harmless if the commit aborts.
+		 */
+		if (unc && set_heat)
+			ft_rank_heat_store(m, 0, rs->now);
+		if (rs->t)
+			ft_flip_txn_record_tag_excluded(rs->t,
+				(void **) &m->nr_keys, (void *) old_w,
+				(void *) new_w, FT_NR_KEYS_PROXY_TAG);
+		else
+			uatomic_store(&m->nr_keys, new_w, CMM_RELAXED);
+	}
+	return unc ? 0 : sum;
+}
+
+/*
+ * Run the re-state walk from the slot value @top, at the new start depth
+ * @n.  @parent is the stable node above the publish point, and its state
+ * is final.  A NULL @parent means that @top is a trie root.  The other
+ * inputs are in @rs.  Return the count of @top when it ends counted, else
+ * 0.  Do nothing and return 0 when the trie stores no rank state.
+ */
+static
+unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
+		struct cds_ft_inode_flag *top, unsigned int n,
+		struct cds_ft_inode_flag *parent)
+{
+	struct cds_ft_inode_flag *nf;
+	bool parent_unc;
+	unsigned long count;
+
+	if (!rs->ft->rank_state || FT_RANK_RED_NO_RESTATE || !top ||
+			ft_rank_flag_leaf(top))
+		return 0;
+	rs->now = ft_rank_epoch_now();
+	parent_unc = !parent || ft_rank_flag_uncounted(rs->ft, parent);
+	nf = ft_rs_resolve(rs, top);
+	count = ft_rs_node(rs, nf, n, parent_unc, true,
+		ft_rs_same(nf, rs->stay));
+	uatomic_inc(&ft_rank_restate_walks);
+	uatomic_add(&ft_rank_restate_nodes, rs->nr_nodes);
+	uatomic_add(&ft_rank_restate_records, rs->nr_records);
+	return count;
+}
+
+/*
+ * Return an upper bound on the records which a re-state walk adds to its
+ * commit for the moved subtree @nf of an exclusive source.  @n is the new
+ * start depth of @nf.  A moved node's word changes only when it is
+ * uncounted, or when it lands below the initial depth.  So count those
+ * nodes, top-down while either holds.  The bulk op adds the bound to its
+ * reservation while a failure is still clean (design section 7.4).
+ */
+static
+unsigned int ft_rank_restate_bound(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf, unsigned int n)
+{
+	struct ft_rank_restate rs = { .ft = ft };
+	struct cds_ft_inode_flag *c;
+	unsigned int cd, nr;
+	int pos = 0, slot;
+
+	if (!ft->rank_state || !nf || ft_rank_flag_leaf(nf))
+		return 0;
+	nf = ft_rs_resolve(&rs, nf);
+	if (!ft_rank_word_uncounted(ft_rank_word_load(
+			ft_flag_to_metadata(ft, nf))) &&
+			n >= ft->rank_initial_depth)
+		return 0;
+	nr = 1;
+	while ((slot = ft_rs_next_child(&rs, nf, pos, n, &c, &cd)) >= 0) {
+		pos = slot + 1;
+		if (c)
+			nr += ft_rank_restate_bound(ft, c, cd);
+	}
+	return nr;
 }
 
 /*

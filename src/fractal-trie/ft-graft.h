@@ -568,7 +568,9 @@ no_old_dir_replace:
 	if (!ft_node_external(cn_child)) {
 		struct cds_ft_metadata *cm =
 			cds_ft_item_to_metadata(ft_node_ptr(cn_child));
-		old_child_nr_keys = ft_nr_keys_get(cm);
+		/* An uncounted child holds no count: sum it. */
+		old_child_nr_keys = ft_rank_uncounted_on(ft) ?
+			ft_rank_count_at(ft, cn_child) : ft_nr_keys_get(cm);
 	} else if (cn_child) {
 		old_child_nr_keys = 1;
 	} else {

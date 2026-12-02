@@ -1204,6 +1204,21 @@ unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft)
 }
 
 /*
+ * _cds_ft_debug_rank_restate: return the counters of the re-state walk
+ * (design section 7.4), summed over all tries.  Set *@walks to the number
+ * of walks, *@nodes to the nodes they descended into, and *@records to the
+ * existing nodes whose word they changed.  A walk whose commit aborted
+ * counts too.
+ */
+void _cds_ft_debug_rank_restate(unsigned long *walks, unsigned long *nodes,
+		unsigned long *records)
+{
+	*walks = uatomic_read(&ft_rank_restate_walks);
+	*nodes = uatomic_read(&ft_rank_restate_nodes);
+	*records = uatomic_read(&ft_rank_restate_records);
+}
+
+/*
  * Count the uncounted nodes at @nf and below, whose start depth is
  * @min_depth or more.  @depth is the start depth of @nf.
  */

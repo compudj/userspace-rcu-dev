@@ -166,9 +166,14 @@ struct cds_ft_inode_flag *ft_build_branch(struct cds_ft *ft,
 			}
 			return NULL;
 		}
-		ft_rank_build_state(ft,
-			cds_ft_item_to_metadata(ft_node_ptr(dest)),
-			(unsigned int) i, cur, NULL);
+		/*
+		 * A bulk build (@glue) sets no rank state: the re-state walk
+		 * of the op does (ft_rank_restate_walk, design section 7.4).
+		 */
+		if (!glue)
+			ft_rank_build_state(ft,
+				cds_ft_item_to_metadata(ft_node_ptr(dest)),
+				(unsigned int) i, cur, NULL);
 		ft_nr_keys_store(ft,
 			cds_ft_item_to_metadata(ft_node_ptr(dest)),
 			subtree_external_count, CMM_RELAXED);
@@ -610,7 +615,8 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 			child_cn->key_bytes, child_len);
 	ft_meta_nr_child_set(cn_meta, 1);
 	ft_nr_keys_store(ft,cn_meta, 1, CMM_RELAXED);
-	ft_rank_build_state(ft, cn_meta, level, child, NULL);
+	if (!glue)	/* a bulk build: see ft_build_branch */
+		ft_rank_build_state(ft, cn_meta, level, child, NULL);
 	/* Compressed nodes must not carry external_nodes. */
 	assert(!external_nodes);
 	{
@@ -881,7 +887,9 @@ struct cds_ft_inode_flag *ft_make_root_internal_glue(struct cds_ft *ft,
 	cn_meta = cds_ft_item_to_metadata((struct cds_ft_inode *) cn);
 	root = ft_build_extracted_root_glue(ft, glue,
 			cn->key_bytes[cut], &cn->key_bytes[cut + 1],
-			cn->len - cut - 1, cn->child, ft_nr_keys_get(cn_meta));
+			cn->len - cut - 1, cn->child,
+			ft_rank_uncounted_on(ft) ? ft_rank_count_at(ft, old_child) :
+				ft_nr_keys_get(cn_meta));
 	if (root == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 		return root;
 	/* Reclaim the peeled-away compressed node after the commit. */

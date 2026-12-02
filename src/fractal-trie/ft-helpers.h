@@ -1145,9 +1145,10 @@ unsigned long ft_nr_keys_load(const struct cds_ft_metadata *m)
  * uncounted node is uncounted.
  *
  * The state words are written by ft_rank_build_state, ft_rank_copy_state,
- * the demotions (the count walk and ft_rank_demote_survivor) and the
- * promotions (design section 5.3).  ft_nr_keys_store leaves an uncounted
- * word alone, so a count fold on an uncounted copy is a no-op.
+ * the demotions (the count walk and ft_rank_demote_survivor), the
+ * promotions (design section 5.3) and the re-state walk of the bulk ops
+ * (ft_rank_restate_walk, design section 7.4).  ft_nr_keys_store leaves
+ * an uncounted word alone, so a count fold on an uncounted copy is a no-op.
  */
 #define FT_RANK_W_UNCOUNTED	(1UL << (CAA_BITS_PER_LONG - 1))
 #define FT_RANK_W_PINNED	(1UL << 9)

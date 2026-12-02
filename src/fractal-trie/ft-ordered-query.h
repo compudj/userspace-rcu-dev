@@ -30,67 +30,6 @@
 #endif
 
 /*
- * Uncounted nodes (ft_rank_uncounted_on): return the key count of @nf.  An
- * external leaf is one key.  A counted node reads its nr_keys.  An
- * UNCOUNTED node adds the counts of its children, and the key that ends
- * at it if there is one.  It walks down through uncounted children.  Each
- * addend is exact.  The sum is not atomic while writers run: a key can be
- * removed from a child already read, and another inserted in a child not
- * yet read.  The state and the count come from one load of the word.
- * @nf must be resolved (never a skip-encoded slot value).
- */
-static
-unsigned long ft_rank_count_at(struct cds_ft *ft,
-		struct cds_ft_inode_flag *nf)
-{
-	struct cds_ft_inode_flag *child;
-	unsigned long count = 0, w;
-	uint8_t child_key = 0;
-	int pivot;
-
-	if (!nf)
-		return 0;
-	if (ft_node_external(nf))
-		return 1;
-	w = ft_rank_word_load(cds_ft_item_to_metadata(ft_node_ptr(nf)));
-	if (!ft_rank_word_uncounted(w))
-		return w >> 1;
-	if (ft_node_compressed(nf)) {
-		struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(nf);
-
-		return ft_rank_count_at(ft,
-			ft_cn_child_dereference_acquire_prefetch(cn));
-	}
-	if (ft_dereference_external_acquire(
-			cds_ft_item_to_metadata(ft_node_ptr(nf))->external_nodes))
-		count++;
-	pivot = -1;
-	child = ft_node_get_direction(ft, nf, pivot, &child_key, FT_RIGHT, true);
-	while (child) {
-		struct cds_ft_inode_flag *rchild = child;
-
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-		if (caa_unlikely(ft_node_skip_compressed(child))) {
-			unsigned int rewind;
-			struct cds_ft_inode_flag *at_pos;
-
-			/*
-			 * As ft_subtree_key_count: count the live node at the
-			 * encoded position.
-			 */
-			(void) ft_skip_reanchor(ft, child, &rewind, &at_pos);
-			rchild = at_pos;
-		}
-#endif
-		count += ft_rank_count_at(ft, rchild);
-		pivot = child_key;
-		child = ft_node_get_direction(ft, nf, pivot, &child_key,
-				FT_RIGHT, true);
-	}
-	return count;
-}
-
-/*
  * Return the count of @nf for the rank queries.  It is its nr_keys, or
  * ft_rank_count_at for an uncounted node.
  */
