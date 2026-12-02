@@ -3015,8 +3015,10 @@ void ft_canonicalize_chain_compress(struct cds_ft *ft,
  *   - the OLD copy, retired by the flip and freed on commit OK;
  *   - the fresh NEW copy, republished by the flip and freed UNPUBLISHED if
  *     the caller's commit ABORTS.
- * ft_detach_node surfaces both here.  Zeroed means no recompaction happened,
- * or not record_only.  A NULL @recompact_out means the caller does not run
+ * ft_detach_node surfaces both here.  On an error after the recompaction it
+ * surfaces the NEW copy alone: the caller frees it unpublished once its txn
+ * is destroyed, since the copy is born locked on that txn.  Zeroed means no
+ * recompaction happened, or not record_only.  A NULL @recompact_out means the caller does not run
  * a record_only detach.  An ELEVATING detach adds a third group with the
  * OLD copy's lifetime: the orphan chain the upward walk cleared.
  */
@@ -7533,10 +7535,26 @@ end:
 	 * out through @old_recompacted_out.  The caller frees it (call_rcu)
 	 * after its commit succeeds.
 	 *
-	 * A record_only bail (ret != 0) frees the unpublished fresh copy here,
-	 * exactly as the self-committing abort arm.
+	 * A record_only bail (ret != 0) hands the unpublished fresh copy out
+	 * through @recompact_out too, with no old node.  The copy is born
+	 * locked on the caller's txn: it has an entry in that txn's registry.
+	 * So it may be freed only after the caller destroys the txn
+	 * (ft_rekey_detach_free_unpublished).  The self-committing abort arm
+	 * frees it here: its own txn is gone already.
 	 */
-	if (record_only && old_recompacted_node && !ret) {
+	if (record_only && old_recompacted_node && ret) {
+		/*
+		 * Once the recompaction has set @old_recompacted_node, every
+		 * exit returns 0 or -EAGAIN (see the arm below).  The OLD node
+		 * stays live and linked: nothing of this detach committed.
+		 */
+		urcu_assert_debug(ret == -EAGAIN);
+		urcu_assert_debug(recompact_out);
+		if (recompact_out) {
+			recompact_out->old_node = NULL;
+			recompact_out->new_flag = iter_node_flag;
+		}
+	} else if (record_only && old_recompacted_node) {
 		/*
 		 * Hand BOTH copies to the caller:
 		 *   - The OLD copy stays LIVE until the caller's commit
@@ -7562,10 +7580,11 @@ end:
 		 *     an out-of-memory status;
 		 *   - the orphan sweep does not change @ret.
 		 * So the OLD node is freed only after a commit of this detach
-		 * unlinked it.  Under @record_only, nothing here commits: the
-		 * OLD node is LIVE and goes to the caller (above).
+		 * unlinked it.  Under @record_only, nothing here commits: both
+		 * copies go to the caller (above), on success and on error.
 		 */
 		urcu_assert_debug(ret == 0 || ret == -EAGAIN);
+		urcu_assert_debug(!record_only);
 		if (ret) {
 			/*
 			 * ABORTED republish: the rebuilt copy never published.
@@ -7578,7 +7597,6 @@ end:
 			free_cds_ft_node_unpublished(ft,
 				ft_node_ptr(iter_node_flag));
 		} else {
-			urcu_assert_debug(!record_only);
 			free_cds_ft_node(ft, old_recompacted_node);
 		}
 	}
