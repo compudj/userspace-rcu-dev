@@ -138,17 +138,18 @@ struct cds_ft_alloc_arena {
 	/*
 	 * Reclaimed ranges available for reuse.
 	 *
-	 * When a range fills then fully drains, its node-body region is
-	 * released with MADV_DONTNEED (see ft_arena_reclaim_range).  The
-	 * range is then parked here.  range_create recycles it before it
-	 * allocates a fresh one.  This avoids a new mmap, and avoids
-	 * re-applying the NUMA/THP policy.
+	 * When a range fills then fully drains, its node body and its
+	 * metadata after the header page are released with MADV_DONTNEED
+	 * (see ft_arena_reclaim_range).  The range is then parked here.
+	 * range_create recycles it before it allocates a fresh one.  This
+	 * avoids a new mmap, and avoids re-applying the NUMA/THP policy.
 	 *
-	 * Both layouts use this list.  A far range could instead be
-	 * munmap'd to also return its VA.  Recycling avoids the
-	 * munmap+mmap+re-policy churn on range turnover.
+	 * Both layouts use this list.  Beyond FT_ARENA_FREE_RANGES_MAX
+	 * parked ranges, a far range is munmap'd instead, which also
+	 * returns its VA.
 	 */
 	struct cds_list_head free_ranges;
+	unsigned long nr_free_ranges;	/* ranges on @free_ranges */
 	pthread_mutex_t lock;
 	char *name;
 	bool bitmap;
@@ -673,9 +674,9 @@ void superblock_destroy(struct cds_ft_alloc_superblock *sb)
  * Recycle a previously reclaimed range (both layouts), or return NULL if none
  * is parked on the arena's free list.
  *
- * A recycled range's node-body region was MADV_DONTNEED'd.  It re-faults
- * zero on use.  Its header + metadata page stays mapped and retains the
- * range's NUMA / THP policy.  So reusing it avoids a fresh mmap +
+ * A recycled range's node body and its metadata after the header page were
+ * MADV_DONTNEED'd.  They re-fault zero on use.  Its header page stays mapped,
+ * and the mapping keeps the range's NUMA / THP policy.  So reusing it avoids a fresh mmap +
  * re-policy.  Reset the per-range bookkeeping before returning.
  *
  * Caller must hold arena->lock.
@@ -690,6 +691,7 @@ struct cds_ft_alloc_range *range_recycle(struct cds_ft_alloc_arena *arena)
 	range = cds_list_first_entry(&arena->free_ranges,
 			struct cds_ft_alloc_range, node);
 	cds_list_del(&range->node);
+	arena->nr_free_ranges--;
 	range->next_unused = 0;
 	range->nr_live = 0;
 	range->free_list_head = NULL;
@@ -828,40 +830,86 @@ void range_destroy(struct cds_ft_alloc_range *range)
  * under arena->lock.  The range is unreachable.  So the page-returning
  * syscall runs here OUTSIDE arena->lock, to keep mutator latency bounded.
  *
- * Both layouts (far and near) are handled the same way.  MADV_DONTNEED
- * returns the RAM of the node-body region.  The range is parked on
- * arena->free_ranges for range_create to recycle.  The header+metadata
- * page stays mapped.  The comment in the body gives the reasons.
+ * MADV_DONTNEED returns the RAM of the node-body region and of the metadata
+ * after the header page.  The range is then parked on arena->free_ranges for
+ * range_create to recycle, or unmapped when enough are parked (far layout).
+ * The comment in the body gives the reasons.
  */
+/*
+ * At most this many drained ranges stay parked on an arena's free list.  A
+ * further one is unmapped (far layout), so a burst of range turnover, such
+ * as a compaction beside writers, does not keep its peak for good.  A near
+ * range is carved from a superblock and cannot be unmapped alone.  It
+ * stays parked, with only its header page resident.
+ */
+#ifndef FT_ARENA_FREE_RANGES_MAX
+# define FT_ARENA_FREE_RANGES_MAX	8
+#endif
+
+/* The bytes of @arena's range mapping, from its node body to its end. */
+static
+size_t ft_range_mapped_size(const struct cds_ft_alloc_arena *arena)
+{
+	size_t alloc_size = cds_ft_arena_range_alloc_size(arena->item_len_order,
+			arena->bitmap);
+
+	return (alloc_size + cds_ft_get_page_size() - 1) &
+		~(cds_ft_get_page_size() - 1);
+}
+
 static
 void ft_arena_reclaim_range(struct cds_ft_alloc_arena *arena,
 		struct cds_ft_alloc_range *range)
 {
+	char *body = (char *) range - FT_RANGE_PAGE_UNIT;
+	char *meta = (char *) range + cds_ft_get_page_size();
+	char *end = body + ft_range_mapped_size(arena);
+	bool park;
+
 	/*
 	 * Return the node-body region to the OS.  It is the leading
-	 * FT_RANGE_PAGE_UNIT, just before the range header.  Keep the
-	 * header + metadata mapped.  It carries the recycle linkage and
-	 * preserves the range's NUMA / THP policy, so reuse is a
-	 * syscall-free re-fault.  The range is parked on free_ranges for
-	 * range_create to recycle.
+	 * FT_RANGE_PAGE_UNIT, just before the range header.
 	 *
-	 * This is layout-agnostic by design.  A far range owns its mapping
-	 * and could be munmap'd outright to also return the VA.  Recycling
-	 * is preferred for two reasons:
+	 * Return the metadata after the header page too.  It is a 64-byte
+	 * struct cds_ft_metadata_alloc per item: as large as the body for
+	 * the smallest items.  Keeping it mapped left about 1.5 MB per
+	 * parked range, 1.2 GB after a compaction beside writers (third
+	 * review, C-2).  It re-faults zero, as a fresh mmap does.  A
+	 * recycled range hands out its slots by bump allocation only, and
+	 * ft_clear_recycled_slot clears each slot's metadata and bitmap as
+	 * it hands it out.  The header page stays: it holds the list linkage
+	 * and the arena pointer, and it keeps the mapping's NUMA / THP policy
+	 * in place, so reuse is a syscall-free re-fault.
+	 *
+	 * The range is parked on free_ranges for range_create to recycle,
+	 * up to FT_ARENA_FREE_RANGES_MAX ranges.  Recycling is preferred to
+	 * munmap for two reasons:
 	 *
 	 *   - It avoids the munmap + mmap + re-mbind + re-THP churn that
 	 *     range turnover (e.g. recompaction) would otherwise pay.
 	 *   - MADV_DONTNEED only takes mmap_lock for read.  munmap takes it
 	 *     for write, which stalls other threads' faults.
-	 *
-	 * The retained VA is a bounded, reused pool, not a leak.  Capping it
-	 * and munmap'ing the surplus is a later refinement.
 	 */
-	(void) madvise((char *) range - FT_RANGE_PAGE_UNIT,
-			FT_RANGE_PAGE_UNIT, MADV_DONTNEED);
+	(void) madvise(body, FT_RANGE_PAGE_UNIT, MADV_DONTNEED);
+	if (end > meta)
+		(void) madvise(meta, (size_t) (end - meta), MADV_DONTNEED);
 	pthread_mutex_lock(&arena->lock);
-	cds_list_add(&range->node, &arena->free_ranges);
+#ifdef FT_FAR_METADATA
+	park = arena->nr_free_ranges < FT_ARENA_FREE_RANGES_MAX;
+#else
+	park = true;
+#endif
+	if (park) {
+		cds_list_add(&range->node, &arena->free_ranges);
+		arena->nr_free_ranges++;
+	}
 	pthread_mutex_unlock(&arena->lock);
+#ifdef FT_FAR_METADATA
+	/* Unreachable now: it is on no list. */
+	if (!park)
+		(void) munmap((char *) range - FT_FAR_MACRO_SIZE,
+			ft_range_mapped_size(arena));
+#endif
 }
 
 #ifdef DEBUG_COUNTERS
