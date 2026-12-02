@@ -4823,16 +4823,11 @@ static inline
 bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
 {
 #ifdef FEATURE_FT_FAULT_INJECT
-	/*
-	 * Test-only: fail as an allocation failure would.  A real failure
-	 * also leaves the engine's sticky out-of-memory mark on the handle
-	 * (ft_txn_reserve).  This one does not.  The caller's bail is the
-	 * same either way.
-	 */
+	/* Test-only: fail as an allocation failure does. */
 	if (cds_ft_fault_reserve_countdown >= 0) {
 		if (cds_ft_fault_reserve_countdown == 0) {
 			cds_ft_fault_reserve_countdown = -1;
-			return false;
+			return ft_txn_reserve_fault(t->mtxn);
 		}
 		cds_ft_fault_reserve_countdown--;
 	}

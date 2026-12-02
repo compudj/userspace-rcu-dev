@@ -434,6 +434,22 @@ bool ft_txn_reserve(struct ft_txn *h, unsigned int cap)
 	return urcu_txn_sw_reserve(&h->e, cap);
 }
 
+#ifdef FEATURE_FT_FAULT_INJECT
+/*
+ * Test-only: fail a reserve of @h as an allocation failure does.  Latch the
+ * engine's sticky out-of-memory mark, which a failed urcu_txn_sw_reserve
+ * sets.  The commit then reports MEMORY_ERROR.
+ */
+FT_TXN_INLINE
+bool ft_txn_reserve_fault(struct ft_txn *h)
+{
+	urcu_posix_assert(h->e.state == URCU_TXN_SW_PREPARE ||
+			h->e.state == URCU_TXN_SW_OOM);
+	h->e.state = URCU_TXN_SW_OOM;
+	return false;
+}
+#endif
+
 
 /*
  * The record and commit entry points call the debug instruments of
