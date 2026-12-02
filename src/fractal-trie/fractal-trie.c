@@ -1147,11 +1147,13 @@ int _cds_ft_debug_lock_underflows_armed(void)
 }
 
 /*
- * _cds_ft_debug_registry_yields: set *@orphan_reg to the orphan locks a
- * deferred detach registered on its caller's txn, and *@stp_reg to the
- * rekey bails (bail_build) which found the S_top' copy registered on the
- * txn they destroy.  Summed over all tries.  Both are 0 in a build
- * without FEATURE_FT_FAULT_INJECT, which does not count them.
+ * Store two test counters, summed over every trie in the process:
+ *   - in *@orphan_reg, the orphan locks which a deferred detach
+ *     registered on its caller's txn;
+ *   - in *@stp_reg, the rekey bails (bail_build) which found the S_top'
+ *     copy registered on the txn they destroy.
+ * Both are 0 in a build without FEATURE_FT_FAULT_INJECT, which does not
+ * count them.
  */
 void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg)

@@ -38337,11 +38337,12 @@ static int rrf_shape(unsigned long seed, char keys[8][7], char *src,
 }
 
 /*
- * A rekey whose record reserve fails, swept over every reserve of the op
- * (cds_ft_fault_reserve_countdown) and over shapes of the rekey corpus,
- * both rekey_merge and rekey_graft.  The failure is a real one: an
- * allocation failure in ft_flip_txn_reserve.  It reaches the bails after
- * the source detach, such as the marks loop's.
+ * Fail one record reserve of a rekey (cds_ft_fault_reserve_countdown),
+ * for each reserve of the op in turn.  Sweep this over shapes like those
+ * of the rekey corpus (rrf_shape), for both cds_ft_rekey_merge and
+ * cds_ft_rekey_graft.  The knob fails ft_flip_txn_reserve as an
+ * allocation failure would, sticky out-of-memory mark included.  It
+ * reaches the bails after the source detach, such as the marks loop's.
  *
  * After each op:
  *   - cds_ft_verify is clean.  A bail must release every lock it took:
@@ -38354,6 +38355,9 @@ static int rrf_shape(unsigned long seed, char keys[8][7], char *src,
  *     check is skipped, and says so;
  *   - the keys are those before the op when it failed, those after the
  *     move when it succeeded.
+ *
+ * At the end, fail if the knob never fired, or if either hand-off to a
+ * txn registry was never reached (_cds_ft_debug_registry_yields).
  */
 static int test_rekey_reserve_fault_sweep(void)
 {

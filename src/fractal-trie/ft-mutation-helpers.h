@@ -7792,6 +7792,17 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
 
 
 /*
+ * Test witnesses, read by _cds_ft_debug_registry_yields:
+ *   - ft_yield_orphan_reg counts the orphan locks which the sweep of a
+ *     deferred detach registered on the caller's txn;
+ *   - ft_yield_stp_reg counts the rekey bails (bail_build) which found
+ *     S_top' registered on the txn they destroy.
+ */
+#ifdef FEATURE_FT_FAULT_INJECT
+static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;
+#endif
+
+/*
  * Return true if @m has an entry of its own in @t's lock registry
  * (@locks[]).  Such an entry owns the word's release:
  * ft_flip_txn_lock_release_all clears it when @t is destroyed.  A born
@@ -7804,16 +7815,6 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
  * is such a caller.  Its entries are never born: the orphan's acquire
  * took a live word.
  */
-/*
- * Test witnesses of the bails which hand a word to a txn registry
- * (_cds_ft_debug_registry_yields): orphan locks a deferred detach
- * registered on the caller's txn, and rekey bails which found the S_top'
- * copy registered on the txn they destroy.
- */
-#ifdef FEATURE_FT_FAULT_INJECT
-static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;
-#endif
-
 static inline
 bool ft_flip_txn_registers(const struct ft_flip_txn *t,
 		const struct cds_ft_metadata *m)

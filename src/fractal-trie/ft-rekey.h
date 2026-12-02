@@ -9037,12 +9037,6 @@ cells_bail:
 	goto sweep;
 
 bail_build:
-#ifdef FEATURE_FT_FAULT_INJECT
-	if (s_top_prime && !ft_node_external(s_top_prime) &&
-			ft_flip_txn_registers(txn,
-				ft_flag_to_metadata(ft, s_top_prime)))
-		uatomic_inc(&ft_yield_stp_reg);
-#endif
 	/*
 	 * Common unwind for every bail between the graft build and the point
 	 * where the graft's own step has committed its records.  The build
@@ -9057,6 +9051,13 @@ bail_build:
 	 *    @gst_st.dest.
 	 * @marks is swept below, as on every path.
 	 */
+	/* Test witness: S_top' registered on the txn this bail destroys. */
+#ifdef FEATURE_FT_FAULT_INJECT
+	if (s_top_prime && !ft_node_external(s_top_prime) &&
+			ft_flip_txn_registers(txn,
+				ft_flag_to_metadata(ft, s_top_prime)))
+		uatomic_inc(&ft_yield_stp_reg);
+#endif
 	cds_ft_alloc_reserve_drain(ft, &reserve);
 	/*
 	 * The publish-parent fence has EXACTLY ONE owner on this path:

@@ -139,6 +139,9 @@ ALL_CONFIGS=(
 	# makes about a million lane entries.  Red control: adding
 	# -DFT_RED_LANE_HOLDS removes the guard in ft_acq_lane_backoff, and the
 	# detector must then abort.
+	# FT_DEBUG_DOUBLE_TAKE arms the lock tracker (FT_DT_ARMED).  Without
+	# it, test_rekey_reserve_fault_sweep skips its lock-underflow check,
+	# and this is the only config which builds that test.
 	"fault-audit|-DFEATURE_FT_FAULT_INJECT -DFT_DEBUG_TOMBSTONE_AUDIT -DFT_DEBUG_LANE_HOLDS -DFT_DEBUG_DOUBLE_TAKE|u ioff"
 	# FT_DEBUG_REKEY_RETRY_CAP rides here rather than buying a config of its
 	# own: it costs one increment and one compare per rekey attempt, and this
