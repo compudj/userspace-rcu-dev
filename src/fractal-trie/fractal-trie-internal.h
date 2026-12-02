@@ -56,9 +56,9 @@
  * Memory layout (architecture-defaulted; override to force):
  *
  *   FT_NEAR_METADATA            page_size-range item/metadata striding;
- *                               default on 64-bit.
+ *                               default on 32-bit.
  *                               Force selection with -DFT_NEAR_METADATA.
- *   FT_FAR_METADATA             2 MiB macro-range layout; default on 32-bit.
+ *   FT_FAR_METADATA             2 MiB macro-range layout; default on 64-bit.
  *                               Force selection with -DFT_FAR_METADATA.
  *
  * Validation and debugging (disabled by default; testing only, non-trivial
