@@ -111,6 +111,7 @@ fi
 # name | configure-time CPPFLAGS | tests
 #   u=ft_unit  ion=ft_inv-on  ioff=ft_inv-off  imw=ft_inv-on + FT_INV_MW=1
 #   imb=ft_inv built on urcu-memb (test_urcu_ft_inv_memb) + FT_INV_MW=1
+#   ion1, imw1 = ion, imw with URCU_TXN_CACHE_LIMIT=1 (every retire steals)
 ALL_CONFIGS=(
 	# DLM (per-node lock-sets) is no longer a build flag: it is the ONLY
 	# multi-writer implementation, selected at RUNTIME by ft->lock_fine
@@ -124,7 +125,11 @@ ALL_CONFIGS=(
 	# no-op, so the other legs cannot see one held where it must not be:
 	# around a bulk op, or across a nested bulk gate.  Both happened, and
 	# both only showed on memb.
-	"default||u ion ioff imw imwx imb"
+	# imw1 sets the descriptor cache limit to 1 byte: every retire then
+	# steals, so a block is reused one cache grace period after its
+	# commit.  At the default limit a steal is rare, and a proxy resolved
+	# from a stale copy crashed 2 runs in 40 (review 3, N-1).
+	"default||u ion ioff imw imwx imb imw1"
 	# Fault injection drives the acquire bail + re-descend paths: those
 	# acquires never miss single-threaded, and the concurrent oracles merge
 	# DISJOINT key sets, so injection is the only thing that reaches them.
@@ -233,7 +238,11 @@ ALL_CONFIGS=(
 	# arbitrates against a peer, so the raw-read class this config exists to
 	# detect is the class the missing leg hid.  The leg costs 82 s, alongside
 	# ioff's 76 s.
-	"txndbg|-DDEBUG_RCU -DURCU_TXN_SW_EXCL_VALIDATE -DFEATURE_FT_ANCHOR_VALIDATE|u ion ioff imw sp imb"
+	#
+	# ion1 and imw1 here: DEBUG_RCU arms the check that a proxy is never
+	# resolved through a slot on the caller's stack (a copy of the word).
+	# It fires on the first such resolve, a crash needs a reused block.
+	"txndbg|-DDEBUG_RCU -DURCU_TXN_SW_EXCL_VALIDATE -DFEATURE_FT_ANCHOR_VALIDATE|u ion ioff imw sp imb ion1 imw1"
 	# The FT's own resolved-pointer assertion (ft_assert_resolved): a parked
 	# flip proxy handed to an accessor that requires a resolved flag.  It is
 	# the embedder-side counterpart to txndbg's engine-side DEBUG_RCU, and it
@@ -820,6 +829,10 @@ run_test_leg() {	# $1=name $2=test $3=spacing $4=rep $5=outfile -- ONE leg
 	# real.  A section held across a grace period hangs or stalls
 	# reclaim here; under QSBR it is invisible.
 	imb)  bin=$IM; tmo=1800; lbl="ft_inv memb"; env_x=(FT_INV_MW=1) mem=$FT_GATE_MEM_IMW ;;
+	# ion and imw with a descriptor cache limit of 1 byte: every retire
+	# steals.  See the "default" config.
+	ion1) bin=$I; tmo=300;  lbl="ft_inv on1"; env_x=(URCU_TXN_CACHE_LIMIT=1) mem=$FT_GATE_MEM_INV ;;
+	imw1) bin=$I; tmo=1800; lbl="ft_inv mw1"; env_x=(FT_INV_MW=1 URCU_TXN_CACHE_LIMIT=1) mem=$FT_GATE_MEM_IMW ;;
 	# The settle-premise DETECTOR's own validation.  It belongs to a
 	# config that DEFINES -DURCU_TXN_DEBUG_SETTLE and nowhere else:
 	# without the flag it skips, and a detector whose self-test only
