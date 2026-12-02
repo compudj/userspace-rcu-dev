@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(163 + NR_TESTS_REKEY_DLM)	/* +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(164 + NR_TESTS_REKEY_DLM)	/* +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -31637,6 +31637,7 @@ extern int _cds_ft_debug_compact_counts(unsigned long *counts,
 		unsigned int nr) __attribute__((weak));
 enum { CB_C_STEPS, CB_C_BUSY, CB_C_BUSY_RUN_MAX, CB_C_LANE_EARNED,
 	CB_C_LANE_JOINED, CB_C_LANE_NS_MAX, CB_C_LANE_NS_SUM, CB_C_KEPT,
+	CB_C_WAITS, CB_C_WAIT_SKIPPED, CB_C_WAIT_CAPPED, CB_C_STEP_WAITS_MAX,
 	CB_C_NR };
 extern unsigned long _cds_ft_debug_arena_unmaps(void) __attribute__((weak));
 
@@ -31942,6 +31943,118 @@ static int inv_compact_busy_memory(void)
 			"quiet passes, from %lu MB\n", rss2, rss0);
 		ret = -1;
 	}
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * The waits of a compaction step between two walks of a key
+ * (ft_compact_replan_wait).  A step waits for the lock word which refused
+ * its last walk.  It waits inside its read-side section.  So the step's
+ * total waits are capped: at most CWAIT_STEP_MAX, then the next lost walk
+ * ends the step BUSY.  A step which holds the FT-wide writer lock (bulk
+ * mode) does not wait at all: the point writers queue behind that lock.
+ *
+ * Each key's first CWAIT_LOSE walks lose (_cds_ft_debug_compact_lose).
+ * One key then waits less than the cap, and a step of several keys
+ * reaches it.  Checked, from the library's compaction counts:
+ *   - without the bulk gate, every step waits at most CWAIT_STEP_MAX
+ *     times, the first step reaches the cap and ends BUSY, and the pass
+ *     completes;
+ *   - with the bulk gate raised (_cds_ft_debug_bulk_gate_enter), no step
+ *     waits, the lost walks are counted as skipped waits, no step ends
+ *     BUSY, and the pass completes.
+ * Debug builds only.
+ */
+#define CWAIT_KEYS	2000	/* cbusy_build keeps one key in five */
+#define CWAIT_LOSE	3
+#define CWAIT_STEP_MAX	8	/* FT_COMPACT_STEP_WAITS */
+
+extern void _cds_ft_debug_compact_lose(unsigned long n) __attribute__((weak));
+extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft)
+	__attribute__((weak));
+extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft)
+	__attribute__((weak));
+
+static int cwait_pass(struct cds_ft *ft, bool bulk)
+{
+	const char *what = bulk ? "bulk gate" : "no gate";
+	struct cds_ft_compact_state *st;
+	unsigned long c0[CB_C_NR], c1[CB_C_NR], a[CB_C_NR];
+	unsigned long steps = 0, busy = 0, most = 0, first = 0;
+	enum cds_ft_compact_status s;
+	int ret = 0;
+
+	if (cds_ft_compact_begin(ft, &st) != CDS_FT_STATUS_OK)
+		abort();
+	cbusy_counts(c0);
+	do {
+		cbusy_counts(a);
+		s = cds_ft_compact_step(st, 0);
+		cbusy_counts(c1);
+		if (c1[CB_C_WAITS] - a[CB_C_WAITS] > most)
+			most = c1[CB_C_WAITS] - a[CB_C_WAITS];
+		if (!steps)
+			first = s;
+		steps++;
+		busy += s == CDS_FT_COMPACT_BUSY;
+		rcu_quiescent_state();
+	} while (s != CDS_FT_COMPACT_DONE && s != CDS_FT_COMPACT_OOM &&
+		steps < 100000);
+	cds_ft_compact_end(st);
+	fprintf(stderr, "# inv_compact_step_wait %s: %s after %lu steps (%lu "
+		"BUSY, first %d); waits %lu, at most %lu in one step; skipped "
+		"%lu; steps ended at the cap %lu\n", what,
+		s == CDS_FT_COMPACT_DONE ? "DONE" : "NOT DONE", steps, busy,
+		(int) first, c1[CB_C_WAITS] - c0[CB_C_WAITS], most,
+		c1[CB_C_WAIT_SKIPPED] - c0[CB_C_WAIT_SKIPPED],
+		c1[CB_C_WAIT_CAPPED] - c0[CB_C_WAIT_CAPPED]);
+	if (s != CDS_FT_COMPACT_DONE) {
+		fprintf(stderr, "inv_compact_step_wait %s: not done\n", what);
+		ret = -1;
+	}
+	if (bulk && (c1[CB_C_WAITS] != c0[CB_C_WAITS] || busy ||
+			c1[CB_C_WAIT_SKIPPED] == c0[CB_C_WAIT_SKIPPED])) {
+		fprintf(stderr, "inv_compact_step_wait: a step waited under "
+			"the FT-wide lock, or ended BUSY, or lost no walk\n");
+		ret = -1;
+	}
+	if (!bulk && (most > CWAIT_STEP_MAX ||
+			first != CDS_FT_COMPACT_BUSY ||
+			c1[CB_C_WAIT_CAPPED] == c0[CB_C_WAIT_CAPPED])) {
+		fprintf(stderr, "inv_compact_step_wait: a step waited %lu "
+			"times (cap %d), or the cap never ended a step\n",
+			most, CWAIT_STEP_MAX);
+		ret = -1;
+	}
+	return ret;
+}
+
+static int inv_compact_step_wait(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	int ret = 0;
+
+	if (!_cds_ft_debug_compact_lose || !_cds_ft_debug_compact_counts ||
+			!_cds_ft_debug_bulk_gate_enter ||
+			!_cds_ft_debug_bulk_gate_exit) {
+		fprintf(stderr, "# inv_compact_step_wait: needs a debug "
+			"build\n");
+		return 0;
+	}
+	ft = cbusy_build(&group, CWAIT_KEYS);
+	_cds_ft_debug_compact_lose(CWAIT_LOSE);
+	if (cwait_pass(ft, false))
+		ret = -1;
+	_cds_ft_debug_bulk_gate_enter(ft);
+	if (cwait_pass(ft, true))
+		ret = -1;
+	_cds_ft_debug_bulk_gate_exit(ft);
+	_cds_ft_debug_compact_lose(0);
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+		ret = -1;
 	if (drain_and_destroy(ft, group))
 		ret = -1;
 	return ret;
@@ -34843,6 +34956,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_compact_one_pass);
 	RUN_TEST(inv_compact_vs_writers_done);
 	RUN_TEST(inv_compact_busy_memory);
+	RUN_TEST(inv_compact_step_wait);
 	if (_cds_ft_debug_lane_set_at)
 		RUN_TEST(inv_lane_episode);
 	else

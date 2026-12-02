@@ -4760,26 +4760,28 @@ enum cds_ft_compact_status {
  * the FT-wide writer lock.  Concurrent RCU readers are permitted throughout.
  * Other tries sharing the group keep mutating: the group stays online.
  *
- * Returns CDS_FT_COMPACT_DONE once the trie is fully compacted.  Returns
- * CDS_FT_COMPACT_OOM if it stopped early under memory pressure.  An
- * allocation failed, so the one-shot leaves the affected node in place and
- * STOPS rather than walking the rest of the trie into doomed allocations.
- * The trie then stays valid and correct, only partially compacted.  A
- * caller that wants to free memory and continue from where it stopped
- * should drive the resumable cds_ft_compact_begin/step/end API instead
- * (cds_ft_compact does not resume across calls).
+ * Returns:
+ *   - CDS_FT_COMPACT_DONE once the trie is fully compacted;
+ *   - CDS_FT_COMPACT_OOM if an allocation failed (see below);
+ *   - CDS_FT_COMPACT_BUSY, with nothing done, while another pass of @ft is
+ *     in flight (from cds_ft_compact_begin or cds_ft_compact);
+ *   - CDS_FT_COMPACT_INVALID_ARGUMENT, with nothing done, for a NULL @ft or
+ *     a call from inside a read-side critical section (see below).
  *
- * Writer contention does not stop the call.  When point writers change the
- * part of the trie that a relocation planned on, the step stops on that key,
- * and the call steps again from it.  A key which keeps losing earns the
- * trie's escalation lane, as a point operation does: the point writers of
- * the trie then queue behind it for one walk of one key path, which is
- * bounded in work, not in time.  So the call completes
- * beside steady writers.  Returns
- * CDS_FT_COMPACT_INVALID_ARGUMENT, with nothing done, for a NULL @ft or a
- * call from inside a read-side critical section (see below).  Returns
- * CDS_FT_COMPACT_BUSY, with nothing done, while another compaction of @ft is
- * in flight: a pass of cds_ft_compact_begin, or another cds_ft_compact.
+ * On an allocation failure, the call leaves the affected node in place and
+ * STOPS, rather than walking the rest of the trie into doomed allocations.
+ * The trie stays valid and correct, only partially compacted.  A caller
+ * which wants to free memory and continue should drive the resumable
+ * cds_ft_compact_begin/step/end API instead.  cds_ft_compact does not
+ * resume across calls.
+ *
+ * Writer contention does not stop the call.  Point writers may change the
+ * part of the trie that a relocation planned on.  The step then stops on
+ * that key, and the call steps again from it.  A key which keeps losing takes
+ * the trie's escalation lane, as a point operation does after many lost
+ * retries.  The lane is a FIFO lock.  Until that key is relocated, the
+ * trie's point writers take the lane too, one at a time.  So the call
+ * completes beside steady writers.
  *
  * Memory reclaim is deferred (RCU grace period): resident memory does not
  * drop synchronously when this returns, but once a grace period has
@@ -4863,22 +4865,26 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  *                         failure.
  *   CDS_FT_COMPACT_BUSY - stopped early: a relocation lost a lock-set to a
  *                         peer.
- * The trie is valid at every step boundary. On CDS_FT_COMPACT_OOM or
+ * The trie is valid at every step boundary.  On CDS_FT_COMPACT_OOM or
  * CDS_FT_COMPACT_BUSY the bound cursor is left at the interrupted key.
  * After an OOM, free memory first.  Then call this again to RESUME.  On
  * BUSY there is nothing to free.  The step then re-attempts that key
  * inclusively and loses no key.  (An un-relocated node of any key pins its
- * whole old arena range against reclaim.)  @st carries the attempts the key
- * lost from step to step: after a few BUSY steps on one key, the step takes
- * the trie's escalation lane, as a point operation does after its retries.
- * The step returns with no lane episode open, so a caller which pauses
- * between steps leaves no writer queued behind it.  The next step takes the
- * lane again at its first attempt.  (cds_ft_compact keeps the episode
- * across its own BUSY steps, since it steps again at once.)
- * Between two walks of a key, a step waits up to ~1.3 ms for the lock word
- * which refused it, inside its read-side section (in bulk mode also under
- * the FT-wide writer lock).  That holds back grace periods, and in bulk
- * mode the trie's writers, for up to ~10 ms per step.
+ * whole old arena range against reclaim.)  @st carries the walks the key
+ * lost from step to step.  Once the key has lost as many as a point
+ * operation must lose, the step takes the trie's escalation lane (see
+ * cds_ft_compact).
+ * When the step returns, the trie's writers no longer queue behind its
+ * key.  So a caller which pauses between steps leaves no writer queued
+ * behind it.  The next step takes the lane again at its first attempt.
+ * (cds_ft_compact keeps the writers queued across its own BUSY steps,
+ * since it steps again at once.)
+ * Between two walks of a key, a step waits up to ~1.3 ms for the lock
+ * word which refused the last walk.  It waits inside its read-side
+ * section, so it holds back grace periods.  A step waits at most 8 times
+ * in all, ~10 ms; the next lost walk ends it BUSY.  While a bulk op is
+ * live, the step holds the trie-wide writer lock: it does not wait then,
+ * and walks the key again at once.
  */
 enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		size_t batch);
