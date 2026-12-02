@@ -296,8 +296,8 @@ refused.
 So a lock held for long costs a give-up, never a deadlock.  No grace
 period enters this wait.  The lane holder waits for none.  No point op
 waits for one while it holds a node lock.  The bulk ops wait for grace
-periods, at their drain seams.  graft and graft_swap run on these
-groups.  The other five bulk ops are still refused (section 7).
+periods, at their drain seams.  graft, graft_swap and detach run on
+these groups.  The other four bulk ops are still refused (section 7).
 Section 7.2 gives why they do not deadlock with a promotion.
 
 On a COARSE or external-sync trie, the writer exclusion replaces the
@@ -449,7 +449,7 @@ depth or with the dynamic form, and returned
 that refusal.  Its open points were decided on 2026-12-01 (open
 question 9).
 
-graft and graft_swap implement it (`ft_rank_restate_walk`).  detach,
+graft, graft_swap and detach implement it (`ft_rank_restate_walk`).
 merge, merge_at, rekey_graft and rekey_merge still refuse these groups.
 Before rekey or merge lift their refusal, their count folds must not
 bake into a node the walk set (section 7.4, item 4).

@@ -2282,10 +2282,18 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
  *   lock per trie, so any mix of update operations may be called
  *   concurrently.
  *
- * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth or the dynamic mode
- * (cds_ft_group_attr_set_rank_uncounted_depth,
- * cds_ft_group_attr_set_rank_dynamic).
+ * On a group with uncounted nodes
+ * (cds_ft_group_attr_set_rank_uncounted_depth or
+ * cds_ft_group_attr_set_rank_dynamic), the detached content lands at a
+ * smaller depth.  So the detach decides again, for each detached node
+ * and each node it builds, whether it keeps a count.  It does so with a
+ * walk down from the root of the detached trie, after the grace period
+ * which follows the unlink.  The walk visits the uncounted nodes of the
+ * detached content, and its counted nodes which land below the uncounted
+ * depth.  So the detach costs time in the size of that region, not only
+ * in @key_len.  The writers of @ft wait for the walk: the detach takes
+ * the writer lock of @ft again after that grace period.  No size limit
+ * applies.
  */
 enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len,
@@ -3665,11 +3673,10 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  * keys, so it is above the key count at every instant.  The results of
  * these queries are then approximate.  They are exact when no writer runs.
  *
- * Bulk ops move subtrees to another depth.  cds_ft_graft and
- * cds_ft_graft_swap decide again whether each node they move keeps a
- * count, at a cost given in their comments.  The other bulk ops still
- * return CDS_FT_STATUS_NOT_SUPPORTED and change nothing:
- *   - cds_ft_detach;
+ * Bulk ops move subtrees to another depth.  cds_ft_graft,
+ * cds_ft_graft_swap and cds_ft_detach decide again whether each node they
+ * move keeps a count, at a cost given in their comments.  The other bulk
+ * ops still return CDS_FT_STATUS_NOT_SUPPORTED and change nothing:
  *   - cds_ft_merge and cds_ft_merge_at;
  *   - cds_ft_rekey_graft and cds_ft_rekey_merge.
  *
@@ -3704,8 +3711,9 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
  * built at a start depth below it starts uncounted, and stays uncounted.
  * Without it, a new trie has no uncounted node, not even the root.
  *
- * As with an uncounted depth, cds_ft_graft and cds_ft_graft_swap are
- * supported, and the other bulk ops return CDS_FT_STATUS_NOT_SUPPORTED.
+ * As with an uncounted depth, cds_ft_graft, cds_ft_graft_swap and
+ * cds_ft_detach are supported, and the other bulk ops return
+ * CDS_FT_STATUS_NOT_SUPPORTED.
  * The results of the rank queries are approximate while writers run, and
  * exact when none runs.
  *

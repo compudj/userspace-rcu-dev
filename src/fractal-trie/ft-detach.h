@@ -122,6 +122,12 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 		}
 		/* Fresh root for @ft: name its owner while still invisible. */
 		fresh_meta->parent_word = ft_trie_parent(ft);
+		/*
+		 * It becomes the source's root.  Give it the state of a new
+		 * root, as cds_ft_create does (design section 7.5).  The
+		 * detached root keeps its depth, 0, and its state.
+		 */
+		ft_rank_build_state(ft, fresh_meta, 0, NULL, NULL);
 
 		/*
 		 * Move the source root into the detached trie.
@@ -313,7 +319,17 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				struct cds_ft_metadata *child_meta =
 					cds_ft_item_to_metadata(
 						ft_node_ptr(child));
-				detached_count = ft_nr_keys_get(child_meta);
+				/*
+				 * Read the exact count: an uncounted node
+				 * holds no count (design section 7.5).  No
+				 * other writer changes a count in the bulk
+				 * window before the seam below.
+				 */
+				detached_count = ft_rank_uncounted_on(ft) ?
+					ft_rank_count_at(ft,
+						ft_resolve_skip_compressed(ft,
+							child)) :
+					ft_nr_keys_get(child_meta);
 			} else {
 				detached_count = 1;	/* One key (possibly with duplicates). */
 			}
@@ -618,6 +634,25 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 					ft_meta_parent_slot_offset_set(m, 0);
 #endif
 				}
+				/*
+				 * Re-state the detached content (design
+				 * sections 7.4 and 7.5).  It moved to a smaller
+				 * depth: the nodes which land below the
+				 * uncounted depth are demoted and pinned.  The
+				 * seam above waited for a grace period, and the
+				 * detach's count fold committed before it.  So
+				 * no reader of @ft reaches these nodes, no fold
+				 * bakes into them later, and @detached is
+				 * exclusive: the walk uses plain stores.
+				 */
+				if (detached->rank_state) {
+					struct ft_rank_restate rs = {
+						.ft = detached, .glue = &glue,
+					};
+
+					(void) ft_rank_restate_walk(&rs,
+						detached->root, 0, NULL);
+				}
 				ft_glue_free_old(detached, &glue);
 				ft_glue_fini(&glue);
 			} else {
@@ -697,17 +732,6 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
 		FT_TP(detach_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
-	/*
-	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
-	 * depth, they would move subtrees to another depth.  In the dynamic
-	 * mode, they could place an uncounted node below a counted one
-	 * (design section 7).
-	 */
-	if (ft_rank_uncounted_on(ft)) {
-		FT_TP(detach_exit, (int) CDS_FT_STATUS_NOT_SUPPORTED);
-		return CDS_FT_STATUS_NOT_SUPPORTED;
-	}
-
 	/*
 	 * Root-level detach (key_len == 0) is valid for both
 	 * variable-length and fixed-length groups.  See cds_ft_graft.
