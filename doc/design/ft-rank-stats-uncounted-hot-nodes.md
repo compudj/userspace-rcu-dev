@@ -295,8 +295,9 @@ refused.
 
 So a lock held for long costs a give-up, never a deadlock.  No grace
 period enters this wait.  The lane holder waits for none.  No point op
-waits for one while it holds a node lock.  The bulk ops, which do, are
-refused on these groups (section 7).
+waits for one while it holds a node lock.  The bulk ops wait for grace
+periods, at their drain seams.  They are refused on these groups today.
+Section 7.2 gives why they would not deadlock with a promotion.
 
 On a COARSE or external-sync trie, the writer exclusion replaces the
 locks and the lane.  On an exclusive trie, no other thread runs.  The
@@ -440,14 +441,355 @@ the root would make `cds_ft_count_keys` cheap again (section 9).
 
 ## 7. Bulk ops
 
-The static form refuses the bulk ops (graft, graft_swap, detach, merge,
-merge_at, rekey_graft, rekey_merge).  The dynamic form refuses them too, in
-its first version.  With a stored state they could be supported.  A bulk
-op could place a subtree with an uncounted root under a counted node.  It
-would then compute and store the counts of the subtree's uncounted nodes,
-bottom-up, under the FT-wide writer lock.  Point writers can run during a
-drain seam (`ft_writer_lock_gp_wait`) of a bulk op.  So a bulk op never
-carries across a seam a count which they can still reach.
+Today the seven bulk ops refuse a group with an uncounted depth or
+with the dynamic form.  They are graft, graft_swap, detach, merge,
+merge_at, rekey_graft and rekey_merge.  They return
+`CDS_FT_STATUS_NOT_SUPPORTED`.  This section is the design to lift
+that refusal.  It is not implemented.  Its open points were decided on
+2026-12-01 (open question 9).
+
+### 7.1 Counts in a bulk op today
+
+- A bulk op moves a subtree whole.  Its nodes keep their `nr_keys`
+  words, at a new start depth.
+- It reads the count of the moved root, with `ft_nr_keys_get` or
+  `ft_node_key_count`.
+- It folds that count into the destination's ancestors, in the commit
+  that publishes the move (`glue.count_delta`,
+  `ft_flip_txn_record_count_parent`).  The commit that unlinks the
+  source folds the opposite delta into the source's ancestors.
+- The fold is the count walk of the point writers.  On these groups
+  `ft_rank_walk_locks` is true, so it already stops below the first
+  uncounted ancestor.  It takes no lock: the bulk op excludes every
+  writer (`ft_flip_txn_excludes_all`).
+- A fresh node of a bulk op stores the count its builder computed.
+
+Three things break with uncounted nodes:
+
+1. The count reads.  On an uncounted node they return the state bits
+   shifted right, not a count.
+2. The depth.  A static group needs every node uncounted exactly when
+   its start depth is below L.  A move breaks that for the nodes which
+   cross L.  In the dynamic form, an uncounted moved root can land
+   below a counted node, and a pinned node can land at depth L or
+   more.
+3. The fresh nodes.  These bulk builders do not call
+   `ft_rank_build_state`:
+   - the fresh roots;
+   - the nodes which `ft_split_compressed_graft_build` builds itself;
+   - the merged nodes of the merge;
+   - the rekey's copies.
+
+   The builders which go through `ft_build_branch` do call it, but two
+   of them pass a wrong depth (section 7.5).
+
+The source and the destination are always in the same group.  The
+cross-trie ops check it, and a detached trie joins the group of its
+source.  So both have the same L and the same form.
+
+### 7.2 When writers can see the moved subtree
+
+Every bulk op runs in a bulk window.  The op enters it with
+`CDS_FT_SCOPED_BULK_GATE` or `ft_move_gate_enter`.  It raises the gate,
+waits for one grace period, and takes the bulk lock (`bulk_lock`).  The
+window lasts from the end of that grace period to the gate's exit.  In
+the window, every writer scope of the destination takes its FT-wide
+lock.  Point writers, the writers' promotions and the recount steps run
+in a writer scope, so they queue on that lock.  The source of a
+cross-trie op is exclusive, so it has no point writers.
+
+At a drain seam (`ft_writer_lock_gp_wait`), the bulk op drops the
+FT-wide lock while it waits for a grace period.  Point writers run
+then.  Between two seams, only the bulk op changes counts, and
+`ft_rank_count_at` returns an exact count.
+
+A writer admitted at a seam relies on the top rule.  Its climb stops
+below the first uncounted node.  If that node were below a counted one,
+the counted node would miss the writer's change.  So the top rule must
+hold at every seam, and when the window ends.
+
+A promotion or a recount step never waits for a bulk op in a cycle.  At
+a seam, the bulk op holds the bulk lock and keeps the gate raised.  It
+holds no FT-wide lock and no node lock, and it is not in the lane.  No
+promotion and no step takes the bulk lock or waits for the gate.  The
+other waits are these:
+
+| actor | holds | waits for |
+| --- | --- | --- |
+| bulk op, at a seam | bulk lock | a grace period, then the FT-wide lock |
+| step on FINE, at a seam | FT-wide lock, read section | the lane, then node locks, bounded |
+| step on FINE, begun before it | read section | the lane, then node locks, bounded |
+| step on COARSE, at a seam | FT-wide lock, read section | nothing |
+| promotion on FINE, begun before it | read section | the lane, then node locks, bounded |
+| promotion on COARSE, at a seam | FT-wide lock | nothing |
+
+A bounded wait ends after `FT_RANK_PROMOTE_NS` for a promotion, and
+after `FT_RANK_STEP_NS` for a step.
+
+On a FINE trie, no writer's promotion begins in the window.  A writer
+scope which finds the gate raised takes no read-side section, so it
+keeps no candidate (`ft_rank_txn_follow_on`).  `ft_rank_promote` also
+gives up on a FINE trie while the gate is raised (`ft_bulk_active`).
+On a COARSE trie, `ft_rank_promote` returns through
+`ft_rank_promote_excl` before that check.  So a COARSE writer admitted
+at a seam can promote a node there.  It does so in its own scope,
+under the FT-wide lock, and takes no node lock.
+
+The bulk op's grace period waits for the read-side section of a step or
+of a FINE promotion.  Its take of the FT-wide lock waits for a step or
+a COARSE promotion.  Every node lock take of a promotion or a step is
+bounded in time (`ft_rank_take_retry`, `FT_RANK_TAKE_NS`).  So is the
+promotion (`FT_RANK_PROMOTE_NS`) and the step (`FT_RANK_STEP_NS`).  So
+the read-side section which the grace period waits for is bounded,
+and every wait ends.  The time bounds carry this argument.
+
+One premise adds to this: the bulk op holds no node lock at a seam.
+With it, the takes do not even contend with the bulk op.  The seam rule
+of `ft_writer_lock_gp_wait` states it.  `ft_seam_check` tests it under
+`FEATURE_FT_HOLD_TRACE`.  Nothing enforces it in a release build.
+
+The wait for the lane is not bounded by time.  A lane holder which
+entered its writer scope in the window holds the FT-wide lock, so a
+step cannot run beside it.  Any other lane holder entered its scope
+before the window.  It does not need the FT-wide lock, and waits for
+nothing the bulk op holds at a seam.  This is a
+reading of the code, not a proof.  The concurrency review must confirm
+it.
+
+### 7.3 The new state of a node
+
+The publish point is the slot where the commit links the moved or
+fresh nodes.  The state of a moved or fresh node depends on its new
+start depth n, and on the new state of its parent.  So it is decided
+top-down, from the stable node above the publish point.  The counts
+are then computed bottom-up.
+
+Static form (uncounted depth L, no dynamic mode):
+
+- n below L: uncounted and pinned, heat zero.
+- n at L or more: counted, with its exact count.
+
+Dynamic form, with L (L is 0 without an uncounted depth):
+
+- n below L: uncounted and pinned, heat zero.  A counted node is
+  demoted, and needs no count.  Its parent is at a smaller depth, so
+  it is uncounted and pinned too.
+- n at L or more, new parent counted: counted, with its exact count.
+  So every uncounted node below it is made counted too.
+- n at L or more, new parent uncounted or no parent: the node keeps
+  its state.  An uncounted node stays uncounted and keeps its heat.  A
+  pinned node stays uncounted, and loses its pin.  A counted node stays
+  counted.
+
+A fresh node in the last case follows these rules, in order:
+
+1. It takes the place of an existing uncounted node: it keeps that
+   node's state and heat.  A copy, a split piece which starts where
+   the run started, and a merged node which replaces a destination
+   node take such a place.
+2. One of its children was uncounted before the op, or is a fresh node
+   which these rules make uncounted: it is uncounted.  It takes the
+   highest heat among those children.
+3. Otherwise it is counted.
+
+Under an uncounted parent, these are the two cases of section 5.5.
+Under a counted parent, either case would build an uncounted fresh
+node below a counted one, and break the top rule.  There the fresh
+node is counted, as any node is.  So the bulk builders do not apply
+section 5.5.  The walk of section 7.4 sets the states instead.
+
+### 7.4 How the new state is written
+
+1. The exact count.  After the last seam before the commit, the op
+   computes the moved count with `ft_rank_count_at`.  That count feeds
+   the fold, as today.  `ft_rank_count_at` is in
+   `ft-ordered-query.h`, which `fractal-trie.c` includes after the bulk
+   units.  So it moves to `ft-mutation-helpers.h`, beside
+   `ft_rank_children_sum`.  `ft_node_key_count` calls it when the
+   stored state is on.
+2. The fold changes in one point only: it samples no heat for a bulk
+   op (section 7.6).  The bulk op demotes no ancestor of the
+   destination.  It could not, for two reasons.  A static group may
+   have uncounted nodes only below L.  The dynamic form would lose the
+   exact counts above the publish point.
+3. The bulk builders set no rank state.  A fresh node keeps the word
+   its builder leaves.
+4. A walk sets the states, after the last seam before the commit.  A
+   writer admitted at a seam can still change a state.  A FINE writer
+   can demote a node there.  A COARSE writer can promote one.  In
+   the destination, the walk starts at the publish point.  The content
+   which leaves the live trie gets a walk of its own, from the root of
+   the trie which receives it (section 7.5).  So graft_swap runs two
+   walks.  The state of the stable node above a walk's start is final.
+   So the walk knows the final state of each node's parent.  On the way
+   down, it decides the state of each fresh and moved node by section
+   7.3.  A fresh node under an uncounted parent needs the states of its
+   children before the op, so the walk looks below it first.  On the
+   way up, it computes the count of each node which ends counted.
+5. The walk does not descend below a node in two cases:
+   - an existing node whose start depth and state do not change;
+   - a node which is counted before and after the op.  Every node
+     below it is counted, stays counted, and keeps its count.
+6. The walk writes each word in one of three ways:
+   - a fresh node, still unpublished: a plain store;
+   - an existing node which is in the destination after the commit: a
+     record in that commit.  The record is tagged
+     `FT_NR_KEYS_PROXY_TAG`, as the count folds are;
+   - an existing node which leaves the live trie: a plain store after
+     the next seam.  The seam waits for a grace period, so no reader of
+     the live trie can reach the node then.  The detached content and
+     graft_swap's displaced content are such nodes.  The op already
+     stores `detached_count` and `old_count` that way.
+7. Some copies replace a node at the same place, outside the walk.
+   Such a copy keeps the node's state (`ft_rank_copy_state`).  A point
+   op's copy does the same.
+   The rekey's copies on the source path, and the recompaction of the
+   node which owns the publish slot, are such copies.
+
+What follows:
+
+- The state words flip with the structure.  A reader never sees a
+  moved node in its old state at its new place.  A point writer
+  admitted at a seam finds the top rule true.
+- The re-state adds nothing to a failed op.  A record on a source node
+  takes effect only at the commit.  So a failed cross-trie op leaves
+  the source unchanged, and a failed rekey leaves its trie unchanged.
+- No count is carried across a seam on a node point writers can reach.
+- A second record on one slot merges onto the first (`ft_txn_record`).
+  It must pass the first record's new value as its old one, with the
+  same tag.  So the walk reads each word through the txn, as the fold
+  does.  A re-state record and a count fold on the same node then do
+  not conflict.
+
+The records have no cap.  `urcu_txn_sw_record` grows the record array
+on demand.  On out of memory it fails before the commit.  The failure
+is sticky: the commit reports it.  The op then returns
+`CDS_FT_STATUS_MEMORY_ERROR` with both tries unchanged.
+
+One constraint comes with it.  Several bulk ops reserve their txn up
+front (`ft_flip_txn_create_bounded`), at a point where a failure is
+still clean.  Their records after that point must not allocate.  For
+example, the merge reserves its txn before it unlinks the source.  The
+unlink is its last step which can fail.  Every record after it must
+not allocate.  So these ops count the nodes they will re-state, and add
+that number to the reservation.  The count must come after the last
+seam before the commit: a demotion at a seam can grow the region.
+
+One reserved txn spans a seam: graft_swap's `extract_txn`, on the swap
+trie.  It is reserved before the seam and commits after it.  It
+carries no re-state record: the displaced content gets plain stores.
+
+### 7.5 Per op
+
+The moved subtrees, and where their new state is set:
+
+| op | moved subtree | start depth | its new state is set |
+|----|---------------|-------------|----------------------|
+| graft | the source's content | 0 to k | by records in the attach commit |
+| graft_swap | the swap trie's content | 0 to k | by records in the dst commit |
+| graft_swap | dst's old content | k to 0 | by plain stores, after the seam |
+| detach | the content at k | k to 0 | by plain stores, after the seam |
+| merge | the source-only subtrees | unchanged | by records in the merge commit |
+| merge_at | the source-only subtrees | s to d | by records in the merge commit |
+| rekey_graft, rekey_merge | the subtree at s | s to d | by records in the rekey commit |
+
+k is the length of the op's key.  s and d are the source and
+destination key lengths.  A root-level graft, graft_swap or detach
+(k = 0) moves a root to depth 0: nothing changes depth.
+
+merge_at has three arms in `ft_merge_at_inner`.  The union builds
+merged nodes.  A whole source (s = 0) is a graft (`ft_graft_keylen`).
+An empty destination root is a detach then a root swap
+(`ft_detach_keylen`).  The last two take the graft and detach rules.
+
+
+- graft (`ft_graft_keylen`).  The count read is `src_count`.  The
+  attach commit can still fail and restore the source root.  The
+  records then never take effect.  merge_at and graft_swap reach the
+  graft through `ft_graft_keylen` too.  The source keeps a fresh root.
+  The walk does not reach it.  So the op gives it the state of a new
+  root, as `cds_ft_create` does (`ft_rank_build_state` at depth 0).
+  It is the one fresh node of a bulk builder which sets its own state.
+- graft_swap.  The delta is the swap trie's count minus the displaced
+  count.  Both counts are exact sums, read before the commit.  The
+  displaced content is re-stated from the swap trie's root, after the
+  seam of `cds_ft_graft_swap`.
+- detach (`ft_detach_keylen`).  The count read is `detached_count`.
+  The subtree moves to a shallower depth.  The nodes which land below
+  L are demoted and pinned, in both forms.  In the dynamic form with L
+  = 0, the new root keeps its state: it has no parent.  The plain
+  stores run after the last seam, from the result trie's root.  A root
+  detach leaves a fresh root in the source, built at depth 0.
+- merge and merge_at, the union arm.  `ft_merge_child_count` and the
+  merged count need the exact sums.  A merged node is fresh: the walk
+  sets its state.  cds_ft_merge does not change depths.  So in a
+  static group, the walk sets only the states of the merged nodes.
+- rekey_graft and rekey_merge (`ft_rekey_one_decide`).  The moved
+  subtree is live in the same trie.
+- The depth given to `ft_rank_build_state`.  `ft_build_branch` passes
+  the index into its key as the depth.  Two bulk callers pass a local
+  buffer which starts at index 0, so the depth is wrong:
+  - the rekey's survivor branch (`ft-rekey.h`, a one-byte buffer);
+  - the old suffix of `ft_split_compressed_graft_build`
+    (`ft-graft.h`).
+
+  With the walk, the bulk paths skip `ft_rank_build_state`.
+  `ft_build_branch` is on a bulk path exactly when it gets a glue: the
+  insert calls it without one.  So these two depths set no state, and
+  need no fix.  The rekey's survivor branch is on the source path, and
+  the walk does not reach it.  It replaces the resting node: the
+  collapse retires that node and lays the run in its place.  So it
+  keeps that node's state (`ft_rank_copy_state`), as the copies of
+  item 7 of section 7.4 do.  The run can be an ancestor of the
+  destination's publish point.  Its state is then final before the
+  walk starts.
+
+### 7.6 Edge cases
+
+- A compressed node has one start depth, so a run which crosses L is
+  uncounted.  A split at the boundary builds each piece with its own
+  start depth.
+- A skip-compressed slot names the run's child.  The moved root is
+  resolved (`ft_resolve_skip_compressed`) before its word is read.  The
+  re-state walk uses `ft_rank_next_slot`.  A slot that does not
+  re-anchor cannot occur in the window, and is a bug there.
+- The fold stops at an uncounted ancestor of the publish point, as a
+  point writer's climb does.  It does not sample that node's heat.  A
+  bulk op samples no heat, for two reasons.  Bulk ops are rare, so
+  their stops say little about how often a node is written.  And no
+  promotion candidate is then queued inside a bulk window.  The count
+  walk which the bulk ops share with the point writers must skip
+  `ft_rank_heat_sample` for them.
+- The heat and its epoch live in the node's metadata, and move with
+  it.  The epoch comes from `CLOCK_MONOTONIC_COARSE`, so it means the
+  same thing in any trie.
+
+### 7.7 Verify and cost
+
+`cds_ft_verify` needs no new check.  `ft_verify_rank_state` already
+checks three rules:
+
+- the top rule;
+- a node is pinned exactly when its start depth is below L;
+- in the static form, a node is uncounted exactly when its start depth
+  is below L.
+
+`cds_ft_verify` also checks the stored count of every counted node.  A
+new test will verify both tries after each bulk op.  It will cover a
+move across L in each direction, and the dynamic form.
+
+The cost is accepted.  The API comments of the seven ops will state
+it:
+
+- The re-state visits the moved uncounted region.  A move to a
+  shallower depth also visits the counted nodes which land below L.
+  Today a graft does work in the key length.  With the re-state, it
+  does work in the size of that region.
+- It all runs in the bulk window, so the destination's point writers
+  wait for it.  There is no size limit: no op refuses a large region.
+- Each recorded node costs one record and one parked proxy.  The
+  parked record array is held until a grace period, as for any
+  commit.
 
 ## 8. Costs and limits
 
@@ -549,9 +891,23 @@ Still to measure:
    the lock orderings of the FT-rankpro-locks herd7 tests, and on the
    bound of the lane's retries.  It has no model of its own.
 4. Done: writers and the recount promote; readers store nothing.
-5. Done: the audit of the builder sites (section 5.5).
+5. Done for the point ops: the audit of the builder sites (section
+   5.5).  The bulk builders will set no rank state.  One walk sets it
+   (section 7.4).
 6. The cap on uncounted nodes.
 7. 32-bit builds: the UNCOUNTED flag leaves 2^30 keys per node.
 8. Which consumer needs order queries beside FINE writers?  A consumer that
    needs only the total could keep rank stats off and maintain a per-CPU
    total, exact when no writer runs.
+9. Done: the bulk ops' decisions (section 7).
+   - A dynamic group keeps a moved uncounted node uncounted below an
+     uncounted parent.  There, a fresh node which takes the place of an
+     uncounted node keeps its state.  Another fresh node is uncounted
+     when one of its children ends uncounted, with the highest heat
+     among them.
+   - The re-state cost is accepted, and the API comments will state
+     it.
+   - The new states are recorded in the op's commit.  The content
+     which leaves the live trie gets plain stores after the last seam.
+     A top-down walk sets them.
+   - A bulk op samples no heat.
