@@ -21266,12 +21266,14 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  * (ft_rank_promote) also marks N hot, on a miss too.  So writers do not
  * start another episode against the same held lock at once.  A recount
  * step only counts N as refused.  So an attempt that waits for a lock
- * the lane holder holds costs a give-up, never a deadlock.  No point
- * op waits for a grace period while it holds node locks: the bulk ops,
- * which do, are refused on these groups, and ft_writer_lock_gp_wait
- * drops the FT-wide lock around every grace period.  The lane holder
- * itself waits for no grace period: it runs in a read-side section (the
- * writer scope's, or the recount step's).
+ * the lane holder holds costs a give-up, never a deadlock.  This wait
+ * never depends on a grace period.  No point op waits for one while it
+ * holds a node lock.  The bulk ops wait for grace periods at their drain
+ * seams (ft_writer_lock_gp_wait).  There they hold no node lock, and
+ * drop the FT-wide lock.  Design section 7.2 explains why they do not
+ * deadlock with a promotion.  The lane holder itself waits for no grace
+ * period: it runs in a read-side section (the writer scope's, or the
+ * recount step's).
  *
  * The lane is FIFO (cds_fair_mutex).  A promotion queues behind ops that
  * starved, and ops that queue behind it wait one episode.  An episode

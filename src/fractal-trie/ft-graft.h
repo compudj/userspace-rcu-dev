@@ -2460,6 +2460,11 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		}
 		/* Fresh root for @dst_ft: name its owner while still invisible. */
 		fresh_meta->parent_word = ft_trie_parent(dst_ft);
+		/*
+		 * It becomes the source's root.  Give it the state of a new
+		 * root, as cds_ft_create does (design section 7.5).
+		 */
+		ft_rank_build_state(src_ft, fresh_meta, 0, NULL, NULL);
 
 		/*
 		 * The cross-trie dual root-swap txn.
@@ -2631,7 +2636,14 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		struct cds_ft_metadata *fresh_meta;
 		struct ft_glue glue;
 		enum ft_graft_prep prep;
-		unsigned long src_count = ft_nr_keys_get(src_rmeta);
+		/*
+		 * Read the exact count: an uncounted root holds no count
+		 * (design section 7.4).  The source is exclusive, so no writer
+		 * changes it meanwhile.
+		 */
+		unsigned long src_count = ft_rank_uncounted_on(src_ft) ?
+			ft_rank_count_at(src_ft, src_ft->root) :
+			ft_nr_keys_get(src_rmeta);
 		struct cds_ft_inode_flag *old_src_root;
 		struct cds_ft_inode_flag *attached_nf = NULL;
 		struct ft_ord_cell *graft_run_first = NULL, *graft_run_last = NULL;
@@ -2762,6 +2774,13 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		struct cds_ft_inode_flag *graft_payload = nil_key_root ?
 			(struct cds_ft_inode_flag *) ft_dereference_external(
 				src_rmeta->external_nodes) : src_ft->root;
+		/*
+		 * The records the re-state walk can take on the moved nodes
+		 * (ft_rank_restate_bound).  The source is exclusive, so the
+		 * bound holds for every attempt.
+		 */
+		unsigned int rs_bound = ft_rank_restate_bound(dst_ft,
+			graft_payload, (unsigned int) key_len);
 
 		/*
 		 * MW LOCK_FINE (§11 drop-mechanics): re-entry point for the
@@ -2850,6 +2869,8 @@ retry_attach:
 			}
 			/* Fresh root for @src_ft: named while still invisible. */
 			fresh_meta->parent_word = ft_trie_parent(src_ft);
+			/* Give it a new root's state (design section 7.5). */
+			ft_rank_build_state(src_ft, fresh_meta, 0, NULL, NULL);
 		}
 
 		/*
@@ -2901,7 +2922,9 @@ retry_attach:
 				/* + count walk: the +src_count nr_keys ancestor edges (BULK fold) */
 				+ (dst_ft->rank_stats ? (int) key_len + 1 : 0)
 				/* the split-retire terminal's second word, if any */
-				+ ft_glue_split_cn_reserve(dst_ft))) {
+				+ ft_glue_split_cn_reserve(dst_ft)
+				/* the re-state records (design section 7.4) */
+				+ rs_bound)) {
 			if (glue.txn)
 				ft_flip_txn_destroy(glue.txn);
 			if (already_swapped) {
@@ -3248,6 +3271,38 @@ retry_attach:
 				goto retry_attach;
 			}
 			nosplit_prepared = true;
+		}
+
+		/*
+		 * Re-state the moved and fresh nodes (design sections 7.4 and
+		 * 7.5).  Everything is built, and no seam remains before the
+		 * attach commit.  The records on the moved nodes ride that
+		 * commit.  If it aborts, they never take effect.
+		 */
+		if (dst_ft->rank_state) {
+			struct ft_rank_restate rs = {
+				.ft = dst_ft, .t = glue.txn, .glue = &glue,
+			};
+
+			if (prep == FT_GRAFT_PREP_GLUE) {
+				/*
+				 * The split's top takes the place of the run
+				 * @d.nf, at its start depth.  The run's child
+				 * keeps its depth.
+				 */
+				rs.replaced = ft_flag_to_metadata(dst_ft, d.nf);
+				rs.stay = ft_compressed_node_ptr(d.nf)->child;
+				if (ft_rank_flag_leaf(rs.stay))
+					rs.stay = NULL;
+				(void) ft_rank_restate_walk(&rs, glue.top,
+					(unsigned int) d.depth,
+					glue.publish_parent);
+			} else {
+				(void) ft_rank_restate_walk(&rs, st.attached,
+					st.attached_depth, st.displaced_shape ?
+						st.pnf : st.dest);
+			}
+			urcu_assert_debug(rs.nr_records <= rs_bound);
 		}
 
 		/*
@@ -3826,16 +3881,6 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 		FT_TP(graft_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
-	/*
-	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
-	 * depth, they would move subtrees to another depth.  In the dynamic
-	 * mode, they could place an uncounted node below a counted one
-	 * (design section 7).
-	 */
-	if (ft_rank_uncounted_on(dst_ft) || ft_rank_uncounted_on(src_ft)) {
-		FT_TP(graft_exit, (int) CDS_FT_STATUS_NOT_SUPPORTED);
-		return CDS_FT_STATUS_NOT_SUPPORTED;
-	}
 	if (dst_ft->group != src_ft->group) {
 		FT_TP(graft_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
@@ -4098,16 +4143,6 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
-	/*
-	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
-	 * depth, they would move subtrees to another depth.  In the dynamic
-	 * mode, they could place an uncounted node below a counted one
-	 * (design section 7).
-	 */
-	if (ft_rank_uncounted_on(dst_ft) || ft_rank_uncounted_on(swap_ft)) {
-		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_NOT_SUPPORTED);
-		return CDS_FT_STATUS_NOT_SUPPORTED;
-	}
 	if (dst_ft->group != swap_ft->group) {
 		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
@@ -4351,6 +4386,18 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		bool old_child_external = false;
 		bool have_insert = false;
 		unsigned long old_count = 0, swap_count;
+		/*
+		 * The inputs of the re-state walk of the inserted content
+		 * (design section 7.4):
+		 *   - rs_top: the top of the walk;
+		 *   - rs_parent: the stable node above it;
+		 *   - rs_replaced: the node which rs_top replaces, or NULL;
+		 *   - rs_n: the new start depth of rs_top;
+		 *   - rs_bound: a bound on the records of the walk.
+		 */
+		struct cds_ft_inode_flag *rs_top = NULL, *rs_parent = NULL;
+		struct cds_ft_metadata *rs_replaced = NULL;
+		unsigned int rs_n = 0, rs_bound = 0;
 		/* run_D = dst's subtree-at-key heads; run_S = swap's whole list. */
 		struct ft_ord_cell *gs_d_first = NULL, *gs_d_last = NULL;
 		struct ft_ord_cell *gs_s_first = NULL, *gs_s_last = NULL;
@@ -4543,7 +4590,16 @@ retry_swap:
 		swap_rmeta = ft_root_metadata(swap_ft);
 		swap_empty = (ft_meta_nr_child(swap_rmeta) == 0 && !swap_rmeta->external_nodes);
 		swap_nil_only = (ft_meta_nr_child(swap_rmeta) == 0 && swap_rmeta->external_nodes);
-		swap_count = swap_empty ? 0 : ft_nr_keys_get(swap_rmeta);
+		/*
+		 * Read the exact counts: an uncounted node holds no count
+		 * (design section 7.5).  No seam comes before the insert
+		 * commit.
+		 */
+		swap_count = swap_empty ? 0 : ft_rank_uncounted_on(swap_ft) ?
+			ft_rank_count_at(swap_ft, old_swap_root) :
+			ft_nr_keys_get(swap_rmeta);
+		rs_bound = swap_empty ? 0 : ft_rank_restate_bound(dst_ft,
+			old_swap_root, (unsigned int) key_len);
 		/*
 		 * The zero-length key of swap_ft becomes the key @key of dst.
 		 * Its cell holds the last byte of its key.  As the prefix head
@@ -4564,14 +4620,21 @@ retry_swap:
 		 */
 		if (kase == FT_GRAFT_SWAP_KEY_SHORTER) {
 			ks_cn = ft_compressed_node_ptr(d.nf);
-			old_count = ft_nr_keys_get(
-				cds_ft_item_to_metadata((struct cds_ft_inode *) ks_cn));
+			old_count = ft_rank_uncounted_on(dst_ft) ?
+				ft_rank_count_at(dst_ft,
+					ft_compressed_node_flag(ks_cn)) :
+				ft_nr_keys_get(cds_ft_item_to_metadata(
+					(struct cds_ft_inode *) ks_cn));
 			old_child = ks_cn->child;
 		} else {	/* FT_GRAFT_SWAP_EXACT */
 			old_child = d.nf;
 			if (!ft_node_external(old_child))
-				old_count = ft_nr_keys_get(
-					cds_ft_item_to_metadata(ft_node_ptr(old_child)));
+				old_count = ft_rank_uncounted_on(dst_ft) ?
+					ft_rank_count_at(dst_ft,
+						ft_resolve_skip_compressed(
+							dst_ft, old_child)) :
+					ft_nr_keys_get(cds_ft_item_to_metadata(
+						ft_node_ptr(old_child)));
 			else
 				old_count = 1;	/* one key (possibly a dup chain) */
 			/*
@@ -4793,6 +4856,15 @@ retry_swap:
 				ft_glue_set_publish_old(dst_ft, &glue_insert,
 					pub_parent, pub_slot, merged_skip, pub_old);
 				ft_glue_defer_free(&glue_insert, pcn, true);
+				/*
+				 * The re-state walk starts at @merged_skip,
+				 * which takes the place of @pcn at its start
+				 * depth.
+				 */
+				rs_top = merged_skip;
+				rs_n = (unsigned int) key_len - pcn->len;
+				rs_parent = pub_parent;
+				rs_replaced = pcn_meta;
 				d.up[0].nf = merged_flag;	/* structural edits target @merged */
 				have_insert = true;
 #ifdef FEATURE_FT_PROBE_GRAFT_SWAP
@@ -4840,6 +4912,21 @@ retry_swap:
 			ft_glue_set_publish_old(dst_ft, &glue_insert, d.up[0].nf, d.nfp,
 				top_A, gs_pub_old);
 			have_insert = true;
+			/*
+			 * The re-state walk starts at @top_A.  On the
+			 * key-shorter arm it is a fresh branch, which takes
+			 * the place of @ks_cn at its start depth.
+			 */
+			rs_top = top_A;
+			rs_parent = d.up[0].nf;
+			if (kase == FT_GRAFT_SWAP_KEY_SHORTER) {
+				rs_n = (unsigned int) d.depth;
+				rs_replaced = cds_ft_item_to_metadata(
+					(struct cds_ft_inode *) ks_cn);
+			} else {
+				rs_n = (unsigned int) key_len;
+				rs_replaced = NULL;
+			}
 #ifdef FEATURE_FT_PROBE_GRAFT_SWAP
 			gs_top = top_A;
 			if (top_A == gs_pub_old)
@@ -4909,7 +4996,8 @@ retry_swap:
 					/* +1: fused recompact-relocate tombstone (§4.B);
 					 * + FLOOR_FREE: fused free-list tombstones */
 					FT_GLUE_FLOOR_DEFERRED + 7 + 1 /* +1 §4.B parent guard */ + FT_GLUE_FLOOR_FREE
-					+ (dst_ft->rank_stats ? (int) key_len + 1 : 0) /* nr_keys fold walk */))
+					+ (dst_ft->rank_stats ? (int) key_len + 1 : 0) /* nr_keys fold walk */
+					+ rs_bound /* re-state records */))
 				goto prep_oom;
 			glue_insert.fuse_free_list = true;
 		} else if (have_insert) {
@@ -4938,7 +5026,8 @@ retry_swap:
 			glue_publish_txn = ft_flip_txn_create_bounded(dst_ft,
 				FT_GLUE_PUBLISH_REPLACE_MAX_EDGES + FT_GLUE_FLOOR_FREE
 				+ 1 /* +1 §4.B parent guard */
-				+ (dst_ft->rank_stats ? (int) key_len + 1 : 0) /* nr_keys fold walk */);
+				+ (dst_ft->rank_stats ? (int) key_len + 1 : 0) /* nr_keys fold walk */
+				+ rs_bound /* re-state records */);
 			if (!glue_publish_txn)
 				goto prep_oom;
 		}
@@ -4950,6 +5039,8 @@ retry_swap:
 				goto prep_oom;
 			/* Fresh root for @swap_ft: named while still invisible. */
 			fresh_meta->parent_word = ft_trie_parent(swap_ft);
+			/* Give it a new root's state (design section 7.5). */
+			ft_rank_build_state(swap_ft, fresh_meta, 0, NULL, NULL);
 			/*
 			 * Pre-reserve the swap-root retire's txn -- a fallible step
 			 * before the failure-free commit.  The retire below runs past
@@ -5073,6 +5164,23 @@ retry_swap:
 		 * every abort build-invisible on both sides.  That is what lets
 		 * the status be honoured with a plain re-descend.
 		 */
+		/*
+		 * Re-state the inserted content (design sections 7.4 and 7.5),
+		 * before the publish below.  Everything is built, and no seam
+		 * comes before it.  The records ride that commit.
+		 */
+		if (have_insert && dst_ft->rank_state) {
+			struct ft_rank_restate rs = {
+				.ft = dst_ft, .glue = &glue_insert,
+				.t = glue_insert.txn ? glue_insert.txn :
+					glue_publish_txn,
+				.replaced = rs_replaced,
+			};
+
+			(void) ft_rank_restate_walk(&rs, rs_top, rs_n,
+				rs_parent);
+			urcu_assert_debug(rs.nr_records <= rs_bound);
+		}
 		if (have_insert) {
 			enum urcu_txn_status ins_cst = URCU_TXN_STATUS_OK;
 
@@ -5696,6 +5804,21 @@ retry_swap:
 		 * ft_glue_apply_deferred above was already passed @dst_ft for
 		 * this same glue; this call was the odd one out.
 		 */
+		/*
+		 * Re-state the displaced content, now the swap trie's
+		 * (design section 7.5).  It moved to a smaller depth.  The
+		 * seam above waited for a grace period, so no reader of
+		 * @dst_ft reaches these nodes.  @swap_ft has no reader
+		 * either until this op returns.  So the walk uses plain
+		 * stores.
+		 */
+		if (swap_ft->rank_state && top_B) {
+			struct ft_rank_restate rs = {
+				.ft = swap_ft, .glue = &glue_extract,
+			};
+
+			(void) ft_rank_restate_walk(&rs, swap_ft->root, 0, NULL);
+		}
 		ft_glue_free_old(dst_ft, &glue_insert);
 		ft_glue_free_old(dst_ft, &glue_extract);
 
