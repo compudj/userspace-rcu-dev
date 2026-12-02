@@ -34724,7 +34724,8 @@ static int inv_rank_skip_vs_writer(void)
  * 2-byte prefix { 0x20, s }.  The others have the 1-byte prefix
  * { 0x30 + s - RBV_SLOTS2 }.  The bulk thread takes the slots in turn.
  * For each slot, it builds a fresh exclusive trie, of keys which
- * complete the prefix of the slot to 4 bytes.  Then:
+ * complete the prefix of the slot to 4 bytes.  It demotes the top nodes
+ * of that trie (rbv_source).  Then:
  *   - if the slot is empty, it grafts the trie there (cds_ft_graft);
  *   - else it swaps the trie with the content of the slot
  *     (cds_ft_graft_swap).  One swap in three uses an empty trie
@@ -34747,12 +34748,14 @@ static int inv_rank_skip_vs_writer(void)
  */
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
 		unsigned long *nodes, unsigned long *records);
+extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 
 #define RBV_WRITERS	4
 #define RBV_READERS	2
 #define RBV_SLOTS	12
 #define RBV_SLOTS2	8	/* slots 0..7: 2-byte prefixes; then 1-byte */
 #define RBV_MAXKEYS	8192
+#define RBV_DEMOTE	3	/* forced inserts in each source */
 
 struct rbv_ctx {
 	struct cds_ft *ft;
@@ -34763,6 +34766,7 @@ struct rbv_ctx {
 	unsigned int hot;
 	unsigned long slot_keys[RBV_SLOTS];	/* the bulk thread's keys */
 	unsigned long grafts, swaps, empties, busy;
+	unsigned long src_uncounted;	/* uncounted nodes of the sources */
 	unsigned long ins[RBV_WRITERS], rem[RBV_WRITERS];
 	unsigned long reads[RBV_READERS], nth_nf[RBV_READERS];
 	unsigned int wid, rid;
@@ -34919,7 +34923,33 @@ static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
 				CDS_FT_STATUS_OK)
 			node_free(nd);
 	}
+	rcu_read_unlock();
+	/*
+	 * Demote the top nodes of the source.  A forced insert which adds
+	 * its key demotes the top counted node on its path.  An insert of
+	 * an existing key demotes nothing, so these keys use bytes which
+	 * the keys above do not use.  The hook
+	 * _cds_ft_debug_rank_force_demote is per thread, so the point
+	 * writers do not see it.
+	 */
+	for (i = 0; i < RBV_DEMOTE; i++) {
+		uint8_t k[3];
+		unsigned int j;
+		struct ft_test_node *nd = node_alloc(n + i);
+
+		for (j = 0; j < 4 - plen; j++)
+			k[j] = (uint8_t) ('g' + i);
+		_cds_ft_debug_rank_force_demote(1);
+		rcu_read_lock();
+		if (cds_ft_insert(src, k, 4 - plen, &nd->node) !=
+				CDS_FT_STATUS_OK)
+			node_free(nd);
+		rcu_read_unlock();
+		_cds_ft_debug_rank_force_demote(0);
+	}
+	rcu_read_lock();
 	*nkeys = cds_ft_count_keys(src);
+	c->src_uncounted += _cds_ft_debug_rank_uncounted_nodes(src);
 	rcu_read_unlock();
 	cds_ft_make_exclusive(src);
 	return src;
@@ -35102,6 +35132,24 @@ static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
 	if (cds_ft_create(c.group, NULL, &c.ft) < 0)
 		abort();
 	cds_ft_make_shared(c.ft);
+	/*
+	 * Two anchor keys under the prefix byte 0x20, outside every slot.
+	 * Point inserts build the node which branches on the second byte.
+	 * At L = 0, that node starts counted.  So the 2-byte slots publish
+	 * below a counted node, and the graft makes their moved uncounted
+	 * nodes counted.  The 1-byte slots publish below the root.  The
+	 * writers demote the root at L = 0, and it is pinned at L = 2.
+	 */
+	for (i = 0; i < 2; i++) {
+		uint8_t anchor[4] = { 0x20, (uint8_t) (0xfe + i), 0, 0 };
+		struct ft_test_node *nd = node_alloc(i);
+
+		rcu_read_lock();
+		if (cds_ft_insert(c.ft, anchor, 4, &nd->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
 
 	_cds_ft_debug_rank_restate(&w0[0], &w0[1], &w0[2]);
 	uatomic_store(&c.run, 1);
@@ -35155,20 +35203,30 @@ static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
 		treads += c.reads[i];
 	if (atomic_load(&violation_count))
 		ret = -1;
-	/* Fail the run unless it did a graft, a swap and a re-state walk. */
-	if (!c.grafts || !c.swaps || w1[0] == w0[0]) {
-		fprintf(stderr, "%s: L=%u: %lu grafts, %lu swaps, %lu walks\n",
-			name, depth, c.grafts, c.swaps, w1[0] - w0[0]);
+	/*
+	 * Fail the run unless it did all of these:
+	 *   - a graft and a swap;
+	 *   - a source with uncounted nodes;
+	 *   - re-state walks which visited nodes and changed the word of
+	 *     some.
+	 */
+	if (!c.grafts || !c.swaps || w1[0] == w0[0] || w1[1] == w0[1] ||
+			w1[2] == w0[2] || !c.src_uncounted) {
+		fprintf(stderr, "%s: L=%u: %lu grafts, %lu swaps, %lu walks, "
+			"%lu nodes, %lu records, %lu source uncounted nodes\n",
+			name, depth, c.grafts, c.swaps, w1[0] - w0[0],
+			w1[1] - w0[1], w1[2] - w0[2], c.src_uncounted);
 		ret = -1;
 	}
 	fprintf(stderr, "# %s: L=%u rounds=%u inserts=%lu removes=%lu "
 		"reads=%lu grafts=%lu swaps=%lu empty_swaps=%lu busy=%lu "
 		"re-state: walks=%lu nodes=%lu records=%lu demotions=%lu "
-		"promotions=%lu max_uncounted=%lu violations=%lu -> %s\n",
+		"promotions=%lu max_uncounted=%lu src_uncounted=%lu "
+		"violations=%lu -> %s\n",
 		name, depth, round, tins, trem, treads, c.grafts, c.swaps,
 		c.empties, c.busy, w1[0] - w0[0], w1[1] - w0[1],
 		w1[2] - w0[2], _cds_ft_debug_rank_demotions(c.ft),
-		_cds_ft_debug_rank_promotions(c.ft), max_unc,
+		_cds_ft_debug_rank_promotions(c.ft), max_unc, c.src_uncounted,
 		(unsigned long) atomic_load(&violation_count),
 		ret ? "RED" : "ok");
 	if (drain_and_destroy(c.ft, c.group))
