@@ -1045,7 +1045,11 @@ void ft_compact_op_begin(struct ft_op *op)
 /*
  * Close a compaction attempt: one walk of a key.  The key's lane episode,
  * if any, goes on: it ends when the key is done (ft_op_episode_end in the
- * step) or at cds_ft_compact_end.  Charge the time the op held the lane.
+ * step) or at cds_ft_compact_end.  Refusals counted by the lock acquires
+ * (ft_acq_contended) belong to this attempt: a lost walk was aged for them
+ * already (ft_compact_replan_wait, or the step's BUSY return), and those of
+ * a walk that went on to succeed belong to no retry.  Drop them, so they do
+ * not age the thread's next op.  Charge the time the op held the lane.
  */
 static inline
 void ft_compact_op_end(struct ft_op *op)
@@ -1053,6 +1057,7 @@ void ft_compact_op_end(struct ft_op *op)
 	bool laned = op->in_lane;
 
 	ft_op_attempt_close(op);
+	ft_acq_contended = 0;
 	if (laned) {
 		struct timespec t1;
 		unsigned long ns;
@@ -1086,6 +1091,11 @@ void ft_compact_replan_wait(struct ft_op *op)
 {
 	if (op->lane_published)
 		FT_LANE_DBG_INC(FT_LD_KEPT);
+	/* Age the op once per refused lock-set, as ft_txn_attempt_bail. */
+	while (ft_acq_contended) {
+		ft_op_conflict(op);
+		ft_acq_contended--;
+	}
 	ft_compact_op_end(op);
 	ft_lane_refused_wait(op->flavor);
 	ft_compact_op_begin(op);
@@ -1492,6 +1502,13 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		ft_compact_descend(ft, key, key_len,
 				ft->group->ordered_list_set ? st->iter->node : NULL,
 				&relocated, &st->bail, &optxn);
+		if (st->bail == -EAGAIN) {
+			/* The last walk lost: age it per refused lock-set. */
+			while (ft_acq_contended) {
+				ft_op_conflict(&optxn);
+				ft_acq_contended--;
+			}
+		}
 		ft_compact_op_end(&optxn);
 		if (!st->bail) {
 			/*
