@@ -34712,26 +34712,35 @@ static int inv_rank_skip_vs_writer(void)
 
 /*
  * inv_rank_bulk_vs_writers: cds_ft_graft and cds_ft_graft_swap beside
- * point writers, on a dynamic group with uncounted nodes and FINE writers
- * (design section 7 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).
+ * point writers, on groups with uncounted nodes and FINE writers (design
+ * section 7 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).
  *
  * Every key has 4 bytes.  RBV_WRITERS point writers insert and remove
- * keys whose first byte is 0x80 + b, for one of 8 blocks b.  7 writes in
- * 8 go to the hot block of the round.  So the writers make nodes hot,
- * and demote them.
+ * two kinds of keys:
+ *   - block keys, whose first byte is 0x80 + b, for one of 8 blocks b.
+ *     7 block writes in 8 go to the hot block of the round.  So the
+ *     writers make nodes hot, and demote them;
+ *   - one write in 8 goes to a slot key: a key under the prefix of an
+ *     odd 1-byte slot (below), whose next byte is 0x40 + the writer's
+ *     id.  So point writers climb through the nodes which the bulk ops
+ *     re-state.  The other slots hold only bulk keys, so they also get
+ *     grafts.  And no writer climbs through the anchor node (below), so
+ *     no writer demotes it.
  *
  * The bulk thread owns RBV_SLOTS slots.  Slots below RBV_SLOTS2 have the
  * 2-byte prefix { 0x20, s }.  The others have the 1-byte prefix
  * { 0x30 + s - RBV_SLOTS2 }.  The bulk thread takes the slots in turn.
  * For each slot, it builds a fresh exclusive trie, of keys which
- * complete the prefix of the slot to 4 bytes.  It demotes the top nodes
- * of that trie (rbv_source).  Then:
- *   - if the slot is empty, it grafts the trie there (cds_ft_graft);
+ * complete the prefix of the slot to 4 bytes.  Their next byte is 'a' or
+ * more.  It demotes the top nodes of that trie (rbv_source).  Then:
+ *   - if the slot holds no key, it grafts the trie there (cds_ft_graft).
+ *     When a writer filled the slot meanwhile, it swaps instead;
  *   - else it swaps the trie with the content of the slot
  *     (cds_ft_graft_swap).  One swap in three uses an empty trie
  *     instead, which removes the content.
- * After each op, it checks the trie which came out: cds_ft_verify, and
- * its key count (zero after a graft).
+ * After each op, it checks the trie which came out with cds_ft_verify.
+ * It counts its keys of each kind: the bulk keys must be the slot's last
+ * content, and the writer keys are carried out of the trie.
  *
  * The main thread runs rounds of 40 ms, and moves the hot block at each
  * round.  At the end of a round, it parks the writers and the bulk
@@ -34739,15 +34748,26 @@ static int inv_rank_skip_vs_writer(void)
  *   - cds_ft_verify: the counts, and the state rules of the uncounted
  *     nodes;
  *   - cds_ft_lookup_nth against a walk;
- *   - the key count of each slot.
+ *   - in each slot, cds_ft_count_keys_prefix against the walk, and the
+ *     bulk keys against the slot's last content;
+ *   - the writer keys in all slots: the inserts minus the removes, minus
+ *     the keys carried out by the swaps.
  * RBV_READERS readers run cds_ft_lookup_nth throughout, and do not park.
  *
- * The test runs once for each uncounted depth L in
- * FT_INV_RANK_BULK_DEPTHS (default "0,2"), for FT_INV_RANK_BULK_MS ms
- * each (default 1000).
+ * Two anchor keys under 0x20, outside every slot, make the node which
+ * branches on the second byte.  Each leg runs for FT_INV_RANK_BULK_MS ms
+ * (default 1000).  FT_INV_RANK_BULK_LEGS selects the legs (default
+ * "d0,d2,s2"):
+ *   - d0: dynamic, L = 0.  The anchor node starts counted, so the 2-byte
+ *     slots publish below a counted node;
+ *   - d2: dynamic, L = 2;
+ *   - s2: static, L = 2.
+ * A leg fails when its re-state walks took no record, and d0 fails when
+ * no walk ran below a counted node.
  */
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
 		unsigned long *nodes, unsigned long *records);
+extern unsigned long _cds_ft_debug_rank_restate_counted_parent(void);
 extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 
 #define RBV_WRITERS	4
@@ -34756,18 +34776,22 @@ extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 #define RBV_SLOTS2	8	/* slots 0..7: 2-byte prefixes; then 1-byte */
 #define RBV_MAXKEYS	8192
 #define RBV_DEMOTE	3	/* forced inserts in each source */
+#define RBV_WKEY	0x40	/* the slot keys of writer w: 0x40 + w */
 
 struct rbv_ctx {
 	struct cds_ft *ft;
 	struct cds_ft_group *group;
 	const char *name;
+	const char *leg;
 	unsigned int depth;
 	int run, parked, stop;
 	unsigned int hot;
 	unsigned long slot_keys[RBV_SLOTS];	/* the bulk thread's keys */
-	unsigned long grafts, swaps, empties, busy;
+	unsigned long grafts, swaps, empties, busy, populated;
+	unsigned long carried;	/* writer keys the swaps carried out */
 	unsigned long src_uncounted;	/* uncounted nodes of the sources */
 	unsigned long ins[RBV_WRITERS], rem[RBV_WRITERS];
+	unsigned long sins[RBV_WRITERS], srem[RBV_WRITERS];	/* slot keys */
 	unsigned long reads[RBV_READERS], nth_nf[RBV_READERS];
 	unsigned int wid, rid;
 	int failed;
@@ -34782,6 +34806,27 @@ static unsigned int rbv_prefix(unsigned int s, uint8_t *p)
 	}
 	p[0] = (uint8_t) (0x30 + s - RBV_SLOTS2);
 	return 1;
+}
+
+/*
+ * Return the slot of the key @k, or -1.  Set *@writer to true for a
+ * writer's slot key, false for a bulk key.
+ */
+static int rbv_slot_of(const uint8_t *k, bool *writer)
+{
+	unsigned int s, plen;
+
+	if (k[0] == 0x20 && k[1] < RBV_SLOTS2) {
+		s = k[1];
+		plen = 2;
+	} else if (k[0] >= 0x30 && k[0] < 0x30 + RBV_SLOTS - RBV_SLOTS2) {
+		s = RBV_SLOTS2 + k[0] - 0x30;
+		plen = 1;
+	} else {
+		return -1;
+	}
+	*writer = k[plen] < 'a';
+	return (int) s;
 }
 
 /*
@@ -34819,26 +34864,43 @@ static void *rbv_writer(void *arg)
 		abort();
 	while (!uatomic_load(&c->stop)) {
 		uint8_t k[4];
-		unsigned int b;
+		bool slot_key = (rand_r(&seed) & 7) == 0;
 
 		if (rbv_park(c, &parked))
 			continue;
-		b = (rand_r(&seed) & 7) ? uatomic_load(&c->hot) % 8 :
-			(unsigned int) rand_r(&seed) % 8;
-		k[0] = (uint8_t) (0x80 + b);
-		k[1] = (uint8_t) (rand_r(&seed) % 4);
-		k[2] = (uint8_t) (rand_r(&seed) % 4);
-		k[3] = (uint8_t) (rand_r(&seed) % 8);
+		if (slot_key) {
+			unsigned int s = RBV_SLOTS2 + 1 + 2 *
+				((unsigned int) rand_r(&seed) %
+				((RBV_SLOTS - RBV_SLOTS2) / 2)),
+				plen = rbv_prefix(s, k), j;
+
+			k[plen] = (uint8_t) (RBV_WKEY + id);
+			for (j = plen + 1; j < 4; j++)
+				k[j] = (uint8_t) (rand_r(&seed) % 4);
+		} else {
+			unsigned int b = (rand_r(&seed) & 7) ?
+				uatomic_load(&c->hot) % 8 :
+				(unsigned int) rand_r(&seed) % 8;
+
+			k[0] = (uint8_t) (0x80 + b);
+			k[1] = (uint8_t) (rand_r(&seed) % 4);
+			k[2] = (uint8_t) (rand_r(&seed) % 4);
+			k[3] = (uint8_t) (rand_r(&seed) % 8);
+		}
 		rcu_read_lock();
 		if (rand_r(&seed) & 1) {
-			struct ft_test_node *n = node_alloc(b);
+			struct ft_test_node *n = node_alloc(id);
 			struct cds_ft_node *dup = NULL;
 
 			if (cds_ft_insert_unique(c->ft, k, 4, &n->node, &dup) ==
-					CDS_FT_STATUS_OK)
-				c->ins[id]++;
-			else
+					CDS_FT_STATUS_OK) {
+				if (slot_key)
+					c->sins[id]++;
+				else
+					c->ins[id]++;
+			} else {
 				node_free(n);
+			}
 		} else {
 			struct cds_ft_node *found;
 
@@ -34848,7 +34910,10 @@ static void *rbv_writer(void *arg)
 					cds_ft_remove(c->ft, iter, found) ==
 						CDS_FT_STATUS_OK) {
 				node_free_rcu(to_test_node(found));
-				c->rem[id]++;
+				if (slot_key)
+					c->srem[id]++;
+				else
+					c->rem[id]++;
 			}
 		}
 		rcu_read_unlock();
@@ -34930,7 +34995,7 @@ static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
 	 * an existing key demotes nothing, so these keys use bytes which
 	 * the keys above do not use.  The hook
 	 * _cds_ft_debug_rank_force_demote is per thread, so the point
-	 * writers do not see it.
+	 * writers do not see it.  The static form demotes nothing.
 	 */
 	for (i = 0; i < RBV_DEMOTE; i++) {
 		uint8_t k[3];
@@ -34955,6 +35020,55 @@ static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
 	return src;
 }
 
+/*
+ * Check the trie @out which came out of slot @s, and count the writer
+ * keys it carried out.  Return 0, or -1 on a failure.
+ */
+static int rbv_check_out(struct rbv_ctx *c, struct cds_ft *out,
+		unsigned int s, unsigned long want_bulk)
+{
+	uint8_t p[2];
+	unsigned int plen = rbv_prefix(s, p);
+	unsigned long bulk = 0, wk = 0;
+	struct cds_ft_iter *it;
+
+	if (cds_ft_verify(out, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s %s: slot %u: the trie which came out "
+			"fails cds_ft_verify\n", c->name, c->leg, s);
+		return -1;
+	}
+	if (cds_ft_iter_create(out, &it) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(out, it) {
+		uint8_t k[8];
+		size_t kl;
+
+		cds_ft_iter_get_key(it, k, sizeof(k), &kl);
+		if (kl != 4U - plen) {
+			fprintf(stderr, "%s %s: slot %u: a key of %zu bytes "
+				"came out\n", c->name, c->leg, s, kl);
+			wk = ULONG_MAX;
+			break;
+		}
+		if (k[0] < 'a')
+			wk++;
+		else
+			bulk++;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	if (wk == ULONG_MAX)
+		return -1;
+	c->carried += wk;
+	if (bulk != want_bulk) {
+		fprintf(stderr, "%s %s: slot %u: %lu bulk keys came out, "
+			"want %lu\n", c->name, c->leg, s, bulk, want_bulk);
+		return -1;
+	}
+	return 0;
+}
+
 static void *rbv_bulk(void *arg)
 {
 	struct rbv_ctx *c = (struct rbv_ctx *) arg;
@@ -34962,9 +35076,9 @@ static void *rbv_bulk(void *arg)
 	bool parked = false;
 
 	rcu_register_thread();
-	while (!uatomic_load(&c->stop) && !c->failed) {
+	while (!uatomic_load(&c->stop) && !uatomic_load(&c->failed)) {
 		unsigned int s = step++ % RBV_SLOTS;
-		unsigned long nkeys, out;
+		unsigned long nkeys, present;
 		struct cds_ft *src;
 		enum cds_ft_status st;
 		bool empty, swap;
@@ -34976,7 +35090,10 @@ static void *rbv_bulk(void *arg)
 			continue;
 		}
 		plen = rbv_prefix(s, p);
-		swap = c->slot_keys[s] != 0;
+		rcu_read_lock();
+		present = cds_ft_count_keys_prefix(c->ft, p, plen);
+		rcu_read_unlock();
+		swap = present != 0 || c->slot_keys[s] != 0;
 		empty = swap && rand_r(&seed) % 3 == 0;
 		if (empty) {
 			if (cds_ft_create(c->group, NULL, &src) < 0)
@@ -34987,35 +35104,28 @@ static void *rbv_bulk(void *arg)
 			src = rbv_source(c, s, &seed, &nkeys);
 		}
 		/* No read section: the op waits for a grace period. */
-		do {
+		for (;;) {
 			st = swap ? cds_ft_graft_swap(c->ft, p, plen, src) :
 				cds_ft_graft(c->ft, p, plen, src);
-			if (st == CDS_FT_STATUS_BUSY_ERROR ||
-					st == CDS_FT_STATUS_MEMORY_ERROR) {
-				c->busy++;
-				rcu_quiescent_state();
+			if (st == CDS_FT_STATUS_POPULATED_ERROR && !swap) {
+				/* A writer filled the slot meanwhile. */
+				c->populated++;
+				swap = true;
+				continue;
 			}
-		} while (st == CDS_FT_STATUS_BUSY_ERROR ||
-			st == CDS_FT_STATUS_MEMORY_ERROR);
+			if (st != CDS_FT_STATUS_BUSY_ERROR &&
+					st != CDS_FT_STATUS_MEMORY_ERROR)
+				break;
+			c->busy++;
+			rcu_quiescent_state();
+		}
 		if (st != CDS_FT_STATUS_OK) {
-			fprintf(stderr, "%s: L=%u: %s at slot %u: %s\n",
-				c->name, c->depth, swap ? "graft_swap" :
-				"graft", s, cds_ft_status_to_string(st));
+			fprintf(stderr, "%s %s: %s at slot %u: %s\n", c->name,
+				c->leg, swap ? "graft_swap" : "graft", s,
+				cds_ft_status_to_string(st));
 			uatomic_store(&c->failed, 1);
-		}
-		rcu_read_lock();
-		out = cds_ft_count_keys(src);
-		rcu_read_unlock();
-		if (out != (swap ? c->slot_keys[s] : 0)) {
-			fprintf(stderr, "%s: L=%u: slot %u: %lu keys came out, "
-				"want %lu\n", c->name, c->depth, s, out,
-				swap ? c->slot_keys[s] : 0);
-			uatomic_store(&c->failed, 1);
-		}
-		if (cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
-			fprintf(stderr, "%s: L=%u: slot %u: the trie which "
-				"came out fails cds_ft_verify\n", c->name,
-				c->depth, s);
+		} else if (rbv_check_out(c, src, s,
+				swap ? c->slot_keys[s] : 0)) {
 			uatomic_store(&c->failed, 1);
 		}
 		c->slot_keys[s] = nkeys;
@@ -35038,8 +35148,9 @@ static void *rbv_bulk(void *arg)
 static int rbv_check(struct rbv_ctx *c, unsigned int round)
 {
 	static uint8_t keys[RBV_MAXKEYS][4];
+	unsigned long bulk[RBV_SLOTS] = { 0 }, wk[RBV_SLOTS] = { 0 };
+	unsigned long n = 0, i, wsum = 0, want = 0;
 	struct cds_ft_iter *it, *q;
-	unsigned long n = 0, i;
 	unsigned int s;
 	int ret = 0;
 
@@ -35056,22 +35167,36 @@ static int rbv_check(struct rbv_ctx *c, unsigned int round)
 			cds_ft_iter_get_key(it, keys[n], 4, &kl);
 		n++;
 	}
-	for (i = 0; i < n && i < RBV_MAXKEYS && !ret; i++) {
+	if (n > RBV_MAXKEYS) {
+		fprintf(stderr, "%s %s: %lu keys, more than %u\n", c->name,
+			c->leg, n, RBV_MAXKEYS);
+		ret = -1;
+	}
+	for (i = 0; i < n && !ret; i++) {
 		uint8_t k[8];
 		size_t kl;
+		bool writer;
+		int si;
 
 		if (cds_ft_lookup_nth(c->ft, q, i) != CDS_FT_STATUS_OK) {
-			fprintf(stderr, "%s: L=%u round %u: lookup_nth(%lu) "
-				"not found\n", c->name, c->depth, round, i);
+			fprintf(stderr, "%s %s round %u: lookup_nth(%lu) "
+				"not found\n", c->name, c->leg, round, i);
 			ret = -1;
 			break;
 		}
 		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
 		if (kl != 4 || memcmp(k, keys[i], 4)) {
-			fprintf(stderr, "%s: L=%u round %u: lookup_nth(%lu) "
-				"differs from the walk\n", c->name, c->depth,
+			fprintf(stderr, "%s %s round %u: lookup_nth(%lu) "
+				"differs from the walk\n", c->name, c->leg,
 				round, i);
 			ret = -1;
+		}
+		si = rbv_slot_of(keys[i], &writer);
+		if (si >= 0) {
+			if (writer)
+				wk[si]++;
+			else
+				bulk[si]++;
 		}
 	}
 	for (s = 0; s < RBV_SLOTS && !ret; s++) {
@@ -35079,32 +35204,45 @@ static int rbv_check(struct rbv_ctx *c, unsigned int round)
 		unsigned int plen = rbv_prefix(s, p);
 		unsigned long got = cds_ft_count_keys_prefix(c->ft, p, plen);
 
-		if (got != c->slot_keys[s]) {
-			fprintf(stderr, "%s: L=%u round %u: slot %u holds %lu "
-				"keys, want %lu\n", c->name, c->depth, round,
-				s, got, c->slot_keys[s]);
+		if (got != bulk[s] + wk[s] || bulk[s] != c->slot_keys[s]) {
+			fprintf(stderr, "%s %s round %u: slot %u: "
+				"count_keys_prefix %lu, walk %lu + %lu, bulk "
+				"keys want %lu\n", c->name, c->leg, round, s,
+				got, bulk[s], wk[s], c->slot_keys[s]);
 			ret = -1;
 		}
+		wsum += wk[s];
 	}
 	rcu_read_unlock();
+	for (i = 0; i < RBV_WRITERS; i++)
+		want += c->sins[i] - c->srem[i];
+	if (!ret && wsum != want - c->carried) {
+		fprintf(stderr, "%s %s round %u: %lu writer keys in the "
+			"slots, want %lu inserted - removed - %lu carried "
+			"out\n", c->name, c->leg, round, wsum, want,
+			c->carried);
+		ret = -1;
+	}
 	cds_ft_iter_destroy(it);
 	cds_ft_iter_destroy(q);
 	return ret;
 }
 
-static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
+static int rbv_run(const char *name, const char *leg, unsigned int depth,
+		bool dynamic, unsigned long ms)
 {
 	static struct rbv_ctx c;
 	struct cds_ft_group_attr *attr;
 	pthread_t w[RBV_WRITERS], r[RBV_READERS], b;
-	unsigned long w0[3], w1[3], tins = 0, trem = 0, treads = 0;
-	unsigned long max_unc = 0;
+	unsigned long w0[3], w1[3], cp0, cp1, tins = 0, trem = 0, tsi = 0;
+	unsigned long tsr = 0, treads = 0, max_unc = 0;
 	struct timespec t0;
 	unsigned int i, round = 0;
 	int ret = 0;
 
 	memset(&c, 0, sizeof(c));
 	c.name = name;
+	c.leg = leg;
 	c.depth = depth;
 	if (cds_ft_group_attr_create(&attr) < 0)
 		abort();
@@ -35112,7 +35250,7 @@ static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
 	    cds_ft_group_attr_set_max_key_len(attr, 8) < 0 ||
 	    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
 	    cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
-	    cds_ft_group_attr_set_rank_dynamic(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_dynamic(attr, dynamic) < 0 ||
 	    cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
@@ -35123,23 +35261,16 @@ static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
 		abort();
 	cds_ft_group_attr_destroy(attr);
 	if (cds_ft_group_writer_sync(c.group) != CDS_FT_WRITER_LOCK_FINE ||
-			!cds_ft_group_rank_dynamic(c.group)) {
-		fprintf(stderr, "%s: L=%u: the group is not dynamic with FINE "
-			"writers\n", name, depth);
+			cds_ft_group_rank_dynamic(c.group) != dynamic) {
+		fprintf(stderr, "%s %s: the group did not keep FINE writers "
+			"and its form\n", name, leg);
 		cds_ft_group_destroy(c.group);
 		return -1;
 	}
 	if (cds_ft_create(c.group, NULL, &c.ft) < 0)
 		abort();
 	cds_ft_make_shared(c.ft);
-	/*
-	 * Two anchor keys under the prefix byte 0x20, outside every slot.
-	 * Point inserts build the node which branches on the second byte.
-	 * At L = 0, that node starts counted.  So the 2-byte slots publish
-	 * below a counted node, and the graft makes their moved uncounted
-	 * nodes counted.  The 1-byte slots publish below the root.  The
-	 * writers demote the root at L = 0, and it is pinned at L = 2.
-	 */
+	/* The two anchor keys (see the test's header). */
 	for (i = 0; i < 2; i++) {
 		uint8_t anchor[4] = { 0x20, (uint8_t) (0xfe + i), 0, 0 };
 		struct ft_test_node *nd = node_alloc(i);
@@ -35152,6 +35283,7 @@ static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
 	}
 
 	_cds_ft_debug_rank_restate(&w0[0], &w0[1], &w0[2]);
+	cp0 = _cds_ft_debug_rank_restate_counted_parent();
 	uatomic_store(&c.run, 1);
 	for (i = 0; i < RBV_WRITERS; i++)
 		pthread_create(&w[i], NULL, rbv_writer, &c);
@@ -35195,37 +35327,48 @@ static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
 	if (!ret && rbv_check(&c, round) < 0)
 		ret = -1;
 	_cds_ft_debug_rank_restate(&w1[0], &w1[1], &w1[2]);
+	cp1 = _cds_ft_debug_rank_restate_counted_parent();
 	for (i = 0; i < RBV_WRITERS; i++) {
 		tins += c.ins[i];
 		trem += c.rem[i];
+		tsi += c.sins[i];
+		tsr += c.srem[i];
 	}
 	for (i = 0; i < RBV_READERS; i++)
 		treads += c.reads[i];
 	if (atomic_load(&violation_count))
 		ret = -1;
 	/*
-	 * Fail the run unless it did all of these:
+	 * Fail the leg unless it did all of these:
 	 *   - a graft and a swap;
 	 *   - a source with uncounted nodes;
+	 *   - point writes into the slots;
 	 *   - re-state walks which visited nodes and changed the word of
-	 *     some.
+	 *     some;
+	 *   - on the leg whose anchor node is counted, a walk below a
+	 *     counted node.
 	 */
-	if (!c.grafts || !c.swaps || w1[0] == w0[0] || w1[1] == w0[1] ||
-			w1[2] == w0[2] || !c.src_uncounted) {
-		fprintf(stderr, "%s: L=%u: %lu grafts, %lu swaps, %lu walks, "
-			"%lu nodes, %lu records, %lu source uncounted nodes\n",
-			name, depth, c.grafts, c.swaps, w1[0] - w0[0],
-			w1[1] - w0[1], w1[2] - w0[2], c.src_uncounted);
+	if (!c.grafts || !c.swaps || !c.src_uncounted || !tsi ||
+			w1[0] == w0[0] || w1[1] == w0[1] || w1[2] == w0[2] ||
+			(dynamic && !depth && cp1 == cp0)) {
+		fprintf(stderr, "%s %s: grafts=%lu swaps=%lu "
+			"src_uncounted=%lu slot_inserts=%lu walks=%lu "
+			"nodes=%lu records=%lu counted_parent=%lu\n", name,
+			leg, c.grafts, c.swaps, c.src_uncounted, tsi,
+			w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2],
+			cp1 - cp0);
 		ret = -1;
 	}
-	fprintf(stderr, "# %s: L=%u rounds=%u inserts=%lu removes=%lu "
-		"reads=%lu grafts=%lu swaps=%lu empty_swaps=%lu busy=%lu "
-		"re-state: walks=%lu nodes=%lu records=%lu demotions=%lu "
-		"promotions=%lu max_uncounted=%lu src_uncounted=%lu "
-		"violations=%lu -> %s\n",
-		name, depth, round, tins, trem, treads, c.grafts, c.swaps,
-		c.empties, c.busy, w1[0] - w0[0], w1[1] - w0[1],
-		w1[2] - w0[2], _cds_ft_debug_rank_demotions(c.ft),
+	fprintf(stderr, "# %s %s: rounds=%u inserts=%lu removes=%lu "
+		"slot_inserts=%lu slot_removes=%lu carried=%lu reads=%lu "
+		"grafts=%lu swaps=%lu empty_swaps=%lu populated=%lu busy=%lu "
+		"re-state: walks=%lu nodes=%lu records=%lu "
+		"counted_parent=%lu demotions=%lu promotions=%lu "
+		"max_uncounted=%lu src_uncounted=%lu violations=%lu -> %s\n",
+		name, leg, round, tins, trem, tsi, tsr, c.carried, treads,
+		c.grafts, c.swaps, c.empties, c.populated, c.busy,
+		w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2], cp1 - cp0,
+		_cds_ft_debug_rank_demotions(c.ft),
 		_cds_ft_debug_rank_promotions(c.ft), max_unc, c.src_uncounted,
 		(unsigned long) atomic_load(&violation_count),
 		ret ? "RED" : "ok");
@@ -35237,17 +35380,24 @@ static int rbv_run(const char *name, unsigned int depth, unsigned long ms)
 static int inv_rank_bulk_vs_writers(void)
 {
 	const char *ms_s = getenv("FT_INV_RANK_BULK_MS");
-	const char *ds = getenv("FT_INV_RANK_BULK_DEPTHS");
+	const char *ls = getenv("FT_INV_RANK_BULK_LEGS");
 	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 1000;
 	char buf[64];
 	char *tok, *save = NULL;
 	int ret = 0;
 
-	snprintf(buf, sizeof(buf), "%s", ds ? ds : "0,2");
+	snprintf(buf, sizeof(buf), "%s", ls ? ls : "d0,d2,s2");
 	for (tok = strtok_r(buf, ",", &save); tok && !ret;
-			tok = strtok_r(NULL, ",", &save))
-		ret = rbv_run("inv_rank_bulk_vs_writers",
-			(unsigned int) strtoul(tok, NULL, 0), ms);
+			tok = strtok_r(NULL, ",", &save)) {
+		if ((tok[0] != 'd' && tok[0] != 's') || !tok[1]) {
+			fprintf(stderr, "inv_rank_bulk_vs_writers: leg \"%s\": "
+				"want d<L> or s<L>\n", tok);
+			return -1;
+		}
+		ret = rbv_run("inv_rank_bulk_vs_writers", tok,
+			(unsigned int) strtoul(tok + 1, NULL, 0),
+			tok[0] == 'd', ms);
+	}
 	return ret;
 }
 
