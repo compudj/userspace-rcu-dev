@@ -2773,8 +2773,15 @@ static __attribute__((destructor)) void ft_miss_report(void)
 # define FT_MISS_ACCOUNT(t)		do { } while (0)
 #endif
 
-/* The fresh nodes a txn records for ft_rank_restate_baked. */
-#define FT_RANK_RESTATE_SET	32
+/*
+ * Debug builds record the fresh nodes of a re-state walk for
+ * ft_rank_restate_baked.  Release builds record nothing.
+ */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+# define FT_RANK_RESTATE_RECORD	1
+#else
+# define FT_RANK_RESTATE_RECORD	0
+#endif
 
 struct ft_flip_txn {
 	struct ft_txn *mtxn;	/* the concurrent commit engine handle:
@@ -3016,11 +3023,12 @@ struct ft_flip_txn {
 	 * into them (ft_rank_restate_baked).  The fresh nodes of the walk's
 	 * glues and extra list are not all of them: a rekey also tracks
 	 * fresh nodes above the publish point, which its folds charge.
-	 * Past FT_RANK_RESTATE_SET nodes, the set stops growing and the
-	 * check misses the rest.  Only debug builds read it.
+	 * Only debug builds fill it.  It grows on the heap, so the check
+	 * sees every node.  ft_flip_txn_free frees it.
 	 */
-	struct cds_ft_metadata *rank_restate_set[FT_RANK_RESTATE_SET];
+	struct cds_ft_metadata **rank_restate_set;
 	unsigned int rank_restate_nr;
+	unsigned int rank_restate_cap;
 	/*
 	 * The fresh node at the top of the re-state walk of this txn, or
 	 * NULL.  With skip-compressed slots, the top may resolve to the
@@ -4329,7 +4337,9 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->acquire_miss = false;
 	t->rank_carry = false;
 	t->rank_cand = NULL;
+	t->rank_restate_set = NULL;
 	t->rank_restate_nr = 0;
+	t->rank_restate_cap = 0;
 	t->rank_restate_top = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
@@ -4642,7 +4652,9 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->acquire_miss = false;
 	t->rank_carry = false;
 	t->rank_cand = NULL;
+	t->rank_restate_set = NULL;
 	t->rank_restate_nr = 0;
+	t->rank_restate_cap = 0;
 	t->rank_restate_top = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
@@ -4777,7 +4789,9 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	t->acquire_miss = false;
 	t->rank_carry = false;
 	t->rank_cand = NULL;
+	t->rank_restate_set = NULL;
 	t->rank_restate_nr = 0;
+	t->rank_restate_cap = 0;
 	t->rank_restate_top = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
@@ -7431,6 +7445,7 @@ void ft_flip_txn_free(struct ft_flip_txn *t)
 		free(t->covered);
 	if (t->rel_after != t->rel_after_floor)
 		free(t->rel_after);
+	free(t->rank_restate_set);
 	free(t);
 }
 
@@ -21943,6 +21958,8 @@ bool ft_rank_lock_count_chain(struct cds_ft *ft, struct ft_flip_txn *t,
 
 static bool ft_rank_restate_baked(struct cds_ft *ft,
 		const struct ft_flip_txn *t, const struct cds_ft_metadata *sm);
+static void ft_rank_restate_note(struct ft_flip_txn *t,
+		struct cds_ft_metadata *m);
 
 /*
  * ft_flip_txn_record_count_parent: fold the order-statistics count
@@ -24627,8 +24644,8 @@ unsigned long ft_rs_node(struct ft_rank_restate *rs,
 		if (unc && set_heat)
 			ft_rank_heat_store(m, heat, rs->now);
 		uatomic_store(&m->nr_keys, new_w, CMM_RELAXED);
-		if (rs->t && rs->t->rank_restate_nr < FT_RANK_RESTATE_SET)
-			rs->t->rank_restate_set[rs->t->rank_restate_nr++] = m;
+		if (FT_RANK_RESTATE_RECORD && rs->t)
+			ft_rank_restate_note(rs->t, m);
 	} else if (new_w != old_w) {
 		/*
 		 * A stay node keeps its depth and its state, so the walk
@@ -24704,6 +24721,34 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 	uatomic_add(&ft_rank_restate_nodes, rs->nr_nodes);
 	uatomic_add(&ft_rank_restate_records, rs->nr_records);
 	return count;
+}
+
+/*
+ * Add @m to the set of fresh nodes whose final count the re-state walk of
+ * @t stored.  Only debug builds call it.  The set grows, so that
+ * ft_rank_restate_baked checks every node.  A debug build stops on an
+ * allocation failure rather than miss a node.
+ */
+static
+void ft_rank_restate_note(struct ft_flip_txn *t, struct cds_ft_metadata *m)
+{
+	if (t->rank_restate_nr == t->rank_restate_cap) {
+		unsigned int cap = t->rank_restate_cap ?
+			2 * t->rank_restate_cap : 32;
+		struct cds_ft_metadata **set;
+
+		set = (struct cds_ft_metadata **) realloc(t->rank_restate_set,
+			cap * sizeof(*set));
+		if (!set) {
+			fprintf(stderr, "FT: out of memory growing the debug "
+				"set of re-stated nodes (%u nodes)\n",
+				t->rank_restate_nr);
+			abort();
+		}
+		t->rank_restate_set = set;
+		t->rank_restate_cap = cap;
+	}
+	t->rank_restate_set[t->rank_restate_nr++] = m;
 }
 
 /*
