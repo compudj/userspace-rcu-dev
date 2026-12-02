@@ -935,12 +935,24 @@ enum ft_descent_action ft_rebuild_path_compressed(
 /*
  * Re-descend from the root following @key to rebuild the iterator path
  * and ordinal_key arrays.  Returns the depth reached, or -1 on error.
+ *
+ * @path[i] is the node the descent read key byte i from: an internal
+ * node, or a compressed node for each byte it spans.  The skip passes
+ * walk up through @path, not through the live parent pointers.  A
+ * writer can change those after this descent.  When it inserts the
+ * first key below a leaf, the leaf's parent becomes a new node at the
+ * leaf's own depth.  A climb which charged a byte for that hop then
+ * read every level above one byte off.  @path holds the nodes of one
+ * descent, so each level is read from the node this descent took the
+ * byte from.  A node which a writer has replaced since still holds the
+ * children it had then: under RCU the pass may read it.
  */
 static inline_lookup
 int ft_rebuild_path(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len,
 		uint8_t *ordinal_key,
-		struct cds_ft_inode_flag **deepest_p)
+		struct cds_ft_inode_flag **deepest_p,
+		struct cds_ft_inode_flag **path)
 {
 	struct cds_ft_inode_flag *node_flag;
 	unsigned int i;
@@ -954,17 +966,22 @@ int ft_rebuild_path(struct cds_ft *ft,
 			return -1;
 
 		if (ft_node_compressed(node_flag)) {
+			struct cds_ft_inode_flag *cnf = node_flag;
 			enum ft_descent_action act;
+			unsigned int first = i;
 
 			act = ft_rebuild_path_compressed(&node_flag, &i,
 				key, key_len, ordinal_key);
 			if (act == FT_DESCENT_END)
 				return -1;
 			assert(act == FT_DESCENT_CONTINUE);
+			for (; first <= i; first++)
+				path[first] = cnf;
 			continue;
 		}
 		ordinal = key[i];
 		ordinal_key[i] = ordinal;
+		path[i] = node_flag;
 		{
 			unsigned int rewind;
 
@@ -986,9 +1003,8 @@ int ft_rebuild_path(struct cds_ft *ft,
 			return -1;
 	}
 	/*
-	 * Deepest node reached: the node at depth key_len.  It is always
-	 * placed at depth key_len as a child, so its shallow boundary is
-	 * key_len.  This lets the going-up cursor seed live from the descent.
+	 * Deepest node reached: the node at depth key_len.  The skip passes
+	 * read from it whether the key ends at a node or at a leaf.
 	 */
 	*deepest_p = node_flag;
 	return (int) key_len;
@@ -1130,6 +1146,7 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 		struct ft_visit_witness *wit)
 {
 	uint8_t ordinal_key[FT_MAX_KEY_LEN];
+	struct cds_ft_inode_flag *path[FT_MAX_KEY_LEN];
 	unsigned long remaining;
 	int depth, level = 0;
 	bool at_external_nodes;
@@ -1141,10 +1158,9 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 
 	/* Rebuild path from root to current key. */
 	depth = ft_rebuild_path(ft, ft_iter_read_key(iter), ft_iter_resolve_key_len(iter),
-			ordinal_key, &deepest);
+			ordinal_key, &deepest, path);
 	if (depth < 0)
 		goto not_found;
-	(void) deepest;		/* used by the going-up seed under PP backtrack */
 
 	remaining = n;
 
@@ -1259,34 +1275,16 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 
 	/*
 	 * Walk up: at each ancestor, count keys in rightward siblings
-	 * of the child we came from.
-	 *
-	 * Parent-pointer backtrack: @up_node is the live node covering
-	 * depth @level.  It climbs via ft_get_parent_rcu as @level
-	 * decrements.  A compressed node spans cn->len levels, an internal
-	 * node spans 1.  @up_node is seeded live from ft_rebuild_path's
-	 * deepest node: @deepest is the node at @level == @depth.  It is
-	 * placed there as a child, so its shallow boundary is @level.
+	 * of the child we came from.  @path[level] is the node the path
+	 * rebuild read byte @level from (see ft_rebuild_path).
 	 */
-	{	/* Scope the going-up cursor locals so they are out of scope at not_found/descend_* (avoids -Wjump-misses-init false positives). */
-		struct cds_ft_inode_flag *up_node = deepest;
-		ssize_t up_node_lo = level;
+	{
 		for (level--; level >= 0; level--) {
-			struct cds_ft_inode_flag *ancestor;
+			struct cds_ft_inode_flag *ancestor = path[level];
 			struct cds_ft_inode_flag *child;
 			uint8_t child_key = 0;
 			int pivot;
 
-			while (level < up_node_lo) {
-				struct cds_ft_inode_flag *gp = ft_get_parent_rcu(ft, up_node);
-
-				up_node_lo -= (gp && ft_node_compressed(gp)) ?
-					(ssize_t) ft_compressed_node_ptr(gp)->len : 1;
-				up_node = gp;
-			}
-			ancestor = up_node;
-			if (ft_node_external(ancestor))
-				continue;
 			/*
 			 * Compressed path levels have no siblings: skip.
 			 */
@@ -1318,8 +1316,6 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 						FT_RANK_PASS_TORN();	/* a stale slot */
 					assert(rewind == 0);
 					ancestor = anchor;
-					up_node = anchor;	/* live holder at @level (internal, span 1) */
-					up_node_lo = level;
 					child = at_pos;
 					continue;
 				}
@@ -1666,6 +1662,7 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 		struct ft_visit_witness *wit)
 {
 	uint8_t ordinal_key[FT_MAX_KEY_LEN];
+	struct cds_ft_inode_flag *path[FT_MAX_KEY_LEN];
 	unsigned long remaining;
 	int depth, level;
 	bool at_external_nodes;
@@ -1677,10 +1674,9 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 
 	/* Rebuild path from root to current key. */
 	depth = ft_rebuild_path(ft, ft_iter_read_key(iter), ft_iter_resolve_key_len(iter),
-			ordinal_key, &deepest);
+			ordinal_key, &deepest, path);
 	if (depth < 0)
 		goto not_found;
-	(void) deepest;		/* used by the going-up seed under PP backtrack */
 
 	remaining = n;
 
@@ -1701,35 +1697,19 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 	/*
 	 * Walk up: at each ancestor, count keys in leftward siblings
 	 * of the child we came from.  Also count external_nodes at the
-	 * ancestor: they sort before all children.
-	 *
-	 * Parent-pointer backtrack: @up_node is the live node covering
-	 * depth @level.  It climbs via ft_get_parent_rcu as @level
-	 * decrements.  It is seeded live from ft_rebuild_path's deepest
-	 * node: @deepest is the node at @level == @depth.  It is placed
-	 * there as a child, so its shallow boundary is @level.
+	 * ancestor: they sort before all children.  @path[level] is the
+	 * node the path rebuild read byte @level from (see
+	 * ft_rebuild_path).
 	 */
-	{	/* Scope the going-up cursor locals so they are out of scope at not_found/descend_* (avoids -Wjump-misses-init false positives). */
-		struct cds_ft_inode_flag *up_node = deepest;
-		ssize_t up_node_lo = level;
+	{
 		for (level--; level >= 0; level--) {
-			struct cds_ft_inode_flag *ancestor;
+			struct cds_ft_inode_flag *ancestor = path[level];
 			struct cds_ft_inode_flag *child;
 			struct cds_ft_metadata *ameta;
 			uint8_t child_key = 0;
 			unsigned long left_keys = 0;
 			int pivot;
 
-			while (level < up_node_lo) {
-				struct cds_ft_inode_flag *gp = ft_get_parent_rcu(ft, up_node);
-
-				up_node_lo -= (gp && ft_node_compressed(gp)) ?
-					(ssize_t) ft_compressed_node_ptr(gp)->len : 1;
-				up_node = gp;
-			}
-			ancestor = up_node;
-			if (ft_node_external(ancestor))
-				continue;
 			/*
 			 * Skip intermediate compressed path levels (same
 			 * compressed node at adjacent levels).  At the entry
@@ -1742,11 +1722,11 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 				/*
 				 * Process the compressed ancestor's external_nodes only
 				 * at its shallow boundary; skip the intermediate in-span
-				 * levels.  The live cursor's shallow bound up_node_lo
-				 * equals level there.
+				 * levels.  The level above the boundary is another
+				 * node.
 				 */
 				at_shallow_boundary = (level == 0) ||
-					(up_node_lo == level);
+					(path[level - 1] != ancestor);
 				if (!at_shallow_boundary)
 					continue;
 				act = ft_skip_reverse_walk_up_compressed(ancestor,
@@ -1783,8 +1763,6 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 						FT_RANK_PASS_TORN();	/* a stale slot */
 					assert(rewind == 0);
 					ancestor = anchor;
-					up_node = anchor;
-					up_node_lo = level;
 					child = at_pos;
 					continue;
 				}
@@ -1840,8 +1818,6 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 								FT_RANK_PASS_TORN();	/* a stale slot */
 							assert(rewind == 0);
 							ancestor = anchor;
-							up_node = anchor;
-							up_node_lo = level;
 							child = at_pos;
 							continue;
 						}
