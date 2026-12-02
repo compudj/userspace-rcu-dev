@@ -31583,9 +31583,15 @@ static int inv_compact_one_pass(void)
  *
  * inv_compact_vs_writers_done: with 1 and with 3 writers, calls of
  * cds_ft_compact() must reach DONE within CBUSY_DONE_MS.  It prints the
- * calls, the BUSY steps (the most in a row on one key) and the steps which
- * entered the escalation lane, and the slowest writer operation with and
- * without compaction (the writers' stall).
+ * calls, the BUSY steps (the most in a row on one key), the lane entries
+ * (earned by the compaction op, or joined because an episode was active)
+ * and how long they held the lane, and the slowest writer operation with
+ * and without compaction (the writers' stall).  A third run, "hot", gives
+ * the writers dense keys which share the compactor's nodes.
+ *
+ * inv_compact_busy_memory runs on CBUSY_MEM_KEYS keys, and requires that
+ * the passes unmap some range (the cap on parked ranges,
+ * fractal-trie-alloc.c).
  *
  * inv_compact_busy_memory: 3 writers beside back-to-back calls for
  * CBUSY_MEM_MS.  Resident memory before, at the end, and after the
@@ -31593,6 +31599,7 @@ static int inv_compact_one_pass(void)
  * periods.  The last may exceed the first by at most CBUSY_MEM_SLACK_MB.
  */
 #define CBUSY_KEYS		20000
+#define CBUSY_MEM_KEYS		1000000	/* enough ranges to exceed the park cap */
 #define CBUSY_WKEYS		4096
 #define CBUSY_DONE_MS		10000
 #define CBUSY_MEM_MS		5000
@@ -31601,12 +31608,14 @@ static int inv_compact_one_pass(void)
 /* The library's counts of compaction steps (ft-compact.h), if built. */
 extern int _cds_ft_debug_compact_counts(unsigned long *counts,
 		unsigned int nr) __attribute__((weak));
-enum { CB_C_STEPS, CB_C_BUSY, CB_C_BUSY_RUN_MAX, CB_C_LANE,
-	CB_C_LANE_NS_MAX, CB_C_LANE_NS_SUM, CB_C_NR };
+enum { CB_C_STEPS, CB_C_BUSY, CB_C_BUSY_RUN_MAX, CB_C_LANE_EARNED,
+	CB_C_LANE_JOINED, CB_C_LANE_NS_MAX, CB_C_LANE_NS_SUM, CB_C_NR };
+extern unsigned long _cds_ft_debug_arena_unmaps(void) __attribute__((weak));
 
 struct cbusy_ctx {
 	struct cds_ft *ft;
 	unsigned int w;		/* writer index */
+	bool hot;		/* dense keys: share nodes with the compactor */
 	unsigned long ops;
 	uint64_t max_ns;	/* slowest insert or remove */
 	unsigned long over_1ms, over_10ms;
@@ -31620,9 +31629,11 @@ static uint64_t cbusy_now_ns(void)
 	return (uint64_t) t.tv_sec * 1000000000ULL + (uint64_t) t.tv_nsec;
 }
 
-static uint64_t cbusy_key(unsigned int w, unsigned int i)
+static uint64_t cbusy_key(const struct cbusy_ctx *c, unsigned int i)
 {
-	return ((uint64_t) (w + 1) << 40 | i) * 0x9e3779b97f4a7c15ULL;
+	if (c->hot)	/* dense: the writers share the trie's lower nodes */
+		return (uint64_t) c->w * CBUSY_WKEYS + i;
+	return ((uint64_t) (c->w + 1) << 40 | i) * 0x9e3779b97f4a7c15ULL;
 }
 
 static void cbusy_time(struct cbusy_ctx *c, uint64_t t0)
@@ -31646,7 +31657,7 @@ static void *cbusy_writer(void *arg)
 	while (!test_go_load())
 		rcu_quiescent_state();
 	while (!test_stop_load()) {
-		uint64_t k = cbusy_key(c->w, i % CBUSY_WKEYS), t0;
+		uint64_t k = cbusy_key(c, i % CBUSY_WKEYS), t0;
 		struct ft_test_node *n = node_alloc(k);
 
 		t0 = cbusy_now_ns();
@@ -31656,7 +31667,7 @@ static void *cbusy_writer(void *arg)
 		rcu_read_unlock();
 		cbusy_time(c, t0);
 		t0 = cbusy_now_ns();
-		(void) remove_u64(c->ft, cbusy_key(c->w,
+		(void) remove_u64(c->ft, cbusy_key(c,
 			(i + CBUSY_WKEYS / 2) % CBUSY_WKEYS));
 		cbusy_time(c, t0);
 		c->ops += 2;
@@ -31667,18 +31678,18 @@ static void *cbusy_writer(void *arg)
 	return NULL;
 }
 
-static struct cds_ft *cbusy_build(struct cds_ft_group **group)
+static struct cds_ft *cbusy_build(struct cds_ft_group **group, uint64_t nkeys)
 {
 	struct cds_ft *ft = create_fixed_ft(8, group);
 	uint64_t i;
 
 	rcu_read_lock();
-	for (i = 0; i < CBUSY_KEYS; i++)
+	for (i = 0; i < nkeys; i++)
 		if (insert_u64(ft, (i + 1) * 0x2545f4914f6cdd1dULL,
 				node_alloc(i)) != CDS_FT_STATUS_OK)
 			abort();
 	rcu_read_unlock();
-	for (i = 0; i < CBUSY_KEYS; i++)
+	for (i = 0; i < nkeys; i++)
 		if (i % 5)
 			(void) remove_u64(ft, (i + 1) * 0x2545f4914f6cdd1dULL);
 	rcu_barrier();
@@ -31686,7 +31697,7 @@ static struct cds_ft *cbusy_build(struct cds_ft_group **group)
 }
 
 static void cbusy_start(struct cbusy_ctx *w, pthread_t *th, unsigned int nw,
-		struct cds_ft *ft)
+		struct cds_ft *ft, bool hot)
 {
 	unsigned int i;
 
@@ -31696,6 +31707,7 @@ static void cbusy_start(struct cbusy_ctx *w, pthread_t *th, unsigned int nw,
 		memset(&w[i], 0, sizeof(w[i]));
 		w[i].ft = ft;
 		w[i].w = i;
+		w[i].hot = hot;
 		pthread_create(&th[i], NULL, cbusy_writer, &w[i]);
 	}
 	test_go_set(1);
@@ -31730,10 +31742,10 @@ static void cbusy_counts(unsigned long *c)
 		(void) _cds_ft_debug_compact_counts(c, CB_C_NR);
 }
 
-static int cbusy_done_run(unsigned int nw)
+static int cbusy_done_run(unsigned int nw, bool hot)
 {
 	struct cds_ft_group *group;
-	struct cds_ft *ft = cbusy_build(&group);
+	struct cds_ft *ft = cbusy_build(&group, CBUSY_KEYS);
 	struct cbusy_ctx w[3];
 	pthread_t th[3];
 	unsigned long c0[CB_C_NR], c1[CB_C_NR], calls = 0, busy = 0;
@@ -31744,17 +31756,17 @@ static int cbusy_done_run(unsigned int nw)
 	int ret = 0;
 
 	/* The writers alone: their slowest operation without compaction. */
-	cbusy_start(w, th, nw, ft);
+	cbusy_start(w, th, nw, ft, hot);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (elapsed_ms(&t0) < 1000)
 		rcu_quiescent_state();
 	cbusy_stop(w, th, nw, &base_max, &o1, &o10, &base_ops);
-	fprintf(stderr, "# cbusy %u writer(s), no compaction: %lu ops in 1 s, "
+	fprintf(stderr, "# cbusy %u writer(s)%s, no compaction: %lu ops in 1 s, "
 		"slowest %.2f ms, %lu over 1 ms, %lu over 10 ms\n", nw,
-		base_ops, base_max / 1e6, o1, o10);
+		hot ? " hot" : "", base_ops, base_max / 1e6, o1, o10);
 
 	cbusy_counts(c0);
-	cbusy_start(w, th, nw, ft);
+	cbusy_start(w, th, nw, ft, hot);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (elapsed_ms(&t0) < CBUSY_DONE_MS) {
 		s = cds_ft_compact(ft);
@@ -31767,20 +31779,31 @@ static int cbusy_done_run(unsigned int nw)
 	}
 	cbusy_stop(w, th, nw, &max, &o1, &o10, &ops);
 	cbusy_counts(c1);
-	fprintf(stderr, "# cbusy %u writer(s): %s after %lu calls (%lu BUSY) "
-		"in %llu ms; steps %lu, BUSY steps %lu, most in a row on a "
-		"key %lu, key attempts in the lane %lu (held it %.3f ms at "
-		"most, %.1f us on average); writers %lu ops, slowest "
-		"%.2f ms, %lu over 1 ms, %lu over 10 ms\n", nw,
-		s == CDS_FT_COMPACT_DONE ? "DONE" : "NOT DONE", calls, busy,
-		(unsigned long long) elapsed_ms(&t0),
-		c1[CB_C_STEPS] - c0[CB_C_STEPS], c1[CB_C_BUSY] - c0[CB_C_BUSY],
-		c1[CB_C_BUSY_RUN_MAX], c1[CB_C_LANE] - c0[CB_C_LANE],
-		c1[CB_C_LANE_NS_MAX] / 1e6,
-		c1[CB_C_LANE] - c0[CB_C_LANE] ?
-			(double) (c1[CB_C_LANE_NS_SUM] - c0[CB_C_LANE_NS_SUM]) /
-			(c1[CB_C_LANE] - c0[CB_C_LANE]) / 1e3 : 0.0, ops,
-		max / 1e6, o1, o10);
+	{
+		unsigned long earned = c1[CB_C_LANE_EARNED] -
+				c0[CB_C_LANE_EARNED],
+			joined = c1[CB_C_LANE_JOINED] - c0[CB_C_LANE_JOINED];
+
+		fprintf(stderr, "# cbusy %u writer(s)%s: %s after %lu calls "
+			"(%lu BUSY) in %llu ms; steps %lu, BUSY steps %lu, most "
+			"in a row on a key %lu; lane entries %lu earned, %lu "
+			"joined (held it %.3f ms at most, %.1f us on average); "
+			"writers %lu ops, slowest %.2f ms, %lu over 1 ms, %lu "
+			"over 10 ms\n", nw, hot ? " hot" : "",
+			s == CDS_FT_COMPACT_DONE ? "DONE" : "NOT DONE", calls,
+			busy, (unsigned long long) elapsed_ms(&t0),
+			c1[CB_C_STEPS] - c0[CB_C_STEPS],
+			c1[CB_C_BUSY] - c0[CB_C_BUSY], c1[CB_C_BUSY_RUN_MAX],
+			earned, joined, c1[CB_C_LANE_NS_MAX] / 1e6,
+			earned + joined ? (double) (c1[CB_C_LANE_NS_SUM] -
+				c0[CB_C_LANE_NS_SUM]) / (earned + joined) / 1e3 :
+				0.0, ops, max / 1e6, o1, o10);
+		/*
+		 * Not asserted: with the wait on the refused word between
+		 * walks, BUSY runs long enough to earn the lane (8 or so
+		 * BUSY steps on one key) did not occur in these shapes.
+		 */
+	}
 	if (s != CDS_FT_COMPACT_DONE) {
 		fprintf(stderr, "inv_compact_vs_writers_done: %u writer(s): no "
 			"DONE in %d ms (%lu calls)\n", nw, CBUSY_DONE_MS, calls);
@@ -31797,9 +31820,11 @@ static int inv_compact_vs_writers_done(void)
 {
 	int ret = 0;
 
-	if (cbusy_done_run(1) < 0)
+	if (cbusy_done_run(1, false) < 0)
 		ret = -1;
-	if (cbusy_done_run(3) < 0)
+	if (cbusy_done_run(3, false) < 0)
+		ret = -1;
+	if (cbusy_done_run(3, true) < 0)
 		ret = -1;
 	return ret;
 }
@@ -31820,17 +31845,18 @@ static unsigned long cbusy_rss_mb(void)
 static int inv_compact_busy_memory(void)
 {
 	struct cds_ft_group *group;
-	struct cds_ft *ft = cbusy_build(&group);
+	struct cds_ft *ft = cbusy_build(&group, CBUSY_MEM_KEYS);
 	struct cbusy_ctx w[3];
 	pthread_t th[3];
 	unsigned long calls = 0, busy = 0, done = 0, ops, o1, o10;
-	unsigned long rss0, rss1, rss2;
+	unsigned long rss0, rss1, rss2, unmaps0, unmaps;
 	uint64_t max;
 	struct timespec t0;
 	int ret = 0, i;
 
 	rss0 = cbusy_rss_mb();
-	cbusy_start(w, th, 3, ft);
+	unmaps0 = _cds_ft_debug_arena_unmaps ? _cds_ft_debug_arena_unmaps() : 0;
+	cbusy_start(w, th, 3, ft, false);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (elapsed_ms(&t0) < CBUSY_MEM_MS) {
 		enum cds_ft_compact_status s = cds_ft_compact(ft);
@@ -31844,19 +31870,45 @@ static int inv_compact_busy_memory(void)
 	cbusy_stop(w, th, 3, &max, &o1, &o10, &ops);
 	rcu_barrier();
 	rcu_barrier();
-	for (i = 0; i < 2; i++)
-		if (cds_ft_compact(ft) != CDS_FT_COMPACT_DONE)
+	for (i = 0; i < 2; i++) {
+		enum cds_ft_compact_status qs = cds_ft_compact(ft);
+
+		if (qs != CDS_FT_COMPACT_DONE) {
+			fprintf(stderr, "inv_compact_busy_memory: quiet pass "
+				"%d returned %d\n", i, (int) qs);
 			ret = -1;
+		}
+	}
 	rcu_barrier();
 	rcu_barrier();
 	rss2 = cbusy_rss_mb();
+	/*
+	 * Each pass recycles the ranges parked before it, so a loop of
+	 * passes stays under the park cap.  Drain most of the trie at once:
+	 * remove the remaining base keys, and compact.  More ranges then
+	 * empty than an arena parks.
+	 */
+	for (i = 0; i < CBUSY_MEM_KEYS; i += 5)
+		(void) remove_u64(ft, ((uint64_t) i + 1) * 0x2545f4914f6cdd1dULL);
+	rcu_barrier();
+	rcu_barrier();
+	if (cds_ft_compact(ft) != CDS_FT_COMPACT_DONE)
+		ret = -1;
+	rcu_barrier();
+	rcu_barrier();
+	unmaps = _cds_ft_debug_arena_unmaps ?
+		_cds_ft_debug_arena_unmaps() - unmaps0 : 0;
 	fprintf(stderr, "# cbusy memory: %lu calls (%lu BUSY, %lu DONE) in "
 		"%d ms; RSS %lu MB before, %lu MB at the end, %lu MB after the "
-		"quiet passes\n", calls, busy, done, CBUSY_MEM_MS, rss0, rss1,
-		rss2);
-	if (ret)
-		fprintf(stderr, "inv_compact_busy_memory: a quiet pass did not "
-			"complete\n");
+		"quiet passes; %lu ranges unmapped after a drain\n", calls,
+		busy, done,
+		CBUSY_MEM_MS, rss0, rss1, rss2, unmaps);
+	/* The passes drain more ranges than an arena parks. */
+	if (_cds_ft_debug_arena_unmaps && !unmaps) {
+		fprintf(stderr, "inv_compact_busy_memory: no range was "
+			"unmapped\n");
+		ret = -1;
+	}
 	if (rss2 > rss0 + CBUSY_MEM_SLACK_MB) {
 		fprintf(stderr, "inv_compact_busy_memory: %lu MB stay after the "
 			"quiet passes, from %lu MB\n", rss2, rss0);
