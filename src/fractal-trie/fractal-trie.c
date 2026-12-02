@@ -1228,6 +1228,48 @@ unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft)
 }
 
 /*
+ * _cds_ft_debug_rank_node_at: find the node which starts at depth @len on
+ * the path of @key.  Set *@uncounted to its state and *@heat to its heat,
+ * decayed to the current epoch.  Return 0, or -1 when no node starts
+ * there.  Call it when no writer runs.
+ */
+int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
+		size_t len, int *uncounted, unsigned long *heat)
+{
+	struct cds_ft_inode_flag *nf;
+	struct cds_ft_metadata *m;
+	struct ft_descent d;
+	const uint8_t *ik = key;
+
+	ft_descent_init(&d, ft);
+	while (d.depth < len) {
+		if (!d.nf || ft_node_external(d.nf))
+			return -1;
+		d.nf = ft_resolve_skip_compressed(ft, d.nf);
+		if (ft_node_compressed(d.nf)) {
+			struct cds_ft_compressed_node *cn =
+				ft_compressed_node_ptr(d.nf);
+
+			if (d.depth + cn->len > len ||
+					ft_match_compressed_key(ik, cn,
+						cn->len) != cn->len)
+				return -1;
+			ft_descent_traverse_compressed(ft, &d, cn, &ik);
+			continue;
+		}
+		ft_descent_step(ft, &d, *(ik++));
+	}
+	nf = d.nf;
+	if (!nf || ft_node_external(nf))
+		return -1;
+	nf = ft_resolve_skip_compressed(ft, nf);
+	m = ft_flag_to_metadata(ft, nf);
+	*uncounted = ft_rank_word_uncounted(ft_rank_word_load(m));
+	*heat = ft_rank_heat_at(m, ft_rank_epoch_now());
+	return 0;
+}
+
+/*
  * _cds_ft_debug_rank_restate_counted_parent: return the number of
  * re-state walks, over all tries, whose publish point is below a counted
  * node.

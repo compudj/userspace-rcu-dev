@@ -502,7 +502,9 @@ struct cds_ft_inode_flag *ft_merge_build_run(struct ft_merge_ctx *c,
 	ft_nr_keys_store(ft, run_meta, ck, CMM_RELAXED);
 	/*
 	 * The run starts where @cn_d started: it takes its place (rule 1 of
-	 * design section 7.3, read by the re-state walk).
+	 * design section 7.3, read by the re-state walk).  As in
+	 * ft_merge_build, the overlap fence or the FT-wide lock keeps the
+	 * state of @cn_d stable for this read.
 	 */
 	if (off_d == 0)
 		ft_rank_copy_state(ft, run_meta, cds_ft_item_to_metadata(
@@ -1038,6 +1040,9 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 	 * @M takes the place of @D, at its start depth, unless @D is a leaf
 	 * or a run @M starts inside.  Keep the state of @D on @M, as a copy
 	 * does: the re-state walk reads it as rule 1 of design section 7.3.
+	 * The read of @D's state is stable only where the overlap fence
+	 * holds @D (@c->fence_overlap on a FINE trie), or under the FT-wide
+	 * lock of a COARSE trie.  Those are the only places this runs.
 	 */
 	if (!D_ext && (!D_comp || off_d == 0))
 		ft_rank_copy_state(ft, Mmeta, ft_flag_to_metadata(ft, D));
@@ -1725,6 +1730,19 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 */
 	struct cds_ft_compressed_node *rs_wrap = NULL;
 	unsigned int rs_n = (unsigned int) d_dst->depth;
+	/*
+	 * The records the walk can take on the moved source nodes
+	 * (ft_rank_restate_bound), from depth 0, which is never above a
+	 * node's real landing depth.  A source run cut inside (off_src > 0)
+	 * moves its child up by off_src.  So bound the child too, from depth
+	 * 0: the bound of @S alone would put it at cn_s->len, maybe below its
+	 * landing depth.  Add one as a margin.
+	 */
+	unsigned int rs_bound = ft_rank_restate_bound(dst_ft, S, 0) + 1 +
+		(S && ft_node_compressed(ft_resolve_skip_compressed(dst_ft, S)) ?
+			ft_rank_restate_bound(dst_ft, ft_compressed_node_ptr(
+				ft_resolve_skip_compressed(dst_ft, S))->child,
+				0) : 0);
 	struct cds_ft_inode *fresh_root = NULL;
 	struct cds_ft_metadata *fresh_meta;
 	struct ft_flip_txn *txn;
@@ -1954,13 +1972,11 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			/* the split-retire terminal's second word, if any */
 			+ ft_glue_split_cn_reserve(dst_ft)
 			/*
-			 * The re-state records, reserved before the source
-			 * unlink, the last fallible step (design section
-			 * 7.4).  The source is exclusive.  A bound from depth
-			 * 0 is above the bound from the real depth.  Add one
-			 * as a margin.
+			 * The re-state records (@rs_bound), reserved before
+			 * the source unlink, the last fallible step (design
+			 * section 7.4).
 			 */
-			+ ft_rank_restate_bound(dst_ft, S, 0) + 1)) {
+			+ rs_bound)) {
 			ft_flip_txn_destroy(txn);
 			txn = NULL;
 		} else if (txn) {
@@ -2692,8 +2708,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * @pub_parent, above every node of the walk, so it bakes into none
 	 * of them (THE ORDER WITH THE COUNT FOLDS).  The top takes the place
 	 * of the wrapped run (@ed), or of @D.  The adopted destination
-	 * children keep their depth and their state.  The walk then changes
-	 * none of them.
+	 * children keep their depth and their state: the walk does not go
+	 * below them (@rs.adopt, the dst_origin edges of @gd).
 	 */
 	if (dst_ft->rank_state) {
 		struct ft_rank_restate rs = {
@@ -2707,7 +2723,9 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 				(struct cds_ft_inode *) rs_wrap);
 		else if (rd && !ft_node_external(rd))
 			rs.replaced = ft_flag_to_metadata(dst_ft, rd);
+		rs.adopt = &gd;
 		(void) ft_rank_restate_walk(&rs, pub, rs_n, pub_parent);
+		urcu_assert_debug(rs.nr_records <= rs_bound);
 	}
 
 	/*
@@ -2933,6 +2951,15 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	const bool rm_bracket = dst_ft->lock_fine;
 	struct ft_op optxn;
 	bool rm_open = false;
+	/*
+	 * The records the re-state walk can take on the moved source nodes
+	 * (ft_rank_restate_bound), as in ft_graft_keylen.  The source is
+	 * exclusive.  @payload lands at @dst_key_len, or deeper when the
+	 * source is cut inside a run: a smaller depth only raises the bound.
+	 * Add one as a margin for the stay node of a GLUE split.
+	 */
+	unsigned int rs_bound = ft_rank_restate_bound(dst_ft, payload,
+		(unsigned int) dst_key_len) + 1;
 
 	/*
 	 * Initialized even when the loop brackets no attempt:
@@ -2972,14 +2999,8 @@ retry_merge:
 			 * + count walk: the +cnt_src nr_keys ancestor edges (BULK fold) */
 			FT_GLUE_FLOOR_DEFERRED + 7 + 1 /* +1 §4.B parent guard */ + FT_GLUE_FLOOR_FREE
 				+ (dst_ft->rank_stats ? (int) dst_key_len + 1 : 0)
-				/*
-				 * The re-state records (design section 7.4),
-				 * as in ft_graft_keylen.  The source is
-				 * exclusive.  Add one as a margin for the
-				 * stay node of a GLUE split.
-				 */
-				+ ft_rank_restate_bound(dst_ft, payload,
-					(unsigned int) dst_key_len) + 1)) {
+				/* the re-state records (@rs_bound) */
+				+ rs_bound)) {
 		if (glue.txn)
 			ft_flip_txn_destroy(glue.txn);
 		ft_glue_fini(&glue);
@@ -3097,6 +3118,7 @@ retry_merge:
 			rs.stay = NULL;
 		(void) ft_rank_restate_walk(&rs, glue.top,
 			(unsigned int) d.depth, glue.publish_parent);
+		urcu_assert_debug(rs.nr_records <= rs_bound);
 	}
 	if (!already_unlinked && prep == FT_GRAFT_PREP_NOSPLIT
 			&& d.depth == dst_key_len && d.nf) {
@@ -3275,7 +3297,7 @@ retry_merge:
 		st = ft_store_at_graft_point(dst_ft, okey_dst, dst_key_len, &d,
 				payload, cnt_src, &attached_nf, &adepth, &glue,
 				run_arg,
-				(long) cnt_src);
+				(long) cnt_src, rs_bound);
 		cds_ft_alloc_reserve_deactivate(dst_ft);
 		cds_ft_alloc_reserve_drain(dst_ft, &reserve);
 		if (st != CDS_FT_STATUS_OK) {

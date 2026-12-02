@@ -10493,12 +10493,12 @@ void __ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 	 * slots.  Door 1 already rests on that argument, both directions, at
 	 * ft_txn_content_sw_ok.
 	 *
-	 * ☞ ONE MORE EXCEPTION: THE RE-STATE WALK.  In graft and graft_swap,
-	 * ft_rank_restate_walk records the state words of moved nodes.  These
-	 * nodes still belong to the source trie.  cds_ft_graft and
-	 * cds_ft_graft_swap refuse a source which is not exclusive
-	 * (ft_graft_keylen, and the swap_ft check of cds_ft_graft_swap).  So no
-	 * peer writes those words.
+	 * ☞ ONE MORE EXCEPTION: THE RE-STATE WALK.  In graft, graft_swap,
+	 * merge and merge_at, ft_rank_restate_walk records the state words of
+	 * moved nodes.  These nodes still belong to the source trie.  These
+	 * ops refuse a source which is not exclusive (ft_graft_keylen, the
+	 * swap_ft check of cds_ft_graft_swap, and the src_ft->exclusive check
+	 * of ft_merge_at_inner).  So no peer writes those words.
 	 *
 	 * ☠ AND THE LOCK TAKE IS NOT HERE.  It has a recorder of its own: it IS
 	 * the arbitration point and can never park.
@@ -24224,6 +24224,14 @@ struct ft_rank_restate {
 	struct ft_glue *glue;		/* the fresh nodes, or NULL */
 	struct cds_ft_metadata *replaced;	/* the node the top replaces */
 	struct cds_ft_inode_flag *stay;	/* keeps its depth */
+	/*
+	 * A glue whose dst_origin deferred edges name existing destination
+	 * nodes which a merge adopts under fresh nodes, or NULL.  They keep
+	 * their depth: the walk treats each of them as @stay.
+	 */
+	struct ft_glue *adopt;
+	void **adopted;			/* sorted nodes of @adopt, or NULL */
+	int nr_adopted;
 	unsigned long now;		/* the heat epoch */
 	unsigned int nr_nodes;		/* nodes not cut by the stop rule */
 	unsigned int nr_records;	/* existing nodes whose word changes */
@@ -24327,6 +24335,60 @@ static
 bool ft_rs_same(struct cds_ft_inode_flag *a, struct cds_ft_inode_flag *b)
 {
 	return a && b && ft_node_ptr(a) == ft_node_ptr(b);
+}
+
+static
+int ft_rs_ptr_cmp(const void *a, const void *b)
+{
+	uintptr_t x = (uintptr_t) *(void * const *) a;
+	uintptr_t y = (uintptr_t) *(void * const *) b;
+
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * Collect the nodes a merge adopts (the dst_origin deferred edges of
+ * @rs->adopt), sorted, so that ft_rs_stays answers in log time.  On out
+ * of memory, collect none: the walk then descends into them, which is
+ * slower and as correct.
+ */
+static
+void ft_rs_adopt_collect(struct ft_rank_restate *rs)
+{
+	int i, n = 0;
+
+	if (!rs->adopt || !rs->adopt->nr_deferred)
+		return;
+	rs->adopted = malloc(sizeof(void *) * rs->adopt->nr_deferred);
+	if (!rs->adopted)
+		return;
+	for (i = 0; i < rs->adopt->nr_deferred; i++) {
+		const struct ft_glue_deferred_edge *e = &rs->adopt->deferred[i];
+
+		if (e->dst_origin && e->child && !ft_rank_flag_leaf(e->child))
+			rs->adopted[n++] = ft_node_ptr(
+				ft_resolve_skip_compressed(rs->ft, e->child));
+	}
+	qsort(rs->adopted, (size_t) n, sizeof(void *), ft_rs_ptr_cmp);
+	rs->nr_adopted = n;
+}
+
+/*
+ * True when the existing node @c keeps its depth: it is @rs->stay, or a
+ * destination node a merge adopts (@rs->adopt).
+ */
+static
+bool ft_rs_stays(struct ft_rank_restate *rs, struct cds_ft_inode_flag *c)
+{
+	void *key;
+
+	if (ft_rs_same(c, rs->stay))
+		return true;
+	if (!rs->nr_adopted)
+		return false;
+	key = ft_node_ptr(c);
+	return bsearch(&key, rs->adopted, (size_t) rs->nr_adopted,
+		sizeof(void *), ft_rs_ptr_cmp) != NULL;
 }
 
 /*
@@ -24436,8 +24498,10 @@ unsigned long ft_rs_node(struct ft_rank_restate *rs,
 			sum++;
 			continue;
 		}
+		/* An existing child of a fresh node may be adopted. */
 		sum += ft_rs_node(rs, c, cd, unc, false,
-			stay || ft_rs_same(c, rs->stay));
+			stay || (fresh ? ft_rs_stays(rs, c) :
+				ft_rs_same(c, rs->stay)));
 	}
 	if (!unc)
 		new_w = sum << 1;
@@ -24496,8 +24560,12 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 	if (rs->t)
 		rs->t->rank_restate_glue = rs->glue;
 	nf = ft_rs_resolve(rs, top);
+	ft_rs_adopt_collect(rs);
 	count = ft_rs_node(rs, nf, n, parent_unc, true,
-		ft_rs_same(nf, rs->stay));
+		ft_rs_stays(rs, nf));
+	free(rs->adopted);
+	rs->adopted = NULL;
+	rs->nr_adopted = 0;
 	uatomic_inc(&ft_rank_restate_walks);
 	uatomic_add(&ft_rank_restate_nodes, rs->nr_nodes);
 	uatomic_add(&ft_rank_restate_records, rs->nr_records);

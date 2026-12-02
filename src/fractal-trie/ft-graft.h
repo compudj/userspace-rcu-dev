@@ -2034,7 +2034,7 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 		unsigned int *attached_depth,
 		struct ft_glue *glue,
 			struct ft_graft_run *run,
-		long count_delta)
+		long count_delta, unsigned int rs_bound)
 {
 	struct ft_graft_store_state st;
 	enum cds_ft_status status;
@@ -2077,6 +2077,8 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 		(void) ft_rank_restate_walk(&rs, st.attached,
 			st.attached_depth,
 			st.displaced_shape ? st.pnf : st.dest);
+		/* @rs_bound: the caller's reservation for these records. */
+		urcu_assert_debug(rs.nr_records <= rs_bound);
 	}
 	cst = ft_store_at_graft_point_commit(ft, attached_nf, attached_depth,
 			run, &st, count_delta);
