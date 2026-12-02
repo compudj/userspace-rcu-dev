@@ -780,16 +780,22 @@ enum ft_descent_action ft_lookup_nth_last_compressed(struct cds_ft *ft,
 		ft_compressed_node_ptr(node_flag);
 
 	unsigned long child_keys;
+	/*
+	 * Load the child once: the count compared and the node descended
+	 * into must be the same one.  A writer may change cn->child between
+	 * two loads.
+	 */
+	struct cds_ft_inode_flag *child =
+		ft_cn_child_dereference_acquire_prefetch(cn);
 
-	assert(cn->child != NULL);	/* compressed node always has a live child */
-	child_keys = ft_child_key_count(ft, ft_load_resolved(cn->child));
+	assert(child != NULL);	/* compressed node always has a live child */
+	child_keys = ft_child_key_count(ft, child);
 
 	if (*remaining_p < child_keys) {
 		ft_fill_compressed_path(cn,
 			ordinal_key, level - 1);
 		level += cn->len - 1;
-		node_flag = ft_cn_child_dereference_acquire_prefetch(cn);
-		assert(node_flag != NULL);	/* compressed node always has a live child */
+		node_flag = child;
 		if (ft_node_external(node_flag)) {
 			/* As in ft_lookup_nth_compressed: the loop skips level++. */
 			*node_flag_p = node_flag;
@@ -1434,17 +1440,19 @@ again:
 				unsigned long ck;
 				int j;
 
-				assert(cn->child != NULL);	/* compressed node always has a live child */
-				ck = ft_wit_child_key_count(ft, wit,
-					ft_load_resolved(cn->child));
+				/* Load the child once: count and descend. */
+				struct cds_ft_inode_flag *cc =
+					ft_load_resolved(cn->child);
+
+				assert(cc != NULL);	/* compressed node always has a live child */
+				ck = ft_wit_child_key_count(ft, wit, cc);
 				if (remaining < ck) {
 					for (j = 0; j < cn->len; j++) {
 						ordinal_key[depth + j] =
 							cn->key_bytes[j];
 					}
 					level = depth + cn->len;
-					descend_from = ft_load_resolved(
-							cn->child);
+					descend_from = cc;
 					goto descend_forward;
 				}
 				remaining -= ck;
@@ -1849,9 +1857,12 @@ enum ft_descent_action ft_skip_reverse_compressed(struct cds_ft *ft,
 		ft_compressed_node_ptr(node_flag);
 
 	unsigned long ck;
+	/* Load the child once (see ft_lookup_nth_last_compressed). */
+	struct cds_ft_inode_flag *child =
+		ft_cn_child_dereference_acquire_prefetch(cn);
 
-	assert(cn->child != NULL);	/* compressed node always has a live child */
-	ck = ft_child_key_count(ft, ft_load_resolved(cn->child));
+	assert(child != NULL);	/* compressed node always has a live child */
+	ck = ft_child_key_count(ft, child);
 
 	if (*remaining_p < ck) {
 		int j;
@@ -1860,8 +1871,7 @@ enum ft_descent_action ft_skip_reverse_compressed(struct cds_ft *ft,
 			ordinal_key[level + j] = cn->key_bytes[j];
 		}
 		level += cn->len;
-		node_flag = ft_cn_child_dereference_acquire_prefetch(cn);
-		assert(node_flag != NULL);	/* compressed node always has a live child */
+		node_flag = child;
 		if (ft_node_external(node_flag)) {
 			*node_flag_p = node_flag;
 			*level_p = level;
