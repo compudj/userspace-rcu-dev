@@ -1963,6 +1963,29 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 * Without this the registry grows mid-commit, past the
 		 * abort-impossible point.  An allocation failure there
 		 * has nowhere to unwind to.
+		 *
+		 * @covered needs no reservation: its floor
+		 * (FT_FLIP_TXN_FLOOR_LOCKS) holds every member a merge
+		 * files.  A merge files a member only at a lock-set
+		 * acquire made on @txn after the build:
+		 *   - the publish parent, and its hold-or-lock below
+		 *     (the same node);
+		 *   - a splice holder which no fence of the build
+		 *     covers (ft_glue_acquire_splice_holders skips the
+		 *     fenced ones).  A splice's holder is the dst node
+		 *     of its frame or of the frame above, and every
+		 *     frame fences its dst node.  Only the holder above
+		 *     the merge point can be unfenced.
+		 * So a merge files at most three members.  The build's
+		 * fences are taken before @txn exists, and the
+		 * interleave's cell locks are lock-only: neither files
+		 * one.  The re-parent marks file none either: a bulk
+		 * op's txn is not armed (ft_glue_acquire_reparent_marks).
+		 * That also holds for cds_ft_merge_at's in-place graft
+		 * (ft_merge_graft_subpos_inplace).  Measured: at most 2,
+		 * on merges of 65536 colliding keys under 256 nodes of
+		 * 256 children, and on a merge_at into a node of 255
+		 * children.
 		 */
 		if (txn && !ft_flip_txn_reserve_locks(txn,
 				gd.cap_free + gs.cap_free

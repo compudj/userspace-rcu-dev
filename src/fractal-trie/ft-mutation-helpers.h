@@ -7527,8 +7527,10 @@ void ft_flip_txn_lock_register(struct ft_flip_txn *t,
  * Idempotent.  A full @covered grows.  A growth which cannot allocate calls
  * abort(): an unfiled member would make its next record stop far from the
  * cause.  (Under the MCAS engine a miss cost an MW record, so a full array
- * was silently tolerated.)  Callers which can unwind reserve up front
- * (ft_flip_txn_reserve_locks).
+ * was silently tolerated.)  An op which can file more members than the
+ * inline floor (FT_FLIP_TXN_FLOOR_LOCKS) reserves @covered up front, where
+ * it can still unwind: ft_flip_txn_reserve_lockset reserves both @locks and
+ * @covered.  ft_flip_txn_reserve_locks grows @locks only.
  */
 static inline
 void ft_flip_txn_cover_member(struct ft_flip_txn *t,
