@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(162 + NR_TESTS_REKEY_DLM)	/* +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(163 + NR_TESTS_REKEY_DLM)	/* +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -307,6 +307,29 @@ static int teardown_walk_check(struct cds_ft *ft, const char *what)
 }
 
 /* Free every node reachable through the trie, then destroy the trie. */
+/*
+ * A lane episode which an op raised and never lowered (struct ft_lane) leaves
+ * lane->active set: every writer of the trie would then queue on the lane
+ * for good.  At teardown no op runs, so the count must be 0.  Checked on a
+ * debug build, which exports the count.
+ */
+extern unsigned long _cds_ft_debug_lane_active(struct cds_ft *ft)
+	__attribute__((weak));
+
+static int lane_leak_check(struct cds_ft *ft, const char *who)
+{
+	unsigned long a;
+
+	if (!_cds_ft_debug_lane_active)
+		return 0;
+	a = _cds_ft_debug_lane_active(ft);
+	if (!a)
+		return 0;
+	fprintf(stderr, "%s: lane->active is %lu at teardown: a lane "
+		"episode was never ended\n", who, a);
+	return -1;
+}
+
 static int drain_and_destroy(struct cds_ft *ft, struct cds_ft_group *group)
 {
 	struct cds_ft_iter *iter;
@@ -314,6 +337,8 @@ static int drain_and_destroy(struct cds_ft *ft, struct cds_ft_group *group)
 	int ret = 0;
 
 	if (teardown_walk_check(ft, "drain_and_destroy"))
+		ret = -1;
+	if (lane_leak_check(ft, "drain_and_destroy"))
 		ret = -1;
 	s = cds_ft_iter_create(ft, &iter);
 	if (s < 0) {
@@ -12012,6 +12037,8 @@ static void drain_trie_keep_group(struct cds_ft *ft)
 {
 	struct cds_ft_iter *iter;
 
+	if (lane_leak_check(ft, "drain_trie_keep_group"))
+		abort();
 	if (cds_ft_iter_create(ft, &iter) < 0)
 		abort();
 	rcu_read_lock();
@@ -31920,6 +31947,194 @@ static int inv_compact_busy_memory(void)
 }
 
 /*
+ * THE LANE EPISODE (struct ft_lane).  An op which earned the lane raises
+ * lane->active, and every other op queues behind it until that op is over.
+ * Each lane exit used to clear it.  An earned op refused by a writer whose
+ * attempt began before the publish cleared it at its own bail, and the
+ * writer took the word again with active clear (the Spin model of the lane,
+ * FIX_EPISODE).
+ *
+ * The lane threshold is set to 1 (_cds_ft_debug_lane_set_at), so an op
+ * earns the lane at its first lost attempt.  Debug builds only.
+ *
+ * Writer against writer: A and B insert and remove keys under one node.
+ * Compaction: a pass beside dense writers, each key pre-aged
+ * (_cds_ft_debug_compact_preage), so that the pass earns the lane.
+ *
+ * Checked: every episode published is ended, lane->active is 0 after, the
+ * compaction earned the lane and completed, and the sequence the model
+ * found happened: an attempt failed while its op held an episode ("kept").
+ * Printed, not checked: the most commits of B during one operation of A,
+ * and the lane entries which joined an episode.  On this machine the old
+ * scheme did not starve A for good: A waits for the refusing word and then
+ * retries at once.  It differs in the joins: writers queue behind the
+ * compaction's episodes about twice as often with the episode scheme.
+ */
+#define LANE_EP_MS	2000
+
+extern void _cds_ft_debug_lane_set_at(unsigned long at) __attribute__((weak));
+extern int _cds_ft_debug_lane_counts(unsigned long *counts, unsigned int nr)
+	__attribute__((weak));
+extern void _cds_ft_debug_compact_preage(unsigned long n) __attribute__((weak));
+enum { LE_PUBLISHED, LE_ENDED, LE_JOINED, LE_KEPT, LE_NR };
+
+struct lane_ep_ctx {
+	struct cds_ft *ft;
+	unsigned int w;
+	unsigned long ops;
+	unsigned long b_max;	/* A: most B commits during one A op */
+};
+static unsigned long lane_ep_b_commits;
+
+static void *lane_ep_writer(void *arg)
+{
+	struct lane_ep_ctx *c = (struct lane_ep_ctx *) arg;
+	unsigned int i = 0;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		uint64_t k = (uint64_t) c->w * 128 + (i & 63);
+		unsigned long b0 = uatomic_read(&lane_ep_b_commits), d;
+		struct ft_test_node *n = node_alloc(k);
+
+		rcu_read_lock();
+		if (insert_u64(c->ft, k, n) != CDS_FT_STATUS_OK)
+			node_free(n);
+		rcu_read_unlock();
+		(void) remove_u64(c->ft, k);
+		if (c->w == 1) {
+			uatomic_add(&lane_ep_b_commits, 2);
+		} else {
+			d = uatomic_read(&lane_ep_b_commits) - b0;
+			if (d > c->b_max)
+				c->b_max = d;
+		}
+		c->ops++;
+		i++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int lane_ep_counts_check(const char *what, struct cds_ft *ft,
+		const unsigned long *l0)
+{
+	unsigned long l1[LE_NR];
+	int ret = 0;
+
+	_cds_ft_debug_lane_counts(l1, LE_NR);
+	fprintf(stderr, "# inv_lane_episode %s: episodes published %lu, "
+		"ended %lu, joined %lu, kept across a lost attempt %lu\n",
+		what, l1[LE_PUBLISHED] - l0[LE_PUBLISHED],
+		l1[LE_ENDED] - l0[LE_ENDED], l1[LE_JOINED] - l0[LE_JOINED],
+		l1[LE_KEPT] - l0[LE_KEPT]);
+	if (l1[LE_PUBLISHED] - l0[LE_PUBLISHED] !=
+			l1[LE_ENDED] - l0[LE_ENDED] ||
+			!(l1[LE_PUBLISHED] - l0[LE_PUBLISHED]) ||
+			!(l1[LE_KEPT] - l0[LE_KEPT])) {
+		fprintf(stderr, "inv_lane_episode %s: episodes published and "
+			"ended differ, or none, or none kept\n", what);
+		ret = -1;
+	}
+	if (lane_leak_check(ft, what))
+		ret = -1;
+	return ret;
+}
+
+static int inv_lane_episode(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	struct lane_ep_ctx w[2];
+	struct cbusy_ctx cw[3];
+	pthread_t th[3];
+	unsigned long l0[LE_NR], c0[CB_C_NR], c1[CB_C_NR], ops, o1, o10;
+	uint64_t max;
+	struct timespec t0;
+	enum cds_ft_compact_status s = CDS_FT_COMPACT_BUSY;
+	unsigned int i;
+	int ret = 0;
+
+	if (!_cds_ft_debug_lane_set_at || !_cds_ft_debug_lane_counts) {
+		fprintf(stderr, "# inv_lane_episode: needs a debug build\n");
+		return 0;
+	}
+	_cds_ft_debug_lane_set_at(1);
+
+	/* Writer against writer. */
+	ft = create_fixed_ft(8, &group);
+	_cds_ft_debug_lane_counts(l0, LE_NR);
+	uatomic_set(&lane_ep_b_commits, 0);
+	test_go_set(0);
+	test_stop_set(0);
+	for (i = 0; i < 2; i++) {
+		memset(&w[i], 0, sizeof(w[i]));
+		w[i].ft = ft;
+		w[i].w = i;
+		pthread_create(&th[i], NULL, lane_ep_writer, &w[i]);
+	}
+	test_go_set(1);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (elapsed_ms(&t0) < LANE_EP_MS)
+		rcu_quiescent_state();
+	test_stop_set(1);
+	rcu_thread_offline();
+	for (i = 0; i < 2; i++)
+		pthread_join(th[i], NULL);
+	rcu_thread_online();
+	fprintf(stderr, "# inv_lane_episode writers: A %lu ops, B %lu ops; "
+		"most B commits during one A op %lu\n", w[0].ops, w[1].ops,
+		w[0].b_max);
+	if (!w[0].ops || !w[1].ops) {
+		fprintf(stderr, "inv_lane_episode: a writer made no op\n");
+		ret = -1;
+	}
+	if (lane_ep_counts_check("writers", ft, l0))
+		ret = -1;
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+
+	/* Compaction beside dense writers, each key pre-aged to earn. */
+	if (_cds_ft_debug_compact_preage)
+		_cds_ft_debug_compact_preage(1);
+	ft = cbusy_build(&group, CBUSY_KEYS);
+	_cds_ft_debug_lane_counts(l0, LE_NR);
+	cbusy_counts(c0);
+	cbusy_start(cw, th, 3, ft, true);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (elapsed_ms(&t0) < CBUSY_DONE_MS) {
+		s = cds_ft_compact(ft);
+		if (s == CDS_FT_COMPACT_DONE)
+			break;
+		rcu_quiescent_state();
+	}
+	cbusy_stop(cw, th, 3, &max, &o1, &o10, &ops);
+	cbusy_counts(c1);
+	fprintf(stderr, "# inv_lane_episode compaction: %s; lane entries "
+		"%lu earned, %lu joined; writers %lu ops, slowest %.2f ms\n",
+		s == CDS_FT_COMPACT_DONE ? "DONE" : "NOT DONE",
+		c1[CB_C_LANE_EARNED] - c0[CB_C_LANE_EARNED],
+		c1[CB_C_LANE_JOINED] - c0[CB_C_LANE_JOINED], ops, max / 1e6);
+	if (s != CDS_FT_COMPACT_DONE ||
+			c1[CB_C_LANE_EARNED] == c0[CB_C_LANE_EARNED]) {
+		fprintf(stderr, "inv_lane_episode: compaction not done, or "
+			"no lane entry earned\n");
+		ret = -1;
+	}
+	if (lane_ep_counts_check("compaction", ft, l0))
+		ret = -1;
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	_cds_ft_debug_lane_set_at(0);
+	if (_cds_ft_debug_compact_preage)
+		_cds_ft_debug_compact_preage(0);
+	return ret;
+}
+
+/*
  * A whole-trie walk beside FINE point writers: does it return every key
  * which stays in the trie for the whole walk?
  *
@@ -34541,6 +34756,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_compact_one_pass);
 	RUN_TEST(inv_compact_vs_writers_done);
 	RUN_TEST(inv_compact_busy_memory);
+	RUN_TEST(inv_lane_episode);
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
