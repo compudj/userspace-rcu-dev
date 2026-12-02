@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (452 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run} */
+#define NR_TESTS (453 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge} */
 #else
-#define NR_TESTS (397 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run} */
+#define NR_TESTS (398 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -45061,6 +45061,195 @@ static int test_rank_bulk_graft_swap(void)
 }
 
 /*
+ * Return the number of keys of @src under @skey, which @dst does not hold
+ * once they move under @dkey.  That is what cds_ft_merge_at adds to @dst.
+ * Set *@moved to the number of keys of @src under @skey.
+ */
+static unsigned long rb_merge_new(struct cds_ft *dst, const char *dkey,
+		struct cds_ft *src, const char *skey, unsigned long *moved)
+{
+	size_t dl = strlen(dkey), sl = strlen(skey);
+	struct cds_ft_iter *it, *q;
+	unsigned long n = 0, m = 0;
+
+	if (cds_ft_iter_create(src, &it) < 0 || cds_ft_iter_create(dst, &q) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(src, it) {
+		uint8_t k[RUNC_KLEN], dk[2 * RUNC_KLEN];
+		size_t kl;
+
+		cds_ft_iter_get_key(it, k, sizeof(k), &kl);
+		if (kl < sl || memcmp(k, skey, sl))
+			continue;
+		m++;
+		memcpy(dk, dkey, dl);
+		memcpy(&dk[dl], &k[sl], kl - sl);
+		cds_ft_iter_set_key(q, dk, dl + kl - sl);
+		if (cds_ft_lookup(dst, q) != CDS_FT_STATUS_OK)
+			n++;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	cds_ft_iter_destroy(q);
+	*moved = m;
+	return n;
+}
+
+/*
+ * Return a fresh trie of @group with @n keys under @prefix, completed by
+ * up to 4 bytes over "abcd", and the key "q" outside it.  In the dynamic
+ * form, force @demote demotions on keys under @prefix.  Build it with
+ * inserts only, so that a red control of a bulk op fails in that op.
+ */
+static struct cds_ft *rb_source_at(struct cds_ft_group *group,
+		unsigned int seed, unsigned int n, const char *prefix,
+		unsigned int demote)
+{
+	size_t pl = strlen(prefix), room = RUNC_KLEN - pl;
+	unsigned int maxlen = room < 4 ? (unsigned int) room : 4, i;
+	struct cds_ft *src;
+
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	for (i = 0; i < n + demote; i++) {
+		uint8_t k[RUNC_KLEN];
+		size_t len = 1 + rand_r(&seed) % maxlen, j;
+
+		memcpy(k, prefix, pl);
+		for (j = 0; j < len; j++)
+			k[pl + j] = (uint8_t) ('a' + rand_r(&seed) % 4);
+		if (i >= n && cds_ft_group_rank_dynamic(group))
+			_cds_ft_debug_rank_force_demote(1);
+		(void) rdyn_insert(src, i, k, pl + len);
+		_cds_ft_debug_rank_force_demote(0);
+	}
+	rb_ins(src, "q");
+	return src;
+}
+
+/*
+ * Make @src exclusive and merge its keys under @skey into @dst, under
+ * @dkey (cds_ft_merge_at; cds_ft_merge when the keys are equal).  Then
+ * check both tries and the key counts, and destroy @src.  Return 0, or
+ * -1 on a failure.
+ */
+static int rb_merge(struct cds_ft *dst, const char *dkey, struct cds_ft *src,
+		const char *skey, const char *what)
+{
+	unsigned long before = rb_count(dst), sbefore, add, moved, w[3];
+	enum cds_ft_status st;
+	char buf[96];
+	int ret = 0;
+
+	snprintf(buf, sizeof(buf), "%s: merge \"%s\" at \"%s\"", what, skey,
+		dkey);
+	if (runc_check_all(src, "merge src before"))
+		ret = -1;
+	sbefore = rb_count(src);
+	add = rb_merge_new(dst, dkey, src, skey, &moved);
+	cds_ft_make_exclusive(src);
+	rb_witness_begin(w);
+	st = strcmp(dkey, skey) ?
+		cds_ft_merge_at(dst, (const uint8_t *) dkey, strlen(dkey), src,
+			(const uint8_t *) skey, strlen(skey)) :
+		cds_ft_merge(dst, (const uint8_t *) dkey, strlen(dkey), src);
+	rb_witness_end(w, buf);
+	if (st != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: %s\n", buf, cds_ft_status_to_string(st));
+		ret = -1;
+	}
+	diag("%s: %lu keys moved, %lu new, uncounted dst %lu", buf, moved,
+		add, rdyn_uncounted(dst));
+	if (rb_count(dst) != before + add || rb_count(src) != sbefore - moved) {
+		fprintf(stderr, "%s: dst %lu + %lu -> %lu, src %lu - %lu -> "
+			"%lu\n", buf, before, add, rb_count(dst), sbefore,
+			moved, rb_count(src));
+		ret = -1;
+	}
+	if (runc_check_all(dst, buf) || runc_check_all(src, "merge src after"))
+		ret = -1;
+	runc_drain_trie(src);
+	return ret;
+}
+
+/*
+ * cds_ft_merge and cds_ft_merge_at on groups with uncounted nodes, in
+ * the three forms of rb_forms.  The sources use keys over "abcd", so they
+ * overlap the destination, whose keys are over "abc".
+ *   - cds_ft_merge at "a", "ab" and "abc" (below, at and above L = 2 in
+ *     the L = 2 forms), at "pq" (inside the run "qrs"), at "x" (no key
+ *     in the destination: the graft arm), and at "" (the whole trie);
+ *   - cds_ft_merge_at from "mmm" in the source to "b", "ac" and "abca",
+ *     and from "m" to "pqz" (a split of the run "qrs") and "kq" (below
+ *     the leaf "k"): the moved keys change depth;
+ *   - cds_ft_merge_at from "mm" into an empty trie at "": the detach
+ *     and root swap arm.
+ * In the dynamic forms, each source has demoted nodes on the paths under
+ * its merge key.  The
+ * destination is demoted at its top, so some publish points are below
+ * uncounted nodes.  A second destination with no demotion has counted
+ * publish points.
+ */
+static int test_rank_bulk_merge(void)
+{
+	static const char *const keys[] = { "a", "ab", "abc", "pq", "x", "" };
+	static const char *const at[][2] = {
+		{ "b", "mmm" }, { "ac", "mmm" }, { "abca", "mmm" },
+		{ "pqz", "m" }, { "kq", "m" },
+	};
+	unsigned int f, i;
+	int ret = 0;
+
+	rb_walks = rb_nodes = rb_records = 0;
+	_cds_ft_debug_rank_promote_off(1);
+	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
+		struct cds_ft_group *group;
+		struct cds_ft *dst = runc_create_ex(rb_forms[f].depth,
+			CDS_FT_LEN_VARIABLE, rb_forms[f].dynamic, &group);
+		struct cds_ft *flat, *empty;
+
+		cds_ft_destroy(dst);
+		dst = rb_dest(group, 71 + f, 8);
+		if (runc_check_all(dst, "merge dst before"))
+			ret = -1;
+		for (i = 0; i < CAA_ARRAY_SIZE(keys) && !ret; i++)
+			ret = rb_merge(dst, keys[i], rb_source_at(group,
+				600 + i, 40, keys[i], 6), keys[i],
+				rb_forms[f].name);
+		for (i = 0; i < CAA_ARRAY_SIZE(at) && !ret; i++)
+			ret = rb_merge(dst, at[i][0], rb_source_at(group,
+				700 + i, 40, at[i][1], 6), at[i][1],
+				rb_forms[f].name);
+		/* A destination with no demotion: counted publish points. */
+		if (cds_ft_create(group, NULL, &flat) < 0)
+			abort();
+		rb_fill(flat, 81 + f, 100, 5, 'a', 3);
+		if (!ret)
+			ret = rb_merge(flat, "ab", rb_source_at(group, 800, 60,
+				"ab", 10), "ab", rb_forms[f].name);
+		/* The detach and root swap arm. */
+		if (cds_ft_create(group, NULL, &empty) < 0)
+			abort();
+		if (!ret)
+			ret = rb_merge(empty, "", rb_source_at(group, 900, 40,
+				"mm", 6), "mm", rb_forms[f].name);
+		runc_drain_trie(empty);
+		runc_drain_trie(flat);
+		if (drain_and_destroy(dst, group))
+			ret = -1;
+	}
+	_cds_ft_debug_rank_promote_off(0);
+	diag("merge: re-state %lu walks, %lu nodes, %lu records", rb_walks,
+		rb_nodes, rb_records);
+	if (!ret && (!rb_walks || !rb_nodes || !rb_records)) {
+		fprintf(stderr, "merge: the re-state walk did not run\n");
+		ret = -1;
+	}
+	return ret;
+}
+
+/*
  * Return a trie of @group (dynamic, L = 0) where the root slot 'x' holds
  * the compressed run "yz", over the node which branches on "A", "B" and
  * "C".  Forced inserts demote the root, then the run.  So the run is
@@ -46364,6 +46553,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_bulk_graft_swap);
 	RUN_TEST(test_rank_bulk_detach);
 	RUN_TEST(test_rank_bulk_peeled_run);
+	RUN_TEST(test_rank_bulk_merge);
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);

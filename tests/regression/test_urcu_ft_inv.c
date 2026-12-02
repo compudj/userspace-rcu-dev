@@ -34738,7 +34738,9 @@ static int inv_rank_skip_vs_writer(void)
  *
  * The bulk thread takes the slots in turn.  When the slot holds keys,
  * one time in four it detaches them (cds_ft_detach), and goes to the
- * next slot.  Else it builds a fresh exclusive trie, of bulk keys which
+ * next slot.  Else, one time in three, it merges a fresh exclusive trie
+ * of bulk keys into them (cds_ft_merge_at, rbv_merge): the bulk keys of
+ * the two overlap.  Else it builds a fresh exclusive trie, of bulk keys which
  * complete the prefix of the slot to 4 bytes.  Their next byte is 'a' or
  * more, above the writer keys.  In the dynamic form, it demotes the top
  * nodes of that trie (rbv_source).  Then:
@@ -34789,7 +34791,7 @@ extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 #define RBV_SLOTS	12
 #define RBV_SLOTS2	8	/* slots 0..7: 2-byte prefixes; then 1-byte */
 #define RBV_MAXKEYS	8192
-#define RBV_DEMOTE	3	/* forced inserts in each source */
+#define RBV_DEMOTE	4	/* forced inserts in each source */
 #define RBV_WKEY	0x40	/* writer w's keys: next byte 0x40 + w */
 
 struct rbv_ctx {
@@ -34804,6 +34806,8 @@ struct rbv_ctx {
 	unsigned long grafts, swaps, empties, busy, populated, detaches;
 	/* The re-state work of the detaches alone. */
 	unsigned long det_walks, det_nodes, det_records;
+	/* The merges, and their re-state work alone. */
+	unsigned long merges, mrg_walks, mrg_nodes, mrg_records;
 	unsigned long carried;	/* writer keys the swaps carried out */
 	unsigned long src_uncounted;	/* uncounted nodes of the sources */
 	unsigned long ins[RBV_WRITERS], rem[RBV_WRITERS];
@@ -34987,7 +34991,7 @@ static void *rbv_reader(void *arg)
 static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
 		unsigned int *seed, unsigned long *nkeys)
 {
-	uint8_t p[2];
+	uint8_t p[2], fb;
 	unsigned int plen = rbv_prefix(s, p), i, n = 1 + rand_r(seed) % 64;
 	struct cds_ft *src;
 
@@ -35010,18 +35014,24 @@ static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
 	 * Demote the top nodes of the source.  A forced insert which adds
 	 * its key demotes the top counted node on its path.  An insert of
 	 * an existing key demotes nothing, so these keys use bytes which
-	 * the keys above do not use.  The hook
+	 * the keys above do not use.  They share their first byte, drawn
+	 * from 'g' to 'z', so the first forced insert demotes the root, and
+	 * the next ones demote the node below it.  With a first byte the
+	 * slot does not hold yet, a merge adopts that uncounted node.  The
+	 * hook
 	 * _cds_ft_debug_rank_force_demote is per thread, so the point
 	 * writers do not see it.  The hook does nothing in the static
 	 * form: there, the top nodes are uncounted by their depth.
 	 */
+	fb = (uint8_t) ('g' + rand_r(seed) % 20);
 	for (i = 0; i < RBV_DEMOTE; i++) {
 		uint8_t k[3];
 		unsigned int j;
 		struct ft_test_node *nd = node_alloc(n + i);
 
-		for (j = 0; j < 4 - plen; j++)
-			k[j] = (uint8_t) ('g' + i);
+		k[0] = fb;
+		for (j = 1; j < 4 - plen; j++)
+			k[j] = (uint8_t) ('a' + i);
 		_cds_ft_debug_rank_force_demote(1);
 		rcu_read_lock();
 		if (cds_ft_insert(src, k, 4 - plen, &nd->node) !=
@@ -35130,6 +35140,72 @@ static void rbv_detach(struct rbv_ctx *c, unsigned int s)
 	drain_trie_keep_group(det);
 }
 
+/* Return the number of bulk keys under the prefix of slot @s. */
+static unsigned long rbv_slot_bulk(struct rbv_ctx *c, unsigned int s)
+{
+	struct cds_ft_iter *it;
+	unsigned long n = 0;
+	uint8_t p[2];
+	unsigned int plen = rbv_prefix(s, p);
+
+	if (cds_ft_iter_create(c->ft, &it) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(c->ft, it) {
+		uint8_t k[8];
+		size_t kl;
+
+		cds_ft_iter_get_key(it, k, sizeof(k), &kl);
+		if (kl == 4 && !memcmp(k, p, plen) && k[plen] >= 'a')
+			n++;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	return n;
+}
+
+/*
+ * Merge a fresh source trie into the content of slot @s
+ * (cds_ft_merge_at, from the source's root).  The bulk keys of the two
+ * overlap.  Only the bulk thread changes bulk keys, so it then recounts
+ * those of the slot.  Count the re-state work of the merge alone.
+ */
+static void rbv_merge(struct rbv_ctx *c, unsigned int s, unsigned int *seed)
+{
+	unsigned long w0[3], w1[3], nkeys;
+	struct cds_ft *src;
+	enum cds_ft_status st;
+	uint8_t p[2];
+	unsigned int plen = rbv_prefix(s, p);
+
+	src = rbv_source(c, s, seed, &nkeys);
+	_cds_ft_debug_rank_restate(&w0[0], &w0[1], &w0[2]);
+	/* No read section: the op waits for a grace period. */
+	do {
+		st = cds_ft_merge_at(c->ft, p, plen, src, NULL, 0);
+		if (st == CDS_FT_STATUS_BUSY_ERROR ||
+				st == CDS_FT_STATUS_MEMORY_ERROR) {
+			c->busy++;
+			rcu_quiescent_state();
+		}
+	} while (st == CDS_FT_STATUS_BUSY_ERROR ||
+		st == CDS_FT_STATUS_MEMORY_ERROR);
+	_cds_ft_debug_rank_restate(&w1[0], &w1[1], &w1[2]);
+	c->mrg_walks += w1[0] - w0[0];
+	c->mrg_nodes += w1[1] - w0[1];
+	c->mrg_records += w1[2] - w0[2];
+	if (st != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s %s: merge at slot %u: %s\n", c->name,
+			c->leg, s, cds_ft_status_to_string(st));
+		uatomic_store(&c->failed, 1);
+	} else if (rbv_check_out(c, src, s, 0)) {
+		uatomic_store(&c->failed, 1);
+	}
+	c->slot_keys[s] = rbv_slot_bulk(c, s);
+	c->merges++;
+	drain_trie_keep_group(src);
+}
+
 static void *rbv_bulk(void *arg)
 {
 	struct rbv_ctx *c = (struct rbv_ctx *) arg;
@@ -35157,6 +35233,11 @@ static void *rbv_bulk(void *arg)
 		swap = present != 0 || c->slot_keys[s] != 0;
 		if (swap && rand_r(&seed) % 4 == 0) {
 			rbv_detach(c, s);
+			rcu_quiescent_state();
+			continue;
+		}
+		if (swap && rand_r(&seed) % 3 == 0) {
+			rbv_merge(c, s, &seed);
 			rcu_quiescent_state();
 			continue;
 		}
@@ -35415,13 +35496,16 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	 *     a counted node;
 	 *   - a detach whose re-state walks visited nodes, and at L = 2
 	 *     changed the word of some.  At L = 0 a detached node has no
-	 *     parent and keeps its state, so a detach changes none.
+	 *     parent and keeps its state, so a detach changes none;
+	 *   - a merge whose re-state walks visited nodes and changed the
+	 *     word of some.
 	 */
 	if (!c.grafts || !c.swaps || !c.src_uncounted || !tsi ||
 			w1[0] == w0[0] || w1[1] == w0[1] || w1[2] == w0[2] ||
 			(dynamic && !depth && cp1 == cp0) || !c.detaches ||
 			!c.det_walks || !c.det_nodes ||
-			(depth && !c.det_records)) {
+			(depth && !c.det_records) || !c.merges ||
+			!c.mrg_walks || !c.mrg_nodes || !c.mrg_records) {
 		fprintf(stderr, "%s %s: grafts=%lu swaps=%lu "
 			"src_uncounted=%lu slot_inserts=%lu walks=%lu "
 			"nodes=%lu records=%lu counted_parent=%lu\n", name,
@@ -35435,12 +35519,14 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		"grafts=%lu swaps=%lu empty_swaps=%lu populated=%lu busy=%lu "
 		"detaches=%lu re-state: walks=%lu nodes=%lu records=%lu "
 		"counted_parent=%lu detach re-state: walks=%lu nodes=%lu "
+		"records=%lu merges=%lu merge re-state: walks=%lu nodes=%lu "
 		"records=%lu demotions=%lu promotions=%lu "
 		"max_uncounted=%lu src_uncounted=%lu violations=%lu -> %s\n",
 		name, leg, round, tins, trem, tsi, tsr, c.carried, treads,
 		c.grafts, c.swaps, c.empties, c.populated, c.busy,
 		c.detaches, w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2],
 		cp1 - cp0, c.det_walks, c.det_nodes, c.det_records,
+		c.merges, c.mrg_walks, c.mrg_nodes, c.mrg_records,
 		_cds_ft_debug_rank_demotions(c.ft),
 		_cds_ft_debug_rank_promotions(c.ft), max_unc, c.src_uncounted,
 		(unsigned long) atomic_load(&violation_count),
