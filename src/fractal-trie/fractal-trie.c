@@ -1120,6 +1120,7 @@ unsigned long _cds_ft_debug_lock_underflows(void);
 int _cds_ft_debug_lock_underflows_armed(void);
 void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
+void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg);
 
 /*
  * Return the number of lock releases which drove a lock word's
@@ -1164,6 +1165,24 @@ void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 #else
 	*orphan_reg = 0;
 	*stp_reg = 0;
+#endif
+}
+
+/*
+ * Store two test counters, summed over every trie in the process:
+ *   - in *@bails, the rekey bails at the re-state reservation;
+ *   - in *@reg, those of them which found S_top' or the detach's DEL
+ *     copy with an entry in the txn's lock registry.
+ * Both are 0 in a build without FEATURE_FT_FAULT_INJECT.
+ */
+void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	*bails = uatomic_read(&ft_yield_rs_bail);
+	*reg = uatomic_read(&ft_yield_rs_reg);
+#else
+	*bails = 0;
+	*reg = 0;
 #endif
 }
 

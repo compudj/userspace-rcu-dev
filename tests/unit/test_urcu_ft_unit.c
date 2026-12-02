@@ -70,7 +70,7 @@
 #endif
 
 /*
- * 374 unconditional + 53 fault-injection-only RUN_TEST registrations, on top of
+ * 374 unconditional + 54 fault-injection-only RUN_TEST registrations, on top of
  * the NR_TESTS_DLM / NR_TESTS_DLM_FAULT groups counted above.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -80,7 +80,7 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (457 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1}; +8: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey}; +10: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey,rekey_leaf_top,rekey_runs} */
+#define NR_TESTS (458 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +3 fault: test_rekey_reserve_fault_sweep{,_rank}, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1}; +8: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey}; +10: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey,rekey_leaf_top,rekey_runs} */
 #else
 #define NR_TESTS (402 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +10: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey,rekey_leaf_top,rekey_runs} */
 #endif
@@ -351,6 +351,8 @@ extern unsigned long _cds_ft_debug_lock_underflows(void);
 extern int _cds_ft_debug_lock_underflows_armed(void);
 extern void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
+extern void _cds_ft_debug_restate_bails(unsigned long *bails,
+		unsigned long *reg);
 #ifdef __cplusplus
 }
 #endif
@@ -38364,14 +38366,40 @@ static int rrf_shape(unsigned long seed, char keys[8][7], char *src,
  *
  * At the end, fail if the knob never fired, or if either hand-off to a
  * txn registry was never reached (_cds_ft_debug_registry_yields).
+ *
+ * With @unc > 0 the trie keeps rank stats with uncounted nodes down to
+ * depth @unc (test_rekey_reserve_fault_sweep_rank).  The rekey then
+ * reserves records for its re-state walk, and the knob reaches that
+ * reservation's bail too.
  */
-static int test_rekey_reserve_fault_sweep(void)
+static struct cds_ft *rrf_create(struct cds_ft_group **group_out,
+		unsigned int unc)
 {
-	unsigned long seed, fired = 0, uf0, y0[2], y1[2];
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+
+	if (!unc)
+		return create_varlen_pernode_ft(group_out);
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+	    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, unc) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	*group_out = group;
+	return ft;
+}
+
+static int rrf_sweep(unsigned int unc, unsigned long *fired_out)
+{
+	unsigned long seed, fired = 0, uf0;
 	int armed = _cds_ft_debug_lock_underflows_armed();
 	int ret = 0;
-
-	_cds_ft_debug_registry_yields(&y0[0], &y0[1]);
 
 	for (seed = 1; seed <= 64 && !ret; seed++) {
 		char keys[8][7], src[7], dst[7];
@@ -38383,8 +38411,7 @@ static int test_rekey_reserve_fault_sweep(void)
 		for (merge = 0; merge < 2 && !ret; merge++) {
 			for (n = 0; n <= 200 && !ret; n++) {
 				struct cds_ft_group *group;
-				struct cds_ft *ft = create_varlen_pernode_ft(
-					&group);
+				struct cds_ft *ft = rrf_create(&group, unc);
 				enum cds_ft_status st;
 				bool hit;
 				int i;
@@ -38453,12 +38480,24 @@ static int test_rekey_reserve_fault_sweep(void)
 			}
 		}
 	}
+	*fired_out = fired;
+	if (!armed)
+		diag("rekey reserve fault: underflow check SKIPPED (lock "
+			"tracker not armed in this build)");
+	return ret;
+}
+
+static int test_rekey_reserve_fault_sweep(void)
+{
+	unsigned long fired = 0, y0[2], y1[2];
+	int ret;
+
+	_cds_ft_debug_registry_yields(&y0[0], &y0[1]);
+	ret = rrf_sweep(0, &fired);
 	_cds_ft_debug_registry_yields(&y1[0], &y1[1]);
 	diag("rekey reserve fault: %lu failed reserves, %lu orphan locks "
 		"registered on the caller's txn, %lu bails with S_top' "
-		"registered%s", fired, y1[0] - y0[0], y1[1] - y0[1],
-		armed ? "" : "; underflow check SKIPPED (lock tracker not "
-			"armed in this build)");
+		"registered", fired, y1[0] - y0[0], y1[1] - y0[1]);
 	if (!ret && !fired) {
 		fprintf(stderr, "rekey reserve fault: the knob never fired\n");
 		ret = -1;
@@ -38467,6 +38506,39 @@ static int test_rekey_reserve_fault_sweep(void)
 	if (!ret && (y1[0] == y0[0] || y1[1] == y0[1])) {
 		fprintf(stderr, "rekey reserve fault: a registry hand-off was "
 			"never reached\n");
+		ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * The rank twin of test_rekey_reserve_fault_sweep: the same sweep on a
+ * rank trie with uncounted nodes, at uncounted depths 1 and 2.  The
+ * failed reserve must also hit the rekey's re-state reservation, and
+ * that bail must meet S_top' or the detach's DEL copy registered on the
+ * txn.  Then its free order matters: a node with an entry in the
+ * registry is freed after the txn's destroy, or the destroy underflows
+ * a freed lock word.  Fail if either count stays 0
+ * (_cds_ft_debug_restate_bails), or on any check of the sweep.
+ */
+static int test_rekey_reserve_fault_sweep_rank(void)
+{
+	unsigned long fired = 0, f, b0, r0, b1, r1;
+	unsigned int unc;
+	int ret = 0;
+
+	_cds_ft_debug_restate_bails(&b0, &r0);
+	for (unc = 1; unc <= 2 && !ret; unc++) {
+		ret = rrf_sweep(unc, &f);
+		fired += f;
+	}
+	_cds_ft_debug_restate_bails(&b1, &r1);
+	diag("rekey reserve fault, rank: %lu failed reserves, %lu re-state "
+		"reservation bails, %lu with a registered copy", fired,
+		b1 - b0, r1 - r0);
+	if (!ret && (!fired || b1 == b0 || r1 == r0)) {
+		fprintf(stderr, "rekey reserve fault, rank: the knob or the "
+			"re-state reservation bail was never reached\n");
 		ret = -1;
 	}
 	return ret;
@@ -47431,6 +47503,7 @@ int main(int argc, char **argv)
 #ifdef FEATURE_FT_FAULT_INJECT
 	RUN_TEST(test_rekey_coherence_fault_redescend);
 	RUN_TEST(test_rekey_reserve_fault_sweep);
+	RUN_TEST(test_rekey_reserve_fault_sweep_rank);
 	RUN_TEST(test_rekey_lockreg_fault);
 	RUN_TEST(test_rekey_coherence_relational_fault);
 	RUN_TEST(test_recompact_oom_lock_release);

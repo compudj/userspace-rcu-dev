@@ -8445,6 +8445,20 @@ detach_bail:
 			 * S_top' and the detach's copies are freed after the
 			 * txn: see the store bail's notes on S_top'.
 			 */
+#ifdef FEATURE_FT_FAULT_INJECT
+			/* Test witness: this bail, and the order it needs. */
+			uatomic_inc(&ft_yield_rs_bail);
+			if ((s_top_prime && !ft_node_external(s_top_prime) &&
+					ft_flip_txn_registers(txn,
+						ft_flag_to_metadata(ft,
+							s_top_prime))) ||
+					(detach_rc.new_flag &&
+					ft_flip_txn_registers(txn,
+						cds_ft_item_to_metadata(
+							ft_node_ptr(
+							detach_rc.new_flag)))))
+				uatomic_inc(&ft_yield_rs_reg);
+#endif
 			pp_meta = NULL;	/* ft_glue_abort: single owner */
 			ft_glue_abort(ft, &glue);
 			if (src_glue_live) {

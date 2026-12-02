@@ -7796,10 +7796,15 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
  *   - ft_yield_orphan_reg counts the orphan locks which the sweep of a
  *     deferred detach registered on the caller's txn;
  *   - ft_yield_stp_reg counts the rekey bails (bail_build) which found
- *     S_top' registered on the txn they destroy.
+ *     S_top' registered on the txn they destroy;
+ *   - ft_yield_rs_bail counts the rekey's re-state reservation bails;
+ *   - ft_yield_rs_reg counts those of them which found S_top', or the
+ *     detach's DEL copy, with an entry in the txn's registry.  Such a
+ *     node must be freed after the txn is destroyed.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;
+static unsigned long ft_yield_rs_bail, ft_yield_rs_reg;
 #endif
 
 /*
