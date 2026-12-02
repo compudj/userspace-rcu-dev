@@ -2208,13 +2208,15 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  * keeps a count.  It does so with two walks:
  *   - the first goes down from the graft point, before the commit.  It
  *     visits the uncounted nodes of @swap_ft's content, and the nodes the
- *     op builds.  The destination's writers wait for it;
+ *     op builds;
  *   - the second goes down from the root of @swap_ft, after the grace
  *     period that follows the commit.  It visits the uncounted nodes of
  *     the displaced content, and its counted nodes which land below the
  *     uncounted depth.
- * So the op costs time in the size of these regions, not only in
- * @key_len.  No size limit applies.  Each existing node which changes in
+ * The destination's writers wait for both walks: the op takes the
+ * destination's writer lock again after that grace period.  So the op
+ * costs time in the size of these regions, not only in @key_len.  No size
+ * limit applies.  Each existing node which changes in
  * the first walk uses a little memory until a grace period ends, as any
  * change does.
  */

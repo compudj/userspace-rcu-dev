@@ -1219,6 +1219,16 @@ void _cds_ft_debug_rank_restate(unsigned long *walks, unsigned long *nodes,
 }
 
 /*
+ * _cds_ft_debug_rank_restate_counted_parent: return the number of
+ * re-state walks, over all tries, whose publish point is below a counted
+ * node.
+ */
+unsigned long _cds_ft_debug_rank_restate_counted_parent(void)
+{
+	return uatomic_read(&ft_rank_restate_counted_parent);
+}
+
+/*
  * Count the uncounted nodes at @nf and below, whose start depth is
  * @min_depth or more.  @depth is the start depth of @nf.
  */
