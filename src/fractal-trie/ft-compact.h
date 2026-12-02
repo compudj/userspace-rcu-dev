@@ -998,7 +998,9 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
  * cmpxchg.
  */
 enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
-	FT_CD_LANE_JOINED, FT_CD_LANE_NS_MAX, FT_CD_LANE_NS_SUM, FT_CD_NR };
+	FT_CD_LANE_JOINED, FT_CD_LANE_NS_MAX, FT_CD_LANE_NS_SUM,
+	FT_CD_KEPT,	/* a walk lost while the key held a lane episode */
+	FT_CD_NR };
 static unsigned long ft_compact_dbg[FT_CD_NR];
 
 int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr);
@@ -1089,8 +1091,10 @@ void ft_compact_op_end(struct ft_op *op)
 static inline
 void ft_compact_replan_wait(struct ft_op *op)
 {
-	if (op->lane_published)
+	if (op->lane_published) {
 		FT_LANE_DBG_INC(FT_LD_KEPT);
+		uatomic_inc(&ft_compact_dbg[FT_CD_KEPT]);
+	}
 	/* Age the op once per refused lock-set, as ft_txn_attempt_bail. */
 	while (ft_acq_contended) {
 		ft_op_conflict(op);
@@ -1389,6 +1393,16 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
 	return CDS_FT_STATUS_OK;
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+int _cds_ft_debug_compact_episode_open(struct cds_ft_compact_state *st);
+
+/* True if the pass's current key holds a lane episode. */
+int _cds_ft_debug_compact_episode_open(struct cds_ft_compact_state *st)
+{
+	return st->op_published;
+}
+#endif
+
 /* End the lane episode the pass's current key holds, if any. */
 static
 void ft_compact_episode_end(struct cds_ft_compact_state *st)
@@ -1423,6 +1437,9 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	ft_txn_op_init(ft, &optxn);
 	if (st->done)
 		return CDS_FT_COMPACT_DONE;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	ft_dbg_no_hold = 1;	/* the hold hook is for the writers */
+#endif
 	optxn.retry = st->op_retry;
 	optxn.txn.cost = st->op_cost;
 	optxn.lane_published = st->op_published;
@@ -1587,6 +1604,11 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	st->op_retry = optxn.retry;
 	st->op_cost = optxn.txn.cost;
 	st->op_published = optxn.lane_published;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	ft_dbg_no_hold = 0;
+#endif
+	if (st->bail == -EAGAIN && optxn.lane_published)
+		uatomic_inc(&ft_compact_dbg[FT_CD_KEPT]);	/* BUSY, laned */
 	if (!keep)
 		ft_compact_episode_end(st);
 	if (st->bail == -EAGAIN) {

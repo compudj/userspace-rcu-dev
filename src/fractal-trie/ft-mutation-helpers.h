@@ -3456,6 +3456,35 @@ unsigned long ft_op_cost(const struct ft_op *op)
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 static unsigned long ft_lane_at_override;	/* see _cds_ft_debug_lane_set_at */
+
+/*
+ * Test hook: after each lock-word take, a writer spins this many ns while it
+ * holds the word, so that an op which earned the lane meets a word taken
+ * before its publish.  A thread which sets @ft_dbg_no_hold (a compaction
+ * step) does not spin.  0 by default.
+ */
+static unsigned long ft_dbg_hold_ns;
+static __thread int ft_dbg_no_hold;
+
+void _cds_ft_debug_hold_ns(unsigned long ns);
+void _cds_ft_debug_hold_ns(unsigned long ns)
+{
+	uatomic_set(&ft_dbg_hold_ns, ns);
+}
+
+static __attribute__((noinline))
+void ft_dbg_hold_spin(void)
+{
+	struct timespec t0, t1;
+	unsigned long ns = uatomic_load(&ft_dbg_hold_ns, CMM_RELAXED);
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	do {
+		caa_cpu_relax();
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+	} while ((unsigned long) ((t1.tv_sec - t0.tv_sec) * 1000000000L +
+			(t1.tv_nsec - t0.tv_nsec)) < ns);
+}
 #endif
 
 /* Attempts this op may lose before it earns the lane. */
@@ -11783,6 +11812,12 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
 	FT_LH_TAKE(meta);
 	FT_LL_LOG(FT_LL_TAKE, meta, NULL, s, 0);
 	ft_delay_seam(FT_DELAY_SITE_HELD);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	/* Test hook: a writer holds the word a while (_cds_ft_debug_hold_ns). */
+	if (caa_unlikely(uatomic_load(&ft_dbg_hold_ns, CMM_RELAXED)) &&
+			!ft_dbg_no_hold)
+		ft_dbg_hold_spin();
+#endif
 
 	return 0;
 }

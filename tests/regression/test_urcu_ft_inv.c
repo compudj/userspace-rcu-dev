@@ -31636,7 +31636,8 @@ static int inv_compact_one_pass(void)
 extern int _cds_ft_debug_compact_counts(unsigned long *counts,
 		unsigned int nr) __attribute__((weak));
 enum { CB_C_STEPS, CB_C_BUSY, CB_C_BUSY_RUN_MAX, CB_C_LANE_EARNED,
-	CB_C_LANE_JOINED, CB_C_LANE_NS_MAX, CB_C_LANE_NS_SUM, CB_C_NR };
+	CB_C_LANE_JOINED, CB_C_LANE_NS_MAX, CB_C_LANE_NS_SUM, CB_C_KEPT,
+	CB_C_NR };
 extern unsigned long _cds_ft_debug_arena_unmaps(void) __attribute__((weak));
 
 struct cbusy_ctx {
@@ -31958,8 +31959,9 @@ static int inv_compact_busy_memory(void)
  * earns the lane at its first lost attempt.  Debug builds only.
  *
  * Writer against writer: A and B insert and remove keys under one node.
- * Compaction: a pass beside dense writers, each key pre-aged
- * (_cds_ft_debug_compact_preage), so that the pass earns the lane.
+ * Compaction: passes beside dense writers, each key pre-aged
+ * (_cds_ft_debug_compact_preage), so that a pass earns the lane, until one
+ * of its walks is lost inside an episode (or CBUSY_DONE_MS).
  *
  * Checked: every episode published is ended, lane->active is 0 after, the
  * compaction earned the lane and completed, and the sequence the model
@@ -31976,6 +31978,10 @@ extern void _cds_ft_debug_lane_set_at(unsigned long at) __attribute__((weak));
 extern int _cds_ft_debug_lane_counts(unsigned long *counts, unsigned int nr)
 	__attribute__((weak));
 extern void _cds_ft_debug_compact_preage(unsigned long n) __attribute__((weak));
+extern void _cds_ft_debug_hold_ns(unsigned long ns) __attribute__((weak));
+extern int _cds_ft_debug_compact_episode_open(struct cds_ft_compact_state *st)
+	__attribute__((weak));
+#define LANE_EP_HOLD_NS	200000	/* writers hold a taken word 200 us */
 enum { LE_PUBLISHED, LE_ENDED, LE_JOINED, LE_KEPT, LE_NR };
 
 struct lane_ep_ctx {
@@ -32058,7 +32064,9 @@ static int inv_lane_episode(void)
 	unsigned int i;
 	int ret = 0;
 
-	if (!_cds_ft_debug_lane_set_at || !_cds_ft_debug_lane_counts) {
+	if (!_cds_ft_debug_lane_set_at || !_cds_ft_debug_lane_counts ||
+			!_cds_ft_debug_hold_ns ||
+			!_cds_ft_debug_compact_episode_open) {
 		fprintf(stderr, "# inv_lane_episode: needs a debug build\n");
 		return 0;
 	}
@@ -32097,38 +32105,117 @@ static int inv_lane_episode(void)
 	if (drain_and_destroy(ft, group))
 		ret = -1;
 
-	/* Compaction beside dense writers, each key pre-aged to earn. */
+	/*
+	 * Compaction beside dense writers, each key pre-aged to earn.  The
+	 * writers hold each word they take a while (_cds_ft_debug_hold_ns),
+	 * so the pass meets words taken before its publish.
+	 */
 	if (_cds_ft_debug_compact_preage)
 		_cds_ft_debug_compact_preage(1);
+	_cds_ft_debug_hold_ns(LANE_EP_HOLD_NS);
 	ft = cbusy_build(&group, CBUSY_KEYS);
 	_cds_ft_debug_lane_counts(l0, LE_NR);
 	cbusy_counts(c0);
 	cbusy_start(cw, th, 3, ft, true);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
+	/*
+	 * Pass after pass until a walk is lost inside an episode, or the
+	 * bound: the overlap with a writer's held word is rare per pass.
+	 */
 	while (elapsed_ms(&t0) < CBUSY_DONE_MS) {
 		s = cds_ft_compact(ft);
-		if (s == CDS_FT_COMPACT_DONE)
+		cbusy_counts(c1);
+		if (s == CDS_FT_COMPACT_DONE && c1[CB_C_KEPT] != c0[CB_C_KEPT])
 			break;
 		rcu_quiescent_state();
 	}
 	cbusy_stop(cw, th, 3, &max, &o1, &o10, &ops);
 	cbusy_counts(c1);
 	fprintf(stderr, "# inv_lane_episode compaction: %s; lane entries "
-		"%lu earned, %lu joined; writers %lu ops, slowest %.2f ms\n",
+		"%lu earned, %lu joined; walks lost holding an episode %lu; "
+		"writers %lu ops, slowest %.2f ms\n",
 		s == CDS_FT_COMPACT_DONE ? "DONE" : "NOT DONE",
 		c1[CB_C_LANE_EARNED] - c0[CB_C_LANE_EARNED],
-		c1[CB_C_LANE_JOINED] - c0[CB_C_LANE_JOINED], ops, max / 1e6);
-	if (s != CDS_FT_COMPACT_DONE ||
-			c1[CB_C_LANE_EARNED] == c0[CB_C_LANE_EARNED]) {
+		c1[CB_C_LANE_JOINED] - c0[CB_C_LANE_JOINED],
+		c1[CB_C_KEPT] - c0[CB_C_KEPT], ops, max / 1e6);
+	/*
+	 * The pass earns by construction (pre-aged keys).  What must happen
+	 * is the model's sequence for the compaction: a walk lost while its
+	 * key held an episode, which the episode then outlives.
+	 */
+	if (s != CDS_FT_COMPACT_DONE || c1[CB_C_KEPT] == c0[CB_C_KEPT]) {
 		fprintf(stderr, "inv_lane_episode: compaction not done, or "
-			"no lane entry earned\n");
+			"no walk lost while holding an episode\n");
 		ret = -1;
 	}
 	if (lane_ep_counts_check("compaction", ft, l0))
 		ret = -1;
 	if (drain_and_destroy(ft, group))
 		ret = -1;
+
+	/*
+	 * A resumable caller which pauses between steps: the public step
+	 * returns with no episode open, so the writers are not left queued
+	 * during the pause.  The writers keep the default lane threshold, so
+	 * an episode of theirs is rare; the compaction's keys start aged
+	 * enough to earn at once.
+	 */
 	_cds_ft_debug_lane_set_at(0);
+	_cds_ft_debug_hold_ns(LANE_EP_HOLD_NS / 10);
+	if (_cds_ft_debug_compact_preage)
+		_cds_ft_debug_compact_preage(4096);
+	/*
+	 * The writers keep holding the words they take.  A step which ends
+	 * BUSY inside an episode is the case the public step must close; it
+	 * is rare, since the writers queue behind the pass's episode.
+	 */
+	ft = cbusy_build(&group, CBUSY_KEYS);
+	_cds_ft_debug_lane_counts(l0, LE_NR);
+	cbusy_counts(c0);
+	cbusy_start(cw, th, 3, ft, true);
+	{
+		struct cds_ft_compact_state *cst;
+		unsigned long pauses = 0, held = 0, open = 0;
+
+		if (cds_ft_compact_begin(ft, &cst) != CDS_FT_STATUS_OK)
+			abort();
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		do {
+			s = cds_ft_compact_step(cst, 4);
+			pauses++;
+			if (_cds_ft_debug_lane_active(ft))
+				held++;
+			if (_cds_ft_debug_compact_episode_open(cst))
+				open++;
+			rcu_thread_offline();
+			(void) usleep(1000);	/* the pause */
+			rcu_thread_online();
+		} while (s != CDS_FT_COMPACT_DONE && s != CDS_FT_COMPACT_OOM &&
+			elapsed_ms(&t0) < CBUSY_DONE_MS);
+		cds_ft_compact_end(cst);
+		cbusy_stop(cw, th, 3, &max, &o1, &o10, &ops);
+		cbusy_counts(c1);
+		fprintf(stderr, "# inv_lane_episode pausing caller: %s after "
+			"%lu steps (%lu BUSY); the pass held an episode at %lu "
+			"pauses; lane->active set at %lu (writers' episodes "
+			"too); lane entries %lu earned\n",
+			s == CDS_FT_COMPACT_DONE ? "DONE" : "NOT DONE", pauses,
+			c1[CB_C_BUSY] - c0[CB_C_BUSY], open, held,
+			c1[CB_C_LANE_EARNED] - c0[CB_C_LANE_EARNED]);
+		if (s != CDS_FT_COMPACT_DONE || open ||
+				c1[CB_C_LANE_EARNED] == c0[CB_C_LANE_EARNED]) {
+			fprintf(stderr, "inv_lane_episode: pausing caller: not "
+				"done, or the pass held an episode at %lu of "
+				"%lu pauses, or no earned entry\n", open,
+				pauses);
+			ret = -1;
+		}
+	}
+	_cds_ft_debug_hold_ns(0);
+	if (lane_ep_counts_check("pausing caller", ft, l0))
+		ret = -1;
+	if (drain_and_destroy(ft, group))
+		ret = -1;
 	if (_cds_ft_debug_compact_preage)
 		_cds_ft_debug_compact_preage(0);
 	return ret;
@@ -34756,7 +34843,10 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_compact_one_pass);
 	RUN_TEST(inv_compact_vs_writers_done);
 	RUN_TEST(inv_compact_busy_memory);
-	RUN_TEST(inv_lane_episode);
+	if (_cds_ft_debug_lane_set_at)
+		RUN_TEST(inv_lane_episode);
+	else
+		skip(1, "inv_lane_episode: needs a debug build");
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
