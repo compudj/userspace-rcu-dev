@@ -674,10 +674,11 @@ void superblock_destroy(struct cds_ft_alloc_superblock *sb)
  * Recycle a previously reclaimed range (both layouts), or return NULL if none
  * is parked on the arena's free list.
  *
- * A recycled range's node body and its metadata after the header page were
- * MADV_DONTNEED'd.  They re-fault zero on use.  Its header page stays mapped,
- * and the mapping keeps the range's NUMA / THP policy.  So reusing it avoids a fresh mmap +
- * re-policy.  Reset the per-range bookkeeping before returning.
+ * A recycled range's node body and its metadata after the header page
+ * were MADV_DONTNEED'd.  On Linux they re-fault zero on use.  Its header
+ * page stays mapped, and the mapping keeps the range's NUMA / THP policy.
+ * So reusing it avoids a fresh mmap + re-policy.  Reset the per-range
+ * bookkeeping before returning.
  *
  * Caller must hold arena->lock.
  */
@@ -825,28 +826,21 @@ void range_destroy(struct cds_ft_alloc_range *range)
 }
 
 /*
- * Reclaim a drained range (nr_live == 0, fully bumped).  The caller has
- * already removed its links from arena->ranges and arena->partial_ranges
- * under arena->lock.  The range is unreachable.  So the page-returning
- * syscall runs here OUTSIDE arena->lock, to keep mutator latency bounded.
- *
- * MADV_DONTNEED returns the RAM of the node-body region and of the metadata
- * after the header page.  The range is then parked on arena->free_ranges for
- * range_create to recycle, or unmapped when enough are parked (far layout).
- * The comment in the body gives the reasons.
- */
-/*
- * At most this many drained ranges stay parked on an arena's free list.  A
- * further one is unmapped (far layout), so a burst of range turnover, such
- * as a compaction beside writers, does not keep its peak for good.  A near
- * range is carved from a superblock and cannot be unmapped alone.  It
- * stays parked, with only its header page resident.
+ * A far-layout arena parks at most this many drained ranges, and unmaps
+ * any further one.  So a burst of range turnover, such as a compaction
+ * beside writers, does not keep its peak for good.  A near-layout range is
+ * carved from a superblock and cannot be unmapped alone.  It is always
+ * parked, with only its header page resident.
  */
 #ifndef FT_ARENA_FREE_RANGES_MAX
 # define FT_ARENA_FREE_RANGES_MAX	8
 #endif
 
-/* The bytes of @arena's range mapping, from its node body to its end. */
+/*
+ * The size of one range mapping of @arena, from the start of its node body
+ * to its end, rounded up to a page.  The reclaim returns the memory after
+ * the header page up to that end, and unmaps a far range with this size.
+ */
 static
 size_t ft_range_mapped_size(const struct cds_ft_alloc_arena *arena)
 {
@@ -872,6 +866,17 @@ unsigned long _cds_ft_debug_arena_unmaps(void)
 }
 #endif
 
+/*
+ * Reclaim a drained range (nr_live == 0, fully bumped).  The caller has
+ * already removed its links from arena->ranges and arena->partial_ranges
+ * under arena->lock.  The range is unreachable.  So the page-returning
+ * syscall runs here OUTSIDE arena->lock, to keep mutator latency bounded.
+ *
+ * MADV_DONTNEED returns the RAM of the node-body region and of the metadata
+ * after the header page.  The range is then parked on arena->free_ranges for
+ * range_create to recycle, or unmapped when enough are parked (far layout).
+ * The comment in the body gives the reasons.
+ */
 static
 void ft_arena_reclaim_range(struct cds_ft_alloc_arena *arena,
 		struct cds_ft_alloc_range *range)
@@ -889,12 +894,12 @@ void ft_arena_reclaim_range(struct cds_ft_alloc_arena *arena,
 	 * struct cds_ft_metadata_alloc per item: as large as the body for
 	 * the smallest items.  Keeping it mapped left about 1.5 MB per
 	 * parked range, 1.2 GB after a compaction beside writers (third
-	 * review, C-2).  It re-faults zero, as a fresh mmap does.  A
-	 * recycled range hands out its slots by bump allocation only, and
+	 * review, C-2).  On Linux it re-faults zero, as a fresh mmap does.
+	 * A recycled range hands out its slots by bump allocation only.
 	 * ft_clear_recycled_slot clears each slot's metadata and bitmap as
 	 * it hands it out.  The header page stays: it holds the list linkage
-	 * and the arena pointer, and it keeps the mapping's NUMA / THP policy
-	 * in place, so reuse is a syscall-free re-fault.
+	 * and the arena pointer.  It also keeps the mapping's NUMA / THP
+	 * policy in place, so reuse is a syscall-free re-fault.
 	 *
 	 * The range is parked on free_ranges for range_create to recycle,
 	 * up to FT_ARENA_FREE_RANGES_MAX ranges.  Recycling is preferred to
@@ -1245,17 +1250,18 @@ bool cds_ft_metadata_in_recompact_private(struct cds_ft_metadata *metadata)
 }
 
 /*
- * Initialize a freshly bump-allocated slot's per-slot kept-mapped state.
+ * Clear the metadata and the bitmap of a slot which bump allocation hands
+ * out.
  *
  * A fresh mmap range presents zeroed metadata + bitmap.  A recycled range
  * may not.  At reclaim, its node body and its metadata after the header
  * page were returned with MADV_DONTNEED (ft_arena_reclaim_range).  Where
- * that zeroes on refault (FT_MADV_DONTNEED_ZEROES) they come back zero.
- * The header page stays mapped: it carries the recycle linkage.  Its tail
- * can hold the first metadata[] entries, and where MADV_DONTNEED does not
- * zero, all of metadata[] and the reverse bitmap[] can keep the previous
- * life's contents: the 0xfe poison written on free, or stale counts /
- * occupancy bits.
+ * that zeroes on refault (FT_MADV_DONTNEED_ZEROES), they come back zero.
+ * The header page stays mapped: it carries the recycle linkage.  The first
+ * metadata[] entries can share that page.  They keep the previous life's
+ * contents: the 0xfe poison written on free, or stale counts and
+ * occupancy bits.  Where MADV_DONTNEED does not zero, all of metadata[]
+ * and the reverse bitmap[] can keep them.
  *
  * Clearing them here makes a bump slot from a recycled range equivalent to
  * one from a fresh range.  The freelist path provides the same guarantee

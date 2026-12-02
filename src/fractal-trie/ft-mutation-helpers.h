@@ -3884,22 +3884,21 @@ static inline void ft_dbg_held_at(const struct cds_ft_metadata *meta, int line)
  * help: it queues on the lane, which this op already held.
  *
  * So an op that held the lane for the refused attempt waits for the word to
- * clear, then re-attempts at once.  It waits after the bail: the lane is
- * released, the attempt is closed, and no lock is held.  The caller holds
- * ONE read-side section across the wait, opened before the attempt's own
- * section closed (ft_txn_attempt_bail).  The refused word is node metadata.
- * Without the section, its node could be freed after a grace period and its
- * slot reused, and the poll would wait on a foreign word.  The wait:
+ * clear, then re-attempts at once.  It waits after the bail: the attempt is
+ * closed, and its lane turn and its node locks are released.  The caller
+ * holds a read-side section across the wait.  The refused word is node
+ * metadata: the section keeps its node allocated, so the poll reads that
+ * node's word and cannot fault.  ft_txn_attempt_bail opens this section
+ * before the attempt's own section closes.  A compaction step waits inside
+ * the step's section (ft_compact_replan_wait), never under the FT-wide
+ * writer lock.  The wait:
  *  - YIELDS, because spinning here is what starves the holder.  It uses the
  *    ladder's microsecond rungs: 10us doubling to 640us, ~1.3 ms in all.
  *  - stays ONLINE.  A point op may run inside the caller's read section (a
  *    point op is not a quiescent state).
  *  - is bounded.  A word that stays held costs one bounded wait per attempt,
  *    never a hang.  Such a word is a long bulk tail, or a lock this very
- *    thread holds.  The read section it holds delays grace periods by as
- *    much, ~1.3 ms at most.
- * The read section keeps the word's node allocated: the read cannot fault,
- * and the word is still that node's.
+ *    thread holds.  Each wait delays grace periods by ~1.3 ms at most.
  */
 #ifndef FT_LANE_REFUSED_WAIT_SPIN
 # define FT_LANE_REFUSED_WAIT_SPIN	100	/* cpu_relax before the first sleep */
@@ -3908,13 +3907,15 @@ static inline void ft_dbg_held_at(const struct cds_ft_metadata *meta, int line)
 #ifdef FT_DEBUG_REFUSED_WAIT_PROBE
 /*
  * -DFT_DEBUG_REFUSED_WAIT_PROBE (default OFF): check that the wait below
- * holds back grace periods.  At its start it starts one (urcu-poll), and at
- * its end it dwells up to 2 ms for it.  A grace period which completes while
- * the word is polled means the word's node could have been freed and its
- * slot reused: [1] counts it, [0] the waits, printed at exit.  Meaningful
- * only for a flavor
- * with real read sections (not QSBR, where the online thread holds them
- * back anyway).
+ * holds back grace periods.  When the wait starts, start a grace period
+ * (flavor->update_start_poll_synchronize_rcu).  When it ends, poll that
+ * grace period for 12 rungs of the wait ladder (~32 ms), still reading
+ * the word.  A grace period which completes then means that the word's
+ * node could have been freed and its slot reused.
+ * ft_refused_wait_probe[0] counts the waits, and [1] counts such grace
+ * periods.  Both are printed at exit.  The probe means something only for
+ * a flavor with real read sections.  Under QSBR, the online thread holds
+ * grace periods back anyway.
  */
 static unsigned long ft_refused_wait_probe[2];
 
@@ -3960,8 +3961,10 @@ void ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
 		bool done = false;
 		int n;
 
-		/* ~2 ms of 10 us .. 640 us rungs: (void) ft_meta_state_load(w)
-		 * keeps polling the word meanwhile, as the wait does. */
+		/*
+		 * 12 rungs, ~32 ms.  ft_meta_state_load(w) keeps reading
+		 * the word meanwhile, as the wait does.
+		 */
 		for (n = 0; n < 12 && !done; n++) {
 			(void) ft_meta_state_load(w);
 			done = flavor->update_poll_state_synchronize_rcu(gp);
@@ -4023,7 +4026,7 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 /*
  * -DFT_DLM_LINGER (default OFF) is a measurement arm.  It acts at remove's
  * retry edge, after the bail.  At that point the turn is forfeited, the txn
- * is ended and NOTHING is held.  It spins on the word whose LOCK refused the
+ * is ended and no lock is held.  It spins on the word whose LOCK refused the
  * last attempt.
  * The spin is capped.  The op re-attempts the instant the word frees.  This
  * is not the refuted blind backoff: the wait is event-bounded on the word

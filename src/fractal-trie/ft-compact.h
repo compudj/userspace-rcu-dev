@@ -1000,14 +1000,20 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 
 /*
  * Counts of the compaction steps of the process, for the tests
- * (_cds_ft_debug_compact_counts): steps, BUSY steps, the most BUSY steps
- * in a row on one key, the key attempts which entered the escalation lane
- * because the op earned it, and those which joined an episode another op
- * had started (lane->active), and the longest and the total time such an
- * attempt held the lane, in ns: the time the trie's point writers queue
- * behind it.  The thread of a pass writes them, never a reader.  Several
- * passes on several tries can run at once: the maxima are updated with a
- * cmpxchg.
+ * (_cds_ft_debug_compact_counts):
+ *   - FT_CD_STEPS: the steps;
+ *   - FT_CD_BUSY: the BUSY steps;
+ *   - FT_CD_BUSY_RUN_MAX: the most BUSY steps in a row on one key;
+ *   - FT_CD_LANE_EARNED: the walks which entered the escalation lane
+ *     because the op earned it;
+ *   - FT_CD_LANE_JOINED: the walks which entered it because another op's
+ *     episode was active (lane->active);
+ *   - FT_CD_LANE_NS_MAX and FT_CD_LANE_NS_SUM: the longest and the total
+ *     time such a walk held its lane turn, in ns;
+ *   - FT_CD_KEPT ... FT_CD_STEP_WAITS_MAX: see each one below.
+ * The thread of a pass writes them, never a reader.  Passes on several
+ * tries can run at once, so the maxima are updated with a cmpxchg
+ * (ft_rank_ns_max).
  */
 enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
 	FT_CD_LANE_JOINED, FT_CD_LANE_NS_MAX, FT_CD_LANE_NS_SUM,
@@ -1242,8 +1248,9 @@ restart:
 			/*
 			 * Consumed the whole key: a PREFIX head, held by @nf.
 			 * No lock is held yet, and a point writer may commit
-			 * this word: load it atomically and resolved.  A stale
-			 * value skips the cell for this pass.
+			 * this word.  So load it atomically, and resolve a
+			 * parked proxy.  A stale value only skips the cell for
+			 * this pass.
 			 */
 			if (cell_head && ft_dereference_external(
 					cds_ft_item_to_metadata(
@@ -1370,13 +1377,12 @@ struct cds_ft_compact_state {
 	 */
 	int bail;		/* 0, or the errno that stopped the last step */
 	/*
-	 * The lost attempts and the learned cost of the current key, carried
-	 * from step to step.  Each step builds a new op.  Seeded with these,
-	 * the op of a key which keeps losing earns the escalation lane
-	 * (ft_op_earned_lane) after a few BUSY steps, as a point op does
-	 * after its retries.  Without them each step started at 0 and lost
-	 * at most FT_COMPACT_DESCEND_RETRIES + 1 attempts: never enough.
-	 * Reset when the cursor passes a key.
+	 * The lost walks and the learned cost of the current key, carried
+	 * from step to step.  Each step builds a new op, seeded with these.
+	 * So a key which keeps losing earns the escalation lane
+	 * (ft_op_earned_lane), as a point op does after its retries.  One
+	 * step alone ages its op by about FT_COMPACT_DESCEND_RETRIES + 1,
+	 * well under FT_OP_LANE_MIN.  Reset when the cursor passes a key.
 	 */
 	unsigned long op_retry;
 	unsigned int op_cost;
@@ -1391,13 +1397,13 @@ struct cds_ft_compact_state {
 
 
 /*
- * Start a pass.  Return NULL, with *@busy false on allocation failure, or
- * true when another pass of @ft is in flight.
+ * Start a pass and return its state.  On failure, return NULL.  *@busy
+ * is then true if another pass of @ft is in flight, and false if an
+ * allocation failed.
  *
- * One pass per trie: the state is claimed with a cmpxchg on
- * @ft->active_compact, as cds_ft_rank_recount_begin claims its own.  Two
- * threads which begin at once then see each other.  A plain test and
- * store let both in, and each end cleared the other's mark.
+ * The cmpxchg on @ft->active_compact claims the one pass of the trie, as
+ * cds_ft_rank_recount_begin claims rank_recount_active.  Of two threads
+ * which begin at once, only one gets the pass.
  */
 static
 struct cds_ft_compact_state *ft_compact_begin_ex(struct cds_ft *ft,
@@ -1693,12 +1699,10 @@ void cds_ft_compact_end(struct cds_ft_compact_state *st)
 	/* No other pass began during the merge. */
 	urcu_assert_debug(uatomic_load(&st->ft->active_compact) == st);
 	/*
-	 * Release this pass's claim last, never another's.  Once it is
-	 * released, the next pass may begin.  It reads the recompact_private
-	 * flag of the ranges which the merge above clears, with plain loads:
-	 * the merge must be over by then.  The cmpxchg orders it before the
-	 * next pass's claim.  Release before free(): a new state at the same
-	 * address must not see its claim cleared here.
+	 * Release the claim last.  The next pass reads the recompact_private
+	 * flags, which the merge above clears, with plain loads.  The cmpxchg
+	 * orders the merge before the next pass's claim.  It clears this
+	 * pass's claim only.  It reads st->ft, so it comes before free().
 	 */
 	(void) uatomic_cmpxchg(&st->ft->active_compact, st, NULL);
 	free(st);
@@ -1732,15 +1736,12 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft)
 	 * valid and partially compacted; a caller that wants to free memory and
 	 * continue should drive cds_ft_compact_begin/step/end (which resumes).
 	 *
-	 * On BUSY, step again: the next step resumes at the same key.  The
-	 * call used to stop there, and the next call started again at the
-	 * first key.  Beside steady writers no call completed, and each one
-	 * left the ranges it filled behind (third review, C-1 and C-2).  A
-	 * key which keeps losing earns the lane after a few steps (see
-	 * struct cds_ft_compact_state), so the loop ends.  Stepping again here
-	 * rather than keeping the cursor across calls leaves no pass state on
-	 * the trie between calls, and no private ranges a caller could
-	 * strand by not calling again.
+	 * On BUSY, step again: the next step resumes at the same key.  A key
+	 * which keeps losing earns the lane after enough steps (see struct
+	 * cds_ft_compact_state), so the loop ends.  Stepping again here,
+	 * rather than keeping the cursor across calls, leaves no pass state
+	 * on the trie between calls.  It also leaves no private ranges which
+	 * a caller could strand by not calling again.
 	 */
 	do {
 		s = ft_compact_step(st, 0, true);

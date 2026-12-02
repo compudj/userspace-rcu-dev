@@ -9937,11 +9937,10 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 * under its lock.  It folds the collapse into
 				 * its own commit.  If the prune cannot merge,
 				 * the 1-child internal stays.
-				 */
-				/*
-				 * The head is read atomically and resolved: a
-				 * peer's commit may store this word beside the
-				 * read (ThreadSanitizer reported it).  It is a
+				 *
+				 * Load the head atomically, and resolve it: a
+				 * peer's commit may store this word at the same
+				 * time (ThreadSanitizer reported it).  It is a
 				 * hint: the collapse re-checks under its lock.
 				 */
 				if (ret == 0 && ft_group_skip_compressed(ft->group) &&

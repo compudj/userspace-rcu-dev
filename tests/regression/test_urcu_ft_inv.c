@@ -31469,15 +31469,20 @@ static int inv_compact_one_shot_grace_period(void)
 /*
  * ONE COMPACTION PASS PER TRIE (third review, C-3).
  *
- * One thread: a second cds_ft_compact_begin returns BUSY_ERROR (and a
- * NULL state), and cds_ft_compact returns BUSY, while a pass is open.
- * Both work again after cds_ft_compact_end.  Two threads: each begins,
- * steps and ends passes in a loop.  A counter of open passes must never
- * exceed one, and both threads must get passes.  The old guard was a
+ * One thread: while a pass is open, a second cds_ft_compact_begin returns
+ * BUSY_ERROR and a NULL state.  cds_ft_compact returns BUSY.  Both work
+ * again after cds_ft_compact_end.
+ *
+ * Two threads: for 1 s, each begins, steps and ends passes in a loop.  A
+ * counter of open passes must never exceed one.  Both threads must get
+ * passes, and at least one begin must be refused.  The old guard was a
  * plain test and store: both passes opened, and each end cleared the
- * other's mark.  That the next pass does not begin while the previous one
- * merges its ranges is asserted in cds_ft_compact_end, in a debug build:
- * a counter here cannot see it, since the claim is released inside.
+ * other's mark.
+ *
+ * A debug build also checks that no pass begins while the previous one
+ * merges its ranges: cds_ft_compact_end asserts it.  The counter here
+ * cannot see this, because the claim is released inside
+ * cds_ft_compact_end.
  */
 #define C1P_NR_KEYS	2000
 
@@ -31602,31 +31607,38 @@ static int inv_compact_one_pass(void)
 /*
  * COMPACTION BESIDE POINT WRITERS (third review, C-1 and C-2).
  *
- * The review's cbusy shape: 20,000 keys, 80 % removed, then FINE writers
- * which insert and remove keys of their own (4,096 each) while one thread
- * calls cds_ft_compact().  Before the fix no call returned DONE: every
- * one stopped at its first BUSY, and the next started again at the first
- * key.  Each BUSY call also left new ranges behind, up to 2.2 GB.
+ * The review's cbusy shape: a trie with 80 % of its keys removed.  FINE
+ * writers then insert and remove keys of their own (4,096 each), while
+ * one thread calls cds_ft_compact().  Before cds_ft_compact stepped
+ * again on BUSY, no call returned DONE beside such writers.  Every call
+ * stopped at its first BUSY step, the next one started again at the first
+ * key, and each one left new ranges behind.
  *
- * inv_compact_vs_writers_done: with 1 and with 3 writers, calls of
- * cds_ft_compact() must reach DONE within CBUSY_DONE_MS.  It prints the
- * calls, the BUSY steps (the most in a row on one key), the lane entries
- * (earned by the compaction op, or joined because an episode was active)
- * and how long they held the lane, and the slowest writer operation with
- * and without compaction (the writers' stall).  A third run, "hot", gives
- * the writers dense keys which share the compactor's nodes.
+ * inv_compact_vs_writers_done builds CBUSY_KEYS keys.  It does three runs,
+ * with 1 writer, 3 writers and 3 "hot" writers.  Hot writers use dense
+ * keys, which share the compactor's nodes.  In each run, calls of
+ * cds_ft_compact() must reach DONE within CBUSY_DONE_MS.  It prints:
+ *   - the calls and the BUSY steps;
+ *   - the most BUSY steps in a row on one key;
+ *   - the lane entries, earned by the compaction op or joined because an
+ *     episode was active, and how long they held the lane;
+ *   - the slowest writer operation, with and without compaction.
  *
- * inv_compact_busy_memory runs on CBUSY_MEM_KEYS keys.  On a build with
- * the far layout (FT_FAR_METADATA, the 64-bit default), it requires that
- * the passes unmap some range (the cap on parked ranges,
+ * inv_compact_busy_memory builds CBUSY_MEM_KEYS keys, enough to fill more
+ * ranges than an arena parks.  3 writers run beside back-to-back calls for
+ * CBUSY_MEM_MS.  It reads resident memory three times:
+ *   - before;
+ *   - when the calls end;
+ *   - after a quiet phase.
+ * The quiet phase stops the writers and runs two passes without them.  It
+ * calls rcu_barrier() twice before the passes and twice after them.
+ * The last reading may exceed the first by at most CBUSY_MEM_SLACK_MB.
+ * Then the test removes the remaining keys and compacts once more.  On a
+ * build with the far layout (FT_FAR_METADATA, the 64-bit default), some
+ * range must then be unmapped (FT_ARENA_FREE_RANGES_MAX,
  * fractal-trie-alloc.c).  The near layout parks every range and unmaps
  * none.  Its library does not define _cds_ft_debug_arena_unmaps, and the
  * test does not check unmaps there.
- *
- * inv_compact_busy_memory: 3 writers beside back-to-back calls for
- * CBUSY_MEM_MS.  Resident memory before, at the end, and after the
- * writers stop, two grace periods, two quiet passes and two more grace
- * periods.  The last may exceed the first by at most CBUSY_MEM_SLACK_MB.
  */
 #define CBUSY_KEYS		20000
 #define CBUSY_MEM_KEYS		1000000	/* enough ranges to exceed the park cap */
@@ -31831,9 +31843,10 @@ static int cbusy_done_run(unsigned int nw, bool hot)
 				c0[CB_C_LANE_NS_SUM]) / (earned + joined) / 1e3 :
 				0.0, ops, max / 1e6, o1, o10);
 		/*
-		 * Not asserted: with the wait on the refused word between
-		 * walks, BUSY runs long enough to earn the lane (8 or so
-		 * BUSY steps on one key) did not occur in these shapes.
+		 * Earned entries are not asserted.  With the wait on the
+		 * refused word between walks, no shape here gave BUSY runs
+		 * long enough.  Earning the lane takes 8 or so BUSY steps on
+		 * one key.
 		 */
 	}
 	if (s != CDS_FT_COMPACT_DONE) {

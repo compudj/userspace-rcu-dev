@@ -3809,15 +3809,15 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  *   - cds_ft_remove and cds_ft_remove_all;
  *   - cds_ft_recompute_stats;
  *   - cds_ft_compact and cds_ft_compact_step.
- * One compaction pass at a time per trie, though: a second cds_ft_compact
- * returns CDS_FT_COMPACT_BUSY, and a second cds_ft_compact_begin returns
- * NULL, while a pass is in flight.
- * Compaction copies a node's key count under the node's lock, which a point
- * writer takes to change that count.  So the copy is exact, with rank
- * statistics too.  cds_ft_recompute_stats writes
- * only the key-length hint (max_used_key_len and max_used_key_len_walked),
- * which compaction neither reads nor writes.  Its walk is an RCU reader,
- * and compaction keeps every key reachable for readers: the old copy of a
+ * Only one compaction pass runs at a time on a trie.  While a pass is in
+ * flight, a second cds_ft_compact returns CDS_FT_COMPACT_BUSY, and a
+ * second cds_ft_compact_begin returns CDS_FT_STATUS_BUSY_ERROR.
+ * Compaction copies a node's key count under the node's lock, which a
+ * point writer takes to change that count.  So the copy is exact, also
+ * with rank statistics.  cds_ft_recompute_stats writes only the
+ * key-length hint (max_used_key_len and max_used_key_len_walked), which
+ * compaction neither reads nor writes.  Its walk is an RCU reader, and
+ * compaction keeps every key reachable for readers: the old copy of a
  * node or the new one.
  *
  * The transition log and its open design items are in
@@ -3990,10 +3990,10 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  *
  * Do not call it while a compaction pass of the trie is open
  * (cds_ft_compact_begin without its cds_ft_compact_end, or a
- * cds_ft_compact call): its steps would run beside writers which no longer
- * take locks.  End the pass first.  This holds for every bulk operation
- * which takes the trie as an exclusive source.  A debug build asserts it
- * here.
+ * cds_ft_compact call).  The pass's steps would then run beside writers
+ * which no longer take node locks.  End the pass first.  Likewise, do not
+ * start a bulk operation which takes the trie as an exclusive source while
+ * a pass is open.  A debug build asserts the first rule here.
  *
  * No-op if the trie is already exclusive.
  */
@@ -4731,13 +4731,18 @@ enum cds_ft_status cds_ft_verify_disjoint(struct cds_ft *const *fts,
  * Returned by cds_ft_compact_step (DONE / MORE / OOM / BUSY) and
  * cds_ft_compact (DONE / OOM / BUSY / INVALID_ARGUMENT, never MORE).
  *
- * OOM and BUSY BOTH mean "stopped early, resume from the interrupted key".
- * They are distinct because the caller's remedy differs:
+ * From cds_ft_compact_step, OOM and BUSY both mean "stopped early, resume
+ * from the interrupted key".  They are distinct because the caller's
+ * remedy differs:
  *   - OOM asks the caller to free memory;
  *   - BUSY asks it only to try again.  A relocation lost a lock-set to a
  *     peer and nothing is wrong with memory.
- * Reporting contention as OOM would send a caller freeing memory it does not
- * need to free.
+ * Reporting contention as OOM would send a caller freeing memory it does
+ * not need to free.
+ *
+ * From cds_ft_compact, BUSY means that another compaction pass of the
+ * trie is in flight, and nothing was done.  Writer contention does not
+ * stop that call.
  */
 enum cds_ft_compact_status {
 	CDS_FT_COMPACT_DONE	= 0,	/* fully compacted (terminal success) */
