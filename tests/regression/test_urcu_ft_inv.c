@@ -33260,9 +33260,41 @@ static int inv_rank_dynamic_vs_writers(void)
  *     the path to T then ends at a node with no child for its byte, at
  *     a leaf of a shorter key, or at a node which no longer holds T.
  *     fwd and rev cover the two cases of a compressed run.
+ *   - prefix: T a prefix key above a run ("abc" above "abcxx"): the
+ *     children of a start node merge.
+ *   - deep, rootrun: a run above the merging node, so the merged run
+ *     starts two or more bytes above it (rewind >= 2); in rootrun the
+ *     merged run is the root.
  *   - far: T sorts after every probe: the control.
- * Each case runs with FINE and with COARSE writers.
+ * Each case runs with FINE and with COARSE writers, and with speculative
+ * keys on and off (cds_ft_attr_set_speculative_keys): with them on,
+ * cds_ft_iter_get_key() reads the key from the node, so only its length
+ * checks the pass.
+ *
+ * A --enable-rcu-debug library counts the rare arms of the rank passes
+ * (_cds_ft_debug_rank_pass_counts).  There, a case names the arms it
+ * exists to reach, and fails if one of them did not run; and NOT_FOUND
+ * for a target of both key sets is allowed only as often as the retries
+ * of a short pass ran out (the header allows that).  Without the counts,
+ * every such NOT_FOUND fails.
  */
+/* The order of enum ft_rank_dbg in ft-ordered-query.h. */
+enum { RSK_A_FWD_EXT_MERGE, RSK_A_FWD_UP_MERGE, RSK_A_FWD_DESC_MERGE,
+	RSK_A_REV_UP_MERGE_COUNT, RSK_A_REV_UP_MERGE_DESC,
+	RSK_A_REV_DESC_MERGE, RSK_A_REWIND2, RSK_A_NTH_SHORT,
+	RSK_A_SKIP_SHORT, RSK_A_SHORT_GAVEUP, RSK_A_FWD_RESIDUAL,
+	RSK_A_REV_RESIDUAL, RSK_A_END_LEAF, RSK_A_END_NO_CHILD,
+	RSK_A_END_RUN_AFTER, RSK_A_END_RUN_BEFORE, RSK_A_END_NO_SELF,
+	RSK_A_NR };
+static const char *rsk_a_name[RSK_A_NR] = { "fwd_ext_merge",
+	"fwd_up_merge", "fwd_desc_merge", "rev_up_merge_count",
+	"rev_up_merge_desc", "rev_desc_merge", "rewind2", "nth_short",
+	"skip_short", "short_gaveup", "fwd_residual", "rev_residual",
+	"end_leaf", "end_no_child", "end_run_after", "end_run_before",
+	"end_no_self" };
+extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,
+		unsigned int nr);
+#define RSK_CLAIM(a)	(1UL << (a))
 #define RSK_MAXK	8
 #define RSK_MAXKEYS	10
 #define RSK_MAXPROBES	8
@@ -33285,39 +33317,62 @@ struct rsk_case {
 	const char *stable[RSK_MAXKEYS];
 	const char *toggle;
 	struct rsk_probe probes[RSK_MAXPROBES];
+	unsigned long claims;	/* RSK_CLAIM() of the arms it must reach */
 };
 
 static const struct rsk_case rsk_cases[] = {
 	{ "fwd", { "aa", "abdxx", "b", NULL }, "abc", {
 		{ "abc", RSK_FWD, 1 }, { "aa", RSK_FWD, 1 },
-		{ "aa", RSK_FWD, 2 }, { NULL, RSK_NTH, 1 }, { NULL, 0, 0 } } },
+		{ "aa", RSK_FWD, 2 }, { NULL, RSK_NTH, 1 }, { NULL, 0, 0 } },
+		RSK_CLAIM(RSK_A_FWD_UP_MERGE) | RSK_CLAIM(RSK_A_FWD_DESC_MERGE) |
+		RSK_CLAIM(RSK_A_END_RUN_AFTER) },
 	{ "rev", { "aa", "abbxx", "b", NULL }, "abc", {
 		{ "abc", RSK_REV, 1 }, { "b", RSK_REV, 1 },
-		{ "b", RSK_REV, 2 }, { NULL, RSK_NTH_LAST, 1 }, { NULL, 0, 0 } } },
+		{ "b", RSK_REV, 2 }, { NULL, RSK_NTH_LAST, 1 }, { NULL, 0, 0 } },
+		RSK_CLAIM(RSK_A_REV_UP_MERGE_COUNT) |
+		RSK_CLAIM(RSK_A_REV_DESC_MERGE) |
+		RSK_CLAIM(RSK_A_END_RUN_BEFORE) },
 	{ "hi", { "aa", "aba", "abb", "abc", "abd", "abe", "b", NULL }, "abcd", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
 		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
 		{ NULL, RSK_NTH, 6 }, { NULL, RSK_NTH_LAST, 6 },
-		{ NULL, 0, 0 } } },
+		{ NULL, 0, 0 } }, RSK_CLAIM(RSK_A_NTH_SHORT) },
 	{ "lo", { "aa", "aba", "abb", "abc", "abd", "abe", "b", NULL }, "abcb", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
 		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
 		{ NULL, RSK_NTH, 6 }, { NULL, RSK_NTH_LAST, 6 },
-		{ NULL, 0, 0 } } },
+		{ NULL, 0, 0 } }, RSK_CLAIM(RSK_A_NTH_SHORT) },
 	{ "nochild", { "ab", "abd", "b", NULL }, "abc", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
-		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 }, { NULL, 0, 0 } } },
+		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 }, { NULL, 0, 0 } },
+		RSK_CLAIM(RSK_A_END_NO_CHILD) },
 	{ "leaf", { "a", "b", "c", NULL }, "ab", {
 		{ "ab", RSK_FWD, 1 }, { "ab", RSK_FWD, 2 },
-		{ "ab", RSK_REV, 1 }, { NULL, 0, 0 } } },
+		{ "ab", RSK_REV, 1 }, { NULL, 0, 0 } },
+		RSK_CLAIM(RSK_A_END_LEAF) },
 	{ "noext", { "aa", "abca", "abcb", "b", NULL }, "abc", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
-		{ "abc", RSK_FWD, 3 }, { "abc", RSK_REV, 1 }, { NULL, 0, 0 } } },
+		{ "abc", RSK_FWD, 3 }, { "abc", RSK_REV, 1 }, { NULL, 0, 0 } },
+		RSK_CLAIM(RSK_A_END_NO_SELF) },
+	{ "prefix", { "aa", "abcxx", "b", NULL }, "abc", {
+		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
+		{ "abc", RSK_REV, 1 }, { "aa", RSK_FWD, 1 },
+		{ "aa", RSK_FWD, 2 }, { NULL, 0, 0 } },
+		RSK_CLAIM(RSK_A_FWD_EXT_MERGE) },
+	{ "deep", { "aa", "b", "qqqabdxx", "r", NULL }, "qqqabc", {
+		{ "qqqabc", RSK_FWD, 1 }, { "qqqabc", RSK_REV, 1 },
+		{ "b", RSK_FWD, 1 }, { "b", RSK_FWD, 2 },
+		{ "r", RSK_REV, 1 }, { "r", RSK_REV, 2 }, { NULL, 0, 0 } },
+		RSK_CLAIM(RSK_A_REWIND2) },
+	{ "rootrun", { "qqqabdxx", NULL }, "qqqabc", {
+		{ "qqqabc", RSK_FWD, 1 }, { "qqqabc", RSK_REV, 1 },
+		{ NULL, RSK_NTH, 0 }, { NULL, RSK_NTH_LAST, 0 },
+		{ NULL, 0, 0 } }, RSK_CLAIM(RSK_A_REWIND2) },
 	{ "far", { "aa", "aba", "abb", "abc", "abd", "abe", "b", NULL }, "zz", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
 		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
 		{ NULL, RSK_NTH, 5 }, { NULL, RSK_NTH_LAST, 6 },
-		{ NULL, 0, 0 } } },
+		{ NULL, 0, 0 } }, 0 },
 };
 
 /* Failure classes, counted by the readers. */
@@ -33570,9 +33625,12 @@ static void *rsk_writer(void *arg)
 #define RSK_READERS	3
 
 static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
-		unsigned long ms)
+		bool spec, unsigned long ms)
 {
 	static struct rsk_ctx x;
+	unsigned long a0[RSK_A_NR], a1[RSK_A_NR];
+	int counted;
+	struct cds_ft_attr *fattr;
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
 	pthread_t w, r[RSK_READERS];
@@ -33607,8 +33665,11 @@ static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
 	cds_ft_group_attr_destroy(attr);
-	if (cds_ft_create(group, NULL, &x.ft) < 0)
+	if (cds_ft_attr_create(&fattr) != CDS_FT_STATUS_OK ||
+	    cds_ft_attr_set_speculative_keys(fattr, spec) != CDS_FT_STATUS_OK ||
+	    cds_ft_create(group, fattr, &x.ft) < 0)
 		abort();
+	cds_ft_attr_destroy(fattr);
 	cds_ft_make_shared(x.ft);
 
 	rcu_read_lock();
@@ -33621,6 +33682,7 @@ static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
 	}
 	rcu_read_unlock();
 
+	counted = _cds_ft_debug_rank_pass_counts(a0, RSK_A_NR);
 	test_go_set(0);
 	test_stop_set(0);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -33638,14 +33700,29 @@ static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
 		pthread_join(r[i], NULL);
 	rcu_thread_online();
 
-	fprintf(stderr, "# rsk %s %s: %lu toggles, %lu calls", c->name,
-		ws == CDS_FT_WRITER_LOCK_FINE ? "FINE" : "COARSE", x.toggles,
-		x.calls);
+	_cds_ft_debug_rank_pass_counts(a1, RSK_A_NR);
+	for (e = 0; e < RSK_A_NR; e++)
+		a1[e] -= a0[e];
+	fprintf(stderr, "# rsk %s %s %s: %lu toggles, %lu calls", c->name,
+		ws == CDS_FT_WRITER_LOCK_FINE ? "FINE" : "COARSE",
+		spec ? "spec" : "nospec", x.toggles, x.calls);
+	/* NOT_FOUND only as often as the short retries ran out. */
+	if (x.errs[RSK_E_NOTFOUND] <= a1[RSK_A_SHORT_GAVEUP])
+		x.errs[RSK_E_NOTFOUND] = 0;
 	for (e = 0; e < RSK_E_NR; e++)
 		if (x.errs[e]) {
 			fprintf(stderr, ", %lu %s", x.errs[e], rsk_e_name[e]);
 			ret = -1;
 		}
+	fprintf(stderr, "\n#   arms:%s", counted ? "" : " (not counted)");
+	for (e = 0; counted && e < RSK_A_NR; e++) {
+		if (a1[e])
+			fprintf(stderr, " %s=%lu", rsk_a_name[e], a1[e]);
+		if ((c->claims & RSK_CLAIM(e)) && !a1[e]) {
+			fprintf(stderr, " %s=0(CLAIMED)", rsk_a_name[e]);
+			ret = -1;
+		}
+	}
 	fprintf(stderr, "\n");
 	if (!x.toggles || !x.calls) {
 		fprintf(stderr, "# rsk %s: no toggle or no call\n", c->name);
@@ -33662,15 +33739,21 @@ static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
 static int inv_rank_skip_vs_writer(void)
 {
 	const char *env = getenv("FT_INV_RSK_MS");
-	unsigned long ms = env ? strtoul(env, NULL, 10) : 400;
+	unsigned long ms = env ? strtoul(env, NULL, 10) : 250;
 	unsigned int i;
 	int ret = 0;
 
 	for (i = 0; i < sizeof(rsk_cases) / sizeof(rsk_cases[0]); i++) {
-		if (rsk_run(&rsk_cases[i], CDS_FT_WRITER_LOCK_FINE, ms) < 0)
-			ret = -1;
-		if (rsk_run(&rsk_cases[i], CDS_FT_WRITER_LOCK_COARSE, ms) < 0)
-			ret = -1;
+		int spec;
+
+		for (spec = 1; spec >= 0; spec--) {
+			if (rsk_run(&rsk_cases[i], CDS_FT_WRITER_LOCK_FINE,
+					spec, ms) < 0)
+				ret = -1;
+			if (rsk_run(&rsk_cases[i], CDS_FT_WRITER_LOCK_COARSE,
+					spec, ms) < 0)
+				ret = -1;
+		}
 	}
 	return ret;
 }
