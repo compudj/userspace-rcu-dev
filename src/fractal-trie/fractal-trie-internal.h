@@ -110,8 +110,8 @@
  *
  * FT is a flavor-agnostic library.  It brackets its RCU read-side sections
  * through the group's RCU flavor, which is bound at runtime.  An op binds
- * that flavor (ft_txn_op_init), and ft_op_begin() / ft_op_end() open the
- * section in it.  An exclusive trie binds no flavor: it has no reader to
+ * that flavor (ft_txn_op_init).  ft_op_begin() opens the section of each
+ * attempt in it, and ft_op_attempt_close() or ft_op_end() closes it.  An exclusive trie binds no flavor: it has no reader to
  * defend, and its frees are synchronous.  The engine opens no section of
  * its own.
  */
@@ -126,32 +126,31 @@
  * queues on it, so a writer that keeps losing makes progress.
  *
  * An op that earned the lane (it aged past its budget) raises @active.
- * @active tells every other op to queue behind that op too.  This lasts for
- * the length of that episode: until the op is over, not until it leaves the
- * lane.  @active is a count, since several ops may hold episodes at once.
+ * @active tells every other op to queue behind that op too, until that op
+ * is over, not only until it leaves the lane.  A writer may have taken
+ * the word before @active was raised, and refuse the op.  If the op
+ * lowered @active at that loss, the writer could begin its next op
+ * without queueing.  It could then take the word again, for ever.  The
+ * Spin model of the lane found this, writer against writer and compaction
+ * against writer (doc/spin/compact-lane/; its knob FIX_EPISODE is this
+ * scheme).
  *
- *   - ft_op_lane_publish() raises it once per op (op->lane_published);
- *   - ft_op_lane_exit() leaves it as it is, at every attempt;
- *   - ft_op_episode_end() lowers it once, when the op is over: its commit,
- *     its final failure, an ENOMEM or other terminal return (ft_op_end,
- *     ft_txn_attempt_end), the end of a rank lane episode, a compaction key
- *     done, or cds_ft_compact_end.  A retry (ft_txn_attempt_bail) keeps it.
+ * @active is a count, since several ops may hold episodes at once:
+ *   - ft_op_lane_publish() raises it once per op (op->lane_published).
+ *   - ft_op_lane_exit() leaves it as it is.
+ *   - A lost attempt which is retried keeps it (ft_txn_attempt_bail,
+ *     ft_compact_replan_wait).
+ *   - ft_op_episode_end() lowers it once, when the op is over:
+ *       - a point op commits or returns an error (ft_op_end,
+ *         ft_txn_attempt_end);
+ *       - a rank lane episode ends (ft_rank_lane_exit);
+ *       - a compaction key is done, the public compaction step returns,
+ *         or cds_ft_compact_end() runs.
  *
- * Before, each lane exit cleared @active.  An op which earned the lane and
- * was refused by a writer whose attempt began before the publish cleared it
- * at its own bail.  The writer then began again with @active clear, took
- * the word again, and so on for ever.  The Spin model of the lane
- * (doc/spin/compact-lane/compact-lane.pml) found it under weak fairness,
- * writer against writer and compaction against writer.  Its knob FIX_EPISODE is
- * this scheme: publish() is "!pub -> lactive++; pub = 1", the lane exit
- * leaves lactive, episode_end() is "pub -> lactive--; pub = 0", run at a
- * writer's commit and at the compactor's key done.
- *
- * The publish orders the increment before the op's next load of a lock
- * word: a full barrier follows it (ft_op_lane_publish).  It pairs with the
- * full barrier of the cmpxchg which releases a word
- * (ft_meta_lock_release).  So a writer which refused the op sees @active
- * at its next ft_op_begin(), and queues
+ * The publish is a relaxed increment followed by a full barrier
+ * (ft_op_lane_publish).  It pairs with the full barrier of the cmpxchg
+ * which releases a word (ft_meta_lock_release).  So a writer which
+ * refused the op sees @active at its next ft_op_begin(), and queues
  * (doc/litmus/FT-lane-active+refused+rebegin*).  @active only steers ops
  * into the lane.  The lock word's cmpxchg is the exclusion, and no safety
  * rests on @active.
@@ -165,8 +164,9 @@ struct ft_lane {
  * The FT op handle.  There is one per operation.  It spans the retry loop of
  * the operation.
  *
- * @txn is the handle of the commit engine.  Each attempt opens and closes it
- * (ft_op_begin / ft_op_end).  A flip txn built on the op
+ * @txn is the handle of the commit engine.  ft_op_begin() opens it for
+ * each attempt.  ft_op_attempt_close() closes an attempt which another
+ * follows, and ft_op_end() the last one.  A flip txn built on the op
  * (ft_flip_txn_create_on) records into it.
  *
  * Everything else here is FT policy:

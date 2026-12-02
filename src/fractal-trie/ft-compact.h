@@ -1080,8 +1080,8 @@ void ft_compact_op_begin(struct ft_op *op)
 
 /*
  * Close a compaction attempt: one walk of a key.  The key's lane episode,
- * if any, goes on: it ends when the key is done (ft_op_episode_end in the
- * step) or at cds_ft_compact_end.  Refusals counted by the lock acquires
+ * if any, goes on.  It ends when the key is done (ft_op_episode_end in the
+ * step), when the public step returns, or at cds_ft_compact_end.  Refusals counted by the lock acquires
  * (ft_acq_contended) belong to this attempt: a lost walk was aged for them
  * already (ft_compact_replan_wait, or the step's BUSY return), and those of
  * a walk that went on to succeed belong to no retry.  Drop them, so they do
@@ -1388,8 +1388,9 @@ struct cds_ft_compact_state {
 	unsigned int op_cost;
 	/*
 	 * The current key's op raised lane->active (op->lane_published).
-	 * Carried like op_retry: the episode lasts until the key is done, and
-	 * cds_ft_compact_end ends it if the pass stops before.
+	 * Carried like op_retry, between the steps of cds_ft_compact.  The
+	 * episode ends when the key is done, when the public step returns,
+	 * or at cds_ft_compact_end if the pass stops before.
 	 */
 	int op_published;
 	unsigned long busy_run;	/* BUSY steps in a row on the current key */

@@ -3372,8 +3372,8 @@ struct ft_txn *ft_flip_txn_handle(struct ft_flip_txn *t)
  *  - the engine's learned descriptor size.
  *
  * Bind the trie's escalation lane and the group's RCU flavor to the op.
- * ft_op_begin() and ft_op_end() open and close each attempt's read-side
- * section in that flavor.  A caller-held section merely nests.  The engine
+ * ft_op_begin() opens each attempt's read-side section in that flavor, and
+ * ft_op_attempt_close() or ft_op_end() closes it.  A caller-held section merely nests.  The engine
  * handle gets no domain and no flavor: the lane and the read side are FT's.
  *
  * An EXCLUSIVE trie has no concurrent writer and no concurrent reader.  So
@@ -3519,12 +3519,16 @@ int ft_op_earned_lane(const struct ft_op *op)
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
- * Debug counts of lane episodes (_cds_ft_debug_lane_counts): episodes
- * published and ended, lane entries an op made because another op's
- * episode was active, and attempts which failed while their op held an
- * episode ("kept": each one cleared @active before the episode scheme).  And an override of the lane threshold
- * (_cds_ft_debug_lane_set_at), for the tests which need an op to earn the
- * lane on demand.  Writers only.
+ * Debug counts of lane episodes (_cds_ft_debug_lane_counts):
+ *   - FT_LD_PUBLISHED, FT_LD_ENDED: the episodes published and ended;
+ *   - FT_LD_JOINED: the lane entries an op made because another op's
+ *     episode was active;
+ *   - FT_LD_KEPT: the attempts which failed while their op held an
+ *     episode.  Before the episode scheme, each one cleared @active.
+ * Writers only.
+ *
+ * _cds_ft_debug_lane_set_at() overrides the lane threshold, for the tests
+ * which need an op to earn the lane on demand.
  */
 enum { FT_LD_PUBLISHED, FT_LD_ENDED, FT_LD_JOINED, FT_LD_KEPT, FT_LD_NR };
 static unsigned long ft_lane_dbg[FT_LD_NR];
@@ -3574,8 +3578,9 @@ void ft_op_lane_publish(struct ft_op *op)
 }
 
 /*
- * The op's episode is over: lower @active if this op raised it.  Once per
- * op, whatever way it ends (see struct ft_lane).  Idempotent.
+ * End the op's lane episode: lower @active if this op raised it.  Call it
+ * when the op is over, whatever way it ends (see struct ft_lane).  A
+ * second call does nothing: the first clears op->lane_published.
  */
 static inline
 void ft_op_episode_end(struct ft_op *op)
@@ -4620,7 +4625,8 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 /*
  * Bounded FT flip-txn BOUND to an op's persistent engine handle, @op.  The
  * caller ran ft_txn_op_init on @op before the op's restart_attempt loop.  It
- * brackets each attempt with ft_op_begin()/ft_op_end().
+ * opens each attempt with ft_op_begin(), and closes it with
+ * ft_op_attempt_close() or ft_op_end().
  *
  * The recording facade is this per-attempt wrapper.  The retry aging, the
  * FIFO escalation turn and the learned descriptor size live in @op.  They

@@ -32083,29 +32083,45 @@ static int inv_compact_step_wait(void)
 }
 
 /*
- * THE LANE EPISODE (struct ft_lane).  An op which earned the lane raises
- * lane->active, and every other op queues behind it until that op is over.
- * Each lane exit used to clear it.  An earned op refused by a writer whose
- * attempt began before the publish cleared it at its own bail, and the
- * writer took the word again with active clear (knob FIX_EPISODE of the
- * Spin model of the lane, doc/spin/compact-lane/compact-lane.pml).
+ * The lane episode (struct ft_lane).  An op which earned the lane raises
+ * lane->active.  Every other op then queues behind it until that op is
+ * over, not only until it leaves the lane.  Debug builds only.  The test
+ * checks the sequence which the Spin model of the lane found (knob
+ * FIX_EPISODE of doc/spin/compact-lane/compact-lane.pml).
  *
- * The lane threshold is set to 1 (_cds_ft_debug_lane_set_at), so an op
- * earns the lane at its first lost attempt.  Debug builds only.
+ * The test has three phases:
+ *   1. Writer against writer.  Writers A and B insert and remove keys
+ *      under one node for LANE_EP_MS.
+ *   2. Compaction.  cds_ft_compact() runs pass after pass beside three
+ *      dense writers.  It stops once one of its walks was lost while its
+ *      key held an episode, or after CBUSY_DONE_MS.  Each key starts aged
+ *      (_cds_ft_debug_compact_preage), so the pass earns the lane.  The
+ *      writers hold each word they take for LANE_EP_HOLD_NS
+ *      (_cds_ft_debug_hold_ns), so the pass meets words taken before its
+ *      publish.
+ *   3. A caller which pauses 1 ms between public steps
+ *      (cds_ft_compact_step), beside the same writers.  The writers now
+ *      hold each word for LANE_EP_HOLD_NS / 10.  The keys start at the
+ *      highest threshold (FT_OP_LANE_MAX), so the pass earns the lane at
+ *      once.
+ * In phases 1 and 2, the lane threshold is 1 (_cds_ft_debug_lane_set_at):
+ * an op earns the lane after its first lost attempt.  Phase 3 keeps the
+ * default threshold.
  *
- * Writer against writer: A and B insert and remove keys under one node.
- * Compaction: passes beside dense writers, each key pre-aged
- * (_cds_ft_debug_compact_preage), so that a pass earns the lane, until one
- * of its walks is lost inside an episode (or CBUSY_DONE_MS).
- *
- * Checked: every episode published is ended, lane->active is 0 after, the
- * compaction earned the lane and completed, and the sequence the model
- * found happened: an attempt failed while its op held an episode ("kept").
- * Printed, not checked: the most commits of B during one operation of A,
- * and the lane entries which joined an episode.  On this machine the old
- * scheme did not starve A for good: A waits for the refusing word and then
- * retries at once.  It differs in the joins: writers queue behind the
- * compaction's episodes about twice as often with the episode scheme.
+ * Checked in every phase:
+ *   - at least one episode was published, and every one was ended;
+ *   - at least one attempt was lost while its op held an episode;
+ *   - lane->active is 0 at the end.
+ * Also checked:
+ *   - phase 1: both writers made ops;
+ *   - phase 2: the pass completed, and one of its own walks was lost
+ *     while its key held an episode;
+ *   - phase 3: the pass completed, earned the lane, and held no episode
+ *     at any pause (_cds_ft_debug_compact_episode_open).
+ * Printed, not checked:
+ *   - phase 1: the most commits of B during one loop of A (an insert and
+ *     a remove);
+ *   - every phase: the lane entries which joined an episode.
  */
 #define LANE_EP_MS	2000
 

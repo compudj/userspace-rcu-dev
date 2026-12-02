@@ -4280,8 +4280,8 @@ int _cds_ft_insert(struct cds_ft *ft,
 	 *  - contention aging (op->retry);
 	 *  - the FIFO fair-mutex escalation turn;
 	 *  - the learned descriptor size.
-	 * Each attempt is bracketed by ft_op_begin()/ft_op_end(): the
-	 * FT owns its read-side section.  On a concurrent trie the descent
+	 * ft_op_begin() opens each attempt, and ft_op_attempt_close() or
+	 * ft_op_end() closes it: the FT owns its read-side section.  On a concurrent trie the descent
 	 * must run inside one.  Otherwise a peer writer's call_rcu-deferred
 	 * frees could reclaim nodes under it.  A caller-held section merely
 	 * nests.  On an exclusive trie the bracket opens nothing (NULL

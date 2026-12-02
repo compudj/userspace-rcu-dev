@@ -4418,8 +4418,9 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	bool gs_open = false;
 
 	/*
-	 * Initialized even when not bracketed: ft_txn_attempt_end() reads its
-	 * lane episode on every exit (struct ft_lane).
+	 * Initialized even when the loop brackets no attempt:
+	 * ft_txn_attempt_end() reads op->lane_published on every exit, and
+	 * must read 0 then (struct ft_lane).
 	 */
 	ft_txn_op_init(dst_ft, &optxn);
 retry_swap:
