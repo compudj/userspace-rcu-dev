@@ -11,7 +11,7 @@
  * A flat poll(NULL, 0, 10) charges 10ms for losing a race whose window
  * is microseconds -- and under a FIFO handoff, one sleeper convoys
  * every waiter queued behind it.  The ladder escalates instead:
- * microsecond-scale nanosleeps first (the scheduler's timer slack
+ * microsecond-scale sleeps first (the scheduler's timer slack
  * bounds the floor), then millisecond polls doubling to a capped
  * quantum.  A lost race then costs about what it lasts, bounded by a
  * <=2x overshoot, while a genuinely long wait converges to the old
@@ -19,7 +19,7 @@
  *
  * Schedule (defaults, overridable before inclusion):
  *
- *	rung 0..6    10us << rung        (10us .. 640us, nanosleep)
+ *	rung 0..6    10us << rung        (10us .. 640us, select)
  *	rung 7..10    1ms << (rung - 7)  (1, 2, 4, 8ms, poll)
  *	rung 11+     16ms                (poll, the cap)
  *
@@ -38,7 +38,8 @@
  */
 
 #include <poll.h>
-#include <time.h>
+#include <stddef.h>
+#include <sys/select.h>
 
 #include <urcu/compiler.h>
 #include <urcu/arch.h>
@@ -87,18 +88,22 @@ unsigned int urcu_wait_ladder_rung_us(unsigned int rung)
 }
 
 /*
- * Sleep @usec microseconds: nanosleep below one millisecond, poll
- * above.  Returns the underlying call's result with its errno intact
- * (nanosleep interrupted by a signal returns -1/EINTR having slept a
- * shorter time -- for a wait loop that is merely an early re-check).
+ * Sleep @usec microseconds: select below one millisecond, poll above.
+ * Returns the underlying call's result with its errno intact (a sleep
+ * interrupted by a signal returns -1/EINTR having slept a shorter time
+ * -- for a wait loop that is merely an early re-check).
+ *
+ * select, not nanosleep: <time.h> declares nanosleep only under a POSIX
+ * feature-test macro, so a program built with -std=c99 or -std=c11
+ * would not see it.  <sys/select.h> declares select in every mode.
  */
 static inline
 int urcu_wait_ladder_sleep_us(unsigned int usec)
 {
 	if (usec < 1000) {
-		struct timespec ts = { 0, (long) usec * 1000L };
+		struct timeval tv = { 0, (long) usec };
 
-		return nanosleep(&ts, NULL);
+		return select(0, NULL, NULL, NULL, &tv);
 	}
 	return poll(NULL, 0, (int) (usec / 1000));
 }

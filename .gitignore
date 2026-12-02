@@ -12,6 +12,8 @@ tests/unit/test_build
 tests/unit/test_build_cxx
 tests/unit/test_build_dynlink
 tests/unit/test_build_dynlink_cxx
+tests/unit/test_build_strict_c99
+tests/unit/test_build_strict_c11
 tests/unit/test_uatomic
 tests/unit/test_uatomic_cxx
 tests/unit/test_urcu_ft_unit

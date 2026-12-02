@@ -54,7 +54,9 @@ noinst_PROGRAMS = \
 	test_build \
 	test_build_cxx \
 	test_build_dynlink \
-	test_build_dynlink_cxx
+	test_build_dynlink_cxx \
+	test_build_strict_c99 \
+	test_build_strict_c11
 
 dist_noinst_SCRIPTS = \
 	test_get_cpu_mask_from_sysfs \
@@ -106,7 +108,9 @@ TESTS = \
 	test_build \
 	test_build_cxx \
 	test_build_dynlink \
-	test_build_dynlink_cxx
+	test_build_dynlink_cxx \
+	test_build_strict_c99 \
+	test_build_strict_c11
 
 noinst_HEADERS = test_urcu_multiflavor.h
 
@@ -284,3 +288,22 @@ test_build_dynlink_cxx_SOURCES = \
 	test_build_cxx.cpp
 test_build_dynlink_cxx_CXXFLAGS = -DDYNAMIC_LINK_TEST $(AM_CXXFLAGS)
 test_build_dynlink_cxx_LDADD = $(URCU_LIB) $(URCU_COMMON_LIB) $(URCU_CDS_LIB) $(TAP_LIB)
+
+# The inline headers in strict ISO C mode.  No AM_CPPFLAGS: it forces
+# config.h in, whose feature-test macros would hide a missing one.  No
+# AM_CFLAGS either: its -pthread defines _REENTRANT, which glibc takes
+# as _POSIX_C_SOURCE=199506L.
+TEST_BUILD_STRICT_CPPFLAGS = -I$(top_builddir)/include -I$(top_srcdir)/include \
+	-I$(top_srcdir)/tests/utils
+TEST_BUILD_STRICT_CFLAGS = -Wall -Wextra -Werror=implicit-function-declaration
+TEST_BUILD_STRICT_LDADD = $(URCU_COMMON_LIB) $(URCU_CDS_LIB) $(TAP_LIB)
+
+test_build_strict_c99_SOURCES = test_build_strict.c
+test_build_strict_c99_CPPFLAGS = $(TEST_BUILD_STRICT_CPPFLAGS)
+test_build_strict_c99_CFLAGS = -std=c99 $(TEST_BUILD_STRICT_CFLAGS)
+test_build_strict_c99_LDADD = $(TEST_BUILD_STRICT_LDADD)
+
+test_build_strict_c11_SOURCES = test_build_strict.c
+test_build_strict_c11_CPPFLAGS = $(TEST_BUILD_STRICT_CPPFLAGS)
+test_build_strict_c11_CFLAGS = -std=c11 $(TEST_BUILD_STRICT_CFLAGS)
+test_build_strict_c11_LDADD = $(TEST_BUILD_STRICT_LDADD)
