@@ -3936,10 +3936,18 @@ void ft_wlh_dump(void)
 # define FT_WLH_WAIT_END	do { } while (0)
 #endif
 
-/* SCOPE ENTRY: stays ONLINE -- see the two-waits comment above. */
+/*
+ * SCOPE ENTRY: stays ONLINE -- see the two-waits comment above.
+ *
+ * No thread takes the FT-wide writer lock while it holds the escalation
+ * lane.  A lane holder waiting here would wait on every writer queued
+ * ahead of it, and the lane entry made under this lock would wait on the
+ * lane holder.
+ */
 static inline
 void ft_writer_lock_take(struct cds_ft *ft)
 {
+	urcu_assert_debug(!ft_op_lane_depth);
 	FT_WLH_WAIT_BEGIN;
 
 	cds_fair_mutex_lock(&ft->writer_lock, &ft_wlock_waiter);
