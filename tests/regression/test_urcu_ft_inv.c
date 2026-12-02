@@ -33244,7 +33244,9 @@ static int inv_rank_dynamic_vs_writers(void)
  * the one of the key set with T or without it.  So each result must be
  * one of those two, the node must be one of ours, and the iterator key
  * must be that node's key.  NOT_FOUND is a failure when both sets hold
- * the target, unless the start key is T (it may be gone).
+ * the target.  A skip from T counts from where T is, or was: T may be
+ * removed during the call.  So without T, the target is the n-th key
+ * after (or before) the position T would hold.
  *
  * The cases:
  *   - fwd, rev: T ends between a key and a compressed run ("abdxx",
@@ -33254,6 +33256,10 @@ static int inv_rank_dynamic_vs_writers(void)
  *   - hi, lo: T extends the start key "abc" ("abcd", "abcb").  The insert
  *     makes the leaf of "abc" the head of a new node (RK-3).  The selects
  *     of rank 6 exist during the whole call (RK-4).
+ *   - nochild, leaf, noext: skips from T while T is removed, where
+ *     the path to T then ends at a node with no child for its byte, at
+ *     a leaf of a shorter key, or at a node which no longer holds T.
+ *     fwd and rev cover the two cases of a compressed run.
  *   - far: T sorts after every probe: the control.
  * Each case runs with FINE and with COARSE writers.
  */
@@ -33298,6 +33304,15 @@ static const struct rsk_case rsk_cases[] = {
 		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
 		{ NULL, RSK_NTH, 6 }, { NULL, RSK_NTH_LAST, 6 },
 		{ NULL, 0, 0 } } },
+	{ "nochild", { "ab", "abd", "b", NULL }, "abc", {
+		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
+		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 }, { NULL, 0, 0 } } },
+	{ "leaf", { "a", "b", "c", NULL }, "ab", {
+		{ "ab", RSK_FWD, 1 }, { "ab", RSK_FWD, 2 },
+		{ "ab", RSK_REV, 1 }, { NULL, 0, 0 } } },
+	{ "noext", { "aa", "abca", "abcb", "b", NULL }, "abc", {
+		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
+		{ "abc", RSK_FWD, 3 }, { "abc", RSK_REV, 1 }, { NULL, 0, 0 } } },
 	{ "far", { "aa", "aba", "abb", "abc", "abd", "abe", "b", NULL }, "zz", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
 		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
@@ -33353,7 +33368,8 @@ static void rsk_sort(struct rsk_key *v, unsigned int nr)
 
 /*
  * The answer of @p in the sorted set @v of @nr keys, in @out.  Return
- * false if there is none, or if the start key is not in @v.
+ * false if there is none.  A start key which is not in @v counts from
+ * the position it would hold.
  */
 static bool rsk_expect(const struct rsk_probe *p, const struct rsk_key *v,
 		unsigned int nr, struct rsk_key *out)
@@ -33371,11 +33387,14 @@ static bool rsk_expect(const struct rsk_probe *p, const struct rsk_key *v,
 	default:
 		rsk_key_set(&s, p->start);
 		for (i = 0; i < (long) nr; i++)
-			if (!rsk_key_cmp(&v[i], &s))
+			if (rsk_key_cmp(&v[i], &s) >= 0)
 				break;
-		if (i == (long) nr)
-			return false;
-		pos = p->op == RSK_FWD ? i + (long) p->n : i - (long) p->n;
+		if (i < (long) nr && !rsk_key_cmp(&v[i], &s))
+			pos = p->op == RSK_FWD ? i + (long) p->n :
+				i - (long) p->n;
+		else	/* @v[i] is the first key after @s */
+			pos = p->op == RSK_FWD ? i + (long) p->n - 1 :
+				i - (long) p->n;
 	}
 	if (pos < 0 || pos >= (long) nr)
 		return false;
@@ -33418,8 +33437,7 @@ static void rsk_check(struct rsk_ctx *x, const struct rsk_probe *p,
 	unsigned int i;
 
 	if (st != CDS_FT_STATUS_OK) {
-		/* A start key which is T may be gone: then any answer goes. */
-		if (hw && hwo && !(p->start && !strcmp(p->start, x->c->toggle)))
+		if (hw && hwo)
 			rsk_err(x, RSK_E_NOTFOUND, p, NULL, 0);
 		return;
 	}
@@ -33447,9 +33465,6 @@ static void rsk_check(struct rsk_ctx *x, const struct rsk_probe *p,
 		return;
 	}
 	if ((hw && !rsk_key_cmp(&got, &ew)) || (hwo && !rsk_key_cmp(&got, &ewo)))
-		return;
-	/* From T: T was gone, so any later or earlier key may be right. */
-	if (p->start && !strcmp(p->start, x->c->toggle))
 		return;
 	rsk_err(x, RSK_E_WRONG, p, &got, tn->value);
 }
