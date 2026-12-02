@@ -2758,6 +2758,13 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
  * (cds_ft_group_attr_set_rank_stats); otherwise (the default) O(n), iterating
  * forward from the first key.
  * The RCU read-side lock must be held.
+ *
+ * While writers run, the result is a key which is in the trie, or was
+ * during the call.  Its rank can be off by the keys inserted or removed
+ * during the call.  A descent which a remove makes run short starts
+ * again, up to a bound.  Under removes which keep hitting the same
+ * subtree, the call can still return NOT_FOUND although enough keys are
+ * present.
  */
 enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -2780,6 +2787,13 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
  * unpositioned (cds_ft_iter_node() returns NULL).
  * Returns CDS_FT_STATUS_NOT_FOUND if @n >= the number of keys.
  * The RCU read-side lock must be held.
+ *
+ * While writers run, the result is a key which is in the trie, or was
+ * during the call.  Its rank can be off by the keys inserted or removed
+ * during the call.  A descent which a remove makes run short starts
+ * again, up to a bound.  Under removes which keep hitting the same
+ * subtree, the call can still return NOT_FOUND although enough keys are
+ * present.
  */
 enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -2802,6 +2816,10 @@ enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
  * unpositioned (cds_ft_iter_node() returns NULL).  Returns
  * CDS_FT_STATUS_NOT_FOUND if the target is out of range. The RCU
  * read-side lock must be held.
+ *
+ * While writers run, the same holds as for cds_ft_lookup_nth().  With
+ * order statistics, the call also returns NOT_FOUND when a writer has
+ * removed the start key: there is no position to count from.
  */
 enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -2824,6 +2842,10 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
  * unpositioned (cds_ft_iter_node() returns NULL).  Returns
  * CDS_FT_STATUS_NOT_FOUND if @n exceeds the number of preceding keys.
  * The RCU read-side lock must be held.
+ *
+ * While writers run, the same holds as for cds_ft_lookup_nth().  With
+ * order statistics, the call also returns NOT_FOUND when a writer has
+ * removed the start key: there is no position to count from.
  */
 enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
 		struct cds_ft_iter *iter,

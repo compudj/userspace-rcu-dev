@@ -383,6 +383,28 @@ bool ft_rank_walk_exclude_enter(struct cds_ft *ft)
 	} while (0)
 
 /*
+ * A RANK PASS WHICH RAN SHORT.  A pass chooses a subtree by its key count,
+ * then descends into it.  If a writer removes keys there in between, the
+ * children hold fewer keys than the count, and the descent runs out.  The
+ * key of the rank is then further on, in a subtree the pass has left.  So
+ * the pass starts again from the root, or from the start key of a skip.  It
+ * has written nothing to the iterator yet.  A retry runs short only if a
+ * writer changes the subtree again within it, so give up after
+ * FT_RANK_SHORT_RETRIES and return NOT_FOUND.  Not during a move: the
+ * two-pass compare of ft_rank_two_pass retries there.
+ */
+#define FT_RANK_SHORT_RETRIES	16
+
+/* Return the key count of the whole trie, as a rank pass reads it. */
+static inline
+unsigned long ft_rank_root_count(struct cds_ft *ft)
+{
+	struct cds_ft_inode_flag *root = ft_root_dereference_acquire_prefetch(ft);
+
+	return root ? ft_child_key_count(ft, root) : 0;
+}
+
+/*
  * REKEY-COHERENT RANK DESCENT: the point lookup's two passes
  * (ft_lookup_two_descents).
  *
@@ -436,8 +458,11 @@ enum cds_ft_status ft_lookup_nth_rank_pass(struct cds_ft *ft,
 	struct cds_ft_inode_flag *node_flag;
 	uint8_t ordinal_key[FT_MAX_KEY_LEN];
 	int level;
-	unsigned long remaining = n;
+	unsigned long remaining;
+	unsigned int short_tries = 0;
 
+again:
+	remaining = n;
 	iter_debug_path_snapshot(iter);
 	memset(ordinal_key, 0, ft->group->max_key_len * sizeof(ordinal_key[0]));
 
@@ -602,6 +627,10 @@ next_level:
 		goto end;
 	}
 
+	/* Ran short: see FT_RANK_SHORT_RETRIES. */
+	if (!wit && short_tries++ < FT_RANK_SHORT_RETRIES &&
+			n < ft_rank_root_count(ft))
+		goto again;
 	iter->node = NULL;
 	iter->cache_valid = true;
 	iter_debug_path_update(iter);
@@ -714,8 +743,11 @@ enum cds_ft_status ft_lookup_nth_last_rank_pass(struct cds_ft *ft,
 	struct cds_ft_inode_flag *node_flag;
 	uint8_t ordinal_key[FT_MAX_KEY_LEN];
 	int level;
-	unsigned long remaining = n;
+	unsigned long remaining;
+	unsigned int short_tries = 0;
 
+again:
+	remaining = n;
 	iter_debug_path_snapshot(iter);
 	memset(ordinal_key, 0, ft->group->max_key_len * sizeof(ordinal_key[0]));
 
@@ -848,6 +880,10 @@ next_level:
 		goto end;
 	}
 
+	/* Ran short: see FT_RANK_SHORT_RETRIES. */
+	if (!wit && short_tries++ < FT_RANK_SHORT_RETRIES &&
+			n < ft_rank_root_count(ft))
+		goto again;
 	iter->node = NULL;
 	iter->cache_valid = true;
 	iter_debug_path_update(iter);
@@ -1152,8 +1188,11 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 	bool at_external_nodes;
 	struct cds_ft_inode_flag *deepest = NULL;
 	struct cds_ft_inode_flag *descend_from = NULL;
+	unsigned int short_tries;
 
 
+	short_tries = 0;
+again:
 	iter_debug_path_snapshot(iter);
 
 	/* Rebuild path from root to current key. */
@@ -1196,6 +1235,13 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 			 * external_nodes (already behind us).
 			 */
 			remaining--;  /* skip external_nodes key (us) */
+			/*
+			 * If the children hold fewer keys than @right_keys, a
+			 * writer removed some after the count was read.  The
+			 * loops below then fall through with @remaining reduced
+			 * by the keys they did see.  Go up with that, not with
+			 * @right_keys: subtracting both wrapped below zero.
+			 */
 
 			if (ft_node_compressed(parent)) {
 				struct cds_ft_compressed_node *cn =
@@ -1283,8 +1329,10 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 							&child_key, FT_RIGHT, true);
 				}
 			}
+			remaining++;	/* back to 1-indexed for the walk-up */
+		} else {
+			remaining -= right_keys;
 		}
-		remaining -= right_keys;
 		/* Continue walking up from depth-1. */
 		level = depth;
 	} else {
@@ -1530,6 +1578,9 @@ next_forward_level:
 			iter->status = CDS_FT_STATUS_OK;
 			goto end;
 		}
+		/* Ran short: see FT_RANK_SHORT_RETRIES. */
+		if (!wit && short_tries++ < FT_RANK_SHORT_RETRIES)
+			goto again;
 		goto not_found;
 	}
 
@@ -1706,8 +1757,11 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 	bool at_external_nodes;
 	struct cds_ft_inode_flag *deepest = NULL;
 	struct cds_ft_inode_flag *descend_from = NULL;
+	unsigned int short_tries;
 
 
+	short_tries = 0;
+again:
 	iter_debug_path_snapshot(iter);
 
 	/* Rebuild path from root to current key. */
@@ -1909,8 +1963,15 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 					iter->status = CDS_FT_STATUS_OK;
 					goto end;
 				}
-				/* Shouldn't happen if left_keys was correct. */
-				goto not_found;
+				/*
+				 * The siblings held fewer keys than the count
+				 * above: a writer removed some in between.
+				 * @remaining is down by the keys this loop
+				 * saw.  Go up with it.
+				 */
+				if (a_ext)
+					remaining--;
+				continue;
 			}
 			remaining -= left_keys;
 			}
@@ -2057,6 +2118,9 @@ next_reverse_level:
 			iter->status = CDS_FT_STATUS_OK;
 			goto end;
 		}
+		/* Ran short: see FT_RANK_SHORT_RETRIES. */
+		if (!wit && short_tries++ < FT_RANK_SHORT_RETRIES)
+			goto again;
 		goto not_found;
 	}
 
