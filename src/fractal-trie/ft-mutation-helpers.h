@@ -2939,6 +2939,13 @@ struct ft_flip_txn {
 	 * of a junction with 256 children) fills the floor by itself.
 	 */
 	unsigned int cap_covered;
+	/*
+	 * The number of entries an op promised @locks and @covered will not
+	 * exceed (ft_flip_txn_reserve_lockset), or 0 when it promised none.
+	 * Both are reserved to it, so a registration within it never
+	 * allocates.  Debug builds assert it.
+	 */
+	unsigned int locks_bound;
 	struct cds_ft_metadata *covered_floor[FT_FLIP_TXN_FLOOR_LOCKS];
 	/*
 	 * ☞ THE LOCKS RELEASED AFTER THE TXN (Mathieu 09-26: "split out the lock
@@ -4264,6 +4271,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->nr_covered = 0;
 	t->covered = t->covered_floor;
 	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
+	t->locks_bound = 0;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
@@ -4574,6 +4582,7 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->nr_covered = 0;
 	t->covered = t->covered_floor;
 	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
+	t->locks_bound = 0;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
@@ -4706,6 +4715,7 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	t->nr_covered = 0;
 	t->covered = t->covered_floor;
 	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
+	t->locks_bound = 0;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
@@ -7353,6 +7363,30 @@ bool ft_flip_txn_reserve_locks(struct ft_flip_txn *t, unsigned int n)
 	return ft_flip_txn_locks_grow(t, n);
 }
 
+/*
+ * Reserve @n entries in both @locks and @covered, for an op which bounds
+ * every lock it will register or file on @t.  Call it where -ENOMEM still
+ * unwinds cleanly: from then on no registration allocates, so none can
+ * stop the process.  A registration past @n means the bound is wrong;
+ * debug builds assert on it.
+ *
+ * The first such reservation also asserts that nothing grew before it:
+ * a growth there could have failed with nowhere to unwind to.
+ */
+static inline
+bool ft_flip_txn_reserve_lockset(struct ft_flip_txn *t, unsigned int n)
+{
+	if (!t->locks_bound) {
+		urcu_assert_debug(t->locks == t->locks_floor);
+		urcu_assert_debug(t->covered == t->covered_floor);
+	}
+	if (!ft_flip_txn_locks_grow(t, n) || !ft_flip_txn_covered_grow(t, n))
+		return false;
+	if (n > t->locks_bound)
+		t->locks_bound = n;
+	return true;
+}
+
 /* Release the registry's heap growth.  Every txn free path routes here. */
 static inline
 void ft_flip_txn_free(struct ft_flip_txn *t)
@@ -7393,6 +7427,8 @@ void ft_flip_txn_lock_register(struct ft_flip_txn *t,
 	 *     ft_glue_txn_commit_edges.
 	 * Callers that CAN unwind reserve up front instead.
 	 */
+	/* Within the op's reserved bound, if it gave one. */
+	urcu_assert_debug(!t->locks_bound || t->nr_locks < t->locks_bound);
 	if (caa_unlikely(!ft_flip_txn_locks_grow(t, t->nr_locks + 1))) {
 		fprintf(stderr, "FT: out of memory growing the lock registry "
 			"(%u held) -- cannot drop a registration without "
@@ -7462,6 +7498,8 @@ void ft_flip_txn_cover_member(struct ft_flip_txn *t,
 	for (i = 0; i < t->nr_covered; i++)
 		if (t->covered[i] == member)
 			return;
+	/* Within the op's reserved bound, if it gave one. */
+	urcu_assert_debug(!t->locks_bound || t->nr_covered < t->locks_bound);
 	if (caa_unlikely(!ft_flip_txn_covered_grow(t, t->nr_covered + 1))) {
 		/*
 		 * A member left unfiled would make its next record call

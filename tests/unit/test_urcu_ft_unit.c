@@ -80,7 +80,7 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (447 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +1 fault: test_rekey_reserve_fault_sweep; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
+#define NR_TESTS (448 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
 #else
 #define NR_TESTS (393 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
 #endif
@@ -38466,6 +38466,143 @@ static int test_rekey_reserve_fault_sweep(void)
 	return ret;
 }
 
+extern long cds_ft_fault_lockreg_countdown;
+
+/* The keys of test_rekey_lockreg_fault: @p, then @b, then 'a' or 'b'. */
+static void rlf_key(uint8_t *k, const char *p, unsigned int b, int leaf)
+{
+	size_t lp = strlen(p);
+
+	memcpy(k, p, lp);
+	k[lp] = (uint8_t) b;
+	k[lp + 1] = leaf ? 'b' : 'a';
+}
+
+static bool rlf_has(struct cds_ft *ft, const uint8_t *k, size_t len)
+{
+	struct cds_ft_node *out = NULL;
+
+	return cds_ft_eager_lookup_key(ft, k, len, 0, &out) ==
+		CDS_FT_STATUS_OK;
+}
+
+/*
+ * Fail the growth of a rekey's lock registry
+ * (cds_ft_fault_lockreg_countdown).  The moved junction "sx" has all
+ * 256 children, each an internal node.  So the COW of the junction
+ * takes 257 locks, the registry's whole inline floor, and the op must
+ * grow it.  A growth that failed inside the registration used to stop
+ * the process.  The op now reserves its registry before it registers,
+ * and the reservation fails clean.
+ *
+ * Fail each growth in turn, for cds_ft_rekey_graft, for
+ * cds_ft_rekey_merge, and for cds_ft_rekey_merge into an occupied "d"
+ * (key "d", 0, "c"), which takes the merge arm.  A failed growth must
+ * return MEMORY_ERROR with every key in place, and no lock release may
+ * underflow.  The last run, which no fault reaches, must move every
+ * key.  The knob must fire at least once per op, or the shape no longer
+ * grows the registry and the test proves nothing.
+ */
+static int test_rekey_lockreg_fault(void)
+{
+	int armed = _cds_ft_debug_lock_underflows_armed();
+	static const char *const ops[] = { "graft", "merge", "merge-occupied" };
+	static const uint8_t occ[3] = { 'd', 0, 'c' };
+	int merge, ret = 0;
+
+	for (merge = 0; merge < 3 && !ret; merge++) {
+		unsigned long fired = 0;
+		long n;
+
+		for (n = 0; n <= 16 && !ret; n++) {
+			struct cds_ft_group *group;
+			struct cds_ft *ft = create_varlen_pernode_ft(&group);
+			const char *op = ops[merge];
+			enum cds_ft_status st;
+			unsigned long uf0;
+			unsigned int b, i = 0;
+			uint8_t k[4];
+			int leaf;
+			bool hit;
+
+			rcu_read_lock();
+			cds_ft_insert(ft, (const uint8_t *) "q", 1,
+				&node_alloc(i++)->node);
+			cds_ft_insert(ft, (const uint8_t *) "sy", 2,
+				&node_alloc(i++)->node);
+			for (b = 0; b < 256; b++)
+				for (leaf = 0; leaf < 2; leaf++) {
+					rlf_key(k, "sx", b, leaf);
+					cds_ft_insert(ft, k, 4,
+						&node_alloc(i++)->node);
+				}
+			if (merge == 2)
+				cds_ft_insert(ft, occ, 3,
+					&node_alloc(i++)->node);
+			uf0 = _cds_ft_debug_lock_underflows();
+			cds_ft_fault_lockreg_countdown = n;
+			st = merge ? cds_ft_rekey_merge(ft,
+					(const uint8_t *) "d", 1,
+					(const uint8_t *) "sx", 2) :
+				cds_ft_rekey_graft(ft,
+					(const uint8_t *) "d", 1,
+					(const uint8_t *) "sx", 2);
+			hit = cds_ft_fault_lockreg_countdown < 0;
+			cds_ft_fault_lockreg_countdown = -1;
+			if (hit)
+				fired++;
+			if (hit ? st != CDS_FT_STATUS_MEMORY_ERROR :
+					st != CDS_FT_STATUS_OK) {
+				fprintf(stderr, "%s n=%ld: %s, growth %s\n",
+					op, n, cds_ft_status_to_string(st),
+					hit ? "failed" : "not failed");
+				ret = -1;
+			}
+			if (armed && _cds_ft_debug_lock_underflows() != uf0) {
+				fprintf(stderr, "%s n=%ld: a lock release "
+					"underflowed\n", op, n);
+				ret = -1;
+			}
+			if (!ret && cds_ft_verify(ft, stderr) !=
+					CDS_FT_STATUS_OK) {
+				fprintf(stderr, "%s n=%ld: verify failed\n",
+					op, n);
+				ret = -1;
+			}
+			if (!ret && merge == 2 && !rlf_has(ft, occ, 3)) {
+				fprintf(stderr, "%s n=%ld: dst key lost\n",
+					op, n);
+				ret = -1;
+			}
+			for (b = 0; b < 256 && !ret; b++)
+				for (leaf = 0; leaf < 2 && !ret; leaf++) {
+					size_t len = hit ? 4 : 3;
+
+					rlf_key(k, hit ? "sx" : "d", b, leaf);
+					if (!rlf_has(ft, k, len)) {
+						fprintf(stderr, "%s n=%ld: "
+							"key %u/%d lost\n",
+							op, n, b, leaf);
+						ret = -1;
+					}
+				}
+			rcu_read_unlock();
+			if (drain_and_destroy(ft, group))
+				ret = -1;
+			if (!hit)
+				break;
+		}
+		diag("rekey lock registry fault, %s: %lu failed growths",
+			ops[merge], fired);
+		if (!ret && !fired) {
+			fprintf(stderr, "rekey lock registry fault: the knob "
+				"never fired (%s)\n", ops[merge]);
+			ret = -1;
+		}
+	}
+	return ret;
+}
+
 /*
  * REKEY-coherence re-descend arm: arm cds_ft_fault_rekey_countdown so the first
  * second-walk reports a coherence MISS, then look up a PRESENT key.  The lookup
@@ -46152,6 +46289,7 @@ int main(int argc, char **argv)
 #ifdef FEATURE_FT_FAULT_INJECT
 	RUN_TEST(test_rekey_coherence_fault_redescend);
 	RUN_TEST(test_rekey_reserve_fault_sweep);
+	RUN_TEST(test_rekey_lockreg_fault);
 	RUN_TEST(test_rekey_coherence_relational_fault);
 	RUN_TEST(test_recompact_oom_lock_release);
 	RUN_TEST(test_split_oom_backpointer);

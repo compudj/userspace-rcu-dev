@@ -2411,6 +2411,63 @@ void ft_rekey_marks_to_txn(struct ft_flip_txn *txn,
 	}
 }
 
+/*
+ * THE REKEY'S LOCK SET, BOUNDED, so that it can be reserved up front.
+ *
+ * The attempt registers locks and files lock-set members on its one txn
+ * from many helpers which cannot return an error.  Past the registry's
+ * inline floor (FT_FLIP_TXN_FLOOR_LOCKS, 257) each of them would grow it,
+ * and a failed growth stops the process.  A junction with 256 children
+ * fills the floor with its COW alone.  So the attempt reserves this bound
+ * while -ENOMEM still unwinds (ft_flip_txn_reserve_lockset).  The bound
+ * counts members, so it bounds both @locks and @covered.  The terms:
+ *   - what the txn already holds;
+ *   - @marks_left: the marks not yet registered, and those still to be
+ *     taken (the caller knows which arm it is on);
+ *   - FT_REKEY_LOCKS_FIXED, the fixed-size sets:
+ *     - three recompactions (the fold's slot drop, the graft store's
+ *       relocation, the detach's own), each its {P, GP} release pair,
+ *       its retire and its born copy: 3 x 4;
+ *     - the detach's compressed-parent replace (two members and the
+ *       run) and its fused chain-compress (four members): 7;
+ *     - the parent locks or guards of the detach, and the climb fold's
+ *       resting node and survivor: 4;
+ *     - three ordered-cell lock sets of at most FT_LOCK_ORDER_MAX
+ *       each, and the root lock: 3 x 16 + 1;
+ *   - the source path, twice (the detach's orphan chain and the climb
+ *     fold's chain): every node on it consumes a byte of @src_len, so
+ *     it has at most @src_len + 1 nodes, plus a trailing compressed
+ *     node;
+ *   - each glue: its deferred re-parents (the merge's COW helpers add
+ *     one each, twice), its fenced retires, and its publish parent,
+ *     publish grandparent and split node.  A glue not yet built is
+ *     counted at its floor, which no non-merge arm grows.
+ * An overcount costs at most one allocation.  An undercount trips the
+ * debug assert of the registration that crosses it.
+ */
+#define FT_REKEY_LOCKS_FIXED	(3 * 4 + 7 + 4 + 3 * FT_LOCK_ORDER_MAX + 1)
+
+static
+unsigned int ft_rekey_glue_locks(const struct ft_glue *g)
+{
+	if (!g)
+		return FT_GLUE_FLOOR_DEFERRED + 2 + FT_GLUE_FLOOR_FREE + 3;
+	return (unsigned int) (g->cap_deferred + 2 + g->cap_free) + 3;
+}
+
+static
+bool ft_rekey_reserve_lockset(struct ft_flip_txn *txn,
+		unsigned int marks_left, size_t src_len,
+		const struct ft_glue *g, const struct ft_glue *sg)
+{
+	unsigned int n = caa_max(txn->nr_locks, txn->nr_covered);
+
+	n += marks_left + FT_REKEY_LOCKS_FIXED;
+	n += 2 * ((unsigned int) src_len + 2);
+	n += ft_rekey_glue_locks(g) + ft_rekey_glue_locks(sg);
+	return ft_flip_txn_reserve_lockset(txn, n);
+}
+
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * THE DST-FRESHNESS OBLIGATION'S REACH COUNTERS.  A SILENT DETECTOR IS NOT
@@ -4728,6 +4785,25 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			ft_flip_txn_destroy(txn);	/* pre-commit bail: destroy caller-owned */
 			goto sweep;
 		}
+	}
+	if (!merge_dst) {
+		/*
+		 * RESERVE THE WHOLE LOCK SET NOW (ft_rekey_reserve_lockset).
+		 * The COW above filed at most S_top and its 256 children,
+		 * which the inline floor holds.  Its marks are not
+		 * registered yet.  The one mark still to come on this arm is
+		 * the GLUE shape's displaced child.  A failure here unwinds
+		 * like the COW's own: nothing is published, the @marks sweep
+		 * releases the marks, and S_top' is freed after the txn.
+		 */
+		if (!ft_rekey_reserve_lockset(txn, nr_marks + 1, src_len,
+				NULL, NULL)) {
+			ft_flip_txn_destroy(txn);
+			ft_rekey_free_stop_prime(ft, s_top_prime);
+			s_top_prime = NULL;
+			ret = -ENOMEM;
+			goto sweep;
+		}
 		ft_rekey_marks_to_txn(txn, marks, nr_marks);
 	}
 
@@ -5198,6 +5274,18 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		if (ft_glue_reserve(&glue, mcnt.nb + 8, mcnt.nd + 8,
 					mcnt.nf_dst + 8, mcnt.ns + 8) ||
 		    ft_glue_reserve(&src_glue, 0, 0, mcnt.nf_src + 8, 0)) {
+			ret = -ENOMEM;
+			goto bail_build;
+		}
+		/*
+		 * RESERVE THE WHOLE LOCK SET NOW (ft_rekey_reserve_lockset),
+		 * with both glues sized.  This arm can still COW two nodes
+		 * (the publish parent, and the W5 frame after the detach),
+		 * so count every mark the array can hold.
+		 */
+		if (!ft_rekey_reserve_lockset(txn,
+				(unsigned int) CAA_ARRAY_SIZE(marks), src_len,
+				&glue, &src_glue)) {
 			ret = -ENOMEM;
 			goto bail_build;
 		}
