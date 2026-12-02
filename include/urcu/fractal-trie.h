@@ -2721,7 +2721,11 @@ bool cds_ft_empty(struct cds_ft *ft);
  * node. Duplicates at the same key are counted as one.
  *
  * O(1) when the group enables order statistics
- * (cds_ft_group_attr_set_rank_stats).  Otherwise (the default) O(size): a
+ * (cds_ft_group_attr_set_rank_stats) and the root keeps a count.  With an
+ * uncounted depth or the dynamic mode, the root keeps no count: the call
+ * adds the counts of the children of each uncounted node, which is slower
+ * (cds_ft_group_attr_set_rank_uncounted_depth,
+ * cds_ft_group_attr_set_rank_dynamic).  Otherwise (the default) O(size): a
  * structural enumeration of the trie.  The RCU read-side lock must be held
  * while calling this function. Concurrent updates may occur, so the result is
  * an approximation when updates are in progress.
@@ -2739,7 +2743,9 @@ unsigned long cds_ft_count_keys(struct cds_ft *ft);
  *
  * O(prefix_len) when the group enables order statistics
  * (cds_ft_group_attr_set_rank_stats): it reads a maintained count, not a
- * full scan.  Otherwise (the default) O(size of the matching subtree): the
+ * full scan.  Where the prefix ends at an uncounted node, the call adds
+ * the counts of its children instead, as cds_ft_count_keys does.
+ * Otherwise (the default) O(size of the matching subtree): the
  * prefix descent is the same, but the count is then a structural
  * enumeration.  The RCU read-side lock must be held while calling this
  * function.
