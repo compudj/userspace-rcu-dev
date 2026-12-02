@@ -2448,6 +2448,14 @@ void ft_rekey_marks_to_txn(struct ft_flip_txn *txn,
  *     counted at its floor, which no non-merge arm grows.
  * An overcount costs at most one allocation.  An undercount trips the
  * debug assert of the registration that crosses it.
+ *
+ * No term counts the rank count walk.  On a rank trie it climbs from the
+ * landing and the source, but it files no member and registers no lock
+ * while a rekey runs.  The rekey holds the FT-wide writer lock as a bulk
+ * op, so its txn is created with @trie_wide_excl set.  The walk's
+ * ft_rank_own_counted then returns at ft_flip_txn_excludes_all before any
+ * take.  A count walk which filed members would cross this bound: count
+ * its climb here first.
  */
 #define FT_REKEY_LOCKS_FIXED	(3 * 4 + 7 + 4 + 3 * FT_LOCK_ORDER_MAX + 1)
 
