@@ -5819,10 +5819,11 @@ static inline bool ft_flip_txn_owns(const struct ft_flip_txn *t,
  * The orphan freeze is the documented counterexample.  Where the anchor IS the
  * retired node, ft_detach_freeze_one records the fused terminal and REGISTERS
  * NOTHING.  It can do so for two reasons: a tombstoned word is unclaimable
- * forever, and the release sweep of the caller covers both outcomes.  The marks
- * of an op also live in three other places:
- *   - @extra (an orphan chain is FT_MAX_DEPTH long, past the registry's
- *     size);
+ * forever, and the release belongs to the caller's sweep in ft_detach_node.
+ * That sweep releases the word, or registers it on the caller's txn under a
+ * deferred commit (@record_only).  The marks of an op also live in three
+ * other places:
+ *   - @extra (the orphan chain's marks, @orphan_held of ft_detach_node);
  *   - the named fields of the glue;
  *   - OUTER frames.
  * ft_lock_ctx_holds consults all four.  A site that has the ctx of the op
@@ -7787,17 +7788,17 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
 
 
 /*
- * Does @m have an entry of its own in @t's lock registry (@locks[])?  Such
- * an entry owns the word's release: ft_flip_txn_lock_release_all clears it
- * when @t is destroyed.  Except a born entry (ft_flip_txn_lock_born): it is
- * in @locks[] and owns no release, since its node is discarded with an
- * aborted txn.  ft_flip_txn_holds also answers for @covered members, which
- * own no release.  So a caller which hands a held word to @t asks this,
- * not ft_flip_txn_holds.
+ * Return true if @m has an entry of its own in @t's lock registry
+ * (@locks[]).  Such an entry owns the word's release:
+ * ft_flip_txn_lock_release_all clears it when @t is destroyed.  A born
+ * entry (ft_flip_txn_lock_born) is the exception.  Its node is new and
+ * is discarded with an aborted txn, so it owns no release.
  *
- * The orphan sweep (ft_detach_node) may ask it: a non-shared orphan entry
- * cannot be born, since its acquire took a live word (the CAS succeeded).
- * So a yes there is an entry which releases the word.
+ * ft_flip_txn_holds also returns true for a @covered member, which owns
+ * no release.  So a caller which hands a held word to @t asks this
+ * function, not ft_flip_txn_holds.  The orphan sweep of ft_detach_node
+ * is such a caller.  Its entries are never born: the orphan's acquire
+ * took a live word.
  */
 /*
  * Test witnesses of the bails which hand a word to a txn registry
@@ -7858,14 +7859,17 @@ bool ft_flip_txn_holds(const struct ft_flip_txn *t,
  * ☠ THE STRONGER JUSTIFICATION THAT USED TO STAND HERE IS FALSE, and it was
  * load-bearing for reading every miss as a finding: "a lock whose TERMINAL this
  * commit records must be registered on this commit anyway, or the two terminal
- * paths cannot clear it".  The orphan freeze is a deliberate counterexample --
- * ft_detach_freeze_one records the fused {LOCK|s -> TOMBSTONE|s} terminal on
- * this commit and registers NOTHING when the anchor IS the retired node,
- * because that terminal leaves the word TOMBSTONE, ft_meta_lock_acquire refuses
- * a tombstone forever, and the caller's unconditional release_if_held sweep is
- * therefore correct on BOTH outcomes with no per-commit bookkeeping.  It also
- * cannot register: an orphan chain is FT_MAX_DEPTH long and the registry is
- * FT_ENTRY_PER_NODE + 1, the same number.
+ * paths cannot clear it".
+ *
+ * The orphan freeze is a deliberate counterexample.  ft_detach_freeze_one
+ * records the fused {LOCK|s -> TOMBSTONE|s} terminal on this commit.  It
+ * registers NOTHING when the anchor IS the retired node.  That terminal
+ * leaves the word TOMBSTONE, and ft_meta_lock_acquire refuses a tombstone
+ * forever.  The release then belongs to the caller's sweep in
+ * ft_detach_node.  When the detach commits its own txn, the sweep releases
+ * the word or finds it consumed.  Under a deferred commit (@record_only),
+ * the sweep registers the word on the caller's txn.  That txn then releases
+ * it on both outcomes.
  *
  * So a miss here means one of two things:
  *   - a finding, at the sites whose clearing the txn owns;
@@ -8206,8 +8210,8 @@ int ft_ch_ctx_source(const struct ft_lock_ctx *ctx,
  * service -- the transfer of the mark's CLEARING -- and only a record whose new
  * value sets FT_STATE_TOMBSTONE can do without it: that terminal leaves the word
  * tombstoned, ft_meta_lock_acquire refuses a tombstone forever, so no peer can
- * re-mark it and the caller's unconditional release_if_held sweep is
- * deterministic on BOTH outcomes.  For every other record the word SURVIVES the
+ * re-mark it and the caller's release sweep is deterministic on BOTH
+ * outcomes.  For every other record the word SURVIVES the
  * commit clean and live, a peer takes it immediately, and a late caller-side
  * release would strip that peer's mark -- which is the bug the narrow predicate
  * is the only detector of, and the one this must never bless.

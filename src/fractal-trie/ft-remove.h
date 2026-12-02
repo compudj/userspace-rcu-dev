@@ -1034,8 +1034,10 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
  *
  * The orphan carries its own lock, so the fused tombstone is its terminal and
  * the word is unlockable afterwards.  So the mark stays with the caller and
- * costs no registry slot.  This keeps a FT_MAX_DEPTH orphan chain inside
- * FT_FLIP_TXN_MAX_LOCKS.
+ * costs no registry slot.  This keeps a FT_MAX_DEPTH orphan chain out of
+ * the registry.  Under a deferred commit (@record_only) the caller's sweep
+ * in ft_detach_node registers each such word on the caller's txn, which
+ * then releases it on both outcomes.
  */
 static inline
 void ft_detach_freeze_one(struct ft_flip_txn *txn,
@@ -7352,16 +7354,11 @@ end:
 #endif
 				/*
 				 * ☠ ASK THE REGISTRY, NOT ft_flip_txn_holds.
-				 * The orphan's freeze files it in @covered
-				 * (ft_detach_freeze_one), and @covered owns no
-				 * release.  So holds() said yes, nothing
-				 * registered the word, and an aborted commit
-				 * left it locked.
-				 * Reached for real by an allocation failure in
-				 * the rekey's marks loop: cds_ft_verify then
-				 * reported a leaked lock, and with a lock
-				 * fault instead the op retried for ever on
-				 * its own leaked lock.
+				 * ft_detach_freeze_one filed the orphan in
+				 * @covered, so holds() answers yes.  But a
+				 * @covered entry owns no release.  Without a
+				 * @locks[] entry, nothing releases the word
+				 * when @pend_txn aborts or is destroyed.
 				 */
 				if (pend) {
 					FT_ORPHAN_HANDED();

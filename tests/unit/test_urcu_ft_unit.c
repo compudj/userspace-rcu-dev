@@ -38269,7 +38269,10 @@ extern long cds_ft_fault_rekey_countdown;
 
 extern long cds_ft_fault_reserve_countdown;
 
-/* The shape generator of the rekey corpus (deterministic per seed). */
+/*
+ * Shapes like those of the rekey corpus (ft_corpus_gen): 2 to 8 keys of
+ * 1 to 6 letters from 'a' to 'c'.  Deterministic per seed.
+ */
 static unsigned long rrf_rs;
 
 static unsigned int rrf_rnd(unsigned int m)
@@ -38295,8 +38298,9 @@ static bool rrf_prefix(const char *p, const char *s)
 }
 
 /*
- * Build the keys, src and dst of corpus shape @seed.  Return the number of
- * keys, or 0 when the shape moves nothing.
+ * Build the keys, src and dst of shape @seed.  @src is a prefix of one of
+ * the keys, and @dst is disjoint from @src (neither is a prefix of the
+ * other).  Return the number of keys, or 0 when no such @dst was found.
  */
 static int rrf_shape(unsigned long seed, char keys[8][7], char *src,
 		char *dst)
