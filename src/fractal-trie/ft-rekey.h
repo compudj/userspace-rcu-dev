@@ -9014,21 +9014,25 @@ cells_done:
 		 * The retired old copies stay LIVE (their tombstones rolled
 		 * back), so they are NOT freed here.  Unreachable under the
 		 * single-writer contract, kept leak-free for future concurrent
-		 * use.
+		 * use.  The commit fault knob reaches it
+		 * (test_fine_lock_rekey_merge_bail).
+		 *
+		 * The failed commit has already destroyed @txn: every
+		 * failure exit of ft_flip_txn_commit releases the registry
+		 * before it returns.  So only the glues' fences are left.
+		 * Abort the glues first, then free the copies, in the order
+		 * of the other bails.
 		 */
+		ft_glue_abort(ft, &glue);
+		if (src_glue_live) {	/* merged cluster's src side */
+			ft_glue_abort(ft, &src_glue);
+			src_glue_live = false;
+		}
+		/* NULL on the merge path: no COW. */
+		ft_rekey_free_stop_prime(ft, s_top_prime);
+		ft_rekey_detach_free_unpublished(ft, &detach_rc);
 		if (gst_st.old_recompacted_node)
 			free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));
-		if (detach_rc.new_flag)
-			free_cds_ft_node_unpublished(ft, ft_node_ptr(detach_rc.new_flag));
-		ft_rekey_collapse_free_unpublished(ft, &detach_rc.collapse);
-		ft_glue_abort(ft, &glue);
-			if (src_glue_live) {	/* merged cluster's src side */
-				ft_glue_abort(ft, &src_glue);
-				src_glue_live = false;
-			}
-		/* NULL on the merge path: no COW.  AFTER the glue's fences:
-		 * see the store bail's ☠ S_top' note. */
-		ft_rekey_free_stop_prime(ft, s_top_prime);
 		ret = -EAGAIN;
 	}
 	ft_glue_fini(&glue);
