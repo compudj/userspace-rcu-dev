@@ -8424,6 +8424,19 @@ detach_bail:
 			ret = -ENOMEM;
 			goto sweep;
 		}
+		/*
+		 * Every lane names a top here: the GLUE build publishes its
+		 * split (glue.top), the merge its merged node or the node it
+		 * keeps (merged_pub), and a NOSPLIT prepare which succeeded
+		 * sets gst_st.attached (the payload or a fresh branch).  The
+		 * walk then returns at once only for a leaf top: the move of
+		 * one key to a slot.  A leaf has no state, and such a lane
+		 * builds no fresh node to re-state.
+		 */
+		urcu_assert_debug(rs_top != NULL);
+		urcu_assert_debug(!ft_rank_flag_leaf(rs_top) ||
+			(!glue.nr_built &&
+				(!src_glue_live || !src_glue.nr_built)));
 		(void) ft_rank_restate_walk(&rs, rs_top, rs_n, rs_parent);
 		urcu_assert_debug(rs.nr_records <= rs_bound);
 	}
