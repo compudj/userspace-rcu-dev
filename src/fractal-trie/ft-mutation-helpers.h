@@ -7782,6 +7782,25 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
 }
 
 
+/*
+ * Does @m have an entry of its own in @t's lock registry (@locks[])?  Only
+ * such an entry owns a release: ft_flip_txn_lock_release_all clears it
+ * when @t is destroyed.  ft_flip_txn_holds also answers yes for a
+ * @covered member, which owns no release.  So a caller which hands a held
+ * word to @t asks this, not ft_flip_txn_holds.
+ */
+static inline
+bool ft_flip_txn_registers(const struct ft_flip_txn *t,
+		const struct cds_ft_metadata *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < t->nr_locks; i++)
+		if (t->locks[i].meta == m)
+			return true;
+	return false;
+}
+
 /* Is @m in this op's held set (the DLM lock registry)? */
 static inline
 bool ft_flip_txn_holds(const struct ft_flip_txn *t,

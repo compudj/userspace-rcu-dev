@@ -7344,9 +7344,22 @@ end:
 #ifdef FT_RED_ORPHAN_RELEASE_EARLY
 				pend = NULL;	/* red control: release anyway */
 #endif
+				/*
+				 * ☠ ASK THE REGISTRY, NOT ft_flip_txn_holds.
+				 * The orphan's own acquire files it in
+				 * @covered (ft_dlm_acquire_set_at covers every
+				 * member), and @covered owns no release.  So
+				 * holds() said yes, nothing registered the
+				 * word, and an aborted commit left it locked.
+				 * Reached for real by an allocation failure in
+				 * the rekey's marks loop: cds_ft_verify then
+				 * reported a leaked lock, and with a lock
+				 * fault instead the op retried for ever on
+				 * its own leaked lock.
+				 */
 				if (pend) {
 					FT_ORPHAN_HANDED();
-					if (!ft_flip_txn_holds(pend_txn,
+					if (!ft_flip_txn_registers(pend_txn,
 							orphan_held[oi].lock)) {
 						unsigned int ls;
 

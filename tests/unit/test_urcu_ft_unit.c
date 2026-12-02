@@ -80,7 +80,7 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (446 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
+#define NR_TESTS (447 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +1 fault: test_rekey_reserve_fault_sweep; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
 #else
 #define NR_TESTS (393 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount* */
 #endif
@@ -38263,6 +38263,168 @@ extern long cds_ft_fault_commit_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_rekey_countdown;
 
+extern long cds_ft_fault_reserve_countdown;
+
+/* The shape generator of the rekey corpus (deterministic per seed). */
+static unsigned long rrf_rs;
+
+static unsigned int rrf_rnd(unsigned int m)
+{
+	rrf_rs = rrf_rs * 6364136223846793005ULL + 1442695040888963407ULL;
+	return (unsigned int) ((rrf_rs >> 33) % m);
+}
+
+static void rrf_str(char *b, int len)
+{
+	int i;
+
+	for (i = 0; i < len; i++)
+		b[i] = 'a' + rrf_rnd(3);
+	b[len] = 0;
+}
+
+static bool rrf_prefix(const char *p, const char *s)
+{
+	size_t lp = strlen(p);
+
+	return strlen(s) >= lp && !memcmp(p, s, lp);
+}
+
+/*
+ * Build the keys, src and dst of corpus shape @seed.  Return the number of
+ * keys, or 0 when the shape moves nothing.
+ */
+static int rrf_shape(unsigned long seed, char keys[8][7], char *src,
+		char *dst)
+{
+	int nk, i, j, moved = 0, tries = 0;
+
+	rrf_rs = seed * 2654435761UL + 12345;
+	nk = 2 + rrf_rnd(7);
+	for (i = 0; i < nk; i++) {
+		bool dup;
+
+		do {
+			rrf_str(keys[i], 1 + rrf_rnd(6));
+			dup = false;
+			for (j = 0; j < i; j++)
+				if (!strcmp(keys[i], keys[j]))
+					dup = true;
+		} while (dup);
+	}
+	i = rrf_rnd(nk);
+	j = 1 + rrf_rnd((int) strlen(keys[i]));
+	memcpy(src, keys[i], j);
+	src[j] = 0;
+	do {
+		rrf_str(dst, 1 + rrf_rnd(6));
+	} while ((rrf_prefix(dst, src) || rrf_prefix(src, dst)) &&
+		++tries < 64);
+	if (rrf_prefix(dst, src) || rrf_prefix(src, dst))
+		return 0;
+	for (i = 0; i < nk; i++)
+		if (rrf_prefix(src, keys[i]))
+			moved = 1;
+	return moved ? nk : 0;
+}
+
+/*
+ * A rekey whose record reserve fails, swept over every reserve of the op
+ * (cds_ft_fault_reserve_countdown) and over shapes of the rekey corpus,
+ * both rekey_merge and rekey_graft.  The failure is a real one: an
+ * allocation failure in ft_flip_txn_reserve.  It reaches the bails after
+ * the source detach, such as the marks loop's.
+ *
+ * After each op:
+ *   - cds_ft_verify is clean.  A bail must release every lock it took:
+ *     a lock left set makes the next op on that node refuse for ever;
+ *   - the keys are those before the op when it failed, those after the
+ *     move when it succeeded.
+ */
+static int test_rekey_reserve_fault_sweep(void)
+{
+	unsigned long seed, fired = 0;
+	int ret = 0;
+
+	for (seed = 1; seed <= 64 && !ret; seed++) {
+		char keys[8][7], src[7], dst[7];
+		int nk = rrf_shape(seed, keys, src, dst), merge;
+		long n;
+
+		if (!nk)
+			continue;
+		for (merge = 0; merge < 2 && !ret; merge++) {
+			for (n = 0; n <= 200 && !ret; n++) {
+				struct cds_ft_group *group;
+				struct cds_ft *ft = create_varlen_pernode_ft(
+					&group);
+				enum cds_ft_status st;
+				bool hit;
+				int i;
+
+				rcu_read_lock();
+				for (i = 0; i < nk; i++)
+					cds_ft_insert(ft,
+						(const uint8_t *) keys[i],
+						strlen(keys[i]),
+						&node_alloc(i + 1)->node);
+				cds_ft_fault_reserve_countdown = n;
+				st = merge ? cds_ft_rekey_merge(ft,
+						(const uint8_t *) dst,
+						strlen(dst),
+						(const uint8_t *) src,
+						strlen(src)) :
+					cds_ft_rekey_graft(ft,
+						(const uint8_t *) dst,
+						strlen(dst),
+						(const uint8_t *) src,
+						strlen(src));
+				hit = cds_ft_fault_reserve_countdown < 0;
+				cds_ft_fault_reserve_countdown = -1;
+				if (hit)
+					fired++;
+				if (!ret && cds_ft_verify(ft, stderr) !=
+						CDS_FT_STATUS_OK) {
+					fprintf(stderr, "seed %lu %s n=%ld: %s: "
+						"verify failed\n", seed,
+						merge ? "merge" : "graft", n,
+						cds_ft_status_to_string(st));
+					ret = -1;
+				}
+				for (i = 0; i < nk && !ret; i++) {
+					bool moves = rrf_prefix(src, keys[i]);
+					char want[16];
+
+					snprintf(want, sizeof(want), "%s%s",
+						dst, keys[i] + strlen(src));
+					if (!ft_test_has_key(ft,
+							st == CDS_FT_STATUS_OK &&
+							moves ? want : keys[i])) {
+						fprintf(stderr, "seed %lu %s "
+							"n=%ld: %s: key lost\n",
+							seed, merge ? "merge" :
+							"graft", n,
+							cds_ft_status_to_string(
+								st));
+						ret = -1;
+					}
+				}
+				rcu_read_unlock();
+				if (drain_and_destroy(ft, group))
+					ret = -1;
+				if (!hit)
+					break;
+			}
+		}
+	}
+	diag("rekey reserve fault: %lu failed reserves", fired);
+	if (!ret && !fired) {
+		fprintf(stderr, "rekey reserve fault: the knob never fired\n");
+		ret = -1;
+	}
+	return ret;
+}
+
 /*
  * REKEY-coherence re-descend arm: arm cds_ft_fault_rekey_countdown so the first
  * second-walk reports a coherence MISS, then look up a PRESENT key.  The lookup
@@ -45948,6 +46110,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_graft_glue_dst_branch_child);
 #ifdef FEATURE_FT_FAULT_INJECT
 	RUN_TEST(test_rekey_coherence_fault_redescend);
+	RUN_TEST(test_rekey_reserve_fault_sweep);
 	RUN_TEST(test_rekey_coherence_relational_fault);
 	RUN_TEST(test_recompact_oom_lock_release);
 	RUN_TEST(test_split_oom_backpointer);
