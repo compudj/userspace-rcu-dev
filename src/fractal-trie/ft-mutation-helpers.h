@@ -2911,15 +2911,19 @@ struct ft_flip_txn {
 	 */
 	struct ft_flip_txn_lock locks_floor[FT_FLIP_TXN_FLOOR_LOCKS];
 	/*
-	 * NODES THIS OP HOLDS, WHOSE RELEASE IS OWNED ELSEWHERE.  An entry
-	 * means "held by this op, release owned elsewhere".  A lock-set member
-	 * that dedupes onto a word the op already holds owes no release and no
-	 * terminal, so nothing files it in @locks[].  The registry could not
-	 * answer "excluded by something I hold?" for it.  Two filers:
-	 *   - the acquire (ft_dlm_acquire_set_at) files EVERY member of a set
-	 *     taken for a txn, not only the deduped ones;
+	 * NODES THIS OP HOLDS, WHOSE ENTRY HERE OWNS NO RELEASE.  The release
+	 * belongs to a @locks[] entry, to a sweep of the caller, or to another
+	 * frame.  The registry alone cannot answer "excluded by something I
+	 * hold?" for such a node.  For example, a lock-set member that dedupes
+	 * onto a word the op already holds owes no release and no terminal.
+	 * So nothing files it in @locks[].
+	 *
+	 * Every filer calls ft_flip_txn_cover_member.  Two of them file nodes
+	 * which also matter to a release:
+	 *   - the lock-set acquire (ft_dlm_acquire_set_at) files every member
+	 *     of a set taken for a txn, not only the deduped ones;
 	 *   - a detach's orphan freeze (ft_detach_freeze_one) files the
-	 *     orphans, whose marks stay with the detach.
+	 *     orphans.  Their release stays with the detach's sweep.
 	 *
 	 * ☞ NOT a second registry.  These entries own NO mark and NO release,
 	 * so no release, drop or scrub loop walks them.  They answer holds()
@@ -7823,10 +7827,11 @@ bool ft_flip_txn_registers(const struct ft_flip_txn *t,
 }
 
 /*
- * Is @m held by this op?  It answers yes for a @locks[] entry and for a
- * @covered member, which is "held by this op, release owned elsewhere".
- * So it answers exclusion questions only.  Never decide from it whether to
- * register, release or own a word: ask ft_flip_txn_registers.
+ * Return true if this op holds @m: @m has an entry in @locks[] or in
+ * @covered.  A @covered entry owns no release, and neither does a born
+ * @locks[] entry.  So use the answer for exclusion questions only.  To
+ * decide whether to register, release or own a word, ask
+ * ft_flip_txn_registers.
  */
 static inline
 bool ft_flip_txn_holds(const struct ft_flip_txn *t,

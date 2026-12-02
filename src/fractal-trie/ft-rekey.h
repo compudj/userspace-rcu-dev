@@ -2345,10 +2345,13 @@ void ft_rekey_collapse_free_unpublished(struct cds_ft *ft,
 
 /*
  * Free the copies which a source detach built and left unpublished: the
- * DEL copy of the junction (@rc->new_flag) and the run of its collapse.
- * A bail calls it after ft_glue_abort and ft_flip_txn_destroy: a node with
- * an entry in the txn registry is freed only after the txn is destroyed.
- * The copy's born lock is such an entry (ft_node_recompact).
+ * DEL copy of the junction (@rc->new_flag) and the run of its collapse
+ * (@rc->collapse).  Each bail calls it after ft_glue_abort and after the
+ * txn is gone: destroyed by the bail, or by a failed commit.  The DEL
+ * copy has an entry in the txn registry, its born lock (ft_node_recompact
+ * files it with ft_flip_txn_lock_born).  A node with an entry in the txn
+ * registry is freed only after the txn is destroyed: see the store bail's
+ * notes on S_top'.
  */
 static inline
 void ft_rekey_detach_free_unpublished(struct cds_ft *ft,
@@ -8144,6 +8147,8 @@ detach_bail:
 		 * Pre-commit bail.  Reclaim EVERY unpublished fresh copy built
 		 * so far:
 		 *  - S_top';
+		 *  - the detach's copies: the DEL copy of the junction and its
+		 *    collapse's run (ft_rekey_detach_free_unpublished);
 		 *  - the graft's relocated dst-parent copy, @gst_st.dest.  Its
 		 *    old counterpart is @gst_st.old_recompacted_node.
 		 * The graft always relocates the attach node.  Under
@@ -9064,17 +9069,6 @@ bail_build:
 	 * it.
 	 */
 	pp_meta = NULL;
-	/*
-	 * REACHED AFTER THE DETACH TOO: the mark-release reserve loop bails
-	 * here.  So this label owes the same unpublished copies the
-	 * post-detach @sweep bails free:
-	 *  - the detach's relocated BP copy;
-	 *  - a folded collapse's merged node.
-	 * Both are zeroed on every path that reaches here BEFORE the detach.
-	 * That makes one unconditional unwind correct for both halves.  The
-	 * post-detach paths that free them themselves @goto sweep and skip
-	 * this label, so neither can be freed twice.
-	 */
 	ft_glue_abort(ft, &glue);
 			if (src_glue_live) {	/* merged cluster's src side */
 				ft_glue_abort(ft, &src_glue);
@@ -9084,6 +9078,17 @@ bail_build:
 	/* NULL on the merge path: no COW.  AFTER the txn:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);
+	/*
+	 * REACHED AFTER THE DETACH TOO: the mark-release reserve loop bails
+	 * here.  So this label owes the same unpublished copies as the
+	 * post-detach bails which goto sweep:
+	 *  - the detach's relocated BP copy;
+	 *  - a folded collapse's merged node.
+	 * Both are zeroed on every path that reaches here BEFORE the detach.
+	 * That makes one unconditional unwind correct for both halves.  The
+	 * post-detach paths that free them themselves goto sweep and skip
+	 * this label, so neither can be freed twice.
+	 */
 	ft_rekey_detach_free_unpublished(ft, &detach_rc);
 	/*
 	 * This bail is reachable with a relocated @gst_st.dest already built
