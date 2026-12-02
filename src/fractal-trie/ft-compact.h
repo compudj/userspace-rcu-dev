@@ -995,12 +995,18 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
  * wait yields and is bounded (ft_lane_refused_wait).  No node lock is held
  * here: each relocation releases its own.  ft_op_begin() then takes the
  * lane if the op has earned it.
+ *
+ * The wait runs inside the step's read-side section, which keeps the
+ * refused word's node allocated while it is polled.  So it holds back
+ * grace periods, and in bulk mode it holds the FT-wide writer lock of the
+ * step's scope too: up to FT_COMPACT_DESCEND_RETRIES waits of ~1.3 ms per
+ * key, so ~10 ms for a step that ends BUSY.
  */
 static inline
 void ft_compact_replan_wait(struct ft_op *op)
 {
 	ft_op_end(op);
-	ft_lane_refused_wait();
+	ft_lane_refused_wait(op->flavor);
 	ft_op_begin(op);
 }
 

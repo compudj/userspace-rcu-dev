@@ -3759,29 +3759,67 @@ static inline void ft_dbg_held_at(const struct cds_ft_metadata *meta, int line)
  *
  * So an op that held the lane for the refused attempt waits for the word to
  * clear, then re-attempts at once.  It waits after the bail: the lane is
- * released, the read section is closed, and nothing is held.  The wait:
+ * released, the attempt is closed, and no lock is held.  The caller holds
+ * ONE read-side section across the wait, opened before the attempt's own
+ * section closed (ft_txn_attempt_bail).  The refused word is node metadata.
+ * Without the section, its node could be freed after a grace period and its
+ * slot reused, and the poll would wait on a foreign word.  The wait:
  *  - YIELDS, because spinning here is what starves the holder.  It uses the
  *    ladder's microsecond rungs: 10us doubling to 640us, ~1.3 ms in all.
  *  - stays ONLINE.  A point op may run inside the caller's read section (a
  *    point op is not a quiescent state).
  *  - is bounded.  A word that stays held costs one bounded wait per attempt,
  *    never a hang.  Such a word is a long bulk tail, or a lock this very
- *    thread holds.
- * Arena metadata is never unmapped, so the racy read cannot fault.
+ *    thread holds.  The read section it holds delays grace periods by as
+ *    much, ~1.3 ms at most.
+ * The read section keeps the word's node allocated: the read cannot fault,
+ * and the word is still that node's.
  */
 #ifndef FT_LANE_REFUSED_WAIT_SPIN
 # define FT_LANE_REFUSED_WAIT_SPIN	100	/* cpu_relax before the first sleep */
 #endif
 
+#ifdef FT_DEBUG_REFUSED_WAIT_PROBE
+/*
+ * -DFT_DEBUG_REFUSED_WAIT_PROBE (default OFF): check that the wait below
+ * holds back grace periods.  At its start it starts one (urcu-poll), and at
+ * its end it dwells up to 2 ms for it.  A grace period which completes while
+ * the word is polled means the word's node could have been freed and its
+ * slot reused: [1] counts it, [0] the waits, printed at exit.  Meaningful
+ * only for a flavor
+ * with real read sections (not QSBR, where the online thread holds them
+ * back anyway).
+ */
+static unsigned long ft_refused_wait_probe[2];
+
+static __attribute__((destructor))
+void ft_refused_wait_probe_report(void)
+{
+	fprintf(stderr, "FT REFUSED WAIT PROBE: %lu waits, %lu with a grace "
+		"period completed during the poll\n",
+		uatomic_read(&ft_refused_wait_probe[0]),
+		uatomic_read(&ft_refused_wait_probe[1]));
+}
+#endif
+
 static inline
-void ft_lane_refused_wait(void)
+void ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
 {
 	const struct cds_ft_metadata *w = ft_acq_refused_word;
 	struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
+#ifdef FT_DEBUG_REFUSED_WAIT_PROBE
+	struct urcu_gp_poll_state gp;
+#endif
 
 	ft_acq_refused_word = NULL;
 	if (!w)
 		return;
+#ifdef FT_DEBUG_REFUSED_WAIT_PROBE
+	if (flavor)
+		gp = flavor->update_start_poll_synchronize_rcu();
+#else
+	(void) flavor;
+#endif
 	FT_OP_LANE_STAT(rwait);
 	while (ft_meta_state_load(w) & FT_STATE_LOCK) {
 		if (wl.step >= FT_LANE_REFUSED_WAIT_SPIN +
@@ -3790,6 +3828,25 @@ void ft_lane_refused_wait(void)
 		urcu_wait_ladder_wait(&wl, FT_LANE_REFUSED_WAIT_SPIN);
 	}
 	FT_OP_LANE_STAT(rwait_clear);
+#ifdef FT_DEBUG_REFUSED_WAIT_PROBE
+	if (flavor) {
+		struct urcu_wait_ladder pl = URCU_WAIT_LADDER_INIT;
+		bool done = false;
+		int n;
+
+		/* ~2 ms of 10 us .. 640 us rungs: (void) ft_meta_state_load(w)
+		 * keeps polling the word meanwhile, as the wait does. */
+		for (n = 0; n < 12 && !done; n++) {
+			(void) ft_meta_state_load(w);
+			done = flavor->update_poll_state_synchronize_rcu(gp);
+			if (!done)
+				urcu_wait_ladder_wait(&pl, 0);
+		}
+		uatomic_inc(&ft_refused_wait_probe[0]);
+		if (done)
+			uatomic_inc(&ft_refused_wait_probe[1]);
+	}
+#endif
 }
 
 static inline
@@ -3809,11 +3866,22 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 			ft_op_conflict(op);
 			ft_acq_contended--;
 		}
-		ft_op_end(op);
 #ifndef FT_DEBUG_LANE_REFUSED_SPIN
-		if (laned)
-			ft_lane_refused_wait();
+		/*
+		 * Bridge the attempt's read section into the wait: open one
+		 * before ft_op_end() closes it, so the refused word's node
+		 * stays allocated while it is polled.
+		 */
+		if (laned && op->flavor)
+			op->flavor->read_lock();
+		ft_op_end(op);
+		if (laned) {
+			ft_lane_refused_wait(op->flavor);
+			if (op->flavor)
+				op->flavor->read_unlock();
+		}
 #else
+		ft_op_end(op);
 		(void) laned;
 #endif
 	}
@@ -3831,8 +3899,9 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
  * last attempt.
  * The spin is capped.  The op re-attempts the instant the word frees.  This
  * is not the refuted blind backoff: the wait is event-bounded on the word
- * itself, so the victim's attempt rate at the release goes UP.  Arena
- * metadata is never unmapped, so the racy read cannot fault.
+ * itself, so the victim's attempt rate at the release goes UP.  The caller
+ * holds a read-side section across the bail and the linger (see the remove
+ * retry loop), so the word's node stays allocated while it is polled.
  */
 #ifdef FT_DLM_LINGER
 # include <time.h>

@@ -10321,8 +10321,10 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 			/*
 			 * Sample the refused word for 200us: is this ONE hold
 			 * spanning the victim's episode, or a churn of takes?
-			 * The registry names the taker; arena-backed metadata
-			 * stays mapped, so a racy read cannot fault.
+			 * The registry names the taker.  This runs before the
+			 * bail, inside the attempt's read section, so the
+			 * word's node stays allocated while it is sampled.
+			 * The word must be one this attempt refused on.
 			 */
 			if (ft_dbg_last_refused) {
 				const struct cds_ft_metadata *m =
@@ -10384,10 +10386,20 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 			abort();
 		}
 #endif
+#ifdef FT_DLM_LINGER
+		/*
+		 * Hold a read section from inside the attempt across the
+		 * linger: the polled word's node must stay allocated.
+		 */
+		if (optxn.flavor)
+			optxn.flavor->read_lock();
+#endif
 		/* Age the conflict, forfeit the turn, close the attempt. */
 		ft_txn_attempt_bail(&optxn, true);
 #ifdef FT_DLM_LINGER
-		ft_dlm_linger(&optxn);	/* nothing held here; see the helper */
+		ft_dlm_linger(&optxn);	/* no lock held; see the helper */
+		if (optxn.flavor)
+			optxn.flavor->read_unlock();
 #endif
 #ifdef FT_DEBUG_REMOVE_RETRY_CAP
 		ft_acc_bail += ft_dbg_now_ns() - ft_tC;
