@@ -2931,8 +2931,15 @@ struct ft_flip_txn {
 	 * whether to register, release or own a word from holds(): ask the
 	 * registry (ft_flip_txn_registers).
 	 */
-	struct cds_ft_metadata *covered[FT_FLIP_TXN_FLOOR_LOCKS];
+	struct cds_ft_metadata **covered;
 	unsigned int nr_covered;
+	/*
+	 * @covered grows like @locks: an inline floor, then the heap.  A
+	 * lock set as wide as a node's fan-out plus its node (a rekey's COW
+	 * of a junction with 256 children) fills the floor by itself.
+	 */
+	unsigned int cap_covered;
+	struct cds_ft_metadata *covered_floor[FT_FLIP_TXN_FLOOR_LOCKS];
 	/*
 	 * ☞ THE LOCKS RELEASED AFTER THE TXN (Mathieu 09-26: "split out the lock
 	 * release after the TXN").  The release of such a lock used to ride
@@ -4255,6 +4262,8 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->locks = t->locks_floor;
 	t->cap_locks = FT_FLIP_TXN_FLOOR_LOCKS;
 	t->nr_covered = 0;
+	t->covered = t->covered_floor;
+	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
@@ -4562,6 +4571,8 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->locks = t->locks_floor;
 	t->cap_locks = FT_FLIP_TXN_FLOOR_LOCKS;
 	t->nr_covered = 0;
+	t->covered = t->covered_floor;
+	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
@@ -4692,6 +4703,8 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	t->locks = t->locks_floor;
 	t->cap_locks = FT_FLIP_TXN_FLOOR_LOCKS;
 	t->nr_covered = 0;
+	t->covered = t->covered_floor;
+	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
@@ -7285,6 +7298,28 @@ bool ft_flip_txn_locks_grow(struct ft_flip_txn *t, unsigned int want)
 	return true;
 }
 
+/* Grow @covered to hold @want members, as ft_flip_txn_locks_grow does. */
+static inline
+bool ft_flip_txn_covered_grow(struct ft_flip_txn *t, unsigned int want)
+{
+	struct cds_ft_metadata **p;
+	unsigned int cap = t->cap_covered;
+
+	if (caa_likely(want <= cap))
+		return true;
+	while (cap < want)
+		cap *= 2;
+	p = (struct cds_ft_metadata **) malloc((size_t) cap * sizeof(*p));
+	if (!p)
+		return false;
+	memcpy(p, t->covered, (size_t) t->nr_covered * sizeof(*p));
+	if (t->covered != t->covered_floor)
+		free(t->covered);
+	t->covered = p;
+	t->cap_covered = cap;
+	return true;
+}
+
 /*
  * Size the registry from a PLAN-TIME count, at a choke point where -ENOMEM
  * still propagates.  The merge/fold pre-pass already counts the fenced retires
@@ -7308,6 +7343,8 @@ void ft_flip_txn_free(struct ft_flip_txn *t)
 		ft_list_locked_txns--;
 	if (t->locks != t->locks_floor)
 		free(t->locks);
+	if (t->covered != t->covered_floor)
+		free(t->covered);
 	if (t->rel_after != t->rel_after_floor)
 		free(t->rel_after);
 	free(t);
@@ -7387,9 +7424,11 @@ void ft_flip_txn_lock_register(struct ft_flip_txn *t,
  * - the holder's own txn records no write to a word this txn parks.
  * The ops that reach this order that today.  Nothing here checks it.
  *
- * Idempotent.  A full @covered calls abort(): an unfiled member would make
- * its next record stop far from the cause.  (Under the MCAS engine a miss
- * cost an MW record, so a full array was silently tolerated.)
+ * Idempotent.  A full @covered grows.  A growth which cannot allocate calls
+ * abort(): an unfiled member would make its next record stop far from the
+ * cause.  (Under the MCAS engine a miss cost an MW record, so a full array
+ * was silently tolerated.)  Callers which can unwind reserve up front
+ * (ft_flip_txn_reserve_locks).
  */
 static inline
 void ft_flip_txn_cover_member(struct ft_flip_txn *t,
@@ -7402,13 +7441,14 @@ void ft_flip_txn_cover_member(struct ft_flip_txn *t,
 	for (i = 0; i < t->nr_covered; i++)
 		if (t->covered[i] == member)
 			return;
-	if (caa_unlikely(t->nr_covered >= CAA_ARRAY_SIZE(t->covered))) {
+	if (caa_unlikely(!ft_flip_txn_covered_grow(t, t->nr_covered + 1))) {
 		/*
 		 * A member left unfiled would make its next record call
 		 * abort() far from here, with no trace of the cause.  Stop
-		 * where the bound is crossed.
+		 * where the growth failed.
 		 */
-		fprintf(stderr, "FT COVERED FULL: %u members, member %p\n",
+		fprintf(stderr, "FT COVERED FULL: out of memory growing past "
+			"%u members, member %p\n",
 			t->nr_covered, (void *) member);
 		fflush(stderr);
 		abort();
