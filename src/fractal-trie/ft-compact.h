@@ -1389,8 +1389,30 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
 	return CDS_FT_STATUS_OK;
 }
 
-enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
-		size_t batch)
+/* End the lane episode the pass's current key holds, if any. */
+static
+void ft_compact_episode_end(struct cds_ft_compact_state *st)
+{
+	if (st->op_published) {
+		struct ft_op op = { .lane = &st->ft->lane,
+			.lane_published = 1 };
+
+		ft_op_episode_end(&op);
+		st->op_published = 0;
+	}
+}
+
+/*
+ * One step.  @keep: keep the current key's lane episode open across the
+ * return, for a caller which steps again at once (cds_ft_compact).
+ * Otherwise end it: the public step returns to a caller which may pause,
+ * and the writers of the trie must not stay queued meanwhile.  The key's
+ * lost attempts are carried either way, so the next step publishes again
+ * at its first attempt.
+ */
+static
+enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
+		size_t batch, bool keep)
 {
 	struct cds_ft *ft = st->ft;
 	const struct rcu_flavor_struct *flavor = ft->group->flavor;
@@ -1565,6 +1587,8 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 	st->op_retry = optxn.retry;
 	st->op_cost = optxn.txn.cost;
 	st->op_published = optxn.lane_published;
+	if (!keep)
+		ft_compact_episode_end(st);
 	if (st->bail == -EAGAIN) {
 		unsigned long run = ++st->busy_run;
 
@@ -1577,20 +1601,20 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 	return st->done ? CDS_FT_COMPACT_DONE : CDS_FT_COMPACT_MORE;
 }
 
+enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
+		size_t batch)
+{
+	return ft_compact_step(st, batch, false);
+}
+
 void cds_ft_compact_end(struct cds_ft_compact_state *st)
 {
-	if (st->op_published) {
-		/*
-		 * The pass stops with a key's lane episode open (a BUSY or
-		 * OOM return the caller does not resume): end it, or every
-		 * writer of the trie would queue on the lane for good.
-		 */
-		struct ft_op op = { .lane = &st->ft->lane,
-			.lane_published = 1 };
-
-		ft_op_episode_end(&op);
-		st->op_published = 0;
-	}
+	/*
+	 * A pass of cds_ft_compact can stop with a key's lane episode open
+	 * (OOM): end it, or every writer of the trie would queue on the lane
+	 * for good.
+	 */
+	ft_compact_episode_end(st);
 	ft_recompact_alloc_merge(&st->ctx);
 	cds_ft_iter_destroy(st->iter);
 	/* No other pass began during the merge. */
@@ -1646,7 +1670,7 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft)
 	 * strand by not calling again.
 	 */
 	do {
-		s = cds_ft_compact_step(st, 0);
+		s = ft_compact_step(st, 0, true);
 		/*
 		 * Let grace periods complete between two steps under EVERY
 		 * flavor.  A step ends its own read-side section, but under a

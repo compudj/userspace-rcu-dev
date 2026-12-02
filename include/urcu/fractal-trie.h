@@ -4865,6 +4865,10 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  * whole old arena range against reclaim.)  @st carries the attempts the key
  * lost from step to step: after a few BUSY steps on one key, the step takes
  * the trie's escalation lane, as a point operation does after its retries.
+ * The step returns with no lane episode open, so a caller which pauses
+ * between steps leaves no writer queued behind it.  The next step takes the
+ * lane again at its first attempt.  (cds_ft_compact keeps the episode
+ * across its own BUSY steps, since it steps again at once.)
  * Between two walks of a key, a step waits up to ~1.3 ms for the lock word
  * which refused it, inside its read-side section (in bulk mode also under
  * the FT-wide writer lock).  That holds back grace periods, and in bulk
