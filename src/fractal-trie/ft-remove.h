@@ -9935,8 +9935,15 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 * its own commit.  If the prune cannot merge,
 				 * the 1-child internal stays.
 				 */
+				/*
+				 * The head is read atomically and resolved: a
+				 * peer's commit may store this word beside the
+				 * read (ThreadSanitizer reported it).  It is a
+				 * hint: the collapse re-checks under its lock.
+				 */
 				if (ret == 0 && ft_group_skip_compressed(ft->group) &&
-				    !holder_meta->external_nodes &&
+				    !ft_dereference_external(
+					holder_meta->external_nodes) &&
 				    ft_meta_nr_child_load(holder_meta) == 1 &&
 				    ft_meta_has_parent_node(holder_meta)) {
 					ft_canonicalize_chain_compress(

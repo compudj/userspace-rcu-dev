@@ -76,7 +76,13 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 	unsigned int type_index = ft_node_type(nf);
 	struct cds_ft_inode *node = ft_node_ptr(nf), *old_ret = NULL;
 	struct cds_ft_metadata *meta = cds_ft_item_to_metadata(node);
-	struct cds_ft_inode_flag *parent = ft_parent_node(meta->parent_word);
+	/*
+	 * Before any lock: a point writer may be committing this word.  So
+	 * load it atomically, and resolve a parked proxy through the word.
+	 * The value only sizes the reservation below.
+	 */
+	struct cds_ft_inode_flag *parent =
+		ft_parent_node(ft_load_resolved(meta->parent_word));
 	struct ft_pub_rec rec = { .ctx = ctx, .n = 0 };
 	struct ft_flip_txn *txn = NULL;
 	int ret;
@@ -1065,9 +1071,15 @@ restart:
 		 * same one byte that the depth++ below consumes.
 		 */
 		if (depth >= key_len) {
-			/* consumed the whole key: a PREFIX head, held by @nf */
-			if (cell_head && cds_ft_item_to_metadata(
-					ft_node_ptr(nf))->external_nodes ==
+			/*
+			 * Consumed the whole key: a PREFIX head, held by @nf.
+			 * No lock is held yet, and a point writer may commit
+			 * this word: load it atomically and resolved.  A stale
+			 * value skips the cell for this pass.
+			 */
+			if (cell_head && ft_dereference_external(
+					cds_ft_item_to_metadata(
+					ft_node_ptr(nf))->external_nodes) ==
 						cell_head)
 				ft_compact_cell_at(ft, cell_head, nf, &ctx,
 					relocated,
