@@ -34808,6 +34808,8 @@ struct rbv_ctx {
 	unsigned long det_walks, det_nodes, det_records;
 	/* The merges, and their re-state work alone. */
 	unsigned long merges, mrg_walks, mrg_nodes, mrg_records;
+	/* The rekeys, and their re-state work alone. */
+	unsigned long rekeys, rk_walks, rk_nodes, rk_records;
 	unsigned long carried;	/* writer keys the swaps carried out */
 	unsigned long src_uncounted;	/* uncounted nodes of the sources */
 	unsigned long ins[RBV_WRITERS], rem[RBV_WRITERS];
@@ -35248,6 +35250,87 @@ static void rbv_merge(struct rbv_ctx *c, unsigned int s, unsigned int *seed)
 	drain_trie_keep_group(src);
 }
 
+/*
+ * Return the number of bulk keys of slot @s which slot @t does not hold
+ * under the same suffix.  Both are 2-byte slots.
+ */
+static unsigned long rbv_rekey_new(struct rbv_ctx *c, unsigned int s,
+		unsigned int t)
+{
+	struct cds_ft_iter *it, *q;
+	unsigned long n = 0;
+
+	if (cds_ft_iter_create(c->ft, &it) < 0 ||
+			cds_ft_iter_create(c->ft, &q) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(c->ft, it) {
+		uint8_t k[8];
+		size_t kl;
+
+		cds_ft_iter_get_key(it, k, sizeof(k), &kl);
+		if (kl != 4 || k[0] != 0x20 || k[1] != s || k[2] < 'a')
+			continue;
+		k[1] = (uint8_t) t;
+		cds_ft_iter_set_key(q, k, 4);
+		if (cds_ft_lookup(c->ft, q) != CDS_FT_STATUS_OK)
+			n++;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	cds_ft_iter_destroy(q);
+	return n;
+}
+
+/*
+ * Move the content of the 2-byte slot @s to the 2-byte slot @t, in the
+ * same trie: cds_ft_rekey_graft when @t is empty, else
+ * cds_ft_rekey_merge.  These slots hold no writer key.  The keys of @t
+ * must then be its own plus those of @s it did not hold.  Count the
+ * re-state work of the rekey alone.
+ */
+static void rbv_rekey(struct rbv_ctx *c, unsigned int s, unsigned int t)
+{
+	unsigned long w0[3], w1[3], want, got;
+	uint8_t ps[2] = { 0x20, (uint8_t) s }, pt[2] = { 0x20, (uint8_t) t };
+	bool merge = c->slot_keys[t] != 0;
+	enum cds_ft_status st;
+
+	want = c->slot_keys[t] + rbv_rekey_new(c, s, t);
+	_cds_ft_debug_rank_restate(&w0[0], &w0[1], &w0[2]);
+	/* No read section: the op waits for a grace period. */
+	do {
+		st = merge ? cds_ft_rekey_merge(c->ft, pt, 2, ps, 2) :
+			cds_ft_rekey_graft(c->ft, pt, 2, ps, 2);
+		if (st == CDS_FT_STATUS_BUSY_ERROR ||
+				st == CDS_FT_STATUS_MEMORY_ERROR) {
+			c->busy++;
+			rcu_quiescent_state();
+		}
+	} while (st == CDS_FT_STATUS_BUSY_ERROR ||
+		st == CDS_FT_STATUS_MEMORY_ERROR);
+	_cds_ft_debug_rank_restate(&w1[0], &w1[1], &w1[2]);
+	c->rk_walks += w1[0] - w0[0];
+	c->rk_nodes += w1[1] - w0[1];
+	c->rk_records += w1[2] - w0[2];
+	if (st != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s %s: rekey_%s %u to %u: %s\n", c->name,
+			c->leg, merge ? "merge" : "graft", s, t,
+			cds_ft_status_to_string(st));
+		uatomic_store(&c->failed, 1);
+		return;
+	}
+	got = rbv_slot_bulk(c, t);
+	if (got != want || rbv_slot_bulk(c, s) != 0) {
+		fprintf(stderr, "%s %s: rekey %u to %u: %lu bulk keys, want "
+			"%lu\n", c->name, c->leg, s, t, got, want);
+		uatomic_store(&c->failed, 1);
+	}
+	c->slot_keys[t] = want;
+	c->slot_keys[s] = 0;
+	c->rekeys++;
+}
+
 static void *rbv_bulk(void *arg)
 {
 	struct rbv_ctx *c = (struct rbv_ctx *) arg;
@@ -35280,6 +35363,12 @@ static void *rbv_bulk(void *arg)
 		}
 		if (swap && rand_r(&seed) % 3 == 0) {
 			rbv_merge(c, s, &seed);
+			rcu_quiescent_state();
+			continue;
+		}
+		if (swap && s < RBV_SLOTS2 && rand_r(&seed) % 3 == 0) {
+			rbv_rekey(c, s, (s + 1 + (unsigned int) rand_r(&seed) %
+				(RBV_SLOTS2 - 1)) % RBV_SLOTS2);
 			rcu_quiescent_state();
 			continue;
 		}
@@ -35440,6 +35529,7 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
 	    cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
 	    cds_ft_group_attr_set_rank_dynamic(attr, dynamic) < 0 ||
+	    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
 	    cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
@@ -35547,7 +35637,8 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 			(dynamic && !depth && cp1 == cp0) || !c.detaches ||
 			!c.det_walks || !c.det_nodes ||
 			(depth && !c.det_records) || !c.merges ||
-			!c.mrg_walks || !c.mrg_nodes || !c.mrg_records) {
+			!c.mrg_walks || !c.mrg_nodes || !c.mrg_records ||
+			!c.rekeys || !c.rk_walks || !c.rk_nodes) {
 		fprintf(stderr, "%s %s: grafts=%lu swaps=%lu "
 			"src_uncounted=%lu slot_inserts=%lu walks=%lu "
 			"nodes=%lu records=%lu counted_parent=%lu\n", name,
@@ -35562,6 +35653,7 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		"detaches=%lu re-state: walks=%lu nodes=%lu records=%lu "
 		"counted_parent=%lu detach re-state: walks=%lu nodes=%lu "
 		"records=%lu merges=%lu merge re-state: walks=%lu nodes=%lu "
+		"records=%lu rekeys=%lu rekey re-state: walks=%lu nodes=%lu "
 		"records=%lu demotions=%lu promotions=%lu "
 		"max_uncounted=%lu src_uncounted=%lu violations=%lu -> %s\n",
 		name, leg, round, tins, trem, tsi, tsr, c.carried, treads,
@@ -35569,6 +35661,7 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		c.detaches, w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2],
 		cp1 - cp0, c.det_walks, c.det_nodes, c.det_records,
 		c.merges, c.mrg_walks, c.mrg_nodes, c.mrg_records,
+		c.rekeys, c.rk_walks, c.rk_nodes, c.rk_records,
 		_cds_ft_debug_rank_demotions(c.ft),
 		_cds_ft_debug_rank_promotions(c.ft), max_unc, c.src_uncounted,
 		(unsigned long) atomic_load(&violation_count),

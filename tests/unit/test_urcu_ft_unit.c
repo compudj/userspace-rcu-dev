@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (454 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1} */
+#define NR_TESTS (455 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1}; +8: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey} */
 #else
-#define NR_TESTS (399 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1} */
+#define NR_TESTS (400 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +8: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -45021,7 +45021,7 @@ static unsigned long rb_merge_new(struct cds_ft *dst, const char *dkey,
 		abort();
 	rcu_read_lock();
 	cds_ft_for_each_rcu(src, it) {
-		uint8_t k[RUNC_KLEN], dk[2 * RUNC_KLEN];
+		uint8_t k[32], dk[64];
 		size_t kl;
 
 		cds_ft_iter_get_key(it, k, sizeof(k), &kl);
@@ -45334,6 +45334,226 @@ static int test_rank_bulk_merge_rule1(void)
 	if (drain_and_destroy(dst, group))
 		ret = -1;
 	_cds_ft_debug_rank_promote_off(0);
+	return ret;
+}
+
+/*
+ * Check a trie whose keys may be longer than RUNC_KLEN: cds_ft_verify,
+ * cds_ft_count_keys against an iteration, and cds_ft_lookup_nth against
+ * that iteration.  Return 0, or -1 on a failure.
+ */
+static int rb_check_long(struct cds_ft *ft, const char *what)
+{
+	static uint8_t keys[512][32];
+	static size_t lens[512];
+	struct cds_ft_iter *it, *q;
+	unsigned long n = 0, i;
+	int ret = 0;
+
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: verify failed\n", what);
+		return -1;
+	}
+	if (cds_ft_iter_create(ft, &it) < 0 || cds_ft_iter_create(ft, &q) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(ft, it) {
+		if (n < 512)
+			cds_ft_iter_get_key(it, keys[n], 32, &lens[n]);
+		n++;
+	}
+	if (n > 512 || cds_ft_count_keys(ft) != n) {
+		fprintf(stderr, "%s: count_keys %lu, walk %lu\n", what,
+			cds_ft_count_keys(ft), n);
+		ret = -1;
+	}
+	for (i = 0; i < n && !ret; i++) {
+		uint8_t k[32];
+		size_t kl;
+
+		if (cds_ft_lookup_nth(ft, q, i) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: lookup_nth(%lu) failed\n", what, i);
+			ret = -1;
+			break;
+		}
+		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
+		if (kl != lens[i] || memcmp(k, keys[i], kl)) {
+			fprintf(stderr, "%s: lookup_nth(%lu) wrong key\n", what,
+				i);
+			ret = -1;
+		}
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	cds_ft_iter_destroy(q);
+	return ret;
+}
+
+/*
+ * Rekey the keys of @ft under @skey to @dkey: cds_ft_rekey_merge when
+ * @merge, else cds_ft_rekey_graft.  Then check the trie and its key
+ * count.  Return 0, or -1 on a failure.
+ */
+static int rb_rekey(struct cds_ft *ft, const char *dkey, const char *skey,
+		bool merge, const char *what)
+{
+	unsigned long before = rb_count(ft), add, moved, w[3];
+	enum cds_ft_status st;
+	char buf[96];
+
+	snprintf(buf, sizeof(buf), "%s: rekey_%s \"%s\" to \"%s\"", what,
+		merge ? "merge" : "graft", skey, dkey);
+	add = rb_merge_new(ft, dkey, ft, skey, &moved);
+	rb_witness_begin(w);
+	st = merge ? cds_ft_rekey_merge(ft, (const uint8_t *) dkey,
+			strlen(dkey), (const uint8_t *) skey, strlen(skey)) :
+		cds_ft_rekey_graft(ft, (const uint8_t *) dkey, strlen(dkey),
+			(const uint8_t *) skey, strlen(skey));
+	rb_witness_end(w, buf);
+	if (st != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: %s\n", buf, cds_ft_status_to_string(st));
+		return -1;
+	}
+	diag("%s: %lu keys moved, %lu new, uncounted %lu", buf, moved, add,
+		rdyn_uncounted(ft));
+	if (rb_count(ft) != before - moved + add) {
+		fprintf(stderr, "%s: %lu - %lu + %lu -> %lu\n", buf, before,
+			moved, add, rb_count(ft));
+		return -1;
+	}
+	return rb_check_long(ft, buf);
+}
+
+/* Return a trie of @group with the keys of @keys, and @nr forced demotions. */
+static struct cds_ft *rb_keys(struct cds_ft_group *group,
+		const char *const *keys, unsigned int n, const char *demote_key,
+		unsigned int nr)
+{
+	struct cds_ft *ft;
+	unsigned int i;
+
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	for (i = 0; i < n; i++)
+		rb_ins(ft, keys[i]);
+	for (i = 0; demote_key && cds_ft_group_rank_dynamic(group) && i < nr;
+			i++) {
+		char k[32];
+
+		snprintf(k, sizeof(k), "%s%c", demote_key, 'A' + i);
+		_cds_ft_debug_rank_force_demote(1);
+		rb_ins(ft, k);
+		_cds_ft_debug_rank_force_demote(0);
+	}
+	return ft;
+}
+
+/*
+ * cds_ft_rekey_graft and cds_ft_rekey_merge on groups with uncounted
+ * nodes, in the three forms of rb_forms (design section 7.4, item 4: the
+ * walk runs after the source removal's fold, before the publish's).
+ *   - On the destination of the other bulk tests: moves to a shorter key
+ *     ("abc" to "x") and to a longer one ("x" to "pqz", a split of the
+ *     run "qrs"), across L = 2, and a merge into an occupied key ("ab"
+ *     into "b").
+ *   - The two shapes where the source lies below the destination's
+ *     split (ft-graft.h, "THE FRESH NODES BELOW THE TOP"): the source
+ *     removal's fold bakes into the published top.
+ *   - A folded move at one junction ("q" onto "az").
+ *   - A move which leaves the resting node with one child: the
+ *     survivor collapse ("pb" out of "p").
+ *   - A subtree demoted below its top ("abc"), moved below the counted
+ *     node "k": in the dynamic form at L = 0, its uncounted nodes become
+ *     counted.
+ * In the dynamic forms, forced inserts demote the nodes on the moved
+ * paths first.  After each op, cds_ft_verify runs, and the rank queries
+ * are checked against a walk.
+ */
+static int test_rank_bulk_rekey(void)
+{
+	static const char *const under1[] = {
+		"aaaaa", "baababbbabba", "a", "baabbbbbaaab", "aaba",
+		"abbbbaaaaba", "abbaabab", "baaaaabbbbb", "aaabbbba",
+	};
+	static const char *const under2[] = {
+		"aabbbbbbb", "a", "bbabbaaab", "bbaaabbaba", "abba", "bbabab",
+		"aabbb",
+	};
+	static const char *const folded[] = { "azm", "azn", "azx", "qp", "qw" };
+	static const char *const surv[] = { "pa1", "pb1", "pb2", "y1" };
+	static const char *const deep[] = {
+		"abcaa", "abcab", "abcba", "abcbb", "k1a", "k1b", "k2a",
+	};
+	unsigned int f;
+	int ret = 0;
+
+	rb_walks = rb_nodes = rb_records = 0;
+	_cds_ft_debug_rank_promote_off(1);
+	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct cds_ft *ft;
+		const char *fn = rb_forms[f].name;
+
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		if (cds_ft_group_attr_set_key_len(attr,
+				CDS_FT_LEN_VARIABLE) < 0 ||
+		    cds_ft_group_attr_set_max_key_len(attr, 16) < 0 ||
+		    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+		    cds_ft_group_attr_set_rank_uncounted_depth(attr,
+				rb_forms[f].depth) < 0 ||
+		    cds_ft_group_attr_set_rank_dynamic(attr,
+				rb_forms[f].dynamic) < 0 ||
+		    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+		    cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+
+		ft = rb_dest(group, 91 + f, 8);
+		if (rb_check_long(ft, "rekey dst before"))
+			ret = -1;
+		if (!ret)
+			ret = rb_rekey(ft, "x", "abc", false, fn);
+		if (!ret)
+			ret = rb_rekey(ft, "pqz", "x", false, fn);
+		if (!ret)
+			ret = rb_rekey(ft, "b", "ab", true, fn);
+		runc_drain_trie(ft);
+
+		ft = rb_keys(group, under1, CAA_ARRAY_SIZE(under1), "baab", 3);
+		if (!ret)
+			ret = rb_rekey(ft, "bbaaa", "baabb", true, fn);
+		runc_drain_trie(ft);
+		ft = rb_keys(group, under2, CAA_ARRAY_SIZE(under2), "bbab", 3);
+		if (!ret)
+			ret = rb_rekey(ft, "bbb", "bbabb", true, fn);
+		runc_drain_trie(ft);
+		ft = rb_keys(group, folded, CAA_ARRAY_SIZE(folded), "q", 3);
+		if (!ret)
+			ret = rb_rekey(ft, "az", "q", true, fn);
+		runc_drain_trie(ft);
+		/*
+		 * Demote the moved subtree below its top, then move it below
+		 * the counted node "k": its uncounted nodes become counted.
+		 */
+		ft = rb_keys(group, deep, CAA_ARRAY_SIZE(deep), "abca", 6);
+		if (!ret)
+			ret = rb_rekey(ft, "k3", "abc", false, fn);
+		runc_drain_trie(ft);
+		ft = rb_keys(group, surv, CAA_ARRAY_SIZE(surv), "pb", 3);
+		if (!ret)
+			ret = rb_rekey(ft, "z", "pb", false, fn);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	_cds_ft_debug_rank_promote_off(0);
+	diag("rekey: re-state %lu walks, %lu nodes, %lu records", rb_walks,
+		rb_nodes, rb_records);
+	if (!ret && (!rb_walks || !rb_nodes || !rb_records)) {
+		fprintf(stderr, "rekey: the re-state walk did not run\n");
+		ret = -1;
+	}
 	return ret;
 }
 
@@ -46643,6 +46863,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_bulk_merge);
 	RUN_TEST(test_rank_bulk_merge_cut_source);
 	RUN_TEST(test_rank_bulk_merge_rule1);
+	RUN_TEST(test_rank_bulk_rekey);
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);
