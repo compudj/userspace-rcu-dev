@@ -348,7 +348,18 @@ int __cds_fair_mutex_park(struct cds_fair_mutex *t,
 	unsigned long seq;
 
 	for (;;) {
-		st = uatomic_load(&w->state);
+		/*
+		 * Acquire: this load can see our grant, and then our caller
+		 * holds the lock.  The barrier after the wait in
+		 * cds_fair_mutex_lock() already orders the critical section
+		 * after the grant.  But ThreadSanitizer does not model
+		 * fences.  Without the acquire it reports every access to
+		 * the protected data, and to the holder-only fields, as a
+		 * race with the previous holder.  The same holds for the
+		 * load at the end of this function.  On x86 an acquire load
+		 * is a plain load.
+		 */
+		st = uatomic_load(&w->state, CMM_ACQUIRE);
 		if (st & CDS_FAIR_MUTEX_GRANTED)
 			return 1;
 		/*
@@ -428,7 +439,8 @@ int __cds_fair_mutex_park(struct cds_fair_mutex *t,
 		}
 	}
 	for (;;) {
-		st = uatomic_load(&w->state);
+		/* Acquire: see the first load of this function. */
+		st = uatomic_load(&w->state, CMM_ACQUIRE);
 		if (st & CDS_FAIR_MUTEX_GRANTED) {
 			if (slept)
 				w->late = 1;
@@ -554,9 +566,11 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 		__cds_fair_mutex_wait(t, w);
 	}
 	/*
-	 * Order the critical section after the grant: park() may have seen
-	 * GRANTED with a relaxed load.  Pairs with the grant's cmpxchg.  See
-	 * doc/litmus/FM-grant+mb.litmus.
+	 * Order the critical section after the grant.  Pairs with the
+	 * grant's cmpxchg.  See doc/litmus/FM-grant+mb.litmus.  The loads
+	 * which see the grant are acquire loads now, for ThreadSanitizer
+	 * (see __cds_fair_mutex_park()).  This barrier stays: the litmus
+	 * test models it, not the acquire loads.
 	 */
 	cmm_smp_mb();
 	/* Holder only: adapt the window. */
