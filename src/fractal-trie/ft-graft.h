@@ -2803,11 +2803,15 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		/*
 		 * The records the re-state walk can take on the moved nodes
 		 * (ft_rank_restate_bound).  The source is exclusive, so the
-		 * bound holds for every attempt.  Add one for the stay node of a
-		 * GLUE split (rs.stay below).  ft_rs_node asserts that the walk
-		 * never records that node, so this one is only a margin.  A
-		 * future caller whose fresh nodes take other existing children
-		 * of the destination must count them too.
+		 * bound holds for every attempt.
+		 *
+		 * Add one as a spare.  No record needs it.  The stay node of a
+		 * GLUE split (rs.stay below) keeps its depth and its state, and
+		 * ft_rs_node asserts that the walk never records it.  The debug
+		 * assertion nr_records <= rs_bound after the walk is the check.
+		 * A future caller whose fresh nodes take other existing
+		 * children of the destination at another depth must count
+		 * them too.
 		 */
 		unsigned int rs_bound = ft_rank_restate_bound(dst_ft,
 			graft_payload, (unsigned int) key_len) + 1;

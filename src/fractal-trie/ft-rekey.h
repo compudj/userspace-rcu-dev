@@ -8382,6 +8382,21 @@ detach_bail:
 		};
 		struct cds_ft_inode_flag *mt = ft_resolve_skip_compressed(ft,
 			s_top);
+		/*
+		 * Bound the records on the moved nodes from depth 0, as
+		 * ft_merge_spine_copy does, and the child of a source run from
+		 * depth 0 too: a cut can move it up.
+		 *
+		 * Add two as a spare.  No record needs them: the walk records
+		 * only the existing nodes which move, and those are @s_top and
+		 * the nodes below it.  The copies (@rs.extra), the collapse
+		 * run and the glue nodes are fresh, and take plain stores.
+		 * The collapse run's child keeps its depth, and so its state.
+		 * The stay node and the nodes a merge adopts keep their depth
+		 * and their state, so the walk does not record them.  The
+		 * debug assertion nr_records <= rs_bound after the walk is the
+		 * check.
+		 */
 		unsigned int rs_bound = 2 + ft_rank_restate_bound(ft, s_top, 0) +
 			(ft_node_compressed(mt) ? ft_rank_restate_bound(ft,
 				ft_compressed_node_ptr(mt)->child, 0) : 0);

@@ -1731,12 +1731,20 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	struct cds_ft_compressed_node *rs_wrap = NULL;
 	unsigned int rs_n = (unsigned int) d_dst->depth;
 	/*
-	 * The records the walk can take on the moved source nodes
-	 * (ft_rank_restate_bound), from depth 0, which is never above a
-	 * node's real landing depth.  A source run cut inside (off_src > 0)
-	 * moves its child up by off_src.  So bound the child too, from depth
-	 * 0: the bound of @S alone would put it at cn_s->len, maybe below its
-	 * landing depth.  Add one as a margin.
+	 * Reserve the records which the walk can take on the moved source
+	 * nodes (ft_rank_restate_bound).  Bound them from depth 0: a node
+	 * never lands at a smaller depth than 0, and a smaller depth only
+	 * raises the bound.  A source run cut inside (off_src > 0) moves its
+	 * child up by off_src bytes.  The bound of @S alone would place that
+	 * child at depth cn_s->len, which can be greater than its landing
+	 * depth.  So bound the child from depth 0 too.
+	 *
+	 * Add one as a spare.  No record needs it: the walk records only
+	 * the existing nodes which move, and those are source nodes.  The
+	 * fresh nodes take plain stores.  An adopted destination node keeps
+	 * its depth and its state, so the walk does not record it.  The
+	 * debug assertion nr_records <= rs_bound after the walk is the
+	 * check.
 	 */
 	unsigned int rs_bound = ft_rank_restate_bound(dst_ft, S, 0) + 1 +
 		(S && ft_node_compressed(ft_resolve_skip_compressed(dst_ft, S)) ?
@@ -2956,7 +2964,11 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * (ft_rank_restate_bound), as in ft_graft_keylen.  The source is
 	 * exclusive.  @payload lands at @dst_key_len, or deeper when the
 	 * source is cut inside a run: a smaller depth only raises the bound.
-	 * Add one as a margin for the stay node of a GLUE split.
+	 *
+	 * Add one as a spare.  No record needs it.  The stay node of a GLUE
+	 * split keeps its depth and its state, and ft_rs_node asserts that
+	 * the walk never records it.  The debug assertion nr_records <=
+	 * rs_bound after the walk is the check.
 	 */
 	unsigned int rs_bound = ft_rank_restate_bound(dst_ft, payload,
 		(unsigned int) dst_key_len) + 1;
