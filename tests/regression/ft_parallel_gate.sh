@@ -112,6 +112,7 @@ fi
 #   u=ft_unit  ion=ft_inv-on  ioff=ft_inv-off  imw=ft_inv-on + FT_INV_MW=1
 #   imb=ft_inv built on urcu-memb (test_urcu_ft_inv_memb) + FT_INV_MW=1
 #   ion1, imw1 = ion, imw with URCU_TXN_CACHE_LIMIT=1 (every retire steals)
+#   tsw, tswl = the engine's own unit tests test_rcu_txn_sw, _sw_list
 ALL_CONFIGS=(
 	# DLM (per-node lock-sets) is no longer a build flag: it is the ONLY
 	# multi-writer implementation, selected at RUNTIME by ft->lock_fine
@@ -242,7 +243,12 @@ ALL_CONFIGS=(
 	# ion1 and imw1 here: DEBUG_RCU arms the check that a proxy is never
 	# resolved through a slot on the caller's stack (a copy of the word).
 	# It fires on the first such resolve, a crash needs a reused block.
-	"txndbg|-DDEBUG_RCU -DURCU_TXN_SW_EXCL_VALIDATE -DFEATURE_FT_ANCHOR_VALIDATE|u ion ioff imw sp imb ion1 imw1"
+	#
+	# tsw and tswl run the engine's own unit tests on this debug build.
+	# They use the engine as the FT does not, e.g. a transacted slot on
+	# the stack.  So an engine assertion written with the FT in mind is
+	# red here, not only in a `make check` nobody runs on this build.
+	"txndbg|-DDEBUG_RCU -DURCU_TXN_SW_EXCL_VALIDATE -DFEATURE_FT_ANCHOR_VALIDATE|u ion ioff imw sp imb ion1 imw1 tsw tswl"
 	# The FT's own resolved-pointer assertion (ft_assert_resolved): a parked
 	# flip proxy handed to an accessor that requires a resolved flag.  It is
 	# the embedder-side counterpart to txndbg's engine-side DEBUG_RCU, and it
@@ -711,6 +717,16 @@ run_one() {	# $1=name $2=tests $3=spacings $4=cppflags -- build lib+tests, run T
 			return
 		fi ;;
 	esac
+	# Likewise the engine's unit tests: only the configs that list them.
+	case " $tests " in
+	*" tsw "*|*" tswl "*)
+		if ! make -C "$dir/tests/unit" test_rcu_txn_sw \
+				test_rcu_txn_sw_list -j"$J" \
+				>>"$GATE/$name.build" 2>&1; then
+			echo "$name: TEST BUILD FAIL (txn sw; see $GATE/$name.build)" >> "$out"
+			return
+		fi ;;
+	esac
 	# Likewise the urcu-memb ft_inv: only the configs that list imb.
 	case " $tests " in
 	*" imb "*)
@@ -840,6 +856,11 @@ run_test_leg() {	# $1=name $2=test $3=spacing $4=rep $5=outfile -- ONE leg
 	# constructs its violation rather than waiting for one, so it is
 	# ~20 ms and carries no spacing dependence.
 	sp)   bin=$SP; tmo=120; lbl="txn settle"; env_x=() mem=$FT_GATE_MEM_SP ;;
+	# The engine's own unit tests (see the txndbg config).
+	tsw)  bin=$dir/tests/unit/.libs/test_rcu_txn_sw; tmo=300
+	      lbl="txn sw    "; env_x=() mem=$FT_GATE_MEM_SP ;;
+	tswl) bin=$dir/tests/unit/.libs/test_rcu_txn_sw_list; tmo=300
+	      lbl="txn swlist"; env_x=() mem=$FT_GATE_MEM_SP ;;
 	inv-tsan) bin=$I; tmo=300; lbl="ft_inv tsan"; mem=$FT_GATE_MEM_IMW
 	      env_x=(FT_INV_MW=1 FT_INV_RKCF_SEEDS=10 FT_INV_ZOO_MS=1000)
 	      args=("$FT_GATE_TSAN_INV_TESTS") ;;
