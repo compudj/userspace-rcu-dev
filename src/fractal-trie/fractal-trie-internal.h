@@ -154,6 +154,15 @@
  * (doc/litmus/FT-lane-active+refused+rebegin*).  @active only steers ops
  * into the lane.  The lock word's cmpxchg is the exclusion, and no safety
  * rests on @active.
+ *
+ * The pairing holds only while every store which clears FT_STATE_LOCK is
+ * a full-barrier RMW.  Today that is the cmpxchg of
+ * ft_meta_lock_release() alone: ft_flip_txn_record_state_kind_ctx()
+ * stages every state record which drops LOCK, and the staged release
+ * runs through ft_meta_lock_release().  A plain store or a release store
+ * which clears LOCK would break the pairing.  The writer which released
+ * the word could then miss @active at its next ft_op_begin()
+ * (doc/litmus/FT-lane-active+refused+rebegin+release-store.litmus).
  */
 struct ft_lane {
 	struct cds_fair_mutex lock;
