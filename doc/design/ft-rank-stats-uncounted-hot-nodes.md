@@ -155,8 +155,8 @@ No new field is needed.
 The start depth of a node is the number of key bytes consumed above it.
 With an uncounted depth L, a node is uncounted when its start depth is
 below L.  A node takes this state when it is built, and keeps it until
-a bulk op moves it.  A bulk op moves a subtree to another depth, and
-sets the state of each moved node again (section 7).
+a bulk op moves it.  A bulk op can move a subtree to another depth.  It
+then sets the state of each moved node again (section 7).
 
 On `test_urcu_ft`, L = 1, 2 and 3 all ran writers as fast as FINE
 without rank stats.  The run used 65536 dense 4-byte keys and 4 to 32
@@ -296,9 +296,9 @@ refused.
 So a lock held for long costs a give-up, never a deadlock.  No grace
 period enters this wait.  The lane holder waits for none.  No point op
 waits for one while it holds a node lock.  The bulk ops wait for grace
-periods, at their drain seams.  They run on groups with uncounted nodes
-(section 7).  Section 7.2 gives why a bulk op does not deadlock with a
-promotion.
+periods: when they enter the bulk window, and at their drain seams.
+All seven run on groups with uncounted nodes (section 7).  Section 7.2
+gives why a bulk op does not deadlock with a promotion.
 
 On a COARSE or external-sync trie, the writer exclusion replaces the
 locks and the lane.  On an exclusive trie, no other thread runs.  The
@@ -560,7 +560,8 @@ it.
 ### 7.3 The new state of a node
 
 The publish point is the slot where the commit links the moved or
-fresh nodes.  The state of a moved or fresh node depends on its new
+fresh nodes.  The publish parent is the node which owns that slot.
+The state of a moved or fresh node depends on its new
 start depth n, and on the new state of its parent.  So it is decided
 top-down, from the stable node above the publish point.  The counts
 are then computed bottom-up.
@@ -613,10 +614,11 @@ section 5.5.  The walk of section 7.4 sets the states instead.
    exact counts above the publish point.
 3. The bulk builders set no rank state.  A fresh node keeps the word
    its builder leaves.
-4. A walk sets the states, after the last seam before the commit.  A
-   writer admitted at a seam can still change a state.  A FINE writer
-   can demote a node there.  A COARSE writer can promote one.  In
-   the destination, the walk starts at the publish point.  The content
+4. A walk sets the states, after the last seam before its writes
+   take effect (item 6).  A writer admitted at a seam can still change
+   a state.  A FINE writer can demote a node there.  A COARSE writer
+   can promote one.  In the destination, the walk starts at the
+   publish point.  The content
    which leaves the live trie gets a walk of its own, from the root of
    the trie which receives it (section 7.5).  So graft_swap runs two
    walks.  The state of the stable node above a walk's start is final.
@@ -627,33 +629,53 @@ section 5.5.  The walk of section 7.4 sets the states instead.
    way up, it computes the count of each node which ends counted.
    The walk stores the final count of each fresh node.  A count fold
    of the same txn which later adds its delta to one of these nodes
-   would count that delta twice.  So either the walk runs after every
-   fold, or no fold reaches a node which the walk stored.  detach takes
-   the first way: its walk runs after its commit and its seam.  graft,
-   graft_swap, merge and merge_at take the second way.  They run the
-   walk first, and their fold starts at the publish parent, above every
-   node of the walk.  merge_at removes its source content in commits of
-   the source trie, which holds no node of the walk.  A rekey moves a
-   subtree within one trie.  The fold of its source removal can reach
-   the fresh node which the commit links at the publish point
-   (`pending_pub_slot` in `struct ft_flip_txn`).  So rekey_graft and
-   rekey_merge take the first way for that fold: their walk runs after
-   the source removal and its fold, and after the store lane's fold.
-   It runs before the publish and its fold, which starts at the
-   publish parent, above every node of the walk.  One case differs:
-   the source removal can leave the publish parent with one child.
-   Its collapse then builds a run in the place of the publish parent,
-   and the published slot value skips through that run.  The walk
-   starts at that run, at its start depth, below the node above it.
-   The publish fold then adds nothing to the run, whose count the walk
-   stored (`rank_restate_top` in `struct ft_flip_txn`), and charges
-   the nodes above it.  The walk overwrites a bake with the exact
-   count.  It reads child slots and words through
-   the txn, since the removal has already recorded its edits of nodes
-   the walk can reach.  Its records are reserved there, after the bulk
-   gate: a rekey has no seam.  `ft_rank_restate_baked` checks the rule
-   in debug builds: the txn keeps the fresh nodes whose count the walk
-   stored.
+   would count that delta twice.  So each fold of the txn takes one of
+   two orders:
+
+   - (a) the fold runs before the walk;
+   - (b) the fold starts above every node of the walk.
+
+   The ops take them as follows:
+
+   - detach: (a).  Its walk runs after its commit and its seam.  The
+     empty-destination arm of merge_at is a detach (section 7.5).
+   - graft, graft_swap, merge and the other arms of merge_at: (b).
+     They run the walk first.  Their fold starts at the publish parent,
+     the node which owns the publish point.  merge_at removes its
+     source content in commits of the source trie, which holds no node
+     of the walk.
+   - rekey_graft and rekey_merge: both.  A rekey moves a subtree within
+     one trie, in one commit.  The fold of its source removal can reach
+     the fresh node which the commit links at the publish point
+     (`pending_pub_slot` in `struct ft_flip_txn`).  So that fold runs
+     before the walk: (a).  The publish fold starts at the publish
+     parent: (b).  It runs after the walk when the op splits a node or
+     merges at the destination.  When the op attaches without a split
+     (`ft_store_at_graft_point`), it runs before the walk
+     (`glue.deferred_count_base`).
+
+   One rekey case differs.  The source removal can leave the publish
+   parent with one child.  Its collapse then builds a fresh run in
+   place of the publish parent, and of the compressed node above it if
+   there is one.  The value which the commit publishes is then a
+   skip-compressed slot value over that run (section 7.6).  So the walk
+   starts at the run, at the run's start depth.  The node above the run
+   is the walk's parent.  A publish fold which runs after the walk
+   skips the run, whose count the walk stored (`rank_restate_top` in
+   `struct ft_flip_txn`).  It charges the nodes above the run.
+
+   A fold of the source removal may already have added its delta to a
+   fresh node of the walk.  The walk overwrites that count with the
+   exact one.  It reads child slots and words through the txn, since
+   the removal has already recorded its edits of nodes the walk can
+   reach.  A rekey has no seam.  It reserves the walk's records just
+   before the walk, after the bulk gate, while a failure is still
+   clean.
+
+   In debug builds, `ft_rank_restate_baked` checks the order for every
+   op.  The txn keeps every fresh node whose count the walk stored, in
+   a set which grows as needed.  Each later fold asserts that it adds
+   no delta to one of them.
 5. The walk does not descend below a node in two cases:
    - an existing node whose start depth and state do not change;
    - a node which is counted before and after the op.  Every node
@@ -671,7 +693,7 @@ section 5.5.  The walk of section 7.4 sets the states instead.
 7. Some copies replace a node at the same place, outside the walk.
    Such a copy keeps the node's state (`ft_rank_copy_state`).  A point
    op's copy does the same.
-   The rekey's copies on the source path, and the recompaction of the
+   The rekey's copies above the walk's top, and the recompaction of the
    node which owns the publish slot, are such copies.
 
 What follows:
@@ -725,13 +747,18 @@ k is the length of the op's key.  s and d are the source and
 destination key lengths.  A root-level graft, graft_swap or detach
 (k = 0) moves a root to depth 0: nothing changes depth.
 
-merge_at has four arms in `ft_merge_at_inner`.  The union builds
-merged nodes.  A whole source (s = 0) is a graft (`ft_graft_keylen`).
-An empty destination root is a detach then a root swap
-(`ft_detach_keylen`).  A destination with no key at d gets the source
-subtree grafted there (`ft_merge_graft_subpos_inplace`).  The last three
-take the graft and detach rules.
+merge_at has four arms in `ft_merge_at_inner`:
 
+- the union (`ft_merge_spine_copy`), which builds merged nodes;
+- a whole source (s = 0): a graft (`ft_graft_keylen`);
+- an empty destination root: a detach, then a root swap
+  (`ft_detach_keylen`);
+- a destination with no key at d: the source subtree is grafted there
+  (`ft_merge_graft_subpos_inplace`).
+
+The last three take the graft and detach rules.
+
+The rules per op:
 
 - graft (`ft_graft_keylen`).  The count read is `src_count`.  The
   attach commit can still fail and restore the source root.  The
@@ -755,23 +782,32 @@ take the graft and detach rules.
   sets its state.  cds_ft_merge does not change depths.  So in a
   static group, the walk sets only the states of the merged nodes.
 - rekey_graft and rekey_merge (`ft_rekey_one_decide`).  The moved
-  subtree is live in the same trie.  The fresh nodes of the walk are
-  those of the destination's glue and the merge's source glue, the
-  copy of the moved top (`ft_rekey_cow_stop`, which keeps its state)
-  and the detach's recompaction copies.
+  subtree is live in the same trie.  The walk takes these nodes as
+  fresh:
+  - the nodes built at the destination, and for rekey_merge the
+    merged nodes of the source side;
+  - the copy of the moved top (`ft_rekey_cow_stop`), which keeps its
+    state;
+  - the copies which the source removal builds when it recompacts or
+    collapses a node.
+
+  The walk visits only those it reaches from its top.  The others keep
+  the state of the node they replace (section 7.4, item 7).
 - The depth given to `ft_rank_build_state`.  `ft_build_branch` passes
   the index into its key as the depth.  Two bulk callers pass a local
   buffer which starts at index 0, so the depth is wrong:
-  - the rekey's survivor branch (`ft-rekey.h`, a one-byte buffer);
+  - the rekey's survivor run (`ft-rekey.h`, a one-byte buffer);
   - the old suffix of `ft_split_compressed_graft_build`
     (`ft-graft.h`).
 
   With the walk, the bulk paths skip `ft_rank_build_state`.
   `ft_build_branch` is on a bulk path exactly when it gets a glue: the
   insert calls it without one.  So these two depths set no state, and
-  need no fix.  The old suffix replaces BP, so it keeps BP's state
-  (`ft_rank_copy_state`), and its count is BP's exact count minus the
-  moved keys.  The rekey's survivor branch is on the source path, and
+  need no fix.  In a rekey whose source lies below the split, the old
+  suffix replaces the child of the split run.  That child held the
+  moved keys.  So the old suffix keeps the child's state
+  (`ft_rank_copy_state`).  Its count is the child's exact count minus
+  the moved keys.  The rekey's survivor run is on the source path, and
   the walk does not reach it.  It replaces the resting node: the
   collapse retires that node and lays the run in its place.  So it
   keeps that node's state (`ft_rank_copy_state`), as the copies of
@@ -946,8 +982,8 @@ Still to measure:
      uncounted node keeps its state.  Another fresh node is uncounted
      when one of its children ends uncounted, with the highest heat
      among them.
-   - The re-state cost is accepted, and the API comments will state
-     it.
+   - The re-state cost is accepted.  The API comments of the seven
+     bulk ops state it.
    - The new states are recorded in the op's commit.  The content
      which leaves the live trie gets plain stores after the last seam.
      A top-down walk sets them.
