@@ -163,6 +163,20 @@
  * which clears LOCK would break the pairing.  The writer which released
  * the word could then miss @active at its next ft_op_begin()
  * (doc/litmus/FT-lane-active+refused+rebegin+release-store.litmus).
+ *
+ * A BULK op can enter the lane too.  A compaction keeps its key's lane
+ * episode between the walks of the key, and across public steps (see
+ * ft_compact_episode_end).  So @active can be non-zero while a bulk body
+ * runs.  The bulk body's bracketed attempts (ft_op_begin in the graft,
+ * merge, detach and rekey bodies) then enter the lane, as a point op's
+ * attempts would.  This is accepted.  A bracket spans no grace period:
+ * the bulk gate's waits run before the body, and ft_writer_lock_gp_wait
+ * asserts !ft_op_in_lane().  The Spin model of the bulk gate and the lane
+ * (ft-mythos/spin-bulk-lane, run of 2026-12-02, row head-safe-co: two
+ * writers, one compaction which keeps its episode, the bulk op) found no
+ * violation of its safety properties (mutual exclusion, no lock held
+ * across a seam, no wait with a lock held, lock order, bulk exclusion,
+ * root take).
  */
 struct ft_lane {
 	struct cds_fair_mutex lock;
@@ -5350,6 +5364,18 @@ void ft_bulk_gate_seq_done(struct cds_ft *ft, uint64_t my_seq)
 	pthread_mutex_unlock(&ft->move_gate_lock);
 }
 
+/*
+ * Enter the bulk gate: publish this op's word(s), and wait until a grace
+ * period has passed since every word this op relies on was published.
+ *
+ * The gate's waits run before the bulk body, with no read section, no
+ * writer lock and no lane held.  The body may later enter the lane: a
+ * compaction which keeps its lane episode between steps leaves
+ * lane->active non-zero, and the body's bracketed ft_op_begin() then
+ * queues on the lane (see struct ft_lane).  The Spin model of the gate
+ * and the lane found no violation with such a compaction (row
+ * head-safe-co).
+ */
 static inline
 void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 {
