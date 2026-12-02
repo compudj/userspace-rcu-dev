@@ -2774,10 +2774,10 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
  *
  * While writers run, the result is a key which is in the trie, or was
  * during the call.  Its rank can be off by the keys inserted or removed
- * during the call.  A descent which a remove makes run short starts
- * again, up to a bound.  Under removes which keep hitting the same
- * subtree, the call can still return NOT_FOUND although enough keys are
- * present.
+ * during the call.  With order statistics, a concurrent remove can make
+ * the descent run short.  The call then starts again, a bounded number
+ * of times.  So under removes which keep hitting the same subtree, it can
+ * return NOT_FOUND although the trie holds more than @n keys.
  */
 enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -2803,10 +2803,10 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
  *
  * While writers run, the result is a key which is in the trie, or was
  * during the call.  Its rank can be off by the keys inserted or removed
- * during the call.  A descent which a remove makes run short starts
- * again, up to a bound.  Under removes which keep hitting the same
- * subtree, the call can still return NOT_FOUND although enough keys are
- * present.
+ * during the call.  With order statistics, a concurrent remove can make
+ * the descent run short.  The call then starts again, a bounded number
+ * of times.  So under removes which keep hitting the same subtree, it can
+ * return NOT_FOUND although the trie holds more than @n keys.
  */
 enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
 		struct cds_ft_iter *iter,

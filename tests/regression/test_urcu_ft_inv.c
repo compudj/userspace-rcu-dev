@@ -34150,45 +34150,51 @@ static int inv_rank_dynamic_vs_writers(void)
  * Readers position on a start key with cds_ft_lookup, then skip from it,
  * or select a rank with cds_ft_lookup_nth / _last.  The right answer is
  * the one of the key set with T or without it.  So each result must be
- * one of those two, the node must be one of ours, and the iterator key
- * must be that node's key.  NOT_FOUND is a failure when both sets hold
- * the target.  A skip from T counts from where T is, or was: T may be
- * removed during the call.  So without T, the target is the n-th key
- * after (or before) the position T would hold.
+ * one of those two answers.  Its node must be one of the test's, and the
+ * iterator key must be that node's key.  A skip from T counts from where
+ * T is, or was: T may be removed during the call.  So without T, the
+ * target is the n-th key after (or before) the position T would hold.
  *
  * The cases:
- *   - fwd, rev: T ends between a key and a compressed run ("abdxx",
- *     "abbxx").  A remove of T merges the node above into the run while a
- *     skip scans it (RK-1), and a skip descent goes through that merge
- *     (RK-2).
+ *   - fwd, rev: T ("abc") and a compressed run ("abdxx" in fwd, "abbxx"
+ *     in rev) are the two children of the node at "ab".  A remove of T
+ *     merges that node into the run while a skip scans it (RK-1).  A skip
+ *     descent also goes through that merge (RK-2).
  *   - hi, lo: T extends the start key "abc" ("abcd", "abcb").  The insert
- *     makes the leaf of "abc" the head of a new node (RK-3).  The selects
- *     of rank 6 exist during the whole call (RK-4).
- *   - nochild, leaf, noext: skips from T while T is removed, where
- *     the path to T then ends at a node with no child for its byte, at
- *     a leaf of a shorter key, or at a node which no longer holds T.
- *     fwd and rev cover the two cases of a compressed run.
- *   - prefix: T a prefix key above a run ("abc" above "abcxx"): the
- *     children of a start node merge.
+ *     makes the leaf of "abc" the head of a new node (RK-3).  Rank 6
+ *     exists in both key sets, so the selects of rank 6 must find a key
+ *     (RK-4).  The two cases differ only in the last byte of T, above or
+ *     below the last byte of "abc".  Both sort between "abc" and "abd".
+ *   - nochild, leaf, noext: a skip from T runs while T is removed.  The
+ *     path to T then ends:
+ *       - nochild: at a node with no child for T's byte;
+ *       - leaf: at the leaf of a shorter key;
+ *       - noext: at a node which no longer holds T.
+ *     In fwd and rev, it ends in the compressed run.  The run sorts after
+ *     T in fwd, and before T in rev.
+ *   - prefix: T is a prefix key above a run ("abc" above "abcxx").  A
+ *     remove of T merges the start node into the run while a forward skip
+ *     from T scans its children.
  *   - deep, rootrun: a run above the merging node, so the merged run
- *     starts two or more bytes above it (rewind >= 2); in rootrun the
+ *     starts two or more bytes above it (rewind >= 2).  In rootrun the
  *     merged run is the root.
- *   - far: T sorts after every probe: the control.
+ *   - far: T ("zz") sorts after every key of the set.
+ *     It changes only the answer of the select from the end
+ *     (cds_ft_lookup_nth_last).  It claims no rare arm.
+ *
  * Each case runs with FINE and with COARSE writers, and with speculative
- * keys on and off (cds_ft_attr_set_speculative_keys): with them on,
- * cds_ft_iter_get_key() reads the key from the node, so only its length
- * checks the pass.
+ * keys on and off (cds_ft_attr_set_speculative_keys).  With them on,
+ * cds_ft_iter_get_key() copies the key bytes from the node.  Only the key
+ * length then comes from the pass, so only the length checks it.
  *
- * The arm claims are enforced only in a debug build: the gate's txndbg
- * config, or a tree configured with --enable-rcu-debug.  A release build
- * counts nothing (the rank passes stay read-only there).
- *
- * A --enable-rcu-debug library counts the rare arms of the rank passes
- * (_cds_ft_debug_rank_pass_counts).  There, a case names the arms it
- * exists to reach, and fails if one of them did not run; and NOT_FOUND
- * for a target of both key sets is allowed only as often as the retries
- * of a short pass ran out (the header allows that).  Without the counts,
- * every such NOT_FOUND fails.
+ * A library built with --enable-rcu-debug (as in the gate's txndbg
+ * config) counts the rare arms of the rank passes
+ * (_cds_ft_debug_rank_pass_counts).  There, each case claims the arms it
+ * exists to reach, and fails if one of them did not run.  NOT_FOUND for a
+ * target of both key sets is then allowed only as often as the retries of
+ * a short pass ran out.  cds_ft_lookup_nth() documents that NOT_FOUND.  A
+ * release build counts nothing.  It checks no claim, and fails on every
+ * such NOT_FOUND.
  */
 /* The order of enum ft_rank_dbg in ft-ordered-query.h. */
 enum { RSK_A_FWD_EXT_MERGE, RSK_A_FWD_UP_MERGE, RSK_A_FWD_DESC_MERGE,
@@ -34342,9 +34348,9 @@ static void rsk_sort(struct rsk_key *v, unsigned int nr)
 }
 
 /*
- * The answer of @p in the sorted set @v of @nr keys, in @out.  Return
- * false if there is none.  A start key which is not in @v counts from
- * the position it would hold.
+ * Put in @out the answer to @p in the sorted set @v of @nr keys.  Return
+ * false if there is none.  Count a skip whose start key is not in @v from
+ * the position the key would hold.
  */
 static bool rsk_expect(const struct rsk_probe *p, const struct rsk_key *v,
 		unsigned int nr, struct rsk_key *out)

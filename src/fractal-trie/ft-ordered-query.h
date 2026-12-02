@@ -370,12 +370,13 @@ bool ft_rank_walk_exclude_enter(struct cds_ft *ft)
  * in three cases:
  *   - a stale slot: a rekey moved the skip child to a shorter key after the
  *     pass loaded the slot.  Only a pass during a move sees it, and that
- *     pass has a witness.  Tear it, and the two-pass retries.
- *   - guard exhaustion: the parent chain did not end (a cycle);
- *   - the walk reached the root holder before the encoded length.
+ *     pass has a witness.  Tear the witness, so that ft_rank_two_pass() or
+ *     ft_rank_skip_two_pass() retries.
+ *   - guard exhaustion: the parent chain does not end (a cycle).
+ *   - a root-level skip pointer, which writers never produce.
  * The last two need a malformed trie.  So on a valid trie @wit is set here,
- * and the assert below is not reachable.  On a malformed one, a debug build
- * stops on the assert, and a release build returns NOT_FOUND.
+ * and the assert below holds.  On a malformed one, a debug build stops on
+ * the assert, and a release build returns NOT_FOUND.
  */
 #define FT_RANK_PASS_TORN()						\
 	do {								\
@@ -393,33 +394,36 @@ bool ft_rank_walk_exclude_enter(struct cds_ft *ft)
  * A RANK PASS WHICH RAN SHORT.  A pass chooses a subtree by its key count,
  * then descends into it.  If a writer removes keys there in between, the
  * children hold fewer keys than the count, and the descent runs out.  The
- * key of the rank is then further on, in a subtree the pass has left.  So
- * the pass starts again from the root, or from the start key of a skip.  It
- * has written nothing to the iterator yet.  A retry runs short only if a
- * writer changes the subtree again within it, so give up after
- * FT_RANK_SHORT_RETRIES and return NOT_FOUND.  Not during a move: the
- * two-pass compare of ft_rank_two_pass retries there.
+ * key of the rank is then further on, in a subtree which the pass skipped
+ * when it chose this one.  So the pass starts again: from the root, or
+ * from the start key of a skip.  The iterator still holds that key,
+ * because a pass writes the iterator only when it ends.  A retry runs
+ * short only if a writer changes the subtree again during it.  So give up
+ * after FT_RANK_SHORT_RETRIES, and return NOT_FOUND.
+ *
+ * A pass with a witness (during a move) does not retry here.
+ * ft_rank_two_pass() and ft_rank_skip_two_pass() compare two passes, and
+ * retry there.
  */
 #define FT_RANK_SHORT_RETRIES	16
 
 /*
  * Counts of the rare arms of the rank passes, for the tests
  * (_cds_ft_debug_rank_pass_counts).  Each one is reached only when a writer
- * changed the trie under a pass.  The index names are in the test.  Keep
- * the order.
+ * changed the trie under a pass.  test_urcu_ft_inv.c copies this order in
+ * its RSK_A_* enum: change both together.
  *
- * Built only with DEBUG_RCU or CONFIG_RCU_DEBUG (--enable-rcu-debug), as
- * the other rank debug counts.  An increment is a store by a reader into
- * a word shared by every reader.  Under writer churn the arms are not rare,
- * so the line would move between reader CPUs.  A release build keeps the
- * passes read-only.
+ * Built only with DEBUG_RCU or CONFIG_RCU_DEBUG (--enable-rcu-debug).  An
+ * increment is a store by a reader into a word shared by every reader.
+ * Under writer churn the arms are not rare, so the cache line would move
+ * between reader CPUs.  A release build keeps the passes read-only.
  */
 enum ft_rank_dbg {
-	FT_RD_FWD_EXT_MERGE,	/* forward, children of the start node merged */
+	FT_RD_FWD_EXT_MERGE,	/* forward, the start key's node merged into a run */
 	FT_RD_FWD_UP_MERGE,	/* forward walk-up, an ancestor merged */
 	FT_RD_FWD_DESC_MERGE,	/* forward descent, a node merged */
-	FT_RD_REV_UP_MERGE_COUNT, /* reverse walk-up, counting loop */
-	FT_RD_REV_UP_MERGE_DESC, /* reverse walk-up, descending loop */
+	FT_RD_REV_UP_MERGE_COUNT, /* reverse walk-up, an ancestor merged: count */
+	FT_RD_REV_UP_MERGE_DESC, /* reverse walk-up, an ancestor merged: descend */
 	FT_RD_REV_DESC_MERGE,	/* reverse descent, a node merged */
 	FT_RD_REWIND2,		/* any merge arm above, with rewind >= 2 */
 	FT_RD_NTH_SHORT,	/* lookup_nth / _last retried a short pass */
@@ -456,8 +460,9 @@ static unsigned long ft_rank_dbg_count[FT_RD_NR];
 int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr);
 
 /*
- * Copy up to @nr counts of enum ft_rank_dbg into @counts.  Return 1, or 0
- * with every count 0 when the counts are not built.
+ * Copy the first @nr counts of enum ft_rank_dbg into @counts (0 past
+ * FT_RD_NR), and return 1.  In a build without the counts, store 0 in
+ * each and return 0.
  */
 int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
 {
@@ -637,9 +642,8 @@ again:
 				 * from the root.  A re-descent from the root
 				 * would re-count a concurrently-growing trie
 				 * and undercount the rank.  ft_skip_reanchor
-				 * never returns NULL on a well-formed trie:
-				 * the writer wires every fresh cluster's
-				 * parent before the cluster becomes reachable.
+				 * returns NULL only on a stale slot or a
+				 * malformed trie: see FT_RANK_PASS_TORN.
 				 *   rewind == 0: @merged is the resolved live
 				 *     child at @child_key.  Use it and fall
 				 *     through to the rank accumulation, which
@@ -705,10 +709,10 @@ next_level:
 	}
 
 	/*
-	 * Ran short below a subtree it chose by its count: see
-	 * FT_RANK_SHORT_RETRIES.  Without a choice, the pass ran out at the
-	 * root, or under a run, whose count it did not compare: the trie
-	 * holds no key of rank @n, and no count is read again.
+	 * The pass ran out of children.  Retry only if it chose a subtree by
+	 * its count on the way down (see FT_RANK_SHORT_RETRIES).  Without
+	 * such a choice, the counts it read cover the whole trie.  Then the
+	 * trie holds no key of rank @n.
 	 */
 	if (!wit && chose) {
 		if (short_tries++ < FT_RANK_SHORT_RETRIES) {
@@ -892,10 +896,8 @@ again:
 				 * Surgical re-anchor (see cds_ft_lookup_nth):
 				 * resolve @child via the live skip child's
 				 * parent chain and continue forward.  Never
-				 * re-scan or restart from root.
-				 * ft_skip_reanchor never returns NULL on a
-				 * well-formed trie: the writer wires parents
-				 * before publishing.
+				 * re-scan or restart from root.  On NULL, see
+				 * FT_RANK_PASS_TORN.
 				 */
 				anchor = ft_skip_reanchor(ft, child, &rewind, &merged);
 				if (caa_unlikely(!anchor))
@@ -977,10 +979,10 @@ next_level:
 	}
 
 	/*
-	 * Ran short below a subtree it chose by its count: see
-	 * FT_RANK_SHORT_RETRIES.  Without a choice, the pass ran out at the
-	 * root, or under a run, whose count it did not compare: the trie
-	 * holds no key of rank @n, and no count is read again.
+	 * The pass ran out of children.  Retry only if it chose a subtree by
+	 * its count on the way down (see FT_RANK_SHORT_RETRIES).  Without
+	 * such a choice, the counts it read cover the whole trie.  Then the
+	 * trie holds no key of rank @n.
 	 */
 	if (!wit && chose) {
 		if (short_tries++ < FT_RANK_SHORT_RETRIES) {
@@ -1074,29 +1076,6 @@ enum ft_descent_action ft_rebuild_path_compressed(
 }
 
 /*
- * Re-descend from the root following @key to rebuild the iterator path
- * and ordinal_key arrays.  Returns the depth reached, or -1 on error.
- *
- * @path[i] is the node the descent read key byte i from: an internal
- * node, or a compressed node for each byte it spans.  The skip passes
- * walk up through @path, not through the live parent pointers.  A
- * writer can change those after this descent.  When it inserts the
- * first key below a leaf, the leaf's parent becomes a new node at the
- * leaf's own depth.  A climb which charged a byte for that hop then
- * read every level above one byte off.  @path holds the nodes of one
- * descent, so each level is read from the node this descent took the
- * byte from.  A node which a writer has replaced since still holds the
- * children it had then: under RCU the pass may read it.
- *
- * THE PREMISE: a node unlinked from the trie keeps its child slots, its
- * external_nodes and its nr_keys.  A writer which retires a node records a
- * tombstone in its state word, and stores nothing else into it.  The
- * retire paths of remove, compaction, rekey (ft_rekey_cow_stop copies the
- * node, then retires the source), graft, merge and the glue were read for
- * stores after the tombstone record: none.  A writer which breaks this
- * makes a walk-up count, or descend through, slots it emptied.
- */
-/*
  * Where ft_rebuild_path() stopped.  A writer may have removed the key since
  * the iterator was positioned on it.  The path then stops early, and the
  * skip counts from the position the key held, as cds_ft_next() does.
@@ -1109,6 +1088,31 @@ enum ft_rebuild_end {
 	FT_REBUILD_RUN_BEFORE,	/* @path[depth], a run, holds keys before it */
 };
 
+/*
+ * Descend from the root along @key.  Fill @ordinal_key with the key bytes.
+ * Fill @path[i] with the node which the descent read key byte i from.  It
+ * is an internal node, or a compressed node for each byte it spans.  Return
+ * the depth where the descent stopped, and set *@end_p to the reason.  Set
+ * *@deepest_p to the node at that depth, except for FT_REBUILD_NO_CHILD.
+ * Return -1 if the trie is empty.
+ *
+ * The skip passes walk up through @path, not through the parent pointers.
+ * A writer can change those after this descent.  For example, the insert
+ * of the first key below a leaf makes a new node at the leaf's depth, and
+ * makes it the leaf's parent.  The hop from the leaf to that node spans no
+ * key byte.  A climb which counted one byte per hop would read every level
+ * above it one byte off.
+ *
+ * A node of @path may have been unlinked since this descent.  Under RCU
+ * the pass may still read it.  This rests on a premise: a node unlinked
+ * from the trie keeps its child slots, its external_nodes and its nr_keys.
+ * A writer which retires a node records a tombstone in its state word, and
+ * stores nothing else into it.  These retire paths were read for stores
+ * after the tombstone record: remove, compaction, rekey, graft, merge and
+ * the glue.  None was found.  (The rekey path ft_rekey_cow_stop copies
+ * the node, then retires the source.)  A writer which breaks the premise
+ * makes a walk-up count, or descend through, slots it emptied.
+ */
 static inline_lookup
 int ft_rebuild_path(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len,
@@ -1147,9 +1151,11 @@ int ft_rebuild_path(struct cds_ft *ft,
 				unsigned int j;
 
 				/*
-				 * The run leaves @key: every key below it
-				 * sorts on one side.  @key ending inside the
-				 * run is a prefix of them: they sort after.
+				 * The run's bytes differ from @key, or @key
+				 * ends inside the run.  So every key below the
+				 * run sorts on one side of @key.  If @key ends
+				 * inside the run, it is a prefix of those keys:
+				 * they sort after it.
 				 */
 				*end_p = FT_REBUILD_RUN_AFTER;
 				for (j = 0; j < cn->len && i + j < key_len; j++) {
@@ -1363,11 +1369,14 @@ again:
 	/*
 	 * The start key is gone: count from the position it held.  Keys
 	 * up to that position are behind us.
-	 *   LEAF: the shorter key's leaf sorts before it.  Walk up from
+	 *   - LEAF: the shorter key's leaf sorts before it.  Walk up from
 	 *     the leaf's parent.
-	 *   NO_CHILD, RUN_BEFORE: nothing at @depth sorts after it.  Walk
+	 *   - NO_CHILD, RUN_BEFORE: no key below byte @depth sorts after
+	 *     it.  Walk up from @path[@depth], which counts its children
+	 *     after that byte.
+	 *   - RUN_AFTER: the run's keys are the next ones.  Descend into
+	 *     the run if it holds the target.  Otherwise count it, and walk
 	 *     up from @path[@depth].
-	 *   RUN_AFTER: the run's keys come first.
 	 */
 	switch (end) {
 	case FT_REBUILD_AT_KEY:
@@ -1423,7 +1432,7 @@ again:
 		struct cds_ft_inode_flag *parent = deepest;
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-		/* This load feeds only the count. */
+		/* Only the debug count needs this load. */
 		if (!ft_dereference_external_acquire(cds_ft_item_to_metadata(
 				ft_node_ptr(parent))->external_nodes))
 			FT_RANK_DBG_INC(FT_RD_END_NO_SELF);
@@ -1434,10 +1443,10 @@ again:
 		 * go up with @remaining reduced by the keys they held.
 		 *
 		 * Do not decide from the node's count first.  That count
-		 * holds the key itself while the node holds it, and the
-		 * node's head is read apart from the count.  A writer
+		 * includes the key while the node holds it, and the pass
+		 * reads external_nodes apart from the count.  A writer
 		 * which inserts or removes the key between the two reads
-		 * made the pass leave the subtree one key early.
+		 * would make the pass leave the subtree one key early.
 		 */
 		{
 			remaining--;	/* 0-indexed within the children */
@@ -1487,8 +1496,10 @@ again:
 					 *     @at_pos is that run: it starts
 					 *     @rewind bytes above the child's
 					 *     depth, and holds every key left
-					 *     below @parent.  Count it, and do
-					 *     not scan @parent further.
+					 *     below @parent.  Descend into it if
+					 *     it holds the target.  Otherwise
+					 *     count it, and do not scan @parent
+					 *     further.
 					 * On a NULL from ft_skip_reanchor, see
 					 * FT_RANK_PASS_TORN.
 					 */
@@ -1712,12 +1723,9 @@ descend_forward:
 				 *   rewind > 0: a transient single-child
 				 *     @node_flag (pivot == -1, nothing
 				 *     accumulated) merged into a longer
-				 *     compressed.  Descend INTO it.
-				 *     level -= rewind lands the compressed
-				 *     handler at the merged node's depth:
-				 *     ft_skip_forward_compressed fills from
-				 *     level.  remaining is unchanged.
-				 * ft_skip_reanchor never returns NULL on a well-formed trie.
+				 *     compressed.  Descend INTO it, with
+				 *     remaining unchanged (the depth: below).
+				 * On NULL, see FT_RANK_PASS_TORN.
 				 */
 				if (caa_unlikely(ft_node_skip_compressed(child))) {
 					unsigned int rewind;
@@ -1736,8 +1744,11 @@ descend_forward:
 					 * @node_flag is at depth @level, and
 					 * its child at @level + 1.  The merged
 					 * node starts @rewind bytes above the
-					 * child.  Unlike lookup_nth, this loop
-					 * adds nothing at its next level.
+					 * child.  ft_skip_forward_compressed
+					 * fills the key from that depth.
+					 * Unlike the loop of lookup_nth,
+					 * next_forward_level does not
+					 * increment @level.
 					 */
 					node_flag = merged;
 					FT_RANK_DBG_MERGE(FT_RD_FWD_DESC_MERGE, rewind);
@@ -2000,10 +2011,15 @@ again:
 	/*
 	 * The start key is gone: count from the position it held (see the
 	 * forward pass).
-	 *   LEAF: the shorter key's leaf is the first key before it.
-	 *   NO_CHILD, RUN_AFTER: walk up from @path[@depth], which
-	 *     counts its external_nodes.
-	 *   RUN_BEFORE: the run's keys come first.
+	 *   - LEAF: the shorter key's leaf is the first key before it.
+	 *     Return it if it is the target.  Otherwise count it, and
+	 *     walk up.
+	 *   - NO_CHILD, RUN_AFTER: no key below byte @depth sorts before
+	 *     it.  Walk up from @path[@depth], which counts its
+	 *     external_nodes.
+	 *   - RUN_BEFORE: the run's keys are the next ones.  Descend into
+	 *     the run if it holds the target.  Otherwise count it, and
+	 *     walk up.
 	 */
 	switch (end) {
 	case FT_REBUILD_AT_KEY:
@@ -2110,8 +2126,9 @@ again:
 				 *     @ancestor merged into the run below it
 				 *     (see the forward pass).  @at_pos is that
 				 *     run.  Count it, and do not scan
-				 *     @ancestor further.  The loop below which
-				 *     descends does the same.
+				 *     @ancestor further.  The loop below, which
+				 *     descends, descends into the run instead
+				 *     if it holds the target.
 				 * On a NULL from ft_skip_reanchor, see
 				 * FT_RANK_PASS_TORN.
 				 */
@@ -2167,8 +2184,9 @@ again:
 						 * Surgical re-anchor, as in the
 						 * counting loop above.  On a
 						 * merge (rewind > 0), descend
-						 * into the run, or count it
-						 * and stop scanning.  On a
+						 * into the run if it holds
+						 * the target.  Otherwise count
+						 * it and stop scanning.  On a
 						 * NULL, see FT_RANK_PASS_TORN.
 						 */
 						if (caa_unlikely(ft_node_skip_compressed(child))) {
@@ -2233,7 +2251,8 @@ again:
 				 * The siblings held fewer keys than the count
 				 * above: a writer removed some in between.
 				 * @remaining is down by the keys this loop
-				 * saw.  Go up with it.
+				 * saw.  Take off the key at @ancestor too
+				 * (@a_ext), then go up.
 				 */
 				FT_RANK_DBG_INC(FT_RD_REV_RESIDUAL);
 				if (a_ext)
@@ -2304,9 +2323,9 @@ descend_reverse:
 				 *     @child_key.  Use it directly.
 				 *   rewind > 0: a transient single-child
 				 *     @node_flag merged into a longer
-				 *     compressed.  Descend INTO it (level -=
-				 *     rewind; remaining unchanged).
-				 * ft_skip_reanchor never returns NULL on a well-formed trie.
+				 *     compressed.  Descend INTO it, with
+				 *     remaining unchanged (the depth: below).
+				 * On NULL, see FT_RANK_PASS_TORN.
 				 */
 				if (caa_unlikely(ft_node_skip_compressed(child))) {
 					unsigned int rewind;

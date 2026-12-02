@@ -1990,9 +1990,9 @@ struct cds_ft_inode_flag *ft_node_get_nth(const struct cds_ft *ft, struct cds_ft
  * Return the resolved child flag, or NULL for an empty slot.  The resolved
  * child is a LIVE compressed/internal/external node.  It is never
  * skip-encoded, and never a torn back-pointer's content.  ft_skip_reanchor
- * never returns NULL on a well-formed trie.  The writer wires every fresh
- * cluster's parent before the cluster becomes reachable.  So the up-walk
- * never observes a NULL parent.  The result is asserted non-NULL.
+ * returns NULL only on a stale slot, which a pass during a move can see,
+ * or on a malformed trie (see FT_RANK_PASS_TORN in ft-ordered-query.h).
+ * This path asserts a non-NULL result.
  */
 static inline_lookup
 struct cds_ft_inode_flag *ft_node_get_nth_reanchor_slot(struct cds_ft *ft,
@@ -2037,8 +2037,9 @@ struct cds_ft_inode_flag *ft_node_get_nth_reanchor_slot(struct cds_ft *ft,
  * is 0 in the common split / recompaction case.  It is > 0 only when a
  * concurrent chain-merge moved the encoded position shallower.  The caller
  * then backs its descent cursor up by that much, or re-descends.
- * ft_skip_reanchor never returns NULL on a well-formed trie; the result is
- * asserted non-NULL.  Return the resolved child flag
+ * ft_skip_reanchor returns NULL only on a stale slot or a malformed trie
+ * (see FT_RANK_PASS_TORN); this path asserts a non-NULL result.  Return
+ * the resolved child flag
  * (compressed/internal/external), or NULL for an empty slot.
  */
 static inline_lookup

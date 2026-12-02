@@ -246,8 +246,8 @@ ALL_CONFIGS=(
 	# see a stale copy kept in a heap struct.  The limit of 1 makes a
 	# read through such a copy hit a reused block, and crash.
 	#
-	# inv_rank_skip_vs_writer enforces its rank-pass arm claims only on
-	# a DEBUG_RCU build, so this is the config which checks them.
+	# inv_rank_skip_vs_writer checks its rank-pass arm claims only on a
+	# DEBUG_RCU build, such as this one.
 	#
 	# tsw and tswl run the engine's own unit tests on this debug build.
 	# They use the engine in ways the FT does not, e.g. a transacted slot
