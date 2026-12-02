@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (453 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge} */
+#define NR_TESTS (455 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1} */
 #else
-#define NR_TESTS (398 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge} */
+#define NR_TESTS (400 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -332,6 +332,8 @@ extern void _cds_ft_debug_rank_promote_off(int off);
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
 		unsigned long *nodes, unsigned long *records);
 extern unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft);
+extern int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
+		size_t len, int *uncounted, unsigned long *heat);
 extern void _cds_ft_debug_rank_epoch_advance(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_promote_root(struct cds_ft *ft);
@@ -45183,6 +45185,8 @@ static int rb_merge(struct cds_ft *dst, const char *dkey, struct cds_ft *src,
  *   - cds_ft_merge_at from "mmm" in the source to "b", "ac" and "abca",
  *     and from "m" to "pqz" (a split of the run "qrs") and "kq" (below
  *     the leaf "k"): the moved keys change depth;
+ *   - cds_ft_merge_at from "mm", inside the source run "mmk", to "b" and
+ *     to the root: a key-shorter source;
  *   - cds_ft_merge_at from "mm" into an empty trie at "": the detach
  *     and root swap arm.
  * In the dynamic forms, each source has demoted nodes on the paths under
@@ -45194,9 +45198,12 @@ static int rb_merge(struct cds_ft *dst, const char *dkey, struct cds_ft *src,
 static int test_rank_bulk_merge(void)
 {
 	static const char *const keys[] = { "a", "ab", "abc", "pq", "x", "" };
-	static const char *const at[][2] = {
-		{ "b", "mmm" }, { "ac", "mmm" }, { "abca", "mmm" },
-		{ "pqz", "m" }, { "kq", "m" },
+	/* { destination key, source key, prefix of the source keys } */
+	static const char *const at[][3] = {
+		{ "b", "mmm", "mmm" }, { "ac", "mmm", "mmm" },
+		{ "abca", "mmm", "mmm" }, { "pqz", "m", "m" },
+		{ "kq", "m", "m" },
+		{ "b", "mm", "mmmk" }, { "", "mm", "mmmk" },
 	};
 	unsigned int f, i;
 	int ret = 0;
@@ -45219,7 +45226,7 @@ static int test_rank_bulk_merge(void)
 				rb_forms[f].name);
 		for (i = 0; i < CAA_ARRAY_SIZE(at) && !ret; i++)
 			ret = rb_merge(dst, at[i][0], rb_source_at(group,
-				700 + i, 40, at[i][1], 6), at[i][1],
+				700 + i, 40, at[i][2], 6), at[i][1],
 				rb_forms[f].name);
 		/* A destination with no demotion: counted publish points. */
 		if (cds_ft_create(group, NULL, &flat) < 0)
@@ -45246,6 +45253,144 @@ static int test_rank_bulk_merge(void)
 		fprintf(stderr, "merge: the re-state walk did not run\n");
 		ret = -1;
 	}
+	return ret;
+}
+
+/*
+ * A merge_at whose source key ends inside a run, past the destination
+ * key: off_src > dst_key_len.  The run's child then lands off_src bytes
+ * higher than it sat.  On a static group at L = 6, the run "yzABCDE"
+ * starts at depth 1 and its child at 8.  cds_ft_merge_at(dst, "", src,
+ * "xyzA") lands that child at depth 4, and its 40 children at 5: all
+ * below L, so all are re-stated (pinned).  The reservation must bound
+ * those records, and the walk asserts that it does.  The ordered list
+ * is off, as in the shape the merge review found.
+ */
+static int test_rank_bulk_merge_cut_source(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+	unsigned long w[3];
+	unsigned int b, c;
+	int ret = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE) < 0 ||
+	    cds_ft_group_attr_set_max_key_len(attr, 16) < 0 ||
+	    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, 6) < 0 ||
+	    cds_ft_group_attr_set_ordered_list(attr, false) < 0 ||
+	    cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &dst) < 0 ||
+			cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rb_ins(dst, "a");
+	rb_ins(dst, "b");
+	rb_ins(dst, "ca");
+	for (b = 0; b < 40; b++)
+		for (c = 0; c < 2; c++) {
+			uint8_t k[10] = { 'x', 'y', 'z', 'A', 'B', 'C', 'D', 'E',
+				(uint8_t) ('a' + b), (uint8_t) ('0' + c) };
+
+			(void) rdyn_insert(src, b, k, sizeof(k));
+		}
+	rb_ins(src, "q");
+	cds_ft_make_exclusive(src);
+	rb_witness_begin(w);
+	if (cds_ft_merge_at(dst, NULL, 0, src, (const uint8_t *) "xyzA", 4) !=
+			CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_cut_source: merge_at failed\n");
+		ret = -1;
+	}
+	rb_witness_end(w, "merge_cut_source");
+	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+			cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_cut_source: verify failed\n");
+		ret = -1;
+	}
+	if (rb_count(dst) != 83 || rb_count(src) != 1) {
+		fprintf(stderr, "merge_cut_source: counts %lu and %lu, want 83 "
+			"and 1\n", rb_count(dst), rb_count(src));
+		ret = -1;
+	}
+	runc_drain_trie(src);
+	if (drain_and_destroy(dst, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Rule 1 of design section 7.3 for a merged node below the top.  On a
+ * dynamic group at L = 0, forced inserts demote the root, then the node
+ * "a", then the node "ab"; their children stay counted.  A merge at "a"
+ * builds a merged node in the place of "a" (the top) and one in the place
+ * of "ab" (below the top).  Both must keep the uncounted state and the
+ * heat of the node they replace.
+ */
+static int test_rank_bulk_merge_rule1(void)
+{
+	static const char *const dkeys[] = {
+		"ax", "ay", "abc1", "abc2", "abd1", "abd2", "zz",
+	};
+	static const char *const pos[] = { "a", "ab" };
+	struct cds_ft_group *group;
+	struct cds_ft *dst = runc_create_ex(0, CDS_FT_LEN_VARIABLE, true,
+		&group), *src;
+	unsigned long w[3], heat = 0;
+	unsigned int i;
+	int unc = 0, ret = 0;
+
+	_cds_ft_debug_rank_promote_off(1);
+	for (i = 0; i < CAA_ARRAY_SIZE(dkeys); i++)
+		rb_ins(dst, dkeys[i]);
+	for (i = 0; i < 3; i++) {
+		char k[8];
+
+		snprintf(k, sizeof(k), "ab%c1", 'e' + i);
+		_cds_ft_debug_rank_force_demote(1);
+		rb_ins(dst, k);
+		_cds_ft_debug_rank_force_demote(0);
+	}
+	for (i = 0; i < CAA_ARRAY_SIZE(pos); i++) {
+		if (_cds_ft_debug_rank_node_at(dst, (const uint8_t *) pos[i],
+				strlen(pos[i]), &unc, &heat) || !unc) {
+			fprintf(stderr, "merge_rule1: node \"%s\" not demoted\n",
+				pos[i]);
+			ret = -1;
+		}
+	}
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rb_ins(src, "abh1");
+	rb_ins(src, "abh2");
+	rb_ins(src, "ax");
+	cds_ft_make_exclusive(src);
+	rb_witness_begin(w);
+	if (!ret && cds_ft_merge(dst, (const uint8_t *) "a", 1, src) !=
+			CDS_FT_STATUS_OK)
+		ret = -1;
+	rb_witness_end(w, "merge_rule1");
+	for (i = 0; i < CAA_ARRAY_SIZE(pos) && !ret; i++) {
+		if (_cds_ft_debug_rank_node_at(dst, (const uint8_t *) pos[i],
+				strlen(pos[i]), &unc, &heat) || !unc ||
+				heat < FT_TEST_HOT_HEAT) {
+			fprintf(stderr, "merge_rule1: the node at \"%s\" lost "
+				"the state of the node it replaced\n", pos[i]);
+			ret = -1;
+		}
+		diag("merge_rule1: node at \"%s\": uncounted %d, heat %lu",
+			pos[i], unc, heat);
+	}
+	if (!ret)
+		ret = runc_check_all(dst, "merge_rule1");
+	runc_drain_trie(src);
+	if (drain_and_destroy(dst, group))
+		ret = -1;
+	_cds_ft_debug_rank_promote_off(0);
 	return ret;
 }
 
@@ -46554,6 +46699,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_bulk_detach);
 	RUN_TEST(test_rank_bulk_peeled_run);
 	RUN_TEST(test_rank_bulk_merge);
+	RUN_TEST(test_rank_bulk_merge_cut_source);
+	RUN_TEST(test_rank_bulk_merge_rule1);
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);

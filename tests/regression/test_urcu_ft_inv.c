@@ -35165,20 +35165,56 @@ static unsigned long rbv_slot_bulk(struct rbv_ctx *c, unsigned int s)
 }
 
 /*
+ * Return the number of keys of @src (exclusive, keys without the slot
+ * prefix) which slot @s does not hold.  Only the bulk thread changes bulk
+ * keys, so the answer stays exact until it merges.
+ */
+static unsigned long rbv_merge_new(struct rbv_ctx *c, unsigned int s,
+		struct cds_ft *src)
+{
+	struct cds_ft_iter *it, *q;
+	unsigned long n = 0;
+	uint8_t p[2];
+	unsigned int plen = rbv_prefix(s, p);
+
+	if (cds_ft_iter_create(src, &it) < 0 ||
+			cds_ft_iter_create(c->ft, &q) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(src, it) {
+		uint8_t k[8], full[8];
+		size_t kl;
+
+		cds_ft_iter_get_key(it, k, sizeof(k), &kl);
+		memcpy(full, p, plen);
+		memcpy(&full[plen], k, kl);
+		cds_ft_iter_set_key(q, full, plen + kl);
+		if (cds_ft_lookup(c->ft, q) != CDS_FT_STATUS_OK)
+			n++;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	cds_ft_iter_destroy(q);
+	return n;
+}
+
+/*
  * Merge a fresh source trie into the content of slot @s
  * (cds_ft_merge_at, from the source's root).  The bulk keys of the two
- * overlap.  Only the bulk thread changes bulk keys, so it then recounts
- * those of the slot.  Count the re-state work of the merge alone.
+ * overlap.  The slot must then hold its bulk keys, plus those of the
+ * source it did not hold: a lost or a doubled key fails the run.  Count
+ * the re-state work of the merge alone.
  */
 static void rbv_merge(struct rbv_ctx *c, unsigned int s, unsigned int *seed)
 {
-	unsigned long w0[3], w1[3], nkeys;
+	unsigned long w0[3], w1[3], nkeys, want, got;
 	struct cds_ft *src;
 	enum cds_ft_status st;
 	uint8_t p[2];
 	unsigned int plen = rbv_prefix(s, p);
 
 	src = rbv_source(c, s, seed, &nkeys);
+	want = c->slot_keys[s] + rbv_merge_new(c, s, src);
 	_cds_ft_debug_rank_restate(&w0[0], &w0[1], &w0[2]);
 	/* No read section: the op waits for a grace period. */
 	do {
@@ -35201,7 +35237,13 @@ static void rbv_merge(struct rbv_ctx *c, unsigned int s, unsigned int *seed)
 	} else if (rbv_check_out(c, src, s, 0)) {
 		uatomic_store(&c->failed, 1);
 	}
-	c->slot_keys[s] = rbv_slot_bulk(c, s);
+	got = rbv_slot_bulk(c, s);
+	if (got != want) {
+		fprintf(stderr, "%s %s: merge at slot %u: %lu bulk keys, want "
+			"%lu\n", c->name, c->leg, s, got, want);
+		uatomic_store(&c->failed, 1);
+	}
+	c->slot_keys[s] = want;
 	c->merges++;
 	drain_trie_keep_group(src);
 }
