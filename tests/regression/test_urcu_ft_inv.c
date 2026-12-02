@@ -34711,64 +34711,73 @@ static int inv_rank_skip_vs_writer(void)
 }
 
 /*
- * inv_rank_bulk_vs_writers: cds_ft_graft and cds_ft_graft_swap beside
- * point writers, on groups with uncounted nodes and FINE writers (design
- * section 7 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).
+ * inv_rank_bulk_vs_writers: cds_ft_graft, cds_ft_graft_swap and
+ * cds_ft_detach beside point writers, on groups with uncounted nodes and
+ * FINE writers (design section 7 of
+ * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  A bulk op re-states
+ * the nodes it moves: it decides again whether each one is counted.
  *
- * Every key has 4 bytes.  RBV_WRITERS point writers insert and remove
- * two kinds of keys:
- *   - block keys, whose first byte is 0x80 + b, for one of 8 blocks b.
- *     7 block writes in 8 go to the hot block of the round.  So the
- *     writers make nodes hot, and demote them;
- *   - one write in 8 goes to a slot key: a key under the prefix of an
- *     odd 1-byte slot (below), whose next byte is 0x40 + the writer's
- *     id.  So point writers climb through the nodes which the bulk ops
- *     re-state.  The other slots hold only bulk keys, so they also get
- *     grafts.  And no writer climbs through the anchor node (below), so
- *     no writer demotes it.
+ * Every key has 4 bytes.  The keys are in three places:
+ *   - two anchor keys, whose first byte is 0x20 and second byte 0xfe or
+ *     0xff.  They make the node which branches on the second byte: the
+ *     anchor node;
+ *   - RBV_SLOTS slots, owned by the bulk thread.  Slots below RBV_SLOTS2
+ *     have the 2-byte prefix { 0x20, s }, below the anchor node.  The
+ *     others have the 1-byte prefix { 0x30 + s - RBV_SLOTS2 }, below the
+ *     root;
+ *   - 8 blocks b, of keys whose first byte is 0x80 + b.
  *
- * The bulk thread owns RBV_SLOTS slots.  Slots below RBV_SLOTS2 have the
- * 2-byte prefix { 0x20, s }.  The others have the 1-byte prefix
- * { 0x30 + s - RBV_SLOTS2 }.  The bulk thread takes the slots in turn.
- * For each slot, it builds a fresh exclusive trie, of keys which
+ * RBV_WRITERS point writers insert and remove keys:
+ *   - one write in 8 goes to a writer key: a key of slot 9 or 11, whose
+ *     next byte is 0x40 + the writer's id.  So the writers climb through
+ *     nodes which the bulk ops re-state;
+ *   - the other writes go to block keys, 7 in 8 of them to the hot block
+ *     of the round.  So the writers make nodes hot.  In the dynamic form,
+ *     they demote them.
+ * No writer climbs through the anchor node, so no writer demotes it.
+ *
+ * The bulk thread takes the slots in turn.  When the slot holds keys,
+ * one time in four it detaches them (cds_ft_detach), and goes to the
+ * next slot.  Else it builds a fresh exclusive trie, of bulk keys which
  * complete the prefix of the slot to 4 bytes.  Their next byte is 'a' or
- * more.  It demotes the top nodes of that trie (rbv_source).  Then:
+ * more, above the writer keys.  In the dynamic form, it demotes the top
+ * nodes of that trie (rbv_source).  Then:
  *   - if the slot holds no key, it grafts the trie there (cds_ft_graft).
  *     When a writer filled the slot meanwhile, it swaps instead;
- *   - else, one time in four, it detaches the content of the slot
- *     (cds_ft_detach), and builds no trie;
  *   - else it swaps the trie with the content of the slot
  *     (cds_ft_graft_swap).  One swap in three uses an empty trie
  *     instead, which removes the content.
- * After each op, it checks the trie which came out (swapped out or
- * detached) with cds_ft_verify.
- * It counts its keys of each kind: the bulk keys must be the slot's last
- * content, and the writer keys are carried out of the trie.
+ * The writers fill only slots 9 and 11.  So an empty swap or a detach
+ * leaves the other slots empty, and their next op is a graft.
+ * After each op, it checks the trie which came out, swapped out or
+ * detached (rbv_check_out):
+ *   - cds_ft_verify;
+ *   - its number of bulk keys: what the bulk thread last put in the slot;
+ *   - its writer keys: the op moved them out of the shared trie.  It
+ *     adds them to the count of carried keys.
  *
  * The main thread runs rounds of 40 ms, and moves the hot block at each
  * round.  At the end of a round, it parks the writers and the bulk
- * thread, then checks the trie:
+ * thread.  Then it checks the trie (rbv_check):
  *   - cds_ft_verify: the counts, and the state rules of the uncounted
  *     nodes;
- *   - cds_ft_lookup_nth against a walk;
- *   - in each slot, cds_ft_count_keys_prefix against the walk, and the
- *     bulk keys against the slot's last content;
- *   - the writer keys in all slots: the inserts minus the removes, minus
- *     the keys carried out by the swaps.
+ *   - cds_ft_lookup_nth against an iteration over all keys;
+ *   - in each slot, cds_ft_count_keys_prefix against the iteration, and
+ *     the number of bulk keys against what the bulk thread last put in;
+ *   - the number of writer keys in all slots: the writers' inserts minus
+ *     their removes, minus the carried keys.
  * RBV_READERS readers run cds_ft_lookup_nth throughout, and do not park.
  *
- * Two anchor keys under 0x20, outside every slot, make the node which
- * branches on the second byte.  Each leg runs for FT_INV_RANK_BULK_MS ms
- * (default 1000).  FT_INV_RANK_BULK_LEGS selects the legs (default
- * "d0,d2,s2"):
- *   - d0: dynamic, L = 0.  The anchor node starts counted, so the 2-byte
- *     slots publish below a counted node;
- *   - d2: dynamic, L = 2;
- *   - s2: static, L = 2.
- * A leg fails when its re-state walks took no record, or when its
- * detaches re-stated no node.  d0 fails when no walk ran below a counted
- * node.  At L = 2, a leg also fails when its detaches changed no node.
- * At L = 0 a detached node keeps its state, so a detach changes none.
+ * Each leg runs for FT_INV_RANK_BULK_MS ms (default 1000).
+ * FT_INV_RANK_BULK_LEGS selects the legs (default "d0,d2,s2").  A leg is
+ * d<L> for the dynamic form or s<L> for the static form
+ * (cds_ft_group_attr_set_rank_dynamic), with the uncounted depth L:
+ *   - d0: the anchor node starts counted, so the 2-byte slots publish
+ *     below a counted node.  The leg also fails when no re-state walk
+ *     started below a counted node;
+ *   - d2 and s2: the anchor node is uncounted, since its start depth 1
+ *     is below L.
+ * rbv_run lists what else each leg must do.
  */
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
 		unsigned long *nodes, unsigned long *records);
@@ -34781,7 +34790,7 @@ extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 #define RBV_SLOTS2	8	/* slots 0..7: 2-byte prefixes; then 1-byte */
 #define RBV_MAXKEYS	8192
 #define RBV_DEMOTE	3	/* forced inserts in each source */
-#define RBV_WKEY	0x40	/* the slot keys of writer w: 0x40 + w */
+#define RBV_WKEY	0x40	/* writer w's keys: next byte 0x40 + w */
 
 struct rbv_ctx {
 	struct cds_ft *ft;
@@ -34798,7 +34807,8 @@ struct rbv_ctx {
 	unsigned long carried;	/* writer keys the swaps carried out */
 	unsigned long src_uncounted;	/* uncounted nodes of the sources */
 	unsigned long ins[RBV_WRITERS], rem[RBV_WRITERS];
-	unsigned long sins[RBV_WRITERS], srem[RBV_WRITERS];	/* slot keys */
+	/* Inserts and removes of writer keys, per writer. */
+	unsigned long sins[RBV_WRITERS], srem[RBV_WRITERS];
 	unsigned long reads[RBV_READERS], nth_nf[RBV_READERS];
 	unsigned int wid, rid;
 	int failed;
@@ -34816,8 +34826,8 @@ static unsigned int rbv_prefix(unsigned int s, uint8_t *p)
 }
 
 /*
- * Return the slot of the key @k, or -1.  Set *@writer to true for a
- * writer's slot key, false for a bulk key.
+ * Return the slot of the key @k, or -1 when @k is in no slot.  Set
+ * *@writer to true for a writer key, false for a bulk key.
  */
 static int rbv_slot_of(const uint8_t *k, bool *writer)
 {
@@ -35002,7 +35012,8 @@ static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
 	 * an existing key demotes nothing, so these keys use bytes which
 	 * the keys above do not use.  The hook
 	 * _cds_ft_debug_rank_force_demote is per thread, so the point
-	 * writers do not see it.  The static form demotes nothing.
+	 * writers do not see it.  The hook does nothing in the static
+	 * form: there, the top nodes are uncounted by their depth.
 	 */
 	for (i = 0; i < RBV_DEMOTE; i++) {
 		uint8_t k[3];
@@ -35028,8 +35039,9 @@ static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
 }
 
 /*
- * Check the trie @out which came out of slot @s, and count the writer
- * keys it carried out.  Return 0, or -1 on a failure.
+ * Check the trie @out which came out of slot @s.  It must pass
+ * cds_ft_verify and hold @want_bulk bulk keys.  Add its writer keys to
+ * c->carried.  Return 0, or -1 on a failure.
  */
 static int rbv_check_out(struct rbv_ctx *c, struct cds_ft *out,
 		unsigned int s, unsigned long want_bulk)
@@ -35396,13 +35408,14 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	 * Fail the leg unless it did all of these:
 	 *   - a graft and a swap;
 	 *   - a source with uncounted nodes;
-	 *   - point writes into the slots;
+	 *   - writer keys inserted into the slots;
 	 *   - re-state walks which visited nodes and changed the word of
 	 *     some;
-	 *   - on the leg whose anchor node is counted, a walk below a
-	 *     counted node;
-	 *   - a detach whose walks visited nodes, and at L = 2 changed
-	 *     the word of some.
+	 *   - on d0 (dynamic, L = 0), a re-state walk which started below
+	 *     a counted node;
+	 *   - a detach whose re-state walks visited nodes, and at L = 2
+	 *     changed the word of some.  At L = 0 a detached node has no
+	 *     parent and keeps its state, so a detach changes none.
 	 */
 	if (!c.grafts || !c.swaps || !c.src_uncounted || !tsi ||
 			w1[0] == w0[0] || w1[1] == w0[1] || w1[2] == w0[2] ||

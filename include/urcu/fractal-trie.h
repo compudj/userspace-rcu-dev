@@ -2213,12 +2213,11 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  *     period that follows the commit.  It visits the uncounted nodes of
  *     the displaced content, and its counted nodes which land below the
  *     uncounted depth.
- * The destination's writers wait for both walks: the op takes the
- * destination's writer lock again after that grace period.  So the op
- * costs time in the size of these regions, not only in @key_len.  No size
- * limit applies.  Each existing node which changes in
- * the first walk uses a little memory until a grace period ends, as any
- * change does.
+ * So the op costs time in the size of these regions, not only in
+ * @key_len.  No size limit applies.  The op holds the destination's
+ * writer lock during both walks, so the destination's writers wait for
+ * them.  Each existing node which changes in the first walk uses a little
+ * memory until a grace period ends, as any change does.
  */
 enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		const uint8_t *key, size_t key_len,
@@ -2291,9 +2290,8 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
  * which follows the unlink.  The walk visits the uncounted nodes of the
  * detached content, and its counted nodes which land below the uncounted
  * depth.  So the detach costs time in the size of that region, not only
- * in @key_len.  The writers of @ft wait for the walk: the detach takes
- * the writer lock of @ft again after that grace period.  No size limit
- * applies.
+ * in @key_len.  No size limit applies.  The detach holds the writer lock
+ * of @ft during the walk, so the writers of @ft wait for it.
  */
 enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len,

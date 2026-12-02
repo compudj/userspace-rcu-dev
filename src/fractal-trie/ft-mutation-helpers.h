@@ -3008,9 +3008,9 @@ struct ft_flip_txn {
 	 */
 	struct cds_ft_inode_flag *rank_cand;
 	/*
-	 * The glue whose fresh nodes a re-state walk of this txn stored
-	 * (ft_rank_restate_walk), or NULL.  A count fold of this txn must
-	 * not bake into one of them: see ft_rank_restate_baked.
+	 * The glue of the re-state walk of this txn (ft_rank_restate_walk),
+	 * or NULL.  The walk stored the final count of its fresh nodes, so no
+	 * count fold of this txn may bake into them (ft_rank_restate_baked).
 	 */
 	struct ft_glue *rank_restate_glue;
 #ifdef FT_DEBUG_MISS_WASTE
@@ -10490,13 +10490,15 @@ void __ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 	 * other trie, which may be fine and have live peer writers.  The
 	 * tree's own detector is "BLIND TO A CROSS-TRIE TXN'S SECOND ROOT" for
 	 * exactly this reason.  Every other lane records only its own trie's
-	 * slots, with one more exception.  The re-state walk of graft and
-	 * graft_swap (ft_rank_restate_walk) records the state words of moved
-	 * nodes which still belong to the source trie.  That source is
-	 * exclusive: cds_ft_graft and cds_ft_graft_swap refuse any other
-	 * (ft_graft_keylen, and the swap_ft check of cds_ft_graft_swap).  So
-	 * no peer writes those words either.  Door 1 already rests on that
-	 * argument, both directions, at ft_txn_content_sw_ok.
+	 * slots.  Door 1 already rests on that argument, both directions, at
+	 * ft_txn_content_sw_ok.
+	 *
+	 * ☞ ONE MORE EXCEPTION: THE RE-STATE WALK.  In graft and graft_swap,
+	 * ft_rank_restate_walk records the state words of moved nodes.  These
+	 * nodes still belong to the source trie.  cds_ft_graft and
+	 * cds_ft_graft_swap refuse a source which is not exclusive
+	 * (ft_graft_keylen, and the swap_ft check of cds_ft_graft_swap).  So no
+	 * peer writes those words.
 	 *
 	 * ☠ AND THE LOCK TAKE IS NOT HERE.  It has a recorder of its own: it IS
 	 * the arbitration point and can never park.
@@ -22311,7 +22313,6 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 						if (charged[ci] == sm)
 							break;
 					if (ci == nr_charged) {
-						/* The re-state walk's rule. */
 						urcu_assert_debug(
 							!ft_rank_restate_baked(
 								ft, t, sm));
@@ -22367,7 +22368,6 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 					if (charged[ci] == sm)
 						break;
 				if (ci == nr_charged) {
-					/* The re-state walk's rule. */
 					urcu_assert_debug(
 						!ft_rank_restate_baked(ft, t,
 							sm));
@@ -24176,17 +24176,25 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
  * builders set no other state.  So a fresh node which a builder left
  * uncounted is a copy of an uncounted node.
  *
- * THE ORDER WITH THE COUNT FOLDS.  The walk stores the final count of
- * each fresh node it visits.  A count fold of the same txn which later
- * bakes a delta into one of them counts that delta twice.  So the walk
- * must run after every count fold of its txn, or no fold may bake into a
- * node the walk set.  graft and graft_swap run the walk first: their fold
- * starts at the publish parent, above every node of the walk.  A
- * same-trie move breaks this: its source detach's -count walk follows
- * @pending_pub_slot and bakes into the published top (ft-graft.h, the
- * split under the source).  It must hold before rekey or merge lift their
- * refusal.  ft_rank_restate_baked checks it in debug builds.  This is the
- * mirror of the rule in the header of ft_rank_build_state.
+ * THE ORDER WITH THE COUNT FOLDS.  A count fold
+ * (ft_flip_txn_record_count_parent) adds a delta to the count of each
+ * node from a base node up to the root.  The walk stores the final count
+ * of each fresh node it visits.  A fold of the same txn which later bakes
+ * a delta into one of them counts that delta twice.  So the walk must run
+ * after every count fold of its txn, or no such fold may reach a node of
+ * the walk.  detach relies on the first: its walk runs after its commit
+ * and its seam.  graft and graft_swap rely on the second: their fold
+ * starts at the publish parent, above every node of the walk.
+ * ft_rank_restate_baked checks this in debug builds.
+ *
+ * A same-trie move would break this.  Its source detach folds -count
+ * through @pending_pub_slot into the published top, a fresh node of the
+ * walk (ft-graft.h, "THE FRESH NODES BELOW THE TOP").  cds_ft_rekey_graft
+ * and cds_ft_rekey_merge refuse a group with uncounted nodes today.  Fix
+ * this order before they accept one.
+ *
+ * ft_rank_build_state has the rule in the other direction: no builder
+ * may run after a count walk of the same txn.
  *
  * The fresh nodes are those @glue tracks.  The slots of a fresh node can
  * hold a skip-encoded value whose run is fresh too.  The back-pointer of
@@ -24202,8 +24210,8 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
 #endif
 
 /*
- * Test witnesses (_cds_ft_debug_rank_restate): the walks, the nodes they
- * descended into, the records, and the walks below a counted parent.
+ * Test witnesses (_cds_ft_debug_rank_restate and
+ * _cds_ft_debug_rank_restate_counted_parent).
  */
 static unsigned long ft_rank_restate_walks, ft_rank_restate_nodes,
 	ft_rank_restate_records, ft_rank_restate_counted_parent;
@@ -24221,10 +24229,11 @@ struct ft_rank_restate {
 
 /*
  * Return the plain flag of the node a child slot value @v names.  @v is
- * not a leaf.  A fresh run is found by its child.  This needs at most one
- * tracked fresh compressed node per child: a builder which absorbs a
- * wrapper untracks it first (ft_glue_untrack).  A builder which broke
- * that would make the walk pick either node.
+ * not a leaf.  The walk finds a fresh run by its child (THE RE-STATE
+ * WALK, above).  So each child must have at most one tracked fresh
+ * compressed node.  A builder which absorbs a fresh wrapper untracks it
+ * first (ft_glue_untrack).  With two such nodes, the walk would take the
+ * first one in rs->glue->built, which may be the absorbed one.
  */
 static
 struct cds_ft_inode_flag *ft_rs_resolve(struct ft_rank_restate *rs,
@@ -24494,9 +24503,9 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 }
 
 /*
- * Return true when @sm is a fresh node which a re-state walk of @t
- * stored.  A count fold must not bake into it (THE ORDER WITH THE COUNT
- * FOLDS, above).  Debug builds only call it.
+ * Return true when @sm is a fresh node of the glue of a re-state walk of
+ * @t.  A count fold must not bake into it (THE ORDER WITH THE COUNT
+ * FOLDS, above).  Only debug builds call it.
  */
 static
 bool ft_rank_restate_baked(struct cds_ft *ft, const struct ft_flip_txn *t,
