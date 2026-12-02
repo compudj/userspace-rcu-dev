@@ -31616,9 +31616,12 @@ static int inv_compact_one_pass(void)
  * and without compaction (the writers' stall).  A third run, "hot", gives
  * the writers dense keys which share the compactor's nodes.
  *
- * inv_compact_busy_memory runs on CBUSY_MEM_KEYS keys, and requires that
+ * inv_compact_busy_memory runs on CBUSY_MEM_KEYS keys.  On a build with
+ * the far layout (FT_FAR_METADATA, the 64-bit default), it requires that
  * the passes unmap some range (the cap on parked ranges,
- * fractal-trie-alloc.c).
+ * fractal-trie-alloc.c).  The near layout parks every range and unmaps
+ * none.  Its library does not define _cds_ft_debug_arena_unmaps, and the
+ * test does not check unmaps there.
  *
  * inv_compact_busy_memory: 3 writers beside back-to-back calls for
  * CBUSY_MEM_MS.  Resident memory before, at the end, and after the
@@ -31932,8 +31935,14 @@ static int inv_compact_busy_memory(void)
 		"quiet passes; %lu ranges unmapped after a drain\n", calls,
 		busy, done,
 		CBUSY_MEM_MS, rss0, rss1, rss2, unmaps);
-	/* The passes drain more ranges than an arena parks. */
-	if (_cds_ft_debug_arena_unmaps && !unmaps) {
+	/*
+	 * The passes drain more ranges than an arena parks.  Only the far
+	 * layout caps the parked ranges and unmaps the rest.
+	 */
+	if (!_cds_ft_debug_arena_unmaps) {
+		fprintf(stderr, "# cbusy memory: near layout, unmaps not "
+			"checked\n");
+	} else if (!unmaps) {
 		fprintf(stderr, "inv_compact_busy_memory: no range was "
 			"unmapped\n");
 		ret = -1;

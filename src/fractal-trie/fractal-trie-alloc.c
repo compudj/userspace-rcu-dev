@@ -857,9 +857,11 @@ size_t ft_range_mapped_size(const struct cds_ft_alloc_arena *arena)
 		~(cds_ft_get_page_size() - 1);
 }
 
+#ifdef FT_FAR_METADATA
 /*
  * Far ranges munmap'd by ft_arena_reclaim_range, for the tests
- * (_cds_ft_debug_arena_unmaps).
+ * (_cds_ft_debug_arena_unmaps).  Only the far layout unmaps ranges, so a
+ * near build does not define the symbol.
  */
 static unsigned long ft_arena_unmaps;
 
@@ -868,6 +870,7 @@ unsigned long _cds_ft_debug_arena_unmaps(void)
 {
 	return uatomic_read(&ft_arena_unmaps);
 }
+#endif
 
 static
 void ft_arena_reclaim_range(struct cds_ft_alloc_arena *arena,
