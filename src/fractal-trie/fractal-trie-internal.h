@@ -141,8 +141,8 @@
  * was refused by a writer whose attempt began before the publish cleared it
  * at its own bail.  The writer then began again with @active clear, took
  * the word again, and so on for ever.  The Spin model of the lane
- * (spin-compact-lane/compact-lane.pml) found it under weak fairness, writer
- * against writer and compaction against writer.  Its knob FIX_EPISODE is
+ * (doc/spin/compact-lane/compact-lane.pml) found it under weak fairness,
+ * writer against writer and compaction against writer.  Its knob FIX_EPISODE is
  * this scheme: publish() is "!pub -> lactive++; pub = 1", the lane exit
  * leaves lactive, episode_end() is "pub -> lactive--; pub = 0", run at a
  * writer's commit and at the compactor's key done.

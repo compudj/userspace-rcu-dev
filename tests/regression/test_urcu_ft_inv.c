@@ -31952,8 +31952,8 @@ static int inv_compact_busy_memory(void)
  * lane->active, and every other op queues behind it until that op is over.
  * Each lane exit used to clear it.  An earned op refused by a writer whose
  * attempt began before the publish cleared it at its own bail, and the
- * writer took the word again with active clear (the Spin model of the lane,
- * FIX_EPISODE).
+ * writer took the word again with active clear (knob FIX_EPISODE of the
+ * Spin model of the lane, doc/spin/compact-lane/compact-lane.pml).
  *
  * The lane threshold is set to 1 (_cds_ft_debug_lane_set_at), so an op
  * earns the lane at its first lost attempt.  Debug builds only.
