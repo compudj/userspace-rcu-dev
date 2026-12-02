@@ -15297,7 +15297,7 @@ bool ft_cell_deleted(const struct ft_ord_cell *c)
 	void *raw = (void *) rcu_dereference(*slot);
 
 	if (ft_txn_is_proxy(raw, FT_TXN_TAG))
-		raw = urcu_txn_sw_resolve(slot, raw, FT_TXN_TAG);
+		raw = ft_sw_resolve(slot, raw, FT_TXN_TAG);
 	return ft_list_is_marked(raw);
 }
 

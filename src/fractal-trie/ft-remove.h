@@ -4473,6 +4473,12 @@ int ft_detach_node(struct cds_ft *ft,
 					nr_child = ft_state_nr_child(osnap);
 				} else
 					nr_child = ft_meta_nr_child(ometa);
+				/*
+				 * Raw read: the lock of @ometa excludes the
+				 * writers of this word.  A parked proxy here
+				 * would only fail the compares below: a
+				 * spurious -EAGAIN, never a wrong promote.
+				 */
 				ext_nodes = ometa->external_nodes;
 				if (ocn) {
 					next = ocn->child;
@@ -5160,7 +5166,10 @@ int ft_detach_node(struct cds_ft *ft,
 				 * refusal on its first orphan.  The head is
 				 * read here under the mark taken just above:
 				 * the plan-lock validates the child count
-				 * alone.
+				 * alone.  It is read raw and relies on that
+				 * lock.  A parked proxy would only fail the
+				 * compare: a spurious -EAGAIN, never a wrong
+				 * promote.
 				 */
 				if ((ometa->external_nodes &&
 						(nr_to_free != 0 ||
@@ -5322,6 +5331,7 @@ int ft_detach_node(struct cds_ft *ft,
 						nr_child = ft_state_nr_child(osnap);
 					} else
 						nr_child = ft_meta_nr_child(ometa);
+					/* Raw read under the lock: see the walk above. */
 					ext_nodes = ometa->external_nodes;
 					if (ocn) {
 						next = ocn->child;

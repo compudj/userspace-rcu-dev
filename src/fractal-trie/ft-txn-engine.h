@@ -118,9 +118,67 @@ void *ft_txn_resolve(const void *v, uintptr_t tag)
 	return ft_txn_parked_resolve(ft_txn_parked_of(v, tag));
 }
 
+#if (defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)) && defined(__GLIBC__)
+static __thread uintptr_t ft_stack_lo, ft_stack_hi;
+static __thread bool ft_stack_known;
+
+/*
+ * Return true if @p is in the stack of the calling thread, as glibc
+ * reports it.  Debug builds only.
+ *
+ * The first call of each thread calls pthread_getattr_np(), which
+ * allocates and may read /proc.  So no signal handler may reach this.
+ *
+ * The range also covers the static TLS of the thread.  No FT slot is
+ * there: every one is in a heap node, a cell, or a struct cds_ft.
+ *
+ * False negatives only: a copy kept in a heap struct, a copy on a
+ * sigaltstack or coroutine stack, and every copy of a thread whose
+ * pthread_getattr_np() fails pass the check.
+ */
+static inline
+bool ft_on_own_stack(const void *p)
+{
+	pthread_attr_t attr;
+	void *addr;
+	size_t size;
+
+	if (!ft_stack_known) {
+		ft_stack_known = true;
+		if (pthread_getattr_np(pthread_self(), &attr))
+			return false;
+		if (!pthread_attr_getstack(&attr, &addr, &size)) {
+			ft_stack_lo = (uintptr_t) addr;
+			ft_stack_hi = (uintptr_t) addr + size;
+		}
+		pthread_attr_destroy(&attr);
+	}
+	return (uintptr_t) p >= ft_stack_lo && (uintptr_t) p < ft_stack_hi;
+}
+#endif
+
+/*
+ * urcu_txn_sw_resolve() for the FT: every FT resolve goes through here.
+ *
+ * For a proxy, the engine loads @slot again within the resolve section.
+ * A local copy of the word would give back the stale proxy, whose block
+ * may already be reused.  The engine allows a slot on the stack, but no
+ * FT slot is there.  So debug builds assert that a proxy's @slot is not
+ * on the stack of the calling thread.
+ */
+FT_TXN_INLINE
+void *ft_sw_resolve(void **slot, void *v, uintptr_t tag)
+{
+#if (defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)) && defined(__GLIBC__)
+	if (urcu_txn_sw_is_proxy(v, tag))
+		urcu_assert_debug(!ft_on_own_stack(slot));
+#endif
+	return urcu_txn_sw_resolve(slot, v, tag);
+}
+
 /* Load @meta->state and resolve it within a resolve section. */
 #define ft_meta_state_read(meta)					\
-	((uintptr_t) urcu_txn_sw_resolve(				\
+	((uintptr_t) ft_sw_resolve(					\
 		(void **) (uintptr_t) &(meta)->state,			\
 		(void *) ft_meta_state_load(meta), FT_STATE_PROXY))
 
@@ -131,7 +189,7 @@ void *ft_txn_resolve(const void *v, uintptr_t tag)
 FT_TXN_INLINE
 void *ft_txn_read(void **slot, uintptr_t tag)
 {
-	return urcu_txn_sw_resolve(slot, uatomic_load(slot, CMM_ACQUIRE), tag);
+	return ft_sw_resolve(slot, uatomic_load(slot, CMM_ACQUIRE), tag);
 }
 
 /*
@@ -188,7 +246,7 @@ static inline
 struct urcu_txn_sw_list_node *ft_txn_list_resolve_slot(void *slot, void *raw)
 {
 	if (caa_unlikely((uintptr_t) raw & (FT_TXN_TAG | FT_LIST_MARK)))
-		return ft_list_unmark(urcu_txn_sw_resolve((void **) slot, raw,
+		return ft_list_unmark(ft_sw_resolve((void **) slot, raw,
 			FT_TXN_TAG));
 	return (struct urcu_txn_sw_list_node *) raw;
 }

@@ -1631,7 +1631,7 @@ struct cds_ft_inode_flag *ft_resolve_flip_proxy(struct cds_ft_inode_flag *node)
 
 /*
  * Resolve @v, loaded from @slot, within a resolve section: a read section
- * of the descriptor cache (urcu_txn_sw_resolve()).  For a proxy, the slot
+ * of the descriptor cache (ft_sw_resolve()).  For a proxy, the slot
  * is loaded again inside the section.  So the descriptor is only
  * dereferenced while the section protects it.  Call within the read-side
  * critical section that @v was loaded in.
@@ -1640,7 +1640,7 @@ static inline_lookup
 struct cds_ft_inode_flag *ft_resolve_flip_proxy_slot(
 		struct cds_ft_inode_flag **slot, struct cds_ft_inode_flag *v)
 {
-	return (struct cds_ft_inode_flag *) urcu_txn_sw_resolve(
+	return (struct cds_ft_inode_flag *) ft_sw_resolve(
 		(void **) slot, v, FT_FLIP_PROXY_TAG);
 }
 
