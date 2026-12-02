@@ -473,6 +473,11 @@ struct cds_ft_inode_flag *ft_merge_build_run(struct ft_merge_ctx *c,
 			return FT_MERGE_OOM;
 		ft_nr_keys_store(ft, cds_ft_item_to_metadata(ft_node_ptr(dest)), ck,
 				CMM_RELAXED);
+		if (off_d == 0)	/* @dest takes the place of @cn_d */
+			ft_rank_copy_state(ft,
+				cds_ft_item_to_metadata(ft_node_ptr(dest)),
+				cds_ft_item_to_metadata(
+					(struct cds_ft_inode *) cn_d));
 		ft_glue_track(c->gd, dest);
 		ft_node_get_nth_skip(dest, &slot, cn_s->key_bytes[off_s],
 				FT_PF_NONE);
@@ -495,6 +500,13 @@ struct cds_ft_inode_flag *ft_merge_build_run(struct ft_merge_ctx *c,
 	memcpy(run->key_bytes, &cn_s->key_bytes[off_s], p);
 	ft_meta_nr_child_set(run_meta, 1);
 	ft_nr_keys_store(ft, run_meta, ck, CMM_RELAXED);
+	/*
+	 * The run starts where @cn_d started: it takes its place (rule 1 of
+	 * design section 7.3, read by the re-state walk).
+	 */
+	if (off_d == 0)
+		ft_rank_copy_state(ft, run_meta, cds_ft_item_to_metadata(
+			(struct cds_ft_inode *) cn_d));
 	plain = ft_compressed_node_flag(run);
 	ft_glue_track(c->gd, plain);
 	/*
@@ -1022,6 +1034,13 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 		ft_glue_defer_free(c->gd, ft_node_ptr(D), false);
 
 	ft_nr_keys_store(ft, Mmeta, total_keys, CMM_RELAXED);
+	/*
+	 * @M takes the place of @D, at its start depth, unless @D is a leaf
+	 * or a run @M starts inside.  Keep the state of @D on @M, as a copy
+	 * does: the re-state walk reads it as rule 1 of design section 7.3.
+	 */
+	if (!D_ext && (!D_comp || off_d == 0))
+		ft_rank_copy_state(ft, Mmeta, ft_flag_to_metadata(ft, D));
 	*nr_keys_ret = total_keys;
 	return M;
 }
@@ -1700,6 +1719,12 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	struct cds_ft_inode_flag *D = d_dst->nf;
 	struct cds_ft_inode_flag *M, *M_slot = NULL, *pub, *D_old;
 	struct cds_ft_inode_flag *pub_parent = d_dst->up[0].nf, **pub_slot = d_dst->nfp;
+	/*
+	 * For the re-state walk: the run a wrap replaces, and the new start
+	 * depth of @pub.
+	 */
+	struct cds_ft_compressed_node *rs_wrap = NULL;
+	unsigned int rs_n = (unsigned int) d_dst->depth;
 	struct cds_ft_inode *fresh_root = NULL;
 	struct cds_ft_metadata *fresh_meta;
 	struct ft_flip_txn *txn;
@@ -1764,6 +1789,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			return CDS_FT_STATUS_MEMORY_ERROR;
 		}
 		fresh_meta->parent_word = ft_trie_parent(src_ft);
+		/* A new root's state (design section 7.5). */
+		ft_rank_build_state(src_ft, fresh_meta, 0, NULL, NULL);
 		ft_nr_keys_store(src_ft, fresh_meta, 0, CMM_RELAXED);
 	}
 
@@ -1853,6 +1880,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			wrap_depth = (unsigned int) d_dst->depth;
 		}
 		ft_glue_defer_free(&gd, wrap_cn, true);
+		rs_wrap = wrap_cn;
+		rs_n = wrap_depth;
 		memcpy(&kbuf[wrap_depth], wrap_cn->key_bytes, wrap_len);
 		pub = ft_merge_wrap_prefix(&ctx, kbuf, wrap_depth,
 				wrap_depth + wrap_len, M, merged_keys);
@@ -1923,7 +1952,15 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 					 * edges (BULK fold), bounded by the merge-point depth */
 					+ (dst_ft->rank_stats ? (int) dst_key_len + 1 : 0)
 			/* the split-retire terminal's second word, if any */
-			+ ft_glue_split_cn_reserve(dst_ft))) {
+			+ ft_glue_split_cn_reserve(dst_ft)
+			/*
+			 * The re-state records, reserved before the source
+			 * unlink, the last fallible step (design section
+			 * 7.4).  The source is exclusive.  A bound from depth
+			 * 0 is above the bound from the real depth.  Add one
+			 * as a margin.
+			 */
+			+ ft_rank_restate_bound(dst_ft, S, 0) + 1)) {
 			ft_flip_txn_destroy(txn);
 			txn = NULL;
 		} else if (txn) {
@@ -2650,6 +2687,30 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	ft_glue_record_splices(dst_ft, &gd, txn);
 
 	/*
+	 * Re-state the merged nodes and the adopted source subtrees (design
+	 * sections 7.4 and 7.5), before the fold below.  The fold starts at
+	 * @pub_parent, above every node of the walk, so it bakes into none
+	 * of them (THE ORDER WITH THE COUNT FOLDS).  The top takes the place
+	 * of the wrapped run (@ed), or of @D.  The adopted destination
+	 * children keep their depth and their state.  The walk then changes
+	 * none of them.
+	 */
+	if (dst_ft->rank_state) {
+		struct ft_rank_restate rs = {
+			.ft = dst_ft, .t = txn, .glue = &gd,
+		};
+		struct cds_ft_inode_flag *rd =
+			ft_resolve_skip_compressed(dst_ft, D);
+
+		if (rs_wrap)
+			rs.replaced = cds_ft_item_to_metadata(
+				(struct cds_ft_inode *) rs_wrap);
+		else if (rd && !ft_node_external(rd))
+			rs.replaced = ft_flag_to_metadata(dst_ft, rd);
+		(void) ft_rank_restate_walk(&rs, pub, rs_n, pub_parent);
+	}
+
+	/*
 	 * Order-statistics fold (BULK).  The dst net key-count delta is
 	 * (merged_keys - cnt_dst).  Record its walk from @pub_parent up into
 	 * the SAME txn.  Then the aggregate flips ATOMICALLY with the merged
@@ -2910,7 +2971,15 @@ retry_merge:
 			 * + FLOOR_FREE: fused free-list tombstones;
 			 * + count walk: the +cnt_src nr_keys ancestor edges (BULK fold) */
 			FT_GLUE_FLOOR_DEFERRED + 7 + 1 /* +1 §4.B parent guard */ + FT_GLUE_FLOOR_FREE
-				+ (dst_ft->rank_stats ? (int) dst_key_len + 1 : 0))) {
+				+ (dst_ft->rank_stats ? (int) dst_key_len + 1 : 0)
+				/*
+				 * The re-state records (design section 7.4),
+				 * as in ft_graft_keylen.  The source is
+				 * exclusive.  Add one as a margin for the
+				 * stay node of a GLUE split.
+				 */
+				+ ft_rank_restate_bound(dst_ft, payload,
+					(unsigned int) dst_key_len) + 1)) {
 		if (glue.txn)
 			ft_flip_txn_destroy(glue.txn);
 		ft_glue_fini(&glue);
@@ -3012,6 +3081,23 @@ retry_merge:
 	 * exclusive-src contract.  So the store's own POPULATED discrimination
 	 * (below) stays a dead assert there too.
 	 */
+	/*
+	 * Re-state the moved and fresh nodes of a GLUE split, as
+	 * ft_graft_keylen does.  The records ride the commit below.  A
+	 * NOSPLIT attach runs its walk in ft_store_at_graft_point.
+	 */
+	if (prep == FT_GRAFT_PREP_GLUE && dst_ft->rank_state) {
+		struct ft_rank_restate rs = {
+			.ft = dst_ft, .t = glue.txn, .glue = &glue,
+		};
+
+		rs.replaced = ft_flag_to_metadata(dst_ft, d.nf);
+		rs.stay = ft_compressed_node_ptr(d.nf)->child;
+		if (ft_rank_flag_leaf(rs.stay))
+			rs.stay = NULL;
+		(void) ft_rank_restate_walk(&rs, glue.top,
+			(unsigned int) d.depth, glue.publish_parent);
+	}
 	if (!already_unlinked && prep == FT_GRAFT_PREP_NOSPLIT
 			&& d.depth == dst_key_len && d.nf) {
 		cds_ft_alloc_reserve_drain(dst_ft, &reserve);
@@ -3776,6 +3862,8 @@ merge_spine_retry:
 			goto out;
 		}
 		fresh_meta->parent_word = ft_trie_parent(src_ft);
+		/* A new root's state (design section 7.5). */
+		ft_rank_build_state(src_ft, fresh_meta, 0, NULL, NULL);
 		ft_nr_keys_store(src_ft, fresh_meta, 0, CMM_RELAXED);
 
 		/*
@@ -4054,15 +4142,6 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 		struct cds_ft *src_ft,
 		const uint8_t *src_key, size_t src_key_len)
 {
-	/*
-	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
-	 * depth, they would move subtrees to another depth.  In the dynamic
-	 * mode, they could place an uncounted node below a counted one
-	 * (design section 7).
-	 */
-	if ((dst_ft && ft_rank_uncounted_on(dst_ft)) ||
-			(src_ft && ft_rank_uncounted_on(src_ft)))
-		return CDS_FT_STATUS_NOT_SUPPORTED;
 #ifdef FEATURE_FT_MERGE
 	{
 		enum cds_ft_status st__;

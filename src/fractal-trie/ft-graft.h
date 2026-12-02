@@ -2064,6 +2064,20 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 			ft_flip_txn_destroy(glue->txn);
 		return status;
 	}
+	/*
+	 * Re-state the moved and fresh nodes (design section 7.4), as
+	 * ft_graft_keylen does between the same two steps.  The records
+	 * ride the commit below.
+	 */
+	if (ft->rank_state) {
+		struct ft_rank_restate rs = {
+			.ft = ft, .t = glue->txn, .glue = glue,
+		};
+
+		(void) ft_rank_restate_walk(&rs, st.attached,
+			st.attached_depth,
+			st.displaced_shape ? st.pnf : st.dest);
+	}
 	cst = ft_store_at_graft_point_commit(ft, attached_nf, attached_depth,
 			run, &st, count_delta);
 	if (cst != URCU_TXN_STATUS_OK) {

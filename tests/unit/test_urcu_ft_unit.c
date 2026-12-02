@@ -44581,9 +44581,9 @@ static int test_rank_uncounted_queries(void)
 }
 
 /*
- * The bulk ops other than graft, graft_swap and detach are refused on a
- * group with an uncounted depth: each returns CDS_FT_STATUS_NOT_SUPPORTED
- * and leaves both tries as they were.
+ * rekey_graft and rekey_merge are refused on a group with an uncounted
+ * depth: each returns CDS_FT_STATUS_NOT_SUPPORTED and leaves the trie as
+ * it was.
  */
 static int test_rank_uncounted_bulk_refused(void)
 {
@@ -44591,10 +44591,10 @@ static int test_rank_uncounted_bulk_refused(void)
 	struct cds_ft *ft = runc_create(2, 4, &group), *src;
 	uint8_t k1[4] = { 0, 0, 1, 0 }, k2[4] = { 0, 0, 2, 0 };
 	unsigned long before;
-	static const char *const op_name[4] = {
-		"merge", "merge_at", "rekey_graft", "rekey_merge",
+	static const char *const op_name[2] = {
+		"rekey_graft", "rekey_merge",
 	};
-	enum cds_ft_status s[4];
+	enum cds_ft_status s[2];
 	unsigned int i;
 	int ret = 0;
 
@@ -44614,11 +44614,9 @@ static int test_rank_uncounted_bulk_refused(void)
 	rcu_read_unlock();
 	cds_ft_make_exclusive(src);
 
-	s[0] = cds_ft_merge(ft, k1, 3, src);
-	s[1] = cds_ft_merge_at(ft, k1, 3, src, k2, 3);
-	s[2] = cds_ft_rekey_graft(ft, k2, 3, k1, 3);
-	s[3] = cds_ft_rekey_merge(ft, k2, 3, k1, 3);
-	for (i = 0; i < 4; i++) {
+	s[0] = cds_ft_rekey_graft(ft, k2, 3, k1, 3);
+	s[1] = cds_ft_rekey_merge(ft, k2, 3, k1, 3);
+	for (i = 0; i < 2; i++) {
 		if (s[i] != CDS_FT_STATUS_NOT_SUPPORTED) {
 			fprintf(stderr, "%s: %s, want NOT_SUPPORTED\n",
 				op_name[i], cds_ft_status_to_string(s[i]));

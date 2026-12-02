@@ -24183,8 +24183,10 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
  * a delta into one of them counts that delta twice.  So the walk must run
  * after every count fold of its txn, or no such fold may reach a node of
  * the walk.  detach relies on the first: its walk runs after its commit
- * and its seam.  graft and graft_swap rely on the second: their fold
- * starts at the publish parent, above every node of the walk.
+ * and its seam.  graft, graft_swap, merge and merge_at rely on the
+ * second: their fold starts at the publish parent, above every node of
+ * the walk.  merge_at removes its source content in commits of the
+ * source trie, which holds no node of the walk.
  * ft_rank_restate_baked checks this in debug builds.
  *
  * A same-trie move would break this.  Its source detach folds -count
