@@ -7549,7 +7549,22 @@ end:
 			recompact_out->new_flag = iter_node_flag;
 		}
 	} else if (old_recompacted_node) {
-		if (ret == -EAGAIN)
+		/*
+		 * Once the recompaction has set @old_recompacted_node, every
+		 * exit returns 0 or -EAGAIN:
+		 *   - the recompaction sets it only on its success path;
+		 *   - the re-plans after it return -EAGAIN;
+		 *   - ft_remove_one_commit runs only on the in-place arm
+		 *     (@pub armed), never beside a recompaction;
+		 *   - a failed ft_remove_commit_rec returns -EAGAIN, even on
+		 *     an out-of-memory status;
+		 *   - the orphan sweep does not change @ret.
+		 * So the OLD node is freed only after a commit of this detach
+		 * unlinked it.  Under @record_only, nothing here commits: the
+		 * OLD node is LIVE and goes to the caller (above).
+		 */
+		urcu_assert_debug(ret == 0 || ret == -EAGAIN);
+		if (ret) {
 			/*
 			 * ABORTED republish: the rebuilt copy never published.
 			 * Its child re-parent edges and the old copy's
@@ -7560,8 +7575,10 @@ end:
 			 */
 			free_cds_ft_node_unpublished(ft,
 				ft_node_ptr(iter_node_flag));
-		else
+		} else {
+			urcu_assert_debug(!record_only);
 			free_cds_ft_node(ft, old_recompacted_node);
+		}
 	}
 
 	/*
