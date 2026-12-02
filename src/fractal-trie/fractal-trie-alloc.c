@@ -1513,12 +1513,14 @@ long cds_ft_fault_lock_countdown = -1;
 long cds_ft_fault_commit_countdown = -1;
 
 /*
- * Test-only fault injection for the growth of a flip-txn's record
- * reservation (ft_flip_txn_reserve).  It has the same arm-to-N semantics
- * as the counters above: the (N+1)-th reserve fails, as an allocation
- * failure would.  No other knob reaches it: the arena and flip-txn
- * counters fail other allocations.  It drives the bails which follow a
- * failed ft_flip_txn_reserve_extra, such as the rekey's marks loop.
+ * Test-only fault injection for ft_flip_txn_reserve, which sizes or
+ * grows the record reservation of a flip-txn.  Same arm-to-N semantics
+ * as the counters above: the (N+1)-th call fails, as an allocation
+ * failure would.  It latches the engine's sticky out-of-memory mark, as
+ * a real failure does (ft_txn_reserve_fault).  The arena and flip-txn
+ * counters fail other allocations.  So only this knob reaches the bails
+ * after a failed ft_flip_txn_reserve_extra, such as the rekey's marks
+ * loop.
  */
 long cds_ft_fault_reserve_countdown = -1;
 

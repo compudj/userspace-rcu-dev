@@ -1116,16 +1116,18 @@ void cds_ft_debug_ext_violation(unsigned int kind, struct cds_ft *ft,
 }
 #endif
 
-/*
- * _cds_ft_debug_lock_underflows: return the number of lock releases, over
- * all tries, which drove a lock word's take/release balance below zero:
- * a word released more often than taken, or released after its node was
- * freed.  Debug builds only (FT_DT_ARMED); 0 otherwise.
- */
 unsigned long _cds_ft_debug_lock_underflows(void);
 int _cds_ft_debug_lock_underflows_armed(void);
 void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
+
+/*
+ * Return the number of lock releases which drove a lock word's
+ * take/release balance below zero, summed over every trie in the
+ * process.  Such a word was released more often than taken, or released
+ * after its node was freed.  Return 0 when the lock tracker is not built
+ * in (FT_DT_ARMED).
+ */
 unsigned long _cds_ft_debug_lock_underflows(void)
 {
 #if FT_DT_ARMED
