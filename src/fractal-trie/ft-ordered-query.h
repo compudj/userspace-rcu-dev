@@ -983,23 +983,43 @@ enum ft_descent_action ft_rebuild_path_compressed(
  * byte from.  A node which a writer has replaced since still holds the
  * children it had then: under RCU the pass may read it.
  */
+/*
+ * Where ft_rebuild_path() stopped.  A writer may have removed the key since
+ * the iterator was positioned on it.  The path then stops early, and the
+ * skip counts from the position the key held, as cds_ft_next() does.
+ */
+enum ft_rebuild_end {
+	FT_REBUILD_AT_KEY,	/* at depth key_len: @deepest holds the key, or did */
+	FT_REBUILD_LEAF,	/* @deepest is the leaf of a shorter key */
+	FT_REBUILD_NO_CHILD,	/* @path[depth] has no child for byte @depth */
+	FT_REBUILD_RUN_AFTER,	/* @path[depth], a run, holds keys after the key */
+	FT_REBUILD_RUN_BEFORE,	/* @path[depth], a run, holds keys before it */
+};
+
 static inline_lookup
 int ft_rebuild_path(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len,
 		uint8_t *ordinal_key,
 		struct cds_ft_inode_flag **deepest_p,
-		struct cds_ft_inode_flag **path)
+		struct cds_ft_inode_flag **path,
+		enum ft_rebuild_end *end_p)
 {
 	struct cds_ft_inode_flag *node_flag;
 	unsigned int i;
 
 	node_flag = ft_root_dereference_acquire_prefetch(ft);
+	if (!node_flag)
+		return -1;	/* empty trie */
 
 	for (i = 0; i < key_len; i++) {
 		uint8_t ordinal;
 
-		if (ft_node_external(node_flag))
-			return -1;
+		if (ft_node_external(node_flag)) {
+			/* The leaf of a shorter key: it sorts before @key. */
+			*deepest_p = node_flag;
+			*end_p = FT_REBUILD_LEAF;
+			return (int) i;
+		}
 
 		if (ft_node_compressed(node_flag)) {
 			struct cds_ft_inode_flag *cnf = node_flag;
@@ -1008,8 +1028,28 @@ int ft_rebuild_path(struct cds_ft *ft,
 
 			act = ft_rebuild_path_compressed(&node_flag, &i,
 				key, key_len, ordinal_key);
-			if (act == FT_DESCENT_END)
-				return -1;
+			if (act == FT_DESCENT_END) {
+				struct cds_ft_compressed_node *cn =
+					ft_compressed_node_ptr(cnf);
+				unsigned int j;
+
+				/*
+				 * The run leaves @key: every key below it
+				 * sorts on one side.  @key ending inside the
+				 * run is a prefix of them: they sort after.
+				 */
+				*end_p = FT_REBUILD_RUN_AFTER;
+				for (j = 0; j < cn->len && i + j < key_len; j++) {
+					if (cn->key_bytes[j] != key[i + j]) {
+						if (cn->key_bytes[j] < key[i + j])
+							*end_p = FT_REBUILD_RUN_BEFORE;
+						break;
+					}
+				}
+				path[i] = cnf;
+				*deepest_p = cnf;
+				return (int) i;
+			}
 			assert(act == FT_DESCENT_CONTINUE);
 			for (; first <= i; first++)
 				path[first] = cnf;
@@ -1035,14 +1075,17 @@ int ft_rebuild_path(struct cds_ft *ft,
 				continue;
 			}
 		}
-		if (!node_flag)
-			return -1;
+		if (!node_flag) {
+			*end_p = FT_REBUILD_NO_CHILD;
+			return (int) i;
+		}
 	}
 	/*
 	 * Deepest node reached: the node at depth key_len.  The skip passes
 	 * read from it whether the key ends at a node or at a leaf.
 	 */
 	*deepest_p = node_flag;
+	*end_p = FT_REBUILD_AT_KEY;
 	return (int) key_len;
 }
 
@@ -1188,6 +1231,7 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 	bool at_external_nodes;
 	struct cds_ft_inode_flag *deepest = NULL;
 	struct cds_ft_inode_flag *descend_from = NULL;
+	enum ft_rebuild_end end = FT_REBUILD_AT_KEY;
 	unsigned int short_tries;
 
 
@@ -1197,11 +1241,51 @@ again:
 
 	/* Rebuild path from root to current key. */
 	depth = ft_rebuild_path(ft, ft_iter_read_key(iter), ft_iter_resolve_key_len(iter),
-			ordinal_key, &deepest, path);
+			ordinal_key, &deepest, path, &end);
 	if (depth < 0)
 		goto not_found;
 
 	remaining = n;
+
+	/*
+	 * The start key is gone: count from the position it held.  Keys
+	 * up to that position are behind us.
+	 *   LEAF: the shorter key's leaf sorts before it.  Walk up from
+	 *     the leaf's parent.
+	 *   NO_CHILD, RUN_BEFORE: nothing at @depth sorts after it.  Walk
+	 *     up from @path[@depth].
+	 *   RUN_AFTER: the run's keys come first.
+	 */
+	switch (end) {
+	case FT_REBUILD_AT_KEY:
+		break;
+	case FT_REBUILD_LEAF:
+		level = depth;
+		goto walk_up;
+	case FT_REBUILD_RUN_AFTER:
+	{
+		struct cds_ft_compressed_node *cn =
+			ft_compressed_node_ptr(deepest);
+		struct cds_ft_inode_flag *rc = ft_load_resolved(cn->child);
+		unsigned long ck = ft_wit_child_key_count(ft, wit, rc);
+		int j;
+
+		if (remaining <= ck) {
+			remaining--;
+			for (j = 0; j < cn->len; j++)
+				ordinal_key[depth + j] = cn->key_bytes[j];
+			level = depth + cn->len;
+			descend_from = rc;
+			goto descend_forward;
+		}
+		remaining -= ck;
+	}
+		/* fall through */
+	case FT_REBUILD_NO_CHILD:
+	case FT_REBUILD_RUN_BEFORE:
+		level = depth + 1;
+		goto walk_up;
+	}
 
 	/*
 	 * Determine whether the current key sits at an internal or
@@ -1225,7 +1309,10 @@ again:
 		unsigned long right_keys =
 			ft_wit_nr_keys_load(ft, wit, parent);
 
-		if (right_keys)
+		/* Unless a writer removed it: then there is no self. */
+		if (right_keys && ft_dereference_external_acquire(
+				cds_ft_item_to_metadata(
+					ft_node_ptr(parent))->external_nodes))
 			right_keys--;
 
 		if (remaining <= right_keys) {
@@ -1340,6 +1427,7 @@ again:
 		level = depth;
 	}
 
+walk_up:
 	/*
 	 * Walk up: at each ancestor, count keys in rightward siblings
 	 * of the child we came from.  @path[level] is the node the path
@@ -1757,6 +1845,7 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 	bool at_external_nodes;
 	struct cds_ft_inode_flag *deepest = NULL;
 	struct cds_ft_inode_flag *descend_from = NULL;
+	enum ft_rebuild_end end = FT_REBUILD_AT_KEY;
 	unsigned int short_tries;
 
 
@@ -1766,7 +1855,7 @@ again:
 
 	/* Rebuild path from root to current key. */
 	depth = ft_rebuild_path(ft, ft_iter_read_key(iter), ft_iter_resolve_key_len(iter),
-			ordinal_key, &deepest, path);
+			ordinal_key, &deepest, path, &end);
 	if (depth < 0)
 		goto not_found;
 
@@ -1785,6 +1874,52 @@ again:
 	 * children are to the right, so there's nothing to the left.)
 	 */
 	level = depth;
+
+	/*
+	 * The start key is gone: count from the position it held (see the
+	 * forward pass).
+	 *   LEAF: the shorter key's leaf is the first key before it.
+	 *   NO_CHILD, RUN_AFTER: walk up from @path[@depth], which
+	 *     counts its external_nodes.
+	 *   RUN_BEFORE: the run's keys come first.
+	 */
+	switch (end) {
+	case FT_REBUILD_AT_KEY:
+		break;
+	case FT_REBUILD_LEAF:
+		if (remaining == 1) {
+			int j;
+
+			iter->key_len = depth;
+			iter->key_off = 0;
+			for (j = 0; j < depth; j++)
+				iter_key(iter)[j] = ordinal_key[j];
+			iter->node = (struct cds_ft_node *) ft_node_ptr(deepest);
+			iter->cache_valid = true;
+			iter_debug_path_update(iter);
+			iter->path_len = depth + 1;
+			iter->status = CDS_FT_STATUS_OK;
+			goto end;
+		}
+		remaining--;
+		break;
+	case FT_REBUILD_NO_CHILD:
+	case FT_REBUILD_RUN_AFTER:
+		level = depth + 1;
+		break;
+	case FT_REBUILD_RUN_BEFORE:
+	{
+		unsigned long ck = ft_wit_child_key_count(ft, wit, deepest);
+
+		if (remaining <= ck) {
+			remaining--;
+			descend_from = deepest;
+			goto descend_reverse;
+		}
+		remaining -= ck;
+		break;
+	}
+	}
 
 	/*
 	 * Walk up: at each ancestor, count keys in leftward siblings

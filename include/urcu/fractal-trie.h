@@ -2817,9 +2817,9 @@ enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
  * CDS_FT_STATUS_NOT_FOUND if the target is out of range. The RCU
  * read-side lock must be held.
  *
- * While writers run, the same holds as for cds_ft_lookup_nth().  With
- * order statistics, the call also returns NOT_FOUND when a writer has
- * removed the start key: there is no position to count from.
+ * While writers run, the same holds as for cds_ft_lookup_nth().  If a
+ * writer removed the start key, the call counts from the position the
+ * key held, as cds_ft_next() and cds_ft_prev() do.
  */
 enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -2843,9 +2843,9 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
  * CDS_FT_STATUS_NOT_FOUND if @n exceeds the number of preceding keys.
  * The RCU read-side lock must be held.
  *
- * While writers run, the same holds as for cds_ft_lookup_nth().  With
- * order statistics, the call also returns NOT_FOUND when a writer has
- * removed the start key: there is no position to count from.
+ * While writers run, the same holds as for cds_ft_lookup_nth().  If a
+ * writer removed the start key, the call counts from the position the
+ * key held, as cds_ft_next() and cds_ft_prev() do.
  */
 enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
