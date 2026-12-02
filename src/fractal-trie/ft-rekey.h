@@ -764,6 +764,8 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * node.
 		 */
 		ft_meta_nr_child_set(new_meta, ft_meta_nr_child(stop_meta));
+		/* A copy keeps the state of @stop (design section 7.4). */
+		ft_rank_copy_state(ft, new_meta, stop_meta);
 		ft_nr_keys_store(ft, new_meta, ft_nr_keys_get(stop_meta),
 			CMM_RELAXED);
 		new_flag = ft_compressed_node_flag(new_cn);
@@ -815,6 +817,8 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		goto out;
 	}
 	new_flag = ft_node_flag(new_node, ti);
+	/* A copy keeps the state of @stop (design section 7.4). */
+	ft_rank_copy_state(ft, new_meta, stop_meta);
 	ft_nr_keys_store(ft, new_meta, ft_rekey_cow_nr_keys(stop_meta,
 		ft_rekey_cow_ryw(txn, ryw)),
 		CMM_RELAXED);
@@ -3454,6 +3458,17 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 #endif
 	struct cds_ft_inode_flag *merged_nf = NULL;
 	struct cds_ft_inode_flag *merged_pub = NULL;	/* @merged_nf, wrapped */
+	/*
+	 * The re-state walk of the destination (design section 7.4): its
+	 * top, the top's new start depth, the stable node above, the node
+	 * the top replaces and the node which keeps its depth below a split.
+	 * Set by the GLUE and the merge builds; a NOSPLIT store reads them
+	 * from @gst_st.
+	 */
+	struct cds_ft_inode_flag *rs_top = NULL, *rs_parent = NULL;
+	struct cds_ft_inode_flag *rs_stay = NULL;
+	struct cds_ft_metadata *rs_replaced = NULL;
+	unsigned int rs_n = 0;
 	/* ...and its PLAIN form, before the slot's skip encoding (W5's post arm). */
 	struct cds_ft_inode_flag *merged_plain = NULL;
 	/*
@@ -4618,7 +4633,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * same for it (*nr_keys_ret = 1 on the leaf arms). It is also what
 	 * the detach's -@cnt walk must take back from the src ancestors.
 	 */
-	cnt = s_top_external ? 1 : ft_nr_keys_get(s_top_meta);
+	cnt = s_top_external ? 1 : ft_rank_uncounted_on(ft) ?
+		ft_rank_count_at(ft, ft_resolve_skip_compressed(ft, s_top)) :
+		ft_nr_keys_get(s_top_meta);
 
 	/*
 	 * Create it on the op's persistent handle, not a standalone one.
@@ -5502,6 +5519,20 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * KEY_SHORTER wrap and the skip re-encode both still answer true.
 		 */
 		FT_REKEY_DST_FRESH_REACH(0);
+		/*
+		 * The merged top, or its wrap, takes the place of @d_dst.nf at
+		 * its start depth.
+		 */
+		rs_top = merged_pub;
+		rs_n = (unsigned int) d_dst.depth;
+		rs_parent = d_dst.up[0].nf;
+		{
+			struct cds_ft_inode_flag *rd =
+				ft_resolve_skip_compressed(ft, d_dst.nf);
+
+			rs_replaced = rd && !ft_node_external(rd) ?
+				ft_flag_to_metadata(ft, rd) : NULL;
+		}
 		if (merged_pub == d_dst.nf ||
 				!ft_glue_is_fresh(ft, &glue, merged_pub)) {
 			/*
@@ -5716,7 +5747,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 						ft_compressed_node_ptr(d_dst.nf)) :
 					cds_ft_item_to_metadata(ft_node_ptr(d_dst.nf));
 
-				d_keys = ft_nr_keys_get(d_meta);
+				/* An uncounted node holds no count: sum it. */
+				d_keys = ft_rank_uncounted_on(ft) ?
+					ft_rank_count_at(ft,
+						ft_resolve_skip_compressed(ft,
+							d_dst.nf)) :
+					ft_nr_keys_get(d_meta);
 			}
 			glue.count_delta = (long) merged_keys - (long) d_keys;
 			/*
@@ -5972,6 +6008,19 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		}
 		prep = ft_graft_build(ft, dst_ord, dst_len, s_top_prime, cnt,
 			&d_dst, &glue, &bctx.held);
+		if (prep == FT_GRAFT_PREP_GLUE) {
+			/*
+			 * The split's top takes the place of the run @d_dst.nf,
+			 * at its start depth.  The run's child keeps its depth.
+			 */
+			rs_top = glue.top;
+			rs_n = (unsigned int) d_dst.depth;
+			rs_parent = d_dst.up[0].nf;
+			rs_replaced = ft_flag_to_metadata(ft, d_dst.nf);
+			rs_stay = ft_compressed_node_ptr(d_dst.nf)->child;
+			if (ft_rank_flag_leaf(rs_stay))
+				rs_stay = NULL;
+		}
 	}
 	/*
 	 * Non-buildable outcomes, mapped to the driver's contract.
@@ -7342,10 +7391,23 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * The graft's own +count walk then stays net zero
 			 * (ft_rekey_move_folded).
 			 */
-			surv_keys = ft_nr_keys_get(cds_ft_item_to_metadata(
-				ft_node_ptr(climb_rest))) - cnt;
+			surv_keys = (ft_rank_uncounted_on(ft) ?
+				ft_rank_count_at(ft, climb_rest) :
+				ft_nr_keys_get(cds_ft_item_to_metadata(
+					ft_node_ptr(climb_rest)))) - cnt;
 			coll = ft_build_branch(ft, buf, 0, 1, fold_surv,
 				surv_keys, false, &glue);
+			/*
+			 * The survivor run takes the place of the resting node
+			 * on the source path, outside the re-state walk: it
+			 * keeps that node's state (design section 7.5).  A
+			 * bulk build sets no state of its own.
+			 */
+			if (coll)
+				ft_rank_copy_state(ft,
+					ft_flag_to_metadata(ft, coll),
+					cds_ft_item_to_metadata(
+						ft_node_ptr(climb_rest)));
 			if (!coll) {
 				/*
 				 * ☞ CONTENTION IS NOT A MEMORY ERROR.  The build
@@ -8296,6 +8358,75 @@ detach_bail:
 	if (glue.deferred_count_base && glue.deferred_count_delta)
 		ft_flip_txn_record_count_parent(ft, txn,
 			glue.deferred_count_base, glue.deferred_count_delta);
+
+	/*
+	 * 3a''. THE RE-STATE WALK (design section 7.4, item 4).  A rekey
+	 * moves a subtree within one trie, so the fold of its source removal
+	 * (step 3) can reach the fresh node the commit links at the publish
+	 * point, through @pending_pub_slot.  So the walk runs here: after
+	 * that fold and the store lane's (3a'), before the publish and its
+	 * +count fold (3c), which starts above every node of the walk.  It
+	 * overwrites each fresh node with its exact count, a bake included.
+	 * It reads child slots and words through the txn: the detach has
+	 * already recorded its edits of nodes the walk can reach.  Its
+	 * records are reserved here, after the bulk gate, while a failure
+	 * is still clean.
+	 */
+	if (ft->rank_state) {
+		struct ft_rank_restate rs = {
+			.ft = ft, .t = txn, .glue = &glue,
+			.glue2 = src_glue_live ? &src_glue : NULL,
+			.ryw_slots = true,
+		};
+		struct cds_ft_inode_flag *mt = ft_resolve_skip_compressed(ft,
+			s_top);
+		unsigned int rs_bound = 2 + ft_rank_restate_bound(ft, s_top, 0) +
+			(ft_node_compressed(mt) ? ft_rank_restate_bound(ft,
+				ft_compressed_node_ptr(mt)->child, 0) : 0);
+
+		if (s_top_prime && s_top_prime != s_top)
+			rs.extra[rs.nr_extra++] = s_top_prime;
+		if (detach_rc.new_flag)
+			rs.extra[rs.nr_extra++] = detach_rc.new_flag;
+		if (detach_rc.collapse.new_cn)
+			rs.extra[rs.nr_extra++] = ft_compressed_node_flag(
+				detach_rc.collapse.new_cn);
+		if (!merge_dst && prep != FT_GRAFT_PREP_GLUE) {
+			rs_top = gst_st.attached;
+			rs_n = gst_st.attached_depth;
+			rs_parent = gst_st.displaced_shape ? gst_st.pnf :
+				gst_st.dest;
+			rs_replaced = NULL;
+			rs_stay = NULL;
+		}
+		rs.replaced = rs_replaced;
+		rs.stay = rs_stay;
+		if (merge_dst)
+			rs.adopt = &glue;
+		if (!ft_flip_txn_reserve_extra(txn, rs_bound)) {
+			/*
+			 * Nothing is published yet: bail as the cells do.
+			 * S_top' and the detach's copies are freed after the
+			 * txn: see the store bail's notes on S_top'.
+			 */
+			pp_meta = NULL;	/* ft_glue_abort: single owner */
+			ft_glue_abort(ft, &glue);
+			if (src_glue_live) {
+				ft_glue_abort(ft, &src_glue);
+				src_glue_live = false;
+			}
+			ft_flip_txn_destroy(txn);
+			ft_rekey_free_stop_prime(ft, s_top_prime);
+			ft_rekey_detach_free_unpublished(ft, &detach_rc);
+			if (gst_st.old_recompacted_node)
+				free_cds_ft_node_unpublished(ft,
+					ft_node_ptr(gst_st.dest));
+			ret = -ENOMEM;
+			goto sweep;
+		}
+		(void) ft_rank_restate_walk(&rs, rs_top, rs_n, rs_parent);
+		urcu_assert_debug(rs.nr_records <= rs_bound);
+	}
 
 	/*
 	 * A merge whose key collides demotes the head onto the destination
@@ -9935,8 +10066,6 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 	 * mode, they could place an uncounted node below a counted one
 	 * (design section 7).
 	 */
-	if (ft && ft_rank_uncounted_on(ft))
-		return CDS_FT_STATUS_NOT_SUPPORTED;
 	return ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
 			FT_REKEY_GRAFT);
 }
@@ -9959,8 +10088,6 @@ enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 	 * mode, they could place an uncounted node below a counted one
 	 * (design section 7).
 	 */
-	if (ft && ft_rank_uncounted_on(ft))
-		return CDS_FT_STATUS_NOT_SUPPORTED;
 	return ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
 			FT_REKEY_MERGE);
 #else

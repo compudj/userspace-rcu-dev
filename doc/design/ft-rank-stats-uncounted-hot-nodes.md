@@ -9,14 +9,11 @@ Status, 2026-12-02.  These parts of this note are implemented:
 - The dynamic form (`cds_ft_group_attr_set_rank_dynamic`, sections 4.2
   to 5.5).  Writers demote hot nodes and promote cold ones.
 - The recount: `cds_ft_rank_stats_recount` and its steps (section 5.3).
-- graft, graft_swap, detach, merge and merge_at on groups with
-  uncounted nodes (section 7).
+- The seven bulk ops on groups with uncounted nodes (section 7).
 
 These parts are a design only:
 
 - The cap on the number of uncounted nodes (section 4.2).
-- rekey_graft and rekey_merge on groups with uncounted nodes (section
-  7).  They still return `CDS_FT_STATUS_NOT_SUPPORTED`.
 - An optional split counter at the root (section 9).
 
 The herd7 tests `doc/litmus/FT-rankpro-locks*.litmus` check the
@@ -158,9 +155,8 @@ No new field is needed.
 The start depth of a node is the number of key bytes consumed above it.
 With an uncounted depth L, a node is uncounted when its start depth is
 below L.  A node takes this state when it is built, and keeps it until
-a bulk op moves it.  graft, graft_swap, detach, merge and merge_at move
-a subtree to another depth, and set the state of each moved node again.
-rekey_graft and rekey_merge refuse such a group (section 7).
+a bulk op moves it.  A bulk op moves a subtree to another depth, and
+sets the state of each moved node again (section 7).
 
 On `test_urcu_ft`, L = 1, 2 and 3 all ran writers as fast as FINE
 without rank stats.  The run used 65536 dense 4-byte keys and 4 to 32
@@ -300,10 +296,9 @@ refused.
 So a lock held for long costs a give-up, never a deadlock.  No grace
 period enters this wait.  The lane holder waits for none.  No point op
 waits for one while it holds a node lock.  The bulk ops wait for grace
-periods, at their drain seams.  Of the bulk ops, graft, graft_swap,
-detach, merge and merge_at run on groups with uncounted nodes today.
-rekey_graft and rekey_merge are refused (section 7).  Section 7.2 gives
-why a bulk op does not deadlock with a promotion.
+periods, at their drain seams.  They run on groups with uncounted nodes
+(section 7).  Section 7.2 gives why a bulk op does not deadlock with a
+promotion.
 
 On a COARSE or external-sync trie, the writer exclusion replaces the
 locks and the lane.  On an exclusive trie, no other thread runs.  The
@@ -452,11 +447,7 @@ rekey_graft and rekey_merge.  This section is the design which lets
 them run on a group with an uncounted depth or with the dynamic form.
 Its open points were decided on 2026-12-01 (open question 9).
 
-graft, graft_swap, detach, merge and merge_at implement it
-(`ft_rank_restate_walk`).  rekey_graft and rekey_merge still refuse
-such a group, and return `CDS_FT_STATUS_NOT_SUPPORTED`.  Before one of
-them lifts that refusal, it must meet the order rule of section 7.4,
-item 4.
+All seven implement it (`ft_rank_restate_walk`).
 
 ### 7.1 Counts in a bulk op today
 
@@ -646,8 +637,15 @@ section 5.5.  The walk of section 7.4 sets the states instead.
    subtree within one trie.  The fold of its source removal can reach
    the fresh node which the commit links at the publish point
    (`pending_pub_slot` in `struct ft_flip_txn`).  So rekey_graft and
-   rekey_merge must settle this order before they lift their refusal.
-   `ft_rank_restate_baked` checks the rule in debug builds.
+   rekey_merge take the first way for that fold: their walk runs after
+   the source removal and its fold, and after the store lane's fold.
+   It runs before the publish and its fold, which starts at the
+   publish parent, above every node of the walk.  The walk overwrites
+   a bake with the exact count.  It reads child slots and words through
+   the txn, since the removal has already recorded its edits of nodes
+   the walk can reach.  Its records are reserved there, after the bulk
+   gate: a rekey has no seam.  `ft_rank_restate_baked` checks the rule
+   in debug builds.
 5. The walk does not descend below a node in two cases:
    - an existing node whose start depth and state do not change;
    - a node which is counted before and after the op.  Every node
@@ -749,7 +747,10 @@ take the graft and detach rules.
   sets its state.  cds_ft_merge does not change depths.  So in a
   static group, the walk sets only the states of the merged nodes.
 - rekey_graft and rekey_merge (`ft_rekey_one_decide`).  The moved
-  subtree is live in the same trie.
+  subtree is live in the same trie.  The fresh nodes of the walk are
+  those of the destination's glue and the merge's source glue, the
+  copy of the moved top (`ft_rekey_cow_stop`, which keeps its state)
+  and the detach's recompaction copies.
 - The depth given to `ft_rank_build_state`.  `ft_build_branch` passes
   the index into its key as the depth.  Two bulk callers pass a local
   buffer which starts at index 0, so the depth is wrong:
@@ -805,12 +806,11 @@ checks three rules:
 
 `cds_ft_verify` also checks the stored count of every counted node.
 `test_rank_bulk_graft`, `test_rank_bulk_graft_swap`,
-`test_rank_bulk_detach` and `test_rank_bulk_merge` verify both tries
-after each op.  They cover a move across L in each direction, and the
-dynamic form.
+`test_rank_bulk_detach`, `test_rank_bulk_merge` and
+`test_rank_bulk_rekey` verify the tries after each op.  They cover a
+move across L in each direction, and the dynamic form.
 
-The cost is accepted.  The API comments of graft, graft_swap, detach,
-merge and merge_at state it:
+The cost is accepted.  The API comments of the seven ops state it:
 
 - The re-state visits the moved uncounted region.  A move to a
   shallower depth also visits the counted nodes which land below L.

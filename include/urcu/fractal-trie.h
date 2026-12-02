@@ -2551,10 +2551,18 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
  * Under CDS_FT_WRITER_EXTERNAL_SYNC the caller's writer exclusion must be
  * held.
  *
- * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth or the dynamic mode
- * (cds_ft_group_attr_set_rank_uncounted_depth,
- * cds_ft_group_attr_set_rank_dynamic).
+ * On a group with uncounted nodes
+ * (cds_ft_group_attr_set_rank_uncounted_depth or
+ * cds_ft_group_attr_set_rank_dynamic), the moved keys can land at
+ * another depth.  So the rekey decides again, for each moved node and
+ * each node it builds, whether it keeps a count.  It does so with a walk
+ * down from the destination, before its commit.  The walk visits the
+ * nodes the rekey builds, and the uncounted nodes of the moved content.
+ * So the rekey costs time in the size of that region, not only in the key
+ * lengths.  No size limit applies.  The rekey holds the writer lock of
+ * @ft during the walk, so the writers of @ft wait for it.  Each existing
+ * node which changes uses a little memory until a grace period ends, as
+ * any change does.
  */
 enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2588,10 +2596,18 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
  *
  * Update concurrency: the same as cds_ft_rekey_graft.
  *
- * Returns CDS_FT_STATUS_NOT_SUPPORTED, changing nothing, on a group with an
- * uncounted depth or the dynamic mode
- * (cds_ft_group_attr_set_rank_uncounted_depth,
- * cds_ft_group_attr_set_rank_dynamic).
+ * On a group with uncounted nodes
+ * (cds_ft_group_attr_set_rank_uncounted_depth or
+ * cds_ft_group_attr_set_rank_dynamic), the moved keys can land at
+ * another depth.  So the rekey decides again, for each moved node and
+ * each node it builds, whether it keeps a count.  It does so with a walk
+ * down from the destination, before its commit.  The walk visits the
+ * nodes the rekey builds, and the uncounted nodes of the moved content.
+ * So the rekey costs time in the size of that region, not only in the key
+ * lengths.  No size limit applies.  The rekey holds the writer lock of
+ * @ft during the walk, so the writers of @ft wait for it.  Each existing
+ * node which changes uses a little memory until a grace period ends, as
+ * any change does.
  */
 enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -3682,10 +3698,9 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  * these queries are then approximate.  They are exact when no writer runs.
  *
  * Bulk ops move subtrees to another depth.  cds_ft_graft,
- * cds_ft_graft_swap, cds_ft_detach, cds_ft_merge and cds_ft_merge_at
- * decide again whether each node they move keeps a count, at a cost
- * given in their comments.  cds_ft_rekey_graft and cds_ft_rekey_merge
- * still return CDS_FT_STATUS_NOT_SUPPORTED and change nothing.
+ * cds_ft_graft_swap, cds_ft_detach, cds_ft_merge, cds_ft_merge_at,
+ * cds_ft_rekey_graft and cds_ft_rekey_merge decide again whether each
+ * node they move keeps a count, at a cost given in their comments.
  *
  * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a
  * NULL @attr or a @depth above 256 (the longest key).  With order
@@ -3718,10 +3733,7 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
  * built at a start depth below it starts uncounted, and stays uncounted.
  * Without it, a new trie has no uncounted node, not even the root.
  *
- * As with an uncounted depth, cds_ft_graft, cds_ft_graft_swap,
- * cds_ft_detach, cds_ft_merge and cds_ft_merge_at are supported, and
- * cds_ft_rekey_graft and cds_ft_rekey_merge return
- * CDS_FT_STATUS_NOT_SUPPORTED.
+ * As with an uncounted depth, the bulk ops are supported.
  * The results of the rank queries are approximate while writers run, and
  * exact when none runs.
  *

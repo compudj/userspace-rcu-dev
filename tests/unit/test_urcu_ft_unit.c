@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (455 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1} */
+#define NR_TESTS (454 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1} */
 #else
-#define NR_TESTS (400 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1} */
+#define NR_TESTS (399 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -44583,63 +44583,6 @@ static int test_rank_uncounted_queries(void)
 }
 
 /*
- * rekey_graft and rekey_merge are refused on a group with an uncounted
- * depth: each returns CDS_FT_STATUS_NOT_SUPPORTED and leaves the trie as
- * it was.
- */
-static int test_rank_uncounted_bulk_refused(void)
-{
-	struct cds_ft_group *group;
-	struct cds_ft *ft = runc_create(2, 4, &group), *src;
-	uint8_t k1[4] = { 0, 0, 1, 0 }, k2[4] = { 0, 0, 2, 0 };
-	unsigned long before;
-	static const char *const op_name[2] = {
-		"rekey_graft", "rekey_merge",
-	};
-	enum cds_ft_status s[2];
-	unsigned int i;
-	int ret = 0;
-
-	if (cds_ft_create(group, NULL, &src) < 0)
-		abort();
-	rcu_read_lock();
-	for (i = 0; i < 100; i++) {
-		struct ft_test_node *n = node_alloc(i);
-
-		if (insert_u64(ft, i, n) != CDS_FT_STATUS_OK)
-			abort();
-		n = node_alloc(1000 + i);
-		if (insert_u64(src, 1000 + i, n) != CDS_FT_STATUS_OK)
-			abort();
-	}
-	before = cds_ft_count_keys(ft);
-	rcu_read_unlock();
-	cds_ft_make_exclusive(src);
-
-	s[0] = cds_ft_rekey_graft(ft, k2, 3, k1, 3);
-	s[1] = cds_ft_rekey_merge(ft, k2, 3, k1, 3);
-	for (i = 0; i < 2; i++) {
-		if (s[i] != CDS_FT_STATUS_NOT_SUPPORTED) {
-			fprintf(stderr, "%s: %s, want NOT_SUPPORTED\n",
-				op_name[i], cds_ft_status_to_string(s[i]));
-			ret = -1;
-		}
-	}
-	rcu_read_lock();
-	if (cds_ft_count_keys(ft) != before || cds_ft_count_keys(src) != 100) {
-		fprintf(stderr, "a refused bulk op changed a trie\n");
-		ret = -1;
-	}
-	rcu_read_unlock();
-	if (runc_check_all(ft, "bulk dst") || runc_check_all(src, "bulk src"))
-		ret = -1;
-	runc_drain_trie(src);
-	if (drain_and_destroy(ft, group))
-		ret = -1;
-	return ret;
-}
-
-/*
  * Check cds_ft_group_attr_set_rank_dynamic and cds_ft_group_rank_dynamic.
  * A NULL attr is refused.  With rank stats, the group keeps FINE writers
  * at depth 0 and at depth 2.  Without rank stats, the attribute is
@@ -46691,7 +46634,6 @@ int main(int argc, char **argv)
 	RUN_TEST(test_count_tracking);
 	RUN_TEST(test_rank_uncounted_attr);
 	RUN_TEST(test_rank_uncounted_queries);
-	RUN_TEST(test_rank_uncounted_bulk_refused);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);
 	RUN_TEST(test_rank_bulk_graft);

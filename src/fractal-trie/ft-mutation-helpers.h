@@ -24189,11 +24189,13 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
  * source trie, which holds no node of the walk.
  * ft_rank_restate_baked checks this in debug builds.
  *
- * A same-trie move would break this.  Its source detach folds -count
- * through @pending_pub_slot into the published top, a fresh node of the
- * walk (ft-graft.h, "THE FRESH NODES BELOW THE TOP").  cds_ft_rekey_graft
- * and cds_ft_rekey_merge refuse a group with uncounted nodes today.  Fix
- * this order before they accept one.
+ * A same-trie move needs both.  Its source detach folds -count through
+ * @pending_pub_slot into the published top, a fresh node of the walk
+ * (ft-graft.h, "THE FRESH NODES BELOW THE TOP").  So cds_ft_rekey_graft
+ * and cds_ft_rekey_merge run the walk after that fold and the store
+ * lane's, and before the publish's fold, which starts above the walk
+ * (step 3a'' of ft_rekey_graft_simple_attempt).  Their walk reads child
+ * slots through the txn (@ryw_slots).
  *
  * ft_rank_build_state has the rule in the other direction: no builder
  * may run after a count walk of the same txn.
@@ -24222,6 +24224,15 @@ struct ft_rank_restate {
 	struct cds_ft *ft;		/* the trie the content ends in */
 	struct ft_flip_txn *t;		/* NULL: plain stores */
 	struct ft_glue *glue;		/* the fresh nodes, or NULL */
+	struct ft_glue *glue2;		/* more fresh nodes, or NULL */
+	/* Fresh nodes no glue tracks (a rekey's copies), plain flags. */
+	struct cds_ft_inode_flag *extra[4];
+	unsigned int nr_extra;
+	/*
+	 * Read the child slots of existing nodes through @t (a same-trie
+	 * move, whose commit edits nodes of the walk's region).
+	 */
+	bool ryw_slots;
 	struct cds_ft_metadata *replaced;	/* the node the top replaces */
 	struct cds_ft_inode_flag *stay;	/* keeps its depth */
 	/*
@@ -24262,6 +24273,20 @@ struct cds_ft_inode_flag *ft_rs_resolve(struct ft_rank_restate *rs,
 					ft_compressed_node_ptr(b)->child == c)
 				return b;
 		}
+		for (i = 0; rs->glue2 && i < rs->glue2->nr_built; i++) {
+			struct cds_ft_inode_flag *b = rs->glue2->built[i];
+
+			if (ft_node_compressed(b) &&
+					ft_compressed_node_ptr(b)->child == c)
+				return b;
+		}
+		for (i = 0; i < (int) rs->nr_extra; i++) {
+			struct cds_ft_inode_flag *b = rs->extra[i];
+
+			if (ft_node_compressed(b) &&
+					ft_compressed_node_ptr(b)->child == c)
+				return b;
+		}
 		cn = ft_skip_to_compressed(rs->ft, v);
 		urcu_assert_debug(cn->child == c);
 		return ft_compressed_node_flag(cn);
@@ -24275,7 +24300,16 @@ struct cds_ft_inode_flag *ft_rs_resolve(struct ft_rank_restate *rs,
 static
 bool ft_rs_fresh(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf)
 {
-	return rs->glue && ft_glue_is_fresh(rs->ft, rs->glue, nf);
+	unsigned int i;
+
+	if (rs->glue && ft_glue_is_fresh(rs->ft, rs->glue, nf))
+		return true;
+	if (rs->glue2 && ft_glue_is_fresh(rs->ft, rs->glue2, nf))
+		return true;
+	for (i = 0; i < rs->nr_extra; i++)
+		if (ft_node_ptr(rs->extra[i]) == ft_node_ptr(nf))
+			return true;
+	return false;
 }
 
 /* Return the state word of @m, with this txn's record on it if any. */
@@ -24290,6 +24324,31 @@ unsigned long ft_rs_word(struct ft_rank_restate *rs, struct cds_ft_metadata *m)
 			return (unsigned long) ft_txn_rec_new(r);
 	}
 	return ft_rank_word_load(m);
+}
+
+/*
+ * True when the walk reads the child slots of @nf through its txn: a
+ * same-trie move, and @nf an existing node.  A fresh node's body is
+ * final already.
+ */
+static
+bool ft_rs_ryw(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf)
+{
+	return rs->ryw_slots && rs->t && ft_txn_live(rs->t->mtxn) &&
+		!ft_rs_fresh(rs, nf);
+}
+
+/*
+ * Return the value the commit leaves in the child slot @slot, whose
+ * current value is @cur: this txn's record on it, or @cur.
+ */
+static
+struct cds_ft_inode_flag *ft_rs_slot_ryw(struct ft_rank_restate *rs,
+		void **slot, struct cds_ft_inode_flag *cur)
+{
+	const struct ft_txn_rec *r = ft_txn_find(rs->t->mtxn, slot);
+
+	return r ? (struct cds_ft_inode_flag *) ft_txn_rec_new(r) : cur;
 }
 
 /*
@@ -24313,6 +24372,8 @@ int ft_rs_next_child(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf,
 		if (pos > 0)
 			return -1;
 		v = ft_cn_child_dereference_acquire_prefetch(cn);
+		if (ft_rs_ryw(rs, nf))
+			v = ft_rs_slot_ryw(rs, (void **) &cn->child, v);
 		*cn_depth = n + cn->len;
 		if (!v)
 			return -1;
@@ -24320,11 +24381,26 @@ int ft_rs_next_child(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf,
 			*c = ft_rs_resolve(rs, v);
 		return 0;
 	}
-	if (pos > 255)
-		return -1;
-	v = ft_node_get_direction(rs->ft, nf, pos - 1, &key, FT_RIGHT, true);
-	if (!v)
-		return -1;
+	for (;;) {
+		if (pos > 255)
+			return -1;
+		v = ft_node_get_direction(rs->ft, nf, pos - 1, &key, FT_RIGHT,
+			true);
+		if (!v)
+			return -1;
+		if (ft_rs_ryw(rs, nf)) {
+			struct cds_ft_inode_flag **slot = NULL;
+
+			(void) ft_node_get_nth_skip(nf, &slot, key, FT_PF_NONE);
+			if (slot)
+				v = ft_rs_slot_ryw(rs, (void **) slot, v);
+			if (!v) {	/* this commit clears the slot */
+				pos = key + 1;
+				continue;
+			}
+		}
+		break;
+	}
 	*cn_depth = n + 1;
 	if (!ft_rank_flag_leaf(v))
 		*c = ft_rs_resolve(rs, v);
