@@ -976,6 +976,7 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 			ft_op_conflict(op);	/* age it, like a retry */\
 			retries--;					\
 			*bail = 0;					\
+			ft_compact_replan_wait(op);			\
 			holder = &ft->root;				\
 			holder_owner = NULL;				\
 			depth = 0;					\
@@ -984,6 +985,24 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 		if (*bail)						\
 			return;						\
 	} while (0)
+
+/*
+ * Between two walks of one key: close the attempt, wait for the lock word
+ * which refused it to clear, and open the next attempt.  A point op waits
+ * the same way when it held the lane (ft_txn_attempt_bail).  The pass waits
+ * whether or not it holds the lane: it restarted at once before, so a
+ * writer which held the word for one commit cost it all its walks.  The
+ * wait yields and is bounded (ft_lane_refused_wait).  No node lock is held
+ * here: each relocation releases its own.  ft_op_begin() then takes the
+ * lane if the op has earned it.
+ */
+static inline
+void ft_compact_replan_wait(struct ft_op *op)
+{
+	ft_op_end(op);
+	ft_lane_refused_wait();
+	ft_op_begin(op);
+}
 
 static
 void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
@@ -1201,7 +1220,43 @@ struct cds_ft_compact_state {
 	 * Reset at each step entry (a fresh attempt clears it).
 	 */
 	int bail;		/* 0, or the errno that stopped the last step */
+	/*
+	 * The lost attempts and the learned cost of the current key, carried
+	 * from step to step.  Each step builds a new op.  Seeded with these,
+	 * the op of a key which keeps losing earns the escalation lane
+	 * (ft_op_earned_lane) after a few BUSY steps, as a point op does
+	 * after its retries.  Without them each step started at 0 and lost
+	 * at most FT_COMPACT_DESCEND_RETRIES + 1 attempts: never enough.
+	 * Reset when the cursor passes a key.
+	 */
+	unsigned long op_retry;
+	unsigned int op_cost;
+	unsigned long busy_run;	/* BUSY steps in a row on the current key */
 };
+
+/*
+ * Counts of the compaction steps of the process, for the tests
+ * (_cds_ft_debug_compact_counts): steps, BUSY steps, the most BUSY steps
+ * in a row on one key, the key attempts made in the escalation lane, and
+ * the longest and the total time such an attempt held the lane, in ns:
+ * the time the trie's point writers queue behind it.  Only the thread of
+ * a pass writes them, once per step or key: a writer, never a reader.
+ */
+enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE,
+	FT_CD_LANE_NS_MAX, FT_CD_LANE_NS_SUM, FT_CD_NR };
+static unsigned long ft_compact_dbg[FT_CD_NR];
+
+int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr);
+
+/* Copy up to @nr of the counts above into @counts.  Return 1. */
+int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		counts[i] = i < FT_CD_NR ? uatomic_read(&ft_compact_dbg[i]) : 0;
+	return 1;
+}
 
 /*
  * Start a pass.  Return NULL, with *@busy false on allocation failure, or
@@ -1262,10 +1317,15 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 	unsigned long relocated = 0;
 	bool resume_inclusive;
 	struct ft_op optxn;
+	struct timespec lt0 = { 0, 0 };
+	bool laned;
 
 	ft_txn_op_init(ft, &optxn);
 	if (st->done)
 		return CDS_FT_COMPACT_DONE;
+	optxn.retry = st->op_retry;
+	optxn.txn.cost = st->op_cost;
+	uatomic_inc(&ft_compact_dbg[FT_CD_STEPS]);
 	if (batch == 0)
 		batch = FT_COMPACT_BATCH_DEFAULT;
 
@@ -1355,10 +1415,32 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 			break;
 		}
 		ft_op_begin(&optxn);
+		laned = optxn.in_lane;
+		if (laned) {
+			uatomic_inc(&ft_compact_dbg[FT_CD_LANE]);
+			clock_gettime(CLOCK_MONOTONIC, &lt0);
+		}
 		ft_compact_descend(ft, key, key_len,
 				ft->group->ordered_list_set ? st->iter->node : NULL,
 				&relocated, &st->bail, &optxn);
 		ft_op_end(&optxn);
+		if (laned) {
+			struct timespec lt1;
+			unsigned long ns;
+
+			clock_gettime(CLOCK_MONOTONIC, &lt1);
+			ns = (unsigned long) ((lt1.tv_sec - lt0.tv_sec) *
+				1000000000L + (lt1.tv_nsec - lt0.tv_nsec));
+			uatomic_add(&ft_compact_dbg[FT_CD_LANE_NS_SUM], ns);
+			if (ns > uatomic_read(&ft_compact_dbg[FT_CD_LANE_NS_MAX]))
+				uatomic_set(&ft_compact_dbg[FT_CD_LANE_NS_MAX], ns);
+		}
+		if (!st->bail) {
+			/* The key is done: the next one starts unaged. */
+			optxn.retry = 0;
+			optxn.txn.cost = 0;
+			st->busy_run = 0;
+		}
 		/*
 		 * ☞ THE CELL IS NOW RELOCATED INSIDE THE WALK
 		 * (ft_compact_descend).  That frame has the chain's HOLDER and
@@ -1401,6 +1483,15 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 	 * -ENOMEM are reported APART: a caller told OOM frees memory, which is
 	 * the wrong remedy for a peer that merely held a lock-set.
 	 */
+	st->op_retry = optxn.retry;
+	st->op_cost = optxn.txn.cost;
+	if (st->bail == -EAGAIN) {
+		unsigned long run = ++st->busy_run;
+
+		uatomic_inc(&ft_compact_dbg[FT_CD_BUSY]);
+		if (run > uatomic_read(&ft_compact_dbg[FT_CD_BUSY_RUN_MAX]))
+			uatomic_set(&ft_compact_dbg[FT_CD_BUSY_RUN_MAX], run);
+	}
 	if (st->bail)
 		return st->bail == -EAGAIN ? CDS_FT_COMPACT_BUSY :
 			CDS_FT_COMPACT_OOM;

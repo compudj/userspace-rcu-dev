@@ -4850,7 +4850,9 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  * After an OOM, free memory first.  Then call this again to RESUME.  On
  * BUSY there is nothing to free.  The step then re-attempts that key
  * inclusively and loses no key.  (An un-relocated node of any key pins its
- * whole old arena range against reclaim.)
+ * whole old arena range against reclaim.)  @st carries the attempts the key
+ * lost from step to step: after a few BUSY steps on one key, the step takes
+ * the trie's escalation lane, as a point operation does after its retries.
  */
 enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		size_t batch);
