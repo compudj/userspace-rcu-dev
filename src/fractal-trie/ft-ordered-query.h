@@ -403,6 +403,78 @@ bool ft_rank_walk_exclude_enter(struct cds_ft *ft)
 #define FT_RANK_SHORT_RETRIES	16
 
 /*
+ * Counts of the rare arms of the rank passes, for the tests
+ * (_cds_ft_debug_rank_pass_counts).  Each one is reached only when a writer
+ * changed the trie under a pass.  The index names are in the test.  Keep
+ * the order.
+ *
+ * Built only with DEBUG_RCU or CONFIG_RCU_DEBUG (--enable-rcu-debug), as
+ * the other rank debug counts.  An increment is a store by a reader into
+ * a word shared by every reader.  Under writer churn the arms are not rare,
+ * so the line would move between reader CPUs.  A release build keeps the
+ * passes read-only.
+ */
+enum ft_rank_dbg {
+	FT_RD_FWD_EXT_MERGE,	/* forward, children of the start node merged */
+	FT_RD_FWD_UP_MERGE,	/* forward walk-up, an ancestor merged */
+	FT_RD_FWD_DESC_MERGE,	/* forward descent, a node merged */
+	FT_RD_REV_UP_MERGE_COUNT, /* reverse walk-up, counting loop */
+	FT_RD_REV_UP_MERGE_DESC, /* reverse walk-up, descending loop */
+	FT_RD_REV_DESC_MERGE,	/* reverse descent, a node merged */
+	FT_RD_REWIND2,		/* any merge arm above, with rewind >= 2 */
+	FT_RD_NTH_SHORT,	/* lookup_nth / _last retried a short pass */
+	FT_RD_SKIP_SHORT,	/* a skip retried a short pass */
+	FT_RD_SHORT_GAVEUP,	/* FT_RANK_SHORT_RETRIES ran out: NOT_FOUND */
+	FT_RD_FWD_RESIDUAL,	/* forward: children held fewer than counted */
+	FT_RD_REV_RESIDUAL,	/* reverse: siblings held fewer than counted */
+	FT_RD_END_LEAF,		/* start key removed: FT_REBUILD_LEAF */
+	FT_RD_END_NO_CHILD,	/* ... FT_REBUILD_NO_CHILD */
+	FT_RD_END_RUN_AFTER,	/* ... FT_REBUILD_RUN_AFTER */
+	FT_RD_END_RUN_BEFORE,	/* ... FT_REBUILD_RUN_BEFORE */
+	FT_RD_END_NO_SELF,	/* ... the node stays, without the key */
+	FT_RD_NR,
+};
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+static unsigned long ft_rank_dbg_count[FT_RD_NR];
+
+#define FT_RANK_DBG_INC(i)	uatomic_inc(&ft_rank_dbg_count[i])
+#else
+#define FT_RANK_DBG_INC(i)	do { } while (0)
+#endif
+#define FT_RANK_DBG_MERGE(i, rewind)				\
+	do {							\
+		FT_RANK_DBG_INC(i);				\
+		if ((rewind) >= 2)				\
+			FT_RANK_DBG_INC(FT_RD_REWIND2);		\
+	} while (0)
+
+int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr);
+
+/*
+ * Copy up to @nr counts of enum ft_rank_dbg into @counts.  Return 1, or 0
+ * with every count 0 when the counts are not built.
+ */
+int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++) {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		counts[i] = i < FT_RD_NR ?
+			uatomic_read(&ft_rank_dbg_count[i]) : 0;
+#else
+		counts[i] = 0;
+#endif
+	}
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	return 1;
+#else
+	return 0;
+#endif
+}
+
+/*
  * REKEY-COHERENT RANK DESCENT: the point lookup's two passes
  * (ft_lookup_two_descents).
  *
@@ -634,8 +706,13 @@ next_level:
 	 * root, or under a run, whose count it did not compare: the trie
 	 * holds no key of rank @n, and no count is read again.
 	 */
-	if (!wit && chose && short_tries++ < FT_RANK_SHORT_RETRIES)
-		goto again;
+	if (!wit && chose) {
+		if (short_tries++ < FT_RANK_SHORT_RETRIES) {
+			FT_RANK_DBG_INC(FT_RD_NTH_SHORT);
+			goto again;
+		}
+		FT_RANK_DBG_INC(FT_RD_SHORT_GAVEUP);
+	}
 	iter->node = NULL;
 	iter->cache_valid = true;
 	iter_debug_path_update(iter);
@@ -895,8 +972,13 @@ next_level:
 	 * root, or under a run, whose count it did not compare: the trie
 	 * holds no key of rank @n, and no count is read again.
 	 */
-	if (!wit && chose && short_tries++ < FT_RANK_SHORT_RETRIES)
-		goto again;
+	if (!wit && chose) {
+		if (short_tries++ < FT_RANK_SHORT_RETRIES) {
+			FT_RANK_DBG_INC(FT_RD_NTH_SHORT);
+			goto again;
+		}
+		FT_RANK_DBG_INC(FT_RD_SHORT_GAVEUP);
+	}
 	iter->node = NULL;
 	iter->cache_valid = true;
 	iter_debug_path_update(iter);
@@ -1281,9 +1363,11 @@ again:
 	case FT_REBUILD_AT_KEY:
 		break;
 	case FT_REBUILD_LEAF:
+		FT_RANK_DBG_INC(FT_RD_END_LEAF);
 		level = depth;
 		goto walk_up;
 	case FT_REBUILD_RUN_AFTER:
+		FT_RANK_DBG_INC(FT_RD_END_RUN_AFTER);
 	{
 		struct cds_ft_compressed_node *cn =
 			ft_compressed_node_ptr(deepest);
@@ -1300,10 +1384,15 @@ again:
 			goto descend_forward;
 		}
 		remaining -= ck;
+		level = depth + 1;
+		goto walk_up;
 	}
-		/* fall through */
 	case FT_REBUILD_NO_CHILD:
+		FT_RANK_DBG_INC(FT_RD_END_NO_CHILD);
+		level = depth + 1;
+		goto walk_up;
 	case FT_REBUILD_RUN_BEFORE:
+		FT_RANK_DBG_INC(FT_RD_END_RUN_BEFORE);
 		level = depth + 1;
 		goto walk_up;
 	}
@@ -1331,10 +1420,13 @@ again:
 			ft_wit_nr_keys_load(ft, wit, parent);
 
 		/* Unless a writer removed it: then there is no self. */
-		if (right_keys && ft_dereference_external_acquire(
-				cds_ft_item_to_metadata(
-					ft_node_ptr(parent))->external_nodes))
-			right_keys--;
+		if (ft_dereference_external_acquire(cds_ft_item_to_metadata(
+				ft_node_ptr(parent))->external_nodes)) {
+			if (right_keys)
+				right_keys--;
+		} else {
+			FT_RANK_DBG_INC(FT_RD_END_NO_SELF);
+		}
 
 		if (remaining <= right_keys) {
 			/*
@@ -1408,6 +1500,7 @@ again:
 						if (caa_unlikely(!anchor))
 							FT_RANK_PASS_TORN();	/* a stale slot */
 						if (caa_unlikely(rewind)) {
+							FT_RANK_DBG_MERGE(FT_RD_FWD_EXT_MERGE, rewind);
 							ck = ft_wit_child_key_count(ft,
 								wit, at_pos);
 							if (remaining < ck) {
@@ -1437,6 +1530,7 @@ again:
 							&child_key, FT_RIGHT, true);
 				}
 			}
+			FT_RANK_DBG_INC(FT_RD_FWD_RESIDUAL);
 			remaining++;	/* back to 1-indexed for the walk-up */
 		} else {
 			remaining -= right_keys;
@@ -1499,6 +1593,7 @@ walk_up:
 					if (caa_unlikely(!anchor))
 						FT_RANK_PASS_TORN();	/* a stale slot */
 					if (caa_unlikely(rewind)) {
+						FT_RANK_DBG_MERGE(FT_RD_FWD_UP_MERGE, rewind);
 						ck = ft_wit_child_key_count(ft, wit,
 							at_pos);
 						if (remaining <= ck) {
@@ -1647,6 +1742,7 @@ descend_forward:
 					 * adds nothing at its next level.
 					 */
 					node_flag = merged;
+					FT_RANK_DBG_MERGE(FT_RD_FWD_DESC_MERGE, rewind);
 					level += 1 - (int) rewind;
 					goto next_forward_level;
 				}
@@ -1688,8 +1784,13 @@ next_forward_level:
 			goto end;
 		}
 		/* Ran short: see FT_RANK_SHORT_RETRIES. */
-		if (!wit && short_tries++ < FT_RANK_SHORT_RETRIES)
-			goto again;
+		if (!wit) {
+			if (short_tries++ < FT_RANK_SHORT_RETRIES) {
+				FT_RANK_DBG_INC(FT_RD_SKIP_SHORT);
+				goto again;
+			}
+			FT_RANK_DBG_INC(FT_RD_SHORT_GAVEUP);
+		}
 		goto not_found;
 	}
 
@@ -1908,6 +2009,7 @@ again:
 	case FT_REBUILD_AT_KEY:
 		break;
 	case FT_REBUILD_LEAF:
+		FT_RANK_DBG_INC(FT_RD_END_LEAF);
 		if (remaining == 1) {
 			int j;
 
@@ -1925,10 +2027,15 @@ again:
 		remaining--;
 		break;
 	case FT_REBUILD_NO_CHILD:
+		FT_RANK_DBG_INC(FT_RD_END_NO_CHILD);
+		level = depth + 1;
+		break;
 	case FT_REBUILD_RUN_AFTER:
+		FT_RANK_DBG_INC(FT_RD_END_RUN_AFTER);
 		level = depth + 1;
 		break;
 	case FT_REBUILD_RUN_BEFORE:
+		FT_RANK_DBG_INC(FT_RD_END_RUN_BEFORE);
 	{
 		unsigned long ck = ft_wit_child_key_count(ft, wit, deepest);
 
@@ -2017,6 +2124,7 @@ again:
 					if (caa_unlikely(!anchor))
 						FT_RANK_PASS_TORN();	/* a stale slot */
 					if (caa_unlikely(rewind)) {
+						FT_RANK_DBG_MERGE(FT_RD_REV_UP_MERGE_COUNT, rewind);
 						left_keys += ft_wit_child_key_count(ft,
 							wit, at_pos);
 						break;
@@ -2072,6 +2180,7 @@ again:
 							if (caa_unlikely(!anchor))
 								FT_RANK_PASS_TORN();	/* a stale slot */
 							if (caa_unlikely(rewind)) {
+								FT_RANK_DBG_MERGE(FT_RD_REV_UP_MERGE_DESC, rewind);
 								ck = ft_wit_child_key_count(
 									ft, wit, at_pos);
 								if (remaining <= ck) {
@@ -2126,6 +2235,7 @@ again:
 				 * @remaining is down by the keys this loop
 				 * saw.  Go up with it.
 				 */
+				FT_RANK_DBG_INC(FT_RD_REV_RESIDUAL);
 				if (a_ext)
 					remaining--;
 				continue;
@@ -2213,6 +2323,7 @@ descend_reverse:
 					}
 					/* As in the forward pass. */
 					node_flag = merged;
+					FT_RANK_DBG_MERGE(FT_RD_REV_DESC_MERGE, rewind);
 					level += 1 - (int) rewind;
 					goto next_reverse_level;
 				}
@@ -2276,8 +2387,13 @@ next_reverse_level:
 			goto end;
 		}
 		/* Ran short: see FT_RANK_SHORT_RETRIES. */
-		if (!wit && short_tries++ < FT_RANK_SHORT_RETRIES)
-			goto again;
+		if (!wit) {
+			if (short_tries++ < FT_RANK_SHORT_RETRIES) {
+				FT_RANK_DBG_INC(FT_RD_SKIP_SHORT);
+				goto again;
+			}
+			FT_RANK_DBG_INC(FT_RD_SHORT_GAVEUP);
+		}
 		goto not_found;
 	}
 
