@@ -978,17 +978,14 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
  */
 #define FT_COMPACT_REPLAN_OR_STOP()					\
 	do {								\
-		bool wl_ = ft_wlock_held == ft;				\
-									\
-		if (*bail == -EAGAIN && retries && !wl_ && !*waits)	\
+		if (*bail == -EAGAIN && retries && !*waits)		\
 			uatomic_inc(&ft_compact_dbg[FT_CD_WAIT_CAPPED]);\
 		else if (*bail == -EAGAIN && retries) {			\
 			ft_op_conflict(op);	/* age it, like a retry */\
 			retries--;					\
 			*bail = 0;					\
-			if (!wl_)					\
-				(*waits)--;				\
-			ft_compact_replan_wait(op, !wl_);		\
+			(*waits)--;					\
+			ft_compact_replan_wait(op);			\
 			holder = &ft->root;				\
 			holder_owner = NULL;				\
 			depth = 0;					\
@@ -1019,7 +1016,6 @@ enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
 	FT_CD_LANE_JOINED, FT_CD_LANE_NS_MAX, FT_CD_LANE_NS_SUM,
 	FT_CD_KEPT,	/* a walk lost while the key held a lane episode */
 	FT_CD_WAITS,	/* waits between two walks */
-	FT_CD_WAIT_SKIPPED,	/* lost walks under the FT-wide lock: no wait */
 	FT_CD_WAIT_CAPPED,	/* steps ended BUSY with no wait left */
 	FT_CD_STEP_WAITS_MAX,	/* the most waits in one step */
 	FT_CD_NR };
@@ -1123,12 +1119,17 @@ void ft_compact_op_end(struct ft_op *op)
  * walk ends the step BUSY, and the key's lost walks carry to the next
  * step.
  *
- * @wait is false when the step holds the FT-wide writer lock (bulk mode,
- * or a COARSE trie).  The point writers then queue behind that lock, so a
- * wait would hold them back too.  The walk starts again at once.
+ * The step waits, and is capped, the same way when it holds the FT-wide
+ * writer lock (bulk mode, or a COARSE trie).  That lock does not exclude
+ * every point writer on a FINE trie.  At the bulk gate's two edges, point
+ * ops which sampled the gate clear still run beside the step with DLM
+ * node locks only (ft_bulk_window_owner).  So do FINE promotions
+ * (ft_rank_promote) and FINE recount steps.  Any of them can hold the
+ * refused word.  Writers queued on the FT-wide lock wait for the step's
+ * waits too, so the cap bounds their delay.
  */
 static inline
-void ft_compact_replan_wait(struct ft_op *op, bool wait)
+void ft_compact_replan_wait(struct ft_op *op)
 {
 	if (op->lane_published) {
 		FT_LANE_DBG_INC(FT_LD_KEPT);
@@ -1140,13 +1141,8 @@ void ft_compact_replan_wait(struct ft_op *op, bool wait)
 		ft_acq_contended--;
 	}
 	ft_compact_op_end(op);
-	if (wait) {
-		uatomic_inc(&ft_compact_dbg[FT_CD_WAITS]);
-		ft_lane_refused_wait(op->flavor);
-	} else {
-		ft_acq_refused_word = NULL;
-		uatomic_inc(&ft_compact_dbg[FT_CD_WAIT_SKIPPED]);
-	}
+	uatomic_inc(&ft_compact_dbg[FT_CD_WAITS]);
+	ft_lane_refused_wait(op->flavor);
 	ft_compact_op_begin(op);
 }
 

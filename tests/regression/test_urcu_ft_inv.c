@@ -31652,7 +31652,7 @@ extern int _cds_ft_debug_compact_counts(unsigned long *counts,
 		unsigned int nr) __attribute__((weak));
 enum { CB_C_STEPS, CB_C_BUSY, CB_C_BUSY_RUN_MAX, CB_C_LANE_EARNED,
 	CB_C_LANE_JOINED, CB_C_LANE_NS_MAX, CB_C_LANE_NS_SUM, CB_C_KEPT,
-	CB_C_WAITS, CB_C_WAIT_SKIPPED, CB_C_WAIT_CAPPED, CB_C_STEP_WAITS_MAX,
+	CB_C_WAITS, CB_C_WAIT_CAPPED, CB_C_STEP_WAITS_MAX,
 	CB_C_NR };
 extern unsigned long _cds_ft_debug_arena_unmaps(void) __attribute__((weak));
 
@@ -31976,18 +31976,15 @@ static int inv_compact_busy_memory(void)
  * its last walk.  It waits inside its read-side section.  So the step's
  * total waits are capped: at most CWAIT_STEP_MAX, then the next lost walk
  * ends the step BUSY.  A step which holds the FT-wide writer lock (bulk
- * mode) does not wait at all: the point writers queue behind that lock.
+ * mode) waits and is capped the same way: at the bulk gate's edges, point
+ * ops which sampled the gate clear can hold the refused word.
  *
  * Each key's first CWAIT_LOSE walks lose (_cds_ft_debug_compact_lose).
  * One key then waits less than the cap, and a step of several keys
- * reaches it.  Checked, from the library's compaction counts:
- *   - without the bulk gate, every step waits at most CWAIT_STEP_MAX
- *     times, the first step reaches the cap and ends BUSY, and the pass
- *     completes;
- *   - with the bulk gate raised (_cds_ft_debug_bulk_gate_enter), no step
- *     waits, the lost walks are counted as skipped waits, no step ends
- *     BUSY, and the pass completes.
- * Debug builds only.
+ * reaches it.  Checked, from the library's compaction counts, without
+ * the bulk gate and with it raised (_cds_ft_debug_bulk_gate_enter): every
+ * step waits at most CWAIT_STEP_MAX times, the first step reaches the cap
+ * and ends BUSY, and the pass completes.  Debug builds only.
  */
 #define CWAIT_KEYS	2000	/* cbusy_build keeps one key in five */
 #define CWAIT_LOSE	3
@@ -32026,28 +32023,20 @@ static int cwait_pass(struct cds_ft *ft, bool bulk)
 		steps < 100000);
 	cds_ft_compact_end(st);
 	fprintf(stderr, "# inv_compact_step_wait %s: %s after %lu steps (%lu "
-		"BUSY, first %d); waits %lu, at most %lu in one step; skipped "
-		"%lu; steps ended at the cap %lu\n", what,
+		"BUSY, first %d); waits %lu, at most %lu in one step; steps "
+		"ended at the cap %lu\n", what,
 		s == CDS_FT_COMPACT_DONE ? "DONE" : "NOT DONE", steps, busy,
 		(int) first, c1[CB_C_WAITS] - c0[CB_C_WAITS], most,
-		c1[CB_C_WAIT_SKIPPED] - c0[CB_C_WAIT_SKIPPED],
 		c1[CB_C_WAIT_CAPPED] - c0[CB_C_WAIT_CAPPED]);
 	if (s != CDS_FT_COMPACT_DONE) {
 		fprintf(stderr, "inv_compact_step_wait %s: not done\n", what);
 		ret = -1;
 	}
-	if (bulk && (c1[CB_C_WAITS] != c0[CB_C_WAITS] || busy ||
-			c1[CB_C_WAIT_SKIPPED] == c0[CB_C_WAIT_SKIPPED])) {
-		fprintf(stderr, "inv_compact_step_wait: a step waited under "
-			"the FT-wide lock, or ended BUSY, or lost no walk\n");
-		ret = -1;
-	}
-	if (!bulk && (most > CWAIT_STEP_MAX ||
-			first != CDS_FT_COMPACT_BUSY ||
-			c1[CB_C_WAIT_CAPPED] == c0[CB_C_WAIT_CAPPED])) {
-		fprintf(stderr, "inv_compact_step_wait: a step waited %lu "
+	if (most > CWAIT_STEP_MAX || first != CDS_FT_COMPACT_BUSY ||
+			c1[CB_C_WAIT_CAPPED] == c0[CB_C_WAIT_CAPPED]) {
+		fprintf(stderr, "inv_compact_step_wait %s: a step waited %lu "
 			"times (cap %d), or the cap never ended a step\n",
-			most, CWAIT_STEP_MAX);
+			what, most, CWAIT_STEP_MAX);
 		ret = -1;
 	}
 	return ret;

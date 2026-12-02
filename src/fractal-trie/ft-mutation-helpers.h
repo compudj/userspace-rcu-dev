@@ -3895,8 +3895,8 @@ static inline void ft_dbg_held_at(const struct cds_ft_metadata *meta, int line)
  * metadata: the section keeps its node allocated, so the poll reads that
  * node's word and cannot fault.  ft_txn_attempt_bail opens this section
  * before the attempt's own section closes.  A compaction step waits inside
- * the step's section (ft_compact_replan_wait), never under the FT-wide
- * writer lock.  The wait:
+ * the step's section (ft_compact_replan_wait), also when it holds the
+ * FT-wide writer lock.  The wait:
  *  - YIELDS, because spinning here is what starves the holder.  It uses the
  *    ladder's microsecond rungs: 10us doubling to 640us, ~1.3 ms in all.
  *  - stays ONLINE.  A point op may run inside the caller's read section (a

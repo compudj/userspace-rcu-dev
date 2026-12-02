@@ -4891,8 +4891,9 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  * word which refused the last walk.  It waits inside its read-side
  * section, so it holds back grace periods.  A step waits at most 8 times
  * in all, ~10 ms; the next lost walk ends it BUSY.  While a bulk op is
- * live, the step holds the trie-wide writer lock: it does not wait then,
- * and walks the key again at once.
+ * live, the step holds the trie-wide writer lock, and waits the same way:
+ * at the bulk gate's edges, point operations can still hold node locks
+ * beside it.
  */
 enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		size_t batch);
