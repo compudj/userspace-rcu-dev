@@ -1117,6 +1117,22 @@ void cds_ft_debug_ext_violation(unsigned int kind, struct cds_ft *ft,
 #endif
 
 /*
+ * _cds_ft_debug_lock_underflows: return the number of lock releases, over
+ * all tries, which drove a lock word's take/release balance below zero:
+ * a word released more often than taken, or released after its node was
+ * freed.  Debug builds only (FT_DT_ARMED); 0 otherwise.
+ */
+unsigned long _cds_ft_debug_lock_underflows(void);
+unsigned long _cds_ft_debug_lock_underflows(void)
+{
+#if FT_DT_ARMED
+	return uatomic_read(&ft_dt_underflow);
+#else
+	return 0;
+#endif
+}
+
+/*
  * TEST/DEBUG (NOT public API).  Uncounted nodes
  * (cds_ft_group_attr_set_rank_dynamic).
  *

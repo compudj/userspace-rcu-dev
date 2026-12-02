@@ -1513,6 +1513,16 @@ long cds_ft_fault_lock_countdown = -1;
 long cds_ft_fault_commit_countdown = -1;
 
 /*
+ * Test-only fault injection for the growth of a flip-txn's record
+ * reservation (ft_flip_txn_reserve).  It has the same arm-to-N semantics
+ * as the counters above: the (N+1)-th reserve fails, as an allocation
+ * failure would.  No other knob reaches it: the arena and flip-txn
+ * counters fail other allocations.  It drives the bails which follow a
+ * failed ft_flip_txn_reserve_extra, such as the rekey's marks loop.
+ */
+long cds_ft_fault_reserve_countdown = -1;
+
+/*
  * Test-only COMMIT-abort injection for the REPLACE FAMILY:
  *
  *   - _cds_ft_insert_replace's chain + one-commit publishes;

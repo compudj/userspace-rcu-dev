@@ -4816,6 +4816,18 @@ struct ft_flip_txn *ft_flip_txn_acquire_bounded_at(FT_TK_SITE_PARAM
 static inline
 bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
 {
+#ifdef FEATURE_FT_FAULT_INJECT
+	extern long cds_ft_fault_reserve_countdown;
+
+	/* Test-only: fail as an allocation failure would. */
+	if (cds_ft_fault_reserve_countdown >= 0) {
+		if (cds_ft_fault_reserve_countdown == 0) {
+			cds_ft_fault_reserve_countdown = -1;
+			return false;
+		}
+		cds_ft_fault_reserve_countdown--;
+	}
+#endif
 	if (!ft_txn_reserve(t->mtxn, cap))
 		return false;
 	t->reserved = true;
