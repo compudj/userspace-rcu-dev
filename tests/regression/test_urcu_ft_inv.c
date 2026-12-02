@@ -31647,7 +31647,10 @@ static int inv_compact_one_pass(void)
 #define CBUSY_MEM_MS		5000
 #define CBUSY_MEM_SLACK_MB	64
 
-/* The library's counts of compaction steps (ft-compact.h), if built. */
+/*
+ * The library's counts of compaction steps (ft-compact.h).  A release
+ * library defines the getter but keeps no counts: it returns 0.
+ */
 extern int _cds_ft_debug_compact_counts(unsigned long *counts,
 		unsigned int nr) __attribute__((weak));
 enum { CB_C_STEPS, CB_C_BUSY, CB_C_BUSY_RUN_MAX, CB_C_LANE_EARNED,
@@ -31779,11 +31782,13 @@ static void cbusy_stop(struct cbusy_ctx *w, pthread_t *th, unsigned int nw,
 	}
 }
 
-static void cbusy_counts(unsigned long *c)
+/* Read the counts into @c.  Return 1 if the library keeps them, else 0. */
+static int cbusy_counts(unsigned long *c)
 {
 	memset(c, 0, CB_C_NR * sizeof(*c));
-	if (_cds_ft_debug_compact_counts)
-		(void) _cds_ft_debug_compact_counts(c, CB_C_NR);
+	if (!_cds_ft_debug_compact_counts)
+		return 0;
+	return _cds_ft_debug_compact_counts(c, CB_C_NR);
 }
 
 static int cbusy_done_run(unsigned int nw, bool hot)
@@ -31809,7 +31814,9 @@ static int cbusy_done_run(unsigned int nw, bool hot)
 		"slowest %.2f ms, %lu over 1 ms, %lu over 10 ms\n", nw,
 		hot ? " hot" : "", base_ops, base_max / 1e6, o1, o10);
 
-	cbusy_counts(c0);
+	if (!cbusy_counts(c0))
+		fprintf(stderr, "# cbusy: the compaction counts are not built "
+			"(debug builds only): they read 0 below\n");
 	cbusy_start(w, th, nw, ft, hot);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (elapsed_ms(&t0) < CBUSY_DONE_MS) {
@@ -32046,9 +32053,10 @@ static int inv_compact_step_wait(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft;
+	unsigned long c[CB_C_NR];
 	int ret = 0;
 
-	if (!_cds_ft_debug_compact_lose || !_cds_ft_debug_compact_counts ||
+	if (!_cds_ft_debug_compact_lose || !cbusy_counts(c) ||
 			!_cds_ft_debug_bulk_gate_enter ||
 			!_cds_ft_debug_bulk_gate_exit) {
 		fprintf(stderr, "# inv_compact_step_wait: needs a debug "
@@ -32205,7 +32213,7 @@ static int inv_lane_episode(void)
 	int ret = 0;
 
 	if (!_cds_ft_debug_lane_set_at || !_cds_ft_debug_lane_counts ||
-			!_cds_ft_debug_hold_ns ||
+			!_cds_ft_debug_hold_ns || !cbusy_counts(c0) ||
 			!_cds_ft_debug_compact_episode_open) {
 		fprintf(stderr, "# inv_lane_episode: needs a debug build\n");
 		return 0;

@@ -979,7 +979,7 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 #define FT_COMPACT_REPLAN_OR_STOP()					\
 	do {								\
 		if (*bail == -EAGAIN && retries && !*waits)		\
-			uatomic_inc(&ft_compact_dbg[FT_CD_WAIT_CAPPED]);\
+			FT_CD_INC(FT_CD_WAIT_CAPPED);			\
 		else if (*bail == -EAGAIN && retries) {			\
 			ft_op_conflict(op);	/* age it, like a retry */\
 			retries--;					\
@@ -1010,7 +1010,9 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
  *   - FT_CD_KEPT ... FT_CD_STEP_WAITS_MAX: see each one below.
  * The thread of a pass writes them, never a reader.  Passes on several
  * tries can run at once, so the maxima are updated with a cmpxchg
- * (ft_rank_ns_max).
+ * (ft_rank_ns_max).  Debug builds only (DEBUG_RCU or CONFIG_RCU_DEBUG),
+ * like the rank pass counts: in a release build they are not kept, and
+ * no lane time is measured.
  */
 enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
 	FT_CD_LANE_JOINED, FT_CD_LANE_NS_MAX, FT_CD_LANE_NS_SUM,
@@ -1019,18 +1021,41 @@ enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
 	FT_CD_WAIT_CAPPED,	/* steps ended BUSY with no wait left */
 	FT_CD_STEP_WAITS_MAX,	/* the most waits in one step */
 	FT_CD_NR };
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 static unsigned long ft_compact_dbg[FT_CD_NR];
+
+#define FT_CD_INC(i)		uatomic_inc(&ft_compact_dbg[i])
+#define FT_CD_ADD(i, v)		uatomic_add(&ft_compact_dbg[i], v)
+#define FT_CD_MAX(i, v)		ft_rank_ns_max(&ft_compact_dbg[i], v)
+#else
+#define FT_CD_INC(i)		do { } while (0)
+#define FT_CD_ADD(i, v)		do { (void) (v); } while (0)
+#define FT_CD_MAX(i, v)		do { (void) (v); } while (0)
+#endif
 
 int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr);
 
-/* Copy up to @nr of the counts above into @counts.  Return 1. */
+/*
+ * Copy up to @nr of the counts above into @counts (0 past FT_CD_NR), and
+ * return 1.  In a build without the counts, store 0 in each and return 0.
+ */
 int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr)
 {
 	unsigned int i;
 
-	for (i = 0; i < nr; i++)
-		counts[i] = i < FT_CD_NR ? uatomic_read(&ft_compact_dbg[i]) : 0;
+	for (i = 0; i < nr; i++) {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		counts[i] = i < FT_CD_NR ?
+			uatomic_read(&ft_compact_dbg[i]) : 0;
+#else
+		counts[i] = 0;
+#endif
+	}
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	return 1;
+#else
+	return 0;
+#endif
 }
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
@@ -1059,19 +1084,23 @@ void _cds_ft_debug_compact_lose(unsigned long n)
 }
 #endif
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /* When this thread's compaction op entered the lane. */
 static __thread struct timespec ft_compact_lane_t0;
+#endif
 
 /* ft_op_begin() for compaction: count a lane entry, start its clock. */
 static inline
 void ft_compact_op_begin(struct ft_op *op)
 {
 	ft_op_begin(op);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	if (op->in_lane) {
-		uatomic_inc(&ft_compact_dbg[ft_op_earned_lane(op) ?
-			FT_CD_LANE_EARNED : FT_CD_LANE_JOINED]);
+		FT_CD_INC(ft_op_earned_lane(op) ?
+			FT_CD_LANE_EARNED : FT_CD_LANE_JOINED);
 		clock_gettime(CLOCK_MONOTONIC, &ft_compact_lane_t0);
 	}
+#endif
 }
 
 /*
@@ -1086,10 +1115,13 @@ void ft_compact_op_begin(struct ft_op *op)
 static inline
 void ft_compact_op_end(struct ft_op *op)
 {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	bool laned = op->in_lane;
+#endif
 
 	ft_op_attempt_close(op);
 	ft_acq_contended = 0;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	if (laned) {
 		struct timespec t1;
 		unsigned long ns;
@@ -1097,9 +1129,10 @@ void ft_compact_op_end(struct ft_op *op)
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		ns = (unsigned long) ((t1.tv_sec - ft_compact_lane_t0.tv_sec) *
 			1000000000L + (t1.tv_nsec - ft_compact_lane_t0.tv_nsec));
-		uatomic_add(&ft_compact_dbg[FT_CD_LANE_NS_SUM], ns);
-		ft_rank_ns_max(&ft_compact_dbg[FT_CD_LANE_NS_MAX], ns);
+		FT_CD_ADD(FT_CD_LANE_NS_SUM, ns);
+		FT_CD_MAX(FT_CD_LANE_NS_MAX, ns);
 	}
+#endif
 }
 
 /*
@@ -1133,7 +1166,7 @@ void ft_compact_replan_wait(struct ft_op *op)
 {
 	if (op->lane_published) {
 		FT_LANE_DBG_INC(FT_LD_KEPT);
-		uatomic_inc(&ft_compact_dbg[FT_CD_KEPT]);
+		FT_CD_INC(FT_CD_KEPT);
 	}
 	/* Age the op once per refused lock-set, as ft_txn_attempt_bail. */
 	while (ft_acq_contended) {
@@ -1141,7 +1174,7 @@ void ft_compact_replan_wait(struct ft_op *op)
 		ft_acq_contended--;
 	}
 	ft_compact_op_end(op);
-	uatomic_inc(&ft_compact_dbg[FT_CD_WAITS]);
+	FT_CD_INC(FT_CD_WAITS);
 	ft_lane_refused_wait(op->flavor);
 	ft_compact_op_begin(op);
 }
@@ -1500,7 +1533,7 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	if (optxn.retry < uatomic_load(&ft_compact_preage, CMM_RELAXED))
 		optxn.retry = uatomic_load(&ft_compact_preage, CMM_RELAXED);
 #endif
-	uatomic_inc(&ft_compact_dbg[FT_CD_STEPS]);
+	FT_CD_INC(FT_CD_STEPS);
 	if (batch == 0)
 		batch = FT_COMPACT_BATCH_DEFAULT;
 
@@ -1660,16 +1693,16 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	ft_dbg_no_hold = 0;
 #endif
 	if (st->bail == -EAGAIN && optxn.lane_published)
-		uatomic_inc(&ft_compact_dbg[FT_CD_KEPT]);	/* BUSY, laned */
-	ft_rank_ns_max(&ft_compact_dbg[FT_CD_STEP_WAITS_MAX],
+		FT_CD_INC(FT_CD_KEPT);	/* BUSY, laned */
+	FT_CD_MAX(FT_CD_STEP_WAITS_MAX,
 		FT_COMPACT_STEP_WAITS - waits);
 	if (!keep)
 		ft_compact_episode_end(st);
 	if (st->bail == -EAGAIN) {
 		unsigned long run = ++st->busy_run;
 
-		uatomic_inc(&ft_compact_dbg[FT_CD_BUSY]);
-		ft_rank_ns_max(&ft_compact_dbg[FT_CD_BUSY_RUN_MAX], run);
+		FT_CD_INC(FT_CD_BUSY);
+		FT_CD_MAX(FT_CD_BUSY_RUN_MAX, run);
 	}
 	if (st->bail)
 		return st->bail == -EAGAIN ? CDS_FT_COMPACT_BUSY :
