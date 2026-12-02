@@ -2873,8 +2873,11 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	struct ft_op optxn;
 	bool rm_open = false;
 
-	if (rm_bracket)
-		ft_txn_op_init(dst_ft, &optxn);
+	/*
+	 * Initialized even when not bracketed: ft_txn_attempt_end() reads its
+	 * lane episode on every exit (struct ft_lane).
+	 */
+	ft_txn_op_init(dst_ft, &optxn);
 retry_merge:
 	if (rm_bracket) {
 		ft_op_begin(&optxn);

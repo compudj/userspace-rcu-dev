@@ -3454,11 +3454,25 @@ unsigned long ft_op_cost(const struct ft_op *op)
 	return op->txn.cost;
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+static unsigned long ft_lane_at_override;	/* see _cds_ft_debug_lane_set_at */
+#endif
+
 /* Attempts this op may lose before it earns the lane. */
 static inline
 unsigned long ft_op_lane_at(const struct ft_op *op)
 {
 	uint64_t n = ft_op_cost(op), t;
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	{
+		unsigned long o = uatomic_load(&ft_lane_at_override,
+				CMM_RELAXED);
+
+		if (caa_unlikely(o))
+			return o;
+	}
+#endif
 
 	if (!n)
 		n = 1;
@@ -3474,11 +3488,68 @@ int ft_op_earned_lane(const struct ft_op *op)
 	return op->retry >= ft_op_lane_at(op);
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Debug counts of lane episodes (_cds_ft_debug_lane_counts): episodes
+ * published and ended, lane entries an op made because another op's
+ * episode was active, and attempts which failed while their op held an
+ * episode ("kept": each one cleared @active before the episode scheme).  And an override of the lane threshold
+ * (_cds_ft_debug_lane_set_at), for the tests which need an op to earn the
+ * lane on demand.  Writers only.
+ */
+enum { FT_LD_PUBLISHED, FT_LD_ENDED, FT_LD_JOINED, FT_LD_KEPT, FT_LD_NR };
+static unsigned long ft_lane_dbg[FT_LD_NR];
+static unsigned long ft_lane_at_override;
+
+int _cds_ft_debug_lane_counts(unsigned long *counts, unsigned int nr);
+int _cds_ft_debug_lane_counts(unsigned long *counts, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		counts[i] = i < FT_LD_NR ? uatomic_read(&ft_lane_dbg[i]) : 0;
+	return 1;
+}
+
+void _cds_ft_debug_lane_set_at(unsigned long at);
+void _cds_ft_debug_lane_set_at(unsigned long at)
+{
+	uatomic_set(&ft_lane_at_override, at);
+}
+
+unsigned long _cds_ft_debug_lane_active(struct cds_ft *ft);
+unsigned long _cds_ft_debug_lane_active(struct cds_ft *ft)
+{
+	return uatomic_load(&ft->lane.active, CMM_RELAXED);
+}
+# define FT_LANE_DBG_INC(i)	uatomic_inc(&ft_lane_dbg[i])
+#else
+# define FT_LANE_DBG_INC(i)	do { } while (0)
+#endif
+
+/* Raise @active once for this op's episode (see struct ft_lane). */
 static inline
 void ft_op_lane_publish(struct ft_op *op)
 {
-	uatomic_store(&op->lane->active, 1, CMM_RELAXED);
+	if (op->lane_published)
+		return;
+	uatomic_inc(&op->lane->active);
 	op->lane_published = 1;
+	FT_LANE_DBG_INC(FT_LD_PUBLISHED);
+}
+
+/*
+ * The op's episode is over: lower @active if this op raised it.  Once per
+ * op, whatever way it ends (see struct ft_lane).  Idempotent.
+ */
+static inline
+void ft_op_episode_end(struct ft_op *op)
+{
+	if (!op->lane_published)
+		return;
+	uatomic_dec(&op->lane->active);
+	op->lane_published = 0;
+	FT_LANE_DBG_INC(FT_LD_ENDED);
 }
 
 static inline unsigned int ft_hold_trace_count(void);
@@ -3518,13 +3589,10 @@ void ft_op_lane_enter(struct ft_op *op)
 	op->in_lane = 1;
 }
 
+/* Leave the lane after an attempt.  @active stays: see struct ft_lane. */
 static inline
 void ft_op_lane_exit(struct ft_op *op)
 {
-	if (op->lane_published) {
-		uatomic_store(&op->lane->active, 0, CMM_RELAXED);
-		op->lane_published = 0;
-	}
 	op->in_lane = 0;
 	ft_op_lane_depth--;
 	(void) cds_fair_mutex_unlock(&op->lane->lock, &op->waiter);
@@ -3550,6 +3618,8 @@ void ft_op_begin(struct ft_op *op)
 				ft_op_earned_lane(op)) {
 			FT_OP_LANE_STAT(want);
 			ft_op_lane_enter(op);
+			if (!op->lane_published)
+				FT_LANE_DBG_INC(FT_LD_JOINED);
 		}
 	} else if (op->in_lane && !op->lane_published &&
 			ft_op_earned_lane(op)) {
@@ -3561,17 +3631,29 @@ void ft_op_begin(struct ft_op *op)
 }
 
 /*
- * Close the attempt ft_op_begin() opened.  Always paired with it.  Drop
- * any record the attempt did not commit, and release the turn.
+ * Close the attempt ft_op_begin() opened, which another attempt follows.
+ * Drop any record the attempt did not commit, and release the turn.  The
+ * op's lane episode, if any, goes on.
  */
 static inline
-void ft_op_end(struct ft_op *op)
+void ft_op_attempt_close(struct ft_op *op)
 {
 	ft_txn_discard(&op->txn);
 	if (op->flavor)
 		op->flavor->read_unlock();
 	if (op->in_lane)
 		ft_op_lane_exit(op);
+}
+
+/*
+ * Close the op's last attempt: the op is over (committed, or a terminal
+ * error).  As ft_op_attempt_close(), and end the op's lane episode.
+ */
+static inline
+void ft_op_end(struct ft_op *op)
+{
+	ft_op_attempt_close(op);
+	ft_op_episode_end(op);
 }
 
 /*
@@ -3627,6 +3709,8 @@ void ft_txn_attempt_end(struct ft_op *op, bool open)
 {
 	if (open)
 		ft_op_end(op);
+	else
+		ft_op_episode_end(op);	/* an earlier attempt may have published */
 }
 
 /*
@@ -3874,14 +3958,16 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 		 */
 		if (laned && op->flavor)
 			op->flavor->read_lock();
-		ft_op_end(op);
+		if (op->lane_published)
+			FT_LANE_DBG_INC(FT_LD_KEPT);
+		ft_op_attempt_close(op);	/* a retry follows: keep the episode */
 		if (laned) {
 			ft_lane_refused_wait(op->flavor);
 			if (op->flavor)
 				op->flavor->read_unlock();
 		}
 #else
-		ft_op_end(op);
+		ft_op_attempt_close(op);
 		(void) laned;
 #endif
 	}
@@ -21273,6 +21359,7 @@ void ft_rank_lane_exit(struct ft_op *op, uint64_t t0, bool step)
 	ns = (unsigned long) ((uint64_t) ts.tv_sec * 1000000000ULL +
 		(uint64_t) ts.tv_nsec - t0);
 	ft_op_lane_exit(op);
+	ft_op_episode_end(op);	/* a rank lane episode is one op */
 	uatomic_inc(&ft_rank_lane_episodes);
 	uatomic_add(&ft_rank_lane_ns, ns);
 	ft_rank_ns_max(&ft_rank_lane_ns_max, ns);

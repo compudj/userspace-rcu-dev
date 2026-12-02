@@ -1013,6 +1013,20 @@ int _cds_ft_debug_compact_counts(unsigned long *counts, unsigned int nr)
 	return 1;
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook: the lost attempts each compaction key starts with, so that a
+ * test can make a pass earn the lane on demand.  0 by default.
+ */
+static unsigned long ft_compact_preage;
+
+void _cds_ft_debug_compact_preage(unsigned long n);
+void _cds_ft_debug_compact_preage(unsigned long n)
+{
+	uatomic_set(&ft_compact_preage, n);
+}
+#endif
+
 /* When this thread's compaction op entered the lane. */
 static __thread struct timespec ft_compact_lane_t0;
 
@@ -1028,13 +1042,17 @@ void ft_compact_op_begin(struct ft_op *op)
 	}
 }
 
-/* ft_op_end() for compaction: charge the time the op held the lane. */
+/*
+ * Close a compaction attempt: one walk of a key.  The key's lane episode,
+ * if any, goes on: it ends when the key is done (ft_op_episode_end in the
+ * step) or at cds_ft_compact_end.  Charge the time the op held the lane.
+ */
 static inline
 void ft_compact_op_end(struct ft_op *op)
 {
 	bool laned = op->in_lane;
 
-	ft_op_end(op);
+	ft_op_attempt_close(op);
 	if (laned) {
 		struct timespec t1;
 		unsigned long ns;
@@ -1066,6 +1084,8 @@ void ft_compact_op_end(struct ft_op *op)
 static inline
 void ft_compact_replan_wait(struct ft_op *op)
 {
+	if (op->lane_published)
+		FT_LANE_DBG_INC(FT_LD_KEPT);
 	ft_compact_op_end(op);
 	ft_lane_refused_wait(op->flavor);
 	ft_compact_op_begin(op);
@@ -1298,6 +1318,12 @@ struct cds_ft_compact_state {
 	 */
 	unsigned long op_retry;
 	unsigned int op_cost;
+	/*
+	 * The current key's op raised lane->active (op->lane_published).
+	 * Carried like op_retry: the episode lasts until the key is done, and
+	 * cds_ft_compact_end ends it if the pass stops before.
+	 */
+	int op_published;
 	unsigned long busy_run;	/* BUSY steps in a row on the current key */
 };
 
@@ -1367,6 +1393,12 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		return CDS_FT_COMPACT_DONE;
 	optxn.retry = st->op_retry;
 	optxn.txn.cost = st->op_cost;
+	optxn.lane_published = st->op_published;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	/* Test hook: start each key aged (_cds_ft_debug_compact_preage). */
+	if (optxn.retry < uatomic_load(&ft_compact_preage, CMM_RELAXED))
+		optxn.retry = uatomic_load(&ft_compact_preage, CMM_RELAXED);
+#endif
 	uatomic_inc(&ft_compact_dbg[FT_CD_STEPS]);
 	if (batch == 0)
 		batch = FT_COMPACT_BATCH_DEFAULT;
@@ -1462,7 +1494,11 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 				&relocated, &st->bail, &optxn);
 		ft_compact_op_end(&optxn);
 		if (!st->bail) {
-			/* The key is done: the next one starts unaged. */
+			/*
+			 * The key is done: end its lane episode, and the next
+			 * key starts unaged.
+			 */
+			ft_op_episode_end(&optxn);
 			optxn.retry = 0;
 			optxn.txn.cost = 0;
 			st->busy_run = 0;
@@ -1511,6 +1547,7 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 	 */
 	st->op_retry = optxn.retry;
 	st->op_cost = optxn.txn.cost;
+	st->op_published = optxn.lane_published;
 	if (st->bail == -EAGAIN) {
 		unsigned long run = ++st->busy_run;
 
@@ -1525,6 +1562,18 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 
 void cds_ft_compact_end(struct cds_ft_compact_state *st)
 {
+	if (st->op_published) {
+		/*
+		 * The pass stops with a key's lane episode open (a BUSY or
+		 * OOM return the caller does not resume): end it, or every
+		 * writer of the trie would queue on the lane for good.
+		 */
+		struct ft_op op = { .lane = &st->ft->lane,
+			.lane_published = 1 };
+
+		ft_op_episode_end(&op);
+		st->op_published = 0;
+	}
 	ft_recompact_alloc_merge(&st->ctx);
 	cds_ft_iter_destroy(st->iter);
 	/* No other pass began during the merge. */

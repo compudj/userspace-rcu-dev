@@ -5046,7 +5046,7 @@ insert_done:
 		 */
 		FT_OP_LANE_STAT(cabort);
 #ifdef FT_DEBUG_INSERT_ABORT_UNAGED
-		ft_op_end(&optxn);
+		ft_op_attempt_close(&optxn);
 #else
 		ft_txn_attempt_bail(&optxn, true);
 #endif

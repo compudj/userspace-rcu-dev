@@ -127,7 +127,25 @@
  *
  * An op that earned the lane (it aged past its budget) raises @active.
  * @active tells every other op to queue behind that op too.  This lasts for
- * the length of that episode.
+ * the length of that episode: until the op is over, not until it leaves the
+ * lane.  @active is a count, since several ops may hold episodes at once.
+ *
+ *   - ft_op_lane_publish() raises it once per op (op->lane_published);
+ *   - ft_op_lane_exit() leaves it as it is, at every attempt;
+ *   - ft_op_episode_end() lowers it once, when the op is over: its commit,
+ *     its final failure, an ENOMEM or other terminal return (ft_op_end,
+ *     ft_txn_attempt_end), the end of a rank lane episode, a compaction key
+ *     done, or cds_ft_compact_end.  A retry (ft_txn_attempt_bail) keeps it.
+ *
+ * Before, each lane exit cleared @active.  An op which earned the lane and
+ * was refused by a writer whose attempt began before the publish cleared it
+ * at its own bail.  The writer then began again with @active clear, took
+ * the word again, and so on for ever.  The Spin model of the lane
+ * (spin-compact-lane/compact-lane.pml) found it under weak fairness, writer
+ * against writer and compaction against writer.  Its knob FIX_EPISODE is
+ * this scheme: publish() is "!pub -> lactive++; pub = 1", the lane exit
+ * leaves lactive, episode_end() is "pub -> lactive--; pub = 0", run at a
+ * writer's commit and at the compactor's key done.
  */
 struct ft_lane {
 	struct cds_fair_mutex lock;
