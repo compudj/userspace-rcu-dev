@@ -7804,6 +7804,14 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
  * cannot be born, since its acquire took a live word (the CAS succeeded).
  * So a yes there is an entry which releases the word.
  */
+/*
+ * Test witnesses of the bails which hand a word to a txn registry
+ * (_cds_ft_debug_registry_yields): orphan locks a deferred detach
+ * registered on the caller's txn, and rekey bails which found the S_top'
+ * copy registered on the txn they destroy.
+ */
+static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;
+
 static inline
 bool ft_flip_txn_registers(const struct ft_flip_txn *t,
 		const struct cds_ft_metadata *m)

@@ -1123,6 +1123,9 @@ void cds_ft_debug_ext_violation(unsigned int kind, struct cds_ft *ft,
  * freed.  Debug builds only (FT_DT_ARMED); 0 otherwise.
  */
 unsigned long _cds_ft_debug_lock_underflows(void);
+int _cds_ft_debug_lock_underflows_armed(void);
+void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
+		unsigned long *stp_reg);
 unsigned long _cds_ft_debug_lock_underflows(void)
 {
 #if FT_DT_ARMED
@@ -1130,6 +1133,28 @@ unsigned long _cds_ft_debug_lock_underflows(void)
 #else
 	return 0;
 #endif
+}
+
+/*
+ * _cds_ft_debug_lock_underflows_armed: return 1 when the build counts lock
+ * underflows (FT_DT_ARMED), else 0.
+ */
+int _cds_ft_debug_lock_underflows_armed(void)
+{
+	return FT_DT_ARMED;
+}
+
+/*
+ * _cds_ft_debug_registry_yields: set *@orphan_reg to the orphan locks a
+ * deferred detach registered on its caller's txn, and *@stp_reg to the
+ * rekey bails (bail_build) which found the S_top' copy registered on the
+ * txn they destroy.  Summed over all tries.
+ */
+void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
+		unsigned long *stp_reg)
+{
+	*orphan_reg = uatomic_read(&ft_yield_orphan_reg);
+	*stp_reg = uatomic_read(&ft_yield_stp_reg);
 }
 
 /*

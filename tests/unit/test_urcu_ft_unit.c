@@ -342,6 +342,9 @@ extern long _cds_ft_debug_rank_uncounted_height(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_fo_pending(void);
 #define RLN_BEGIN(ft, force)	rrc_begin(ft, force)
 extern unsigned long _cds_ft_debug_lock_underflows(void);
+extern int _cds_ft_debug_lock_underflows_armed(void);
+extern void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
+		unsigned long *stp_reg);
 #ifdef __cplusplus
 }
 #endif
@@ -38340,16 +38343,21 @@ static int rrf_shape(unsigned long seed, char keys[8][7], char *src,
  *   - cds_ft_verify is clean.  A bail must release every lock it took:
  *     a lock left set makes the next op on that node refuse for ever;
  *   - no lock release may drive a word's balance below zero
- *     (_cds_ft_debug_lock_underflows, debug builds only).  A bail which
- *     frees a node whose lock the txn registry still owns makes the txn's
- *     destroy release a freed word;
+ *     (_cds_ft_debug_lock_underflows).  A bail which frees a node whose
+ *     lock the txn registry still owns makes the txn's destroy release a
+ *     freed word.  Only a build with the lock tracker counts it
+ *     (FT_DT_ARMED: rcu-debug or FT_DEBUG_DOUBLE_TAKE); elsewhere the
+ *     check is skipped, and says so;
  *   - the keys are those before the op when it failed, those after the
  *     move when it succeeded.
  */
 static int test_rekey_reserve_fault_sweep(void)
 {
-	unsigned long seed, fired = 0, uf0;
+	unsigned long seed, fired = 0, uf0, y0[2], y1[2];
+	int armed = _cds_ft_debug_lock_underflows_armed();
 	int ret = 0;
+
+	_cds_ft_debug_registry_yields(&y0[0], &y0[1]);
 
 	for (seed = 1; seed <= 64 && !ret; seed++) {
 		char keys[8][7], src[7], dst[7];
@@ -38389,7 +38397,8 @@ static int test_rekey_reserve_fault_sweep(void)
 				cds_ft_fault_reserve_countdown = -1;
 				if (hit)
 					fired++;
-				if (_cds_ft_debug_lock_underflows() != uf0) {
+				if (armed &&
+					_cds_ft_debug_lock_underflows() != uf0) {
 					fprintf(stderr, "seed %lu %s n=%ld: a "
 						"lock release underflowed\n",
 						seed, merge ? "merge" : "graft",
@@ -38430,9 +38439,20 @@ static int test_rekey_reserve_fault_sweep(void)
 			}
 		}
 	}
-	diag("rekey reserve fault: %lu failed reserves", fired);
+	_cds_ft_debug_registry_yields(&y1[0], &y1[1]);
+	diag("rekey reserve fault: %lu failed reserves, %lu orphan locks "
+		"registered on the caller's txn, %lu bails with S_top' "
+		"registered%s", fired, y1[0] - y0[0], y1[1] - y0[1],
+		armed ? "" : "; underflow check SKIPPED (lock tracker not "
+			"armed in this build)");
 	if (!ret && !fired) {
 		fprintf(stderr, "rekey reserve fault: the knob never fired\n");
+		ret = -1;
+	}
+	/* Both hand-offs to a txn registry must be reached. */
+	if (!ret && (y1[0] == y0[0] || y1[1] == y0[1])) {
+		fprintf(stderr, "rekey reserve fault: a registry hand-off was "
+			"never reached\n");
 		ret = -1;
 	}
 	return ret;

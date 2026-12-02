@@ -7395,6 +7395,8 @@ end:
 							pend_txn,
 							orphan_held[oi].lock,
 							orphan_held[oi].lock_snap);
+						uatomic_inc(
+							&ft_yield_orphan_reg);
 						ls = pend_txn->nr_locks - 1;
 						if ((uintptr_t) ft_txn_rec_new(pend) &
 								FT_STATE_TOMBSTONE)
