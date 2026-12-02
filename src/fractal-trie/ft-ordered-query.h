@@ -426,11 +426,16 @@ enum ft_rank_dbg {
 	FT_RD_SKIP_SHORT,	/* a skip retried a short pass */
 	FT_RD_SHORT_GAVEUP,	/* FT_RANK_SHORT_RETRIES ran out: NOT_FOUND */
 	FT_RD_REV_RESIDUAL,	/* reverse: siblings held fewer than counted */
-	FT_RD_END_LEAF,		/* start key removed: FT_REBUILD_LEAF */
-	FT_RD_END_NO_CHILD,	/* ... FT_REBUILD_NO_CHILD */
-	FT_RD_END_RUN_AFTER,	/* ... FT_REBUILD_RUN_AFTER */
-	FT_RD_END_RUN_BEFORE,	/* ... FT_REBUILD_RUN_BEFORE */
-	FT_RD_END_NO_SELF,	/* ... the node stays, without the key */
+	FT_RD_END_NO_SELF,	/* start key removed: the node stays */
+	/* Start key removed, per end of ft_rebuild_path and direction. */
+	FT_RD_END_LEAF_FWD,
+	FT_RD_END_LEAF_REV,
+	FT_RD_END_NO_CHILD_FWD,
+	FT_RD_END_NO_CHILD_REV,
+	FT_RD_END_RUN_AFTER_FWD,
+	FT_RD_END_RUN_AFTER_REV,
+	FT_RD_END_RUN_BEFORE_FWD,
+	FT_RD_END_RUN_BEFORE_REV,
 	FT_RD_NR,
 };
 
@@ -1368,11 +1373,11 @@ again:
 	case FT_REBUILD_AT_KEY:
 		break;
 	case FT_REBUILD_LEAF:
-		FT_RANK_DBG_INC(FT_RD_END_LEAF);
+		FT_RANK_DBG_INC(FT_RD_END_LEAF_FWD);
 		level = depth;
 		goto walk_up;
 	case FT_REBUILD_RUN_AFTER:
-		FT_RANK_DBG_INC(FT_RD_END_RUN_AFTER);
+		FT_RANK_DBG_INC(FT_RD_END_RUN_AFTER_FWD);
 	{
 		struct cds_ft_compressed_node *cn =
 			ft_compressed_node_ptr(deepest);
@@ -1393,11 +1398,11 @@ again:
 		goto walk_up;
 	}
 	case FT_REBUILD_NO_CHILD:
-		FT_RANK_DBG_INC(FT_RD_END_NO_CHILD);
+		FT_RANK_DBG_INC(FT_RD_END_NO_CHILD_FWD);
 		level = depth + 1;
 		goto walk_up;
 	case FT_REBUILD_RUN_BEFORE:
-		FT_RANK_DBG_INC(FT_RD_END_RUN_BEFORE);
+		FT_RANK_DBG_INC(FT_RD_END_RUN_BEFORE_FWD);
 		level = depth + 1;
 		goto walk_up;
 	}
@@ -1417,9 +1422,12 @@ again:
 	if (at_external_nodes) {
 		struct cds_ft_inode_flag *parent = deepest;
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		/* This load feeds only the count. */
 		if (!ft_dereference_external_acquire(cds_ft_item_to_metadata(
 				ft_node_ptr(parent))->external_nodes))
 			FT_RANK_DBG_INC(FT_RD_END_NO_SELF);
+#endif
 		/*
 		 * Scan the children, which sort after the key, and descend
 		 * into the one which holds the target.  If they run out,
@@ -2001,7 +2009,7 @@ again:
 	case FT_REBUILD_AT_KEY:
 		break;
 	case FT_REBUILD_LEAF:
-		FT_RANK_DBG_INC(FT_RD_END_LEAF);
+		FT_RANK_DBG_INC(FT_RD_END_LEAF_REV);
 		if (remaining == 1) {
 			int j;
 
@@ -2019,15 +2027,15 @@ again:
 		remaining--;
 		break;
 	case FT_REBUILD_NO_CHILD:
-		FT_RANK_DBG_INC(FT_RD_END_NO_CHILD);
+		FT_RANK_DBG_INC(FT_RD_END_NO_CHILD_REV);
 		level = depth + 1;
 		break;
 	case FT_REBUILD_RUN_AFTER:
-		FT_RANK_DBG_INC(FT_RD_END_RUN_AFTER);
+		FT_RANK_DBG_INC(FT_RD_END_RUN_AFTER_REV);
 		level = depth + 1;
 		break;
 	case FT_REBUILD_RUN_BEFORE:
-		FT_RANK_DBG_INC(FT_RD_END_RUN_BEFORE);
+		FT_RANK_DBG_INC(FT_RD_END_RUN_BEFORE_REV);
 	{
 		unsigned long ck = ft_wit_child_key_count(ft, wit, deepest);
 

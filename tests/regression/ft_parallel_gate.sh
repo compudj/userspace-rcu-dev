@@ -244,6 +244,9 @@ ALL_CONFIGS=(
 	# resolved through a slot on the caller's stack (a copy of the word).
 	# It fires on the first such resolve, a crash needs a reused block.
 	#
+	# inv_rank_skip_vs_writer enforces its rank-pass arm claims only on
+	# a DEBUG_RCU build, so this is the config which checks them.
+	#
 	# tsw and tswl run the engine's own unit tests on this debug build.
 	# They use the engine as the FT does not, e.g. a transacted slot on
 	# the stack.  So an engine assertion written with the FT in mind is

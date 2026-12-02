@@ -33408,6 +33408,10 @@ static int inv_rank_dynamic_vs_writers(void)
  * cds_ft_iter_get_key() reads the key from the node, so only its length
  * checks the pass.
  *
+ * The arm claims are enforced only in a debug build: the gate's txndbg
+ * config, or a tree configured with --enable-rcu-debug.  A release build
+ * counts nothing (the rank passes stay read-only there).
+ *
  * A --enable-rcu-debug library counts the rare arms of the rank passes
  * (_cds_ft_debug_rank_pass_counts).  There, a case names the arms it
  * exists to reach, and fails if one of them did not run; and NOT_FOUND
@@ -33420,15 +33424,18 @@ enum { RSK_A_FWD_EXT_MERGE, RSK_A_FWD_UP_MERGE, RSK_A_FWD_DESC_MERGE,
 	RSK_A_REV_UP_MERGE_COUNT, RSK_A_REV_UP_MERGE_DESC,
 	RSK_A_REV_DESC_MERGE, RSK_A_REWIND2, RSK_A_NTH_SHORT,
 	RSK_A_SKIP_SHORT, RSK_A_SHORT_GAVEUP, RSK_A_REV_RESIDUAL,
-	RSK_A_END_LEAF, RSK_A_END_NO_CHILD,
-	RSK_A_END_RUN_AFTER, RSK_A_END_RUN_BEFORE, RSK_A_END_NO_SELF,
+	RSK_A_END_NO_SELF, RSK_A_END_LEAF_FWD, RSK_A_END_LEAF_REV,
+	RSK_A_END_NO_CHILD_FWD, RSK_A_END_NO_CHILD_REV,
+	RSK_A_END_RUN_AFTER_FWD, RSK_A_END_RUN_AFTER_REV,
+	RSK_A_END_RUN_BEFORE_FWD, RSK_A_END_RUN_BEFORE_REV,
 	RSK_A_NR };
 static const char *rsk_a_name[RSK_A_NR] = { "fwd_ext_merge",
 	"fwd_up_merge", "fwd_desc_merge", "rev_up_merge_count",
 	"rev_up_merge_desc", "rev_desc_merge", "rewind2", "nth_short",
 	"skip_short", "short_gaveup", "rev_residual",
-	"end_leaf", "end_no_child", "end_run_after", "end_run_before",
-	"end_no_self" };
+	"end_no_self", "end_leaf_fwd", "end_leaf_rev", "end_no_child_fwd",
+	"end_no_child_rev", "end_run_after_fwd", "end_run_after_rev",
+	"end_run_before_fwd", "end_run_before_rev" };
 extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,
 		unsigned int nr);
 #define RSK_CLAIM(a)	(1UL << (a))
@@ -33460,15 +33467,19 @@ struct rsk_case {
 static const struct rsk_case rsk_cases[] = {
 	{ "fwd", { "aa", "abdxx", "b", NULL }, "abc", {
 		{ "abc", RSK_FWD, 1 }, { "aa", RSK_FWD, 1 },
-		{ "aa", RSK_FWD, 2 }, { NULL, RSK_NTH, 1 }, { NULL, 0, 0 } },
+		{ "aa", RSK_FWD, 2 }, { NULL, RSK_NTH, 1 },
+		{ "abc", RSK_REV, 1 }, { NULL, 0, 0 } },
 		RSK_CLAIM(RSK_A_FWD_UP_MERGE) | RSK_CLAIM(RSK_A_FWD_DESC_MERGE) |
-		RSK_CLAIM(RSK_A_END_RUN_AFTER) },
+		RSK_CLAIM(RSK_A_END_RUN_AFTER_FWD) |
+		RSK_CLAIM(RSK_A_END_RUN_AFTER_REV) },
 	{ "rev", { "aa", "abbxx", "b", NULL }, "abc", {
 		{ "abc", RSK_REV, 1 }, { "b", RSK_REV, 1 },
-		{ "b", RSK_REV, 2 }, { NULL, RSK_NTH_LAST, 1 }, { NULL, 0, 0 } },
+		{ "b", RSK_REV, 2 }, { NULL, RSK_NTH_LAST, 1 },
+		{ "abc", RSK_FWD, 1 }, { NULL, 0, 0 } },
 		RSK_CLAIM(RSK_A_REV_UP_MERGE_COUNT) |
 		RSK_CLAIM(RSK_A_REV_DESC_MERGE) |
-		RSK_CLAIM(RSK_A_END_RUN_BEFORE) },
+		RSK_CLAIM(RSK_A_END_RUN_BEFORE_REV) |
+		RSK_CLAIM(RSK_A_END_RUN_BEFORE_FWD) },
 	{ "hi", { "aa", "aba", "abb", "abc", "abd", "abe", "b", NULL }, "abcd", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
 		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
@@ -33482,11 +33493,12 @@ static const struct rsk_case rsk_cases[] = {
 	{ "nochild", { "ab", "abd", "b", NULL }, "abc", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
 		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 }, { NULL, 0, 0 } },
-		RSK_CLAIM(RSK_A_END_NO_CHILD) },
-	{ "leaf", { "a", "b", "c", NULL }, "ab", {
+		RSK_CLAIM(RSK_A_END_NO_CHILD_FWD) |
+		RSK_CLAIM(RSK_A_END_NO_CHILD_REV) },
+	{ "leaf", { "0", "a", "b", "c", NULL }, "ab", {
 		{ "ab", RSK_FWD, 1 }, { "ab", RSK_FWD, 2 },
-		{ "ab", RSK_REV, 1 }, { NULL, 0, 0 } },
-		RSK_CLAIM(RSK_A_END_LEAF) },
+		{ "ab", RSK_REV, 1 }, { "ab", RSK_REV, 2 }, { NULL, 0, 0 } },
+		RSK_CLAIM(RSK_A_END_LEAF_FWD) | RSK_CLAIM(RSK_A_END_LEAF_REV) },
 	{ "noext", { "aa", "abca", "abcb", "b", NULL }, "abc", {
 		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
 		{ "abc", RSK_FWD, 3 }, { "abc", RSK_REV, 1 }, { NULL, 0, 0 } },
