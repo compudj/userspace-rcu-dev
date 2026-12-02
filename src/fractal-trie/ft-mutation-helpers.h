@@ -2786,7 +2786,7 @@ static __attribute__((destructor)) void ft_miss_report(void)
 struct ft_flip_txn {
 	struct ft_txn *mtxn;	/* the concurrent commit engine handle:
 					 * &own (standalone txn), or the op's
-					 * PERSISTENT handle (create_bounded_on)
+					 * PERSISTENT handle (create_on)
 					 * whose retry aging / FIFO turn / learned
 					 * size span the op's restart_attempt loop
 					 * (doc/design/mcas-multiwriter-readiness.md
@@ -4555,14 +4555,6 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_at(FT_TK_SITE_PARAM
 	 * The reasoning for expect_conflict applies to exactly these commits.
 	 * A dense pre-reserved write set saturates the age-0 RYW Bloom, and
 	 * the false positive becomes a spurious abort.
-	 *
-	 * ☠ ft_flip_txn_create_bounded_on is deliberately NOT collapsed the
-	 * same way.  It omits expect_conflict where create_on performs it.  So
-	 * routing it through create_on would silently change its install lane.
-	 * That asymmetry is defensible.  Its op handle carries a retry loop
-	 * that absorbs an age-0 false positive.  The standalone commits here
-	 * (remove_all et al.) have no such loop.  But it is a behaviour
-	 * difference, not a spelling one.
 	 */
 	t = ft_flip_txn_create_at(FT_TK_SITE_FWD ft);
 	if (!t)
@@ -4576,9 +4568,8 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_at(FT_TK_SITE_PARAM
 }
 
 /*
- * UNBOUNDED FT flip-txn bound to an op's persistent engine handle.  It is the
- * growable sibling of ft_flip_txn_create_bounded_on, for a fold whose edge
- * count is not known up front.
+ * UNBOUNDED FT flip-txn bound to an op's persistent engine handle, for a
+ * fold whose edge count is not known up front.
  *
  * WHY IT HAS TO EXIST: ft_flip_txn_create() inits its own handle with NO
  * escalation lane (it is not an op).  So an op built on it can NEVER
@@ -4699,143 +4690,6 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 }
 
 /*
- * Bounded FT flip-txn BOUND to an op's persistent engine handle, @op.  The
- * caller ran ft_txn_op_init on @op before the op's restart_attempt loop.  It
- * opens each attempt with ft_op_begin(), and closes it with
- * ft_op_attempt_close() or ft_op_end().
- *
- * The recording facade is this per-attempt wrapper.  The retry aging, the
- * FIFO escalation turn and the learned descriptor size live in @op.  They
- * survive the wrapper: commit/destroy free only the wrapper.  The reservation
- * sizes @op's descriptor for this attempt exactly as create_bounded does for
- * a standalone txn.
- *
- * Returns NULL on OOM: a failed malloc, or a failed reserve.  On a failed
- * reserve the sticky out-of-memory mark stays on @op's handle, and the next
- * attempt's ft_op_begin() clears it.  The caller bails with -ENOMEM.  Shares
- * the fault-injection countdown with create_bounded.
- */
-static inline
-struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
-		struct cds_ft *ft, struct ft_op *op, unsigned int cap)
-{
-	struct ft_flip_txn *t;
-
-#ifdef FEATURE_FT_FAULT_INJECT
-	if (cds_ft_fault_flip_countdown >= 0) {
-		if (cds_ft_fault_flip_countdown == 0) {
-			cds_ft_fault_flip_countdown = -1;
-			return NULL;
-		}
-		cds_ft_fault_flip_countdown--;
-	}
-#endif
-	t = (struct ft_flip_txn *) malloc(sizeof(*t));
-	if (!t)
-		return NULL;
-	FT_TXN_OPEN_INC();
-	t->open_shared = ft && !ft->exclusive;
-	if (t->open_shared)
-		ft_flip_txn_open_shared++;
-#ifdef FT_DEBUG_HIDDEN_FILL
-	t->nr_hidden = 0;	/* ☠ a REUSED struct is the PREVIOUS op */
-#endif
-	t->mtxn = &op->txn;
-	t->op = op;
-	if (!ft_txn_reserve(t->mtxn, cap)) {
-		ft_flip_txn_free(t);
-		return NULL;
-	}
-	t->reserved = true;
-	t->resv = cap;
-	t->list_locked = false;
-	t->glue_anchors = 0;
-	t->committed = false;
-	t->nr_locks = 0;
-#ifdef FT_DEBUG_LOCK_LEAK
-	t->ll_nrec = 0;
-#endif
-	t->locks = t->locks_floor;
-	t->cap_locks = FT_FLIP_TXN_FLOOR_LOCKS;
-	t->nr_covered = 0;
-	t->covered = t->covered_floor;
-	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
-	t->locks_bound = 0;
-	t->nr_rel_after = 0;
-	t->rel_after = t->rel_after_floor;
-	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
-	/*
-	 * ☠ AND @sw_per_op, WHICH NOTHING USED TO SET.  Its only other writer is
-	 * ft_flip_txn_arm_per_op.  So a txn armed TRIE-WIDE (door 1 / door 3)
-	 * read whatever the previous op left in the byte.  These constructors
-	 * set field by field with no memset, so an unset field IS the previous
-	 * op.  Measured before the fix, in one ft_inv leg: 272,835 of the armed
-	 * non-take records read a byte that was neither 0 nor 1.
-	 *
-	 * It only ever DOWNGRADED.  Garbage on a trie-wide arm reads as per-op.
-	 * So the kind decision below demanded an owner the op never registered.
-	 * Under the MCAS engine it then recorded MW where door 1 licensed SW.
-	 * MW was always sound there, so this was a PERFORMANCE defect, never a
-	 * wrong park.  Under the single-writer engine the same miss would abort
-	 * the process instead (ft_flip_txn_unlicensed_abort).  The per-op arm
-	 * writes true explicitly, and no path can read a spurious FALSE into
-	 * it.
-	 */
-	/*
-	 * ☠ EXPLICITLY, EVERY TIME.  These structs are REUSED, and this
-	 * constructor initialises field by field: there is no memset.  So a
-	 * flag that is only ever SET would carry a previous op's trie answer
-	 * into this one.  MEASURED while it was missing: a thread that had run
-	 * one coarse op then parked the always-MW lanes on every FINE trie it
-	 * touched.  That gave 1,647,382 records in one ft_unit leg instead of
-	 * 8,444, and the leg was GREEN.
-	 */
-	t->trie_wide_excl = false;
-	t->ft = ft;
-	t->acquire_miss = false;
-	t->rank_carry = false;
-	t->rank_cand = NULL;
-	t->rank_restate_set = NULL;
-	t->rank_restate_nr = 0;
-	t->rank_restate_cap = 0;
-	t->rank_restate_top = NULL;
-	FT_MISS_RESET(t);
-	t->acquire_enomem = false;
-#ifdef FT_DEBUG_STRUCT_ANCHOR
-	t->sa_ft = ft;
-	t->sa_npend = 0;
-	t->sa_ntpend = 0;
-#endif
-	t->pending_pub_slot = NULL;
-	t->pending_dual_slot = NULL;
-	t->pending_dual_val = NULL;
-	t->pending_pub_val = NULL;
-	t->pending_pub_folded = false;
-	t->fresh_head = NULL;
-	t->fresh_cell = NULL;
-	t->pending_pub_node = NULL;
-	t->pending_del_slot = NULL;
-	t->pending_del_expected = NULL;
-	t->pending_del_folded = false;
-	t->pending_del_replace = NULL;
-	t->pending_del_replace_pub = NULL;
-	t->pending_pub_plain = NULL;
-	t->pending_del_replace_fresh = false;
-	t->txn_armed = false;	/* all-MW until a caller opts in under lock_fine */
-	FT_ROOT_ASSERT_INIT(t, ft);
-	FT_OWNER_ASSERT_INIT(t);
-	FT_INTXN_REL_INIT(t);
-	FT_TK_TXN_INIT(t, dbg_site);	/* names @t before anything counts against it */
-	if (ft_txn_content_sw_ok(ft)) {
-		t->trie_wide_excl = true;
-		ft_flip_txn_set_armed(t, true);
-	} else if (ft_txn_bulk_window(ft)) {
-		t->trie_wide_excl = true;
-	}
-	return t;
-}
-
-/*
  * THE ACQUIRE LANE, and why it is a SEPARATE CONSTRUCTOR, not a content txn
  * used differently.  The lock take {clean -> LOCK|s} IS the point that
  * decides between two ops racing for a node.  The take is FT's own cmpxchg
@@ -4872,9 +4726,6 @@ struct ft_flip_txn *ft_flip_txn_acquire_bounded_at(FT_TK_SITE_PARAM
 	ft_flip_txn_create_bounded_at(FT_TK_SITE_HERE("bounded"), (ft), (cap))
 # define ft_flip_txn_create_on(ft, op)					\
 	ft_flip_txn_create_on_at(FT_TK_SITE_HERE("on"), (ft), (op))
-# define ft_flip_txn_create_bounded_on(ft, op, cap)			\
-	ft_flip_txn_create_bounded_on_at(FT_TK_SITE_HERE("bounded_on"),	\
-			(ft), (op), (cap))
 # define ft_flip_txn_acquire_bounded(cap)				\
 	ft_flip_txn_acquire_bounded_at(FT_TK_SITE_HERE("acquire"), (cap))
 #else
@@ -4883,8 +4734,6 @@ struct ft_flip_txn *ft_flip_txn_acquire_bounded_at(FT_TK_SITE_PARAM
 	ft_flip_txn_create_bounded_at((ft), (cap))
 # define ft_flip_txn_create_on(ft, op)					\
 	ft_flip_txn_create_on_at((ft), (op))
-# define ft_flip_txn_create_bounded_on(ft, op, cap)			\
-	ft_flip_txn_create_bounded_on_at((ft), (op), (cap))
 # define ft_flip_txn_acquire_bounded(cap)				\
 	ft_flip_txn_acquire_bounded_at(cap)
 #endif

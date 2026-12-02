@@ -1345,7 +1345,7 @@ int ft_insert_commit_arm(struct cds_ft *ft, struct ft_insert_commit *ic,
 	 */
 	/*
 	 * The content txn is STANDALONE.  Binding it to the op handle
-	 * (ft_flip_txn_create_bounded_on) shares the op's descriptor and its
+	 * (ft_flip_txn_create_on) shares the op's descriptor and its
 	 * install lane across attempts.  That sharing MANUFACTURES the very
 	 * conflicts the retry loop then absorbs (see the commit log).  The
 	 * op still carries @ic->op for enrolment.  It must not commit
