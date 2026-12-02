@@ -3803,9 +3803,9 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  * One compaction pass at a time per trie, though: a second cds_ft_compact
  * returns CDS_FT_COMPACT_BUSY, and a second cds_ft_compact_begin returns
  * NULL, while a pass is in flight.
- * Compaction copies each node's key count with a plain load.  That is sound
- * beside the point writers because no rank statistics exist on a FINE trie
- * (see cds_ft_group_attr_set_rank_stats).  cds_ft_recompute_stats writes
+ * Compaction copies a node's key count under the node's lock, which a point
+ * writer takes to change that count.  So the copy is exact, with rank
+ * statistics too.  cds_ft_recompute_stats writes
  * only the key-length hint (max_used_key_len and max_used_key_len_walked),
  * which compaction neither reads nor writes.  Its walk is an RCU reader,
  * and compaction keeps every key reachable for readers: the old copy of a
