@@ -33282,14 +33282,14 @@ static int inv_rank_dynamic_vs_writers(void)
 enum { RSK_A_FWD_EXT_MERGE, RSK_A_FWD_UP_MERGE, RSK_A_FWD_DESC_MERGE,
 	RSK_A_REV_UP_MERGE_COUNT, RSK_A_REV_UP_MERGE_DESC,
 	RSK_A_REV_DESC_MERGE, RSK_A_REWIND2, RSK_A_NTH_SHORT,
-	RSK_A_SKIP_SHORT, RSK_A_SHORT_GAVEUP, RSK_A_FWD_RESIDUAL,
-	RSK_A_REV_RESIDUAL, RSK_A_END_LEAF, RSK_A_END_NO_CHILD,
+	RSK_A_SKIP_SHORT, RSK_A_SHORT_GAVEUP, RSK_A_REV_RESIDUAL,
+	RSK_A_END_LEAF, RSK_A_END_NO_CHILD,
 	RSK_A_END_RUN_AFTER, RSK_A_END_RUN_BEFORE, RSK_A_END_NO_SELF,
 	RSK_A_NR };
 static const char *rsk_a_name[RSK_A_NR] = { "fwd_ext_merge",
 	"fwd_up_merge", "fwd_desc_merge", "rev_up_merge_count",
 	"rev_up_merge_desc", "rev_desc_merge", "rewind2", "nth_short",
-	"skip_short", "short_gaveup", "fwd_residual", "rev_residual",
+	"skip_short", "short_gaveup", "rev_residual",
 	"end_leaf", "end_no_child", "end_run_after", "end_run_before",
 	"end_no_self" };
 extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,

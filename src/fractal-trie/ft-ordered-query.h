@@ -425,7 +425,6 @@ enum ft_rank_dbg {
 	FT_RD_NTH_SHORT,	/* lookup_nth / _last retried a short pass */
 	FT_RD_SKIP_SHORT,	/* a skip retried a short pass */
 	FT_RD_SHORT_GAVEUP,	/* FT_RANK_SHORT_RETRIES ran out: NOT_FOUND */
-	FT_RD_FWD_RESIDUAL,	/* forward: children held fewer than counted */
 	FT_RD_REV_RESIDUAL,	/* reverse: siblings held fewer than counted */
 	FT_RD_END_LEAF,		/* start key removed: FT_REBUILD_LEAF */
 	FT_RD_END_NO_CHILD,	/* ... FT_REBUILD_NO_CHILD */
@@ -1411,37 +1410,23 @@ again:
 	 */
 	if (at_external_nodes) {
 		struct cds_ft_inode_flag *parent = deepest;
-		/*
-		 * Exclude self.  A summed uncounted node reads the children
-		 * it has now.  So a concurrent remove can bring its count to
-		 * 0 after the path rebuild.  Do not wrap below 0.
-		 */
-		unsigned long right_keys =
-			ft_wit_nr_keys_load(ft, wit, parent);
 
-		/* Unless a writer removed it: then there is no self. */
-		if (ft_dereference_external_acquire(cds_ft_item_to_metadata(
-				ft_node_ptr(parent))->external_nodes)) {
-			if (right_keys)
-				right_keys--;
-		} else {
+		if (!ft_dereference_external_acquire(cds_ft_item_to_metadata(
+				ft_node_ptr(parent))->external_nodes))
 			FT_RANK_DBG_INC(FT_RD_END_NO_SELF);
-		}
-
-		if (remaining <= right_keys) {
-			/*
-			 * Target is among the children.  Use lookup_nth
-			 * descent within this subtree, skipping the
-			 * external_nodes (already behind us).
-			 */
-			remaining--;  /* skip external_nodes key (us) */
-			/*
-			 * If the children hold fewer keys than @right_keys, a
-			 * writer removed some after the count was read.  The
-			 * loops below then fall through with @remaining reduced
-			 * by the keys they did see.  Go up with that, not with
-			 * @right_keys: subtracting both wrapped below zero.
-			 */
+		/*
+		 * Scan the children, which sort after the key, and descend
+		 * into the one which holds the target.  If they run out,
+		 * go up with @remaining reduced by the keys they held.
+		 *
+		 * Do not decide from the node's count first.  That count
+		 * holds the key itself while the node holds it, and the
+		 * node's head is read apart from the count.  A writer
+		 * which inserts or removes the key between the two reads
+		 * made the pass leave the subtree one key early.
+		 */
+		{
+			remaining--;	/* 0-indexed within the children */
 
 			if (ft_node_compressed(parent)) {
 				struct cds_ft_compressed_node *cn =
@@ -1530,10 +1515,7 @@ again:
 							&child_key, FT_RIGHT, true);
 				}
 			}
-			FT_RANK_DBG_INC(FT_RD_FWD_RESIDUAL);
 			remaining++;	/* back to 1-indexed for the walk-up */
-		} else {
-			remaining -= right_keys;
 		}
 		/* Continue walking up from depth-1. */
 		level = depth;
