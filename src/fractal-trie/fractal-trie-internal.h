@@ -146,6 +146,15 @@
  * this scheme: publish() is "!pub -> lactive++; pub = 1", the lane exit
  * leaves lactive, episode_end() is "pub -> lactive--; pub = 0", run at a
  * writer's commit and at the compactor's key done.
+ *
+ * Visibility of @active is eventual: the publish is a relaxed increment and
+ * ft_op_begin() reads it with a relaxed load, with no full barrier on either
+ * side.  A writer may begin a few more ops before it sees the count and
+ * queues, bounded by the propagation delay of the store
+ * (doc/litmus/FT-lane-active+refused+rebegin*: Sometimes, and Never only
+ * with a full barrier on both sides).  This is accepted: @active only steers
+ * ops into the lane.  The exclusion is the lock word's cmpxchg, and no safety
+ * rests on @active.
  */
 struct ft_lane {
 	struct cds_fair_mutex lock;

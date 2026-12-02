@@ -295,3 +295,27 @@ then finds the bad outcome. So each of these orderings is needed:
 
 Checked with herd7 7.58 on 2026-12-01, with the memory model of the
 Linux tree. Every result matches its header.
+
+## FT-lane-active: the visibility of the lane's @active
+
+An op which earned the escalation lane raises `lane->active` (a relaxed
+`uatomic_inc`), then can be refused on a lock word which a writer B
+took before that. B commits, releases the word, and its next op reads
+`active` with a relaxed load in `ft_op_begin`. The bad outcome: B does
+not see `active`, so it begins without queueing behind the earned op.
+
+| Test | Change | Result |
+|---|---|---|
+| FT-lane-active+refused+rebegin | nothing: the code as it is | Sometimes |
+| FT-lane-active+refused+rebegin+mb | a full barrier after the publish | Sometimes |
+| FT-lane-active+refused+rebegin+sc | and a full barrier at B's begin | Never |
+
+So `active` is visible eventually, not at once: with no full barrier on
+either side, B may begin a few more ops before it queues, bounded by
+the propagation delay of the store. A barrier on the publish side alone
+does not change that. This is accepted. `active` only steers ops into
+the lane; the exclusion is the lock word's cmpxchg, and no safety rests
+on `active` (see struct ft_lane in fractal-trie-internal.h).
+
+Checked with herd7 7.58 on 2026-12-02, with the memory model of the
+Linux tree. Every result matches its header.
