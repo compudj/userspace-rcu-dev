@@ -3979,6 +3979,13 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * Do not call it while a cds_ft_recompute_stats() call runs on the trie:
  * that call keeps reading the trie after this one returns.
  *
+ * Do not call it while a compaction pass of the trie is open
+ * (cds_ft_compact_begin without its cds_ft_compact_end, or a
+ * cds_ft_compact call): its steps would run beside writers which no longer
+ * take locks.  End the pass first.  This holds for every bulk operation
+ * which takes the trie as an exclusive source.  A debug build asserts it
+ * here.
+ *
  * No-op if the trie is already exclusive.
  */
 void cds_ft_make_exclusive(struct cds_ft *ft);
@@ -4760,7 +4767,8 @@ enum cds_ft_compact_status {
  * part of the trie that a relocation planned on, the step stops on that key,
  * and the call steps again from it.  A key which keeps losing earns the
  * trie's escalation lane, as a point operation does: the point writers of
- * the trie then queue behind it for one relocation.  So the call completes
+ * the trie then queue behind it for one walk of one key path, which is
+ * bounded in work, not in time.  So the call completes
  * beside steady writers.  Returns
  * CDS_FT_COMPACT_INVALID_ARGUMENT, with nothing done, for a NULL @ft or a
  * call from inside a read-side critical section (see below).  Returns
@@ -4857,6 +4865,10 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  * whole old arena range against reclaim.)  @st carries the attempts the key
  * lost from step to step: after a few BUSY steps on one key, the step takes
  * the trie's escalation lane, as a point operation does after its retries.
+ * Between two walks of a key, a step waits up to ~1.3 ms for the lock word
+ * which refused it, inside its read-side section (in bulk mode also under
+ * the FT-wide writer lock).  That holds back grace periods, and in bulk
+ * mode the trie's writers, for up to ~10 ms per step.
  */
 enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		size_t batch);

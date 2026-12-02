@@ -509,6 +509,8 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
 void cds_ft_make_exclusive(struct cds_ft *ft)
 {
 	CDS_FT_SCOPED_WRITER(ft);
+	/* No compaction pass may be open: see the header. */
+	urcu_assert_debug(!uatomic_load(&ft->active_compact));
 	if (ft->exclusive)
 		return;
 	ft_writer_lock_gp_wait(ft);
