@@ -3499,7 +3499,6 @@ int ft_op_earned_lane(const struct ft_op *op)
  */
 enum { FT_LD_PUBLISHED, FT_LD_ENDED, FT_LD_JOINED, FT_LD_KEPT, FT_LD_NR };
 static unsigned long ft_lane_dbg[FT_LD_NR];
-static unsigned long ft_lane_at_override;
 
 int _cds_ft_debug_lane_counts(unsigned long *counts, unsigned int nr);
 int _cds_ft_debug_lane_counts(unsigned long *counts, unsigned int nr)
@@ -3545,9 +3544,13 @@ void ft_op_lane_publish(struct ft_op *op)
 static inline
 void ft_op_episode_end(struct ft_op *op)
 {
+	unsigned long left __attribute__((unused));
+
 	if (!op->lane_published)
 		return;
-	uatomic_dec(&op->lane->active);
+	left = uatomic_sub_return(&op->lane->active, 1);
+	/* An episode ended twice, or never published: the count wrapped. */
+	urcu_assert_debug(left != ULONG_MAX);
 	op->lane_published = 0;
 	FT_LANE_DBG_INC(FT_LD_ENDED);
 }
@@ -3617,6 +3620,11 @@ void ft_op_begin(struct ft_op *op)
 		if (uatomic_load(&op->lane->active, CMM_RELAXED) ||
 				ft_op_earned_lane(op)) {
 			FT_OP_LANE_STAT(want);
+			/*
+			 * A thread which holds the lane already would wait on
+			 * it for ever: the lane is not recursive.
+			 */
+			urcu_assert_debug(!ft_op_lane_depth);
 			ft_op_lane_enter(op);
 			if (!op->lane_published)
 				FT_LANE_DBG_INC(FT_LD_JOINED);
@@ -3658,7 +3666,7 @@ void ft_op_end(struct ft_op *op)
 
 /*
  * The attempt lost before its commit: age the op.  The turn is forfeited at
- * ft_op_end().  The attempt's cost counts
+ * ft_op_attempt_close().  The attempt's cost counts
  * toward ft_op_cost().
  */
 static inline
@@ -3953,8 +3961,8 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 #ifndef FT_DEBUG_LANE_REFUSED_SPIN
 		/*
 		 * Bridge the attempt's read section into the wait: open one
-		 * before ft_op_end() closes it, so the refused word's node
-		 * stays allocated while it is polled.
+		 * before ft_op_attempt_close() closes it, so the refused
+		 * word's node stays allocated while it is polled.
 		 */
 		if (laned && op->flavor)
 			op->flavor->read_lock();
