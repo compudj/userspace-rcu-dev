@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(159 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(160 + NR_TESTS_REKEY_DLM)	/* +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -10375,7 +10375,7 @@ static int inv_compact_keycopy_terminates(void)
 		rcu_read_unlock();
 	}
 
-	st = cds_ft_compact_begin(ft);
+	(void) cds_ft_compact_begin(ft, &st);
 	if (!st) {
 		ret = -1;
 		goto out_iter;
@@ -16673,7 +16673,9 @@ static int inv_compact_vs_bulk_one(bool list_on, bool graft)
 	/* This thread is the compactor. */
 	rss0 = cr_rss_mb();
 	while (elapsed_ms(&t0) < ms) {
-		struct cds_ft_compact_state *st = cds_ft_compact_begin(ft);
+		struct cds_ft_compact_state *st;
+
+		(void) cds_ft_compact_begin(ft, &st);
 		enum cds_ft_compact_status cs;
 
 		if (!st)
@@ -31438,6 +31440,139 @@ static int inv_compact_one_shot_grace_period(void)
 }
 
 /*
+ * ONE COMPACTION PASS PER TRIE (third review, C-3).
+ *
+ * One thread: a second cds_ft_compact_begin returns BUSY_ERROR (and a
+ * NULL state), and cds_ft_compact returns BUSY, while a pass is open.
+ * Both work again after cds_ft_compact_end.  Two threads: each begins,
+ * steps and ends passes in a loop.  A counter of open passes must never
+ * exceed one, and both threads must get passes.  The old guard was a
+ * plain test and store: both passes opened, and each end cleared the
+ * other's mark.  That the next pass does not begin while the previous one
+ * merges its ranges is asserted in cds_ft_compact_end, in a debug build:
+ * a counter here cannot see it, since the claim is released inside.
+ */
+#define C1P_NR_KEYS	2000
+
+struct c1p_ctx {
+	struct cds_ft *ft;
+	int open;		/* passes open now */
+	unsigned long both;	/* times two were open */
+	unsigned long passes[2], refused[2];
+};
+
+static void *c1p_thread(void *arg)
+{
+	struct c1p_ctx *c = (struct c1p_ctx *) arg;
+	int me = 0;
+	static int next_id;
+
+	me = uatomic_add_return(&next_id, 1) & 1;
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		struct cds_ft_compact_state *st;
+
+		(void) cds_ft_compact_begin(c->ft, &st);
+
+		if (!st) {
+			c->refused[me]++;
+			rcu_quiescent_state();
+			continue;
+		}
+		if (uatomic_add_return(&c->open, 1) > 1)
+			uatomic_inc(&c->both);
+		(void) cds_ft_compact_step(st, 16);
+		rcu_quiescent_state();
+		(void) cds_ft_compact_step(st, 16);
+		uatomic_dec(&c->open);
+		cds_ft_compact_end(st);
+		c->passes[me]++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int inv_compact_one_pass(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_fixed_ft(8, &group);
+	struct cds_ft_compact_state *st, *st2;
+	enum cds_ft_compact_status s;
+	enum cds_ft_status b1, b2;
+	struct c1p_ctx c;
+	struct timespec t0;
+	pthread_t th[2];
+	uint64_t i;
+	int ret = 0;
+
+	rcu_read_lock();
+	for (i = 0; i < C1P_NR_KEYS; i++) {
+		if (insert_u64(ft, i * 0x9e3779b97f4a7c15ULL,
+				node_alloc(i)) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();
+	rcu_quiescent_state();
+
+	b1 = cds_ft_compact_begin(ft, &st);
+	b2 = cds_ft_compact_begin(ft, &st2);
+	s = cds_ft_compact(ft);
+	if (b1 != CDS_FT_STATUS_OK || !st ||
+			b2 != CDS_FT_STATUS_BUSY_ERROR || st2 ||
+			s != CDS_FT_COMPACT_BUSY) {
+		fprintf(stderr, "inv_compact_one_pass: first begin %d %p, "
+			"second begin %d %p, compact %d with a pass open\n",
+			(int) b1, (void *) st, (int) b2, (void *) st2, (int) s);
+		ret = -1;
+	}
+	if (st2)
+		cds_ft_compact_end(st2);
+	if (st)
+		cds_ft_compact_end(st);
+	s = cds_ft_compact(ft);
+	(void) cds_ft_compact_begin(ft, &st);
+	if (s != CDS_FT_COMPACT_DONE || !st) {
+		fprintf(stderr, "inv_compact_one_pass: after the end: compact "
+			"%d, begin %p\n", (int) s, (void *) st);
+		ret = -1;
+	}
+	if (st)
+		cds_ft_compact_end(st);
+
+	memset(&c, 0, sizeof(c));
+	c.ft = ft;
+	test_go_set(0);
+	test_stop_set(0);
+	pthread_create(&th[0], NULL, c1p_thread, &c);
+	pthread_create(&th[1], NULL, c1p_thread, &c);
+	test_go_set(1);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (elapsed_ms(&t0) < 1000)
+		rcu_quiescent_state();
+	test_stop_set(1);
+	rcu_thread_offline();
+	pthread_join(th[0], NULL);
+	pthread_join(th[1], NULL);
+	rcu_thread_online();
+	fprintf(stderr, "# inv_compact_one_pass: passes %lu + %lu, refused "
+		"%lu + %lu, two open %lu\n", c.passes[0], c.passes[1],
+		c.refused[0], c.refused[1], c.both);
+	if (c.both || !c.passes[0] || !c.passes[1] ||
+			!(c.refused[0] + c.refused[1])) {
+		fprintf(stderr, "inv_compact_one_pass: two passes open %lu "
+			"times, or a thread got no pass, or none was refused\n",
+			c.both);
+		ret = -1;
+	}
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A whole-trie walk beside FINE point writers: does it return every key
  * which stays in the trie for the whole walk?
  *
@@ -31665,7 +31800,9 @@ static void *wc_compactor(void *arg)
 	while (!test_go_load())
 		rcu_quiescent_state();
 	while (!test_stop_load()) {
-		struct cds_ft_compact_state *st = cds_ft_compact_begin(a->c->ft);
+		struct cds_ft_compact_state *st;
+
+		(void) cds_ft_compact_begin(a->c->ft, &st);
 		enum cds_ft_compact_status s;
 
 		if (!st)
@@ -34042,6 +34179,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_concurrent_insert_replace_coarse);
 	RUN_TEST(inv_nil_key_insert_vs_remove_all);
 	RUN_TEST(inv_compact_one_shot_grace_period);
+	RUN_TEST(inv_compact_one_pass);
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);

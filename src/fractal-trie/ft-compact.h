@@ -1191,20 +1191,22 @@ struct cds_ft_compact_state {
 	int bail;		/* 0, or the errno that stopped the last step */
 };
 
-struct cds_ft_compact_state *cds_ft_compact_begin(struct cds_ft *ft)
+/*
+ * Start a pass.  Return NULL, with *@busy false on allocation failure, or
+ * true when another pass of @ft is in flight.
+ *
+ * One pass per trie: the state is claimed with a cmpxchg on
+ * @ft->active_compact, as cds_ft_rank_recount_begin claims its own.  Two
+ * threads which begin at once then see each other.  A plain test and
+ * store let both in, and each end cleared the other's mark.
+ */
+static
+struct cds_ft_compact_state *ft_compact_begin_ex(struct cds_ft *ft,
+		bool *busy)
 {
 	struct cds_ft_compact_state *st;
 
-	if (caa_unlikely(ft->active_compact != NULL)) {
-		/*
-		 * A compaction is already in flight on this trie (a previous
-		 * one was never ended, or two are being started).  Programmer
-		 * error: assert in debug, and refuse in release rather than
-		 * abandon the in-flight one.
-		 */
-		assert(!"cds_ft_compact_begin: a compaction is already in progress on this trie");
-		return NULL;
-	}
+	*busy = false;
 	st = calloc(1, sizeof(*st));
 	if (!st)
 		return NULL;
@@ -1214,8 +1216,30 @@ struct cds_ft_compact_state *cds_ft_compact_begin(struct cds_ft *ft)
 	}
 	ft_recompact_alloc_init(&st->ctx);
 	st->ft = ft;
-	ft->active_compact = st;
+	if (uatomic_cmpxchg(&ft->active_compact, NULL, st) != NULL) {
+		*busy = true;
+		cds_ft_iter_destroy(st->iter);
+		free(st);
+		return NULL;
+	}
 	return st;
+}
+
+enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
+		struct cds_ft_compact_state **stp)
+{
+	bool busy;
+
+	if (!stp)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	*stp = NULL;
+	if (!ft)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	*stp = ft_compact_begin_ex(ft, &busy);
+	if (!*stp)
+		return busy ? CDS_FT_STATUS_BUSY_ERROR :
+			CDS_FT_STATUS_MEMORY_ERROR;
+	return CDS_FT_STATUS_OK;
 }
 
 enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
@@ -1373,9 +1397,19 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 
 void cds_ft_compact_end(struct cds_ft_compact_state *st)
 {
-	st->ft->active_compact = NULL;
 	ft_recompact_alloc_merge(&st->ctx);
 	cds_ft_iter_destroy(st->iter);
+	/* No other pass began during the merge. */
+	urcu_assert_debug(uatomic_load(&st->ft->active_compact) == st);
+	/*
+	 * Release this pass's claim last, never another's.  Once it is
+	 * released, the next pass may begin.  It reads the recompact_private
+	 * flag of the ranges which the merge above clears, with plain loads:
+	 * the merge must be over by then.  The cmpxchg orders it before the
+	 * next pass's claim.  Release before free(): a new state at the same
+	 * address must not see its claim cleared here.
+	 */
+	(void) uatomic_cmpxchg(&st->ft->active_compact, st, NULL);
 	free(st);
 }
 
@@ -1384,6 +1418,7 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft)
 	const struct rcu_flavor_struct *flavor;
 	struct cds_ft_compact_state *st;
 	enum cds_ft_compact_status s;
+	bool busy;
 
 	/*
 	 * The pass reports quiescent states between its steps.  A caller
@@ -1397,9 +1432,9 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft)
 	 * No writer scope here: each step enters its own (see
 	 * cds_ft_compact_step), so grace periods complete between steps.
 	 */
-	st = cds_ft_compact_begin(ft);
-	if (!st)
-		return CDS_FT_COMPACT_OOM;	/* could not start the pass */
+	st = ft_compact_begin_ex(ft, &busy);
+	if (!st)	/* another pass is in flight, or no memory */
+		return busy ? CDS_FT_COMPACT_BUSY : CDS_FT_COMPACT_OOM;
 	/*
 	 * One-shot: drive to completion, but STOP on the first OOM rather than
 	 * walking the rest of the trie into doomed allocations.  The trie stays

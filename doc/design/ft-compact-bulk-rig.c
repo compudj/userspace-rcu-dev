@@ -84,7 +84,9 @@ static void *compact_thr(void *arg)
 	(void) arg;
 	urcu_memb_register_thread();
 	while (!atomic_load(&stop)) {
-		struct cds_ft_compact_state *st = cds_ft_compact_begin(ft);
+		struct cds_ft_compact_state *st;
+
+		(void) cds_ft_compact_begin(ft, &st);
 		enum cds_ft_compact_status s;
 
 		if (!st) {

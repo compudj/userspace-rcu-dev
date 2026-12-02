@@ -1175,7 +1175,7 @@ void cds_ft_destroy(struct cds_ft *ft)
 	 * private ranges back into the arenas and frees the state.  That
 	 * leaves a consistent trie to tear down.
 	 */
-	if (caa_unlikely(ft->active_compact != NULL)) {
+	if (caa_unlikely(uatomic_load(&ft->active_compact) != NULL)) {
 		fprintf(stderr,
 			"cds_ft_destroy: trie %p destroyed with a compaction still in progress; finalizing (missing cds_ft_compact_end)\n",
 			(void *) ft);

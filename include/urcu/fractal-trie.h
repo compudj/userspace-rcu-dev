@@ -2690,6 +2690,10 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
  *
  * This does not wait for a grace period.  The trie's nodes are freed
  * after one, and cds_ft_group_destroy() waits for these frees.
+ *
+ * No compaction pass may run in another thread during the call.  A pass
+ * begun with cds_ft_compact_begin and never ended is ended here, as by
+ * cds_ft_compact_end: its state pointer is dead afterwards.
  */
 void cds_ft_destroy(struct cds_ft *ft);
 
@@ -3796,6 +3800,9 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
  *   - cds_ft_remove and cds_ft_remove_all;
  *   - cds_ft_recompute_stats;
  *   - cds_ft_compact and cds_ft_compact_step.
+ * One compaction pass at a time per trie, though: a second cds_ft_compact
+ * returns CDS_FT_COMPACT_BUSY, and a second cds_ft_compact_begin returns
+ * NULL, while a pass is in flight.
  * Compaction copies each node's key count with a plain load.  That is sound
  * beside the point writers because no rank statistics exist on a FINE trie
  * (see cds_ft_group_attr_set_rank_stats).  cds_ft_recompute_stats writes
@@ -4720,7 +4727,9 @@ enum cds_ft_compact_status {
 	CDS_FT_COMPACT_DONE	= 0,	/* fully compacted (terminal success) */
 	CDS_FT_COMPACT_MORE	= 1,	/* more work remains; call cds_ft_compact_step again */
 	CDS_FT_COMPACT_OOM	= 2,	/* stopped on memory pressure; free memory and resume */
-	CDS_FT_COMPACT_BUSY	= 3,	/* stopped on writer contention; just resume */
+	CDS_FT_COMPACT_BUSY	= 3,	/* step: stopped on writer contention, just resume;
+					 * cds_ft_compact: another pass is in
+					 * flight, nothing done */
 	CDS_FT_COMPACT_INVALID_ARGUMENT = 4,	/* refused, nothing done */
 };
 
@@ -4750,7 +4759,9 @@ enum cds_ft_compact_status {
  * stopped should drive the resumable cds_ft_compact_begin/step/end API
  * instead (cds_ft_compact does not resume).  Returns
  * CDS_FT_COMPACT_INVALID_ARGUMENT, with nothing done, for a NULL @ft or a
- * call from inside a read-side critical section (see below).
+ * call from inside a read-side critical section (see below).  Returns
+ * CDS_FT_COMPACT_BUSY, with nothing done, while another compaction of @ft is
+ * in flight: a pass of cds_ft_compact_begin, or another cds_ft_compact.
  *
  * Memory reclaim is deferred (RCU grace period): resident memory does not
  * drop synchronously when this returns, but once a grace period has
@@ -4783,8 +4794,10 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft);
  * here.  Each step tolerates the structure changing, during the step and
  * between steps.
  *
- *   struct cds_ft_compact_state *st = cds_ft_compact_begin(ft);
+ *   struct cds_ft_compact_state *st;
  *   enum cds_ft_compact_status s;
+ *   if (cds_ft_compact_begin(ft, &st) != CDS_FT_STATUS_OK)
+ *           ... no memory, or another pass is in flight ...
  *   do {
  *           s = cds_ft_compact_step(st, batch);
  *           if (s == CDS_FT_COMPACT_OOM) {
@@ -4798,14 +4811,21 @@ struct cds_ft_compact_state;
 
 /*
  * cds_ft_compact_begin - Start a resumable compaction of @ft.
+ * @ft: The Fractal Trie.
+ * @stp: Set to an opaque state to drive with cds_ft_compact_step, or to
+ *       NULL on an error.
  *
- * Returns an opaque state to drive with cds_ft_compact_step.  Returns NULL
- * on allocation failure, or if a compaction is already in progress on @ft.
+ * Returns CDS_FT_STATUS_OK, or:
+ *   - CDS_FT_STATUS_BUSY_ERROR if a compaction is already in progress on
+ *     @ft, begun by this thread or another (cds_ft_compact included);
+ *   - CDS_FT_STATUS_MEMORY_ERROR on allocation failure;
+ *   - CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a NULL @ft or @stp.
  * Only one may be in flight per trie at a time; end the current one with
- * cds_ft_compact_end first.  The returned state must be released with
+ * cds_ft_compact_end first.  The state must be released with
  * cds_ft_compact_end.
  */
-struct cds_ft_compact_state *cds_ft_compact_begin(struct cds_ft *ft);
+enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
+		struct cds_ft_compact_state **stp);
 
 /*
  * cds_ft_compact_step - Relocate up to @batch internal nodes.
@@ -4842,7 +4862,11 @@ enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
  * Must be called exactly once after cds_ft_compact_begin, whether the
  * compaction ran to completion or the caller stopped early. Stopping early is
  * fine: it merges the work done so far and leaves a valid, partially-compacted
- * trie. Releases all resources held by @st.
+ * trie. Releases all resources held by @st.  The next pass may begin once
+ * it returns.
+ *
+ * cds_ft_destroy ends a pass which was never ended.  @st is then dead:
+ * do not call this on it after cds_ft_destroy.
  */
 void cds_ft_compact_end(struct cds_ft_compact_state *st);
 

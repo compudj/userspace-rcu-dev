@@ -36031,7 +36031,7 @@ static int test_compact_concurrent_mutation(void)
 		}
 	}
 
-	st = cds_ft_compact_begin(ft);
+	(void) cds_ft_compact_begin(ft, &st);
 	if (!st) {
 		ret = -1;
 		goto out;
@@ -36552,7 +36552,7 @@ static int compact_contended_run(long repeat, bool expect_busy)
 	}
 	keys_before = cds_ft_count_keys(ft);
 
-	st = cds_ft_compact_begin(ft);
+	(void) cds_ft_compact_begin(ft, &st);
 	if (!st) {
 		ret = -1;
 		goto out;
@@ -36669,7 +36669,7 @@ static int test_compact_exclusive(void)
 	}
 	cds_ft_make_exclusive(ft);
 
-	st = cds_ft_compact_begin(ft);
+	(void) cds_ft_compact_begin(ft, &st);
 	if (!st) {
 		ret = -1;
 		goto out_concurrent;
@@ -36745,7 +36745,7 @@ static int test_compact_forgotten_end(void)
 			goto out;
 		}
 	}
-	st = cds_ft_compact_begin(ft);
+	(void) cds_ft_compact_begin(ft, &st);
 	if (!st) {
 		ret = -1;
 		goto out;
@@ -43773,7 +43773,7 @@ static int test_compact_ordered_list_oom_resume(void)
 			rcu_read_unlock();
 		}
 
-		st = cds_ft_compact_begin(ft);
+		(void) cds_ft_compact_begin(ft, &st);
 		if (!st)
 			abort();
 		/* Fault the (n+1)-th flip-txn alloc; it self-clears once it fires. */
