@@ -640,12 +640,20 @@ section 5.5.  The walk of section 7.4 sets the states instead.
    rekey_merge take the first way for that fold: their walk runs after
    the source removal and its fold, and after the store lane's fold.
    It runs before the publish and its fold, which starts at the
-   publish parent, above every node of the walk.  The walk overwrites
-   a bake with the exact count.  It reads child slots and words through
+   publish parent, above every node of the walk.  One case differs:
+   the source removal can leave the publish parent with one child.
+   Its collapse then builds a run in the place of the publish parent,
+   and the published slot value skips through that run.  The walk
+   starts at that run, at its start depth, below the node above it.
+   The publish fold then adds nothing to the run, whose count the walk
+   stored (`rank_restate_top` in `struct ft_flip_txn`), and charges
+   the nodes above it.  The walk overwrites a bake with the exact
+   count.  It reads child slots and words through
    the txn, since the removal has already recorded its edits of nodes
    the walk can reach.  Its records are reserved there, after the bulk
    gate: a rekey has no seam.  `ft_rank_restate_baked` checks the rule
-   in debug builds.
+   in debug builds: the txn keeps the fresh nodes whose count the walk
+   stored.
 5. The walk does not descend below a node in two cases:
    - an existing node whose start depth and state do not change;
    - a node which is counted before and after the op.  Every node
@@ -761,7 +769,9 @@ take the graft and detach rules.
   With the walk, the bulk paths skip `ft_rank_build_state`.
   `ft_build_branch` is on a bulk path exactly when it gets a glue: the
   insert calls it without one.  So these two depths set no state, and
-  need no fix.  The rekey's survivor branch is on the source path, and
+  need no fix.  The old suffix replaces BP, so it keeps BP's state
+  (`ft_rank_copy_state`), and its count is BP's exact count minus the
+  moved keys.  The rekey's survivor branch is on the source path, and
   the walk does not reach it.  It replaces the resting node: the
   collapse retires that node and lays the run in its place.  So it
   keeps that node's state (`ft_rank_copy_state`), as the copies of

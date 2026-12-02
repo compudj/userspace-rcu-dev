@@ -8365,8 +8365,10 @@ detach_bail:
 	 * (step 3) can reach the fresh node the commit links at the publish
 	 * point, through @pending_pub_slot.  So the walk runs here: after
 	 * that fold and the store lane's (3a'), before the publish and its
-	 * +count fold (3c), which starts above every node of the walk.  It
-	 * overwrites each fresh node with its exact count, a bake included.
+	 * +count fold (3c).  That fold starts above every node of the walk,
+	 * or, when the walk starts at the run of the source collapse (below),
+	 * skips that run (rank_restate_top).  The walk overwrites each fresh
+	 * node with its exact count, a bake included.
 	 * It reads child slots and words through the txn: the detach has
 	 * already recorded its edits of nodes the walk can reach.  Its
 	 * records are reserved here, after the bulk gate, while a failure
@@ -8430,13 +8432,44 @@ detach_bail:
 		 * keeps (merged_pub), and a NOSPLIT prepare which succeeded
 		 * sets gst_st.attached (the payload or a fresh branch).  The
 		 * walk then returns at once only for a leaf top: the move of
-		 * one key to a slot.  A leaf has no state, and such a lane
-		 * builds no fresh node to re-state.
+		 * one key, or a merge which splices a duplicate chain onto a
+		 * live leaf.  A leaf has no state and no child, so no fresh
+		 * node can be below it.  Fresh nodes may still exist above the
+		 * publish point: the copy of the publish parent (pp_prime) or
+		 * the survivor run.  Each takes the place of one node, and
+		 * keeps its state (ft_rank_copy_state).  The walk does not
+		 * cover them, with a leaf top or not, except the collapse run
+		 * below.
 		 */
 		urcu_assert_debug(rs_top != NULL);
-		urcu_assert_debug(!ft_rank_flag_leaf(rs_top) ||
-			(!glue.nr_built &&
-				(!src_glue_live || !src_glue.nr_built)));
+		/*
+		 * The top may name the run of the source detach's collapse
+		 * (@detach_rc.collapse.new_cn).  That run replaces the
+		 * boundary node, here the publish parent, and the compressed
+		 * node above it when the collapse absorbs one.  The top is
+		 * then a SKIP_X value whose run starts there, above the
+		 * publish point.  So the walk starts at that node's depth,
+		 * below its parent, and the run takes its place.
+		 */
+		if (detach_rc.collapse.new_cn && !ft_rank_flag_leaf(rs_top) &&
+				ft_rs_resolve(&rs, rs_top) ==
+					ft_compressed_node_flag(
+						detach_rc.collapse.new_cn)) {
+			struct cds_ft_inode *b = detach_rc.collapse.boundary;
+			int k;
+
+			for (k = 0; k < FT_DESCENT_WINDOW - 2 &&
+					d_dst.up[k].nf; k++)
+				if (ft_node_ptr(d_dst.up[k].nf) == b)
+					break;
+			urcu_assert_debug(k < FT_DESCENT_WINDOW - 2 &&
+				d_dst.up[k].nf);
+			if (detach_rc.collapse.parent_cn)
+				k++;
+			rs_n = d_dst.up[k].depth;
+			rs_parent = d_dst.up[k + 1].nf;
+			rs.replaced = ft_flag_to_metadata(ft, d_dst.up[k].nf);
+		}
 		(void) ft_rank_restate_walk(&rs, rs_top, rs_n, rs_parent);
 		urcu_assert_debug(rs.nr_records <= rs_bound);
 	}

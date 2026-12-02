@@ -2309,7 +2309,9 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 *  - the GLUE's count arm owns the ATTACH's side.  At commit-record
 	 *    time it adds g->count_delta to @pending_pub_node (this merged
 	 *    node), and walks the shared stable parent
-	 *    (ft_glue_txn_commit_edges' folded-publish arm).
+	 *    (ft_glue_txn_commit_edges' folded-publish arm).  With rank
+	 *    state, a rekey's re-state walk may store the final count of
+	 *    this node first.  The arm then adds nothing to it.
 	 * Baking the attach's delta here too would double-count it.
 	 */
 	ft_rank_copy_state(ft, new_cn_meta,

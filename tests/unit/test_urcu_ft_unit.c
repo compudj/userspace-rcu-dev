@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (455 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1}; +8: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey} */
+#define NR_TESTS (457 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1}; +8: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey}; +10: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey,rekey_leaf_top,rekey_runs} */
 #else
-#define NR_TESTS (400 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +8: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey} */
+#define NR_TESTS (402 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +10: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey,rekey_leaf_top,rekey_runs} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -45565,6 +45565,104 @@ static int test_rank_bulk_rekey(void)
 }
 
 /*
+ * Rekeys whose walk has a leaf top, in groups with uncounted nodes
+ * (static L = 1, dynamic L = 0):
+ *   - a rekey_merge which splices a duplicate chain onto the live leaf
+ *     "ba" (ft_merge_build returns that leaf).  Its publish parent may
+ *     be a fresh copy (the COW parent), above the leaf top;
+ *   - a rekey_graft of the bare head "pb1" to "pc", which leaves the
+ *     resting node "p" with one child: the survivor collapse builds a
+ *     fresh run above the leaf top.
+ * After each op, cds_ft_verify runs, and the rank queries are checked
+ * against a walk.
+ */
+static int test_rank_bulk_rekey_leaf_top(void)
+{
+	static const char *const dup[] = { "ab", "ac", "ba", "bc" };
+	static const char *const coll[] = { "pa1", "pb1", "pb2" };
+	static const struct {
+		unsigned int depth;
+		bool dynamic;
+	} forms[] = { { 1, false }, { 0, true } };
+	unsigned int f;
+	int ret = 0;
+
+	for (f = 0; f < CAA_ARRAY_SIZE(forms) && !ret; f++) {
+		struct cds_ft_group *group;
+		struct cds_ft *ft = runc_create_ex(forms[f].depth,
+			CDS_FT_LEN_VARIABLE, forms[f].dynamic, &group);
+		const char *fn = forms[f].dynamic ? "dynamic L=0" :
+			"static L=1";
+
+		cds_ft_destroy(ft);
+		ft = rb_keys(group, dup, CAA_ARRAY_SIZE(dup), NULL, 0);
+		ret = rb_rekey(ft, "ba", "ab", true, fn);
+		runc_drain_trie(ft);
+		ft = rb_keys(group, coll, CAA_ARRAY_SIZE(coll), NULL, 0);
+		if (!ret)
+			ret = rb_rekey(ft, "pc", "pb1", false, fn);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * Rekeys whose fresh runs sit above the publish point, in groups with
+ * uncounted nodes (static L = 1, 2, 3, dynamic L = 0).  Each shape comes
+ * from the rekey shape corpus:
+ *   - two rekey_merge whose source removal leaves the publish parent with
+ *     one child.  The collapse of the source detach builds a run in its
+ *     place, and the published slot value skips through that run.  The
+ *     walk must start at the run's depth, and the publish fold must not
+ *     add the moved keys to the count the walk stored;
+ *   - a rekey_graft whose split arms the collapsed old-direction branch
+ *     (ft_split_compressed_graft_build).  The branch replaces a node
+ *     which is uncounted at L = 3.
+ * After each op, cds_ft_verify runs, and the rank queries are checked
+ * against a walk.
+ */
+static int test_rank_bulk_rekey_runs(void)
+{
+	static const char *const k1[] = {
+		"cbb", "bbbbbb", "bbacba", "accc", "bbba", "aaa" };
+	static const char *const k2[] = {
+		"bbaba", "acbcbc", "aaab", "bcacaa", "cbb", "bbc" };
+	static const char *const k3[] = { "a", "bbbacc", "bbcc" };
+	static const struct {
+		unsigned int depth;
+		bool dynamic;
+	} forms[] = { { 1, false }, { 2, false }, { 3, false }, { 0, true } };
+	unsigned int f;
+	int ret = 0;
+
+	for (f = 0; f < CAA_ARRAY_SIZE(forms) && !ret; f++) {
+		struct cds_ft_group *group;
+		struct cds_ft *ft = runc_create_ex(forms[f].depth,
+			CDS_FT_LEN_VARIABLE, forms[f].dynamic, &group);
+		char fn[32];
+
+		snprintf(fn, sizeof(fn), "%s L=%u",
+			forms[f].dynamic ? "dynamic" : "static",
+			forms[f].depth);
+		cds_ft_destroy(ft);
+		ft = rb_keys(group, k1, CAA_ARRAY_SIZE(k1), NULL, 0);
+		ret = rb_rekey(ft, "accbb", "aa", true, fn);
+		runc_drain_trie(ft);
+		ft = rb_keys(group, k2, CAA_ARRAY_SIZE(k2), NULL, 0);
+		if (!ret)
+			ret = rb_rekey(ft, "aaa", "ac", true, fn);
+		runc_drain_trie(ft);
+		ft = rb_keys(group, k3, CAA_ARRAY_SIZE(k3), NULL, 0);
+		if (!ret)
+			ret = rb_rekey(ft, "ba", "bbbac", false, fn);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
  * Return a trie of @group (dynamic, L = 0) where the root slot 'x' holds
  * the compressed run "yz", over the node which branches on "A", "B" and
  * "C".  Forced inserts demote the root, then the run.  So the run is
@@ -46871,6 +46969,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_bulk_merge_cut_source);
 	RUN_TEST(test_rank_bulk_merge_rule1);
 	RUN_TEST(test_rank_bulk_rekey);
+	RUN_TEST(test_rank_bulk_rekey_leaf_top);
+	RUN_TEST(test_rank_bulk_rekey_runs);
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);

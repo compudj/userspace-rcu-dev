@@ -2773,6 +2773,9 @@ static __attribute__((destructor)) void ft_miss_report(void)
 # define FT_MISS_ACCOUNT(t)		do { } while (0)
 #endif
 
+/* The fresh nodes a txn records for ft_rank_restate_baked. */
+#define FT_RANK_RESTATE_SET	32
+
 struct ft_flip_txn {
 	struct ft_txn *mtxn;	/* the concurrent commit engine handle:
 					 * &own (standalone txn), or the op's
@@ -3008,11 +3011,25 @@ struct ft_flip_txn {
 	 */
 	struct cds_ft_inode_flag *rank_cand;
 	/*
-	 * The glue of the re-state walk of this txn (ft_rank_restate_walk),
-	 * or NULL.  The walk stored the final count of its fresh nodes, so no
-	 * count fold of this txn may bake into them (ft_rank_restate_baked).
+	 * The fresh nodes whose final count the re-state walk of this txn
+	 * stored (ft_rank_restate_walk).  No count fold of this txn may bake
+	 * into them (ft_rank_restate_baked).  The fresh nodes of the walk's
+	 * glues and extra list are not all of them: a rekey also tracks
+	 * fresh nodes above the publish point, which its folds charge.
+	 * Past FT_RANK_RESTATE_SET nodes, the set stops growing and the
+	 * check misses the rest.  Only debug builds read it.
 	 */
-	struct ft_glue *rank_restate_glue;
+	struct cds_ft_metadata *rank_restate_set[FT_RANK_RESTATE_SET];
+	unsigned int rank_restate_nr;
+	/*
+	 * The fresh node at the top of the re-state walk of this txn, or
+	 * NULL.  With skip-compressed slots, the top may resolve to the
+	 * fresh copy of the publish parent, a run whose child is the
+	 * published node.  The walk then stored the final count of that
+	 * copy, and the publish fold must not add its delta to it again
+	 * (ft_glue_txn_commit_edges).
+	 */
+	struct cds_ft_metadata *rank_restate_top;
 #ifdef FT_DEBUG_MISS_WASTE
 	/* Who set @acquire_miss first, and the records the txn held then. */
 	const char *miss_fn;
@@ -4312,7 +4329,8 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->acquire_miss = false;
 	t->rank_carry = false;
 	t->rank_cand = NULL;
-	t->rank_restate_glue = NULL;
+	t->rank_restate_nr = 0;
+	t->rank_restate_top = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -4624,7 +4642,8 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->acquire_miss = false;
 	t->rank_carry = false;
 	t->rank_cand = NULL;
-	t->rank_restate_glue = NULL;
+	t->rank_restate_nr = 0;
+	t->rank_restate_top = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -4758,7 +4777,8 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_on_at(FT_TK_SITE_PARAM
 	t->acquire_miss = false;
 	t->rank_carry = false;
 	t->rank_cand = NULL;
-	t->rank_restate_glue = NULL;
+	t->rank_restate_nr = 0;
+	t->rank_restate_top = NULL;
 	FT_MISS_RESET(t);
 	t->acquire_enomem = false;
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -24585,6 +24605,8 @@ unsigned long ft_rs_node(struct ft_rank_restate *rs,
 		if (unc && set_heat)
 			ft_rank_heat_store(m, heat, rs->now);
 		uatomic_store(&m->nr_keys, new_w, CMM_RELAXED);
+		if (rs->t && rs->t->rank_restate_nr < FT_RANK_RESTATE_SET)
+			rs->t->rank_restate_set[rs->t->rank_restate_nr++] = m;
 	} else if (new_w != old_w) {
 		/*
 		 * A stay node keeps its depth and its state, so the walk
@@ -24633,9 +24655,9 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 	parent_unc = !parent || ft_rank_flag_uncounted(rs->ft, parent);
 	if (!parent_unc)
 		uatomic_inc(&ft_rank_restate_counted_parent);
-	if (rs->t)
-		rs->t->rank_restate_glue = rs->glue;
 	nf = ft_rs_resolve(rs, top);
+	if (rs->t && ft_rs_fresh(rs, nf))
+		rs->t->rank_restate_top = ft_flag_to_metadata(rs->ft, nf);
 	ft_rs_adopt_collect(rs);
 	count = ft_rs_node(rs, nf, n, parent_unc, true,
 		ft_rs_stays(rs, nf));
@@ -24649,19 +24671,19 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 }
 
 /*
- * Return true when @sm is a fresh node of the glue of a re-state walk of
- * @t.  A count fold must not bake into it (THE ORDER WITH THE COUNT
- * FOLDS, above).  Only debug builds call it.
+ * Return true when a re-state walk of @t stored the final count of @sm.
+ * A count fold must not bake into it (THE ORDER WITH THE COUNT FOLDS,
+ * above).  Only debug builds call it.
  */
 static
 bool ft_rank_restate_baked(struct cds_ft *ft, const struct ft_flip_txn *t,
 		const struct cds_ft_metadata *sm)
 {
-	const struct ft_glue *g = t->rank_restate_glue;
-	int i;
+	unsigned int i;
 
-	for (i = 0; g && i < g->nr_built; i++)
-		if (ft_flag_to_metadata(ft, g->built[i]) == sm)
+	(void) ft;
+	for (i = 0; i < t->rank_restate_nr; i++)
+		if (t->rank_restate_set[i] == sm)
 			return true;
 	return false;
 }
@@ -27749,9 +27771,20 @@ publish_done:
 						g->txn->pending_pub_node)) :
 				cds_ft_item_to_metadata(
 					ft_node_ptr(g->txn->pending_pub_node));
-			ft_nr_keys_store(ft, sm,
-				ft_nr_keys_get(sm) + g->count_delta,
-				CMM_RELAXED);
+			/*
+			 * The re-state walk of a same-trie move may have
+			 * stored the final count of @sm already: its top
+			 * resolves to @sm when the published slot value skips
+			 * through it (rank_restate_top).  Adding the delta
+			 * again would count the moved keys twice.
+			 */
+			if (g->txn->rank_restate_top != sm) {
+				urcu_assert_debug(!ft_rank_restate_baked(ft,
+					g->txn, sm));
+				ft_nr_keys_store(ft, sm,
+					ft_nr_keys_get(sm) + g->count_delta,
+					CMM_RELAXED);
+			}
 			/*
 			 * ☠ START THE WALK ABOVE THE NODE JUST CREDITED, and
 			 * take that parent from the SURVIVOR (@sm), never from

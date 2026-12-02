@@ -450,13 +450,23 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		 * The surviving subtree's key count: BP held the moved arm and
 		 * this one, and the moved arm's @src_count leaves.  The branch
 		 * below then takes @old_child_nr_keys + src_count -- BP's original
-		 * total -- so the cluster's net delta stays zero.
+		 * total -- so the cluster's net delta stays zero.  BP may be
+		 * uncounted: its count is then the sum of its children's.
 		 */
-		old_child_nr_keys = ft_nr_keys_get(bpm) - src_count;
+		old_child_nr_keys = (ft_rank_uncounted_on(ft) ?
+			ft_rank_count_at(ft, cn_child) :
+			ft_nr_keys_get(bpm)) - src_count;
 		old_suffix_flag = ft_build_branch(ft, buf, 0, plen, surv,
 			old_child_nr_keys, false, glue);
 		if (!old_suffix_flag)
 			return -ENOMEM;
+		/*
+		 * The branch takes the place of BP, outside the re-state walk:
+		 * it keeps BP's state (design section 7.5).  A bulk build sets
+		 * no state of its own.
+		 */
+		ft_rank_copy_state(ft, ft_flag_to_metadata(ft, old_suffix_flag),
+			bpm);
 		if (ft_node_compressed(old_suffix_flag))
 			sfx_skip_flag = ft_publish_compressed(ft,
 				ft_compressed_node_ptr(old_suffix_flag),
