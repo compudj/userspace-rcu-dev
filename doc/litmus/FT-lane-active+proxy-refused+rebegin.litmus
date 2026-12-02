@@ -1,0 +1,54 @@
+C FT-lane-active+proxy-refused+rebegin
+
+(*
+ * Result: Never
+ *
+ * A variant of FT-lane-active+refused+rebegin.  Op A is refused on a
+ * proxy which writer B parked on the lock word, not on the bare LOCK
+ * bit.  B took the word, parked its record there (a proxy), settled it
+ * (LOCK plus the new value), then released the word with the staged
+ * cmpxchg.  Then B begins its next op and reads lane->active.  The bad
+ * outcome: A saw the proxy, and B reads 0.
+ *
+ * This is the code as it is.  The release cmpxchg after the settle is
+ * what B's full barrier comes from: the park and the settle do not
+ * order B's later load.
+ *
+ * Values: x is lane->active.  y is the lock word: 0 clear, 1 LOCK (and
+ * the settled value), 2 the parked proxy.  Both are 0 at the start.
+ *
+ * Stand-ins:
+ * - A's refused take is its load of the word in ft_dlm_lock_now, which
+ *   sees the proxy;
+ * - B's park is a store-release, its settle a plain store, and its
+ *   release the cmpxchg of ft_meta_lock_release (staged after the
+ *   commit).
+ *
+ * Mapping and left out: as in FT-lane-active+refused+rebegin.
+ *)
+
+{}
+
+P0(atomic_t *x, int *y)
+{
+	int r0;
+
+	atomic_inc(x);			// ft_op_lane_publish
+	smp_mb__after_atomic();		// ft_op_lane_publish
+	r0 = READ_ONCE(*y);		// ft_dlm_lock_now: sees the proxy
+}
+
+P1(atomic_t *x, int *y)
+{
+	int r1;
+	int r2;
+	int r3;
+
+	r2 = cmpxchg(y, 0, 1);		// B's take (LOCK)
+	smp_store_release(y, 2);	// B parks its record (proxy)
+	WRITE_ONCE(*y, 1);		// B settles: LOCK plus the new value
+	r3 = cmpxchg(y, 1, 0);		// B's staged ft_meta_lock_release
+	r1 = atomic_read(x);		// B's next ft_op_begin
+}
+
+exists (0:r0=2 /\ 1:r2=0 /\ 1:r1=0)

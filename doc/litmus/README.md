@@ -310,12 +310,23 @@ begins without queueing behind A.
 | FT-lane-active+refused+rebegin | nothing: the code as it is | Never |
 | FT-lane-active+refused+rebegin+nomb | no full barrier after the publish | Sometimes |
 | FT-lane-active+refused+rebegin+release-store | B releases with a store-release | Sometimes |
+| FT-lane-active+cas-refused+rebegin | A is refused at its cmpxchg, not its load | Never |
+| FT-lane-active+cas-refused+rebegin+nomb | the same, with no full barrier after the publish | Sometimes |
+| FT-lane-active+proxy-refused+rebegin | A is refused on B's parked proxy; B settles, then releases | Never |
+| FT-lane-active+proxy-refused+rebegin+norel | the same, with no release cmpxchg after the settle | Sometimes |
 
 The publish is a relaxed increment followed by a full barrier
 (`cmm_smp_mb__after_uatomic_inc`). B's release cmpxchg is a full barrier
 too. The two barriers pair, and the code needs both. A writer which
 refused A sees `active` at its next op, and queues (see struct ft_lane
 in src/fractal-trie/fractal-trie-internal.h).
+
+The two variants cover the other ways A is refused. A failed cmpxchg
+orders nothing, so a refusal at the cmpxchg rests on the barrier after
+the publish alone. A refusal on a parked proxy rests on B's release
+cmpxchg after the settle: the park and the settle do not order B's next
+load. So the pairing needs every store which clears `FT_STATE_LOCK` to be
+a full-barrier RMW.
 
 Checked with herd7 7.58 on 2026-12-02, with the memory model of the
 Linux tree. Every result matches its header.

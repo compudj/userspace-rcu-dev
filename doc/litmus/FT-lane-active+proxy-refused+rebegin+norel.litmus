@@ -1,0 +1,34 @@
+C FT-lane-active+proxy-refused+rebegin+norel
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection on FT-lane-active+proxy-refused+rebegin: B does not
+ * release the word with a cmpxchg after the settle.  B may then read 0.
+ * The test shows that the park and the settle do not stand in for the
+ * full barrier of the release cmpxchg.
+ *)
+
+{}
+
+P0(atomic_t *x, int *y)
+{
+	int r0;
+
+	atomic_inc(x);			// ft_op_lane_publish
+	smp_mb__after_atomic();		// ft_op_lane_publish
+	r0 = READ_ONCE(*y);		// ft_dlm_lock_now: sees the proxy
+}
+
+P1(atomic_t *x, int *y)
+{
+	int r1;
+	int r2;
+
+	r2 = cmpxchg(y, 0, 1);		// B's take (LOCK)
+	smp_store_release(y, 2);	// B parks its record (proxy)
+	WRITE_ONCE(*y, 1);		// B settles: LOCK plus the new value
+	r1 = atomic_read(x);		// B's next ft_op_begin
+}
+
+exists (0:r0=2 /\ 1:r2=0 /\ 1:r1=0)

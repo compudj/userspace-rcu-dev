@@ -1,0 +1,49 @@
+C FT-lane-active+cas-refused+rebegin
+
+(*
+ * Result: Never
+ *
+ * A variant of FT-lane-active+refused+rebegin.  Op A's take is refused
+ * at its cmpxchg, not at its load: A's load of the lock word saw it
+ * clear, then writer B took the word, and A's cmpxchg failed.  B
+ * releases the word, then begins its next op and reads lane->active.
+ * The bad outcome: B reads 0, so it begins without queueing behind A.
+ *
+ * This is the code as it is: a full barrier after A's publish, and B's
+ * release is a cmpxchg.  A failed cmpxchg orders nothing, so A's
+ * refusal rests on the barrier after the publish alone.
+ *
+ * Values: x is lane->active, y is the FT_STATE_LOCK bit of the lock
+ * word.  Both are 0 at the start.
+ *
+ * Stand-ins:
+ * - A's refused take is the failed cmpxchg of ft_dlm_lock_now;
+ * - B's take is a cmpxchg (ft_dlm_lock_now), and its release a cmpxchg
+ *   (ft_meta_lock_release, staged after the commit).
+ *
+ * Mapping and left out: as in FT-lane-active+refused+rebegin.
+ *)
+
+{}
+
+P0(atomic_t *x, int *y)
+{
+	int r0;
+
+	atomic_inc(x);			// ft_op_lane_publish
+	smp_mb__after_atomic();		// ft_op_lane_publish
+	r0 = cmpxchg(y, 0, 1);		// ft_dlm_lock_now: fails (r0 = 1)
+}
+
+P1(atomic_t *x, int *y)
+{
+	int r1;
+	int r2;
+	int r3;
+
+	r2 = cmpxchg(y, 0, 1);		// B's take (ft_dlm_lock_now)
+	r3 = cmpxchg(y, 1, 0);		// B's ft_meta_lock_release
+	r1 = atomic_read(x);		// B's next ft_op_begin
+}
+
+exists (0:r0=1 /\ 1:r2=0 /\ 1:r1=0)
