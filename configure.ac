@@ -197,6 +197,14 @@ AC_CHECK_FUNCS([ \
 # AC_FUNC_MALLOC causes problems when cross-compiling.
 #AC_FUNC_MALLOC
 
+# Search for dlsym() in -ldl, for the tests only: keep it out of LIBS.
+save_LIBS="$LIBS"
+LIBS=""
+AC_SEARCH_LIBS([dlsym], [dl])
+DL_LIBS="$LIBS"
+LIBS="$save_LIBS"
+AC_SUBST([DL_LIBS])
+
 # Search for clock_gettime() in -lrt
 AC_SEARCH_LIBS([clock_gettime], [rt], [
   AC_DEFINE([CONFIG_RCU_HAVE_CLOCK_GETTIME], [1], [clock_gettime() is detected.])

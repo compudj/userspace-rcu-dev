@@ -34,6 +34,7 @@ tests/unit/test_rcu_txn_list_guarded
 tests/unit/test_rcu_txn_list_compose
 tests/unit/test_rcu_txn_list_replace
 tests/unit/test_fair_mutex
+tests/unit/test_urcu_poll
 tests/unit/test_urcu_multiflavor
 tests/unit/test_urcu_multiflavor_cxx
 tests/unit/test_urcu_multiflavor_dynlink

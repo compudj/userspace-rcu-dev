@@ -43,6 +43,7 @@ noinst_PROGRAMS = \
 	test_rcu_txn_list_compose \
 	test_rcu_txn_list_replace \
 	test_fair_mutex \
+	test_urcu_poll \
 	test_urcu_multiflavor \
 	test_urcu_multiflavor_cxx \
 	test_urcu_multiflavor_dynlink \
@@ -97,6 +98,7 @@ TESTS = \
 	test_rcu_txn_list_compose \
 	test_rcu_txn_list_replace \
 	test_fair_mutex \
+	test_urcu_poll \
 	test_urcu_multiflavor \
 	test_urcu_multiflavor_cxx \
 	test_urcu_multiflavor_dynlink \
@@ -218,6 +220,11 @@ test_rcu_txn_cache_LDADD = $(URCU_COMMON_LIB) $(TAP_LIB) -lpthread
 
 test_fair_mutex_SOURCES = test_fair_mutex.c
 test_fair_mutex_LDADD = $(URCU_COMMON_LIB) $(TAP_LIB)
+
+test_urcu_poll_SOURCES = test_urcu_poll.c
+test_urcu_poll_LDADD = $(URCU_LIB) $(URCU_MB_LIB) \
+	$(URCU_QSBR_LIB) $(URCU_BP_LIB) $(URCU_COMMON_LIB) $(TAP_LIB) \
+	$(DL_LIBS)
 
 test_urcu_multiflavor_SOURCES = test_urcu_multiflavor.c \
 	test_urcu_multiflavor-memb.c \
