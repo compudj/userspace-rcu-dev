@@ -24238,7 +24238,8 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
  * _cds_ft_debug_rank_restate_counted_parent).
  */
 static unsigned long ft_rank_restate_walks, ft_rank_restate_nodes,
-	ft_rank_restate_records, ft_rank_restate_counted_parent;
+	ft_rank_restate_records, ft_rank_restate_counted_parent,
+	ft_rank_restate_slot_ryw;
 
 struct ft_rank_restate {
 	struct cds_ft *ft;		/* the trie the content ends in */
@@ -24271,10 +24272,20 @@ struct ft_rank_restate {
 /*
  * Return the plain flag of the node a child slot value @v names.  @v is
  * not a leaf.  The walk finds a fresh run by its child (THE RE-STATE
- * WALK, above).  So each child must have at most one tracked fresh
- * compressed node.  A builder which absorbs a fresh wrapper untracks it
- * first (ft_glue_untrack).  With two such nodes, the walk would take the
- * first one in rs->glue->built, which may be the absorbed one.
+ * WALK, above).  It searches @rs->glue, then @rs->glue2, then
+ * @rs->extra, and takes the first fresh run whose child is the child of
+ * @v.  Then the live run, when no fresh one matches.
+ *
+ * The first match is right because a glue holds at most one tracked
+ * fresh run over a given child: a builder which absorbs a fresh wrapper
+ * untracks it first (ft_glue_untrack).  One case leaves two fresh runs
+ * over the same child.  A rekey's copy of the source top (s_top', in
+ * @rs->extra) may be a run which a branch run of the glue absorbs
+ * (ft_try_compress_chain).  The glue does not track s_top', so it stays
+ * in @rs->extra, with the same child as the branch run.  The glues are
+ * searched first, so the walk takes the branch run, which is the node
+ * the commit links.  Searching @rs->extra first would take the absorbed
+ * copy.
  */
 static
 struct cds_ft_inode_flag *ft_rs_resolve(struct ft_rank_restate *rs,
@@ -24361,6 +24372,14 @@ bool ft_rs_ryw(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf)
 /*
  * Return the value the commit leaves in the child slot @slot, whose
  * current value is @cur: this txn's record on it, or @cur.
+ *
+ * This covers a slot which the txn replaces or clears, and only that.
+ * It relies on the rule that no bulk op edits a node in place: a change
+ * of a node's body (a child added to it, or a run cut) is a fresh copy,
+ * which the walk reads from its body, and the txn records only the slot
+ * which links that copy.  An in-place edit would hide from the walk.
+ * The counter ft_rank_restate_slot_ryw counts the slots this read found
+ * in the txn (_cds_ft_debug_rank_restate_slot_ryw).
  */
 static
 struct cds_ft_inode_flag *ft_rs_slot_ryw(struct ft_rank_restate *rs,
@@ -24368,7 +24387,10 @@ struct cds_ft_inode_flag *ft_rs_slot_ryw(struct ft_rank_restate *rs,
 {
 	const struct ft_txn_rec *r = ft_txn_find(rs->t->mtxn, slot);
 
-	return r ? (struct cds_ft_inode_flag *) ft_txn_rec_new(r) : cur;
+	if (!r)
+		return cur;
+	uatomic_inc(&ft_rank_restate_slot_ryw);
+	return (struct cds_ft_inode_flag *) ft_txn_rec_new(r);
 }
 
 /*
@@ -24616,9 +24638,11 @@ unsigned long ft_rs_node(struct ft_rank_restate *rs,
 		urcu_assert_debug(!stay);
 		rs->nr_records++;
 		/*
-		 * The word stays counted until the commit, and a heat is
-		 * read only on an uncounted word.  So this early store is
-		 * harmless if the commit aborts.
+		 * This node is counted now, and the commit makes it
+		 * uncounted.  The heat is stored before the commit.  If the
+		 * commit aborts, or the op bails, the store stays, but the
+		 * word stays counted, and no one reads the heat of a counted
+		 * word.  So the early store is harmless.
 		 */
 		if (unc && set_heat)
 			ft_rank_heat_store(m, 0, rs->now);
@@ -24652,6 +24676,18 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 			ft_rank_flag_leaf(top))
 		return 0;
 	rs->now = ft_rank_epoch_now();
+	/*
+	 * The state of @parent is read live, and it is final: a bulk op
+	 * demotes nothing, and a copy keeps the state of the node it copies
+	 * (ft_rank_copy_state).  One case differs.  A rekey's source
+	 * detach may collapse the publish parent into a fresh run, fused
+	 * with the compressed node above it when there is one
+	 * (ft_chain_compress_fused).  That run is valid, but it does not
+	 * "keep the state" of the publish parent: it takes the state of
+	 * the topmost node it absorbs.  So the rekey starts the walk at
+	 * that run, and names the node above it as @parent (step 3a'' of
+	 * ft_rekey_graft_simple_attempt).
+	 */
 	parent_unc = !parent || ft_rank_flag_uncounted(rs->ft, parent);
 	if (!parent_unc)
 		uatomic_inc(&ft_rank_restate_counted_parent);

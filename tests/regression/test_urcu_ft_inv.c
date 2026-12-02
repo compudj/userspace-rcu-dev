@@ -34711,21 +34711,24 @@ static int inv_rank_skip_vs_writer(void)
 }
 
 /*
- * inv_rank_bulk_vs_writers: cds_ft_graft, cds_ft_graft_swap and
- * cds_ft_detach beside point writers, on groups with uncounted nodes and
- * FINE writers (design section 7 of
- * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  A bulk op re-states
- * the nodes it moves: it decides again whether each one is counted.
+ * inv_rank_bulk_vs_writers: cds_ft_graft, cds_ft_graft_swap,
+ * cds_ft_detach, cds_ft_merge_at and cds_ft_rekey_graft beside point
+ * writers, on groups with uncounted nodes and FINE writers (design
+ * section 7 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).  A bulk
+ * op re-states the nodes it moves: it decides again whether each one is
+ * counted.
  *
- * Every key has 4 bytes.  The keys are in three places:
- *   - two anchor keys, whose first byte is 0x20 and second byte 0xfe or
- *     0xff.  They make the node which branches on the second byte: the
- *     anchor node;
+ * The keys have 4 bytes, except the cross-depth content: 6 bytes while
+ * it is in R2 (rbv_cross, below).  The keys are in four places:
+ *   - four anchor keys.  Two have the first byte 0x20 and the second byte
+ *     0xfe or 0xff.  They make the node which branches on the second
+ *     byte: the anchor node.  The two others make the node of R2;
  *   - RBV_SLOTS slots, owned by the bulk thread.  Slots below RBV_SLOTS2
  *     have the 2-byte prefix { 0x20, s }, below the anchor node.  The
  *     others have the 1-byte prefix { 0x30 + s - RBV_SLOTS2 }, below the
  *     root;
- *   - 8 blocks b, of keys whose first byte is 0x80 + b.
+ *   - 8 blocks b, of keys whose first byte is 0x80 + b;
+ *   - the cross-depth content, in R1 or in R2.
  *
  * RBV_WRITERS point writers insert and remove keys:
  *   - one write in 8 goes to a writer key: a key of slot 9 or 11, whose

@@ -331,6 +331,7 @@ extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
 extern void _cds_ft_debug_rank_promote_off(int off);
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
 		unsigned long *nodes, unsigned long *records);
+extern unsigned long _cds_ft_debug_rank_restate_slot_ryw(void);
 extern unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
 		size_t len, int *uncounted, unsigned long *heat);
@@ -45486,6 +45487,7 @@ static int test_rank_bulk_rekey(void)
 	static const char *const deep[] = {
 		"abcaa", "abcab", "abcba", "abcbb", "k1a", "k1b", "k2a",
 	};
+	unsigned long ryw = _cds_ft_debug_rank_restate_slot_ryw();
 	unsigned int f;
 	int ret = 0;
 
@@ -45555,8 +45557,9 @@ static int test_rank_bulk_rekey(void)
 			ret = -1;
 	}
 	_cds_ft_debug_rank_promote_off(0);
-	diag("rekey: re-state %lu walks, %lu nodes, %lu records", rb_walks,
-		rb_nodes, rb_records);
+	ryw = _cds_ft_debug_rank_restate_slot_ryw() - ryw;
+	diag("rekey: re-state %lu walks, %lu nodes, %lu records, %lu slots "
+		"read from the txn", rb_walks, rb_nodes, rb_records, ryw);
 	if (!ret && (!rb_walks || !rb_nodes || !rb_records)) {
 		fprintf(stderr, "rekey: the re-state walk did not run\n");
 		ret = -1;

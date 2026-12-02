@@ -1270,6 +1270,17 @@ int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
 }
 
 /*
+ * _cds_ft_debug_rank_restate_slot_ryw: return the number of child slots,
+ * over all tries, which a re-state walk read from its txn's records
+ * rather than from the node (a same-trie move).
+ */
+unsigned long _cds_ft_debug_rank_restate_slot_ryw(void);
+unsigned long _cds_ft_debug_rank_restate_slot_ryw(void)
+{
+	return uatomic_read(&ft_rank_restate_slot_ryw);
+}
+
+/*
  * _cds_ft_debug_rank_restate_counted_parent: return the number of
  * re-state walks, over all tries, whose publish point is below a counted
  * node.
