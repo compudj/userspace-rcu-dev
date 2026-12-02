@@ -34735,10 +34735,13 @@ static int inv_rank_skip_vs_writer(void)
  * more.  It demotes the top nodes of that trie (rbv_source).  Then:
  *   - if the slot holds no key, it grafts the trie there (cds_ft_graft).
  *     When a writer filled the slot meanwhile, it swaps instead;
+ *   - else, one time in four, it detaches the content of the slot
+ *     (cds_ft_detach), and builds no trie;
  *   - else it swaps the trie with the content of the slot
  *     (cds_ft_graft_swap).  One swap in three uses an empty trie
  *     instead, which removes the content.
- * After each op, it checks the trie which came out with cds_ft_verify.
+ * After each op, it checks the trie which came out (swapped out or
+ * detached) with cds_ft_verify.
  * It counts its keys of each kind: the bulk keys must be the slot's last
  * content, and the writer keys are carried out of the trie.
  *
@@ -34762,8 +34765,10 @@ static int inv_rank_skip_vs_writer(void)
  *     slots publish below a counted node;
  *   - d2: dynamic, L = 2;
  *   - s2: static, L = 2.
- * A leg fails when its re-state walks took no record, and d0 fails when
- * no walk ran below a counted node.
+ * A leg fails when its re-state walks took no record, or when its
+ * detaches re-stated no node.  d0 fails when no walk ran below a counted
+ * node.  At L = 2, a leg also fails when its detaches changed no node.
+ * At L = 0 a detached node keeps its state, so a detach changes none.
  */
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
 		unsigned long *nodes, unsigned long *records);
@@ -34787,7 +34792,9 @@ struct rbv_ctx {
 	int run, parked, stop;
 	unsigned int hot;
 	unsigned long slot_keys[RBV_SLOTS];	/* the bulk thread's keys */
-	unsigned long grafts, swaps, empties, busy, populated;
+	unsigned long grafts, swaps, empties, busy, populated, detaches;
+	/* The re-state work of the detaches alone. */
+	unsigned long det_walks, det_nodes, det_records;
 	unsigned long carried;	/* writer keys the swaps carried out */
 	unsigned long src_uncounted;	/* uncounted nodes of the sources */
 	unsigned long ins[RBV_WRITERS], rem[RBV_WRITERS];
@@ -35069,6 +35076,48 @@ static int rbv_check_out(struct rbv_ctx *c, struct cds_ft *out,
 	return 0;
 }
 
+/*
+ * Detach the content of slot @s, check the detached trie, and count the
+ * re-state work of the detach alone: the bulk thread runs every walk.
+ */
+static void rbv_detach(struct rbv_ctx *c, unsigned int s)
+{
+	unsigned long w0[3], w1[3];
+	struct cds_ft *det = NULL;
+	enum cds_ft_status st;
+	uint8_t p[2];
+	unsigned int plen = rbv_prefix(s, p);
+
+	_cds_ft_debug_rank_restate(&w0[0], &w0[1], &w0[2]);
+	/* No read section: the op waits for a grace period. */
+	do {
+		st = cds_ft_detach(c->ft, p, plen, &det);
+		if (st == CDS_FT_STATUS_BUSY_ERROR ||
+				st == CDS_FT_STATUS_MEMORY_ERROR) {
+			c->busy++;
+			rcu_quiescent_state();
+		}
+	} while (st == CDS_FT_STATUS_BUSY_ERROR ||
+		st == CDS_FT_STATUS_MEMORY_ERROR);
+	_cds_ft_debug_rank_restate(&w1[0], &w1[1], &w1[2]);
+	c->det_walks += w1[0] - w0[0];
+	c->det_nodes += w1[1] - w0[1];
+	c->det_records += w1[2] - w0[2];
+	if (st == CDS_FT_STATUS_NOT_FOUND && !c->slot_keys[s])
+		return;	/* a writer removed the slot's last key meanwhile */
+	if (st != CDS_FT_STATUS_OK || !det) {
+		fprintf(stderr, "%s %s: detach at slot %u: %s\n", c->name,
+			c->leg, s, cds_ft_status_to_string(st));
+		uatomic_store(&c->failed, 1);
+		return;
+	}
+	if (rbv_check_out(c, det, s, c->slot_keys[s]))
+		uatomic_store(&c->failed, 1);
+	c->slot_keys[s] = 0;
+	c->detaches++;
+	drain_trie_keep_group(det);
+}
+
 static void *rbv_bulk(void *arg)
 {
 	struct rbv_ctx *c = (struct rbv_ctx *) arg;
@@ -35094,6 +35143,11 @@ static void *rbv_bulk(void *arg)
 		present = cds_ft_count_keys_prefix(c->ft, p, plen);
 		rcu_read_unlock();
 		swap = present != 0 || c->slot_keys[s] != 0;
+		if (swap && rand_r(&seed) % 4 == 0) {
+			rbv_detach(c, s);
+			rcu_quiescent_state();
+			continue;
+		}
 		empty = swap && rand_r(&seed) % 3 == 0;
 		if (empty) {
 			if (cds_ft_create(c->group, NULL, &src) < 0)
@@ -35346,11 +35400,15 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	 *   - re-state walks which visited nodes and changed the word of
 	 *     some;
 	 *   - on the leg whose anchor node is counted, a walk below a
-	 *     counted node.
+	 *     counted node;
+	 *   - a detach whose walks visited nodes, and at L = 2 changed
+	 *     the word of some.
 	 */
 	if (!c.grafts || !c.swaps || !c.src_uncounted || !tsi ||
 			w1[0] == w0[0] || w1[1] == w0[1] || w1[2] == w0[2] ||
-			(dynamic && !depth && cp1 == cp0)) {
+			(dynamic && !depth && cp1 == cp0) || !c.detaches ||
+			!c.det_walks || !c.det_nodes ||
+			(depth && !c.det_records)) {
 		fprintf(stderr, "%s %s: grafts=%lu swaps=%lu "
 			"src_uncounted=%lu slot_inserts=%lu walks=%lu "
 			"nodes=%lu records=%lu counted_parent=%lu\n", name,
@@ -35362,12 +35420,14 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	fprintf(stderr, "# %s %s: rounds=%u inserts=%lu removes=%lu "
 		"slot_inserts=%lu slot_removes=%lu carried=%lu reads=%lu "
 		"grafts=%lu swaps=%lu empty_swaps=%lu populated=%lu busy=%lu "
-		"re-state: walks=%lu nodes=%lu records=%lu "
-		"counted_parent=%lu demotions=%lu promotions=%lu "
+		"detaches=%lu re-state: walks=%lu nodes=%lu records=%lu "
+		"counted_parent=%lu detach re-state: walks=%lu nodes=%lu "
+		"records=%lu demotions=%lu promotions=%lu "
 		"max_uncounted=%lu src_uncounted=%lu violations=%lu -> %s\n",
 		name, leg, round, tins, trem, tsi, tsr, c.carried, treads,
 		c.grafts, c.swaps, c.empties, c.populated, c.busy,
-		w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2], cp1 - cp0,
+		c.detaches, w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2],
+		cp1 - cp0, c.det_walks, c.det_nodes, c.det_records,
 		_cds_ft_debug_rank_demotions(c.ft),
 		_cds_ft_debug_rank_promotions(c.ft), max_unc, c.src_uncounted,
 		(unsigned long) atomic_load(&violation_count),

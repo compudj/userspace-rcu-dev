@@ -80,9 +80,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (450 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap} */
+#define NR_TESTS (451 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2 fault: test_rekey_reserve_fault_sweep, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach} */
 #else
-#define NR_TESTS (395 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap} */
+#define NR_TESTS (396 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +3: test_rank_bulk_{graft,graft_swap,detach} */
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -45060,6 +45060,98 @@ static int test_rank_bulk_graft_swap(void)
 }
 
 /*
+ * Detach the content of @dst at @key.  Then check both tries and the key
+ * counts, and destroy the detached trie.  Return 0, or -1 on a failure.
+ */
+static int rb_detach(struct cds_ft *dst, const char *key, const char *what)
+{
+	unsigned long before = rb_count(dst), old, w[3];
+	struct cds_ft *det = NULL;
+	enum cds_ft_status st;
+	char buf[96];
+	int ret = 0;
+
+	snprintf(buf, sizeof(buf), "%s: detach at \"%s\"", what, key);
+	rcu_read_lock();
+	old = *key ? cds_ft_count_keys_prefix(dst, (const uint8_t *) key,
+		strlen(key)) : before;
+	rcu_read_unlock();
+	rb_witness_begin(w);
+	st = cds_ft_detach(dst, (const uint8_t *) key, strlen(key), &det);
+	rb_witness_end(w, buf);
+	if (st != CDS_FT_STATUS_OK || !det) {
+		fprintf(stderr, "%s: %s\n", buf, cds_ft_status_to_string(st));
+		return -1;
+	}
+	diag("%s: %lu keys out, uncounted in the detached trie %lu", buf,
+		old, rdyn_uncounted(det));
+	if (rb_count(dst) != before - old || rb_count(det) != old) {
+		fprintf(stderr, "%s: dst %lu - %lu -> %lu, detached %lu\n",
+			buf, before, old, rb_count(dst), rb_count(det));
+		ret = -1;
+	}
+	if (runc_check_all(dst, buf) || runc_check_all(det, "detached"))
+		ret = -1;
+	runc_drain_trie(det);
+	return ret;
+}
+
+/*
+ * cds_ft_detach on groups with uncounted nodes, in the three forms of
+ * rb_forms.  The detached content moves to depth 0 from deeper than L
+ * ("abc"), from L ("ab") and from a smaller depth than L ("b"), with
+ * L = 2 in the L = 2 forms.  "pqr" and "mno" end inside a compressed
+ * run, and "k" names a leaf.  In the dynamic forms, the destination has
+ * demoted nodes at its top, and forced inserts under "abz" demote the
+ * nodes on that path: so the content of "ab" and "abc" has an uncounted
+ * top.  Then the whole trie is detached (an empty key).
+ */
+static int test_rank_bulk_detach(void)
+{
+	static const char *const keys[] = {
+		"abc", "ab", "b", "pqr", "mno", "k", "",
+	};
+	unsigned int f, i;
+	int ret = 0;
+
+	rb_walks = rb_nodes = rb_records = 0;
+	_cds_ft_debug_rank_promote_off(1);
+	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
+		struct cds_ft_group *group;
+		struct cds_ft *dst = runc_create_ex(rb_forms[f].depth,
+			CDS_FT_LEN_VARIABLE, rb_forms[f].dynamic, &group);
+
+		cds_ft_destroy(dst);
+		dst = rb_dest(group, 51 + f, 8);
+		if (rb_forms[f].dynamic) {
+			/* Demote the nodes on the path of "abz". */
+			for (i = 0; i < 4; i++) {
+				char k[8];
+
+				snprintf(k, sizeof(k), "abz%c", 'a' + i);
+				_cds_ft_debug_rank_force_demote(1);
+				rb_ins(dst, k);
+				_cds_ft_debug_rank_force_demote(0);
+			}
+		}
+		if (runc_check_all(dst, "detach dst before"))
+			ret = -1;
+		for (i = 0; i < CAA_ARRAY_SIZE(keys) && !ret; i++)
+			ret = rb_detach(dst, keys[i], rb_forms[f].name);
+		if (drain_and_destroy(dst, group))
+			ret = -1;
+	}
+	_cds_ft_debug_rank_promote_off(0);
+	diag("detach: re-state %lu walks, %lu nodes, %lu nodes changed",
+		rb_walks, rb_nodes, rb_records);
+	if (!ret && (!rb_walks || !rb_nodes || !rb_records)) {
+		fprintf(stderr, "detach: the re-state walk did not run\n");
+		ret = -1;
+	}
+	return ret;
+}
+
+/*
  * Test demotion (cds_ft_group_attr_set_rank_dynamic) in one thread.  A
  * test hook (_cds_ft_debug_rank_force_demote) makes a node due without
  * refused takes.  The next count walk then demotes the top counted node on
@@ -46175,6 +46267,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_dynamic_demote);
 	RUN_TEST(test_rank_bulk_graft);
 	RUN_TEST(test_rank_bulk_graft_swap);
+	RUN_TEST(test_rank_bulk_detach);
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);
