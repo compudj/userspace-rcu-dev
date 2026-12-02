@@ -155,8 +155,8 @@ No new field is needed.
 The start depth of a node is the number of key bytes consumed above it.
 With an uncounted depth L, a node is uncounted when its start depth is
 below L.  A node takes this state when it is built, and keeps it.  A bulk
-op would move a subtree to another depth, so such a group refuses the
-bulk ops.
+op moves a subtree to another depth.  So it sets the state of each moved
+node again (section 7).
 
 On `test_urcu_ft`, L = 1, 2 and 3 all ran writers as fast as FINE
 without rank stats.  The run used 65536 dense 4-byte keys and 4 to 32
@@ -296,8 +296,9 @@ refused.
 So a lock held for long costs a give-up, never a deadlock.  No grace
 period enters this wait.  The lane holder waits for none.  No point op
 waits for one while it holds a node lock.  The bulk ops wait for grace
-periods, at their drain seams.  They are refused on these groups today.
-Section 7.2 gives why they would not deadlock with a promotion.
+periods, at their drain seams.  graft and graft_swap run on these
+groups.  The other five bulk ops are still refused (section 7).
+Section 7.2 gives why they do not deadlock with a promotion.
 
 On a COARSE or external-sync trie, the writer exclusion replaces the
 locks and the lane.  On an exclusive trie, no other thread runs.  The
@@ -441,12 +442,17 @@ the root would make `cds_ft_count_keys` cheap again (section 9).
 
 ## 7. Bulk ops
 
-Today the seven bulk ops refuse a group with an uncounted depth or
-with the dynamic form.  They are graft, graft_swap, detach, merge,
-merge_at, rekey_graft and rekey_merge.  They return
+There are seven bulk ops: graft, graft_swap, detach, merge, merge_at,
+rekey_graft and rekey_merge.  They refused a group with an uncounted
+depth or with the dynamic form, and returned
 `CDS_FT_STATUS_NOT_SUPPORTED`.  This section is the design to lift
-that refusal.  It is not implemented.  Its open points were decided on
-2026-12-01 (open question 9).
+that refusal.  Its open points were decided on 2026-12-01 (open
+question 9).
+
+graft and graft_swap implement it (`ft_rank_restate_walk`).  detach,
+merge, merge_at, rekey_graft and rekey_merge still refuse these groups.
+Before rekey or merge lift their refusal, their count folds must not
+bake into a node the walk set (section 7.4, item 4).
 
 ### 7.1 Counts in a bulk op today
 
@@ -626,6 +632,12 @@ section 5.5.  The walk of section 7.4 sets the states instead.
    7.3.  A fresh node under an uncounted parent needs the states of its
    children before the op, so the walk looks below it first.  On the
    way up, it computes the count of each node which ends counted.
+   The walk stores the final count of each fresh node.  So no count
+   fold of the same txn may bake into such a node later, or the walk
+   must run after every fold.  graft and graft_swap run the walk first,
+   and their fold starts above it.  A same-trie move's source detach
+   bakes into the published top (`@pending_pub_slot`).  So rekey and
+   merge must settle this order before they lift their refusal.
 5. The walk does not descend below a node in two cases:
    - an existing node whose start depth and state do not change;
    - a node which is counted before and after the op.  Every node
@@ -751,8 +763,11 @@ An empty destination root is a detach then a root swap
   start depth.
 - A skip-compressed slot names the run's child.  The moved root is
   resolved (`ft_resolve_skip_compressed`) before its word is read.  The
-  re-state walk uses `ft_rank_next_slot`.  A slot that does not
-  re-anchor cannot occur in the window, and is a bug there.
+  re-state walk reads the children with `ft_rs_next_child`.  It finds a
+  fresh run by its child among the fresh nodes, since the run's child
+  still has its old back-pointer.  It decodes any other skip slot as a
+  reader does.  A slot that does not re-anchor cannot occur in the
+  window, and is a bug there.
 - The fold stops at an uncounted ancestor of the publish point, as a
   point writer's climb does.  It does not sample that node's heat.  A
   bulk op samples no heat, for two reasons.  Bulk ops are rare, so
