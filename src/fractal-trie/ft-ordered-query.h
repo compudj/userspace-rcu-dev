@@ -1229,13 +1229,21 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 					/*
-					 * Surgical re-anchor: @parent carries
-					 * external_nodes, so it cannot merge.
-					 * rewind is always 0 (recompacted in
-					 * place).  @at_pos is the live resolved
-					 * sibling at @child_key.  Use it
-					 * directly.  ft_skip_reanchor never
-					 * returns NULL on a well-formed trie.
+					 * Surgical re-anchor.  @at_pos is the
+					 * live resolved child at @child_key.
+					 *   rewind == 0: @parent was recompacted
+					 *     in place.  Use @at_pos directly.
+					 *   rewind > 0: a writer removed the
+					 *     start key after the path rebuild.
+					 *     @parent then had one child left,
+					 *     and merged into the run below it.
+					 *     @at_pos is that run: it starts
+					 *     @rewind bytes above the child's
+					 *     depth, and holds every key left
+					 *     below @parent.  Count it, and do
+					 *     not scan @parent further.
+					 * ft_skip_reanchor returns NULL only on
+					 * a stale slot during a move.
 					 */
 					if (caa_unlikely(ft_node_skip_compressed(child))) {
 						unsigned int rewind;
@@ -1245,7 +1253,18 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 
 						if (caa_unlikely(!anchor))
 							FT_RANK_PASS_TORN();	/* a stale slot */
-						assert(rewind == 0);
+						if (caa_unlikely(rewind)) {
+							ck = ft_wit_child_key_count(ft,
+								wit, at_pos);
+							if (remaining < ck) {
+								level = depth + 1 -
+									(int) rewind;
+								descend_from = at_pos;
+								goto descend_forward;
+							}
+							remaining -= ck;
+							break;
+						}
 						parent = anchor;
 						child = at_pos;
 						continue;
@@ -1299,12 +1318,20 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 
 	#ifdef FEATURE_FT_SKIP_COMPRESSED
 				/*
-				 * Surgical re-anchor: @ancestor has siblings to
-				 * scan, so it is multi-child and cannot merge.
-				 * So rewind is 0.  @at_pos is the live resolved
-				 * sibling at @child_key.  Use it directly.
-				 * ft_skip_reanchor never returns NULL on a
-				 * well-formed trie.
+				 * Surgical re-anchor.  @at_pos is the live
+				 * resolved sibling at @child_key.
+				 *   rewind == 0: @ancestor was recompacted in
+				 *     place.  Use @at_pos directly.
+				 *   rewind > 0: a writer removed the start
+				 *     key's branch after the path rebuild.
+				 *     @ancestor then had one child left, and
+				 *     merged into the run below it.  @at_pos is
+				 *     that run.  It starts @rewind bytes above
+				 *     the sibling's depth and holds every key
+				 *     left below @ancestor.  Count it, and do
+				 *     not scan @ancestor further.
+				 * ft_skip_reanchor returns NULL only on a stale
+				 * slot during a move.
 				 */
 				if (caa_unlikely(ft_node_skip_compressed(child))) {
 					unsigned int rewind;
@@ -1314,7 +1341,18 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 
 					if (caa_unlikely(!anchor))
 						FT_RANK_PASS_TORN();	/* a stale slot */
-					assert(rewind == 0);
+					if (caa_unlikely(rewind)) {
+						ck = ft_wit_child_key_count(ft, wit,
+							at_pos);
+						if (remaining <= ck) {
+							remaining--;
+							level = level + 1 - (int) rewind;
+							descend_from = at_pos;
+							goto descend_forward;
+						}
+						remaining -= ck;
+						break;
+					}
 					ancestor = anchor;
 					child = at_pos;
 					continue;
@@ -1746,12 +1784,19 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 			while (child) {
 	#ifdef FEATURE_FT_SKIP_COMPRESSED
 				/*
-				 * Surgical re-anchor: @ancestor has siblings to
-				 * count, so it is multi-child and cannot merge.
-				 * So rewind is 0.  @at_pos is the live resolved
-				 * sibling at @child_key.  Use it directly.
-				 * ft_skip_reanchor never returns NULL on a
-				 * well-formed trie.
+				 * Surgical re-anchor.  @at_pos is the live
+				 * resolved sibling at @child_key.
+				 *   rewind == 0: @ancestor was recompacted in
+				 *     place.  Use @at_pos directly.
+				 *   rewind > 0: a writer removed the start
+				 *     key's branch after the path rebuild, and
+				 *     @ancestor merged into the run below it
+				 *     (see the forward pass).  @at_pos is that
+				 *     run.  Count it, and do not scan
+				 *     @ancestor further.  The loop below which
+				 *     descends does the same.
+				 * ft_skip_reanchor returns NULL only on a stale
+				 * slot during a move.
 				 */
 				if (caa_unlikely(ft_node_skip_compressed(child))) {
 					unsigned int rewind;
@@ -1761,7 +1806,11 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 
 					if (caa_unlikely(!anchor))
 						FT_RANK_PASS_TORN();	/* a stale slot */
-					assert(rewind == 0);
+					if (caa_unlikely(rewind)) {
+						left_keys += ft_wit_child_key_count(ft,
+							wit, at_pos);
+						break;
+					}
 					ancestor = anchor;
 					child = at_pos;
 					continue;
@@ -1797,16 +1846,11 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 
 	#ifdef FEATURE_FT_SKIP_COMPRESSED
 						/*
-						 * Surgical re-anchor: @ancestor
-						 * is the multi-child node whose
-						 * leftward siblings we iterate.
-						 * So it cannot merge, and
-						 * rewind is 0.  @at_pos is
-						 * the live resolved sibling
-						 * at @child_key.  Use it
-						 * directly.  ft_skip_reanchor
-						 * never returns NULL on a
-						 * well-formed trie.
+						 * Surgical re-anchor, as in the
+						 * counting loop above.  On a
+						 * merge (rewind > 0), descend
+						 * into the run, or count it
+						 * and stop scanning.
 						 */
 						if (caa_unlikely(ft_node_skip_compressed(child))) {
 							unsigned int rewind;
@@ -1816,7 +1860,19 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 
 							if (caa_unlikely(!anchor))
 								FT_RANK_PASS_TORN();	/* a stale slot */
-							assert(rewind == 0);
+							if (caa_unlikely(rewind)) {
+								ck = ft_wit_child_key_count(
+									ft, wit, at_pos);
+								if (remaining <= ck) {
+									remaining--;
+									level = level + 1 -
+										(int) rewind;
+									descend_from = at_pos;
+									goto descend_reverse;
+								}
+								remaining -= ck;
+								break;
+							}
 							ancestor = anchor;
 							child = at_pos;
 							continue;
