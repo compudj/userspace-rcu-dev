@@ -7610,10 +7610,23 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * refusing the store's recompaction is enough.  The
 			 * later bails state the same rule for @gst_st.dest,
 			 * below.
+			 *
+			 * ☠ AND AFTER THE TXN, NOT ONLY AFTER THE GLUE.  The
+			 * rule: a node whose fence or lock moved into the txn
+			 * registry is freed only after the txn is destroyed.
+			 * The glue can hand the absorb's fence to @txn
+			 * (holder_txn_owned), and a lock set can file S_top'
+			 * in the registry.  ft_glue_abort then leaves the word
+			 * alone, and ft_flip_txn_destroy releases it.  Freeing
+			 * S_top' between the two released a freed word: FT
+			 * LOCK UNDERFLOW on every bail after the source
+			 * detach, reached for real by an allocation failure
+			 * in the marks loop's reserve.  So every bail frees
+			 * S_top' after ft_flip_txn_destroy.
 			 */
+			ft_flip_txn_destroy(txn);
 			/* NULL on the merge path: no COW */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
-			ft_flip_txn_destroy(txn);
 			/*
 			 * The graft ALWAYS relocates the attach node.  That
 			 * copy comes from ft_node_recompact and is NOT
@@ -8163,10 +8176,10 @@ detach_bail:
 			ft_glue_abort(ft, &src_glue);
 			src_glue_live = false;
 		}
-		/* NULL on the merge path: no COW.  AFTER the glue's fences:
+		ft_flip_txn_destroy(txn);
+		/* NULL on the merge path: no COW.  AFTER the txn:
 		 * see the store bail's ☠ S_top' note. */
 		ft_rekey_free_stop_prime(ft, s_top_prime);
-		ft_flip_txn_destroy(txn);
 		/*
 		 * ☠ FREE AFTER THE REGISTRY SWEEP, NEVER BEFORE IT.
 		 * @gst_st.dest carries a fence this attempt registered on @txn
@@ -8391,10 +8404,10 @@ detach_bail:
 					ft_glue_abort(ft, &src_glue);
 					src_glue_live = false;
 				}
-				/* NULL on the merge path: no COW.  AFTER the glue's fences:
+				ft_flip_txn_destroy(txn);
+				/* NULL on the merge path: no COW.  AFTER the txn:
 				 * see the store bail's ☠ S_top' note. */
 				ft_rekey_free_stop_prime(ft, s_top_prime);
-				ft_flip_txn_destroy(txn);
 				/*
 				 * ☠ FREE AFTER THE REGISTRY SWEEP, NEVER BEFORE IT.
 				 * @gst_st.dest carries a fence this attempt
@@ -8471,10 +8484,10 @@ detach_bail:
 				ft_glue_abort(ft, &src_glue);
 				src_glue_live = false;
 			}
-			/* NULL on the merge path: no COW.  AFTER the glue's fences:
+			ft_flip_txn_destroy(txn);
+			/* NULL on the merge path: no COW.  AFTER the txn:
 			 * see the store bail's ☠ S_top' note. */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
-			ft_flip_txn_destroy(txn);
 			/*
 			 * ☠ FREE AFTER THE REGISTRY SWEEP, NEVER BEFORE IT.
 			 * @gst_st.dest carries a fence this attempt registered
@@ -8623,10 +8636,10 @@ cells_done:
 				ft_glue_abort(ft, &src_glue);
 				src_glue_live = false;
 			}
-			/* NULL on the merge path: no COW.  AFTER the glue's fences:
+			ft_flip_txn_destroy(txn);
+			/* NULL on the merge path: no COW.  AFTER the txn:
 			 * see the store bail's ☠ S_top' note. */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
-			ft_flip_txn_destroy(txn);
 			ret = -EAGAIN;
 			goto sweep;
 		}
@@ -9049,10 +9062,10 @@ cells_bail:
 		ft_glue_abort(ft, &src_glue);
 		src_glue_live = false;
 	}
-	/* NULL on the merge path: no COW.  AFTER the glue's fences:
+	ft_flip_txn_destroy(txn);
+	/* NULL on the merge path: no COW.  AFTER the txn:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);
-	ft_flip_txn_destroy(txn);
 	if (gst_st.old_recompacted_node)
 		free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));
 	ret = -EAGAIN;
@@ -9103,10 +9116,10 @@ bail_build:
 				ft_glue_abort(ft, &src_glue);
 				src_glue_live = false;
 			}
-	/* NULL on the merge path: no COW.  AFTER the glue's fences:
+	ft_flip_txn_destroy(txn);
+	/* NULL on the merge path: no COW.  AFTER the txn:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);
-	ft_flip_txn_destroy(txn);
 	/*
 	 * @gst_st.dest was LEAKED here: this bail is reachable with a relocated
 	 * dest already built (the marks-reserve ENOMEM above).  @gst_st is

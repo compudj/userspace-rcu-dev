@@ -341,6 +341,7 @@ extern void _cds_ft_debug_rank_recount_miss(unsigned int n);
 extern long _cds_ft_debug_rank_uncounted_height(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_fo_pending(void);
 #define RLN_BEGIN(ft, force)	rrc_begin(ft, force)
+extern unsigned long _cds_ft_debug_lock_underflows(void);
 #ifdef __cplusplus
 }
 #endif
@@ -38338,12 +38339,16 @@ static int rrf_shape(unsigned long seed, char keys[8][7], char *src,
  * After each op:
  *   - cds_ft_verify is clean.  A bail must release every lock it took:
  *     a lock left set makes the next op on that node refuse for ever;
+ *   - no lock release may drive a word's balance below zero
+ *     (_cds_ft_debug_lock_underflows, debug builds only).  A bail which
+ *     frees a node whose lock the txn registry still owns makes the txn's
+ *     destroy release a freed word;
  *   - the keys are those before the op when it failed, those after the
  *     move when it succeeded.
  */
 static int test_rekey_reserve_fault_sweep(void)
 {
-	unsigned long seed, fired = 0;
+	unsigned long seed, fired = 0, uf0;
 	int ret = 0;
 
 	for (seed = 1; seed <= 64 && !ret; seed++) {
@@ -38368,6 +38373,7 @@ static int test_rekey_reserve_fault_sweep(void)
 						(const uint8_t *) keys[i],
 						strlen(keys[i]),
 						&node_alloc(i + 1)->node);
+				uf0 = _cds_ft_debug_lock_underflows();
 				cds_ft_fault_reserve_countdown = n;
 				st = merge ? cds_ft_rekey_merge(ft,
 						(const uint8_t *) dst,
@@ -38383,6 +38389,13 @@ static int test_rekey_reserve_fault_sweep(void)
 				cds_ft_fault_reserve_countdown = -1;
 				if (hit)
 					fired++;
+				if (_cds_ft_debug_lock_underflows() != uf0) {
+					fprintf(stderr, "seed %lu %s n=%ld: a "
+						"lock release underflowed\n",
+						seed, merge ? "merge" : "graft",
+						n);
+					ret = -1;
+				}
 				if (!ret && cds_ft_verify(ft, stderr) !=
 						CDS_FT_STATUS_OK) {
 					fprintf(stderr, "seed %lu %s n=%ld: %s: "
