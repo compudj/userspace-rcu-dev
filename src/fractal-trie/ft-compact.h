@@ -1119,6 +1119,39 @@ int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 	flavor->read_unlock();
 	return ret;
 }
+
+/*
+ * Test hook, the RED CONTROL of the seam check (ft_seam_held_check):
+ * take the lock of @ft's root node, then wait at a drain seam
+ * (ft_writer_lock_gp_wait) with it held.  The check aborts the process.
+ * Return -EINVAL if the root is not a plain internal node, -EAGAIN if
+ * its lock was taken, or 0 if the seam returned (the check did not
+ * fire).  Call it outside any read section and writer scope.
+ */
+int _cds_ft_debug_seam_red(struct cds_ft *ft);
+int _cds_ft_debug_seam_red(struct cds_ft *ft)
+{
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	struct cds_ft_inode_flag *nf;
+	struct cds_ft_metadata *m = NULL;
+	uintptr_t snap;
+	int ret = -EINVAL;
+
+	flavor->read_lock();
+	nf = rcu_dereference(ft->root);
+	if (nf && !ft_node_external(nf) && !ft_node_compressed(nf) &&
+			!ft_node_skip_compressed(nf) &&
+			!ft_node_flip_proxy(nf)) {
+		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
+		ret = ft_dlm_lock_now(m, &snap);
+	}
+	flavor->read_unlock();
+	if (ret)
+		return ret;
+	ft_writer_lock_gp_wait(ft);
+	ft_meta_lock_release(m);
+	return 0;
+}
 #endif
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)

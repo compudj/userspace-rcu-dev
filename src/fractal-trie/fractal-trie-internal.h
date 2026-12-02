@@ -3670,6 +3670,80 @@ static __thread struct cds_ft *ft_wlock_held;
 static __thread unsigned long ft_wlock_depth;
 
 /*
+ * THE SEAM RULE, in every debug build: no node lock is held across a
+ * grace period.  A point op that waits for a node lock cannot quiesce
+ * (its caller may hold a read section).  So a grace period waited for
+ * with a node lock held can wait for that point op, which waits for the
+ * lock: a hang.
+ *
+ * ft_seam_held_check(site) counts the node locks this thread holds, and
+ * asserts the count is zero.  It runs where this thread waits for a
+ * grace period: ft_writer_lock_gp_wait and the bulk gate's two waits.
+ *
+ * A running count (+1 per take, -1 per release) does not work here.
+ * Measured on comb-dbg: it drifted to -88287 in one inv run and to +5 in
+ * another.  A lock can end without a release on this thread: a commit
+ * tombstones the word and keeps its LOCK bit, or the node is freed.  And
+ * a copy can be born locked from its original's state word, with no take.
+ *
+ * So the count is taken at the check, from two facts:
+ *   - @ft_nlc_ring: the last FT_NLC_RING words this thread took
+ *     (FT_NLC_TAKE at ft_meta_lock_acquire, ft_dlm_lock_now and
+ *     ft_flip_txn_lock_born).  A commit store which leaves the word
+ *     unlocked, or tombstones it, drops it from the ring (ft_nlc_forget
+ *     in ft_dt_will_write).  The tracker misses both: it counts a
+ *     commit's clear only when the record expected LOCK, and a
+ *     tombstone keeps LOCK.
+ *   - the lock tracker's owner of each word (FT_DT_ARMED, also armed by
+ *     --enable-rcu-debug).  The tracker clears the owner at each release,
+ *     at each commit store which clears the LOCK bit, and when the word's
+ *     node is freed.
+ * A word counts as held when it is in the ring and the tracker still
+ * names this thread.  The check never reads the word itself: its memory
+ * may be gone (a destroyed trie).  Defined with the tracker in
+ * ft-mutation-helpers.h.  FEATURE_FT_HOLD_TRACE keeps ft_seam_check for
+ * a richer report (which lock, taken where).
+ *
+ * The check can miss a held lock (ring overwrite, a tracker collision, a
+ * born-locked copy).  It reports a lock that is not held only if a lock
+ * ends by another path than those above.  The suites show none.
+ */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+# define FT_NLC_ARMED	1
+# define FT_NLC_RING	256
+static __thread const void *ft_nlc_ring[FT_NLC_RING];
+static __thread unsigned int ft_nlc_n;
+# define FT_NLC_TAKE(m)							\
+	(ft_nlc_ring[ft_nlc_n++ % FT_NLC_RING] = (const void *) (m))
+static void ft_seam_held_check(const char *site);
+
+/* Drop @m from this thread's ring: its lock ended without a release. */
+static inline
+void ft_nlc_forget(const void *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < FT_NLC_RING; i++)
+		if (ft_nlc_ring[i] == m)
+			ft_nlc_ring[i] = NULL;
+}
+
+/*
+ * cds_ft_destroy: forget every word this thread took.  A destroyed
+ * trie's arena goes away with no per-node free, so the tracker would
+ * keep naming this thread as the owner of a word whose LOCK bit was
+ * still set (measured in the rekey corpus, rkfz: one word taken by
+ * ft_dlm_acquire_set_at, never released, its trie destroyed).
+ */
+# define FT_NLC_RESET()	(ft_nlc_n = 0)
+#else
+# define FT_NLC_ARMED	0
+# define FT_NLC_TAKE(m)		do { } while (0)
+# define FT_NLC_RESET()		do { } while (0)
+# define ft_seam_held_check(site)	do { } while (0)
+#endif
+
+/*
  * Is this thread the BULK op of @ft's current bulk window?
  *
  * Holding @ft's FT-wide writer lock does not answer that on a FINE trie.  Two
@@ -4932,6 +5006,7 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
 	 * the wedge's own stacks blame the innocent.
 	 */
 	assert(!ft_op_in_lane());
+	ft_seam_held_check("ft_writer_lock_gp_wait");
 #ifdef FEATURE_FT_HOLD_TRACE
 	ft_seam_check("ft_writer_lock_gp_wait");
 #endif
@@ -5396,6 +5471,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 */
 		assert(!ft_wlock_held);
 		assert(!ft_wscope_rcu_held);
+		ft_seam_held_check("ft_bulk_gate_enter");
 #ifdef FEATURE_FT_HOLD_TRACE
 		ft_seam_check("ft_bulk_gate_enter");
 #endif
@@ -5473,6 +5549,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		assert(!ft_op_in_lane());
 		assert(!ft_wlock_held);
 		assert(!ft_wscope_rcu_held);
+		ft_seam_held_check("ft_bulk_gate_enter/piggyback");
 		ft->gate_gp_waits++;
 #ifdef FT_DEBUG_BULK_WINDOW
 		ft->bw_piggyback++;	/* a real wait; see bw_enters above */

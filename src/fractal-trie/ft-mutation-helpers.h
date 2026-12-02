@@ -1317,6 +1317,68 @@ static inline void ft_dt_note_clear(const void *w, const void *pc, bool report,
 	ft_dt_ent_unlock(e);
 }
 
+#if FT_NLC_ARMED
+/*
+ * The seam check (see FT_NLC_ARMED in fractal-trie-internal.h).  It
+ * never reads a word: a ring entry can name a word whose memory is gone
+ * (a destroyed trie's arena).  The tracker entry decides alone.
+ */
+static unsigned long ft_nlc_checks, ft_nlc_viol, ft_nlc_scanned;
+
+static void ft_seam_held_check(const char *site)
+{
+	unsigned int self = ft_ll_violation_tid();
+	unsigned int n = ft_nlc_n < FT_NLC_RING ? ft_nlc_n : FT_NLC_RING;
+	unsigned int i, held = 0;
+	const void *first = NULL;
+
+	uatomic_inc(&ft_nlc_checks);
+	uatomic_add(&ft_nlc_scanned, n);	/* the arm yield */
+	for (i = 0; i < n; i++) {
+		const struct cds_ft_metadata *m = ft_nlc_ring[i];
+		struct ft_dt_ent *e = ft_dt_slot(m);
+		unsigned int j;
+
+		if (!m)
+			continue;	/* ended by a tombstone commit */
+		for (j = 0; j < i; j++)
+			if (ft_nlc_ring[j] == m)
+				break;
+		if (j < i)
+			continue;	/* taken again: count it once */
+		ft_dt_ent_lock(e);
+		if (uatomic_read(&e->word) == m &&
+				uatomic_read(&e->tid) == self) {
+			if (!held++)
+				first = m;
+		}
+		ft_dt_ent_unlock(e);
+	}
+	if (caa_likely(!held)) {
+		/* Nothing held: start the next window empty. */
+		ft_nlc_n = 0;
+		return;
+	}
+	uatomic_inc(&ft_nlc_viol);
+	fprintf(stderr, "FT SEAM: %u node lock(s) held across a grace "
+		"period at %s (first: word %p); its last events:\n", held,
+		site, first);
+	ft_dt_hist_dump(ft_dt_slot(first));
+	fflush(stderr);
+	abort();
+}
+
+static __attribute__((destructor))
+void ft_nlc_dump(void)
+{
+	fprintf(stderr, "FT SEAM HELD: %lu checks, %lu taken words "
+		"scanned, %lu held\n",
+		uatomic_load(&ft_nlc_checks, CMM_RELAXED),
+		uatomic_load(&ft_nlc_scanned, CMM_RELAXED),
+		uatomic_load(&ft_nlc_viol, CMM_RELAXED));
+}
+#endif
+
 static unsigned long ft_dt_commit_stores;
 
 /*
@@ -1343,6 +1405,23 @@ static void ft_dt_will_write(const struct ft_rec_dbg *r)
 	 * The engine's contribution is the CLEARING half.  An intent-based
 	 * detector could never see that half.
 	 */
+#if FT_NLC_ARMED
+	/*
+	 * The seam check's ring (see ft_seam_held_check).  After this store
+	 * the committing thread no longer holds the word when:
+	 *   - the store leaves LOCK clear.  The tracker below counts a clear
+	 *     only when the record's expected-old has LOCK.  A record built
+	 *     before its word's take does not, and its store still clears
+	 *     the lock (measured: rekey words with one take and no clear);
+	 *   - the store tombstones the word and keeps LOCK: the lock ends
+	 *     with the word, and no release follows.
+	 */
+	if (!((uintptr_t) v & FT_STATE_LOCK) ||
+			(((uintptr_t) v & FT_STATE_TOMBSTONE) &&
+			 !((uintptr_t) r->old_ptr & FT_STATE_TOMBSTONE)))
+		ft_nlc_forget((const char *) (const void *) r->slot -
+			offsetof(struct cds_ft_metadata, state));
+#endif
 	if ((uintptr_t) v & FT_STATE_LOCK)
 		return;
 	/*
@@ -6949,6 +7028,7 @@ int ft_meta_lock_acquire(struct cds_ft_metadata *meta,
 	ft_born_forget(meta);
 #endif
 	FT_DT_TAKE(meta);
+	FT_NLC_TAKE(meta);
 	FT_LH_TAKE(meta);
 	FT_LL_LOG(FT_LL_TAKE, meta, NULL, s, 0);
 	/* Hold longer, so a peer's already-sampled record settles inside it. */
@@ -11901,6 +11981,7 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
 	ft_born_forget(meta);
 #endif
 	FT_DT_TAKE(meta);
+	FT_NLC_TAKE(meta);
 	FT_LH_TAKE(meta);
 	FT_LL_LOG(FT_LL_TAKE, meta, NULL, s, 0);
 	ft_delay_seam(FT_DELAY_SITE_HELD);
@@ -16391,6 +16472,7 @@ void ft_flip_txn_lock_born(struct ft_flip_txn *t, struct cds_ft_metadata *meta)
 #endif
 	uatomic_store(&meta->state, s | FT_STATE_LOCK);
 	FT_DT_TAKE(meta);
+	FT_NLC_TAKE(meta);
 #ifdef FT_DEBUG_BORN_RELEASE
 	/*
 	 * A born lock's release is staged after the txn (@rel_after).  It
