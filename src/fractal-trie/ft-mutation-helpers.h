@@ -3020,22 +3020,21 @@ struct ft_flip_txn {
 	/*
 	 * The fresh nodes whose final count the re-state walk of this txn
 	 * stored (ft_rank_restate_walk).  No count fold of this txn may bake
-	 * into them (ft_rank_restate_baked).  The fresh nodes of the walk's
-	 * glues and extra list are not all of them: a rekey also tracks
-	 * fresh nodes above the publish point, which its folds charge.
-	 * Only debug builds fill it.  It grows on the heap, so the check
-	 * sees every node.  ft_flip_txn_free frees it.
+	 * into them (ft_rank_restate_baked).  It is not the set of fresh
+	 * nodes which the walk's glues and extra list track.  A rekey's glues
+	 * also track fresh nodes above the publish point, and its folds do
+	 * charge those.  Only debug builds fill the set.  It grows on the
+	 * heap, so the check sees every node.  ft_flip_txn_free frees it.
 	 */
 	struct cds_ft_metadata **rank_restate_set;
 	unsigned int rank_restate_nr;
 	unsigned int rank_restate_cap;
 	/*
 	 * The fresh node at the top of the re-state walk of this txn, or
-	 * NULL.  With skip-compressed slots, the top may resolve to the
-	 * fresh copy of the publish parent, a run whose child is the
-	 * published node.  The walk then stored the final count of that
-	 * copy, and the publish fold must not add its delta to it again
-	 * (ft_glue_txn_commit_edges).
+	 * NULL.  With skip-compressed slots, a rekey's top can resolve to
+	 * its detach's collapse run, which replaces the publish parent.  The
+	 * walk then stored the final count of that run.  So the publish fold
+	 * must not add its delta to it again (ft_glue_txn_commit_edges).
 	 */
 	struct cds_ft_metadata *rank_restate_top;
 #ifdef FT_DEBUG_MISS_WASTE
@@ -24195,8 +24194,9 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
  * and before its commit.  It starts at the value the commit links at the
  * publish point, with the final state of the stable node above.  It goes
  * down, decides each state, and computes each count on the way up.  It
- * does not go below an existing node which is counted before and after,
- * nor below an existing node which keeps its depth and its state (@stay).
+ * does not go below an existing node which is counted before and after.
+ * Nor does it go below an existing node which keeps its depth and its
+ * state: @stay, or a node which a merge adopts (@adopt).
  *
  * It writes each word in one of three ways:
  *   - a fresh node, unpublished: a plain store;
@@ -24226,20 +24226,25 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
  * source trie, which holds no node of the walk.
  * ft_rank_restate_baked checks this in debug builds.
  *
- * A same-trie move needs both.  Its source detach folds -count through
- * @pending_pub_slot into the published top, a fresh node of the walk
- * (ft-graft.h, "THE FRESH NODES BELOW THE TOP").  So cds_ft_rekey_graft
- * and cds_ft_rekey_merge run the walk after that fold and the store
- * lane's, and before the publish's fold, which starts above the walk
- * (step 3a'' of ft_rekey_graft_simple_attempt).  Their walk reads child
- * slots through the txn (@ryw_slots).
+ * A same-trie move uses both ways.  Its source detach folds -count
+ * through @pending_pub_slot into the published top, a fresh node of the
+ * walk (ft-graft.h, "THE FRESH NODES BELOW THE TOP").  So
+ * cds_ft_rekey_graft and cds_ft_rekey_merge run the walk after that
+ * fold.  The publish fold starts at the publish parent, above the walk.
+ * The GLUE and MERGE lanes run it after the walk.  The NOSPLIT store
+ * lane runs it before the walk (step 3a', @deferred_count_base).  One
+ * case differs: when the walk starts at the detach's collapse run, the
+ * publish fold skips that run (rank_restate_top) and charges the nodes
+ * above it.  See step 3a'' of ft_rekey_graft_simple_attempt.  The walk
+ * of a rekey reads child slots through the txn (@ryw_slots).
  *
  * ft_rank_build_state has the rule in the other direction: no builder
  * may run after a count walk of the same txn.
  *
- * The fresh nodes are those @glue tracks.  The slots of a fresh node can
- * hold a skip-encoded value whose run is fresh too.  The back-pointer of
- * that run's child is still the pre-op one: its edge rides the commit.
+ * The fresh nodes are those which @glue and @glue2 track, and those in
+ * @extra (ft_rs_fresh).  The slots of a fresh node can hold a
+ * skip-encoded value whose run is fresh too.  The back-pointer of that
+ * run's child is still the pre-op one: its edge rides the commit.
  * So the walk finds such a run among the fresh nodes, by its child.  A
  * run which is not fresh keeps its child, and decodes as usual.
  */
@@ -24262,8 +24267,12 @@ struct ft_rank_restate {
 	struct cds_ft *ft;		/* the trie the content ends in */
 	struct ft_flip_txn *t;		/* NULL: plain stores */
 	struct ft_glue *glue;		/* the fresh nodes, or NULL */
-	struct ft_glue *glue2;		/* more fresh nodes, or NULL */
-	/* Fresh nodes no glue tracks (a rekey's copies), plain flags. */
+	struct ft_glue *glue2;		/* the merge's source glue, or NULL */
+	/*
+	 * Fresh nodes which no glue tracks, as plain flags: a rekey's copy
+	 * of its source top, its detach's recompaction copy and its
+	 * detach's collapse run.
+	 */
 	struct cds_ft_inode_flag *extra[4];
 	unsigned int nr_extra;
 	/*
@@ -24291,18 +24300,22 @@ struct ft_rank_restate {
  * not a leaf.  The walk finds a fresh run by its child (THE RE-STATE
  * WALK, above).  It searches @rs->glue, then @rs->glue2, then
  * @rs->extra, and takes the first fresh run whose child is the child of
- * @v.  Then the live run, when no fresh one matches.
+ * @v.  When no fresh run matches, it returns the live run.
  *
  * The first match is right because a glue holds at most one tracked
  * fresh run over a given child: a builder which absorbs a fresh wrapper
- * untracks it first (ft_glue_untrack).  One case leaves two fresh runs
- * over the same child.  A rekey's copy of the source top (s_top', in
- * @rs->extra) may be a run which a branch run of the glue absorbs
- * (ft_try_compress_chain).  The glue does not track s_top', so it stays
- * in @rs->extra, with the same child as the branch run.  The glues are
- * searched first, so the walk takes the branch run, which is the node
- * the commit links.  Searching @rs->extra first would take the absorbed
- * copy.
+ * untracks it first (ft_glue_untrack).  @glue and @glue2 never both hold
+ * one: a merge tracks every fresh merged node in its destination glue
+ * (@gd in struct ft_merge_ctx), and its source glue (@glue2) tracks no
+ * built node.
+ *
+ * One case leaves two fresh runs over the same child.  A rekey's copy of
+ * the source top (s_top', in @rs->extra) may be a run which a branch run
+ * of the glue absorbs (ft_try_compress_chain).  The glue does not track
+ * s_top', so it stays in @rs->extra, with the same child as the branch
+ * run.  The glues are searched first, so the walk takes the branch run,
+ * which is the node the commit links.  Searching @rs->extra first would
+ * take the absorbed copy.
  */
 static
 struct cds_ft_inode_flag *ft_rs_resolve(struct ft_rank_restate *rs,
@@ -24375,9 +24388,9 @@ unsigned long ft_rs_word(struct ft_rank_restate *rs, struct cds_ft_metadata *m)
 }
 
 /*
- * True when the walk reads the child slots of @nf through its txn: a
- * same-trie move, and @nf an existing node.  A fresh node's body is
- * final already.
+ * Return true when the walk reads the child slots of @nf through its txn:
+ * a same-trie move, and @nf an existing node.  The body of a fresh node
+ * is final already.
  */
 static
 bool ft_rs_ryw(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf)
@@ -24387,16 +24400,17 @@ bool ft_rs_ryw(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf)
 }
 
 /*
- * Return the value the commit leaves in the child slot @slot, whose
- * current value is @cur: this txn's record on it, or @cur.
+ * Return the value which the commit leaves in the child slot @slot.  That
+ * is this txn's record on the slot, or else @cur, its current value.
  *
- * This covers a slot which the txn replaces or clears, and only that.
- * It relies on the rule that no bulk op edits a node in place: a change
- * of a node's body (a child added to it, or a run cut) is a fresh copy,
- * which the walk reads from its body, and the txn records only the slot
- * which links that copy.  An in-place edit would hide from the walk.
- * The counter ft_rank_restate_slot_ryw counts the slots this read found
- * in the txn (_cds_ft_debug_rank_restate_slot_ryw).
+ * The caller finds the slots through the current body of the node.  So
+ * it would miss a slot which is empty now and which the txn fills.  That
+ * cannot happen: a bulk op never edits a node in place (ft-helpers.h, "A
+ * BULK OP RUNS WITHOUT THE IN-PLACE TIERS").  To add a child or to cut a
+ * run, it builds a fresh copy, and the walk reads the body of that copy.
+ * The txn only replaces the slot which links the copy, or clears a slot.
+ * ft_rank_restate_slot_ryw counts the slots which this read found in the
+ * txn (_cds_ft_debug_rank_restate_slot_ryw).
  */
 static
 struct cds_ft_inode_flag *ft_rs_slot_ryw(struct ft_rank_restate *rs,
@@ -24482,10 +24496,11 @@ int ft_rs_ptr_cmp(const void *a, const void *b)
 }
 
 /*
- * Collect the nodes a merge adopts (the dst_origin deferred edges of
- * @rs->adopt), sorted, so that ft_rs_stays answers in log time.  On out
- * of memory, collect none: the walk then descends into them, which is
- * slower and as correct.
+ * Collect the nodes which a merge adopts, sorted, so that ft_rs_stays
+ * finds them in log time.  They are the children of the dst_origin
+ * deferred edges of @rs->adopt.  On out of memory, collect none.  The
+ * walk then goes below those nodes.  That is slower, and the result is
+ * the same: each of them keeps its depth and its state.
  */
 static
 void ft_rs_adopt_collect(struct ft_rank_restate *rs)
@@ -24509,8 +24524,8 @@ void ft_rs_adopt_collect(struct ft_rank_restate *rs)
 }
 
 /*
- * True when the existing node @c keeps its depth: it is @rs->stay, or a
- * destination node a merge adopts (@rs->adopt).
+ * Return true when the existing node @c keeps its depth: it is @rs->stay,
+ * or a destination node which a merge adopts (@rs->adopt).
  */
 static
 bool ft_rs_stays(struct ft_rank_restate *rs, struct cds_ft_inode_flag *c)
@@ -24582,7 +24597,9 @@ bool ft_rs_fresh_unc(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf,
  * Re-state the node @nf at the new start depth @n.  @parent_unc is true
  * when the final state of its parent is uncounted, or when @nf has no
  * parent.  @top is true at the top of the walk.  @stay is true at or
- * below rs->stay.  Return the count of @nf when it ends counted, else 0.
+ * below a node which keeps its depth: rs->stay, or a node which a merge
+ * adopts (ft_rs_stays).  Return the count of @nf when it ends counted,
+ * else 0.
  */
 static
 unsigned long ft_rs_node(struct ft_rank_restate *rs,
@@ -24657,7 +24674,7 @@ unsigned long ft_rs_node(struct ft_rank_restate *rs,
 		/*
 		 * This node is counted now, and the commit makes it
 		 * uncounted.  The heat is stored before the commit.  If the
-		 * commit aborts, or the op bails, the store stays, but the
+		 * commit aborts or the op bails, that store stays.  But the
 		 * word stays counted, and no one reads the heat of a counted
 		 * word.  So the early store is harmless.
 		 */
@@ -24694,15 +24711,15 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 		return 0;
 	rs->now = ft_rank_epoch_now();
 	/*
-	 * The state of @parent is read live, and it is final: a bulk op
-	 * demotes nothing, and a copy keeps the state of the node it copies
-	 * (ft_rank_copy_state).  One case differs.  A rekey's source
-	 * detach may collapse the publish parent into a fresh run, fused
-	 * with the compressed node above it when there is one
-	 * (ft_chain_compress_fused).  That run is valid, but it does not
-	 * "keep the state" of the publish parent: it takes the state of
-	 * the topmost node it absorbs.  So the rekey starts the walk at
-	 * that run, and names the node above it as @parent (step 3a'' of
+	 * Read the state of @parent live.  It is final: a bulk op demotes no
+	 * node above the publish point, and a copy of @parent keeps its
+	 * state (ft_rank_copy_state).  One case differs.  A rekey's source
+	 * detach may collapse the publish parent into a fresh run.  The run
+	 * also absorbs the compressed node above the publish parent, when
+	 * there is one (ft_chain_compress_fused).  The run takes the state
+	 * of the topmost node it absorbs, so it does not keep the state of
+	 * the publish parent.  The rekey then starts the walk at that run,
+	 * and passes the node above the run as @parent (step 3a'' of
 	 * ft_rekey_graft_simple_attempt).
 	 */
 	parent_unc = !parent || ft_rank_flag_uncounted(rs->ft, parent);
@@ -24771,7 +24788,8 @@ bool ft_rank_restate_baked(struct cds_ft *ft, const struct ft_flip_txn *t,
 
 /*
  * Return an upper bound on the records which a re-state walk adds to its
- * commit for the moved subtree @nf of an exclusive source.  @n is the new
+ * commit for the moved subtree @nf.  @nf is in an exclusive source, or
+ * it is the subtree which a rekey moves within its trie.  @n is the new
  * start depth of @nf.  A moved node's word changes only when it is
  * uncounted, or when it lands below the initial depth.  So count those
  * nodes, top-down while either holds.  The bulk op adds the bound to its

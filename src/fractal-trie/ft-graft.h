@@ -461,9 +461,9 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		if (!old_suffix_flag)
 			return -ENOMEM;
 		/*
-		 * The branch takes the place of BP, outside the re-state walk:
-		 * it keeps BP's state (design section 7.5).  A bulk build sets
-		 * no state of its own.
+		 * The branch takes the place of BP, and the re-state walk
+		 * does not reach it.  So it keeps BP's state (design section
+		 * 7.5).  ft_build_branch sets no state when it gets a glue.
 		 */
 		ft_rank_copy_state(ft, ft_flag_to_metadata(ft, old_suffix_flag),
 			bpm);
@@ -5852,11 +5852,13 @@ retry_swap:
 			};
 
 			/*
-			 * On the exact arm, a compressed @old_child is peeled
-			 * at its start (cut 0).  The fresh root starts where
-			 * the run started, and takes its place: rule 1 of
-			 * design section 7.3.  The run is freed only below
-			 * (ft_glue_free_old), so its word is still readable.
+			 * On the exact arm, when @old_child is a compressed
+			 * run, the swap cuts it at its start (cut 0): a fresh
+			 * root of @swap_ft replaces the run.  It starts where
+			 * the run started, so it takes the run's place: rule 1
+			 * of design section 7.3.  The run is freed only below
+			 * (ft_glue_free_old), so its word is still readable
+			 * here.
 			 */
 			if (kase == FT_GRAFT_SWAP_EXACT && old_child &&
 					!old_child_external) {

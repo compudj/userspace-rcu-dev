@@ -34712,23 +34712,25 @@ static int inv_rank_skip_vs_writer(void)
 
 /*
  * inv_rank_bulk_vs_writers: cds_ft_graft, cds_ft_graft_swap,
- * cds_ft_detach, cds_ft_merge_at and cds_ft_rekey_graft beside point
- * writers, on groups with uncounted nodes and FINE writers (design
- * section 7 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).  A bulk
- * op re-states the nodes it moves: it decides again whether each one is
- * counted.
+ * cds_ft_detach, cds_ft_merge_at, cds_ft_rekey_graft and
+ * cds_ft_rekey_merge beside point writers, on groups with uncounted
+ * nodes and FINE writers (design section 7 of
+ * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  A bulk op re-states
+ * the nodes it moves: it decides again whether each one is counted.
  *
- * The keys have 4 bytes, except the cross-depth content: 6 bytes while
- * it is in R2 (rbv_cross, below).  The keys are in four places:
+ * The keys are in four places:
  *   - four anchor keys.  Two have the first byte 0x20 and the second byte
  *     0xfe or 0xff.  They make the node which branches on the second
- *     byte: the anchor node.  The two others make the node of R2;
+ *     byte: the anchor node.  The two others make the node above R2
+ *     (RBV_R1);
  *   - RBV_SLOTS slots, owned by the bulk thread.  Slots below RBV_SLOTS2
  *     have the 2-byte prefix { 0x20, s }, below the anchor node.  The
  *     others have the 1-byte prefix { 0x30 + s - RBV_SLOTS2 }, below the
  *     root;
  *   - 8 blocks b, of keys whose first byte is 0x80 + b;
- *   - the cross-depth content, in R1 or in R2.
+ *   - the cross-depth content, under the prefix R1 or R2 (RBV_R1).
+ * Every key has 4 bytes, except the cross-depth content while it is in
+ * R2: 6 bytes.
  *
  * RBV_WRITERS point writers insert and remove keys:
  *   - one write in 8 goes to a writer key: a key of slot 9 or 11, whose
@@ -34739,21 +34741,28 @@ static int inv_rank_skip_vs_writer(void)
  *     they demote them.
  * No writer climbs through the anchor node, so no writer demotes it.
  *
- * The bulk thread takes the slots in turn.  When the slot holds keys,
- * one time in four it detaches them (cds_ft_detach), and goes to the
- * next slot.  Else, one time in three, it merges a fresh exclusive trie
- * of bulk keys into them (cds_ft_merge_at, rbv_merge): the bulk keys of
- * the two overlap.  Else it builds a fresh exclusive trie, of bulk keys which
- * complete the prefix of the slot to 4 bytes.  Their next byte is 'a' or
- * more, above the writer keys.  In the dynamic form, it demotes the top
- * nodes of that trie (rbv_source).  Then:
+ * The bulk thread takes the slots in turn.  At slot 0, it first moves
+ * the cross-depth content between R1 and R2 (rbv_cross).  Then, when the
+ * slot holds keys, it may run one of these ops on them:
+ *   - one time in four, it detaches them (cds_ft_detach);
+ *   - else, one time in three, it merges a fresh exclusive trie of bulk
+ *     keys into them (cds_ft_merge_at, rbv_merge).  The bulk keys of the
+ *     two overlap;
+ *   - else, in a 2-byte slot, one time in three, it moves them to
+ *     another 2-byte slot (rbv_rekey).  It uses cds_ft_rekey_graft when
+ *     that slot is empty, else cds_ft_rekey_merge.
+ * After such an op, it goes to the next slot.  Otherwise it builds a
+ * fresh exclusive trie, of bulk keys which complete the prefix of the
+ * slot to 4 bytes.  Their next byte is 'a' or more, above the writer
+ * keys.  In the dynamic form, it demotes the top nodes of that trie
+ * (rbv_source).  Then:
  *   - if the slot holds no key, it grafts the trie there (cds_ft_graft).
  *     When a writer filled the slot meanwhile, it swaps instead;
  *   - else it swaps the trie with the content of the slot
  *     (cds_ft_graft_swap).  One swap in three uses an empty trie
  *     instead, which removes the content.
- * The writers fill only slots 9 and 11.  So an empty swap or a detach
- * leaves the other slots empty, and their next op is a graft.
+ * The writers fill only slots 9 and 11.  So an empty swap, a detach or a
+ * rekey leaves the other slots empty, and their next op is a graft.
  * After each op, it checks the trie which came out, swapped out or
  * detached (rbv_check_out):
  *   - cds_ft_verify;
@@ -34774,9 +34783,6 @@ static int inv_rank_skip_vs_writer(void)
  * RBV_READERS readers run cds_ft_lookup_nth throughout, and do not park.
  *
  * Each leg runs for FT_INV_RANK_BULK_MS ms (default 1000).
- * Once per round of the slots, the bulk thread also moves one content
- * between R1 and R2 with cds_ft_rekey_graft (rbv_cross): the moved nodes
- * change depth by two.
  *
  * FT_INV_RANK_BULK_LEGS selects the legs (default "d0,d2,s2,s3").  A leg
  * is d<L> for the dynamic form or s<L> for the static form
@@ -34802,12 +34808,13 @@ extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 #define RBV_DEMOTE	4	/* forced inserts in each source */
 #define RBV_WKEY	0x40	/* writer w's keys: next byte 0x40 + w */
 /*
- * The two places of the cross-depth rekeys (rbv_cross): R1, the 1-byte
- * prefix { 0x50 } (keys of 4 bytes), and R2, the 3-byte prefix
- * { 0x20, 0xfd, 0x00 } (keys of 6 bytes).  Two more anchor keys,
- * { 0x20, 0xfd, 1 or 2, 0 }, make the node which branches on the third
- * byte there.  Point inserts build it at start depth 2, so it starts
- * counted at L = 0 and L = 2: R2 publishes below a counted node.
+ * The two places of the cross-depth content (rbv_cross):
+ *   - R1, the 1-byte prefix { 0x50 }.  Its keys have 4 bytes;
+ *   - R2, the 3-byte prefix { 0x20, 0xfd, 0x00 }.  Its keys have 6 bytes.
+ * Two anchor keys, { 0x20, 0xfd, 1, 0 } and { 0x20, 0xfd, 2, 0 }, make
+ * the node above R2, which branches on the third byte.  Point inserts
+ * build that node at start depth 2.  So it starts counted at L = 0 and
+ * L = 2, and R2 publishes below a counted node.
  */
 #define RBV_R1		0x50
 #define RBV_R2_0	0x20
@@ -34830,9 +34837,10 @@ struct rbv_ctx {
 	/* The rekeys, and their re-state work alone. */
 	unsigned long rekeys, rk_walks, rk_nodes, rk_records;
 	/*
-	 * The cross-depth rekeys between R1 and R2: where the content is
-	 * (0: nowhere yet, 1 or 2), its key count, the moves, and their
-	 * re-state work, walks below a counted node included.
+	 * The cross-depth content.  @rr_where is where it is: 0 before the
+	 * first graft, else 1 or 2 for R1 or R2.  @rr_keys is its key count.
+	 * The others count the moves and their re-state work, walks below a
+	 * counted node included.
 	 */
 	int rr_where;
 	unsigned long rr_keys, rkx, rkx_walks, rkx_nodes, rkx_records, rkx_cp;
@@ -35045,9 +35053,9 @@ static struct cds_ft *rbv_source(struct rbv_ctx *c, unsigned int s,
 	 * an existing key demotes nothing, so these keys use bytes which
 	 * the keys above do not use.  They share their first byte, drawn
 	 * from 'g' to 'z', so the first forced insert demotes the root, and
-	 * the next ones demote the node below it.  With a first byte the
-	 * slot does not hold yet, a merge adopts that uncounted node.  The
-	 * hook
+	 * the next ones demote the node below it.  When the slot holds no
+	 * key with that first byte yet, a merge moves that uncounted node
+	 * as it is, with its subtree.  The hook
 	 * _cds_ft_debug_rank_force_demote is per thread, so the point
 	 * writers do not see it.  The hook does nothing in the static
 	 * form: there, the top nodes are uncounted by their depth.
@@ -35312,9 +35320,9 @@ static unsigned long rbv_rekey_new(struct rbv_ctx *c, unsigned int s,
 /*
  * Move the content of the 2-byte slot @s to the 2-byte slot @t, in the
  * same trie: cds_ft_rekey_graft when @t is empty, else
- * cds_ft_rekey_merge.  These slots hold no writer key.  The keys of @t
- * must then be its own plus those of @s it did not hold.  Count the
- * re-state work of the rekey alone.
+ * cds_ft_rekey_merge.  These slots hold no writer key.  After the move,
+ * @t must hold its own bulk keys, and those of @s which it did not hold.
+ * Count the re-state work of the rekey alone.
  */
 static void rbv_rekey(struct rbv_ctx *c, unsigned int s, unsigned int t)
 {
@@ -35359,13 +35367,14 @@ static void rbv_rekey(struct rbv_ctx *c, unsigned int s, unsigned int t)
 }
 
 /*
- * Move the content between R1 (depth 1) and R2 (depth 3, below a
- * counted node), with cds_ft_rekey_graft: the moved nodes change depth
- * by 2.  The top crosses L = 2, and its children cross L = 3.  At L = 0
- * and L = 2, the uncounted nodes the source's demotions left below the
- * top become counted on their first move to R2.  The first
- * call grafts a fresh source at R1.  Count the re-state work of the
- * moves alone.
+ * Move the cross-depth content between R1 (depth 1) and R2 (depth 3,
+ * below a counted node) with cds_ft_rekey_graft.  The moved nodes change
+ * depth by 2: the top crosses L = 2 and L = 3, and its children cross
+ * L = 3.  In the dynamic legs, the source's demotions leave uncounted
+ * nodes below the top.  The re-state walk of their first move to R2
+ * makes them counted.
+ * The first call grafts a fresh source at R1 instead of a move.  Count
+ * the re-state work of the moves alone.
  */
 static void rbv_cross(struct rbv_ctx *c, unsigned int *seed)
 {
@@ -35757,11 +35766,15 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	 *     some;
 	 *   - on d0 (dynamic, L = 0), a re-state walk which started below
 	 *     a counted node;
-	 *   - a detach whose re-state walks visited nodes, and at L = 2
+	 *   - a detach whose re-state walks visited nodes, and at L > 0
 	 *     changed the word of some.  At L = 0 a detached node has no
 	 *     parent and keeps its state, so a detach changes none;
 	 *   - a merge whose re-state walks visited nodes and changed the
-	 *     word of some.
+	 *     word of some;
+	 *   - a slot rekey whose re-state walks visited nodes;
+	 *   - a cross-depth rekey whose re-state walks visited nodes.  On d2
+	 *     and s3, they changed the word of some.  On d0, one of them
+	 *     started below a counted node.
 	 */
 	if (!c.grafts || !c.swaps || !c.src_uncounted || !tsi ||
 			w1[0] == w0[0] || w1[1] == w0[1] || w1[2] == w0[2] ||

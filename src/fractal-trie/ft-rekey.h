@@ -3459,11 +3459,14 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	struct cds_ft_inode_flag *merged_nf = NULL;
 	struct cds_ft_inode_flag *merged_pub = NULL;	/* @merged_nf, wrapped */
 	/*
-	 * The re-state walk of the destination (design section 7.4): its
-	 * top, the top's new start depth, the stable node above, the node
-	 * the top replaces and the node which keeps its depth below a split.
-	 * Set by the GLUE and the merge builds; a NOSPLIT store reads them
-	 * from @gst_st.
+	 * The inputs of the re-state walk of the destination (design
+	 * section 7.4).  The GLUE and the merge builds set them.  A NOSPLIT
+	 * store takes them from @gst_st, at step 3a''.
+	 *   - rs_top: the top of the walk;
+	 *   - rs_n: the new start depth of the top;
+	 *   - rs_parent: the stable node above the top;
+	 *   - rs_replaced: the node which the top replaces, or NULL;
+	 *   - rs_stay: below a split, the node which keeps its depth.
 	 */
 	struct cds_ft_inode_flag *rs_top = NULL, *rs_parent = NULL;
 	struct cds_ft_inode_flag *rs_stay = NULL;
@@ -7399,9 +7402,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				surv_keys, false, &glue);
 			/*
 			 * The survivor run takes the place of the resting node
-			 * on the source path, outside the re-state walk: it
-			 * keeps that node's state (design section 7.5).  A
-			 * bulk build sets no state of its own.
+			 * on the source path, and the re-state walk does not
+			 * reach it.  So it keeps that node's state (design
+			 * section 7.5).  ft_build_branch sets no state when it
+			 * gets a glue.
 			 */
 			if (coll)
 				ft_rank_copy_state(ft,
@@ -8361,15 +8365,21 @@ detach_bail:
 
 	/*
 	 * 3a''. THE RE-STATE WALK (design section 7.4, item 4).  A rekey
-	 * moves a subtree within one trie, so the fold of its source removal
-	 * (step 3) can reach the fresh node the commit links at the publish
-	 * point, through @pending_pub_slot.  So the walk runs here: after
-	 * that fold and the store lane's (3a'), before the publish and its
-	 * +count fold (3c).  That fold starts above every node of the walk,
-	 * or, when the walk starts at the run of the source collapse (below),
-	 * skips that run (rank_restate_top).  The walk overwrites each fresh
-	 * node with its exact count, a bake included.
-	 * It reads child slots and words through the txn: the detach has
+	 * moves a subtree within one trie.  So the fold of its source removal
+	 * (step 3) can reach the fresh node which the commit links at the
+	 * publish point, through @pending_pub_slot.  The walk therefore runs
+	 * here:
+	 *   - after that fold;
+	 *   - after the NOSPLIT store lane's +count fold (3a');
+	 *   - before the publish, and before the +count fold of the GLUE
+	 *     and MERGE lanes (3c).
+	 * Both +count folds start at the publish parent, above every node
+	 * of the walk, except in one case: the walk starts at the detach's
+	 * collapse run (below), which replaces the publish parent.  The
+	 * fold of 3c then skips that run (rank_restate_top).  The fold of
+	 * 3a' runs before the walk.  The walk stores the exact count of each fresh
+	 * node, which replaces any delta which a fold baked into it.  It
+	 * reads child slots and words through the txn: the detach has
 	 * already recorded its edits of nodes the walk can reach.  Its
 	 * records are reserved here, after the bulk gate, while a failure
 	 * is still clean.
@@ -8389,9 +8399,10 @@ detach_bail:
 		 *
 		 * Add two as a spare.  No record needs them: the walk records
 		 * only the existing nodes which move, and those are @s_top and
-		 * the nodes below it.  The copies (@rs.extra), the collapse
-		 * run and the glue nodes are fresh, and take plain stores.
-		 * The collapse run's child keeps its depth, and so its state.
+		 * the nodes below it.  The glue nodes, the copies and the
+		 * detach's collapse run (@rs.extra) are fresh, and take plain
+		 * stores.  The child of the detach's collapse run keeps its
+		 * depth, and so its state.
 		 * The stay node and the nodes a merge adopts keep their depth
 		 * and their state, so the walk does not record them.  The
 		 * debug assertion nr_records <= rs_bound after the walk is the
@@ -8442,29 +8453,33 @@ detach_bail:
 			goto sweep;
 		}
 		/*
-		 * Every lane names a top here: the GLUE build publishes its
-		 * split (glue.top), the merge its merged node or the node it
-		 * keeps (merged_pub), and a NOSPLIT prepare which succeeded
-		 * sets gst_st.attached (the payload or a fresh branch).  The
-		 * walk then returns at once only for a leaf top: the move of
-		 * one key, or a merge which splices a duplicate chain onto a
-		 * live leaf.  A leaf has no state and no child, so no fresh
-		 * node can be below it.  Fresh nodes may still exist above the
-		 * publish point: the copy of the publish parent (pp_prime) or
-		 * the survivor run.  Each takes the place of one node, and
-		 * keeps its state (ft_rank_copy_state).  The walk does not
-		 * cover them, with a leaf top or not, except the collapse run
-		 * below.
+		 * Every lane names a top here:
+		 *   - the GLUE build: its split (glue.top);
+		 *   - the merge: its merged node, or the node it keeps
+		 *     (merged_pub);
+		 *   - a NOSPLIT prepare which succeeded: the payload or a fresh
+		 *     branch (gst_st.attached).
+		 * The top is a leaf when the rekey moves one key, or when a
+		 * merge splices a duplicate chain onto a live leaf.  The walk
+		 * then does nothing: a leaf has no state and no child.
+		 *
+		 * The walk does not cover the fresh nodes above the publish
+		 * point: the copy of the publish parent (pp_prime) and the
+		 * survivor run.  Each takes the place of one node and keeps its
+		 * state (ft_rank_copy_state).  The detach's collapse run is the
+		 * exception, below.
 		 */
 		urcu_assert_debug(rs_top != NULL);
 		/*
-		 * The top may name the run of the source detach's collapse
+		 * The top may resolve to the detach's collapse run
 		 * (@detach_rc.collapse.new_cn).  That run replaces the
-		 * boundary node, here the publish parent, and the compressed
-		 * node above it when the collapse absorbs one.  The top is
-		 * then a SKIP_X value whose run starts there, above the
-		 * publish point.  So the walk starts at that node's depth,
-		 * below its parent, and the run takes its place.
+		 * boundary node, which is the publish parent here.  When the
+		 * collapse absorbs the compressed node above the boundary, the
+		 * run replaces that node too.  The top is then a SKIP_X value,
+		 * and its run starts above the publish point.  So start the
+		 * walk at the topmost node which the run replaces.  Use the
+		 * depth and the parent of that node, and put the run in its
+		 * place (@rs.replaced).
 		 */
 		if (detach_rc.collapse.new_cn && !ft_rank_flag_leaf(rs_top) &&
 				ft_rs_resolve(&rs, rs_top) ==

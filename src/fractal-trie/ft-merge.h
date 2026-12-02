@@ -2715,9 +2715,10 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * sections 7.4 and 7.5), before the fold below.  The fold starts at
 	 * @pub_parent, above every node of the walk, so it bakes into none
 	 * of them (THE ORDER WITH THE COUNT FOLDS).  The top takes the place
-	 * of the wrapped run (@ed), or of @D.  The adopted destination
-	 * children keep their depth and their state: the walk does not go
-	 * below them (@rs.adopt, the dst_origin edges of @gd).
+	 * of the run which the wrap replaces (@rs_wrap), or else of @D.  The
+	 * adopted destination children keep their depth and their state: the
+	 * walk does not go below them (@rs.adopt, the dst_origin edges of
+	 * @gd).
 	 */
 	if (dst_ft->rank_state) {
 		struct ft_rank_restate rs = {

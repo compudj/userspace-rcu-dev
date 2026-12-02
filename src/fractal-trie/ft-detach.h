@@ -646,8 +646,8 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				 * bakes into them later, and @detached is
 				 * exclusive: the walk uses plain stores.
 				 *
-				 * The walk's preconditions, for any change
-				 * here:
+				 * Any change here must keep the walk's
+				 * preconditions:
 				 *   - it runs after the last seam, or on an
 				 *     exclusive source, which has no seam and
 				 *     no reader;
@@ -665,11 +665,12 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 							child);
 
 					/*
-					 * A run peeled at its start (cut 0)
-					 * gives way to a fresh root which
-					 * starts where the run started.  That
-					 * root takes the run's place: rule 1
-					 * of design section 7.3.
+					 * When the detach cuts a run at its
+					 * start (cut 0), a fresh root of
+					 * @detached replaces the run.  It
+					 * starts where the run started, so it
+					 * takes the run's place: rule 1 of
+					 * design section 7.3.
 					 */
 					if (!cut && ft_node_compressed(rc))
 						rs.replaced =

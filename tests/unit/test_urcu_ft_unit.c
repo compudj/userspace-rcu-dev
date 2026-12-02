@@ -44678,7 +44678,11 @@ static unsigned long rdyn_uncounted(struct cds_ft *ft)
  *   - the rank queries are checked against a walk.
  */
 static unsigned long rb_walks, rb_nodes, rb_records;
-/* A demotion saturates the heat to 255; it halves each epoch after. */
+/*
+ * A demotion sets the heat to 255, and the heat halves at each epoch.
+ * So a heat of 64 or more means a demotion in this epoch or the one
+ * before.
+ */
 #define FT_TEST_HOT_HEAT	64
 
 /* Insert @n keys of 1 to @maxlen bytes, over @alpha letters from @base. */
@@ -45134,10 +45138,9 @@ static int rb_merge(struct cds_ft *dst, const char *dkey, struct cds_ft *src,
  *   - cds_ft_merge_at from "mm" into an empty trie at "": the detach
  *     and root swap arm.
  * In the dynamic forms, each source has demoted nodes on the paths under
- * its merge key.  The
- * destination is demoted at its top, so some publish points are below
- * uncounted nodes.  A second destination with no demotion has counted
- * publish points.
+ * its merge key.  The destination is demoted at its top, so some publish
+ * points are below uncounted nodes.  A second destination with no
+ * demotion has counted publish points.
  */
 static int test_rank_bulk_merge(void)
 {
@@ -45207,8 +45210,7 @@ static int test_rank_bulk_merge(void)
  * starts at depth 1 and its child at 8.  cds_ft_merge_at(dst, "", src,
  * "xyzA") lands that child at depth 4, and its 40 children at 5: all
  * below L, so all are re-stated (pinned).  The reservation must bound
- * those records, and the walk asserts that it does.  The ordered list
- * is off, as in the shape the merge review found.
+ * those records, and the walk asserts that it does.
  */
 static int test_rank_bulk_merge_cut_source(void)
 {
@@ -45339,9 +45341,11 @@ static int test_rank_bulk_merge_rule1(void)
 }
 
 /*
- * Check a trie whose keys may be longer than RUNC_KLEN: cds_ft_verify,
- * cds_ft_count_keys against an iteration, and cds_ft_lookup_nth against
- * that iteration.  Return 0, or -1 on a failure.
+ * Check a trie of at most 512 keys, each of at most 32 bytes.  Run
+ * cds_ft_verify, and check these against an iteration:
+ *   - cds_ft_count_keys;
+ *   - cds_ft_lookup_nth.
+ * Return 0, or -1 on a failure.
  */
 static int rb_check_long(struct cds_ft *ft, const char *what)
 {
@@ -45425,7 +45429,11 @@ static int rb_rekey(struct cds_ft *ft, const char *dkey, const char *skey,
 	return rb_check_long(ft, buf);
 }
 
-/* Return a trie of @group with the keys of @keys, and @nr forced demotions. */
+/*
+ * Return a trie of @group which holds the @n keys of @keys.  In the
+ * dynamic form, also insert @nr keys under @demote_key, each with a
+ * forced demotion.
+ */
 static struct cds_ft *rb_keys(struct cds_ft_group *group,
 		const char *const *keys, unsigned int n, const char *demote_key,
 		unsigned int nr)
@@ -45451,23 +45459,25 @@ static struct cds_ft *rb_keys(struct cds_ft_group *group,
 
 /*
  * cds_ft_rekey_graft and cds_ft_rekey_merge on groups with uncounted
- * nodes, in the three forms of rb_forms (design section 7.4, item 4: the
- * walk runs after the source removal's fold, before the publish's).
- *   - On the destination of the other bulk tests: moves to a shorter key
- *     ("abc" to "x") and to a longer one ("x" to "pqz", a split of the
- *     run "qrs"), across L = 2, and a merge into an occupied key ("ab"
- *     into "b").
- *   - The two shapes where the source lies below the destination's
- *     split (ft-graft.h, "THE FRESH NODES BELOW THE TOP"): the source
- *     removal's fold bakes into the published top.
- *   - A folded move at one junction ("q" onto "az").
- *   - A move which leaves the resting node with one child: the
- *     survivor collapse ("pb" out of "p").
- *   - Moves of one key: "y" (one key below it) and "w1" (the key
- *     itself, a bare head).
- *   - A subtree demoted below its top ("abc"), moved below the counted
- *     node "k": in the dynamic form at L = 0, its uncounted nodes become
- *     counted.
+ * nodes, in the three forms of rb_forms.  The walk runs after the fold
+ * of the source removal, and before the fold of the publish (design
+ * section 7.4, item 4).  The moves are these:
+ *   - on the destination of the other bulk tests: "abc" to "x" (a
+ *     shorter key) and "x" to "pqz" (a longer key, which splits the run
+ *     "qrs"), both across L = 2.  Then a merge of "ab" into the occupied
+ *     "b";
+ *   - "baabb" into "bbaaa" and "bbabb" into "bbb": the source lies below
+ *     the split of the destination (ft-graft.h, "THE FRESH NODES BELOW
+ *     THE TOP").  The fold of the source removal bakes into the
+ *     published top;
+ *   - "q" into "az": a folded move at one junction;
+ *   - "abc" to "k3": a subtree demoted below its top, moved below the
+ *     counted node "k".  In the dynamic form at L = 0, the walk makes
+ *     its uncounted nodes counted;
+ *   - "pb" to "z": the move leaves the resting node "p" with one child,
+ *     so the survivor collapse runs;
+ *   - one key: "y" to "w" (a run over the leaf of "y1"), then "w1" to
+ *     "v" (a bare head).
  * In the dynamic forms, forced inserts demote the nodes on the moved
  * paths first.  After each op, cds_ft_verify runs, and the rank queries
  * are checked against a walk.
@@ -45571,8 +45581,9 @@ static int test_rank_bulk_rekey(void)
  * Rekeys whose walk has a leaf top, in groups with uncounted nodes
  * (static L = 1, dynamic L = 0):
  *   - a rekey_merge which splices a duplicate chain onto the live leaf
- *     "ba" (ft_merge_build returns that leaf).  Its publish parent may
- *     be a fresh copy (the COW parent), above the leaf top;
+ *     "ba" (ft_merge_build returns that leaf).  When the rekey copies
+ *     its publish parent (the COW parent), that copy sits above the
+ *     leaf top, outside the walk.  The test does not check which;
  *   - a rekey_graft of the bare head "pb1" to "pc", which leaves the
  *     resting node "p" with one child: the survivor collapse builds a
  *     fresh run above the leaf top.
@@ -45667,9 +45678,9 @@ static int test_rank_bulk_rekey_runs(void)
 
 /*
  * Return a trie of @group (dynamic, L = 0) where the root slot 'x' holds
- * the compressed run "yz", over the node which branches on "A", "B" and
- * "C".  Forced inserts demote the root, then the run.  So the run is
- * uncounted and hot, and its child is counted.
+ * the compressed run "yz".  Below the run, a node branches on "A", "B",
+ * "C" and "D".  Forced inserts demote the root, then the run.  So the run
+ * is uncounted and hot, and its child is counted.
  */
 static struct cds_ft *rb_peel_dest(struct cds_ft_group *group)
 {
@@ -45712,8 +45723,8 @@ static int rb_peel_check(struct cds_ft *ft, const char *what)
  * A detach or a graft_swap which peels a compressed run at its start
  * (cut 0) builds a fresh root in its place.  On a dynamic group at
  * L = 0, the run is uncounted and hot over a counted child.  The fresh
- * root must keep the run's state and heat (design section 7.3, rule 1),
- * not become counted by rule 2.
+ * root must keep the run's state and heat (design section 7.3, rule 1).
+ * It must not become counted by rule 3.
  */
 static int test_rank_bulk_peeled_run(void)
 {

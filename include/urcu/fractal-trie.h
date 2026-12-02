@@ -2478,13 +2478,15 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  * node it builds, whether it keeps a count.  It does so with a walk down
  * from the merge point, before the commit.  The walk visits the nodes
  * the merge builds, and the uncounted nodes of the moved source content.
- * When the destination is empty at the root, the merge detaches the
- * source content, as cds_ft_detach does, and the walk runs on it.  So
- * the merge costs time in the size of these regions, not only in the key
- * lengths.  No size limit applies.  The merge holds the destination's
- * writer lock during the walk, so the destination's writers wait for it.
- * Each existing node which changes uses a little memory until a grace
- * period ends, as any change does.
+ * When the keys move to a shorter key, it also visits the moved counted
+ * nodes which land at a start depth below the uncounted depth: they
+ * become uncounted.  When the destination is empty at the root, the
+ * merge detaches the source content, as cds_ft_detach does, and the walk
+ * runs on it.  So the merge costs time in the size of these regions, not
+ * only in the key lengths.  No size limit applies.  The merge holds the
+ * destination's writer lock during the walk, so the destination's
+ * writers wait for it.  Each existing node which changes uses a little
+ * memory until a grace period ends, as any change does.
  */
 enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2558,11 +2560,13 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
  * each node it builds, whether it keeps a count.  It does so with a walk
  * down from the destination, before its commit.  The walk visits the
  * nodes the rekey builds, and the uncounted nodes of the moved content.
- * So the rekey costs time in the size of that region, not only in the key
- * lengths.  No size limit applies.  The rekey holds the writer lock of
- * @ft during the walk, so the writers of @ft wait for it.  Each existing
- * node which changes uses a little memory until a grace period ends, as
- * any change does.
+ * When the keys move to a shorter key, it also visits the moved counted
+ * nodes which land at a start depth below the uncounted depth: they
+ * become uncounted.  So the rekey costs time in the size of that region,
+ * not only in the key lengths.  No size limit applies.  The rekey holds
+ * the writer lock of @ft during the walk, so the writers of @ft wait for
+ * it.  Each existing node which changes uses a little memory until a
+ * grace period ends, as any change does.
  */
 enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -2598,16 +2602,9 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
  *
  * On a group with uncounted nodes
  * (cds_ft_group_attr_set_rank_uncounted_depth or
- * cds_ft_group_attr_set_rank_dynamic), the moved keys can land at
- * another depth.  So the rekey decides again, for each moved node and
- * each node it builds, whether it keeps a count.  It does so with a walk
- * down from the destination, before its commit.  The walk visits the
- * nodes the rekey builds, and the uncounted nodes of the moved content.
- * So the rekey costs time in the size of that region, not only in the key
- * lengths.  No size limit applies.  The rekey holds the writer lock of
- * @ft during the walk, so the writers of @ft wait for it.  Each existing
- * node which changes uses a little memory until a grace period ends, as
- * any change does.
+ * cds_ft_group_attr_set_rank_dynamic), the rekey decides again, for each
+ * moved node and each node it builds, whether it keeps a count.  It does
+ * so as cds_ft_rekey_graft does, at the same cost.
  */
 enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
@@ -3730,7 +3727,8 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
  * cds_ft_group_attr_set_rank_uncounted_depth.
  *
  * The uncounted depth, when set, gives the initial uncounted nodes.  A node
- * built at a start depth below it starts uncounted, and stays uncounted.
+ * at a start depth below it is uncounted.  A bulk op which moves a node
+ * to another start depth decides its state again.
  * Without it, a new trie has no uncounted node, not even the root.
  *
  * As with an uncounted depth, the bulk ops are supported.
