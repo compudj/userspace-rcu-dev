@@ -3987,18 +3987,23 @@ void ft_refused_wait_probe_report(void)
 }
 #endif
 
+/*
+ * Return true when the wait slept at least once (urcu_wait_ladder_wait),
+ * false when there was no refused word or it was already clear.
+ */
 static inline
-void ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
+bool ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
 {
 	const struct cds_ft_metadata *w = ft_acq_refused_word;
 	struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
+	bool waited = false;
 #ifdef FT_DEBUG_REFUSED_WAIT_PROBE
 	struct urcu_gp_poll_state gp;
 #endif
 
 	ft_acq_refused_word = NULL;
 	if (!w)
-		return;
+		return false;
 #ifdef FT_DEBUG_REFUSED_WAIT_PROBE
 	if (flavor)
 		gp = flavor->update_start_poll_synchronize_rcu();
@@ -4009,8 +4014,9 @@ void ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
 	while (ft_meta_state_load(w) & FT_STATE_LOCK) {
 		if (wl.step >= FT_LANE_REFUSED_WAIT_SPIN +
 				URCU_WAIT_LADDER_US_RUNGS)
-			return;			/* the microsecond rungs are spent */
+			return true;		/* the microsecond rungs are spent */
 		urcu_wait_ladder_wait(&wl, FT_LANE_REFUSED_WAIT_SPIN);
+		waited = true;
 	}
 	FT_OP_LANE_STAT(rwait_clear);
 #ifdef FT_DEBUG_REFUSED_WAIT_PROBE
@@ -4034,6 +4040,7 @@ void ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
 			uatomic_inc(&ft_refused_wait_probe[1]);
 	}
 #endif
+	return waited;
 }
 
 static inline

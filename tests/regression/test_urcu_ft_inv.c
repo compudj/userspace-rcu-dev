@@ -31655,7 +31655,7 @@ extern int _cds_ft_debug_compact_counts(unsigned long *counts,
 		unsigned int nr) __attribute__((weak));
 enum { CB_C_STEPS, CB_C_BUSY, CB_C_BUSY_RUN_MAX, CB_C_LANE_EARNED,
 	CB_C_LANE_JOINED, CB_C_LANE_NS_MAX, CB_C_LANE_NS_SUM, CB_C_KEPT,
-	CB_C_WAITS, CB_C_WAIT_CAPPED, CB_C_STEP_WAITS_MAX,
+	CB_C_WAITS, CB_C_WAIT_CAPPED, CB_C_STEP_WAITS_MAX, CB_C_WAIT_SLEPT,
 	CB_C_NR };
 extern unsigned long _cds_ft_debug_arena_unmaps(void) __attribute__((weak));
 
@@ -31992,16 +31992,44 @@ static int inv_compact_busy_memory(void)
  * the bulk gate and with it raised (_cds_ft_debug_bulk_gate_enter): every
  * step waits at most CWAIT_STEP_MAX times, the first step reaches the cap
  * and ends BUSY, and the pass completes.  Debug builds only.
+ *
+ * A lost walk has no refused word, so its wait returns at once.  In the
+ * bulk leg, a second thread also holds the root node's lock for
+ * CWAIT_HOLD_US while the pass runs (_cds_ft_debug_hold_root_lock).  It
+ * stands for a point writer at the gate's edge.  A walk refused by that
+ * lock waits for it under the FT-wide writer lock.  The leg requires at
+ * least one wait which slept on the word (CB_C_WAIT_SLEPT).
  */
 #define CWAIT_KEYS	2000	/* cbusy_build keeps one key in five */
 #define CWAIT_LOSE	3
 #define CWAIT_STEP_MAX	8	/* FT_COMPACT_STEP_WAITS */
+#define CWAIT_HOLD_US	20000
 
 extern void _cds_ft_debug_compact_lose(unsigned long n) __attribute__((weak));
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft)
 	__attribute__((weak));
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft)
 	__attribute__((weak));
+extern int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
+	int *held) __attribute__((weak));
+
+struct cwait_holder {
+	struct cds_ft *ft;
+	int held;
+	int ret;
+};
+
+static void *cwait_holder_thread(void *arg)
+{
+	struct cwait_holder *h = (struct cwait_holder *) arg;
+
+	rcu_register_thread();
+	h->ret = _cds_ft_debug_hold_root_lock(h->ft, CWAIT_HOLD_US, &h->held);
+	if (h->ret)
+		uatomic_set(&h->held, 1);	/* do not leave the pass waiting */
+	rcu_unregister_thread();
+	return NULL;
+}
 
 static int cwait_pass(struct cds_ft *ft, bool bulk)
 {
@@ -32009,11 +32037,19 @@ static int cwait_pass(struct cds_ft *ft, bool bulk)
 	struct cds_ft_compact_state *st;
 	unsigned long c0[CB_C_NR], c1[CB_C_NR], a[CB_C_NR];
 	unsigned long steps = 0, busy = 0, most = 0, first = 0;
+	struct cwait_holder h = { ft, 0, 0 };
 	enum cds_ft_compact_status s;
+	pthread_t th;
 	int ret = 0;
 
 	if (cds_ft_compact_begin(ft, &st) != CDS_FT_STATUS_OK)
 		abort();
+	if (bulk) {
+		if (pthread_create(&th, NULL, cwait_holder_thread, &h))
+			abort();
+		while (!uatomic_read(&h.held))
+			caa_cpu_relax();
+	}
 	cbusy_counts(c0);
 	do {
 		cbusy_counts(a);
@@ -32029,12 +32065,25 @@ static int cwait_pass(struct cds_ft *ft, bool bulk)
 	} while (s != CDS_FT_COMPACT_DONE && s != CDS_FT_COMPACT_OOM &&
 		steps < 100000);
 	cds_ft_compact_end(st);
+	if (bulk) {
+		rcu_thread_offline();
+		pthread_join(th, NULL);
+		rcu_thread_online();
+	}
 	fprintf(stderr, "# inv_compact_step_wait %s: %s after %lu steps (%lu "
-		"BUSY, first %d); waits %lu, at most %lu in one step; steps "
-		"ended at the cap %lu\n", what,
+		"BUSY, first %d); waits %lu (%lu slept), at most %lu in one "
+		"step; steps ended at the cap %lu\n", what,
 		s == CDS_FT_COMPACT_DONE ? "DONE" : "NOT DONE", steps, busy,
-		(int) first, c1[CB_C_WAITS] - c0[CB_C_WAITS], most,
+		(int) first, c1[CB_C_WAITS] - c0[CB_C_WAITS],
+		c1[CB_C_WAIT_SLEPT] - c0[CB_C_WAIT_SLEPT], most,
 		c1[CB_C_WAIT_CAPPED] - c0[CB_C_WAIT_CAPPED]);
+	if (bulk && (h.ret ||
+			c1[CB_C_WAIT_SLEPT] == c0[CB_C_WAIT_SLEPT])) {
+		fprintf(stderr, "inv_compact_step_wait %s: no wait slept on a "
+			"refused word (root lock hold returned %d)\n", what,
+			h.ret);
+		ret = -1;
+	}
 	if (s != CDS_FT_COMPACT_DONE) {
 		fprintf(stderr, "inv_compact_step_wait %s: not done\n", what);
 		ret = -1;
@@ -32058,7 +32107,8 @@ static int inv_compact_step_wait(void)
 
 	if (!_cds_ft_debug_compact_lose || !cbusy_counts(c) ||
 			!_cds_ft_debug_bulk_gate_enter ||
-			!_cds_ft_debug_bulk_gate_exit) {
+			!_cds_ft_debug_bulk_gate_exit ||
+			!_cds_ft_debug_hold_root_lock) {
 		fprintf(stderr, "# inv_compact_step_wait: needs a debug "
 			"build\n");
 		return 0;

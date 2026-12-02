@@ -1007,7 +1007,7 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
  *     episode was active (lane->active);
  *   - FT_CD_LANE_NS_MAX and FT_CD_LANE_NS_SUM: the longest and the total
  *     time such a walk held its lane turn, in ns;
- *   - FT_CD_KEPT ... FT_CD_STEP_WAITS_MAX: see each one below.
+ *   - FT_CD_KEPT ... FT_CD_WAIT_SLEPT: see each one below.
  * The thread of a pass writes them, never a reader.  Passes on several
  * tries can run at once, so the maxima are updated with a cmpxchg
  * (ft_rank_ns_max).  Debug builds only (DEBUG_RCU or CONFIG_RCU_DEBUG),
@@ -1020,6 +1020,7 @@ enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
 	FT_CD_WAITS,	/* waits between two walks */
 	FT_CD_WAIT_CAPPED,	/* steps ended BUSY with no wait left */
 	FT_CD_STEP_WAITS_MAX,	/* the most waits in one step */
+	FT_CD_WAIT_SLEPT,	/* waits which slept on a refused word */
 	FT_CD_NR };
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 static unsigned long ft_compact_dbg[FT_CD_NR];
@@ -1081,6 +1082,42 @@ void _cds_ft_debug_compact_lose(unsigned long n);
 void _cds_ft_debug_compact_lose(unsigned long n)
 {
 	uatomic_set(&ft_compact_lose, n);
+}
+
+/*
+ * Test hook: hold the lock of @ft's root node for @us microseconds.  It
+ * stands for a point writer at a bulk gate's edge, which holds node locks
+ * beside a step that holds the FT-wide writer lock.  Set *@held to 1 once
+ * the lock is taken.  Call it from a thread of its own, online: it holds
+ * back grace periods while it holds the lock.  Return 0, -EAGAIN if the
+ * lock was taken, or -EINVAL if the root is not a plain internal node.
+ */
+int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
+		int *held);
+int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
+		int *held)
+{
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	struct cds_ft_inode_flag *nf;
+	struct cds_ft_metadata *m;
+	uintptr_t snap;
+	int ret = -EINVAL;
+
+	flavor->read_lock();
+	nf = rcu_dereference(ft->root);
+	if (nf && !ft_node_external(nf) && !ft_node_compressed(nf) &&
+			!ft_node_skip_compressed(nf) &&
+			!ft_node_flip_proxy(nf)) {
+		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
+		ret = ft_dlm_lock_now(m, &snap);
+		if (!ret) {
+			uatomic_set(held, 1);
+			(void) usleep(us);
+			ft_meta_lock_release(m);
+		}
+	}
+	flavor->read_unlock();
+	return ret;
 }
 #endif
 
@@ -1180,7 +1217,8 @@ void ft_compact_replan_wait(struct ft_op *op)
 	}
 	ft_compact_op_end(op);
 	FT_CD_INC(FT_CD_WAITS);
-	ft_lane_refused_wait(op->flavor);
+	if (ft_lane_refused_wait(op->flavor))
+		FT_CD_INC(FT_CD_WAIT_SLEPT);
 	ft_compact_op_begin(op);
 }
 
