@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(158 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(159 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -33235,6 +33235,431 @@ static int inv_rank_dynamic_vs_writers(void)
 	return ret;
 }
 
+/*
+ * RANK SKIPS AND SELECTS BESIDE ONE WRITER (third review, RK-1 to RK-4).
+ *
+ * A few stable keys, and ONE writer which inserts and removes ONE key T.
+ * Readers position on a start key with cds_ft_lookup, then skip from it,
+ * or select a rank with cds_ft_lookup_nth / _last.  The right answer is
+ * the one of the key set with T or without it.  So each result must be
+ * one of those two, the node must be one of ours, and the iterator key
+ * must be that node's key.  NOT_FOUND is a failure when both sets hold
+ * the target, unless the start key is T (it may be gone).
+ *
+ * The cases:
+ *   - fwd, rev: T ends between a key and a compressed run ("abdxx",
+ *     "abbxx").  A remove of T merges the node above into the run while a
+ *     skip scans it (RK-1), and a skip descent goes through that merge
+ *     (RK-2).
+ *   - hi, lo: T extends the start key "abc" ("abcd", "abcb").  The insert
+ *     makes the leaf of "abc" the head of a new node (RK-3).  The selects
+ *     of rank 6 exist during the whole call (RK-4).
+ *   - far: T sorts after every probe: the control.
+ * Each case runs with FINE and with COARSE writers.
+ */
+#define RSK_MAXK	8
+#define RSK_MAXKEYS	10
+#define RSK_MAXPROBES	8
+
+struct rsk_key {
+	uint8_t b[RSK_MAXK];
+	size_t len;
+};
+
+enum rsk_op { RSK_FWD, RSK_REV, RSK_NTH, RSK_NTH_LAST };
+
+struct rsk_probe {
+	const char *start;	/* NULL for a select */
+	enum rsk_op op;
+	unsigned long n;
+};
+
+struct rsk_case {
+	const char *name;
+	const char *stable[RSK_MAXKEYS];
+	const char *toggle;
+	struct rsk_probe probes[RSK_MAXPROBES];
+};
+
+static const struct rsk_case rsk_cases[] = {
+	{ "fwd", { "aa", "abdxx", "b", NULL }, "abc", {
+		{ "abc", RSK_FWD, 1 }, { "aa", RSK_FWD, 1 },
+		{ "aa", RSK_FWD, 2 }, { NULL, RSK_NTH, 1 }, { NULL, 0, 0 } } },
+	{ "rev", { "aa", "abbxx", "b", NULL }, "abc", {
+		{ "abc", RSK_REV, 1 }, { "b", RSK_REV, 1 },
+		{ "b", RSK_REV, 2 }, { NULL, RSK_NTH_LAST, 1 }, { NULL, 0, 0 } } },
+	{ "hi", { "aa", "aba", "abb", "abc", "abd", "abe", "b", NULL }, "abcd", {
+		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
+		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
+		{ NULL, RSK_NTH, 6 }, { NULL, RSK_NTH_LAST, 6 },
+		{ NULL, 0, 0 } } },
+	{ "lo", { "aa", "aba", "abb", "abc", "abd", "abe", "b", NULL }, "abcb", {
+		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
+		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
+		{ NULL, RSK_NTH, 6 }, { NULL, RSK_NTH_LAST, 6 },
+		{ NULL, 0, 0 } } },
+	{ "far", { "aa", "aba", "abb", "abc", "abd", "abe", "b", NULL }, "zz", {
+		{ "abc", RSK_FWD, 1 }, { "abc", RSK_FWD, 2 },
+		{ "abc", RSK_REV, 1 }, { "abc", RSK_REV, 2 },
+		{ NULL, RSK_NTH, 5 }, { NULL, RSK_NTH_LAST, 6 },
+		{ NULL, 0, 0 } } },
+};
+
+/* Failure classes, counted by the readers. */
+enum { RSK_E_NOTFOUND, RSK_E_FOREIGN, RSK_E_KEYLEN_SHORT, RSK_E_KEYLEN_LONG,
+	RSK_E_KEYBYTES, RSK_E_WRONG, RSK_E_NR };
+static const char *rsk_e_name[RSK_E_NR] = { "NOT_FOUND", "foreign node",
+	"key short", "key long", "key bytes", "wrong key" };
+
+struct rsk_ctx {
+	const struct rsk_case *c;
+	struct cds_ft *ft;
+	struct rsk_key with[RSK_MAXKEYS + 1], without[RSK_MAXKEYS];
+	unsigned int nwith, nwithout;
+	struct ft_test_node *stable_nodes[RSK_MAXKEYS];
+	unsigned long errs[RSK_E_NR];
+	unsigned long calls, toggles;
+	int first_err_printed;
+};
+
+static void rsk_key_set(struct rsk_key *k, const char *s)
+{
+	k->len = strlen(s);
+	memcpy(k->b, s, k->len);
+}
+
+static int rsk_key_cmp(const struct rsk_key *a, const struct rsk_key *b)
+{
+	size_t l = a->len < b->len ? a->len : b->len;
+	int r = memcmp(a->b, b->b, l);
+
+	if (r)
+		return r;
+	return (a->len > b->len) - (a->len < b->len);
+}
+
+static void rsk_sort(struct rsk_key *v, unsigned int nr)
+{
+	unsigned int i, j;
+
+	for (i = 1; i < nr; i++)
+		for (j = i; j > 0 && rsk_key_cmp(&v[j - 1], &v[j]) > 0; j--) {
+			struct rsk_key t = v[j];
+
+			v[j] = v[j - 1];
+			v[j - 1] = t;
+		}
+}
+
+/*
+ * The answer of @p in the sorted set @v of @nr keys, in @out.  Return
+ * false if there is none, or if the start key is not in @v.
+ */
+static bool rsk_expect(const struct rsk_probe *p, const struct rsk_key *v,
+		unsigned int nr, struct rsk_key *out)
+{
+	struct rsk_key s;
+	long i, pos = -1;
+
+	switch (p->op) {
+	case RSK_NTH:
+		pos = (long) p->n;
+		break;
+	case RSK_NTH_LAST:
+		pos = (long) nr - 1 - (long) p->n;
+		break;
+	default:
+		rsk_key_set(&s, p->start);
+		for (i = 0; i < (long) nr; i++)
+			if (!rsk_key_cmp(&v[i], &s))
+				break;
+		if (i == (long) nr)
+			return false;
+		pos = p->op == RSK_FWD ? i + (long) p->n : i - (long) p->n;
+	}
+	if (pos < 0 || pos >= (long) nr)
+		return false;
+	*out = v[pos];
+	return true;
+}
+
+static struct ft_test_node *rsk_node_alloc(const char *s)
+{
+	struct ft_test_node *n = node_alloc(0);
+
+	n->value = strlen(s);
+	memcpy(n->okey, s, n->value);
+	return n;
+}
+
+static void rsk_err(struct rsk_ctx *x, int e, const struct rsk_probe *p,
+		const struct rsk_key *got, size_t node_len)
+{
+	uatomic_inc(&x->errs[e]);
+	if (uatomic_xchg(&x->first_err_printed, 1) == 0)
+		fprintf(stderr, "# rsk %s: %s on %s%s%s %lu: key \"%.*s\" "
+			"(node key length %zu)\n", x->c->name, rsk_e_name[e],
+			p->start ? "from " : "", p->start ? p->start : "",
+			p->op == RSK_FWD ? " fwd" : p->op == RSK_REV ? " rev" :
+			p->op == RSK_NTH ? "nth" : "nth_last", p->n,
+			got ? (int) got->len : 0, got ? (const char *) got->b : "",
+			node_len);
+}
+
+static void rsk_check(struct rsk_ctx *x, const struct rsk_probe *p,
+		struct cds_ft_iter *iter, enum cds_ft_status st)
+{
+	struct rsk_key got, ew, ewo;
+	bool hw = rsk_expect(p, x->with, x->nwith, &ew);
+	bool hwo = rsk_expect(p, x->without, x->nwithout, &ewo);
+	struct ft_test_node *tn;
+	struct cds_ft_node *node;
+	bool ours = false;
+	unsigned int i;
+
+	if (st != CDS_FT_STATUS_OK) {
+		/* A start key which is T may be gone: then any answer goes. */
+		if (hw && hwo && !(p->start && !strcmp(p->start, x->c->toggle)))
+			rsk_err(x, RSK_E_NOTFOUND, p, NULL, 0);
+		return;
+	}
+	node = cds_ft_iter_node(iter);
+	if (cds_ft_iter_get_key(iter, got.b, RSK_MAXK, &got.len) !=
+			CDS_FT_STATUS_OK)
+		got.len = RSK_MAXK + 1;
+	tn = caa_container_of(node, struct ft_test_node, node);
+	for (i = 0; x->c->stable[i]; i++)
+		if (tn == x->stable_nodes[i])
+			ours = true;
+	/* A T node: its key is T.  Check it by its bytes. */
+	if (!ours && !(tn->value == strlen(x->c->toggle) &&
+			!memcmp(tn->okey, x->c->toggle, tn->value))) {
+		rsk_err(x, RSK_E_FOREIGN, p, &got, 0);
+		return;
+	}
+	if (got.len != tn->value) {
+		rsk_err(x, got.len < tn->value ? RSK_E_KEYLEN_SHORT :
+			RSK_E_KEYLEN_LONG, p, &got, tn->value);
+		return;
+	}
+	if (memcmp(got.b, tn->okey, got.len)) {
+		rsk_err(x, RSK_E_KEYBYTES, p, &got, tn->value);
+		return;
+	}
+	if ((hw && !rsk_key_cmp(&got, &ew)) || (hwo && !rsk_key_cmp(&got, &ewo)))
+		return;
+	/* From T: T was gone, so any later or earlier key may be right. */
+	if (p->start && !strcmp(p->start, x->c->toggle))
+		return;
+	rsk_err(x, RSK_E_WRONG, p, &got, tn->value);
+}
+
+static void *rsk_reader(void *arg)
+{
+	struct rsk_ctx *x = (struct rsk_ctx *) arg;
+	struct cds_ft_iter *iter;
+	unsigned long calls = 0;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(x->ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		const struct rsk_probe *p;
+
+		for (p = x->c->probes; p->n; p++) {
+			enum cds_ft_status st;
+
+			rcu_read_lock();
+			if (p->start) {
+				cds_ft_iter_set_key(iter,
+					(const uint8_t *) p->start,
+					strlen(p->start));
+				if (cds_ft_lookup(x->ft, iter) !=
+						CDS_FT_STATUS_OK) {
+					rcu_read_unlock();
+					continue;
+				}
+				st = p->op == RSK_FWD ?
+					cds_ft_iter_skip_forward(x->ft, iter,
+						p->n) :
+					cds_ft_iter_skip_reverse(x->ft, iter,
+						p->n);
+			} else if (p->op == RSK_NTH) {
+				st = cds_ft_lookup_nth(x->ft, iter, p->n);
+			} else {
+				st = cds_ft_lookup_nth_last(x->ft, iter, p->n);
+			}
+			rsk_check(x, p, iter, st);
+			rcu_read_unlock();
+			calls++;
+		}
+		rcu_quiescent_state();
+	}
+	uatomic_add(&x->calls, calls);
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *rsk_writer(void *arg)
+{
+	struct rsk_ctx *x = (struct rsk_ctx *) arg;
+	const char *t = x->c->toggle;
+	size_t tl = strlen(t);
+	struct cds_ft_iter *iter;
+	unsigned long toggles = 0;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(x->ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		struct ft_test_node *n = rsk_node_alloc(t);
+		struct cds_ft_node *res = NULL;
+
+		rcu_read_lock();
+		if (cds_ft_insert_unique(x->ft, (const uint8_t *) t, tl,
+				&n->node, &res) != CDS_FT_STATUS_OK) {
+			rcu_read_unlock();
+			node_free(n);
+			fprintf(stderr, "# rsk %s: insert of T refused\n",
+				x->c->name);
+			uatomic_inc(&x->errs[RSK_E_WRONG]);
+			break;
+		}
+		cds_ft_iter_set_key(iter, (const uint8_t *) t, tl);
+		if (cds_ft_lookup(x->ft, iter) != CDS_FT_STATUS_OK ||
+				cds_ft_iter_node(iter) != &n->node ||
+				cds_ft_remove(x->ft, iter, &n->node) !=
+					CDS_FT_STATUS_OK) {
+			rcu_read_unlock();
+			fprintf(stderr, "# rsk %s: remove of T refused\n",
+				x->c->name);
+			uatomic_inc(&x->errs[RSK_E_WRONG]);
+			break;
+		}
+		node_free_rcu(n);
+		rcu_read_unlock();
+		toggles++;
+		rcu_quiescent_state();
+	}
+	x->toggles = toggles;
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+#define RSK_READERS	3
+
+static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
+		unsigned long ms)
+{
+	static struct rsk_ctx x;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	pthread_t w, r[RSK_READERS];
+	struct timespec t0;
+	unsigned int i;
+	int e, ret = 0;
+
+	memset(&x, 0, sizeof(x));
+	x.c = c;
+	for (i = 0; c->stable[i]; i++) {
+		rsk_key_set(&x.with[i], c->stable[i]);
+		rsk_key_set(&x.without[i], c->stable[i]);
+	}
+	x.nwithout = i;
+	rsk_key_set(&x.with[i], c->toggle);
+	x.nwith = i + 1;
+	rsk_sort(x.with, x.nwith);
+	rsk_sort(x.without, x.nwithout);
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_lookup_optimization(attr,
+			CDS_FT_LOOKUP_OPTIMIZE_SPECULATIVE) < 0 ||
+	    cds_ft_group_attr_set_speculative_key_offset(attr,
+			offsetof(struct ft_test_node, okey)) < 0 ||
+	    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_writer_sync(attr, ws) < 0)
+		abort();
+	if (getenv("FT_INV_NO_ORDERED_LIST") &&
+			cds_ft_group_attr_set_ordered_list(attr, false) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &x.ft) < 0)
+		abort();
+	cds_ft_make_shared(x.ft);
+
+	rcu_read_lock();
+	for (i = 0; c->stable[i]; i++) {
+		x.stable_nodes[i] = rsk_node_alloc(c->stable[i]);
+		if (cds_ft_insert(x.ft, (const uint8_t *) c->stable[i],
+				strlen(c->stable[i]), &x.stable_nodes[i]->node)
+				!= CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();
+
+	test_go_set(0);
+	test_stop_set(0);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	pthread_create(&w, NULL, rsk_writer, &x);
+	for (i = 0; i < RSK_READERS; i++)
+		pthread_create(&r[i], NULL, rsk_reader, &x);
+	test_go_set(1);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (elapsed_ms(&t0) < ms)
+		rcu_quiescent_state();
+	test_stop_set(1);
+	rcu_thread_offline();
+	pthread_join(w, NULL);
+	for (i = 0; i < RSK_READERS; i++)
+		pthread_join(r[i], NULL);
+	rcu_thread_online();
+
+	fprintf(stderr, "# rsk %s %s: %lu toggles, %lu calls", c->name,
+		ws == CDS_FT_WRITER_LOCK_FINE ? "FINE" : "COARSE", x.toggles,
+		x.calls);
+	for (e = 0; e < RSK_E_NR; e++)
+		if (x.errs[e]) {
+			fprintf(stderr, ", %lu %s", x.errs[e], rsk_e_name[e]);
+			ret = -1;
+		}
+	fprintf(stderr, "\n");
+	if (!x.toggles || !x.calls) {
+		fprintf(stderr, "# rsk %s: no toggle or no call\n", c->name);
+		ret = -1;
+	}
+	if (cds_ft_verify(x.ft, stderr) != CDS_FT_STATUS_OK)
+		ret = -1;
+	drain_trie_keep_group(x.ft);
+	rcu_barrier();
+	cds_ft_group_destroy(group);
+	return ret;
+}
+
+static int inv_rank_skip_vs_writer(void)
+{
+	const char *env = getenv("FT_INV_RSK_MS");
+	unsigned long ms = env ? strtoul(env, NULL, 10) : 400;
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; i < sizeof(rsk_cases) / sizeof(rsk_cases[0]); i++) {
+		if (rsk_run(&rsk_cases[i], CDS_FT_WRITER_LOCK_FINE, ms) < 0)
+			ret = -1;
+		if (rsk_run(&rsk_cases[i], CDS_FT_WRITER_LOCK_COARSE, ms) < 0)
+			ret = -1;
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -33522,6 +33947,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
+	RUN_TEST(inv_rank_skip_vs_writer);
 
 	rcu_barrier();
 	rcu_unregister_thread();
