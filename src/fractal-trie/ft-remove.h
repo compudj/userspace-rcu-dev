@@ -4052,12 +4052,17 @@ int ft_detach_node(struct cds_ft *ft,
 		 * prev_external_nodes_found then stops the climb at the next,
 		 * surviving level.
 		 */
-		/* Resolve a parked splice proxy before republish (see above). */
+		/*
+		 * Resolve a parked splice proxy before republish (see above).
+		 * Resolve through the slot, never through a local copy: the
+		 * resolve loads its slot again, so a copy would hand back
+		 * the stale proxy, whose block may be reused.
+		 */
 		struct cds_ft_node *en =
-			rcu_dereference(metadata->external_nodes);
+			ft_dereference_external(metadata->external_nodes);
 
 		if (en && !topmost_external_nodes) {
-			topmost_external_nodes = ft_dereference_external(en);
+			topmost_external_nodes = en;
 			topmost_src_meta = metadata;
 			/*
 			 * The junction the prune empties.  Its head takes its
