@@ -45462,6 +45462,8 @@ static struct cds_ft *rb_keys(struct cds_ft_group *group,
  *   - A folded move at one junction ("q" onto "az").
  *   - A move which leaves the resting node with one child: the
  *     survivor collapse ("pb" out of "p").
+ *   - Moves of one key: "y" (one key below it) and "w1" (the key
+ *     itself, a bare head).
  *   - A subtree demoted below its top ("abc"), moved below the counted
  *     node "k": in the dynamic form at L = 0, its uncounted nodes become
  *     counted.
@@ -45544,6 +45546,11 @@ static int test_rank_bulk_rekey(void)
 		ft = rb_keys(group, surv, CAA_ARRAY_SIZE(surv), "pb", 3);
 		if (!ret)
 			ret = rb_rekey(ft, "z", "pb", false, fn);
+		/* One key: a run over a leaf, then the bare head itself. */
+		if (!ret)
+			ret = rb_rekey(ft, "w", "y", false, fn);
+		if (!ret)
+			ret = rb_rekey(ft, "v", "w1", false, fn);
 		if (drain_and_destroy(ft, group))
 			ret = -1;
 	}

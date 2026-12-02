@@ -34771,14 +34771,19 @@ static int inv_rank_skip_vs_writer(void)
  * RBV_READERS readers run cds_ft_lookup_nth throughout, and do not park.
  *
  * Each leg runs for FT_INV_RANK_BULK_MS ms (default 1000).
- * FT_INV_RANK_BULK_LEGS selects the legs (default "d0,d2,s2").  A leg is
- * d<L> for the dynamic form or s<L> for the static form
+ * Once per round of the slots, the bulk thread also moves one content
+ * between R1 and R2 with cds_ft_rekey_graft (rbv_cross): the moved nodes
+ * change depth by two.
+ *
+ * FT_INV_RANK_BULK_LEGS selects the legs (default "d0,d2,s2,s3").  A leg
+ * is d<L> for the dynamic form or s<L> for the static form
  * (cds_ft_group_attr_set_rank_dynamic), with the uncounted depth L:
  *   - d0: the anchor node starts counted, so the 2-byte slots publish
  *     below a counted node.  The leg also fails when no re-state walk
  *     started below a counted node;
  *   - d2 and s2: the anchor node is uncounted, since its start depth 1
- *     is below L.
+ *     is below L;
+ *   - s3: the children of the cross-depth content cross L.
  * rbv_run lists what else each leg must do.
  */
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
@@ -34793,6 +34798,17 @@ extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 #define RBV_MAXKEYS	8192
 #define RBV_DEMOTE	4	/* forced inserts in each source */
 #define RBV_WKEY	0x40	/* writer w's keys: next byte 0x40 + w */
+/*
+ * The two places of the cross-depth rekeys (rbv_cross): R1, the 1-byte
+ * prefix { 0x50 } (keys of 4 bytes), and R2, the 3-byte prefix
+ * { 0x20, 0xfd, 0x00 } (keys of 6 bytes).  Two more anchor keys,
+ * { 0x20, 0xfd, 1 or 2, 0 }, make the node which branches on the third
+ * byte there.  Point inserts build it at start depth 2, so it starts
+ * counted at L = 0 and L = 2: R2 publishes below a counted node.
+ */
+#define RBV_R1		0x50
+#define RBV_R2_0	0x20
+#define RBV_R2_1	0xfd
 
 struct rbv_ctx {
 	struct cds_ft *ft;
@@ -34810,6 +34826,13 @@ struct rbv_ctx {
 	unsigned long merges, mrg_walks, mrg_nodes, mrg_records;
 	/* The rekeys, and their re-state work alone. */
 	unsigned long rekeys, rk_walks, rk_nodes, rk_records;
+	/*
+	 * The cross-depth rekeys between R1 and R2: where the content is
+	 * (0: nowhere yet, 1 or 2), its key count, the moves, and their
+	 * re-state work, walks below a counted node included.
+	 */
+	int rr_where;
+	unsigned long rr_keys, rkx, rkx_walks, rkx_nodes, rkx_records, rkx_cp;
 	unsigned long carried;	/* writer keys the swaps carried out */
 	unsigned long src_uncounted;	/* uncounted nodes of the sources */
 	unsigned long ins[RBV_WRITERS], rem[RBV_WRITERS];
@@ -34971,7 +34994,8 @@ static void *rbv_reader(void *arg)
 			size_t kl;
 
 			cds_ft_iter_get_key(iter, k, sizeof(k), &kl);
-			if (kl != 4)
+			if (kl != 4 && !(kl == 6 && k[0] == RBV_R2_0 &&
+					k[1] == RBV_R2_1 && !k[2]))
 				report_violation(c->name, "lookup_nth(%lu) "
 					"returned a key of %zu bytes", n, kl);
 		} else {
@@ -35331,6 +35355,88 @@ static void rbv_rekey(struct rbv_ctx *c, unsigned int s, unsigned int t)
 	c->rekeys++;
 }
 
+/*
+ * Move the content between R1 (depth 1) and R2 (depth 3, below a
+ * counted node), with cds_ft_rekey_graft: the moved nodes change depth
+ * by 2.  The top crosses L = 2, and its children cross L = 3.  At L = 0
+ * and L = 2, the uncounted nodes the source's demotions left below the
+ * top become counted on their first move to R2.  The first
+ * call grafts a fresh source at R1.  Count the re-state work of the
+ * moves alone.
+ */
+static void rbv_cross(struct rbv_ctx *c, unsigned int *seed)
+{
+	static const uint8_t r1[1] = { RBV_R1 };
+	static const uint8_t r2[3] = { RBV_R2_0, RBV_R2_1, 0 };
+	unsigned long w0[3], w1[3], cp0, cp1, got;
+	enum cds_ft_status st;
+	const uint8_t *from, *to;
+	size_t from_len, to_len;
+
+	if (!c->rr_where) {
+		unsigned long nkeys;
+		struct cds_ft *src = rbv_source(c, RBV_SLOTS2, seed, &nkeys);
+
+		do {
+			st = cds_ft_graft(c->ft, r1, 1, src);
+			if (st == CDS_FT_STATUS_BUSY_ERROR ||
+					st == CDS_FT_STATUS_MEMORY_ERROR)
+				rcu_quiescent_state();
+		} while (st == CDS_FT_STATUS_BUSY_ERROR ||
+			st == CDS_FT_STATUS_MEMORY_ERROR);
+		if (st != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s %s: graft at R1: %s\n", c->name,
+				c->leg, cds_ft_status_to_string(st));
+			uatomic_store(&c->failed, 1);
+		}
+		drain_trie_keep_group(src);
+		c->rr_keys = nkeys;
+		c->rr_where = 1;
+		return;
+	}
+	from = c->rr_where == 1 ? r1 : r2;
+	from_len = c->rr_where == 1 ? 1 : 3;
+	to = c->rr_where == 1 ? r2 : r1;
+	to_len = c->rr_where == 1 ? 3 : 1;
+	_cds_ft_debug_rank_restate(&w0[0], &w0[1], &w0[2]);
+	cp0 = _cds_ft_debug_rank_restate_counted_parent();
+	/* No read section: the op waits for a grace period. */
+	do {
+		st = cds_ft_rekey_graft(c->ft, to, to_len, from, from_len);
+		if (st == CDS_FT_STATUS_BUSY_ERROR ||
+				st == CDS_FT_STATUS_MEMORY_ERROR) {
+			c->busy++;
+			rcu_quiescent_state();
+		}
+	} while (st == CDS_FT_STATUS_BUSY_ERROR ||
+		st == CDS_FT_STATUS_MEMORY_ERROR);
+	_cds_ft_debug_rank_restate(&w1[0], &w1[1], &w1[2]);
+	cp1 = _cds_ft_debug_rank_restate_counted_parent();
+	c->rkx_walks += w1[0] - w0[0];
+	c->rkx_nodes += w1[1] - w0[1];
+	c->rkx_records += w1[2] - w0[2];
+	c->rkx_cp += cp1 - cp0;
+	if (st != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s %s: rekey_graft R%d to R%d: %s\n",
+			c->name, c->leg, c->rr_where, 3 - c->rr_where,
+			cds_ft_status_to_string(st));
+		uatomic_store(&c->failed, 1);
+		return;
+	}
+	rcu_read_lock();
+	got = cds_ft_count_keys_prefix(c->ft, to, to_len);
+	if (got != c->rr_keys ||
+			cds_ft_count_keys_prefix(c->ft, from, from_len)) {
+		fprintf(stderr, "%s %s: rekey_graft R%d to R%d: %lu keys, "
+			"want %lu\n", c->name, c->leg, c->rr_where,
+			3 - c->rr_where, got, c->rr_keys);
+		uatomic_store(&c->failed, 1);
+	}
+	rcu_read_unlock();
+	c->rr_where = 3 - c->rr_where;
+	c->rkx++;
+}
+
 static void *rbv_bulk(void *arg)
 {
 	struct rbv_ctx *c = (struct rbv_ctx *) arg;
@@ -35351,6 +35457,8 @@ static void *rbv_bulk(void *arg)
 			step--;
 			continue;
 		}
+		if (s == 0)	/* once per round of the slots */
+			rbv_cross(c, &seed);
 		plen = rbv_prefix(s, p);
 		rcu_read_lock();
 		present = cds_ft_count_keys_prefix(c->ft, p, plen);
@@ -35425,7 +35533,8 @@ static void *rbv_bulk(void *arg)
 /* Check the trie while the writers and the bulk thread are parked. */
 static int rbv_check(struct rbv_ctx *c, unsigned int round)
 {
-	static uint8_t keys[RBV_MAXKEYS][4];
+	static uint8_t keys[RBV_MAXKEYS][8];
+	static size_t klens[RBV_MAXKEYS];
 	unsigned long bulk[RBV_SLOTS] = { 0 }, wk[RBV_SLOTS] = { 0 };
 	unsigned long n = 0, i, wsum = 0, want = 0;
 	struct cds_ft_iter *it, *q;
@@ -35439,10 +35548,8 @@ static int rbv_check(struct rbv_ctx *c, unsigned int round)
 		abort();
 	rcu_read_lock();
 	cds_ft_for_each_rcu(c->ft, it) {
-		size_t kl;
-
 		if (n < RBV_MAXKEYS)
-			cds_ft_iter_get_key(it, keys[n], 4, &kl);
+			cds_ft_iter_get_key(it, keys[n], 8, &klens[n]);
 		n++;
 	}
 	if (n > RBV_MAXKEYS) {
@@ -35463,7 +35570,7 @@ static int rbv_check(struct rbv_ctx *c, unsigned int round)
 			break;
 		}
 		cds_ft_iter_get_key(q, k, sizeof(k), &kl);
-		if (kl != 4 || memcmp(k, keys[i], 4)) {
+		if (kl != klens[i] || memcmp(k, keys[i], kl)) {
 			fprintf(stderr, "%s %s round %u: lookup_nth(%lu) "
 				"differs from the walk\n", c->name, c->leg,
 				round, i);
@@ -35475,6 +35582,20 @@ static int rbv_check(struct rbv_ctx *c, unsigned int round)
 				wk[si]++;
 			else
 				bulk[si]++;
+		}
+	}
+	if (!ret && c->rr_where) {
+		static const uint8_t r1[1] = { RBV_R1 };
+		static const uint8_t r2[3] = { RBV_R2_0, RBV_R2_1, 0 };
+		unsigned long g1 = cds_ft_count_keys_prefix(c->ft, r1, 1);
+		unsigned long g2 = cds_ft_count_keys_prefix(c->ft, r2, 3);
+
+		if (g1 != (c->rr_where == 1 ? c->rr_keys : 0) ||
+				g2 != (c->rr_where == 2 ? c->rr_keys : 0)) {
+			fprintf(stderr, "%s %s round %u: R1 %lu, R2 %lu keys, "
+				"want %lu in R%d\n", c->name, c->leg, round,
+				g1, g2, c->rr_keys, c->rr_where);
+			ret = -1;
 		}
 	}
 	for (s = 0; s < RBV_SLOTS && !ret; s++) {
@@ -35549,10 +35670,17 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	if (cds_ft_create(c.group, NULL, &c.ft) < 0)
 		abort();
 	cds_ft_make_shared(c.ft);
-	/* The two anchor keys (see the test's header). */
-	for (i = 0; i < 2; i++) {
-		uint8_t anchor[4] = { 0x20, (uint8_t) (0xfe + i), 0, 0 };
+	/* The anchor keys (see the test's header and RBV_R1). */
+	for (i = 0; i < 4; i++) {
+		uint8_t anchor[4] = { 0x20, 0xfe, 0, 0 };
 		struct ft_test_node *nd = node_alloc(i);
+
+		if (i < 2) {
+			anchor[1] = (uint8_t) (0xfe + i);
+		} else {
+			anchor[1] = RBV_R2_1;
+			anchor[2] = (uint8_t) (i - 1);
+		}
 
 		rcu_read_lock();
 		if (cds_ft_insert(c.ft, anchor, 4, &nd->node) !=
@@ -35638,7 +35766,11 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 			!c.det_walks || !c.det_nodes ||
 			(depth && !c.det_records) || !c.merges ||
 			!c.mrg_walks || !c.mrg_nodes || !c.mrg_records ||
-			!c.rekeys || !c.rk_walks || !c.rk_nodes) {
+			!c.rekeys || !c.rk_walks || !c.rk_nodes || !c.rkx ||
+			!c.rkx_walks || !c.rkx_nodes ||
+			(dynamic && depth == 2 && !c.rkx_records) ||
+			(!dynamic && depth >= 3 && !c.rkx_records) ||
+			(dynamic && !depth && !c.rkx_cp)) {
 		fprintf(stderr, "%s %s: grafts=%lu swaps=%lu "
 			"src_uncounted=%lu slot_inserts=%lu walks=%lu "
 			"nodes=%lu records=%lu counted_parent=%lu\n", name,
@@ -35654,7 +35786,9 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		"counted_parent=%lu detach re-state: walks=%lu nodes=%lu "
 		"records=%lu merges=%lu merge re-state: walks=%lu nodes=%lu "
 		"records=%lu rekeys=%lu rekey re-state: walks=%lu nodes=%lu "
-		"records=%lu demotions=%lu promotions=%lu "
+		"records=%lu cross-depth rekeys=%lu re-state: walks=%lu "
+		"nodes=%lu records=%lu counted_parent=%lu "
+		"demotions=%lu promotions=%lu "
 		"max_uncounted=%lu src_uncounted=%lu violations=%lu -> %s\n",
 		name, leg, round, tins, trem, tsi, tsr, c.carried, treads,
 		c.grafts, c.swaps, c.empties, c.populated, c.busy,
@@ -35662,6 +35796,7 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		cp1 - cp0, c.det_walks, c.det_nodes, c.det_records,
 		c.merges, c.mrg_walks, c.mrg_nodes, c.mrg_records,
 		c.rekeys, c.rk_walks, c.rk_nodes, c.rk_records,
+		c.rkx, c.rkx_walks, c.rkx_nodes, c.rkx_records, c.rkx_cp,
 		_cds_ft_debug_rank_demotions(c.ft),
 		_cds_ft_debug_rank_promotions(c.ft), max_unc, c.src_uncounted,
 		(unsigned long) atomic_load(&violation_count),
@@ -35680,7 +35815,7 @@ static int inv_rank_bulk_vs_writers(void)
 	char *tok, *save = NULL;
 	int ret = 0;
 
-	snprintf(buf, sizeof(buf), "%s", ls ? ls : "d0,d2,s2");
+	snprintf(buf, sizeof(buf), "%s", ls ? ls : "d0,d2,s2,s3");
 	for (tok = strtok_r(buf, ",", &save); tok && !ret;
 			tok = strtok_r(NULL, ",", &save)) {
 		if ((tok[0] != 'd' && tok[0] != 's') || !tok[1]) {
