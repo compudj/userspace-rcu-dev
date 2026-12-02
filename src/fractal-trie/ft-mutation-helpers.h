@@ -4348,6 +4348,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_flip_countdown;
 extern long cds_ft_fault_reserve_countdown;
+extern long cds_ft_fault_lockreg_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
 extern long cds_ft_fault_compact_repeat;
@@ -7285,6 +7286,16 @@ bool ft_flip_txn_locks_grow(struct ft_flip_txn *t, unsigned int want)
 
 	if (caa_likely(want <= cap))
 		return true;
+#ifdef FEATURE_FT_FAULT_INJECT
+	/* Test-only: fail as malloc() does. */
+	if (cds_ft_fault_lockreg_countdown >= 0) {
+		if (cds_ft_fault_lockreg_countdown == 0) {
+			cds_ft_fault_lockreg_countdown = -1;
+			return false;
+		}
+		cds_ft_fault_lockreg_countdown--;
+	}
+#endif
 	while (cap < want)
 		cap *= 2;
 	p = (struct ft_flip_txn_lock *) malloc((size_t) cap * sizeof(*p));
@@ -7307,6 +7318,16 @@ bool ft_flip_txn_covered_grow(struct ft_flip_txn *t, unsigned int want)
 
 	if (caa_likely(want <= cap))
 		return true;
+#ifdef FEATURE_FT_FAULT_INJECT
+	/* Test-only: the same knob as the registry's growth. */
+	if (cds_ft_fault_lockreg_countdown >= 0) {
+		if (cds_ft_fault_lockreg_countdown == 0) {
+			cds_ft_fault_lockreg_countdown = -1;
+			return false;
+		}
+		cds_ft_fault_lockreg_countdown--;
+	}
+#endif
 	while (cap < want)
 		cap *= 2;
 	p = (struct cds_ft_metadata **) malloc((size_t) cap * sizeof(*p));

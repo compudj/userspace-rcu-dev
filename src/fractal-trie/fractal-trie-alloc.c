@@ -1525,6 +1525,17 @@ long cds_ft_fault_commit_countdown = -1;
 long cds_ft_fault_reserve_countdown = -1;
 
 /*
+ * Test-only fault injection for the growth of a flip-txn's lock registry
+ * and of its @covered set (ft_flip_txn_locks_grow, _covered_grow).  Only
+ * a growth past the current capacity counts, since only that one
+ * allocates.  Same arm-to-N semantics: the (N+1)-th growth fails, as
+ * malloc() would.  The other knobs fail other allocations.  So only this
+ * one reaches the out-of-memory stops of ft_flip_txn_lock_register and
+ * ft_flip_txn_cover_member, and the reservations which pre-size them.
+ */
+long cds_ft_fault_lockreg_countdown = -1;
+
+/*
  * Test-only COMMIT-abort injection for the REPLACE FAMILY:
  *
  *   - _cds_ft_insert_replace's chain + one-commit publishes;
