@@ -1518,7 +1518,9 @@ long cds_ft_fault_commit_countdown = -1;
  * as the counters above: the (N+1)-th reserve fails, as an allocation
  * failure would.  No other knob reaches it: the arena and flip-txn
  * counters fail other allocations.  It drives the bails which follow a
- * failed ft_flip_txn_reserve_extra, such as the rekey's marks loop.
+ * failed ft_flip_txn_reserve_extra, such as the rekey's marks loop.  It
+ * fails without the engine's sticky out-of-memory mark which a real
+ * failure leaves on the txn handle.
  */
 long cds_ft_fault_reserve_countdown = -1;
 

@@ -1060,12 +1060,18 @@ void ft_detach_freeze_one(struct ft_flip_txn *txn,
 		 * on FT_STATE_LOCK.  A peer's {live -> live} validate cannot
 		 * land on a locked word either.
 		 *
-		 * @covered answers ft_flip_txn_owns without taking on a
-		 * release (the caller's sweep keeps that), so the terminal
-		 * parks SW.  It settles with the commit, not after it like a
-		 * release.  That is harmless for a tombstone: the word is unlockable
-		 * from the moment it lands.  A full @covered drops the entry
-		 * and the record stays MW.
+		 * @covered answers ft_flip_txn_owns, so the terminal parks
+		 * SW.  It settles with the commit, not after it like a
+		 * release.  That is harmless for a tombstone: the word is
+		 * unlockable from the moment it lands.  A full @covered
+		 * aborts (ft_flip_txn_cover_member).
+		 *
+		 * @covered owns no release.  The caller's sweep keeps the
+		 * release only when this txn commits by itself.  Under a
+		 * deferred commit (@record_only), the sweep hands the word to
+		 * the caller's txn, which then owns its release on both
+		 * outcomes.  That hand-off must REGISTER the word: this entry
+		 * makes ft_flip_txn_holds answer yes, and does not release.
 		 */
 		ft_flip_txn_cover_member(txn, m);
 	}
@@ -7346,11 +7352,11 @@ end:
 #endif
 				/*
 				 * ☠ ASK THE REGISTRY, NOT ft_flip_txn_holds.
-				 * The orphan's own acquire files it in
-				 * @covered (ft_dlm_acquire_set_at covers every
-				 * member), and @covered owns no release.  So
-				 * holds() said yes, nothing registered the
-				 * word, and an aborted commit left it locked.
+				 * The orphan's freeze files it in @covered
+				 * (ft_detach_freeze_one), and @covered owns no
+				 * release.  So holds() said yes, nothing
+				 * registered the word, and an aborted commit
+				 * left it locked.
 				 * Reached for real by an allocation failure in
 				 * the rekey's marks loop: cds_ft_verify then
 				 * reported a leaked lock, and with a lock

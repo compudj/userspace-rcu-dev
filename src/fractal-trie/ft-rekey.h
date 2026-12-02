@@ -2344,6 +2344,23 @@ void ft_rekey_collapse_free_unpublished(struct cds_ft *ft,
 }
 
 /*
+ * Free the copies which a source detach built and left unpublished: the
+ * DEL copy of the junction (@rc->new_flag) and the run of its collapse.
+ * A bail calls it after ft_glue_abort and ft_flip_txn_destroy: a node with
+ * an entry in the txn registry is freed only after the txn is destroyed.
+ * The copy's born lock is such an entry (ft_node_recompact).
+ */
+static inline
+void ft_rekey_detach_free_unpublished(struct cds_ft *ft,
+		struct ft_detach_recompact_out *rc)
+{
+	if (rc->new_flag)
+		free_cds_ft_node_unpublished(ft, ft_node_ptr(rc->new_flag));
+	rc->new_flag = NULL;
+	ft_rekey_collapse_free_unpublished(ft, &rc->collapse);
+}
+
+/*
  * Attempt age past which a refusal that COULD be a peer is treated as the shape
  * it also could be.  See the -1 arm of the bracket check below for why the two
  * are indistinguishable from one attempt.
@@ -7607,9 +7624,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * (take, arena reset, plain release).  A recycled chunk
 			 * would have lost a PEER's lock.
 			 * Any bail after the absorb reaches it.  A peer
-			 * refusing the store's recompaction is enough.  The
-			 * later bails state the same rule for @gst_st.dest,
-			 * below.
+			 * refusing the store's recompaction is enough.
 			 *
 			 * ☠ AND AFTER THE TXN, NOT ONLY AFTER THE GLUE.  The
 			 * rule: a node whose fence or lock moved into the txn
@@ -7639,11 +7654,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * recompact leaves @dest == the LIVE node.
 			 * @old_recompacted_node is exactly the flag for that.
 			 *
-			 * ☠ AND free it AFTER THE REGISTRY SWEEP, like every
-			 * other bail.  Its born-locked relocation fence is
-			 * registered on @txn.  ft_flip_txn_destroy releases it
-			 * through the node's own metadata.  Freeing first
-			 * released into a freed chunk.
+			 * ☠ AND free it AFTER THE TXN IS DESTROYED, like every
+			 * other bail.  Its born-locked relocation lock is a
+			 * born entry on @txn, which ft_flip_txn_lock_release_all
+			 * skips, so the destroy does not write it today.  The
+			 * order follows the rule all the same: a node with an
+			 * entry in the txn registry is freed only after the
+			 * txn is destroyed.
 			 */
 			if (gst_st.old_recompacted_node)
 				free_cds_ft_node_unpublished(ft,
@@ -8054,22 +8071,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 *   - ft_rekey_detach_free_orphans reclaims the
 			 *     junction and run post-commit.
 			 */
-			if (detach_rc.new_flag)
-				free_cds_ft_node_unpublished(ft,
-					ft_node_ptr(detach_rc.new_flag));
-			ft_rekey_collapse_free_unpublished(ft, &detach_rc.collapse);
 			ret = FT_REKEY_UNCOVERED;
 		} else {
 			ret = ft_rekey_merge_cow_after_detach(ft, txn,
 					optxn, &glue, &cow_after, &detach_rc, marks,
 					&nr_marks, &dst_pp_prime, &dst_pp_old);
-			if (ret) {
-				if (detach_rc.new_flag)
-					free_cds_ft_node_unpublished(ft,
-						ft_node_ptr(detach_rc.new_flag));
-				ft_rekey_collapse_free_unpublished(ft,
-					&detach_rc.collapse);
-			}
 		}
 	}
 #endif /* FEATURE_FT_MERGE: W5's frame is a merge-only shape */
@@ -8135,10 +8141,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		}
 	}
 	if (!ret && witness_by_detach && !txn->pending_pub_folded) {
-		if (detach_rc.new_flag)
-			free_cds_ft_node_unpublished(ft,
-				ft_node_ptr(detach_rc.new_flag));
-		ft_rekey_collapse_free_unpublished(ft, &detach_rc.collapse);
 		ret = FT_REKEY_UNCOVERED;
 	}
 detach_bail:
@@ -8180,15 +8182,18 @@ detach_bail:
 		/* NULL on the merge path: no COW.  AFTER the txn:
 		 * see the store bail's ☠ S_top' note. */
 		ft_rekey_free_stop_prime(ft, s_top_prime);
+		ft_rekey_detach_free_unpublished(ft, &detach_rc);
 		/*
-		 * ☠ FREE AFTER THE REGISTRY SWEEP, NEVER BEFORE IT.
-		 * @gst_st.dest carries a fence this attempt registered on @txn
-		 * (the born-locked relocation acquire).  ft_flip_txn_destroy's
-		 * sweep RELEASES it through the node's own metadata.  Freeing
-		 * first hands that word to the allocator.  The allocator can
-		 * refund the item into the active reserve and re-zero its
-		 * metadata on the next draw.  The release then lands on a
-		 * cleared word (assert) or on a LIVE peer's word (corruption).
+		 * ☠ FREE AFTER THE TXN IS DESTROYED, NEVER BEFORE.
+		 * @gst_st.dest carries the born-locked relocation lock,
+		 * filed on @txn as a born entry
+		 * (ft_flip_txn_lock_born).
+		 * ft_flip_txn_lock_release_all skips born entries: an
+		 * aborted txn discards their node.  So today the
+		 * destroy does not write this word.  The order is the
+		 * rule all the same: a node with an entry in the txn
+		 * registry is freed only after the txn is destroyed
+		 * (the store bail's S_top' note).
 		 */
 		if (gst_st.old_recompacted_node)
 			free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));
@@ -8394,11 +8399,6 @@ detach_bail:
 			}
 			if (iret) {
 				pp_meta = NULL;	/* ft_glue_abort: single owner */
-				if (detach_rc.new_flag)
-					free_cds_ft_node_unpublished(ft,
-						ft_node_ptr(detach_rc.new_flag));
-					ft_rekey_collapse_free_unpublished(ft,
-					&detach_rc.collapse);
 				ft_glue_abort(ft, &glue);
 				if (src_glue_live) {
 					ft_glue_abort(ft, &src_glue);
@@ -8408,18 +8408,21 @@ detach_bail:
 				/* NULL on the merge path: no COW.  AFTER the txn:
 				 * see the store bail's ☠ S_top' note. */
 				ft_rekey_free_stop_prime(ft, s_top_prime);
+				ft_rekey_detach_free_unpublished(ft, &detach_rc);
 				/*
-				 * ☠ FREE AFTER THE REGISTRY SWEEP, NEVER BEFORE IT.
-				 * @gst_st.dest carries a fence this attempt
-				 * registered on @txn (the born-locked
-				 * relocation acquire).  ft_flip_txn_destroy's
-				 * sweep RELEASES it through the node's own
-				 * metadata.  Freeing first hands that word to
-				 * the allocator.  The allocator can refund the
-				 * item into the active reserve and re-zero its
-				 * metadata on the next draw.  The release then
-				 * lands on a cleared word (assert) or on a
-				 * LIVE peer's word (corruption).
+				 * ☠ FREE AFTER THE TXN IS DESTROYED,
+				 * NEVER BEFORE.  @gst_st.dest carries
+				 * the born-locked relocation lock,
+				 * filed on @txn as a born entry
+				 * (ft_flip_txn_lock_born).
+				 * ft_flip_txn_lock_release_all skips
+				 * born entries: an aborted txn discards
+				 * their node.  So today the destroy
+				 * does not write this word.  The order
+				 * is the rule all the same: a node with
+				 * an entry in the txn registry is freed
+				 * only after the txn is destroyed (the
+				 * store bail's S_top' note).
 				 */
 				if (gst_st.old_recompacted_node)
 					free_cds_ft_node_unpublished(ft,
@@ -8474,11 +8477,6 @@ detach_bail:
 		if (src_pred == ft_ord_or_sentinel(ft, run_dpred) ||
 				src_succ == ft_ord_or_sentinel(ft, run_dsucc)) {
 			pp_meta = NULL;		/* ft_glue_abort: single owner */
-			if (detach_rc.new_flag)
-				free_cds_ft_node_unpublished(ft,
-					ft_node_ptr(detach_rc.new_flag));
-			ft_rekey_collapse_free_unpublished(ft,
-				&detach_rc.collapse);
 			ft_glue_abort(ft, &glue);
 			if (src_glue_live) {	/* merged cluster's src side */
 				ft_glue_abort(ft, &src_glue);
@@ -8488,17 +8486,19 @@ detach_bail:
 			/* NULL on the merge path: no COW.  AFTER the txn:
 			 * see the store bail's ☠ S_top' note. */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
+			ft_rekey_detach_free_unpublished(ft, &detach_rc);
 			/*
-			 * ☠ FREE AFTER THE REGISTRY SWEEP, NEVER BEFORE IT.
-			 * @gst_st.dest carries a fence this attempt registered
-			 * on @txn (the born-locked relocation acquire).
-			 * ft_flip_txn_destroy's sweep RELEASES it through the
-			 * node's own metadata.  Freeing first hands that word
-			 * to the allocator.  The allocator can refund the
-			 * item into the active reserve and re-zero its
-			 * metadata on the next draw.  The release then lands
-			 * on a cleared word (assert) or on a LIVE peer's word
-			 * (corruption).
+			 * ☠ FREE AFTER THE TXN IS DESTROYED, NEVER
+			 * BEFORE.  @gst_st.dest carries the born-locked
+			 * relocation lock, filed on @txn as a born
+			 * entry (ft_flip_txn_lock_born).
+			 * ft_flip_txn_lock_release_all skips born
+			 * entries: an aborted txn discards their node.
+			 * So today the destroy does not write this
+			 * word.  The order is the rule all the same: a
+			 * node with an entry in the txn registry is
+			 * freed only after the txn is destroyed (the
+			 * store bail's S_top' note).
 			 */
 			if (gst_st.old_recompacted_node)
 				free_cds_ft_node_unpublished(ft,
@@ -8626,11 +8626,6 @@ cells_done:
 			 * double up.
 			 */
 			pp_meta = NULL;
-			if (detach_rc.new_flag)
-				free_cds_ft_node_unpublished(ft,
-					ft_node_ptr(detach_rc.new_flag));
-			ft_rekey_collapse_free_unpublished(ft,
-				&detach_rc.collapse);
 			ft_glue_abort(ft, &glue);
 			if (src_glue_live) {	/* merged cluster's src side */
 				ft_glue_abort(ft, &src_glue);
@@ -8640,6 +8635,7 @@ cells_done:
 			/* NULL on the merge path: no COW.  AFTER the txn:
 			 * see the store bail's ☠ S_top' note. */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
+			ft_rekey_detach_free_unpublished(ft, &detach_rc);
 			ret = -EAGAIN;
 			goto sweep;
 		}
@@ -9054,9 +9050,6 @@ cells_bail:
 	 * @gst_st.dest is freed.
 	 */
 	pp_meta = NULL;		/* ft_glue_abort: single owner */
-	if (detach_rc.new_flag)
-		free_cds_ft_node_unpublished(ft, ft_node_ptr(detach_rc.new_flag));
-	ft_rekey_collapse_free_unpublished(ft, &detach_rc.collapse);
 	ft_glue_abort(ft, &glue);
 	if (src_glue_live) {	/* merged cluster's src side */
 		ft_glue_abort(ft, &src_glue);
@@ -9066,6 +9059,7 @@ cells_bail:
 	/* NULL on the merge path: no COW.  AFTER the txn:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);
+	ft_rekey_detach_free_unpublished(ft, &detach_rc);
 	if (gst_st.old_recompacted_node)
 		free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));
 	ret = -EAGAIN;
@@ -9108,9 +9102,6 @@ bail_build:
 	 * post-detach paths that free them themselves @goto sweep and skip
 	 * this label, so neither can be freed twice.
 	 */
-	if (detach_rc.new_flag)
-		free_cds_ft_node_unpublished(ft, ft_node_ptr(detach_rc.new_flag));
-	ft_rekey_collapse_free_unpublished(ft, &detach_rc.collapse);
 	ft_glue_abort(ft, &glue);
 			if (src_glue_live) {	/* merged cluster's src side */
 				ft_glue_abort(ft, &src_glue);
@@ -9120,6 +9111,7 @@ bail_build:
 	/* NULL on the merge path: no COW.  AFTER the txn:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);
+	ft_rekey_detach_free_unpublished(ft, &detach_rc);
 	/*
 	 * @gst_st.dest was LEAKED here: this bail is reachable with a relocated
 	 * dest already built (the marks-reserve ENOMEM above).  @gst_st is

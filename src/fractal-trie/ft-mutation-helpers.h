@@ -2911,16 +2911,21 @@ struct ft_flip_txn {
 	 */
 	struct ft_flip_txn_lock locks_floor[FT_FLIP_TXN_FLOOR_LOCKS];
 	/*
-	 * LOCK-SET MEMBERS THIS OP HOLDS BUT DID NOT REGISTER IN @locks[].  A
-	 * member that dedupes onto a word the op already holds owes no release
-	 * and no terminal, so nothing files it there.  The registry could not
-	 * answer "excluded by something I hold?" for it.  The acquire itself
-	 * files them (ft_dlm_acquire_set_at).  It is the one place that knows
-	 * both the member and the word it resolved to.
+	 * NODES THIS OP HOLDS, WHOSE RELEASE IS OWNED ELSEWHERE.  An entry
+	 * means "held by this op, release owned elsewhere".  A lock-set member
+	 * that dedupes onto a word the op already holds owes no release and no
+	 * terminal, so nothing files it in @locks[].  The registry could not
+	 * answer "excluded by something I hold?" for it.  Two filers:
+	 *   - the acquire (ft_dlm_acquire_set_at) files EVERY member of a set
+	 *     taken for a txn, not only the deduped ones;
+	 *   - a detach's orphan freeze (ft_detach_freeze_one) files the
+	 *     orphans, whose marks stay with the detach.
 	 *
 	 * ☞ NOT a second registry.  These entries own NO mark and NO release,
 	 * so no release, drop or scrub loop walks them.  They answer holds()
-	 * and nothing else, and they die with the txn.
+	 * and nothing else, and they die with the txn.  So never decide
+	 * whether to register, release or own a word from holds(): ask the
+	 * registry (ft_flip_txn_registers).
 	 */
 	struct cds_ft_metadata *covered[FT_FLIP_TXN_FLOOR_LOCKS];
 	unsigned int nr_covered;
@@ -4329,6 +4334,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_flip_countdown;
+extern long cds_ft_fault_reserve_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
 extern long cds_ft_fault_compact_repeat;
@@ -4817,9 +4823,12 @@ static inline
 bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
 {
 #ifdef FEATURE_FT_FAULT_INJECT
-	extern long cds_ft_fault_reserve_countdown;
-
-	/* Test-only: fail as an allocation failure would. */
+	/*
+	 * Test-only: fail as an allocation failure would.  A real failure
+	 * also leaves the engine's sticky out-of-memory mark on the handle
+	 * (ft_txn_reserve).  This one does not.  The caller's bail is the
+	 * same either way.
+	 */
 	if (cds_ft_fault_reserve_countdown >= 0) {
 		if (cds_ft_fault_reserve_countdown == 0) {
 			cds_ft_fault_reserve_countdown = -1;
@@ -7783,11 +7792,17 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
 
 
 /*
- * Does @m have an entry of its own in @t's lock registry (@locks[])?  Only
- * such an entry owns a release: ft_flip_txn_lock_release_all clears it
- * when @t is destroyed.  ft_flip_txn_holds also answers yes for a
- * @covered member, which owns no release.  So a caller which hands a held
- * word to @t asks this, not ft_flip_txn_holds.
+ * Does @m have an entry of its own in @t's lock registry (@locks[])?  Such
+ * an entry owns the word's release: ft_flip_txn_lock_release_all clears it
+ * when @t is destroyed.  Except a born entry (ft_flip_txn_lock_born): it is
+ * in @locks[] and owns no release, since its node is discarded with an
+ * aborted txn.  ft_flip_txn_holds also answers for @covered members, which
+ * own no release.  So a caller which hands a held word to @t asks this,
+ * not ft_flip_txn_holds.
+ *
+ * The orphan sweep (ft_detach_node) may ask it: a non-shared orphan entry
+ * cannot be born, since its acquire took a live word (the CAS succeeded).
+ * So a yes there is an entry which releases the word.
  */
 static inline
 bool ft_flip_txn_registers(const struct ft_flip_txn *t,
@@ -7801,7 +7816,12 @@ bool ft_flip_txn_registers(const struct ft_flip_txn *t,
 	return false;
 }
 
-/* Is @m in this op's held set (the DLM lock registry)? */
+/*
+ * Is @m held by this op?  It answers yes for a @locks[] entry and for a
+ * @covered member, which is "held by this op, release owned elsewhere".
+ * So it answers exclusion questions only.  Never decide from it whether to
+ * register, release or own a word: ask ft_flip_txn_registers.
+ */
 static inline
 bool ft_flip_txn_holds(const struct ft_flip_txn *t,
 		const struct cds_ft_metadata *m)
