@@ -366,9 +366,16 @@ bool ft_rank_walk_exclude_enter(struct cds_ft *ft)
 }
 
 /*
- * Fail a rank or skip pass on a stale skip slot (ft_skip_reanchor_impl).
- * That happens only during a move, so the pass has a witness.  Tear it, and
- * the two-pass retries.
+ * Fail a rank or skip pass on a NULL from ft_skip_reanchor.  It returns NULL
+ * in three cases:
+ *   - a stale slot: a rekey moved the skip child to a shorter key after the
+ *     pass loaded the slot.  Only a pass during a move sees it, and that
+ *     pass has a witness.  Tear it, and the two-pass retries.
+ *   - guard exhaustion: the parent chain did not end (a cycle);
+ *   - the walk reached the root holder before the encoded length.
+ * The last two need a malformed trie.  So on a valid trie @wit is set here,
+ * and the assert below is not reachable.  On a malformed one, a debug build
+ * stops on the assert, and a release build returns NOT_FOUND.
  */
 #define FT_RANK_PASS_TORN()						\
 	do {								\
@@ -394,15 +401,6 @@ bool ft_rank_walk_exclude_enter(struct cds_ft *ft)
  * two-pass compare of ft_rank_two_pass retries there.
  */
 #define FT_RANK_SHORT_RETRIES	16
-
-/* Return the key count of the whole trie, as a rank pass reads it. */
-static inline
-unsigned long ft_rank_root_count(struct cds_ft *ft)
-{
-	struct cds_ft_inode_flag *root = ft_root_dereference_acquire_prefetch(ft);
-
-	return root ? ft_child_key_count(ft, root) : 0;
-}
 
 /*
  * REKEY-COHERENT RANK DESCENT: the point lookup's two passes
@@ -460,9 +458,11 @@ enum cds_ft_status ft_lookup_nth_rank_pass(struct cds_ft *ft,
 	int level;
 	unsigned long remaining;
 	unsigned int short_tries = 0;
+	bool chose;
 
 again:
 	remaining = n;
+	chose = false;
 	iter_debug_path_snapshot(iter);
 	memset(ordinal_key, 0, ft->group->max_key_len * sizeof(ordinal_key[0]));
 
@@ -593,6 +593,7 @@ again:
 				/* Target is in this child's subtree. Descend. */
 				ordinal_key[level - 1] = child_key;
 				node_flag = child;
+				chose = true;
 				goto next_level;
 			}
 			remaining -= child_keys;
@@ -627,9 +628,13 @@ next_level:
 		goto end;
 	}
 
-	/* Ran short: see FT_RANK_SHORT_RETRIES. */
-	if (!wit && short_tries++ < FT_RANK_SHORT_RETRIES &&
-			n < ft_rank_root_count(ft))
+	/*
+	 * Ran short below a subtree it chose by its count: see
+	 * FT_RANK_SHORT_RETRIES.  Without a choice, the pass ran out at the
+	 * root, or under a run, whose count it did not compare: the trie
+	 * holds no key of rank @n, and no count is read again.
+	 */
+	if (!wit && chose && short_tries++ < FT_RANK_SHORT_RETRIES)
 		goto again;
 	iter->node = NULL;
 	iter->cache_valid = true;
@@ -745,9 +750,11 @@ enum cds_ft_status ft_lookup_nth_last_rank_pass(struct cds_ft *ft,
 	int level;
 	unsigned long remaining;
 	unsigned int short_tries = 0;
+	bool chose;
 
 again:
 	remaining = n;
+	chose = false;
 	iter_debug_path_snapshot(iter);
 	memset(ordinal_key, 0, ft->group->max_key_len * sizeof(ordinal_key[0]));
 
@@ -773,10 +780,11 @@ again:
 			act = ft_lookup_nth_last_compressed(ft,
 				&node_flag, &level, &remaining,
 				ordinal_key);
-			if (act == FT_DESCENT_BREAK)
-				break;
 			if (act == FT_DESCENT_END)
 				goto check_ext_nth_last;
+			chose = true;	/* it compared the run's count */
+			if (act == FT_DESCENT_BREAK)
+				break;
 			continue;
 		}
 		/* Iterate children in descending ordinal order first. */
@@ -823,6 +831,7 @@ again:
 				/* Target is in this child's subtree. Descend. */
 				ordinal_key[level - 1] = child_key;
 				node_flag = child;
+				chose = true;
 				goto next_level;
 			}
 			remaining -= child_keys;
@@ -880,9 +889,13 @@ next_level:
 		goto end;
 	}
 
-	/* Ran short: see FT_RANK_SHORT_RETRIES. */
-	if (!wit && short_tries++ < FT_RANK_SHORT_RETRIES &&
-			n < ft_rank_root_count(ft))
+	/*
+	 * Ran short below a subtree it chose by its count: see
+	 * FT_RANK_SHORT_RETRIES.  Without a choice, the pass ran out at the
+	 * root, or under a run, whose count it did not compare: the trie
+	 * holds no key of rank @n, and no count is read again.
+	 */
+	if (!wit && chose && short_tries++ < FT_RANK_SHORT_RETRIES)
 		goto again;
 	iter->node = NULL;
 	iter->cache_valid = true;
@@ -982,6 +995,14 @@ enum ft_descent_action ft_rebuild_path_compressed(
  * descent, so each level is read from the node this descent took the
  * byte from.  A node which a writer has replaced since still holds the
  * children it had then: under RCU the pass may read it.
+ *
+ * THE PREMISE: a node unlinked from the trie keeps its child slots, its
+ * external_nodes and its nr_keys.  A writer which retires a node records a
+ * tombstone in its state word, and stores nothing else into it.  The
+ * retire paths of remove, compaction, rekey (ft_rekey_cow_stop copies the
+ * node, then retires the source), graft, merge and the glue were read for
+ * stores after the tombstone record: none.  A writer which breaks this
+ * makes a walk-up count, or descend through, slots it emptied.
  */
 /*
  * Where ft_rebuild_path() stopped.  A writer may have removed the key since
@@ -1375,8 +1396,8 @@ again:
 					 *     depth, and holds every key left
 					 *     below @parent.  Count it, and do
 					 *     not scan @parent further.
-					 * ft_skip_reanchor returns NULL only on
-					 * a stale slot during a move.
+					 * On a NULL from ft_skip_reanchor, see
+					 * FT_RANK_PASS_TORN.
 					 */
 					if (caa_unlikely(ft_node_skip_compressed(child))) {
 						unsigned int rewind;
@@ -1466,8 +1487,8 @@ walk_up:
 				 *     the sibling's depth and holds every key
 				 *     left below @ancestor.  Count it, and do
 				 *     not scan @ancestor further.
-				 * ft_skip_reanchor returns NULL only on a stale
-				 * slot during a move.
+				 * On a NULL from ft_skip_reanchor, see
+				 * FT_RANK_PASS_TORN.
 				 */
 				if (caa_unlikely(ft_node_skip_compressed(child))) {
 					unsigned int rewind;
@@ -1984,8 +2005,8 @@ again:
 				 *     run.  Count it, and do not scan
 				 *     @ancestor further.  The loop below which
 				 *     descends does the same.
-				 * ft_skip_reanchor returns NULL only on a stale
-				 * slot during a move.
+				 * On a NULL from ft_skip_reanchor, see
+				 * FT_RANK_PASS_TORN.
 				 */
 				if (caa_unlikely(ft_node_skip_compressed(child))) {
 					unsigned int rewind;
@@ -2039,7 +2060,8 @@ again:
 						 * counting loop above.  On a
 						 * merge (rewind > 0), descend
 						 * into the run, or count it
-						 * and stop scanning.
+						 * and stop scanning.  On a
+						 * NULL, see FT_RANK_PASS_TORN.
 						 */
 						if (caa_unlikely(ft_node_skip_compressed(child))) {
 							unsigned int rewind;
