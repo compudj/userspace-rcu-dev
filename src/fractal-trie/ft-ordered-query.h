@@ -1448,8 +1448,15 @@ descend_forward:
 						child = merged;
 						continue;
 					}
+					/*
+					 * @node_flag is at depth @level, and
+					 * its child at @level + 1.  The merged
+					 * node starts @rewind bytes above the
+					 * child.  Unlike lookup_nth, this loop
+					 * adds nothing at its next level.
+					 */
 					node_flag = merged;
-					level -= (int) rewind;
+					level += 1 - (int) rewind;
 					goto next_forward_level;
 				}
 #endif
@@ -1954,8 +1961,9 @@ descend_reverse:
 						child = merged;
 						continue;
 					}
+					/* As in the forward pass. */
 					node_flag = merged;
-					level -= (int) rewind;
+					level += 1 - (int) rewind;
 					goto next_reverse_level;
 				}
 #endif
