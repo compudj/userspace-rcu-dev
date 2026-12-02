@@ -10106,12 +10106,6 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 		const uint8_t *src_key, size_t src_key_len)
 {
 	FT_BW_OP(FT_BW_REKEY_GRAFT);
-	/*
-	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
-	 * depth, they would move subtrees to another depth.  In the dynamic
-	 * mode, they could place an uncounted node below a counted one
-	 * (design section 7).
-	 */
 	return ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
 			FT_REKEY_GRAFT);
 }
@@ -10128,12 +10122,6 @@ enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 {
 #ifdef FEATURE_FT_MERGE
 	FT_BW_OP(FT_BW_REKEY_MERGE);
-	/*
-	 * A group with uncounted nodes refuses bulk ops.  With an uncounted
-	 * depth, they would move subtrees to another depth.  In the dynamic
-	 * mode, they could place an uncounted node below a counted one
-	 * (design section 7).
-	 */
 	return ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
 			FT_REKEY_MERGE);
 #else
