@@ -1148,13 +1148,19 @@ int _cds_ft_debug_lock_underflows_armed(void)
  * _cds_ft_debug_registry_yields: set *@orphan_reg to the orphan locks a
  * deferred detach registered on its caller's txn, and *@stp_reg to the
  * rekey bails (bail_build) which found the S_top' copy registered on the
- * txn they destroy.  Summed over all tries.
+ * txn they destroy.  Summed over all tries.  Both are 0 in a build
+ * without FEATURE_FT_FAULT_INJECT, which does not count them.
  */
 void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg)
 {
+#ifdef FEATURE_FT_FAULT_INJECT
 	*orphan_reg = uatomic_read(&ft_yield_orphan_reg);
 	*stp_reg = uatomic_read(&ft_yield_stp_reg);
+#else
+	*orphan_reg = 0;
+	*stp_reg = 0;
+#endif
 }
 
 /*

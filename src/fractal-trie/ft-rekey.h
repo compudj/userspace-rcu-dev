@@ -9066,10 +9066,12 @@ cells_bail:
 	goto sweep;
 
 bail_build:
+#ifdef FEATURE_FT_FAULT_INJECT
 	if (s_top_prime && !ft_node_external(s_top_prime) &&
 			ft_flip_txn_registers(txn,
 				ft_flag_to_metadata(ft, s_top_prime)))
 		uatomic_inc(&ft_yield_stp_reg);
+#endif
 	/*
 	 * Common unwind for every bail between the graft build and the point
 	 * where the graft's own step has committed its records.  The build

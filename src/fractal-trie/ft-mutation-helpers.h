@@ -7805,7 +7805,9 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
  * registered on the caller's txn, and rekey bails which found the S_top'
  * copy registered on the txn they destroy.
  */
+#ifdef FEATURE_FT_FAULT_INJECT
 static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;
+#endif
 
 static inline
 bool ft_flip_txn_registers(const struct ft_flip_txn *t,
