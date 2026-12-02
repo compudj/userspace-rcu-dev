@@ -147,13 +147,13 @@
  * leaves lactive, episode_end() is "pub -> lactive--; pub = 0", run at a
  * writer's commit and at the compactor's key done.
  *
- * Visibility of @active is eventual: the publish is a relaxed increment and
- * ft_op_begin() reads it with a relaxed load, with no full barrier on either
- * side.  A writer may begin a few more ops before it sees the count and
- * queues, bounded by the propagation delay of the store
- * (doc/litmus/FT-lane-active+refused+rebegin*: Sometimes, and Never only
- * with a full barrier on both sides).  This is accepted: @active only steers
- * ops into the lane.  The exclusion is the lock word's cmpxchg, and no safety
+ * The publish orders the increment before the op's next load of a lock
+ * word: a full barrier follows it (ft_op_lane_publish).  It pairs with the
+ * full barrier of the cmpxchg which releases a word
+ * (ft_meta_lock_release).  So a writer which refused the op sees @active
+ * at its next ft_op_begin(), and queues
+ * (doc/litmus/FT-lane-active+refused+rebegin*).  @active only steers ops
+ * into the lane.  The lock word's cmpxchg is the exclusion, and no safety
  * rests on @active.
  */
 struct ft_lane {

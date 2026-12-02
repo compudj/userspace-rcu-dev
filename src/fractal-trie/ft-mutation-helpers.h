@@ -3562,6 +3562,13 @@ void ft_op_lane_publish(struct ft_op *op)
 	if (op->lane_published)
 		return;
 	uatomic_inc(&op->lane->active);
+	/*
+	 * Order the increment before this op's next load of a lock word.
+	 * It pairs with the full barrier of the cmpxchg which releases a
+	 * word (ft_meta_lock_release).  A writer which refuses this op then
+	 * sees @active at its next ft_op_begin().
+	 */
+	cmm_smp_mb__after_uatomic_inc();
 	op->lane_published = 1;
 	FT_LANE_DBG_INC(FT_LD_PUBLISHED);
 }

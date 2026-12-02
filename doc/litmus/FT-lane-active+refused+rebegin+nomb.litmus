@@ -1,0 +1,33 @@
+C FT-lane-active+refused+rebegin+nomb
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection on FT-lane-active+refused+rebegin: A has no full
+ * barrier after its publish.  The rest is the same.  B's release is
+ * still a full barrier, but nothing pairs with it: B may read 0.
+ *)
+
+{}
+
+P0(atomic_t *x, int *y)
+{
+	int r0;
+
+	atomic_inc(x);			// ft_op_lane_publish
+					// INJECTED: no smp_mb__after_atomic()
+	r0 = READ_ONCE(*y);		// ft_dlm_lock_now: sees LOCK, refused
+}
+
+P1(atomic_t *x, int *y)
+{
+	int r1;
+	int r2;
+	int r3;
+
+	r2 = atomic_cmpxchg(y, 0, 1);	// B takes the word, before the publish
+	r3 = atomic_cmpxchg(y, 1, 0);	// B's commit releases the word
+	r1 = atomic_read(x);		// B's next op: ft_op_begin loads active
+}
+
+exists (0:r0=1 /\ 1:r2=0 /\ 1:r1=0)

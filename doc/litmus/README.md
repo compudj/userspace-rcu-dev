@@ -298,24 +298,24 @@ Linux tree. Every result matches its header.
 
 ## FT-lane-active: the visibility of the lane's @active
 
-An op which earned the escalation lane raises `lane->active` (a relaxed
-`uatomic_inc`), then can be refused on a lock word which a writer B
-took before that. B commits, releases the word, and its next op reads
-`active` with a relaxed load in `ft_op_begin`. The bad outcome: B does
-not see `active`, so it begins without queueing behind the earned op.
+An op A which earned the escalation lane raises `lane->active`
+(`ft_op_lane_publish`). Then A's take of a lock word is refused: a
+writer B took the word first. B commits, and releases the word with a
+`uatomic_cmpxchg` (`ft_meta_lock_release`). B's next op reads `active`
+with a relaxed load in `ft_op_begin`. The bad outcome: B reads 0, so it
+begins without queueing behind A.
 
-| Test | Change | Result |
-|---|---|---|
-| FT-lane-active+refused+rebegin | nothing: the code as it is | Sometimes |
-| FT-lane-active+refused+rebegin+mb | a full barrier after the publish | Sometimes |
-| FT-lane-active+refused+rebegin+sc | and a full barrier at B's begin | Never |
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-lane-active+refused+rebegin | nothing: the code as it is | Never |
+| FT-lane-active+refused+rebegin+nomb | no full barrier after the publish | Sometimes |
+| FT-lane-active+refused+rebegin+release-store | B releases with a store-release | Sometimes |
 
-So `active` is visible eventually, not at once: with no full barrier on
-either side, B may begin a few more ops before it queues, bounded by
-the propagation delay of the store. A barrier on the publish side alone
-does not change that. This is accepted. `active` only steers ops into
-the lane; the exclusion is the lock word's cmpxchg, and no safety rests
-on `active` (see struct ft_lane in fractal-trie-internal.h).
+The publish is a relaxed increment followed by a full barrier
+(`cmm_smp_mb__after_uatomic_inc`). B's release cmpxchg is a full barrier
+too. The two barriers pair, and the code needs both. A writer which
+refused A sees `active` at its next op, and queues (see struct ft_lane
+in src/fractal-trie/fractal-trie-internal.h).
 
 Checked with herd7 7.58 on 2026-12-02, with the memory model of the
 Linux tree. Every result matches its header.

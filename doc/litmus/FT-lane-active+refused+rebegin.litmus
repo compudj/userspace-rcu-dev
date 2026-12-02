@@ -1,18 +1,35 @@
 C FT-lane-active+refused+rebegin
 
 (*
- * Result: Sometimes
+ * Result: Never
  *
- * Can writer B begin its next op without seeing @active, although the
- * earned op A was refused by B's take, after A's publish?
- * x = lane->active (count), y = the lock word's FT_STATE_LOCK bit.
- * Mapping: uatomic_inc (default CMM_RELAXED) -> atomic_inc;
- * uatomic_cmpxchg (CMM_SEQ_CST_FENCE on success) -> atomic_cmpxchg;
- * ft_meta_state_load (cmm_smp_rmc + relaxed load) -> READ_ONCE;
- * the commit's release of the word -> smp_store_release;
- * ft_op_begin's relaxed load of active -> READ_ONCE.
- * Left out: the lane mutex (A holds it; B never takes it here), the
- * attempt's own read section, B's retry loop (one op boundary).
+ * Op A earned the escalation lane.  It raises lane->active, then tries
+ * to take a lock word.  Writer B took that word first, so A's take is
+ * refused.  B commits and releases the word.  Then B begins its next op,
+ * and reads lane->active.  The bad outcome: B reads 0, so it begins
+ * without queueing behind A.
+ *
+ * This is the code as it is: a full barrier after A's publish, and B's
+ * release is a cmpxchg.  The two full barriers pair.
+ *
+ * Values: x is lane->active, y is the FT_STATE_LOCK bit of the lock
+ * word.  Both are 0 at the start.
+ *
+ * Stand-ins:
+ * - A's refused take is only its load of the word (ft_meta_state_load
+ *   in ft_dlm_lock_now), which sees the bit set.
+ * - B's release is a cmpxchg, as in ft_meta_lock_release.
+ *
+ * Mapping (userspace-rcu onto LKMM):
+ * - uatomic_inc, relaxed by default -> atomic_inc;
+ * - cmm_smp_mb__after_uatomic_inc -> smp_mb__after_atomic;
+ * - uatomic_cmpxchg, a full barrier when it succeeds -> atomic_cmpxchg;
+ * - a relaxed uatomic_load -> READ_ONCE or atomic_read.
+ *
+ * Left out:
+ * - the lane mutex: A holds it, and B does not take it;
+ * - the read-side section of each attempt;
+ * - B's retry loop: the test has one op boundary only.
  *)
 
 {}
@@ -21,18 +38,20 @@ P0(atomic_t *x, int *y)
 {
 	int r0;
 
-	atomic_inc(x);			// ft_op_lane_enter -> ft_op_lane_publish
-	r0 = READ_ONCE(*y);		// ft_dlm_lock_now: ft_meta_state_load sees LOCK -> refused
+	atomic_inc(x);			// ft_op_lane_publish
+	smp_mb__after_atomic();		// ft_op_lane_publish
+	r0 = READ_ONCE(*y);		// ft_dlm_lock_now: sees LOCK, refused
 }
 
 P1(atomic_t *x, int *y)
 {
 	int r1;
 	int r2;
+	int r3;
 
-	r2 = atomic_cmpxchg(y, 0, 1);	// B's ft_dlm_lock_now: take (began before the publish)
-	smp_store_release(y, 0);	// B's commit releases the word
-	r1 = atomic_read(x);		// B's next op: ft_op_begin loads lane->active
+	r2 = atomic_cmpxchg(y, 0, 1);	// B takes the word, before the publish
+	r3 = atomic_cmpxchg(y, 1, 0);	// B's commit releases the word
+	r1 = atomic_read(x);		// B's next op: ft_op_begin loads active
 }
 
 exists (0:r0=1 /\ 1:r2=0 /\ 1:r1=0)
