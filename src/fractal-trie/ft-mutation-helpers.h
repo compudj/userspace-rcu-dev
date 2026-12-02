@@ -3832,8 +3832,6 @@ struct ft_dbg_take_slot {
 	uint64_t phase_ns;
 };
 static struct ft_dbg_take_slot ft_dbg_take_map[64];
-static __thread const struct cds_ft_metadata *ft_dbg_last_refused;
-static __thread unsigned int ft_dbg_refused_streak;
 
 static inline uint64_t ft_dbg_now_ns(void)
 {
