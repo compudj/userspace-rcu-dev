@@ -21754,11 +21754,14 @@ extern void _cds_ft_debug_root_split_set_hook(
  * The remove phase of inv_nr_keys_undercount, with the root split
  * counter (cds_ft_group_attr_set_rank_root_split).  A remove is visible
  * to the iteration before it adds -1 to its shard.  So count_keys stays
- * one above the iteration while a remover is held between the two.
- * This hook holds the first remove and then one in 8 there for 20 ms,
- * longer than the reader's re-measures.  @nku_held counts them.
- * @nku_settled counts the over-counts which persisted through the
- * re-measures and settled under the removers' lock.
+ * one above the iteration while a remover is held between the two.  The
+ * root split counter allows this: while writers run, cds_ft_count_keys
+ * may be off in either direction.  The library calls this hook between
+ * the two, for each remove which changes the key count.  The hook holds
+ * the first such remove, then one in 8.  It holds each for 20 ms,
+ * longer than the 256 re-measures of a reader.  @nku_held counts the
+ * held removes.  @nku_settled counts the over-counts which outlasted
+ * the re-measures, and were gone under the removers' lock.
  */
 static unsigned long nku_hook_calls, nku_held, nku_settled;
 
@@ -21853,9 +21856,14 @@ static void *inv_nr_keys_remove_reader(void *arg)
 			 * With the root split counter, a remover may still
 			 * be between its remove and its shard add (see
 			 * nku_root_split_hook).  The removers hold @lock
-			 * across cds_ft_remove, so measure once more under
-			 * it, with no remove in flight.  Offline to wait for
-			 * it: a remover holds it in its read section.
+			 * across cds_ft_remove.  So measure once more under
+			 * @lock, when no remove is in flight.  Wait for
+			 * @lock offline.  No holder of @lock waits for a
+			 * grace period: this test runs no bulk op, so
+			 * cds_ft_remove waits for none.  But a thread
+			 * blocked online holds back every grace period, and
+			 * the removers' frees (node_free_rcu) would wait for
+			 * this one.
 			 */
 			if (stable_over) {
 				pthread_mutex_t *lock =
@@ -21875,11 +21883,14 @@ static void *inv_nr_keys_remove_reader(void *arg)
 				rcu_read_lock();
 				if (ck3 > ic3)
 					report_violation(ctx->test_name,
-						"remove phase: count_keys %lu > "
-						"iteration_count %lu (iter #%lu), "
-						"and %lu > %lu with no remove "
-						"in flight", count_keys,
-						iter_count, iters, ck3, ic3);
+						"remove phase: "
+						"count_keys %lu > "
+						"iteration_count %lu "
+						"(iter #%lu), and "
+						"%lu > %lu with no "
+						"remove in flight",
+						count_keys, iter_count,
+						iters, ck3, ic3);
 				else
 					uatomic_inc(&nku_settled);
 			}
@@ -22120,14 +22131,17 @@ static int inv_nr_keys_undercount(void)
 	if (root_split) {
 		_cds_ft_debug_root_split_set_hook(NULL);
 		fprintf(stderr, "# inv_nr_keys_undercount: root split: "
-			"removes %lu, held %lu, over-counts settled under "
-			"the lock %lu\n", uatomic_read(&nku_hook_calls),
+			"count-changing removes %lu, held %lu, over-counts "
+			"settled under the lock %lu\n",
+			uatomic_read(&nku_hook_calls),
 			uatomic_read(&nku_held),
 			uatomic_read(&nku_settled));
 		/*
-		 * A held remove must have been seen.  Most removes take
-		 * out a duplicate and change no count, so a slow build
-		 * may hold none.
+		 * When the hook held a remove, a reader must have settled
+		 * an over-count.  The hook runs only for a remove which
+		 * changes the key count, and most removes take out a
+		 * duplicate.  So a slow build may hold no remove, and then
+		 * there is nothing to check.
 		 */
 		if (uatomic_read(&nku_held) && !uatomic_read(&nku_settled))
 			report_violation("inv_nr_keys_undercount",
@@ -34066,8 +34080,9 @@ struct rnth_ctx {
 	int run;		/* writers run while set */
 	int parked;		/* number of parked writers, plus the compactor */
 	/*
-	 * Parked readers, with reader promotion only: a reader then takes
-	 * node locks and stores counts, so cds_ft_verify needs it parked.
+	 * Parked readers, with reader promotion only.  A reader then takes
+	 * node locks and stores counts, so cds_ft_verify needs every reader
+	 * parked.
 	 */
 	int rparked;
 	int stop;
@@ -34091,11 +34106,17 @@ struct rnth_ctx {
 	unsigned long prev_uncounted;
 	unsigned long shrinks;
 	/*
-	 * Reader promotion: the demoted nodes left when the threads stop,
-	 * and those the drain of rnth_rdp_drain promoted.
+	 * Reader promotion (rnth_rdp_drain): the demoted nodes before its
+	 * rank queries, and the nodes they promoted.
 	 */
 	unsigned long rdp_left;
 	unsigned long rdp_drained;
+	/*
+	 * The promotions of the main thread's rank queries in rnth_check,
+	 * and those of the threads (@run_promotions, set when they stopped).
+	 */
+	unsigned long chk_promotions;
+	unsigned long run_promotions;
 	/*
 	 * The counts of the compactor's recounts, summed over every pass
 	 * they completed, and the recounts without force that did not
@@ -34178,6 +34199,11 @@ static void *rnth_writer(void *arg)
 	return NULL;
 }
 
+/*
+ * Set by inv_rank_reader_promote_vs_writers around its rnth_run calls:
+ * @rnth_reader_promote lets the rank queries promote cold nodes
+ * (cds_ft_group_attr_set_rank_reader_promote).
+ */
 static int rnth_reader_promote;
 
 static void *rnth_reader(void *arg)
@@ -34195,7 +34221,8 @@ static void *rnth_reader(void *arg)
 		enum cds_ft_status st;
 		int last;
 
-		if (rnth_reader_promote && !uatomic_load(&c->run, CMM_ACQUIRE)) {
+		if (rnth_reader_promote &&
+				!uatomic_load(&c->run, CMM_ACQUIRE)) {
 			uatomic_inc(&c->rparked, CMM_RELEASE);
 			while (!uatomic_load(&c->run, CMM_ACQUIRE) &&
 					!uatomic_load(&c->stop))
@@ -34239,8 +34266,11 @@ static void *rnth_reader(void *arg)
 	return NULL;
 }
 
-/* Quiescent checks.  Writers are parked.  Readers keep running. */
-static int rnth_check(struct rnth_ctx *c, unsigned int round)
+/*
+ * Quiescent checks.  Writers are parked.  Readers keep running, or are
+ * parked too with rnth_reader_promote.
+ */
+static int rnth_check_round(struct rnth_ctx *c, unsigned int round)
 {
 	struct cds_ft *ft = c->ft;
 	static uint64_t fwd[RNTH_POOL];
@@ -34354,6 +34384,19 @@ static int rnth_check(struct rnth_ctx *c, unsigned int round)
 }
 
 /*
+ * rnth_check_round, which also counts the promotions of its own rank
+ * queries (@chk_promotions): at a parked round, no other thread promotes.
+ */
+static int rnth_check(struct rnth_ctx *c, unsigned int round)
+{
+	unsigned long p0 = _cds_ft_debug_rank_promotions(c->ft);
+	int ret = rnth_check_round(c, round);
+
+	c->chk_promotions += _cds_ft_debug_rank_promotions(c->ft) - p0;
+	return ret;
+}
+
+/*
  * Run cds_ft_compact() passes beside the writers, parked with them for the
  * quiescent checks.  Compaction keeps every node at its depth, so it is
  * allowed on an uncounted-depth group.
@@ -34434,31 +34477,11 @@ static void *rnth_compactor(void *arg)
  */
 static int rnth_root_split, rnth_coarse;
 
-/*
- * Set by inv_rank_reader_promote_vs_writers around its rnth_run calls:
- * @rnth_reader_promote lets the rank queries promote cold nodes
- * (cds_ft_group_attr_set_rank_reader_promote).
- */
-static int rnth_reader_promote;
-
 extern unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
 		unsigned int nr);
 extern void _cds_ft_debug_rank_promote_off(int off);
 extern void _cds_ft_debug_rank_epoch_advance(unsigned int n);
 
-/*
- * Run the writers and readers above for @ms ms on a fresh rank-stats
- * group.  Report failures under @name.
- * @depth is the uncounted depth
- * (cds_ft_group_attr_set_rank_uncounted_depth).  0 counts every node.
- * The group asks for FINE writers, or COARSE ones when @rnth_coarse is
- * set.  With @rnth_root_split, it also turns the root split counter on.
- * The run fails if the group does not keep these settings.
- * @compact != 0 also runs rnth_compactor().
- * @dynamic != 0 sets cds_ft_group_attr_set_rank_dynamic.  The dense keys
- * are then the blocks of rnth_block_key, and most writes go to one block
- * per round.  @depth 0 then leaves the root uncounted.
- */
 /* True when the build counts the readers' work (debug builds). */
 static bool rnth_rd_stats(void)
 {
@@ -34472,14 +34495,16 @@ extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 /*
  * Reader promotion, after the threads stopped.  The readers promote
  * cold nodes within milliseconds, so few demoted nodes are left by
- * then.  Demote nodes again: insert pool keys, each with one forced
- * demotion (_cds_ft_debug_rank_force_demote).  Then cool every node
- * down and run rank queries until no demoted node is left, at most
- * 20000 rounds.  A round counts the keys, then the keys under a 1, 2 or
- * 3 byte prefix of a pool key: with the root split counter, the count
- * of the whole trie sums nothing.  Each call promotes at most one node,
- * and only the rank queries promote now.  This shows the readers' work in every build: a
- * reader updates the statistics in debug builds only.  Then check the
+ * then.  Demote nodes again: insert every 7th pool key, each with one
+ * forced demotion (_cds_ft_debug_rank_force_demote).  Then run rounds
+ * of rank queries until no demoted node is left, at most 20000 rounds.
+ * Each round makes every node cold (8 epochs).  It then counts the keys
+ * of the trie, and the keys under a prefix of a pool key, 1 to 3 bytes
+ * long.  The prefix count is needed with the root split counter: there,
+ * cds_ft_count_keys reads the shards and sums no node.  Each query
+ * promotes at most one node.  The threads were joined, so only these
+ * queries promote.  This shows the readers' work in every build, while
+ * a reader updates the statistics in debug builds only.  Then check the
  * counts again (rnth_check runs cds_ft_verify).  Fail if nothing was
  * demoted, or if a demoted node is left.
  */
@@ -34524,6 +34549,19 @@ static int rnth_rdp_drain(struct rnth_ctx *c, unsigned int round)
 	return rnth_check(c, round);
 }
 
+/*
+ * Run the writers and readers above for @ms ms on a fresh rank-stats
+ * group.  Report failures under @name.
+ * @depth is the uncounted depth
+ * (cds_ft_group_attr_set_rank_uncounted_depth).  0 counts every node.
+ * The group asks for FINE writers, or COARSE ones when @rnth_coarse is
+ * set.  With @rnth_root_split, it also turns the root split counter on.
+ * The run fails if the group does not keep these settings.
+ * @compact != 0 also runs rnth_compactor().
+ * @dynamic != 0 sets cds_ft_group_attr_set_rank_dynamic.  The dense keys
+ * are then the blocks of rnth_block_key, and most writes go to one block
+ * per round.  @depth 0 then leaves the root uncounted.
+ */
 static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		int compact, int dynamic)
 {
@@ -34640,9 +34678,11 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		 * commits come after the checks.  ThreadSanitizer needs
 		 * these orders to see the round's checks as exclusive.
 		 */
-		while (uatomic_load(&c.parked, CMM_ACQUIRE) != RNTH_WRITERS + !!c.compact ||
+		while (uatomic_load(&c.parked, CMM_ACQUIRE) !=
+				RNTH_WRITERS + !!c.compact ||
 				(rnth_reader_promote &&
-				 uatomic_load(&c.rparked, CMM_ACQUIRE) != RNTH_READERS))
+				 uatomic_load(&c.rparked, CMM_ACQUIRE) !=
+				 RNTH_READERS))
 			rcu_quiescent_state();
 		if (rnth_check(&c, round) < 0)
 			ret = -1;
@@ -34661,6 +34701,9 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	rcu_thread_online();
 	if (!ret && rnth_check(&c, round) < 0)
 		ret = -1;
+	/* Before the drain: its rank queries promote too. */
+	c.run_promotions = _cds_ft_debug_rank_promotions(c.ft) -
+		c.chk_promotions;
 	if (!ret && dynamic && rnth_reader_promote &&
 			rnth_rdp_drain(&c, round + 1) < 0)
 		ret = -1;
@@ -34691,7 +34734,8 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	 * Count the demotions instead.
 	 */
 	if (dynamic && !(rnth_reader_promote ?
-				_cds_ft_debug_rank_demotions(c.ft) : c.max_demoted) &&
+				_cds_ft_debug_rank_demotions(c.ft) :
+				c.max_demoted) &&
 			(depth < 2 || _cds_ft_debug_in_place_enabled())) {
 		fprintf(stderr, "%s: L=%u: no demotion committed\n", name,
 			depth);
@@ -34699,30 +34743,35 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	}
 	/*
 	 * The promotion (design section 5.3).  The hot block moves each
-	 * round, so the nodes demoted in an old block cool down, and the
-	 * writers that still stop there, and the compactor's recounts,
-	 * promote them.  A run that demoted must also have promoted, and
-	 * its uncounted set must have shrunk at a parked round.
-	 */
-	/*
-	 * A reader counts its promotions in debug builds only.  Elsewhere,
-	 * the witness is the drain, or a round whose uncounted set shrank.
+	 * round, so the nodes demoted in an old block cool down.  The
+	 * writers that still stop there promote them, and so do the
+	 * compactor's recounts.  With rnth_reader_promote, the rank
+	 * queries promote them too.  A run that demoted must have shrunk
+	 * its uncounted set at a parked round.  It must also have counted
+	 * a promotion in its threads: @run_promotions leaves out the main
+	 * thread's rank queries and the drain.  The exception is reader
+	 * promotion in a release build, where a reader counts none
+	 * (FT_RANK_RD_STATS).  The witnesses are then the shrink and
+	 * rnth_rdp_drain.  Neither shows that the readers promoted while
+	 * the writers ran.  The main thread's queries at a parked round
+	 * may promote too, and the drain runs after the threads were
+	 * joined.  The debug builds show it.
 	 */
 	if (dynamic && rnth_reader_promote &&
 			_cds_ft_debug_rank_demotions(c.ft) &&
-			!_cds_ft_debug_rank_promotions(c.ft) &&
+			!c.run_promotions &&
 			(rnth_rd_stats() || !(c.rdp_drained || c.shrinks))) {
 		fprintf(stderr, "%s: L=%u: demotions, but no promotion\n",
 			name, depth);
 		ret = -1;
 	}
 	if (dynamic && c.max_demoted &&
-			(!(_cds_ft_debug_rank_promotions(c.ft) ||
+			(!(c.run_promotions ||
 			   (rnth_reader_promote && !rnth_rd_stats())) ||
 			 !c.shrinks)) {
 		fprintf(stderr, "%s: L=%u: %lu promotions, the uncounted set "
 			"shrank %lu times\n", name, depth,
-			_cds_ft_debug_rank_promotions(c.ft), c.shrinks);
+			c.run_promotions, c.shrinks);
 		ret = -1;
 	}
 	{
@@ -34739,9 +34788,10 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 			"removes=%lu reads=%lu nth_notfound=%lu "
 			"compactions=%lu demotions=%lu demoted_nodes=%lu "
 			"carries=%ld max_uncounted=%lu final_uncounted=%lu "
-			"shrinks=%lu promotions=%lu recount: promoted=%lu "
-			"deferred=%lu refused=%lu hot=%lu missed=%lu "
-			"busy=%lu lane: episodes=%lu ns_avg=%lu ns_max=%lu "
+			"shrinks=%lu promotions=%lu (threads %lu) "
+			"recount: promoted=%lu deferred=%lu refused=%lu "
+			"hot=%lu missed=%lu busy=%lu lane: episodes=%lu "
+			"ns_avg=%lu ns_max=%lu "
 			"violations=%lu -> %s\n",
 			name, depth, dynamic ? " dynamic" : "", round, tins,
 			trem, treads, tnf, c.compactions,
@@ -34749,6 +34799,7 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 			(long) _cds_ft_debug_rank_demoted_carries(c.ft),
 			c.max_uncounted, c.prev_uncounted, c.shrinks,
 			_cds_ft_debug_rank_promotions(c.ft),
+			c.run_promotions,
 			c.rc_total.promoted, c.rc_total.deferred,
 			c.rc_total.refused, c.rc_total.hot, c.rc_total.missed,
 			c.recount_busy, ep, ep ? ns / ep : 0, nsmax,
@@ -34868,16 +34919,21 @@ static int inv_rank_dynamic_vs_writers(void)
  * The legs, at L = 0 and 2:
  *   - with the compactor and the writers' follow-on;
  *   - readers alone: no compactor, and no writer promotes
- *     (_cds_ft_debug_rank_promote_off).  rnth_run then fails if a
- *     demoting run promoted nothing, so the readers must promote.
- *     Readers count their promotions in debug builds only.
+ *     (_cds_ft_debug_rank_promote_off).  In a debug build, rnth_run
+ *     then fails if a demoting run promoted nothing while the threads
+ *     ran, so the readers must promote beside the writers.  A release
+ *     build does not count the readers' promotions.  It relies on a
+ *     shrink of the uncounted set, and on the drain below.  Neither
+ *     shows that the readers promoted while the writers ran.
  * After each leg, rnth_rdp_drain demotes nodes again, and rank queries
  * alone must promote them all, in every build.
  * Each leg runs for FT_INV_RANK_RDP_MS ms (default 1000).  Two red
  * controls must fail:
  *   - FT_RED_RANK_NO_CHILD_LOCK, in a debug build: the promotion sums
  *     the children without their locks.  A writer's commit then finds
- *     its stop node counted, and the lock class check aborts.
+ *     counted the node where its count walk stopped, which was
+ *     uncounted when the walk ran.  The lock class check aborts.  A
+ *     release build fails only rarely.
  *   - FT_RED_RANK_READER_UNLOCKED_SUM, in any build: the reader stores
  *     its query's unlocked sum.  A count then misses a writer's change,
  *     and cds_ft_verify fails at the next parked round.
@@ -35556,9 +35612,10 @@ static int inv_rank_skip_vs_writer(void)
  *     the number of bulk keys against what the bulk thread last put in;
  *   - the number of writer keys in all slots: the writers' inserts minus
  *     their removes, minus the carried keys.
- * RBV_READERS readers run cds_ft_lookup_nth throughout.  They park too
- * with FT_INV_RANK_READER_PROMOTE: a reader then takes node locks and
- * stores counts, so cds_ft_verify needs it parked.
+ * RBV_READERS readers run cds_ft_lookup_nth.  With
+ * FT_INV_RANK_READER_PROMOTE, they also park at each round.  A rank
+ * query then takes node locks and stores counts, and cds_ft_verify
+ * needs every updater parked.
  *
  * Each leg runs for FT_INV_RANK_BULK_MS ms (default 1000).
  *
@@ -35614,7 +35671,10 @@ struct rbv_ctx {
 	const char *leg;
 	unsigned int depth;
 	int run, parked, stop;
-	/* With FT_INV_RANK_READER_PROMOTE: the readers park, and how many. */
+	/*
+	 * @rdp: the readers park (FT_INV_RANK_READER_PROMOTE).  @rparked:
+	 * how many are parked.
+	 */
 	bool rdp;
 	int rparked;
 	unsigned int hot;
@@ -36445,6 +36505,7 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	pthread_t w[RBV_WRITERS], r[RBV_READERS], b;
 	unsigned long w0[3], w1[3], cp0, cp1, tins = 0, trem = 0, tsi = 0;
 	unsigned long tsr = 0, treads = 0, max_unc = 0;
+	const char *rdp_s;
 	struct timespec t0;
 	unsigned int i, round = 0;
 	int ret = 0;
@@ -36465,11 +36526,14 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	/*
-	 * FT_INV_RANK_READER_PROMOTE=1: the dynamic legs also let the rank
-	 * queries promote (cds_ft_group_attr_set_rank_reader_promote), beside
-	 * the bulk ops and the compaction steps.
+	 * FT_INV_RANK_READER_PROMOTE set to a non-zero number: the dynamic
+	 * legs also let the rank queries promote
+	 * (cds_ft_group_attr_set_rank_reader_promote).  The readers then
+	 * promote beside the bulk ops and the compaction steps.  Unset, or
+	 * "0": off.
 	 */
-	c.rdp = dynamic && getenv("FT_INV_RANK_READER_PROMOTE");
+	rdp_s = getenv("FT_INV_RANK_READER_PROMOTE");
+	c.rdp = dynamic && rdp_s && strtoul(rdp_s, NULL, 0) != 0;
 	if (c.rdp && cds_ft_group_attr_set_rank_reader_promote(attr, true) < 0)
 		abort();
 	/*
@@ -36535,9 +36599,11 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		while (elapsed_ms(&t1) < 40)
 			rcu_quiescent_state();
 		uatomic_store(&c.run, 0);
-		while ((uatomic_load(&c.parked, CMM_ACQUIRE) != RBV_WRITERS + 1 ||
-				(c.rdp && uatomic_load(&c.rparked, CMM_ACQUIRE) !=
-				 RBV_READERS)) && !uatomic_load(&c.failed))
+		while ((uatomic_load(&c.parked, CMM_ACQUIRE) !=
+				RBV_WRITERS + 1 ||
+				(c.rdp && uatomic_load(&c.rparked,
+					CMM_ACQUIRE) != RBV_READERS)) &&
+				!uatomic_load(&c.failed))
 			rcu_quiescent_state();
 		if (uatomic_load(&c.failed) || rbv_check(&c, round) < 0)
 			ret = -1;
@@ -36591,9 +36657,14 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	 *   - a slot rekey whose re-state walks visited nodes;
 	 *   - a cross-depth rekey whose re-state walks visited nodes.  On d2
 	 *     and s3, they changed the word of some.  On d0, one of them
-	 *     started below a counted node.  With FT_INV_RANK_READER_PROMOTE,
-	 *     the readers promote the nodes which those walks would change on
-	 *     d2, so d2 does not require it there.
+	 *     started below a counted node.  With FT_INV_RANK_READER_PROMOTE
+	 *     set, the readers promote the nodes which those walks would
+	 *     change on d2, before the walks reach them.  So d2 does not
+	 *     require such a change then.  Measured: the first gate of
+	 *     reader promotion had rkx_records=0 on d2 in both runs with the
+	 *     option.  That the readers' promotions cause it is reasoned,
+	 *     not traced.  The default runs, which leave the option off,
+	 *     keep the check on d2.
 	 */
 	if (!c.grafts || !c.swaps || !c.src_uncounted || !tsi ||
 			w1[0] == w0[0] || w1[1] == w0[1] || w1[2] == w0[2] ||
@@ -36603,8 +36674,7 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 			!c.mrg_walks || !c.mrg_nodes || !c.mrg_records ||
 			!c.rekeys || !c.rk_walks || !c.rk_nodes || !c.rkx ||
 			!c.rkx_walks || !c.rkx_nodes ||
-			(dynamic && depth == 2 && !c.rkx_records &&
-			 !getenv("FT_INV_RANK_READER_PROMOTE")) ||
+			(dynamic && depth == 2 && !c.rkx_records && !c.rdp) ||
 			(!dynamic && depth >= 3 && !c.rkx_records) ||
 			(dynamic && !depth && !c.rkx_cp)) {
 		fprintf(stderr, "%s %s: grafts=%lu swaps=%lu "
