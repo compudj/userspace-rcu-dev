@@ -1063,7 +1063,16 @@ bulk ops, compaction, the builders, or the promotion itself.
     rest after each round.  A red control: with
     `FT_RED_RANK_NO_CHILD_LOCK`, and the writers' follow-on turned off
     (`_cds_ft_debug_rank_promote_off`), the run must fail.  The reader
-    promotions then are the only ones.  Also beside bulk ops (graft,
+    promotions then are the only ones.  It fails through the lock
+    class check of a writer's commit, which finds its stop node
+    counted.  A release build of the same red control passed two
+    runs, with no count mismatch: there, that commit takes the stop
+    node (`ft_rank_own_counted`) and changes its count too.  A second red
+    control, `FT_RED_RANK_READER_UNLOCKED_SUM`, makes the reader store
+    the sum of its query, taken without locks.  It must fail in any
+    build, through `cds_ft_verify` (a count mismatch).  After each leg,
+    nodes are demoted again, and rank queries alone must promote them
+    all (`rnth_rdp_drain`).  Also beside bulk ops (graft,
     merge, detach, rekey) and compaction steps: no hang under a time
     bound.
 11. `cds_fair_mutex_trylock`:

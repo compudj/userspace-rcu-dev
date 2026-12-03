@@ -21605,6 +21605,9 @@ struct ft_rank_rd {
 	struct cds_ft_inode_flag *nf;
 	unsigned long epoch;
 	bool epoch_read;
+#ifdef FT_RED_RANK_READER_UNLOCKED_SUM
+	unsigned long red_sum;	/* the candidate's unlocked sum */
+#endif
 };
 
 static __thread struct ft_rank_rd *ft_rank_rd_cur;
@@ -21687,8 +21690,12 @@ unsigned long ft_rank_count_at_rd(struct cds_ft *ft,
 note:
 	/* A sum of another trie notes nothing (a nested query). */
 	if (rd && !rd->nf && rd->ft == ft && !below &&
-			!ft_rank_word_pinned(w))
+			!ft_rank_word_pinned(w)) {
 		ft_rank_rd_note(rd, nf, m);
+#ifdef FT_RED_RANK_READER_UNLOCKED_SUM
+		rd->red_sum = count;
+#endif
+	}
 	return count;
 }
 
@@ -22047,6 +22054,17 @@ static unsigned long ft_rank_rd_dbg[FT_RRD_NR];
 static unsigned int ft_test_rd_miss;
 
 /*
+ * RED CONTROL (FT_RED_RANK_READER_UNLOCKED_SUM, never in a real build):
+ * the reader stores the sum its query made without locks, instead of
+ * running the locked promotion.  A writer which changed a child's count
+ * after that sum, while N was uncounted, did not change N.  So N's count
+ * misses that change, and cds_ft_verify must fail.
+ */
+#ifdef FT_RED_RANK_READER_UNLOCKED_SUM
+static __thread unsigned long ft_red_rd_sum;
+#endif
+
+/*
  * Arm the candidate of a rank query on @ft.  Only the outermost query of
  * a thread arms it.  Return true when this call armed it: the query then
  * calls ft_rank_rd_end.
@@ -22122,8 +22140,13 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 		uatomic_dec(&ft_test_rd_miss);
 		r = FT_RANK_PROMOTE_MISS;
 	} else {
+#ifdef FT_RED_RANK_READER_UNLOCKED_SUM
+		uatomic_store(&m->nr_keys, ft_red_rd_sum << 1, CMM_RELEASE);
+		r = FT_RANK_PROMOTE_DONE;
+#else
 		r = ft_rank_promote_locked(ft, nf,
 			t0 + FT_RANK_READER_PROMOTE_NS, FT_RANK_RD_STATS);
+#endif
 	}
 	ft_rank_lane_exit(&op, t0, FT_RANK_LANE_READER);
 	switch (r) {
@@ -22155,6 +22178,9 @@ static inline
 void ft_rank_rd_end(struct cds_ft *ft, struct ft_rank_rd *rd)
 {
 	ft_rank_rd_cur = NULL;
+#ifdef FT_RED_RANK_READER_UNLOCKED_SUM
+	ft_red_rd_sum = rd->red_sum;
+#endif
 	if (rd->nf)
 		ft_rank_promote_reader(ft, rd->nf);
 }

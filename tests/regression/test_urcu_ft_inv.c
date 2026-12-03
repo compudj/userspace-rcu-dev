@@ -34781,9 +34781,14 @@ static int inv_rank_dynamic_vs_writers(void)
  *     Readers count their promotions in debug builds only.
  * After each leg, rnth_rdp_drain demotes nodes again, and rank queries
  * alone must promote them all, in every build.
- * Each leg runs for FT_INV_RANK_RDP_MS ms (default 1000).  A build with
- * FT_RED_RANK_NO_CHILD_LOCK must fail the readers-alone legs: the
- * promotion then sums the children without their locks.
+ * Each leg runs for FT_INV_RANK_RDP_MS ms (default 1000).  Two red
+ * controls must fail:
+ *   - FT_RED_RANK_NO_CHILD_LOCK, in a debug build: the promotion sums
+ *     the children without their locks.  A writer's commit then finds
+ *     its stop node counted, and the lock class check aborts.
+ *   - FT_RED_RANK_READER_UNLOCKED_SUM, in any build: the reader stores
+ *     its query's unlocked sum.  A count then misses a writer's change,
+ *     and cds_ft_verify fails at the next parked round.
  */
 static int inv_rank_reader_promote_vs_writers(void)
 {
