@@ -2794,6 +2794,9 @@ bool cds_ft_empty(struct cds_ft *ft);
  * run, it may be off in either direction by the operations in
  * progress.  It may then miss a key which a lookup already finds.  A
  * negative sum is returned as 0.
+ *
+ * With cds_ft_group_attr_set_rank_reader_promote, this call may take
+ * locks and write to the trie before it returns.  See that function.
  */
 unsigned long cds_ft_count_keys(struct cds_ft *ft);
 
@@ -2814,6 +2817,9 @@ unsigned long cds_ft_count_keys(struct cds_ft *ft);
  * subtree): the prefix descent is the same, but the count is then a
  * structural enumeration.  The RCU read-side lock must be held while
  * calling this function.
+ *
+ * With cds_ft_group_attr_set_rank_reader_promote, this call may take
+ * locks and write to the trie before it returns.  See that function.
  */
 unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
 		const uint8_t *prefix, size_t prefix_len);
@@ -2840,6 +2846,9 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
  * the descent run short.  The call then starts again, a bounded number
  * of times.  So under removes which keep hitting the same subtree, it can
  * return NOT_FOUND although the trie holds more than @n keys.
+ *
+ * With cds_ft_group_attr_set_rank_reader_promote, this call may take
+ * locks and write to the trie before it returns.  See that function.
  */
 enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -2869,6 +2878,9 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
  * the descent run short.  The call then starts again, a bounded number
  * of times.  So under removes which keep hitting the same subtree, it can
  * return NOT_FOUND although the trie holds more than @n keys.
+ *
+ * With cds_ft_group_attr_set_rank_reader_promote, this call may take
+ * locks and write to the trie before it returns.  See that function.
  */
 enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -2895,6 +2907,9 @@ enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
  * While writers run, the same holds as for cds_ft_lookup_nth().  If a
  * writer removed the start key, the call counts from the position the
  * key held, as cds_ft_next() and cds_ft_prev() do.
+ *
+ * With cds_ft_group_attr_set_rank_reader_promote, this call may take
+ * locks and write to the trie before it returns.  See that function.
  */
 enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -2921,6 +2936,9 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
  * While writers run, the same holds as for cds_ft_lookup_nth().  If a
  * writer removed the start key, the call counts from the position the
  * key held, as cds_ft_next() and cds_ft_prev() do.
+ *
+ * With cds_ft_group_attr_set_rank_reader_promote, this call may take
+ * locks and write to the trie before it returns.  See that function.
  */
 enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
 		struct cds_ft_iter *iter,

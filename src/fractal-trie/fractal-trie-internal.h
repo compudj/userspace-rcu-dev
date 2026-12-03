@@ -5253,9 +5253,14 @@ bool ft_bulk_active(const struct cds_ft *ft)
 /*
  * ☞ DOES @bulk_state HAVE A CONSUMER ON THIS TRIE?
  *
- * The word has exactly one: ft_writer_lock_scope_enter's FINE branch.  A FINE
- * trie skips the FT-wide writer mutex UNLESS a bulk op is live.  Every other
- * writer mode already excludes the point writer without ever loading the word:
+ * Its consumers are on a FINE shared trie:
+ *   - ft_writer_lock_scope_enter's FINE branch.  A FINE trie skips the
+ *     FT-wide writer mutex UNLESS a bulk op is live;
+ *   - the rank promotions, the writers' (ft_rank_promote) and the readers'
+ *     (ft_rank_promote_reader).  Each samples the word inside its read
+ *     section, and makes no attempt while a bulk op is live.
+ * Every other writer mode already excludes the point writer without ever
+ * loading the word:
  *
  *   COARSE         every writer scope takes the FT-wide mutex unconditionally,
  *                  so bulk and point writers already arbitrate on one word;
@@ -5266,8 +5271,7 @@ bool ft_bulk_active(const struct cds_ft *ft)
  * On those tries the word is published, FENCED WITH A GRACE PERIOD, and read by
  * nobody.  (MATHIEU, 2026-09-20: "in external sync mode and coarse trie, there
  * is no fine locking writers to contend with, so the bulk lock and fence is
- * useless.")  Every other reference to ft_bulk_active in the tree is inside
- * FT_DEBUG_WIDEN_OWNER / FT_DEBUG_TXN_KIND instrumentation.
+ * useless.")
  *
  * ☠ AND THE FENCE IS THE EXPENSIVE HALF.  A FT_BULK_WRITER_ONLY op publishes
  * NO reader word.  Those ops are detach, graft, graft_swap and merge_at.  So
