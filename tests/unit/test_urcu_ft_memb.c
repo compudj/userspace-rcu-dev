@@ -932,7 +932,10 @@ int test_max_used_key_len_concurrent(void)
 		uatomic_set(&hint_done, 0);
 		/* Release: hint_ft before the gen the workers wait on. */
 		uatomic_store(&hint_gen, round, CMM_RELEASE);
-		/* Acquire, once: pairs with the workers' release of the count. */
+		/*
+		 * Spin relaxed, then acquire once: pairs with the workers'
+		 * release of the count.
+		 */
 		while (uatomic_load(&hint_done) != NR_HINT_THREADS)
 			caa_cpu_relax();
 		(void) uatomic_load(&hint_done, CMM_ACQUIRE);
@@ -1142,7 +1145,7 @@ int main(void)
 	rcu_register_thread();
 	plan_tests(NR_TESTS);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-	ok(mx == 0, "make_exclusive: a debug build refuses a call from a "
+	ok(mx == 0, "make_exclusive: a debug build aborts on a call from a "
 		"read-side section");
 #else
 	skip(1, "make_exclusive: the read-side section check needs a debug "

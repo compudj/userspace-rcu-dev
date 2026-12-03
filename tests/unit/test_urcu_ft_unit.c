@@ -52,13 +52,12 @@
 #include "tap.h"
 
 /*
- * cds_ft_make_exclusive must not be called from inside a read-side
- * section of the trie's flavor.  The library checks it in debug builds
- * for every flavor but QSBR: a QSBR read section leaves no trace it can
- * see.  This file uses QSBR, so it counts its own read sections, per
- * thread, and every cds_ft_make_exclusive call checks the count.
- * RUN_TEST resets it, so that a section leaked by a failing test does
- * not fail the next ones.
+ * cds_ft_make_exclusive must not be called inside a read-side section
+ * of the trie's flavor.  The library checks this in debug builds, but
+ * it cannot see a QSBR read section.  This file uses QSBR, so it counts
+ * its own read sections, per thread.  Its cds_ft_make_exclusive aborts
+ * when the count is not 0.  RUN_TEST resets the count, so that a
+ * section leaked by a failing test does not fail the next ones.
  */
 static __thread unsigned int ft_test_rd_depth;
 
@@ -48228,7 +48227,8 @@ static int test_rank_reader_promote_attr(void)
 		    cds_ft_group_attr_set_rank_reader_promote(attr, true) < 0)
 			abort();
 		if (cases[i].sync >= 0 && cds_ft_group_attr_set_writer_sync(
-				attr, (enum cds_ft_writer_sync) cases[i].sync) < 0)
+				attr,
+				(enum cds_ft_writer_sync) cases[i].sync) < 0)
 			abort();
 		st = cds_ft_group_create(attr, &group);
 		cds_ft_group_attr_destroy(attr);
@@ -48333,8 +48333,9 @@ static int test_rank_reader_promote_cold(void)
 		rcu_read_unlock();
 		diag("reader promote %s: %lu demoted nodes, %lu left after %u "
 			"calls, %lu us, height %ld", pass ? "off" : "on", left0,
-			left, calls, (unsigned long) ((t1.tv_sec - t0.tv_sec) * 1000000L +
-			(t1.tv_nsec - t0.tv_nsec) / 1000),
+			left, calls,
+			(unsigned long) ((t1.tv_sec - t0.tv_sec) * 1000000L +
+				(t1.tv_nsec - t0.tv_nsec) / 1000),
 			height);
 		if (!left0 || (!pass && (left ||
 				height > (long) rdyn_pinned_root(group) - 1)) ||
@@ -48391,10 +48392,10 @@ static int test_rank_reader_promote_hot(void)
 
 /*
  * Test 5: with the lane held (_cds_ft_debug_rank_lane_hold), a query on
- * cold Y stores nothing: Y stays uncounted, and its heat stays.  With the
- * mutex only, the try fails (busy).  With @active raised too, the reader
- * does not even try (active).  Once the lane is released, the next query
- * promotes Y.
+ * cold Y stores nothing.  Y stays uncounted, and its heat does not
+ * change.  With the mutex only, the try fails (busy).  With @active
+ * raised too, the reader does not even try (active).  Once the lane is
+ * released, the next query promotes Y.
  */
 static int test_rank_reader_promote_lane_busy(void)
 {
@@ -48461,11 +48462,17 @@ static int test_rank_reader_promote_giveup(void)
 		_cds_ft_debug_rank_epoch_advance(8);
 		gaveup0 = _cds_ft_debug_rank_gaveup(ft);
 		(void) rrp_counts(c0);
-		if (!kind)
-			/* Below the counted child 0x10 0x02 of Y, under its leaf 0x00. */
-			rln_block(&w, ft, (uint64_t) 0x10 << 24 | 0x02 << 16 | 0x05);
-		else
+		if (!kind) {
+			/*
+			 * Insert below the leaf 0x10 0x02 0x00.  The writer
+			 * then holds the lock of Y's child 0x10 0x02, not
+			 * Y's lock.
+			 */
+			rln_block(&w, ft, (uint64_t) 0x10 << 24 |
+					0x02 << 16 | 0x05);
+		} else {
 			_cds_ft_debug_rank_reader_miss(1);
+		}
 		(void) rrp_query(ft);
 		if (!kind)
 			rln_unblock(&w);
@@ -48539,8 +48546,9 @@ static int test_rank_reader_promote_bulk_exclusive(void)
 		(void) rrp_query(ft);
 		if (!pass)
 			_cds_ft_debug_bulk_gate_exit(ft);
-		if (rdyn_uncounted(ft) != 2 || (rrp_kept() &&
-				rrp_delta(c0, pass ? RRP_EXCL : RRP_BULK) != 1)) {
+		if (rdyn_uncounted(ft) != 2 ||
+				(rrp_kept() && rrp_delta(c0,
+					pass ? RRP_EXCL : RRP_BULK) != 1)) {
 			fprintf(stderr, "reader promote %s: %lu uncounted\n",
 				what, rdyn_uncounted(ft));
 			ret = -1;
@@ -48562,12 +48570,15 @@ static int test_rank_reader_promote_bulk_exclusive(void)
 }
 
 /*
- * Outside debug builds, a reader promotion updates no statistics
- * (FT_RANK_RD_STATS).  A REFUSED promotion, then a DONE one, must move
- * none of: the promotions and the give-ups of the trie, the takes given
- * up, the lane episodes, the longest reader episode.  In debug builds
- * each moves as for a writer's promotion.  The promotions themselves
- * happen in both: Y is promoted at the end.
+ * A reader promotion updates the statistics in debug builds only
+ * (FT_RANK_RD_STATS).  Run a REFUSED reader promotion, then a DONE one.
+ * In a release build, none of these counts may move:
+ *   - the promotions and the give-ups of the trie;
+ *   - the takes given up;
+ *   - the lane episodes;
+ *   - the longest reader episode.
+ * In a debug build, each moves as for a writer's promotion.  Both
+ * builds promote Y at the end.
  */
 static int test_rank_reader_promote_stats(void)
 {

@@ -189,7 +189,8 @@ int main(int argc, char **argv)
 		tail = uatomic_load(&mutex.tail.p);
 		r = cds_fair_mutex_trylock(&mutex, &w2);
 		ok(!r && uatomic_load(&mutex.tail.p) == tail,
-			"trylock: a try on a held lock fails, and leaves the tail");
+			"trylock: a try on a held lock fails, and leaves "
+			"the tail");
 		protected_counter++;
 		(void) cds_fair_mutex_unlock(&mutex, &w1);
 		r = cds_fair_mutex_trylock(&mutex, &w2);
@@ -199,8 +200,8 @@ int main(int argc, char **argv)
 		}
 		ok(r && uatomic_load(&mutex.tail.p) ==
 				(void *) &mutex.head.node,
-			"trylock: a try after the unlock takes the lock, and the "
-			"unlock frees it");
+			"trylock: a try after the unlock takes the lock, "
+			"and the unlock frees it");
 		expected += 2;
 	}
 
@@ -221,8 +222,8 @@ int main(int argc, char **argv)
 		r = cds_fair_mutex_trylock(&mutex, &w2);
 		ok(!r && uatomic_load(&mutex.tail.p) == tail &&
 				!uatomic_load(&waiter_done),
-			"trylock: a try on a lock with a waiter fails, and leaves "
-			"the queue");
+			"trylock: a try on a lock with a waiter fails, "
+			"and leaves the queue");
 		protected_counter++;
 		(void) cds_fair_mutex_unlock(&mutex, &w1);
 		pthread_join(tid, NULL);
