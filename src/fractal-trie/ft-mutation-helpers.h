@@ -1385,7 +1385,11 @@ static unsigned long ft_dt_commit_stores;
 /*
  * True when @m is locked now and the tracker names this thread as the
  * owner.  Call it just before a commit store.  This thread owns the
- * lock, so no peer changes the LOCK bit before the store.
+ * lock, so no peer changes the LOCK bit before the store.  The records
+ * whose store clears a LOCK they do not name (built before the take, or
+ * masking LOCK) are made only while ft_flip_txn_excludes_all() holds:
+ * FT_INTXN_REL_ASSERT checks it in every build.  So no peer takes the
+ * word between this read and the store either.
  */
 static bool ft_dt_own_locked_clear(const struct cds_ft_metadata *m)
 {
@@ -3728,14 +3732,11 @@ void ft_op_lane_publish(struct ft_op *op)
 {
 	if (op->lane_published)
 		return;
-	uatomic_inc(&op->lane->active);
 	/*
-	 * Order the increment before this op's next load of a lock word.
-	 * It pairs with the full barrier of the cmpxchg which releases a
-	 * word (ft_meta_lock_release).  A writer which refuses this op then
-	 * sees @active at its next ft_op_begin().
+	 * No barrier: the lane needs progress only, and eventual visibility
+	 * of the increment gives it (see struct ft_lane).
 	 */
-	cmm_smp_mb__after_uatomic_inc();
+	uatomic_inc(&op->lane->active);
 	op->lane_published = 1;
 	FT_LANE_DBG_INC(FT_LD_PUBLISHED);
 }
@@ -7071,10 +7072,12 @@ int ft_meta_lock_acquire(struct cds_ft_metadata *meta,
 
 /*
  * FT_STATE_LOCK, RELEASE side: drop ONLY the reversible lock bit and preserve
- * every other field.  The node stays LIVE.  This runs in two cases:
+ * every other field.  The node stays LIVE.  This runs in three cases:
  *   - the copy was abandoned (pre-commit bail);
  *   - its commit did not land.  ft_flip_txn_commit returned ABORT because a
- *     lock-set member was not acquired, and nothing was parked.
+ *     lock-set member was not acquired, and nothing was parked;
+ *   - its commit landed, and ft_flip_txn_commit gives back the locks it
+ *     staged (@rel_after).
  *
  * This op holds the word, and every writer of a state word takes its lock
  * first.  So no peer commit can have a proxy parked on it.  The loop still

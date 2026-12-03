@@ -147,22 +147,22 @@
  *       - a compaction key is done, the public compaction step returns,
  *         or cds_ft_compact_end() runs.
  *
- * The publish is a relaxed increment followed by a full barrier
- * (ft_op_lane_publish).  It pairs with the full barrier of the cmpxchg
- * which releases a word (ft_meta_lock_release).  So a writer which
- * refused the op sees @active at its next ft_op_begin(), and queues
- * (doc/litmus/FT-lane-active+refused+rebegin*).  @active only steers ops
- * into the lane.  The lock word's cmpxchg is the exclusion, and no safety
- * rests on @active.
+ * The publish is a relaxed increment with no barrier
+ * (ft_op_lane_publish).  The lane needs progress only, and it relies on
+ * the eventual visibility of @active.  A writer which refused the op can
+ * miss the increment at its next ft_op_begin(), and skip the lane for
+ * that one op.  The increment becomes visible in bounded time, so a
+ * later ft_op_begin() of that writer sees @active and queues.  A missed
+ * @active costs the lane op at most one extra round.  The Spin model of
+ * the lane checks this with delayed visibility of @active
+ * (doc/spin/compact-lane/, knob TODO-SPIN).
  *
- * The pairing holds only while every store which clears FT_STATE_LOCK is
- * a full-barrier RMW.  Today that is the cmpxchg of
- * ft_meta_lock_release() alone: ft_flip_txn_record_state_kind_ctx()
- * stages every state record which drops LOCK, and the staged release
- * runs through ft_meta_lock_release().  A plain store or a release store
- * which clears LOCK would break the pairing.  The writer which released
- * the word could then miss @active at its next ft_op_begin()
- * (doc/litmus/FT-lane-active+refused+rebegin+release-store.litmus).
+ * No order is needed between the store which clears a word's LOCK and
+ * the next load of @active.  So the kind of that store does not matter
+ * to the lane: the cmpxchg of ft_meta_lock_release(), or the release
+ * store of a commit's settle for a record which masks LOCK.  @active only
+ * steers ops into the lane.  The lock word's cmpxchg is the exclusion,
+ * and no safety rests on @active.
  *
  * A BULK op can queue on the lane too.  A compaction keeps its key's
  * lane episode between the walks of the key, and across the steps of one
