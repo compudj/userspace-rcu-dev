@@ -9040,8 +9040,13 @@ cells_done:
 	if (merge_dst && cds_ft_fault_commit_countdown >= 0) {
 		if (cds_ft_fault_commit_countdown == 0) {
 			cds_ft_fault_commit_countdown = -1;
-			txn->acquire_miss = true;
-			FT_MISS_NOTE(txn, __func__, __LINE__);
+			if (cds_ft_fault_commit_oom) {
+				/* The engine's sticky out-of-memory mark. */
+				ft_txn_reserve_fault(txn->mtxn);
+			} else {
+				txn->acquire_miss = true;
+				FT_MISS_NOTE(txn, __func__, __LINE__);
+			}
 		} else {
 			cds_ft_fault_commit_countdown--;
 		}
@@ -9321,12 +9326,22 @@ cells_done:
 		 *    reserve, or the block allocation of the commit's
 		 *    install.  The commit reports MEMORY_ERROR;
 		 *  - the commit fault knob fired
-		 *    (test_fine_lock_rekey_merge_bail).
+		 *    (test_fine_lock_rekey_merge_bail).  It misses an
+		 *    acquire (ABORT), or with cds_ft_fault_commit_oom it
+		 *    latches the engine's out-of-memory mark
+		 *    (MEMORY_ERROR).
 		 * The forced miss above, for a fresh head cell with no swap,
 		 * is a guard: every exit of the cells stage which reaches the
 		 * commit swaps the cell in.  A peer which wins a raced MW
 		 * slot cannot reach this arm either: the rekey excludes
 		 * every writer.  The arm is kept leak-free for every route.
+		 *
+		 * MEMORY_ERROR returns -ENOMEM, as the rekey's other
+		 * out-of-memory bails do.  The retry loop does not retry
+		 * it, and the public entries report
+		 * CDS_FT_STATUS_MEMORY_ERROR.  Retrying cannot make memory
+		 * appear.  ABORT returns -EAGAIN, and the retry loop
+		 * re-descends.
 		 *
 		 * The failed commit has already destroyed @txn: every
 		 * failure exit of ft_flip_txn_commit releases the registry
@@ -9344,7 +9359,7 @@ cells_done:
 		ft_rekey_detach_free_unpublished(ft, &detach_rc);
 		if (gst_st.old_recompacted_node)
 			free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));
-		ret = -EAGAIN;
+		ret = st == URCU_TXN_STATUS_MEMORY_ERROR ? -ENOMEM : -EAGAIN;
 	}
 	ft_glue_fini(&glue);
 	if (src_glue_live)

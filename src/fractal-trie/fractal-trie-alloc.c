@@ -1513,6 +1513,14 @@ long cds_ft_fault_lock_countdown = -1;
 long cds_ft_fault_commit_countdown = -1;
 
 /*
+ * Test-only: when non-zero, cds_ft_fault_commit_countdown latches the
+ * engine's sticky out-of-memory mark (ft_txn_reserve_fault) instead of
+ * missing an acquire.  The commit then reports MEMORY_ERROR, as after a
+ * failed reserve, and the rekey returns CDS_FT_STATUS_MEMORY_ERROR.
+ */
+int cds_ft_fault_commit_oom;
+
+/*
  * Test-only fault injection for ft_flip_txn_reserve, which sizes or
  * grows the record reservation of a flip-txn.  Same arm-to-N semantics
  * as the counters above: the (N+1)-th call fails, as an allocation

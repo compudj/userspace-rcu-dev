@@ -314,6 +314,7 @@ void ft_probe_mrg_report(void)
 
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_commit_countdown;
+extern int cds_ft_fault_commit_oom;
 #endif
 
 #include "ft-graft.h"
