@@ -44973,6 +44973,45 @@ static unsigned long rdyn_uncounted(struct cds_ft *ft)
 }
 
 /*
+ * The uncounted nodes of a fresh trie of @group at depth 0: 1 when the
+ * group has the root split counter, which pins the root uncounted
+ * (cds_ft_group_rank_root_split), else 0.  FT_TEST_RANK_ROOT_SPLIT turns
+ * the root split on in every rank group.  A test which expects no
+ * uncounted node at depth 0 accepts exactly this pinned root.
+ */
+static unsigned long rdyn_pinned_root(struct cds_ft_group *group)
+{
+	return cds_ft_group_rank_root_split(group) ? 1 : 0;
+}
+
+static int rln_promote_root(struct cds_ft *ft);
+
+/*
+ * With the root split counter, the root of @ft is pinned uncounted.  A
+ * promotion of the root does nothing (NONE), and the root stays
+ * uncounted.  runc_check_all then checks the pin bit (cds_ft_verify).
+ * Return 0, or -1 on a failure.
+ */
+static int rdyn_root_stays_pinned(struct cds_ft *ft, const char *what)
+{
+	unsigned long before = rdyn_uncounted(ft), heat;
+	int r = rln_promote_root(ft), unc = 0;
+
+	rcu_read_lock();
+	if (_cds_ft_debug_rank_node_at(ft, NULL, 0, &unc, &heat))
+		unc = 0;
+	rcu_read_unlock();
+	if (r != 0 /* RLN_NONE */ || !unc || rdyn_uncounted(ft) != before) {
+		fprintf(stderr, "%s: pinned root: outcome %d, root uncounted "
+			"%d, %lu uncounted, want %lu\n", what, r, unc,
+			rdyn_uncounted(ft), before);
+		return -1;
+	}
+	diag("%s: the root stays pinned, %lu uncounted", what, before);
+	return runc_check_all(ft, what);
+}
+
+/*
  * The tests of graft and graft_swap with uncounted nodes (design
  * section 7 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).  The
  * helpers below run one op.  Then runc_check_all checks both tries:
@@ -46668,7 +46707,8 @@ static struct cds_ft *rb_peel_dest(struct cds_ft_group *group)
 	rb_ins(ft, "a");
 	rb_ins(ft, "xyzA");
 	rb_ins(ft, "xyzB");
-	_cds_ft_debug_rank_force_demote(1);
+	/* With the root split, the root is already uncounted (pinned). */
+	_cds_ft_debug_rank_force_demote(!rdyn_pinned_root(group));
 	rb_ins(ft, "xyzC");	/* demotes the root */
 	_cds_ft_debug_rank_force_demote(0);
 	_cds_ft_debug_rank_force_demote(1);
@@ -46680,14 +46720,25 @@ static struct cds_ft *rb_peel_dest(struct cds_ft_group *group)
 /*
  * Check the root of @ft, the trie which came out of a peeled run: rule 1
  * of design section 7.3 makes it take the place of the run.  So it must
- * be uncounted, with the run's heat.  Return 0, or -1 on a failure.
+ * be uncounted, with the run's heat.  With the root split (@pinned), the
+ * first rule of the re-state walk pins it instead, with no heat: it must
+ * be the one uncounted node, and stay pinned.  Return 0, or -1 on a
+ * failure.
  */
-static int rb_peel_check(struct cds_ft *ft, const char *what)
+static int rb_peel_check(struct cds_ft *ft, bool pinned, const char *what)
 {
 	unsigned long unc = rdyn_uncounted(ft);
 	unsigned long heat = _cds_ft_debug_rank_root_heat(ft);
 
 	diag("%s: %lu uncounted nodes, root heat %lu", what, unc, heat);
+	if (pinned) {
+		if (unc != 1) {
+			fprintf(stderr, "%s: %lu uncounted nodes, want the "
+				"pinned root\n", what, unc);
+			return -1;
+		}
+		return rdyn_root_stays_pinned(ft, what);
+	}
 	if (unc != 1 || heat < FT_TEST_HOT_HEAT) {
 		fprintf(stderr, "%s: the root lost the run's state: %lu "
 			"uncounted nodes, heat %lu\n", what, unc, heat);
@@ -46701,7 +46752,9 @@ static int rb_peel_check(struct cds_ft *ft, const char *what)
  * (cut 0) builds a fresh root in its place.  On a dynamic group at
  * L = 0, the run is uncounted and hot over a counted child.  The fresh
  * root must keep the run's state and heat (design section 7.3, rule 1).
- * It must not become counted by rule 3.
+ * It must not become counted by rule 3.  With the root split, the root
+ * of each trie is pinned: the fresh root must be pinned, and the run
+ * is demoted below the pinned root of the destination.
  */
 static int test_rank_bulk_peeled_run(void)
 {
@@ -46722,7 +46775,8 @@ static int test_rank_bulk_peeled_run(void)
 			CDS_FT_STATUS_OK || !out))
 		ret = -1;
 	if (!ret)
-		ret = rb_peel_check(out, "peel: detach at \"x\"");
+		ret = rb_peel_check(out, rdyn_pinned_root(group),
+			"peel: detach at \"x\"");
 	if (out)
 		runc_drain_trie(out);
 	runc_drain_trie(dst);
@@ -46737,7 +46791,8 @@ static int test_rank_bulk_peeled_run(void)
 			CDS_FT_STATUS_OK)
 		ret = -1;
 	if (!ret)
-		ret = rb_peel_check(out, "peel: graft_swap at \"x\"");
+		ret = rb_peel_check(out, rdyn_pinned_root(group),
+			"peel: graft_swap at \"x\"");
 	if (!ret)
 		ret = runc_check_all(dst, "peel: graft_swap dst");
 	runc_drain_trie(out);
@@ -46849,7 +46904,9 @@ static int test_rank_bulk_detach(void)
  * groups:
  *   - Dynamic, no depth: every node starts counted, the root included.
  *     400 inserts of 4-byte keys without the hook must demote nothing.
- *     The first forced demotion carries up to the root.  Then more inserts
+ *     The first forced demotion carries up to the root.  With the root
+ *     split, the root starts uncounted and pinned: the first forced
+ *     demotion carries up to a child of the root.  Then more inserts
  *     run with the hook, until 10 demotions or 400 inserts.  Then a third
  *     of the first 400 keys are removed, some with the hook.  An insert
  *     whose count walk starts at an uncounted node demotes nothing.  So
@@ -46871,9 +46928,9 @@ static int test_rank_dynamic_demote(void)
 	 */
 	_cds_ft_debug_rank_promote_off(1);
 	ft = runc_create_ex(0, 4, true, &group);
-	if (rdyn_uncounted(ft) != 0) {
-		fprintf(stderr, "fresh trie: %lu uncounted nodes, want 0\n",
-			rdyn_uncounted(ft));
+	if (rdyn_uncounted(ft) != rdyn_pinned_root(group)) {
+		fprintf(stderr, "fresh trie: %lu uncounted nodes, want %lu\n",
+			rdyn_uncounted(ft), rdyn_pinned_root(group));
 		ret = -1;
 	}
 	for (i = 0; i < 400; i++) {
@@ -46885,7 +46942,8 @@ static int test_rank_dynamic_demote(void)
 	}
 	if (!ret)
 		ret = runc_check_all(ft, "dyn L=0 before");
-	if (_cds_ft_debug_rank_demotions(ft) || rdyn_uncounted(ft) != 0) {
+	if (_cds_ft_debug_rank_demotions(ft) ||
+			rdyn_uncounted(ft) != rdyn_pinned_root(group)) {
 		fprintf(stderr, "demoted without refusals\n");
 		ret = -1;
 	}
@@ -47027,12 +47085,16 @@ static int rln_promote_root(struct cds_ft *ft)
  * A dynamic trie at depth @depth, @shared or exclusive, with 8 keys below
  * each of the root's children 0x10, 0x20 and 0x30.  @demote forced
  * demotions below 0x10 follow: the first demotes the root (at depth 0),
- * the next ones Y = 0x10, then Z = 0x10 0x00.
+ * the next ones Y = 0x10, then Z = 0x10 0x00.  With the root split
+ * (rdyn_pinned_root), the root at depth 0 starts uncounted and pinned:
+ * the first insert then runs without the hook, so that the same nodes
+ * end uncounted.
  */
 static struct cds_ft *rln_fill(unsigned int depth, bool shared,
 		unsigned int demote, struct cds_ft_group **group)
 {
 	struct cds_ft *ft = runc_create_ex(depth, 4, true, group);
+	bool pinned = !depth && rdyn_pinned_root(*group);
 	unsigned int i, t;
 
 	if (shared)
@@ -47044,7 +47106,7 @@ static struct cds_ft *rln_fill(unsigned int depth, bool shared,
 					CDS_FT_STATUS_OK)
 				abort();
 	for (i = 0; i < demote; i++) {
-		_cds_ft_debug_rank_force_demote(1);
+		_cds_ft_debug_rank_force_demote(!(pinned && !i));
 		(void) rdyn_insert(ft, rln_key(0x10, 40 + 4 * i), NULL, 0);
 		_cds_ft_debug_rank_force_demote(0);
 	}
@@ -47125,9 +47187,11 @@ static void rln_unblock(struct rln_writer *w)
 
 /*
  * Promote the root, shared (a lane episode, with locks) and exclusive
- * (one step).  Then a root whose child is uncounted: the promotion does
- * nothing (NONE, not REFUSED), and the root stays uncounted.  The lane
- * statistics show the stall of the episodes.
+ * (one step).  With the root split, the root is pinned: the promotion
+ * does nothing, and the root stays uncounted.  Then a root whose child
+ * is uncounted: the promotion does nothing (NONE, not REFUSED), and the
+ * root stays uncounted.  The lane statistics show the stall of the
+ * episodes.
  */
 static int test_rank_promote_lane(void)
 {
@@ -47142,6 +47206,13 @@ static int test_rank_promote_lane(void)
 		ft = rln_fill(0, !pass, 1, &group);
 		if (rdyn_uncounted(ft) != 1)
 			ret = -1;
+		if (rdyn_pinned_root(group)) {
+			if (!ret)
+				ret = rdyn_root_stays_pinned(ft, "lane pinned");
+			if (rln_finish(ft, group))
+				ret = -1;
+			continue;
+		}
 		r = rln_promote_root(ft);
 		if (!ret && (r != RLN_DONE || rdyn_uncounted(ft) ||
 				_cds_ft_debug_rank_promotions(ft) != 1)) {
@@ -47197,15 +47268,20 @@ static struct cds_ft_rank_recount_state *rrc_begin(struct cds_ft *ft,
  * committed, the promotion succeeds and counts its key.  (With
  * FT_RED_RANK_NO_CHILD_LOCK, the promotion takes no child lock.  It
  * stores a count that misses the writer's key, and cds_ft_verify fails.)
+ * With the root split, the root is pinned: the promotion does nothing
+ * (NONE), marks nothing hot, and the root stays uncounted.
  */
 static int test_rank_promote_refused(void)
 {
 	struct cds_ft_group *group;
 	struct rln_writer w;
 	struct cds_ft *ft;
-	int ret = 0, r;
+	int ret = 0, r, want;
+	unsigned long pin;
 
 	ft = rln_fill(0, true, 1, &group);
+	pin = rdyn_pinned_root(group);
+	want = pin ? RLN_NONE : RLN_REFUSED;
 	_cds_ft_debug_rank_epoch_advance(8);	/* the root is cold */
 	rln_block(&w, ft, rln_key(0x20, 30));
 	r = rln_promote_root(ft);
@@ -47222,7 +47298,7 @@ static int test_rank_promote_refused(void)
 
 		(void) rrw_run(st, 64, 100);
 		if (!cds_ft_rank_recount_last_pass(st, &p, NULL) ||
-				p.hot != 1 || p.promoted) {
+				p.hot != 1 - pin || p.promoted) {
 			fprintf(stderr, "refused: the give-up did not mark "
 				"the root hot (hot %lu, promoted %lu)\n", p.hot,
 				p.promoted);
@@ -47230,13 +47306,20 @@ static int test_rank_promote_refused(void)
 		}
 		cds_ft_rank_recount_end(st);
 	}
-	if (r != RLN_REFUSED && r != RLN_DONE)
+	if (r != want && (pin || r != RLN_DONE))
 		ret = -1;
 	if (!ret)
 		ret = runc_check_all(ft, "promote refused");
-	if (!ret && r != RLN_REFUSED) {
+	if (!ret && r != want) {
 		fprintf(stderr, "refused: outcome %d\n", r);
 		ret = -1;
+	}
+	if (pin) {
+		if (!ret)
+			ret = rdyn_root_stays_pinned(ft, "refused pinned");
+		if (rln_finish(ft, group))
+			ret = -1;
+		return ret;
 	}
 	r = rln_promote_root(ft);
 	if (!ret && (r != RLN_DONE || rdyn_uncounted(ft))) {
@@ -47292,21 +47375,41 @@ static int test_rank_promote_follow_on_gate(void)
  * promotes it when its outermost writer scope exits.  On a shared trie
  * the promotion is a lane episode; an exclusive trie has no lane, and
  * promotes in one step.  Pinned nodes are never promoted: at depth 2 the
- * root and its three children stay uncounted.
+ * root and its three children stay uncounted.  With the root split, the
+ * root at depth 0 is pinned too: 200 inserts promote nothing.
  */
 static int test_rank_promote_follow_on(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft;
 	unsigned int i, pass;
+	unsigned long pin;
 	int ret = 0;
 
 	for (pass = 0; pass < 2 && !ret; pass++) {
 		ft = rln_fill(0, !pass, 1, &group);
+		pin = rdyn_pinned_root(group);
 		_cds_ft_debug_rank_promote_off(0);
-		for (i = 0; i < 200 && rdyn_uncounted(ft); i++) {
+		for (i = 0; i < 200 && (pin || rdyn_uncounted(ft)); i++) {
 			_cds_ft_debug_rank_epoch_advance(8);
 			(void) rdyn_insert(ft, rln_key(0x30, 30 + i), NULL, 0);
+		}
+		if (pin) {
+			if (_cds_ft_debug_rank_promotions(ft) ||
+					rdyn_uncounted(ft) != 1) {
+				fprintf(stderr, "follow-on %s pinned: %lu "
+					"promotions, %lu uncounted\n",
+					pass ? "exclusive" : "shared",
+					_cds_ft_debug_rank_promotions(ft),
+					rdyn_uncounted(ft));
+				ret = -1;
+			}
+			if (!ret)
+				ret = rdyn_root_stays_pinned(ft,
+					"follow-on pinned root");
+			if (rln_finish(ft, group))
+				ret = -1;
+			continue;
 		}
 		if (rdyn_uncounted(ft) ||
 				_cds_ft_debug_rank_promotions(ft) != 1) {
@@ -47657,6 +47760,10 @@ static enum cds_ft_rank_recount_status rcn_pass(
  *     root is left, keeps that pass from ending the recount;
  *   - without force, the nodes just demoted are hot: one pass counts
  *     three hot nodes and ends.
+ * With the root split, the root is pinned: a pass never promotes nor
+ * defers it, nor counts it hot.  So the chain to promote is Y > Z, of
+ * nd = 2 nodes instead of 3: one pass less, and the miss hits pass 2,
+ * where only Y is left.  The root stays uncounted at the end.
  */
 static int test_rank_recount_counts(void)
 {
@@ -47665,26 +47772,29 @@ static int test_rank_recount_counts(void)
 	struct cds_ft_group *group;
 	struct rln_writer w;
 	struct cds_ft *ft;
+	unsigned long pin, nd, k;
+	char what[32];
 	int ret = 0;
 
 	ft = rln_fill(0, true, 3, &group);
+	pin = rdyn_pinned_root(group);
+	nd = 3 - pin;	/* Z, Y, and the root unless it is pinned */
 	st = rrc_begin(ft, true);
 	if (cds_ft_rank_recount_last_pass(st, NULL, NULL))
 		ret = -1;
-	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
-		rcn_expect(st, "pass 1", 1, 2, 0, 0, 0);
-	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
-		rcn_expect(st, "pass 2", 1, 1, 0, 0, 0);
-	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
-		rcn_expect(st, "pass 3", 1, 0, 0, 0, 0);
+	for (k = 1; k <= nd; k++) {
+		snprintf(what, sizeof(what), "pass %lu", k);
+		ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
+			rcn_expect(st, what, 1, nd - k, 0, 0, 0);
+	}
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_DONE ||
-		_cds_ft_debug_rank_recount_passes(st) != 4 ||
-		rcn_expect(st, "pass 4", 0, 0, 0, 0, 0);
+		_cds_ft_debug_rank_recount_passes(st) != nd + 1 ||
+		rcn_expect(st, "last pass", 0, 0, 0, 0, 0);
 	if (!cds_ft_rank_recount_last_pass(st, NULL, &tot) ||
-			tot.promoted != 3 || tot.deferred != 3)
+			tot.promoted != nd || tot.deferred != nd * (nd - 1) / 2)
 		ret = -1;
 	cds_ft_rank_recount_end(st);
-	if (!ret && rdyn_uncounted(ft))
+	if (!ret && rdyn_uncounted(ft) != pin)
 		ret = -1;
 	if (!ret)
 		ret = runc_check_all(ft, "counts forced");
@@ -47697,13 +47807,13 @@ static int test_rank_recount_counts(void)
 	rln_block(&w, ft, rln_key(0x10, 60));
 	st = rrc_begin(ft, true);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_BUSY ||
-		rcn_expect(st, "refused", 0, 2, 1, 0, 0);
+		rcn_expect(st, "refused", 0, nd - 1, 1, 0, 0);
 	rln_unblock(&w);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
-		rcn_expect(st, "after refused", 1, 2, 0, 0, 0);
+		rcn_expect(st, "after refused", 1, nd - 1, 0, 0, 0);
 	ret |= rrw_run(st, 1000, 1000) < 0;
 	cds_ft_rank_recount_end(st);
-	if (!ret && rdyn_uncounted(ft))
+	if (!ret && rdyn_uncounted(ft) != pin)
 		ret = -1;
 	if (!ret)
 		ret = runc_check_all(ft, "counts refused");
@@ -47712,17 +47822,18 @@ static int test_rank_recount_counts(void)
 	if (ret)
 		return ret;
 	/*
-	 * A miss: the pass cannot end the recount.  The miss hits pass 3,
-	 * where only the root is left.  That pass promotes, defers and
-	 * refuses nothing, so only the miss keeps it from ending the
-	 * recount.
+	 * A miss: the pass cannot end the recount.  The miss hits pass
+	 * nd, where only the top node to promote is left (the root, or Y
+	 * under a pinned root).  That pass promotes, defers and refuses
+	 * nothing, so only the miss keeps it from ending the recount.
 	 */
 	ft = rln_fill(0, true, 3, &group);
 	st = rrc_begin(ft, true);
-	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
-		rcn_expect(st, "miss pass 1", 1, 2, 0, 0, 0);
-	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
-		rcn_expect(st, "miss pass 2", 1, 1, 0, 0, 0);
+	for (k = 1; k < nd; k++) {
+		snprintf(what, sizeof(what), "miss pass %lu", k);
+		ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
+			rcn_expect(st, what, 1, nd - k, 0, 0, 0);
+	}
 	_cds_ft_debug_rank_recount_miss(1);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
 		rcn_expect(st, "missed", 0, 0, 0, 0, 1);
@@ -47730,9 +47841,9 @@ static int test_rank_recount_counts(void)
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_MORE ||
 		rcn_expect(st, "after missed", 1, 0, 0, 0, 0);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_DONE ||
-		_cds_ft_debug_rank_recount_passes(st) != 5;
+		_cds_ft_debug_rank_recount_passes(st) != nd + 2;
 	cds_ft_rank_recount_end(st);
-	if (!ret && rdyn_uncounted(ft))
+	if (!ret && rdyn_uncounted(ft) != pin)
 		ret = -1;
 	if (rln_finish(ft, group))
 		ret = -1;
@@ -47742,7 +47853,7 @@ static int test_rank_recount_counts(void)
 	ft = rln_fill(0, true, 3, &group);
 	st = rrc_begin(ft, false);
 	ret |= rcn_pass(st) != CDS_FT_RANK_RECOUNT_DONE ||
-		rcn_expect(st, "hot", 0, 0, 0, 3, 0);
+		rcn_expect(st, "hot", 0, 0, 0, nd, 0);
 	cds_ft_rank_recount_end(st);
 	if (rln_finish(ft, group))
 		ret = -1;
@@ -47756,6 +47867,7 @@ static int test_rank_recount_counts(void)
  * demotes Y again: the cursor is already past it.  A later pass must
  * promote Y, and then the root.  At depth 0, and at depth 1, where the
  * root is pinned: Y, a child of a pinned node, must not be left either.
+ * With the root split, the root is pinned at depth 0 too.
  */
 static int test_rank_recount_behind(void)
 {
@@ -47781,7 +47893,8 @@ static int test_rank_recount_behind(void)
 		}
 		n = rrw_run(st, 1, 1000);
 		cds_ft_rank_recount_end(st);
-		if (!ret && (n < 0 || rdyn_uncounted(ft) != depth)) {
+		if (!ret && (n < 0 || rdyn_uncounted(ft) !=
+				(depth ? 1 : rdyn_pinned_root(group)))) {
 			fprintf(stderr, "behind L=%u: %d steps, %lu "
 				"uncounted\n", depth, n, rdyn_uncounted(ft));
 			ret = -1;
@@ -47800,7 +47913,8 @@ static int test_rank_recount_behind(void)
  * them.  A second trie starts the same.  The epoch then advances by 8, so
  * those nodes are cold.  A fourth node is then demoted, so it is hot.  A
  * recount without force promotes the cold nodes.  It skips the hot node,
- * and the root above it stays uncounted.
+ * and the root above it stays uncounted.  With the root split, the root
+ * is pinned: it stays uncounted after a forced recount too.
  */
 static int test_rank_recount_heat(void)
 {
@@ -47814,7 +47928,8 @@ static int test_rank_recount_heat(void)
 			rdyn_uncounted(ft));
 		ret = -1;
 	}
-	if (!ret && (rht_recount(ft, true) < 0 || rdyn_uncounted(ft)))
+	if (!ret && (rht_recount(ft, true) < 0 ||
+			rdyn_uncounted(ft) != rdyn_pinned_root(group)))
 		ret = -1;
 	if (!ret)
 		ret = runc_check_all(ft, "heat forced");
@@ -47834,7 +47949,8 @@ static int test_rank_recount_heat(void)
 			"the root\n", rdyn_uncounted(ft));
 		ret = -1;
 	}
-	if (!ret && (rht_recount(ft, true) < 0 || rdyn_uncounted(ft)))
+	if (!ret && (rht_recount(ft, true) < 0 ||
+			rdyn_uncounted(ft) != rdyn_pinned_root(group)))
 		ret = -1;
 	if (!ret)
 		ret = runc_check_all(ft, "heat cold");
@@ -47862,7 +47978,7 @@ static void *rrc_recount_thread(void *arg)
  * cds_ft_rank_stats_recount, while this thread holds a recount state of
  * the same trie, returns BUSY_ERROR at once: it does not wait.  Then two
  * recounts run at once.  One may get BUSY_ERROR.  Every node is counted
- * when both are done.
+ * when both are done, but the root when the root split pins it.
  */
 static int test_rank_recount_in_flight(void)
 {
@@ -47880,7 +47996,7 @@ static int test_rank_recount_in_flight(void)
 		ret = -1;
 	cds_ft_rank_recount_end(st);
 	if (!ret && (cds_ft_rank_stats_recount(ft) != CDS_FT_STATUS_OK ||
-			rdyn_uncounted(ft)))
+			rdyn_uncounted(ft) != rdyn_pinned_root(group)))
 		ret = -1;
 	if (rln_finish(ft, group))
 		ret = -1;
@@ -47896,7 +48012,7 @@ static int test_rank_recount_in_flight(void)
 		pthread_join(th[i], NULL);
 	rcu_thread_online();
 	if ((a[0].st != CDS_FT_STATUS_OK && a[1].st != CDS_FT_STATUS_OK) ||
-			rdyn_uncounted(ft)) {
+			rdyn_uncounted(ft) != rdyn_pinned_root(group)) {
 		fprintf(stderr, "two recounts: %d %d, %lu uncounted\n",
 			(int) a[0].st, (int) a[1].st, rdyn_uncounted(ft));
 		ret = -1;
