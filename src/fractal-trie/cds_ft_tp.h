@@ -1497,29 +1497,6 @@ LTTNG_UST_TRACEPOINT_EVENT(cds_ft, dlm_long_hold,
 	)
 )
 
-LTTNG_UST_TRACEPOINT_EVENT(cds_ft, remove_anchor_starved,
-	LTTNG_UST_TP_ARGS(
-		const void *, lock,
-		unsigned long, state,
-		unsigned int, streak,
-		unsigned int, attempts,
-		const char *, taker_fn,
-		int, taker_line,
-		int, taker_bound,
-		unsigned long, take_age_us
-	),
-	LTTNG_UST_TP_FIELDS(
-		lttng_ust_field_integer_hex(uintptr_t, lock, (uintptr_t) lock)
-		lttng_ust_field_integer_hex(unsigned long, state, state)
-		lttng_ust_field_integer(unsigned int, streak, streak)
-		lttng_ust_field_integer(unsigned int, attempts, attempts)
-		lttng_ust_field_string(taker_fn, taker_fn)
-		lttng_ust_field_integer(int, taker_line, taker_line)
-		lttng_ust_field_integer(int, taker_bound, taker_bound)
-		lttng_ust_field_integer(unsigned long, take_age_us, take_age_us)
-	)
-)
-
 /*
  * A LOCK BIT CLEARED BY A THREAD THAT DID NOT TAKE IT.  The late symptom of
  * this defect is lock_release_violation.  The bit-keyed detector emits this
