@@ -943,8 +943,9 @@ promotion must not assume that the root holds a count word.  Section
 
 ### 9.1 The root split counter
 
-Status: design, 2026-12-02.  The maintainer's decisions are in section
-9.1.1.  File and line references are at 42aac677.
+Status: implemented on the branch ft/root-split, 2026-12-02.  The
+maintainer's decisions are in section 9.1.1.  File and line references
+are at 42aac677, before the code of the root split.
 
 #### 9.1.1 Decisions
 
@@ -1186,6 +1187,13 @@ call to `ft_txn_commit` (`:9820`).  So the design is:
 So a commit adds its delta once, after it took effect.  An aborted
 commit adds nothing.  A commit with no fold adds nothing.
 
+The test of `ft_bulk_self_depth` is per thread.  A point op which
+runs while its own thread holds the bulk gate counts as part of a
+bulk op, so its folds note nothing.  No public op does that.  Only a
+test which raises the gate with `_cds_ft_debug_bulk_gate_enter`, then
+inserts from the same thread, does.  Its shard sum then misses those
+inserts.
+
 The add goes to the shards of the trie which the txn commits into
 (`t->ft`, `ft-mutation-helpers.h:3342`).  A point op's txn changes
 one trie.  A debug assert checks that every fold of the txn names
@@ -1359,7 +1367,8 @@ its add.  "After X" means right after X succeeded.  All lines are at
 | graft, fused | the attach commit (`ft-graft.h:3684` or `:3731`) also retires the src root | dst + n, src - n | after it |
 | graft, separate | 1. the src root swap (`ft-graft.h:3589`) | src - n | after it |
 | | 2. the attach commit (`:3684` or `:3731`) | dst + n | after it |
-| graft_swap, root level | the dst root swap (`ft-graft.h:4343`); the swap trie's root is stored with it | dst + (s - o), swap + (o - s) | after it |
+| graft_swap, root level | 1. the dst root swap (`ft-graft.h:4343`) | dst + (s - o) | after it |
+| | 2. the plain store of the swap trie's root, after a grace period (`:4356`) | swap + (o - s) | after it |
 | graft_swap | 1. the dst commit: the replacing insert (`ft-graft.h:5233`), or the detach of an empty swap (`:5517`) | dst + (s - o) | after it |
 | | 2. the swap trie's root retire (`:5440` or `:5447`) | swap - s | after it |
 | | 3. after the seam (`:5654`), the install of the displaced content: the `extract_txn` commit (`:5795`-`:5806`), or the plain store of an external key (`:5705`) | swap + o | after it |
@@ -1379,13 +1388,13 @@ its add.  "After X" means right after X succeeded.  All lines are at
 
 The letters are those of section 9.1.5.
 
-Three counts are new reads.  Today the root-level graft, graft_swap
+Four counts are new reads.  Today the root-level graft, graft_swap
 and root detach move a root whole, with its count word.  They read no
-count.
-With the root split, the root has no count word.  So these arms read
-the count with `ft_rank_count_at` on the moved root, before the
-commit: at most 257 loads, more where the children are uncounted
-too.  The source and the swap trie are exclusive, and the bulk window
+count.  merge_at into an empty destination root swaps in the root of
+the transient trie of its detach, and reads no count either.  With the
+root split, the root has no count word.  So these arms read the count
+with `ft_rank_count_at` on the moved root, before the commit: at most
+257 loads, more where the children are uncounted too.  The source and the swap trie are exclusive, and the bulk window
 excludes the writers of the destination, so these sums are exact.
 
 Failure exits after the first commit:
@@ -1612,7 +1621,11 @@ the counted root (30 ns) and the dynamic sum (17 to 54 us) of section
 - The tests which expect no uncounted node after a recount must allow
   the root.
 - Run each new ft_unit test also on the builds with features off
-  (`NO_FEATURE_FT_COMPRESS`, `NO_FEATURE_FT_SKIP_COMPRESSED`).
+  (`NO_FEATURE_FT_SKIP_COMPRESSED`, and `NO_FEATURE_FT_INSERT_IN_PLACE`
+  with `NO_FEATURE_FT_DELETE_IN_PLACE`), release and debug.
+- `FT_TEST_RANK_ROOT_SPLIT` turns the root split on in every rank
+  group of ft_unit and ft_inv.  `cds_ft_verify` then checks the shard
+  sum at each of its calls.
 
 #### 9.1.11 Draft API comments
 
