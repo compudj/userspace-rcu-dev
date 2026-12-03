@@ -16,6 +16,9 @@ These parts are a design only:
 - The cap on the number of uncounted nodes (section 4.2).
 - An optional split counter at the root (section 9.1).  The maintainer
   decided all its points.  No code yet.
+- Optional reader participation in the promotion (section 5.6): a rank
+  query may promote one cold node inline, when the lane is free.  The
+  maintainer decided every point.  No code yet.
 
 The herd7 tests `doc/litmus/FT-rankpro-locks*.litmus` check the
 orderings of the promotion.
@@ -342,7 +345,9 @@ Who promotes:
     ones included.  It is meant for quiet periods.  Under QSBR it
     passes a quiescent state between steps.  It gives up with
     `CDS_FT_STATUS_BUSY_ERROR` past a bound in passes.
-- Readers store nothing.
+- Readers store nothing, by default.  A FINE group may opt in to let
+  its rank queries promote a cold node inline, when the lane is free
+  (section 5.6).
 
 History.  An earlier design marked N PROMOTING and finished it after a
 polled grace period; a later one let writers run during the promotion
@@ -398,6 +403,598 @@ The copier reads the source's state under the source's lock.  A
 promotion of the source holds that lock, so it cannot make the source
 counted under the copy.
 
+### 5.6 Reader participation in promotion (opt-in)
+
+Status, 2026-12-03: a design only.  No code yet.  The maintainer
+decided every point (section 5.6.2).  File and line references are at
+c8fbc0b8.
+
+#### 5.6.1 The problem
+
+Section 6 measured the dynamic form at rest, after its writers ran.
+The run left 90 to 320 nodes uncounted.  A `cds_ft_count_keys` took
+17 to 54 us, against 23 to 27 ns after `cds_ft_rank_stats_recount`.
+
+Only writers promote, and only from a sampled stop at the node
+(section 5.4).  Two kinds of nodes then stay uncounted:
+
+- A node which was warm when its writes stopped.  Its heat falls below
+  T within about 100 ms: six epochs of 2^24 ns halve a saturated heat
+  of 255 to 3, below T = 4 (`ft-mutation-helpers.h:21300`, and section
+  11, item 2).  But no writer stops at it any more, so no writer
+  promotes it.  Readers pay its sum until a recount runs.  Section 6
+  measured this case.  It also happens beside steady writers, when the
+  writes move to another part of the trie.
+- A node which stays warm, at a heat of T or more.  Its writers keep
+  it uncounted, by design.
+
+Readers sum the first kind anyway.  The sum finds the node at no extra
+cost.  This section lets a reader promote it, when the group opts in.
+The second kind stays the price of the writers' speed.
+
+#### 5.6.2 Decisions (maintainer, 2026-12-03, final)
+
+1. Opt-in, with a group attribute:
+   `cds_ft_group_attr_set_rank_reader_promote`.  By default, readers
+   stay purely read-only.  Group create refuses the attribute without
+   the dynamic mode, or without `CDS_FT_WRITER_LOCK_FINE`.  With
+   COARSE or EXTERNAL_SYNC, no node lock is taken.  So no take is
+   refused, no node is demoted, and no node is a candidate (section
+   5.6.4).  Under EXTERNAL_SYNC, the reader would also write without
+   the application's lock.
+2. Inline.  During its sum, the reader notes one candidate.  At the
+   end of the query call, still in its read section, it makes one
+   attempt.  It takes the lane with one CAS, only when the lane looks
+   free.  On a failure it gives up, and stores nothing.  It then runs
+   the writers' locked promotion, with a reader deadline of 20 us.  On
+   REFUSED or MISS, it saturates the heat.  At most one attempt per
+   call.  The count is taken under node locks, so the proof of section
+   5.3 applies unchanged (section 5.6.8).
+3. A new public `cds_fair_mutex_trylock` in
+   `include/urcu/fair-mutex.h`, with a litmus test and a unit test.
+   The lane's lock is a `cds_fair_mutex`, and the reader's one CAS is a
+   try of that lock.  Without it, the reader would load the lane, then
+   take a blocking lock.  That races: a writer can queue between the
+   load and the lock, and the reader would then wait with no bound.
+   Only FINE tries are supported, so no FT-wide lock is tried.
+4. No worker thread, no PENDING bit, no requests, no fork rule, no
+   destroy flush.  The other options are rejected (section 5.6.3).
+5. The costs of section 5.6.11 are accepted.
+6. The comment of `cds_ft_group_attr_set_rank_dynamic` states that the
+   dynamic mode demotes nothing with COARSE or EXTERNAL_SYNC writers
+   (section 5.6.4).  No behaviour changes.
+7. The reader enters no writer scope.  It already has what a scope
+   gives on a FINE trie: a read section, and a sample of the bulk gate
+   inside it.  A scope could also wait with no bound: with the gate
+   raised, it takes the FT-wide lock.  And its exit runs the writers'
+   follow-on (section 5.6.6).
+8. The reader's heat threshold is the writers' T.  A higher threshold
+   would also promote warm nodes, which writers would demote again.
+   The DNS benchmark decides whether a higher one is worth it
+   (section 5.6.12, test 13).
+9. One attempt per call.  320 nodes then take about 320 reading calls.
+   A batch per attempt would converge faster, at a longer reader
+   stall.  Revisit after test 13.
+10. No per-thread opt-out.  A thread-local switch changes no
+    signature.  It can be added when a user needs some readers kept
+    read-only, for example real-time readers.
+
+The decisions of 2026-11-30 and 12-01 still hold.  There is no
+per-node read counter, so reads do not bounce cache lines.  Reader
+stores are bounded by the promotions, never by the reads.  A sum taken
+in a read section beside writers is not exact, so it never becomes the
+count.
+
+#### 5.6.3 Rejected options
+
+- A worker thread, on the model of the rculfhash resize worker.  The
+  reader would mark the node and queue a request.  That needed a
+  PENDING mark, requests which name the node by its path, a second
+  descent, and an expiry for marks stranded on nodes which a bulk op
+  moved or whose path changed.  It also needed fork handling and a
+  flush at destroy.  That is too much machinery on behalf of a reader.
+- `call_rcu`.  A request would wait a grace period for nothing.  A
+  promotion may wait on node locks, and it would block every reclaim
+  callback queued behind it.
+- Mark only, a writer finishes.  The cold nodes of section 5.6.1 have
+  no writer.  That is why they stay uncounted.
+- Mark, then a later reader finishes (commit b8612dc2).  That design
+  waited for a grace period between the mark and the finish.  The lane
+  design needs no grace period, so it needs no second step.
+- A new call that the application runs outside its read section.  It
+  is an API burden, and a caller which never calls it gains nothing.
+
+#### 5.6.4 FINE writers only
+
+Group create refuses the attribute unless the group uses FINE writers
+(`CDS_FT_WRITER_LOCK_FINE`) and the dynamic mode.  Two reasons:
+
+a. With COARSE or EXTERNAL_SYNC, no node lock is taken.  So no take is
+   refused, no node is demoted, and no node is a candidate.
+b. With EXTERNAL_SYNC, the reader would also write beside the
+   application's writers, without the application's lock.  The FT
+   cannot take that lock.
+
+Reason a, checked in the code at c8fbc0b8:
+
+- Group create accepts the dynamic mode with any writer sync
+  (`_cds_ft_group_create`, `ft-lifecycle.h:630`).  No check refuses
+  it.
+- A COARSE or external-sync trie has `lock_fine` false
+  (`ft-lifecycle.h:1156`).  Its txns have `trie_wide_excl` set, since
+  `ft_txn_content_sw_ok` returns true when `lock_fine` is false
+  (`ft-mutation-helpers.h:4350` and `:4499`).
+- The count walk owns each counted node through
+  `ft_rank_own_counted` (`:21920`).  It returns at once when the txn
+  excludes every writer (`ft_flip_txn_excludes_all`).  It takes no
+  node lock, so no take is refused, and `ft_rank_note_refusal` never
+  runs.
+- `ft_flip_txn_lock_or_guard_parent_ex` takes a node lock only when
+  `lock_fine` is set (`:17167`).  So the txn registers no node lock.
+- `ft_rank_demote_due` (`:21190`) demotes only a node which the txn
+  owns (`ft_flip_txn_owns`, `:8024`).  That checks the txn's lock
+  registry (`ft_flip_txn_holds`, `:7972`).  The registry is empty, so
+  it returns false, even with the force hook
+  (`_cds_ft_debug_rank_force_demote`).
+- A fresh node starts uncounted only from an uncounted source or child,
+  or below the initial depth (`ft_rank_build_state`,
+  `ft-helpers.h:4011`).  With no demotion, these are pinned nodes.
+- A pinned node gains no heat, and `ft_rank_promote` refuses it
+  (`ft-mutation-helpers.h:21813`).
+- A group's tries share their writer sync, so a bulk op cannot bring a
+  demoted node from a FINE trie.
+
+So without FINE writers, the dynamic mode keeps only the pinned nodes
+uncounted.  It acts as the static form, plus the cost of the stop
+checks.  The comment of `cds_ft_group_attr_set_rank_dynamic` does not
+say so today.  Decision 6 adds it (sections 5.6.9 and 5.6.10).
+
+An exclusive trie has no other thread.  The reader makes no attempt
+there.  Its owner can call `cds_ft_rank_stats_recount`.
+
+#### 5.6.5 Design
+
+The reader notes a candidate during the sum (step 1).  At the end of
+the rank query call, it makes one attempt (steps 2 to 5).  It is still
+in the caller's read section throughout.
+
+1. Noting a candidate, during the sum.  `ft_rank_count_at` sums an
+   uncounted node (`ft-mutation-helpers.h:21550`).  A reader form of
+   it notes the first node N which meets all of these:
+   - N's word is UNCOUNTED and not pinned;
+   - every child of N was counted in this sum (N has height 0);
+   - N's heat, decayed to now, is below `FT_RANK_PROMOTE_T`.
+   The heat check runs only for a node which meets the first two.  It
+   reads the coarse clock once per call, and N's heat and heat epoch
+   with two relaxed loads.  The noted node is a pointer, valid in the
+   read section.  It is a hint: nothing relies on it being right.
+
+2. Where the reader form runs.  Only the public rank queries use it,
+   through `ft_rank_node_count` (`ft-ordered-query.h:37`).  Every rank
+   query calls it for an uncounted node.  The bulk ops, the builders
+   and the recount keep the plain `ft_rank_count_at`.
+
+3. The skips.  At the end of the query call, the query has its result.
+   The reader skips the attempt, and stores nothing, when:
+   - no candidate was noted;
+   - the trie is exclusive;
+   - the thread is already inside an FT op: in a writer scope
+     (`ft_wscope_depth`), holding the FT-wide lock (`ft_wlock_held`),
+     in the lane (`ft_op_lane_depth`), or holding list locks
+     (`ft_list_locked_txns`).  A rank query called from inside a
+     writer, such as a verify, makes no attempt;
+   - the bulk gate is raised: `ft_bulk_active(ft)`, sampled inside the
+     read section, as a point writer samples it (section 5.6.6);
+   - N's word, loaded again, is counted or pinned.
+
+4. The lane, with one CAS.  The reader loads the lane (`struct ft_lane`,
+   `fractal-trie-internal.h:182`).  The lane looks free when `active`
+   is 0 and the mutex's queue is empty.  A non-zero `active` means
+   that a writer earned the lane and retries: the reader leaves it to
+   that writer.  When the lane looks free, the reader tries to take the
+   mutex with `cds_fair_mutex_trylock`: one CAS on its tail, from the
+   empty queue to its own node.  If the try fails, the reader gives
+   up, and stores nothing more.  It never queues on the lane.
+   Then, in the lane:
+   - Load N's word again.  If it is counted, a peer promoted it
+     meanwhile.  Leave the lane without raising `active`.
+   - Otherwise raise `active` (`ft_op_lane_publish`), as
+     `ft_rank_lane_enter` does (`ft-mutation-helpers.h:21741`).  Run
+     `ft_rank_promote_locked(ft, N, deadline)` (`:21675`), with
+     `deadline = ft_rank_ns() + FT_RANK_READER_PROMOTE_NS` (20 us).
+     Leave the lane with `ft_rank_lane_exit` (`:21771`).  That lowers
+     `active` and counts the episode.
+
+5. The outcome.  On REFUSED or MISS, saturate N's heat
+   (`ft_rank_heat_saturate`, `ft-helpers.h:3981`), and count a give-up,
+   as `ft_rank_promote` does (`ft-mutation-helpers.h:21830`).  Readers
+   then skip N for about 100 ms (section 5.6.1).  On NONE or DONE,
+   store nothing more.
+
+No wait without a bound.  The reader holds no lock when it starts.  It
+takes the lane only with the CAS.  Each node take spins for at most
+`FT_RANK_TAKE_NS` (20 us), and never past the reader's deadline
+(`ft_rank_take_retry`, `:21623`).  So the whole attempt ends within
+about 20 us, plus the stores.  The writers keep `FT_RANK_PROMOTE_NS`
+(50 us).
+
+One attempt per call.  The uncounted region shrinks by at most one
+node per reading call, from the bottom.  A parent becomes a candidate
+once its children are counted.
+
+#### 5.6.6 What the code decided
+
+No writer scope (decision 7).  The writers' follow-on runs
+`ft_rank_promote` inside its outermost writer scope, at the exit
+(`ft_excl_writer_scope_exit`, `fractal-trie-internal.h:6174`).
+`_cds_ft_debug_rank_promote_root` opens a scope of its own
+(`fractal-trie.c:1520`).  On a FINE shared trie, that scope gives two
+things (`ft_writer_lock_scope_enter`, `fractal-trie-internal.h:4328`
+and `:4330`):
+
+- a read section, which keeps N allocated;
+- a sample of the bulk gate, inside that section.
+
+The reader already holds a read section: the caller's, which spans the
+query call.  It samples the gate itself (step 3).  So it needs no
+scope.  It must not enter one either:
+
+- when the gate is raised, a scope takes the FT-wide lock, and that
+  wait has no time bound;
+- a scope's exit runs the writers' follow-on.
+
+`ft_rank_promote_locked` itself needs no scope.  It takes the node
+locks with `ft_rank_take_retry`, and its caller holds a lane episode.
+Under `FEATURE_FT_EXCL_VALIDATE`, a FINE shared trie counts its writers
+and claims no owner (`ft_excl_writer_enter`,
+`fractal-trie-internal.h:5987`).  A reader promotion is not counted as
+a writer.  It changes no key.
+
+How the gate sample orders the reader against a bulk op.  A bulk op
+opens the window with `ft_bulk_gate_enter_gp`
+(`fractal-trie-internal.h:5456`):
+
+1. It stores `bulk_state` (`:5544`).
+2. On a FINE shared trie, `ft_bulk_state_has_consumer` is true
+   (`:5282`).  So the first opener waits for a grace period of the
+   group's flavor.  A later opener finds a grace period pending.  It
+   waits for the newest one pending at its arrival
+   (`ft_bulk_gate_gp_pending`, `:5419`).
+3. Only then does the bulk body take a lock or record a word.
+
+The reader loads `bulk_state` in its read section, after the sum.  It
+holds that section until the attempt ends.
+
+- It reads non-zero: it skips.
+- It reads 0: its load missed the store of step 1.  That store comes
+  before the grace period starts.  So the read section does not lie
+  wholly after the start of the grace period.  By the RCU guarantee,
+  the section then ends before the grace period ends.  The attempt is
+  in the section, so it ends before step 3.
+
+This is the argument of the point writers' sample ("the sample races
+nothing", `fractal-trie-internal.h:4330`).  The reader's section must
+be of the group's flavor.  Every rank query already requires that.
+Under QSBR, the reader stays online during the attempt: the CAS does
+not park, so the reader never goes offline in the lane.
+
+An exclusive trie.  `cds_ft_make_exclusive` waits for a grace period
+before it sets `exclusive` (`ft-lifecycle.h:518`).  So a reader which
+read `exclusive` false ends its attempt before the trie turns
+exclusive.
+
+The one CAS.  The lane's lock is a `cds_fair_mutex`.  Its empty-queue
+arm (`include/urcu/fair-mutex.h:513`) takes the lock after an exchange
+on the tail.  A CAS from the empty tail to the reader's node, then the
+same arm, is a try of the lock.  The FT code never touches the mutex's
+fields.  So the try is a new public call of `fair-mutex.h`,
+`cds_fair_mutex_trylock` (decision 3, section 5.6.10).
+
+#### 5.6.7 Interactions
+
+- The writers' follow-on.  Both run `ft_rank_promote_locked` in a lane
+  episode.  The lane serializes them.  The second finds N counted
+  under N's lock, and stores nothing.  A reader which finds the lane
+  held by a follow-on gives up.
+- Demotion.  A demotion of a child C holds C, and reads N's state.  The
+  promotion takes C, or finds C uncounted and gives up (section 5.3).
+  This does not depend on who promotes.  A reader never demotes.
+- The recount.  A recount step holds the lane for its episode.  The
+  reader's CAS then fails, and it gives up.
+- The bulk ops.  No reader attempt overlaps a bulk window (section
+  5.6.6).  So the re-state walk of section 7.4 never meets a reader
+  store.  With rank stats on, a rank query does not take the FT-wide
+  lock during a move: `ft_rank_walk_exclude_enter`
+  (`ft-ordered-query.h:297`) runs only with rank stats off.  A bulk op
+  which waits for its gate's grace period waits for the reader's
+  attempt.  That wait is bounded by the reader's deadline.
+- Compaction.  A relocation holds N's lock and leaves the old N
+  retired.  The reader's take of a retired N is refused by its
+  tombstone, and the promotion gives up.  A compaction step may keep
+  its lane episode.  The reader's CAS then fails.  A compaction step
+  may also hold the FT-wide lock and wait for the lane.  The reader's
+  hold of the lane is bounded, so that wait ends.
+- The lane's rule.  No thread takes the FT-wide lock while it holds
+  the lane (`fractal-trie-internal.h:4103`).  The reader never takes
+  the FT-wide lock.  It never waits for a grace period in the lane
+  either: `ft_writer_lock_gp_wait` asserts `!ft_op_in_lane()`.  So no
+  cycle forms.
+- Pinned nodes and the root split.  A pinned node is never a
+  candidate.  The root of a root split trie is pinned.
+  `cds_ft_count_keys` then reads the shards and sums no node, so it
+  notes nothing.  A trie whose uncounted nodes are all pinned pays
+  nothing more: the word which the sum loads already says pinned.
+- Fresh nodes (section 5.5).  The option adds no state to a node, so
+  no builder changes.
+
+#### 5.6.8 Exact at rest: proof sketch
+
+1. The reader's sum never becomes a count.  The stored count is the
+   sum which `ft_rank_promote_locked` takes under N's lock and every
+   child's lock.
+2. The argument of section 5.3 covers every writer, and does not
+   depend on the promoter.  It needs three facts about the promoter:
+   - it takes N's lock and each child's lock: the reader runs
+     `ft_rank_promote_locked` unchanged;
+   - N stays allocated during the promotion: the caller's read section
+     spans the attempt, and a retired N refuses the take;
+   - it runs outside a bulk window: section 5.6.6.
+3. The top rule holds.  The promotion checks, under the locks, that
+   every child is counted.  It checks the pinned bit under N's lock.
+4. No deadlock.  The reader waits for nothing without a bound.  So it
+   cannot be part of a wait cycle.  Its read section grows by at most
+   the reader's deadline, plus the stores.  The grace period argument
+   of section 7.2 needs only that bound.
+5. Bounded stores.  A reader stores only when all of these hold: N is
+   uncounted and unpinned, its children were counted, its heat is
+   below T, no bulk op is active, the lane looked free, and its CAS
+   took the lane.  A DONE makes N counted, so the first condition
+   fails for later readers.  A give-up saturates the heat, so the
+   third condition fails for about 100 ms.  A reader which loses a race
+   finds the lane busy, or N counted, and stores nothing more than its
+   CAS and its release.  So the stores are per promotion, not per
+   read.
+
+The herd7 tests of `doc/litmus/FT-rankpro-locks*.litmus` stay as they
+are: the promotion's orderings do not change.
+`cds_fair_mutex_trylock` is new.  It gets its own litmus test against
+lock and unlock (section 5.6.12, test 11).
+
+#### 5.6.9 API draft
+
+```c
+/*
+ * cds_ft_group_attr_set_rank_reader_promote - Let the rank queries make
+ *                                             cold nodes counted again.
+ * @attr: Fractal Trie group attributes.
+ * @reader_promote: true to turn reader participation on.
+ *
+ * It needs the dynamic rank mode (cds_ft_group_attr_set_rank_dynamic)
+ * and FINE writers (CDS_FT_WRITER_LOCK_FINE).  In the dynamic mode,
+ * writers make hot nodes uncounted, and make them counted again when a
+ * writer finds them cold.  A node whose writes stopped is found by no
+ * writer.  It stays uncounted, and each rank query adds up its
+ * children.
+ *
+ * With this option, cds_ft_count_keys, cds_ft_count_keys_prefix,
+ * cds_ft_lookup_nth, cds_ft_lookup_nth_last, cds_ft_iter_skip_forward
+ * and cds_ft_iter_skip_reverse may make one such node counted again
+ * before they return.  They do so only for a node which they had to
+ * add up, whose children are all counted, and whose writes have cooled
+ * down.  The result of the call does not change.
+ *
+ * Such a call makes one attempt, inside the caller's read-side
+ * section.  It takes a lock of the trie only if that lock is free, with
+ * a single atomic operation.  It then takes the locks of the node and
+ * of its children, as a writer does.  It gives up after about 20 us.
+ * Meanwhile, the other writers of the trie wait, and the call holds
+ * back grace periods.  It waits for no grace period.  A call which
+ * finds nothing to promote, or finds the lock busy, stores nothing.
+ * Without this option (the default), the rank queries store nothing.
+ *
+ * The calls make no attempt on an exclusive trie, or while a bulk
+ * operation runs.  The owner of an exclusive trie can call
+ * cds_ft_rank_stats_recount instead.
+ *
+ * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR
+ * for a NULL @attr.  cds_ft_group_create returns
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR when the option is on without
+ * the dynamic mode, or with another writer sync
+ * (cds_ft_group_attr_set_writer_sync).  With another writer sync,
+ * writers take no node lock.  So writers make no node uncounted, and
+ * there is nothing to promote.  With CDS_FT_WRITER_EXTERNAL_SYNC, the
+ * calls would also write without the application's lock.
+ */
+enum cds_ft_status cds_ft_group_attr_set_rank_reader_promote(
+		struct cds_ft_group_attr *attr, bool reader_promote);
+```
+
+No other new call.  The comments of the six rank queries gain one
+sentence: "With cds_ft_group_attr_set_rank_reader_promote, this call
+may take locks and store, see there."
+
+The comment of `cds_ft_group_attr_set_rank_dynamic` gains a paragraph
+(decision 6):
+
+```c
+ * Only FINE writers (CDS_FT_WRITER_LOCK_FINE) make nodes uncounted.
+ * With CDS_FT_WRITER_LOCK_COARSE or CDS_FT_WRITER_EXTERNAL_SYNC,
+ * writers take no node lock, so no lock is ever refused.  The uncounted
+ * nodes are then those of the uncounted depth or of the root split
+ * counter, as without the dynamic mode.  Writers still check each node
+ * they stop at, which costs a little.
+```
+
+New test hooks, not public:
+
+- `_cds_ft_debug_rank_reader_counts`: attempts, and their outcomes
+  (DONE, REFUSED, MISS, NONE), and the skips (exclusive, nested, bulk
+  gate, lane busy, CAS lost, counted on re-check).
+- `_cds_ft_debug_rank_lane_hold`: hold the lane of a trie from a test
+  thread, so that a reader's CAS fails.
+
+#### 5.6.10 What changes, per site (at c8fbc0b8)
+
+- `include/urcu/fair-mutex.h:513`: add `cds_fair_mutex_trylock`
+  after `cds_fair_mutex_lock`.  It is the empty-queue arm of
+  `cds_fair_mutex_lock`, behind a CAS on the tail instead of the
+  exchange.  Its API comment:
+
+  ```c
+  /*
+   * cds_fair_mutex_trylock - Take the lock only if it is free.
+   * @t: the lock.
+   * @w: the caller's node, as for cds_fair_mutex_lock.
+   *
+   * Take the lock when its queue is empty, with one compare-and-swap
+   * of the queue's tail.  Never wait, and never queue.
+   *
+   * Return true when the call took the lock.  The caller then holds
+   * it, as after cds_fair_mutex_lock, and releases it with
+   * cds_fair_mutex_unlock(@t, @w).  The ordering is then that of
+   * cds_fair_mutex_lock: the lock's acquire ordering.  The critical
+   * section of the previous holder happens before the caller's.
+   *
+   * Return false when the lock is held, or has waiters.  A false
+   * return orders nothing, and leaves @w unused.  The call can also
+   * fail on a free lock, when another thread queues at the same time.
+   *
+   * A successful try takes no turn from a waiter: it succeeds only on
+   * an empty queue.
+   */
+  static inline
+  bool cds_fair_mutex_trylock(struct cds_fair_mutex *t,
+  		struct cds_fair_mutex_node *w);
+  ```
+
+- `doc/litmus/FM-trylock.litmus` and an error-injection variant
+  (section 5.6.12, test 11).  A unit test of
+  `cds_fair_mutex_trylock` beside those of the fair mutex.
+- `src/fractal-trie/ft-mutation-helpers.h:3774`: next to
+  `ft_op_lane_enter`, `ft_op_lane_try`, which loads `active`, tests the
+  queue, and calls `cds_fair_mutex_trylock`.  It keeps
+  `ft_op_lane_depth` as `ft_op_lane_enter` does.
+- `src/fractal-trie/ft-mutation-helpers.h:21550`: a reader form of
+  `ft_rank_count_at` which notes the candidate (section 5.6.5, step 1).
+- `src/fractal-trie/ft-mutation-helpers.h:21797`: next to
+  `ft_rank_promote`, `ft_rank_promote_reader`: steps 3 to 5 of section
+  5.6.5.  A new `FT_RANK_READER_PROMOTE_NS` (20 us) beside
+  `FT_RANK_PROMOTE_NS` (`:21420`).
+- `src/fractal-trie/ft-mutation-helpers.h:21675`
+  (`ft_rank_promote_locked`) and `:21797` (`ft_rank_promote`): no
+  change.
+- `src/fractal-trie/ft-ordered-query.h:37` (`ft_rank_node_count`):
+  call the reader form when the trie has the option.  The candidate is
+  a local of the query, passed down.
+- `src/fractal-trie/ft-ordered-query.h:97` (`cds_ft_count_keys_prefix`,
+  at `out:`), `:686` (`cds_ft_lookup_nth`), `:956`
+  (`cds_ft_lookup_nth_last`), `:1762` (`cds_ft_iter_skip_forward`) and
+  `:2375` (`cds_ft_iter_skip_reverse`): call `ft_rank_promote_reader`
+  before the return.
+- `src/fractal-trie/fractal-trie-internal.h:2659` and `:2865`: a
+  `rank_reader_promote` field in the group and in `struct cds_ft`,
+  beside `rank_dynamic`.  The attr gets one too.
+- `src/fractal-trie/ft-lifecycle.h:417`: the setter, beside the
+  dynamic one.  `:667`: refuse it without the dynamic mode, or without
+  FINE writers.  `:720`: copy it to the group.  `:1021`: mirror it in
+  the trie.
+- `src/fractal-trie/fractal-trie.c:1455`: the test hooks.
+- `include/urcu/fractal-trie.h:3771`: the new attr, beside the dynamic
+  one.  Update the comments of the six rank queries (`:2798` for
+  `cds_ft_count_keys`), and of `cds_ft_group_attr_set_rank_dynamic`
+  (`:3741`, decision 6).
+- This note, once the code is in: the status at the top, section 5.3
+  (who promotes), and section 11, item 11.
+
+Nothing changes in the writers' paths, the demotion, the recount, the
+bulk ops, compaction, the builders, or the promotion itself.
+
+#### 5.6.11 Costs
+
+- A reader, option on, no candidate:
+  - no uncounted unpinned node on its path: one more test of a bool,
+    when it sums an uncounted node at all;
+  - a summed node with an uncounted child, or a pinned node: nothing
+    more, the word is already loaded;
+  - a summed node of height 0 which is warm: one coarse clock read per
+    call, and two relaxed loads of N's metadata.  The sum itself loads
+    up to 257 words, so this is small.
+  So a read with no candidate costs what it costs today, plus the
+  candidate test.
+- A reader whose attempt fails: the loads of the skips and of the
+  lane, and at most one CAS on the lane's tail.  That CAS writes a
+  line which every lane locker writes.  It happens at most once per
+  call, and only when the lane looked free.
+- A reader which promotes: it pays the locks inline, as a writer's
+  follow-on does, bounded by the reader's deadline (20 us).  It holds
+  the lane meanwhile, so the writers of the trie which queue on the
+  lane wait up to that deadline.  It holds back grace periods as long.
+  Real-time readers should keep the option off.
+- Writers: each reader promotion is one lane episode, as a writer's
+  follow-on (section 8).  The episodes are per promotion: at most one
+  per node per cool-down.  At rest there is no writer to hold back.
+- Memory: no per-node state.  One bool per group and per trie.  The
+  candidate is one pointer per query.
+
+#### 5.6.12 Tests for the code round
+
+1. Default off: on a dynamic trie with cold uncounted nodes, run every
+   rank query.  No reader counter moves, and no node state changes.
+2. Attr refused: with COARSE, with EXTERNAL_SYNC, and without the
+   dynamic mode, `cds_ft_group_create` returns
+   `CDS_FT_STATUS_INVALID_ARGUMENT_ERROR`.
+3. A reader promotes a cold node left by writers.  Run the DNS-like
+   writers, stop them, then run `cds_ft_count_keys` in a loop with the
+   option on.  The uncounted height
+   (`_cds_ft_debug_rank_uncounted_height`) falls to the pinned region,
+   or to -1.  Count the reads and the time it took.  `cds_ft_verify`
+   passes, and the count matches a key walk.  A red control: the same
+   run with the option off keeps nodes uncounted above the pinned
+   region.
+4. Hot nodes: without an epoch advance
+   (`_cds_ft_debug_rank_epoch_advance`), right after a demotion, the
+   readers promote nothing.
+5. Lane busy: hold the lane (`_cds_ft_debug_rank_lane_hold`).  A query
+   on a cold node makes no store: N's word, its heat and the lane's
+   `active` are unchanged.  The lane busy counter moves.  Release the
+   lane: the next query promotes N.
+6. REFUSED and MISS: a writer whose commit hook
+   (`_cds_ft_debug_rank_set_commit_hook`) sleeps holds a child's lock.
+   A query on N then gives up with REFUSED, and N's heat is saturated.
+   The next queries within the cool-down make no attempt.  The same
+   for MISS, with a child removed between the sum and the attempt.
+7. Reader deadline: in test 6, the reader's lane episode lasts at most
+   `FT_RANK_READER_PROMOTE_NS` plus a margin
+   (`_cds_ft_debug_rank_lane`, the most).
+8. Bulk window: raise the gate (`_cds_ft_debug_bulk_gate_enter`).  A
+   query on a cold node makes no attempt, and the bulk gate counter
+   moves.  Lower it: the next query promotes.
+9. Exclusive trie: make the trie exclusive.  No attempt.  Make it
+   shared again: the next query promotes.
+10. Reads beside FINE writers, in `test_urcu_ft_inv`, on the
+    `--enable-rcu-debug` tree: readers with the option, beside FINE
+    writers, with demotions and epoch advances.  No txn self-check
+    fires.  `cds_ft_verify` passes at rest after each round.  A red
+    control: `FT_RED_RANK_NO_CHILD_LOCK` with only reader promotions
+    must fail.  Also beside bulk ops (graft, merge, detach, rekey) and
+    compaction steps: no hang under a time bound.
+11. `cds_fair_mutex_trylock`:
+    - a herd7 litmus test, `doc/litmus/FM-trylock.litmus`: a holder
+      stores in its critical section and unlocks; a second thread's
+      try succeeds, and its critical section reads the store.  The
+      code as it is: the stale read is never seen;
+    - an error-injection variant, `FM-trylock+relaxed-cas.litmus`: the
+      try's CAS is relaxed.  herd7 then finds the stale read;
+    - a unit test: a try on a free lock succeeds; a try on a held lock,
+      or on a lock with a waiter, fails and leaves the lock as it was;
+      threads which mix lock and trylock keep a shared counter exact.
+12. Run 3, 5, 6 and 10 filtered on the feature-off trees (no
+    compressed, no skip-compressed).
+13. Measure on the DNS benchmark: the reads at rest after the writers
+    stop, against the rows of section 6.  Then the reads beside the
+    writers (section 10, item 1), with the longest `synchronize_rcu`.
+    This decides whether a reader threshold above T is worth it.
+
 ## 6. Reads
 
 - `cds_ft_count_keys`: the root's count when the root is counted.  When it
@@ -440,6 +1037,8 @@ writes cool down, and these writers never stop.  The last row runs
 0.7 ms, and left no node uncounted.  The static rows come from an
 earlier run, before the promotion existed.  An optional split counter at
 the root would make `cds_ft_count_keys` cheap again (section 9.1).
+Reader participation, when the group opts in, would promote these
+nodes as the readers meet them (section 5.6).
 
 ## 7. Bulk ops
 
@@ -1822,7 +2421,8 @@ Still to measure:
    (section 5.3).  They are not in the tree.  The lane design rests on
    the lock orderings of the FT-rankpro-locks herd7 tests, and on the
    bound of the lane's retries.  It has no model of its own.
-4. Done: writers and the recount promote; readers store nothing.
+4. Done: writers and the recount promote; by default, readers store
+   nothing.  Readers may opt in (item 11).
 5. Done for the point ops: the audit of the builder sites (section
    5.5).  The bulk builders set no rank state.  One walk sets it
    (section 7.4).
@@ -1844,3 +2444,5 @@ Still to measure:
      A top-down walk sets them.
    - A bulk op samples no heat.
 10. Done: the root split counter's points (section 9.1.1).
+11. Done: reader participation in the promotion (section 5.6.2).  The
+    maintainer decided every point.
