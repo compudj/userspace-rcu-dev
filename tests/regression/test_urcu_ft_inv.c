@@ -34397,9 +34397,11 @@ extern void _cds_ft_debug_rank_force_demote(unsigned int n);
  * cold nodes within milliseconds, so few demoted nodes are left by
  * then.  Demote nodes again: insert pool keys, each with one forced
  * demotion (_cds_ft_debug_rank_force_demote).  Then cool every node
- * down and count the keys until no demoted node is left, at most 20000
- * calls.  Each call promotes at most one node, and only the rank
- * queries promote now.  This shows the readers' work in every build: a
+ * down and run rank queries until no demoted node is left, at most
+ * 20000 rounds.  A round counts the keys, then the keys under a 1, 2 or
+ * 3 byte prefix of a pool key: with the root split counter, the count
+ * of the whole trie sums nothing.  Each call promotes at most one node,
+ * and only the rank queries promote now.  This shows the readers' work in every build: a
  * reader updates the statistics in debug builds only.  Then check the
  * counts again (rnth_check runs cds_ft_verify).  Fail if nothing was
  * demoted, or if a demoted node is left.
@@ -34423,9 +34425,14 @@ static int rnth_rdp_drain(struct rnth_ctx *c, unsigned int round)
 	c->rdp_left = dem = _cds_ft_debug_rank_demoted_nodes(c->ft);
 	rcu_read_unlock();
 	for (i = 0; i < 20000 && dem; i++) {
+		uint8_t k[8] = { 0 };
+
+		cds_ft_u64_to_key(c->ft, c->pool[(i * 7) % RNTH_POOL], k,
+			CDS_FT_LEN_DEFAULT);
 		_cds_ft_debug_rank_epoch_advance(8);
 		rcu_read_lock();
 		(void) cds_ft_count_keys(c->ft);
+		(void) cds_ft_count_keys_prefix(c->ft, k, 1 + i % 3);
 		dem = _cds_ft_debug_rank_demoted_nodes(c->ft);
 		rcu_read_unlock();
 		rcu_quiescent_state();

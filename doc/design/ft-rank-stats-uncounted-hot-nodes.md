@@ -1065,9 +1065,9 @@ bulk ops, compaction, the builders, or the promotion itself.
     (`_cds_ft_debug_rank_promote_off`), the run must fail.  The reader
     promotions then are the only ones.  It fails through the lock
     class check of a writer's commit, which finds its stop node
-    counted.  A release build of the same red control passed two
-    runs, with no count mismatch: there, that commit takes the stop
-    node (`ft_rank_own_counted`) and changes its count too.  A second red
+    counted.  A release build of the same red control fails only
+    rarely, through `cds_ft_verify`: once in six 3 s runs, and in
+    none of two 1 s runs.  A second red
     control, `FT_RED_RANK_READER_UNLOCKED_SUM`, makes the reader store
     the sum of its query, taken without locks.  It must fail in any
     build, through `cds_ft_verify` (a count mismatch).  After each leg,
