@@ -1537,6 +1537,30 @@ void _cds_ft_debug_rank_set_commit_hook(void (*fn)(struct cds_ft *))
 	ft_rank_commit_hook = fn;
 }
 
+void _cds_ft_debug_root_split_set_hook(void (*fn)(const struct cds_ft *));
+long _cds_ft_debug_root_split_sum(struct cds_ft *ft);
+
+/*
+ * _cds_ft_debug_root_split_set_hook: call @fn after each successful commit
+ * of a point op on a root split trie, before the commit adds its delta to
+ * a shard.  NULL removes it.  Test use: set it before the writers start.
+ */
+void _cds_ft_debug_root_split_set_hook(void (*fn)(const struct cds_ft *))
+{
+	ft_root_split_hook = fn;
+}
+
+/*
+ * _cds_ft_debug_root_split_sum: the raw sum of the root split shards of
+ * @ft, as signed, before any clamp.  0 without the root split.
+ */
+long _cds_ft_debug_root_split_sum(struct cds_ft *ft)
+{
+	if (!ft->rank_root_split)
+		return 0;
+	return ft_root_split_sum(ft);
+}
+
 void _cds_ft_debug_rank_lane(unsigned long *episodes, unsigned long *ns,
 		unsigned long *ns_max)
 {
