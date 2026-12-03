@@ -35265,15 +35265,23 @@ static int inv_rank_skip_vs_writer(void)
  *
  * Each leg runs for FT_INV_RANK_BULK_MS ms (default 1000).
  *
- * FT_INV_RANK_BULK_LEGS selects the legs (default "d0,d2,s2,s3").  A leg
- * is d<L> for the dynamic form or s<L> for the static form
- * (cds_ft_group_attr_set_rank_dynamic), with the uncounted depth L:
+ * FT_INV_RANK_BULK_LEGS selects the legs (default
+ * "d0,d2,s2,s3,d0r,s2r").  A leg is d<L> for the dynamic form or s<L>
+ * for the static form (cds_ft_group_attr_set_rank_dynamic), with the
+ * uncounted depth L:
  *   - d0: the anchor node starts counted, so the 2-byte slots publish
  *     below a counted node.  The leg also fails when no re-state walk
  *     started below a counted node;
  *   - d2 and s2: the anchor node is uncounted, since its start depth 1
  *     is below L;
  *   - s3: the children of the cross-depth content cross L.
+ * A trailing 'r' also turns the root split counter on
+ * (cds_ft_group_attr_set_rank_root_split).  Each bulk op then adds its
+ * key changes to the shards of both tries, beside the shard adds of the
+ * point writers.  At each parked round, cds_ft_verify checks that the
+ * shards of the shared trie sum to its count.  rbv_check_out does the
+ * same on each trie which comes out.  d0r and s2r run by default, so
+ * this needs no FT_TEST_RANK_ROOT_SPLIT.
  * rbv_run lists what else each leg must do.
  */
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
@@ -36121,7 +36129,7 @@ static int rbv_check(struct rbv_ctx *c, unsigned int round)
 }
 
 static int rbv_run(const char *name, const char *leg, unsigned int depth,
-		bool dynamic, unsigned long ms)
+		bool dynamic, bool root_split, unsigned long ms)
 {
 	static struct rbv_ctx c;
 	struct cds_ft_group_attr *attr;
@@ -36147,6 +36155,13 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	    cds_ft_group_attr_set_writer_sync(attr,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
+	/*
+	 * Only turn the root split on: with FT_TEST_RANK_ROOT_SPLIT, the
+	 * rank stats call above already did, and the other legs keep it.
+	 */
+	if (root_split &&
+			cds_ft_group_attr_set_rank_root_split(attr, true) < 0)
+		abort();
 	if (getenv("FT_INV_NO_ORDERED_LIST") &&
 			cds_ft_group_attr_set_ordered_list(attr, false) < 0)
 		abort();
@@ -36154,7 +36169,9 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		abort();
 	cds_ft_group_attr_destroy(attr);
 	if (cds_ft_group_writer_sync(c.group) != CDS_FT_WRITER_LOCK_FINE ||
-			cds_ft_group_rank_dynamic(c.group) != dynamic) {
+			cds_ft_group_rank_dynamic(c.group) != dynamic ||
+			(root_split &&
+			 !cds_ft_group_rank_root_split(c.group))) {
 		fprintf(stderr, "%s %s: the group did not keep FINE writers "
 			"and its form\n", name, leg);
 		cds_ft_group_destroy(c.group);
@@ -36322,17 +36339,21 @@ static int inv_rank_bulk_vs_writers(void)
 	char *tok, *save = NULL;
 	int ret = 0;
 
-	snprintf(buf, sizeof(buf), "%s", ls ? ls : "d0,d2,s2,s3");
+	snprintf(buf, sizeof(buf), "%s", ls ? ls : "d0,d2,s2,s3,d0r,s2r");
 	for (tok = strtok_r(buf, ",", &save); tok && !ret;
 			tok = strtok_r(NULL, ",", &save)) {
-		if ((tok[0] != 'd' && tok[0] != 's') || !tok[1]) {
+		unsigned long depth = 0;
+		char *end = NULL;
+
+		if (tok[0] == 'd' || tok[0] == 's')
+			depth = strtoul(tok + 1, &end, 0);
+		if (!end || end == tok + 1 || (*end && strcmp(end, "r"))) {
 			fprintf(stderr, "inv_rank_bulk_vs_writers: leg \"%s\": "
-				"want d<L> or s<L>\n", tok);
+				"want d<L> or s<L>, then an optional r\n", tok);
 			return -1;
 		}
 		ret = rbv_run("inv_rank_bulk_vs_writers", tok,
-			(unsigned int) strtoul(tok + 1, NULL, 0),
-			tok[0] == 'd', ms);
+			(unsigned int) depth, tok[0] == 'd', *end == 'r', ms);
 	}
 	return ret;
 }
