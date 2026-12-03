@@ -5312,6 +5312,25 @@ enum ft_bulk_kind {
  */
 extern __thread unsigned long ft_bulk_self_depth;
 
+/*
+ * The test hook _cds_ft_debug_bulk_gate_enter raises the gate, and
+ * ft_bulk_self_depth with it: the holder's own point ops must not wait
+ * for its gate.  It also raises @ft_bulk_debug_gate_depth.  The thread
+ * runs no bulk op then, so its point ops are still point ops.
+ */
+extern __thread unsigned long ft_bulk_debug_gate_depth;
+
+/*
+ * True when this thread runs a bulk op.  The gate holds of the test hook
+ * do not count.  The root split counter reads it: a point op adds its
+ * delta to a shard, a bulk op adds its own deltas (design section 9.1.4).
+ */
+static inline
+bool ft_in_bulk_op(void)
+{
+	return ft_bulk_self_depth != ft_bulk_debug_gate_depth;
+}
+
 #ifdef FT_DEBUG_WIDEN_OWNER
 extern unsigned long ft_wo_gate_enters;
 #endif

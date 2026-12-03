@@ -22225,7 +22225,7 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 	 * a shard after the commit.  A bulk op adds its own deltas, per
 	 * publish and per trie (design section 9.1.5.1).
 	 */
-	if (ft->rank_root_split && !bulk) {
+	if (ft->rank_root_split && !ft_in_bulk_op()) {
 		urcu_assert_debug(t->ft == ft);
 		t->root_split_delta += delta;
 	}

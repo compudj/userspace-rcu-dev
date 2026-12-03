@@ -367,6 +367,8 @@ struct cds_ft_node *cds_ft_node_next_resolve(struct cds_ft_node *node,
  * It is a depth count because bulk bodies nest.
  */
 __thread unsigned long ft_bulk_self_depth;
+/* The part of it which _cds_ft_debug_bulk_gate_enter raised: see ft_in_bulk_op. */
+__thread unsigned long ft_bulk_debug_gate_depth;
 /* Escalation lane depth for THIS thread: see ft_op_in_lane. */
 __thread unsigned int ft_op_lane_depth;
 
@@ -474,10 +476,12 @@ void _cds_ft_debug_move_gate_exit(struct cds_ft *ft)
 void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft)
 {
 	ft_bulk_gate_enter_gp(ft, FT_BULK_WRITER_ONLY);
+	ft_bulk_debug_gate_depth++;
 }
 
 void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft)
 {
+	ft_bulk_debug_gate_depth--;
 	ft_bulk_gate_exit(ft, FT_BULK_WRITER_ONLY);
 }
 /*

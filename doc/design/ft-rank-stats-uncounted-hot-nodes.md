@@ -1172,8 +1172,8 @@ call to `ft_txn_commit` (`:9820`).  So the design is:
 - The fold adds its delta to a new field of `struct ft_flip_txn`,
   beside `rank_carry` (`ft-mutation-helpers.h:3126`).  It does so
   only when the trie has the root split and the thread is not in a
-  bulk op (`ft_bulk_self_depth`, already read at `:22182`).  It adds
-  the delta wherever its climb stops.
+  bulk op (`ft_in_bulk_op`, `fractal-trie-internal.h`).  It adds the
+  delta wherever its climb stops.
 - The constructors of the txn (`ft_flip_txn_create_at`,
   `ft_flip_txn_create_on_at`) clear the field, as they clear
   `rank_carry` (`ft-mutation-helpers.h:4457`, `:4762`).
@@ -1187,12 +1187,15 @@ call to `ft_txn_commit` (`:9820`).  So the design is:
 So a commit adds its delta once, after it took effect.  An aborted
 commit adds nothing.  A commit with no fold adds nothing.
 
-The test of `ft_bulk_self_depth` is per thread.  A point op which
-runs while its own thread holds the bulk gate counts as part of a
-bulk op, so its folds note nothing.  No public op does that.  Only a
-test which raises the gate with `_cds_ft_debug_bulk_gate_enter`, then
-inserts from the same thread, does.  Its shard sum then misses those
-inserts.
+The bulk op test is per thread.  `ft_bulk_self_depth` counts the
+bulk gate holds of the thread.  The test hook
+`_cds_ft_debug_bulk_gate_enter` raises it too, so that the holder's
+own point ops do not wait for its gate.  That thread runs no bulk op:
+its inserts are point ops, and must note their delta.  So the hook
+also raises `ft_bulk_debug_gate_depth`, and `ft_in_bulk_op` is true
+only when `ft_bulk_self_depth` is above it.  The other readers of
+`ft_bulk_self_depth` (the gate itself, the heat sample, the
+follow-on candidate) keep the full depth.
 
 The add goes to the shards of the trie which the txn commits into
 (`t->ft`, `ft-mutation-helpers.h:3342`).  A point op's txn changes
@@ -1277,7 +1280,7 @@ not part of this round.
 
 #### 9.1.5 The bulk ops
 
-A bulk op's fold notes no delta (the `ft_bulk_self_depth` test above).
+A bulk op's fold notes no delta (the `ft_in_bulk_op` test above).
 The op adds its deltas itself.  The delta of a trie is the change of
 its number of distinct keys.  For a graft or a detach, it is the moved
 count.  For a merge, it is not: same-key duplicate chains are
