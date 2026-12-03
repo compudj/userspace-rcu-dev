@@ -344,23 +344,6 @@ extern void _cds_ft_debug_root_split_set_hook(
 		void (*fn)(const struct cds_ft *));
 extern long _cds_ft_debug_root_split_sum(struct cds_ft *ft);
 
-/*
- * FT_TEST_RANK_ROOT_SPLIT: turn the root split counter on in every group
- * which turns rank stats on (cds_ft_group_attr_set_rank_root_split).  A
- * gate leg runs the whole suite so.  cds_ft_verify then checks, at every
- * call, that the shards sum to the count of the trie.
- */
-static inline enum cds_ft_status ft_test_set_rank_stats(
-		struct cds_ft_group_attr *attr, bool on)
-{
-	enum cds_ft_status st = (cds_ft_group_attr_set_rank_stats)(attr, on);
-
-	if (st == CDS_FT_STATUS_OK && getenv("FT_TEST_RANK_ROOT_SPLIT"))
-		st = cds_ft_group_attr_set_rank_root_split(attr, on);
-	return st;
-}
-#define cds_ft_group_attr_set_rank_stats(attr, on) \
-	ft_test_set_rank_stats(attr, on)
 extern void _cds_ft_debug_rank_lane(unsigned long *episodes,
 		unsigned long *ns, unsigned long *ns_max);
 extern unsigned long _cds_ft_debug_rank_recount_passes(
@@ -379,6 +362,26 @@ extern void _cds_ft_debug_restate_bails(unsigned long *bails,
 #ifdef __cplusplus
 }
 #endif
+
+/*
+ * FT_TEST_RANK_ROOT_SPLIT: an environment variable.  The macro below
+ * wraps cds_ft_group_attr_set_rank_stats.  When the variable is set, a
+ * call which turns rank stats on also turns the root split counter on
+ * (cds_ft_group_attr_set_rank_root_split).  Set it to run the whole
+ * suite with the root split.  Each cds_ft_verify call then also checks
+ * that the shards sum to the count of the trie.
+ */
+static inline enum cds_ft_status ft_test_set_rank_stats(
+		struct cds_ft_group_attr *attr, bool on)
+{
+	enum cds_ft_status st = (cds_ft_group_attr_set_rank_stats)(attr, on);
+
+	if (st == CDS_FT_STATUS_OK && getenv("FT_TEST_RANK_ROOT_SPLIT"))
+		st = cds_ft_group_attr_set_rank_root_split(attr, on);
+	return st;
+}
+#define cds_ft_group_attr_set_rank_stats(attr, on) \
+	ft_test_set_rank_stats(attr, on)
 
 static struct cds_ft *create_fixed_ord_rekey_ft(size_t klen,
 		struct cds_ft_group **group_out)
@@ -44705,9 +44708,9 @@ static int runc_check_all(struct cds_ft *ft, const char *what)
 }
 
 /*
- * Set by rb_form_set for the forms of rb_forms: the next runc_create_ex
- * call turns the root split counter on, or the ordered list off.  That
- * call clears both.
+ * When set, the next runc_create_ex call turns the root split counter
+ * on (@runc_root_split) or the ordered list off (@runc_list_off), then
+ * clears both.  rb_form_set and the root split tests set them.
  */
 static bool runc_root_split, runc_list_off;
 
@@ -45191,9 +45194,11 @@ static int rb_swap(struct cds_ft *dst, const char *key, struct cds_ft *swap,
 }
 
 /*
- * Check the count of a root split trie at rest: cds_ft_count_keys, the
- * raw shard sum, the walk of runc_check_all, and cds_ft_verify, which
- * compares the shard sum with the count of the trie.
+ * Check the count of a root split trie at rest.  cds_ft_count_keys and
+ * the raw shard sum must both be @want.  Then runc_check_all checks the
+ * rank queries against a walk.  Its cds_ft_verify call also compares
+ * the shard sum with the count of the trie.  Return 0, or -1 on a
+ * mismatch.
  */
 static int rsp_check(struct cds_ft *ft, unsigned long want, const char *what)
 {
@@ -45210,9 +45215,10 @@ static int rsp_check(struct cds_ft *ft, unsigned long want, const char *what)
 
 /*
  * The root split counter attribute (cds_ft_group_attr_set_rank_root_split).
- * It is refused without rank stats.  With rank stats, only the root is
- * uncounted at L = 0, and a promotion leaves it uncounted.  The count with
- * an empty prefix is the shard sum.
+ * It is refused with a NULL attr, and without rank stats.  On a dynamic
+ * group at L = 0, only the root is uncounted, and a forced promotion
+ * leaves it uncounted.  The count with an empty prefix is the shard sum.
+ * Set to false, it leaves the group without the root split.
  */
 static int test_rank_root_split_attr(void)
 {
@@ -45282,11 +45288,11 @@ static int test_rank_root_split_attr(void)
 		ret = -1;
 	if (drain_and_destroy(ft, group))
 		ret = -1;
-	/* Off by default. */
-	if ((cds_ft_group_attr_set_rank_root_split)(attr, false) < 0 ||
+	/* Set to false: the group has no root split. */
+	if (cds_ft_group_attr_set_rank_root_split(attr, false) < 0 ||
 	    cds_ft_group_create(attr, &group) < 0)
 		abort();
-	if (cds_ft_group_rank_root_split(group) && !getenv("FT_TEST_RANK_ROOT_SPLIT")) {
+	if (cds_ft_group_rank_root_split(group)) {
 		fprintf(stderr, "root split: on after set false\n");
 		ret = -1;
 	}
@@ -45295,7 +45301,7 @@ static int test_rank_root_split_attr(void)
 	return ret;
 }
 
-/* Insert a node of value @v at @k; return it, or NULL if refused. */
+/* Insert a node of value @v at the key @k.  Return it, or NULL on a failure. */
 static struct ft_test_node *rsp_ins(struct cds_ft *ft, const char *k,
 		uint64_t v)
 {
@@ -45328,19 +45334,19 @@ static enum cds_ft_status rsp_rm(struct cds_ft *ft, struct cds_ft_iter *it,
 	return s;
 }
 
-/*
- * Every point op on a root split trie, then the count at rest: insert,
- * a duplicate, insert_unique, insert_replace of an absent and of a
- * present key, replace, remove of one duplicate and of the last entry,
- * remove_all, and the zero-length key.  In three forms: static L = 0 and
- * L = 2, dynamic L = 0.
- */
+/* Report the line of a failed step, and abort. */
 #define RSP_DIE()							\
 	do {								\
 		fprintf(stderr, "root split point: line %d\n", __LINE__); \
 		abort();						\
 	} while (0)
 
+/*
+ * Run every point op on a root split trie, and check the count at rest
+ * after each step.  The comments in the body give the expected change
+ * of the count at each step.  Run it in three forms: static L = 0,
+ * static L = 2 and dynamic L = 0.
+ */
 static int test_rank_root_split_point(void)
 {
 	static const struct {
@@ -45446,12 +45452,19 @@ static int test_rank_root_split_point(void)
 }
 
 /*
- * The clamp of cds_ft_count_keys.  A writer inserts K, and the test hook
- * holds it between its commit and its shard add
- * (_cds_ft_debug_root_split_set_hook).  A lookup then finds K, and the
- * count misses it.  The main thread removes K, and its add makes the shard
- * sum -1.  cds_ft_count_keys must return 0, not a huge value.  Once the
- * writer is released, the count is exact again.
+ * The clamp of cds_ft_count_keys.  The trie starts empty.  A writer
+ * thread inserts the key "kk".  The test hook
+ * (_cds_ft_debug_root_split_set_hook) holds the writer between its
+ * commit and its shard add.  The main thread then finds "kk" with a
+ * lookup, and cds_ft_count_keys returns 0: it misses "kk".  The main
+ * thread removes "kk", and its add makes the shard sum -1.
+ * cds_ft_count_keys must still return 0, not ULONG_MAX.  The main thread
+ * then releases the writer, and the count is exact again: 0.
+ *
+ * The test relies on FINE writers, the group default.  The hook runs
+ * inside the held writer's scope.  On a COARSE trie that scope holds the
+ * FT-wide lock, so the remove of the main thread would wait for it until
+ * the hook's 10 s timeout, and the test would fail.
  */
 static __thread int rsc_hold;
 static int rsc_in_hook, rsc_release, rsc_timed_out;
@@ -45878,8 +45891,8 @@ static int test_lookup_endpoint_cached(void)
 }
 
 /*
- * Make runc_create_ex create the groups of the form @f of rb_forms.
- * Return its uncounted depth.
+ * Prepare the form @f of rb_forms: the next runc_create_ex call creates
+ * its group.  Return the uncounted depth of the form.
  */
 static unsigned int rb_form_set(unsigned int f)
 {
@@ -45889,8 +45902,8 @@ static unsigned int rb_form_set(unsigned int f)
 }
 
 /*
- * cds_ft_graft on groups with uncounted nodes, in the three forms of
- * rb_forms.  With L = 2, the grafts land at keys of each kind:
+ * cds_ft_graft on groups with uncounted nodes, in the forms of rb_forms.
+ * With L = 2, the grafts land at keys of each kind:
  *   - shorter than L: "x";
  *   - of length L: "ay", and "kz" over the leaf "k";
  *   - deeper: "abcy", and "pqz" and "mnx", which split a compressed run.
@@ -45958,7 +45971,7 @@ static int test_rank_bulk_graft(void)
 }
 
 /*
- * cds_ft_graft_swap on groups with uncounted nodes, in the three forms of
+ * cds_ft_graft_swap on groups with uncounted nodes, in the forms of
  * rb_forms.  The displaced content moves to a smaller depth: from 1 ("a"),
  * 2 ("ab", which is L in the L = 2 forms) and 3 ("abc") to 0.  "pqr" and
  * "mno" end inside a compressed run.  "xq" is empty in the destination,
@@ -46124,7 +46137,7 @@ static int rb_merge(struct cds_ft *dst, const char *dkey, struct cds_ft *src,
 
 /*
  * cds_ft_merge and cds_ft_merge_at on groups with uncounted nodes, in
- * the three forms of rb_forms.  The sources use keys over "abcd", so they
+ * the forms of rb_forms.  The sources use keys over "abcd", so they
  * overlap the destination, whose keys are over "abc".
  *   - cds_ft_merge at "a", "ab" and "abc" (below, at and above L = 2 in
  *     the L = 2 forms), at "pq" (inside the run "qrs"), at "x" (no key
@@ -46458,7 +46471,7 @@ static struct cds_ft *rb_keys(struct cds_ft_group *group,
 
 /*
  * cds_ft_rekey_graft and cds_ft_rekey_merge on groups with uncounted
- * nodes, in the three forms of rb_forms.  The walk runs after the fold
+ * nodes, in the forms of rb_forms.  The walk runs after the fold
  * of the source removal, and before the fold of the publish (design
  * section 7.4, item 4).  The moves are these:
  *   - on the destination of the other bulk tests: "abc" to "x" (a
@@ -46827,7 +46840,7 @@ static int rb_detach(struct cds_ft *dst, const char *key, const char *what)
 }
 
 /*
- * cds_ft_detach on groups with uncounted nodes, in the three forms of
+ * cds_ft_detach on groups with uncounted nodes, in the forms of
  * rb_forms.  The detached content moves to depth 0 from deeper than L
  * ("abc"), from L ("ab") and from a smaller depth than L ("b"), with
  * L = 2 in the L = 2 forms.  "pqr" and "mno" end inside a compressed

@@ -79,10 +79,12 @@
 #include "tap.h"
 
 /*
- * FT_TEST_RANK_ROOT_SPLIT: turn the root split counter on in every group
- * which turns rank stats on (cds_ft_group_attr_set_rank_root_split).  A
- * gate leg runs the whole suite so.  cds_ft_verify then checks, at every
- * call, that the shards sum to the count of the trie.
+ * FT_TEST_RANK_ROOT_SPLIT: an environment variable.  The macro below
+ * wraps cds_ft_group_attr_set_rank_stats.  When the variable is set, a
+ * call which turns rank stats on also turns the root split counter on
+ * (cds_ft_group_attr_set_rank_root_split).  Set it to run the whole
+ * suite with the root split.  Each cds_ft_verify call then also checks
+ * that the shards sum to the count of the trie.
  */
 static inline enum cds_ft_status ft_test_set_rank_stats(
 		struct cds_ft_group_attr *attr, bool on)
@@ -34327,24 +34329,26 @@ static void *rnth_compactor(void *arg)
 }
 
 /*
- * Run the writers and readers above for @ms ms on a fresh rank-stats
- * group.  Report failures under @name.
- * @depth is the uncounted depth
- * (cds_ft_group_attr_set_rank_uncounted_depth).  0 counts every node.
- * The group asks for FINE writers.  The run fails if it does not keep
- * them.
- * @compact != 0 also runs rnth_compactor().
- * @dynamic != 0 sets cds_ft_group_attr_set_rank_dynamic.  The dense keys
- * are then the blocks of rnth_block_key, and most writes go to one block
- * per round.  @depth 0 then leaves the root uncounted.
- */
-/*
  * Set by inv_rank_root_split_vs_writers around its rnth_run calls:
  * @rnth_root_split turns the root split counter on
  * (cds_ft_group_attr_set_rank_root_split), and @rnth_coarse asks for
  * COARSE writers instead of FINE ones.
  */
 static int rnth_root_split, rnth_coarse;
+
+/*
+ * Run the writers and readers above for @ms ms on a fresh rank-stats
+ * group.  Report failures under @name.
+ * @depth is the uncounted depth
+ * (cds_ft_group_attr_set_rank_uncounted_depth).  0 counts every node.
+ * The group asks for FINE writers, or COARSE ones when @rnth_coarse is
+ * set.  With @rnth_root_split, it also turns the root split counter on.
+ * The run fails if the group does not keep these settings.
+ * @compact != 0 also runs rnth_compactor().
+ * @dynamic != 0 sets cds_ft_group_attr_set_rank_dynamic.  The dense keys
+ * are then the blocks of rnth_block_key, and most writes go to one block
+ * per round.  @depth 0 then leaves the root uncounted.
+ */
 
 static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		int compact, int dynamic)
@@ -34623,8 +34627,13 @@ static int inv_rank_root_split_vs_writers(void)
 	static const struct {
 		unsigned int depth;
 		int dynamic, coarse;
+		const char *name;
 	} legs[] = {
-		{ 0, 0, 0 }, { 2, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 2, 0, 1 },
+		{ 0, 0, 0, "inv_rank_root_split_vs_writers FINE L=0" },
+		{ 2, 0, 0, "inv_rank_root_split_vs_writers FINE L=2" },
+		{ 0, 1, 0, "inv_rank_root_split_vs_writers FINE dynamic L=0" },
+		{ 0, 0, 1, "inv_rank_root_split_vs_writers COARSE L=0" },
+		{ 2, 0, 1, "inv_rank_root_split_vs_writers COARSE L=2" },
 	};
 	const char *ms_s = getenv("FT_INV_RANK_SPLIT_MS");
 	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 500;
@@ -34634,10 +34643,8 @@ static int inv_rank_root_split_vs_writers(void)
 	rnth_root_split = 1;
 	for (i = 0; i < CAA_ARRAY_SIZE(legs) && !ret; i++) {
 		rnth_coarse = legs[i].coarse;
-		ret = rnth_run(legs[i].coarse ?
-				"inv_rank_root_split_vs_writers COARSE" :
-				"inv_rank_root_split_vs_writers FINE",
-			legs[i].depth, ms, 1, legs[i].dynamic);
+		ret = rnth_run(legs[i].name, legs[i].depth, ms, 1,
+			legs[i].dynamic);
 	}
 	rnth_root_split = rnth_coarse = 0;
 	return ret;

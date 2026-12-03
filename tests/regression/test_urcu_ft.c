@@ -276,7 +276,7 @@ void show_usage(char **argv)
 	printf("      --rank-stats              Turn order statistics on (rank stats).\n");
 	printf("      --rank-read=count|nth     Readers call cds_ft_count_keys / cds_ft_lookup_nth.\n");
 	printf("      --rank-uncounted-depth=L  Keep no count in the top L key bytes (keeps FINE).\n");
-	printf("      --rank-root-split         Keep the key count in per-CPU counters.\n");
+	printf("      --rank-root-split         Keep the key count in per-CPU counters (needs --rank-stats).\n");
 	printf("  -c, --reader-duration <n>     Reader C.S. duration (in loops).\n");
 	printf("  -v, --verbose                 Verbose output.\n");
 	printf("  -a, --affinity <cpu#>         Set CPU affinity (use multiple times).\n");
