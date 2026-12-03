@@ -70,8 +70,9 @@
 #endif
 
 /*
- * 374 unconditional + 54 fault-injection-only RUN_TEST registrations, on top of
- * the NR_TESTS_DLM / NR_TESTS_DLM_FAULT groups counted above.
+ * The RUN_TEST registrations outside the NR_TESTS_DLM and
+ * NR_TESTS_DLM_FAULT groups counted above: 402 in every build, and 56
+ * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
  * count as well, and raising only one leaves a TAP PLAN MISMATCH in the other
@@ -80,9 +81,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (458 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +3 fault: test_rekey_reserve_fault_sweep{,_rank}, test_rekey_lockreg_fault; +3: test_rank_uncounted_{attr,queries,bulk_refused}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +2: test_rank_bulk_graft{,_swap}; +3: test_rank_bulk_{graft,graft_swap,detach}; +4: test_rank_bulk_{graft,graft_swap,detach,peeled_run}; +5: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge}; +7: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1}; +8: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey}; +10: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey,rekey_leaf_top,rekey_runs} */
+#define NR_TESTS (458 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (402 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)	/* +2: test_rank_uncounted_{attr,queries}; +2: test_rank_dynamic_{attr,demote}; +10: test_rank_promote_*, test_rank_recount*; +10: test_rank_bulk_{graft,graft_swap,detach,peeled_run,merge,merge_cut_source,merge_rule1,rekey,rekey_leaf_top,rekey_runs} */
+#define NR_TESTS (402 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
