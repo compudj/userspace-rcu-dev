@@ -165,6 +165,8 @@ primitives map too: `cmm_smp_mb` is `smp_mb`, and a release
 | FM-predseq+reuse | a locker reads the number of the node before it (relaxed), then links (release); that node's thread dequeues, then reuses the node | Never |
 | FM-predseq+reuse+nomb | no full barrier between the dequeue and the reuse | Sometimes |
 | FM-predseq+reuse+relaxed-link | the link is a relaxed store | Sometimes |
+| FM-trylock | the last holder writes, then its dequeue empties the queue (cmpxchg); a try loads the tail, takes the empty queue with a release cmpxchg, then cmm_smp_mb(), then reads the critical section's data | Never |
+| FM-trylock+nomb | no cmm_smp_mb() after the try's cmpxchg | Sometimes |
 
 The variants are error injections.  Each drops one ordering, and herd7
 then finds the bad outcome.  So each of those orderings is needed, with
@@ -180,7 +182,8 @@ FM-predseq+reuse+relaxed-link shows why the read of pred->seq can be
 relaxed: the release store of the link orders it.
 
 Checked with herd7 7.58 on 2026-11-30, with the memory model of the Linux
-tree.  Every result matches its header.
+tree.  FM-trylock and FM-trylock+nomb were checked on 2026-12-03.  Every
+result matches its header.
 
 ## URCU-poll: the lock-free fast paths of the polling API
 

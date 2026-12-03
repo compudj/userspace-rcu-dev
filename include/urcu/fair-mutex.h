@@ -9,10 +9,11 @@
  * Fair (FIFO) mutex: an MCS-style queue lock built on wfcqueue.
  *
  * cds_fair_mutex_lock() takes the lock in arrival order, and
- * cds_fair_mutex_unlock() hands it to the next waiter.  The caller
- * supplies a struct cds_fair_mutex_node, usually on its stack.  The node
- * is the thread's place in the queue.  It must stay valid from the lock
- * until the unlock returns.  The holder is the first node of the queue.
+ * cds_fair_mutex_unlock() hands it to the next waiter.
+ * cds_fair_mutex_trylock() takes it only when its queue is empty.  The
+ * caller supplies a struct cds_fair_mutex_node, usually on its stack.
+ * The node is the thread's place in the queue.  It must stay valid from
+ * the lock until the unlock returns.  The holder is the first node of the queue.
  * Only the holder dequeues, so no internal lock is needed.
  *
  * Positions.  Each node carries a sequence number, one more than the one
@@ -506,6 +507,62 @@ void __cds_fair_mutex_wait(struct cds_fair_mutex *t, struct cds_fair_mutex_node 
 	}
 }
 
+/* Prepare @w before it enters the queue. */
+static inline
+void __cds_fair_mutex_node_init(struct cds_fair_mutex_node *w)
+{
+	cds_wfcq_node_init(&w->node);
+	uatomic_store(&w->state, CDS_FAIR_MUTEX_WAITING, CMM_RELAXED);
+	w->late = 0;
+	w->teardown = 0;
+	/* 0 until we store our number.  Our successor may read it. */
+	uatomic_store(&w->seq, 0, CMM_RELAXED);
+}
+
+/* @w made the empty queue its tail: we hold the lock.  Link it. */
+static inline
+void __cds_fair_mutex_first(struct cds_fair_mutex *t,
+		struct cds_fair_mutex_node *w)
+{
+	unsigned long seq = __cds_fair_mutex_next_seq(
+			uatomic_load(&t->served, CMM_RELAXED));
+
+	uatomic_store(&w->seq, seq, CMM_RELEASE);
+	uatomic_store(&t->served, seq, CMM_RELAXED);
+	cds_wfcq_enqueue_end(&t->head, NULL, &w->node);
+}
+
+/* Holder only: adapt the window. */
+static inline
+void __cds_fair_mutex_adapt_window(struct cds_fair_mutex *t,
+		struct cds_fair_mutex_node *w)
+{
+	unsigned long k = t->window, nk = k;
+	unsigned long cap = cds_fair_mutex_window_cap();
+
+	if (w->late) {
+		if (k < cap)
+			nk = k + 1;
+		t->ontime = 0;
+	} else if (++t->ontime >= CDS_FAIR_MUTEX_DECAY) {
+		t->ontime = 0;
+		if (k > 1)
+			nk = k - 1;
+	}
+	if (nk > cap)
+		nk = cap;
+	if (nk != k) {
+		uatomic_store(&t->window, nk, CMM_RELAXED);
+		/*
+		 * After a shrink, the edge may be past waiters which now
+		 * sleep beyond the window.  The edge never moves back, so
+		 * restart the walk from the next holder.
+		 */
+		if (nk < k)
+			t->edge = NULL;
+	}
+}
+
 /*
  * Take the lock: append @w to the queue, and wait for our turn.
  */
@@ -514,21 +571,11 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 {
 	struct cds_wfcq_node *pred_node;
 
-	cds_wfcq_node_init(&w->node);
-	uatomic_store(&w->state, CDS_FAIR_MUTEX_WAITING, CMM_RELAXED);
-	w->late = 0;
-	w->teardown = 0;
-	/* 0 until we store our number below.  Our successor may read it. */
-	uatomic_store(&w->seq, 0, CMM_RELAXED);
+	__cds_fair_mutex_node_init(w);
 	pred_node = cds_wfcq_enqueue_begin(&t->head, &t->tail, &w->node);
 	if (!pred_node) {
 		/* The queue was empty: we hold the lock. */
-		unsigned long seq = __cds_fair_mutex_next_seq(
-				uatomic_load(&t->served, CMM_RELAXED));
-
-		uatomic_store(&w->seq, seq, CMM_RELEASE);
-		uatomic_store(&t->served, seq, CMM_RELAXED);
-		cds_wfcq_enqueue_end(&t->head, NULL, &w->node);
+		__cds_fair_mutex_first(t, w);
 	} else {
 		/*
 		 * The node before us cannot be dequeued before our link, so
@@ -573,33 +620,59 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
 	 * barrier, not those loads.
 	 */
 	cmm_smp_mb();
-	/* Holder only: adapt the window. */
-	{
-		unsigned long k = t->window, nk = k;
-		unsigned long cap = cds_fair_mutex_window_cap();
+	__cds_fair_mutex_adapt_window(t, w);
+}
 
-		if (w->late) {
-			if (k < cap)
-				nk = k + 1;
-			t->ontime = 0;
-		} else if (++t->ontime >= CDS_FAIR_MUTEX_DECAY) {
-			t->ontime = 0;
-			if (k > 1)
-				nk = k - 1;
-		}
-		if (nk > cap)
-			nk = cap;
-		if (nk != k) {
-			uatomic_store(&t->window, nk, CMM_RELAXED);
-			/*
-			 * After a shrink, the edge may be past waiters which
-			 * now sleep beyond the window.  The edge never moves
-			 * back, so restart the walk from the next holder.
-			 */
-			if (nk < k)
-				t->edge = NULL;
-		}
-	}
+/*
+ * cds_fair_mutex_trylock - Take the lock only if it is free.
+ * @t: the lock.
+ * @w: the caller's node, as for cds_fair_mutex_lock.
+ *
+ * Take the lock when its queue is empty, with one compare-and-swap of
+ * the queue's tail.  Never wait, and never queue.  It loads the tail
+ * first, and makes no store when the queue is not empty.
+ *
+ * Return true when the call took the lock.  The caller then holds it,
+ * as after cds_fair_mutex_lock.  It releases it with
+ * cds_fair_mutex_unlock(@t, @w).  As with cds_fair_mutex_lock, the
+ * critical section of the previous holder happens before the caller's.
+ *
+ * Return false when the lock is held, or has waiters.  The call can
+ * also fail on a free lock, when another thread queues at the same
+ * time.  A false return orders nothing, and leaves @w unused.
+ *
+ * A successful try takes no turn from a waiter: it succeeds only on an
+ * empty queue.
+ */
+static inline
+bool cds_fair_mutex_trylock(struct cds_fair_mutex *t,
+		struct cds_fair_mutex_node *w)
+{
+	struct cds_wfcq_node *empty = &t->head.node;
+
+	if (uatomic_load(&t->tail.p, CMM_RELAXED) != empty)
+		return false;
+	__cds_fair_mutex_node_init(w);
+	/*
+	 * The release orders the stores of the init before the link: a
+	 * locker which queues behind us reads our number and links to our
+	 * node.
+	 */
+	if (uatomic_cmpxchg_mo(&t->tail.p, empty, &w->node, CMM_RELEASE,
+			CMM_RELAXED) != empty)
+		return false;
+	/*
+	 * The barrier of cds_fair_mutex_lock after the grant.  Here it
+	 * comes right after the compare-and-swap, which is not a full
+	 * barrier: the empty-queue arm reads @served, a field of the
+	 * holder.  Pairs with the full barrier of the last holder's
+	 * dequeue, which emptied the queue.  See
+	 * doc/litmus/FM-trylock.litmus.
+	 */
+	cmm_smp_mb();
+	__cds_fair_mutex_first(t, w);
+	__cds_fair_mutex_adapt_window(t, w);
+	return true;
 }
 
 /*

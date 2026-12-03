@@ -1,0 +1,56 @@
+C FM-trylock+nomb
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into FM-trylock: cds_fair_mutex_trylock() drops the
+ * cmm_smp_mb() after its cmpxchg.  The rest is the same.
+ *
+ * The hand-off of the critical section to a try.  The last holder writes
+ * in its critical section, then empties the queue: its dequeue moves the
+ * tail back to the head with a cmpxchg (cds_fair_mutex_unlock()).  The
+ * try loads the tail, sees the empty queue, and takes it with a
+ * cmpxchg of release order (cds_fair_mutex_trylock()).  Then it issues
+ * cmm_smp_mb() before it reads anything of the holder.  Bad outcome: the
+ * try takes the lock, then reads the data of the critical section before
+ * the last holder's write.  The test checks r0 too: r1 and r2 stay 0
+ * when the try does not run.
+ *
+ * The tail values: 0 is the empty queue (&t->head.node), 1 the node of
+ * the last holder, 2 the node of the try.
+ *
+ * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg with CMM_SEQ_CST ->
+ * cmpxchg (full barrier on success), uatomic_cmpxchg_mo with CMM_RELEASE
+ * -> cmpxchg_release, cmm_smp_mb -> smp_mb, relaxed uatomic_load and
+ * uatomic_store -> READ_ONCE and WRITE_ONCE.
+ *)
+
+{
+	tail=1;
+	data=0;
+}
+
+P0(int *tail, int *data)
+{
+	int r9;
+
+	WRITE_ONCE(*data, 1);			// critical section of the holder
+	r9 = cmpxchg(tail, 1, 0);		// unlock: the dequeue empties the queue
+}
+
+P1(int *tail, int *data)
+{
+	int r0;
+	int r1;
+	int r2;
+
+	r0 = READ_ONCE(*tail);			// trylock: load the tail first
+	if (r0 == 0) {
+		r1 = cmpxchg_release(tail, 0, 2);	// trylock: take the empty queue
+		if (r1 == 0) {
+			r2 = READ_ONCE(*data);	// critical section of the try
+		}
+	}
+}
+
+exists (1:r0=0 /\ 1:r1=0 /\ 1:r2=0)
