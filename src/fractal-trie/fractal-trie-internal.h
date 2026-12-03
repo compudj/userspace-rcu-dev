@@ -3076,11 +3076,22 @@ struct cds_ft {
 	 *
 	 * @gate_gp_waits counts the waits which found a published word not
 	 * yet covered by a finished grace period (test witness,
-	 * _cds_ft_debug_gate_gp_waits).
+	 * _cds_ft_debug_gate_gp_waits).  @gate_seq_overtaken counts the
+	 * owners which found @gate_seq_done already past their my_seq: a
+	 * later owner finished first (test witness,
+	 * _cds_ft_debug_gate_seq_overtaken).  @gate_owner_delay_us, when
+	 * set, makes a writer-only owner sleep after its grace period, so a
+	 * later owner can finish first (test knob,
+	 * _cds_ft_debug_gate_owner_delay).  These two are kept by debug
+	 * builds only.
 	 */
 	uint64_t gate_seq_started;
 	uint64_t gate_seq_done;
 	unsigned long gate_gp_waits;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	unsigned long gate_seq_overtaken;
+	unsigned int gate_owner_delay_us;
+#endif
 #ifdef FT_DEBUG_BULK_WINDOW
 	/*
 	 * Bulk-window measurement state.  It is PER-TRIE, because the gate
@@ -5360,6 +5371,10 @@ void ft_bulk_gate_seq_done(struct cds_ft *ft, uint64_t my_seq)
 	pthread_mutex_lock(&ft->move_gate_lock);
 	if (ft_bulk_gate_seq_before_done(ft, my_seq))
 		ft->gate_seq_done = my_seq;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	else
+		ft->gate_seq_overtaken++;	/* a later owner was first */
+#endif
 	pthread_cond_broadcast(&ft->move_gate_cond);
 	pthread_mutex_unlock(&ft->move_gate_lock);
 }
@@ -5522,6 +5537,22 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		}
 #else
 		ft->group->flavor->update_synchronize_rcu();
+#endif
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		if (kind != FT_BULK_COHERENT) {
+			unsigned int us = uatomic_load(&ft->gate_owner_delay_us);
+
+			/*
+			 * Test knob, see the field.  Offline, as the
+			 * waiters are: a later owner's grace period must
+			 * not wait for this sleep.
+			 */
+			if (us) {
+				ft->group->flavor->thread_offline();
+				usleep(us);
+				ft->group->flavor->thread_online();
+			}
+		}
 #endif
 		/*
 		 * Raise @gate_seq_done to our sequence, and wake the waiters.

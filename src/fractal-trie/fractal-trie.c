@@ -1122,6 +1122,10 @@ void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
 void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg);
 unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+unsigned long _cds_ft_debug_gate_seq_overtaken(struct cds_ft *ft);
+void _cds_ft_debug_gate_owner_delay(struct cds_ft *ft, unsigned int us);
+#endif
 
 /*
  * Return the number of bulk gate entries on @ft which found a published
@@ -1137,6 +1141,35 @@ unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft)
 	pthread_mutex_unlock(&ft->move_gate_lock);
 	return n;
 }
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Return the number of gate owners on @ft which found @gate_seq_done
+ * already past their own sequence: a later owner finished its grace
+ * period first.  Debug builds only, as the knob below: a release build
+ * exports neither, and the test skips its [overlap] leg.
+ */
+unsigned long _cds_ft_debug_gate_seq_overtaken(struct cds_ft *ft)
+{
+	unsigned long n;
+
+	pthread_mutex_lock(&ft->move_gate_lock);
+	n = ft->gate_seq_overtaken;
+	pthread_mutex_unlock(&ft->move_gate_lock);
+	return n;
+}
+
+/*
+ * Test knob: make each writer-only gate owner on @ft sleep @us
+ * microseconds after its grace period, before it raises
+ * @gate_seq_done.  A coherent owner (a rekey) which came later can
+ * then finish first.  0 turns it off.
+ */
+void _cds_ft_debug_gate_owner_delay(struct cds_ft *ft, unsigned int us)
+{
+	uatomic_store(&ft->gate_owner_delay_us, us);
+}
+#endif
 
 /*
  * Return the number of lock releases which drove a lock word's

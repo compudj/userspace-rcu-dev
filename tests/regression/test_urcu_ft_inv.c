@@ -33553,25 +33553,77 @@ static int inv_graft_swap_delegate_vs_rekey(void)
  * Checked: every detach and every graft completes within BGS_BOUND_MS;
  * some of them waited for a rekey's grace period (the gate's counter,
  * _cds_ft_debug_gate_gp_waits, in a build which exports it).
+ *
+ * The [overlap] leg adds a second detach + graft loop, on "h", and runs
+ * in rounds: the "g" loop starts a round, and the "h" loop and the
+ * rekeyer each start one op per round.  When a detach enters the gate
+ * first, it publishes @bulk_state and owns a grace period.  The rekey
+ * then publishes @move_active and owns another one, and the "h" detach
+ * waits.  The leg makes a detach owner sleep after its grace period
+ * (_cds_ft_debug_gate_owner_delay), so the rekey owner finishes first.
+ * Checked in addition: some owner found gate_seq_done already past its
+ * own sequence (_cds_ft_debug_gate_seq_overtaken).  So a waiter was
+ * released by a later owner's grace period while an earlier owner was
+ * not done.  Only a debug build exports the knob and the counter; on a
+ * release build the [overlap] leg is skipped.
  */
 #define BGS_MS		2000
 #define BGS_BOUND_MS	2000
 #define BGS_TAG		0xE400000000ULL
+#define BGS_OWNER_DELAY_US	1000
 
 extern unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft)
 	__attribute__((weak));
+extern unsigned long _cds_ft_debug_gate_seq_overtaken(struct cds_ft *ft)
+	__attribute__((weak));
+extern void _cds_ft_debug_gate_owner_delay(struct cds_ft *ft,
+		unsigned int us) __attribute__((weak));
 
 struct bgs_ctx {
 	struct cds_ft *ft;
 	const char *name;
 	unsigned long bulk_ops, rekeys, busy;
 	unsigned long long max_ms;
+	bool paced;		/* [overlap]: one op per thread per round */
+	unsigned long round, acks;
 	int failed;
 };
 
-static void *bgs_bulk(void *arg)
+/* The leader: wait until both followers ended the last round. */
+static bool bgs_start_round(struct bgs_ctx *c)
 {
-	struct bgs_ctx *c = (struct bgs_ctx *) arg;
+	unsigned long r = uatomic_load(&c->round, CMM_RELAXED);
+
+	while (uatomic_load(&c->acks, CMM_RELAXED) < 2 * r) {
+		if (test_stop_load() ||
+				uatomic_load(&c->failed, CMM_RELAXED))
+			return false;
+		rcu_quiescent_state();
+	}
+	uatomic_store(&c->round, r + 1, CMM_RELAXED);
+	return true;
+}
+
+/* Wait for a new round; false when the run stops first. */
+static bool bgs_next_round(struct bgs_ctx *c, unsigned long *seen)
+{
+	unsigned long r;
+
+	if (!c->paced)
+		return true;
+	while ((r = uatomic_load(&c->round, CMM_RELAXED)) == *seen) {
+		if (test_stop_load() ||
+				uatomic_load(&c->failed, CMM_RELAXED))
+			return false;
+		rcu_quiescent_state();
+	}
+	*seen = r;
+	return true;
+}
+
+static void bgs_bulk_run(struct bgs_ctx *c, const char *pfx, bool leader)
+{
+	unsigned long seen = 0;
 
 	rcu_register_thread();
 	while (!test_go_load())
@@ -33582,8 +33634,12 @@ static void *bgs_bulk(void *arg)
 		unsigned long long d;
 		enum cds_ft_status s;
 
+		if (leader && c->paced && !bgs_start_round(c))
+			break;
+		if (!leader && !bgs_next_round(c, &seen))
+			break;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		s = cds_ft_detach(c->ft, (const uint8_t *) "g", 1, &tmp);
+		s = cds_ft_detach(c->ft, (const uint8_t *) pfx, 1, &tmp);
 		d = elapsed_ms(&t0);
 		if (d > c->max_ms)
 			c->max_ms = d;
@@ -33600,7 +33656,7 @@ static void *bgs_bulk(void *arg)
 			break;
 		}
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		s = cds_ft_graft(c->ft, (const uint8_t *) "g", 1, tmp);
+		s = cds_ft_graft(c->ft, (const uint8_t *) pfx, 1, tmp);
 		d = elapsed_ms(&t0);
 		if (d > c->max_ms)
 			c->max_ms = d;
@@ -33612,22 +33668,40 @@ static void *bgs_bulk(void *arg)
 		}
 		cds_ft_destroy(tmp);		/* the graft took its keys */
 		uatomic_add(&c->bulk_ops, 2);
+		if (!leader && c->paced)
+			uatomic_inc(&c->acks);
 		rcu_quiescent_state();
 	}
 	rcu_unregister_thread();
+}
+
+static void *bgs_bulk(void *arg)
+{
+	bgs_bulk_run((struct bgs_ctx *) arg, "g", true);
+	return NULL;
+}
+
+static void *bgs_bulk_h(void *arg)
+{
+	bgs_bulk_run((struct bgs_ctx *) arg, "h", false);
 	return NULL;
 }
 
 static void *bgs_rekeyer(void *arg)
 {
 	struct bgs_ctx *c = (struct bgs_ctx *) arg;
+	unsigned long seen = 0;
 	bool at_x = true;
 
 	rcu_register_thread();
 	while (!test_go_load())
 		rcu_quiescent_state();
 	while (!test_stop_load() && !uatomic_load(&c->failed, CMM_RELAXED)) {
-		enum cds_ft_status s = cds_ft_rekey_graft(c->ft,
+		enum cds_ft_status s;
+
+		if (!bgs_next_round(c, &seen))
+			break;
+		s = cds_ft_rekey_graft(c->ft,
 			(const uint8_t *) (at_x ? "y" : "x"), 1,
 			(const uint8_t *) (at_x ? "x" : "y"), 1);
 
@@ -33639,6 +33713,8 @@ static void *bgs_rekeyer(void *arg)
 		}
 		at_x = !at_x;
 		uatomic_inc(&c->rekeys);
+		if (c->paced)
+			uatomic_inc(&c->acks);
 		rcu_quiescent_state();
 	}
 	rcu_unregister_thread();
@@ -33646,15 +33722,16 @@ static void *bgs_rekeyer(void *arg)
 }
 
 static int inv_bulk_gate_vs_rekey_one(const char *name,
-		enum cds_ft_writer_sync ws)
+		enum cds_ft_writer_sync ws, bool overlap)
 {
 	unsigned long base_violations = atomic_load(&violation_count);
 	const char *env = getenv("FT_INV_BGS_MS");
 	unsigned long ms = BGS_MS, last = 0, w0 = 0, waits = 0;
+	unsigned long o0 = 0, overtaken = 0;
 	struct cds_ft_group *group;
 	struct timespec t0, t_moved;
 	struct bgs_ctx c;
-	pthread_t bt, rt;
+	pthread_t bt, ht, rt;
 	int ret = 0;
 
 	if (env)
@@ -33668,14 +33745,24 @@ static int inv_bulk_gate_vs_rekey_one(const char *name,
 	gd_put(c.ft, "g2", BGS_TAG | 4);
 	gd_put(c.ft, "a", BGS_TAG | 5);
 	gd_put(c.ft, "z", BGS_TAG | 6);
+	if (overlap) {
+		gd_put(c.ft, "h1", BGS_TAG | 7);
+		gd_put(c.ft, "h2", BGS_TAG | 8);
+		c.paced = true;
+		if (_cds_ft_debug_gate_owner_delay)
+			_cds_ft_debug_gate_owner_delay(c.ft, BGS_OWNER_DELAY_US);
+	}
 	cds_ft_make_shared(c.ft);
 	if (_cds_ft_debug_gate_gp_waits)
 		w0 = _cds_ft_debug_gate_gp_waits(c.ft);
+	if (_cds_ft_debug_gate_seq_overtaken)
+		o0 = _cds_ft_debug_gate_seq_overtaken(c.ft);
 
 	test_go_set(0);
 	test_stop_set(0);
 	if (pthread_create(&bt, NULL, bgs_bulk, &c) ||
-			pthread_create(&rt, NULL, bgs_rekeyer, &c))
+			pthread_create(&rt, NULL, bgs_rekeyer, &c) ||
+			(overlap && pthread_create(&ht, NULL, bgs_bulk_h, &c)))
 		abort();
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	t_moved = t0;
@@ -33703,10 +33790,14 @@ static int inv_bulk_gate_vs_rekey_one(const char *name,
 	rcu_thread_offline();
 	pthread_join(bt, NULL);
 	pthread_join(rt, NULL);
+	if (overlap)
+		pthread_join(ht, NULL);
 	rcu_thread_online();
 
 	if (_cds_ft_debug_gate_gp_waits)
 		waits = _cds_ft_debug_gate_gp_waits(c.ft) - w0;
+	if (_cds_ft_debug_gate_seq_overtaken)
+		overtaken = _cds_ft_debug_gate_seq_overtaken(c.ft) - o0;
 	if (atomic_load(&violation_count) != base_violations ||
 			uatomic_load(&c.failed, CMM_RELAXED))
 		ret = -1;
@@ -33725,9 +33816,15 @@ static int inv_bulk_gate_vs_rekey_one(const char *name,
 			"gate waits %lu", c.bulk_ops, c.rekeys, waits);
 		ret = -1;
 	}
+	if (!ret && overlap && _cds_ft_debug_gate_owner_delay &&
+			_cds_ft_debug_gate_seq_overtaken && !overtaken) {
+		report_violation(name, "no coverage: no owner finished after "
+			"a later one (overtaken 0)");
+		ret = -1;
+	}
 	fprintf(stderr, "# %s: bulk ops %lu (busy %lu, max %llu ms), rekeys "
-		"%lu, gate waits %lu%s -> %s\n", name, c.bulk_ops, c.busy,
-		c.max_ms, c.rekeys, waits,
+		"%lu, gate waits %lu, overtaken owners %lu%s -> %s\n", name,
+		c.bulk_ops, c.busy, c.max_ms, c.rekeys, waits, overtaken,
 		_cds_ft_debug_gate_gp_waits ? "" : " (not exported)",
 		ret ? "RED" : "ok");
 	if (drain_and_destroy(c.ft, group))
@@ -33740,10 +33837,23 @@ static int inv_bulk_gate_vs_rekey_stream(void)
 	int ret = 0;
 
 	if (inv_bulk_gate_vs_rekey_one("inv_bulk_gate_vs_rekey_stream[fine]",
-			CDS_FT_WRITER_LOCK_FINE))
+			CDS_FT_WRITER_LOCK_FINE, false))
 		ret = -1;
 	if (inv_bulk_gate_vs_rekey_one("inv_bulk_gate_vs_rekey_stream[coarse]",
-			CDS_FT_WRITER_LOCK_COARSE))
+			CDS_FT_WRITER_LOCK_COARSE, false))
+		ret = -1;
+	/*
+	 * FINE: the detach owns a grace period for @bulk_state.  The leg
+	 * needs the owner delay knob, which only a debug build exports.
+	 */
+	if (!_cds_ft_debug_gate_owner_delay ||
+			!_cds_ft_debug_gate_seq_overtaken)
+		fprintf(stderr, "# inv_bulk_gate_vs_rekey_stream[overlap]: "
+			"skipped (no _cds_ft_debug_gate_owner_delay: not a "
+			"debug build)\n");
+	else if (inv_bulk_gate_vs_rekey_one(
+			"inv_bulk_gate_vs_rekey_stream[overlap]",
+			CDS_FT_WRITER_LOCK_FINE, true))
 		ret = -1;
 	return ret;
 }
