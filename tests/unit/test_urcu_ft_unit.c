@@ -71,7 +71,7 @@
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 402 in every build, and 56
+ * NR_TESTS_DLM_FAULT groups counted above: 404 in every build, and 56
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -81,9 +81,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (458 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (460 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (402 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (404 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -45154,6 +45154,286 @@ static const struct {
 };
 
 /*
+ * A variable-length rank trie of uncounted depth @depth, with the
+ * ordered list on or off.
+ */
+static struct cds_ft_group *rsk_group(unsigned int depth, bool dynamic,
+		bool list, bool rekey)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE) < 0 ||
+	    cds_ft_group_attr_set_max_key_len(attr, RUNC_KLEN) < 0 ||
+	    cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
+	    cds_ft_group_attr_set_rank_dynamic(attr, dynamic) < 0 ||
+	    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+	    cds_ft_group_attr_set_rekey(attr, rekey) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	return group;
+}
+
+/*
+ * Check the skips of @ft against a walk of its keys: from sampled start
+ * ranks, by every count, in both directions.  The start is set by
+ * lookup_nth, and also by lookup_first / lookup_last at the two ends.
+ * The iterator is reused, so each start lookup sees the cached position
+ * of the previous query.  Return the number of wrong answers; print the
+ * first one.
+ */
+static unsigned long rsk_check(struct cds_ft *ft, const char *what)
+{
+	static struct runc_key keys[RUNC_MAX_KEYS];
+	struct cds_ft_iter *it;
+	unsigned long n = 0, s, i, bad = 0;
+
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_for_each_rcu(ft, it) {
+		if (n >= RUNC_MAX_KEYS)
+			abort();
+		cds_ft_iter_get_key(it, keys[n].b, RUNC_KLEN, &keys[n].len);
+		n++;
+	}
+	for (s = 0; s < n; s += (s < 3 || s + 4 > n) ? 1 : 7) {
+		for (i = 0; i < n; i++) {
+			unsigned int how;
+
+			/* how: bit 0 = reverse, bit 1 = start at an end. */
+			for (how = 0; how < 4; how++) {
+				bool fwd = !(how & 1);
+				bool past = fwd ? s + i >= n : i > s;
+				unsigned long want = fwd ? s + i : s - i;
+				enum cds_ft_status st;
+				uint8_t k[RUNC_KLEN];
+				size_t kl = 0;
+
+				if (!(how & 2)) {
+					st = cds_ft_lookup_nth(ft, it, s);
+				} else if (fwd ? s == 0 : s == n - 1) {
+					st = fwd ? cds_ft_lookup_first(ft, it) :
+						cds_ft_lookup_last(ft, it);
+				} else {
+					continue;
+				}
+				if (st != CDS_FT_STATUS_OK)
+					abort();
+				st = fwd ? cds_ft_iter_skip_forward(ft, it, i) :
+					cds_ft_iter_skip_reverse(ft, it, i);
+				if (past) {
+					if (st != CDS_FT_STATUS_OK)
+						continue;
+				} else if (st == CDS_FT_STATUS_OK) {
+					cds_ft_iter_get_key(it, k, sizeof(k), &kl);
+					if (!runc_key_cmp(&keys[want], k, kl))
+						continue;
+				}
+				if (!bad++)
+					fprintf(stderr, "%s: %s(%lu) from %s %lu of %lu: status %d%s\n",
+						what, fwd ? "skip_forward" : "skip_reverse",
+						i, (how & 2) ? (fwd ? "lookup_first, rank" :
+							"lookup_last, rank") : "lookup_nth",
+						s, n, (int) st,
+						past ? ", past the end" : ", wrong key");
+			}
+		}
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	return bad;
+}
+
+/*
+ * cds_ft_iter_skip_forward / _reverse on the content of rb_dest, over:
+ * the ordered list on and off, uncounted depth 0, 1, 2 and 4, static
+ * and dynamic, rekey on and off, three seeds.
+ *
+ * With the list off, cds_ft_lookup_last descends the trie.  After a
+ * query left the iterator on a key of max_key_len bytes, it took that
+ * cached position as an exact match of its 0xff search key.  It
+ * returned that node with the key 0xff...0xff, and skip_reverse from
+ * there returned wrong keys.
+ */
+static int test_rank_skip_cached_last(void)
+{
+	static const unsigned int depths[] = { 0, 1, 2, 4 };
+	unsigned int d, dyn, list, seed, rk;
+	int ret = 0;
+
+	for (rk = 0; rk < 2; rk++)
+	for (list = 0; list < 2; list++)
+	for (dyn = 0; dyn < 2; dyn++)
+	for (d = 0; d < CAA_ARRAY_SIZE(depths); d++)
+	for (seed = 11; seed < 14; seed++) {
+		struct cds_ft_group *group = rsk_group(depths[d], dyn, list, rk);
+		struct cds_ft *ft = rb_dest(group, seed, 8);
+		char what[64];
+
+		snprintf(what, sizeof(what),
+			"rekey %u list %u dynamic %u L=%u seed %u",
+			rk, list, dyn, depths[d], seed);
+		if (rsk_check(ft, what))
+			ret = -1;
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * cds_ft_lookup_last and cds_ft_lookup_first after a query left a cached
+ * position on the iterator.  Each case runs on a fresh iterator: one
+ * query first (cds_ft_lookup or cds_ft_lookup_le of a key, or
+ * cds_ft_lookup_last), then the endpoint lookup, checked against a walk.
+ *   - variable and fixed (8-byte) keys, the list on and off, rank
+ *     statistics on and off;
+ *   - unscoped, and scoped to "pqrs" (prefix_len 4), where the list does
+ *     not serve the endpoint and the trie is descended with the list on
+ *     too.
+ */
+static int test_lookup_endpoint_cached(void)
+{
+	static const char *const extra[] = {
+		"pqrstuvw", "pqrsabcd", "pqrstuzz", "mnopqrst", "kkkkkkkk",
+		"aaaaaaaa", "pqrstuv", "m", "k", NULL,
+	};
+	unsigned int fixed, list, rank, q, e;
+	int ret = 0;
+
+	for (fixed = 0; fixed < 2; fixed++)
+	for (list = 0; list < 2; list++)
+	for (rank = 0; rank < 2; rank++) {
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct cds_ft *ft;
+		struct runc_key first, last, sfirst, slast;
+		struct cds_ft_iter *it;
+		unsigned long n = 0, bad = 0;
+
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		if (fixed ? cds_ft_group_attr_set_key_len(attr, RUNC_KLEN) < 0 :
+		    (cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE) < 0 ||
+		     cds_ft_group_attr_set_max_key_len(attr, RUNC_KLEN) < 0))
+			abort();
+		if (cds_ft_group_attr_set_rank_stats(attr, rank) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+		    cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &ft) < 0)
+			abort();
+		if (!fixed) {
+			rb_fill(ft, 11, 200, 6, 'a', 3);
+		} else {
+			unsigned int seed = 11, i, j;
+
+			for (i = 0; i < 200; i++) {
+				uint8_t k[RUNC_KLEN];
+
+				for (j = 0; j < RUNC_KLEN; j++)
+					k[j] = (uint8_t) ('a' + rand_r(&seed) % 3);
+				(void) rdyn_insert(ft, i, k, RUNC_KLEN);
+			}
+		}
+		for (e = 0; extra[e]; e++)
+			if (!fixed || strlen(extra[e]) == RUNC_KLEN)
+				rb_ins(ft, extra[e]);
+
+		/* The expected endpoints, from a walk. */
+		if (cds_ft_iter_create(ft, &it) < 0)
+			abort();
+		rcu_read_lock();
+		sfirst.len = slast.len = 0;
+		cds_ft_for_each_rcu(ft, it) {
+			struct runc_key k;
+
+			cds_ft_iter_get_key(it, k.b, RUNC_KLEN, &k.len);
+			if (!n++)
+				first = k;
+			last = k;
+			if (k.len >= 4 && !memcmp(k.b, "pqrs", 4)) {
+				if (!sfirst.len)
+					sfirst = k;
+				slast = k;
+			}
+		}
+		rcu_read_unlock();
+		cds_ft_iter_destroy(it);
+
+		/* q: 0 = no query first, else the lookup of extra[q - 1]. */
+		for (q = 0; extra[q ? q - 1 : 0]; q++) {
+			const char *qk = q ? extra[q - 1] : NULL;
+			unsigned int scoped, endp, pri;
+
+			if (qk && fixed && strlen(qk) != RUNC_KLEN)
+				continue;
+			for (pri = 0; pri < 2; pri++)
+			for (scoped = 0; scoped < 2; scoped++)
+			for (endp = 0; endp < 2; endp++) {
+				const struct runc_key *want;
+				enum cds_ft_status st;
+				uint8_t k[RUNC_KLEN];
+				size_t kl = 0;
+
+				if (pri && !qk && scoped)
+					continue;
+				if (scoped && (!qk || strncmp(qk, "pqrs", 4) ||
+						strlen(qk) < 4))
+					continue;
+				want = scoped ? (endp ? &slast : &sfirst) :
+					(endp ? &last : &first);
+				if (cds_ft_iter_create(ft, &it) < 0)
+					abort();
+				rcu_read_lock();
+				if (qk) {
+					if (cds_ft_iter_set_key(it, (const uint8_t *) qk,
+							strlen(qk)) < 0 ||
+					    (scoped && cds_ft_iter_set_prefix_len(it, 4) < 0) ||
+					    (pri ? cds_ft_lookup_le(ft, it) :
+						cds_ft_lookup(ft, it)) != CDS_FT_STATUS_OK)
+						abort();
+				} else if (pri && cds_ft_lookup_last(ft, it) !=
+						CDS_FT_STATUS_OK) {
+					abort();
+				}
+				st = endp ? cds_ft_lookup_last(ft, it) :
+					cds_ft_lookup_first(ft, it);
+				if (st == CDS_FT_STATUS_OK)
+					cds_ft_iter_get_key(it, k, sizeof(k), &kl);
+				rcu_read_unlock();
+				cds_ft_iter_destroy(it);
+				if (st != CDS_FT_STATUS_OK || runc_key_cmp(want, k, kl)) {
+					if (!bad++)
+						fprintf(stderr, "endpoint cached: fixed %u list %u rank %u: "
+							"%s %s after %s \"%s\": status %d, key len %zu "
+							"(want \"%.*s\")\n",
+							fixed, list, rank, scoped ? "scoped" : "unscoped",
+							endp ? "lookup_last" : "lookup_first",
+							pri ? (qk ? "lookup_le" : "lookup_last") : "lookup",
+							qk ? qk : "", (int) st, kl,
+							(int) want->len, (const char *) want->b);
+					ret = -1;
+				}
+			}
+		}
+		if (bad)
+			fprintf(stderr, "endpoint cached: fixed %u list %u rank %u: "
+				"%lu wrong\n", fixed, list, rank, bad);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
  * cds_ft_graft on groups with uncounted nodes, in the three forms of
  * rb_forms.  With L = 2, the grafts land at keys of each kind:
  *   - shorter than L: "x";
@@ -47239,6 +47519,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);
+	RUN_TEST(test_lookup_endpoint_cached);
+	RUN_TEST(test_rank_skip_cached_last);
 	RUN_TEST(test_rank_bulk_graft);
 	RUN_TEST(test_rank_bulk_graft_swap);
 	RUN_TEST(test_rank_bulk_detach);
