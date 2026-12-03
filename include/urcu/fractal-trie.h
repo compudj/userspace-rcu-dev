@@ -4110,10 +4110,12 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * operations with this trie as source then need no grace-period drain
  * of their own.
  *
- * The caller asserts that no new RCU readers will enter the trie
- * after this call returns, until a matching cds_ft_make_shared() call,
- * if any.  Examples: single-threaded access, or mutex-protected access
- * without RCU readers.
+ * The caller asserts that no new RCU reader enters the trie once this
+ * call is made, until a matching cds_ft_make_shared() call, if any.  The
+ * grace period of this call then drains every reader of the trie.  A
+ * reader which entered during the call would not be drained: it could
+ * still run beside the exclusive owner.  Examples: single-threaded
+ * access, or mutex-protected access without RCU readers.
  *
  * Do not call it while a cds_ft_recompute_stats() call runs on the trie:
  * that call keeps reading the trie after this one returns.
