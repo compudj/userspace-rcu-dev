@@ -3540,9 +3540,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * The root split counter: the change in the distinct keys of @ft
 	 * which this attempt's commit makes.  0 for a graft: the moved keys
 	 * leave and come back.  A merge loses one key per key found on both
-	 * sides (design section 9.1.5).
+	 * sides (design section 9.1.5).  The read of @d_keys and the commit
+	 * which publishes it sit in one FT-wide-lock section: no drain seam
+	 * (ft_writer_lock_gp_wait) comes between them, or point writers
+	 * could change the count first.  @rs_seam checks it.
 	 */
 	long rs_delta = 0;
+	unsigned long rs_seam = FT_SEAM_NONE;
 	bool merge_dst = false, src_glue_live = false;
 	/*
 	 * The dst position abuts the moved run, so the move leaves the run's ordered
@@ -5781,6 +5785,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			glue.count_delta = (long) merged_keys - (long) d_keys;
 			rs_delta = (long) merged_keys - (long) d_keys -
 				(long) cnt;
+			rs_seam = FT_SEAM_SNAP();
 			/*
 			 * W5: the relocated publish parent is BELOW the node
 			 * the walk starts from.  So it takes its share here,
@@ -9316,6 +9321,7 @@ cells_done:
 		}
 		ret = 0;
 		/* The root split counter: the commit above took effect. */
+		FT_SEAM_CHECK(rs_seam);
 		ft_root_split_add(ft, rs_delta);
 	} else {
 		/*

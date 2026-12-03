@@ -4031,6 +4031,12 @@ merge_spine_retry:
 		 * The root of the transient trie has no count word with the
 		 * root split, so sum its children.  Nothing else can reach
 		 * that trie.
+		 *
+		 * One test of dst_ft->rank_root_split serves both tries:
+		 * merge_at refuses tries of different groups, and @subtree
+		 * comes from the group of src.  If cross-group bulk ops were
+		 * allowed, a root split @subtree beside a plain dst would get
+		 * no add, and keep a stale count.
 		 */
 		if (dst_ft->rank_root_split)
 			rs_count = ft_rank_count_at(subtree, subtree->root);

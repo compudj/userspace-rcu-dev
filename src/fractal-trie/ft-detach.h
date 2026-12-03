@@ -64,14 +64,20 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 		 * The root split counter: the moved root has no count word,
 		 * so sum its children (design section 9.1.5.1).  The bulk
 		 * window excludes the writers of @ft, so the sum is exact.
+		 * The sum and the root swap which publishes it sit in one
+		 * FT-wide-lock section: no drain seam
+		 * (ft_writer_lock_gp_wait) comes between them, or point
+		 * writers could change the count first.  @rs_seam checks it.
 		 */
-		unsigned long rs_count = 0;
+		unsigned long rs_count = 0, rs_seam = FT_SEAM_NONE;
 
 		/* Check if source trie is empty. */
 		if (ft_meta_nr_child(rmeta) == 0 && !rmeta->external_nodes)
 			return CDS_FT_STATUS_NOT_FOUND;
-		if (ft->rank_root_split)
+		if (ft->rank_root_split) {
 			rs_count = ft_rank_count_at(ft, ft->root);
+			rs_seam = FT_SEAM_SNAP();
+		}
 
 		status = cds_ft_create(ft->group, NULL, &detached);
 		if (status != CDS_FT_STATUS_OK)
@@ -228,6 +234,7 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				ft_node_flag(fresh_node, 0));
 		}
 		/* The root split counter: the swap moved the keys. */
+		FT_SEAM_CHECK(rs_seam);
 		ft_root_split_add(ft, -(long) rs_count);
 		ft_root_split_add(detached, (long) rs_count);
 		FT_TP(root_publish, (const void *) ft, (const void *) ft->root);
@@ -323,6 +330,8 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 		 */
 		{
 			unsigned long detached_count;
+			/* No seam between the count read and its add. */
+			unsigned long dc_seam = FT_SEAM_SNAP();
 			struct ft_glue glue;
 			struct cds_ft_inode_flag *new_root = NULL;
 
@@ -551,10 +560,15 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				}
 				/*
 				 * The root split counter: the detach commit
-				 * moved @detached_count keys out of @ft.  The
-				 * result trie is not visible to any other
-				 * thread yet (design section 9.1.5.1).
+				 * moved @detached_count keys out of @ft.  No
+				 * other thread sees the result trie yet, so
+				 * no writer changes it before this add
+				 * (design section 9.1.5.1).  The count read
+				 * above and this commit sit in one
+				 * FT-wide-lock section: ft_detach_node takes
+				 * no drain seam (ft_writer_lock_gp_wait).
 				 */
+				FT_SEAM_CHECK(dc_seam);
 				ft_root_split_add(ft, -(long) detached_count);
 				ft_root_split_add(detached, (long) detached_count);
 				if (ft->group->ordered_list_set) {

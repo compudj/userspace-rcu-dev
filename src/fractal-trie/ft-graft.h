@@ -4331,17 +4331,33 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		 */
 		struct cds_ft *relink = FT_SEAM_RELINK(swap_ft);
 		/*
-		 * The root split counter: the roots have no count word, so
-		 * sum their children (design section 9.1.5.1).  @swap_ft is
-		 * exclusive, and the bulk window excludes the writers of
-		 * @dst_ft, so both sums are exact.
+		 * The root split counter.  The roots have no count word, so
+		 * sum their children (design section 9.1.5.1).  @rs_delta is
+		 * the change of dst: the count of @swap_ft minus that of
+		 * @dst_ft.  @swap_ft is exclusive.  The bulk window excludes
+		 * the writers of @dst_ft.  So both sums are exact.
+		 *
+		 * The sums and the flip (1) which publishes them sit in one
+		 * FT-wide-lock section: the drain seam (2) comes after the
+		 * dst add.  The -@rs_delta of @swap_ft comes after the seam,
+		 * but no writer reaches the exclusive @swap_ft.  @rs_seam
+		 * checks the dst side.
+		 *
+		 * One test of dst_ft->rank_root_split serves both tries:
+		 * graft_swap refuses tries of different groups, so both have
+		 * the root split or neither has.  If cross-group bulk ops
+		 * were allowed, a root split @swap_ft beside a plain @dst_ft
+		 * would get no add, and keep a stale count.
 		 */
 		long rs_delta = 0;
+		unsigned long rs_seam = FT_SEAM_NONE;
 
 		assert(swap_ft->exclusive);
-		if (dst_ft->rank_root_split)
+		if (dst_ft->rank_root_split) {
 			rs_delta = (long) ft_rank_count_at(swap_ft, swap_root) -
 				(long) ft_rank_count_at(dst_ft, tmp);
+			rs_seam = FT_SEAM_SNAP();
+		}
 		/*
 		 * PRE-RESERVE the flip's txn.  It is the only fallible step,
 		 * and it is taken while both tries are still pristine.  The txn
@@ -4376,6 +4392,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		 */
 		ft_root_list_swap_publish(dst_ft, appear_txn, &dst_ft->root,
 			tmp, swap_root, dh, sh, dt, st, relink, true);
+		FT_SEAM_CHECK(rs_seam);
 		ft_root_split_add(dst_ft, rs_delta);
 		FT_TP(root_publish, (const void *) dst_ft,
 			(const void *) dst_ft->root);
@@ -4459,6 +4476,11 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		bool old_child_external = false;
 		bool have_insert = false;
 		unsigned long old_count = 0, swap_count;
+		/*
+		 * The drain seams at the count reads of @swap_count and
+		 * @old_count.  The dst adds check that no seam came between.
+		 */
+		unsigned long sc_seam, oc_seam = FT_SEAM_NONE;
 		/*
 		 * The inputs of the re-state walk of the inserted content
 		 * (design section 7.4):
@@ -4666,11 +4688,14 @@ retry_swap:
 		/*
 		 * Read the exact counts: an uncounted node holds no count
 		 * (design section 7.5).  No seam comes before the insert
-		 * commit.
+		 * commit.  So each count and the dst commit which publishes
+		 * it sit in one FT-wide-lock section, as the root split
+		 * counter needs (design section 9.1.5.1).
 		 */
 		swap_count = swap_empty ? 0 : ft_rank_uncounted_on(swap_ft) ?
 			ft_rank_count_at(swap_ft, old_swap_root) :
 			ft_nr_keys_get(swap_rmeta);
+		sc_seam = FT_SEAM_SNAP();
 		rs_bound = swap_empty ? 0 : ft_rank_restate_bound(dst_ft,
 			old_swap_root, (unsigned int) key_len);
 		/*
@@ -4719,6 +4744,7 @@ retry_swap:
 			if (old_child_external)
 				FT_GS_PROBE_INC(cds_ft_probe_gs_ext_child);
 		}
+		oc_seam = FT_SEAM_SNAP();
 
 		ft_glue_init(&glue_insert);
 		glue_insert.op = &optxn;
@@ -5403,6 +5429,8 @@ retry_swap:
 			 * @old_count keys of dst for @swap_count (design
 			 * section 9.1.5.1).
 			 */
+			FT_SEAM_CHECK(sc_seam);
+			FT_SEAM_CHECK(oc_seam);
 			ft_root_split_add(dst_ft,
 				(long) swap_count - (long) old_count);
 
@@ -5617,6 +5645,7 @@ retry_swap:
 			 * The root split counter: the detach commit took the
 			 * @old_count displaced keys out of dst.
 			 */
+			FT_SEAM_CHECK(oc_seam);
 			ft_root_split_add(dst_ft, -(long) old_count);
 			swap_run.armed = drun.armed;
 			empty_pruned = true;
@@ -5855,10 +5884,12 @@ retry_swap:
 				ft_ord_cell_flip_one(&edges[0]);
 			}
 			/*
-			 * The root split counter: the displaced content is
-			 * installed in swap_ft, by the commit above or by the
-			 * plain store of an external key into the exclusive
-			 * swap_ft.
+			 * The root split counter: swap_ft now holds the
+			 * @old_count displaced keys.  The commit above
+			 * installed them, or a plain store of an external key
+			 * did (swap_ft is exclusive).  This add comes after
+			 * the dst drain seam, but the dst commit already took
+			 * these keys out of dst, so no writer changed them.
 			 */
 			ft_root_split_add(swap_ft, (long) old_count);
 			FT_TP(root_publish, (const void *) swap_ft,

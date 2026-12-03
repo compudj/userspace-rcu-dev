@@ -4971,9 +4971,32 @@ void ft_seam_check_list(struct cds_ft *h, const void *site)
 }
 #endif
 
+/*
+ * The drain seams (ft_writer_lock_gp_wait) this thread has taken, in
+ * debug builds.  A bulk op which reads a count for the root split counter
+ * and then adds it to a shard checks that no seam came between the read
+ * and the add (design section 9.1.5.1).  After a seam, point writers of
+ * the trie may have run, and the count read before it may be stale.
+ * FT_SEAM_SNAP at the read; FT_SEAM_CHECK at the add.  FT_SEAM_NONE: no
+ * count was read, nothing to check.
+ */
+#define FT_SEAM_NONE	ULONG_MAX
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+static __thread unsigned long ft_seam_count __attribute__((unused));
+# define FT_SEAM_SNAP()		ft_seam_count
+# define FT_SEAM_CHECK(snap)						\
+	urcu_assert_debug((snap) == FT_SEAM_NONE || (snap) == ft_seam_count)
+#else
+# define FT_SEAM_SNAP()		0UL
+# define FT_SEAM_CHECK(snap)	((void) (snap))
+#endif
+
 static inline
 void ft_writer_lock_gp_wait(struct cds_ft *ft)
 {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	ft_seam_count++;
+#endif
 #ifdef FT_DEBUG_BULK_ACQ
 	ft_ba_seam_n++;
 	if (ft_bulk_self_depth)
@@ -6153,6 +6176,11 @@ void ft_excl_writer_scope_exit(struct ft_writer_scope *scope)
 	 * Verify before releasing the writer claim so a concurrent
 	 * writer cannot start mutating while we walk the trie.  Runs under
 	 * the FT-wide lock (released last, below).
+	 *
+	 * It runs at the exit of every scope, nested ones included, and
+	 * cds_ft_verify checks that the root split shards sum to the count
+	 * of the trie.  So a bulk op which publishes in an inner scope must
+	 * add to the shards before that scope exits.
 	 */
 	ft_writer_scope_verify(ft);
 #endif
