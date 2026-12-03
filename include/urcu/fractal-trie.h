@@ -2783,6 +2783,16 @@ bool cds_ft_empty(struct cds_ft *ft);
  * read-side lock must be held while calling this function. Concurrent
  * updates may occur, so the result is an approximation when updates are
  * in progress.
+ *
+ * With the root split counter on
+ * (cds_ft_group_attr_set_rank_root_split), the call does not walk the
+ * trie, even with uncounted nodes.  It adds up one counter per
+ * possible CPU.  Each insert or remove updates its counter just after
+ * its change becomes visible to lookups.  The result is exact when no
+ * insert, remove or bulk operation runs during the call.  While writers
+ * run, it may be off in either direction by the operations in
+ * progress.  It may then miss a key which a lookup already finds.  A
+ * negative sum is returned as 0.
  */
 unsigned long cds_ft_count_keys(struct cds_ft *ft);
 
@@ -3621,7 +3631,8 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  *
  * When ENABLED, every mutation propagates the count along the path to the
  * root.  So the queries above read a maintained aggregate:
- *   - cds_ft_count_keys is O(1);
+ *   - cds_ft_count_keys is O(1), or O(possible CPUs) with the root split
+ *     counter (cds_ft_group_attr_set_rank_root_split);
  *   - cds_ft_count_keys_prefix is O(prefix_len);
  *   - the select / skip queries are O(depth).
  * This costs a root-ward count propagation on every insert / remove.
@@ -3636,7 +3647,10 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  * A group with an uncounted depth, or with the dynamic mode, keeps no root
  * count (cds_ft_group_attr_set_rank_uncounted_depth,
  * cds_ft_group_attr_set_rank_dynamic).  Its writers do not meet at the
- * root, and its count queries are slower.
+ * root, and its count queries are slower.  A group with the root split
+ * counter keeps no root count either
+ * (cds_ft_group_attr_set_rank_root_split).  Its cds_ft_count_keys sums
+ * per-CPU counters instead.
  *
  * When DISABLED (the default), the library maintains no count.  Those
  * queries stay correct but fall back to enumeration / iteration:
@@ -3688,7 +3702,9 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
  *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
  * So cds_ft_count_keys reads one count per counted node whose parent is
- * uncounted, instead of the root count.  One benchmark ran on one NUMA
+ * uncounted, instead of the root count.  The root split counter
+ * (cds_ft_group_attr_set_rank_root_split) removes that cost from
+ * cds_ft_count_keys alone.  One benchmark ran on one NUMA
  * node, with 65536 4-byte keys which share their first 2 bytes.
  * Compared with L = 0:
  *   - at L = 1, cds_ft_count_keys was about 5 times slower, and
@@ -3739,7 +3755,9 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
  * The uncounted depth, when set, gives the initial uncounted nodes.  A node
  * at a start depth below it is uncounted.  A bulk op which moves a node
  * to another start depth decides its state again.
- * Without it, a new trie has no uncounted node, not even the root.
+ * Without it, a new trie has no uncounted node, not even the root.  With
+ * the root split counter (cds_ft_group_attr_set_rank_root_split), the
+ * root is always uncounted, and writers never make it counted.
  *
  * As with an uncounted depth, the bulk ops are supported.
  * The results of the rank queries are approximate while writers run, and

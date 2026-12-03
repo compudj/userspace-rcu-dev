@@ -2885,14 +2885,15 @@ struct cds_ft {
 	unsigned long rank_demoted_carries;
 	/*
 	 * The counted / uncounted state is stored in each node's nr_keys
-	 * (ft_rank_uncounted_on).  True when rank_uncounted_depth > 0 or
-	 * rank_dynamic.
+	 * (ft_rank_uncounted_on).  True when rank_uncounted_depth > 0,
+	 * rank_dynamic or rank_root_split.
 	 */
 	bool rank_state;
 	/*
 	 * A fresh node whose start depth is below this starts uncounted:
 	 * rank_uncounted_depth, or 0 without one.  With 0, no node starts
-	 * uncounted because of its depth, not even the root.
+	 * uncounted because of its depth, not even the root.  The root
+	 * split counter raises 0 to 1, which makes only the root uncounted.
 	 */
 	unsigned int rank_initial_depth;
 	/* Nodes made counted by a promotion (design 5.3).  Test use. */

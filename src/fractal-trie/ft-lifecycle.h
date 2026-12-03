@@ -1197,8 +1197,8 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	ft->root = ft_node_flag(root_node, 0);
 	/*
 	 * The root starts uncounted (start depth 0) when an uncounted depth
-	 * is set.  Otherwise it starts counted, with no key: there is no
-	 * node to take a state from.
+	 * or the root split counter is set.  Otherwise it starts counted,
+	 * with no key: there is no node to take a state from.
 	 */
 	ft_rank_build_state(ft, metadata, 0, NULL, NULL);
 	/* The root's back-edge names its owning trie (see ft_trie_parent). */
