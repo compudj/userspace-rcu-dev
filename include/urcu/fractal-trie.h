@@ -4911,7 +4911,9 @@ void cds_ft_s32_to_key(const struct cds_ft *ft, int32_t v, uint8_t *key, size_t 
  * self-consistent in each and passes here.  Use cds_ft_verify_disjoint
  * to check a set of tries against each other.
  *
- * Must be called with mutual exclusion wrt updaters.
+ * Must be called with mutual exclusion wrt updaters.  With
+ * cds_ft_group_attr_set_rank_reader_promote, the rank queries are
+ * updaters too: they may take node locks and store counts.
  *
  * Returns CDS_FT_STATUS_OK if the trie passes all checks, or
  * CDS_FT_STATUS_INTEGRITY_ERROR on integrity violation.
