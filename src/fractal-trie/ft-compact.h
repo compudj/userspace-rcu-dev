@@ -1155,6 +1155,49 @@ int _cds_ft_debug_seam_red(struct cds_ft *ft)
 	ft_meta_lock_release(m);
 	return 0;
 }
+
+/*
+ * Test hook: the red control of ft_flip_txn_rel_order_check, a run which
+ * must fail.  On a FINE shared trie, take the lock of @ft's root node,
+ * register it on a flip txn, then record a count edit on it before any
+ * release is staged.  The check then aborts the process.  Return -EINVAL
+ * if the root is not a plain internal node, -EAGAIN if its lock is
+ * already taken, or -ENOMEM.  Return 0 if the check did not fire; the
+ * txn is then destroyed, and nothing is published.  Call it from an
+ * online thread, outside any read section and writer scope.
+ */
+int _cds_ft_debug_rel_order_red(struct cds_ft *ft);
+int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
+{
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	struct cds_ft_inode_flag *nf;
+	struct cds_ft_metadata *m;
+	struct ft_flip_txn *t;
+	uintptr_t snap;
+	int ret = -EINVAL;
+
+	flavor->read_lock();
+	nf = rcu_dereference(ft->root);
+	if (nf && !ft_node_external(nf) && !ft_node_compressed(nf) &&
+			!ft_node_skip_compressed(nf) &&
+			!ft_node_flip_proxy(nf)) {
+		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
+		ret = ft_dlm_lock_now(m, &snap);
+		if (!ret) {
+			t = ft_flip_txn_create(ft);
+			if (!t) {
+				ft_meta_lock_release(m);
+				ret = -ENOMEM;
+			} else {
+				ft_flip_txn_lock_register(t, m, snap);
+				ft_flip_txn_record_nr_child_inc(t, m);
+				ft_flip_txn_destroy(t);
+			}
+		}
+	}
+	flavor->read_unlock();
+	return ret;
+}
 #endif
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)

@@ -11875,6 +11875,47 @@ void ft_flip_txn_record_pub_rec(struct ft_flip_txn *t,
 #define ft_flip_txn_record_state_excluded(t, meta, o, n)			\
 	ft_flip_txn_record_state_kind((t), (meta), (o), (n), 0)
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * A record which masks LOCK out of both values, on a word @t owns, must
+ * come after the word's release is staged.  Its settle then writes LOCK
+ * back, and the staged cmpxchg clears it.  In the other order the settle
+ * clears LOCK, a peer can take the word, and the staged cmpxchg then
+ * clears the peer's LOCK: two owners.  ft_flip_txn_record_nr_child_inc
+ * masks LOCK; its callers stage the release first, and nothing else
+ * enforces that.  Under ft_flip_txn_excludes_all() no peer can take the
+ * word, so the order does not matter there.  Nor does it in the
+ * single-threaded test hook which FT_INTXN_REL_ASSERT exempts
+ * (@dbg_single_writer_hook, _cds_ft_debug_cow_replace_root).
+ *
+ * Debug builds only: the ownership test scans the registry.
+ * _cds_ft_debug_rel_order_red is its red control.
+ */
+static inline
+void ft_flip_txn_rel_order_check(struct ft_flip_txn *t,
+		struct cds_ft_metadata *meta, uintptr_t o)
+{
+	uintptr_t pend;
+
+	if ((o & FT_STATE_LOCK) || ft_flip_txn_releases_after(t, meta) ||
+			ft_flip_txn_excludes_all(t, t->ft) ||
+			t->dbg_single_writer_hook ||
+			!ft_flip_txn_owns(t, meta))
+		return;
+	pend = (uintptr_t) ft_txn_load(t->mtxn, (void **) &meta->state,
+			FT_STATE_PROXY);
+	if (!(pend & FT_STATE_LOCK))
+		return;
+	fprintf(stderr, "FT RELEASE ORDER: ft %p, word %p -- a record "
+		"without LOCK on an owned word, before its release is "
+		"staged\n", (void *) t->ft, (void *) meta);
+	fflush(stderr);
+	abort();
+}
+#else
+# define ft_flip_txn_rel_order_check(t, meta, o)	do { } while (0)
+#endif
+
 static inline
 void ft_flip_txn_record_state_kind_ctx(struct ft_flip_txn *t,
 		const struct ft_lock_ctx *dbg_ctx,
@@ -11882,6 +11923,8 @@ void ft_flip_txn_record_state_kind_ctx(struct ft_flip_txn *t,
 		int sw_ok)
 {
 	uintptr_t o = (uintptr_t) old_ptr, n = (uintptr_t) new_ptr;
+
+	ft_flip_txn_rel_order_check(t, meta, o);
 
 	/*
 	 * ☞ EVERY STATE RECORD PASSES HERE.  So this is where the lock
