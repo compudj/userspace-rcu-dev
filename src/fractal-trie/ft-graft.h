@@ -2805,16 +2805,19 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * (ft_rank_restate_bound).  The source is exclusive, so the
 		 * bound holds for every attempt.
 		 *
-		 * Add one as a spare.  No record needs it.  The stay node of a
-		 * GLUE split (rs.stay below) keeps its depth and its state, and
-		 * ft_rs_node asserts that the walk never records it.  The debug
-		 * assertion nr_records <= rs_bound after the walk is the check.
-		 * A future caller whose fresh nodes take other existing
-		 * children of the destination at another depth must count
-		 * them too.
+		 * The reservation adds one as a spare for release builds.  No
+		 * record needs it.  The stay node of a GLUE split (rs.stay
+		 * below) keeps its depth and its state, and ft_rs_node asserts
+		 * that the walk never records it.  The debug assertion
+		 * nr_records <= rs_bound after the walk checks the bound
+		 * without the spare, so it catches an undercount.
+		 *
+		 * A future caller which links other existing destination nodes
+		 * below its fresh nodes, at a new depth, must add them to the
+		 * bound.
 		 */
 		unsigned int rs_bound = ft_rank_restate_bound(dst_ft,
-			graft_payload, (unsigned int) key_len) + 1;
+			graft_payload, (unsigned int) key_len);
 
 		/*
 		 * MW LOCK_FINE (§11 drop-mechanics): re-entry point for the
@@ -2958,7 +2961,7 @@ retry_attach:
 				/* the split-retire terminal's second word, if any */
 				+ ft_glue_split_cn_reserve(dst_ft)
 				/* the re-state records (design section 7.4) */
-				+ rs_bound)) {
+				+ rs_bound + 1 /* the spare */)) {
 			if (glue.txn)
 				ft_flip_txn_destroy(glue.txn);
 			if (already_swapped) {

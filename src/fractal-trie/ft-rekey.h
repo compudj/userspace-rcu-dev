@@ -8402,21 +8402,25 @@ detach_bail:
 			s_top);
 		/*
 		 * Bound the records on the moved nodes from depth 0, as
-		 * ft_merge_spine_copy does, and the child of a source run from
-		 * depth 0 too: a cut can move it up.
+		 * ft_merge_spine_copy does.  Bound the child of a source run
+		 * from depth 0 too: a cut inside the run can move it up.
 		 *
-		 * Add two as a spare.  No record needs them: the walk records
-		 * only the existing nodes which move, and those are @s_top and
-		 * the nodes below it.  The glue nodes, the copies and the
-		 * detach's collapse run (@rs.extra) are fresh, and take plain
-		 * stores.  The child of the detach's collapse run keeps its
-		 * depth, and so its state.
-		 * The stay node and the nodes a merge adopts keep their depth
-		 * and their state, so the walk does not record them.  The
-		 * debug assertion nr_records <= rs_bound after the walk is the
-		 * check.
+		 * The reservation adds two as spares for release builds.  No
+		 * record needs them.  The walk records only the existing nodes
+		 * which move: @s_top and the nodes below it.  These nodes are
+		 * fresh and take plain stores:
+		 *   - the glue nodes;
+		 *   - the copies and the detach's collapse run (@rs.extra).
+		 * These nodes keep their depth and their state, so the walk
+		 * does not record them:
+		 *   - the child of the detach's collapse run;
+		 *   - the stay node;
+		 *   - the nodes a merge adopts.
+		 * The debug assertion nr_records <= rs_bound after the walk
+		 * checks the bound without the spares, so it catches an
+		 * undercount.
 		 */
-		unsigned int rs_bound = 2 + ft_rank_restate_bound(ft, s_top, 0) +
+		unsigned int rs_bound = ft_rank_restate_bound(ft, s_top, 0) +
 			(ft_node_compressed(mt) ? ft_rank_restate_bound(ft,
 				ft_compressed_node_ptr(mt)->child, 0) : 0);
 
@@ -8439,7 +8443,7 @@ detach_bail:
 		rs.stay = rs_stay;
 		if (merge_dst)
 			rs.adopt = &glue;
-		if (!ft_flip_txn_reserve_extra(txn, rs_bound)) {
+		if (!ft_flip_txn_reserve_extra(txn, rs_bound + 2)) {
 			/*
 			 * Nothing is published yet: bail as the cells do.
 			 * S_top' and the detach's copies are freed after the

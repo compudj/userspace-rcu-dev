@@ -1739,14 +1739,15 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * child at depth cn_s->len, which can be greater than its landing
 	 * depth.  So bound the child from depth 0 too.
 	 *
-	 * Add one as a spare.  No record needs it: the walk records only
-	 * the existing nodes which move, and those are source nodes.  The
-	 * fresh nodes take plain stores.  An adopted destination node keeps
-	 * its depth and its state, so the walk does not record it.  The
-	 * debug assertion nr_records <= rs_bound after the walk is the
-	 * check.
+	 * The reservation adds one as a spare for release builds.  No
+	 * record needs it: the walk records only the existing nodes which
+	 * move, and those are source nodes.  The fresh nodes take plain
+	 * stores.  An adopted destination node keeps its depth and its
+	 * state, so the walk does not record it.  The debug assertion
+	 * nr_records <= rs_bound after the walk checks the bound without
+	 * the spare, so it catches an undercount.
 	 */
-	unsigned int rs_bound = ft_rank_restate_bound(dst_ft, S, 0) + 1 +
+	unsigned int rs_bound = ft_rank_restate_bound(dst_ft, S, 0) +
 		(S && ft_node_compressed(ft_resolve_skip_compressed(dst_ft, S)) ?
 			ft_rank_restate_bound(dst_ft, ft_compressed_node_ptr(
 				ft_resolve_skip_compressed(dst_ft, S))->child,
@@ -2005,9 +2006,9 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			/*
 			 * The re-state records (@rs_bound), reserved before
 			 * the source unlink, the last fallible step (design
-			 * section 7.4).
+			 * section 7.4), plus the spare.
 			 */
-			+ rs_bound)) {
+			+ rs_bound + 1)) {
 			ft_flip_txn_destroy(txn);
 			txn = NULL;
 		} else if (txn) {
@@ -2989,13 +2990,15 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * exclusive.  @payload lands at @dst_key_len, or deeper when the
 	 * source is cut inside a run: a smaller depth only raises the bound.
 	 *
-	 * Add one as a spare.  No record needs it.  The stay node of a GLUE
-	 * split keeps its depth and its state, and ft_rs_node asserts that
-	 * the walk never records it.  The debug assertion nr_records <=
-	 * rs_bound after the walk is the check.
+	 * The reservation adds one as a spare for release builds.  No
+	 * record needs it.  The stay node of a GLUE split keeps its depth
+	 * and its state, and ft_rs_node asserts that the walk never records
+	 * it.  The debug assertions nr_records <= rs_bound after the walk
+	 * (here and in ft_store_at_graft_point) check the bound without the
+	 * spare, so they catch an undercount.
 	 */
 	unsigned int rs_bound = ft_rank_restate_bound(dst_ft, payload,
-		(unsigned int) dst_key_len) + 1;
+		(unsigned int) dst_key_len);
 
 	/*
 	 * Initialized even when the loop brackets no attempt:
@@ -3035,8 +3038,8 @@ retry_merge:
 			 * + count walk: the +cnt_src nr_keys ancestor edges (BULK fold) */
 			FT_GLUE_FLOOR_DEFERRED + 7 + 1 /* +1 §4.B parent guard */ + FT_GLUE_FLOOR_FREE
 				+ (dst_ft->rank_stats ? (int) dst_key_len + 1 : 0)
-				/* the re-state records (@rs_bound) */
-				+ rs_bound)) {
+				/* the re-state records (@rs_bound), and the spare */
+				+ rs_bound + 1)) {
 		if (glue.txn)
 			ft_flip_txn_destroy(glue.txn);
 		ft_glue_fini(&glue);
