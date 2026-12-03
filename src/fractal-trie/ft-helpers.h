@@ -5743,9 +5743,9 @@ void print_indent(FILE *out, int level)
  * THE ROOT SPLIT COUNTER (cds_ft_group_attr_set_rank_root_split, design
  * section 9.1 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).
  *
- * One shard per possible CPU.  The alignment makes the size a multiple of
- * the line, and cds_ft_create aligns the base of the array, so each shard
- * has a line of its own.
+ * There is one shard per possible CPU.  Each shard has a cache line of
+ * its own.  The alignment rounds the size of a shard up to a line, and
+ * cds_ft_create aligns the base of the array.
  *
  * A shard is unsigned: it drifts without bound when keys are inserted on
  * one CPU and removed on another.  Modular arithmetic keeps the sum exact,
@@ -5757,11 +5757,12 @@ struct ft_root_shard {
 
 /*
  * Add @delta to the shard of the current CPU, or to shard 0 when the CPU
- * is unknown.  Call it after the change that @delta counts is published,
- * once per publish.  Relaxed: the shards are summed exactly only at rest,
- * and the caller's own synchronization orders the sum after the adds.
- * A migration between the read of the CPU and the add does not matter:
- * the add is atomic, and every shard counts.
+ * is unknown.  Do nothing without the root split, or for a zero @delta.
+ * Call it after the change that @delta counts is published, once per
+ * publish.  The add is relaxed.  The sum is exact only at rest, and what
+ * brought the trie to rest (a join, a lock) orders the adds before the
+ * sum.  A migration between the read of the CPU and the add does not
+ * matter: the add is atomic, and every shard counts.
  */
 static inline
 void ft_root_split_add(const struct cds_ft *ft, long delta)
@@ -5784,9 +5785,10 @@ void ft_root_split_add(const struct cds_ft *ft, long delta)
 }
 
 /*
- * The sum of the shards, read as signed.  Exact when no insert, remove or
- * bulk op is in flight.  Beside writers it may be off in either direction,
- * and below zero.  Stores nothing.
+ * Return the sum of the shards, read as signed.  It is exact when no
+ * insert, remove or bulk op is in flight.  Beside writers it may be off
+ * in either direction, even below zero.  cds_ft_count_keys clamps it.
+ * It only loads: readers call it.
  */
 static inline
 long ft_root_split_sum(const struct cds_ft *ft)

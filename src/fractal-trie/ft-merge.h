@@ -2525,13 +2525,13 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * which never exists at rest (root-is-internal invariant, ft-helpers.h).
 	 * Every root path consumed @src_side_txn.
 	 */
+	assert(!ms_ord || root_src || sdrun.armed);
+	assert(!src_side_txn);
 	/*
 	 * The root split counter: the src side published the removal of
 	 * the @cnt_src source keys (design section 9.1.5.1).
 	 */
 	ft_root_split_add(src_ft, -(long) cnt_src);
-	assert(!ms_ord || root_src || sdrun.armed);
-	assert(!src_side_txn);
 	/*
 	 * NO SRC DRAIN.  This worker is now CROSS-TRIE ONLY: the same-trie
 	 * rekey moved to ft-rekey.h.  The gates of ft_merge_at_inner leave
@@ -2798,8 +2798,9 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 */
 	ft_flip_txn_commit_unfailable(dst_ft, txn);
 	/*
-	 * The root split counter: the change in the distinct keys of dst.
-	 * A key found on both sides counts once, so it is not @cnt_src.
+	 * The root split counter: dst gains merged_keys - cnt_dst distinct
+	 * keys.  A key found on both sides counts once, so this can be
+	 * less than @cnt_src.
 	 */
 	ft_root_split_add(dst_ft, (long) merged_keys - (long) cnt_dst);
 
@@ -3407,6 +3408,12 @@ retry_merge:
 	 * ATOMICALLY with the structural publish, which is exact under
 	 * concurrent writers.
 	 */
+	/*
+	 * The root split counter: the attach committed the @cnt_src keys
+	 * into dst, which had no key under the merge point (design section
+	 * 9.1.5.1).
+	 */
+	ft_root_split_add(dst_ft, (long) cnt_src);
 
 	/*
 	 * Ordered list: every attach shape (GLUE, displaced-external, in-place
@@ -3418,11 +3425,6 @@ retry_merge:
 	 * the pre-reserved @run_splice_txn (un-abortable post-drain); the
 	 * fused common case frees that txn unused.
 	 */
-	/*
-	 * The root split counter: the attach committed the @cnt_src keys
-	 * into dst, where no key was (design section 9.1.5.1).
-	 */
-	ft_root_split_add(dst_ft, (long) cnt_src);
 	if (ms_ord && !mrun.armed) {
 		ft_ord_cell_run_splice(dst_ft, run_splice_txn, run_first,
 			run_last, pred, succ);

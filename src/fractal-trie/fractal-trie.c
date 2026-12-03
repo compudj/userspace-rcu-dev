@@ -1545,9 +1545,11 @@ void _cds_ft_debug_root_split_set_hook(void (*fn)(const struct cds_ft *));
 long _cds_ft_debug_root_split_sum(struct cds_ft *ft);
 
 /*
- * _cds_ft_debug_root_split_set_hook: call @fn after each successful commit
- * of a point op on a root split trie, before the commit adds its delta to
- * a shard.  NULL removes it.  Test use: set it before the writers start.
+ * _cds_ft_debug_root_split_set_hook: call @fn after each successful
+ * commit which changes the key count of a root split trie, outside a
+ * bulk op.  The call comes before the commit adds its delta to a shard.
+ * NULL removes the hook.  Test use: set it before the writers start.
+ * See ft_root_split_hook for what a hook which blocks holds up.
  */
 void _cds_ft_debug_root_split_set_hook(void (*fn)(const struct cds_ft *))
 {
@@ -1555,8 +1557,9 @@ void _cds_ft_debug_root_split_set_hook(void (*fn)(const struct cds_ft *))
 }
 
 /*
- * _cds_ft_debug_root_split_sum: the raw sum of the root split shards of
- * @ft, as signed, before any clamp.  0 without the root split.
+ * _cds_ft_debug_root_split_sum: return the sum of the shards of @ft as a
+ * signed value, without the clamp of cds_ft_count_keys.  Return 0 when
+ * @ft has no root split counter.
  */
 long _cds_ft_debug_root_split_sum(struct cds_ft *ft)
 {

@@ -3129,8 +3129,7 @@ struct ft_flip_txn {
 	 * the sum of the deltas of this txn's count folds, outside a bulk
 	 * op.  It is the change in the number of distinct keys which this
 	 * txn's commit makes.  ft_flip_txn_commit adds it to a shard of
-	 * @ft after a successful commit.  A failed commit frees it with the
-	 * txn.
+	 * @ft after a successful commit.  A failed commit drops it.
 	 */
 	long root_split_delta;
 	/*
@@ -9683,8 +9682,17 @@ static void ft_rank_txn_follow_on(struct cds_ft *ft,
 static void (*ft_rank_commit_hook)(struct cds_ft *ft);
 /*
  * Test hook (_cds_ft_debug_root_split_set_hook): called after a successful
- * commit of a point op on a root split trie, before its shard add.  A test
- * holds a writer there to make a count miss a key already visible.
+ * commit which changes the key count of a root split trie, before its
+ * shard add.  A test holds a writer there to make a count miss a key
+ * already visible.
+ *
+ * It is not debug-only: every such commit reads the pointer, in all
+ * builds, as with ft_rank_commit_hook.  The read is not atomic, so set
+ * it only while no writer runs.  The hook runs inside the writer's scope:
+ * in its read-side section on a FINE trie, and under the FT-wide lock on
+ * a COARSE trie (or on a FINE trie in a bulk window).  So a hook which
+ * blocks also holds up grace periods, and on a COARSE trie every other
+ * writer of the trie.
  */
 static void (*ft_root_split_hook)(const struct cds_ft *ft);
 
@@ -10012,11 +10020,11 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 		ft_born_rel_after = false;
 #endif
 		/*
-		 * The root split counter: the key change of this commit,
-		 * which its count folds noted.  After the releases, so that
-		 * the add does not lengthen a lock hold.  The change is
-		 * visible already, so a count beside this writer can miss it
-		 * until here.
+		 * The root split counter: add the key change which the count
+		 * folds of this commit noted.  Add it after the lock
+		 * releases, so that it does not lengthen a lock hold.  The
+		 * change is already visible, so a concurrent count can miss
+		 * it until this add.
 		 */
 		if (t->root_split_delta) {
 			if (caa_unlikely(ft_root_split_hook != NULL))
@@ -22219,11 +22227,12 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 	if (!ft->rank_stats)
 		return;
 	/*
-	 * The root split counter.  The delta of a fold is the change in
-	 * the number of distinct keys which its commit makes.  So note it
-	 * whatever node the climb stops at.  ft_flip_txn_commit adds it to
-	 * a shard after the commit.  A bulk op adds its own deltas, per
-	 * publish and per trie (design section 9.1.5.1).
+	 * The root split counter.  Note the delta before the climb, which
+	 * may stop at any uncounted node.  The deltas of a txn's folds sum
+	 * to the change in the number of distinct keys which its commit
+	 * makes.  ft_flip_txn_commit adds that sum to a shard after the
+	 * commit.  A bulk op adds its own deltas, per publish and per trie
+	 * (design section 9.1.5.1).
 	 */
 	if (ft->rank_root_split && !ft_in_bulk_op()) {
 		urcu_assert_debug(t->ft == ft);

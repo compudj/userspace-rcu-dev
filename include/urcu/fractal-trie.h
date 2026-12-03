@@ -2787,8 +2787,8 @@ bool cds_ft_empty(struct cds_ft *ft);
  * With the root split counter on
  * (cds_ft_group_attr_set_rank_root_split), the call does not walk the
  * trie, even with uncounted nodes.  It adds up one counter per
- * possible CPU.  Each insert or remove updates its counter just after
- * its change becomes visible to lookups.  The result is exact when no
+ * possible CPU.  Each insert or remove which changes the number of keys
+ * updates its counter just after its change becomes visible to lookups.  The result is exact when no
  * insert, remove or bulk operation runs during the call.  While writers
  * run, it may be off in either direction by the operations in
  * progress.  It may then miss a key which a lookup already finds.  A
@@ -3702,9 +3702,7 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
  *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
  * So cds_ft_count_keys reads one count per counted node whose parent is
- * uncounted, instead of the root count.  The root split counter
- * (cds_ft_group_attr_set_rank_root_split) removes that cost from
- * cds_ft_count_keys alone.  One benchmark ran on one NUMA
+ * uncounted, instead of the root count.  One benchmark ran on one NUMA
  * node, with 65536 4-byte keys which share their first 2 bytes.
  * Compared with L = 0:
  *   - at L = 1, cds_ft_count_keys was about 5 times slower, and
@@ -3713,6 +3711,9 @@ enum cds_ft_status cds_ft_group_attr_set_rank_stats(
  *     cds_ft_lookup_nth about 3 times slower.
  * Writers ran as fast at L = 1 as at L = 3, and as fast as without order
  * statistics.  Point lookups and cds_ft_next / cds_ft_prev are unaffected.
+ * With the root split counter (cds_ft_group_attr_set_rank_root_split),
+ * cds_ft_count_keys does not pay this cost.  The other queries above
+ * still do.
  *
  * Under concurrent writers, the sum of the children's counts is not
  * atomic.  For example, a key is removed from a child already read.  Then
@@ -3775,30 +3776,33 @@ enum cds_ft_status cds_ft_group_attr_set_rank_dynamic(
  * @attr: Fractal Trie group attributes.
  * @root_split: true to turn the root split counter on.
  *
- * It is valid only with order statistics on
- * (cds_ft_group_attr_set_rank_stats).  Otherwise cds_ft_group_create
- * returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.  The bulk operations
- * use the per-node counts to find the count they move, without a walk
- * of the whole moved subtree.
- *
- * The root then keeps no count, and is never made counted.  So writers
- * no longer contend on the root's count.  Each insert or remove adds 1
- * or -1 to the counter of its CPU, just after its change becomes
- * visible.  Each counter has a cache line of its own.
+ * With order statistics, every insert or remove of a key updates the
+ * count of the root.  So writers contend on the root.  With the root
+ * split counter on, the root keeps no count, and is never made counted.
+ * Each writer adds its change of the key count to a counter of its
+ * current CPU instead, just after the change becomes visible.  An
+ * insert of a new key adds 1.  A remove of the last node of a key adds
+ * -1.  An insert of a duplicate, a replace, or a remove of one
+ * duplicate adds nothing.  Each trie of the group allocates one counter
+ * per possible CPU, each on a cache line of its own.
  *
  * cds_ft_count_keys adds the counters up.  Its cost grows with the
  * number of possible CPUs, not with the size of the trie.  Its result
- * is exact when no insert, remove or bulk operation is in progress.
- * While writers run, it may be off in either direction by the
- * operations in progress.  It may then miss a key which a lookup
- * already finds.  A negative sum is returned as 0.
+ * is exact when no writer runs.  Its comment says how far off it can be
+ * while writers run.
  *
- * The other rank queries do not use the counters: cds_ft_lookup_nth,
- * the iterator skips, and cds_ft_count_keys_prefix with a non-empty
- * prefix.  The root split counter combines with
+ * cds_ft_lookup_nth, cds_ft_lookup_nth_last and the iterator skips do
+ * not use the counters.  They add the counts of the root's children, as
+ * with an uncounted depth of 1 (see "Read-side cost" at
+ * cds_ft_group_attr_set_rank_uncounted_depth).  cds_ft_count_keys_prefix
+ * with a non-empty prefix does not use them either.
+ *
+ * The root split counter combines with
  * cds_ft_group_attr_set_rank_uncounted_depth and
- * cds_ft_group_attr_set_rank_dynamic.  Each trie of the group
- * allocates one cache line per possible CPU.
+ * cds_ft_group_attr_set_rank_dynamic.  It needs order statistics
+ * (cds_ft_group_attr_set_rank_stats): the bulk operations read the
+ * count they move from the per-node counts.  Without order statistics,
+ * cds_ft_group_create returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.
  *
  * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for
  * a NULL @attr.

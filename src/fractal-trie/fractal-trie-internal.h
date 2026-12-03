@@ -2658,7 +2658,7 @@ struct cds_ft_group {
 	 */
 	bool rank_dynamic;
 	/*
-	 * @rank_root_split: the trie's key count is kept in per-CPU shards,
+	 * @rank_root_split: each trie's key count is kept in per-CPU shards,
 	 * and the root keeps no count word
 	 * (cds_ft_group_attr_set_rank_root_split).  Always false when rank
 	 * stats are off.
@@ -2865,10 +2865,11 @@ struct cds_ft {
 	bool rank_dynamic;
 	/*
 	 * Mirror of group->rank_root_split.  When true, @root_shards holds
-	 * the trie's key count, split in @nr_root_shards per-CPU counters
-	 * (ft_root_split_add, ft_root_split_sum).  All three are written
-	 * once, in cds_ft_create.  The shards are outside the struct, so
-	 * writers' adds never touch this line.
+	 * the trie's key count.  It is split into @nr_root_shards per-CPU
+	 * counters: see ft_root_split_add and ft_root_split_sum.
+	 * cds_ft_create writes all three once.  The shards are allocated
+	 * outside struct cds_ft, so the writers' adds do not touch the
+	 * cache lines of this struct.
 	 */
 	bool rank_root_split;
 	unsigned int nr_root_shards;

@@ -656,11 +656,13 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	/*
-	 * The root split is refused without rank stats, where the uncounted
-	 * depth and the dynamic mode are ignored.  Its bulk ops read the
-	 * count they move from the per-node counts.  Without them, each
-	 * bulk op would walk the whole moved subtree, and a caller who asked
-	 * for a cheap count would get an O(size) one with no warning.
+	 * Refuse the root split without rank stats.  The uncounted depth
+	 * and the dynamic mode are ignored there, but the root split is
+	 * not.  Its bulk ops read the count they move from the per-node
+	 * counts.  Without rank stats, each bulk op would walk the whole
+	 * moved subtree.  And if the attribute were ignored, a caller who
+	 * asked for a cheap cds_ft_count_keys would get an O(size) one,
+	 * with no warning.
 	 */
 	if (attr && attr->rank_root_split && !attr->rank_stats_set) {
 		*result_ft_group = NULL;
@@ -1040,9 +1042,10 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 		if (n < 1)
 			n = 1;
 		/*
-		 * At create, never lazily: an add follows a publish which
-		 * already took effect, so it must not fail.  Aligned, so that
-		 * each shard has a line of its own.
+		 * Allocate the shards here, never lazily.  An add follows a
+		 * publish which already took effect, so the add must not
+		 * fail.  Align the array, so that each shard has a cache line
+		 * of its own.
 		 */
 		if (posix_memalign((void **) &ft->root_shards,
 				CAA_CACHE_LINE_SIZE,
