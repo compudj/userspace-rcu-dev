@@ -13,8 +13,9 @@
  * cds_fair_mutex_trylock() takes it only when its queue is empty.  The
  * caller supplies a struct cds_fair_mutex_node, usually on its stack.
  * The node is the thread's place in the queue.  It must stay valid from
- * the lock until the unlock returns.  The holder is the first node of the queue.
- * Only the holder dequeues, so no internal lock is needed.
+ * the lock, or a successful try, until the unlock returns.  The holder
+ * is the first node of the queue.  Only the holder dequeues, so no
+ * internal lock is needed.
  *
  * Positions.  Each node carries a sequence number, one more than the one
  * of the node before it.  @served is the number of the holder.  So a
@@ -519,7 +520,10 @@ void __cds_fair_mutex_node_init(struct cds_fair_mutex_node *w)
 	uatomic_store(&w->seq, 0, CMM_RELAXED);
 }
 
-/* @w made the empty queue its tail: we hold the lock.  Link it. */
+/*
+ * We made @w the tail of the empty queue: we hold the lock.  Number @w,
+ * then link it after the head.
+ */
 static inline
 void __cds_fair_mutex_first(struct cds_fair_mutex *t,
 		struct cds_fair_mutex_node *w)
@@ -633,7 +637,7 @@ void cds_fair_mutex_lock(struct cds_fair_mutex *t, struct cds_fair_mutex_node *w
  * first, and makes no store when the queue is not empty.
  *
  * Return true when the call took the lock.  The caller then holds it,
- * as after cds_fair_mutex_lock.  It releases it with
+ * as after cds_fair_mutex_lock.  The caller releases it with
  * cds_fair_mutex_unlock(@t, @w).  As with cds_fair_mutex_lock, the
  * critical section of the previous holder happens before the caller's.
  *
@@ -654,21 +658,23 @@ bool cds_fair_mutex_trylock(struct cds_fair_mutex *t,
 		return false;
 	__cds_fair_mutex_node_init(w);
 	/*
-	 * The release orders the stores of the init before the link: a
-	 * locker which queues behind us reads our number and links to our
-	 * node.  The acquire is there for ThreadSanitizer only, as the
-	 * acquire loads of __cds_fair_mutex_park().
+	 * The release orders the stores of the init before the compare-and-
+	 * swap makes @w the tail.  A locker which queues behind us then reads
+	 * our number and links to our node.  The acquire is there for
+	 * ThreadSanitizer only, as are the acquire loads of
+	 * __cds_fair_mutex_park().
 	 */
 	if (uatomic_cmpxchg_mo(&t->tail.p, empty, &w->node, CMM_ACQ_REL,
 			CMM_RELAXED) != empty)
 		return false;
 	/*
-	 * The barrier of cds_fair_mutex_lock after the grant.  Here it
-	 * comes right after the compare-and-swap, before the empty-queue
-	 * arm reads @served, a field of the holder.  Pairs with the full
-	 * barrier of the last holder's dequeue, which emptied the queue.
-	 * See doc/litmus/FM-trylock.litmus, which models this barrier and
-	 * a release compare-and-swap.
+	 * The barrier which cds_fair_mutex_lock issues once it holds the
+	 * lock.  The compare-and-swap above is not a full barrier, and
+	 * __cds_fair_mutex_first() reads @served, which only holders write.
+	 * So the barrier comes right after the compare-and-swap.  Pairs
+	 * with the full barrier of the last holder's dequeue, which emptied
+	 * the queue.  See doc/litmus/FM-trylock.litmus, which models this
+	 * barrier with a release compare-and-swap.
 	 */
 	cmm_smp_mb();
 	__cds_fair_mutex_first(t, w);
