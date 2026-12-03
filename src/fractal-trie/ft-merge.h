@@ -1711,8 +1711,9 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		struct cds_ft *src_ft, struct ft_descent *d_src,
 		const uint8_t *src_key, size_t src_key_len, unsigned long cnt_src,
 		unsigned int off_src, struct ft_descent *d_dst,
-		unsigned long cnt_dst, unsigned int off_dst,
-		size_t dst_key_len, bool *contended, struct ft_op *op)
+		unsigned long cnt_dst, unsigned long cd_seam,
+		unsigned int off_dst, size_t dst_key_len, bool *contended,
+		struct ft_op *op)
 {
 	struct ft_glue gd, gs;
 	struct ft_merge_ctx ctx = { .dst_ft = dst_ft, .gd = &gd, .gs = &gs };
@@ -2801,7 +2802,13 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * The root split counter: dst gains merged_keys - cnt_dst distinct
 	 * keys.  A key found on both sides counts once, so this can be
 	 * less than @cnt_src.
+	 *
+	 * @cnt_dst counts the live dst, so no drain seam may come between
+	 * its read (ft_merge_at_inner) and the commit above.  None can:
+	 * the source is exclusive, and nothing from that read to here
+	 * calls ft_writer_lock_gp_wait.  @cd_seam checks it.
 	 */
+	FT_SEAM_CHECK(cd_seam);
 	ft_root_split_add(dst_ft, (long) merged_keys - (long) cnt_dst);
 
 	/*
@@ -3456,6 +3463,8 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 	struct ft_descent d_src, d_dst;
 	unsigned int off_src, off_dst;
 	unsigned long cnt_src, cnt_dst;
+	/* The seam count at the read of @cnt_dst (FT_SEAM_SNAP). */
+	unsigned long cd_seam;
 	enum ft_graft_swap_case ks, kd;
 	uint8_t okey_dst_buf[FT_MAX_KEY_LEN], okey_src_buf[FT_MAX_KEY_LEN];
 	const uint8_t *okey_dst = dst_key, *okey_src = src_key;
@@ -3583,15 +3592,18 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 	 * between mutators.  Take the reentrant writer-validation scope (like
 	 * cds_ft_graft_swap), NOT a blanket flavor read lock.
 	 *
-	 * The reason is the REKEY entries, not merge_at.  cds_ft_merge_at
-	 * consumes an EXCLUSIVE source.  So every ft_writer_lock_gp_wait on its
-	 * path is !src_ft->exclusive-gated and never runs.  This holds for both
-	 * calls here and both calls in ft_graft_keylen.  That path syncs
-	 * nowhere, and this is why the spine copy pins it under a read lock.
-	 * cds_ft_rekey_{graft,merge} share this body with src_ft == dst_ft, a
-	 * LIVE trie.  There those waits DO run.  A read lock held across one
-	 * would be a writer waiting on its own grace period.  One body serves
-	 * two source contracts, so the pin is taken per path, not here.
+	 * The source is EXCLUSIVE (gated above), so this path waits for no
+	 * grace period.  Its one drain seam is in the ft_detach_keylen of the
+	 * source below, and is skipped for an exclusive trie.  ft_graft_keylen
+	 * drains nothing.  The spine copy reaches no seam at all.  So the
+	 * spine copy can pin its attempt under a read section
+	 * (ft_op_begin), and no seam comes between its read of @cnt_dst
+	 * and its commit (FT_SEAM_SNAP / FT_SEAM_CHECK).
+	 *
+	 * The pin is taken per path, not here, for a past reason: the
+	 * same-trie rekeys shared this body, and their seams do wait.  A
+	 * read lock held across one would be a writer waiting on its own
+	 * grace period.  The rekeys now live in ft-rekey.h.
 	 */
 	ft_crosstrie_lock_mode_guard(dst_ft, src_ft);
 	CDS_FT_SCOPED_WRITER(dst_ft);
@@ -3738,6 +3750,7 @@ merge_spine_retry:
 	}
 	kd = ft_merge_descend(dst_ft, okey_dst, dst_key_len, &d_dst,
 			&off_dst, &cnt_dst);
+	cd_seam = FT_SEAM_SNAP();
 	MRG_SKIPCONF_PROBE(2, d_dst);
 	/*
 	 * Reanchor level-move: a peer chain-merge absorbed this slot's level
@@ -3783,8 +3796,8 @@ merge_spine_retry:
 		md_contended = false;
 		status = ft_merge_spine_copy(dst_ft, src_ft, &d_src,
 				okey_src, src_key_len, cnt_src, off_src,
-				&d_dst, cnt_dst, off_dst, dst_key_len,
-				&md_contended, &optxn);
+				&d_dst, cnt_dst, cd_seam, off_dst,
+				dst_key_len, &md_contended, &optxn);
 		if (md_contended) {
 			/*
 			 * Contention, nothing moved.  Re-pin, re-descend
