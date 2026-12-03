@@ -38678,21 +38678,27 @@ static bool rlf_has(struct cds_ft *ft, const uint8_t *k, size_t len)
 }
 
 /*
- * Fail the growth of a rekey's lock registry
- * (cds_ft_fault_lockreg_countdown).  The moved junction "sx" has all
- * 256 children, each an internal node.  So the COW of the junction
- * takes 257 locks, the registry's whole inline floor, and the op must
- * grow it.  A growth that failed inside the registration used to stop
- * the process.  The op now reserves its registry before it registers,
- * and the reservation fails clean.
+ * Fail the growth of a rekey's lock registry and @covered set
+ * (cds_ft_fault_lockreg_countdown).  The trie holds "q", "sy", and "sx"
+ * followed by every byte and then 'a' or 'b'.  So the junction "sx" has
+ * 256 children, each an internal node with two leaves.  Each op moves
+ * "sx" to "d".  Its COW of "sx" takes 257 locks, which fills the inline
+ * floor.  So the op must grow both arrays.  A growth inside a
+ * registration cannot unwind: its failure stops the process.  So the op
+ * reserves both arrays before it registers, where a failure unwinds.
  *
- * Fail each growth in turn, for cds_ft_rekey_graft, for
- * cds_ft_rekey_merge, and for cds_ft_rekey_merge into an occupied "d"
- * (key "d", 0, "c"), which takes the merge arm.  A failed growth must
- * return MEMORY_ERROR with every key in place, and no lock release may
- * underflow.  The last run, which no fault reaches, must move every
- * key.  The knob must fire at least once per op, or the shape no longer
- * grows the registry and the test proves nothing.
+ * The test runs three ops:
+ *   - cds_ft_rekey_graft;
+ *   - cds_ft_rekey_merge into an absent "d", which takes the graft arm;
+ *   - cds_ft_rekey_merge into an occupied "d" (the key "d\0c"), which
+ *     takes the merge arm.
+ * For each op, it fails each growth in turn, then runs once with no
+ * failure.  It checks that:
+ *   - a failed growth returns MEMORY_ERROR with every key in place;
+ *   - no lock release underflows, when the detector is armed;
+ *   - the run with no failure moves every key.
+ * The knob must fire at least once per op.  Otherwise the shape no
+ * longer grows the arrays, and the test proves nothing.
  */
 static int test_rekey_lockreg_fault(void)
 {

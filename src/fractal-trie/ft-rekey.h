@@ -2429,23 +2429,27 @@ void ft_rekey_marks_to_txn(struct ft_flip_txn *txn,
  *   - @marks_left: the marks not yet registered, and those still to be
  *     taken (the caller knows which arm it is on);
  *   - FT_REKEY_LOCKS_FIXED, the fixed-size sets:
- *     - three recompactions (the fold's slot drop, the graft store's
- *       relocation, the detach's own), each its {P, GP} release pair,
- *       its retire and its born copy: 3 x 4;
+ *     - three recompactions: the fold's slot drop, the graft store's
+ *       relocation and the detach's own.  Each counts 4: its {P, GP}
+ *       release pair, its retire and its born copy;
  *     - the detach's compressed-parent replace (two members and the
  *       run) and its fused chain-compress (four members): 7;
  *     - the parent locks or guards of the detach, and the climb fold's
  *       resting node and survivor: 4;
  *     - three ordered-cell lock sets of at most FT_LOCK_ORDER_MAX
  *       each, and the root lock: 3 x 16 + 1;
- *   - the source path, twice (the detach's orphan chain and the climb
- *     fold's chain): every node on it consumes a byte of @src_len, so
- *     it has at most @src_len + 1 nodes, plus a trailing compressed
- *     node;
- *   - each glue: its deferred re-parents (the merge's COW helpers add
- *     one each, twice), its fenced retires, and its publish parent,
- *     publish grandparent and split node.  A glue not yet built is
- *     counted at its floor, which no non-merge arm grows.
+ *   - the source path, twice: once for the detach's orphan chain, once
+ *     for the climb fold's chain.  Every node on the path consumes a
+ *     byte of @src_len.  So the path has at most @src_len + 1 nodes,
+ *     plus a trailing compressed node;
+ *   - each glue, at its current capacity:
+ *     - its deferred re-parents, plus one for each of the merge's two
+ *       COW helpers (ft_rekey_merge_cow_publish_parent,
+ *       ft_rekey_merge_cow_after_detach);
+ *     - its fenced retires;
+ *     - its publish parent, publish grandparent and split node.
+ *     A glue not yet built counts at its floor.  No non-merge arm grows
+ *     a glue past its floor.
  * An overcount costs at most one allocation.  An undercount trips the
  * debug assert of the registration that crosses it.
  *
@@ -4821,8 +4825,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * which the inline floor holds.  Its marks are not
 		 * registered yet.  The one mark still to come on this arm is
 		 * the GLUE shape's displaced child.  A failure here unwinds
-		 * like the COW's own: nothing is published, the @marks sweep
-		 * releases the marks, and S_top' is freed after the txn.
+		 * as a failed COW does.  Nothing is published, and the
+		 * @marks sweep releases the marks.  S_top' is freed after
+		 * the txn.
 		 */
 		if (!ft_rekey_reserve_lockset(txn, nr_marks + 1, src_len,
 				NULL, NULL)) {
@@ -9293,23 +9298,36 @@ cells_done:
 		ret = 0;
 	} else {
 		/*
-		 * Abort (a peer won a raced MW slot): NOTHING published.  So
-		 * reclaim every UNPUBLISHED fresh copy and abort the glue
-		 * build.  The copies are:
+		 * The commit failed: NOTHING published.  So reclaim every
+		 * UNPUBLISHED fresh copy and abort the glue build.  The
+		 * copies are:
 		 *  - S_top';
 		 *  - the graft's relocated dst-parent copy (@gst_st.dest);
-		 *  - the detach's relocated BP copy (@detach_rc.new_flag).
+		 *  - the detach's copies: its relocated BP copy
+		 *    (@detach_rc.new_flag) and its collapse's run.
 		 * The retired old copies stay LIVE (their tombstones rolled
-		 * back), so they are NOT freed here.  Unreachable under the
-		 * single-writer contract, kept leak-free for future concurrent
-		 * use.  The commit fault knob reaches it
-		 * (test_fine_lock_rekey_merge_bail).
+		 * back), so they are NOT freed here.
+		 *
+		 * The commit fails here when:
+		 *  - an acquire on @txn missed (@acquire_miss).  The commit
+		 *    discards the txn: ABORT, or MEMORY_ERROR when the take
+		 *    failed for memory (@acquire_enomem);
+		 *  - the engine latched its out-of-memory mark: a failed
+		 *    reserve, or the block allocation of the commit's
+		 *    install.  The commit reports MEMORY_ERROR;
+		 *  - the commit fault knob fired
+		 *    (test_fine_lock_rekey_merge_bail).
+		 * The forced miss above, for a fresh head cell with no swap,
+		 * is a guard: every exit of the cells stage which reaches the
+		 * commit swaps the cell in.  A peer which wins a raced MW
+		 * slot cannot reach this arm either: the rekey excludes
+		 * every writer.  The arm is kept leak-free for every route.
 		 *
 		 * The failed commit has already destroyed @txn: every
 		 * failure exit of ft_flip_txn_commit releases the registry
-		 * before it returns.  So only the glues' fences are left.
-		 * Abort the glues first, then free the copies, in the order
-		 * of the other bails.
+		 * before it returns.  So only the glues may still hold a
+		 * fence.  Abort the glues first, then free the copies, as
+		 * the other bails do.  No copy is then freed under a fence.
 		 */
 		ft_glue_abort(ft, &glue);
 		if (src_glue_live) {	/* merged cluster's src side */

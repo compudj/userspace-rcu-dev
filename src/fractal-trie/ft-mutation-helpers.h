@@ -3052,15 +3052,15 @@ struct ft_flip_txn {
 	unsigned int nr_covered;
 	/*
 	 * @covered grows like @locks: an inline floor, then the heap.  A
-	 * lock set as wide as a node's fan-out plus its node (a rekey's COW
-	 * of a junction with 256 children) fills the floor by itself.
+	 * rekey's COW of a junction with 256 children files 257 members.
+	 * That fills the floor by itself.
 	 */
 	unsigned int cap_covered;
 	/*
-	 * The number of entries an op promised @locks and @covered will not
-	 * exceed (ft_flip_txn_reserve_lockset), or 0 when it promised none.
-	 * Both are reserved to it, so a registration within it never
-	 * allocates.  Debug builds assert it.
+	 * The largest @n an op gave ft_flip_txn_reserve_lockset, or 0 if
+	 * it gave none.  @locks and @covered both have room for it, so a
+	 * registration within it never allocates.  Debug builds assert
+	 * that every registration stays within it.
 	 */
 	unsigned int locks_bound;
 	struct cds_ft_metadata *covered_floor[FT_FLIP_TXN_FLOOR_LOCKS];
@@ -7327,7 +7327,10 @@ bool ft_flip_txn_locks_grow(struct ft_flip_txn *t, unsigned int want)
 	return true;
 }
 
-/* Grow @covered to hold @want members, as ft_flip_txn_locks_grow does. */
+/*
+ * Grow @covered to hold @want members, as ft_flip_txn_locks_grow does.
+ * Return false when out of memory.
+ */
 static inline
 bool ft_flip_txn_covered_grow(struct ft_flip_txn *t, unsigned int want)
 {
@@ -7373,10 +7376,11 @@ bool ft_flip_txn_reserve_locks(struct ft_flip_txn *t, unsigned int n)
 
 /*
  * Reserve @n entries in both @locks and @covered, for an op which bounds
- * every lock it will register or file on @t.  Call it where -ENOMEM still
- * unwinds cleanly: from then on no registration allocates, so none can
- * stop the process.  A registration past @n means the bound is wrong;
- * debug builds assert on it.
+ * every lock it will register or file on @t.  Return false when out of
+ * memory.  Call it where -ENOMEM still unwinds cleanly.  From then on, no
+ * registration allocates, so none can stop the process.  Debug builds
+ * assert that no registration goes past @n, which would mean the bound
+ * is wrong.
  *
  * The first such reservation also asserts that nothing grew before it:
  * a growth there could have failed with nowhere to unwind to.
@@ -7492,10 +7496,9 @@ void ft_flip_txn_lock_register(struct ft_flip_txn *t,
  *
  * Idempotent.  A full @covered grows.  A growth which cannot allocate calls
  * abort(): an unfiled member would make its next record stop far from the
- * cause.  (Under the MCAS engine a miss cost an MW record, so a full array
- * was silently tolerated.)  An op which can file more members than the
- * inline floor (FT_FLIP_TXN_FLOOR_LOCKS) reserves @covered up front, where
- * it can still unwind: ft_flip_txn_reserve_lockset reserves both @locks and
+ * cause.  An op which can file more members than the inline floor
+ * (FT_FLIP_TXN_FLOOR_LOCKS) reserves @covered up front, where it can still
+ * unwind: ft_flip_txn_reserve_lockset reserves both @locks and
  * @covered.  ft_flip_txn_reserve_locks grows @locks only.
  */
 static inline
@@ -7902,7 +7905,8 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
 
 
 /*
- * Test witnesses, read by _cds_ft_debug_registry_yields:
+ * Test witnesses, read by _cds_ft_debug_registry_yields (the first two)
+ * and _cds_ft_debug_restate_bails (the last two):
  *   - ft_yield_orphan_reg counts the orphan locks which the sweep of a
  *     deferred detach registered on the caller's txn;
  *   - ft_yield_stp_reg counts the rekey bails (bail_build) which found

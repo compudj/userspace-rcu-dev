@@ -438,7 +438,7 @@ bool ft_txn_reserve(struct ft_txn *h, unsigned int cap)
 /*
  * Test-only: fail a reserve of @h as an allocation failure does.  Latch the
  * engine's sticky out-of-memory mark, which a failed urcu_txn_sw_reserve
- * sets.  The commit then reports MEMORY_ERROR.
+ * sets.  The commit then reports MEMORY_ERROR.  Return false.
  */
 FT_TXN_INLINE
 bool ft_txn_reserve_fault(struct ft_txn *h)

@@ -7570,18 +7570,18 @@ end:
 		}
 	} else if (old_recompacted_node) {
 		/*
-		 * Once the recompaction has set @old_recompacted_node, every
-		 * exit returns 0 or -EAGAIN:
-		 *   - the recompaction sets it only on its success path;
+		 * The recompaction sets @old_recompacted_node only on its
+		 * success path.  Every exit after that returns 0 or -EAGAIN:
 		 *   - the re-plans after it return -EAGAIN;
-		 *   - ft_remove_one_commit runs only on the in-place arm
-		 *     (@pub armed), never beside a recompaction;
 		 *   - a failed ft_remove_commit_rec returns -EAGAIN, even on
 		 *     an out-of-memory status;
-		 *   - the orphan sweep does not change @ret.
+		 *   - the orphan sweep does not change @ret;
+		 *   - ft_remove_one_commit can return -ENOMEM, but it runs
+		 *     only on the in-place arm (@pub->armed), never beside a
+		 *     recompaction.
 		 * So the OLD node is freed only after a commit of this detach
-		 * unlinked it.  Under @record_only, nothing here commits: both
-		 * copies go to the caller (above), on success and on error.
+		 * unlinked it.  This arm never runs under @record_only: the
+		 * two arms above hand both copies to the caller.
 		 */
 		urcu_assert_debug(ret == 0 || ret == -EAGAIN);
 		urcu_assert_debug(!record_only);
