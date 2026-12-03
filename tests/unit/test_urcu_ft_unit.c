@@ -81,9 +81,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (463 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (470 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (407 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (414 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -350,6 +350,12 @@ extern unsigned long _cds_ft_debug_rank_recount_passes(
 		struct cds_ft_rank_recount_state *st);
 extern void _cds_ft_debug_rank_recount_miss(unsigned int n);
 extern long _cds_ft_debug_rank_uncounted_height(struct cds_ft *ft);
+extern unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
+		unsigned int nr);
+extern void _cds_ft_debug_rank_reader_miss(unsigned int n);
+extern unsigned long _cds_ft_debug_rank_reader_lane_max(void);
+extern void _cds_ft_debug_rank_lane_hold(struct cds_ft *ft, int mode);
+extern unsigned long _cds_ft_debug_rank_gaveup(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_fo_pending(void);
 #define RLN_BEGIN(ft, force)	rrc_begin(ft, force)
 extern unsigned long _cds_ft_debug_lock_underflows(void);
@@ -44713,6 +44719,8 @@ static int runc_check_all(struct cds_ft *ft, const char *what)
  * clears both.  rb_form_set and the root split tests set them.
  */
 static bool runc_root_split, runc_list_off;
+/* The next runc_create_ex sets cds_ft_group_attr_set_rank_reader_promote. */
+static bool runc_reader_promote;
 
 static struct cds_ft *runc_create_ex(unsigned int depth, size_t klen,
 		bool dynamic, struct cds_ft_group **group_out)
@@ -44739,7 +44747,10 @@ static struct cds_ft *runc_create_ex(unsigned int depth, size_t klen,
 	    (runc_list_off &&
 	     cds_ft_group_attr_set_ordered_list(attr, false) < 0))
 		abort();
-	runc_root_split = runc_list_off = false;
+	if (runc_reader_promote &&
+	    cds_ft_group_attr_set_rank_reader_promote(attr, true) < 0)
+		abort();
+	runc_root_split = runc_list_off = runc_reader_promote = false;
 	if (cds_ft_group_create(attr, group_out) < 0)
 		abort();
 	cds_ft_group_attr_destroy(attr);
@@ -48024,6 +48035,444 @@ static int test_rank_recount_in_flight(void)
 	return ret;
 }
 
+/*
+ * READER PROMOTION (cds_ft_group_attr_set_rank_reader_promote, design
+ * section 5.6 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).  The
+ * tests use rln_fill(0, ..., 2): the root and Y = 0x10 are uncounted, and
+ * Y's children are counted.  A query whose sum reaches Y is
+ * cds_ft_count_keys_prefix(ft, { 0x10 }, 1).  The writers' follow-on is
+ * off (rln_fill), and the reader path ignores that switch.  The reader
+ * counts (_cds_ft_debug_rank_reader_counts) exist in debug builds only:
+ * elsewhere the tests check the trie state alone.
+ */
+enum {	/* FT_RRD_* of ft-mutation-helpers.h */
+	RRP_ATTEMPT, RRP_EXCL, RRP_NESTED, RRP_BULK, RRP_COUNTED,
+	RRP_ACTIVE, RRP_BUSY, RRP_COUNTED_IN_LANE, RRP_DONE, RRP_NONE,
+	RRP_REFUSED, RRP_MISS, RRP_NR
+};
+
+/* Snapshot the reader counts.  Return true when the build keeps them. */
+static bool rrp_counts(unsigned long *c)
+{
+	return _cds_ft_debug_rank_reader_counts(c, RRP_NR) >= RRP_NR;
+}
+
+/* True when the build keeps the reader counts. */
+static bool rrp_kept(void)
+{
+	unsigned long c[RRP_NR];
+
+	return rrp_counts(c);
+}
+
+/* The move of reader count @i since @c0, or 0 without the counts. */
+static unsigned long rrp_delta(const unsigned long *c0, unsigned int i)
+{
+	unsigned long c[RRP_NR];
+
+	if (!rrp_counts(c))
+		return 0;
+	return c[i] - c0[i];
+}
+
+static unsigned long rrp_query(struct cds_ft *ft)
+{
+	static const uint8_t p[1] = { 0x10 };
+	unsigned long n;
+
+	rcu_read_lock();
+	n = cds_ft_count_keys_prefix(ft, p, 1);
+	rcu_read_unlock();
+	return n;
+}
+
+/* Y's state: uncounted, and its heat. */
+static int rrp_y(struct cds_ft *ft, int *unc, unsigned long *heat)
+{
+	static const uint8_t p[1] = { 0x10 };
+	int r;
+
+	rcu_read_lock();
+	r = _cds_ft_debug_rank_node_at(ft, p, 1, unc, heat);
+	rcu_read_unlock();
+	return r;
+}
+
+static struct cds_ft *rrp_fill(bool shared, struct cds_ft_group **group)
+{
+	runc_reader_promote = true;
+	return rln_fill(0, shared, 2, group);
+}
+
+/*
+ * Test 2 of section 5.6.12: group create refuses the option without the
+ * dynamic mode, without rank stats, and with COARSE or EXTERNAL_SYNC
+ * writers.  It keeps it with FINE writers and the dynamic mode.
+ */
+static int test_rank_reader_promote_attr(void)
+{
+	static const struct {
+		bool rank, dynamic;
+		int sync;	/* -1: unset (FINE) */
+		enum cds_ft_status want;
+	} cases[] = {
+		{ true, true, -1, CDS_FT_STATUS_OK },
+		{ true, true, CDS_FT_WRITER_LOCK_FINE, CDS_FT_STATUS_OK },
+		{ true, false, -1, CDS_FT_STATUS_INVALID_ARGUMENT_ERROR },
+		{ false, true, -1, CDS_FT_STATUS_INVALID_ARGUMENT_ERROR },
+		{ true, true, CDS_FT_WRITER_LOCK_COARSE,
+			CDS_FT_STATUS_INVALID_ARGUMENT_ERROR },
+		{ true, true, CDS_FT_WRITER_EXTERNAL_SYNC,
+			CDS_FT_STATUS_INVALID_ARGUMENT_ERROR },
+	};
+	unsigned int i;
+	int ret = 0;
+
+	if (cds_ft_group_attr_set_rank_reader_promote(NULL, true) !=
+			CDS_FT_STATUS_INVALID_ARGUMENT_ERROR)
+		ret = -1;
+	for (i = 0; i < CAA_ARRAY_SIZE(cases); i++) {
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group = NULL;
+		enum cds_ft_status st;
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+		    cds_ft_group_attr_set_rank_stats(attr, cases[i].rank) < 0 ||
+		    cds_ft_group_attr_set_rank_dynamic(attr,
+				cases[i].dynamic) < 0 ||
+		    cds_ft_group_attr_set_rank_reader_promote(attr, true) < 0)
+			abort();
+		if (cases[i].sync >= 0 && cds_ft_group_attr_set_writer_sync(
+				attr, (enum cds_ft_writer_sync) cases[i].sync) < 0)
+			abort();
+		st = cds_ft_group_create(attr, &group);
+		cds_ft_group_attr_destroy(attr);
+		if (st != cases[i].want || (st == CDS_FT_STATUS_OK &&
+				!cds_ft_group_rank_reader_promote(group))) {
+			fprintf(stderr, "reader promote attr case %u: status "
+				"%d, want %d\n", i, (int) st,
+				(int) cases[i].want);
+			ret = -1;
+		}
+		if (st == CDS_FT_STATUS_OK)
+			cds_ft_group_destroy(group);
+	}
+	return ret;
+}
+
+/*
+ * Test 1: without the option, every rank query on a cold uncounted node
+ * stores nothing: no reader count moves, and Y stays uncounted.
+ */
+static int test_rank_reader_promote_default_off(void)
+{
+	static const uint8_t p[1] = { 0x10 };
+	unsigned long c0[RRP_NR], before;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft;
+	int ret = 0;
+
+	ft = rln_fill(0, true, 2, &group);
+	_cds_ft_debug_rank_epoch_advance(8);
+	before = rdyn_uncounted(ft);
+	(void) rrp_counts(c0);
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	(void) cds_ft_count_keys(ft);
+	(void) cds_ft_count_keys_prefix(ft, p, 1);
+	(void) cds_ft_lookup_nth(ft, iter, 3);
+	(void) cds_ft_lookup_nth_last(ft, iter, 3);
+	if (cds_ft_lookup_first(ft, iter) == CDS_FT_STATUS_OK)
+		(void) cds_ft_iter_skip_forward(ft, iter, 20);
+	if (cds_ft_lookup_last(ft, iter) == CDS_FT_STATUS_OK)
+		(void) cds_ft_iter_skip_reverse(ft, iter, 20);
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	if (rdyn_uncounted(ft) != before || rrp_delta(c0, RRP_ATTEMPT) ||
+			_cds_ft_debug_rank_promotions(ft)) {
+		fprintf(stderr, "reader promote off: %lu uncounted (was %lu), "
+			"%lu attempts\n", rdyn_uncounted(ft), before,
+			rrp_delta(c0, RRP_ATTEMPT));
+		ret = -1;
+	}
+	if (!ret)
+		ret = runc_check_all(ft, "reader promote off");
+	if (rln_finish(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Test 3: a reader promotes the cold nodes left by writers.  Forced
+ * demotions leave about 40 nodes uncounted, then the heat clock moves 8
+ * epochs.  Each round runs cds_ft_count_keys and one prefix count per
+ * first byte.  Each call promotes at most one node, from the bottom.  The
+ * demoted nodes must all be counted again: the uncounted height falls to
+ * that of the pinned nodes.  A red control runs the same with the option
+ * off: no node is promoted.
+ */
+static int test_rank_reader_promote_cold(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	unsigned int pass, calls;
+	int ret = 0;
+
+	for (pass = 0; pass < 2 && !ret; pass++) {
+		unsigned long left0, left;
+		long height;
+		struct timespec t0, t1;
+
+		runc_reader_promote = !pass;
+		ft = rrc_fill(0, true, 40, 99, &group);
+		_cds_ft_debug_rank_epoch_advance(8);
+		left0 = rrc_left(ft);
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		for (calls = 0; calls < 4000 && rrc_left(ft); ) {
+			uint8_t c;
+
+			rcu_read_lock();
+			(void) cds_ft_count_keys(ft);
+			calls++;
+			for (c = 'a'; c <= 'd'; c++, calls++)
+				(void) cds_ft_count_keys_prefix(ft, &c, 1);
+			rcu_read_unlock();
+			rcu_quiescent_state();
+		}
+		left = rrc_left(ft);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		rcu_read_lock();
+		height = _cds_ft_debug_rank_uncounted_height(ft);
+		rcu_read_unlock();
+		diag("reader promote %s: %lu demoted nodes, %lu left after %u "
+			"calls, %lu us, height %ld", pass ? "off" : "on", left0,
+			left, calls, (unsigned long) ((t1.tv_sec - t0.tv_sec) * 1000000L +
+			(t1.tv_nsec - t0.tv_nsec) / 1000),
+			height);
+		if (!left0 || (!pass && (left ||
+				height > (long) rdyn_pinned_root(group) - 1)) ||
+				(pass && left != left0)) {
+			fprintf(stderr, "reader promote cold %s: %lu of %lu "
+				"left, height %ld\n", pass ? "off" : "on", left,
+				left0, height);
+			ret = -1;
+		}
+		if (!ret)
+			ret = runc_check_all(ft, "reader promote cold");
+		if (rln_finish(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * Test 4: right after a demotion, Y is hot.  Readers note no candidate,
+ * make no attempt and promote nothing, until the heat clock moves.
+ */
+static int test_rank_reader_promote_hot(void)
+{
+	struct cds_ft_group *group;
+	unsigned long c0[RRP_NR];
+	struct cds_ft *ft;
+	unsigned int i;
+	int ret = 0;
+
+	ft = rrp_fill(true, &group);
+	(void) rrp_counts(c0);
+	for (i = 0; i < 20; i++)
+		(void) rrp_query(ft);
+	if (rdyn_uncounted(ft) != 2 || rrp_delta(c0, RRP_ATTEMPT)) {
+		fprintf(stderr, "reader promote hot: %lu uncounted, %lu "
+			"attempts\n", rdyn_uncounted(ft),
+			rrp_delta(c0, RRP_ATTEMPT));
+		ret = -1;
+	}
+	_cds_ft_debug_rank_epoch_advance(8);
+	(void) rrp_query(ft);
+	if (!ret && (rdyn_uncounted(ft) != 1 ||
+			(rrp_kept() && rrp_delta(c0, RRP_DONE) != 1))) {
+		fprintf(stderr, "reader promote hot: cold Y not promoted "
+			"(%lu uncounted)\n", rdyn_uncounted(ft));
+		ret = -1;
+	}
+	if (!ret)
+		ret = runc_check_all(ft, "reader promote hot");
+	if (rln_finish(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Test 5: with the lane held (_cds_ft_debug_rank_lane_hold), a query on
+ * cold Y stores nothing: Y stays uncounted, and its heat stays.  With the
+ * mutex only, the try fails (busy).  With @active raised too, the reader
+ * does not even try (active).  Once the lane is released, the next query
+ * promotes Y.
+ */
+static int test_rank_reader_promote_lane_busy(void)
+{
+	struct cds_ft_group *group;
+	unsigned long c0[RRP_NR], heat0, heat;
+	struct cds_ft *ft;
+	int ret = 0, mode, unc;
+
+	ft = rrp_fill(true, &group);
+	_cds_ft_debug_rank_epoch_advance(8);
+	for (mode = 1; mode <= 2 && !ret; mode++) {
+		if (rrp_y(ft, &unc, &heat0) || !unc)
+			abort();
+		(void) rrp_counts(c0);
+		_cds_ft_debug_rank_lane_hold(ft, mode);
+		(void) rrp_query(ft);
+		_cds_ft_debug_rank_lane_hold(ft, 0);
+		if (rrp_y(ft, &unc, &heat) || !unc || heat != heat0 ||
+				rdyn_uncounted(ft) != 2 ||
+				(rrp_kept() && rrp_delta(c0, mode == 1 ?
+					RRP_BUSY : RRP_ACTIVE) != 1)) {
+			fprintf(stderr, "reader promote lane mode %d: Y "
+				"uncounted %d, heat %lu (was %lu)\n", mode, unc,
+				heat, heat0);
+			ret = -1;
+		}
+	}
+	(void) rrp_counts(c0);
+	(void) rrp_query(ft);
+	if (!ret && (rdyn_uncounted(ft) != 1 ||
+			(rrp_kept() && rrp_delta(c0, RRP_DONE) != 1))) {
+		fprintf(stderr, "reader promote lane: Y not promoted after "
+			"the release\n");
+		ret = -1;
+	}
+	if (!ret)
+		ret = runc_check_all(ft, "reader promote lane");
+	if (rln_finish(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Tests 6 and 7: REFUSED and MISS.  A writer below Y blocks in its
+ * commit, holding the lock of a child of Y.  A query on cold Y then
+ * gives up (REFUSED), and saturates Y's heat: the next queries make no
+ * attempt.  Its lane episode lasts at most FT_RANK_READER_PROMOTE_NS
+ * (20 us) plus a margin (_cds_ft_debug_rank_reader_lane_max).  Then the
+ * same for MISS, forced by _cds_ft_debug_rank_reader_miss.  After the
+ * cool-down, a query promotes Y.
+ */
+static int test_rank_reader_promote_giveup(void)
+{
+	const unsigned long margin_ns = 5000000;	/* preemption */
+	unsigned long c0[RRP_NR], gaveup0, heat, lane_max;
+	struct cds_ft_group *group;
+	struct rln_writer w;
+	struct cds_ft *ft;
+	int ret = 0, unc, kind;
+
+	ft = rrp_fill(true, &group);
+	for (kind = 0; kind < 2 && !ret; kind++) {
+		_cds_ft_debug_rank_epoch_advance(8);
+		gaveup0 = _cds_ft_debug_rank_gaveup(ft);
+		(void) rrp_counts(c0);
+		if (!kind)
+			rln_block(&w, ft, rln_key(0x10, 30));
+		else
+			_cds_ft_debug_rank_reader_miss(1);
+		(void) rrp_query(ft);
+		if (!kind)
+			rln_unblock(&w);
+		_cds_ft_debug_rank_reader_miss(0);
+		if (rrp_y(ft, &unc, &heat) || !unc || heat < 8 ||
+				_cds_ft_debug_rank_gaveup(ft) != gaveup0 + 1 ||
+				(rrp_kept() && rrp_delta(c0, kind ?
+					RRP_MISS : RRP_REFUSED) != 1)) {
+			fprintf(stderr, "reader promote %s: Y uncounted %d, "
+				"heat %lu, gave up %lu\n",
+				kind ? "miss" : "refused", unc, heat,
+				_cds_ft_debug_rank_gaveup(ft) - gaveup0);
+			ret = -1;
+		}
+		/* Within the cool-down: no attempt. */
+		(void) rrp_counts(c0);
+		(void) rrp_query(ft);
+		if (!ret && (rdyn_uncounted(ft) != 2 ||
+				rrp_delta(c0, RRP_ATTEMPT))) {
+			fprintf(stderr, "reader promote %s: an attempt within "
+				"the cool-down\n", kind ? "miss" : "refused");
+			ret = -1;
+		}
+	}
+	lane_max = _cds_ft_debug_rank_reader_lane_max();
+	diag("reader promote give-up: longest reader episode %lu ns",
+		lane_max);
+	if (!ret && lane_max > 20000 + margin_ns) {
+		fprintf(stderr, "reader promote: a reader episode of %lu ns\n",
+			lane_max);
+		ret = -1;
+	}
+	_cds_ft_debug_rank_epoch_advance(8);
+	(void) rrp_query(ft);
+	if (!ret && rdyn_uncounted(ft) != 1) {
+		fprintf(stderr, "reader promote give-up: Y not promoted after "
+			"the cool-down\n");
+		ret = -1;
+	}
+	if (!ret)
+		ret = runc_check_all(ft, "reader promote give-up");
+	if (rln_finish(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Tests 8 and 9: with the bulk gate raised (_cds_ft_debug_bulk_gate_enter),
+ * a query on cold Y makes no attempt.  On a trie made exclusive
+ * (cds_ft_make_exclusive), the same.  Once the gate is lowered, or the
+ * trie is shared again, the next query promotes Y.
+ */
+static int test_rank_reader_promote_bulk_exclusive(void)
+{
+	struct cds_ft_group *group;
+	unsigned long c0[RRP_NR];
+	struct cds_ft *ft;
+	int ret = 0, pass;
+
+	for (pass = 0; pass < 2 && !ret; pass++) {
+		const char *what = pass ? "exclusive" : "bulk gate";
+
+		ft = rrp_fill(true, &group);
+		_cds_ft_debug_rank_epoch_advance(8);
+		if (pass)
+			cds_ft_make_exclusive(ft);
+		(void) rrp_counts(c0);
+		if (!pass)
+			_cds_ft_debug_bulk_gate_enter(ft);
+		(void) rrp_query(ft);
+		if (!pass)
+			_cds_ft_debug_bulk_gate_exit(ft);
+		if (rdyn_uncounted(ft) != 2 || (rrp_kept() &&
+				rrp_delta(c0, pass ? RRP_EXCL : RRP_BULK) != 1)) {
+			fprintf(stderr, "reader promote %s: %lu uncounted\n",
+				what, rdyn_uncounted(ft));
+			ret = -1;
+		}
+		if (pass)
+			cds_ft_make_shared(ft);
+		(void) rrp_query(ft);
+		if (!ret && rdyn_uncounted(ft) != 1) {
+			fprintf(stderr, "reader promote %s: Y not promoted "
+				"after\n", what);
+			ret = -1;
+		}
+		if (!ret)
+			ret = runc_check_all(ft, "reader promote bulk/excl");
+		if (rln_finish(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -48086,6 +48535,13 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);
+	RUN_TEST(test_rank_reader_promote_attr);
+	RUN_TEST(test_rank_reader_promote_default_off);
+	RUN_TEST(test_rank_reader_promote_cold);
+	RUN_TEST(test_rank_reader_promote_hot);
+	RUN_TEST(test_rank_reader_promote_lane_busy);
+	RUN_TEST(test_rank_reader_promote_giveup);
+	RUN_TEST(test_rank_reader_promote_bulk_exclusive);
 	RUN_TEST(test_rank_promote_follow_on_gate);
 	RUN_TEST(test_rank_recount);
 	RUN_TEST(test_rank_recount_steps);

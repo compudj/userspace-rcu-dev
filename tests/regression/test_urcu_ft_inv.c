@@ -113,7 +113,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(167 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(168 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -34337,6 +34337,17 @@ static void *rnth_compactor(void *arg)
 static int rnth_root_split, rnth_coarse;
 
 /*
+ * Set by inv_rank_reader_promote_vs_writers around its rnth_run calls:
+ * @rnth_reader_promote lets the rank queries promote cold nodes
+ * (cds_ft_group_attr_set_rank_reader_promote).
+ */
+static int rnth_reader_promote;
+
+extern unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
+		unsigned int nr);
+extern void _cds_ft_debug_rank_promote_off(int off);
+
+/*
  * Run the writers and readers above for @ms ms on a fresh rank-stats
  * group.  Report failures under @name.
  * @depth is the uncounted depth
@@ -34388,6 +34399,10 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	if (rnth_root_split &&
 			cds_ft_group_attr_set_rank_root_split(attr, true) < 0)
 		abort();
+	if (rnth_reader_promote &&
+			cds_ft_group_attr_set_rank_reader_promote(attr,
+				true) < 0)
+		abort();
 	if (getenv("FT_INV_NO_ORDERED_LIST") &&
 			cds_ft_group_attr_set_ordered_list(attr, false) < 0)
 		abort();
@@ -34398,6 +34413,8 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 			cds_ft_group_rank_dynamic(group) != !!dynamic ||
 			(rnth_root_split &&
 			 !cds_ft_group_rank_root_split(group)) ||
+			cds_ft_group_rank_reader_promote(group) !=
+				!!rnth_reader_promote ||
 			cds_ft_group_writer_sync(group) != sync) {
 		fprintf(stderr, "%s: L=%u: the group did not keep its writer "
 			"sync or its root split (depth %u, strategy %d)\n",
@@ -34526,6 +34543,19 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 			c.recount_busy, ep, ep ? ns / ep : 0, nsmax,
 			(unsigned long) atomic_load(&violation_count),
 			ret ? "RED" : "ok");
+		if (rnth_reader_promote) {
+			unsigned long rc[12];
+
+			if (_cds_ft_debug_rank_reader_counts(rc, 12))
+				fprintf(stderr, "# %s: L=%u readers: "
+					"attempts=%lu exclusive=%lu nested=%lu "
+					"bulk=%lu counted=%lu active=%lu "
+					"busy=%lu counted_in_lane=%lu done=%lu "
+					"none=%lu refused=%lu miss=%lu\n",
+					name, depth, rc[0], rc[1], rc[2],
+					rc[3], rc[4], rc[5], rc[6], rc[7],
+					rc[8], rc[9], rc[10], rc[11]);
+		}
 	}
 	if (drain_and_destroy(c.ft, group))
 		ret = -1;
@@ -34605,6 +34635,46 @@ static int inv_rank_dynamic_vs_writers(void)
 			tok = strtok_r(NULL, ",", &save))
 		ret = rnth_run("inv_rank_dynamic_vs_writers",
 			(unsigned int) strtoul(tok, NULL, 0), ms, 1, 1);
+	return ret;
+}
+
+/*
+ * Reader promotion beside FINE writers
+ * (cds_ft_group_attr_set_rank_reader_promote, design section 5.6 of
+ * doc/design/ft-rank-stats-uncounted-hot-nodes.md).  Run the writers and
+ * readers of inv_rank_dynamic_vs_writers with the option on.  The hot
+ * block moves each round, so the nodes demoted in an old block cool
+ * down, and the readers' cds_ft_count_keys and cds_ft_lookup_nth find
+ * them.  Each parked round runs cds_ft_verify, which checks the counts.
+ *
+ * The legs, at L = 0 and 2:
+ *   - with the compactor and the writers' follow-on;
+ *   - readers alone: no compactor, and no writer promotes
+ *     (_cds_ft_debug_rank_promote_off).  rnth_run then fails if a
+ *     demoting run promoted nothing, so the readers must promote.
+ * Each leg runs for FT_INV_RANK_RDP_MS ms (default 1000).  A build with
+ * FT_RED_RANK_NO_CHILD_LOCK must fail the readers-alone legs: the
+ * promotion then sums the children without their locks.
+ */
+static int inv_rank_reader_promote_vs_writers(void)
+{
+	const char *ms_s = getenv("FT_INV_RANK_RDP_MS");
+	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 1000;
+	static const unsigned int depths[] = { 0, 2 };
+	unsigned int i, alone;
+	int ret = 0;
+
+	rnth_reader_promote = 1;
+	for (alone = 0; alone < 2 && !ret; alone++) {
+		_cds_ft_debug_rank_promote_off(alone);
+		for (i = 0; i < CAA_ARRAY_SIZE(depths) && !ret; i++)
+			ret = rnth_run(alone ?
+				"inv_rank_reader_promote_vs_writers alone" :
+				"inv_rank_reader_promote_vs_writers",
+				depths[i], ms, !alone, 1);
+	}
+	_cds_ft_debug_rank_promote_off(0);
+	rnth_reader_promote = 0;
 	return ret;
 }
 
@@ -36156,6 +36226,14 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	/*
+	 * FT_INV_RANK_READER_PROMOTE=1: the dynamic legs also let the rank
+	 * queries promote (cds_ft_group_attr_set_rank_reader_promote), beside
+	 * the bulk ops and the compaction steps.
+	 */
+	if (dynamic && getenv("FT_INV_RANK_READER_PROMOTE") &&
+	    cds_ft_group_attr_set_rank_reader_promote(attr, true) < 0)
+		abort();
+	/*
 	 * Never turn the root split off here.  With FT_TEST_RANK_ROOT_SPLIT
 	 * set, the rank stats call above already turned it on, and the legs
 	 * without 'r' keep it.
@@ -36655,6 +36733,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
+	RUN_TEST(inv_rank_reader_promote_vs_writers);
 	RUN_TEST(inv_rank_root_split_vs_writers);
 	RUN_TEST(inv_rank_skip_vs_writer);
 	RUN_TEST(inv_rank_bulk_vs_writers);
