@@ -3,9 +3,11 @@ C FT-lane-active+refused+rebegin+nomb
 (*
  * Result: Sometimes
  *
- * Error injection on FT-lane-active+refused+rebegin: A has no full
- * barrier after its publish.  The rest is the same.  B's release is
- * still a full barrier, but nothing pairs with it: B may read 0.
+ * FT-lane-active+refused+rebegin without the full barrier after A's
+ * publish.  This is the code as it is.  B's release is still a full
+ * barrier, but nothing pairs with it: B may read 0, and begin an op
+ * without queueing.  The code accepts that miss.  The lane needs
+ * progress only: the increment becomes visible to a later op of B.
  *)
 
 {}

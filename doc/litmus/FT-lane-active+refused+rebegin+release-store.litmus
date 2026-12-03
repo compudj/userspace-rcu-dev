@@ -3,11 +3,13 @@ C FT-lane-active+refused+rebegin+release-store
 (*
  * Result: Sometimes
  *
- * Error injection on FT-lane-active+refused+rebegin: B releases the
- * word with a store-release, not with a cmpxchg.  A keeps its full
- * barrier.  A release does not order B's store before B's later load,
- * so B may read 0.  The test shows that the pairing needs the full
- * barrier of B's cmpxchg too.
+ * FT-lane-active+refused+rebegin with B's release a store-release, not
+ * a cmpxchg, as the settle of a record which masks LOCK is.  A keeps
+ * its full barrier.  A release does not order B's store before B's
+ * later load, so B may read 0.  So a full barrier on both sides is what
+ * forbids the miss.  The code has neither in this case, and accepts
+ * the miss: the lane relies on the eventual visibility of
+ * lane->active.
  *)
 
 {}

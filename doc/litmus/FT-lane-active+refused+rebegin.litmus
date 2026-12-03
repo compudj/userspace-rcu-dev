@@ -9,8 +9,11 @@ C FT-lane-active+refused+rebegin
  * and reads lane->active.  The bad outcome: B reads 0, so it begins
  * without queueing behind A.
  *
- * This is the code as it is: a full barrier after A's publish, and B's
- * release is a cmpxchg.  The two full barriers pair.
+ * This test has a full barrier on both sides: one after A's publish,
+ * and B's release cmpxchg.  The two pair, so B cannot miss A's publish.
+ * The code has no barrier after the publish (ft_op_lane_publish): see
+ * FT-lane-active+refused+rebegin+nomb.  The lane needs progress only,
+ * and relies on the eventual visibility of lane->active.
  *
  * Values: x is lane->active, y is the FT_STATE_LOCK bit of the lock
  * word.  Both are 0 at the start.

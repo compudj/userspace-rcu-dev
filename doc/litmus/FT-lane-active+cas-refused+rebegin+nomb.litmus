@@ -3,10 +3,10 @@ C FT-lane-active+cas-refused+rebegin+nomb
 (*
  * Result: Sometimes
  *
- * Error injection on FT-lane-active+cas-refused+rebegin: no full
- * barrier after A's publish.  B may then read 0.  The test shows that
- * the barrier after the publish is needed when A is refused at its
- * cmpxchg too.
+ * FT-lane-active+cas-refused+rebegin without the full barrier after
+ * A's publish.  This is the code as it is.  B may then read 0, and
+ * begin an op without queueing.  The code accepts that miss: the lane
+ * relies on the eventual visibility of lane->active.
  *)
 
 {}

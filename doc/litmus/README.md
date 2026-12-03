@@ -307,26 +307,28 @@ begins without queueing behind A.
 
 | Test | What it changes | Result |
 |------|-----------------|--------|
-| FT-lane-active+refused+rebegin | nothing: the code as it is | Never |
-| FT-lane-active+refused+rebegin+nomb | no full barrier after the publish | Sometimes |
+| FT-lane-active+refused+rebegin | a full barrier on both sides | Never |
+| FT-lane-active+refused+rebegin+nomb | no full barrier after the publish (the code) | Sometimes |
 | FT-lane-active+refused+rebegin+release-store | B releases with a store-release | Sometimes |
 | FT-lane-active+cas-refused+rebegin | A is refused at its cmpxchg, not its load | Never |
-| FT-lane-active+cas-refused+rebegin+nomb | the same, with no full barrier after the publish | Sometimes |
+| FT-lane-active+cas-refused+rebegin+nomb | the same, with no full barrier after the publish (the code) | Sometimes |
 | FT-lane-active+proxy-refused+rebegin | A is refused on B's parked proxy; B settles, then releases | Never |
 | FT-lane-active+proxy-refused+rebegin+norel | the same, with no release cmpxchg after the settle | Sometimes |
 
-The publish is a relaxed increment followed by a full barrier
-(`cmm_smp_mb__after_uatomic_inc`). B's release cmpxchg is a full barrier
-too. The two barriers pair, and the code needs both. A writer which
-refused A sees `active` at its next op, and queues (see struct ft_lane
-in src/fractal-trie/fractal-trie-internal.h).
+The tests show that B can miss A's publish (Sometimes) unless there is
+a full barrier on both sides: after A's publish, and in B's release
+(Never). A failed cmpxchg orders nothing, and the park and the settle of
+a parked proxy do not order B's next load either.
 
-The two variants cover the other ways A is refused. A failed cmpxchg
-orders nothing, so a refusal at the cmpxchg rests on the barrier after
-the publish alone. A refusal on a parked proxy rests on B's release
-cmpxchg after the settle: the park and the settle do not order B's next
-load. So the pairing needs every store which clears `FT_STATE_LOCK` to be
-a full-barrier RMW.
+The code has no barrier after the publish (`ft_op_lane_publish`), and a
+commit's settle clears LOCK with a release store for a record which
+masks LOCK. So B can miss `active`, and begin an op without queueing.
+The code accepts this. The lane needs progress only, and relies on the
+eventual visibility of `active`: B misses it until its next successful
+take or full barrier, and a later op of B then queues. So a miss costs
+the lane op a bounded number of rounds (see struct ft_lane in
+src/fractal-trie/fractal-trie-internal.h). The "+nomb" tests are the
+code as it is.
 
 Checked with herd7 7.58 on 2026-12-02, with the memory model of the
 Linux tree. Every result matches its header.

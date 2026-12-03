@@ -10,9 +10,10 @@ C FT-lane-active+proxy-refused+rebegin
  * cmpxchg.  Then B begins its next op and reads lane->active.  The bad
  * outcome: A saw the proxy, and B reads 0.
  *
- * This is the code as it is.  The release cmpxchg after the settle is
- * what B's full barrier comes from: the park and the settle do not
- * order B's later load.
+ * This test has a full barrier on both sides: one after A's publish,
+ * and B's release cmpxchg after the settle.  The park and the settle do
+ * not order B's later load.  The code has no barrier after the
+ * publish, and accepts a miss (see FT-lane-active+refused+rebegin+nomb).
  *
  * Values: x is lane->active.  y is the lock word: 0 clear, 1 LOCK (and
  * the settled value), 2 the parked proxy.  Both are 0 at the start.

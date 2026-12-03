@@ -9,10 +9,11 @@ C FT-lane-active+cas-refused+rebegin
  * releases the word, then begins its next op and reads lane->active.
  * The bad outcome: B reads 0, so it begins without queueing behind A.
  *
- * This is the code as it is: a full barrier after A's publish, and B's
- * release is a cmpxchg.  A failed cmpxchg orders nothing.  So on A's
+ * This test has a full barrier on both sides: one after A's publish,
+ * and B's release cmpxchg.  A failed cmpxchg orders nothing.  So on A's
  * side, only the barrier after the publish orders the increment before
- * the refusal.
+ * the refusal.  The code has no such barrier: see
+ * FT-lane-active+cas-refused+rebegin+nomb.
  *
  * Values: x is lane->active, y is the FT_STATE_LOCK bit of the lock
  * word.  Both are 0 at the start.

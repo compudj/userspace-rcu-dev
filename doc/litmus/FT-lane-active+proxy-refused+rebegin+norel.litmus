@@ -3,10 +3,10 @@ C FT-lane-active+proxy-refused+rebegin+norel
 (*
  * Result: Sometimes
  *
- * Error injection on FT-lane-active+proxy-refused+rebegin: B does not
- * release the word with a cmpxchg after the settle.  B may then read 0.
- * The test shows that the park and the settle do not stand in for the
- * full barrier of the release cmpxchg.
+ * FT-lane-active+proxy-refused+rebegin with no release cmpxchg after
+ * the settle.  B may then read 0.  The park and the settle do not stand
+ * in for a full barrier.  The code accepts such a miss: the lane relies
+ * on the eventual visibility of lane->active.
  *)
 
 {}
