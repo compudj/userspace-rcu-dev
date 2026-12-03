@@ -4095,8 +4095,10 @@ void ft_refused_wait_probe_report(void)
 #endif
 
 /*
- * Return true when the wait slept at least once (urcu_wait_ladder_wait),
- * false when there was no refused word or it was already clear.
+ * Return true when the refused word was still locked, so that the wait
+ * polled it at least once (urcu_wait_ladder_wait spins first, then
+ * sleeps).  Return false when there was no refused word, or when it was
+ * already clear.
  */
 static inline
 bool ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)

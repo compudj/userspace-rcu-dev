@@ -1007,7 +1007,7 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
  *     episode was active (lane->active);
  *   - FT_CD_LANE_NS_MAX and FT_CD_LANE_NS_SUM: the longest and the total
  *     time such a walk held its lane turn, in ns;
- *   - FT_CD_KEPT ... FT_CD_WAIT_SLEPT: see each one below.
+ *   - FT_CD_KEPT ... FT_CD_WAIT_BLOCKED: see each one below.
  * The thread of a pass writes them, never a reader.  Passes on several
  * tries can run at once, so the maxima are updated with a cmpxchg
  * (ft_rank_ns_max).  Debug builds only (DEBUG_RCU or CONFIG_RCU_DEBUG),
@@ -1020,7 +1020,7 @@ enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
 	FT_CD_WAITS,	/* waits between two walks */
 	FT_CD_WAIT_CAPPED,	/* steps ended BUSY with no wait left */
 	FT_CD_STEP_WAITS_MAX,	/* the most waits in one step */
-	FT_CD_WAIT_SLEPT,	/* waits which slept on a refused word */
+	FT_CD_WAIT_BLOCKED,	/* waits which found the refused word locked */
 	FT_CD_NR };
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 static unsigned long ft_compact_dbg[FT_CD_NR];
@@ -1089,8 +1089,9 @@ void _cds_ft_debug_compact_lose(unsigned long n)
  * stands for a point writer at a bulk gate's edge, which holds node locks
  * beside a step that holds the FT-wide writer lock.  Set *@held to 1 once
  * the lock is taken.  Call it from a thread of its own, online: it holds
- * back grace periods while it holds the lock.  Return 0, -EAGAIN if the
- * lock was taken, or -EINVAL if the root is not a plain internal node.
+ * back grace periods while it holds the lock.  Return 0 after the hold,
+ * -EAGAIN if ft_dlm_lock_now refused the take, or -EINVAL if the root is
+ * not a plain internal node.
  */
 int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 		int *held);
@@ -1251,7 +1252,7 @@ void ft_compact_replan_wait(struct ft_op *op)
 	ft_compact_op_end(op);
 	FT_CD_INC(FT_CD_WAITS);
 	if (ft_lane_refused_wait(op->flavor))
-		FT_CD_INC(FT_CD_WAIT_SLEPT);
+		FT_CD_INC(FT_CD_WAIT_BLOCKED);
 	ft_compact_op_begin(op);
 }
 
