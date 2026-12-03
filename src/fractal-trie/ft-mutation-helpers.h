@@ -3841,6 +3841,17 @@ enum ft_lane_try ft_op_lane_try(struct ft_op *op)
 		return FT_LANE_TRY_BUSY;
 	ft_op_lane_depth++;
 	op->in_lane = 1;
+	/*
+	 * The first load may be stale.  A writer whose episode runs raised
+	 * @active before its unlock, and that unlock emptied the queue with
+	 * a full barrier.  The try read that empty tail, then ran a full
+	 * barrier.  So this load sees the raise: leave the lane to that
+	 * writer.
+	 */
+	if (uatomic_load(&op->lane->active, CMM_RELAXED)) {
+		ft_op_lane_exit(op);
+		return FT_LANE_TRY_ACTIVE;
+	}
 	return FT_LANE_TRY_TAKEN;
 }
 
@@ -21582,13 +21593,15 @@ unsigned long ft_rank_count_at(struct cds_ft *ft,
 
 /*
  * A rank query with reader promotion on (design section 5.6.5, step 1):
- * the candidate which its sums note.  @nf is the first uncounted,
+ * the candidate which its sums note.  @ft is the trie of the query: a
+ * sum of another trie notes nothing.  @nf is the first uncounted,
  * unpinned node of height 0 whose heat is below FT_RANK_PROMOTE_T, or
  * NULL.  @epoch is the heat clock, read at most once per call.  The
  * query owns it, on its stack.  ft_rank_rd_cur points to it while the
  * query runs.
  */
 struct ft_rank_rd {
+	struct cds_ft *ft;
 	struct cds_ft_inode_flag *nf;
 	unsigned long epoch;
 	bool epoch_read;
@@ -21672,7 +21685,9 @@ unsigned long ft_rank_count_at_rd(struct cds_ft *ft,
 				FT_RIGHT, true);
 	}
 note:
-	if (rd && !rd->nf && !below && !ft_rank_word_pinned(w))
+	/* A sum of another trie notes nothing (a nested query). */
+	if (rd && !rd->nf && rd->ft == ft && !below &&
+			!ft_rank_word_pinned(w))
 		ft_rank_rd_note(rd, nf, m);
 	return count;
 }
@@ -21957,9 +21972,18 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
  *     exit runs the writers' follow-on.
  * The reader takes the lane only with one try (ft_op_lane_try), and its
  * takes give up at FT_RANK_READER_PROMOTE_NS.  So it waits for nothing
- * without a bound.  It stores only when it holds the lane: the locks
- * and the count of the promotion, the lane's @active, its episode
- * statistics, and the heat of a node it gave up on.
+ * without a bound, with one exception, as for every lane holder: its
+ * release waits for a locker which queued behind it and was preempted
+ * before its link.
+ *
+ * It stores only after it took the lane: the locks and the count of the
+ * promotion, and the lane's @active.  After the lane exit come the
+ * episode statistics and, on a give-up, the heat and the give-up count,
+ * relaxed, as the writers store them.
+ *
+ * It does not check the writer sync or the dynamic mode again: group
+ * create refuses the option without them, and both are fixed for the
+ * life of the group.
  */
 #ifndef FT_RANK_READER_PROMOTE_NS
 # define FT_RANK_READER_PROMOTE_NS	20000ULL
@@ -22006,6 +22030,7 @@ bool ft_rank_rd_begin(struct cds_ft *ft, struct ft_rank_rd *rd)
 {
 	if (caa_likely(!ft->rank_reader_promote) || ft_rank_rd_cur)
 		return false;
+	rd->ft = ft;
 	rd->nf = NULL;
 	rd->epoch_read = false;
 	ft_rank_rd_cur = rd;
