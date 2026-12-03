@@ -1482,7 +1482,7 @@ void _cds_ft_debug_rank_promote_off(int off)
  * _cds_ft_debug_rank_reader_miss: the next @n reader attempts which hold
  * the lane end as MISS, without the promotion.
  * _cds_ft_debug_rank_reader_lane_max: the longest lane episode of a
- * reader promotion, in ns.
+ * reader promotion, in ns; 0 outside debug builds.
  * _cds_ft_debug_rank_lane_hold: take the lane of @ft from this thread,
  * so that a reader's try fails.  @mode 1 takes the mutex, 2 also raises
  * @active, 0 undoes the last hold.  One hold at a time per process.
@@ -1577,6 +1577,8 @@ void ft_rank_fo_forget(struct cds_ft *ft, struct cds_ft_metadata *metadata)
  * _cds_ft_debug_rank_recount_passes: the passes @st completed.
  * _cds_ft_debug_rank_recount_miss: make the next @n promotions of a
  * recount step count as misses.
+ * Outside debug builds, a reader promotion moves none of these counts:
+ * the promotions, the give-ups, the lane episodes (FT_RANK_RD_STATS).
  * _cds_ft_debug_rank_uncounted_height: the height of the uncounted region
  * of @ft, from a read-side section.  The height of an uncounted node is 0
  * when all its children are counted, else 1 plus the most height of its

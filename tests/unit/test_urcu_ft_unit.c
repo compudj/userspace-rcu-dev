@@ -81,9 +81,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (470 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (471 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (414 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (415 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -356,6 +356,7 @@ extern void _cds_ft_debug_rank_reader_miss(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_reader_lane_max(void);
 extern void _cds_ft_debug_rank_lane_hold(struct cds_ft *ft, int mode);
 extern unsigned long _cds_ft_debug_rank_gaveup(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_rank_take_gaveup(void);
 extern int _cds_ft_debug_rank_fo_pending(void);
 #define RLN_BEGIN(ft, force)	rrc_begin(ft, force)
 extern unsigned long _cds_ft_debug_lock_underflows(void);
@@ -48359,7 +48360,8 @@ static int test_rank_reader_promote_lane_busy(void)
  * attempt.  Its lane episode lasts at most FT_RANK_READER_PROMOTE_NS
  * (20 us) plus a margin (_cds_ft_debug_rank_reader_lane_max).  Then the
  * same for MISS, forced by _cds_ft_debug_rank_reader_miss.  After the
- * cool-down, a query promotes Y.
+ * cool-down, a query promotes Y.  The give-up count of the trie and the
+ * longest episode move in debug builds only (FT_RANK_RD_STATS).
  */
 static int test_rank_reader_promote_giveup(void)
 {
@@ -48385,7 +48387,8 @@ static int test_rank_reader_promote_giveup(void)
 			rln_unblock(&w);
 		_cds_ft_debug_rank_reader_miss(0);
 		if (rrp_y(ft, &unc, &heat) || !unc || heat < 8 ||
-				_cds_ft_debug_rank_gaveup(ft) != gaveup0 + 1 ||
+				_cds_ft_debug_rank_gaveup(ft) !=
+					gaveup0 + rrp_kept() ||
 				(rrp_kept() && rrp_delta(c0, kind ?
 					RRP_MISS : RRP_REFUSED) != 1)) {
 			fprintf(stderr, "reader promote %s: Y uncounted %d, "
@@ -48474,6 +48477,71 @@ static int test_rank_reader_promote_bulk_exclusive(void)
 	return ret;
 }
 
+/*
+ * Outside debug builds, a reader promotion updates no statistics
+ * (FT_RANK_RD_STATS).  A REFUSED promotion, then a DONE one, must move
+ * none of: the promotions and the give-ups of the trie, the takes given
+ * up, the lane episodes, the longest reader episode.  In debug builds
+ * each moves as for a writer's promotion.  The promotions themselves
+ * happen in both: Y is promoted at the end.
+ */
+static int test_rank_reader_promote_stats(void)
+{
+	unsigned long prom0, gave0, take0, ep0, ns0, max0, heat;
+	unsigned long prom, gave, take, ep, ns, max, rmax, want;
+	struct cds_ft_group *group;
+	struct rln_writer w;
+	struct cds_ft *ft;
+	int ret = 0, unc;
+
+	ft = rrp_fill(true, &group);
+	_cds_ft_debug_rank_epoch_advance(8);
+	want = rrp_kept();
+	prom0 = _cds_ft_debug_rank_promotions(ft);
+	gave0 = _cds_ft_debug_rank_gaveup(ft);
+	take0 = _cds_ft_debug_rank_take_gaveup();
+	_cds_ft_debug_rank_lane(&ep0, &ns0, &max0);
+	/* REFUSED: a writer holds the lock of a child of Y. */
+	rln_block(&w, ft, (uint64_t) 0x10 << 24 | 0x02 << 16 | 0x05);
+	(void) rrp_query(ft);
+	rln_unblock(&w);
+	if (rrp_y(ft, &unc, &heat) || !unc || heat < 8) {
+		fprintf(stderr, "reader promote stats: no give-up (Y "
+			"uncounted %d, heat %lu)\n", unc, heat);
+		ret = -1;
+	}
+	/* DONE, after the cool-down. */
+	_cds_ft_debug_rank_epoch_advance(8);
+	(void) rrp_query(ft);
+	if (!ret && rdyn_uncounted(ft) != 1) {
+		fprintf(stderr, "reader promote stats: Y not promoted\n");
+		ret = -1;
+	}
+	prom = _cds_ft_debug_rank_promotions(ft) - prom0;
+	gave = _cds_ft_debug_rank_gaveup(ft) - gave0;
+	take = _cds_ft_debug_rank_take_gaveup() - take0;
+	_cds_ft_debug_rank_lane(&ep, &ns, &max);
+	ep -= ep0;
+	ns -= ns0;
+	rmax = _cds_ft_debug_rank_reader_lane_max();
+	diag("reader promote stats (%s build): promotions %lu, give-ups "
+		"%lu, takes given up %lu, episodes %lu, episode ns %lu, "
+		"longest reader episode %lu", want ? "debug" : "release",
+		prom, gave, take, ep, ns, rmax);
+	if (prom != want || gave != want || take != want ||
+			ep != 2 * want || (!want && (ns || max != max0)) ||
+			(want ? !rmax : rmax)) {
+		fprintf(stderr, "reader promote stats: a count moved "
+			"wrongly\n");
+		ret = -1;
+	}
+	if (!ret)
+		ret = runc_check_all(ft, "reader promote stats");
+	if (rln_finish(ft, group))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -48543,6 +48611,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_reader_promote_lane_busy);
 	RUN_TEST(test_rank_reader_promote_giveup);
 	RUN_TEST(test_rank_reader_promote_bulk_exclusive);
+	RUN_TEST(test_rank_reader_promote_stats);
 	RUN_TEST(test_rank_promote_follow_on_gate);
 	RUN_TEST(test_rank_recount);
 	RUN_TEST(test_rank_recount_steps);

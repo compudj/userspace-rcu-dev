@@ -1674,7 +1674,7 @@ enum ft_rank_promote_ret ft_rank_rc_promote(
 	deadline = ft_rank_ns() + FT_RANK_PROMOTE_NS;
 	if (deadline > st->deadline)
 		deadline = st->deadline;
-	return ft_rank_promote_locked(ft, nf, deadline);
+	return ft_rank_promote_locked(ft, nf, deadline, true);
 }
 
 /*

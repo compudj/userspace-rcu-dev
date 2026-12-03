@@ -464,6 +464,12 @@ Each decision has its reasons in the section it names.
 10. No per-thread opt-out.  A thread-local switch would change no
     signature.  It can be added when a user needs some readers kept
     read-only, for example real-time readers.
+11. A reader updates the statistics of the promotion in debug builds
+    only: the lane episodes, the promotions and the give-ups.  In
+    release builds it stores only the trylock, the lane (`active` and
+    the mutex), the node locks, the count store of the promotion, and
+    the heat on a give-up (`FT_RANK_RD_STATS`).  The writers keep
+    their statistics.
 
 Three design questions of the review, decided on 2026-12-03:
 
@@ -799,6 +805,7 @@ wait with no bound.  So the try is a new public call of `fair-mutex.h`,
    fails for about 100 ms.  A reader which loses a race finds the
    lane busy, or N counted.  It then stores nothing more than its CAS
    and its release.  So the stores are per promotion, not per read.
+   Outside debug builds, it updates no statistic (decision 11).
 
 The herd7 tests of `doc/litmus/FT-rankpro-locks*.litmus` stay as they
 are: the promotion's orderings do not change.

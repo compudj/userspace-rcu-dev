@@ -34014,6 +34014,12 @@ struct rnth_ctx {
 	unsigned long prev_uncounted;
 	unsigned long shrinks;
 	/*
+	 * Reader promotion: the demoted nodes left when the threads stop,
+	 * and those the drain of rnth_rdp_drain promoted.
+	 */
+	unsigned long rdp_left;
+	unsigned long rdp_drained;
+	/*
 	 * The counts of the compactor's recounts, summed over every pass
 	 * they completed, and the recounts without force that did not
 	 * reach DONE in their 256 steps.
@@ -34376,6 +34382,64 @@ extern void _cds_ft_debug_rank_epoch_advance(unsigned int n);
  * are then the blocks of rnth_block_key, and most writes go to one block
  * per round.  @depth 0 then leaves the root uncounted.
  */
+/* True when the build counts the readers' work (debug builds). */
+static bool rnth_rd_stats(void)
+{
+	unsigned long rc[1];
+
+	return _cds_ft_debug_rank_reader_counts(rc, 1) != 0;
+}
+
+extern void _cds_ft_debug_rank_force_demote(unsigned int n);
+
+/*
+ * Reader promotion, after the threads stopped.  The readers promote
+ * cold nodes within milliseconds, so few demoted nodes are left by
+ * then.  Demote nodes again: insert pool keys, each with one forced
+ * demotion (_cds_ft_debug_rank_force_demote).  Then cool every node
+ * down and count the keys until no demoted node is left, at most 20000
+ * calls.  Each call promotes at most one node, and only the rank
+ * queries promote now.  This shows the readers' work in every build: a
+ * reader updates the statistics in debug builds only.  Then check the
+ * counts again (rnth_check runs cds_ft_verify).  Fail if nothing was
+ * demoted, or if a demoted node is left.
+ */
+static int rnth_rdp_drain(struct rnth_ctx *c, unsigned int round)
+{
+	unsigned long dem, i;
+
+	for (i = 0; i < RNTH_POOL; i += 7) {
+		struct ft_test_node *n = node_alloc(c->pool[i]);
+
+		_cds_ft_debug_rank_force_demote(1);
+		rcu_read_lock();
+		if (insert_u64(c->ft, c->pool[i], n) != CDS_FT_STATUS_OK)
+			node_free(n);
+		rcu_read_unlock();
+		_cds_ft_debug_rank_force_demote(0);
+		rcu_quiescent_state();
+	}
+	rcu_read_lock();
+	c->rdp_left = dem = _cds_ft_debug_rank_demoted_nodes(c->ft);
+	rcu_read_unlock();
+	for (i = 0; i < 20000 && dem; i++) {
+		_cds_ft_debug_rank_epoch_advance(8);
+		rcu_read_lock();
+		(void) cds_ft_count_keys(c->ft);
+		dem = _cds_ft_debug_rank_demoted_nodes(c->ft);
+		rcu_read_unlock();
+		rcu_quiescent_state();
+	}
+	c->rdp_drained = c->rdp_left - dem;
+	if (!c->rdp_left || dem) {
+		fprintf(stderr, "%s: L=%u: %lu demoted nodes left after %lu "
+			"rank queries (of %lu)\n", c->name, c->depth, dem, i,
+			c->rdp_left);
+		return -1;
+	}
+	return rnth_check(c, round);
+}
+
 static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		int compact, int dynamic)
 {
@@ -34505,6 +34569,9 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	rcu_thread_online();
 	if (!ret && rnth_check(&c, round) < 0)
 		ret = -1;
+	if (!ret && dynamic && rnth_reader_promote &&
+			rnth_rdp_drain(&c, round + 1) < 0)
+		ret = -1;
 	for (i = 0; i < RNTH_WRITERS; i++) {
 		tins += c.ins[i];
 		trem += c.rem[i];
@@ -34545,15 +34612,22 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	 * promote them.  A run that demoted must also have promoted, and
 	 * its uncounted set must have shrunk at a parked round.
 	 */
+	/*
+	 * A reader counts its promotions in debug builds only.  Elsewhere,
+	 * the witness is the drain, or a round whose uncounted set shrank.
+	 */
 	if (dynamic && rnth_reader_promote &&
 			_cds_ft_debug_rank_demotions(c.ft) &&
-			!_cds_ft_debug_rank_promotions(c.ft)) {
+			!_cds_ft_debug_rank_promotions(c.ft) &&
+			(rnth_rd_stats() || !(c.rdp_drained || c.shrinks))) {
 		fprintf(stderr, "%s: L=%u: demotions, but no promotion\n",
 			name, depth);
 		ret = -1;
 	}
 	if (dynamic && c.max_demoted &&
-			(!_cds_ft_debug_rank_promotions(c.ft) || !c.shrinks)) {
+			(!(_cds_ft_debug_rank_promotions(c.ft) ||
+			   (rnth_reader_promote && !rnth_rd_stats())) ||
+			 !c.shrinks)) {
 		fprintf(stderr, "%s: L=%u: %lu promotions, the uncounted set "
 			"shrank %lu times\n", name, depth,
 			_cds_ft_debug_rank_promotions(c.ft), c.shrinks);
@@ -34590,6 +34664,10 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 			ret ? "RED" : "ok");
 		if (rnth_reader_promote) {
 			unsigned long rc[12];
+
+			fprintf(stderr, "# %s: L=%u drain: left=%lu "
+				"promoted=%lu\n", name, depth, c.rdp_left,
+				c.rdp_drained);
 
 			if (_cds_ft_debug_rank_reader_counts(rc, 12))
 				fprintf(stderr, "# %s: L=%u readers: "
@@ -34700,6 +34778,9 @@ static int inv_rank_dynamic_vs_writers(void)
  *   - readers alone: no compactor, and no writer promotes
  *     (_cds_ft_debug_rank_promote_off).  rnth_run then fails if a
  *     demoting run promoted nothing, so the readers must promote.
+ *     Readers count their promotions in debug builds only.
+ * After each leg, rnth_rdp_drain demotes nodes again, and rank queries
+ * alone must promote them all, in every build.
  * Each leg runs for FT_INV_RANK_RDP_MS ms (default 1000).  A build with
  * FT_RED_RANK_NO_CHILD_LOCK must fail the readers-alone legs: the
  * promotion then sums the children without their locks.

@@ -21721,10 +21721,12 @@ uint64_t ft_rank_ns(void)
 
 /*
  * Take @m's lock, retrying a refusal for at most FT_RANK_TAKE_NS, and
- * not past @deadline (see THE PROMOTION).
+ * not past @deadline (see THE PROMOTION).  @stats counts a give-up in
+ * ft_rank_take_gaveup.
  */
 static
-bool ft_rank_take_retry(struct cds_ft_metadata *m, uint64_t deadline)
+bool ft_rank_take_retry(struct cds_ft_metadata *m, uint64_t deadline,
+		bool stats)
 {
 	uint64_t now, end;
 	unsigned int i;
@@ -21742,7 +21744,8 @@ bool ft_rank_take_retry(struct cds_ft_metadata *m, uint64_t deadline)
 			return false;
 		caa_cpu_relax();
 		if (!(i & 63) && ft_rank_ns() >= end) {
-			uatomic_inc(&ft_rank_take_gaveup);
+			if (stats)
+				uatomic_inc(&ft_rank_take_gaveup);
 			return false;
 		}
 	}
@@ -21774,10 +21777,12 @@ enum ft_rank_promote_ret ft_rank_promote_excl(struct cds_ft *ft,
  * Promote @nf under the lane (the caller holds an episode), on a FINE
  * shared trie: take N, then each child, sum, store, release.  Give up
  * (REFUSED) on a take still refused at @deadline (CLOCK_MONOTONIC, ns).
+ * @stats counts the promotion in @ft->rank_promotions and a take's
+ * give-up in ft_rank_take_gaveup.  A reader passes FT_RANK_RD_STATS.
  */
 static
 enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
-		struct cds_ft_inode_flag *nf, uint64_t deadline)
+		struct cds_ft_inode_flag *nf, uint64_t deadline, bool stats)
 {
 	struct cds_ft_metadata *m = ft_flag_to_metadata(ft, nf);
 	struct cds_ft_metadata *held[257];
@@ -21787,7 +21792,7 @@ enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
 	unsigned long w, sum = 0;
 	int slot;
 
-	if (!ft_rank_take_retry(m, deadline))
+	if (!ft_rank_take_retry(m, deadline, stats))
 		return FT_RANK_PROMOTE_REFUSED;
 	w = ft_rank_word_load(m);
 	if (!ft_rank_word_uncounted(w) || ft_rank_word_pinned(w)) {
@@ -21809,7 +21814,7 @@ enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
 		}
 		cm = ft_flag_to_metadata(ft, c);
 		if (!FT_RANK_RED_NO_CHILD_LOCK) {
-			if (!ft_rank_take_retry(cm, deadline)) {
+			if (!ft_rank_take_retry(cm, deadline, stats)) {
 				ret = FT_RANK_PROMOTE_REFUSED;
 				goto release;
 			}
@@ -21827,7 +21832,8 @@ enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
 		sum++;
 	/* Publish before releasing the locks the writers take next. */
 	uatomic_store(&m->nr_keys, sum << 1, CMM_RELEASE);
-	uatomic_inc(&ft->rank_promotions);
+	if (stats)
+		uatomic_inc(&ft->rank_promotions);
 release:
 	for (i = 0; i < nr; i++)
 		ft_meta_lock_release(held[i]);
@@ -21874,12 +21880,25 @@ enum ft_rank_lane_kind {
 	FT_RANK_LANE_READER,		/* a reader promotion */
 };
 
+/*
+ * Whether a reader promotion updates the statistics: the lane episodes
+ * of ft_rank_lane_exit, @ft->rank_promotions, ft_rank_take_gaveup and
+ * @ft->rank_gaveup.  In debug builds only.  Elsewhere a reader stores
+ * only what the promotion needs (see READER PROMOTION).
+ */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+# define FT_RANK_RD_STATS	true
+#else
+# define FT_RANK_RD_STATS	false
+#endif
+
 /* The longest lane episode of a reader promotion, in ns. */
 static unsigned long ft_rank_lane_rd_ns_max;
 
 /*
  * End the lane episode which began at @t0.  @kind selects the
- * statistic.
+ * statistic.  A reader's episode updates none outside debug builds
+ * (FT_RANK_RD_STATS).
  */
 static
 void ft_rank_lane_exit(struct ft_op *op, uint64_t t0,
@@ -21888,6 +21907,11 @@ void ft_rank_lane_exit(struct ft_op *op, uint64_t t0,
 	struct timespec ts;
 	unsigned long ns;
 
+	if (kind == FT_RANK_LANE_READER && !FT_RANK_RD_STATS) {
+		ft_op_lane_exit(op);
+		ft_op_episode_end(op);
+		return;
+	}
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	ns = (unsigned long) ((uint64_t) ts.tv_sec * 1000000000ULL +
 		(uint64_t) ts.tv_nsec - t0);
@@ -21947,7 +21971,8 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
 		return FT_RANK_PROMOTE_NONE;
 	ft_txn_op_init(ft, &op);
 	ft_rank_lane_enter(&op, &t0);
-	r = ft_rank_promote_locked(ft, nf, ft_rank_ns() + FT_RANK_PROMOTE_NS);
+	r = ft_rank_promote_locked(ft, nf, ft_rank_ns() + FT_RANK_PROMOTE_NS,
+		true);
 	ft_rank_lane_exit(&op, t0, FT_RANK_LANE_PROMOTE);
 	if (r == FT_RANK_PROMOTE_REFUSED || r == FT_RANK_PROMOTE_MISS) {
 		/* Mark N hot, so writers do not retry at once (THE PROMOTION). */
@@ -21977,9 +22002,10 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
  * before its link.
  *
  * It stores only after it took the lane: the locks and the count of the
- * promotion, and the lane's @active.  After the lane exit come the
- * episode statistics and, on a give-up, the heat and the give-up count,
- * relaxed, as the writers store them.
+ * promotion, and the lane's @active.  After the lane exit, on a give-up,
+ * it saturates the heat, relaxed, as the writers do.  It updates the
+ * statistics of the writers' promotions (the lane episodes, the
+ * promotions, the give-ups) in debug builds only (FT_RANK_RD_STATS).
  *
  * It does not check the writer sync or the dynamic mode again: group
  * create refuses the option without them, and both are fixed for the
@@ -22097,7 +22123,7 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 		r = FT_RANK_PROMOTE_MISS;
 	} else {
 		r = ft_rank_promote_locked(ft, nf,
-			t0 + FT_RANK_READER_PROMOTE_NS);
+			t0 + FT_RANK_READER_PROMOTE_NS, FT_RANK_RD_STATS);
 	}
 	ft_rank_lane_exit(&op, t0, FT_RANK_LANE_READER);
 	switch (r) {
@@ -22115,7 +22141,8 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 			FT_RRD_INC(MISS);
 		/* Readers then skip N for about 100 ms (section 5.6.1). */
 		ft_rank_heat_saturate(m);
-		uatomic_inc(&ft->rank_gaveup);
+		if (FT_RANK_RD_STATS)
+			uatomic_inc(&ft->rank_gaveup);
 		break;
 	}
 }
