@@ -644,32 +644,24 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 	 * inequality result that landed on a longer key.  It is not the
 	 * right cursor for this key, and falls to slow_path.
 	 *
+	 * Only a LIMIT_NONE continuation takes this path.  LIMIT_FIRST and
+	 * LIMIT_LAST are absolute: their search key is the scope prefix,
+	 * then 0xff bytes for LIMIT_LAST.  A cached position at the same
+	 * depth may be at another key.  For example, after a lookup of a
+	 * key of max_key_len bytes, cds_ft_lookup_last took that key as an
+	 * exact match of the 0xff search key: it returned that node with
+	 * the key 0xff...0xff.
+	 *
 	 * The caller must hold the RCU read-side lock continuously for
 	 * iter->node to stay valid.
 	 */
-	if (iter->cache_valid && iter->node &&
+	if (limit == FT_LOOKUP_LIMIT_NONE &&
+			iter->cache_valid && iter->node &&
 			(ssize_t)iter->path_len == key_depth &&
 			key_depth > 1) {
 		for (level = 1; level < key_depth; level++) {
-			if (!keep_ordinal)
-				continue;
-			switch (limit) {
-			case FT_LOOKUP_LIMIT_NONE:
-				ordinal_key[level - 1] =
-					input_key[level - 1];
-				break;
-			case FT_LOOKUP_LIMIT_FIRST:
-				ordinal_key[level - 1] =
-					input_key[level - 1];
-				break;
-			case FT_LOOKUP_LIMIT_LAST:
-				if ((size_t) level <= iter->prefix_len)
-					ordinal_key[level - 1] =
-						input_key[level - 1];
-				else
-					ordinal_key[level - 1] = 0xff;
-				break;
-			}
+			if (keep_ordinal)
+				ordinal_key[level - 1] = input_key[level - 1];
 		}
 		{
 			/*
