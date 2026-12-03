@@ -888,9 +888,14 @@ static void *hint_inserter(void *arg)
 		uint8_t k[NR_HINT_THREADS + 1];
 		unsigned long g;
 
-		/* Acquire: pairs with the release store of the gen. */
-		while ((g = uatomic_load(&hint_gen, CMM_ACQUIRE)) == gen)
+		/*
+		 * Spin relaxed, then acquire once: pairs with the release
+		 * store of the gen.  An acquire in the spin is slow under
+		 * ThreadSanitizer.
+		 */
+		while (uatomic_load(&hint_gen) == gen)
 			caa_cpu_relax();
+		g = uatomic_load(&hint_gen, CMM_ACQUIRE);
 		if (g == ULONG_MAX)
 			break;
 		gen = g;
@@ -927,9 +932,10 @@ int test_max_used_key_len_concurrent(void)
 		uatomic_set(&hint_done, 0);
 		/* Release: hint_ft before the gen the workers wait on. */
 		uatomic_store(&hint_gen, round, CMM_RELEASE);
-		/* Acquire: pairs with the workers' release of the count. */
-		while (uatomic_load(&hint_done, CMM_ACQUIRE) != NR_HINT_THREADS)
+		/* Acquire, once: pairs with the workers' release of the count. */
+		while (uatomic_load(&hint_done) != NR_HINT_THREADS)
 			caa_cpu_relax();
+		(void) uatomic_load(&hint_done, CMM_ACQUIRE);
 		hint = cds_ft_max_used_key_len(ft);
 		if (hint != NR_HINT_THREADS) {
 			if (!low++)
