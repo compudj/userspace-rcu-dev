@@ -33988,6 +33988,11 @@ struct rnth_ctx {
 	uint64_t pool[RNTH_POOL];
 	int run;		/* writers run while set */
 	int parked;		/* number of parked writers, plus the compactor */
+	/*
+	 * Parked readers, with reader promotion only: a reader then takes
+	 * node locks and stores counts, so cds_ft_verify needs it parked.
+	 */
+	int rparked;
 	int stop;
 	int compact;		/* a compactor thread runs beside the writers */
 	unsigned long compactions;	/* passes the compactor completed */
@@ -34090,6 +34095,8 @@ static void *rnth_writer(void *arg)
 	return NULL;
 }
 
+static int rnth_reader_promote;
+
 static void *rnth_reader(void *arg)
 {
 	struct rnth_ctx *c = (struct rnth_ctx *) arg;
@@ -34105,6 +34112,14 @@ static void *rnth_reader(void *arg)
 		enum cds_ft_status st;
 		int last;
 
+		if (rnth_reader_promote && !uatomic_load(&c->run)) {
+			uatomic_inc(&c->rparked);
+			while (!uatomic_load(&c->run) &&
+					!uatomic_load(&c->stop))
+				rcu_quiescent_state();
+			uatomic_dec(&c->rparked);
+			continue;
+		}
 		rcu_read_lock();
 		cnt = cds_ft_count_keys(c->ft);
 		if (cnt > RNTH_POOL)
@@ -34346,6 +34361,7 @@ static int rnth_reader_promote;
 extern unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
 		unsigned int nr);
 extern void _cds_ft_debug_rank_promote_off(int off);
+extern void _cds_ft_debug_rank_epoch_advance(unsigned int n);
 
 /*
  * Run the writers and readers above for @ms ms on a fresh rank-stats
@@ -34451,10 +34467,26 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		struct timespec t1;
 
 		clock_gettime(CLOCK_MONOTONIC, &t1);
-		while (elapsed_ms(&t1) < 40)
+		while (elapsed_ms(&t1) < 40) {
+			/*
+			 * Reader promotion: cool every node down every 2 ms,
+			 * while the writers run.  The readers then also
+			 * promote nodes whose children the writers change.
+			 */
+			if (rnth_reader_promote) {
+				struct timespec t2;
+
+				clock_gettime(CLOCK_MONOTONIC, &t2);
+				while (elapsed_ms(&t2) < 2)
+					rcu_quiescent_state();
+				_cds_ft_debug_rank_epoch_advance(8);
+			}
 			rcu_quiescent_state();
+		}
 		uatomic_store(&c.run, 0);
-		while (uatomic_load(&c.parked) != RNTH_WRITERS + !!c.compact)
+		while (uatomic_load(&c.parked) != RNTH_WRITERS + !!c.compact ||
+				(rnth_reader_promote &&
+				 uatomic_load(&c.rparked) != RNTH_READERS))
 			rcu_quiescent_state();
 		if (rnth_check(&c, round) < 0)
 			ret = -1;
@@ -34494,7 +34526,13 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	 * above it is uncounted.  So no count walk is refused a take, and
 	 * nothing is demoted.
 	 */
-	if (dynamic && !c.max_demoted &&
+	/*
+	 * With reader promotion, the readers promote cooled nodes within
+	 * milliseconds, so a parked round may see none of the demoted ones.
+	 * Count the demotions instead.
+	 */
+	if (dynamic && !(rnth_reader_promote ?
+				_cds_ft_debug_rank_demotions(c.ft) : c.max_demoted) &&
 			(depth < 2 || _cds_ft_debug_in_place_enabled())) {
 		fprintf(stderr, "%s: L=%u: no demotion committed\n", name,
 			depth);
@@ -34507,6 +34545,13 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	 * promote them.  A run that demoted must also have promoted, and
 	 * its uncounted set must have shrunk at a parked round.
 	 */
+	if (dynamic && rnth_reader_promote &&
+			_cds_ft_debug_rank_demotions(c.ft) &&
+			!_cds_ft_debug_rank_promotions(c.ft)) {
+		fprintf(stderr, "%s: L=%u: demotions, but no promotion\n",
+			name, depth);
+		ret = -1;
+	}
 	if (dynamic && c.max_demoted &&
 			(!_cds_ft_debug_rank_promotions(c.ft) || !c.shrinks)) {
 		fprintf(stderr, "%s: L=%u: %lu promotions, the uncounted set "
@@ -34645,7 +34690,10 @@ static int inv_rank_dynamic_vs_writers(void)
  * readers of inv_rank_dynamic_vs_writers with the option on.  The hot
  * block moves each round, so the nodes demoted in an old block cool
  * down, and the readers' cds_ft_count_keys and cds_ft_lookup_nth find
- * them.  Each parked round runs cds_ft_verify, which checks the counts.
+ * them.  The main thread also moves the heat clock 8 epochs every 2 ms,
+ * so that the readers promote nodes whose children the writers still
+ * change.  Each parked round runs cds_ft_verify, which checks the
+ * counts.
  *
  * The legs, at L = 0 and 2:
  *   - with the compactor and the writers' follow-on;
@@ -36351,7 +36399,9 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	 *   - a slot rekey whose re-state walks visited nodes;
 	 *   - a cross-depth rekey whose re-state walks visited nodes.  On d2
 	 *     and s3, they changed the word of some.  On d0, one of them
-	 *     started below a counted node.
+	 *     started below a counted node.  With FT_INV_RANK_READER_PROMOTE,
+	 *     the readers promote the nodes which those walks would change on
+	 *     d2, so d2 does not require it there.
 	 */
 	if (!c.grafts || !c.swaps || !c.src_uncounted || !tsi ||
 			w1[0] == w0[0] || w1[1] == w0[1] || w1[2] == w0[2] ||
@@ -36361,7 +36411,8 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 			!c.mrg_walks || !c.mrg_nodes || !c.mrg_records ||
 			!c.rekeys || !c.rk_walks || !c.rk_nodes || !c.rkx ||
 			!c.rkx_walks || !c.rkx_nodes ||
-			(dynamic && depth == 2 && !c.rkx_records) ||
+			(dynamic && depth == 2 && !c.rkx_records &&
+			 !getenv("FT_INV_RANK_READER_PROMOTE")) ||
 			(!dynamic && depth >= 3 && !c.rkx_records) ||
 			(dynamic && !depth && !c.rkx_cp)) {
 		fprintf(stderr, "%s %s: grafts=%lu swaps=%lu "

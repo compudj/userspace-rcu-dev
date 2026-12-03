@@ -48376,7 +48376,8 @@ static int test_rank_reader_promote_giveup(void)
 		gaveup0 = _cds_ft_debug_rank_gaveup(ft);
 		(void) rrp_counts(c0);
 		if (!kind)
-			rln_block(&w, ft, rln_key(0x10, 30));
+			/* Below the counted child 0x10 0x02 of Y, under its leaf 0x00. */
+			rln_block(&w, ft, (uint64_t) 0x10 << 24 | 0x02 << 16 | 0x05);
 		else
 			_cds_ft_debug_rank_reader_miss(1);
 		(void) rrp_query(ft);
