@@ -888,18 +888,19 @@ static void *hint_inserter(void *arg)
 		uint8_t k[NR_HINT_THREADS + 1];
 		unsigned long g;
 
-		while ((g = uatomic_read(&hint_gen)) == gen)
+		/* Acquire: pairs with the release store of the gen. */
+		while ((g = uatomic_load(&hint_gen, CMM_ACQUIRE)) == gen)
 			caa_cpu_relax();
 		if (g == ULONG_MAX)
 			break;
 		gen = g;
-		cmm_smp_rmb();	/* pairs with the wmb before the gen store */
 		/* Key i is i + 1 bytes long; its first byte keeps it apart. */
 		memset(k, 0, sizeof(k));
 		k[0] = (uint8_t) (id + 1);
 		if (insert_one(hint_ft, k, id + 1, id) < 0)
 			abort();
-		uatomic_inc(&hint_done);	/* full barrier: the insert is done */
+		/* Release: the insert is done before the count. */
+		uatomic_inc(&hint_done, CMM_RELEASE);
 	}
 	rcu_unregister_thread();
 	return NULL;
@@ -924,11 +925,11 @@ int test_max_used_key_len_concurrent(void)
 
 		hint_ft = ft;
 		uatomic_set(&hint_done, 0);
-		cmm_smp_wmb();	/* hint_ft before the gen the workers wait on */
-		uatomic_set(&hint_gen, round);
-		while (uatomic_read(&hint_done) != NR_HINT_THREADS)
+		/* Release: hint_ft before the gen the workers wait on. */
+		uatomic_store(&hint_gen, round, CMM_RELEASE);
+		/* Acquire: pairs with the workers' release of the count. */
+		while (uatomic_load(&hint_done, CMM_ACQUIRE) != NR_HINT_THREADS)
 			caa_cpu_relax();
-		cmm_smp_mb();
 		hint = cds_ft_max_used_key_len(ft);
 		if (hint != NR_HINT_THREADS) {
 			if (!low++)
@@ -937,7 +938,7 @@ int test_max_used_key_len_concurrent(void)
 		if (drain_and_destroy(ft, group) < 0)
 			abort();
 	}
-	uatomic_set(&hint_gen, ULONG_MAX);
+	uatomic_store(&hint_gen, ULONG_MAX, CMM_RELEASE);
 	for (i = 0; i < NR_HINT_THREADS; i++)
 		if (pthread_join(th[i], NULL))
 			abort();

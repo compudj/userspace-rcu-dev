@@ -34050,10 +34050,10 @@ static void *rnth_writer(void *arg)
 
 	rcu_register_thread();
 	while (!uatomic_load(&c->stop)) {
-		if (!uatomic_load(&c->run)) {
+		if (!uatomic_load(&c->run, CMM_ACQUIRE)) {
 			if (!parked) {
 				parked = true;
-				uatomic_inc(&c->parked);
+				uatomic_inc(&c->parked, CMM_RELEASE);
 			}
 			rcu_quiescent_state();
 			continue;
@@ -34118,9 +34118,9 @@ static void *rnth_reader(void *arg)
 		enum cds_ft_status st;
 		int last;
 
-		if (rnth_reader_promote && !uatomic_load(&c->run)) {
-			uatomic_inc(&c->rparked);
-			while (!uatomic_load(&c->run) &&
+		if (rnth_reader_promote && !uatomic_load(&c->run, CMM_ACQUIRE)) {
+			uatomic_inc(&c->rparked, CMM_RELEASE);
+			while (!uatomic_load(&c->run, CMM_ACQUIRE) &&
 					!uatomic_load(&c->stop))
 				rcu_quiescent_state();
 			uatomic_dec(&c->rparked);
@@ -34288,10 +34288,10 @@ static void *rnth_compactor(void *arg)
 
 	rcu_register_thread();
 	while (!uatomic_load(&c->stop)) {
-		if (!uatomic_load(&c->run)) {
+		if (!uatomic_load(&c->run, CMM_ACQUIRE)) {
 			if (!parked) {
 				parked = true;
-				uatomic_inc(&c->parked);
+				uatomic_inc(&c->parked, CMM_RELEASE);
 			}
 			rcu_quiescent_state();
 			continue;
@@ -34548,15 +34548,23 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 			rcu_quiescent_state();
 		}
 		uatomic_store(&c.run, 0);
-		while (uatomic_load(&c.parked) != RNTH_WRITERS + !!c.compact ||
+		/*
+		 * A thread parks with a release, and this load is an
+		 * acquire: the checks see every commit made before the
+		 * park.  The store of @run which resumes the threads is a
+		 * release, and they load it with an acquire: their next
+		 * commits come after the checks.  ThreadSanitizer needs
+		 * these orders to see the round's checks as exclusive.
+		 */
+		while (uatomic_load(&c.parked, CMM_ACQUIRE) != RNTH_WRITERS + !!c.compact ||
 				(rnth_reader_promote &&
-				 uatomic_load(&c.rparked) != RNTH_READERS))
+				 uatomic_load(&c.rparked, CMM_ACQUIRE) != RNTH_READERS))
 			rcu_quiescent_state();
 		if (rnth_check(&c, round) < 0)
 			ret = -1;
 		round++;
 		uatomic_store(&c.hot, round);
-		uatomic_store(&c.run, 1);
+		uatomic_store(&c.run, 1, CMM_RELEASE);
 	}
 	uatomic_store(&c.stop, 1);
 	rcu_thread_offline();
@@ -35585,7 +35593,7 @@ static int rbv_slot_of(const uint8_t *k, bool *writer)
  */
 static bool rbv_park(struct rbv_ctx *c, bool *parked)
 {
-	if (uatomic_load(&c->run)) {
+	if (uatomic_load(&c->run, CMM_ACQUIRE)) {
 		if (*parked) {
 			*parked = false;
 			uatomic_dec(&c->parked);
@@ -35594,7 +35602,7 @@ static bool rbv_park(struct rbv_ctx *c, bool *parked)
 	}
 	if (!*parked) {
 		*parked = true;
-		uatomic_inc(&c->parked);
+		uatomic_inc(&c->parked, CMM_RELEASE);
 	}
 	rcu_quiescent_state();
 	return true;
@@ -36430,7 +36438,7 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		while (elapsed_ms(&t1) < 40)
 			rcu_quiescent_state();
 		uatomic_store(&c.run, 0);
-		while (uatomic_load(&c.parked) != RBV_WRITERS + 1 &&
+		while (uatomic_load(&c.parked, CMM_ACQUIRE) != RBV_WRITERS + 1 &&
 				!uatomic_load(&c.failed))
 			rcu_quiescent_state();
 		if (uatomic_load(&c.failed) || rbv_check(&c, round) < 0)
@@ -36442,7 +36450,7 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 			max_unc = unc;
 		round++;
 		uatomic_store(&c.hot, round);
-		uatomic_store(&c.run, 1);
+		uatomic_store(&c.run, 1, CMM_RELEASE);
 	}
 	uatomic_store(&c.stop, 1);
 	rcu_thread_offline();

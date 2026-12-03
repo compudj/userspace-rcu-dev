@@ -47226,14 +47226,18 @@ struct rln_writer {
 };
 
 static struct rln_writer *rln_blocker;
-static pthread_t rln_blocker_th;
+/*
+ * Set by the writer thread itself.  The thread id stored by
+ * pthread_create could still be unset when the new thread commits.
+ */
+static __thread bool rln_is_blocker;
 
 static void rln_commit_hook(struct cds_ft *ft)
 {
 	struct rln_writer *w = rln_blocker;
 
-	if (!w || ft != w->ft || !pthread_equal(pthread_self(),
-			rln_blocker_th) || uatomic_load(&w->release))
+	if (!rln_is_blocker || !w || ft != w->ft ||
+			uatomic_load(&w->release))
 		return;
 	uatomic_store(&w->blocked, 1);
 	while (!uatomic_load(&w->release))
@@ -47244,6 +47248,7 @@ static void *rln_writer_thread(void *arg)
 {
 	struct rln_writer *w = (struct rln_writer *) arg;
 
+	rln_is_blocker = true;
 	rcu_register_thread();
 	(void) rdyn_insert(w->ft, w->key, NULL, 0);
 	rcu_unregister_thread();
@@ -47262,7 +47267,6 @@ static void rln_block(struct rln_writer *w, struct cds_ft *ft, uint64_t key)
 	rln_blocker = w;
 	_cds_ft_debug_rank_set_commit_hook(rln_commit_hook);
 	pthread_create(&w->th, NULL, rln_writer_thread, w);
-	rln_blocker_th = w->th;
 	while (!uatomic_load(&w->blocked))
 		caa_cpu_relax();
 }
