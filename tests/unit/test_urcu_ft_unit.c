@@ -44586,9 +44586,6 @@ static int runc_key_cmp(const struct runc_key *a, const uint8_t *b,
  * keys.  lookup_nth / _last are checked at every rank.  The skips and
  * count_keys_prefix are checked at sampled keys.
  */
-/* Set by rb_form_set: runc_check_all skips its skip_reverse check. */
-static bool runc_skip_reverse_off;
-
 static int runc_check_all(struct cds_ft *ft, const char *what)
 {
 	static struct runc_key keys[RUNC_MAX_KEYS];
@@ -44666,8 +44663,6 @@ static int runc_check_all(struct cds_ft *ft, const char *what)
 			ret = -1;
 			break;
 		}
-		if (runc_skip_reverse_off)
-			continue;
 		if (cds_ft_lookup_last(ft, q) != CDS_FT_STATUS_OK ||
 				(i && cds_ft_iter_skip_reverse(ft, q, i) !=
 					CDS_FT_STATUS_OK)) {
@@ -45581,16 +45576,10 @@ static struct cds_ft *rb_dest(struct cds_ft_group *group, unsigned int seed,
 /*
  * The group forms of the bulk tests.  The forms with the root split
  * counter (cds_ft_group_attr_set_rank_root_split) check the shards of
- * both tries: cds_ft_verify compares their sum with the count, and the
- * tests compare cds_ft_count_keys with the expected counts.  Two of them
- * turn the ordered list off: the bulk ops then publish some changes with
- * plain stores, which add to the shards too.
- *
- * On those two, runc_check_all skips its cds_ft_iter_skip_reverse check
- * (runc_skip_reverse_off).  With the list off, that check already fails
- * on the destination before any bulk op, at L = 0 without the root split
- * too: a bug outside the root split.  The last form keeps the list, so
- * the flag is clear after each loop over the forms.
+ * both tries.  cds_ft_verify compares their sum with the count, and the
+ * tests compare cds_ft_count_keys with the expected counts.  Two of
+ * them turn the ordered list off.  The bulk ops then publish some
+ * changes with plain stores, which must add to the shards too.
  */
 static const struct {
 	unsigned int depth;
@@ -45894,7 +45883,6 @@ static int test_lookup_endpoint_cached(void)
  */
 static unsigned int rb_form_set(unsigned int f)
 {
-	runc_skip_reverse_off = rb_forms[f].list_off;
 	runc_root_split = rb_forms[f].root_split;
 	runc_list_off = rb_forms[f].list_off;
 	return rb_forms[f].depth;
@@ -46520,7 +46508,6 @@ static int test_rank_bulk_rekey(void)
 		struct cds_ft *ft;
 		const char *fn = rb_forms[f].name;
 
-		runc_skip_reverse_off = rb_forms[f].list_off;
 		if (cds_ft_group_attr_create(&attr) < 0)
 			abort();
 		if (cds_ft_group_attr_set_key_len(attr,
