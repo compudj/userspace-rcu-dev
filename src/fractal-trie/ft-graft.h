@@ -4333,13 +4333,14 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		/*
 		 * The root split counter.  The roots have no count word, so
 		 * sum their children (design section 9.1.5.1).  @rs_delta is
-		 * the change of dst: the count of @swap_ft minus that of
-		 * @dst_ft.  @swap_ft is exclusive.  The bulk window excludes
-		 * the writers of @dst_ft.  So both sums are exact.
+		 * the change of the key count of dst: the count of @swap_ft
+		 * minus that of @dst_ft.  @swap_ft is exclusive.  The bulk
+		 * window excludes the writers of @dst_ft.  So both sums are
+		 * exact.
 		 *
-		 * The sums and the flip (1) which publishes them sit in one
-		 * FT-wide-lock section: the drain seam (2) comes after the
-		 * dst add.  The -@rs_delta of @swap_ft comes after the seam,
+		 * The sums and the flip (1) which moves the summed keys sit
+		 * in one FT-wide-lock section: the drain seam (2) comes after
+		 * the dst add.  The -@rs_delta of @swap_ft comes after the seam,
 		 * but no writer reaches the exclusive @swap_ft.  @rs_seam
 		 * checks the dst side.
 		 *
@@ -4477,8 +4478,8 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		bool have_insert = false;
 		unsigned long old_count = 0, swap_count;
 		/*
-		 * The drain seams at the count reads of @swap_count and
-		 * @old_count.  The dst adds check that no seam came between.
+		 * Snapshots of the seam count at the reads of @swap_count and
+		 * @old_count.  The dst adds check that no seam came in between.
 		 */
 		unsigned long sc_seam, oc_seam = FT_SEAM_NONE;
 		/*
@@ -4687,10 +4688,11 @@ retry_swap:
 		swap_nil_only = (ft_meta_nr_child(swap_rmeta) == 0 && swap_rmeta->external_nodes);
 		/*
 		 * Read the exact counts: an uncounted node holds no count
-		 * (design section 7.5).  No seam comes before the insert
-		 * commit.  So each count and the dst commit which publishes
-		 * it sit in one FT-wide-lock section, as the root split
-		 * counter needs (design section 9.1.5.1).
+		 * (design section 7.5).  No seam comes before the dst
+		 * commit (the insert, or the detach of an empty swap).  So
+		 * each count and the dst commit which publishes it sit in one
+		 * FT-wide-lock section, as the root split counter needs
+		 * (design section 9.1.5).
 		 */
 		swap_count = swap_empty ? 0 : ft_rank_uncounted_on(swap_ft) ?
 			ft_rank_count_at(swap_ft, old_swap_root) :

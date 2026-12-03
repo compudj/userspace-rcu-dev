@@ -4972,13 +4972,15 @@ void ft_seam_check_list(struct cds_ft *h, const void *site)
 #endif
 
 /*
- * The drain seams (ft_writer_lock_gp_wait) this thread has taken, in
- * debug builds.  A bulk op which reads a count for the root split counter
- * and then adds it to a shard checks that no seam came between the read
- * and the add (design section 9.1.5.1).  After a seam, point writers of
- * the trie may have run, and the count read before it may be stale.
- * FT_SEAM_SNAP at the read; FT_SEAM_CHECK at the add.  FT_SEAM_NONE: no
- * count was read, nothing to check.
+ * Count the drain seams (ft_writer_lock_gp_wait) of this thread, in
+ * debug builds.  A bulk op reads a count for the root split counter,
+ * publishes the counted keys, then adds the count to a shard.  No seam
+ * may come between the read and the publish (design section 9.1.5).
+ * After a seam, point writers may have changed the count.
+ * FT_SEAM_SNAP takes the seam count at the read.  FT_SEAM_CHECK, at
+ * the add, asserts that it did not change.  So it also covers the
+ * publish, which comes before the add.  FT_SEAM_NONE means that no
+ * count was read, so there is nothing to check.
  */
 #define FT_SEAM_NONE	ULONG_MAX
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
@@ -5349,12 +5351,12 @@ extern __thread unsigned long ft_bulk_debug_gate_depth;
  * do not count.  The root split counter reads it: a point op adds its
  * delta to a shard, a bulk op adds its own deltas (design section 9.1.4).
  *
- * The test is per thread, not per trie.  So no point op, on any trie, may
- * run on a thread while it is true.  Its folds would note nothing, and
- * its trie's shards would stay off for good.  No bulk body calls a point
- * op.  The public point ops check the rule in debug builds
- * (CDS_FT_SCOPED_POINT_WRITER).  A holder of the test hook's gate may run
- * point ops: they count as point ops.
+ * The test is per thread, not per trie.  So no public point op, on any
+ * trie, may run on a thread while it is true.  The folds of such an op
+ * would note no delta, and the shards of its trie would stay off by
+ * that delta for good.  No bulk body calls a public point op.  These
+ * ops check the rule in debug builds (CDS_FT_SCOPED_POINT_WRITER).  A
+ * holder of the test hook's gate may run them: they count as point ops.
  */
 static inline
 bool ft_in_bulk_op(void)
@@ -6177,10 +6179,12 @@ void ft_excl_writer_scope_exit(struct ft_writer_scope *scope)
 	 * writer cannot start mutating while we walk the trie.  Runs under
 	 * the FT-wide lock (released last, below).
 	 *
-	 * It runs at the exit of every scope, nested ones included, and
-	 * cds_ft_verify checks that the root split shards sum to the count
-	 * of the trie.  So a bulk op which publishes in an inner scope must
-	 * add to the shards before that scope exits.
+	 * It is called at the exit of every scope, nested ones included,
+	 * and may run cds_ft_verify there (one exit in
+	 * @verify_at_mutation_period).  cds_ft_verify checks that the root
+	 * split shards sum to the count of the trie.  So a bulk op which
+	 * publishes in an inner scope must add to the shards before that
+	 * scope exits.
 	 */
 	ft_writer_scope_verify(ft);
 #endif

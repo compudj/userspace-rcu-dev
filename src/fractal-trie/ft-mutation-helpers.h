@@ -10021,8 +10021,8 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 #endif
 		/*
 		 * The root split counter: add the key change which the count
-		 * folds of this commit noted.  Add it after the lock
-		 * releases, so that it does not lengthen a lock hold.  The
+		 * folds of this commit noted.  Add it after the node locks
+		 * are released, so that it does not lengthen their hold.  The
 		 * change is already visible, so a concurrent count can miss
 		 * it until this add.
 		 */

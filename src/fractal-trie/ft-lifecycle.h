@@ -657,12 +657,12 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 	}
 	/*
 	 * Refuse the root split without rank stats.  The uncounted depth
-	 * and the dynamic mode are ignored there, but the root split is
-	 * not.  Its bulk ops read the count they move from the per-node
-	 * counts.  Without rank stats, each bulk op would walk the whole
-	 * moved subtree.  And if the attribute were ignored, a caller who
-	 * asked for a cheap cds_ft_count_keys would get an O(size) one,
-	 * with no warning.
+	 * and the dynamic mode are ignored there, but the root split can be
+	 * neither kept nor ignored:
+	 *   - kept, its bulk ops would find no per-node count of the keys
+	 *     they move, and would walk each moved subtree;
+	 *   - ignored, a caller who asked for a cheap cds_ft_count_keys
+	 *     would get an O(size) one, with no warning.
 	 */
 	if (attr && attr->rank_root_split && !attr->rank_stats_set) {
 		*result_ft_group = NULL;

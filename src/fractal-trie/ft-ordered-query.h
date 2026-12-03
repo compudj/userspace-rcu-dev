@@ -111,8 +111,8 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
 	 * The root split counter: the count of the whole trie is the sum
 	 * of the shards.  It is exact at rest.  Beside writers the sum can
 	 * be negative.  It can miss the add of an insert, and still see the
-	 * add of a later remove of the same key.  Return 0 then.  Only
-	 * loads: readers stay read-only.
+	 * add of a later remove of the same key.  Return 0 for a negative
+	 * sum.  This path only loads, so the reader stores nothing.
 	 */
 	if (!prefix_len && ft->rank_root_split) {
 		long sum = ft_root_split_sum(ft);

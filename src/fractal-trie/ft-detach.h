@@ -64,8 +64,8 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 		 * The root split counter: the moved root has no count word,
 		 * so sum its children (design section 9.1.5.1).  The bulk
 		 * window excludes the writers of @ft, so the sum is exact.
-		 * The sum and the root swap which publishes it sit in one
-		 * FT-wide-lock section: no drain seam
+		 * The sum and the root swap which moves the summed keys sit
+		 * in one FT-wide-lock section: no drain seam
 		 * (ft_writer_lock_gp_wait) comes between them, or point
 		 * writers could change the count first.  @rs_seam checks it.
 		 */

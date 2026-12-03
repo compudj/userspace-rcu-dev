@@ -5788,7 +5788,7 @@ void ft_root_split_add(const struct cds_ft *ft, long delta)
  * Return the sum of the shards, read as signed.  It is exact when no
  * insert, remove or bulk op is in flight.  Beside writers it may be off
  * in either direction, even below zero.  cds_ft_count_keys clamps it.
- * It only loads: readers call it.
+ * It only loads, so readers may call it.
  */
 static inline
 long ft_root_split_sum(const struct cds_ft *ft)

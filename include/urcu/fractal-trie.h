@@ -2787,8 +2787,9 @@ bool cds_ft_empty(struct cds_ft *ft);
  * With the root split counter on
  * (cds_ft_group_attr_set_rank_root_split), the call does not walk the
  * trie, even with uncounted nodes.  It adds up one counter per
- * possible CPU.  Each insert or remove which changes the number of keys
- * updates its counter just after its change becomes visible to lookups.  The result is exact when no
+ * possible CPU.  Each insert, remove or bulk operation which changes
+ * the number of keys adds its change to the counter of its CPU, just
+ * after the change is visible to lookups.  The result is exact when no
  * insert, remove or bulk operation runs during the call.  While writers
  * run, it may be off in either direction by the operations in
  * progress.  It may then miss a key which a lookup already finds.  A
@@ -3776,26 +3777,29 @@ enum cds_ft_status cds_ft_group_attr_set_rank_dynamic(
  * @attr: Fractal Trie group attributes.
  * @root_split: true to turn the root split counter on.
  *
- * With order statistics, every insert or remove of a key updates the
- * count of the root.  So writers contend on the root.  With the root
- * split counter on, the root keeps no count, and is never made counted.
+ * With order statistics, the root normally keeps the count of the
+ * whole trie.  Every insert or remove which changes the number of keys
+ * updates it, so writers contend on the root.  With the root split
+ * counter on, the root keeps no count, and is never made counted.
  * Each writer adds its change of the key count to a counter of its
- * current CPU instead, just after the change becomes visible.  An
- * insert of a new key adds 1.  A remove of the last node of a key adds
- * -1.  An insert of a duplicate, a replace, or a remove of one
- * duplicate adds nothing.  Each trie of the group allocates one counter
- * per possible CPU, each on a cache line of its own.
+ * current CPU instead, just after the change is visible.  An insert of
+ * a new key adds 1.  A remove of the last cds_ft_node of a key adds -1.
+ * An insert of a duplicate, a replace, or a remove of one duplicate
+ * adds nothing.  Each trie of the group allocates one counter per
+ * possible CPU, each on a cache line of its own.
  *
  * cds_ft_count_keys adds the counters up.  Its cost grows with the
  * number of possible CPUs, not with the size of the trie.  Its result
- * is exact when no writer runs.  Its comment says how far off it can be
- * while writers run.
+ * is exact when no writer runs.  The comment of cds_ft_count_keys says
+ * how far off it can be while writers run.
  *
  * cds_ft_lookup_nth, cds_ft_lookup_nth_last and the iterator skips do
- * not use the counters.  They add the counts of the root's children, as
- * with an uncounted depth of 1 (see "Read-side cost" at
- * cds_ft_group_attr_set_rank_uncounted_depth).  cds_ft_count_keys_prefix
- * with a non-empty prefix does not use them either.
+ * not use the counters.  They read the root as an uncounted node: they
+ * add the counts of its children (see "Read-side cost" at
+ * cds_ft_group_attr_set_rank_uncounted_depth).  Without an uncounted
+ * depth, they then cost as at an uncounted depth of 1.
+ * cds_ft_count_keys_prefix with a non-empty prefix does not use the
+ * counters either.
  *
  * The root split counter combines with
  * cds_ft_group_attr_set_rank_uncounted_depth and
