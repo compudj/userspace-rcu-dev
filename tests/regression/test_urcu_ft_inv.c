@@ -34755,12 +34755,19 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	 * rnth_rdp_drain.  Neither shows that the readers promoted while
 	 * the writers ran.  The main thread's queries at a parked round
 	 * may promote too, and the drain runs after the threads were
-	 * joined.  The debug builds show it.
+	 * joined.  The debug builds show it, but only where a demotion can
+	 * commit.  Without in-place updates at L >= 2, nothing is demoted
+	 * (see "no demotion committed" above), and the readers find
+	 * nothing to promote.  _cds_ft_debug_rank_demotions also counts
+	 * the demotions whose commit aborted.  So there, a debug build
+	 * relies on the shrink and the drain too.
 	 */
 	if (dynamic && rnth_reader_promote &&
 			_cds_ft_debug_rank_demotions(c.ft) &&
 			!c.run_promotions &&
-			(rnth_rd_stats() || !(c.rdp_drained || c.shrinks))) {
+			((rnth_rd_stats() && (depth < 2 ||
+			  _cds_ft_debug_in_place_enabled())) ||
+			 !(c.rdp_drained || c.shrinks))) {
 		fprintf(stderr, "%s: L=%u: demotions, but no promotion\n",
 			name, depth);
 		ret = -1;

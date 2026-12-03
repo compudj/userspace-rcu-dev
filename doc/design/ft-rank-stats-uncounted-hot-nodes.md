@@ -1123,7 +1123,8 @@ promotion itself.
     through `cds_ft_verify` (a count mismatch).  After each leg, nodes
     are demoted again, and rank queries alone must promote them all
     (`rnth_rdp_drain`).  A debug build also checks that the readers
-    promoted while the writers ran.  A release build counts no reader
+    promoted while the writers ran, where a demotion can commit (not
+    at L >= 2 without in-place updates).  A release build counts no reader
     promotion (decision 11): its witnesses are a shrink of the
     uncounted set and that drain, and neither shows the readers
     promoting beside the writers.  Also beside bulk ops (graft, merge,
