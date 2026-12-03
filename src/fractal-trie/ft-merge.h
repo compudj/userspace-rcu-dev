@@ -2525,6 +2525,11 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * which never exists at rest (root-is-internal invariant, ft-helpers.h).
 	 * Every root path consumed @src_side_txn.
 	 */
+	/*
+	 * The root split counter: the src side published the removal of
+	 * the @cnt_src source keys (design section 9.1.5.1).
+	 */
+	ft_root_split_add(src_ft, -(long) cnt_src);
 	assert(!ms_ord || root_src || sdrun.armed);
 	assert(!src_side_txn);
 	/*
@@ -2792,6 +2797,11 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 *    the unlink, and the bulk gate excludes every dst peer writer.
 	 */
 	ft_flip_txn_commit_unfailable(dst_ft, txn);
+	/*
+	 * The root split counter: the change in the distinct keys of dst.
+	 * A key found on both sides counts once, so it is not @cnt_src.
+	 */
+	ft_root_split_add(dst_ft, (long) merged_keys - (long) cnt_dst);
 
 	/*
 	 * 5. Drop the dup-chain holder locks: the appends are installed, so peers
@@ -3249,6 +3259,8 @@ retry_merge:
 			return CDS_FT_STATUS_MEMORY_ERROR;
 		}
 		already_unlinked = true;	/* POINT OF NO RETURN: @payload owned */
+		/* The root split counter: the unlink committed on src. */
+		ft_root_split_add(src_ft, -(long) cnt_src);
 
 		/*
 		 * The structural unlink removed the source run from src's
@@ -3406,6 +3418,11 @@ retry_merge:
 	 * the pre-reserved @run_splice_txn (un-abortable post-drain); the
 	 * fused common case frees that txn unused.
 	 */
+	/*
+	 * The root split counter: the attach committed the @cnt_src keys
+	 * into dst, where no key was (design section 9.1.5.1).
+	 */
+	ft_root_split_add(dst_ft, (long) cnt_src);
 	if (ms_ord && !mrun.armed) {
 		ft_ord_cell_run_splice(dst_ft, run_splice_txn, run_first,
 			run_last, pred, succ);
@@ -3890,6 +3907,8 @@ merge_spine_retry:
 		struct ft_flip_txn *appear_txn = NULL;
 		size_t sm;
 		int fence_ret;
+		/* The root split counter: the count which the swap moves. */
+		unsigned long rs_count = 0;
 
 		/*
 		 * @cnt_dst was sampled far above.  An ENTIRE
@@ -4006,6 +4025,13 @@ merge_spine_retry:
 		 */
 		cds_ft_item_to_metadata(ft_node_ptr(subtree->root))->parent_word =
 			ft_trie_parent(dst_ft);
+		/*
+		 * The root of the transient trie has no count word with the
+		 * root split, so sum its children.  Nothing else can reach
+		 * that trie.
+		 */
+		if (dst_ft->rank_root_split)
+			rs_count = ft_rank_count_at(subtree, subtree->root);
 		if (dst_ft->group->ordered_list_set) {
 			/*
 			 * dst FILLS by adopting @subtree's whole list.
@@ -4048,6 +4074,9 @@ merge_spine_retry:
 				dst_rmeta, dst_root_snap);
 			ft_flip_txn_commit_unfailable(dst_ft, appear_txn);
 		}
+		/* The root split counter: the swap moved the keys to dst. */
+		ft_root_split_add(dst_ft, (long) rs_count);
+		ft_root_split_add(subtree, -(long) rs_count);
 		FT_TP(root_publish, (const void *) dst_ft,
 			(const void *) dst_ft->root);
 		subtree->root = ft_node_flag(fresh_root, 0);

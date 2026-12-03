@@ -2448,6 +2448,13 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		struct cds_ft_inode *fresh_root;
 		struct cds_ft_metadata *fresh_meta;
 		struct cds_ft_inode *old_dst_root;
+		/*
+		 * The root split counter: the moved root has no count word,
+		 * so sum its children (design section 9.1.5.1).  The source
+		 * is exclusive, so no writer changes it meanwhile.
+		 */
+		unsigned long root_split_count = src_ft->rank_root_split ?
+			ft_rank_count_at(src_ft, src_ft->root) : 0;
 		int fence_ret;
 
 		/*
@@ -2634,6 +2641,13 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 				dst_root_snap);
 			ft_root_list_swap_publish_dual(dual_txn, &appear,
 				&disappear);
+			/*
+			 * The root split counter: the dual commit moved
+			 * @root_split_count keys from src to dst (design
+			 * section 9.1.5.1).
+			 */
+			ft_root_split_add(dst_ft, (long) root_split_count);
+			ft_root_split_add(src_ft, -(long) root_split_count);
 		}
 		FT_TP(root_publish, (const void *) dst_ft,
 			(const void *) dst_ft->root);
@@ -3591,6 +3605,8 @@ retry_attach:
 					old_src_root, ft_node_flag(fresh_node, 0),
 					graft_run_first, NULL, graft_run_last, NULL,
 					NULL, false);
+				/* The root split counter: src lost its keys. */
+				ft_root_split_add(src_ft, -(long) src_count);
 			}
 			if (!src_swap_fused) {
 				/*
@@ -3753,7 +3769,15 @@ retry_attach:
 			fresh_node = NULL;
 			FT_TP(root_publish, (const void *) src_ft,
 				(const void *) src_ft->root);
+			/* The root split counter: the fused commit emptied src. */
+			ft_root_split_add(src_ft, -(long) src_count);
 		}
+		/*
+		 * The root split counter: the attach commit published the
+		 * moved keys into dst (design section 9.1.5.1).
+		 */
+		if (store_cst == URCU_TXN_STATUS_OK)
+			ft_root_split_add(dst_ft, (long) src_count);
 
 		/*
 		 * Post-swap store ABORT (§11 drop, doc
@@ -4306,8 +4330,18 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		 * so -DFT_DEBUG_SEAM must fire at the seam below.
 		 */
 		struct cds_ft *relink = FT_SEAM_RELINK(swap_ft);
+		/*
+		 * The root split counter: the roots have no count word, so
+		 * sum their children (design section 9.1.5.1).  @swap_ft is
+		 * exclusive, and the bulk window excludes the writers of
+		 * @dst_ft, so both sums are exact.
+		 */
+		long rs_delta = 0;
 
 		assert(swap_ft->exclusive);
+		if (dst_ft->rank_root_split)
+			rs_delta = (long) ft_rank_count_at(swap_ft, swap_root) -
+				(long) ft_rank_count_at(dst_ft, tmp);
 		/*
 		 * PRE-RESERVE the flip's txn.  It is the only fallible step,
 		 * and it is taken while both tries are still pristine.  The txn
@@ -4342,6 +4376,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		 */
 		ft_root_list_swap_publish(dst_ft, appear_txn, &dst_ft->root,
 			tmp, swap_root, dh, sh, dt, st, relink, true);
+		ft_root_split_add(dst_ft, rs_delta);
 		FT_TP(root_publish, (const void *) dst_ft,
 			(const void *) dst_ft->root);
 
@@ -4354,6 +4389,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 
 		/* (3) Attach, plain: @swap_ft is exclusive and nobody reads it. */
 		swap_ft->root = tmp;
+		ft_root_split_add(swap_ft, -rs_delta);
 		if (tmp && !ft_node_flip_proxy(tmp))
 			cds_ft_item_to_metadata(ft_node_ptr(tmp))->parent_word =
 				ft_trie_parent(swap_ft);
@@ -5362,6 +5398,13 @@ retry_swap:
 				gs_open = false;
 				goto retry_swap;
 			}
+			/*
+			 * The root split counter: the replace commit swapped
+			 * @old_count keys of dst for @swap_count (design
+			 * section 9.1.5.1).
+			 */
+			ft_root_split_add(dst_ft,
+				(long) swap_count - (long) old_count);
 
 #ifdef FEATURE_FT_PROBE_GRAFT_SWAP
 			/*
@@ -5447,6 +5490,8 @@ retry_swap:
 					ft_root_edge_flip(swap_ft, &swap_ft->root,
 						swap_ft->root, empty);
 				swap_retire_txn = NULL;	/* consumed */
+				/* The root split counter: swap_ft is empty. */
+				ft_root_split_add(swap_ft, -(long) swap_count);
 				FT_TP(root_publish, (const void *) swap_ft,
 					(const void *) swap_ft->root);
 				/*
@@ -5568,6 +5613,11 @@ retry_swap:
 				goto prep_oom;
 			}
 			(void) dret;
+			/*
+			 * The root split counter: the detach commit took the
+			 * @old_count displaced keys out of dst.
+			 */
+			ft_root_split_add(dst_ft, -(long) old_count);
 			swap_run.armed = drun.armed;
 			empty_pruned = true;
 		}
@@ -5804,6 +5854,13 @@ retry_swap:
 			} else if (n) {
 				ft_ord_cell_flip_one(&edges[0]);
 			}
+			/*
+			 * The root split counter: the displaced content is
+			 * installed in swap_ft, by the commit above or by the
+			 * plain store of an external key into the exclusive
+			 * swap_ft.
+			 */
+			ft_root_split_add(swap_ft, (long) old_count);
 			FT_TP(root_publish, (const void *) swap_ft,
 				(const void *) swap_ft->root);
 			if (top_B) {

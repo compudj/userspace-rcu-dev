@@ -3536,6 +3536,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	struct ft_ord_cell **collided_cells = NULL;
 	unsigned long nr_collided = 0;
 	unsigned long merged_keys = 0;
+	/*
+	 * The root split counter: the change in the distinct keys of @ft
+	 * which this attempt's commit makes.  0 for a graft: the moved keys
+	 * leave and come back.  A merge loses one key per key found on both
+	 * sides (design section 9.1.5).
+	 */
+	long rs_delta = 0;
 	bool merge_dst = false, src_glue_live = false;
 	/*
 	 * The dst position abuts the moved run, so the move leaves the run's ordered
@@ -5772,6 +5779,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					ft_nr_keys_get(d_meta);
 			}
 			glue.count_delta = (long) merged_keys - (long) d_keys;
+			rs_delta = (long) merged_keys - (long) d_keys -
+				(long) cnt;
 			/*
 			 * W5: the relocated publish parent is BELOW the node
 			 * the walk starts from.  So it takes its share here,
@@ -9306,6 +9315,8 @@ cells_done:
 			ft_ord_cell_free(ft, fresh_old);	/* after a GP */
 		}
 		ret = 0;
+		/* The root split counter: the commit above took effect. */
+		ft_root_split_add(ft, rs_delta);
 	} else {
 		/*
 		 * The commit failed: NOTHING published.  So reclaim every

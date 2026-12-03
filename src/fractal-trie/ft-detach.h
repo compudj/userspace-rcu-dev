@@ -60,10 +60,18 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 		struct cds_ft_metadata *rmeta = ft_root_metadata(ft);
 		struct cds_ft_inode *fresh_node;
 		struct cds_ft_metadata *fresh_meta;
+		/*
+		 * The root split counter: the moved root has no count word,
+		 * so sum its children (design section 9.1.5.1).  The bulk
+		 * window excludes the writers of @ft, so the sum is exact.
+		 */
+		unsigned long rs_count = 0;
 
 		/* Check if source trie is empty. */
 		if (ft_meta_nr_child(rmeta) == 0 && !rmeta->external_nodes)
 			return CDS_FT_STATUS_NOT_FOUND;
+		if (ft->rank_root_split)
+			rs_count = ft_rank_count_at(ft, ft->root);
 
 		status = cds_ft_create(ft->group, NULL, &detached);
 		if (status != CDS_FT_STATUS_OK)
@@ -219,6 +227,9 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 			ft_root_edge_flip(ft, &ft->root, ft->root,
 				ft_node_flag(fresh_node, 0));
 		}
+		/* The root split counter: the swap moved the keys. */
+		ft_root_split_add(ft, -(long) rs_count);
+		ft_root_split_add(detached, (long) rs_count);
 		FT_TP(root_publish, (const void *) ft, (const void *) ft->root);
 
 		/*
@@ -538,6 +549,14 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 					cds_ft_destroy(detached);
 					return CDS_FT_STATUS_MEMORY_ERROR;
 				}
+				/*
+				 * The root split counter: the detach commit
+				 * moved @detached_count keys out of @ft.  The
+				 * result trie is not visible to any other
+				 * thread yet (design section 9.1.5.1).
+				 */
+				ft_root_split_add(ft, -(long) detached_count);
+				ft_root_split_add(detached, (long) detached_count);
 				if (ft->group->ordered_list_set) {
 					/* Fused into the structural flip (run.armed), or commit
 					 * the standalone run-detach through the pre-reserved txn;
