@@ -1177,7 +1177,6 @@ void cds_ft_destroy(struct cds_ft *ft)
 	pthread_mutex_lock(&ft->move_gate_lock);
 	assert(ft->gate_seq_done == ft->gate_seq_started);
 	pthread_mutex_unlock(&ft->move_gate_lock);
-	FT_NLC_RESET();		/* see FT_NLC_RESET */
 
 	/*
 	 * A compaction the caller never ended would otherwise strand its

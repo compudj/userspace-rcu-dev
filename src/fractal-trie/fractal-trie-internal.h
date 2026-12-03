@@ -3752,17 +3752,9 @@ void ft_nlc_forget(const void *m)
 		if (ft_nlc_ring[i] == m)
 			ft_nlc_ring[i] = NULL;
 }
-
-/*
- * cds_ft_destroy: forget every word this thread took.  A destroyed
- * trie's arena goes away with no per-node free.  Its words must not
- * stay in the ring: a later trie can reuse the same addresses.
- */
-# define FT_NLC_RESET()	(ft_nlc_n = 0)
 #else
 # define FT_NLC_ARMED	0
 # define FT_NLC_TAKE(m)		do { } while (0)
-# define FT_NLC_RESET()		do { } while (0)
 # define ft_seam_held_check(site)	do { } while (0)
 #endif
 
