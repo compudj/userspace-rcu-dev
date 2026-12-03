@@ -1382,6 +1382,25 @@ void ft_nlc_dump(void)
 static unsigned long ft_dt_commit_stores;
 
 /*
+ * True when @m is locked now and the tracker names this thread as the
+ * owner.  Read before a commit store: the owner is this thread, so no
+ * peer changes the LOCK bit in between.
+ */
+static bool ft_dt_own_locked_clear(const struct cds_ft_metadata *m)
+{
+	struct ft_dt_ent *e = ft_dt_slot(m);
+	bool own;
+
+	if (!((uintptr_t) ft_meta_state_load(m) & FT_STATE_LOCK))
+		return false;
+	ft_dt_ent_lock(e);
+	own = uatomic_read(&e->word) == m &&
+		uatomic_read(&e->tid) == ft_ll_violation_tid();
+	ft_dt_ent_unlock(e);
+	return own;
+}
+
+/*
  * The commit is about to store @r->new_ptr (ft_txn_commit).  It runs
  * before the commit, on the committing thread.
  */
@@ -1409,10 +1428,9 @@ static void ft_dt_will_write(const struct ft_rec_dbg *r)
 	/*
 	 * The seam check's ring (see ft_seam_held_check).  After this store
 	 * the committing thread no longer holds the word when:
-	 *   - the store leaves LOCK clear.  The tracker below counts a clear
-	 *     only when the record's expected-old has LOCK.  A record built
-	 *     before its word's take does not, and its store still clears
-	 *     the lock (measured: rekey words with one take and no clear);
+	 *   - the store leaves LOCK clear.  This includes a record built
+	 *     before its word's take: its expected-old has no LOCK, and its
+	 *     store still clears the lock (ft_dt_own_locked_clear below);
 	 *   - the store tombstones the word and keeps LOCK: the lock ends
 	 *     with the word, and no release follows.
 	 */
@@ -1436,10 +1454,20 @@ static void ft_dt_will_write(const struct ft_rec_dbg *r)
 	 * re-reading of the live word.  So this does NOT mask a double
 	 * release: its second clear is counted at the release entry below.
 	 */
-	if (!((uintptr_t) r->old_ptr & FT_STATE_LOCK))
-		return;
 	m = (const struct cds_ft_metadata *) ((const char *) (const void *)
 		r->slot - offsetof(struct cds_ft_metadata, state));
+	if (!((uintptr_t) r->old_ptr & FT_STATE_LOCK)) {
+		/*
+		 * A record built before its word was taken does not expect
+		 * LOCK, but its store still clears the LOCK this thread
+		 * set.  Count that clear when the live word is locked and
+		 * this thread is its owner.  Without it, the tracker keeps
+		 * this thread as the owner of an unlocked word.
+		 */
+		if (ft_dt_own_locked_clear(m))
+			ft_dt_note_clear(m, r->txn, false, 1);
+		return;
+	}
 	/*
 	 * Emit the event only when the store takes a bit away from someone.
 	 * This is the event that explains an owner vanishing.  Emitting it for

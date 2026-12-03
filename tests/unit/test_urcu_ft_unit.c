@@ -56,7 +56,7 @@
  * at RUNTIME by ft->lock_fine, so the _DLM suffix names this group of lock-set
  * tests -- it does NOT select a build.
  */
-#define NR_TESTS_DLM 13		/* cow_stop_root_inplace, rekey_graft_{simple,liston,cross_junction,glue_dst,glue_dst_branch_child}, rekey_merge_{occupied,occupied_deep,occupied_liston,interleave_liston,collide}_dst, rekey_merge_compressed_top */
+#define NR_TESTS_DLM 14		/* cow_stop_root_inplace, rekey_graft_{simple,liston,cross_junction,glue_dst,glue_dst_branch_child}, rekey_merge_{occupied,occupied_deep,occupied_liston,interleave_liston,collide}_dst, rekey_merge_compressed_top, rekey_lock_tracker_release */
 
 /*
  * Tests needing DLM *and* fault injection in one build: the merge overlap-spine
@@ -349,6 +349,7 @@ extern int _cds_ft_debug_rank_fo_pending(void);
 #define RLN_BEGIN(ft, force)	rrc_begin(ft, force)
 extern unsigned long _cds_ft_debug_lock_underflows(void);
 extern int _cds_ft_debug_lock_underflows_armed(void);
+extern unsigned long _cds_ft_debug_lock_owned_self(void);
 extern void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
 extern void _cds_ft_debug_restate_bails(unsigned long *bails,
@@ -38267,6 +38268,118 @@ out:
 #endif
 }
 
+
+/*
+ * A rekey's commit can release a lock word through a record built before
+ * the word was taken.  The record's expected-old has no LOCK, but its
+ * store clears the LOCK the op set (the reparent edge of
+ * ft_rekey_graft_simple_attempt, on a word taken by
+ * ft_dlm_acquire_set_at).  The lock tracker must count that release.
+ * Otherwise it keeps naming the op's thread as the owner of an unlocked
+ * word, and the seam check takes that for a held lock.
+ *
+ * Shape: the rekey corpus seed 1 (rkfz), both moves, rank stats off and
+ * on (uncounted depth 1).  Each case runs on a fresh thread, so the
+ * tracker names it as the owner of nothing at the start.  After the move
+ * and an rcu_barrier (a tombstoned node keeps its LOCK until its free),
+ * the thread must own nothing, and the trie must verify.
+ */
+struct rlt_arg {
+	int merge;
+	unsigned int unc;
+	unsigned long before, after;
+	enum cds_ft_status st;
+	int verify_ok;
+};
+
+static void *rlt_thread(void *p)
+{
+	static const char *const keys[] = {
+		"cbabaa", "cba", "ab", "ca", "caccb", "cabbbb", "bc",
+	};
+	struct rlt_arg *a = (struct rlt_arg *) p;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	unsigned int i;
+
+	rcu_register_thread();
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+	    cds_ft_group_attr_set_rekey(attr, true) < 0)
+		abort();
+	if (a->unc && (cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, a->unc) < 0))
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	a->before = _cds_ft_debug_lock_owned_self();
+	rcu_read_lock();
+	for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+		cds_ft_insert(ft, (const uint8_t *) keys[i], strlen(keys[i]),
+			&node_alloc(i + 1)->node);
+	a->st = a->merge ?
+		cds_ft_rekey_merge(ft, (const uint8_t *) "ac", 2,
+			(const uint8_t *) "c", 1) :
+		cds_ft_rekey_graft(ft, (const uint8_t *) "ac", 2,
+			(const uint8_t *) "c", 1);
+	a->verify_ok = cds_ft_verify(ft, stderr) == CDS_FT_STATUS_OK;
+	rcu_read_unlock();
+	rcu_barrier();
+	a->after = _cds_ft_debug_lock_owned_self();
+	if (drain_trie(ft) < 0)
+		a->verify_ok = 0;
+	rcu_barrier();
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int test_rekey_lock_tracker_release(void)
+{
+	int armed = _cds_ft_debug_lock_underflows_armed();
+	int merge, ret = 0;
+	unsigned int unc;
+
+	for (unc = 0; unc <= 1; unc++) {
+		for (merge = 0; merge < 2; merge++) {
+			struct rlt_arg a;
+			pthread_t th;
+
+			memset(&a, 0, sizeof(a));
+			a.merge = merge;
+			a.unc = unc;
+			rcu_thread_offline();
+			if (pthread_create(&th, NULL, rlt_thread, &a) ||
+			    pthread_join(th, NULL))
+				abort();
+			rcu_thread_online();
+			if (a.st != CDS_FT_STATUS_OK || !a.verify_ok) {
+				fprintf(stderr, "%s unc %u: %s, verify %s\n",
+					merge ? "merge" : "graft", unc,
+					cds_ft_status_to_string(a.st),
+					a.verify_ok ? "ok" : "FAILED");
+				ret = -1;
+			}
+			if (armed && (a.before || a.after)) {
+				fprintf(stderr, "%s unc %u: the tracker names "
+					"the thread as the owner of %lu lock "
+					"word(s) before the move, %lu after\n",
+					merge ? "merge" : "graft", unc,
+					a.before, a.after);
+				ret = -1;
+			}
+		}
+	}
+	if (!armed)
+		fprintf(stderr, "test_rekey_lock_tracker_release: tracker "
+			"not built in, ownership not checked\n");
+	return ret;
+}
+
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_alloc_countdown;
 extern long cds_ft_fault_flip_countdown;
@@ -47500,6 +47613,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_graft_cross_junction);
 	RUN_TEST(test_rekey_graft_glue_dst);
 	RUN_TEST(test_rekey_graft_glue_dst_branch_child);
+	RUN_TEST(test_rekey_lock_tracker_release);
 #ifdef FEATURE_FT_FAULT_INJECT
 	RUN_TEST(test_rekey_coherence_fault_redescend);
 	RUN_TEST(test_rekey_reserve_fault_sweep);

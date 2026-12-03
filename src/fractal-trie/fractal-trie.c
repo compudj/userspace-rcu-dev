@@ -1118,6 +1118,7 @@ void cds_ft_debug_ext_violation(unsigned int kind, struct cds_ft *ft,
 
 unsigned long _cds_ft_debug_lock_underflows(void);
 int _cds_ft_debug_lock_underflows_armed(void);
+unsigned long _cds_ft_debug_lock_owned_self(void);
 void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
 void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg);
@@ -1194,6 +1195,31 @@ unsigned long _cds_ft_debug_lock_underflows(void)
 int _cds_ft_debug_lock_underflows_armed(void)
 {
 	return FT_DT_ARMED;
+}
+
+/*
+ * Return the number of lock words the lock tracker names the calling
+ * thread as the owner of, over every trie in the process.  A thread
+ * which holds no lock should see 0, or the count of words it took in a
+ * tombstoned node not yet freed.  Return 0 when the tracker is not built
+ * in (FT_DT_ARMED).
+ */
+unsigned long _cds_ft_debug_lock_owned_self(void)
+{
+	unsigned long n = 0;
+#if FT_DT_ARMED
+	unsigned int self = ft_ll_violation_tid(), i;
+
+	for (i = 0; i < FT_DT_SLOTS; i++) {
+		struct ft_dt_ent *e = &ft_dt_tab[i];
+
+		ft_dt_ent_lock(e);
+		if (e->word && e->tid == self)
+			n++;
+		ft_dt_ent_unlock(e);
+	}
+#endif
+	return n;
 }
 
 /*

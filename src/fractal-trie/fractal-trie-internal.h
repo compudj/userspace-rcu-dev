@@ -3716,13 +3716,13 @@ static __thread unsigned long ft_wlock_depth;
  *     (FT_NLC_TAKE at ft_meta_lock_acquire, ft_dlm_lock_now and
  *     ft_flip_txn_lock_born).  A commit store which leaves the word
  *     unlocked, or tombstones it, drops it from the ring (ft_nlc_forget
- *     in ft_dt_will_write).  The tracker misses both: it counts a
- *     commit's clear only when the record expected LOCK, and a
- *     tombstone keeps LOCK.
+ *     in ft_dt_will_write).  The tracker misses the tombstone: it keeps
+ *     LOCK, and the tracker clears the owner only at the node's free.
  *   - the lock tracker's owner of each word (FT_DT_ARMED, also armed by
  *     --enable-rcu-debug).  The tracker clears the owner at each release,
- *     at each commit store which clears the LOCK bit, and when the word's
- *     node is freed.
+ *     at each commit store which clears the LOCK bit (also through a
+ *     record built before the take, ft_dt_own_locked_clear), and when
+ *     the word's node is freed.
  * A word counts as held when it is in the ring and the tracker still
  * names this thread.  The check never reads the word itself: its memory
  * may be gone (a destroyed trie).  Defined with the tracker in
@@ -3755,10 +3755,8 @@ void ft_nlc_forget(const void *m)
 
 /*
  * cds_ft_destroy: forget every word this thread took.  A destroyed
- * trie's arena goes away with no per-node free, so the tracker would
- * keep naming this thread as the owner of a word whose LOCK bit was
- * still set (measured in the rekey corpus, rkfz: one word taken by
- * ft_dlm_acquire_set_at, never released, its trie destroyed).
+ * trie's arena goes away with no per-node free.  Its words must not
+ * stay in the ring: a later trie can reuse the same addresses.
  */
 # define FT_NLC_RESET()	(ft_nlc_n = 0)
 #else
