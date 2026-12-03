@@ -35479,7 +35479,9 @@ static int inv_rank_skip_vs_writer(void)
  *     the number of bulk keys against what the bulk thread last put in;
  *   - the number of writer keys in all slots: the writers' inserts minus
  *     their removes, minus the carried keys.
- * RBV_READERS readers run cds_ft_lookup_nth throughout, and do not park.
+ * RBV_READERS readers run cds_ft_lookup_nth throughout.  They park too
+ * with FT_INV_RANK_READER_PROMOTE: a reader then takes node locks and
+ * stores counts, so cds_ft_verify needs it parked.
  *
  * Each leg runs for FT_INV_RANK_BULK_MS ms (default 1000).
  *
@@ -35535,6 +35537,9 @@ struct rbv_ctx {
 	const char *leg;
 	unsigned int depth;
 	int run, parked, stop;
+	/* With FT_INV_RANK_READER_PROMOTE: the readers park, and how many. */
+	bool rdp;
+	int rparked;
 	unsigned int hot;
 	unsigned long slot_keys[RBV_SLOTS];	/* the bulk thread's keys */
 	unsigned long grafts, swaps, empties, busy, populated, detaches;
@@ -35705,6 +35710,14 @@ static void *rbv_reader(void *arg)
 	while (!uatomic_load(&c->stop)) {
 		unsigned long cnt, n;
 
+		if (c->rdp && !uatomic_load(&c->run, CMM_ACQUIRE)) {
+			uatomic_inc(&c->rparked, CMM_RELEASE);
+			while (!uatomic_load(&c->run, CMM_ACQUIRE) &&
+					!uatomic_load(&c->stop))
+				rcu_quiescent_state();
+			uatomic_dec(&c->rparked);
+			continue;
+		}
 		rcu_read_lock();
 		cnt = cds_ft_count_keys(c->ft);
 		n = rand_r(&seed) % (cnt ? cnt : 1);
@@ -36379,8 +36392,8 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 	 * queries promote (cds_ft_group_attr_set_rank_reader_promote), beside
 	 * the bulk ops and the compaction steps.
 	 */
-	if (dynamic && getenv("FT_INV_RANK_READER_PROMOTE") &&
-	    cds_ft_group_attr_set_rank_reader_promote(attr, true) < 0)
+	c.rdp = dynamic && getenv("FT_INV_RANK_READER_PROMOTE");
+	if (c.rdp && cds_ft_group_attr_set_rank_reader_promote(attr, true) < 0)
 		abort();
 	/*
 	 * Never turn the root split off here.  With FT_TEST_RANK_ROOT_SPLIT
@@ -36445,8 +36458,9 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		while (elapsed_ms(&t1) < 40)
 			rcu_quiescent_state();
 		uatomic_store(&c.run, 0);
-		while (uatomic_load(&c.parked, CMM_ACQUIRE) != RBV_WRITERS + 1 &&
-				!uatomic_load(&c.failed))
+		while ((uatomic_load(&c.parked, CMM_ACQUIRE) != RBV_WRITERS + 1 ||
+				(c.rdp && uatomic_load(&c.rparked, CMM_ACQUIRE) !=
+				 RBV_READERS)) && !uatomic_load(&c.failed))
 			rcu_quiescent_state();
 		if (uatomic_load(&c.failed) || rbv_check(&c, round) < 0)
 			ret = -1;
