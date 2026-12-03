@@ -52,6 +52,45 @@
 #include "tap.h"
 
 /*
+ * cds_ft_make_exclusive must not be called from inside a read-side
+ * section of the trie's flavor.  The library checks it in debug builds
+ * for every flavor but QSBR: a QSBR read section leaves no trace it can
+ * see.  This file uses QSBR, so it counts its own read sections, per
+ * thread, and every cds_ft_make_exclusive call checks the count.
+ * RUN_TEST resets it, so that a section leaked by a failing test does
+ * not fail the next ones.
+ */
+static __thread unsigned int ft_test_rd_depth;
+
+static inline void ft_test_read_lock(void)
+{
+	ft_test_rd_depth++;
+	urcu_qsbr_read_lock();
+}
+
+static inline void ft_test_read_unlock(void)
+{
+	urcu_qsbr_read_unlock();
+	ft_test_rd_depth--;
+}
+
+#undef rcu_read_lock
+#undef rcu_read_unlock
+#define rcu_read_lock()		ft_test_read_lock()
+#define rcu_read_unlock()	ft_test_read_unlock()
+
+static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
+{
+	if (ft_test_rd_depth) {
+		fprintf(stderr, "line %d: cds_ft_make_exclusive inside %u "
+			"read-side section(s)\n", line, ft_test_rd_depth);
+		abort();
+	}
+	cds_ft_make_exclusive(ft);
+}
+#define cds_ft_make_exclusive(ft)	ft_test_make_exclusive(ft, __LINE__)
+
+/*
  * Per-node lock-sets are the ONLY multi-writer implementation and are selected
  * at RUNTIME by ft->lock_fine, so the _DLM suffix names this group of lock-set
  * tests -- it does NOT select a build.
@@ -3261,8 +3300,8 @@ static int test_writer_lock_mode_fine_graft(void)
 		if (cds_ft_insert(src, (const uint8_t *) "zw", 2, &n2->node) < 0)
 			goto out;
 	}
-	rcu_read_lock();
 	cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(dst, (const uint8_t *) "ab", 2, src);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_POPULATED_ERROR) {
@@ -3468,6 +3507,7 @@ out:
 			break;						\
 		}							\
 		leak_reset();						\
+		ft_test_rd_depth = 0;					\
 		rcu_quiescent_state();					\
 		ok((fn)() == 0 && leak_check() == 0, "%s", #fn);	\
 	} while (0)
@@ -4981,8 +5021,8 @@ static int test_count_keys_graft_detach(void)
 	}
 
 	/* Graft staging into live at prefix "p". */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"p", 1, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -7953,7 +7993,9 @@ static int rank_stats_merge_src_one(bool ordered_list, int scenario)
 			goto out;
 	}
 
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);	/* lock-mode (rank stats -> coarse) merge needs an exclusive src */
+	rcu_read_lock();
 	s = cds_ft_merge_at(dst, (const uint8_t *) "Q", 1,
 			src, (const uint8_t *) skey, sklen);
 	if (s != CDS_FT_STATUS_OK) {
@@ -8049,7 +8091,9 @@ static int rank_stats_graft_check(bool ordered_list, const char *tag,
 			goto out;
 		}
 	}
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);	/* lock-mode (rank stats -> coarse) graft needs an exclusive src */
+	rcu_read_lock();
 	s = cds_ft_graft(dst, (const uint8_t *) gkey, strlen(gkey), src);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "%s: graft \"%s\": %s\n", tag, gkey,
@@ -8154,7 +8198,9 @@ static int rank_stats_merge_attach_check(bool ordered_list, const char *tag,
 			goto out;
 		}
 	}
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);	/* lock-mode (rank stats -> coarse) merge needs an exclusive src */
+	rcu_read_lock();
 	s = cds_ft_merge_at(dst, (const uint8_t *) dkey, strlen(dkey),
 			src, (const uint8_t *) "M", 1);
 	if (s != CDS_FT_STATUS_OK) {
@@ -8268,7 +8314,9 @@ static int rank_stats_merge_spine_run(bool ordered_list)
 		}
 	}
 	/* Non-empty dst point "PQ" -> spine-copy interleave. */
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);	/* lock-mode (rank stats -> coarse) merge needs an exclusive src */
+	rcu_read_lock();
 	s = cds_ft_merge_at(dst, (const uint8_t *) "PQ", 2,
 			src, (const uint8_t *) "M", 1);
 	if (s != CDS_FT_STATUS_OK) {
@@ -8362,7 +8410,9 @@ static int rank_stats_graft_swap_one(bool ordered_list, int nswap)
 			goto out;
 		}
 	}
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(swap);	/* lock-mode (rank stats -> coarse) graft_swap needs an exclusive swap */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(dst, (const uint8_t *) "PK", 2, swap);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "%s(nswap=%d): graft_swap: %s\n", lm, nswap,
@@ -8442,7 +8492,9 @@ static int rank_stats_graft_swap_ks_one(bool ordered_list, int nswap)
 			goto out;
 		}
 	}
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(swap);	/* lock-mode (rank stats -> coarse) graft_swap needs an exclusive swap */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(dst, (const uint8_t *) "PK", 2, swap);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "%s(nswap=%d): graft_swap: %s\n", lm, nswap,
@@ -8524,7 +8576,9 @@ static int rank_stats_graft_swap_merged_one(bool ordered_list)
 			goto out;
 		}
 	}
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(swap);	/* lock-mode (rank stats -> coarse) graft_swap needs an exclusive swap */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(dst, (const uint8_t *) "PK", 2, swap);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "%s: graft_swap: %s\n", lm,
@@ -12728,8 +12782,8 @@ static int test_merge_ordered_fixed_root(void)
 		rcu_read_unlock();
 		if (s < 0) goto out;
 	}
-	rcu_read_lock();
 	cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_merge(dst, NULL, 0, src);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -12799,9 +12853,11 @@ static int merge_rerooted_glue_ordered(int shape, bool excl_dst)
 			rcu_read_unlock();
 			goto out;
 		}
+		rcu_read_unlock();	/* make_exclusive waits for readers */
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
 		if (excl_dst)
 			cds_ft_make_exclusive(dst);
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "mb", 2, src,
 				(const uint8_t *) "a", 1);
 	} else if (shape == 1) {
@@ -12810,9 +12866,11 @@ static int merge_rerooted_glue_ordered(int shape, bool excl_dst)
 			rcu_read_unlock();
 			goto out;
 		}
+		rcu_read_unlock();	/* make_exclusive waits for readers */
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
 		if (excl_dst)
 			cds_ft_make_exclusive(dst);
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "mb", 2, src,
 				(const uint8_t *) "x", 1);
 	} else {
@@ -12822,9 +12880,11 @@ static int merge_rerooted_glue_ordered(int shape, bool excl_dst)
 			rcu_read_unlock();
 			goto out;
 		}
+		rcu_read_unlock();	/* make_exclusive waits for readers */
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
 		if (excl_dst)
 			cds_ft_make_exclusive(dst);
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "mb", 2, src,
 				(const uint8_t *) "ca", 2);
 	}
@@ -13249,7 +13309,9 @@ static int test_merge_subpos_branch_reserve(void)
 		}
 	}
 	/* Aborted here before the reserve fix (underflow on the range recompact). */
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_merge_at(dst, dk, 2, src, sk, 1);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -13342,7 +13404,9 @@ static int merge_rerooted_nosplit_ordered(int shape)
 			rcu_read_unlock();
 			goto out;
 		}
+		rcu_read_unlock();	/* make_exclusive waits for readers */
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "zc", 2, src,
 				(const uint8_t *) "a", 1);
 		exp_dst[0] = "za"; exp_dst[1] = "zb"; exp_dst[2] = "zc";
@@ -13356,7 +13420,9 @@ static int merge_rerooted_nosplit_ordered(int shape)
 			rcu_read_unlock();
 			goto out;
 		}
+		rcu_read_unlock();	/* make_exclusive waits for readers */
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "mxyz", 4, src,
 				(const uint8_t *) "x", 1);
 		exp_dst[0] = "m"; exp_dst[1] = "mxyzabc"; exp_dst[2] = "mxyzabd";
@@ -21256,8 +21322,8 @@ static int test_nonidentity_bulk_ops(void)
 	}
 
 	/* merge_at through the spine path (dst non-empty under "xy"). */
-	rcu_read_lock();
 	cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_merge_at(dst, (const uint8_t *) "xy", 2,
 			src, (const uint8_t *) "ab", 2);
 	rcu_read_unlock();
@@ -21294,8 +21360,8 @@ static int test_nonidentity_bulk_ops(void)
 	rcu_read_unlock();
 
 	/* graft_swap DELEGATE: no content at "pq" in dst -> reduces to graft. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(dst, (const uint8_t *) "pq", 2, swap);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -21382,8 +21448,8 @@ static int test_merge_at_overflow(void)
 	}
 
 	/* 6 + (5-1) = 10 > max 8: must be rejected up front. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_merge_at(dst, (const uint8_t *) "zzzzzz", 6,
 			src, (const uint8_t *) "a", 1);
 	rcu_read_unlock();
@@ -21398,8 +21464,8 @@ static int test_merge_at_overflow(void)
 	}
 
 	/* 3 + (5-1) = 7 <= 8: succeeds and raises dst's max_used_key_len. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_merge_at(dst, (const uint8_t *) "zzz", 3,
 			src, (const uint8_t *) "a", 1);
 	rcu_read_unlock();
@@ -21505,8 +21571,8 @@ static int test_merge_at_fixed_ordered_splice(void)
 			rcu_read_unlock();
 			if (s < 0) goto out;
 		}
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "ab", 2,
 				src, (const uint8_t *) "ab", 2);
 		rcu_read_unlock();
@@ -21647,8 +21713,8 @@ static int test_graft_basic(void)
 	}
 
 	/* Phase 2: graft staging into live at prefix "he". */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"he", 2, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -21745,8 +21811,8 @@ static int test_graft_displaced_external_compressed(void)
 	 * at depth 2 (external "ab"), path_len = 2 — triggers the
 	 * compressed-branch path.
 	 */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"abcd", 4, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -21865,8 +21931,8 @@ static int test_graft_skipx_reloc(void)
 	/* Graft at "PPP" + a NEW byte 0x7e: lands the reserve on N (full). */
 	{
 		uint8_t gkey[4] = { 'P', 'P', 'P', 0x7e };
-		rcu_read_lock();
 		cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_graft(live, gkey, 4, staging);
 		rcu_read_unlock();
 		if (s != CDS_FT_STATUS_OK) {
@@ -21937,8 +22003,8 @@ static int test_graft_propagate_through_compressed(void)
 	/* Graft staging into live at "helloX" (descent stops at the
 	 * existing external "hello", d.pnf is the cn for "ello" with
 	 * the displaced external). */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"helloX", 6, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -22021,8 +22087,8 @@ static int test_graft_canonicalize_at_intermediate_depth(void)
 
 	/* Graft staging at "he" (descent stops at empty d.nf, depth 1
 	 * < key_len 2). */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"he", 2, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -22113,8 +22179,8 @@ static int test_graft_diverge_no_list(void)
 	if (s != CDS_FT_STATUS_OK) goto out;
 
 	/* Graft at "help": diverges inside the compressed "ello" -> GLUE. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"help", 4, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -22184,8 +22250,8 @@ static int test_graft_at_root(void)
 		if (s < 0) goto fail;
 	}
 
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, NULL, 0, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -22256,8 +22322,8 @@ static int test_graft_populated_error(void)
 	}
 
 	/* Graft staging at "ab" should fail — "ab" is already populated. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"ab", 2, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_POPULATED_ERROR) {
@@ -22302,8 +22368,8 @@ static int test_graft_different_group_error(void)
 	ft1 = create_varlen_ft(&group1);
 	ft2 = create_varlen_ft(&group2);
 
-	rcu_read_lock();
 	cds_ft_make_exclusive(ft2);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(ft1, NULL, 0, ft2);
 	rcu_read_unlock();
 
@@ -22680,8 +22746,8 @@ static int test_graft_overflow_error(void)
 	 * Graft staging at a 2-byte prefix: combined length = 2 + 3 = 5,
 	 * which exceeds max_key_len = 4.
 	 */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"XY", 2, staging);
 	rcu_read_unlock();
 
@@ -22770,8 +22836,8 @@ static int test_graft_swap_basic(void)
 	}
 
 	/* Swap at prefix "ab". */
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, (const uint8_t *)"ab", 2, swap);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -22863,8 +22929,8 @@ static int test_graft_swap_into_empty(void)
 	}
 
 	/* Swap at prefix "ab" where live is empty. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, (const uint8_t *)"ab", 2, swap);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -22948,8 +23014,8 @@ static int graft_swap_nil_only(const char *live_key, const char *at,
 			cds_ft_insert(swap, (const uint8_t *) "", 0, &sn->node)
 				!= CDS_FT_STATUS_OK)
 		abort();
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, (const uint8_t *) at, strlen(at), swap);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "graft_swap_nil_only(%s at %s): %s\n", live_key,
@@ -23088,8 +23154,8 @@ static int graft_swap_extract_run_balance_one(bool list)
 
 	/* Extract live@0x50 (the run) into the donor, then swap it back. */
 	for (i = 0; i < 2; i++) {
-		rcu_read_lock();
 		cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_graft_swap(live, &P, 1, swap);
 		rcu_read_unlock();
 		if (s != CDS_FT_STATUS_OK) {
@@ -23207,8 +23273,8 @@ static int test_graft_swap_extract_empty_compressed_parent(void)
 	for (it = 0; it < 4; it++) {
 		/* Extract the whole "ABCDEF" subtree into the empty swap: the graft
 		 * point is the compressed node's sole child. */
-		rcu_read_lock();
 		cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_graft_swap(live, (const uint8_t *) "ABCDEF", 6, swap);
 		rcu_read_unlock();
 		if (s != CDS_FT_STATUS_OK) {
@@ -23221,8 +23287,8 @@ static int test_graft_swap_extract_empty_compressed_parent(void)
 		cds_ft_lookup_first(live, iter);
 		rcu_read_unlock();
 		/* Graft it back. */
-		rcu_read_lock();
 		cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_graft_swap(live, (const uint8_t *) "ABCDEF", 6, swap);
 		rcu_read_unlock();
 		if (s != CDS_FT_STATUS_OK) {
@@ -23285,8 +23351,8 @@ static int test_graft_swap_at_root(void)
 	}
 
 	/* Swap at root. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, NULL, 0, swap);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -23373,8 +23439,8 @@ static int test_graft_swap_different_group_error(void)
 	ft1 = create_varlen_ft(&group1);
 	ft2 = create_varlen_ft(&group2);
 
-	rcu_read_lock();
 	cds_ft_make_exclusive(ft2);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(ft1, NULL, 0, ft2);
 	rcu_read_unlock();
 
@@ -23934,8 +24000,8 @@ static int test_detach_then_graft(void)
 	}
 
 	/* Graft detached content at new prefix "zz". */
-	rcu_read_lock();
 	cds_ft_make_exclusive(detached);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(ft, (const uint8_t *)"zz", 2, detached);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -24098,8 +24164,8 @@ static int test_graft_swap_fixed_key(void)
 	}
 
 	/* Swap at root — exchange everything. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, NULL, 0, swap);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -24201,8 +24267,8 @@ static int test_fixed_graft_at_root(void)
 	}
 
 	/* Graft staging into live at root. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, NULL, 0, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -24304,8 +24370,8 @@ static int test_fixed_graft_nonroot_error(void)
 	}
 
 	/* Attempt a non-root graft (key_len=2 < fixed klen=4). */
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"\x00\x01", 2, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
@@ -24407,8 +24473,8 @@ static int test_fixed_graft_swap_at_root(void)
 	}
 
 	/* Root-level swap: exchange everything. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, NULL, 0, swap);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -24536,8 +24602,8 @@ static int test_fixed_graft_swap_nonroot_error(void)
 	}
 
 	/* Attempt non-root graft_swap (key_len=2 < fixed klen=4). */
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, (const uint8_t *)"\x01\x02", 2, swap);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
@@ -25315,8 +25381,8 @@ static int test_graft_swap_overflow_error(void)
 	 * Swap at a 2-byte prefix: combined length = 2 + 3 = 5,
 	 * exceeding max_key_len = 4.
 	 */
-	rcu_read_lock();
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, (const uint8_t *)"XY", 2, swap);
 	rcu_read_unlock();
 
@@ -25603,8 +25669,8 @@ static int test_graft_detach_len_default(void)
 	}
 
 	/* graft with CDS_FT_LEN_DEFAULT → non-root → INVALID_ARGUMENT_ERROR. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(other);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(ft, k, CDS_FT_LEN_DEFAULT, other);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
@@ -25624,8 +25690,8 @@ static int test_graft_detach_len_default(void)
 	}
 
 	/* graft_swap with CDS_FT_LEN_DEFAULT → same. */
-	rcu_read_lock();
 	cds_ft_make_exclusive(other);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(ft, k, CDS_FT_LEN_DEFAULT, other);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
@@ -25682,8 +25748,8 @@ static int test_graft_empty_source(void)
 	}
 
 	/* Graft empty_src at "aa" (destination is empty there). */
-	rcu_read_lock();
 	cds_ft_make_exclusive(empty_src);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"aa", 2, empty_src);
 	rcu_read_unlock();
 
@@ -25750,8 +25816,8 @@ static int test_graft_reuse_after_drain(void)
 		s = cds_ft_insert(staging, (const uint8_t *)"X", 1, &n->node);
 		if (s < 0) goto fail;
 	}
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"ab", 2, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -25783,8 +25849,8 @@ static int test_graft_reuse_after_drain(void)
 		s = cds_ft_insert(staging, (const uint8_t *)"Y", 1, &n->node);
 		if (s < 0) goto fail;
 	}
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"ab", 2, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK) {
@@ -28751,7 +28817,9 @@ static int test_compress_graft_diverge(void)
 	cds_ft_insert(src, k_src, 2, &node_alloc(1)->node);
 
 	/* Graft source at "abx" — diverges at byte 2 of "abcdef" path. */
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(ft, k_graft, 3, src);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "compress_graft_diverge: graft failed: %s\n",
@@ -29457,7 +29525,9 @@ static int test_compress_graft_swap_key_shorter(void)
 	cds_ft_insert(swap, k_src, 2, &node_alloc(2)->node);
 
 	/* Graft_swap at "ab" — shorter than compressed path "bcdef". */
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	if (cds_ft_graft_swap(ft, (const uint8_t *)"ab", 2, swap) != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "compress_graft_swap_shorter: swap failed\n");
 		rcu_read_unlock();
@@ -30945,7 +31015,9 @@ static int test_density_graft_swap(void)
 	 * into an empty slot, because graft_swap assumes the slot
 	 * already exists in the parent node.
 	 */
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"x", 1, swap);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "density_graft_swap: phase 1 swap failed: %s\n",
@@ -30973,7 +31045,9 @@ static int test_density_graft_swap(void)
 	}
 	rcu_read_unlock();
 
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, (const uint8_t *)"x", 1, swap);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "density_graft_swap: phase 2 swap failed: %s\n",
@@ -30991,7 +31065,9 @@ static int test_density_graft_swap(void)
 	 * Phase 3: root-level graft-swap.  Exchange entire live trie
 	 * content with swap trie content.
 	 */
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(live, NULL, 0, swap);
 	if (s != CDS_FT_STATUS_OK) {
 		fprintf(stderr, "density_graft_swap: phase 3 root swap failed: %s\n",
@@ -31666,8 +31742,8 @@ static int test_exclusive_graft_from_exclusive(void)
 	s = cds_ft_insert(staging, (const uint8_t *)"lp", 2, &n2->node);
 	if (s < 0) { node_free(n2); goto out_both; }
 
-	rcu_read_lock();
 	cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft(live, (const uint8_t *)"he", 2, staging);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK)
@@ -31725,8 +31801,8 @@ static int test_exclusive_graft_swap_inherit_root(void)
 		s = cds_ft_insert(dst, (const uint8_t *)"x", 1, &n->node);
 		if (s < 0) { node_free(n); goto out_case1; }
 	}
-	rcu_read_lock();
 	cds_ft_make_exclusive(swp);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(dst, NULL, 0, swp);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK)
@@ -31761,8 +31837,8 @@ out_case1_dst_only:
 		s = cds_ft_insert(dst, (const uint8_t *)"y", 1, &n->node);
 		if (s < 0) { node_free(n); goto out_case2; }
 	}
-	rcu_read_lock();
 	cds_ft_make_exclusive(swp);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(dst, NULL, 0, swp);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK)
@@ -31817,8 +31893,8 @@ static int test_exclusive_graft_swap_inherit_non_root(void)
 	s = cds_ft_insert(swp, (const uint8_t *)"lx", 2, &n->node);
 	if (s < 0) { node_free(n); goto out_both; }
 
-	rcu_read_lock();
 	cds_ft_make_exclusive(swp);	/* DLM: cross-trie src must be exclusive */
+	rcu_read_lock();
 	s = cds_ft_graft_swap(dst, (const uint8_t *)"he", 2, swp);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK)
@@ -37191,8 +37267,8 @@ static int test_overlong_bulk_fuse(void)
 		op = (int) (seed % 5);
 		klen = plen ? (unsigned int) (ovb_rnd() % plen) : 0;
 		memcpy(key, pfx, klen);
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);
+		rcu_read_lock();
 		switch (op) {
 		case 0: (void) cds_ft_merge(dst, NULL, 0, src); break;
 		case 1: (void) cds_ft_merge(dst, key, klen, src); break;
@@ -37313,8 +37389,8 @@ static int test_moved_keys_overflow_exact(void)
 		if (!real)
 			mko_remove(src, lk, sizeof(lk));
 		mko_insert(src, (const uint8_t *) "abc", 3);
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);
+		rcu_read_lock();
 		st = cds_ft_graft(dst, dk, sizeof(dk), src);
 		rcu_read_unlock();
 		if (mko_check(real ? "graft, real" : "graft, stale", st, want,
@@ -37332,8 +37408,8 @@ static int test_moved_keys_overflow_exact(void)
 			mko_remove(src, lk, sizeof(lk));
 		mko_insert(src, (const uint8_t *) "abc", 3);
 		mko_insert(dst, (const uint8_t *) "zz", 2);
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);
+		rcu_read_lock();
 		st = cds_ft_graft_swap(dst, dk, sizeof(dk), src);
 		rcu_read_unlock();
 		if (mko_check(real ? "graft_swap, real" : "graft_swap, stale",
@@ -37354,8 +37430,8 @@ static int test_moved_keys_overflow_exact(void)
 			mko_insert(src, lk, sizeof(lk));
 			mko_insert(src, (const uint8_t *) "abc", 3);
 			mko_insert(dst, (const uint8_t *) "zz", 2);
-			rcu_read_lock();
 			cds_ft_make_exclusive(src);
+			rcu_read_lock();
 			st = cds_ft_merge_at(dst, dk, sizeof(dk), src,
 				(const uint8_t *) (real ? "q" : "a"), 1);
 			rcu_read_unlock();
@@ -39158,8 +39234,8 @@ static int run_split_oom_graft(const char *label,
 
 		/* Fail the (n+1)-th allocation performed by the graft. */
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_graft(live, gkey, glen, staging);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -39244,8 +39320,8 @@ static int run_graft_oom_nosplit(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(staging);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_graft(live, (const uint8_t *)"az", 2, staging);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -39347,8 +39423,8 @@ static int run_split_oom_graft_swap(const char *label,
 
 		/* Fail the (n+1)-th allocation performed by the swap. */
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(swap);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_graft_swap(live, gkey, glen, swap);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -39647,8 +39723,8 @@ static int run_merge_oom(int nr_faults)
 
 		/* Fail the (n+1)-th allocation performed by the merge. */
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge(dst, NULL, 0, src);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -39747,8 +39823,8 @@ static int run_merge_oom_empty_dst(int nr_faults)
 
 			/* Fail the (n+1)-th allocation performed by the merge. */
 			cds_ft_fault_alloc_countdown = n;
-			rcu_read_lock();
 			cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+			rcu_read_lock();
 			s = cds_ft_merge_at(dst, NULL, 0, src, src_key,
 					src_key_len);
 			rcu_read_unlock();
@@ -39861,8 +39937,8 @@ static int run_merge_oom_diverged_dst(int nr_faults)
 				rc = -1;
 
 			cds_ft_fault_alloc_countdown = n;
-			rcu_read_lock();
 			cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+			rcu_read_lock();
 			s = cds_ft_merge_at(dst, (const uint8_t *) mkey, mklen,
 					src, NULL, 0);
 			rcu_read_unlock();
@@ -39965,8 +40041,8 @@ static int run_merge_oom_subpos_residual(int nr_faults)
 
 		/* Fail the (n+1)-th allocation performed by the merge. */
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *)"zc", 2,
 				src, (const uint8_t *)"ca", 2);
 		rcu_read_unlock();
@@ -40058,8 +40134,8 @@ static int run_merge_oom_subpos_glue(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *)"mb", 2,
 				src, (const uint8_t *)"ca", 2);
 		rcu_read_unlock();
@@ -40148,8 +40224,8 @@ static int run_merge_oom_subpos_branch(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *)"mxyz", 4,
 				src, (const uint8_t *)"ca", 2);
 		rcu_read_unlock();
@@ -40245,8 +40321,8 @@ static int run_merge_oom_rerooted_glue(int nr_faults, int shape)
 		}
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		if (shape == 0)
 			s = cds_ft_merge_at(dst, (const uint8_t *)"mb", 2,
 					src, (const uint8_t *)"a", 1);
@@ -40379,8 +40455,8 @@ static int run_merge_oom_rerooted_nosplit(int nr_faults, int src_shape,
 		}
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *)dst_key, dst_key_len,
 				src, (const uint8_t *)src_key, strlen(src_key));
 		rcu_read_unlock();
@@ -40509,8 +40585,8 @@ static int run_merge_oom_key_shorter_diverged(int nr_faults, int pshape,
 		}
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *)dst_key, strlen(dst_key),
 				src, (const uint8_t *)src_key, strlen(src_key));
 		rcu_read_unlock();
@@ -40613,8 +40689,8 @@ static int run_merge_oom_subpos_external_nodes(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *)"zc", 2,
 				src, (const uint8_t *)"ca", 2);
 		rcu_read_unlock();
@@ -40784,8 +40860,8 @@ static int run_merge_oom_overlap(int nr_faults)
 		}
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge(dst, NULL, 0, src);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -40885,8 +40961,8 @@ static int run_merge_oom_compressed(int nr_faults)
 		}
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge(dst, NULL, 0, src);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -40983,8 +41059,8 @@ static int run_merge_oom_nonroot_src(int nr_faults)
 		}
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, NULL, 0, src, (const uint8_t *) "S", 1);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -41122,8 +41198,8 @@ static int run_merge_oom_ordered_src(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "Q", 1,
 				src, (const uint8_t *) "XY", 2);
 		rcu_read_unlock();
@@ -41215,8 +41291,8 @@ static int run_merge_oom_nonroot_dst(int nr_faults)
 		}
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "P", 1, src, NULL, 0);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -41311,8 +41387,8 @@ static int run_merge_oom_external_dst(int nr_faults)
 		}
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "P", 1, src, NULL, 0);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -41396,8 +41472,8 @@ static int run_merge_oom_compressed_dst(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "P", 1,
 				src, (const uint8_t *) "Q", 1);
 		rcu_read_unlock();
@@ -41478,8 +41554,8 @@ static int run_merge_oom_key_shorter_dst(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "ab", 2, src, NULL, 0);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -41557,8 +41633,8 @@ static int run_merge_oom_key_shorter_src(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "Q", 1,
 				src, (const uint8_t *) "XY", 2);
 		rcu_read_unlock();
@@ -41638,8 +41714,8 @@ static int run_merge_oom_compressed_parent_dst(int nr_faults)
 			rc = -1;
 
 		cds_ft_fault_alloc_countdown = n;
-		rcu_read_lock();
 		cds_ft_make_exclusive(src);	/* DLM: cross-trie src must be exclusive */
+		rcu_read_lock();
 		s = cds_ft_merge_at(dst, (const uint8_t *) "aXY", 3, src, NULL, 0);
 		rcu_read_unlock();
 		cds_ft_fault_alloc_countdown = -1;
@@ -43661,7 +43737,9 @@ static int fine_lock_merge_splice_run(bool fault)
 	}
 	keys_before = cds_ft_count_keys(dst);
 
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);
+	rcu_read_lock();
 	if (fault)
 		cds_ft_fault_lock_countdown = 0;
 	s = cds_ft_merge_at(dst, (const uint8_t *) "PQ", 2,
@@ -43797,7 +43875,9 @@ static int fine_lock_merge_overlap_fence_run(bool fault)
 			goto out;
 	}
 
+	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);
+	rcu_read_lock();
 	if (fault)
 		cds_ft_fault_lock_countdown = 0;
 	s = cds_ft_merge_at(dst, (const uint8_t *) "PQ", 2,
