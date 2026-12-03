@@ -4080,9 +4080,9 @@ void ft_wlh_dump(void)
  * SCOPE ENTRY: stays ONLINE -- see the two-waits comment above.
  *
  * No thread takes the FT-wide writer lock while it holds the escalation
- * lane.  A lane holder waiting here would wait on every writer queued
- * ahead of it, and the lane entry made under this lock would wait on the
- * lane holder.
+ * lane.  A holder of the FT-wide lock can wait to enter the lane: a
+ * compaction step does.  A lane holder which waited here could then
+ * wait for that step, and each would wait for the other.
  */
 static inline
 void ft_writer_lock_take(struct cds_ft *ft)

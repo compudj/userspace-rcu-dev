@@ -1965,27 +1965,27 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 * abort-impossible point.  An allocation failure there
 		 * has nowhere to unwind to.
 		 *
-		 * @covered needs no reservation: its floor
-		 * (FT_FLIP_TXN_FLOOR_LOCKS) holds every member a merge
-		 * files.  A merge files a member only at a lock-set
-		 * acquire made on @txn after the build:
-		 *   - the publish parent, and its hold-or-lock below
-		 *     (the same node);
-		 *   - a splice holder which no fence of the build
-		 *     covers (ft_glue_acquire_splice_holders skips the
-		 *     fenced ones).  A splice's holder is the dst node
-		 *     of its frame or of the frame above, and every
-		 *     frame fences its dst node.  Only the holder above
-		 *     the merge point can be unfenced.
-		 * So a merge files at most three members.  The build's
-		 * fences are taken before @txn exists, and the
-		 * interleave's cell locks are lock-only: neither files
-		 * one.  The re-parent marks file none either: a bulk
-		 * op's txn is not armed (ft_glue_acquire_reparent_marks).
-		 * That also holds for cds_ft_merge_at's in-place graft
-		 * (ft_merge_graft_subpos_inplace).  Measured: at most 2,
-		 * on merges of 65536 colliding keys under 256 nodes of
-		 * 256 children, and on a merge_at into a node of 255
+		 * @covered needs no reservation.  A merge files at most two
+		 * members, and the floor (FT_FLIP_TXN_FLOOR_LOCKS) holds 257.
+		 * A merge files a member only at a lock-set acquire made on
+		 * @txn after the build:
+		 *   - the publish parent, and its hold-or-lock below (the same
+		 *     node);
+		 *   - the splice holder above the merge point, when no fence
+		 *     of the build covers it.  Every other splice holder is the
+		 *     dst node of a frame, and each frame fences its dst node.
+		 *     ft_glue_acquire_splice_holders skips the fenced holders.
+		 * These file no member:
+		 *   - the build's fences: they are taken before @txn exists;
+		 *   - the interleave's cell locks: they are lock-only;
+		 *   - the root lock of ft_flip_txn_lock_root_unfailable: it is
+		 *     lock-only too;
+		 *   - the re-parent marks: a bulk op's txn is not armed
+		 *     (ft_glue_acquire_reparent_marks).
+		 * The same holds for the in-place graft of cds_ft_merge_at
+		 * (ft_merge_graft_subpos_inplace).  In testing, a merge filed
+		 * at most 2.  The tests merged 65536 colliding keys under 256
+		 * nodes of 256 children, and ran a merge_at into a node of 255
 		 * children.
 		 */
 		if (txn && !ft_flip_txn_reserve_locks(txn,

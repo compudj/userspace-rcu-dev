@@ -38458,32 +38458,9 @@ static int rrf_shape(unsigned long seed, char keys[8][7], char *src,
 }
 
 /*
- * Fail one record reserve of a rekey (cds_ft_fault_reserve_countdown),
- * for each reserve of the op in turn.  Sweep this over shapes like those
- * of the rekey corpus (rrf_shape), for both cds_ft_rekey_merge and
- * cds_ft_rekey_graft.  The knob fails ft_flip_txn_reserve as an
- * allocation failure would, sticky out-of-memory mark included.  It
- * reaches the bails after the source detach, such as the marks loop's.
- *
- * After each op:
- *   - cds_ft_verify is clean.  A bail must release every lock it took:
- *     a lock left set makes the next op on that node refuse for ever;
- *   - no lock release may drive a word's balance below zero
- *     (_cds_ft_debug_lock_underflows).  A bail which frees a node whose
- *     lock the txn registry still owns makes the txn's destroy release a
- *     freed word.  Only a build with the lock tracker counts it
- *     (FT_DT_ARMED: rcu-debug or FT_DEBUG_DOUBLE_TAKE); elsewhere the
- *     check is skipped, and says so;
- *   - the keys are those before the op when it failed, those after the
- *     move when it succeeded.
- *
- * At the end, fail if the knob never fired, or if either hand-off to a
- * txn registry was never reached (_cds_ft_debug_registry_yields).
- *
- * With @unc > 0 the trie keeps rank stats with uncounted nodes down to
- * depth @unc (test_rekey_reserve_fault_sweep_rank).  The rekey then
- * reserves records for its re-state walk, and the knob reaches that
- * reservation's bail too.
+ * Create the trie of rrf_sweep.  With @unc == 0, it is the varlen rekey
+ * trie of create_varlen_pernode_ft.  With @unc > 0, it also keeps rank
+ * stats, and its nodes at start depths below @unc are uncounted.
  */
 static struct cds_ft *rrf_create(struct cds_ft_group **group_out,
 		unsigned int unc)
@@ -38508,6 +38485,31 @@ static struct cds_ft *rrf_create(struct cds_ft_group **group_out,
 	return ft;
 }
 
+/*
+ * Fail one record reserve of a rekey (cds_ft_fault_reserve_countdown),
+ * for each reserve of the op in turn.  Sweep this over shapes like those
+ * of the rekey corpus (rrf_shape), for both cds_ft_rekey_merge and
+ * cds_ft_rekey_graft.  The knob fails ft_flip_txn_reserve as an
+ * allocation failure would, sticky out-of-memory mark included.  It
+ * reaches the bails after the source detach, such as the marks loop's.
+ *
+ * After each op:
+ *   - cds_ft_verify is clean.  A bail must release every lock it took:
+ *     a lock left set makes the next op on that node refuse for ever;
+ *   - no lock release may drive a word's balance below zero
+ *     (_cds_ft_debug_lock_underflows).  A bail which frees a node whose
+ *     lock the txn registry still owns makes the txn's destroy release a
+ *     freed word.  Only a build with the lock tracker counts it
+ *     (FT_DT_ARMED: rcu-debug or FT_DEBUG_DOUBLE_TAKE); elsewhere the
+ *     check is skipped, and says so;
+ *   - the keys are those before the op when it failed, those after the
+ *     move when it succeeded.
+ *
+ * With @unc > 0 the trie keeps rank stats with uncounted nodes
+ * (rrf_create).  The rekey then reserves records for its re-state walk,
+ * and the knob reaches that reservation's bail too.  @fired_out gets the
+ * number of failed reserves.  The callers make the checks at the end.
+ */
 static int rrf_sweep(unsigned int unc, unsigned long *fired_out)
 {
 	unsigned long seed, fired = 0, uf0;
@@ -38600,6 +38602,11 @@ static int rrf_sweep(unsigned int unc, unsigned long *fired_out)
 	return ret;
 }
 
+/*
+ * Run rrf_sweep on the plain trie.  At the end, fail if the knob never
+ * fired, or if either hand-off to a txn registry was never reached
+ * (_cds_ft_debug_registry_yields).
+ */
 static int test_rekey_reserve_fault_sweep(void)
 {
 	unsigned long fired = 0, y0[2], y1[2];
@@ -38626,13 +38633,15 @@ static int test_rekey_reserve_fault_sweep(void)
 
 /*
  * The rank twin of test_rekey_reserve_fault_sweep: the same sweep on a
- * rank trie with uncounted nodes, at uncounted depths 1 and 2.  The
- * failed reserve must also hit the rekey's re-state reservation, and
- * that bail must meet S_top' or the detach's DEL copy registered on the
- * txn.  Then its free order matters: a node with an entry in the
- * registry is freed after the txn's destroy, or the destroy underflows
- * a freed lock word.  Fail if either count stays 0
- * (_cds_ft_debug_restate_bails), or on any check of the sweep.
+ * rank trie with uncounted nodes, at uncounted depths 1 and 2.  There the
+ * rekey also reserves records for its re-state walk, and the knob fails
+ * that reservation too.  The test requires that this bail meets S_top' or
+ * the detach's DEL copy with an entry in the txn's registry.  Then the
+ * free order matters.  Such a node must be freed after the txn's destroy.
+ * Otherwise the destroy releases a lock word inside a freed node, and the
+ * lock tracker reports an underflow.  Fail if the knob never fired, if
+ * either count stays 0 (_cds_ft_debug_restate_bails), or on any check of
+ * the sweep.
  */
 static int test_rekey_reserve_fault_sweep_rank(void)
 {

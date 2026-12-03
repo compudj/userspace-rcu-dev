@@ -4652,9 +4652,8 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_at(FT_TK_SITE_PARAM
 	 * ft_flip_txn_reserve.  The glue folds use that method at five sites,
 	 * and it sets the very same @reserved flag.  Spelling it a second time
 	 * as a CONSTRUCTOR duplicated the logic.  Worse, it made boundedness a
-	 * birth attribute.  That attribute multiplied against the _on axis
-	 * into four constructors, where one constructor plus one method
-	 * suffice.
+	 * birth attribute, which doubles the constructors along the _on axis.
+	 * One constructor plus one method suffice.
 	 *
 	 * This behaves exactly like the open-coded form it replaces:
 	 *  - create() sets @reserved false and performs the same
@@ -24720,10 +24719,9 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 }
 
 /*
- * Add @m to the set of fresh nodes whose final count the re-state walk of
- * @t stored.  Only debug builds call it.  The set grows, so that
- * ft_rank_restate_baked checks every node.  A debug build stops on an
- * allocation failure rather than miss a node.
+ * Add @m to @t->rank_restate_set, the fresh nodes whose final count the
+ * re-state walk of @t stored.  Only debug builds call it.  Grow the set as
+ * needed, and abort on an allocation failure rather than miss a node.
  */
 static
 void ft_rank_restate_note(struct ft_flip_txn *t, struct cds_ft_metadata *m)

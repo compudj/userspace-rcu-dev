@@ -1246,8 +1246,9 @@ void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 /*
  * Store two test counters, summed over every trie in the process:
  *   - in *@bails, the rekey bails at the re-state reservation;
- *   - in *@reg, those of them which found S_top' or the detach's DEL
- *     copy with an entry in the txn's lock registry.
+ *   - in *@reg, those of them which found a node with an entry in the
+ *     txn's lock registry: the copy of the moved top (S_top'), or the
+ *     detach's copy of the junction (its DEL copy).
  * Both are 0 in a build without FEATURE_FT_FAULT_INJECT.
  */
 void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg)

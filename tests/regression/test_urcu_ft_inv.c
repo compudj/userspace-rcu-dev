@@ -36181,11 +36181,12 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 		fprintf(stderr, "%s %s: grafts=%lu swaps=%lu "
 			"src_uncounted=%lu slot_inserts=%lu walks=%lu "
 			"nodes=%lu records=%lu counted_parent=%lu "
-			"detaches=%lu walks=%lu nodes=%lu records=%lu "
-			"merges=%lu walks=%lu nodes=%lu records=%lu "
-			"rekeys=%lu walks=%lu nodes=%lu records=%lu "
-			"cross-depth rekeys=%lu walks=%lu nodes=%lu "
-			"records=%lu counted_parent=%lu\n", name,
+			"detaches=%lu det_walks=%lu det_nodes=%lu "
+			"det_records=%lu merges=%lu mrg_walks=%lu "
+			"mrg_nodes=%lu mrg_records=%lu rekeys=%lu "
+			"rk_walks=%lu rk_nodes=%lu rk_records=%lu "
+			"rkx=%lu rkx_walks=%lu rkx_nodes=%lu "
+			"rkx_records=%lu rkx_cp=%lu\n", name,
 			leg, c.grafts, c.swaps, c.src_uncounted, tsi,
 			w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2],
 			cp1 - cp0, c.detaches, c.det_walks, c.det_nodes,

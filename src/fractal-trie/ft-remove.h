@@ -3015,12 +3015,13 @@ void ft_canonicalize_chain_compress(struct cds_ft *ft,
  *   - the OLD copy, retired by the flip and freed on commit OK;
  *   - the fresh NEW copy, republished by the flip and freed UNPUBLISHED if
  *     the caller's commit ABORTS.
- * ft_detach_node surfaces both here.  On an error after the recompaction it
- * surfaces the NEW copy alone: the caller frees it unpublished once its txn
- * is destroyed, since the copy is born locked on that txn.  Zeroed means no
- * recompaction happened, or not record_only.  A NULL @recompact_out means the caller does not run
- * a record_only detach.  An ELEVATING detach adds a third group with the
- * OLD copy's lifetime: the orphan chain the upward walk cleared.
+ * ft_detach_node surfaces both here.  On an error after the recompaction,
+ * it surfaces the NEW copy alone.  The copy is born locked on the caller's
+ * txn, so the caller frees it unpublished only after it destroys that txn.
+ * Zeroed means that no recompaction happened, or that the detach is not
+ * record_only.  A NULL @recompact_out means that the caller does not run a
+ * record_only detach.  An ELEVATING detach adds a third group with the OLD
+ * copy's lifetime: the orphan chain the upward walk cleared.
  */
 struct ft_detach_recompact_out {
 	struct cds_ft_inode *old_node;		/* retired copy: free on commit OK */
@@ -7531,16 +7532,16 @@ end:
 	 * Under record_only, the OLD copy of the src-junction recompaction
 	 * stays LIVE until the CALLER's commit publishes the fresh copy.  It is
 	 * resolved through the parked grandparent proxy.  So its free is
-	 * DEFERRED to the caller.  On a recorded-OK (ret == 0) path, hand it
-	 * out through @old_recompacted_out.  The caller frees it (call_rcu)
+	 * DEFERRED to the caller.  On success (ret == 0), hand both copies out
+	 * through @recompact_out.  The caller frees the OLD copy (call_rcu)
 	 * after its commit succeeds.
 	 *
-	 * A record_only bail (ret != 0) hands the unpublished fresh copy out
-	 * through @recompact_out too, with no old node.  The copy is born
-	 * locked on the caller's txn: it has an entry in that txn's registry.
-	 * So it may be freed only after the caller destroys the txn
-	 * (ft_rekey_detach_free_unpublished).  The self-committing abort arm
-	 * frees it here: its own txn is gone already.
+	 * On a record_only bail (ret != 0), hand out the unpublished fresh copy
+	 * alone, with no old node.  The copy is born locked on the caller's
+	 * txn: it has an entry in that txn's registry.  So the caller frees it
+	 * only after it destroys the txn (ft_rekey_detach_free_unpublished).
+	 * The self-committing abort arm frees it here: its own txn is gone
+	 * already.
 	 */
 	if (record_only && old_recompacted_node && ret) {
 		/*

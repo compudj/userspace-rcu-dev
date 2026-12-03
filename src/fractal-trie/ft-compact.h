@@ -1230,12 +1230,13 @@ void ft_compact_op_end(struct ft_op *op)
  * node locks only (ft_bulk_window_owner).  So do FINE promotions
  * (ft_rank_promote) and FINE recount steps.  Any of them can hold the
  * refused word.  Writers queued on the FT-wide lock wait for the step's
- * waits too.  The cap bounds how long the step waits on refused words,
- * so it bounds that part of their delay.  It does not bound the step's
- * wait in the lane queue.  That wait ends for another reason: the lane
- * entry made under the FT-wide lock is FIFO, and every lane holder's time
- * in the lane is bounded.  No lane holder takes the FT-wide lock
- * (ft_writer_lock_take asserts it), so none waits on the step.
+ * waits too.  The cap bounds the step's waits on refused words, and so
+ * that part of their delay.
+ *
+ * The cap does not bound the step's wait to enter the lane.  That wait
+ * ends because the lane is a FIFO queue, and no lane holder waits on the
+ * step.  No lane holder takes the FT-wide lock (ft_writer_lock_take
+ * asserts it), and the step holds no node lock while it waits.
  */
 static inline
 void ft_compact_replan_wait(struct ft_op *op)

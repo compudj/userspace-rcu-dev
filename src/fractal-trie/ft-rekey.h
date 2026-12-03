@@ -2454,12 +2454,12 @@ void ft_rekey_marks_to_txn(struct ft_flip_txn *txn,
  * debug assert of the registration that crosses it.
  *
  * No term counts the rank count walk.  On a rank trie it climbs from the
- * landing and the source, but it files no member and registers no lock
- * while a rekey runs.  The rekey holds the FT-wide writer lock as a bulk
- * op, so its txn is created with @trie_wide_excl set.  The walk's
- * ft_rank_own_counted then returns at ft_flip_txn_excludes_all before any
- * take.  A count walk which filed members would cross this bound: count
- * its climb here first.
+ * landing point and from the source.  But it files no member and
+ * registers no lock while a rekey runs.  The rekey holds the FT-wide
+ * writer lock as a bulk op, so its txn is created with @trie_wide_excl
+ * set.  The walk's ft_rank_own_counted then returns at
+ * ft_flip_txn_excludes_all before any take.  A count walk which filed
+ * members would cross this bound: count its climb here first.
  */
 #define FT_REKEY_LOCKS_FIXED	(3 * 4 + 7 + 4 + 3 * FT_LOCK_ORDER_MAX + 1)
 
@@ -8455,7 +8455,11 @@ detach_bail:
 			 * txn: see the store bail's notes on S_top'.
 			 */
 #ifdef FEATURE_FT_FAULT_INJECT
-			/* Test witness: this bail, and the order it needs. */
+			/*
+			 * Test witness: count this bail, and count it as
+			 * registered when it frees a node which has an entry
+			 * in @txn's registry.
+			 */
 			uatomic_inc(&ft_yield_rs_bail);
 			if ((s_top_prime && !ft_node_external(s_top_prime) &&
 					ft_flip_txn_registers(txn,

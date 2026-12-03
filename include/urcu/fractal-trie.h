@@ -3625,8 +3625,7 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  * A group with an uncounted depth, or with the dynamic mode, keeps no root
  * count (cds_ft_group_attr_set_rank_uncounted_depth,
  * cds_ft_group_attr_set_rank_dynamic).  Its writers do not meet at the
- * root.  Its count queries are slower, and it refuses the bulk
- * ops.
+ * root, and its count queries are slower.
  *
  * When DISABLED (the default), the library maintains no count.  Those
  * queries stay correct but fall back to enumeration / iteration:

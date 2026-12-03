@@ -1344,11 +1344,12 @@ int ft_insert_commit_arm(struct cds_ft *ft, struct ft_insert_commit *ic,
 	 *     itself, at most two nodes (ft_flip_txn_lock_born_spine).
 	 */
 	/*
-	 * The content txn is STANDALONE.  Binding it to the op handle
-	 * (ft_flip_txn_create_on) shares the op's descriptor and its
-	 * install lane across attempts.  That sharing MANUFACTURES the very
-	 * conflicts the retry loop then absorbs (see the commit log).  The
-	 * op still carries @ic->op for enrolment.  It must not commit
+	 * The content txn is STANDALONE.  Binding it to the op handle, as
+	 * ft_flip_txn_create_on does, makes every attempt commit through the
+	 * op's descriptor and install lane.  That sharing MANUFACTURES the
+	 * very conflicts the retry loop then absorbs (commit "Fractal Trie:
+	 * the insert content txn must not commit through the op handle").
+	 * The op still carries @ic->op for enrolment.  It must not commit
 	 * through it.
 	 */
 	if (ft_rank_walk_locks(ft))
