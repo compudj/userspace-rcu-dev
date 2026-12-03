@@ -3338,6 +3338,17 @@ bool cds_ft_group_rank_dynamic(const struct cds_ft_group *group);
 bool cds_ft_group_rank_root_split(const struct cds_ft_group *group);
 
 /*
+ * cds_ft_group_rank_reader_promote - Get whether the rank queries of a
+ *                                    group may promote cold nodes.
+ * @group: The Fractal Trie group.
+ *
+ * Return the value set with cds_ft_group_attr_set_rank_reader_promote.
+ * Return false for a group without order statistics.  Immutable for the
+ * life of the group.
+ */
+bool cds_ft_group_rank_reader_promote(const struct cds_ft_group *group);
+
+/*
  * Attributes
  */
 
@@ -3765,6 +3776,13 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
  * The results of the rank queries are approximate while writers run, and
  * exact when none runs.
  *
+ * Only FINE writers (CDS_FT_WRITER_LOCK_FINE) make nodes uncounted.
+ * With CDS_FT_WRITER_LOCK_COARSE or CDS_FT_WRITER_EXTERNAL_SYNC,
+ * writers take no node lock, so no lock is ever refused.  The uncounted
+ * nodes are then only those at a start depth below the uncounted
+ * depth, and the root with the root split counter.  Writers still check
+ * each uncounted node they stop at, which costs a little.
+ *
  * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a
  * NULL @attr.
  */
@@ -3813,6 +3831,54 @@ enum cds_ft_status cds_ft_group_attr_set_rank_dynamic(
  */
 enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
 		struct cds_ft_group_attr *attr, bool root_split);
+
+/*
+ * cds_ft_group_attr_set_rank_reader_promote - Let the rank queries make
+ *                                             cold nodes counted again.
+ * @attr: Fractal Trie group attributes.
+ * @reader_promote: true to turn reader participation on.
+ *
+ * It needs the dynamic rank mode (cds_ft_group_attr_set_rank_dynamic)
+ * and FINE writers (CDS_FT_WRITER_LOCK_FINE).  In the dynamic mode,
+ * writers make hot nodes uncounted, and make them counted again when a
+ * writer finds them cold.  A node whose writes stopped is found by no
+ * writer.  It stays uncounted, and each rank query adds up its
+ * children.
+ *
+ * With this option, these calls may make one such node counted again
+ * before they return:
+ *   - cds_ft_count_keys and cds_ft_count_keys_prefix;
+ *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
+ *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
+ * They do so only for a node which they had to add up, whose children
+ * are all counted, and whose writes have cooled down.  The result of
+ * the call does not change.
+ *
+ * Such a call makes one attempt, inside the caller's read-side
+ * section.  It takes an internal lock of the trie only if that lock is
+ * free, with a single atomic operation.  It then takes the locks of the
+ * node and of its children, as a writer does.  It gives up after about
+ * 20 us.  Meanwhile, writers of the trie may wait for it, and grace
+ * periods are delayed.  It waits for no grace period.  A call which
+ * finds nothing to promote, or finds the lock busy, stores nothing.
+ * Without this option (the default), the rank queries store nothing.
+ *
+ * The calls make no attempt on an exclusive trie, or while a bulk
+ * operation runs.  The owner of an exclusive trie can call
+ * cds_ft_rank_stats_recount instead.
+ *
+ * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR
+ * for a NULL @attr.  cds_ft_group_create returns
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR when the option is on without
+ * the dynamic mode, or with a writer sync other than
+ * CDS_FT_WRITER_LOCK_FINE (cds_ft_group_attr_set_writer_sync).  With
+ * the other writer syncs, writers take no node lock.  So writers make
+ * no node uncounted, and there is nothing to promote.  With
+ * CDS_FT_WRITER_EXTERNAL_SYNC, the calls would also write without the
+ * application's lock.
+ */
+enum cds_ft_status cds_ft_group_attr_set_rank_reader_promote(
+		struct cds_ft_group_attr *attr, bool reader_promote);
 
 /*
  * cds_ft_group_attr_set_numa_policy - Select the trie group's NUMA

@@ -432,6 +432,15 @@ enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
 	return CDS_FT_STATUS_OK;
 }
 
+enum cds_ft_status cds_ft_group_attr_set_rank_reader_promote(
+		struct cds_ft_group_attr *attr, bool reader_promote)
+{
+	if (!attr)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	attr->rank_reader_promote = reader_promote;
+	return CDS_FT_STATUS_OK;
+}
+
 enum cds_ft_status cds_ft_group_attr_set_numa_policy(
 		struct cds_ft_group_attr *attr,
 		enum cds_ft_numa_policy policy)
@@ -668,6 +677,19 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		*result_ft_group = NULL;
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
+	/*
+	 * Refuse reader promotion without the dynamic mode, or without FINE
+	 * writers.  The other writer syncs take no node lock, so their
+	 * writers make no node uncounted.  With CDS_FT_WRITER_EXTERNAL_SYNC,
+	 * a reader would also write without the application's lock.
+	 */
+	if (attr && attr->rank_reader_promote &&
+			(!attr->rank_stats_set || !attr->rank_dynamic ||
+			 (attr->writer_sync_set &&
+			  attr->writer_sync != CDS_FT_WRITER_LOCK_FINE))) {
+		*result_ft_group = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
 	ft_group = calloc(1, sizeof(*ft_group));
 	if (!ft_group) {
 		*result_ft_group = NULL;
@@ -719,6 +741,8 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 				attr->rank_uncounted_depth;
 			ft_group->rank_dynamic = attr->rank_dynamic;
 			ft_group->rank_root_split = attr->rank_root_split;
+			ft_group->rank_reader_promote =
+				attr->rank_reader_promote;
 		}
 	} else {
 		/*
@@ -1020,6 +1044,7 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	ft->rank_uncounted_depth = ft_group->rank_uncounted_depth;
 	ft->rank_dynamic = ft_group->rank_dynamic;
 	ft->rank_root_split = ft_group->rank_root_split;
+	ft->rank_reader_promote = ft_group->rank_reader_promote;
 	ft->rank_state = ft->rank_stats &&
 		(ft->rank_uncounted_depth || ft->rank_dynamic ||
 		 ft->rank_root_split);

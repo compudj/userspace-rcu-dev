@@ -1290,6 +1290,11 @@ bool cds_ft_group_rank_root_split(const struct cds_ft_group *group)
 	return group->rank_root_split;
 }
 
+bool cds_ft_group_rank_reader_promote(const struct cds_ft_group *group)
+{
+	return group->rank_reader_promote;
+}
+
 enum cds_ft_writer_sync cds_ft_group_writer_sync(
 		const struct cds_ft_group *group)
 {
