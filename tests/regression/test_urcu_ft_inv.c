@@ -34349,7 +34349,6 @@ static int rnth_root_split, rnth_coarse;
  * are then the blocks of rnth_block_key, and most writes go to one block
  * per round.  @depth 0 then leaves the root uncounted.
  */
-
 static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		int compact, int dynamic)
 {
@@ -35277,11 +35276,12 @@ static int inv_rank_skip_vs_writer(void)
  *   - s3: the children of the cross-depth content cross L.
  * A trailing 'r' also turns the root split counter on
  * (cds_ft_group_attr_set_rank_root_split).  Each bulk op then adds its
- * key changes to the shards of both tries, beside the shard adds of the
- * point writers.  At each parked round, cds_ft_verify checks that the
- * shards of the shared trie sum to its count.  rbv_check_out does the
- * same on each trie which comes out.  d0r and s2r run by default, so
- * this needs no FT_TEST_RANK_ROOT_SPLIT.
+ * key changes to the shards of each trie it changes, beside the shard
+ * adds of the point writers.  At each parked round, cds_ft_verify
+ * checks that the shards of the shared trie sum to its count.
+ * rbv_check_out does the same on each trie which comes out.  d0r and
+ * s2r run by default, so a default run covers the root split without
+ * FT_TEST_RANK_ROOT_SPLIT.
  * rbv_run lists what else each leg must do.
  */
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
@@ -36156,8 +36156,9 @@ static int rbv_run(const char *name, const char *leg, unsigned int depth,
 			CDS_FT_WRITER_LOCK_FINE) < 0)
 		abort();
 	/*
-	 * Only turn the root split on: with FT_TEST_RANK_ROOT_SPLIT, the
-	 * rank stats call above already did, and the other legs keep it.
+	 * Never turn the root split off here.  With FT_TEST_RANK_ROOT_SPLIT
+	 * set, the rank stats call above already turned it on, and the legs
+	 * without 'r' keep it.
 	 */
 	if (root_split &&
 			cds_ft_group_attr_set_rank_root_split(attr, true) < 0)

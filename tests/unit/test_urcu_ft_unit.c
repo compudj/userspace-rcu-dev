@@ -45342,10 +45342,10 @@ static enum cds_ft_status rsp_rm(struct cds_ft *ft, struct cds_ft_iter *it,
 	} while (0)
 
 /*
- * Run every point op on a root split trie, and check the count at rest
- * after each step.  The comments in the body give the expected change
- * of the count at each step.  Run it in three forms: static L = 0,
- * static L = 2 and dynamic L = 0.
+ * Run every point op on a root split trie.  After each step or pair of
+ * steps, check the count at rest.  The comment of each step gives the
+ * expected change of the count.  The test runs in three forms: static
+ * L = 0, static L = 2 and dynamic L = 0.
  */
 static int test_rank_root_split_point(void)
 {
