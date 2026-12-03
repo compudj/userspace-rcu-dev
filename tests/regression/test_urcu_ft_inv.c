@@ -78,6 +78,24 @@
 
 #include "tap.h"
 
+/*
+ * FT_TEST_RANK_ROOT_SPLIT: turn the root split counter on in every group
+ * which turns rank stats on (cds_ft_group_attr_set_rank_root_split).  A
+ * gate leg runs the whole suite so.  cds_ft_verify then checks, at every
+ * call, that the shards sum to the count of the trie.
+ */
+static inline enum cds_ft_status ft_test_set_rank_stats(
+		struct cds_ft_group_attr *attr, bool on)
+{
+	enum cds_ft_status st = (cds_ft_group_attr_set_rank_stats)(attr, on);
+
+	if (st == CDS_FT_STATUS_OK && getenv("FT_TEST_RANK_ROOT_SPLIT"))
+		st = cds_ft_group_attr_set_rank_root_split(attr, on);
+	return st;
+}
+#define cds_ft_group_attr_set_rank_stats(attr, on) \
+	ft_test_set_rank_stats(attr, on)
+
 #define NR_TESTS_REKEY_DLM	24	/* inv_rekey_shape_concurrent, inv_rekey_graft_{disjoint,cross_junction,run_junction,elevating_junction,glue_dst,coherent_readers,shared}, inv_rekey_merge_same_parent_coherent_readers, inv_rekey_linearizability, inv_rekey_public_{atomic_no_gap,atomic_no_gap_varlen,atomic_no_gap_compressed_top}, inv_rekey_coarse_progress, inv_rekey_{coarse,fine,contended}_mixed_writers, inv_rekey_merge_{occupied,compressed,shared}_dst, inv_rekey_merge_compressed_dst_rootchurn */
 
 /*
@@ -93,7 +111,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(166 + NR_TESTS_REKEY_DLM)	/* +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(167 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -34320,9 +34338,19 @@ static void *rnth_compactor(void *arg)
  * are then the blocks of rnth_block_key, and most writes go to one block
  * per round.  @depth 0 then leaves the root uncounted.
  */
+/*
+ * Set by inv_rank_root_split_vs_writers around its rnth_run calls:
+ * @rnth_root_split turns the root split counter on
+ * (cds_ft_group_attr_set_rank_root_split), and @rnth_coarse asks for
+ * COARSE writers instead of FINE ones.
+ */
+static int rnth_root_split, rnth_coarse;
+
 static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		int compact, int dynamic)
 {
+	enum cds_ft_writer_sync sync = rnth_coarse ?
+		CDS_FT_WRITER_LOCK_COARSE : CDS_FT_WRITER_LOCK_FINE;
 	static struct rnth_ctx c;
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
@@ -34352,8 +34380,10 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 		abort();
 	if (cds_ft_group_attr_set_rank_uncounted_depth(attr, depth) < 0 ||
 			cds_ft_group_attr_set_rank_dynamic(attr, dynamic) < 0 ||
-			cds_ft_group_attr_set_writer_sync(attr,
-				CDS_FT_WRITER_LOCK_FINE) < 0)
+			cds_ft_group_attr_set_writer_sync(attr, sync) < 0)
+		abort();
+	if (rnth_root_split &&
+			cds_ft_group_attr_set_rank_root_split(attr, true) < 0)
 		abort();
 	if (getenv("FT_INV_NO_ORDERED_LIST") &&
 			cds_ft_group_attr_set_ordered_list(attr, false) < 0)
@@ -34363,10 +34393,12 @@ static int rnth_run(const char *name, unsigned int depth, unsigned long ms,
 	cds_ft_group_attr_destroy(attr);
 	if (cds_ft_group_rank_uncounted_depth(group) != depth ||
 			cds_ft_group_rank_dynamic(group) != !!dynamic ||
-			cds_ft_group_writer_sync(group) !=
-				CDS_FT_WRITER_LOCK_FINE) {
-		fprintf(stderr, "%s: L=%u: the group did not keep FINE writers "
-			"(depth %u, strategy %d)\n", name, depth,
+			(rnth_root_split &&
+			 !cds_ft_group_rank_root_split(group)) ||
+			cds_ft_group_writer_sync(group) != sync) {
+		fprintf(stderr, "%s: L=%u: the group did not keep its writer "
+			"sync or its root split (depth %u, strategy %d)\n",
+			name, depth,
 			cds_ft_group_rank_uncounted_depth(group),
 			(int) cds_ft_group_writer_sync(group));
 		cds_ft_group_destroy(group);
@@ -34570,6 +34602,44 @@ static int inv_rank_dynamic_vs_writers(void)
 			tok = strtok_r(NULL, ",", &save))
 		ret = rnth_run("inv_rank_dynamic_vs_writers",
 			(unsigned int) strtoul(tok, NULL, 0), ms, 1, 1);
+	return ret;
+}
+
+/*
+ * The root split counter beside concurrent writers
+ * (cds_ft_group_attr_set_rank_root_split).  Run the writers, readers and
+ * compactor of inv_rank_uncounted_vs_writers on root split groups.  The
+ * writers insert and remove keys from many CPUs, so each shard drifts.
+ * At each parked round, cds_ft_verify checks that the shards sum to the
+ * count of the trie, and cds_ft_count_keys must equal the walk.
+ *
+ * The legs: FINE writers at L = 0 and 2, FINE dynamic at L = 0, and
+ * COARSE writers at L = 0 and 2.  The dynamic mode needs refused lock
+ * takes to demote, so it runs with FINE writers only.  Each leg runs for
+ * FT_INV_RANK_SPLIT_MS ms (default 500).
+ */
+static int inv_rank_root_split_vs_writers(void)
+{
+	static const struct {
+		unsigned int depth;
+		int dynamic, coarse;
+	} legs[] = {
+		{ 0, 0, 0 }, { 2, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 2, 0, 1 },
+	};
+	const char *ms_s = getenv("FT_INV_RANK_SPLIT_MS");
+	unsigned long ms = ms_s ? strtoul(ms_s, NULL, 0) : 500;
+	unsigned int i;
+	int ret = 0;
+
+	rnth_root_split = 1;
+	for (i = 0; i < CAA_ARRAY_SIZE(legs) && !ret; i++) {
+		rnth_coarse = legs[i].coarse;
+		ret = rnth_run(legs[i].coarse ?
+				"inv_rank_root_split_vs_writers COARSE" :
+				"inv_rank_root_split_vs_writers FINE",
+			legs[i].depth, ms, 1, legs[i].dynamic);
+	}
+	rnth_root_split = rnth_coarse = 0;
 	return ret;
 }
 
@@ -36556,6 +36626,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
+	RUN_TEST(inv_rank_root_split_vs_writers);
 	RUN_TEST(inv_rank_skip_vs_writer);
 	RUN_TEST(inv_rank_bulk_vs_writers);
 

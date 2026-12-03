@@ -81,9 +81,9 @@
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (460 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (463 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (404 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (407 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -340,6 +340,27 @@ extern void _cds_ft_debug_rank_epoch_advance(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_promote_root(struct cds_ft *ft);
 extern void _cds_ft_debug_rank_set_commit_hook(void (*fn)(struct cds_ft *));
+extern void _cds_ft_debug_root_split_set_hook(
+		void (*fn)(const struct cds_ft *));
+extern long _cds_ft_debug_root_split_sum(struct cds_ft *ft);
+
+/*
+ * FT_TEST_RANK_ROOT_SPLIT: turn the root split counter on in every group
+ * which turns rank stats on (cds_ft_group_attr_set_rank_root_split).  A
+ * gate leg runs the whole suite so.  cds_ft_verify then checks, at every
+ * call, that the shards sum to the count of the trie.
+ */
+static inline enum cds_ft_status ft_test_set_rank_stats(
+		struct cds_ft_group_attr *attr, bool on)
+{
+	enum cds_ft_status st = (cds_ft_group_attr_set_rank_stats)(attr, on);
+
+	if (st == CDS_FT_STATUS_OK && getenv("FT_TEST_RANK_ROOT_SPLIT"))
+		st = cds_ft_group_attr_set_rank_root_split(attr, on);
+	return st;
+}
+#define cds_ft_group_attr_set_rank_stats(attr, on) \
+	ft_test_set_rank_stats(attr, on)
 extern void _cds_ft_debug_rank_lane(unsigned long *episodes,
 		unsigned long *ns, unsigned long *ns_max);
 extern unsigned long _cds_ft_debug_rank_recount_passes(
@@ -44565,6 +44586,9 @@ static int runc_key_cmp(const struct runc_key *a, const uint8_t *b,
  * keys.  lookup_nth / _last are checked at every rank.  The skips and
  * count_keys_prefix are checked at sampled keys.
  */
+/* Set by rb_form_set: runc_check_all skips its skip_reverse check. */
+static bool runc_skip_reverse_off;
+
 static int runc_check_all(struct cds_ft *ft, const char *what)
 {
 	static struct runc_key keys[RUNC_MAX_KEYS];
@@ -44642,6 +44666,8 @@ static int runc_check_all(struct cds_ft *ft, const char *what)
 			ret = -1;
 			break;
 		}
+		if (runc_skip_reverse_off)
+			continue;
 		if (cds_ft_lookup_last(ft, q) != CDS_FT_STATUS_OK ||
 				(i && cds_ft_iter_skip_reverse(ft, q, i) !=
 					CDS_FT_STATUS_OK)) {
@@ -44683,6 +44709,13 @@ static int runc_check_all(struct cds_ft *ft, const char *what)
 	return ret;
 }
 
+/*
+ * Set by rb_form_set for the forms of rb_forms: the next runc_create_ex
+ * call turns the root split counter on, or the ordered list off.  That
+ * call clears both.
+ */
+static bool runc_root_split, runc_list_off;
+
 static struct cds_ft *runc_create_ex(unsigned int depth, size_t klen,
 		bool dynamic, struct cds_ft_group **group_out)
 {
@@ -44703,6 +44736,12 @@ static struct cds_ft *runc_create_ex(unsigned int depth, size_t klen,
 	    cds_ft_group_attr_set_rank_dynamic(attr, dynamic) < 0 ||
 	    cds_ft_group_attr_set_rekey(attr, true) < 0)
 		abort();
+	if ((runc_root_split &&
+	     cds_ft_group_attr_set_rank_root_split(attr, true) < 0) ||
+	    (runc_list_off &&
+	     cds_ft_group_attr_set_ordered_list(attr, false) < 0))
+		abort();
+	runc_root_split = runc_list_off = false;
 	if (cds_ft_group_create(attr, group_out) < 0)
 		abort();
 	cds_ft_group_attr_destroy(attr);
@@ -45118,6 +45157,364 @@ static int rb_swap(struct cds_ft *dst, const char *key, struct cds_ft *swap,
 }
 
 /*
+ * Check the count of a root split trie at rest: cds_ft_count_keys, the
+ * raw shard sum, the walk of runc_check_all, and cds_ft_verify, which
+ * compares the shard sum with the count of the trie.
+ */
+static int rsp_check(struct cds_ft *ft, unsigned long want, const char *what)
+{
+	unsigned long cnt = rb_count(ft);
+	long raw = _cds_ft_debug_root_split_sum(ft);
+
+	if (cnt != want || raw != (long) want) {
+		fprintf(stderr, "%s: count_keys %lu, shard sum %ld, want %lu\n",
+			what, cnt, raw, want);
+		return -1;
+	}
+	return runc_check_all(ft, what);
+}
+
+/*
+ * The root split counter attribute (cds_ft_group_attr_set_rank_root_split).
+ * It is refused without rank stats.  With rank stats, only the root is
+ * uncounted at L = 0, and a promotion leaves it uncounted.  The count with
+ * an empty prefix is the shard sum.
+ */
+static int test_rank_root_split_attr(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	enum cds_ft_status s;
+	unsigned long heat, n;
+	int ret = 0, unc = 0;
+
+	if (cds_ft_group_attr_set_rank_root_split(NULL, true) !=
+			CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "root split: NULL attr accepted\n");
+		return -1;
+	}
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE) < 0 ||
+	    cds_ft_group_attr_set_max_key_len(attr, RUNC_KLEN) < 0 ||
+	    cds_ft_group_attr_set_rank_root_split(attr, true) < 0)
+		abort();
+	s = cds_ft_group_create(attr, &group);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "root split without rank stats: %s\n",
+			cds_ft_status_to_string(s));
+		if (s == CDS_FT_STATUS_OK)
+			cds_ft_group_destroy(group);
+		ret = -1;
+	}
+	if (cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_dynamic(attr, true) < 0 ||
+	    cds_ft_group_create(attr, &group) < 0)
+		abort();
+	if (!cds_ft_group_rank_root_split(group) ||
+			cds_ft_group_rank_uncounted_depth(group) != 0) {
+		fprintf(stderr, "root split: getter %d, depth %u\n",
+			(int) cds_ft_group_rank_root_split(group),
+			cds_ft_group_rank_uncounted_depth(group));
+		ret = -1;
+	}
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	if (rsp_check(ft, 0, "root split empty"))
+		ret = -1;
+	rb_fill(ft, 5, 300, 6, 'a', 3);
+	n = rb_count(ft);
+	rcu_read_lock();
+	if (_cds_ft_debug_rank_node_at(ft, NULL, 0, &unc, &heat) || !unc ||
+			_cds_ft_debug_rank_uncounted_nodes(ft) != 1 ||
+			cds_ft_count_keys_prefix(ft, NULL, 0) != n) {
+		fprintf(stderr, "root split: root uncounted %d, %lu uncounted "
+			"nodes, prefix count %lu, count %lu\n", unc,
+			_cds_ft_debug_rank_uncounted_nodes(ft),
+			cds_ft_count_keys_prefix(ft, NULL, 0), n);
+		ret = -1;
+	}
+	rcu_read_unlock();
+	/* A promotion of the root leaves it uncounted: it is pinned. */
+	(void) _cds_ft_debug_rank_promote_root(ft);
+	rcu_read_lock();
+	if (_cds_ft_debug_rank_node_at(ft, NULL, 0, &unc, &heat) || !unc) {
+		fprintf(stderr, "root split: the root was promoted\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	if (rsp_check(ft, n, "root split filled"))
+		ret = -1;
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	/* Off by default. */
+	if ((cds_ft_group_attr_set_rank_root_split)(attr, false) < 0 ||
+	    cds_ft_group_create(attr, &group) < 0)
+		abort();
+	if (cds_ft_group_rank_root_split(group) && !getenv("FT_TEST_RANK_ROOT_SPLIT")) {
+		fprintf(stderr, "root split: on after set false\n");
+		ret = -1;
+	}
+	cds_ft_group_destroy(group);
+	cds_ft_group_attr_destroy(attr);
+	return ret;
+}
+
+/* Insert a node of value @v at @k; return it, or NULL if refused. */
+static struct ft_test_node *rsp_ins(struct cds_ft *ft, const char *k,
+		uint64_t v)
+{
+	struct ft_test_node *n = node_alloc(v);
+
+	rcu_read_lock();
+	if (cds_ft_insert(ft, (const uint8_t *) k, strlen(k), &n->node) !=
+			CDS_FT_STATUS_OK) {
+		node_free(n);
+		n = NULL;
+	}
+	rcu_read_unlock();
+	return n;
+}
+
+/* Remove the node @n of @k, which must be present. */
+static enum cds_ft_status rsp_rm(struct cds_ft *ft, struct cds_ft_iter *it,
+		const char *k, struct ft_test_node *n)
+{
+	enum cds_ft_status s;
+
+	rcu_read_lock();
+	cds_ft_iter_set_key(it, (const uint8_t *) k, strlen(k));
+	s = cds_ft_lookup(ft, it);
+	if (s == CDS_FT_STATUS_OK)
+		s = cds_ft_remove(ft, it, &n->node);
+	rcu_read_unlock();
+	if (s == CDS_FT_STATUS_OK)
+		node_free_rcu(n);
+	return s;
+}
+
+/*
+ * Every point op on a root split trie, then the count at rest: insert,
+ * a duplicate, insert_unique, insert_replace of an absent and of a
+ * present key, replace, remove of one duplicate and of the last entry,
+ * remove_all, and the zero-length key.  In three forms: static L = 0 and
+ * L = 2, dynamic L = 0.
+ */
+#define RSP_DIE()							\
+	do {								\
+		fprintf(stderr, "root split point: line %d\n", __LINE__); \
+		abort();						\
+	} while (0)
+
+static int test_rank_root_split_point(void)
+{
+	static const struct {
+		unsigned int depth;
+		bool dynamic;
+	} forms[] = { { 0, false }, { 2, false }, { 0, true } };
+	unsigned int f;
+	int ret = 0;
+
+	for (f = 0; f < CAA_ARRAY_SIZE(forms) && !ret; f++) {
+		struct cds_ft_group *group;
+		struct cds_ft *ft;
+		struct cds_ft_iter *it;
+		struct ft_test_node *a, *b, *nil, *x, *rep;
+		struct cds_ft_node *res, *head, *tmp;
+		unsigned long want;
+		enum cds_ft_status s;
+		char what[64];
+
+		snprintf(what, sizeof(what), "root split point L=%u%s",
+			forms[f].depth, forms[f].dynamic ? " dynamic" : "");
+		runc_root_split = true;
+		ft = runc_create_ex(forms[f].depth, CDS_FT_LEN_VARIABLE,
+			forms[f].dynamic, &group);
+		if (cds_ft_iter_create(ft, &it) < 0)
+			RSP_DIE();
+		cds_ft_make_shared(ft);
+		rb_fill(ft, 17 + f, 200, 6, 'a', 3);
+		want = rb_count(ft);
+		ret |= rsp_check(ft, want, what);
+		/* A new key, then a duplicate of it: +1. */
+		a = rsp_ins(ft, "zz", 1);
+		b = rsp_ins(ft, "zz", 2);
+		want++;
+		ret |= rsp_check(ft, want, what);
+		/* insert_unique of a present key: 0. */
+		x = node_alloc(3);
+		rcu_read_lock();
+		s = cds_ft_insert_unique(ft, (const uint8_t *) "zz", 2,
+			&x->node, &res);
+		rcu_read_unlock();
+		if (s == CDS_FT_STATUS_OK)
+			RSP_DIE();
+		node_free(x);
+		/* insert_replace: absent +1, present 0. */
+		x = node_alloc(4);
+		rep = node_alloc(5);
+		rcu_read_lock();
+		if (cds_ft_insert_replace(ft, (const uint8_t *) "zy", 2,
+				&x->node, &res) != CDS_FT_STATUS_OK ||
+		    cds_ft_insert_replace(ft, (const uint8_t *) "zy", 2,
+				&rep->node, &res) !=
+				CDS_FT_STATUS_DUPLICATE_FOUND || res != &x->node)
+			RSP_DIE();
+		rcu_read_unlock();
+		if (res)
+			node_free_rcu(to_test_node(res));
+		want++;
+		ret |= rsp_check(ft, want, what);
+		/* replace: 0. */
+		x = node_alloc(6);
+		rcu_read_lock();
+		cds_ft_iter_set_key(it, (const uint8_t *) "zy", 2);
+		if (cds_ft_lookup(ft, it) != CDS_FT_STATUS_OK ||
+		    cds_ft_replace(ft, it, &rep->node, &x->node) !=
+				CDS_FT_STATUS_OK)
+			RSP_DIE();
+		rcu_read_unlock();
+		node_free_rcu(rep);
+		ret |= rsp_check(ft, want, what);
+		/* The zero-length key, with a duplicate: +1. */
+		nil = rsp_ins(ft, "", 7);
+		(void) rsp_ins(ft, "", 8);
+		if (!nil)
+			RSP_DIE();
+		want++;
+		ret |= rsp_check(ft, want, what);
+		/* Remove one duplicate: 0.  Then the last entry: -1. */
+		if (rsp_rm(ft, it, "zz", a) != CDS_FT_STATUS_OK)
+			RSP_DIE();
+		ret |= rsp_check(ft, want, what);
+		if (rsp_rm(ft, it, "zz", b) != CDS_FT_STATUS_OK)
+			RSP_DIE();
+		want--;
+		ret |= rsp_check(ft, want, what);
+		/* remove_all of the zero-length key and of "zy": -2. */
+		rcu_read_lock();
+		cds_ft_iter_set_key(it, (const uint8_t *) "", 0);
+		if (cds_ft_lookup(ft, it) != CDS_FT_STATUS_OK ||
+		    cds_ft_remove_all(ft, it, &head) != CDS_FT_STATUS_OK)
+			RSP_DIE();
+		cds_ft_for_each_duplicate_safe_rcu(head, tmp)
+			node_free_rcu(to_test_node(head));
+		rcu_read_unlock();
+		runc_remove(ft, (const uint8_t *) "zy", 2);
+		want -= 2;
+		ret |= rsp_check(ft, want, what);
+		cds_ft_iter_destroy(it);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret ? -1 : 0;
+}
+
+/*
+ * The clamp of cds_ft_count_keys.  A writer inserts K, and the test hook
+ * holds it between its commit and its shard add
+ * (_cds_ft_debug_root_split_set_hook).  A lookup then finds K, and the
+ * count misses it.  The main thread removes K, and its add makes the shard
+ * sum -1.  cds_ft_count_keys must return 0, not a huge value.  Once the
+ * writer is released, the count is exact again.
+ */
+static __thread int rsc_hold;
+static int rsc_in_hook, rsc_release, rsc_timed_out;
+
+static void rsc_hook(const struct cds_ft *ft)
+{
+	struct timespec t0, t1;
+
+	(void) ft;
+	if (!rsc_hold)
+		return;
+	/*
+	 * No quiescent state here: the writer is inside its op.  The wait is
+	 * bounded, so that a grace period which the main thread waits for
+	 * cannot hang the test.
+	 */
+	uatomic_set(&rsc_in_hook, 1);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (!uatomic_read(&rsc_release)) {
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		if (t1.tv_sec - t0.tv_sec > 10) {
+			uatomic_set(&rsc_timed_out, 1);
+			break;
+		}
+		caa_cpu_relax();
+	}
+}
+
+static void *rsc_writer(void *arg)
+{
+	struct cds_ft *ft = (struct cds_ft *) arg;
+
+	rcu_register_thread();
+	rsc_hold = 1;
+	if (!rsp_ins(ft, "kk", 1))
+		abort();
+	rsc_hold = 0;
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int test_rank_root_split_clamp(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	struct cds_ft_iter *it;
+	pthread_t th;
+	unsigned long c1, c2;
+	long raw1, raw2;
+	int found, ret = 0;
+
+	runc_root_split = true;
+	ft = runc_create_ex(0, CDS_FT_LEN_VARIABLE, false, &group);
+	cds_ft_make_shared(ft);
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	uatomic_set(&rsc_in_hook, 0);
+	uatomic_set(&rsc_release, 0);
+	uatomic_set(&rsc_timed_out, 0);
+	_cds_ft_debug_root_split_set_hook(rsc_hook);
+	if (pthread_create(&th, NULL, rsc_writer, ft))
+		abort();
+	while (!uatomic_read(&rsc_in_hook))
+		rcu_quiescent_state();
+	rcu_read_lock();
+	cds_ft_iter_set_key(it, (const uint8_t *) "kk", 2);
+	found = cds_ft_lookup(ft, it) == CDS_FT_STATUS_OK;
+	c1 = cds_ft_count_keys(ft);
+	rcu_read_unlock();
+	raw1 = _cds_ft_debug_root_split_sum(ft);
+	runc_remove(ft, (const uint8_t *) "kk", 2);
+	rcu_read_lock();
+	c2 = cds_ft_count_keys(ft);
+	rcu_read_unlock();
+	raw2 = _cds_ft_debug_root_split_sum(ft);
+	uatomic_set(&rsc_release, 1);
+	rcu_thread_offline();
+	pthread_join(th, NULL);
+	rcu_thread_online();
+	_cds_ft_debug_root_split_set_hook(NULL);
+	if (uatomic_read(&rsc_timed_out) || !found || c1 != 0 || raw1 != 0 ||
+			c2 != 0 || raw2 != -1) {
+		fprintf(stderr, "root split clamp: timed out %d, found %d, "
+			"count %lu (sum %ld), after the remove %lu (sum %ld)\n",
+			uatomic_read(&rsc_timed_out), found, c1, raw1, c2,
+			raw2);
+		ret = -1;
+	}
+	if (rsp_check(ft, 0, "root split clamp at rest"))
+		ret = -1;
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * Return the destination trie of the bulk tests.  It has random keys of
  * up to 6 bytes over "abc", and keys which make compressed runs: "pqrs"
  * is a run below the root, "mn" leads to the run "opqrst", and "k" is a
@@ -45142,15 +45539,34 @@ static struct cds_ft *rb_dest(struct cds_ft_group *group, unsigned int seed,
 	return ft;
 }
 
-/* The three group forms of the bulk tests. */
+/*
+ * The group forms of the bulk tests.  The forms with the root split
+ * counter (cds_ft_group_attr_set_rank_root_split) check the shards of
+ * both tries: cds_ft_verify compares their sum with the count, and the
+ * tests compare cds_ft_count_keys with the expected counts.  Two of them
+ * turn the ordered list off: the bulk ops then publish some changes with
+ * plain stores, which add to the shards too.
+ *
+ * On those two, runc_check_all skips its cds_ft_iter_skip_reverse check
+ * (runc_skip_reverse_off).  With the list off, that check already fails
+ * on the destination before any bulk op, at L = 0 without the root split
+ * too: a bug outside the root split.  The last form keeps the list, so
+ * the flag is clear after each loop over the forms.
+ */
 static const struct {
 	unsigned int depth;
 	bool dynamic;
 	const char *name;
+	bool root_split, list_off;
 } rb_forms[] = {
-	{ 2, false, "static L=2" },
-	{ 0, true, "dynamic L=0" },
-	{ 2, true, "dynamic L=2" },
+	{ 2, false, "static L=2", false, false },
+	{ 0, true, "dynamic L=0", false, false },
+	{ 2, true, "dynamic L=2", false, false },
+	{ 0, false, "static L=0 root split", true, false },
+	{ 0, false, "static L=0 root split, no list", true, true },
+	{ 2, true, "dynamic L=2 root split, no list", true, true },
+	{ 2, false, "static L=2 root split", true, false },
+	{ 0, true, "dynamic L=0 root split", true, false },
 };
 
 /*
@@ -45434,6 +45850,18 @@ static int test_lookup_endpoint_cached(void)
 }
 
 /*
+ * Make runc_create_ex create the groups of the form @f of rb_forms.
+ * Return its uncounted depth.
+ */
+static unsigned int rb_form_set(unsigned int f)
+{
+	runc_skip_reverse_off = rb_forms[f].list_off;
+	runc_root_split = rb_forms[f].root_split;
+	runc_list_off = rb_forms[f].list_off;
+	return rb_forms[f].depth;
+}
+
+/*
  * cds_ft_graft on groups with uncounted nodes, in the three forms of
  * rb_forms.  With L = 2, the grafts land at keys of each kind:
  *   - shorter than L: "x";
@@ -45458,7 +45886,7 @@ static int test_rank_bulk_graft(void)
 	_cds_ft_debug_rank_promote_off(1);
 	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
 		struct cds_ft_group *group;
-		struct cds_ft *dst = runc_create_ex(rb_forms[f].depth,
+		struct cds_ft *dst = runc_create_ex(rb_form_set(f),
 			CDS_FT_LEN_VARIABLE, rb_forms[f].dynamic, &group);
 		struct cds_ft *flat, *empty;
 
@@ -45523,7 +45951,7 @@ static int test_rank_bulk_graft_swap(void)
 	_cds_ft_debug_rank_promote_off(1);
 	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
 		struct cds_ft_group *group;
-		struct cds_ft *dst = runc_create_ex(rb_forms[f].depth,
+		struct cds_ft *dst = runc_create_ex(rb_form_set(f),
 			CDS_FT_LEN_VARIABLE, rb_forms[f].dynamic, &group);
 		struct cds_ft *empty;
 
@@ -45703,7 +46131,7 @@ static int test_rank_bulk_merge(void)
 	_cds_ft_debug_rank_promote_off(1);
 	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
 		struct cds_ft_group *group;
-		struct cds_ft *dst = runc_create_ex(rb_forms[f].depth,
+		struct cds_ft *dst = runc_create_ex(rb_form_set(f),
 			CDS_FT_LEN_VARIABLE, rb_forms[f].dynamic, &group);
 		struct cds_ft *flat, *empty;
 
@@ -46053,6 +46481,7 @@ static int test_rank_bulk_rekey(void)
 		struct cds_ft *ft;
 		const char *fn = rb_forms[f].name;
 
+		runc_skip_reverse_off = rb_forms[f].list_off;
 		if (cds_ft_group_attr_create(&attr) < 0)
 			abort();
 		if (cds_ft_group_attr_set_key_len(attr,
@@ -46063,6 +46492,10 @@ static int test_rank_bulk_rekey(void)
 				rb_forms[f].depth) < 0 ||
 		    cds_ft_group_attr_set_rank_dynamic(attr,
 				rb_forms[f].dynamic) < 0 ||
+		    cds_ft_group_attr_set_rank_root_split(attr,
+				rb_forms[f].root_split) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr,
+				!rb_forms[f].list_off) < 0 ||
 		    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
 		    cds_ft_group_create(attr, &group) < 0)
 			abort();
@@ -46373,7 +46806,7 @@ static int test_rank_bulk_detach(void)
 	_cds_ft_debug_rank_promote_off(1);
 	for (f = 0; f < CAA_ARRAY_SIZE(rb_forms) && !ret; f++) {
 		struct cds_ft_group *group;
-		struct cds_ft *dst = runc_create_ex(rb_forms[f].depth,
+		struct cds_ft *dst = runc_create_ex(rb_form_set(f),
 			CDS_FT_LEN_VARIABLE, rb_forms[f].dynamic, &group);
 
 		cds_ft_destroy(dst);
@@ -47521,6 +47954,9 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_dynamic_demote);
 	RUN_TEST(test_lookup_endpoint_cached);
 	RUN_TEST(test_rank_skip_cached_last);
+	RUN_TEST(test_rank_root_split_attr);
+	RUN_TEST(test_rank_root_split_point);
+	RUN_TEST(test_rank_root_split_clamp);
 	RUN_TEST(test_rank_bulk_graft);
 	RUN_TEST(test_rank_bulk_graft_swap);
 	RUN_TEST(test_rank_bulk_detach);
