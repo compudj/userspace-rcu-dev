@@ -330,3 +330,37 @@ a full-barrier RMW.
 
 Checked with herd7 7.58 on 2026-12-02, with the memory model of the
 Linux tree. Every result matches its header.
+
+## FT-gate-seq: the maximum of the bulk gate's sequence pair
+
+A bulk op which publishes a gate word owns a grace period. It takes
+`my_seq = ++gate_seq_started` in the same section of `move_gate_lock`
+as its publish. After its grace period it raises `gate_seq_done` to
+`my_seq`, if that is larger (`ft_bulk_gate_seq_done`). A waiter waits
+until `gate_seq_done` reaches the `gate_seq_started` it read at arrival
+(`ft_bulk_gate_enter_gp` in src/fractal-trie/fractal-trie-internal.h).
+
+Two owners can overlap. Owner k publishes, then owner k + 1 takes its
+sequence and finishes its grace period first. The waiter then goes on
+while owner k is still inside its own grace period. Each test checks
+that the grace period of owner k + 1 covers the word of owner k. The bad
+outcome: a peer saw the word of owner k clear, and its accesses are not
+ordered against the waiter's bulk body.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-gate-seq+max+mp | nothing: a reader reads the word, then the body's write | Never |
+| FT-gate-seq+max+mp+nogp | owner k + 1 runs no grace period | Sometimes |
+| FT-gate-seq+max+mp+seqfirst | owner k + 1 takes its sequence before owner k publishes | Sometimes |
+| FT-gate-seq+max+sb | nothing: a point op reads the word, then writes; the body reads | Never |
+| FT-gate-seq+max+sb+nogp | owner k + 1 runs no grace period | Sometimes |
+| FT-gate-seq+max+sb+seqfirst | owner k + 1 takes its sequence before owner k publishes | Sometimes |
+
+So the maximum is sound for two reasons. Each later owner runs a full
+grace period. And it takes its sequence after every earlier publish,
+because the publish and the sequence share one lock section. The
+grace period of owner k itself is not modelled: the tests show that
+the waiter does not need it.
+
+Checked with herd7 7.58 on 2026-12-02, with the memory model of the
+Linux tree. Every result matches its header.

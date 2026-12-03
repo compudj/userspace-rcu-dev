@@ -1,0 +1,77 @@
+C FT-gate-seq+max+mp+seqfirst
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into FT-gate-seq+max+mp: owner k + 1 takes its
+ * sequence BEFORE owner k publishes its word (its lock section comes
+ * first).  So its grace period may start before the publish.
+ * The rest is the same.
+ *
+ * Two gate owners overlap.  Owner k (a detach) stores its word
+ * (@bulk_state) and takes sequence k = ++gate_seq_started in one section
+ * of move_gate_lock.  Its own grace period is still running: it is not
+ * modelled.  Owner k + 1 (a rekey) takes sequence k + 1 in a later
+ * section, runs synchronize_rcu, and raises gate_seq_done to k + 1 under
+ * the lock (ft_bulk_gate_seq_done).  A waiter with snap = k + 1 reads
+ * gate_seq_done under the lock, unlocks, and runs the bulk body.  So the
+ * waiter goes on while owner k is still inside its grace period.
+ *
+ * Mapping (userspace-rcu onto LKMM): move_gate_lock -> a spinlock,
+ * relaxed uatomic_store/load and the plain accesses under the lock ->
+ * WRITE_ONCE/READ_ONCE, flavor->update_synchronize_rcu ->
+ * synchronize_rcu, the peer's read-side section -> rcu_read_lock.  The
+ * waiter's condition wait is one read of gate_seq_done: the outcome
+ * requires it to read k + 1.  Sequence numbers are 1 (k) and 2 (k + 1).
+ *
+ * The peer is a reader in a read-side section.  It reads the word, then
+ * a location which the bulk body writes.  The bad outcome: the peer saw
+ * the word clear and saw the bulk body's write.
+ *)
+
+{}
+
+P0(int *word, int *seq, spinlock_t *m)
+{
+	spin_lock(m);
+	WRITE_ONCE(*word, 1);
+	WRITE_ONCE(*seq, 1);
+	spin_unlock(m);
+}
+
+P1(int *seq, int *done, spinlock_t *m)
+{
+	int r0;
+
+	spin_lock(m);
+	r0 = READ_ONCE(*seq);
+	WRITE_ONCE(*seq, 2);
+	spin_unlock(m);
+	synchronize_rcu();
+	spin_lock(m);
+	WRITE_ONCE(*done, 2);
+	spin_unlock(m);
+}
+
+P2(int *done, int *y, spinlock_t *m)
+{
+	int r1;
+
+	spin_lock(m);
+	r1 = READ_ONCE(*done);
+	spin_unlock(m);
+	WRITE_ONCE(*y, 1);
+}
+
+P3(int *word, int *y)
+{
+	int r2;
+	int r3;
+
+	rcu_read_lock();
+	r2 = READ_ONCE(*word);
+	r3 = READ_ONCE(*y);
+	rcu_read_unlock();
+}
+
+exists (1:r0=0 /\ 2:r1=2 /\ 3:r2=0 /\ 3:r3=1)
