@@ -120,6 +120,7 @@
 #include <urcu/rcu-txn-cache.h>	/* resolve sections */
 #include <urcu/rcu-txn-sw-list.h>	/* ordered-cell list links */
 #include "ft-txn-engine.h"	/* FT's view of the parked-slot format */
+#include "compat-getcpu.h"	/* the root split counter's shard index */
 
 /*
  * The escalation lane of a trie.  It is a FIFO fair mutex.  A starving op
@@ -2657,6 +2658,13 @@ struct cds_ft_group {
 	 */
 	bool rank_dynamic;
 	/*
+	 * @rank_root_split: the trie's key count is kept in per-CPU shards,
+	 * and the root keeps no count word
+	 * (cds_ft_group_attr_set_rank_root_split).  Always false when rank
+	 * stats are off.
+	 */
+	bool rank_root_split;
+	/*
 	 * @numa_policy: NUMA placement policy for the group's internal
 	 *   allocator superblocks.  See
 	 *   cds_ft_group_attr_set_numa_policy.  Default: INTERLEAVE at
@@ -2855,6 +2863,16 @@ struct cds_ft {
 	unsigned int rank_uncounted_depth;
 	/* Mirror of group->rank_dynamic. */
 	bool rank_dynamic;
+	/*
+	 * Mirror of group->rank_root_split.  When true, @root_shards holds
+	 * the trie's key count, split in @nr_root_shards per-CPU counters
+	 * (ft_root_split_add, ft_root_split_sum).  All three are written
+	 * once, in cds_ft_create.  The shards are outside the struct, so
+	 * writers' adds never touch this line.
+	 */
+	bool rank_root_split;
+	unsigned int nr_root_shards;
+	struct ft_root_shard *root_shards;	/* see ft-helpers.h */
 	/*
 	 * Demotions recorded by count walks (dynamic mode).  A record whose
 	 * commit then aborts is counted too.  Debug and test use.
@@ -7001,6 +7019,8 @@ struct cds_ft_group_attr {
 	unsigned int rank_uncounted_depth;
 	/* See cds_ft_group_attr_set_rank_dynamic. */
 	bool rank_dynamic;
+	/* See cds_ft_group_attr_set_rank_root_split. */
+	bool rank_root_split;
 	/*
 	 * Distinguishes "the caller never chose a strategy" from "the caller
 	 * explicitly chose a strategy", which calloc-zero alone cannot: unset

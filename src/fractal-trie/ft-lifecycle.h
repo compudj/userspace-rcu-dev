@@ -423,6 +423,15 @@ enum cds_ft_status cds_ft_group_attr_set_rank_dynamic(
 	return CDS_FT_STATUS_OK;
 }
 
+enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
+		struct cds_ft_group_attr *attr, bool root_split)
+{
+	if (!attr)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	attr->rank_root_split = root_split;
+	return CDS_FT_STATUS_OK;
+}
+
 enum cds_ft_status cds_ft_group_attr_set_numa_policy(
 		struct cds_ft_group_attr *attr,
 		enum cds_ft_numa_policy policy)
@@ -646,6 +655,17 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		*result_ft_group = NULL;
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
+	/*
+	 * The root split is refused without rank stats, where the uncounted
+	 * depth and the dynamic mode are ignored.  Its bulk ops read the
+	 * count they move from the per-node counts.  Without them, each
+	 * bulk op would walk the whole moved subtree, and a caller who asked
+	 * for a cheap count would get an O(size) one with no warning.
+	 */
+	if (attr && attr->rank_root_split && !attr->rank_stats_set) {
+		*result_ft_group = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
 	ft_group = calloc(1, sizeof(*ft_group));
 	if (!ft_group) {
 		*result_ft_group = NULL;
@@ -696,6 +716,7 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 			ft_group->rank_uncounted_depth =
 				attr->rank_uncounted_depth;
 			ft_group->rank_dynamic = attr->rank_dynamic;
+			ft_group->rank_root_split = attr->rank_root_split;
 		}
 	} else {
 		/*
@@ -996,14 +1017,44 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	ft->rank_stats = ft_group->rank_stats_set;
 	ft->rank_uncounted_depth = ft_group->rank_uncounted_depth;
 	ft->rank_dynamic = ft_group->rank_dynamic;
+	ft->rank_root_split = ft_group->rank_root_split;
 	ft->rank_state = ft->rank_stats &&
-		(ft->rank_uncounted_depth || ft->rank_dynamic);
+		(ft->rank_uncounted_depth || ft->rank_dynamic ||
+		 ft->rank_root_split);
 	/*
 	 * Without an uncounted depth, no node starts uncounted because of
 	 * its start depth, not even the root.  The dynamic mode demotes the
 	 * hot nodes, the root included.
+	 *
+	 * The root split pins the root uncounted, as an uncounted depth of
+	 * 1 or more does.  Only the root has the start depth 0, so a depth
+	 * of 1 makes only the root uncounted.  The count of the trie is then
+	 * in the shards (ft_root_split_add).
 	 */
 	ft->rank_initial_depth = ft->rank_uncounted_depth;
+	if (ft->rank_root_split && !ft->rank_initial_depth)
+		ft->rank_initial_depth = 1;
+	if (ft->rank_root_split) {
+		int n = get_possible_cpus_array_len();
+
+		if (n < 1)
+			n = 1;
+		/*
+		 * At create, never lazily: an add follows a publish which
+		 * already took effect, so it must not fail.  Aligned, so that
+		 * each shard has a line of its own.
+		 */
+		if (posix_memalign((void **) &ft->root_shards,
+				CAA_CACHE_LINE_SIZE,
+				(size_t) n * sizeof(struct ft_root_shard))) {
+			free(ft);
+			*result_ft = NULL;
+			return CDS_FT_STATUS_MEMORY_ERROR;
+		}
+		memset(ft->root_shards, 0,
+			(size_t) n * sizeof(struct ft_root_shard));
+		ft->nr_root_shards = (unsigned int) n;
+	}
 	/*
 	 * A fresh trie's ordinal-cell list is empty.  Init the circular
 	 * sentinel so it points at itself.  The zeroed struct would leave it
@@ -1138,6 +1189,7 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	 */
 	root_node = alloc_cds_ft_node(ft, type0, &metadata);
 	if (!root_node) {
+		free(ft->root_shards);
 		free(ft);
 		*result_ft = NULL;
 		return CDS_FT_STATUS_MEMORY_ERROR;
@@ -1226,6 +1278,7 @@ void cds_ft_destroy(struct cds_ft *ft)
 	FT_DT_NOTE_FORGOTTEN(&ft->root_lock);
 	FT_DT_NOTE_FORGOTTEN(&ft->ord_begin_lock);
 	FT_DT_NOTE_FORGOTTEN(&ft->ord_end_lock);
+	free(ft->root_shards);
 	free(ft);
 }
 

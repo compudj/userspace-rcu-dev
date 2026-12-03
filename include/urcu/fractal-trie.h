@@ -3316,6 +3316,17 @@ unsigned int cds_ft_group_rank_uncounted_depth(
 bool cds_ft_group_rank_dynamic(const struct cds_ft_group *group);
 
 /*
+ * cds_ft_group_rank_root_split - Get whether a group uses the root split
+ *                                counter.
+ * @group: The Fractal Trie group.
+ *
+ * Return the value set with cds_ft_group_attr_set_rank_root_split.
+ * Return false for a group without order statistics.  Immutable for the
+ * life of the group.
+ */
+bool cds_ft_group_rank_root_split(const struct cds_ft_group *group);
+
+/*
  * Attributes
  */
 
@@ -3739,6 +3750,43 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
  */
 enum cds_ft_status cds_ft_group_attr_set_rank_dynamic(
 		struct cds_ft_group_attr *attr, bool dynamic);
+
+/*
+ * cds_ft_group_attr_set_rank_root_split - Keep the trie's key count
+ *                                         in per-CPU counters.
+ * @attr: Fractal Trie group attributes.
+ * @root_split: true to turn the root split counter on.
+ *
+ * It is valid only with order statistics on
+ * (cds_ft_group_attr_set_rank_stats).  Otherwise cds_ft_group_create
+ * returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.  The bulk operations
+ * use the per-node counts to find the count they move, without a walk
+ * of the whole moved subtree.
+ *
+ * The root then keeps no count, and is never made counted.  So writers
+ * no longer contend on the root's count.  Each insert or remove adds 1
+ * or -1 to the counter of its CPU, just after its change becomes
+ * visible.  Each counter has a cache line of its own.
+ *
+ * cds_ft_count_keys adds the counters up.  Its cost grows with the
+ * number of possible CPUs, not with the size of the trie.  Its result
+ * is exact when no insert, remove or bulk operation is in progress.
+ * While writers run, it may be off in either direction by the
+ * operations in progress.  It may then miss a key which a lookup
+ * already finds.  A negative sum is returned as 0.
+ *
+ * The other rank queries do not use the counters: cds_ft_lookup_nth,
+ * the iterator skips, and cds_ft_count_keys_prefix with a non-empty
+ * prefix.  The root split counter combines with
+ * cds_ft_group_attr_set_rank_uncounted_depth and
+ * cds_ft_group_attr_set_rank_dynamic.  Each trie of the group
+ * allocates one cache line per possible CPU.
+ *
+ * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for
+ * a NULL @attr.
+ */
+enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
+		struct cds_ft_group_attr *attr, bool root_split);
 
 /*
  * cds_ft_group_attr_set_numa_policy - Select the trie group's NUMA

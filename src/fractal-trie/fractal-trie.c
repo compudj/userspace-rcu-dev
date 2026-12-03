@@ -156,6 +156,7 @@
 #include <urcu-pointer.h>
 #include <urcu/uatomic.h>
 #include "urcu-utils.h"
+#include "compat-smp.h"	/* the root split counter: possible CPUs */
 
 /*
  * ☠ Include this header BEFORE fractal-trie-internal.h, which pulls

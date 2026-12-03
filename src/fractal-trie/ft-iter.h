@@ -1285,6 +1285,11 @@ bool cds_ft_group_rank_dynamic(const struct cds_ft_group *group)
 	return group->rank_dynamic;
 }
 
+bool cds_ft_group_rank_root_split(const struct cds_ft_group *group)
+{
+	return group->rank_root_split;
+}
+
 enum cds_ft_writer_sync cds_ft_group_writer_sync(
 		const struct cds_ft_group *group)
 {

@@ -5738,3 +5738,58 @@ void print_indent(FILE *out, int level)
 	for (i = 0; i < level; i++)
 		fprintf(out, "	");
 }
+
+/*
+ * THE ROOT SPLIT COUNTER (cds_ft_group_attr_set_rank_root_split, design
+ * section 9.1 of doc/design/ft-rank-stats-uncounted-hot-nodes.md).
+ *
+ * One shard per possible CPU.  The alignment makes the size a multiple of
+ * the line, and cds_ft_create aligns the base of the array, so each shard
+ * has a line of its own.
+ *
+ * A shard is unsigned: it drifts without bound when keys are inserted on
+ * one CPU and removed on another.  Modular arithmetic keeps the sum exact,
+ * and ft_root_split_sum reads it as signed.
+ */
+struct ft_root_shard {
+	unsigned long count;
+} __attribute__((__aligned__(CAA_CACHE_LINE_SIZE)));
+
+/*
+ * Add @delta to the shard of the current CPU, or to shard 0 when the CPU
+ * is unknown.  Call it after the change that @delta counts is published,
+ * once per publish.  Relaxed: the shards are summed exactly only at rest,
+ * and the caller's own synchronization orders the sum after the adds.
+ * A migration between the read of the CPU and the add does not matter:
+ * the add is atomic, and every shard counts.
+ */
+static inline
+void ft_root_split_add(const struct cds_ft *ft, long delta)
+{
+	int cpu;
+
+	if (!ft->rank_root_split || !delta)
+		return;
+	cpu = urcu_sched_getcpu();
+	if (caa_unlikely(cpu < 0))
+		cpu = 0;
+	uatomic_add(&ft->root_shards[(unsigned int) cpu %
+				ft->nr_root_shards].count,
+			(unsigned long) delta);
+}
+
+/*
+ * The sum of the shards, read as signed.  Exact when no insert, remove or
+ * bulk op is in flight.  Beside writers it may be off in either direction,
+ * and below zero.  Stores nothing.
+ */
+static inline
+long ft_root_split_sum(const struct cds_ft *ft)
+{
+	unsigned long sum = 0;
+	unsigned int i;
+
+	for (i = 0; i < ft->nr_root_shards; i++)
+		sum += uatomic_load(&ft->root_shards[i].count, CMM_RELAXED);
+	return (long) sum;
+}
