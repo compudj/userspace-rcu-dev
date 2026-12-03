@@ -1170,9 +1170,9 @@ void cds_ft_destroy(struct cds_ft *ft)
 	assert(ft->bulk_gate_nr == 0);		/* nor any other bulk op */
 	/*
 	 * Nor a published word left uncovered by a finished grace period
-	 * (see @gate_seq_started).  The @bulk_gate_nr assert above is the
-	 * one that keeps gate owners out.  Read under the lock, as every
-	 * access of the pair is.
+	 * (see @gate_seq_started).  Equal does not mean that no owner is in
+	 * flight: the @bulk_gate_nr assert above checks that.  Read under
+	 * the lock, as every access of the pair is.
 	 */
 	pthread_mutex_lock(&ft->move_gate_lock);
 	assert(ft->gate_seq_done == ft->gate_seq_started);

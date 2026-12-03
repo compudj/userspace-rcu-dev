@@ -1333,14 +1333,15 @@ static void ft_seam_held_check(const char *site)
 	const void *first = NULL;
 
 	uatomic_inc(&ft_nlc_checks);
-	uatomic_add(&ft_nlc_scanned, n);	/* the arm yield */
+	/* Shows that the check ran on real takes. */
+	uatomic_add(&ft_nlc_scanned, n);
 	for (i = 0; i < n; i++) {
 		const struct cds_ft_metadata *m = ft_nlc_ring[i];
 		struct ft_dt_ent *e = ft_dt_slot(m);
 		unsigned int j;
 
 		if (!m)
-			continue;	/* ended by a tombstone commit */
+			continue;	/* ft_nlc_forget dropped it */
 		for (j = 0; j < i; j++)
 			if (ft_nlc_ring[j] == m)
 				break;
@@ -1383,8 +1384,8 @@ static unsigned long ft_dt_commit_stores;
 
 /*
  * True when @m is locked now and the tracker names this thread as the
- * owner.  Read before a commit store: the owner is this thread, so no
- * peer changes the LOCK bit in between.
+ * owner.  Call it just before a commit store.  This thread owns the
+ * lock, so no peer changes the LOCK bit before the store.
  */
 static bool ft_dt_own_locked_clear(const struct cds_ft_metadata *m)
 {
@@ -1453,6 +1454,8 @@ static void ft_dt_will_write(const struct ft_rec_dbg *r)
 	 * expected-old.  That is the op's intent at record time, not a
 	 * re-reading of the live word.  So this does NOT mask a double
 	 * release: its second clear is counted at the release entry below.
+	 * A record built before its word's take is the one exception: the
+	 * live word decides there (ft_dt_own_locked_clear).
 	 */
 	m = (const struct cds_ft_metadata *) ((const char *) (const void *)
 		r->slot - offsetof(struct cds_ft_metadata, state));

@@ -33545,31 +33545,34 @@ static int inv_graft_swap_delegate_vs_rekey(void)
  * inv_bulk_gate_vs_rekey_stream: a detach + graft loop beside a stream
  * of rekeys on the same trie.
  *
- * Rekey coherence is off, so each rekey publishes @move_active again
- * and owns a new grace period.  The detach and the graft arrive while
- * one is in flight, and wait for it.  The gate once let them wait until
- * no grace period was in flight at all.  A rekey that re-entered before
- * the waiter woke up then extended the wait, and a stream of rekeys
- * could extend it forever.  Now a waiter waits for the gate sequence it
- * read at arrival, so each bulk op completes within about one grace
- * period.
+ * The trie is not always-coherent (@rekey_always_coherent is false), so
+ * each rekey publishes @move_active again and owns a new grace period.
+ * The detach and the graft arrive while one is in flight, and wait for
+ * it.  A waiter waits for the gate sequence it read at arrival.  So a
+ * rekey which enters the gate again cannot extend the wait, and a stream
+ * of rekeys cannot starve the waiter: its wait on the gate ends after
+ * about one grace period (doc/spin/bulk-lane/, row head-pbulk-b2-coh for
+ * the gate which did not fix the target).
  *
- * Checked: every detach and every graft completes within BGS_BOUND_MS;
- * some of them waited for a rekey's grace period (the gate's counter,
- * _cds_ft_debug_gate_gp_waits, in a build which exports it).
+ * Checked:
+ * - every detach and every graft completes within BGS_BOUND_MS;
+ * - some of them waited for a rekey's grace period
+ *   (_cds_ft_debug_gate_gp_waits).
  *
- * The [overlap] leg adds a second detach + graft loop, on "h", and runs
- * in rounds: the "g" loop starts a round, and the "h" loop and the
- * rekeyer each start one op per round.  When a detach enters the gate
- * first, it publishes @bulk_state and owns a grace period.  The rekey
- * then publishes @move_active and owns another one, and the "h" detach
- * waits.  The leg makes a detach owner sleep after its grace period
- * (_cds_ft_debug_gate_owner_delay), so the rekey owner finishes first.
+ * The [overlap] leg runs on a FINE trie.  It adds a second detach +
+ * graft loop, on "h", and runs in rounds.  The "g" loop starts each
+ * round once the "h" loop and the rekeyer have ended the last one.  Then
+ * each of the three runs one op: a detach + graft pair, or a rekey.  If
+ * a detach enters the gate first, it publishes @bulk_state and owns a
+ * grace period.  The rekey then publishes @move_active and owns another
+ * one, and the other detach can wait.  The leg makes each writer-only
+ * owner sleep after its grace period (_cds_ft_debug_gate_owner_delay),
+ * so the rekey owner can finish first.
+ *
  * Checked in addition: some owner found gate_seq_done already past its
- * own sequence (_cds_ft_debug_gate_seq_overtaken).  So a waiter was
- * released by a later owner's grace period while an earlier owner was
- * not done.  Only a debug build exports the knob and the counter; on a
- * release build the [overlap] leg is skipped.
+ * own sequence (_cds_ft_debug_gate_seq_overtaken).  So a later owner
+ * finished before an earlier one.  Only a debug build exports the knob
+ * and the counter.  On a release build the [overlap] leg is skipped.
  */
 #define BGS_MS		2000
 #define BGS_BOUND_MS	2000
@@ -33593,7 +33596,10 @@ struct bgs_ctx {
 	int failed;
 };
 
-/* The leader: wait until both followers ended the last round. */
+/*
+ * The leader starts a new round once both followers ended the last one.
+ * Return false when the run stops first.
+ */
 static bool bgs_start_round(struct bgs_ctx *c)
 {
 	unsigned long r = uatomic_load(&c->round, CMM_RELAXED);
@@ -33608,7 +33614,10 @@ static bool bgs_start_round(struct bgs_ctx *c)
 	return true;
 }
 
-/* Wait for a new round; false when the run stops first. */
+/*
+ * Wait for the leader to start a new round.  Return true at once when
+ * the run is not paced, and false when the run stops first.
+ */
 static bool bgs_next_round(struct bgs_ctx *c, unsigned long *seen)
 {
 	unsigned long r;
@@ -33866,8 +33875,9 @@ static int inv_bulk_gate_vs_rekey_stream(void)
 			CDS_FT_WRITER_LOCK_COARSE, false))
 		ret = -1;
 	/*
-	 * FINE: the detach owns a grace period for @bulk_state.  The leg
-	 * needs the owner delay knob, which only a debug build exports.
+	 * The [overlap] leg runs on a FINE trie only: there a detach owns a
+	 * grace period for @bulk_state.  It needs the owner delay knob,
+	 * which only a debug build exports.
 	 */
 	if (!_cds_ft_debug_gate_owner_delay ||
 			!_cds_ft_debug_gate_seq_overtaken)

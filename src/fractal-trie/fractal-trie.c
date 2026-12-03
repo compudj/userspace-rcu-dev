@@ -1129,9 +1129,9 @@ void _cds_ft_debug_gate_owner_delay(struct cds_ft *ft, unsigned int us);
 #endif
 
 /*
- * Return the number of bulk gate entries on @ft which found a published
- * word not yet covered by a finished grace period, and waited (the
- * piggyback waits of ft_bulk_gate_enter_gp).  Counted in every build.
+ * Return the number of bulk gate entries on @ft which waited for an
+ * owner's grace period (the piggyback waits of ft_bulk_gate_enter_gp).
+ * Counted in every build.
  */
 unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft)
 {
@@ -1147,8 +1147,9 @@ unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft)
 /*
  * Return the number of gate owners on @ft which found @gate_seq_done
  * already past their own sequence: a later owner finished its grace
- * period first.  Debug builds only, as the knob below: a release build
- * exports neither, and the test skips its [overlap] leg.
+ * period first.  Debug builds only, like the knob below.  A release
+ * build exports neither, and inv_bulk_gate_vs_rekey_stream skips its
+ * [overlap] leg.
  */
 unsigned long _cds_ft_debug_gate_seq_overtaken(struct cds_ft *ft)
 {
@@ -1198,8 +1199,8 @@ int _cds_ft_debug_lock_underflows_armed(void)
 }
 
 /*
- * Return the number of lock words the lock tracker names the calling
- * thread as the owner of, over every trie in the process.  A thread
+ * Return the number of lock words whose owner, in the lock tracker, is
+ * the calling thread.  Count over every trie in the process.  A thread
  * which holds no lock should see 0, or the count of words it took in a
  * tombstoned node not yet freed.  Return 0 when the tracker is not built
  * in (FT_DT_ARMED).

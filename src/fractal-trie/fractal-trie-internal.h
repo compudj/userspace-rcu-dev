@@ -164,19 +164,19 @@
  * the word could then miss @active at its next ft_op_begin()
  * (doc/litmus/FT-lane-active+refused+rebegin+release-store.litmus).
  *
- * A BULK op can enter the lane too.  A compaction keeps its key's lane
- * episode between the walks of the key, and across public steps (see
- * ft_compact_episode_end).  So @active can be non-zero while a bulk body
- * runs.  The bulk body's bracketed attempts (ft_op_begin in the graft,
- * merge, detach and rekey bodies) then enter the lane, as a point op's
- * attempts would.  This is accepted.  A bracket spans no grace period:
- * the bulk gate's waits run before the body, and ft_writer_lock_gp_wait
- * asserts !ft_op_in_lane().  The Spin model of the bulk gate and the lane
- * (ft-mythos/spin-bulk-lane, run of 2026-12-02, row head-safe-co: two
- * writers, one compaction which keeps its episode, the bulk op) found no
- * violation of its safety properties (mutual exclusion, no lock held
- * across a seam, no wait with a lock held, lock order, bulk exclusion,
- * root take).
+ * A BULK op can queue on the lane too.  A compaction keeps its key's
+ * lane episode between the walks of the key, and across the steps of one
+ * cds_ft_compact call (@keep of ft_compact_step).  So @active can be
+ * non-zero while a bulk body runs.  The graft, merge, detach and rekey
+ * bodies bracket their attempts with ft_op_begin().  Each such attempt
+ * then queues on the lane, as a point op's attempt would.
+ *
+ * This is safe because no bracket spans a grace period.  The bulk gate's
+ * waits run before the body, and ft_writer_lock_gp_wait asserts
+ * !ft_op_in_lane().  The Spin model of the bulk gate and the lane checks
+ * this case in its row head-safe-co (doc/spin/bulk-lane/).  That row has
+ * two writers, a compaction which keeps its episode, and a bulk op.  It
+ * found no violation of the model's safety properties.
  */
 struct ft_lane {
 	struct cds_fair_mutex lock;
@@ -3023,19 +3023,20 @@ struct cds_ft {
 	unsigned long bulk_state;
 	unsigned long bulk_gate_nr;	/* ALL bulk holders, rekey included */
 	/*
-	 * The gate's sequence pair, both under @move_gate_lock.
-	 * @gate_seq_started counts the owners: an owner publishes its
-	 * word(s) and takes my_seq = ++@gate_seq_started in ONE section of
-	 * @move_gate_lock.  It then runs a full grace period
-	 * (update_synchronize_rcu) outside the lock.  Then it raises
+	 * The gate's sequence pair, both under @move_gate_lock.  An owner is
+	 * a bulk op which publishes a gate word and then runs a grace period
+	 * (ft_bulk_gate_enter_gp).  It publishes its word(s) and takes
+	 * my_seq = ++@gate_seq_started in ONE section of @move_gate_lock.  It
+	 * then runs update_synchronize_rcu() outside the lock.  Then it raises
 	 * @gate_seq_done to my_seq, if that is larger.
 	 *
 	 * Only ft_bulk_gate_seq_done writes @gate_seq_done, and only to an
 	 * owner's my_seq.  That my_seq was at most @gate_seq_started when it
 	 * was taken, and @gate_seq_started only grows.  So @gate_seq_done <=
 	 * @gate_seq_started always holds.  Thus "not pending" (see
-	 * ft_bulk_gate_gp_pending) means the two are equal.  The "neither"
-	 * path of ft_bulk_gate_enter_gp and the destroy assert rely on it.
+	 * ft_bulk_gate_gp_pending) means the two are equal.  The path of
+	 * ft_bulk_gate_enter_gp which neither owns nor waits, and the
+	 * destroy assert, rely on it.
 	 *
 	 * Equal means every published word is covered by a finished grace
 	 * period.  It does NOT mean that no owner is in flight.  An older
@@ -3062,10 +3063,10 @@ struct cds_ft {
 	 * - Each word published before arrival has an owner whose sequence is
 	 *   at most snap.
 	 *
-	 * Two owners can overlap: a detach publishing @bulk_state and a
-	 * rekey then publishing @move_active each own a grace period.  No
-	 * owner waits for another: its own grace period covers every earlier
-	 * publish.
+	 * Two owners can overlap: a detach which publishes @bulk_state on a
+	 * FINE trie, then a rekey which publishes @move_active.  Each owns a
+	 * grace period.  No owner waits for another: its own grace period
+	 * covers every earlier publish.
 	 *
 	 * Both are uint64_t, also on 32-bit builds.  They are read and
 	 * written only under @move_gate_lock, so no 64-bit atomic is needed
@@ -3082,8 +3083,8 @@ struct cds_ft {
 	 * _cds_ft_debug_gate_seq_overtaken).  @gate_owner_delay_us, when
 	 * set, makes a writer-only owner sleep after its grace period, so a
 	 * later owner can finish first (test knob,
-	 * _cds_ft_debug_gate_owner_delay).  These two are kept by debug
-	 * builds only.
+	 * _cds_ft_debug_gate_owner_delay).  The last two fields exist in
+	 * debug builds only.
 	 */
 	uint64_t gate_seq_started;
 	uint64_t gate_seq_done;
@@ -3702,14 +3703,13 @@ static __thread unsigned long ft_wlock_depth;
  * lock: a hang.
  *
  * ft_seam_held_check(site) counts the node locks this thread holds, and
- * asserts the count is zero.  It runs where this thread waits for a
- * grace period: ft_writer_lock_gp_wait and the bulk gate's two waits.
+ * aborts if the count is not zero.  It runs where this thread waits for
+ * a grace period: ft_writer_lock_gp_wait and the bulk gate's two waits.
  *
- * A running count (+1 per take, -1 per release) does not work here.
- * Measured on comb-dbg: it drifted to -88287 in one inv run and to +5 in
- * another.  A lock can end without a release on this thread: a commit
- * tombstones the word and keeps its LOCK bit, or the node is freed.  And
- * a copy can be born locked from its original's state word, with no take.
+ * A running count (+1 per take, -1 per release) does not work here.  A
+ * lock can end without a release on this thread: a commit tombstones
+ * the word and keeps its LOCK bit, or the node is freed.  And a copy
+ * can be born locked from its original's state word, with no take.
  *
  * So the count is taken at the check, from two facts:
  *   - @ft_nlc_ring: the last FT_NLC_RING words this thread took
@@ -3719,19 +3719,22 @@ static __thread unsigned long ft_wlock_depth;
  *     in ft_dt_will_write).  The tracker misses the tombstone: it keeps
  *     LOCK, and the tracker clears the owner only at the node's free.
  *   - the lock tracker's owner of each word (FT_DT_ARMED, also armed by
- *     --enable-rcu-debug).  The tracker clears the owner at each release,
- *     at each commit store which clears the LOCK bit (also through a
- *     record built before the take, ft_dt_own_locked_clear), and when
- *     the word's node is freed.
+ *     --enable-rcu-debug).  The tracker clears the owner at each release
+ *     and when the word's node is freed.  It also clears it at each
+ *     commit store which clears the LOCK bit, also through a record
+ *     built before the take (ft_dt_own_locked_clear).
  * A word counts as held when it is in the ring and the tracker still
  * names this thread.  The check never reads the word itself: its memory
  * may be gone (a destroyed trie).  Defined with the tracker in
  * ft-mutation-helpers.h.  FEATURE_FT_HOLD_TRACE keeps ft_seam_check for
  * a richer report (which lock, taken where).
  *
- * The check can miss a held lock (ring overwrite, a tracker collision, a
- * born-locked copy).  It reports a lock that is not held only if a lock
- * ends by another path than those above.  The suites show none.
+ * The check can miss a held lock when:
+ *   - more than FT_NLC_RING takes overwrote it in the ring;
+ *   - another word took its tracker entry;
+ *   - its copy was born locked with no take.
+ * It reports a lock that is not held only if a lock ends by another path
+ * than those above.  The suites show none.
  */
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 # define FT_NLC_ARMED	1
@@ -5325,9 +5328,9 @@ extern __thread unsigned long ft_dbg_free_via;
 
 
 /*
- * True when sequence @seq is not done yet: no owner with a sequence at
- * least @seq has finished its grace period.  Signed difference, so a
- * wrap is harmless.  Under @move_gate_lock.
+ * True when sequence @seq is not done yet: no owner with a sequence of
+ * at least @seq has finished its grace period.  The signed difference
+ * makes a wrap harmless.  Call with @move_gate_lock held.
  */
 static inline
 bool ft_bulk_gate_seq_before_done(struct cds_ft *ft, uint64_t seq)
@@ -5336,12 +5339,10 @@ bool ft_bulk_gate_seq_before_done(struct cds_ft *ft, uint64_t seq)
 }
 
 /*
- * True when some published word is not yet covered by a finished grace
- * period: no owner with a sequence at least @gate_seq_started has
- * raised @gate_seq_done to it yet.  False does not mean that no owner
- * is in flight: an older owner can still be inside its grace period,
- * while a later owner's finished one already covers its word.  Under
- * @move_gate_lock.
+ * True when @gate_seq_done is behind @gate_seq_started: some published
+ * word is not yet covered by a finished grace period.  False does not
+ * mean that no owner is in flight (see @gate_seq_started).  Call with
+ * @move_gate_lock held.
  */
 static inline
 bool ft_bulk_gate_gp_pending(struct cds_ft *ft)
@@ -5350,10 +5351,10 @@ bool ft_bulk_gate_gp_pending(struct cds_ft *ft)
 }
 
 /*
- * The owner's end: raise @gate_seq_done to @my_seq if that is larger,
- * and wake the waiters.  Takes @move_gate_lock.  The only writer of
- * @gate_seq_done, so @gate_seq_done <= @gate_seq_started holds (see
- * @gate_seq_started).
+ * Raise @gate_seq_done to @my_seq if that is larger, and wake the
+ * waiters.  A gate owner calls it after its grace period.  It takes
+ * @move_gate_lock.  It is the only writer of @gate_seq_done, so
+ * @gate_seq_done <= @gate_seq_started holds (see @gate_seq_started).
  */
 static inline
 void ft_bulk_gate_seq_done(struct cds_ft *ft, uint64_t my_seq)
@@ -5373,13 +5374,12 @@ void ft_bulk_gate_seq_done(struct cds_ft *ft, uint64_t my_seq)
  * Enter the bulk gate: publish this op's word(s), and wait until a grace
  * period has passed since every word this op relies on was published.
  *
- * The gate's waits run before the bulk body, with no read section, no
- * writer lock and no lane held.  The body may later enter the lane: a
- * compaction which keeps its lane episode between steps leaves
- * lane->active non-zero, and the body's bracketed ft_op_begin() then
- * queues on the lane (see struct ft_lane).  The Spin model of the gate
- * and the lane found no violation with such a compaction (row
- * head-safe-co).
+ * Do not call it from a read-side critical section: the grace period
+ * would wait for the caller.
+ *
+ * The waits run before the bulk body, with no read section, no writer
+ * lock and no lane held.  The body itself may queue on the lane later
+ * (see struct ft_lane).
  */
 static inline
 void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
@@ -5428,7 +5428,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 	 * sampled the word as clear before the store is still running on the
 	 * old rule:
 	 *   - for @move_active, a reader on the fast path;
-	 *   - for @bulk_active (G5.25), a point op that has NOT taken the
+	 *   - for @bulk_state (G5.25), a point op that has NOT taken the
 	 *     FT-wide writer lock.  It sampled the gate clear at its writer
 	 *     scope and skipped the lock.  So it is not excluded against this
 	 *     op yet.
@@ -5576,12 +5576,11 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * @gate_seq_started).  Waiting for an older one would let us
 		 * mutate against a peer that has not yet observed our word.
 		 *
-		 * The target is FIXED at arrival.  An earlier version waited
-		 * until no grace period was in flight at all.  A stream of
-		 * rekeys, each owning a new grace period, could starve that
-		 * waiter forever (Spin model spin-bulk-lane, row
-		 * head-pbulk-b2-coh).  A fixed target is done after one grace
-		 * period, whatever arrives later.
+		 * The target is FIXED at arrival.  So owners which arrive
+		 * later, such as a stream of rekeys which each own a new
+		 * grace period, cannot extend the wait.  It ends within
+		 * about one grace period (doc/spin/bulk-lane/, rows
+		 * fix-pbulk-b2-coh and head-pbulk-b2-coh).
 		 *
 		 * The owner's grace period can wait for a point writer which
 		 * waits for the writer lock.  So this wait, like the owner's,

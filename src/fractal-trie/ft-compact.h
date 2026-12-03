@@ -1123,12 +1123,13 @@ int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 }
 
 /*
- * Test hook, the RED CONTROL of the seam check (ft_seam_held_check):
- * take the lock of @ft's root node, then wait at a drain seam
- * (ft_writer_lock_gp_wait) with it held.  The check aborts the process.
- * Return -EINVAL if the root is not a plain internal node, -EAGAIN if
- * its lock was taken, or 0 if the seam returned (the check did not
- * fire).  Call it outside any read section and writer scope.
+ * Test hook: the red control of the seam check (ft_seam_held_check), a
+ * run which must fail.  Take the lock of @ft's root node, then wait at a
+ * drain seam (ft_writer_lock_gp_wait) while holding it.  The check then
+ * aborts the process.  Return -EINVAL if the root is not a plain internal
+ * node, or -EAGAIN if its lock is already taken.  Return 0 if the seam
+ * returned: the check did not fire.  Call it outside any read section
+ * and writer scope.
  */
 int _cds_ft_debug_seam_red(struct cds_ft *ft);
 int _cds_ft_debug_seam_red(struct cds_ft *ft)

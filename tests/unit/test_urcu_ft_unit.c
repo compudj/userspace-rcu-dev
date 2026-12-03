@@ -38273,17 +38273,18 @@ out:
 /*
  * A rekey's commit can release a lock word through a record built before
  * the word was taken.  The record's expected-old has no LOCK, but its
- * store clears the LOCK the op set (the reparent edge of
- * ft_rekey_graft_simple_attempt, on a word taken by
- * ft_dlm_acquire_set_at).  The lock tracker must count that release.
- * Otherwise it keeps naming the op's thread as the owner of an unlocked
- * word, and the seam check takes that for a held lock.
+ * store clears the LOCK the op set.  An example is the reparent edge of
+ * ft_rekey_graft_simple_attempt, on a word which ft_dlm_acquire_set_at
+ * took.  The lock tracker must count that release.  Otherwise it keeps
+ * naming the op's thread as the owner of an unlocked word.
  *
- * Shape: the rekey corpus seed 1 (rkfz), both moves, rank stats off and
- * on (uncounted depth 1).  Each case runs on a fresh thread, so the
- * tracker names it as the owner of nothing at the start.  After the move
- * and an rcu_barrier (a tombstoned node keeps its LOCK until its free),
- * the thread must own nothing, and the trie must verify.
+ * Shape: seed 1 of the rekey fuzzer corpus.  It inserts the seven keys
+ * below, then moves "c" to "ac" with cds_ft_rekey_graft, or with
+ * cds_ft_rekey_merge.  Rank stats are off, then on (uncounted depth 1).
+ * Each case runs on a fresh thread, so the tracker names it as the
+ * owner of nothing at the start.  After the move and an rcu_barrier (a
+ * tombstoned node keeps its LOCK until its free), the thread must own
+ * nothing, and the trie must verify.
  */
 struct rlt_arg {
 	int merge;

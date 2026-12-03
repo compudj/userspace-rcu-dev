@@ -7,22 +7,36 @@ C FT-gate-seq+max+sb
  * (@bulk_state) and takes sequence k = ++gate_seq_started in one section
  * of move_gate_lock.  Its own grace period is still running: it is not
  * modelled.  Owner k + 1 (a rekey) takes sequence k + 1 in a later
- * section, runs synchronize_rcu, and raises gate_seq_done to k + 1 under
- * the lock (ft_bulk_gate_seq_done).  A waiter with snap = k + 1 reads
- * gate_seq_done under the lock, unlocks, and runs the bulk body.  So the
- * waiter goes on while owner k is still inside its grace period.
+ * section.  It runs synchronize_rcu, then raises gate_seq_done to k + 1
+ * under the lock (ft_bulk_gate_seq_done).  A waiter with snap = k + 1
+ * reads gate_seq_done under the lock, unlocks, and runs the bulk body.
+ * So the waiter goes on while owner k is still inside its grace period.
  *
- * Mapping (userspace-rcu onto LKMM): move_gate_lock -> a spinlock,
- * relaxed uatomic_store/load and the plain accesses under the lock ->
- * WRITE_ONCE/READ_ONCE, flavor->update_synchronize_rcu ->
- * synchronize_rcu, the peer's read-side section -> rcu_read_lock.  The
- * waiter's condition wait is one read of gate_seq_done: the outcome
- * requires it to read k + 1.  Sequence numbers are 1 (k) and 2 (k + 1).
+ * The peer is a FINE point op.  In its read-side section it reads the
+ * word and sees it clear.  So it does not take the FT-wide writer lock
+ * (ft_writer_lock_scope_enter, G5.25 in
+ * doc/design/mw-to-fine-locking-remainder.md).  It then writes a
+ * location.  The bulk body reads that location after the gate.  The bad
+ * outcome: the peer saw the word clear and the bulk body misses the
+ * peer's write.
  *
- * The peer is a point op which skipped the FT-wide lock (G5.25).  It
- * reads the word, then writes a location in its read-side section.  The
- * bulk body reads that location after the gate.  The bad outcome: the
- * peer saw the word clear and the bulk body misses the peer's write.
+ * Legend:
+ * - P0 is owner k and P1 is owner k + 1.
+ * - P2 is the waiter and P3 is the peer.
+ * - word is @bulk_state and m is move_gate_lock.
+ * - seq is gate_seq_started and done is gate_seq_done.
+ * - x is the location which the peer and the bulk body share.
+ * - Sequence numbers are 1 (k) and 2 (k + 1).  1:r0=1 puts the section
+ *   of owner k before the section of owner k + 1.
+ * - The waiter's condition wait is one read of done.  The outcome
+ *   requires it to read 2.
+ *
+ * Mapping (userspace-rcu onto LKMM):
+ * - move_gate_lock -> a spinlock;
+ * - relaxed uatomic_store/load and the plain accesses under the lock ->
+ *   WRITE_ONCE/READ_ONCE;
+ * - flavor->update_synchronize_rcu -> synchronize_rcu;
+ * - the peer's read-side section -> rcu_read_lock.
  *)
 
 {}
