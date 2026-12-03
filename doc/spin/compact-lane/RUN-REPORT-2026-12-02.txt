@@ -1,251 +1,137 @@
-compact-lane.pml: the batch run of 2026-12-02 (the runner's report)
-===================================================================
+compact-lane.pml: results of the batch run of 2026-12-02
+========================================================
 
-Model: compact-lane.pml in this directory, as handed back by the modeller.
-It models userspace-rcu 46188dc8 (ft/mythos-rev3).  The code was read with
-git show; nothing was built or run except spin and gcc on the model.
+The model is compact-lane.pml in this directory.  It models
+userspace-rcu 46188dc8, before the lane episode.  The "head" rows below
+are that code.  The code now uses the FIX_EPISODE scheme (struct ft_lane
+in src/fractal-trie/fractal-trie-internal.h).  The line numbers below
+are those of 46188dc8.
 
-Marks: [model] = Spin found or checked it (the run is named).
-       [read in the code] = read at 46188dc8, not run.
-       [guess] = not established.
-
-What ran
---------
-batch.sh, unchanged, 68 configurations, 8 at a time, in one memcg:
-  systemd-run --user --scope -p MemoryMax=140G -p MemorySwapMax=0 batch.sh
-Free memory before the start: 386 GB; worst case of the batch 128 GB.
-No configuration was changed, added or rerun.
-
-Cost: 352 s wall for the whole batch (the iterative-deepening search for a
-short trail takes up to 60 s per failing liveness run).  Sum of pan times
-1143 s CPU.  Peak memory of one run: 11.2 GB (ep-safe-w3, 1.32e8 states).
-out/ grew from 23 MB to 57 MB.
-
-Result: 68 of 68 rows match the expectation.  No UNEXPECTED row.
-Every HOLD row has complete=yes, including all 3-writer runs (no
-complete=stopped, so no rerun with DEPTH=10000000 was needed).
-
-Table (summary.sh; states stored, memory MB, pan seconds)
---------------------------------------------------------
-Safety runs are breadth-first; liveness runs are depth-first under weak
-fairness (pan -a -f).
-
-validation
-  val-live-nowriter      live   HOLD yes          9
-  val-live-wops2         live   HOLD yes       1405
-  val-live-wops2-w2      live   HOLD yes     436947   202 MB  1.3 s
-  val-wlive-oneshot      wlive  HOLD yes       1119
-  red-nocas              safety FAIL  P_MUTEX at depth 17
-  red-enterhold          safety FAIL  P_NOHOLDWAIT (nown[id]==0) at depth 7
-  red-laneatt-wl         safety FAIL  P_LANE_ATT at depth 48
-head, safety (must hold)
-  head-safe-s1           HOLD yes       1695
-  head-safe-s1-e         HOLD yes       5490
-  head-safe-w2           HOLD yes    1790227   272 MB  1.1 s
-  head-safe-w2-a3        HOLD yes    4551291   491 MB  3.2 s
-  head-safe-w3           HOLD yes   93703532  8102 MB  124 s
-  head-safe-w2-loop      HOLD yes    2284441   312 MB  1.4 s
-  head-safe-w2-notmo     HOLD yes    2419645   328 MB  1.7 s
-head, liveness of the compaction call (must fail)
-  head-live-s1           FAIL acceptance cycle, depth 384
-  head-livenw-s1-notmo   FAIL depth 617
-  head-livenw-w2-notmo   FAIL depth 8052
-  head-live-s1-e         FAIL depth 552
-  head-live-w2           FAIL depth 3531
-  head-live-w2-nw2-e     FAIL depth 8414
-  head-live-w3           FAIL depth 26252 (no short trail within 60 s)
-  head-live-a3           FAIL depth 495
-head, liveness of an earned writer (must fail)
-  head-wlive-loop-s1     FAIL depth 135
-  head-wlive-nocomp-w2   FAIL depth 503
-FIX_EPISODE (all HOLD, all complete)
-  ep-live-s1 790, ep-live-s1-e 2665, ep-livenw-s1-notmo 1555,
-  ep-livenw-w2-notmo 2139041 (14 s), ep-live-nw2-e 10022,
-  ep-live-a3-e 4507, ep-live-w2 89457, ep-live-w2-nw2-e 809440,
-  ep-live-w2-a3-e 426656, ep-live-w3 4793527 (901 MB, 31 s),
-  ep-live-w3-e 8877280 (1108 MB, 57 s),
-  ep-live-w3-nw2-e 44260266 (5008 MB, 334 s),
-  ep-wlive-loop-s1 1920, ep-wlive-loop-w2-e 1396187,
-  ep-wlive-nocomp-w2 1283, ep-wlive-nocomp-w3 85676,
-  ep-safe-w2 2218142, ep-safe-w2-notmo 2832135,
-  ep-safe-w3 131902840 (11152 MB, 157 s)
-  controls: ctl-ep-noactive FAIL (479), ctl-ep-noactive-w2 FAIL (9687),
-            ctl-ep-nocarry FAIL (192)
-FIX_WAIT_IN_LANE + FIX_STEP_KEEP (all HOLD, all complete)
-  wl-live-s1 627, wl-live-s1-e 2249, wl-livenw-s1-notmo 1249,
-  wl-livenw-w2-notmo 1729577 (12 s), wl-live-nw2-e 8518,
-  wl-live-a3-e 3906, wl-live-w2 66618, wl-live-w2-nw2-e 623999,
-  wl-live-w2-a3-e 333208, wl-live-w3 3140938 (20 s),
-  wl-live-w3-e 5879900 (950 MB, 37 s),
-  wl-live-w3-nw2-e 30093035 (4203 MB, 233 s),
-  wl-wlive-loop-s1 1657, wl-wlive-loop-w2-e 1076985,
-  wl-wlive-nocomp-w2 1193, wl-wlive-nocomp-w3 69590,
-  wl-safe-w2 1696065, wl-safe-w2-notmo 2240063,
-  wl-safe-w3 88948867 (7683 MB, 93 s)
-  controls: ctl-wl-nostepkeep FAIL (440), ctl-wl-noactive FAIL (457),
-            ctl-wl-nocarry FAIL (184)
-
-The full table with flags: ./summary.sh.
-
-Trails read
------------
-Only the failing runs were read, one trail each, with trail.sh (the
-shortened trail in short/ where one exists).
-
-head-live-s1 (claim 1) [model], read against the code [read in the code]:
-the cycle has both doors in it.
-  1. P1 (writer) ft_op_begin loads active=0 (ft-mutation-helpers.h:3549),
-     does not queue, takes word 0.
-  2. P0 (compactor, retry=2 = earned, carried by st->op_retry,
-     ft-compact.h:1326/1486) queues, is granted, publishes active=1
-     (ft_op_lane_publish, :3480).
-  3. P0 plans word 0, is refused: P1 took it before the publish.
-  4. Door 2: with no walk left, the step returns BUSY.  ft_op_end
-     (ft-compact.h:1426) -> ft_op_lane_exit clears active (:3525).
-     cds_ft_compact steps again (ft-compact.h:1558).
-  5. P1 commits, re-begins with active=0 (or queues behind P0 and is
-     granted after P0's exit; ft_op_lane_enter does not look at active
-     again), takes word 0 again.
-  6. Next step: P0 publishes again, is refused again; this time with a
-     walk left, FT_COMPACT_REPLAN_OR_STOP (ft-compact.h:973) ->
-     ft_compact_replan_wait (:1000) calls ft_op_end FIRST, which clears
-     active; P1 re-begins with active=0 and takes the word.  Back to 2.
-  Every step of the cycle is a step the code can take.  The model's
-  refused wait may end at any time (the real one is bounded); the
-  -DNO_TIMEOUT runs head-livenw-s1-notmo and head-livenw-w2-notmo fail
-  the same way, so the cycle does not depend on the wait giving up
-  early [model].
-
-head-wlive-nocomp-w2 (claim 2) [model]: no compactor.  P1 earned the lane
-(retry=2), publishes active=1, is refused by P2 which took word 0 before
-the publish.  ft_txn_attempt_bail -> ft_op_end clears active (:3525) and
-P1 waits (ft_lane_refused_wait, :3814).  P2 re-begins with active=0 and
-takes the word again.  Same mechanism as claim 1, writer against writer.
-head-wlive-loop-s1 also fails (depth 135); its trail was not read.
-
-Controls, one trail each [model]:
-  ctl-ep-noactive, ctl-ep-noactive-w2: writers see active=1 and do not
-    queue (NO_ACTIVE_CHECK); the compactor is refused while active=1.
-    Intended reason.
-  ctl-ep-nocarry, ctl-wl-nocarry: the step restarts at retry=0, the
-    compactor reaches retry=1 < LANE_AT and never queues.  Intended.
-  ctl-wl-nostepkeep: the wait keeps the lane (FIX keeps the lane and
-    active), but the BUSY return goes through ft_op_end, which clears
-    active; the writer then takes the word.  Intended (door 2).
-  ctl-wl-noactive: the compactor holds lane and active across the wait,
-    writers ignore active and keep the word.  Intended.
-  red-nocas: two holders of word 0 (P_MUTEX).  red-enterhold: a writer
-    queues holding a word (P_NOHOLDWAIT).  red-laneatt-wl: under
-    FIX_WAIT_IN_LANE a writer keeps the lane after ft_op_end
-    (P_LANE_ATT).  All three as intended.
+Each finding says how it was established:
+  [model]  Spin found or checked it, in the run named.
+  [read]   read in the code at 46188dc8, not run.
+  [guess]  not established.
 
 Claims
 ------
-1. Confirmed [model] at every head-live size of the batch (1, 2, 3
-   writers; 1 and 2 words; LANE_AT 2 and 3, DRETRIES 1 and 2), and the
-   cycle is read against 46188dc8 step by step [read in the code].
-2. Confirmed [model]: head-wlive-loop-s1 and head-wlive-nocomp-w2 fail;
-   the writer-against-writer cycle is read above.
-3. Confirmed [model]: P_MUTEX, P_LANE_ATT, P_ACTIVE, P_NOHOLDWAIT and
-   no deadlock hold, complete, at 1, 2 and 3 writers (head-safe-w3:
-   9.4e7 states).  P_MUTEX, P_LANE_ATT and P_NOHOLDWAIT each have a red
-   control that fails.  P_ACTIVE has no red control in this batch.
-4. Confirmed [model]: FIX_EPISODE and FIX_WAIT_IN_LANE + FIX_STEP_KEEP
-   each hold, complete, at every size of the batch up to 3 writers and
-   2 words with STALE+DOOR2+W_UNDO, for p_live, p_live_nw, p_wlive and
-   safety, and each of their controls fails for the intended reason.
-   Under FIX_EPISODE P_ACTIVE is not checked; under FIX_WAIT_IN_LANE
-   P_LANE_ATT is not checked (both by design, see the model header).
+The batch checks four claims:
+  1. Head: a cds_ft_compact() call beside writers which never stop can
+     run for ever (p_live fails).
+  2. Head: a writer which earned the lane can fail to commit for ever
+     (p_wlive fails).
+  3. Head: the safety properties hold: P_MUTEX, P_LANE_ATT, P_ACTIVE,
+     P_NOHOLDWAIT, and no deadlock.
+  4. FIX_EPISODE, and FIX_WAIT_IN_LANE with FIX_STEP_KEEP: claims 1 and
+     2 no longer fail, and safety still holds.
 
-Notes on the scripts (not changed)
-----------------------------------
-- summary.sh prints out/<name>/compact-lane.pml.trail in the trail
-  column even when a short/ trail exists (ls sorts the two paths).
-  trail.sh does use the short one.
-- The "short" trail is not always shorter: head-live-s1 has 578 trail
-  lines in short/ against 624 for the first trail.
-- head-live-w3 has no short trail (60 s cap); its first trail (depth
-  26252) was not read.
+Results
+-------
+batch.sh ran all 68 configurations.  All 68 match their expected
+result [model].  Every HOLD row completed its search, so each one is a
+proof at its sizes.  The sizes go up to 3 writers and 2 words, with
+STALE, DOOR2 and W_UNDO.
 
-Could be cleaned (nothing was deleted)
---------------------------------------
-out/*/pan and out/*/short/pan (176 KB each), out/*/pan.c, pan.h, pan.b,
-pan.m, pan.p, pan.t: regenerated by run.sh.  57 MB in total; not urgent.
+  1. Confirmed at every head-live size: 1 to 3 writers, 1 and 2 words,
+     LANE_AT 2 and 3, DRETRIES 1 and 2 [model].  The cycle below is
+     read against the code step by step [read].
+  2. Confirmed: head-wlive-loop-s1 and head-wlive-nocomp-w2 fail
+     [model].
+  3. Confirmed at 1, 2 and 3 writers (head-safe-w3: 9.4e7 states)
+     [model].  P_MUTEX, P_LANE_ATT and P_NOHOLDWAIT each have a control
+     which fails (red-nocas, red-laneatt-wl, red-enterhold).  P_ACTIVE
+     has none in the batch; see red-active-ep below.
+  4. Confirmed for both fixes, for p_live, p_live_nw, p_wlive and
+     safety [model].  Each control of a fix fails for the intended
+     reason.  P_ACTIVE is not checked under FIX_EPISODE, and P_LANE_ATT
+     is not checked under FIX_WAIT_IN_LANE: each fix breaks that
+     property by design (see the model header).
 
-Proposals (not run)
--------------------
-- A red control for P_ACTIVE (e.g. a writer which publishes without the
-  lane).  Cost: seconds.
-- The fixes at NWR=3 with COMP_LOOP and DOOR2 (ep/wl-wlive-loop-w3-e):
-  expect about 1e7 to 5e7 states, under 6 GB and 6 minutes each, by the
-  w3-nw2-e rows.
+The full table, with states, memory and time per run: ./summary.sh.
 
-Addendum, same day: the two proposed checks and the cleanup
------------------------------------------------------------
-Asked for by the coordinator.  The model was not changed.  Each run was in
-a memcg with MemoryMax=140G and MemorySwapMax=0.
+Claim 1: the cycle (head-live-s1)
+---------------------------------
+Actors: P0 is the compactor, and P1 a writer.  P0 has earned the lane
+(retry=2, carried across steps in st->op_retry).
 
-red-active-ep (safety, -DP_ACTIVE -DFIX_EPISODE): FAIL, as intended
-[model].  The model has no RED_* knob for P_ACTIVE.  FIX_EPISODE breaks
-P_ACTIVE by design, because active outlives the lane turn, so it serves as
-the red control.  The trail is 49 steps.  P1 has earned the lane,
-publishes, and is refused.  ft_txn_attempt_bail unlocks the lane, and
-active stays 1 with no holder.  So the P_ACTIVE monitor can fire.
+  1. P1 begins (ft_op_begin, ft-mutation-helpers.h:3549).  It loads
+     active=0, does not queue, and takes word 0.
+  2. P0 queues on the lane and is granted.  It publishes active=1
+     (ft_op_lane_publish, :3480).
+  3. P0 plans word 0, and is refused: P1 took it before the publish.
+  4. P0 has no walk left.  The step returns BUSY through ft_op_end
+     (ft-compact.h:1426), which clears active (ft_op_lane_exit, :3525).
+     cds_ft_compact steps again (ft-compact.h:1558).
+  5. P1 commits.  It begins again with active=0 and takes word 0 again.
+     (Or it queues behind P0 and is granted after P0's exit:
+     ft_op_lane_enter does not look at active again.)
+  6. P0 publishes again and is refused again.  This time a walk is
+     left.  FT_COMPACT_REPLAN_OR_STOP (ft-compact.h:973) calls
+     ft_compact_replan_wait (:1000), which calls ft_op_end first and
+     clears active.  P1 begins again with active=0 and takes the word.
+     Back to step 2.
 
-ep-wlive-loop-w3-e and wl-wlive-loop-w3-e (wlive, COMP_LOOP, NWR=3, NW=2,
-STALE DOOR2 W_UNDO; MEMLIM 16000):
-  pan -m1000000, TMO 1800:   errors 0, stopped (max search depth too
-    small): ep 6.41e7 states, 6.0 GB, 189 s; wl 4.35e7, 2.9 GB, 129 s.
-  pan -m10000000, TMO 3600:  errors 0, stopped again (depth 9999999
-    reached): ep 6.90e7 states, 6.8 GB, 202 s; wl 4.70e7, 3.6 GB, 131 s.
-  So there is no acceptance cycle in the states visited.  This is NOT a
-  proof.  A 10x deeper limit added only about 8% more states, so the
-  search runs down very long depth-first paths.  Proposal (not run): pan
-  -m1e8, which reserves about 5.6 GB for the stack before the search
-  starts; or a run with a smaller per-writer bound (WOPS) that lets the
-  search complete.
+So P0 clears active in two ways: at the BUSY return (step 4) and before
+the re-plan wait (step 6).  Every step is one the code can take.  The
+model's refused wait may end at any time, while the real one is
+bounded.  The -DNO_TIMEOUT runs (head-livenw-s1-notmo,
+head-livenw-w2-notmo) fail the same way, so the cycle does not depend on
+the wait ending early [model].
 
-Cleanup: 513 files removed, from an explicit list (find, then
-xargs rm on the list): 87 pan binaries, and 71 each of pan.b, pan.c, pan.h,
-pan.m, pan.p and pan.t, under out/*/ and out/*/short/.  out/ went from
-60 MB to 5.7 MB.  Trails still replay with trail.sh (spin -t does not need
-pan).  To run a configuration again, use run.sh: it generates these files
-again.
+Claim 2: writer against writer (head-wlive-nocomp-w2)
+-----------------------------------------------------
+There is no compactor.  P1 earned the lane and publishes active=1.  P2
+took word 0 before the publish, so P1 is refused.  ft_txn_attempt_bail
+calls ft_op_end, which clears active (:3525).  P1 then waits
+(ft_lane_refused_wait, :3814).  P2 begins again with active=0 and takes
+the word again.  This is the mechanism of claim 1, between two writers
+[model].  The trail of head-wlive-loop-s1 was not read.
 
-Addendum 2: the earned-writer liveness at 3 writers, with a bound on each writer's ops
-------------------------------------------------------------------------------------
-Asked for by the coordinator.  The model was not changed.  The runs were in
-a memcg with MemoryMax=140G and MemorySwapMax=0.  Each run had MEMLIM 16000,
-TMO 600 and pan -m1000000.
-Flags: p_wlive, -DCOMP_LOOP -DNWR=3 -DNW=2 -DSTALE -DDOOR2 -DW_UNDO
--DWOPS=n, plus the fix.  The model has no knob that bounds the
-compactor's key count (COMP_LOOP or one key only), so COMP_LOOP stays and
-only WOPS moves.  The unfixed code (head) ran at each WOPS as a control.
-The driver is in the session scratchpad, not in this directory (wops.sh).
+The controls
+------------
+One trail of each was read [model].  Each fails for its intended reason:
+  - ctl-ep-noactive, ctl-ep-noactive-w2, ctl-wl-noactive: the writers
+    ignore active (NO_ACTIVE_CHECK) and keep taking the word.
+  - ctl-ep-nocarry, ctl-wl-nocarry: each step starts at retry=0
+    (NO_CARRY).  The compactor never reaches LANE_AT and never queues.
+  - ctl-wl-nostepkeep: FIX_WAIT_IN_LANE without FIX_STEP_KEEP.  The wait
+    keeps the lane and active, but the BUSY return still clears active
+    through ft_op_end.
+  - red-nocas: two holders of word 0 (P_MUTEX).
+  - red-enterhold: a writer queues while it holds a word (P_NOHOLDWAIT).
+  - red-laneatt-wl: under FIX_WAIT_IN_LANE, a writer keeps the lane after
+    ft_op_end (P_LANE_ATT).
 
- WOPS  run                            result  complete  states    mem MB  pan s
- 1     ep-wlive-loop-w3-e-wops1       HOLD    yes       2.04e7    1695     42
- 1     wl-wlive-loop-w3-e-wops1       HOLD    yes       1.30e7     806     25
- 1     head-wlive-loop-w3-e-wops1     FAIL    (cycle)   1499       182      0
- 2     ep-wlive-loop-w3-e-wops2       HOLD    stopped   2.23e8   14114    589
-          (MEMLIM: "reached -DMEMLIM bound" while it resized the hash table
-           to -w30; it needed 8.6 GB more)
- 2     wl-wlive-loop-w3-e-wops2       HOLD    stopped   2.38e8   14626    600
-          (interrupted by TMO 600)
- 2     head-wlive-loop-w3-e-wops2     FAIL    (cycle)   1520       182      0
+Two runs after the batch
+------------------------
+red-active-ep (safety, -DP_ACTIVE -DFIX_EPISODE) fails, as intended
+[model].  FIX_EPISODE breaks P_ACTIVE by design: active outlives the
+lane turn.  So this run serves as the control of P_ACTIVE.  In its
+trail, P1 earned the lane and publishes.  P1 is then refused.
+ft_txn_attempt_bail unlocks the lane, and active stays 1 with no
+holder.
 
-The largest WOPS that completed within 10 minutes and 16 GB is WOPS=1, for
-both fixes [model].  At WOPS=1 the head control still fails [model].  Its
-cycle:
-P1 has earned the lane and publishes active=1.  It is refused by the
-compactor, which took the word before the publish.  ft_txn_attempt_bail
-calls ft_op_end, which clears active.  P1 enters the lane again, is
-refused again, on word 0 and then on word 1.  So the bound keeps the
-starvation reachable on the unfixed code: at WOPS=1 the fixes are checked
-on a case where the unfixed code fails.  At WOPS=2 no error was found in
-the states visited, which is NOT a proof.
-WOPS=2 would need about 24 GB (ep) and over 10 minutes (wl) [guess, from
-the stopped runs].
+p_wlive at 3 writers, with the compactor looping (COMP_LOOP) and the
+flags -DNWR=3 -DNW=2 -DSTALE -DDOOR2 -DW_UNDO:
+  - With no bound on the writers' ops, the search did not complete
+    under either fix (6.9e7 states for FIX_EPISODE).  It found no cycle
+    in the states it visited.  This is not a proof.
+  - With each writer bounded to one op (-DWOPS=1), the search completed
+    and holds under both fixes [model].  The head control fails at
+    WOPS=1 too [model].  So WOPS=1 still keeps the starvation reachable
+    on the unfixed code.
+  - At WOPS=2, neither search completed in 10 minutes and 16 GB.  No
+    error was found in the states visited.  This is not a proof.
 
-Cleanup: the 44 new pan and pan.[cbhmpt] files of these runs were removed
-the same way, from an explicit list.  out/ is now about 6 MB.
+To run one of these again, for example:
+
+  MODE=wlive MEMLIM=16000 TMO=600 ./run.sh ep-wlive-loop-w3-e-wops1 \
+      -DFIX_EPISODE -DCOMP_LOOP -DNWR=3 -DNW=2 -DSTALE -DDOOR2 \
+      -DW_UNDO -DWOPS=1
+
+Known issues of the scripts
+---------------------------
+  - summary.sh names out/<name>/compact-lane.pml.trail in its trail
+    column even when a shorter trail exists in short/.  trail.sh does
+    use the one in short/.
+  - The trail in short/ is not always shorter.
+  - head-live-w3 has no trail in short/: the 60 s search found none.

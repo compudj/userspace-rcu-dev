@@ -1,0 +1,201 @@
+bulk-lane.pml: results of the batch run of 2026-12-02 (head)
+============================================================
+
+The model is bulk-lane.pml in this directory.  The "head" rows model
+userspace-rcu e59f2720 (branch ft/combined), with the bulk gate before
+the gate sequence: a waiter waited until gate_gp_nr was 0.  This branch
+replaced that wait (commit "Fractal Trie: wait for a gate sequence at
+the bulk gate").  RUN-REPORT-2026-12-02-gate-seq.txt gives the results
+with the gate sequence (-DFIX_GATE_SEQ).  The line numbers below are
+those of e59f2720.
+
+Only spin 6.5.2, gcc and pan ran, on the model.  Each finding says how
+it was established:
+  [model]  Spin found or checked it, in the row named.
+  [read]   read in the code at e59f2720, not run.
+  [guess]  not established.
+
+What ran
+--------
+batch.sh, 71 rows (FILTER='red-|ctl-|head-p|head-safe-[^a]'), then the
+two BIG rows head-safe-all5-nw1 and head-safe-all5-nw2 one at a time.
+
+Result
+------
+73 rows, 0 UNEXPECTED [model].  The table is at the end.
+  - The 18 red-* rows and head-pbulk-b2-coh FAIL, as expected.
+  - The 2 ctl-* rows and the 52 other head-* rows HOLD, and every one
+    of these searches completed.  That includes both BIG rows:
+      head-safe-all5-nw1  1.49e8 states  14.5 GB  205 s
+      head-safe-all5-nw2  2.64e8 states  23.7 GB  322 s
+  - Safety rows run breadth first, with depth limit 10^6; the deepest
+    state was at depth 297.  Liveness rows run depth first with weak
+    fairness (pan -a -f); the deepest was 277546.  No row hit the
+    depth limit or its memory limit.
+
+The controls
+------------
+Each red row fails for the bug its knob plants [model]:
+  - red-gplane-assert: P0's seam starts a grace period inside its own
+    lane episode: assert(!inlane[id]) in gp_start.
+  - red-gplane-dl-w, red-gplane-dl-rc: P0 parks on writer_lock, which
+    P1 (or the recount P2) holds.  P1 queues on the lane, which P0
+    holds.  Invalid end state.
+  - red-keepw-assert: a seam grace period with the FT-wide lock held:
+    assert(wholder != id+1).
+  - red-keepw-dl-online, red-keepw-dl-co: P0's seam grace period waits
+    for the read section of P1 (an ONLINE writer, or the compaction
+    step).  P1 waits on writer_lock, which P0 holds.  Invalid end
+    state.
+  - red-sample: P1 samples bulk_state=0 before it opens its section,
+    so the gate's grace period waits for nobody.  P1 then takes a word
+    inside P0's bulk body: assert(bodyof==0) (P_BULKEXCL).
+  - red-nogp: the same exclusion failure, by a gate with no grace
+    period.
+  - red-root-assert: the root word 0 is still held at the seam:
+    assert(nown[id]==0).
+  - red-root-dl-notmo: P0 holds word 0 across its seam.  P1, in the
+    lane, waits for the refused word inside a read section
+    (NO_TIMEOUT).  P0's grace period waits for that section.
+  - red-root-pbulk, red-root-pwlive: P1 holds writer_lock and retries
+    the root word, which P0 holds across its seam, for ever.  P0 is
+    parked on writer_lock.  Acceptance cycle.
+  - red-root-pcomp: the compaction step P2 waits for word 0 with no
+    timeout, inside its section.  P0 holds word 0, and its seam grace
+    period waits for P2.
+  - red-nocas: two holders of word 0 (nheld <= 1).
+  - red-enterhold: an actor queues on the lane with word 0 held.
+  - red-noactive-pwlive, -pprom, -pstep: an actor which earned the
+    lane (writer 1, its promotion, the recount step) waits for word 0.
+    Another writer ignores lane.active and takes word 0 again and
+    again.
+The two ctl-* rows hold: the deadlock needs a read section, and the
+sample-first window closes when the caller is online.
+
+The head failure: head-pbulk-b2-coh
+-----------------------------------
+[model] The trail is 5213 steps; the cycle starts at step 3833.
+  - P0 (a writer-only bulk op) enters the gate while P1's gate grace
+    period is in flight: own_gp=0, gate_gp_nr=1.  It goes to the cond
+    wait.
+  - The cycle: P1 (a rekey, COHERENT1) sees its grace period end
+    (gate_gp_nr -> 0).  It takes bulk_lock, runs its body, its seam
+    grace period, the park, and the gate exit (move_gate_nr -> 0).  It
+    enters the gate again and owns a new grace period (gate_gp_nr ->
+    1).  The writers P2 and P3 run meanwhile.
+  - P0's guard (gate_gp_nr == 0) is enabled for a while in each round,
+    but never continuously.  Weak fairness does not force it, so P0
+    never leaves.
+p_bulk_nc (p_bulk, minus "bulk 0 stays in the cond wait") holds
+(head-pbulknc-b2-coh), and so does a rekey which runs once
+(head-pbulk-b2-coh-once).  So at these sizes this cycle is the only
+way p_bulk fails [model].
+
+[read] In fractal-trie-internal.h at e59f2720:
+  - 5242-5263: a FT_BULK_COHERENT entry with move_gate_nr 0 -> 1 owns
+    a grace period when !rekey_always_coherent, even when the writer
+    window is open.  So a rekey in a loop owns a new grace period at
+    each entry.
+  - 5319-5321: the owner decrements gate_gp_nr and broadcasts.
+  - 5358-5361: the waiter loops while (gate_gp_nr).  There is no
+    hand-off and no generation count.  A waiter which gets
+    move_gate_lock back only after the next owner's gate_gp_nr++
+    (5278) sleeps again.
+  - 5520-5563: the gate exit takes move_gate_nr back to 0.
+So the cycle maps to the code step by step.  [guess] In a real run the
+woken waiter only has to take move_gate_lock, while the rekey must run
+its body, a seam grace period, the gate exit and the entry.  So pthread
+does not exclude this starvation, but a run is unlikely to show it.
+
+Notes on the scripts
+--------------------
+  - The short trail of head-pbulk-b2-coh (out/<row>/short/) has no
+    cycle-start line, though pan reported an acceptance cycle.
+    trail.sh prefers short/, so its replay shows no START OF CYCLE.
+    Read the full trail for this row.
+  - -DCO_LOOP is inert in the rows with NCO=0 (head-safe-rc-loop,
+    head-pwlive-rc, head-pprom-rc, head-pstep-rc*): only the compactor
+    reads it.
+
+Cost
+----
+The batch of 71: 79 s wall, 7 min CPU; the largest row
+(head-safe-co-loop) used 1.78 GB.  The BIG rows: 3 min 29 s and
+14.5 GB (nw1), 5 min 27 s and 23.7 GB (nw2).
+
+Table (summary.sh, cut to its main columns)
+-------------------------------------------
+  name                     mode      exp  res  complete       states   mem_MB
+  ctl-keepw-nosection      safety    HOLD HOLD yes          528  128.195
+  ctl-sample-online        safety    HOLD HOLD yes          739  128.195
+  head-pbulk-b2            p_bulk    HOLD HOLD yes       210150  192.832
+  head-pbulk-b2-coh        p_bulk    FAIL FAIL n/a        17177  182.578
+  head-pbulk-b2-coh-once   p_bulk    HOLD HOLD yes       349810  199.570
+  head-pbulk-co            p_bulk    HOLD HOLD yes      4766767  447.812
+  head-pbulknc-b2-coh      p_bulk_nc HOLD HOLD yes       418426  203.086
+  head-pbulk-rc            p_bulk    HOLD HOLD yes      1325925  250.937
+  head-pbulk-s1            p_bulk    HOLD HOLD yes          411  181.601
+  head-pbulk-w2            p_bulk    HOLD HOLD yes        51641  184.336
+  head-pbulk-w2-online     p_bulk    HOLD HOLD yes        59658  184.824
+  head-pbulk-w2-seam2      p_bulk    HOLD HOLD yes        52927  184.433
+  head-pbulk-w3            p_bulk    HOLD HOLD yes      2634955  331.211
+  head-pcomp-co            p_comp    HOLD HOLD yes      5988305  510.996
+  head-pcomp-co-nokeep     p_comp    HOLD HOLD yes      5380323  478.281
+  head-pprom-rc            p_prom    HOLD HOLD yes       924028  232.578
+  head-pprom-w2            p_prom    HOLD HOLD yes        37798  183.750
+  head-pprom-w2-notmo      p_prom    HOLD HOLD yes        38460  184.043
+  head-pstep-rc            p_step    HOLD HOLD yes      1634828  265.683
+  head-pstep-rc-notmo      p_step    HOLD HOLD yes      1715346  277.793
+  head-pstep-rc-online     p_step    HOLD HOLD yes      1931170  284.336
+  head-pwlive-b2           p_wlive   HOLD HOLD yes       144660  189.804
+  head-pwlive-b2-coh       p_wlive   HOLD HOLD yes       200653  193.125
+  head-pwlive-co           p_wlive   HOLD HOLD yes      3710604  392.343
+  head-pwlive-rc           p_wlive   HOLD HOLD yes      1026815  237.558
+  head-pwlive-w2           p_wlive   HOLD HOLD yes        39709  183.847
+  head-pwlive-w2-online    p_wlive   HOLD HOLD yes        43393  184.140
+  head-pwlive-w2-seam2     p_wlive   HOLD HOLD yes        40352  183.847
+  head-pwlive-w3           p_wlive   HOLD HOLD yes      2288262  314.121
+  head-safe-all5-nw1       safety    BIG  HOLD yes 1.4866871e+08 14496.301
+  head-safe-all5-nw2       safety    BIG  HOLD yes 2.6350851e+08 23681.164
+  head-safe-b2             safety    HOLD HOLD yes      1009880  212.277
+  head-safe-b2-co          safety    HOLD HOLD yes       579755  175.461
+  head-safe-b2-coh         safety    HOLD HOLD yes      1042677  216.867
+  head-safe-b2-loop        safety    HOLD HOLD yes       802324  196.164
+  head-safe-b2-rc-online   safety    HOLD HOLD yes       308326  154.660
+  head-safe-co             safety    HOLD HOLD yes     16515672 1474.680
+  head-safe-co-loop        safety    HOLD HOLD yes     20302702 1783.371
+  head-safe-co-nokeep      safety    HOLD HOLD yes     14992089 1356.906
+  head-safe-co-online      safety    HOLD HOLD yes     18975253 1678.879
+  head-safe-rc             safety    HOLD HOLD yes      4006834  460.129
+  head-safe-rcco-w1        safety    HOLD HOLD yes      2738801  351.535
+  head-safe-rc-loop        safety    HOLD HOLD yes      5081562  548.898
+  head-safe-rc-notmo       safety    HOLD HOLD yes      3896587  462.473
+  head-safe-rc-online      safety    HOLD HOLD yes      4852467  532.590
+  head-safe-s1             safety    HOLD HOLD yes          645  128.195
+  head-safe-s1-online      safety    HOLD HOLD yes          791  128.195
+  head-safe-seam0          safety    HOLD HOLD yes       148856  140.793
+  head-safe-w2             safety    HOLD HOLD yes       151267  140.988
+  head-safe-w2-loop        safety    HOLD HOLD yes       174999  143.039
+  head-safe-w2-notmo       safety    HOLD HOLD yes       154338  141.770
+  head-safe-w2-online      safety    HOLD HOLD yes       170690  142.746
+  head-safe-w2-seam2       safety    HOLD HOLD yes       153678  141.184
+  head-safe-w3             safety    HOLD HOLD yes      9521957  931.516
+  head-safe-w3-online      safety    HOLD HOLD yes     11523998 1102.512
+  red-enterhold            safety    FAIL FAIL n/a           85  128.195
+  red-gplane-assert        safety    FAIL FAIL n/a          265  128.195
+  red-gplane-dl-rc         safety    FAIL FAIL n/a         7638  128.781
+  red-gplane-dl-w          safety    FAIL FAIL n/a          562  128.195
+  red-keepw-assert         safety    FAIL FAIL n/a          187  128.195
+  red-keepw-dl-co          safety    FAIL FAIL n/a          416  128.195
+  red-keepw-dl-online      safety    FAIL FAIL n/a          418  128.195
+  red-noactive-pprom       p_prom    FAIL FAIL n/a          958  181.601
+  red-noactive-pstep       p_step    FAIL FAIL n/a          611  181.601
+  red-noactive-pwlive      p_wlive   FAIL FAIL n/a         4428  181.894
+  red-nocas                safety    FAIL FAIL n/a         2214  128.391
+  red-nogp                 safety    FAIL FAIL n/a          370  128.195
+  red-root-assert          safety    FAIL FAIL n/a          297  128.195
+  red-root-dl-notmo        safety    FAIL FAIL n/a          825  128.195
+  red-root-pbulk           p_bulk    FAIL FAIL n/a          197  181.601
+  red-root-pcomp           p_comp    FAIL FAIL n/a         1936  181.797
+  red-root-pwlive          p_wlive   FAIL FAIL n/a          205  181.601
+  red-sample               safety    FAIL FAIL n/a          520  128.195

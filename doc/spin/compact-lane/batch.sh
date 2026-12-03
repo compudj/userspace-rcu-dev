@@ -26,7 +26,7 @@ val-wlive-oneshot|wlive|HOLD|4000|600|
 red-nocas|safety|FAIL|4000|600|$SAF -DRED_NOCAS
 red-enterhold|safety|FAIL|4000|600|$SAF -DRED_ENTER_HOLDING
 red-laneatt-wl|safety|FAIL|4000|600|$SAF $WL
-# --- the code as it is: safety (must hold)
+# --- head (46188dc8, before the lane episode): safety (must hold)
 head-safe-s1|safety|HOLD|4000|600|$SAF
 head-safe-s1-e|safety|HOLD|4000|600|$SAF $E
 head-safe-w2|safety|HOLD|4000|600|$SAF -DNWR=2 -DNW=2 $E
@@ -34,7 +34,7 @@ head-safe-w2-a3|safety|HOLD|4000|600|$SAF -DNWR=2 -DNW=2 $E $A3
 head-safe-w3|safety|HOLD|16000|1800|$SAF -DNWR=3 -DNW=2 $E
 head-safe-w2-loop|safety|HOLD|4000|600|$SAF -DNWR=2 -DNW=2 $E -DCOMP_LOOP
 head-safe-w2-notmo|safety|HOLD|4000|600|$SAF -DNWR=2 -DNW=2 $E -DNO_TIMEOUT
-# --- the code as it is: claim 1, the compaction call returns (expected to FAIL)
+# --- head: claim 1, the compaction call may never return (must FAIL)
 head-live-s1|live|FAIL|4000|600|
 head-livenw-s1-notmo|livenw|FAIL|4000|600|-DNO_TIMEOUT
 head-livenw-w2-notmo|livenw|FAIL|4000|600|-DNO_TIMEOUT -DNWR=2 -DNW=2 $E
@@ -43,10 +43,10 @@ head-live-w2|live|FAIL|4000|600|-DNWR=2
 head-live-w2-nw2-e|live|FAIL|4000|600|-DNWR=2 -DNW=2 $E
 head-live-w3|live|FAIL|4000|600|-DNWR=3
 head-live-a3|live|FAIL|4000|600|$A3
-# --- the code as it is: claim 3, a writer which earned the lane commits (expected to FAIL)
+# --- head: claim 2, an earned writer may never commit (must FAIL)
 head-wlive-loop-s1|wlive|FAIL|4000|600|-DCOMP_LOOP
 head-wlive-nocomp-w2|wlive|FAIL|4000|600|-DNO_COMP -DNWR=2
-# --- candidate FIX_EPISODE
+# --- FIX_EPISODE: the scheme the code now uses
 ep-live-s1|live|HOLD|4000|600|$EP
 ep-live-s1-e|live|HOLD|4000|600|$EP $E
 ep-livenw-s1-notmo|livenw|HOLD|4000|600|$EP -DNO_TIMEOUT
@@ -69,7 +69,7 @@ ep-safe-w3|safety|HOLD|16000|1800|$EP $SAFEP -DNWR=3 -DNW=2 $E
 ctl-ep-noactive|live|FAIL|4000|600|$EP -DNO_ACTIVE_CHECK
 ctl-ep-noactive-w2|live|FAIL|4000|600|$EP -DNO_ACTIVE_CHECK -DNWR=2 -DNW=2 $E
 ctl-ep-nocarry|live|FAIL|4000|600|$EP -DNO_CARRY
-# --- candidate FIX_WAIT_IN_LANE (+ FIX_STEP_KEEP)
+# --- FIX_WAIT_IN_LANE + FIX_STEP_KEEP: the other candidate
 wl-live-s1|live|HOLD|4000|600|$WL
 wl-live-s1-e|live|HOLD|4000|600|$WL $E
 wl-livenw-s1-notmo|livenw|HOLD|4000|600|$WL -DNO_TIMEOUT

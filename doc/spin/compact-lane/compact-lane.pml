@@ -4,8 +4,10 @@
  *
  * Models: userspace-rcu, commit 46188dc8 (branch ft/mythos-rev3).  Read
  * with git show; nothing was built or run except spin and gcc on this
- * file.  Scripts: run.sh (one configuration), batch.sh (all of them),
- * summary.sh, trail.sh.  Results: RUN-REPORT-2026-12-02.txt.
+ * file.  Without a FIX_* knob, the model is that code, before the lane
+ * episode ("head" in batch.sh).  The code now uses FIX_EPISODE (struct
+ * ft_lane).  Scripts: run.sh (one configuration), batch.sh (all of
+ * them), summary.sh, trail.sh.  Results: RUN-REPORT-2026-12-02.txt.
  *
  * QUESTION.  Does cds_ft_compact() always return beside point writers
  * which never stop?
@@ -67,8 +69,9 @@
  * carried retry; ft_op_begin; ft_compact_descend; ft_op_end.  The descent
  * walks the words in order and relocates each one not yet relocated (each
  * relocation takes, commits, releases its own word).  A walk only moves
- * down; it starts again at word 0 only after a bail.  A refused take: FT_COMPACT_REPLAN_OR_STOP ages the op and, while
- * retries are left, runs ft_compact_replan_wait = ft_op_end;
+ * down; it starts again at word 0 only after a bail.  On a refused take,
+ * FT_COMPACT_REPLAN_OR_STOP ages the op.  While retries are left, it
+ * runs ft_compact_replan_wait = ft_op_end;
  * ft_lane_refused_wait; ft_op_begin, then walks again.  With no retry
  * left the step returns BUSY (ft_op_end, no ageing, no wait) and the
  * one-shot loop of cds_ft_compact steps again with no cap.  Relocated
@@ -82,25 +85,26 @@
  * ---------------------------------------------------------------------
  * INVARIANTS (one knob each)
  *
- *  -DP_MUTEX        a lock word never has two holders.  [request]
+ *  -DP_MUTEX        a lock word never has two holders.
  *                   True by construction of the cmpxchg step; the red
  *                   control is -DRED_NOCAS.
  *  -DP_LANE_ATT     the lane mutex is held only between ft_op_begin and
- *                   the end of ft_op_end of the same op.  [request]
+ *                   the end of ft_op_end of the same op.
  *                   -DFIX_WAIT_IN_LANE breaks it on purpose: that fix IS
  *                   holding the lane across the wait between two attempts.
  *  -DP_ACTIVE       active != 0 only while the lane is held by the op
- *                   which published it.  [mine, from ft_op_lane_enter/
- *                   exit]  Not checked under -DFIX_EPISODE, which makes
- *                   active a count that outlives the turn.
+ *                   which published it (ft_op_lane_enter and
+ *                   ft_op_lane_exit).  Not checked under -DFIX_EPISODE,
+ *                   which makes active a count that outlives the turn.
  *  -DP_NOHOLDWAIT   no op queues on the lane while it holds a lock word.
- *                   [the code's own urcu_assert_debug in
- *                   ft_op_lane_enter and ft_lock_ctx_holds_nothing]
+ *                   The code asserts it too (urcu_assert_debug in
+ *                   ft_op_lane_enter and ft_lock_ctx_holds_nothing).
  *                   Red control: -DRED_ENTER_HOLDING.
  *  invalid end      no deadlock (pan without -E).
  *
  *  ltl p_live       <> comp_done: the compaction call returns.
- *                   [request, claim 1]  Run with weak fairness (pan -f).
+ *                   Claim 1 of the run report.  Run with weak fairness
+ *                   (pan -f).
  *  ltl p_live_nw    the same, except for the runs where the compactor
  *                   stays in ft_lane_refused_wait for ever.  For
  *                   -DNO_TIMEOUT: the wait is then a blocking guard, and
@@ -111,8 +115,8 @@
  *                   under NO_TIMEOUT fails by that run alone, with or
  *                   without a fix: use p_live_nw there.
  *  ltl p_wlive      [] (writer 1 earned the lane -> <> its op commits).
- *                   [request, claim 3]  Use with -DCOMP_LOOP so that the
- *                   compactor is there for ever.
+ *                   Claim 2 of the run report.  Use with -DCOMP_LOOP so
+ *                   that the compactor is there for ever.
  *
  * KNOBS
  *  sizes     NWR (writers, 0..3), NW (words on the path, 1..2),
@@ -154,8 +158,6 @@
  *                        compaction step does not stop at
  *                        FT_COMPACT_DESCEND_RETRIES (it would leave the
  *                        lane at the BUSY return).
- *
- * NOT MODELLED: see the hand-back / report.
  */
 
 #ifndef NWR

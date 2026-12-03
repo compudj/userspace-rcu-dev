@@ -1,0 +1,185 @@
+bulk-lane.pml with the gate sequence (-DFIX_GATE_SEQ): results of
+2026-12-02
+================================================================
+
+The model is bulk-lane.pml in this directory.  With -DFIX_GATE_SEQ its
+gate entry is the one of commit 3d950a41 (branch ft/gate-seq).  This
+branch carries the same wait as commit "Fractal Trie: wait for a gate
+sequence at the bulk gate"; only debug counters differ.  The rest of
+the model is still e59f2720 (see RUN-REPORT-2026-12-02.txt).  The line
+numbers below are those of fractal-trie-internal.h at 3d950a41.
+
+Only spin 6.5.2, gcc and pan ran, on the model.  Marks as in
+RUN-REPORT-2026-12-02.txt: [model], [read], [guess].
+
+What ran
+--------
+batch.sh, 67 rows (FILTER='fix-(safe-[^a]|p|b3-)|red-seq-|ctl-seq-|
+ctl-b3-|red-b3-'), then the two BIG rows fix-safe-all5-nw1 and
+fix-safe-all5-nw2 one at a time.
+
+Result
+------
+69 rows, 0 UNEXPECTED [model].  The table is at the end.
+  - The 7 red rows FAIL, as expected: red-seq-reread-pbulk,
+    red-seq-nomax-assert, red-seq-nomax-pbulk, red-seq-nowait,
+    ctl-b3-pbulk-coh, red-b3-seq-nomax-assert,
+    red-b3-seq-reread-pbulk.
+  - Their 3 controls HOLD: ctl-seq-nomax-assert, ctl-seq-nomax-pbulk,
+    ctl-seq-nowait.
+  - All 59 fix-* rows HOLD, including both BIG rows.
+    fix-pbulk-b2-coh, the row which FAILs on the head, holds
+    (332553 states).
+  - Every HOLD search completed.  No row hit its depth limit, its
+    memory limit or its timeout.
+  - The fix-* rows store slightly more states than their head-*
+    twins (safe-co 16.79e6 against 16.52e6): the model's extra
+    counters gs_*.
+BIG rows, both complete, no error [model]:
+    fix-safe-all5-nw1  1.504e8 states  14.7 GB  185 s
+    fix-safe-all5-nw2  2.663e8 states  24.0 GB  350 s
+
+The controls
+------------
+Each fails for the bug its knob plants [model]:
+  - red-seq-nomax-assert (P_SEQIDLE): P0 owns sequence 1, the rekey P1
+    owns sequence 2.  P1 ends first: done = 2.  P0 ends and stores
+    done = 1, so gate_seq_done moves back.  started - done is then 1
+    with no owner in flight.  [read] ft_bulk_gate_seq_before_done() in
+    ft_bulk_gate_seq_done (5345) prevents it.
+  - red-b3-seq-nomax-assert: the same, with owners P2 (sequence 1) and
+    P1 (sequence 2) among three bulk ops.
+  - red-seq-nomax-pbulk (acceptance cycle): the same backward store
+    leaves started - done = 1 after both owners are gone.  P0 starts
+    again, finds a sequence pending, takes its snapshot and waits.  No
+    owner is left to raise done, so P0 waits for ever.  A stale
+    pending sequence strands a later waiter.
+  - red-seq-nowait (P_BULKEXCL, assert(bodyof==0)): writer P2 samples
+    bulk_state=0 in its section.  The rekey P1 owns the gate's grace
+    period.  P0 enters as a non-owner while that grace period is
+    pending, does not wait, takes the bulk and FT-wide locks and
+    enters its body.  P2, not yet excluded, takes a word in P0's body.
+  - red-seq-reread-pbulk (acceptance cycle): P0 waits (snap - done =
+    1).  The rekey P1 loops: its seq_done brings started - done to 0,
+    then P1 owns a new sequence again.  P0's re-read guard (started <=
+    done) is true only between the two, and weak fairness does not
+    serve a step which is enabled only from time to time.  That is the
+    head failure again.  With the fixed target, P0's guard becomes
+    true at the first seq_done and stays true.
+  - red-b3-seq-reread-pbulk: the same, with two rekey-like owners P1
+    and P2 taking turns.  P2 passes its own wait inside the cycle
+    while P0 stays waiting.
+  - ctl-b3-pbulk-coh (the head gate, NBULK=3): P0 arrives at
+    gate_gp_nr=2 and waits.  In the cycle P1 and P2 take turns owning
+    a gate grace period, and gate_gp_nr is 0 only between them.  This
+    is the head failure at three bulk ops, so the fix-b3-* rows test
+    the fix at that size.
+
+What the results support
+------------------------
+  1. The head failure is gone with the fix [model]: fix-pbulk-b2-coh,
+     fix-b3-pbulk-coh and fix-b3-pbulk-coh-w2 hold p_bulk, where the
+     head (head-pbulk-b2-coh, ctl-b3-pbulk-coh) fails.  This holds
+     only for the modelled actors and sizes: NBULK <= 3, NWR <= 3,
+     NRC and NCO <= 1, NW <= 2.
+  2. Every property the head rows held still holds with the fix
+     [model]: one fix-* row per head-* row (safety with P_SEQIDLE
+     added, p_bulk, p_bulk_nc, p_wlive, p_prom, p_step, p_comp).
+  3. Each part of the fix is needed [model]:
+       - re-reading the target brings the head failure back
+         (red-seq-reread-pbulk, red-b3-seq-reread-pbulk);
+       - a store without the maximum leaves a stale pending sequence.
+         It strands a later waiter (red-seq-nomax-pbulk) and breaks
+         the equality cds_ft_destroy asserts (red-seq-nomax-assert);
+       - a non-owner which never waits breaks the bulk exclusion
+         (red-seq-nowait).
+     Each red row has a control with the same flags minus the bug,
+     and the control holds.
+[read] The owner takes my_seq in the publish section (5466).
+seq_done takes the lock and raises done only if it is larger
+(5340-5348).  The waiter takes its snapshot in the same section (5554)
+and loops while seq_before_done(snap) (5562-5564).  The code's loop is
+a do/while.  Its guard is true at entry, since the pending test ran
+under the same lock, so it equals the model's guarded step.
+cds_ft_destroy asserts gate_seq_done == gate_seq_started.
+Not covered: weak memory ordering, timing, and everything in the
+model's NOT MODELLED list.
+
+Cost
+----
+The batch: 85 s wall, 7 min 38 s CPU; the largest row
+(fix-safe-co-loop) used 1.85 GB.  The BIG rows: 189 s and 14.7 GB
+(nw1), 355 s and 24.0 GB (nw2).
+
+Table (summary.sh, cut to its main columns)
+-------------------------------------------
+  name                     mode      exp  res  complete       states   mem_MB
+  red-seq-reread-pbulk     p_bulk    FAIL FAIL n/a        18882  182.675
+  red-seq-nomax-assert     safety    FAIL FAIL n/a          961  128.293
+  ctl-seq-nomax-assert     safety    HOLD HOLD yes        12721  129.172
+  red-seq-nomax-pbulk      p_bulk    FAIL FAIL n/a         6902  181.894
+  ctl-seq-nomax-pbulk      p_bulk    HOLD HOLD yes         6698  181.894
+  red-seq-nowait           safety    FAIL FAIL n/a         3817  128.488
+  ctl-seq-nowait           safety    HOLD HOLD yes         8710  128.879
+  ctl-b3-pbulk-coh         p_bulk    FAIL FAIL n/a        15706  182.480
+  fix-b3-pbulk-coh         p_bulk    HOLD HOLD yes        65267  185.019
+  fix-b3-pbulk-coh-w2      p_bulk    HOLD HOLD yes      1929748  299.472
+  fix-b3-pbulk-coh-once    p_bulk    HOLD HOLD yes        67353  184.824
+  fix-b3-safe-coh          safety    HOLD HOLD yes       162309  141.770
+  fix-b3-safe-coh-w2       safety    HOLD HOLD yes      7239290  744.211
+  fix-b3-safe-coh-online   safety    HOLD HOLD yes       232768  148.312
+  red-b3-seq-nomax-assert  safety    FAIL FAIL n/a         2785  128.488
+  red-b3-seq-reread-pbulk  p_bulk    FAIL FAIL n/a        17849  182.675
+  fix-safe-s1              safety    HOLD HOLD yes          682  128.195
+  fix-safe-s1-online       safety    HOLD HOLD yes          833  128.195
+  fix-safe-seam0           safety    HOLD HOLD yes       154611  141.379
+  fix-safe-w2              safety    HOLD HOLD yes       157022  141.574
+  fix-safe-w2-seam2        safety    HOLD HOLD yes       159433  141.770
+  fix-safe-w2-online       safety    HOLD HOLD yes       177072  143.430
+  fix-safe-w2-notmo        safety    HOLD HOLD yes       160275  142.355
+  fix-safe-w2-loop         safety    HOLD HOLD yes       185306  144.016
+  fix-safe-rc              safety    HOLD HOLD yes      4081526  466.281
+  fix-safe-rc-online       safety    HOLD HOLD yes      4934481  539.816
+  fix-safe-rc-notmo        safety    HOLD HOLD yes      3971163  470.676
+  fix-safe-rc-loop         safety    HOLD HOLD yes      5311647  567.062
+  fix-safe-co              safety    HOLD HOLD yes     16785709 1497.043
+  fix-safe-co-nokeep       safety    HOLD HOLD yes     15232900 1376.926
+  fix-safe-co-online       safety    HOLD HOLD yes     19269208 1703.391
+  fix-safe-co-loop         safety    HOLD HOLD yes     21102444 1846.652
+  fix-safe-b2              safety    HOLD HOLD yes      1050036  216.574
+  fix-safe-b2-coh          safety    HOLD HOLD yes      1157477  226.926
+  fix-safe-b2-loop         safety    HOLD HOLD yes       831546  199.680
+  fix-safe-b2-rc-online    safety    HOLD HOLD yes       318440  155.832
+  fix-safe-b2-co           safety    HOLD HOLD yes       601221  177.805
+  fix-safe-w3              safety    HOLD HOLD yes      9693759  946.359
+  fix-safe-w3-online       safety    HOLD HOLD yes     11713515 1119.406
+  fix-safe-rcco-w1         safety    HOLD HOLD yes      2798686  356.418
+  fix-safe-all5-nw1        safety    BIG  HOLD yes 1.5040491e+08 14675.500
+  fix-safe-all5-nw2        safety    BIG  HOLD yes 2.6630147e+08 23976.281
+  fix-pbulk-s1             p_bulk    HOLD HOLD yes          427  181.601
+  fix-pbulk-w2             p_bulk    HOLD HOLD yes        52561  184.433
+  fix-pbulk-w2-online      p_bulk    HOLD HOLD yes        60816  184.922
+  fix-pbulk-w2-seam2       p_bulk    HOLD HOLD yes        53847  184.531
+  fix-pbulk-rc             p_bulk    HOLD HOLD yes      1332605  251.914
+  fix-pbulk-co             p_bulk    HOLD HOLD yes      4787567  450.840
+  fix-pbulk-b2             p_bulk    HOLD HOLD yes       213594  193.418
+  fix-pbulk-b2-coh         p_bulk    HOLD HOLD yes       332553  199.570
+  fix-pbulknc-b2-coh       p_bulk_nc HOLD HOLD yes       457587  205.429
+  fix-pbulk-b2-coh-once    p_bulk    HOLD HOLD yes       373172  201.035
+  fix-pwlive-b2-coh        p_wlive   HOLD HOLD yes       215740  194.297
+  fix-pbulk-w3             p_bulk    HOLD HOLD yes      2641091  333.066
+  fix-pwlive-w2            p_wlive   HOLD HOLD yes        40281  183.945
+  fix-pwlive-w2-online     p_wlive   HOLD HOLD yes        44067  184.238
+  fix-pwlive-w2-seam2      p_wlive   HOLD HOLD yes        40924  183.945
+  fix-pwlive-rc            p_wlive   HOLD HOLD yes      1030635  238.437
+  fix-pwlive-co            p_wlive   HOLD HOLD yes      3722716  394.980
+  fix-pwlive-b2            p_wlive   HOLD HOLD yes       146948  190.293
+  fix-pwlive-w3            p_wlive   HOLD HOLD yes      2291690  316.269
+  fix-pprom-w2             p_prom    HOLD HOLD yes        38290  183.847
+  fix-pprom-w2-notmo       p_prom    HOLD HOLD yes        39016  184.140
+  fix-pprom-rc             p_prom    HOLD HOLD yes       927368  233.554
+  fix-pstep-rc             p_step    HOLD HOLD yes      1641036  266.660
+  fix-pstep-rc-notmo       p_step    HOLD HOLD yes      1722178  279.257
+  fix-pstep-rc-online      p_step    HOLD HOLD yes      1938870  285.703
+  fix-pcomp-co             p_comp    HOLD HOLD yes      6007601  514.218
+  fix-pcomp-co-nokeep      p_comp    HOLD HOLD yes      5396411  481.308
