@@ -5770,6 +5770,11 @@ void ft_root_split_add(const struct cds_ft *ft, long delta)
 
 	if (!ft->rank_root_split || !delta)
 		return;
+#ifdef FT_RED_ROOT_SPLIT_NO_BULK_ADD
+	/* Red control: the bulk ops add nothing. */
+	if (ft_bulk_self_depth)
+		return;
+#endif
 	cpu = urcu_sched_getcpu();
 	if (caa_unlikely(cpu < 0))
 		cpu = 0;

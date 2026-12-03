@@ -107,6 +107,18 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
 	CDS_FT_SCOPED_READER(ft);
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 
+	/*
+	 * The root split counter: the whole trie's count is the sum of the
+	 * shards.  Exact at rest.  Beside writers the sum may miss an op
+	 * which has published and not added yet, so it can be negative:
+	 * return 0 then.
+	 */
+	if (!prefix_len && ft->rank_root_split) {
+		long sum = ft_root_split_sum(ft);
+
+		count = sum > 0 ? (unsigned long) sum : 0;
+		goto out;
+	}
 	if (prefix_len > ft->group->max_key_len) {
 		count = 0;
 		goto out;

@@ -1510,6 +1510,22 @@ int ft_verify_one(const struct cds_ft *ft, FILE *out,
 			ft_trie_parent(ft), 0, &root_nr_keys);
 	if (ret)
 		return -1;
+	/*
+	 * The root split counter: at rest, the shards sum to the count of
+	 * the trie.  This checks that every publish which changed the keys
+	 * added its delta once (design section 9.1.6).
+	 */
+	if (ft->rank_root_split) {
+		long sum = ft_root_split_sum(ft);
+
+		if (sum != (long) root_nr_keys) {
+			if (out)
+				fprintf(out, "ft_verify: root split shards sum to %ld, "
+					"the trie has %lu keys\n",
+					sum, root_nr_keys);
+			return -1;
+		}
+	}
 	if (ft->group->ordered_list_set && ft_verify_ord_cells(ft, out))
 		return -1;
 	return 0;
