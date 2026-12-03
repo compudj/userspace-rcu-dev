@@ -3892,6 +3892,13 @@ enum cds_ft_writer_sync {
 	 * is what "the synchronization is external" means: only the FT-wide
 	 * writer mutex goes away.
 	 *
+	 * So the application's exclusion must cover EVERY writer entry of
+	 * the trie: the mutating calls, the bulk ops, cds_ft_recompute_stats,
+	 * cds_ft_rank_recount_step, cds_ft_compact and each
+	 * cds_ft_compact_step.  A bulk op runs no grace period to drain the
+	 * point writers here: only the application's exclusion keeps them
+	 * out of its body.
+	 *
 	 * ☠ THIS IS NOT cds_ft_attr_set_exclusive / cds_ft_make_exclusive,
 	 * and the distinction is READERS.  An EXCLUSIVE trie is the stronger,
 	 * &mut-like promise: no concurrent access of ANY kind.  The library
@@ -4810,7 +4817,9 @@ enum cds_ft_compact_status {
  * graft-based population fragmentation cost a trie over time.
  *
  * One-shot convenience wrapper around cds_ft_compact_begin/step/end.  Point
- * writers, bulk ops and cds_ft_recompute_stats need no caller exclusion.  On a
+ * writers, bulk ops and cds_ft_recompute_stats need no caller exclusion,
+ * except under CDS_FT_WRITER_EXTERNAL_SYNC: there the caller must exclude
+ * every other writer, as for a mutating call.  On a
  * CDS_FT_WRITER_LOCK_FINE trie, a point writer may run beside the call: each
  * relocation locks the nodes it moves, as a point op does.  A step queues
  * behind a live bulk op.  On a CDS_FT_WRITER_LOCK_COARSE trie, each step takes
@@ -4909,7 +4918,8 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  * @st: State from cds_ft_compact_begin.
  * @batch: Maximum nodes to relocate this step (0 selects a default).
  *
- * No writer of @ft needs the caller's exclusion.  On a
+ * No writer of @ft needs the caller's exclusion, except under
+ * CDS_FT_WRITER_EXTERNAL_SYNC (see cds_ft_compact).  On a
  * CDS_FT_WRITER_LOCK_FINE trie, each relocation locks the nodes it moves, as
  * a point op does.  If a point writer changed them first, the step walks the
  * key again.  The step also takes part in the bulk-op mode flip on its own,

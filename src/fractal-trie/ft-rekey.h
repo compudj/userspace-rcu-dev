@@ -97,10 +97,12 @@
  *  - @stop's lock owns the parent-pointer edge: no peer re-homes a child of a
  *    LOCK-held parent.
  *  - The re-parent's §4.B guard edge and the retire both park the STATE word.
- *    ft_meta_nr_child_inc CASes that word IGNORING LOCK.  So each such node
- *    is LOCK-MARKED here: @stop for the retire, every metadata-bearing child
- *    for its guard.  A peer's count CAS now HONORS the mark and spins
- *    (FT_STATE_INPLACE_WAIT_MASK) until this commit settles the word.
+ *    So each such node is LOCK-MARKED here: @stop for the retire, every
+ *    metadata-bearing child for its guard.  The rekey runs as a bulk op
+ *    and excludes every writer, so no peer writes these words while the
+ *    marks are held.  The marks keep the lock protocol whole: a count CAS
+ *    of ft_meta_nr_child_inc honors a mark (FT_STATE_INPLACE_WAIT_MASK),
+ *    and waits until the commit settles the word.
  * The interior stays SHARED, so children of children need no marks.
  *
  * ☠ RELEASE ATTRIBUTION -- do not re-derive.  ft_reparent_record_meta's
@@ -119,12 +121,11 @@
  *    own stop fence, which is additive and is what carries the audit.
  *  - @marks / @snaps: caller-owned scratch of >= FT_ENTRY_PER_NODE + 1 entries;
  *    *@nr_marks returns the count recorded (published incrementally so a bail is
- *    covered).  These marks are NOT txn-registered (count can exceed
- *    FT_FLIP_TXN_MAX_LOCKS), so the CALLER MUST, after committing OR aborting
- *    @txn, sweep ft_meta_lock_release_if_held over marks[0..*@nr_marks) -- a
- *    no-op for the LOCK a commit consumed via the retire / pso SW edges, a
- *    release for any still held on abort (the ft_detach_node orphan-chain
- *    pattern).
+ *    covered).  ft_rekey_marks_to_txn hands each mark to @txn before the
+ *    records it licenses, so the txn's commit or destroy releases it.  A
+ *    mark which is neither shared nor handed to @txn stays the caller's.
+ *    On a bail the caller releases it with ft_meta_lock_release (the
+ *    @marks sweep of ft_rekey_graft_simple_attempt).
  *  - On success (0): *@stop_prime_ret is the fresh UNPUBLISHED copy.  Before
  *    the commit, the caller wires its parent back-edge and records the
  *    forward publish into @txn.  A real rekey also clears @stop's src slot
