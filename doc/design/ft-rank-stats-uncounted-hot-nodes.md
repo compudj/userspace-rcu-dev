@@ -12,13 +12,13 @@ Status, 2026-12-03.  These parts of this note are implemented:
 - The seven bulk ops on groups with uncounted nodes (section 7).
 - The optional split counter at the root
   (`cds_ft_group_attr_set_rank_root_split`, section 9.1).
+- Optional reader participation in the promotion
+  (`cds_ft_group_attr_set_rank_reader_promote`, section 5.6): a rank
+  query may promote one cold node inline, when the lane is free.
 
 These parts are a design only:
 
 - The cap on the number of uncounted nodes (section 4.2).
-- Optional reader participation in the promotion (section 5.6): a rank
-  query may promote one cold node inline, when the lane is free.  The
-  maintainer decided every point.  No code yet.
 
 The herd7 tests `doc/litmus/FT-rankpro-locks*.litmus` check the
 orderings of the promotion.
@@ -405,9 +405,9 @@ counted under the copy.
 
 ### 5.6 Reader participation in promotion (opt-in)
 
-Status, 2026-12-03: a design only.  No code yet.  The maintainer
-decided every point (section 5.6.2).  File and line references are at
-c8fbc0b8.
+Status, 2026-12-03: implemented on the branch ft/reader-promote.  The
+maintainer decided every point (section 5.6.2).  File and line
+references are at c8fbc0b8, before the code of this section.
 
 #### 5.6.1 The problem
 
@@ -613,7 +613,12 @@ in the caller's read section throughout.
    tail.  It makes no store when the queue is not empty.  Otherwise it
    makes one CAS on the tail, from the empty queue to the reader's
    node.  If the try fails, the reader gives up, and stores nothing
-   more.  It never queues on the lane.
+   more.  It never queues on the lane.  After a successful try, it
+   loads `active` again.  The first load may be stale: a writer raises
+   `active` before the unlock which empties the queue, and that unlock
+   is a full barrier.  The try read the empty tail, then ran its own
+   barrier.  So the second load sees the raise, and the reader leaves
+   the lane at once.
    Then, in the lane:
    - Load N's word again.  If it is counted, a peer promoted it
      meanwhile.  Leave the lane without raising `active`.
@@ -645,7 +650,9 @@ most `FT_RANK_TAKE_NS` (20 us), and never past the reader's deadline
 (`ft_rank_take_retry`, `:21623`).  So the reader's spins end within
 about 20 us.  The attempt also takes up to 257 free locks and stores
 one count.  A preempted reader holds the lane longer, as a preempted
-writer's follow-on does.  The writers keep `FT_RANK_PROMOTE_NS`
+writer's follow-on does.  Its release has one more wait, as for every
+lane holder: a locker which queued behind it, and was preempted before
+its link, must link first.  The writers keep `FT_RANK_PROMOTE_NS`
 (50 us).
 
 One attempt per call.  The uncounted region shrinks by at most one
@@ -944,8 +951,13 @@ alone.
   (`ft_rank_promote_locked`) and `:21797` (`ft_rank_promote`): no
   change.
 - `src/fractal-trie/ft-ordered-query.h:37` (`ft_rank_node_count`):
-  call the reader form when the trie has the option.  The candidate is
-  a local of the query, passed down.
+  call the reader form.  The candidate is a local of the query
+  (`struct ft_rank_rd`).  The sums are deep in the rank passes, so it is
+  not passed down as an argument.  A thread-local pointer
+  (`ft_rank_rd_cur`) names it while the query runs.  Only the outermost
+  query of a thread sets it (`ft_rank_rd_begin`), and only with the
+  option on.  `ft_rank_count_at` becomes the reader form with no
+  candidate, so the sum has one implementation.
 - `src/fractal-trie/ft-ordered-query.h:97` (`cds_ft_count_keys_prefix`,
   at `out:`, which `cds_ft_count_keys` calls), `:686`
   (`cds_ft_lookup_nth`), `:956` (`cds_ft_lookup_nth_last`), `:1762`
@@ -1065,6 +1077,14 @@ bulk ops, compaction, the builders, or the promotion itself.
     stop, against the rows of section 6.  Then the reads beside the
     writers (section 10, item 1), with the longest `synchronize_rcu`.
     This decides whether a reader threshold above T is worth it.
+
+The code round has these tests.  In `test_urcu_ft_unit`: tests 1 to 9
+are `test_rank_reader_promote_default_off`, `_attr`, `_cold`, `_hot`,
+`_lane_busy`, `_giveup` (tests 6 and 7) and `_bulk_exclusive` (tests 8
+and 9).  `_cold` has the red control of test 3 built in.  Test 10 is
+`inv_rank_reader_promote_vs_writers` in `test_urcu_ft_inv`, and the bulk
+legs of `inv_rank_bulk_vs_writers` with `FT_INV_RANK_READER_PROMOTE=1`.
+Test 11 is in `tests/unit/test_fair_mutex.c` and `doc/litmus`.
 
 ## 6. Reads
 
@@ -2515,5 +2535,5 @@ Still to measure:
      A top-down walk sets them.
    - A bulk op samples no heat.
 10. Done: the root split counter's points (section 9.1.1).
-11. Done: reader participation in the promotion (section 5.6.2).  The
-    maintainer decided every point.
+11. Done: reader participation in the promotion (section 5.6).  The
+    maintainer decided every point, and the code is in.
