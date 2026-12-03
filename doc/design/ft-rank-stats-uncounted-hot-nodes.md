@@ -14,7 +14,8 @@ Status, 2026-12-02.  These parts of this note are implemented:
 These parts are a design only:
 
 - The cap on the number of uncounted nodes (section 4.2).
-- An optional split counter at the root (section 9).
+- An optional split counter at the root (section 9.1).  The maintainer
+  decided all its points.  No code yet.
 
 The herd7 tests `doc/litmus/FT-rankpro-locks*.litmus` check the
 orderings of the promotion.
@@ -438,7 +439,7 @@ writes cool down, and these writers never stop.  The last row runs
 `cds_ft_rank_stats_recount` once the writers stopped.  It took 0.2 to
 0.7 ms, and left no node uncounted.  The static rows come from an
 earlier run, before the promotion existed.  An optional split counter at
-the root would make `cds_ft_count_keys` cheap again (section 9).
+the root would make `cds_ft_count_keys` cheap again (section 9.1).
 
 ## 7. Bulk ops
 
@@ -926,16 +927,668 @@ Uncounted hot nodes keep the exact counts of today below the hot nodes, at
 no memory cost per node.
 
 A split counter at the root alone is a different case, and a planned
-complement.  It would be optional: a group which needs a fast
+complement.  It is optional: a group which needs a fast
 `cds_ft_count_keys` beside uncounted nodes turns it on, and others keep
-the plain root.  `cds_ft_count_keys` would then sum the root's shards,
-whatever the uncounted nodes below it.  Only `cds_ft_lookup_nth`, the iterator
-skips and the bulk ops would still sum uncounted nodes.  No builder
+the plain root.  `cds_ft_count_keys` then sums the root's shards,
+whatever the uncounted nodes below it.  Only `cds_ft_lookup_nth`, the
+iterator skips and the bulk ops still sum uncounted nodes.  No builder
 derives a count from the root's, so the first problem above does not
-arise there.  The others still need a design: the shards must change
-atomically with the structure, and the total must stay exact when no
-writer runs.  The promotion must not assume that the root holds a count
-word, since the root may keep its count in the shards instead.
+arise there.  The shards do not change atomically with the structure.
+They change just after it, so the total is exact when no writer is in
+flight, and only then.  The promotion must not assume that the root
+holds a count word.  Section 9.1 gives the design.
+
+### 9.1 The root split counter
+
+Status: design only, 2026-12-02.  The maintainer reviews it before any
+code.  File and line references are at 42aac677.
+
+#### 9.1.1 Decisions
+
+The maintainer fixed these points.  They are not open.
+
+1. It is an opt-in group attribute,
+   `cds_ft_group_attr_set_rank_root_split(attr, bool)`, with the getter
+   `cds_ft_group_rank_root_split(group)`.  The names follow
+   `cds_ft_group_attr_set_rank_dynamic` and `cds_ft_group_rank_dynamic`.
+   It is valid only with rank stats.  When it is on, the root keeps no
+   count word.  The root is never demoted and never promoted.
+2. The count of the trie lives in per-CPU shards.  There is one signed
+   counter per possible CPU, each on a cache line of its own.  The
+   index is `urcu_sched_getcpu()`.  When it fails, the index is 0.
+   The thread which ran the op updates the shard with a relaxed
+   `uatomic_add` or `uatomic_sub`, with no fence, not with a txn
+   record.  A migration between the read
+   of the CPU and the add is harmless: the add is atomic, and any shard
+   is correct.
+3. The order.  Every insert and every remove updates its shard after
+   its commit succeeded.  Both use the same order.  An aborted attempt
+   touches no shard.  So the sum is exact whenever no writer is between
+   its commit and its shard update.  Beside writers,
+   `cds_ft_count_keys` may be off in either direction by the ops in
+   flight.  It clamps a negative sum at 0.  The mirror order (update
+   the shard before the commit for one of the two ops) is rejected: a
+   reader which sums shard by shard loses its one-sided bound anyway.
+   The limit is stated in the API comments of `cds_ft_count_keys` and
+   of the new attribute (section 9.1.11), not only here.
+4. The bulk ops (graft, graft_swap, detach, merge, merge_at,
+   rekey_graft and rekey_merge) add the exact count they move to the
+   shards of both tries.  They do it after their commit, under their
+   exclusion.  Each commit adds its own delta, right after it
+   succeeds (section 9.1.5).
+
+Why the attribute needs rank stats.  With rank stats, a bulk op gets
+the exact moved count without a walk of the whole moved subtree.  The
+word of a counted node gives the count of its subtree at once.  Only
+the uncounted region at the top of the moved subtree must be summed,
+down to its first counted nodes.  These are the nodes which the
+re-state walk of section 7.4 already visits.  Without rank stats, every
+bulk op would walk the whole moved subtree to count its keys before
+its shard add.  Section 9.1.5 checks this per op.
+
+#### 9.1.2 The idea: the root is pinned uncounted, as with L >= 1
+
+With an uncounted depth L >= 1, the root is already uncounted and
+pinned today.  Its start depth is 0, which is below L.
+`ft_rank_build_state` makes it so at every build of a root
+(`ft-helpers.h:4034` and `:4044`).  So the code already supports a
+root with no count word: every writer, every bulk op and every reader.
+The root split reuses that state.
+
+When the attribute is on, `cds_ft_create` sets:
+
+- `ft->rank_state` to true, even without L and without the dynamic
+  mode (today it is `rank_stats && (L || dynamic)`,
+  `ft-lifecycle.h:999`);
+- `ft->rank_initial_depth` to max(L, 1), in place of L
+  (`ft-lifecycle.h:1006`).
+
+The start depth 0 belongs to the root alone: the root is always a
+plain internal node (`ft-verify.h:1472`).  So with L = 0, the depth 1
+makes the root, and only the root, uncounted and pinned.  With L >= 1
+nothing changes in the node states.  `cds_ft_group_rank_uncounted_depth`
+still returns the L which the caller set.
+
+Then `cds_ft_count_keys` reads the shards instead of summing the
+root's children.
+
+#### 9.1.3 The sites of the root count word, and what changes
+
+The table lists every place which reads or writes the root's count
+today, or assumes that the root has one.
+
+| site | today | with the root split |
+|------|-------|---------------------|
+| `cds_ft_count_keys` (`ft-ordered-query.h:191`) | calls `cds_ft_count_keys_prefix(ft, NULL, 0)`.  That reads the root (`:121`) and calls `ft_rank_node_count` on it (`:166`-`:182`, `:37`): one load when the root is counted, `ft_rank_count_at` (`ft-mutation-helpers.h:21508`) otherwise. | sums the shards, clamps at 0 (section 9.1.6). |
+| `cds_ft_count_keys_prefix`, `prefix_len` 0 | the same path as above. | the same as `cds_ft_count_keys`: shards.  A longer prefix ends below the root, and is unchanged. |
+| `cds_ft_lookup_nth` / `_last` (`ft-ordered-query.h:673`, `:943`; passes at `:472`, `:791`) | descend from the root, and read the count of each child.  They never read the root's own count.  No bound check reads it either: an `n` out of range runs out of children and returns `NOT_FOUND`. | no change.  The children of the root are counted (L = 0), or are summed as today (L >= 1, dynamic). |
+| iterator skips (`ft_wit_child_key_count`, `ft-ordered-query.h:1216`) | read child counts only.  `ft_wit_nr_keys_load` (`:1226`) has no caller. | no change. |
+| `cds_ft_empty` (`ft-lifecycle.h:1272`) | reads `nr_child` and the NIL-key slot of the root, not its count. | no change. |
+| `cds_ft_verify`: `ft_verify_rank_state` (`ft-verify.h:529`) | checks the top rule, "pinned iff start depth < `rank_initial_depth`", and in the static form "uncounted iff start depth < `rank_initial_depth`". | holds as is with `rank_initial_depth` = max(L, 1). |
+| `cds_ft_verify`: `ft_verify_one` (`ft-verify.h:1452`) | computes `root_nr_keys` (`:1510`), and does not use it. | new check: the shard sum, read as signed, equals `root_nr_keys`.  `cds_ft_verify` requires writer quiescence, so the sum is exact there. |
+| demotion, `ft_rank_demote_due` (`ft-mutation-helpers.h:21148`) | demotes a counted node whose parent is uncounted, or the root. | the root is never counted, so it is never due.  The carry stops at a child of the root at most. |
+| promotion: `ft_rank_promote_excl`, `ft_rank_promote_locked`, `ft_rank_promote` (`ft-mutation-helpers.h:21617`, `:21647`, `:21771`) | each refuses a pinned node. | the root is pinned, so no promotion stores a count in it.  A promotion of a child of the root takes the child and its own children, and never reads the root's count.  So the 12-01 rule (do not assume a root count word) holds with no code change. |
+| heat (section 5.4) | a sampled stop skips a pinned node. | the root gains no heat.  A climb which stops at the root samples nothing. |
+| recount (`cds_ft_rank_recount_begin`, `ft-lifecycle.h:1757`) | returns `NOT_SUPPORTED` without the dynamic mode.  A pass goes through a pinned node (`:1672`). | no change.  The contract "every unpinned node is counted on return" stays true.  The root stays uncounted.  The recount writes no shard. |
+| dynamic start state (`ft-lifecycle.h:997`-`:1006`) | without L, no node starts uncounted, not even the root.  Writers may demote the root. | the root starts uncounted and pinned, and stays so. |
+| static form with L > 0 | the root is already uncounted and pinned. | node states unchanged.  Only `cds_ft_count_keys` and the shard adds change. |
+| fresh roots (`ft_rank_build_state` at depth 0; `ft_make_root_internal_glue`, `ft_build_extracted_root_glue`) | with L >= 1, uncounted and pinned. | the same, now also with L = 0. |
+| count folds (`ft_flip_txn_record_count_parent_ctx`, `ft-mutation-helpers.h:22152`) | with uncounted nodes, the climb stops below the first one, without its lock.  With a counted root and no uncounted node, every insert and remove locks the root and records its count. | the climb stops below the root at the latest.  So the root's lock and count leave every write set.  The fold also notes its delta for the shards (section 9.1.4). |
+| bulk count reads of a root (`ft-graft.h:2670`, `:4636`) | `ft_rank_count_at` when `rank_state`, else `ft_nr_keys_get`. | `ft_rank_count_at` sums the root's children, as with L >= 1 today.  The bulk ops keep reading counts from the trie, never from the shards (question 2). |
+| detach result root (`ft-detach.h:725`) | stores `detached_count` in the fresh root.  With uncounted nodes, the re-state walk then gives the root its state (section 7.4). | the walk makes it uncounted and pinned.  The shards of the result trie get `detached_count` (section 9.1.5). |
+| `cds_ft_recompute_stats` (`ft-lifecycle.h:1921`) | recomputes the maximum key length only. | no change. |
+
+The debug counter `_cds_ft_debug_rank_uncounted_nodes`
+(`fractal-trie.c:1424`) then counts the root as uncounted.
+`_cds_ft_debug_rank_demoted_nodes` skips it, since it is pinned.
+
+#### 9.1.4 The point ops: where each learns its delta
+
+Every count change of a point op goes through one function: the count
+fold `ft_flip_txn_record_count_parent_ctx`
+(`ft-mutation-helpers.h:22152`).  Today, with a counted root, the
+folds of the committed txns are what keeps the root's count exact.
+`cds_ft_verify` checks that count.  So the delta of a fold is the
+change of the number of distinct keys, by the commit which carries
+it.
+
+The ops and their deltas:
+
+- `cds_ft_insert`, `cds_ft_insert_unique`.  A new key: the +1 fold
+  (`ft-insert.h:711`), then `ft_insert_one_commit` (`:4991`, `:5019`).
+  A duplicate append changes no count.  It records no fold, and
+  commits no structural txn (`:4994`-`:4998`).
+- `cds_ft_insert_replace`.  An absent key: +1, through
+  `ft_insert_one_commit` (`ft-insert.h:7387`, `:7416`).  A replace: 0.
+- `cds_ft_replace`: 0.  It records no fold.
+- `cds_ft_remove`.  The last entry of a key: -1.  It rides the commit
+  which unlinks the leaf.  `ft_detach_node` (`ft-remove.h:3066`) takes
+  it as `count_delta` (calls at `:9705`, `:10069`).
+  `ft_chain_compress_fused` takes it in the fused shape (`:9831`).  The
+  fold may land in `commit_txn`, `orphan_txn` or the fused txn
+  (`:7207`-`:7217`).  The removal of one duplicate among several: 0.
+- `cds_ft_remove_all`: -1 for the key, however many duplicates
+  (`ft-remove.h:11013`, `:11322`).  The NIL key starts its fold at the
+  root (`ft-mutation-helpers.h:22563`): with the root uncounted, the
+  climb stops at once, and the delta still counts.
+
+No point op inserts or removes several keys in one call.
+
+The one post-commit spot.  Every txn commit of the FT goes through
+`ft_flip_txn_commit` (`ft-mutation-helpers.h:9676`).  It holds the only
+call to `ft_txn_commit` (`:9820`).  So the design is:
+
+- The fold adds its delta to a new field of `struct ft_flip_txn`
+  (beside `rank_carry`, `ft-mutation-helpers.h:3126`), when the trie
+  has the root split and the thread is not in a bulk op
+  (`ft_bulk_self_depth`, already read at `:22182`).  It adds the delta
+  wherever its climb stops.
+- The resets of the txn clear the field, as they clear `rank_carry`
+  (`ft-mutation-helpers.h:4457`, `:4762`).  So a discarded attempt
+  carries nothing into its retry.
+- On success, `ft_flip_txn_commit` adds the field to the shard of the
+  current CPU.  It does so after the lock releases of its success
+  branch (`:9958`-`:9994`), so the add does not lengthen a lock hold.
+  On a failure it adds nothing.
+
+So a commit adds its delta once, after it took effect.  An aborted
+commit adds nothing.  A commit with no fold adds nothing.
+
+The field needs the trie of the fold.  A point op's txn changes one
+trie, so the txn keeps the trie pointer of its first fold.  A debug
+assert checks that every fold of the txn names the same trie.
+
+An alternative was one add per public op, at its exit, from the op's
+own outcome.  It needs the outcome to be threaded out of the many
+remove arms.  The fold-based spot needs no such threading.  The
+maintainer chose the fold-based spot (section 9.1.10, point 1).
+
+#### 9.1.4.1 How a shard is updated
+
+| update | cost per op | exact at rest | sum coherent beside writers |
+|--------|-------------|---------------|-----------------------------|
+| plain load, then plain store | cheapest | no: updates are lost | no |
+| relaxed atomic add (chosen) | one uncontended atomic RMW | yes | no |
+| compare-and-swap loop | one atomic RMW, plus a retry loop | yes | no |
+| per-CPU lock, plain add, unlock | two atomics and a lock word | yes | no |
+| per-CPU lock, shard as a txn record | one more lock and one more record | yes | no |
+| rseq per-CPU add | about a plain store | yes | no |
+
+Plain load, then plain store.  A thread can be preempted or migrated
+between its load and its store.  Another thread can then update the
+same shard.  One of the two stores overwrites the other, and that
+update is lost for good.  So the sum drifts, even at rest.
+
+Atomic add.  `uatomic_add` and `uatomic_sub`: `lock xadd` on x86,
+`ldadd` on arm64 with LSE.  It is one atomic read-modify-write.  The
+line is usually owned by the CPU already, so it does not contend.  The
+sum is exact at rest.  This is the maintainer's choice, relaxed, with
+no fence (section 9.1.6).  liburcu already
+does this:
+
+- the per-CPU counters of the txn cache's RCU
+  (`include/urcu/rcu-txn-cache.h:144`, `:162`);
+- the split counters of `rculfhash.c` (`:753`, `:781`).
+
+Compare-and-swap loop.  It costs the same instruction, and adds a
+retry loop.  It gains nothing for a pure add.
+
+Per-CPU lock, plain add, unlock.  Two atomics and a lock word, for the
+same result.  No gain.
+
+Per-CPU lock, with the shard as a record in the op's txn.  The +1 or
+-1 then commits with the structure.  Each shard is coherent with the
+content, and the gap between the commit and the add closes.  But the
+sum is still not coherent.  `cds_ft_count_keys` reads the shards one
+at a time.  A commit during the sum is counted when its shard is not
+read yet, and missed when it is.  An example with two shards, X and Y,
+and one key K in the trie:
+
+| reader | thread on CPU Y | thread on CPU X |
+|--------|-----------------|-----------------|
+| reads Y: 1 | | |
+| | removes K; Y becomes 0 | |
+| | | inserts K'; X becomes 1 |
+| reads X: 1; the sum is 2 | | |
+
+At most one key was present at any time, and the reader returns 2.  A
+coherent sum needs a snapshot of all shards.  There are three ways,
+and each fails here:
+
+- The reader takes every per-CPU lock.  Readers would then write, and
+  block writers.  That breaks the rule that readers store nothing.
+- The reader validates several words at once.  The txn engine has no
+  reader-side multi-word validation.
+- One counted word.  That is today's counted root: the contention this
+  feature removes.
+
+This form also costs, per point op, one more lock and one more txn
+record.  The shard words become txn-managed: writers park proxies in
+them, so readers must resolve proxies.  The bounds of the lock set and
+of the records grow by one.  So it narrows the window, but buys no
+coherence.  Its exactness at rest is the same as the atomic add's.
+
+rseq per-CPU add.  A restartable sequence adds with a plain store, and
+stays exact: the kernel restarts it on preemption or migration.  But
+liburcu has no rseq code today.  It is a possible later optimization,
+not part of this round.
+
+#### 9.1.5 The bulk ops
+
+A bulk op's fold notes no delta (the `ft_bulk_self_depth` test above).
+The op adds its deltas itself.  The delta of a trie is the change of
+its number of distinct keys.  For a graft or a detach, it is the moved
+count.  For a merge, it is not: same-key duplicate chains are
+concatenated, so a key found on both sides counts once.
+
+Each count below is already computed today, to feed the folds of the
+op.  So the shard adds need no new walk.
+
+| op | trie | delta | where the count is read today |
+|----|------|-------|------------------------------|
+| graft | dst | + `src_count` | `ft-graft.h:2670` |
+| graft | src | - `src_count` | the same; the source keeps a fresh empty root |
+| graft_swap | dst | + (`swap_count` - `old_count`) | `ft-graft.h:4636`, `:4660`-`:4676` |
+| graft_swap | swap trie | + (`old_count` - `swap_count`) | the same |
+| detach | source | - `detached_count` | `ft-detach.h:328`; its fold at `:520` |
+| detach | result | + `detached_count` | the same |
+| merge, merge_at (union) | dst | + (`merged_keys` - `cnt_dst`) | `ft-merge.h:2773`; counts by `ft_node_key_count` (`:84`, `:89`) |
+| merge, merge_at | src | - the count of the source subtree | its unlink fold, `ft-merge.h:209`-`:220` |
+| merge_at, graft arm | dst | + `cnt_src` | `ft-merge.h:3297` |
+| merge_at, detach arm | as detach | | `ft_detach_keylen` |
+| rekey_graft | one trie | 0 (- the moved count + the moved count) | `ft-rekey.h:4653`, `:7152` |
+| rekey_merge | one trie | `merged_keys` - `d_keys` - the moved count | `ft-rekey.h:5759`-`:5774`, `:8377` |
+
+A same-trie rekey_graft nets 0, so it adds nothing.  A rekey_merge
+nets 0 only when no moved key already exists under the destination.
+Otherwise the trie loses one key per key found on both sides.  The
+API asks for disjoint prefixes, not for disjoint keys after the move.
+
+How each count is read.  `ft_node_key_count`
+(`ft-mutation-helpers.h:22689`) and `ft_rank_count_at` stop at the
+first counted node: a counted word is the count of its subtree.  So
+the summed region is the uncounted top of the moved subtree:
+
+- static form: the nodes of start depth below L, so at most the levels
+  from the op's key length down to L;
+- dynamic form: the uncounted nodes inside the moved subtree, which
+  are at its top (the top rule);
+- with the root split and L = 0: a moved root adds its own children,
+  at most 257 loads.
+
+The re-state walk visits the same region (section 7.4, item 5).  No
+op needs more.  Without rank stats, `ft_node_key_count` falls back to
+`ft_subtree_key_count`, a walk of the whole subtree.
+
+Exclusion.  Each add runs before the op leaves its bulk window.  The
+bulk lock is then held.  The FT-wide lock is held too, except at a
+seam.  The source of a cross-trie op is exclusive.  A detach result
+trie is not yet visible to any other thread.  The add itself needs no
+exclusion: it is atomic, and adds commute.  The exclusion only makes
+the count exact: no writer changes the moved subtree between the read
+of its count and the commit.
+
+#### 9.1.5.1 One add per commit
+
+The rule.  Each commit which changes the number of distinct keys of a
+trie adds that trie's delta right after the commit succeeds.  The op
+does not wait for its end.  So no failure exit can skip the add of a
+commit which already took effect.  A commit which changes two tries
+adds to both.
+
+The table gives, per op, each commit, its delta, and the spot of the
+add.  "After X" means right after X succeeded.  All lines are at
+42aac677.
+
+| op, arm | commit | delta | add |
+|---------|--------|-------|-----|
+| graft, root level | the dual root swap (`ft-graft.h:2635`), one commit on both tries | dst + n, src - n | after it |
+| graft, fused | the attach commit (`ft-graft.h:3684` or `:3731`) also retires the src root | dst + n, src - n | after it |
+| graft, separate | 1. the src root swap (`ft-graft.h:3589`) | src - n | after it |
+| | 2. the attach commit (`:3684` or `:3731`) | dst + n | after it |
+| graft_swap, root level | the dst root swap (`ft-graft.h:4343`); the swap trie's root is stored with it | dst + (s - o), swap + (o - s) | after it |
+| graft_swap | 1. the dst commit: the replacing insert (`ft-graft.h:5233`), or the detach of an empty swap (`:5517`) | dst + (s - o) | after it |
+| | 2. the swap trie's root retire (`:5440` or `:5447`) | swap - s | after it |
+| | 3. after the seam (`:5654`), the `extract_txn` commit (`:5795`-`:5803`) | swap + o | after it |
+| detach, root | the root swap (`ft-detach.h:126` or `:144`) | src - n, result + n | after it |
+| detach | `ft_detach_node` (`ft-detach.h:518`) | src - n, result + n | after the check at `:525`-`:539` |
+| merge, merge_at, union, root source | 1. `src_side_txn` (`ft-merge.h:2477`) | src - n | after it |
+| | 2. the dst commit (`:2794`) | dst + (m - c) | after it |
+| merge, merge_at, union | 1. the src unlink (`ft-merge.h:2493`, through `ft_detach_node` at `:209`) | src - n | after it |
+| | 2. the dst commit (`:2794`) | dst + (m - c) | after it |
+| merge_at, graft arm | 1. the src unlink (`ft-merge.h:3239`) | src - n | after it |
+| | 2. the dst glue commit (`:3298`) | dst + n | after it |
+| merge_at, whole source | as graft (`ft_graft_keylen`) | | |
+| merge_at, empty dst root | 1. a detach into a transient trie (`ft-merge.h:3954`) | as detach | as detach |
+| | 2. the root swap (`appear_txn`, `:4049`) | dst + n, transient - n | after it |
+| rekey_graft | one commit: the source removal records into the shared txn (`ft-rekey.h:8030`-`:8034`, `record_only`); the attach commits it (`:7762`, `:8905` or `:9102`) | 0 | none |
+| rekey_merge | the same one commit | m - d - n | after it |
+
+n is the moved count.  s and o are the swap trie's count and the
+displaced count of graft_swap.  m, c and d are the merged count and
+the destination's count before the merge (`cnt_dst`, `d_keys`).
+
+Three counts are new reads.  Today the root-level graft, graft_swap
+and root detach move a root whole, with its word, and read no count.
+With the root split, the root has no count word.  So these arms read
+the count with `ft_rank_count_at` on the moved root, before the
+commit: at most 257 loads, more where the children are uncounted
+too.  The source and the swap trie are exclusive, and the bulk window
+excludes the writers of the destination, so these sums are exact.
+
+Failure exits after the first commit:
+
+- graft, separate arm.  After the src root swap, the attach can
+  abort.  The op then retries the attach (`ft-graft.h:3783` and
+  below).  No error return follows the swap: the only return after
+  `:3589` is the success at `:3904`.  Between the two commits, the
+  moved keys are in neither trie: src has already added - n, dst not
+  yet + n.  That is an op in flight, as section 9.1.6 allows.
+- graft_swap.  Every build error jumps to `prep_oom` (`:5903`) before
+  the dst commit.  A failed dst commit retries (`retry_swap`).  After
+  the dst commit, no error exit remains: the swap trie's retire, the
+  seam and `extract_txn` follow, and the op returns success.
+- detach.  Each failure frees the result trie and returns before
+  `ft_detach_node` (`ft-detach.h:396`, `:473`, `:538`).  After it, the
+  only return is the success at `:748`.
+- merge and merge_at, union arm.  The src unlink is the last step
+  which can fail.  The dst commit after it is unfailable
+  (`ft_flip_txn_commit_unfailable` aborts the process).
+- merge_at, graft arm.  The src unlink is the point of no return
+  (`ft-merge.h:3251`, `already_unlinked`).  After it, a failure of the
+  dst attach retries (`retry_merge`, `:3046`-`:3049`, `:3074`-`:3077`):
+  out of memory counts as transient there.  No error return follows
+  the unlink.
+- rekey.  One commit.  A failure discards both halves.
+
+So no op undoes a commit with a compensating commit.  Every op either
+fails before its first commit, or retries until its last commit
+succeeds.  With one add per commit, the shards follow each commit, and
+the retries need nothing more.  If a later change adds an error exit
+after a commit, that exit must keep the add of the commit already
+done.  If it adds a compensating commit, that commit adds the opposite
+delta.
+
+#### 9.1.5.2 The transient tries
+
+Only the detach creates a trie: `ft-detach.h:68` (root detach) and
+`ft-detach.h:353`.  merge_at's empty-dst-root arm gets its transient
+trie from `ft_detach_keylen` (`ft-merge.h:3954`), so through the same
+two sites.  graft_swap uses the caller's swap trie, and merge creates
+no trie.
+
+Both sites call `cds_ft_create(ft->group, ...)`.  So the new trie
+takes the group of the source, root split included: `cds_ft_create`
+copies the rank fields from the group (`ft-lifecycle.h:997`-`:1006`).
+The per-trie attr of `:353` only turns speculative keys off.  The
+shards are allocated in `cds_ft_create`, so the result trie has them
+before the detach commit.  Its adds go to its own shards (table
+above).
+
+The allocation is at create, never lazy.  An add follows a commit
+which already took effect, so it must not fail.  An allocation at
+create fails before any commit: both sites already return the error
+of `cds_ft_create` before the op changes anything (`ft-detach.h:69`,
+`:355`-`:356`).
+
+#### 9.1.6 Exact at rest: proof sketch
+
+Let S be the sum of the shards, in unsigned modular arithmetic.  The
+claim: when no insert, remove or bulk op is in flight, S is the number
+of distinct keys of the trie.
+
+1. `cds_ft_create` zeroes the shards.  The trie is empty: S = 0.
+2. The set of keys changes only at a txn commit.  A point op's commit
+   changes the number of keys by the sum of its fold deltas (section
+   9.1.4).  A bulk op's commits change it by its delta of section
+   9.1.5.
+3. Each committed point txn adds its deltas once, after the commit.
+   A txn which fails adds nothing, and its field is cleared at the
+   reset.  Each bulk op adds its delta once per trie, after the commit.
+4. Nothing else writes the shards.  The demotion, the promotion, the
+   recount, compaction and `cds_ft_recompute_stats` change no key.
+   They do not touch the shards.
+5. So S equals the number of keys plus the deltas of the ops between
+   their commit and their add.  At rest there are none.
+
+"At rest" means: every insert, remove and bulk op call which committed
+has returned, and no such call runs during the sum.  A sum which
+overlaps a call can be off by that call, in either direction.  An op
+which completes during the sum is in flight for it too.  For example, a
+remove adds -1 to a shard which the sum already read, then an insert
+adds +1 to a shard not yet read.
+
+A QSBR caller.  The add runs before the op returns, so before the
+writer's next quiescent state.  A grace period does not make the sum
+exact: an op which starts after the grace period began is not waited
+for.  The caller knows that the writers are at rest the way it knows
+it for `cds_ft_verify`: from its own synchronization (a join, a mutex,
+a barrier).  That synchronization also orders the relaxed shard loads
+after the adds.
+
+Width.  A shard drifts without bound when keys are inserted on one CPU
+and removed on another.  On a 32-bit build, it wraps after 2^32 ops.
+So each shard is an `unsigned long`, updated in modular arithmetic.
+The sum of the shards is then exact modulo 2^32 (or 2^64).  The true
+count is below 2^31 on a 32-bit build: each key needs its own node, in
+a 4 GB address space.  So the sum read as a `long` is exact at rest.
+Beside writers, a negative value is clamped at 0.  A signed `long`
+shard would overflow, which C leaves undefined.
+
+#### 9.1.7 Memory and layout
+
+The element type:
+
+```c
+struct ft_root_shard {
+	unsigned long count;
+} __attribute__((__aligned__(CAA_CACHE_LINE_SIZE)));
+```
+
+The alignment makes `sizeof` a multiple of `CAA_CACHE_LINE_SIZE`, so
+each element fills one line.  `rculfhash.c` declares
+`struct ht_items_count` the same way (`rculfhash.c:327`).  But it
+allocates the array with `calloc` (`:717`), which does not align the
+base.  The root split must not copy that.  It allocates the array with
+`posix_memalign(&p, CAA_CACHE_LINE_SIZE, n * sizeof(struct
+ft_root_shard))`, then zeroes it.  `urcu-txn-cache.c:302`-`:311` does
+the same for its per-CPU data.  So the base is aligned, each shard
+starts a line, and no other field shares a shard's line.
+
+`CAA_CACHE_LINE_SIZE` is the line size used.  It is 128 on x86
+(`include/urcu/arch/x86.h:22`), so that the adjacent-line prefetch
+does not pair two shards.  It is 128 on s390, 256 on ppc and sparc64,
+and 64 elsewhere, aarch64 included (`include/urcu/arch/generic.h:21`).
+
+The size n is the number of possible CPUs,
+`get_possible_cpus_array_len()` (`src/compat-smp.h:243`, `:272`), as
+`rculfhash.c:688` and `urcu-call-rcu-impl.h:129` use.  It is at least
+1.  On this 192-core machine the possible mask is 0-383: 384 shards of
+128 bytes, 48 KB per trie.
+
+The index is `urcu_sched_getcpu()`, reduced modulo n in case the
+fallback of `get_possible_cpus_array_len` returned too few.  When
+`urcu_sched_getcpu()` fails, `rculfhash.c:737`-`:739` uses the item's
+hash.  An FT op has no hash.  The FT uses shard 0 (question 5).
+That shard is then shared by every such thread.  It stays exact,
+since the add is atomic.
+
+Allocation and placement:
+
+- `cds_ft_create` (`ft-lifecycle.h:969`) allocates the array when the
+  group has the root split.  On failure it returns
+  `CDS_FT_STATUS_MEMORY_ERROR`.  `cds_ft_destroy` frees it
+  (`ft-lifecycle.h:1229`), as does the failure path (`:1141`).
+- `struct cds_ft` (`fractal-trie-internal.h:2727`) gets the array
+  pointer and n.  Both are written once, at create.  They go beside
+  the read-mostly rank fields (`:2854`-`:2879`), not beside a field
+  which writers update.  The shards themselves are outside the struct.
+- `struct cds_ft_group` (`:2643`-`:2658`) and `struct
+  cds_ft_group_attr` (`:6954`-`:7003`) get a `bool rank_root_split`.
+- NUMA.  `memset` faults the array in on the node of the creating
+  thread.  A writer's add then targets a line which stays in its own
+  cache, modified, until a reader reads it.  So the home node matters
+  on a miss only: the first add after a sum, and the sum itself.  The
+  design keeps one array per trie.  A split per NUMA node is left to
+  a later measurement (question 4).
+- Every trie of the group pays the array, the transient tries of
+  detach and merge included (`ft-lifecycle.h:1012`).  The allocation
+  is at create, never lazy (section 9.1.5.2).
+
+#### 9.1.8 Cost
+
+Write side, per insert or remove which changes the count:
+
+- Today, with a counted root: the root's lock and a count record on
+  the root's line, in every write set.  Section 1 measured what that
+  costs FINE writers: 3% on dense 4-byte keys, 75% on DNS keys.
+- With the root split: one `uatomic_add` on a line local to the CPU,
+  after the commit.  On x86 that is one locked add on a line in the
+  writer's own cache.  The root leaves the count walk.  A writer still
+  takes the root's lock when its structure change is at the root,
+  as on any node.
+- With L >= 1 or the dynamic mode, the root is already out of the
+  count walk.  The root split adds the `uatomic_add` and nothing else.
+
+Read side: `cds_ft_count_keys` loads n words, one per line.  At rest
+each line may sit in the cache of the CPU that last wrote it.  The
+loads are independent, so the CPU can overlap their misses.  This is
+not measured.  An estimate at n = 384 is a few microseconds: between
+the counted root (30 ns) and the dynamic sum (17 to 54 us) of section
+6.  The cost depends on n only, not on the shape of the trie.
+
+`cds_ft_lookup_nth` and the iterator skips do not change.
+
+#### 9.1.9 Tests for the code round
+
+- Exact at rest after concurrent writers: FINE, COARSE and
+  external-sync tries, writers on many CPUs, inserts and removes with
+  duplicates.  Stop the writers, then compare `cds_ft_count_keys` with
+  a walk and with the test's own count.  Run the static form with L =
+  0 and L >= 1, and the dynamic form.  `cds_ft_verify` checks the shard
+  sum against the root's computed count.
+- The clamp: a reader beside writers which remove down to an empty
+  trie never gets a value above the keys plus the writers in flight,
+  and never a negative one turned into a huge `unsigned long`.  A test
+  hook which holds a writer between its commit and its add makes the
+  negative sum certain.
+- An aborted commit adds nothing: a test hook which fails the commit
+  once, then the count at rest.
+- The bulk ops, on both tries: graft, graft_swap, detach, merge,
+  merge_at (each arm), rekey_graft, and rekey_merge with keys found on
+  both sides.  Count both tries at rest after each op, and after a
+  failed op (out of memory, `BUSY`).
+- Writers at the seams of a bulk op, then the count at rest.
+- The attribute refused without rank stats: `cds_ft_group_create`
+  returns `CDS_FT_STATUS_INVALID_ARGUMENT_ERROR`.
+- The root stays uncounted and pinned: under the dynamic mode, with
+  hot writers on the root, through `cds_ft_rank_stats_recount` and the
+  writers' promotions.  Then `cds_ft_verify` and the count at rest.
+- The NIL key: insert and remove the zero-length key, then the count.
+- `cds_ft_count_keys_prefix` with `prefix_len` 0 equals
+  `cds_ft_count_keys`.
+- The tests which expect no uncounted node after a recount must allow
+  the root.
+- A new ft_unit test runs filtered on the feature-off gate trees too.
+
+#### 9.1.10 Decisions on the open points
+
+The maintainer decided every point.
+
+1. The post-commit spot.  The point ops add from the txn delta field,
+   when `ft_flip_txn_commit` succeeds (section 9.1.4).  The bulk ops
+   add after each commit (section 9.1.5.1).  This relies on each
+   fold's delta being the key change of its commit.  The verify check
+   of section 9.1.3 tests that premise.
+2. The bulk ops keep reading counts from the trie
+   (`ft_rank_count_at`).  They do not read the shards, even on an
+   exclusive source.
+3. The shards are allocated at create, never lazily, the transient
+   tries included (section 9.1.5.2).
+4. One array per trie.  A split per NUMA node may follow a
+   measurement.
+5. When `urcu_sched_getcpu()` fails, the add goes to shard 0.
+6. The array is sized and indexed by the possible CPUs (384 here).
+7. The delta of a trie is the change of its number of distinct keys.
+   For merge, merge_at and rekey_merge it is smaller than the moved
+   count when keys exist on both sides (section 9.1.5).
+8. With L = 0, the extra load per node on the rank queries and the
+   `ft_rank_build_state` call in every point builder are accepted.
+   They will be measured.  There is no fast path for "only the root
+   is uncounted".
+
+The update primitive is a relaxed atomic add, `uatomic_add` or
+`uatomic_sub`, with no fence (section 9.1.4.1).
+
+#### 9.1.11 Draft API comments
+
+For `cds_ft_count_keys`, a paragraph to add after the cost paragraph:
+
+```c
+ * With the root split counter on
+ * (cds_ft_group_attr_set_rank_root_split), the count is kept in
+ * per-CPU counters, and the call adds them up.  Each insert or remove
+ * updates its counter after its commit.  The result is exact when no
+ * insert, remove or bulk operation is in flight during the call.
+ * While writers run, it may be off in either direction by the
+ * operations in flight.  It never returns a negative value: a
+ * negative sum is returned as 0.
+```
+
+How this differs from today:
+
+- A counted root is one load.  The result is a count which the trie
+  had at one instant during the call, even beside writers.
+- The sum over uncounted nodes is exact at rest.  Beside writers it
+  may be off in either direction by the ops which commit during the
+  call.  Each addend is a committed count, so the sum is never
+  negative.
+- The root split is exact at rest too.  Beside writers it may also
+  miss an op which committed before the call and has not updated its
+  counter yet.  The sum can then go below zero, hence the clamp.
+
+For the new attribute:
+
+```c
+/*
+ * cds_ft_group_attr_set_rank_root_split - Keep the trie's key count
+ *                                         in per-CPU counters.
+ * @attr: Fractal Trie group attributes.
+ * @root_split: true to turn the root split counter on.
+ *
+ * It is valid only with order statistics on
+ * (cds_ft_group_attr_set_rank_stats): cds_ft_group_create returns
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR otherwise.  The bulk operations
+ * need the per-node counts to add the count they move without walking
+ * the whole moved subtree.
+ *
+ * The root then keeps no count, and is never made counted.  Writers
+ * no longer meet on the root's count.  Each insert or remove adds 1 or
+ * -1 to the counter of its CPU, after its commit.  Each counter has a
+ * cache line of its own.  cds_ft_count_keys adds the counters up, at
+ * a cost in the number of possible CPUs.  Its result is exact when no
+ * insert, remove or bulk operation is in flight.  While writers run,
+ * it may be off in either direction by the operations in flight, and
+ * it never returns a negative value: a negative sum is returned as 0.
+ *
+ * The other rank queries (cds_ft_lookup_nth, the iterator skips,
+ * cds_ft_count_keys_prefix with a non-empty prefix) do not use the
+ * counters.  It combines with
+ * cds_ft_group_attr_set_rank_uncounted_depth and
+ * cds_ft_group_attr_set_rank_dynamic.  Each trie of the group
+ * allocates one cache line per possible CPU.
+ *
+ * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for
+ * a NULL @attr.
+ */
+enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
+		struct cds_ft_group_attr *attr, bool root_split);
+```
+
+The uncounted depth and the dynamic mode are ignored without rank
+stats.  The root split is refused instead: a caller who asks for a
+cheap count without rank stats would otherwise get an O(size) count
+with no warning.
 
 ## 10. Measure first
 
@@ -988,3 +1641,4 @@ Still to measure:
      which leaves the live trie gets plain stores after the last seam.
      A top-down walk sets them.
    - A bulk op samples no heat.
+10. Done: the root split counter's points (section 9.1.10).
