@@ -21747,6 +21747,30 @@ static void *inv_nr_keys_undercount_writer(void *arg)
 	return NULL;
 }
 
+extern void _cds_ft_debug_root_split_set_hook(
+		void (*fn)(const struct cds_ft *ft));
+
+/*
+ * The remove phase of inv_nr_keys_undercount, with the root split
+ * counter (cds_ft_group_attr_set_rank_root_split).  A remove is visible
+ * to the iteration before it adds -1 to its shard.  So count_keys stays
+ * one above the iteration while a remover is held between the two.
+ * This hook holds the first remove and then one in 8 there for 20 ms,
+ * longer than the reader's re-measures.  @nku_held counts them.
+ * @nku_settled counts the over-counts which persisted through the
+ * re-measures and settled under the removers' lock.
+ */
+static unsigned long nku_hook_calls, nku_held, nku_settled;
+
+static void nku_root_split_hook(const struct cds_ft *ft)
+{
+	(void) ft;
+	if ((uatomic_add_return(&nku_hook_calls, 1) & 7) == 1) {
+		uatomic_inc(&nku_held);
+		usleep(20000);
+	}
+}
+
 /*
  * Remove-phase reader: the remove-side, bounded-re-measure NO-(persistent-)
  * OVERCOUNT check (complement of the strict no-undercount reader).  count_keys
@@ -21825,11 +21849,40 @@ static void *inv_nr_keys_remove_reader(void *arg)
 					break;
 				}
 			}
-			if (stable_over)
-				report_violation(ctx->test_name,
-					"remove phase: count_keys %lu > "
-					"iteration_count %lu (iter #%lu)",
-					count_keys, iter_count, iters);
+			/*
+			 * With the root split counter, a remover may still
+			 * be between its remove and its shard add (see
+			 * nku_root_split_hook).  The removers hold @lock
+			 * across cds_ft_remove, so measure once more under
+			 * it, with no remove in flight.  Offline to wait for
+			 * it: a remover holds it in its read section.
+			 */
+			if (stable_over) {
+				pthread_mutex_t *lock =
+					(pthread_mutex_t *)(ctx + 1);
+				unsigned long ic3 = 0, ck3;
+
+				rcu_read_unlock();
+				rcu_thread_offline();
+				pthread_mutex_lock(lock);
+				rcu_thread_online();
+				rcu_read_lock();
+				cds_ft_for_each_rcu(ctx->ft, iter)
+					ic3++;
+				ck3 = cds_ft_count_keys(ctx->ft);
+				rcu_read_unlock();
+				pthread_mutex_unlock(lock);
+				rcu_read_lock();
+				if (ck3 > ic3)
+					report_violation(ctx->test_name,
+						"remove phase: count_keys %lu > "
+						"iteration_count %lu (iter #%lu), "
+						"and %lu > %lu with no remove "
+						"in flight", count_keys,
+						iter_count, iters, ck3, ic3);
+				else
+					uatomic_inc(&nku_settled);
+			}
 		}
 		rcu_read_unlock();
 
@@ -21951,6 +22004,7 @@ static int inv_nr_keys_undercount(void)
 	} shared;
 	pthread_t readers[NR_READERS_DEFAULT], writers[NR_WRITERS_DEFAULT];
 	unsigned int i;
+	bool root_split;
 
 	shared.ctx.ft = ft;
 	shared.ctx.key_len = 4;
@@ -22028,6 +22082,13 @@ static int inv_nr_keys_undercount(void)
 
 	test_go_set(0);
 	test_stop_set(0);
+	root_split = cds_ft_group_rank_root_split(group);
+	if (root_split) {
+		uatomic_set(&nku_hook_calls, 0);
+		uatomic_set(&nku_held, 0);
+		uatomic_set(&nku_settled, 0);
+		_cds_ft_debug_root_split_set_hook(nku_root_split_hook);
+	}
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 
 	for (i = 0; i < NR_READERS_DEFAULT; i++)
@@ -22056,6 +22117,22 @@ static int inv_nr_keys_undercount(void)
 	rcu_thread_online();
 	pthread_mutex_destroy(&shared.lock);
 
+	if (root_split) {
+		_cds_ft_debug_root_split_set_hook(NULL);
+		fprintf(stderr, "# inv_nr_keys_undercount: root split: "
+			"removes %lu, held %lu, over-counts settled under "
+			"the lock %lu\n", uatomic_read(&nku_hook_calls),
+			uatomic_read(&nku_held),
+			uatomic_read(&nku_settled));
+		/*
+		 * A held remove must have been seen.  Most removes take
+		 * out a duplicate and change no count, so a slow build
+		 * may hold none.
+		 */
+		if (uatomic_read(&nku_held) && !uatomic_read(&nku_settled))
+			report_violation("inv_nr_keys_undercount",
+				"remove phase: no over-count to settle");
+	}
 	if (atomic_load(&violation_count) > 0) {
 		fprintf(stderr,
 			"inv_nr_keys_undercount: remove phase: %lu violation(s)\n",
