@@ -1577,13 +1577,16 @@ void ft_rank_fo_forget(struct cds_ft *ft, struct cds_ft_metadata *metadata)
  * _cds_ft_debug_rank_recount_passes: the passes @st completed.
  * _cds_ft_debug_rank_recount_miss: make the next @n promotions of a
  * recount step count as misses.
- * Outside debug builds, a reader promotion moves none of these counts:
- * the promotions, the give-ups, the lane episodes (FT_RANK_RD_STATS).
  * _cds_ft_debug_rank_uncounted_height: the height of the uncounted region
  * of @ft, from a read-side section.  The height of an uncounted node is 0
  * when all its children are counted, else 1 plus the most height of its
  * uncounted children.  The region's height is that of the root.  Return
  * -1 when nothing is uncounted.
+ *
+ * In a release build, a reader promotion moves none of
+ * _cds_ft_debug_rank_promotions, _cds_ft_debug_rank_take_gaveup,
+ * _cds_ft_debug_rank_lane_max, _cds_ft_debug_rank_gaveup and
+ * _cds_ft_debug_rank_lane (FT_RANK_RD_STATS).
  */
 unsigned long _cds_ft_debug_rank_promotions(struct cds_ft *ft)
 {

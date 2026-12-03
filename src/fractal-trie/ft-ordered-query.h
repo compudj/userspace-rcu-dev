@@ -41,7 +41,10 @@ unsigned long ft_rank_node_count(struct cds_ft *ft,
 
 	if (caa_likely(!ft_rank_uncounted_on(ft)))
 		return ft_nr_keys_load(cds_ft_item_to_metadata(ft_node_ptr(nf)));
-	/* A query with reader promotion notes a candidate (ft_rank_rd_begin). */
+	/*
+	 * A query with reader promotion notes a candidate
+	 * (ft_rank_rd_begin).
+	 */
 	return ft_rank_count_at_rd(ft, nf, ft_rank_rd_cur, &uncounted);
 }
 
@@ -1822,7 +1825,8 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
 		struct ft_rank_rd rd;
 		bool rd_armed = ft_rank_rd_begin(ft, &rd);
 
-		ft_rank_skip_two_pass(ft, iter, n, ft_iter_skip_forward_rank_pass);
+		ft_rank_skip_two_pass(ft, iter, n,
+			ft_iter_skip_forward_rank_pass);
 		if (rd_armed)
 			ft_rank_rd_end(ft, &rd);
 	}
@@ -2441,7 +2445,8 @@ enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
 		struct ft_rank_rd rd;
 		bool rd_armed = ft_rank_rd_begin(ft, &rd);
 
-		ft_rank_skip_two_pass(ft, iter, n, ft_iter_skip_reverse_rank_pass);
+		ft_rank_skip_two_pass(ft, iter, n,
+			ft_iter_skip_reverse_rank_pass);
 		if (rd_armed)
 			ft_rank_rd_end(ft, &rd);
 	}

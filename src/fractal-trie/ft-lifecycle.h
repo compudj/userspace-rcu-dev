@@ -525,14 +525,14 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
 }
 
 /*
- * Debug check: the caller of cds_ft_make_exclusive is not inside a
- * read-side section of @ft's flavor.  read_ongoing() returns the
- * read-side nesting of every flavor but QSBR.  Under QSBR it returns
- * whether the thread is online, and a QSBR section leaves no trace.  So
- * take the thread offline and ask again.  Offline is a no-op for the
- * other flavors, which still return their nesting.  QSBR then returns
- * 0: the check cannot see its sections.  The offline time is a
- * quiescent state, which the grace period of the call is anyway.
+ * Abort in a debug build when the caller of @what is inside a read-side
+ * section of @ft's flavor.  read_ongoing() returns the read-side
+ * nesting of every flavor but QSBR.  Under QSBR it returns whether the
+ * thread is online, and a QSBR section leaves no trace.  So take the
+ * thread offline and ask again.  Offline is a no-op for the other
+ * flavors, which still return their nesting.  QSBR then returns 0: the
+ * check cannot see its sections.  The offline time is a quiescent
+ * state, which the grace period of the call is anyway.
  */
 static
 void ft_assert_no_read_section(struct cds_ft *ft, const char *what)

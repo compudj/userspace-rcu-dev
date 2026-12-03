@@ -3794,12 +3794,13 @@ enum cds_ft_status cds_ft_group_attr_set_rank_uncounted_depth(
  * The results of the rank queries are approximate while writers run, and
  * exact when none runs.
  *
- * Only FINE writers (CDS_FT_WRITER_LOCK_FINE) make nodes uncounted.
- * With CDS_FT_WRITER_LOCK_COARSE or CDS_FT_WRITER_EXTERNAL_SYNC,
- * writers take no node lock, so no lock is ever refused.  The uncounted
- * nodes are then only those at a start depth below the uncounted
- * depth, and the root with the root split counter.  Writers still check
- * each uncounted node they stop at, which costs a little.
+ * Only FINE writers (CDS_FT_WRITER_LOCK_FINE) make nodes uncounted at
+ * run time.  With CDS_FT_WRITER_LOCK_COARSE or
+ * CDS_FT_WRITER_EXTERNAL_SYNC, writers take no node lock, so no lock is
+ * ever refused.  The uncounted nodes are then only those at a start
+ * depth below the uncounted depth, and the root when the root split
+ * counter is on.  Writers still check each uncounted node they stop
+ * at, which costs a little.
  *
  * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a
  * NULL @attr.
@@ -3872,14 +3873,16 @@ enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
  * are all counted, and whose writes have cooled down.  The result of
  * the call does not change.
  *
- * Such a call makes one attempt, inside the caller's read-side
+ * Such a call makes at most one attempt, inside the caller's read-side
  * section.  It takes an internal lock of the trie only if that lock is
  * free, with a single atomic operation.  It then takes the locks of the
- * node and of its children, as a writer does.  It gives up after about
- * 20 us.  Meanwhile, writers of the trie may wait for it, and grace
- * periods are delayed.  It waits for no grace period.  A call which
- * finds nothing to promote, or finds the lock busy, stores nothing.
- * Without this option (the default), the rank queries store nothing.
+ * node and of its children, as a writer does.  It stops waiting for a
+ * node lock after about 20 us.  Meanwhile, writers of the trie may wait
+ * for it, and grace periods are delayed.  It waits for no grace period.
+ * A call which makes no attempt stores nothing.  An attempt which finds
+ * the lock busy, or the node already counted, stores at most to that
+ * lock.  Without this option (the default), the rank queries store
+ * nothing.
  *
  * The calls make no attempt on an exclusive trie, or while a bulk
  * operation runs.  The owner of an exclusive trie can call
@@ -4194,17 +4197,19 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * operations with this trie as source then need no grace-period drain
  * of their own.
  *
- * The caller asserts that no new RCU reader enters the trie once this
- * call is made, until a matching cds_ft_make_shared() call, if any.  The
- * grace period of this call then drains every reader of the trie.  A
- * reader which entered during the call would not be drained: it could
- * still run beside the exclusive owner.  Examples: single-threaded
- * access, or mutex-protected access without RCU readers.
+ * The caller asserts that no new RCU reader enters the trie from the
+ * start of this call, until a matching cds_ft_make_shared() call, if
+ * any.  The grace period of this call then drains every reader of the
+ * trie.  A reader which entered during the call might not be drained:
+ * it could still run beside the exclusive owner.  Examples:
+ * single-threaded access, or mutex-protected access without RCU readers.
  *
- * Do not call it from within an RCU read-side critical section: its
- * grace period would wait for the caller's own section.  A debug build
- * asserts this rule, except with the QSBR flavor, whose read-side
- * sections leave no trace the library can see.
+ * Do not call it from within an RCU read-side critical section.  With
+ * most flavors, its grace period would wait for the caller's own
+ * section.  With the QSBR flavor, the grace period takes the caller
+ * offline instead, so the call ends the caller's section.  A debug
+ * build asserts this rule, except with QSBR, whose read-side sections
+ * leave no trace the library can see.
  *
  * Do not call it while a cds_ft_recompute_stats() call runs on the trie:
  * that call keeps reading the trie after this one returns.
@@ -4912,8 +4917,8 @@ void cds_ft_s32_to_key(const struct cds_ft *ft, int32_t v, uint8_t *key, size_t 
  * to check a set of tries against each other.
  *
  * Must be called with mutual exclusion wrt updaters.  With
- * cds_ft_group_attr_set_rank_reader_promote, the rank queries are
- * updaters too: they may take node locks and store counts.
+ * cds_ft_group_attr_set_rank_reader_promote, the rank queries listed
+ * there are updaters too: they may take node locks and store counts.
  *
  * Returns CDS_FT_STATUS_OK if the trie passes all checks, or
  * CDS_FT_STATUS_INTEGRITY_ERROR on integrity violation.

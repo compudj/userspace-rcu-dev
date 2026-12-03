@@ -5253,7 +5253,7 @@ bool ft_bulk_active(const struct cds_ft *ft)
 /*
  * ☞ DOES @bulk_state HAVE A CONSUMER ON THIS TRIE?
  *
- * Its consumers are on a FINE shared trie:
+ * On a FINE shared trie, the word has these consumers:
  *   - ft_writer_lock_scope_enter's FINE branch.  A FINE trie skips the
  *     FT-wide writer mutex UNLESS a bulk op is live;
  *   - the rank promotions, the writers' (ft_rank_promote) and the readers'

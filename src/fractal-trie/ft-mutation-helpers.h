@@ -3825,9 +3825,11 @@ enum ft_lane_try {
  * Take the lane only if it is free, for a reader promotion (design
  * section 5.6.5, step 4).  Never wait, and never queue.  A non-zero
  * @active means that a writer earned the lane: leave it to that
- * writer.  Otherwise try the mutex once.  On success, the op holds the
- * lane as after ft_op_lane_enter, and leaves it with ft_op_lane_exit.
- * It has not raised @active.  On failure, nothing was stored.
+ * writer.  Otherwise try the mutex once.  On FT_LANE_TRY_TAKEN, the op
+ * holds the lane as after ft_op_lane_enter, and leaves it with
+ * ft_op_lane_exit.  It has not raised @active yet.  On
+ * FT_LANE_TRY_BUSY, nothing was stored.  On FT_LANE_TRY_ACTIVE, the op
+ * may have taken the mutex and released it at once.
  */
 static inline
 enum ft_lane_try ft_op_lane_try(struct ft_op *op)
@@ -3842,11 +3844,12 @@ enum ft_lane_try ft_op_lane_try(struct ft_op *op)
 	ft_op_lane_depth++;
 	op->in_lane = 1;
 	/*
-	 * The first load may be stale.  A writer whose episode runs raised
-	 * @active before its unlock, and that unlock emptied the queue with
-	 * a full barrier.  The try read that empty tail, then ran a full
-	 * barrier.  So this load sees the raise: leave the lane to that
-	 * writer.
+	 * Load @active again: the first load may be stale.  Between two
+	 * attempts, a writer whose episode runs releases the mutex but
+	 * keeps @active raised (ft_op_lane_exit).  It raised @active before
+	 * that unlock, and the unlock emptied the queue with a full
+	 * barrier.  The try read that empty tail, then ran a full barrier.
+	 * So this load sees the raise: leave the lane to that writer.
 	 */
 	if (uatomic_load(&op->lane->active, CMM_RELAXED)) {
 		ft_op_lane_exit(op);
@@ -21597,8 +21600,8 @@ unsigned long ft_rank_count_at(struct cds_ft *ft,
  * sum of another trie notes nothing.  @nf is the first uncounted,
  * unpinned node of height 0 whose heat is below FT_RANK_PROMOTE_T, or
  * NULL.  @epoch is the heat clock, read at most once per call.  The
- * query owns it, on its stack.  ft_rank_rd_cur points to it while the
- * query runs.
+ * query owns this struct, on its stack.  ft_rank_rd_cur points to it
+ * while the query runs.
  */
 struct ft_rank_rd {
 	struct cds_ft *ft;
@@ -21994,27 +21997,34 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
  * cds_ft_group_attr_set_rank_reader_promote).  A rank query notes one
  * candidate during its sums (ft_rank_count_at_rd).  At the end of the
  * call, still in the caller's read-side section, it makes one attempt
- * (ft_rank_promote_reader).  The reader enters no writer scope:
+ * (ft_rank_promote_reader).
+ *
+ * The reader enters no writer scope.  It needs none:
  *   - the caller's read section keeps the node allocated;
  *   - the reader samples the bulk gate inside that section, as a point
  *     writer does.  A bulk op raises the gate, then waits for a grace
  *     period before its body takes a lock.  A reader which read the gate
- *     lowered ends its attempt before that grace period ends;
- *   - a scope could wait for the FT-wide lock with no bound, and its
- *     exit runs the writers' follow-on.
+ *     lowered ends its attempt before that grace period ends.
+ * It must not enter one either: a scope could wait for the FT-wide lock
+ * with no bound, and its exit runs the writers' follow-on.
+ *
  * The reader takes the lane only with one try (ft_op_lane_try), and its
  * takes give up at FT_RANK_READER_PROMOTE_NS.  So it waits for nothing
- * without a bound, with one exception, as for every lane holder: its
+ * without a bound, with one exception.  As for every lane holder, its
  * release waits for a locker which queued behind it and was preempted
- * before its link.
+ * before its link.  That locker waits for nothing before its link: it
+ * spins at most CDS_FAIR_MUTEX_SEQ_ATTEMPTS times.  So this wait ends,
+ * and it forms no cycle.
  *
- * It stores only after it took the lane: the locks and the count of the
- * promotion, and the lane's @active.  After the lane exit, on a give-up,
- * it saturates the heat, relaxed, as the writers do.  It updates the
- * statistics of the writers' promotions (the lane episodes, the
- * promotions, the give-ups) in debug builds only (FT_RANK_RD_STATS).
+ * It stores only after it took the lane.  In the lane, it raises the
+ * lane's @active.  ft_rank_promote_locked then stores the locks and
+ * the count.  On a give-up, after the lane exit, the reader also
+ * saturates the heat with relaxed stores, as the writers do.  In debug
+ * builds only, it also updates the statistics which the writers'
+ * promotions update: the lane episodes, the promotions and the
+ * give-ups (FT_RANK_RD_STATS).
  *
- * It does not check the writer sync or the dynamic mode again: group
+ * It does not check the writer sync or the dynamic mode again.  Group
  * create refuses the option without them, and both are fixed for the
  * life of the group.
  */
@@ -22054,11 +22064,13 @@ static unsigned long ft_rank_rd_dbg[FT_RRD_NR];
 static unsigned int ft_test_rd_miss;
 
 /*
- * RED CONTROL (FT_RED_RANK_READER_UNLOCKED_SUM, never in a real build):
- * the reader stores the sum its query made without locks, instead of
- * running the locked promotion.  A writer which changed a child's count
- * after that sum, while N was uncounted, did not change N.  So N's count
- * misses that change, and cds_ft_verify must fail.
+ * RED CONTROL (FT_RED_RANK_READER_UNLOCKED_SUM, never in a real build).
+ * The reader stores the sum which its query made without locks.  It
+ * runs no locked promotion.  While N is uncounted, a writer which
+ * changes a child's count stops its count walk at N, and leaves N's
+ * count as it is.  So when a writer changed a child after the query's
+ * sum, N's stored count misses that change, and cds_ft_verify must
+ * fail.
  */
 #ifdef FT_RED_RANK_READER_UNLOCKED_SUM
 static __thread unsigned long ft_red_rd_sum;
@@ -22082,9 +22094,9 @@ bool ft_rank_rd_begin(struct cds_ft *ft, struct ft_rank_rd *rd)
 }
 
 /*
- * One reader attempt to promote the candidate @nf of @ft (design section
- * 5.6.5, steps 3 to 5).  The caller holds a read-side section of the
- * group's flavor, which spans the call.
+ * Make one reader attempt to promote the candidate @nf of @ft (design
+ * section 5.6.5, steps 3 to 5).  The caller holds a read-side section
+ * of the group's flavor, which spans the call.
  */
 static
 void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
