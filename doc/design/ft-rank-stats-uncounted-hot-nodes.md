@@ -1197,6 +1197,17 @@ only when `ft_bulk_self_depth` is above it.  The other readers of
 `ft_bulk_self_depth` (the gate itself, the heat sample, the
 follow-on candidate) keep the full depth.
 
+Since the test is per thread, not per trie, one rule follows: no point
+op, on any trie, may run on a thread while `ft_in_bulk_op` is true.
+Its folds would note nothing, and its trie's shards would stay off for
+good.  Only the at-rest check of `cds_ft_verify` would show it.  No
+bulk body calls a point op today.  The six public point ops (insert,
+insert_unique, insert_replace, replace, remove, remove_all) open their
+writer scope with `CDS_FT_SCOPED_POINT_WRITER`, which asserts the rule
+in debug builds.  The holder of the test hook's gate passes: its point
+ops are point ops.  If the rule ever had to go, the fix would store
+the gated trie per thread, and treat a fold as bulk only on that trie.
+
 The add goes to the shards of the trie which the txn commits into
 (`t->ft`, `ft-mutation-helpers.h:3342`).  A point op's txn changes
 one trie.  A debug assert checks that every fold of the txn names
@@ -1352,6 +1363,26 @@ exclusion: it is atomic, and adds commute.  The exclusion only makes
 the count exact: no writer changes the moved subtree between the read
 of its count and the commit.
 
+So each count read and the publish which it pays for sit in one
+FT-wide-lock section.  No drain seam (`ft_writer_lock_gp_wait`) may
+come between them: after a seam, point writers may have changed the
+count.  This holds for the root detach, the non-root detach
+(`ft_detach_node` takes no seam), the root-level graft_swap (its seam
+comes after the dst add), the graft_swap below the root (no seam
+before its dst commit) and the rekey merge (one commit).  In debug
+builds, each of these reads snapshots a per-thread count of the seams
+(`FT_SEAM_SNAP`, `fractal-trie-internal.h`), and the add checks that
+it did not change (`FT_SEAM_CHECK`).  The source counts of graft and
+merge, and the transient tries, need no such check: no writer reaches
+them.  The swap trie's adds of graft_swap come after its seam, for
+the same reason.
+
+One test of the destination's `rank_root_split` serves both tries in
+the root-level graft_swap and in the root swap of merge_at.  The
+bulk ops refuse tries of different groups, so both tries have the
+root split or neither has.  If cross-group bulk ops were ever allowed,
+these arms would need a test per trie.
+
 ##### 9.1.5.1 One add per commit
 
 The rule.  Each commit which changes the number of distinct keys of a
@@ -1435,6 +1466,12 @@ the retries need nothing more.  If a later change adds an error exit
 after a commit, that exit must keep the add of the commit already
 done.  If it adds a compensating commit, that commit adds the opposite
 delta.
+
+Verify-at-mutation (`FEATURE_FT_VERIFY_AT_MUTATION`) runs
+`cds_ft_verify` at the exit of every writer scope, nested ones
+included, and `cds_ft_verify` checks the shard sum.  So a bulk op which
+publishes in an inner scope must make its add before that scope
+exits.  `ft_detach_keylen`, run inside merge_at, does.
 
 ##### 9.1.5.2 The transient tries
 
@@ -1605,14 +1642,22 @@ the counted root (30 ns) and the dynamic sum (17 to 54 us) of section
   an empty trie.  It never gets more than the keys plus the writers
   in flight.  It never gets a negative sum wrapped to a huge
   `unsigned long`.  A test hook which holds a writer between its
-  commit and its add makes the negative sum certain.
+  commit and its add makes the negative sum certain
+  (`test_rank_root_split_clamp`).  The hook is read by every point
+  commit which changes the key count, in all builds, so it is set
+  only while no writer runs.  It runs inside the writer's scope: a
+  hook which blocks holds up grace periods, and on a COARSE trie the
+  FT-wide lock.  So the test relies on FINE writers, the group
+  default.
 - An aborted commit adds nothing: a test hook which fails the commit
   once, then the count at rest.
 - The bulk ops, on both tries: graft, graft_swap, detach, merge,
   merge_at (each arm), rekey_graft, and rekey_merge with keys found on
   both sides.  Count both tries at rest after each op, and after a
   failed op (out of memory, `BUSY`).
-- Writers at the seams of a bulk op, then the count at rest.
+- Writers at the seams of a bulk op, then the count at rest:
+  `inv_rank_bulk_vs_writers` runs its legs d0r and s2r with the root
+  split on, by default.
 - The attribute refused without rank stats: `cds_ft_group_create`
   returns `CDS_FT_STATUS_INVALID_ARGUMENT_ERROR`.
 - The root stays uncounted and pinned: under the dynamic mode, with
@@ -1640,8 +1685,8 @@ not apply:
  * With the root split counter on
  * (cds_ft_group_attr_set_rank_root_split), the call does not walk the
  * trie, even with uncounted nodes.  It adds up one counter per
- * possible CPU.  Each insert or remove updates its counter just after
- * its change becomes visible to lookups.  The result is exact when no
+ * possible CPU.  Each insert or remove which changes the number of keys
+ * updates its counter just after its change becomes visible to lookups.  The result is exact when no
  * insert, remove or bulk operation runs during the call.  While writers
  * run, it may be off in either direction by the operations in
  * progress.  It may then miss a key which a lookup already finds.  A
@@ -1669,29 +1714,33 @@ For the new attribute:
  * @attr: Fractal Trie group attributes.
  * @root_split: true to turn the root split counter on.
  *
- * It is valid only with order statistics on
- * (cds_ft_group_attr_set_rank_stats).  Otherwise cds_ft_group_create
- * returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.  The bulk operations
- * use the per-node counts to find the count they move, without a walk
- * of the whole moved subtree.
- *
- * The root then keeps no count, and is never made counted.  So writers
- * no longer contend on the root's count.  Each insert or remove adds 1
- * or -1 to the counter of its CPU, just after its change becomes
- * visible.  Each counter has a cache line of its own.
+ * With order statistics, every insert or remove of a key updates the
+ * count of the root.  So writers contend on the root.  With the root
+ * split counter on, the root keeps no count, and is never made counted.
+ * Each writer adds its change of the key count to a counter of its
+ * current CPU instead, just after the change becomes visible.  An
+ * insert of a new key adds 1.  A remove of the last node of a key adds
+ * -1.  An insert of a duplicate, a replace, or a remove of one
+ * duplicate adds nothing.  Each trie of the group allocates one counter
+ * per possible CPU, each on a cache line of its own.
  *
  * cds_ft_count_keys adds the counters up.  Its cost grows with the
  * number of possible CPUs, not with the size of the trie.  Its result
- * is exact when no insert, remove or bulk operation is in progress.
- * While writers run, it may be off in either direction by the
- * operations in progress.  A negative sum is returned as 0.
+ * is exact when no writer runs.  Its comment says how far off it can be
+ * while writers run.
  *
- * The other rank queries do not use the counters: cds_ft_lookup_nth,
- * the iterator skips, and cds_ft_count_keys_prefix with a non-empty
- * prefix.  The root split counter combines with
+ * cds_ft_lookup_nth, cds_ft_lookup_nth_last and the iterator skips do
+ * not use the counters.  They add the counts of the root's children, as
+ * with an uncounted depth of 1 (see "Read-side cost" at
+ * cds_ft_group_attr_set_rank_uncounted_depth).  cds_ft_count_keys_prefix
+ * with a non-empty prefix does not use them either.
+ *
+ * The root split counter combines with
  * cds_ft_group_attr_set_rank_uncounted_depth and
- * cds_ft_group_attr_set_rank_dynamic.  Each trie of the group
- * allocates one cache line per possible CPU.
+ * cds_ft_group_attr_set_rank_dynamic.  It needs order statistics
+ * (cds_ft_group_attr_set_rank_stats): the bulk operations read the
+ * count they move from the per-node counts.  Without order statistics,
+ * cds_ft_group_create returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.
  *
  * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for
  * a NULL @attr.
