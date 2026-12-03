@@ -36,13 +36,16 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 
 #include "tap.h"
 
 #ifdef RCU_MB
-#define NR_TESTS	8
+#define NR_TESTS	9
 #else
-#define NR_TESTS	6
+#define NR_TESTS	7
 #endif
 
 #define KEY_LEN		8
@@ -1065,12 +1068,79 @@ int graft_walk_gp_progress(enum cds_ft_writer_sync strategy,
 	return ret;
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Run cds_ft_make_exclusive in a child process, from inside a read-side
+ * section when @in_section.  Return the child's wait status.  The child
+ * dumps no core, and an alarm ends a child which would wait for ever.
+ */
+static int make_exclusive_child(bool in_section)
+{
+	pid_t pid = fork();
+	int status;
+
+	if (pid < 0)
+		abort();
+	if (!pid) {
+		struct rlimit rl = { 0, 0 };
+		struct cds_ft_group *group;
+		struct cds_ft *ft;
+
+		(void) setrlimit(RLIMIT_CORE, &rl);
+		alarm(10);
+		rcu_register_thread();
+		ft = create_ft(CDS_FT_WRITER_LOCK_FINE, &group);
+		if (in_section)
+			rcu_read_lock();
+		cds_ft_make_exclusive(ft);
+		if (in_section)
+			rcu_read_unlock();
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) != pid)
+		abort();
+	return status;
+}
+
+/*
+ * A debug build asserts that cds_ft_make_exclusive is not called from
+ * inside a read-side section.  With this flavor the library can see the
+ * section, so the child aborts.  Outside a section, the child ends
+ * normally.  Run first, before the call_rcu workers start: the children
+ * are forked from a single-thread process.
+ */
+static int test_make_exclusive_in_read_section(void)
+{
+	int in = make_exclusive_child(true);
+	int out = make_exclusive_child(false);
+
+	if (!WIFSIGNALED(in) || WTERMSIG(in) != SIGABRT ||
+			!WIFEXITED(out) || WEXITSTATUS(out)) {
+		diag("make_exclusive in a read section: status %#x, outside: "
+			"%#x", in, out);
+		return -1;
+	}
+	return 0;
+}
+#endif
+
 int main(void)
 {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	int mx = test_make_exclusive_in_read_section();
+#endif
+
 	if (create_all_cpu_call_rcu_data(0))
 		diag("Per-CPU call_rcu() workers unavailable, using default.");
 	rcu_register_thread();
 	plan_tests(NR_TESTS);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	ok(mx == 0, "make_exclusive: a debug build refuses a call from a "
+		"read-side section");
+#else
+	skip(1, "make_exclusive: the read-side section check needs a debug "
+		"build");
+#endif
 	if (getenv("FT_GP_RED_HOLD_MS"))
 		red_hold_ms = strtoul(getenv("FT_GP_RED_HOLD_MS"), NULL, 0);
 

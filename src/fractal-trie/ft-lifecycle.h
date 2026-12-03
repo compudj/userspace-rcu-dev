@@ -524,8 +524,43 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
 	return CDS_FT_STATUS_OK;
 }
 
+/*
+ * Debug check: the caller of cds_ft_make_exclusive is not inside a
+ * read-side section of @ft's flavor.  read_ongoing() returns the
+ * read-side nesting of every flavor but QSBR.  Under QSBR it returns
+ * whether the thread is online, and a QSBR section leaves no trace.  So
+ * take the thread offline and ask again.  Offline is a no-op for the
+ * other flavors, which still return their nesting.  QSBR then returns
+ * 0: the check cannot see its sections.  The offline time is a
+ * quiescent state, which the grace period of the call is anyway.
+ */
+static
+void ft_assert_no_read_section(struct cds_ft *ft, const char *what)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	int nesting;
+
+	if (!flavor->read_ongoing())
+		return;
+	flavor->thread_offline();
+	nesting = flavor->read_ongoing();
+	flavor->thread_online();
+	if (caa_unlikely(nesting)) {
+		fprintf(stderr, "FT: %s called inside a read-side section\n",
+			what);
+		fflush(stderr);
+		abort();
+	}
+#else
+	(void) ft;
+	(void) what;
+#endif
+}
+
 void cds_ft_make_exclusive(struct cds_ft *ft)
 {
+	ft_assert_no_read_section(ft, "cds_ft_make_exclusive");
 	CDS_FT_SCOPED_WRITER(ft);
 	/* No compaction pass may be open: see the header. */
 	urcu_assert_debug(!uatomic_load(&ft->active_compact));

@@ -4201,6 +4201,11 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * still run beside the exclusive owner.  Examples: single-threaded
  * access, or mutex-protected access without RCU readers.
  *
+ * Do not call it from within an RCU read-side critical section: its
+ * grace period would wait for the caller's own section.  A debug build
+ * asserts this rule, except with the QSBR flavor, whose read-side
+ * sections leave no trace the library can see.
+ *
  * Do not call it while a cds_ft_recompute_stats() call runs on the trie:
  * that call keeps reading the trie after this one returns.
  *
