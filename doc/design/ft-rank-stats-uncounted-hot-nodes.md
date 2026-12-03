@@ -1197,16 +1197,18 @@ only when `ft_bulk_self_depth` is above it.  The other readers of
 `ft_bulk_self_depth` (the gate itself, the heat sample, the
 follow-on candidate) keep the full depth.
 
-Since the test is per thread, not per trie, one rule follows: no point
-op, on any trie, may run on a thread while `ft_in_bulk_op` is true.
-Its folds would note nothing, and its trie's shards would stay off for
+Since the test is per thread, not per trie, one rule follows: no
+public point op, on any trie, may run on a thread while
+`ft_in_bulk_op` is true.  The folds of such an op would note no
+delta, and the shards of its trie would stay off by that delta for
 good.  Only the at-rest check of `cds_ft_verify` would show it.  No
-bulk body calls a point op today.  The six public point ops (insert,
-insert_unique, insert_replace, replace, remove, remove_all) open their
-writer scope with `CDS_FT_SCOPED_POINT_WRITER`, which asserts the rule
-in debug builds.  The holder of the test hook's gate passes: its point
-ops are point ops.  If the rule ever had to go, the fix would store
-the gated trie per thread, and treat a fold as bulk only on that trie.
+bulk body calls a public point op today.  The six public point ops
+open their writer scope with `CDS_FT_SCOPED_POINT_WRITER`, which
+asserts the rule in debug builds.  They are insert, insert_unique,
+insert_replace, replace, remove and remove_all.  The holder of the
+test hook's gate passes: its point ops are point ops.  If the rule
+ever had to go, the fix would store the gated trie per thread.  A
+fold would then be bulk only on that trie.
 
 The add goes to the shards of the trie which the txn commits into
 (`t->ft`, `ft-mutation-helpers.h:3342`).  A point op's txn changes
@@ -1297,11 +1299,6 @@ its number of distinct keys.  For a graft or a detach, it is the moved
 count.  For a merge, it is not: same-key duplicate chains are
 concatenated, so a key found on both sides counts once.
 
-Each count below is already computed today
-..." and the first table of section 9.1.5.  The legend below then
-replaces the paragraph "n is the moved count. ..." after the table of
-section 9.1.5.1, which uses the same letters.)
-
 Each count below is already computed today, to feed the folds of the
 op.  The three root-level arms are the exception (section 9.1.5.1).
 So the shard adds need no new walk.
@@ -1363,19 +1360,34 @@ exclusion: it is atomic, and adds commute.  The exclusion only makes
 the count exact: no writer changes the moved subtree between the read
 of its count and the commit.
 
-So each count read and the publish which it pays for sit in one
+So each count read and the publish of the keys it counts sit in one
 FT-wide-lock section.  No drain seam (`ft_writer_lock_gp_wait`) may
 come between them: after a seam, point writers may have changed the
-count.  This holds for the root detach, the non-root detach
-(`ft_detach_node` takes no seam), the root-level graft_swap (its seam
-comes after the dst add), the graft_swap below the root (no seam
-before its dst commit) and the rekey merge (one commit).  In debug
-builds, each of these reads snapshots a per-thread count of the seams
-(`FT_SEAM_SNAP`, `fractal-trie-internal.h`), and the add checks that
-it did not change (`FT_SEAM_CHECK`).  The source counts of graft and
-merge, and the transient tries, need no such check: no writer reaches
-them.  The swap trie's adds of graft_swap come after its seam, for
-the same reason.
+count.  These reads of the count of a live trie rely on it:
+
+- the root detach;
+- the non-root detach: `ft_detach_node` takes no seam;
+- the root-level graft_swap: its seam comes after the dst add;
+- the graft_swap below the root: no seam comes before its dst commit;
+- the rekey merge: one commit;
+- the union arm of merge and merge_at (`cnt_dst`, read in
+  `ft_merge_at_inner`, added in `ft_merge_spine_copy`): merge_at
+  refuses a source which is not exclusive, before it takes a lock.
+  The spine copy calls nothing which reaches `ft_writer_lock_gp_wait`.
+  The one seam on the merge_at path is in the `ft_detach_keylen` of
+  the source, which skips it for an exclusive trie.
+
+In debug builds, each of these reads snapshots a per-thread count of
+the seams (`FT_SEAM_SNAP`, `fractal-trie-internal.h`).  The add
+checks that the count did not change (`FT_SEAM_CHECK`).
+
+Three kinds of counts need no such check, because no writer reaches
+their trie:
+
+- the source counts of graft and merge;
+- the counts of the transient tries;
+- the counts of graft_swap's swap trie.  Some of its adds come after
+  the seam of graft_swap.
 
 One test of the destination's `rank_root_split` serves both tries in
 the root-level graft_swap and in the root swap of merge_at.  The
@@ -1467,9 +1479,9 @@ after a commit, that exit must keep the add of the commit already
 done.  If it adds a compensating commit, that commit adds the opposite
 delta.
 
-Verify-at-mutation (`FEATURE_FT_VERIFY_AT_MUTATION`) runs
-`cds_ft_verify` at the exit of every writer scope, nested ones
-included, and `cds_ft_verify` checks the shard sum.  So a bulk op which
+Verify-at-mutation (`FEATURE_FT_VERIFY_AT_MUTATION`) may run
+`cds_ft_verify` at the exit of any writer scope, nested ones
+included.  `cds_ft_verify` checks the shard sum.  So a bulk op which
 publishes in an inner scope must make its add before that scope
 exits.  `ft_detach_keylen`, run inside merge_at, does.
 
@@ -1643,21 +1655,19 @@ the counted root (30 ns) and the dynamic sum (17 to 54 us) of section
   in flight.  It never gets a negative sum wrapped to a huge
   `unsigned long`.  A test hook which holds a writer between its
   commit and its add makes the negative sum certain
-  (`test_rank_root_split_clamp`).  The hook is read by every point
-  commit which changes the key count, in all builds, so it is set
-  only while no writer runs.  It runs inside the writer's scope: a
-  hook which blocks holds up grace periods, and on a COARSE trie the
-  FT-wide lock.  So the test relies on FINE writers, the group
-  default.
+  (`test_rank_root_split_clamp`).  The hook runs inside the held
+  writer's scope.  On a COARSE trie, that scope holds the FT-wide
+  lock, and the remove of the main thread would wait for it.  So the
+  test relies on FINE writers, the group default.
 - An aborted commit adds nothing: a test hook which fails the commit
   once, then the count at rest.
 - The bulk ops, on both tries: graft, graft_swap, detach, merge,
   merge_at (each arm), rekey_graft, and rekey_merge with keys found on
   both sides.  Count both tries at rest after each op, and after a
   failed op (out of memory, `BUSY`).
-- Writers at the seams of a bulk op, then the count at rest:
-  `inv_rank_bulk_vs_writers` runs its legs d0r and s2r with the root
-  split on, by default.
+- Writers at the seams of a bulk op, then the count at rest.  By
+  default, `inv_rank_bulk_vs_writers` runs its legs d0r and s2r with
+  the root split on.
 - The attribute refused without rank stats: `cds_ft_group_create`
   returns `CDS_FT_STATUS_INVALID_ARGUMENT_ERROR`.
 - The root stays uncounted and pinned: under the dynamic mode, with
@@ -1685,8 +1695,9 @@ not apply:
  * With the root split counter on
  * (cds_ft_group_attr_set_rank_root_split), the call does not walk the
  * trie, even with uncounted nodes.  It adds up one counter per
- * possible CPU.  Each insert or remove which changes the number of keys
- * updates its counter just after its change becomes visible to lookups.  The result is exact when no
+ * possible CPU.  Each insert, remove or bulk operation which changes
+ * the number of keys adds its change to the counter of its CPU, just
+ * after the change is visible to lookups.  The result is exact when no
  * insert, remove or bulk operation runs during the call.  While writers
  * run, it may be off in either direction by the operations in
  * progress.  It may then miss a key which a lookup already finds.  A
@@ -1714,26 +1725,29 @@ For the new attribute:
  * @attr: Fractal Trie group attributes.
  * @root_split: true to turn the root split counter on.
  *
- * With order statistics, every insert or remove of a key updates the
- * count of the root.  So writers contend on the root.  With the root
- * split counter on, the root keeps no count, and is never made counted.
+ * With order statistics, the root normally keeps the count of the
+ * whole trie.  Every insert or remove which changes the number of keys
+ * updates it, so writers contend on the root.  With the root split
+ * counter on, the root keeps no count, and is never made counted.
  * Each writer adds its change of the key count to a counter of its
- * current CPU instead, just after the change becomes visible.  An
- * insert of a new key adds 1.  A remove of the last node of a key adds
- * -1.  An insert of a duplicate, a replace, or a remove of one
- * duplicate adds nothing.  Each trie of the group allocates one counter
- * per possible CPU, each on a cache line of its own.
+ * current CPU instead, just after the change is visible.  An insert of
+ * a new key adds 1.  A remove of the last cds_ft_node of a key adds -1.
+ * An insert of a duplicate, a replace, or a remove of one duplicate
+ * adds nothing.  Each trie of the group allocates one counter per
+ * possible CPU, each on a cache line of its own.
  *
  * cds_ft_count_keys adds the counters up.  Its cost grows with the
  * number of possible CPUs, not with the size of the trie.  Its result
- * is exact when no writer runs.  Its comment says how far off it can be
- * while writers run.
+ * is exact when no writer runs.  The comment of cds_ft_count_keys says
+ * how far off it can be while writers run.
  *
  * cds_ft_lookup_nth, cds_ft_lookup_nth_last and the iterator skips do
- * not use the counters.  They add the counts of the root's children, as
- * with an uncounted depth of 1 (see "Read-side cost" at
- * cds_ft_group_attr_set_rank_uncounted_depth).  cds_ft_count_keys_prefix
- * with a non-empty prefix does not use them either.
+ * not use the counters.  They read the root as an uncounted node: they
+ * add the counts of its children (see "Read-side cost" at
+ * cds_ft_group_attr_set_rank_uncounted_depth).  Without an uncounted
+ * depth, they then cost as at an uncounted depth of 1.
+ * cds_ft_count_keys_prefix with a non-empty prefix does not use the
+ * counters either.
  *
  * The root split counter combines with
  * cds_ft_group_attr_set_rank_uncounted_depth and
