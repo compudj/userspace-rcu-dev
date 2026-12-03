@@ -10271,7 +10271,7 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 	ft_dbg_arena_waits = 0;
 #endif
 
-	CDS_FT_SCOPED_WRITER(ft);
+	CDS_FT_SCOPED_POINT_WRITER(ft);
 	if (caa_unlikely(ft_bulk_active(ft))) {
 		/* See ft_iter_redescend_node: the gate is set, so re-derive. */
 		s = ft_iter_redescend_node(ft, iter, node);
@@ -11496,7 +11496,7 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 	enum cds_ft_status s;
 	bool need_retry;
 
-	CDS_FT_SCOPED_WRITER(ft);
+	CDS_FT_SCOPED_POINT_WRITER(ft);
 	/*
 	 * Same rule as cds_ft_remove (ft_iter_redescend_node): with a bulk op
 	 * live, the cached position may predate its flip.  Dropping it is

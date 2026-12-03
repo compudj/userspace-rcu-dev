@@ -5325,6 +5325,13 @@ extern __thread unsigned long ft_bulk_debug_gate_depth;
  * True when this thread runs a bulk op.  The gate holds of the test hook
  * do not count.  The root split counter reads it: a point op adds its
  * delta to a shard, a bulk op adds its own deltas (design section 9.1.4).
+ *
+ * The test is per thread, not per trie.  So no point op, on any trie, may
+ * run on a thread while it is true.  Its folds would note nothing, and
+ * its trie's shards would stay off for good.  No bulk body calls a point
+ * op.  The public point ops check the rule in debug builds
+ * (CDS_FT_SCOPED_POINT_WRITER).  A holder of the test hook's gate may run
+ * point ops: they count as point ops.
  */
 static inline
 bool ft_in_bulk_op(void)
@@ -6182,6 +6189,24 @@ void ft_excl_reader_scope_exit(struct ft_excl_reader_scope *scope)
 		__attribute__((unused,					\
 			cleanup(ft_excl_writer_scope_exit))) =		\
 		ft_excl_writer_scope_enter(ft)
+
+/*
+ * The writer scope of a public point op (insert, remove, replace).  It
+ * also checks, in debug builds, that this thread runs no bulk op: see
+ * ft_in_bulk_op.
+ */
+static inline
+struct ft_writer_scope ft_excl_point_writer_scope_enter(struct cds_ft *ft)
+{
+	urcu_assert_debug(!ft_in_bulk_op());
+	return ft_excl_writer_scope_enter(ft);
+}
+
+#define CDS_FT_SCOPED_POINT_WRITER(ft)					\
+	struct ft_writer_scope CDS_FT_CAT_(_ft_excl_scope_, __COUNTER__)	\
+		__attribute__((unused,					\
+			cleanup(ft_excl_writer_scope_exit))) =		\
+		ft_excl_point_writer_scope_enter(ft)
 
 #define CDS_FT_SCOPED_READER(ft)					\
 	struct ft_excl_reader_scope CDS_FT_CAT_(_ft_excl_scope_, __COUNTER__) \

@@ -5082,7 +5082,7 @@ enum cds_ft_status cds_ft_insert(struct cds_ft *ft,
 {
 	int ret;
 
-	CDS_FT_SCOPED_WRITER(ft);
+	CDS_FT_SCOPED_POINT_WRITER(ft);
 	FT_TP_KEY(insert_enter, ft, key, key_len);
 	ret = _cds_ft_insert(ft, key, key_len, node, NULL);
 
@@ -5106,7 +5106,7 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
 	int ret;
 	struct cds_ft_node *ret_node = NULL;
 
-	CDS_FT_SCOPED_WRITER(ft);
+	CDS_FT_SCOPED_POINT_WRITER(ft);
 	FT_TP_KEY(insert_unique_enter, ft, key, key_len);
 	ret = _cds_ft_insert(ft, key, key_len, node, &ret_node);
 	if (ret == -EEXIST) {
@@ -7501,7 +7501,7 @@ enum cds_ft_status cds_ft_insert_replace(struct cds_ft *ft,
 	struct cds_ft_node *old_node = NULL;
 	int ret;
 
-	CDS_FT_SCOPED_WRITER(ft);
+	CDS_FT_SCOPED_POINT_WRITER(ft);
 	FT_TP_KEY(insert_replace_enter, ft, key, key_len);
 	ret = _cds_ft_insert_replace(ft, key, key_len, node, &old_node);
 	if (ret == -EINVAL) {
@@ -8493,7 +8493,7 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
 	bool need_retry;
 	struct ft_op_retry retry;
 
-	CDS_FT_SCOPED_WRITER(ft);
+	CDS_FT_SCOPED_POINT_WRITER(ft);
 	if (caa_unlikely(ft_bulk_active(ft))) {
 		/* See ft_iter_redescend_node: the gate is set, so re-derive. */
 		s = ft_iter_redescend_node(ft, iter, old_node);
