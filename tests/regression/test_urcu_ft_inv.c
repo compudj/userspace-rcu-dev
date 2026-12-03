@@ -33621,6 +33621,27 @@ static bool bgs_next_round(struct bgs_ctx *c, unsigned long *seen)
 	return true;
 }
 
+/* Raise @c->max_ms to @d: the two bulk loops of [overlap] share it. */
+static void bgs_note_ms(struct bgs_ctx *c, unsigned long long d)
+{
+	unsigned long long cur = uatomic_load(&c->max_ms, CMM_RELAXED);
+
+	while (d > cur) {
+		unsigned long long old = uatomic_cmpxchg(&c->max_ms, cur, d);
+
+		if (old == cur)
+			break;
+		cur = old;
+	}
+}
+
+/* A follower ends its round: it acks every op it started, failed or not. */
+static void bgs_ack(struct bgs_ctx *c, bool leader)
+{
+	if (!leader && c->paced)
+		uatomic_inc(&c->acks);
+}
+
 static void bgs_bulk_run(struct bgs_ctx *c, const char *pfx, bool leader)
 {
 	unsigned long seen = 0;
@@ -33641,11 +33662,11 @@ static void bgs_bulk_run(struct bgs_ctx *c, const char *pfx, bool leader)
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		s = cds_ft_detach(c->ft, (const uint8_t *) pfx, 1, &tmp);
 		d = elapsed_ms(&t0);
-		if (d > c->max_ms)
-			c->max_ms = d;
+		bgs_note_ms(c, d);
 		if (s == CDS_FT_STATUS_BUSY_ERROR ||
 				s == CDS_FT_STATUS_MEMORY_ERROR) {
-			c->busy++;
+			uatomic_inc(&c->busy);
+			bgs_ack(c, leader);
 			rcu_quiescent_state();
 			continue;
 		}
@@ -33658,8 +33679,7 @@ static void bgs_bulk_run(struct bgs_ctx *c, const char *pfx, bool leader)
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		s = cds_ft_graft(c->ft, (const uint8_t *) pfx, 1, tmp);
 		d = elapsed_ms(&t0);
-		if (d > c->max_ms)
-			c->max_ms = d;
+		bgs_note_ms(c, d);
 		if (s != CDS_FT_STATUS_OK) {
 			report_violation(c->name, "cds_ft_graft: %s",
 				cds_ft_status_to_string(s));
@@ -33668,8 +33688,7 @@ static void bgs_bulk_run(struct bgs_ctx *c, const char *pfx, bool leader)
 		}
 		cds_ft_destroy(tmp);		/* the graft took its keys */
 		uatomic_add(&c->bulk_ops, 2);
-		if (!leader && c->paced)
-			uatomic_inc(&c->acks);
+		bgs_ack(c, leader);
 		rcu_quiescent_state();
 	}
 	rcu_unregister_thread();
