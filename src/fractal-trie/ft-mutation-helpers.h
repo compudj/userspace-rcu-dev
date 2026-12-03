@@ -3814,6 +3814,36 @@ void ft_op_lane_exit(struct ft_op *op)
 	(void) cds_fair_mutex_unlock(&op->lane->lock, &op->waiter);
 }
 
+/* Outcomes of ft_op_lane_try. */
+enum ft_lane_try {
+	FT_LANE_TRY_TAKEN,	/* the op holds the lane */
+	FT_LANE_TRY_ACTIVE,	/* an episode runs: left to its op */
+	FT_LANE_TRY_BUSY,	/* the lane is held, or has waiters */
+};
+
+/*
+ * Take the lane only if it is free, for a reader promotion (design
+ * section 5.6.5, step 4).  Never wait, and never queue.  A non-zero
+ * @active means that a writer earned the lane: leave it to that
+ * writer.  Otherwise try the mutex once.  On success, the op holds the
+ * lane as after ft_op_lane_enter, and leaves it with ft_op_lane_exit.
+ * It has not raised @active.  On failure, nothing was stored.
+ */
+static inline
+enum ft_lane_try ft_op_lane_try(struct ft_op *op)
+{
+	/* As ft_op_lane_enter: no node lock held into the lane. */
+	urcu_assert_debug(!ft_hold_trace_count());
+
+	if (uatomic_load(&op->lane->active, CMM_RELAXED))
+		return FT_LANE_TRY_ACTIVE;
+	if (!cds_fair_mutex_trylock(&op->lane->lock, &op->waiter))
+		return FT_LANE_TRY_BUSY;
+	ft_op_lane_depth++;
+	op->in_lane = 1;
+	return FT_LANE_TRY_TAKEN;
+}
+
 /*
  * Open one attempt of the op's retry loop.  The lane is taken BEFORE the
  * attempt's read-side section opens, so the park holds no section the op
@@ -21546,30 +21576,76 @@ unsigned long ft_rank_children_sum(struct cds_ft *ft,
  * two seams of its window, where no other writer changes a count (design
  * section 7.2).  So there the sum is exact.
  */
-static
+static inline
 unsigned long ft_rank_count_at(struct cds_ft *ft,
-		struct cds_ft_inode_flag *nf)
+		struct cds_ft_inode_flag *nf);
+
+/*
+ * A rank query with reader promotion on (design section 5.6.5, step 1):
+ * the candidate which its sums note.  @nf is the first uncounted,
+ * unpinned node of height 0 whose heat is below FT_RANK_PROMOTE_T, or
+ * NULL.  @epoch is the heat clock, read at most once per call.  The
+ * query owns it, on its stack.  ft_rank_rd_cur points to it while the
+ * query runs.
+ */
+struct ft_rank_rd {
+	struct cds_ft_inode_flag *nf;
+	unsigned long epoch;
+	bool epoch_read;
+};
+
+static __thread struct ft_rank_rd *ft_rank_rd_cur;
+
+/* Note @nf in @rd if its heat is below T.  @m is its metadata. */
+static
+void ft_rank_rd_note(struct ft_rank_rd *rd, struct cds_ft_inode_flag *nf,
+		const struct cds_ft_metadata *m)
+{
+	if (!rd->epoch_read) {
+		rd->epoch = ft_rank_epoch_now();
+		rd->epoch_read = true;
+	}
+	if (ft_rank_heat_at(m, rd->epoch) < FT_RANK_PROMOTE_T)
+		rd->nf = nf;
+}
+
+/*
+ * ft_rank_count_at, which also notes a candidate in @rd when @rd is not
+ * NULL.  Set *@uncounted when @nf is uncounted.  A node whose sum met no
+ * uncounted child has height 0.  The candidate is a hint: the promotion
+ * checks everything again under the locks.
+ */
+static
+unsigned long ft_rank_count_at_rd(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf, struct ft_rank_rd *rd,
+		bool *uncounted)
 {
 	struct cds_ft_inode_flag *child;
+	struct cds_ft_metadata *m;
 	unsigned long count = 0, w;
 	uint8_t child_key = 0;
+	bool below = false, cu;
 	int pivot;
 
+	*uncounted = false;
 	if (!nf)
 		return 0;
 	if (ft_node_external(nf))
 		return 1;
-	w = ft_rank_word_load(cds_ft_item_to_metadata(ft_node_ptr(nf)));
+	m = cds_ft_item_to_metadata(ft_node_ptr(nf));
+	w = ft_rank_word_load(m);
 	if (!ft_rank_word_uncounted(w))
 		return w >> 1;
+	*uncounted = true;
 	if (ft_node_compressed(nf)) {
 		struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(nf);
 
-		return ft_rank_count_at(ft,
-			ft_cn_child_dereference_acquire_prefetch(cn));
+		count = ft_rank_count_at_rd(ft,
+			ft_cn_child_dereference_acquire_prefetch(cn), rd,
+			&below);
+		goto note;
 	}
-	if (ft_dereference_external_acquire(
-			cds_ft_item_to_metadata(ft_node_ptr(nf))->external_nodes))
+	if (ft_dereference_external_acquire(m->external_nodes))
 		count++;
 	pivot = -1;
 	child = ft_node_get_direction(ft, nf, pivot, &child_key, FT_RIGHT, true);
@@ -21589,12 +21665,25 @@ unsigned long ft_rank_count_at(struct cds_ft *ft,
 			rchild = at_pos;
 		}
 #endif
-		count += ft_rank_count_at(ft, rchild);
+		count += ft_rank_count_at_rd(ft, rchild, rd, &cu);
+		below |= cu;
 		pivot = child_key;
 		child = ft_node_get_direction(ft, nf, pivot, &child_key,
 				FT_RIGHT, true);
 	}
+note:
+	if (rd && !rd->nf && !below && !ft_rank_word_pinned(w))
+		ft_rank_rd_note(rd, nf, m);
 	return count;
+}
+
+static inline
+unsigned long ft_rank_count_at(struct cds_ft *ft,
+		struct cds_ft_inode_flag *nf)
+{
+	bool uncounted;
+
+	return ft_rank_count_at_rd(ft, nf, NULL, &uncounted);
 }
 
 /* Take @m's lock: one CAS, refused by a held lock or a tombstone. */
@@ -21763,12 +21852,23 @@ void ft_rank_ns_max(unsigned long *maxp, unsigned long ns)
 	}
 }
 
+/* The kinds of lane episodes, for the statistics of ft_rank_lane_exit. */
+enum ft_rank_lane_kind {
+	FT_RANK_LANE_PROMOTE,		/* a writer's follow-on */
+	FT_RANK_LANE_STEP,		/* a recount step */
+	FT_RANK_LANE_READER,		/* a reader promotion */
+};
+
+/* The longest lane episode of a reader promotion, in ns. */
+static unsigned long ft_rank_lane_rd_ns_max;
+
 /*
- * End the lane episode which began at @t0.  @step selects the
- * statistic: true for a recount step, false for a promotion.
+ * End the lane episode which began at @t0.  @kind selects the
+ * statistic.
  */
 static
-void ft_rank_lane_exit(struct ft_op *op, uint64_t t0, bool step)
+void ft_rank_lane_exit(struct ft_op *op, uint64_t t0,
+		enum ft_rank_lane_kind kind)
 {
 	struct timespec ts;
 	unsigned long ns;
@@ -21781,8 +21881,17 @@ void ft_rank_lane_exit(struct ft_op *op, uint64_t t0, bool step)
 	uatomic_inc(&ft_rank_lane_episodes);
 	uatomic_add(&ft_rank_lane_ns, ns);
 	ft_rank_ns_max(&ft_rank_lane_ns_max, ns);
-	ft_rank_ns_max(step ? &ft_rank_lane_step_ns_max :
-		&ft_rank_lane_prom_ns_max, ns);
+	switch (kind) {
+	case FT_RANK_LANE_STEP:
+		ft_rank_ns_max(&ft_rank_lane_step_ns_max, ns);
+		break;
+	case FT_RANK_LANE_READER:
+		ft_rank_ns_max(&ft_rank_lane_rd_ns_max, ns);
+		break;
+	default:
+		ft_rank_ns_max(&ft_rank_lane_prom_ns_max, ns);
+		break;
+	}
 }
 
 /*
@@ -21824,13 +21933,178 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
 	ft_txn_op_init(ft, &op);
 	ft_rank_lane_enter(&op, &t0);
 	r = ft_rank_promote_locked(ft, nf, ft_rank_ns() + FT_RANK_PROMOTE_NS);
-	ft_rank_lane_exit(&op, t0, false);
+	ft_rank_lane_exit(&op, t0, FT_RANK_LANE_PROMOTE);
 	if (r == FT_RANK_PROMOTE_REFUSED || r == FT_RANK_PROMOTE_MISS) {
 		/* Mark N hot, so writers do not retry at once (THE PROMOTION). */
 		ft_rank_heat_saturate(m);
 		uatomic_inc(&ft->rank_gaveup);
 	}
 	return r;
+}
+
+/*
+ * READER PROMOTION (design section 5.6, opt-in with
+ * cds_ft_group_attr_set_rank_reader_promote).  A rank query notes one
+ * candidate during its sums (ft_rank_count_at_rd).  At the end of the
+ * call, still in the caller's read-side section, it makes one attempt
+ * (ft_rank_promote_reader).  The reader enters no writer scope:
+ *   - the caller's read section keeps the node allocated;
+ *   - the reader samples the bulk gate inside that section, as a point
+ *     writer does.  A bulk op raises the gate, then waits for a grace
+ *     period before its body takes a lock.  A reader which read the gate
+ *     lowered ends its attempt before that grace period ends;
+ *   - a scope could wait for the FT-wide lock with no bound, and its
+ *     exit runs the writers' follow-on.
+ * The reader takes the lane only with one try (ft_op_lane_try), and its
+ * takes give up at FT_RANK_READER_PROMOTE_NS.  So it waits for nothing
+ * without a bound.  It stores only when it holds the lane: the locks
+ * and the count of the promotion, the lane's @active, its episode
+ * statistics, and the heat of a node it gave up on.
+ */
+#ifndef FT_RANK_READER_PROMOTE_NS
+# define FT_RANK_READER_PROMOTE_NS	20000ULL
+#endif
+
+/*
+ * Debug counts of the reader promotions (_cds_ft_debug_rank_reader_counts),
+ * in debug builds only.  ATTEMPT counts the calls which noted a
+ * candidate.  Each of them ends in one of the other counts.
+ */
+enum {
+	FT_RRD_ATTEMPT,
+	FT_RRD_SKIP_EXCLUSIVE,		/* the trie is exclusive */
+	FT_RRD_SKIP_NESTED,		/* the thread is inside an FT op */
+	FT_RRD_SKIP_BULK,		/* the bulk gate is raised */
+	FT_RRD_SKIP_COUNTED,		/* N counted, pinned or retired */
+	FT_RRD_LANE_ACTIVE,		/* an episode runs */
+	FT_RRD_LANE_BUSY,		/* the try failed */
+	FT_RRD_COUNTED_IN_LANE,		/* N counted on the re-check */
+	FT_RRD_DONE,
+	FT_RRD_NONE,
+	FT_RRD_REFUSED,
+	FT_RRD_MISS,
+	FT_RRD_NR
+};
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+static unsigned long ft_rank_rd_dbg[FT_RRD_NR];
+# define FT_RRD_INC(i)	uatomic_inc(&ft_rank_rd_dbg[FT_RRD_##i])
+#else
+# define FT_RRD_INC(i)	do { } while (0)
+#endif
+
+/* Test hook (_cds_ft_debug_rank_reader_miss): attempts to end as MISS. */
+static unsigned int ft_test_rd_miss;
+
+/*
+ * Arm the candidate of a rank query on @ft.  Only the outermost query of
+ * a thread arms it.  Return true when this call armed it: the query then
+ * calls ft_rank_rd_end.
+ */
+static inline
+bool ft_rank_rd_begin(struct cds_ft *ft, struct ft_rank_rd *rd)
+{
+	if (caa_likely(!ft->rank_reader_promote) || ft_rank_rd_cur)
+		return false;
+	rd->nf = NULL;
+	rd->epoch_read = false;
+	ft_rank_rd_cur = rd;
+	return true;
+}
+
+/*
+ * One reader attempt to promote the candidate @nf of @ft (design section
+ * 5.6.5, steps 3 to 5).  The caller holds a read-side section of the
+ * group's flavor, which spans the call.
+ */
+static
+void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
+{
+	struct cds_ft_metadata *m = ft_flag_to_metadata(ft, nf);
+	enum ft_rank_promote_ret r;
+	enum ft_lane_try lt;
+	struct ft_op op;
+	unsigned long w;
+	uint64_t t0;
+
+	FT_RRD_INC(ATTEMPT);
+	if (ft->exclusive) {
+		FT_RRD_INC(SKIP_EXCLUSIVE);
+		return;
+	}
+	/* A rank query called from inside a writer, such as a verify. */
+	if (ft_wscope_depth || ft_wlock_held || ft_op_lane_depth ||
+			ft_list_locked_txns) {
+		FT_RRD_INC(SKIP_NESTED);
+		return;
+	}
+	/* Sampled in the read section, as a point writer does. */
+	if (ft_bulk_active(ft)) {
+		FT_RRD_INC(SKIP_BULK);
+		return;
+	}
+	w = ft_rank_word_load(m);
+	if (!ft_rank_word_uncounted(w) || ft_rank_word_pinned(w) ||
+			(ft_meta_state_load(m) & FT_STATE_TOMBSTONE)) {
+		FT_RRD_INC(SKIP_COUNTED);
+		return;
+	}
+	ft_txn_op_init(ft, &op);
+	lt = ft_op_lane_try(&op);
+	if (lt != FT_LANE_TRY_TAKEN) {
+		if (lt == FT_LANE_TRY_ACTIVE)
+			FT_RRD_INC(LANE_ACTIVE);
+		else
+			FT_RRD_INC(LANE_BUSY);
+		return;
+	}
+	/* A peer may have promoted N meanwhile. */
+	w = ft_rank_word_load(m);
+	if (!ft_rank_word_uncounted(w)) {
+		ft_op_lane_exit(&op);
+		FT_RRD_INC(COUNTED_IN_LANE);
+		return;
+	}
+	ft_op_lane_publish(&op);
+	t0 = ft_rank_ns();
+	if (caa_unlikely(uatomic_load(&ft_test_rd_miss, CMM_RELAXED))) {
+		uatomic_dec(&ft_test_rd_miss);
+		r = FT_RANK_PROMOTE_MISS;
+	} else {
+		r = ft_rank_promote_locked(ft, nf,
+			t0 + FT_RANK_READER_PROMOTE_NS);
+	}
+	ft_rank_lane_exit(&op, t0, FT_RANK_LANE_READER);
+	switch (r) {
+	case FT_RANK_PROMOTE_DONE:
+		FT_RRD_INC(DONE);
+		break;
+	case FT_RANK_PROMOTE_NONE:
+		FT_RRD_INC(NONE);
+		break;
+	case FT_RANK_PROMOTE_REFUSED:
+	case FT_RANK_PROMOTE_MISS:
+		if (r == FT_RANK_PROMOTE_REFUSED)
+			FT_RRD_INC(REFUSED);
+		else
+			FT_RRD_INC(MISS);
+		/* Readers then skip N for about 100 ms (section 5.6.1). */
+		ft_rank_heat_saturate(m);
+		uatomic_inc(&ft->rank_gaveup);
+		break;
+	}
+}
+
+/*
+ * End the rank query which armed @rd: make its one attempt, if it noted
+ * a candidate.
+ */
+static inline
+void ft_rank_rd_end(struct cds_ft *ft, struct ft_rank_rd *rd)
+{
+	ft_rank_rd_cur = NULL;
+	if (rd->nf)
+		ft_rank_promote_reader(ft, rd->nf);
 }
 
 /*

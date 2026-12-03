@@ -1879,7 +1879,7 @@ enum cds_ft_rank_recount_status cds_ft_rank_recount_step(
 			ft_root_dereference_acquire_prefetch(ft), buf, 0, -1,
 			&batch);
 		if (lane)
-			ft_rank_lane_exit(&st->op, t0, true);
+			ft_rank_lane_exit(&st->op, t0, FT_RANK_LANE_STEP);
 		if (!ft->exclusive)
 			flavor->read_unlock();
 	}

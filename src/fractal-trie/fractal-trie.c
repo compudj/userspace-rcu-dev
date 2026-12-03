@@ -1459,6 +1459,7 @@ unsigned long _cds_ft_debug_rank_demoted_carries(struct cds_ft *ft)
  * 65536, so a node written 65528 epochs ago or more can look hot again.
  *
  * _cds_ft_debug_rank_promote_off: while @off, no writer promotes a node.
+ * The reader promotions ignore it.
  */
 void _cds_ft_debug_rank_epoch_advance(unsigned int n)
 {
@@ -1468,6 +1469,76 @@ void _cds_ft_debug_rank_epoch_advance(unsigned int n)
 void _cds_ft_debug_rank_promote_off(int off)
 {
 	uatomic_store(&ft_rank_promote_off, off);
+}
+
+/*
+ * TEST/DEBUG (NOT public API).  Reader promotion
+ * (doc/design/ft-rank-stats-uncounted-hot-nodes.md, section 5.6).
+ *
+ * _cds_ft_debug_rank_reader_counts: copy the reader counts of the
+ * process (FT_RRD_*) into @counts[0..@nr).  Return the number of counts
+ * kept by this build: FT_RRD_NR in a debug build, 0 otherwise (the
+ * counts are then 0).
+ * _cds_ft_debug_rank_reader_miss: the next @n reader attempts which hold
+ * the lane end as MISS, without the promotion.
+ * _cds_ft_debug_rank_reader_lane_max: the longest lane episode of a
+ * reader promotion, in ns.
+ * _cds_ft_debug_rank_lane_hold: take the lane of @ft from this thread,
+ * so that a reader's try fails.  @mode 1 takes the mutex, 2 also raises
+ * @active, 0 undoes the last hold.  One hold at a time per process.
+ */
+unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
+		unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++) {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		counts[i] = i < FT_RRD_NR ? uatomic_read(&ft_rank_rd_dbg[i]) :
+			0;
+#else
+		counts[i] = 0;
+#endif
+	}
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	return FT_RRD_NR;
+#else
+	return 0;
+#endif
+}
+
+void _cds_ft_debug_rank_reader_miss(unsigned int n)
+{
+	uatomic_store(&ft_test_rd_miss, n);
+}
+
+unsigned long _cds_ft_debug_rank_reader_lane_max(void)
+{
+	return uatomic_read(&ft_rank_lane_rd_ns_max);
+}
+
+static struct cds_fair_mutex_node ft_rank_hold_node;
+static struct cds_ft *ft_rank_hold_ft;
+static int ft_rank_hold_active;
+
+void _cds_ft_debug_rank_lane_hold(struct cds_ft *ft, int mode)
+{
+	if (!mode) {
+		if (!ft_rank_hold_ft)
+			return;
+		if (ft_rank_hold_active)
+			uatomic_dec(&ft_rank_hold_ft->lane.active);
+		(void) cds_fair_mutex_unlock(&ft_rank_hold_ft->lane.lock,
+			&ft_rank_hold_node);
+		ft_rank_hold_ft = NULL;
+		ft_rank_hold_active = 0;
+		return;
+	}
+	cds_fair_mutex_lock(&ft->lane.lock, &ft_rank_hold_node);
+	ft_rank_hold_ft = ft;
+	ft_rank_hold_active = mode == 2;
+	if (ft_rank_hold_active)
+		uatomic_inc(&ft->lane.active);
 }
 
 void ft_rank_scope_follow_on_ext(struct cds_ft *ft, bool rcu)
