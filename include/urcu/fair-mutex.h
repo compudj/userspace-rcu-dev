@@ -656,18 +656,19 @@ bool cds_fair_mutex_trylock(struct cds_fair_mutex *t,
 	/*
 	 * The release orders the stores of the init before the link: a
 	 * locker which queues behind us reads our number and links to our
-	 * node.
+	 * node.  The acquire is there for ThreadSanitizer only, as the
+	 * acquire loads of __cds_fair_mutex_park().
 	 */
-	if (uatomic_cmpxchg_mo(&t->tail.p, empty, &w->node, CMM_RELEASE,
+	if (uatomic_cmpxchg_mo(&t->tail.p, empty, &w->node, CMM_ACQ_REL,
 			CMM_RELAXED) != empty)
 		return false;
 	/*
 	 * The barrier of cds_fair_mutex_lock after the grant.  Here it
-	 * comes right after the compare-and-swap, which is not a full
-	 * barrier: the empty-queue arm reads @served, a field of the
-	 * holder.  Pairs with the full barrier of the last holder's
-	 * dequeue, which emptied the queue.  See
-	 * doc/litmus/FM-trylock.litmus.
+	 * comes right after the compare-and-swap, before the empty-queue
+	 * arm reads @served, a field of the holder.  Pairs with the full
+	 * barrier of the last holder's dequeue, which emptied the queue.
+	 * See doc/litmus/FM-trylock.litmus, which models this barrier and
+	 * a release compare-and-swap.
 	 */
 	cmm_smp_mb();
 	__cds_fair_mutex_first(t, w);

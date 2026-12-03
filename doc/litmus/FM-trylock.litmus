@@ -7,7 +7,10 @@ C FM-trylock
  * in its critical section, then empties the queue: its dequeue moves the
  * tail back to the head with a cmpxchg (cds_fair_mutex_unlock()).  The
  * try loads the tail, sees the empty queue, and takes it with a
- * cmpxchg of release order (cds_fair_mutex_trylock()).  Then it issues
+ * cmpxchg (cds_fair_mutex_trylock()).  That cmpxchg has acq_rel order
+ * in the code, but the acquire is for ThreadSanitizer only.  This test
+ * models it as a release cmpxchg, so that the barrier alone forbids the
+ * outcome.  Then it issues
  * cmm_smp_mb() before it reads anything of the holder.  Bad outcome: the
  * try takes the lock, then reads the data of the critical section before
  * the last holder's write.  The test checks r0 too: r1 and r2 stay 0
@@ -17,8 +20,8 @@ C FM-trylock
  * the last holder, 2 the node of the try.
  *
  * Mapping (userspace-rcu onto LKMM): uatomic_cmpxchg with CMM_SEQ_CST ->
- * cmpxchg (full barrier on success), uatomic_cmpxchg_mo with CMM_RELEASE
- * -> cmpxchg_release, cmm_smp_mb -> smp_mb, relaxed uatomic_load and
+ * cmpxchg (full barrier on success), uatomic_cmpxchg_mo with CMM_ACQ_REL
+ * -> cmpxchg_release (see above), cmm_smp_mb -> smp_mb, relaxed uatomic_load and
  * uatomic_store -> READ_ONCE and WRITE_ONCE.
  *)
 
