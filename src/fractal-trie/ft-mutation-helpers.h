@@ -7515,8 +7515,8 @@ void ft_flip_txn_cover_member(struct ft_flip_txn *t,
 		 * abort() far from here, with no trace of the cause.  Stop
 		 * where the growth failed.
 		 */
-		fprintf(stderr, "FT COVERED FULL: out of memory growing past "
-			"%u members, member %p\n",
+		fprintf(stderr, "FT: out of memory growing the covered set "
+			"(%u members), member %p\n",
 			t->nr_covered, (void *) member);
 		fflush(stderr);
 		abort();
