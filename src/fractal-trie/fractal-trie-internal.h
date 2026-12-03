@@ -2970,7 +2970,7 @@ struct cds_ft {
 	 * - no shared-write cache-line bounce on the read path;
 	 * - no unbounded reader retry under a stream of moves.
 	 *
-	 * @move_gate_lock / @move_gate_cond / @move_gate_nr / @gate_gp_nr
+	 * @move_gate_lock / @move_gate_cond / @move_gate_nr / @gate_seq_*
 	 * serialize the movers and let them PIGGYBACK.  Only the 0->1
 	 * transition pays a grace period.  A mover that arrives while that GP
 	 * is in flight waits for it instead of starting its own.  So a burst
@@ -2992,7 +2992,7 @@ struct cds_ft {
 	 * per writer scope behind caa_likely, and it is free in steady state.
 	 *
 	 * ☠ ONE GATE, ONE GP, TWO WORDS, TWO REFCOUNTS.  The machinery below
-	 * (@move_gate_lock / @move_gate_cond / @gate_gp_nr) is SHARED, so a
+	 * (@move_gate_lock / @move_gate_cond / @gate_seq_*) is SHARED, so a
 	 * rekey burst and a detach burst still amortize into one grace period.
 	 * The refcount that decides when each WORD clears must not be shared.
 	 * A single counter would do one of two things:
@@ -3009,13 +3009,64 @@ struct cds_ft {
 	unsigned long bulk_state;
 	unsigned long bulk_gate_nr;	/* ALL bulk holders, rekey included */
 	/*
-	 * In-flight grace periods, NOT a boolean.  Each runs OUTSIDE the lock,
-	 * so TWO owners can overlap: a detach publishing @bulk_active and a
-	 * rekey then publishing @move_active each own one.  A boolean cannot
-	 * name two owners.  The second clear would release waiters whose
-	 * word has not yet had a full grace period.
+	 * The gate's sequence pair, both under @move_gate_lock.
+	 * @gate_seq_started counts the owners: an owner publishes its
+	 * word(s) and takes my_seq = ++@gate_seq_started in ONE section of
+	 * @move_gate_lock.  It then runs a full grace period
+	 * (update_synchronize_rcu) outside the lock.  Then it raises
+	 * @gate_seq_done to my_seq, if that is larger.
+	 *
+	 * Only ft_bulk_gate_seq_done writes @gate_seq_done, and only to an
+	 * owner's my_seq.  That my_seq was at most @gate_seq_started when it
+	 * was taken, and @gate_seq_started only grows.  So @gate_seq_done <=
+	 * @gate_seq_started always holds.  Thus "not pending" (see
+	 * ft_bulk_gate_gp_pending) means the two are equal.  The "neither"
+	 * path of ft_bulk_gate_enter_gp and the destroy assert rely on it.
+	 *
+	 * Equal means every published word is covered by a finished grace
+	 * period.  It does NOT mean that no owner is in flight.  An older
+	 * owner can still be inside its grace period while the two are equal:
+	 * a later owner's finished grace period also covers the older word.
+	 * The converse holds: when no owner is in flight, the two are equal.
+	 *
+	 * A waiter takes snap = @gate_seq_started at arrival and waits until
+	 * @gate_seq_done reaches snap.  Its target is fixed at arrival: owners
+	 * that come later cannot extend its wait.
+	 *
+	 * Why @gate_seq_done >= snap covers every word published before the
+	 * waiter's arrival:
+	 * - A grace period which starts after the publish of a word covers
+	 *   that word: every peer that sampled the old value has finished.
+	 * - Owners publish in lock order.  The owner of sequence k publishes
+	 *   in its lock section, before the owner of k + 1 enters its own.
+	 *   The owner of k + 1 starts its grace period after its section.  So
+	 *   that grace period started after the publish of every owner up to
+	 *   k + 1.
+	 * - @gate_seq_done = d means the owner of d finished its grace period.
+	 *   That covers the words of every owner up to d.  So the max is
+	 *   sound, even when a later owner finishes before an earlier one.
+	 * - Each word published before arrival has an owner whose sequence is
+	 *   at most snap.
+	 *
+	 * Two owners can overlap: a detach publishing @bulk_state and a
+	 * rekey then publishing @move_active each own a grace period.  No
+	 * owner waits for another: its own grace period covers every earlier
+	 * publish.
+	 *
+	 * Both are uint64_t, also on 32-bit builds.  They are read and
+	 * written only under @move_gate_lock, so no 64-bit atomic is needed
+	 * there.  The compares use the signed difference of the 64-bit
+	 * values.  That is correct while a waiter lags the newest owner by
+	 * less than 2^63 sequences.  At even 1e6 grace periods per second,
+	 * 2^63 is about 292,000 years.  So a wrap is harmless.
+	 *
+	 * @gate_gp_waits counts the waits which found a published word not
+	 * yet covered by a finished grace period (test witness,
+	 * _cds_ft_debug_gate_gp_waits).
 	 */
-	unsigned long gate_gp_nr;
+	uint64_t gate_seq_started;
+	uint64_t gate_seq_done;
+	unsigned long gate_gp_waits;
 #ifdef FT_DEBUG_BULK_WINDOW
 	/*
 	 * Bulk-window measurement state.  It is PER-TRIE, because the gate
@@ -5183,10 +5234,51 @@ extern __thread unsigned long ft_dbg_free_via;
 #endif
 
 
+/*
+ * True when sequence @seq is not done yet: no owner with a sequence at
+ * least @seq has finished its grace period.  Signed difference, so a
+ * wrap is harmless.  Under @move_gate_lock.
+ */
+static inline
+bool ft_bulk_gate_seq_before_done(struct cds_ft *ft, uint64_t seq)
+{
+	return (int64_t) (seq - ft->gate_seq_done) > 0;
+}
+
+/*
+ * True when some published word is not yet covered by a finished grace
+ * period: no owner with a sequence at least @gate_seq_started has
+ * raised @gate_seq_done to it yet.  False does not mean that no owner
+ * is in flight: an older owner can still be inside its grace period,
+ * while a later owner's finished one already covers its word.  Under
+ * @move_gate_lock.
+ */
+static inline
+bool ft_bulk_gate_gp_pending(struct cds_ft *ft)
+{
+	return ft_bulk_gate_seq_before_done(ft, ft->gate_seq_started);
+}
+
+/*
+ * The owner's end: raise @gate_seq_done to @my_seq if that is larger,
+ * and wake the waiters.  Takes @move_gate_lock.  The only writer of
+ * @gate_seq_done, so @gate_seq_done <= @gate_seq_started holds (see
+ * @gate_seq_started).
+ */
+static inline
+void ft_bulk_gate_seq_done(struct cds_ft *ft, uint64_t my_seq)
+{
+	pthread_mutex_lock(&ft->move_gate_lock);
+	if (ft_bulk_gate_seq_before_done(ft, my_seq))
+		ft->gate_seq_done = my_seq;
+	pthread_cond_broadcast(&ft->move_gate_cond);
+	pthread_mutex_unlock(&ft->move_gate_lock);
+}
 
 static inline
 void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 {
+	uint64_t my_seq;
 	bool own_gp = false;
 
 #ifdef FT_DEBUG_BULK_ELEV
@@ -5214,12 +5306,12 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 	 * A PIGGYBACK is an enter that actually WAITED on an owner's GP.  It is
 	 * not merely any non-owner.  An arrival after the GP completed waits
 	 * for nothing, and counting it would overstate "a burst pays one GP".
+	 * An arrival which then owns a GP waits for none either.  So the
+	 * count is taken in the waiter's branch below, not here.
 	 */
 	ft->bw_enters++;
 	if (ft->bulk_gate_nr == 0)
 		ft->bw_t_open = ft_bw_now();
-	else if (ft->gate_gp_nr)
-		ft->bw_piggyback++;
 	if (ft->bulk_gate_nr + 1 > ft->bw_peak)
 		ft->bw_peak = ft->bulk_gate_nr + 1;
 #endif
@@ -5283,7 +5375,12 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 			ft_es_gp_note(&_es_gate, ft);
 		}
 #endif
-		ft->gate_gp_nr++;
+		/*
+		 * Take our sequence in the SAME lock section as the publish
+		 * above.  Our grace period then starts after our publish and
+		 * after every earlier owner's (see @gate_seq_started).
+		 */
+		my_seq = ++ft->gate_seq_started;
 		pthread_mutex_unlock(&ft->move_gate_lock);
 		/*
 		 * The barrier the whole gate exists for.  Peers that were
@@ -5324,15 +5421,18 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 #else
 		ft->group->flavor->update_synchronize_rcu();
 #endif
-		pthread_mutex_lock(&ft->move_gate_lock);
-		ft->gate_gp_nr--;
-		pthread_cond_broadcast(&ft->move_gate_cond);
-		pthread_mutex_unlock(&ft->move_gate_lock);
+		/*
+		 * Raise @gate_seq_done to our sequence, and wake the waiters.
+		 * Each re-checks its OWN target, so a waiter whose target is
+		 * newer than ours sleeps again.  The owner of that target
+		 * wakes it.
+		 */
+		ft_bulk_gate_seq_done(ft, my_seq);
 		FT_BA_GATE_NOTE();
 		ft_bulk_self_depth++;
 		return;
 	}
-	if (ft->gate_gp_nr) {
+	if (ft_bulk_gate_gp_pending(ft)) {
 		/*
 		 * PIGGYBACK, and go QUIESCENT while doing it.  Under a
 		 * quiescent-state flavor (QSBR) a registered thread counts as
@@ -5345,13 +5445,20 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * read section at this point: the gate is entered BEFORE the
 		 * read lock, by contract.  A no-op on the memb / mb flavors.
 		 *
-		 * ☠ WAIT FOR ALL in-flight GPs, not for "the" one.  Our words
-		 * are already published.  But a peer may still be inside the
-		 * very GP that makes one of them safe to act on.  A waiter
-		 * cannot cheaply tell which GP covers which word.  Waiting for
-		 * every one is conservative and never wrong.  Waiting for the
-		 * wrong one would let us mutate against a peer that has not yet
-		 * observed our word.
+		 * ☠ WAIT FOR THE NEWEST SEQUENCE AT ARRIVAL, not for "the" GP
+		 * of one owner.  Our words are already published.  But a peer
+		 * may still be inside the very GP that makes one of them safe
+		 * to act on.  A waiter cannot cheaply tell which GP covers
+		 * which word.  The newest sequence covers them all (see
+		 * @gate_seq_started).  Waiting for an older one would let us
+		 * mutate against a peer that has not yet observed our word.
+		 *
+		 * The target is FIXED at arrival.  An earlier version waited
+		 * until no grace period was in flight at all.  A stream of
+		 * rekeys, each owning a new grace period, could starve that
+		 * waiter forever (Spin model spin-bulk-lane, row
+		 * head-pbulk-b2-coh).  A fixed target is done after one grace
+		 * period, whatever arrives later.
 		 *
 		 * The owner's grace period can wait for a point writer which
 		 * waits for the writer lock.  So this wait, like the owner's,
@@ -5360,19 +5467,32 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * directly, and does not enter the gate again (see the
 		 * delegate case of cds_ft_graft_swap).
 		 */
+		uint64_t snap = ft->gate_seq_started;
+
+		/* We wait on an owner's grace period: same rules as it. */
+		assert(!ft_op_in_lane());
 		assert(!ft_wlock_held);
 		assert(!ft_wscope_rcu_held);
+		ft->gate_gp_waits++;
+#ifdef FT_DEBUG_BULK_WINDOW
+		ft->bw_piggyback++;	/* a real wait; see bw_enters above */
+#endif
 		ft->group->flavor->thread_offline();
 		do {
 			pthread_cond_wait(&ft->move_gate_cond,
 					&ft->move_gate_lock);
-		} while (ft->gate_gp_nr);
+		} while (ft_bulk_gate_seq_before_done(ft, snap));
 		pthread_mutex_unlock(&ft->move_gate_lock);
 		ft->group->flavor->thread_online();
 		FT_BA_GATE_NOTE();
 		ft_bulk_self_depth++;
 		return;
 	}
+	/*
+	 * Neither: not pending means @gate_seq_done == @gate_seq_started
+	 * (done never passes started), so every word published before us
+	 * is covered.
+	 */
 	pthread_mutex_unlock(&ft->move_gate_lock);
 	FT_BA_GATE_NOTE();
 		ft_bulk_self_depth++;

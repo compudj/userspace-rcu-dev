@@ -93,7 +93,7 @@
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(165 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(166 + NR_TESTS_REKEY_DLM)	/* +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -33538,6 +33538,217 @@ static int inv_graft_swap_delegate_vs_rekey(void)
 }
 
 /*
+ * inv_bulk_gate_vs_rekey_stream: a detach + graft loop beside a stream
+ * of rekeys on the same trie.
+ *
+ * Rekey coherence is off, so each rekey publishes @move_active again
+ * and owns a new grace period.  The detach and the graft arrive while
+ * one is in flight, and wait for it.  The gate once let them wait until
+ * no grace period was in flight at all.  A rekey that re-entered before
+ * the waiter woke up then extended the wait, and a stream of rekeys
+ * could extend it forever.  Now a waiter waits for the gate sequence it
+ * read at arrival, so each bulk op completes within about one grace
+ * period.
+ *
+ * Checked: every detach and every graft completes within BGS_BOUND_MS;
+ * some of them waited for a rekey's grace period (the gate's counter,
+ * _cds_ft_debug_gate_gp_waits, in a build which exports it).
+ */
+#define BGS_MS		2000
+#define BGS_BOUND_MS	2000
+#define BGS_TAG		0xE400000000ULL
+
+extern unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft)
+	__attribute__((weak));
+
+struct bgs_ctx {
+	struct cds_ft *ft;
+	const char *name;
+	unsigned long bulk_ops, rekeys, busy;
+	unsigned long long max_ms;
+	int failed;
+};
+
+static void *bgs_bulk(void *arg)
+{
+	struct bgs_ctx *c = (struct bgs_ctx *) arg;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load() && !uatomic_load(&c->failed, CMM_RELAXED)) {
+		struct cds_ft *tmp = NULL;
+		struct timespec t0;
+		unsigned long long d;
+		enum cds_ft_status s;
+
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		s = cds_ft_detach(c->ft, (const uint8_t *) "g", 1, &tmp);
+		d = elapsed_ms(&t0);
+		if (d > c->max_ms)
+			c->max_ms = d;
+		if (s == CDS_FT_STATUS_BUSY_ERROR ||
+				s == CDS_FT_STATUS_MEMORY_ERROR) {
+			c->busy++;
+			rcu_quiescent_state();
+			continue;
+		}
+		if (s != CDS_FT_STATUS_OK || !tmp) {
+			report_violation(c->name, "cds_ft_detach: %s",
+				cds_ft_status_to_string(s));
+			uatomic_store(&c->failed, 1, CMM_RELAXED);
+			break;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		s = cds_ft_graft(c->ft, (const uint8_t *) "g", 1, tmp);
+		d = elapsed_ms(&t0);
+		if (d > c->max_ms)
+			c->max_ms = d;
+		if (s != CDS_FT_STATUS_OK) {
+			report_violation(c->name, "cds_ft_graft: %s",
+				cds_ft_status_to_string(s));
+			uatomic_store(&c->failed, 1, CMM_RELAXED);
+			break;
+		}
+		cds_ft_destroy(tmp);		/* the graft took its keys */
+		uatomic_add(&c->bulk_ops, 2);
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *bgs_rekeyer(void *arg)
+{
+	struct bgs_ctx *c = (struct bgs_ctx *) arg;
+	bool at_x = true;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load() && !uatomic_load(&c->failed, CMM_RELAXED)) {
+		enum cds_ft_status s = cds_ft_rekey_graft(c->ft,
+			(const uint8_t *) (at_x ? "y" : "x"), 1,
+			(const uint8_t *) (at_x ? "x" : "y"), 1);
+
+		if (s != CDS_FT_STATUS_OK) {
+			report_violation(c->name, "cds_ft_rekey_graft: %s",
+				cds_ft_status_to_string(s));
+			uatomic_store(&c->failed, 1, CMM_RELAXED);
+			break;
+		}
+		at_x = !at_x;
+		uatomic_inc(&c->rekeys);
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int inv_bulk_gate_vs_rekey_one(const char *name,
+		enum cds_ft_writer_sync ws)
+{
+	unsigned long base_violations = atomic_load(&violation_count);
+	const char *env = getenv("FT_INV_BGS_MS");
+	unsigned long ms = BGS_MS, last = 0, w0 = 0, waits = 0;
+	struct cds_ft_group *group;
+	struct timespec t0, t_moved;
+	struct bgs_ctx c;
+	pthread_t bt, rt;
+	int ret = 0;
+
+	if (env)
+		ms = strtoul(env, NULL, 0);
+	memset(&c, 0, sizeof(c));
+	c.name = name;
+	c.ft = create_varlen_ord_ft_ws(&group, &ws);
+	gd_put(c.ft, "x1", BGS_TAG | 1);
+	gd_put(c.ft, "x2", BGS_TAG | 2);
+	gd_put(c.ft, "g1", BGS_TAG | 3);
+	gd_put(c.ft, "g2", BGS_TAG | 4);
+	gd_put(c.ft, "a", BGS_TAG | 5);
+	gd_put(c.ft, "z", BGS_TAG | 6);
+	cds_ft_make_shared(c.ft);
+	if (_cds_ft_debug_gate_gp_waits)
+		w0 = _cds_ft_debug_gate_gp_waits(c.ft);
+
+	test_go_set(0);
+	test_stop_set(0);
+	if (pthread_create(&bt, NULL, bgs_bulk, &c) ||
+			pthread_create(&rt, NULL, bgs_rekeyer, &c))
+		abort();
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	t_moved = t0;
+	test_go_set(1);
+	while (elapsed_ms(&t0) < ms && !uatomic_load(&c.failed, CMM_RELAXED)) {
+		unsigned long now = uatomic_load(&c.bulk_ops, CMM_RELAXED);
+
+		if (now != last) {
+			last = now;
+			clock_gettime(CLOCK_MONOTONIC, &t_moved);
+		} else if (elapsed_ms(&t_moved) > BGS_BOUND_MS) {
+			/*
+			 * Stop the rekeys.  A starved waiter then wakes up,
+			 * so the joins below return.
+			 */
+			report_violation(name, "no bulk op completed for %d "
+				"ms beside %lu rekeys", BGS_BOUND_MS,
+				uatomic_load(&c.rekeys, CMM_RELAXED));
+			uatomic_store(&c.failed, 1, CMM_RELAXED);
+			break;
+		}
+		rcu_quiescent_state();
+	}
+	test_stop_set(1);
+	rcu_thread_offline();
+	pthread_join(bt, NULL);
+	pthread_join(rt, NULL);
+	rcu_thread_online();
+
+	if (_cds_ft_debug_gate_gp_waits)
+		waits = _cds_ft_debug_gate_gp_waits(c.ft) - w0;
+	if (atomic_load(&violation_count) != base_violations ||
+			uatomic_load(&c.failed, CMM_RELAXED))
+		ret = -1;
+	if (!ret && c.max_ms > BGS_BOUND_MS) {
+		report_violation(name, "a bulk op took %llu ms (bound %d)",
+			c.max_ms, BGS_BOUND_MS);
+		ret = -1;
+	}
+	if (cds_ft_verify(c.ft, stderr) != CDS_FT_STATUS_OK) {
+		report_violation(name, "cds_ft_verify failed after the run");
+		ret = -1;
+	}
+	if (!ret && (!c.bulk_ops || !c.rekeys ||
+			(_cds_ft_debug_gate_gp_waits && !waits))) {
+		report_violation(name, "no coverage: bulk ops %lu, rekeys %lu, "
+			"gate waits %lu", c.bulk_ops, c.rekeys, waits);
+		ret = -1;
+	}
+	fprintf(stderr, "# %s: bulk ops %lu (busy %lu, max %llu ms), rekeys "
+		"%lu, gate waits %lu%s -> %s\n", name, c.bulk_ops, c.busy,
+		c.max_ms, c.rekeys, waits,
+		_cds_ft_debug_gate_gp_waits ? "" : " (not exported)",
+		ret ? "RED" : "ok");
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int inv_bulk_gate_vs_rekey_stream(void)
+{
+	int ret = 0;
+
+	if (inv_bulk_gate_vs_rekey_one("inv_bulk_gate_vs_rekey_stream[fine]",
+			CDS_FT_WRITER_LOCK_FINE))
+		ret = -1;
+	if (inv_bulk_gate_vs_rekey_one("inv_bulk_gate_vs_rekey_stream[coarse]",
+			CDS_FT_WRITER_LOCK_COARSE))
+		ret = -1;
+	return ret;
+}
+
+/*
  * Check lookup_nth and lookup_nth_last while writers change a
  * rank-stats trie.
  *
@@ -36170,6 +36381,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_walk_complete_vs_writers);
 	RUN_TEST(inv_recompute_vs_writers);
 	RUN_TEST(inv_graft_swap_delegate_vs_rekey);
+	RUN_TEST(inv_bulk_gate_vs_rekey_stream);
 	RUN_TEST(inv_prefix_dup_promote_vs_extension);
 	RUN_TEST(inv_prefix_shape_zoo);
 	RUN_TEST(inv_owned_prefix_dense);

@@ -1121,6 +1121,22 @@ int _cds_ft_debug_lock_underflows_armed(void);
 void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
 void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg);
+unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft);
+
+/*
+ * Return the number of bulk gate entries on @ft which found a published
+ * word not yet covered by a finished grace period, and waited (the
+ * piggyback waits of ft_bulk_gate_enter_gp).  Counted in every build.
+ */
+unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft)
+{
+	unsigned long n;
+
+	pthread_mutex_lock(&ft->move_gate_lock);
+	n = ft->gate_gp_waits;
+	pthread_mutex_unlock(&ft->move_gate_lock);
+	return n;
+}
 
 /*
  * Return the number of lock releases which drove a lock word's

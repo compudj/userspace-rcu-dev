@@ -1168,7 +1168,15 @@ void cds_ft_destroy(struct cds_ft *ft)
 {
 	assert(ft->move_gate_nr == 0);		/* no move may still hold the gate */
 	assert(ft->bulk_gate_nr == 0);		/* nor any other bulk op */
-	assert(ft->gate_gp_nr == 0);		/* nor a grace period in flight */
+	/*
+	 * Nor a published word left uncovered by a finished grace period
+	 * (see @gate_seq_started).  The @bulk_gate_nr assert above is the
+	 * one that keeps gate owners out.  Read under the lock, as every
+	 * access of the pair is.
+	 */
+	pthread_mutex_lock(&ft->move_gate_lock);
+	assert(ft->gate_seq_done == ft->gate_seq_started);
+	pthread_mutex_unlock(&ft->move_gate_lock);
 
 	/*
 	 * A compaction the caller never ended would otherwise strand its
