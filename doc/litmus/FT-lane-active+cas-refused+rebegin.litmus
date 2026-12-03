@@ -10,8 +10,9 @@ C FT-lane-active+cas-refused+rebegin
  * The bad outcome: B reads 0, so it begins without queueing behind A.
  *
  * This is the code as it is: a full barrier after A's publish, and B's
- * release is a cmpxchg.  A failed cmpxchg orders nothing, so A's
- * refusal rests on the barrier after the publish alone.
+ * release is a cmpxchg.  A failed cmpxchg orders nothing.  So on A's
+ * side, only the barrier after the publish orders the increment before
+ * the refusal.
  *
  * Values: x is lane->active, y is the FT_STATE_LOCK bit of the lock
  * word.  Both are 0 at the start.
@@ -21,7 +22,8 @@ C FT-lane-active+cas-refused+rebegin
  * - B's take is a cmpxchg (ft_dlm_lock_now), and its release a cmpxchg
  *   (ft_meta_lock_release, staged after the commit).
  *
- * Mapping and left out: as in FT-lane-active+refused+rebegin.
+ * Mapping and left out: as in FT-lane-active+refused+rebegin.  cmpxchg
+ * here stands for its atomic_cmpxchg.
  *)
 
 {}

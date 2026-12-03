@@ -4,9 +4,9 @@ C FT-lane-active+cas-refused+rebegin+nomb
  * Result: Sometimes
  *
  * Error injection on FT-lane-active+cas-refused+rebegin: no full
- * barrier after A's publish, and A's failed cmpxchg is relaxed.  B may
- * then read 0.  The test shows that the barrier after the publish is
- * needed when A is refused at its cmpxchg too.
+ * barrier after A's publish.  B may then read 0.  The test shows that
+ * the barrier after the publish is needed when A is refused at its
+ * cmpxchg too.
  *)
 
 {}
@@ -15,8 +15,9 @@ P0(atomic_t *x, int *y)
 {
 	int r0;
 
-	atomic_inc(x);			// ft_op_lane_publish, no barrier
-	r0 = cmpxchg_relaxed(y, 0, 1);	// ft_dlm_lock_now: fails (r0 = 1)
+	atomic_inc(x);			// ft_op_lane_publish
+	// INJECTED: no smp_mb__after_atomic()
+	r0 = cmpxchg(y, 0, 1);		// ft_dlm_lock_now: fails (r0 = 1)
 }
 
 P1(atomic_t *x, int *y)

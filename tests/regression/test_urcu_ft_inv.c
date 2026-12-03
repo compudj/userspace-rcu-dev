@@ -31988,10 +31988,13 @@ static int inv_compact_busy_memory(void)
  *
  * Each key's first CWAIT_LOSE walks lose (_cds_ft_debug_compact_lose).
  * One key then waits less than the cap, and a step of several keys
- * reaches it.  Checked, from the library's compaction counts, without
- * the bulk gate and with it raised (_cds_ft_debug_bulk_gate_enter): every
- * step waits at most CWAIT_STEP_MAX times, the first step reaches the cap
- * and ends BUSY, and the pass completes.  Debug builds only.
+ * reaches it.  The test runs a pass without the bulk gate, then one with
+ * the gate raised (_cds_ft_debug_bulk_gate_enter).  It checks, from the
+ * library's compaction counts, that in each pass:
+ *   - no step waits more than CWAIT_STEP_MAX times;
+ *   - the first step reaches the cap and ends BUSY;
+ *   - the pass completes.
+ * Debug builds only.
  *
  * A lost walk has no refused word, so its wait returns at once.  So the
  * bulk leg adds a second thread.  It takes the root node's lock before

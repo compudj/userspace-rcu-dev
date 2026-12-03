@@ -3958,9 +3958,11 @@ costs 10ms × queue depth.
 
 ☑ **FIXED @2d857e80 (Mathieu's design): the graduated ladder**. It
 busy-waits, then sleeps 10→640µs doubling, then poll 1/2/4/8ms, then 16ms
-per rung. The µs rungs used nanosleep then. They use select() since
-922ca520: <time.h> hides nanosleep under -std=c99 and -std=c11. A lost race now costs ~10–60µs typical, instead of a flat
-10ms. Timer slack is the floor, and the overshoot is ≤2×. Measured:
+per rung. The µs rungs first used nanosleep. Since 922ca520 they use
+select(): <time.h> declares nanosleep only under a POSIX feature-test
+macro, so a -std=c99 or -std=c11 build could not see it. A lost race now
+costs ~10–60µs typical, instead of a flat 10ms. Timer slack is the floor,
+and the overshoot is ≤2×. Measured:
 - removes >8ms 96→0, max wall 17–20ms→4.9ms on churn;
 - test_fair_mutex green;
 - ft_unit/ft_inv smoke green;

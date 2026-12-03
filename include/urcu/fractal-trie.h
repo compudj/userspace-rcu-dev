@@ -4928,21 +4928,20 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  * BUSY there is nothing to free.  The step then re-attempts that key
  * inclusively and loses no key.  (An un-relocated node of any key pins its
  * whole old arena range against reclaim.)  @st carries the walks the key
- * lost from step to step.  Once the key has lost as many as a point
- * operation must lose, the step takes the trie's escalation lane (see
- * cds_ft_compact).
+ * lost from step to step.  A point operation takes the escalation lane
+ * after a number of lost attempts.  Once the key has lost that many walks,
+ * the step takes the lane too (see cds_ft_compact).
  * When the step returns, the trie's writers no longer queue behind its
- * key.  So a caller which pauses between steps leaves no writer queued
- * behind it.  The next step takes the lane again at its first attempt.
- * (cds_ft_compact keeps the writers queued across its own BUSY steps,
- * since it steps again at once.)
+ * key, so a caller may pause between steps.  The next step takes the lane
+ * again at its first attempt.  (cds_ft_compact keeps the writers queued
+ * across its own BUSY steps, since it steps again at once.)
  * Between two walks of a key, a step waits up to ~1.3 ms for the lock
  * word which refused the last walk.  It waits inside its read-side
  * section, so it holds back grace periods.  A step waits at most 8 times
  * in all, ~10 ms; the next lost walk ends it BUSY.  While a bulk op is
- * live, the step holds the trie-wide writer lock, and waits the same way:
- * at the bulk gate's edges, point operations can still hold node locks
- * beside it.
+ * live, the step holds the trie-wide writer lock.  It waits the same way
+ * then: while the bulk op starts and ends, point operations can still
+ * hold node locks beside it.
  */
 enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		size_t batch);

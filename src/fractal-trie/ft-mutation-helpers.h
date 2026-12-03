@@ -16508,9 +16508,10 @@ void ft_flip_txn_lock_born(struct ft_flip_txn *t, struct cds_ft_metadata *meta)
 	FT_NLC_TAKE(meta);
 #ifdef FT_DEBUG_BORN_RELEASE
 	/*
-	 * A born lock's release is staged after the txn (@rel_after).  It
-	 * runs through ft_meta_lock_release() once the commit has settled,
-	 * with ft_born_rel_after set: that release is the lock's terminal.
+	 * A born lock's release is staged after the txn (@rel_after).
+	 * ft_flip_txn_commit runs it through ft_meta_lock_release() once the
+	 * commit has settled.  It sets ft_born_rel_after around that call, so
+	 * the probe does not report it: it is the born lock's own release.
 	 * Any other strict ft_meta_lock_release() of the word is a second
 	 * release, and is the defect.  Whether the lock asserts catch it
 	 * depends on the order of the two releases and on a peer's take in

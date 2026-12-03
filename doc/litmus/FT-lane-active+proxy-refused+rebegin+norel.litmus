@@ -27,7 +27,7 @@ P1(atomic_t *x, int *y)
 
 	r2 = cmpxchg(y, 0, 1);		// B's take (LOCK)
 	smp_store_release(y, 2);	// B parks its record (proxy)
-	WRITE_ONCE(*y, 1);		// B settles: LOCK plus the new value
+	smp_store_release(y, 1);	// B settles: LOCK plus the new value
 	r1 = atomic_read(x);		// B's next ft_op_begin
 }
 

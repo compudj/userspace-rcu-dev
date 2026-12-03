@@ -1073,8 +1073,9 @@ void _cds_ft_debug_compact_preage(unsigned long n)
 }
 
 /*
- * Test hook: each walk of a key loses, as if a point writer had changed
- * its path, until the key lost this many walks in the step.  0 by default.
+ * Test hook: the number of walks of each key which lose in each step.  A
+ * lost walk acts as if a point writer had changed the key's path.  0 by
+ * default.
  */
 static unsigned long ft_compact_lose;
 
@@ -1160,7 +1161,10 @@ int _cds_ft_debug_seam_red(struct cds_ft *ft)
 static __thread struct timespec ft_compact_lane_t0;
 #endif
 
-/* ft_op_begin() for compaction: count a lane entry, start its clock. */
+/*
+ * ft_op_begin() for compaction.  In debug builds, also count a lane entry
+ * and start its clock.
+ */
 static inline
 void ft_compact_op_begin(struct ft_op *op)
 {
@@ -1177,11 +1181,12 @@ void ft_compact_op_begin(struct ft_op *op)
 /*
  * Close a compaction attempt: one walk of a key.  The key's lane episode,
  * if any, goes on.  It ends when the key is done (ft_op_episode_end in the
- * step), when the public step returns, or at cds_ft_compact_end.  Refusals counted by the lock acquires
- * (ft_acq_contended) belong to this attempt: a lost walk was aged for them
- * already (ft_compact_replan_wait, or the step's BUSY return), and those of
- * a walk that went on to succeed belong to no retry.  Drop them, so they do
- * not age the thread's next op.  Charge the time the op held the lane.
+ * step), when the public step returns, or at cds_ft_compact_end.
+ * Refusals counted by the lock acquires (ft_acq_contended) belong to this
+ * attempt: a lost walk was aged for them already (ft_compact_replan_wait,
+ * or the step's BUSY return), and those of a walk that went on to succeed
+ * belong to no retry.  Drop them, so they do not age the thread's next
+ * op.  In debug builds, charge the time the op held the lane.
  */
 static inline
 void ft_compact_op_end(struct ft_op *op)
