@@ -38387,6 +38387,7 @@ extern long cds_ft_fault_alloc_countdown;
 extern long cds_ft_fault_flip_countdown;
 extern long cds_ft_fault_lock_countdown;
 extern long cds_ft_fault_commit_countdown;
+extern int cds_ft_fault_commit_oom;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_rekey_countdown;
 
@@ -43955,6 +43956,7 @@ enum rkm_bail_knob {
 	RKM_KNOB_LOCK,		/* a missed acquire: the fold holds nothing it took */
 	RKM_KNOB_ALLOC,		/* an alloc fails INSIDE ft_merge_build */
 	RKM_KNOB_COMMIT,	/* the one commit aborts: everything built, nothing published */
+	RKM_KNOB_COMMIT_OOM,	/* the one commit runs out of memory, same depth */
 };
 
 static const char *rkm_knob_name(enum rkm_bail_knob k)
@@ -43962,6 +43964,7 @@ static const char *rkm_knob_name(enum rkm_bail_knob k)
 	switch (k) {
 	case RKM_KNOB_ALLOC:	return "alloc";
 	case RKM_KNOB_COMMIT:	return "commit";
+	case RKM_KNOB_COMMIT_OOM:	return "commit-oom";
 	default:		return "lock";
 	}
 }
@@ -44013,16 +44016,71 @@ static int rekey_merge_bail_run(long n, enum rkm_bail_knob knob)
 	case RKM_KNOB_COMMIT:
 		cds_ft_fault_commit_countdown = n;
 		break;
+	case RKM_KNOB_COMMIT_OOM:
+		cds_ft_fault_commit_countdown = n;
+		cds_ft_fault_commit_oom = 1;
+		break;
 	case RKM_KNOB_LOCK:
 	default:
 		cds_ft_fault_lock_countdown = n;
 		break;
 	}
-	drc = _cds_ft_debug_rekey_graft_simple(ft, src_key, 2, dst_key, 2);
-	fired = (knob == RKM_KNOB_COMMIT) && cds_ft_fault_commit_countdown < 0;
+	if (knob == RKM_KNOB_COMMIT_OOM) {
+		/* Through the public entry: its status is what is checked. */
+		enum cds_ft_status st = cds_ft_rekey_merge(ft, dst_key, 2,
+				src_key, 2);
+
+		drc = st == CDS_FT_STATUS_OK ? 0 :
+			st == CDS_FT_STATUS_MEMORY_ERROR ? -ENOMEM : -EINVAL;
+	} else {
+		drc = _cds_ft_debug_rekey_graft_simple(ft, src_key, 2,
+				dst_key, 2);
+	}
+	fired = (knob == RKM_KNOB_COMMIT || knob == RKM_KNOB_COMMIT_OOM) &&
+		cds_ft_fault_commit_countdown < 0;
 	cds_ft_fault_lock_countdown = -1;
 	cds_ft_fault_alloc_countdown = -1;
 	cds_ft_fault_commit_countdown = -1;
+	cds_ft_fault_commit_oom = 0;
+
+	/*
+	 * An out-of-memory commit is not retried: the public call reports
+	 * MEMORY_ERROR, and every key stays where it was.  The control
+	 * (n=1) must succeed and move the keys.
+	 */
+	if (knob == RKM_KNOB_COMMIT_OOM) {
+		uint64_t moved[2];
+		struct cds_ft_node *out;
+
+		moved[0] = ((uint64_t) RK_DX << 24) | ((uint64_t) RK_DZ << 16) |
+			(0x01ULL << 8);
+		moved[1] = ((uint64_t) RK_DX << 24) | ((uint64_t) RK_DZ << 16) |
+			(0x02ULL << 8);
+		if (n == 0 && !fired) {
+			fprintf(stderr, "merge-bail(commit-oom) n=0: the "
+				"knob never fired\n");
+			goto out;
+		}
+		if (drc != (fired ? -ENOMEM : 0)) {
+			fprintf(stderr, "merge-bail(commit-oom) n=%ld: rc=%d, "
+				"fault %s\n", n, drc,
+				fired ? "fired" : "not fired");
+			goto out;
+		}
+		rcu_read_lock();
+		for (i = 0; i < 2; i++) {
+			if (lookup_u64(ft, fired ? sub_key[i] : moved[i],
+					&out) != CDS_FT_STATUS_OK ||
+					(fired && lookup_u64(ft, moved[1],
+					&out) == CDS_FT_STATUS_OK)) {
+				rcu_read_unlock();
+				fprintf(stderr, "merge-bail(commit-oom) n=%ld: "
+					"key %d not in place\n", n, i);
+				goto out;
+			}
+		}
+		rcu_read_unlock();
+	}
 
 	/*
 	 * The COMMIT knob is a one-shot on a site the fold reaches exactly ONCE,
@@ -44117,6 +44175,10 @@ static int test_fine_lock_rekey_merge_bail(void)
 	 */
 	for (n = 0; n < 2; n++)
 		if (rekey_merge_bail_run(n, RKM_KNOB_COMMIT) < 0)
+			return -1;
+	/* Same site, out of memory: the public call reports it. */
+	for (n = 0; n < 2; n++)
+		if (rekey_merge_bail_run(n, RKM_KNOB_COMMIT_OOM) < 0)
 			return -1;
 	return 0;
 }
