@@ -22285,6 +22285,7 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 		FT_RRD_INC(SKIP_EXCLUSIVE);
 		return;
 	}
+	ft_excl_going_check_promote(ft, false);
 	/* A rank query called from inside a writer, such as a verify. */
 	if (ft_wscope_depth || ft_wlock_held || ft_op_lane_depth ||
 			ft_list_locked_txns) {
@@ -22355,6 +22356,8 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 			uatomic_inc(&ft->rank_gaveup);
 		break;
 	}
+	/* After the last store: see ft_excl_going_check_promote(). */
+	ft_excl_going_check_promote(ft, true);
 }
 
 /*

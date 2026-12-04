@@ -4435,6 +4435,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		 * dst_ft's prior access discipline.  dst_ft keeps its
 		 * own discipline.
 		 */
+		ft_excl_going_set(swap_ft, FT_EXCL_GOING_NONE);
 		swap_ft->exclusive = dst_was_exclusive;
 
 		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_OK);
@@ -5983,6 +5984,7 @@ retry_swap:
 		 * swap_ft now holds content displaced from dst_ft; inherit dst_ft's
 		 * access discipline for that content.  dst_ft keeps its own.
 		 */
+		ft_excl_going_set(swap_ft, FT_EXCL_GOING_NONE);
 		swap_ft->exclusive = dst_ft->exclusive;
 		/* Free any unused empty-swap prune reserve. */
 		if (gs_reserved)

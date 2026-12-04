@@ -558,6 +558,24 @@ void ft_assert_no_read_section(struct cds_ft *ft, const char *what)
 #endif
 }
 
+/*
+ * TEST/DEBUG (NOT public API).  In debug builds, cds_ft_make_exclusive
+ * calls @fn(@ft, @arg) after its grace period, before it sets
+ * @exclusive.  A test makes the call long with it, to run a reader
+ * there.  NULL removes it.
+ */
+static void (*ft_test_make_exclusive_hook)(struct cds_ft *, void *);
+static void *ft_test_make_exclusive_arg;
+
+void _cds_ft_debug_make_exclusive_hook(void (*fn)(struct cds_ft *, void *),
+		void *arg);
+void _cds_ft_debug_make_exclusive_hook(void (*fn)(struct cds_ft *, void *),
+		void *arg)
+{
+	ft_test_make_exclusive_arg = arg;
+	ft_test_make_exclusive_hook = fn;
+}
+
 void cds_ft_make_exclusive(struct cds_ft *ft)
 {
 	ft_assert_no_read_section(ft, "cds_ft_make_exclusive");
@@ -566,13 +584,21 @@ void cds_ft_make_exclusive(struct cds_ft *ft)
 	urcu_assert_debug(!uatomic_load(&ft->active_compact));
 	if (ft->exclusive)
 		return;
+	/* Before the grace period: see ft_excl_going_check_enter(). */
+	ft_excl_going_set(ft, FT_EXCL_GOING_GP);
 	ft_writer_lock_gp_wait(ft);
+	ft_excl_going_set(ft, FT_EXCL_GOING_DRAINED);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (ft_test_make_exclusive_hook)
+		ft_test_make_exclusive_hook(ft, ft_test_make_exclusive_arg);
+#endif
 	ft->exclusive = true;
 }
 
 void cds_ft_make_shared(struct cds_ft *ft)
 {
 	CDS_FT_SCOPED_WRITER(ft);
+	ft_excl_going_set(ft, FT_EXCL_GOING_NONE);
 	ft->exclusive = false;
 }
 
@@ -1281,6 +1307,7 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
  */
 void cds_ft_destroy(struct cds_ft *ft)
 {
+	ft_excl_going_set(ft, FT_EXCL_GOING_NONE);
 	assert(ft->move_gate_nr == 0);		/* no move may still hold the gate */
 	assert(ft->bulk_gate_nr == 0);		/* nor any other bulk op */
 	/*

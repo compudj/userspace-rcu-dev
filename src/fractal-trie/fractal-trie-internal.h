@@ -2842,6 +2842,10 @@ struct cds_ft {
 	 * permitted.
 	 */
 	bool exclusive;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	/* Debug builds: how far cds_ft_make_exclusive got (ft_excl_going). */
+	int excl_going;
+#endif
 
 	/*
 	 * Mirror of group->ordered_list_set, cached on the trie.  The
@@ -3626,6 +3630,96 @@ struct cds_ft_inode_flag *ft_parent_word(const struct cds_ft *ft,
 		struct cds_ft_inode_flag *parent_node)
 {
 	return parent_node ? parent_node : ft_trie_parent(ft);
+}
+
+/*
+ * The debug detector of the cds_ft_make_exclusive contract: no reader
+ * may enter the trie once that call is made.  The grace period of the
+ * call waits for the readers which entered before it.  A reader which
+ * entered after the grace period began may not be waited for.  It
+ * could then run beside the exclusive owner, which writes without
+ * locks and frees without grace periods.
+ *
+ * @excl_going takes three values, in debug builds only:
+ *   - FT_EXCL_GOING_NONE: no call was made, or cds_ft_make_shared (or
+ *     a graft_swap which gives the trie a new discipline) ran since.
+ *   - FT_EXCL_GOING_GP: the call stores it before its grace period.  A
+ *     reader which sees it may have entered before the call, and the
+ *     grace period waits for it.  So it proves nothing.
+ *   - FT_EXCL_GOING_DRAINED: the call stores it after its grace
+ *     period, and before it sets @exclusive.  A reader section which
+ *     was running when the grace period began cannot see this store.
+ *     So a reader which sees it entered after the call began.
+ *
+ * Two checks read it:
+ *   - ft_excl_going_check_enter(): a reader which enters a trie not yet
+ *     exclusive, and sees DRAINED, entered during the call.  Every
+ *     reader API entry runs it (ft_excl_reader_enter).
+ *   - ft_excl_going_check_promote(): the reader promotion is the only
+ *     reader which writes.  It checks once before its first store and
+ *     once after its last one.  At the start the trie is not exclusive,
+ *     or it would have returned, so DRAINED means the same as above.
+ *     At the end, DRAINED means that the attempt was still running
+ *     when the grace period ended, so the grace period did not wait
+ *     for it.  Its stores may then meet the owner's.
+ * Neither check fires for a legal reader.  The owner, and readers which
+ * the caller serializes with it, read the trie while it is exclusive:
+ * both checks skip an exclusive trie, and the promotion returns before
+ * its first check.  Release builds store and load nothing.
+ */
+enum {
+	FT_EXCL_GOING_NONE = 0,
+	FT_EXCL_GOING_GP,
+	FT_EXCL_GOING_DRAINED,
+};
+
+static inline
+void ft_excl_going_set(struct cds_ft *ft, int v)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	uatomic_store(&ft->excl_going, v, CMM_RELAXED);
+#else
+	(void) ft;
+	(void) v;
+#endif
+}
+
+static inline
+void ft_excl_going_abort(const struct cds_ft *ft, const char *what)
+{
+	fprintf(stderr, "FT EXCLUSIVE CONTRACT: %s on cds_ft %p, which "
+		"cds_ft_make_exclusive was making exclusive\n", what,
+		(const void *) ft);
+	fflush(stderr);
+	abort();
+}
+
+static inline
+void ft_excl_going_check_enter(const struct cds_ft *ft)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(uatomic_load(&ft->excl_going, CMM_RELAXED) ==
+			FT_EXCL_GOING_DRAINED) && !CMM_LOAD_SHARED(ft->exclusive))
+		ft_excl_going_abort(ft, "a reader entered");
+#else
+	(void) ft;
+#endif
+}
+
+/* @end: after the last store of the attempt, else before the first. */
+static inline
+void ft_excl_going_check_promote(const struct cds_ft *ft, bool end)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(uatomic_load(&ft->excl_going, CMM_RELAXED) ==
+			FT_EXCL_GOING_DRAINED))
+		ft_excl_going_abort(ft, end ?
+			"a reader promotion ran past the grace period" :
+			"a reader promotion started");
+#else
+	(void) ft;
+	(void) end;
+#endif
 }
 
 /*
@@ -6067,6 +6161,7 @@ struct ft_excl_reader_scope ft_excl_reader_enter(struct cds_ft *ft)
 	struct ft_excl_reader_scope scope = { .ft = ft, .claimed = false };
 	unsigned long owner;
 
+	ft_excl_going_check_enter(ft);
 	if (!ft->exclusive) {
 		/*
 		 * Concurrent mode: a well-formed reader either holds
@@ -6126,6 +6221,7 @@ struct ft_excl_reader_scope ft_excl_reader_enter(struct cds_ft *ft)
 {
 	struct ft_excl_reader_scope scope = { .ft = ft };
 
+	ft_excl_going_check_enter(ft);
 	return scope;
 }
 static inline
