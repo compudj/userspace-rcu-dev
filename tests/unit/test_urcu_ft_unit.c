@@ -37,6 +37,7 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <errno.h>
@@ -109,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 405 in every build, and 56
+ * NR_TESTS_DLM_FAULT groups counted above: 406 in every build, and 56
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -119,9 +120,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (472 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (473 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (416 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (417 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -391,6 +392,8 @@ extern long _cds_ft_debug_rank_uncounted_height(struct cds_ft *ft);
 extern unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
 		unsigned int nr);
 extern void _cds_ft_debug_rank_reader_miss(unsigned int n);
+extern void _cds_ft_debug_make_exclusive_hook(
+		void (*fn)(struct cds_ft *, void *), void *arg);
 extern unsigned long _cds_ft_debug_rank_reader_lane_max(void);
 extern int _cds_ft_debug_rank_node_set_heat(struct cds_ft *ft,
 		const uint8_t *key, size_t len, unsigned long heat);
@@ -48575,6 +48578,193 @@ static int test_rank_reader_promote_bulk_exclusive(void)
 }
 
 /*
+ * cds_ft_make_exclusive: no reader may enter the trie once the call is
+ * made.  Debug builds detect a reader which enters after the call's
+ * grace period (FT_EXCL_GOING_DRAINED in fractal-trie-internal.h).
+ *
+ * The bad sequence runs in a child, in debug builds only.  A hook stops
+ * the call after its grace period, and a reader thread runs a rank
+ * query there, which would also make a reader promotion of Y.  The
+ * child must die of SIGABRT, and its stderr must name the check.
+ *
+ * The good sequence runs here.  A reader thread queries in a loop, and
+ * reads a "published" flag at the start of each read-side section.
+ * The test clears the flag, then calls cds_ft_make_exclusive.  The
+ * owner then queries the exclusive trie, inside a read-side section as
+ * a QSBR thread always is.  None of it may abort.
+ */
+struct mxl_reader {
+	struct cds_ft *ft;
+	int go;			/* set by the hook, or 1 for the loop */
+	int done;
+	int published;		/* the good sequence: readers may enter */
+	unsigned long queries;
+	pthread_t th;
+};
+
+/* The bad reader: wait for the hook, then make one query. */
+static void *mxl_late_reader(void *arg)
+{
+	struct mxl_reader *r = (struct mxl_reader *) arg;
+
+	rcu_register_thread();
+	rcu_thread_offline();
+	while (!uatomic_load(&r->go, CMM_ACQUIRE))
+		(void) poll(NULL, 0, 1);
+	rcu_thread_online();
+	(void) rrp_query(r->ft);
+	uatomic_store(&r->done, 1, CMM_RELEASE);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/* Runs inside cds_ft_make_exclusive, after its grace period. */
+static void mxl_hook(struct cds_ft *ft, void *arg)
+{
+	struct mxl_reader *r = (struct mxl_reader *) arg;
+	unsigned int ms;
+
+	(void) ft;
+	uatomic_store(&r->go, 1, CMM_RELEASE);
+	for (ms = 0; ms < 10000 && !uatomic_load(&r->done, CMM_ACQUIRE);
+			ms++)
+		(void) poll(NULL, 0, 1);
+}
+
+static void mxl_child(void)
+{
+	struct cds_ft_group *group;
+	struct mxl_reader r;
+
+	memset(&r, 0, sizeof(r));
+	r.ft = rrp_fill(true, &group);
+	_cds_ft_debug_rank_epoch_advance(8);
+	if (pthread_create(&r.th, NULL, mxl_late_reader, &r))
+		_exit(3);
+	_cds_ft_debug_make_exclusive_hook(mxl_hook, &r);
+	cds_ft_make_exclusive(r.ft);
+	_cds_ft_debug_make_exclusive_hook(NULL, NULL);
+	rcu_thread_offline();
+	pthread_join(r.th, NULL);
+	rcu_thread_online();
+	/* Not reached: the reader aborted the child. */
+	_exit(uatomic_load(&r.done, CMM_ACQUIRE) ? 4 : 5);
+}
+
+/* The good reader: enter only while the trie is published. */
+static void *mxl_loop_reader(void *arg)
+{
+	struct mxl_reader *r = (struct mxl_reader *) arg;
+
+	rcu_register_thread();
+	for (;;) {
+		rcu_read_lock();
+		if (!uatomic_load(&r->published, CMM_RELAXED)) {
+			rcu_read_unlock();
+			break;
+		}
+		(void) rrp_query(r->ft);
+		rcu_read_unlock();
+		r->queries++;
+		rcu_quiescent_state();
+	}
+	uatomic_store(&r->done, 1, CMM_RELEASE);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int test_make_exclusive_late_reader(void)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	const bool debug = true;
+#else
+	const bool debug = false;
+#endif
+	struct cds_ft_group *group;
+	struct mxl_reader r;
+	char buf[512];
+	int pipefd[2], status, ret = 0;
+	ssize_t n, len = 0;
+	pid_t pid;
+
+	memset(&r, 0, sizeof(r));
+	/* The bad sequence, in a child.  A release build has no hook. */
+	if (!debug)
+		goto good;
+	if (pipe(pipefd))
+		return -1;
+	rcu_thread_offline();
+	call_rcu_before_fork();
+	pid = fork();
+	if (pid < 0) {
+		call_rcu_after_fork_parent();
+		rcu_thread_online();
+		return -1;
+	}
+	if (pid == 0) {
+		/* The abort is the pass condition: no core (excl_neg). */
+		struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
+
+		call_rcu_after_fork_child();
+		rcu_thread_online();
+		(void) setrlimit(RLIMIT_CORE, &rl);
+		close(pipefd[0]);
+		if (dup2(pipefd[1], 2) < 0)
+			_exit(2);
+		mxl_child();
+		_exit(42);	/* unreachable */
+	}
+	call_rcu_after_fork_parent();
+	rcu_thread_online();
+	close(pipefd[1]);
+	while (len < (ssize_t) sizeof(buf) - 1 &&
+			(n = read(pipefd[0], buf + len,
+				sizeof(buf) - 1 - len)) > 0)
+		len += n;
+	buf[len] = '\0';
+	close(pipefd[0]);
+	if (waitpid(pid, &status, 0) != pid)
+		return -1;
+	if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT ||
+			!strstr(buf, "FT EXCLUSIVE CONTRACT: a reader entered")) {
+		fprintf(stderr, "make_exclusive late reader: status 0x%x, "
+			"stderr \"%s\", expected SIGABRT\n", status, buf);
+		ret = -1;
+	}
+
+good:
+	/* The good sequence, here. */
+	r.ft = rrp_fill(true, &group);
+	_cds_ft_debug_rank_epoch_advance(8);
+	r.published = 1;
+	if (pthread_create(&r.th, NULL, mxl_loop_reader, &r)) {
+		(void) rln_finish(r.ft, group);
+		return -1;
+	}
+	(void) poll(NULL, 0, 5);
+	uatomic_store(&r.published, 0, CMM_RELAXED);
+	cds_ft_make_exclusive(r.ft);
+	(void) rrp_query(r.ft);		/* the owner reads */
+	rcu_thread_offline();
+	pthread_join(r.th, NULL);
+	rcu_thread_online();
+	cds_ft_make_shared(r.ft);
+	(void) rrp_query(r.ft);
+	diag("make_exclusive late reader: %s child, %lu good queries",
+		debug ? "debug" : "release", r.queries);
+	if (!ret && rdyn_uncounted(r.ft) != 1) {
+		fprintf(stderr, "make_exclusive good sequence: Y not "
+			"promoted\n");
+		ret = -1;
+	}
+	if (!ret)
+		ret = runc_check_all(r.ft, "make_exclusive late reader");
+	if (rln_finish(r.ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A reader promotion updates the statistics in debug builds only
  * (FT_RANK_RD_STATS).  Run a REFUSED reader promotion, then a DONE one.
  * In a release build, none of these counts may move:
@@ -48857,6 +49047,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_reader_promote_bulk_exclusive);
 	RUN_TEST(test_rank_reader_promote_stats);
 	RUN_TEST(test_rank_reader_promote_threshold);
+	RUN_TEST(test_make_exclusive_late_reader);
 	RUN_TEST(test_rank_promote_follow_on_gate);
 	RUN_TEST(test_rank_recount);
 	RUN_TEST(test_rank_recount_steps);
