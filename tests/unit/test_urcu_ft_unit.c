@@ -39071,23 +39071,32 @@ extern long cds_ft_fault_detach_copy_countdown;
 
 /*
  * A rekey's record_only detach which fails after its junction
- * recompaction (cds_ft_fault_detach_copy_countdown).  The real failures
- * there need a peer: a lock it holds, or a node it changed since the
- * plan.  The detach has then built the junction's DEL copy, born locked
- * on the rekey's txn.  It must hand the copy out, and the rekey frees it
- * after it destroys the txn (87f6a7b8).  Freeing it before would make
- * the destroy release a lock word inside a freed node.
+ * recompaction (cds_ft_fault_detach_copy_countdown).  Under record_only,
+ * the detach records into the rekey's txn, and the rekey commits it.
+ * The real failures there need a peer: a lock it holds, or a node it
+ * changed since the plan.  The detach has then built the junction's DEL
+ * copy, born locked on the rekey's txn.  It must hand the copy out, and
+ * the rekey frees it after it destroys the txn (87f6a7b8).  Freed
+ * before, the copy's lock word would stay in the txn's lock registry
+ * until the destroy.  The destroy skips born entries, so it would not
+ * release that word.  The check of cds_ft_free_item_unpublished catches
+ * the early free instead (FT_OPEN_TXN_LIST, in debug and fault builds).
  *
  * Run the shapes of rrf_sweep, for cds_ft_rekey_merge and
  * cds_ft_rekey_graft, and fail the first such detach of each op.  The
- * rekey then retries.  After each op:
+ * failed attempt leaves the trie as it was, and the knob fails one
+ * detach only.  So the rekey's retry runs the same attempt without the
+ * fault.  After each op:
  *   - cds_ft_verify is clean;
- *   - no lock release underflows, when the detector is armed;
- *   - the keys are those after the move when the op succeeded, those
- *     before it otherwise.
+ *   - no lock release underflows, when the lock tracker is armed
+ *     (FT_DT_ARMED);
+ *   - an op whose detach failed returns CDS_FT_STATUS_OK, and the keys
+ *     are those after the move;
+ *   - an op which never reached the knob keeps the keys of its outcome:
+ *     those after the move when it succeeded, those before it otherwise.
  * At the end, the detach must have handed the copy out
  * (_cds_ft_debug_detach_copy_handouts) at least once.  Otherwise no
- * shape reaches the arm, and the test proves nothing.
+ * shape reaches the knob, and the test proves nothing.
  */
 static int test_rekey_detach_copy_fault(void)
 {
@@ -39107,6 +39116,7 @@ static int test_rekey_detach_copy_fault(void)
 			struct cds_ft_group *group;
 			struct cds_ft *ft = rrf_create(&group, 0);
 			enum cds_ft_status st;
+			bool hit;
 			int i;
 
 			rcu_read_lock();
@@ -39122,9 +39132,16 @@ static int test_rekey_detach_copy_fault(void)
 				cds_ft_rekey_graft(ft,
 					(const uint8_t *) dst, strlen(dst),
 					(const uint8_t *) src, strlen(src));
-			if (cds_ft_fault_detach_copy_countdown < 0)
+			hit = cds_ft_fault_detach_copy_countdown < 0;
+			if (hit)
 				fired++;
 			cds_ft_fault_detach_copy_countdown = -1;
+			if (hit && st != CDS_FT_STATUS_OK) {
+				fprintf(stderr, "seed %lu %s: %s after the "
+					"failed detach, expected OK\n", seed,
+					op, cds_ft_status_to_string(st));
+				ret = -1;
+			}
 			if (armed && _cds_ft_debug_lock_underflows() != uf0) {
 				fprintf(stderr, "seed %lu %s: a lock release "
 					"underflowed\n", seed, op);
