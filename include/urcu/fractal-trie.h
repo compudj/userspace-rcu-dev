@@ -3870,8 +3870,11 @@ enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
  *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
  *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
  * They do so only for a node which they had to add up, whose children
- * are all counted, and whose writes have cooled down.  The result of
- * the call does not change.
+ * are all counted, and whose writes have slowed down.  They accept a
+ * recent write rate twice as high as the writers' own promotions do.
+ * So a node which still gets a few writes may be made counted again,
+ * and the writers may make it uncounted again later.  The result of the
+ * call does not change.
  *
  * Such a call makes at most one attempt, inside the caller's read-side
  * section.  It takes an internal lock of the trie only if that lock is

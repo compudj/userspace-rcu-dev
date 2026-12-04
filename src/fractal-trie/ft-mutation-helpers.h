@@ -21355,10 +21355,26 @@ bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
 #endif
 
 /*
+ * FT_RANK_READER_PROMOTE_T is the heat below which a rank query with
+ * reader promotion notes a candidate: 2T (design section 5.6.2,
+ * decision 8).  Only the reader's candidate test uses it.  The writers'
+ * follow-on, the demotion and the recount keep FT_RANK_PROMOTE_T.  So a
+ * reader also promotes a node which writers still find warm.  Beside
+ * steady writers, this made count_keys 13% to 49% faster than T, with
+ * no measurable cost to the writers.  4T and 8T cost the writers 2% to
+ * 4% with 16 writers, and caused 2 to 3 times more churn.
+ * A just demoted node (heat 255) falls below 8 after 5 epochs without
+ * writes, about 84 ms.
+ */
+#ifndef FT_RANK_READER_PROMOTE_T
+# define FT_RANK_READER_PROMOTE_T	(2 * FT_RANK_PROMOTE_T)
+#endif
+
+/*
  * BENCH KNOBS of the reader promotion (FT_BENCH_RANK_READER, never in a
  * normal build).  Design section 5.6.12, test 13 measures them:
  *   - ft_bench_rd_t: the heat below which a rank query notes a
- *     candidate.  Default FT_RANK_PROMOTE_T, the writers' T;
+ *     candidate.  Default FT_RANK_READER_PROMOTE_T (2T);
  *   - ft_bench_rd_k: how many candidates a rank query notes and tries,
  *     one attempt each.  Default 1, at most FT_BENCH_RD_K_MAX;
  *   - ft_bench_rd_set: the nodes which a reader promoted.  A demotion
@@ -21373,7 +21389,7 @@ bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
 # define FT_BENCH_RD_K_MAX	16
 # define FT_BENCH_RD_SET_BITS	16
 # define FT_BENCH_RD_PROBE	8
-static unsigned long ft_bench_rd_t = FT_RANK_PROMOTE_T;
+static unsigned long ft_bench_rd_t = FT_RANK_READER_PROMOTE_T;
 static unsigned int ft_bench_rd_k = 1;
 static struct cds_ft_metadata *ft_bench_rd_set[1U << FT_BENCH_RD_SET_BITS];
 static unsigned long ft_bench_rd_redemote;
@@ -21422,7 +21438,7 @@ void ft_bench_rd_demoted(struct cds_ft_metadata *m)
 	}
 }
 #else
-# define FT_RANK_RD_T	FT_RANK_PROMOTE_T
+# define FT_RANK_RD_T	FT_RANK_READER_PROMOTE_T
 #endif
 
 static __thread unsigned int ft_rank_heat_tick;
@@ -21669,7 +21685,7 @@ unsigned long ft_rank_count_at(struct cds_ft *ft,
  * A rank query with reader promotion on (design section 5.6.5, step 1):
  * the candidate which its sums note.  @ft is the trie of the query: a
  * sum of another trie notes nothing.  @nf is the first uncounted,
- * unpinned node of height 0 whose heat is below FT_RANK_PROMOTE_T, or
+ * unpinned node of height 0 whose heat is below FT_RANK_RD_T (2T), or
  * NULL.  @epoch is the heat clock, read at most once per call.  The
  * query owns this struct, on its stack.  ft_rank_rd_cur points to it
  * while the query runs.
@@ -21691,7 +21707,7 @@ struct ft_rank_rd {
 
 static __thread struct ft_rank_rd *ft_rank_rd_cur;
 
-/* Note @nf in @rd if its heat is below T.  @m is its metadata. */
+/* Note @nf in @rd if its heat is below 2T.  @m is its metadata. */
 static
 void ft_rank_rd_note(struct ft_rank_rd *rd, struct cds_ft_inode_flag *nf,
 		const struct cds_ft_metadata *m)
@@ -22089,6 +22105,11 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
  * call, still in the caller's read-side section, it makes one attempt
  * (ft_rank_promote_reader).
  *
+ * The candidate's heat must be below FT_RANK_READER_PROMOTE_T (2T), not
+ * the writers' T.  So a reader also promotes a node whose writes have
+ * slowed down but not stopped.  A writer may demote it again.  The
+ * writers' own promotions keep T.
+ *
  * The reader enters no writer scope.  It needs none:
  *   - the caller's read section keeps the node allocated;
  *   - the reader samples the bulk gate inside that section, as a point
@@ -22271,7 +22292,7 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 			FT_RRD_INC(REFUSED);
 		else
 			FT_RRD_INC(MISS);
-		/* Readers then skip N for about 100 ms (section 5.6.1). */
+		/* Readers then skip N for about 84 ms (5 epochs). */
 		ft_rank_heat_saturate(m);
 		if (FT_RANK_RD_STATS)
 			uatomic_inc(&ft->rank_gaveup);

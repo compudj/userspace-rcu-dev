@@ -1515,9 +1515,9 @@ unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
  * section 5.6.12, test 13.
  *
  * _cds_ft_bench_rank_reader_set: the rank queries note a candidate whose
- * heat is below @t (the writers' T is FT_RANK_PROMOTE_T), and try up to
- * @k candidates per call, @k clamped to [1, FT_BENCH_RD_K_MAX].  Set it
- * before the readers start.
+ * heat is below @t (default FT_RANK_READER_PROMOTE_T, 2T; the writers'
+ * T is FT_RANK_PROMOTE_T), and try up to @k candidates per call, @k
+ * clamped to [1, FT_BENCH_RD_K_MAX].  Set it before the readers start.
  * _cds_ft_bench_rank_reader_redemotions: the demotion records which
  * found a node that a reader had promoted (see ft_bench_rd_set).
  */
