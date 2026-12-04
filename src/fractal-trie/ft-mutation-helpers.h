@@ -21343,8 +21343,11 @@ bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
  * 4, and an epoch of about 16.8 ms:
  *   - a node just demoted (heat 255) falls below 4 after 6 epochs without
  *     writes, about 100 ms;
- *   - a node stays at 4 or more while about 2 samples (32 count walks)
- *     stop on it per epoch.
+ *   - no writer promotes a node while 3 or more samples (48 count walks)
+ *     stop on it per epoch.  With s samples per epoch, spread out, an
+ *     epoch halves the heat from about 2s to s.  The epoch's first
+ *     sample then stores s + 1, and the test is on that value.  So the
+ *     samples see 4 or more from s = 3 on.
  * No measurement has tuned either value.
  */
 #ifndef FT_RANK_HEAT_SAMPLE_SHIFT
