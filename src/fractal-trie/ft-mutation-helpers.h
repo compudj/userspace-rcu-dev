@@ -5050,8 +5050,9 @@ struct ft_flip_txn *ft_flip_txn_acquire_bounded_at(FT_TK_SITE_PARAM
  * reservation, so it fails through the same bails as a failed
  * ft_flip_txn_reserve.  The growth at record time keeps its own knob
  * (cds_ft_fault_relafter_countdown).  So a test can arm that knob alone,
- * and check that a pre-reserved txn never consumes it.  The
- * reservation's knob is consulted only when the list must grow.
+ * and check that a pre-reserved txn never consumes it
+ * (test_rel_after_reserved_fault).  The reservation's knob is consulted
+ * only when the list must grow.
  */
 static inline
 bool ft_flip_txn_rel_after_reserve(struct ft_flip_txn *t, unsigned int want)
@@ -5059,6 +5060,14 @@ bool ft_flip_txn_rel_after_reserve(struct ft_flip_txn *t, unsigned int want)
 	unsigned int cap = t->cap_rel_after;
 	struct cds_ft_metadata **p;
 
+#ifdef FT_RED_REL_AFTER_NO_RESERVE
+	/*
+	 * RED CONTROL, never shipped: reserve nothing.  A pre-reserved txn
+	 * which stages more than the floor then reaches the growth, and
+	 * test_rel_after_reserved_fault stops.
+	 */
+	want = 0;
+#endif
 	if (caa_likely(want <= cap))
 		return true;
 #ifdef FEATURE_FT_FAULT_INJECT
@@ -5192,9 +5201,15 @@ bool ft_flip_txn_reserve_extra(struct ft_flip_txn *t, unsigned int extra)
 	 * staged pure releases before its first reservation would end
 	 * with more staged words than its reservation.  So never widen
 	 * from less than the words already staged.
+	 *
+	 * RED CONTROL FT_RED_RESERVE_EXTRA_FROM_RECORDS, never shipped:
+	 * widen from the stored records only.
+	 * test_rel_after_staged_before_reserve then stops.
 	 */
+#ifndef FT_RED_RESERVE_EXTRA_FROM_RECORDS
 	if (cur < t->nr_rel_after)
 		cur = t->nr_rel_after;
+#endif
 
 #ifdef FT_DEBUG_RESERVE_RATCHET
 	{

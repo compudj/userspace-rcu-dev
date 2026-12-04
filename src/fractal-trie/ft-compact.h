@@ -1253,6 +1253,23 @@ int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
  * the floor (FT_FLIP_TXN_FLOOR_REL_AFTER), the list grows.  Then commit.  To
  * fail that growth, arm cds_ft_fault_relafter_countdown before the call.
  *
+ * With @reserve 1, first pre-reserve the txn as a bounded op does.
+ * Reserve @n + 1 records (ft_flip_txn_reserve), one per release record:
+ * the root's and each fresh node's.  These records are pure releases and
+ * store nothing, but a bounded op counts them.  That reservation also
+ * sizes the list for the @n + 1 releases, so staging never grows it, and
+ * the commit cannot fail.  Then reserve a lock set of @n + 1
+ * (ft_flip_txn_reserve_lockset), so that registering the @n + 1 locks
+ * never allocates either.
+ *
+ * With @reserve 2, stage first and reserve after, as an op which widens
+ * a txn it did not pre-reserve.  Stage the root's release and those of
+ * @n fresh nodes on the txn as created.  Then widen it by @n records
+ * (ft_flip_txn_reserve_extra), and reserve a lock set of 2 * @n + 1.
+ * Then stage the releases of @n more fresh nodes.  The widening must
+ * count the @n + 1 releases already staged, which store no record.
+ * Otherwise the list grows after the reservation.
+ *
  * Store the commit's status in @status: 0 for OK, -ENOMEM for
  * MEMORY_ERROR, -EAGAIN for any other status.  @status is written only
  * when the hook returns 0 or -EBUSY.
@@ -1260,27 +1277,31 @@ int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
  * Return:
  *   - -EINVAL if the root is not a plain internal node;
  *   - -EAGAIN if the root's lock is already taken;
- *   - -ENOMEM if a node or the txn cannot be allocated;
+ *   - -ENOMEM if a node, the txn or its reservation cannot be
+ *     allocated;
  *   - -EBUSY if the root's lock is still held after the commit;
  *   - 0 otherwise.
  * The fresh nodes are freed unpublished.  Call it from an online thread,
  * outside any read section and writer scope.
  */
 int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
-		int *status);
+		int reserve, int *status);
 int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
-		int *status)
+		int reserve, int *status)
 {
 	const struct rcu_flavor_struct *flavor = ft->group->flavor;
 	struct cds_ft_inode **fresh;
 	struct cds_ft_inode_flag *nf;
 	struct cds_ft_metadata *m = NULL, *fm;
 	struct ft_flip_txn *t;
-	unsigned int i, nr = 0;
+	unsigned int i, nr = 0, nr_fresh;
+	bool oom = false;
 	uintptr_t snap;
 	int ret = -EINVAL;
 
-	fresh = (struct cds_ft_inode **) calloc(n ? n : 1, sizeof(*fresh));
+	nr_fresh = reserve == 2 ? 2 * n : n;
+	fresh = (struct cds_ft_inode **) calloc(nr_fresh ? nr_fresh : 1,
+			sizeof(*fresh));
 	if (!fresh)
 		return -ENOMEM;
 	flavor->read_lock();
@@ -1294,6 +1315,11 @@ int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
 	if (ret)
 		goto out;
 	t = ft_flip_txn_create(ft);
+	if (t && reserve == 1 && (!ft_flip_txn_reserve(t, n + 1) ||
+			!ft_flip_txn_reserve_lockset(t, n + 1))) {
+		ft_flip_txn_destroy(t);
+		t = NULL;
+	}
 	if (!t) {
 		ft_meta_lock_release(m);
 		ret = -ENOMEM;
@@ -1307,7 +1333,18 @@ int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
 			break;
 		ft_flip_txn_lock_born(t, fm);
 	}
-	if (nr < n) {
+	if (nr == n && reserve == 2) {
+		if (!ft_flip_txn_reserve_extra(t, n) ||
+				!ft_flip_txn_reserve_lockset(t, 2 * n + 1))
+			oom = true;
+		for (; !oom && nr < nr_fresh; nr++) {
+			fresh[nr] = alloc_cds_ft_node(ft, &ft_types[0], &fm);
+			if (!fresh[nr])
+				break;
+			ft_flip_txn_lock_born(t, fm);
+		}
+	}
+	if (oom || nr < nr_fresh) {
 		ft_flip_txn_destroy(t);
 		ret = -ENOMEM;
 		goto out;

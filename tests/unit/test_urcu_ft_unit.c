@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 419 in every build, and 62
+ * NR_TESTS_DLM_FAULT groups counted above: 419 in every build, and 64
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (481 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (483 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (419 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -413,7 +413,7 @@ extern void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 extern void _cds_ft_debug_restate_bails(unsigned long *bails,
 		unsigned long *reg);
 extern int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
-		int *status);
+		int reserve, int *status);
 extern unsigned long _cds_ft_debug_detach_copy_handouts(void);
 extern void _cds_ft_debug_insert_abort_frees(unsigned long *frees,
 		unsigned long *reg);
@@ -39362,11 +39362,12 @@ extern long cds_ft_fault_relafter_countdown;
  * release, then stages 300 more releases with fresh nodes locked at
  * birth.  So the list grows once, before the commit.
  *
- * A failed growth must not stop the process.  The txn latches its
- * out-of-memory mark and the commit reports MEMORY_ERROR.  The commit
- * then releases the root's lock, and every key stays in place.  A run
- * with no failure commits OK and releases the root's lock too.  The knob
- * must be consumed, or the growth was never reached.
+ * A failed growth must not stop the process, since this txn is not
+ * pre-reserved (@reserve 0).  The txn latches its out-of-memory mark,
+ * and the commit reports MEMORY_ERROR.  The commit then releases the
+ * root's lock, and every key stays in place.  A run with no failure
+ * commits OK and releases the root's lock too.  The knob must be
+ * consumed, or the growth was never reached.
  */
 static int test_rel_after_grow_fault(void)
 {
@@ -39386,7 +39387,7 @@ static int test_rel_after_grow_fault(void)
 				&node_alloc(i)->node);
 		rcu_read_unlock();
 		cds_ft_fault_relafter_countdown = fail ? 0 : -1;
-		r = _cds_ft_debug_rel_after_grow(ft, 300, &st);
+		r = _cds_ft_debug_rel_after_grow(ft, 300, 0, &st);
 		if (fail && cds_ft_fault_relafter_countdown != -1) {
 			fprintf(stderr, "rel_after fault: the growth was "
 				"never reached\n");
@@ -39418,6 +39419,146 @@ static int test_rel_after_grow_fault(void)
 		if (drain_and_destroy(ft, group))
 			ret = -1;
 	}
+	return ret;
+}
+
+extern unsigned long cds_ft_fault_relafter_resv_staged;
+
+/*
+ * Stage 601 releases on a pre-reserved txn, with the hook of
+ * test_rel_after_grow_fault: the release of the root and those of 600
+ * fresh nodes.  Its commit cannot fail, so staging must never grow its
+ * list: the record reservation already sized it.
+ *
+ * Arm the growth fault (cds_ft_fault_relafter_countdown).  Without the
+ * arm, a build without the asserts of ft_flip_txn_release_after_add
+ * would grow the list and pass.  With the arm, a growth fails, and a
+ * pre-reserved txn whose growth fails stops the process.  Debug builds
+ * stop earlier, at those asserts.  The knob must still be armed after
+ * the call.
+ *
+ * The commit must return OK, release the root's lock and keep every
+ * key.  The arm-yield counter cds_ft_fault_relafter_resv_staged must
+ * count the releases staged past the floor: 601 - 257 = 344.  The red
+ * control FT_RED_REL_AFTER_NO_RESERVE removes the reservation of the
+ * list.  The txn then reaches the growth, and the process stops.
+ */
+static int test_rel_after_reserved_fault(void)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1" };
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_varlen_pernode_ft(&group);
+	struct cds_ft_node *out;
+	unsigned long staged0 = cds_ft_fault_relafter_resv_staged, staged;
+	unsigned int i;
+	int st = 1, r, ret = 0;
+
+	rcu_read_lock();
+	for (i = 0; i < 4; i++)
+		cds_ft_insert(ft, (const uint8_t *) keys[i], 2,
+			&node_alloc(i)->node);
+	rcu_read_unlock();
+	cds_ft_fault_relafter_countdown = 0;
+	r = _cds_ft_debug_rel_after_grow(ft, 600, 1, &st);
+	if (cds_ft_fault_relafter_countdown != 0) {
+		fprintf(stderr, "rel_after reserved: the growth was "
+			"reached\n");
+		ret = -1;
+	}
+	cds_ft_fault_relafter_countdown = -1;
+	staged = cds_ft_fault_relafter_resv_staged - staged0;
+	diag("rel_after reserved, growth fault armed: hook %d, commit %d, "
+		"%lu staged past the floor", r, st, staged);
+	if (r || st != 0 || staged != 600 + 1 - 257) {
+		fprintf(stderr, "rel_after reserved: hook %d, commit %d, "
+			"staged past the floor %lu\n", r, st, staged);
+		ret = -1;
+	}
+	rcu_read_lock();
+	for (i = 0; i < 4 && !ret; i++) {
+		out = NULL;
+		if (cds_ft_eager_lookup_key(ft, (const uint8_t *) keys[i], 2,
+				0, &out) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "rel_after reserved: key %s lost\n",
+				keys[i]);
+			ret = -1;
+		}
+	}
+	if (!ret && cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+		ret = -1;
+	rcu_read_unlock();
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Stage 201 releases on a txn which is not reserved yet: the root's and
+ * those of 200 fresh nodes.  Then widen it by 200 records
+ * (ft_flip_txn_reserve_extra), and stage 200 more.  The first 201
+ * releases store no record, so the widening must count them from the
+ * list.  It then reserves 401, and the list never grows after it.
+ *
+ * Arm the growth fault (cds_ft_fault_relafter_countdown), as
+ * test_rel_after_reserved_fault does: a growth after the widening stops
+ * the process in every build.  The 201 releases staged first fit in the
+ * floor, so they do not grow the list either.  The knob must still be
+ * armed after the call.
+ *
+ * The commit must return OK, release the root's lock and keep every
+ * key.  The arm-yield counter cds_ft_fault_relafter_resv_staged must
+ * count the releases staged past the floor: 401 - 257 = 144.  The red
+ * control FT_RED_RESERVE_EXTRA_FROM_RECORDS widens from the stored
+ * records only, and the txn has none: it reserves 200.  Debug builds
+ * then stop at the bound assert of ft_flip_txn_release_after_add, and
+ * release builds at the growth.
+ */
+static int test_rel_after_staged_before_reserve(void)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1" };
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_varlen_pernode_ft(&group);
+	struct cds_ft_node *out;
+	unsigned long staged0 = cds_ft_fault_relafter_resv_staged, staged;
+	unsigned int i;
+	int st = 1, r, ret = 0;
+
+	rcu_read_lock();
+	for (i = 0; i < 4; i++)
+		cds_ft_insert(ft, (const uint8_t *) keys[i], 2,
+			&node_alloc(i)->node);
+	rcu_read_unlock();
+	cds_ft_fault_relafter_countdown = 0;
+	r = _cds_ft_debug_rel_after_grow(ft, 200, 2, &st);
+	if (cds_ft_fault_relafter_countdown != 0) {
+		fprintf(stderr, "rel_after staged first: the growth was "
+			"reached\n");
+		ret = -1;
+	}
+	cds_ft_fault_relafter_countdown = -1;
+	staged = cds_ft_fault_relafter_resv_staged - staged0;
+	diag("rel_after staged first, growth fault armed: hook %d, "
+		"commit %d, %lu staged past the floor", r, st, staged);
+	if (r || st != 0 || staged != 2 * 200 + 1 - 257) {
+		fprintf(stderr, "rel_after staged first: hook %d, commit %d, "
+			"staged past the floor %lu\n", r, st, staged);
+		ret = -1;
+	}
+	rcu_read_lock();
+	for (i = 0; i < 4 && !ret; i++) {
+		out = NULL;
+		if (cds_ft_eager_lookup_key(ft, (const uint8_t *) keys[i], 2,
+				0, &out) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "rel_after staged first: key %s "
+				"lost\n", keys[i]);
+			ret = -1;
+		}
+	}
+	if (!ret && cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+		ret = -1;
+	rcu_read_unlock();
+	if (drain_and_destroy(ft, group))
+		ret = -1;
 	return ret;
 }
 
@@ -50595,6 +50736,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_reserve_fault_sweep_rank);
 	RUN_TEST(test_rekey_lockreg_fault);
 	RUN_TEST(test_rel_after_grow_fault);
+	RUN_TEST(test_rel_after_reserved_fault);
+	RUN_TEST(test_rel_after_staged_before_reserve);
 	RUN_TEST(test_rekey_detach_copy_fault);
 	RUN_TEST(test_insert_commit_abort_fault);
 	RUN_TEST(test_rekey_coherence_relational_fault);
