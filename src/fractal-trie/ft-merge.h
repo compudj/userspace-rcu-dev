@@ -3934,8 +3934,9 @@ merge_spine_retry:
 		 * be freed with the root it landed on.  If a peer populated
 		 * dst, fall through to the DIVERGED path below.  That path
 		 * merges into a populated destination.  An up-front
-		 * cnt_dst != 0 would have taken the same path.  On a held
-		 * root, report BUSY.
+		 * cnt_dst != 0 would have taken the same path.  A refused
+		 * fence reports BUSY.  None is expected: see WHY THE BULK
+		 * ROOT TAKES NEED NO LANE.
 		 */
 		fence_ret = ft_root_attach_fence_empty(dst_ft, &dst_root_fenced,
 			&dst_rmeta, &dst_root_snap, &dst_root_shared,

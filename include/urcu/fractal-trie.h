@@ -2080,14 +2080,14 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *   writers on it.
  *
  *   A ROOT-LEVEL attach into an EMPTY destination (key_len 0 /
- *   dst_key_len 0) competes with the bulk peers waiting their turn on the
- *   destination's root.  A peer that populates the destination first wins.
- *   This call then does one of two things:
+ *   dst_key_len 0) takes its turn like the other bulk peers.  If a peer
+ *   which went first populated the destination, this call does one of
+ *   two things:
  *   - cds_ft_graft reports POPULATED_ERROR;
  *   - cds_ft_merge_at falls through to the ordinary merge into a populated
  *     destination.
- *   If a peer holds the root mid-attach, this call returns
- *   CDS_FT_STATUS_BUSY_ERROR and the caller may retry.  In every outcome
+ *   No peer holds the destination's root during this call's turn, so
+ *   this case never returns CDS_FT_STATUS_BUSY_ERROR.  In every outcome
  *   the losing side keeps its keys: neither op's content is discarded.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
@@ -2456,14 +2456,14 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  *   writers on it.
  *
  *   A ROOT-LEVEL attach into an EMPTY destination (key_len 0 /
- *   dst_key_len 0) competes with the bulk peers waiting their turn on the
- *   destination's root.  A peer that populates the destination first wins.
- *   This call then does one of two things:
+ *   dst_key_len 0) takes its turn like the other bulk peers.  If a peer
+ *   which went first populated the destination, this call does one of
+ *   two things:
  *   - cds_ft_graft reports POPULATED_ERROR;
  *   - cds_ft_merge_at falls through to the ordinary merge into a populated
  *     destination.
- *   If a peer holds the root mid-attach, this call returns
- *   CDS_FT_STATUS_BUSY_ERROR and the caller may retry.  In every outcome
+ *   No peer holds the destination's root during this call's turn, so
+ *   this case never returns CDS_FT_STATUS_BUSY_ERROR.  In every outcome
  *   the losing side keeps its keys: neither op's content is discarded.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer

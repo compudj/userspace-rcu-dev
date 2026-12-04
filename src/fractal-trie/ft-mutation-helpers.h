@@ -14875,6 +14875,90 @@ unsigned int ft_ord_sentinel_edges(struct cds_ft *ft,
 }
 
 /*
+ * WHY THE BULK ROOT TAKES NEED NO LANE.
+ *
+ * Two helpers take a root word without queueing on the lane of its
+ * trie:
+ *   - ft_root_attach_fence_empty(), on the old root of the destination;
+ *   - ft_root_lock_take(), on @root_lock.
+ * The fences run outside any ft_op_begin() bracket.  A take on a source
+ * root can run inside the bracket of the destination's op.  That
+ * bracket queues on the destination's lane, not on the source's.
+ *
+ * Only the bodies of graft, merge_at and graft_swap call them:
+ *   - ft-graft.h, ft_graft_keylen(): the fence of the key_len == 0
+ *     path, and the take on the source root.  merge_at and graft_swap
+ *     also call this body.
+ *   - ft-merge.h, ft_merge_at_inner(): the fence of the empty-dst path,
+ *     and the take on the destination root after it.
+ *   - ft-merge.h, ft_merge_spine_copy(): the take on the source root.
+ *
+ * An op which earned the lane cannot lose to these takes, and they
+ * cannot lose to it.  No other op of the trie holds or wants the word.
+ * The reason depends on the trie:
+ *   - EXCLUSIVE: the source always, and a destination which the caller
+ *     made exclusive.  graft, merge_at and graft_swap refuse a live
+ *     source with BUSY.  No other op runs on an exclusive trie.
+ *   - FINE and shared: a destination.  The body runs inside the bulk
+ *     gate.  It holds @bulk_lock and the FT-wide writer lock from before
+ *     the fence until after its commit (ft_bulk_window_owner).  The
+ *     other ops of the trie are then out of the way:
+ *       - The gate's grace period drained every op which sampled the
+ *         gate clear.
+ *       - Every later point op, compaction step and rank recount step
+ *         queues on the writer lock for its whole scope.  The writers'
+ *         rank promotions run inside a point op's scope.
+ *       - Reader promotions sample the gate and skip.
+ *       - @bulk_lock excludes the other bulk ops.
+ *       - No lock of an op outlives its scope.  Its txn releases it at
+ *         commit or abort.
+ *     A compaction may keep @active raised between its steps.  It holds
+ *     no lock word there.
+ *   - COARSE: every writer holds the FT-wide writer lock, and so does
+ *     the body.
+ *   - EXTERNAL_SYNC: the application excludes every writer.
+ * Reader promotions run on FINE tries only: cds_ft_group_create refuses
+ * the option with the other writer syncs.
+ *
+ * So no op can refuse the fence today.  Its acquire refuses a word
+ * which is held (LOCK), mid-flip (PROXY) or retired (TOMBSTONE).  No
+ * other op leaves any of them on the live root, and a txn settles its
+ * flips before its commit returns.  No other op republishes the root
+ * either, so the fence never re-reads it.  Only the test fault
+ * injection of ft_acquire_member() makes the fence fail.  Its -EAGAIN
+ * return, and the BUSY of its callers, stay as a defence.  The
+ * refusal is not retried: the op returns BUSY.  Its caller drops the
+ * refusal it counted (ft_acq_contended), so it ages no op.
+ *
+ * The fence passes its op to the acquire.  So a refused acquire would
+ * call ft_acq_lane_backoff(), and could queue on the destination's
+ * lane.  It cannot happen: the backoff runs only after the acquire
+ * refused a word, and the fault injection returns before it.
+ *
+ * ft_root_take_excludes_peers() checks, in debug builds, that the
+ * calling thread is in one of the cases above.
+ */
+/*
+ * Return true when no other op of @ft can hold or take a lock word
+ * while the calling thread runs.  That is one of these cases:
+ *   - @ft is exclusive;
+ *   - @ft is FINE, and this thread is the bulk op of its bulk window;
+ *   - @ft is EXTERNAL_SYNC;
+ *   - @ft is COARSE, and this thread holds its FT-wide writer lock.
+ * The two root takes assert it.  See WHY THE BULK ROOT TAKES NEED NO
+ * LANE.
+ */
+static inline
+bool ft_root_take_excludes_peers(const struct cds_ft *ft)
+{
+	if (ft->exclusive)
+		return true;
+	if (ft->lock_fine)
+		return ft_bulk_window_owner(ft);
+	return ft->external_sync || ft_wlock_held == ft;
+}
+
+/*
  * Fence an EMPTY destination root for a whole-trie root-level attach, and
  * decide emptiness UNDER that fence.
  *
@@ -14893,8 +14977,10 @@ unsigned int ft_ord_sentinel_edges(struct cds_ft *ft,
  * populated root.  The peer's keys vanish while BOTH ops report success, and
  * the peer's nodes keep parent pointers into reclaimed memory.  That
  * interleaving is contract-LEGAL: fractal-trie.h grants concurrent cross-trie
- * attaches on a shared destination.  So it is the implementation that has to
- * arbitrate.
+ * attaches on a shared destination.  The library now makes those attaches
+ * take turns, so no peer can land in that window (see WHY THE BULK ROOT TAKES
+ * NEED NO LANE).  The fence still decides emptiness under the root's lock,
+ * and the swap consumes that lock as its fenced retire.
  *
  * WHAT THE FENCE BUYS.  Every path that can populate this root must first take
  * its LOCK:
@@ -14919,57 +15005,12 @@ unsigned int ft_ord_sentinel_edges(struct cds_ft *ft,
  * Returns 0 with @root_out / @meta_out / @snap_out set and the fence HELD.
  * The caller then owns its release: hand it to the txn via
  * ft_flip_txn_lock_register, or ft_meta_lock_release on a bail.
- * Returns -EAGAIN if a peer holds the root or keeps republishing it.
+ * Returns -EAGAIN if the acquire refuses the root word, or if the root moves
+ * FT_ROOT_FENCE_REREAD_MAX times.  No peer can cause either today; only a
+ * test fault injection does.  The return stays as a defence.
  * Returns -EEXIST if the destination is not, or no longer, empty.
  */
 #define FT_ROOT_FENCE_REREAD_MAX	4
-
-/*
- * WHY THE BULK ROOT TAKES NEED NO LANE.  Two helpers take a root word
- * outside ft_op_begin(): this fence, on the old root of the destination,
- * and ft_root_lock_take(), on @root_lock.  So they never queue behind
- * the lane's @active.  Their callers are the bodies of graft, merge_at
- * and graft_swap:
- *   - ft-graft.h, ft_graft_keylen(): the fence of the key_len == 0 path,
- *     and the take on the source root;
- *   - ft-merge.h, ft_merge_at_inner(): the fence of the empty-dst path,
- *     and the take on the destination root after it;
- *   - ft-merge.h, ft_merge_spine_copy(): the take on the source root.
- * An op which earned the lane cannot lose to these takes, and they
- * cannot lose to it.  The trie of each take is one of these:
- *   - EXCLUSIVE: the source of every one of these ops (graft, merge_at
- *     and graft_swap refuse a live source with BUSY).  No other op runs
- *     on an exclusive trie, so no op of it holds or wants the word.
- *   - FINE and shared: the destination.  The body runs inside the bulk
- *     gate, with @bulk_lock and the FT-wide writer lock held
- *     (ft_bulk_window_owner).  The gate's grace period drained every
- *     op which sampled the gate clear.  Every later op queues on the
- *     writer lock for its whole scope: point ops, compaction steps,
- *     rank recount steps and the writers' rank promotions.  Reader
- *     promotions sample the gate and skip.  @bulk_lock excludes the other bulk ops.  No lock of an
- *     op outlives its scope: its txn releases it at commit or abort.
- *     So while the body holds the writer lock, no other op holds a lock
- *     word of the trie, or tries to take one.  The body holds the writer
- *     lock from before the fence until after its commit.  A compaction
- *     may keep @active raised between its steps, but it holds no lock
- *     word there.
- *   - COARSE: every writer holds the FT-wide writer lock, and the body
- *     holds it.  EXTERNAL_SYNC: the application excludes every writer.
- * A refused fence is not retried: the op returns BUSY.  So it ages no
- * op either.
- *
- * ft_root_take_excludes_peers() asserts the trie side of this in debug
- * builds.
- */
-static inline
-bool ft_root_take_excludes_peers(const struct cds_ft *ft)
-{
-	if (ft->exclusive)
-		return true;
-	if (ft->lock_fine)
-		return ft_bulk_window_owner(ft);
-	return ft->external_sync || ft_wlock_held == ft;
-}
 
 static inline
 /*
@@ -14993,7 +15034,7 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 {
 	unsigned int attempt;
 
-	/* No lane op can meet this fence: see above. */
+	/* No lane op can meet this fence: see ft_root_take_excludes_peers(). */
 	urcu_assert_debug(ft_root_take_excludes_peers(dst_ft));
 	for (attempt = 0; attempt < FT_ROOT_FENCE_REREAD_MAX; attempt++) {
 		/*
@@ -15031,12 +15072,13 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 			return -EAGAIN;
 		snap = held.lock_snap;
 		/*
-		 * The root pointer can have moved between the load and the mark
-		 * (a peer's recompact republishing it).  The fence is then on a
-		 * node that is already retired, while a fresh one is live.
-		 * Drop it and re-read.  The peer's republish is a COMPLETED
-		 * event, so this converges.  Bound the turns anyway, and report
-		 * -EAGAIN rather than spin against a stream of peers.
+		 * The root pointer must not have moved between the load and
+		 * the mark.  Else the fence is on a node that is already
+		 * retired, while a fresh one is live.  No peer can republish
+		 * the root today (see WHY THE BULK ROOT TAKES NEED NO LANE),
+		 * so this re-read is a defence.  If the root moved, drop the
+		 * fence and re-read, at most FT_ROOT_FENCE_REREAD_MAX times.
+		 * Then report -EAGAIN.
 		 */
 		if (ft_load_resolved(dst_ft->root) != root) {
 			ft_meta_lock_release(rmeta);
@@ -16100,8 +16142,8 @@ int ft_root_lock_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	if (!txn)
 		return 0;
 	/*
-	 * Only bulk bodies call this, outside ft_op_begin().  No lane op can
-	 * meet the take: see ft_root_take_excludes_peers().
+	 * Only bulk bodies call this.  No lane op can meet the take: see
+	 * ft_root_take_excludes_peers().
 	 */
 	urcu_assert_debug(ft_root_take_excludes_peers(ft));
 	set[0].anchor = &ft->root_lock;
