@@ -2916,8 +2916,8 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 */
 		const bool ra_txn = dst_ft->lock_fine;
 		unsigned long ra_depth __attribute__((unused)) = 0;
-		/* Sampled before any attempt: see ft_fault_any_armed(). */
-		const bool fault_armed = ft_fault_any_armed();
+		/* Sampled before any attempt: see ft_fault_lock_armed(). */
+		const bool fault_armed = ft_fault_lock_armed();
 
 		ft_txn_op_init(dst_ft, &optxn);
 

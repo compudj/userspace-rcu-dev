@@ -4578,45 +4578,30 @@ extern long cds_ft_fault_rekey_countdown;
 #endif
 
 /*
- * Is a test fault knob armed?  For the debug asserts which say that no
- * peer can refuse a bulk op's step.  Such a step can still be refused
- * by an injected fault, so the assert must let that case through.
+ * Is the lock fault knob armed?  For the debug asserts which say that
+ * no peer can refuse a step of a bulk op.  The lock knob can still
+ * refuse such a step, so the assert must let that case through.
  *
  * Sample it when the op starts.  A knob disarms itself when it fires,
- * so a sample taken after the refusal reads "not armed".  An armed
- * knob may fire in another op, or not at all.  Then the assert lets a
- * real refusal through, but only in a fault test.
+ * so a sample taken after the refusal reads "not armed".  An armed knob
+ * may fire in another op, or not at all.  Then the assert lets a real
+ * refusal through, but only in a fault test.
  *
- * ft_fault_lock_armed() is the lock knob alone.  It is the only fault
- * which reaches a one-member acquire with no frame (the empty-root
- * fence).  ft_fault_any_armed() is any countdown knob, for a step
- * which several faults can refuse (a graft point's reserve or commit).
+ * Only the lock knob makes these steps refuse:
+ *  - the empty-root fence: it makes one ft_acquire_member() call, with
+ *    no txn;
+ *  - the reserve of a graft point, in a COARSE trie: its recompact
+ *    takes the node with ft_acquire_member();
+ *  - the commit of a graft point which displaces an external: it takes
+ *    the lock of the publish parent.
+ * The other knobs fail an allocation, which reports MEMORY_ERROR, or
+ * no such step reaches them (test_graft_point_lock_fault).
  */
 static inline
 bool ft_fault_lock_armed(void)
 {
 #ifdef FEATURE_FT_FAULT_INJECT
 	return CMM_LOAD_SHARED(cds_ft_fault_lock_countdown) >= 0;
-#else
-	return false;
-#endif
-}
-
-static inline
-bool ft_fault_any_armed(void)
-{
-#ifdef FEATURE_FT_FAULT_INJECT
-	return CMM_LOAD_SHARED(cds_ft_fault_alloc_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_flip_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_lock_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_commit_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_commit_oom)
-		|| CMM_LOAD_SHARED(cds_ft_fault_reserve_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_lockreg_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_replace_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_compact_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_removeall_countdown) >= 0
-		|| CMM_LOAD_SHARED(cds_ft_fault_rekey_countdown) >= 0;
 #else
 	return false;
 #endif

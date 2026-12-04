@@ -2949,8 +2949,8 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 */
 	bool already_unlinked = false;
 	struct ft_flip_txn *run_splice_txn = NULL;
-	/* Sampled before any attempt: see ft_fault_any_armed(). */
-	const bool fault_armed = ft_fault_any_armed();
+	/* Sampled before any attempt: see ft_fault_lock_armed(). */
+	const bool fault_armed = ft_fault_lock_armed();
 
 	/*
 	 * Classify the dst graft point with a build-invisible prep.  A GLUE
