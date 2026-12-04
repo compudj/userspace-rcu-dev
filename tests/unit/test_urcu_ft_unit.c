@@ -48580,22 +48580,38 @@ static int test_rank_reader_promote_bulk_exclusive(void)
 /*
  * cds_ft_make_exclusive: no reader may enter the trie once the call is
  * made.  Debug builds detect a reader which enters after the call's
- * grace period (FT_EXCL_GOING_DRAINED in fractal-trie-internal.h).
+ * grace period (FT_EXCL_GOING_DRAINED in fractal-trie-internal.h).  The
+ * trie is the one of the READER PROMOTION tests above.  Y is uncounted,
+ * and cold after the epoch advance, so a query would promote it.
  *
- * The bad sequence runs in a child, in debug builds only.  A hook stops
- * the call after its grace period, and a reader thread runs a rank
- * query there, which would also make a reader promotion of Y.  The
- * child must die of SIGABRT, and its stderr must name the check.
+ * The bad sequence runs in a forked child, in debug builds only:
+ *   - A reader thread registers, then waits offline.  So the grace
+ *     period of the call does not wait for it.
+ *   - A hook runs inside cds_ft_make_exclusive, after its grace period.
+ *     It lets the reader go, then waits for it.
+ *   - The reader makes a rank query.  The entry check of the query
+ *     aborts, before the query reaches the promotion of Y.
+ * The child must die of SIGABRT, and its stderr must name the entry
+ * check.
  *
- * The good sequence runs here.  A reader thread queries in a loop, and
- * reads a "published" flag at the start of each read-side section.
- * The test clears the flag, then calls cds_ft_make_exclusive.  The
- * owner then queries the exclusive trie, inside a read-side section as
- * a QSBR thread always is.  None of it may abort.
+ * This test does not reach the two promotion checks.  A reader which
+ * enters after the grace period meets the entry check first.  A reader
+ * inside the grace period is waited for.  No hook stops the call
+ * between the start of its grace period and the DRAINED store.
+ *
+ * The good sequence runs here, in every build:
+ *   - A reader thread queries in a loop.  It reads a "published" flag
+ *     at the start of each read-side section, and stops once the flag
+ *     is clear.
+ *   - The test clears the flag, then calls cds_ft_make_exclusive.
+ *   - The owner queries the exclusive trie.  @excl_going stays DRAINED
+ *     there, so the owner's own reads must not fire the detector.
+ *   - The test makes the trie shared again.  A last query promotes Y.
+ * None of it may abort.  Y must end counted, and the counts must check.
  */
 struct mxl_reader {
 	struct cds_ft *ft;
-	int go;			/* set by the hook, or 1 for the loop */
+	int go;			/* the bad sequence: set by the hook */
 	int done;
 	int published;		/* the good sequence: readers may enter */
 	unsigned long queries;
@@ -48688,7 +48704,7 @@ static int test_make_exclusive_late_reader(void)
 	pid_t pid;
 
 	memset(&r, 0, sizeof(r));
-	/* The bad sequence, in a child.  A release build has no hook. */
+	/* The bad sequence, in a child.  A release build has no detector. */
 	if (!debug)
 		goto good;
 	if (pipe(pipefd))
@@ -48702,7 +48718,10 @@ static int test_make_exclusive_late_reader(void)
 		return -1;
 	}
 	if (pid == 0) {
-		/* The abort is the pass condition: no core (excl_neg). */
+		/*
+		 * The abort is the pass condition: no core, as in
+		 * excl_neg_expect_sigabrt().
+		 */
 		struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
 
 		call_rcu_after_fork_child();
@@ -48735,7 +48754,7 @@ static int test_make_exclusive_late_reader(void)
 good:
 	/* The good sequence, here. */
 	r.ft = rrp_fill(true, &group);
-	_cds_ft_debug_rank_epoch_advance(8);
+	_cds_ft_debug_rank_epoch_advance(8);	/* Y is cold */
 	r.published = 1;
 	if (pthread_create(&r.th, NULL, mxl_loop_reader, &r)) {
 		(void) rln_finish(r.ft, group);
