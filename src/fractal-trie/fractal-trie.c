@@ -1493,19 +1493,52 @@ unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
 	unsigned int i;
 
 	for (i = 0; i < nr; i++) {
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG) || \
+	defined(FT_BENCH_RANK_READER)
 		counts[i] = i < FT_RRD_NR ? uatomic_read(&ft_rank_rd_dbg[i]) :
 			0;
 #else
 		counts[i] = 0;
 #endif
 	}
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG) || \
+	defined(FT_BENCH_RANK_READER)
 	return FT_RRD_NR;
 #else
 	return 0;
 #endif
 }
+
+#ifdef FT_BENCH_RANK_READER
+/*
+ * BENCH ONLY (NOT public API; built with FT_BENCH_RANK_READER).  Design
+ * section 5.6.12, test 13.
+ *
+ * _cds_ft_bench_rank_reader_set: the rank queries note a candidate whose
+ * heat is below @t (the writers' T is FT_RANK_PROMOTE_T), and try up to
+ * @k candidates per call, @k clamped to [1, FT_BENCH_RD_K_MAX].  Set it
+ * before the readers start.
+ * _cds_ft_bench_rank_reader_redemotions: the demotion records which
+ * found a node that a reader had promoted (see ft_bench_rd_set).
+ */
+void _cds_ft_bench_rank_reader_set(unsigned long t, unsigned int k);
+unsigned long _cds_ft_bench_rank_reader_redemotions(void);
+
+void _cds_ft_bench_rank_reader_set(unsigned long t, unsigned int k)
+{
+	if (k < 1)
+		k = 1;
+	if (k > FT_BENCH_RD_K_MAX)
+		k = FT_BENCH_RD_K_MAX;
+	uatomic_store(&ft_bench_rd_t, t);
+	uatomic_store(&ft_bench_rd_k, k);
+}
+
+unsigned long _cds_ft_bench_rank_reader_redemotions(void)
+{
+	return uatomic_read(&ft_bench_rd_redemote);
+}
+#endif
 
 void _cds_ft_debug_rank_reader_miss(unsigned int n)
 {

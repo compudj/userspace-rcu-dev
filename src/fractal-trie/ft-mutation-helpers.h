@@ -21354,6 +21354,77 @@ bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
 # define FT_RANK_PROMOTE_T	4
 #endif
 
+/*
+ * BENCH KNOBS of the reader promotion (FT_BENCH_RANK_READER, never in a
+ * normal build).  Design section 5.6.12, test 13 measures them:
+ *   - ft_bench_rd_t: the heat below which a rank query notes a
+ *     candidate.  Default FT_RANK_PROMOTE_T, the writers' T;
+ *   - ft_bench_rd_k: how many candidates a rank query notes and tries,
+ *     one attempt each.  Default 1, at most FT_BENCH_RD_K_MAX;
+ *   - ft_bench_rd_set: the nodes which a reader promoted.  A demotion
+ *     record which finds its node there counts a re-demotion and
+ *     removes it.  The set is a hint: a full probe drops the node, and
+ *     a freed node's address can come back as another node.
+ * _cds_ft_bench_rank_reader_set and _cds_ft_bench_rank_reader_redemotions
+ * use them.  This build also keeps the reader counts
+ * (_cds_ft_debug_rank_reader_counts).
+ */
+#ifdef FT_BENCH_RANK_READER
+# define FT_BENCH_RD_K_MAX	16
+# define FT_BENCH_RD_SET_BITS	16
+# define FT_BENCH_RD_PROBE	8
+static unsigned long ft_bench_rd_t = FT_RANK_PROMOTE_T;
+static unsigned int ft_bench_rd_k = 1;
+static struct cds_ft_metadata *ft_bench_rd_set[1U << FT_BENCH_RD_SET_BITS];
+static unsigned long ft_bench_rd_redemote;
+# define FT_RANK_RD_T	uatomic_load(&ft_bench_rd_t, CMM_RELAXED)
+
+static inline
+unsigned int ft_bench_rd_hash(const struct cds_ft_metadata *m)
+{
+	return (uint32_t) (((uintptr_t) m >> 6) * 0x9E3779B1U) >>
+		(32 - FT_BENCH_RD_SET_BITS);
+}
+
+/* A reader promoted @m: add it to the set. */
+static
+void ft_bench_rd_mark(struct cds_ft_metadata *m)
+{
+	unsigned int h = ft_bench_rd_hash(m), i;
+
+	for (i = 0; i < FT_BENCH_RD_PROBE; i++) {
+		struct cds_ft_metadata **s = &ft_bench_rd_set[(h + i) &
+			((1U << FT_BENCH_RD_SET_BITS) - 1)];
+		struct cds_ft_metadata *o = uatomic_load(s, CMM_RELAXED);
+
+		if (o == m)
+			return;
+		if (!o && uatomic_cmpxchg(s, NULL, m) == NULL)
+			return;
+	}
+}
+
+/* A demotion record on @m: count it if a reader promoted @m. */
+static
+void ft_bench_rd_demoted(struct cds_ft_metadata *m)
+{
+	unsigned int h = ft_bench_rd_hash(m), i;
+
+	for (i = 0; i < FT_BENCH_RD_PROBE; i++) {
+		struct cds_ft_metadata **s = &ft_bench_rd_set[(h + i) &
+			((1U << FT_BENCH_RD_SET_BITS) - 1)];
+
+		if (uatomic_load(s, CMM_RELAXED) == m) {
+			if (uatomic_cmpxchg(s, m, NULL) == m)
+				uatomic_inc(&ft_bench_rd_redemote);
+			return;
+		}
+	}
+}
+#else
+# define FT_RANK_RD_T	FT_RANK_PROMOTE_T
+#endif
+
 static __thread unsigned int ft_rank_heat_tick;
 /*
  * Test hook (_cds_ft_debug_rank_promote_off): while set, no writer runs a
@@ -21611,6 +21682,11 @@ struct ft_rank_rd {
 #ifdef FT_RED_RANK_READER_UNLOCKED_SUM
 	unsigned long red_sum;	/* the candidate's unlocked sum */
 #endif
+#ifdef FT_BENCH_RANK_READER
+	/* The candidates noted, @nf the last one (ft_bench_rd_k). */
+	struct cds_ft_inode_flag *bench_nf[FT_BENCH_RD_K_MAX];
+	unsigned int bench_nr;
+#endif
 };
 
 static __thread struct ft_rank_rd *ft_rank_rd_cur;
@@ -21624,8 +21700,22 @@ void ft_rank_rd_note(struct ft_rank_rd *rd, struct cds_ft_inode_flag *nf,
 		rd->epoch = ft_rank_epoch_now();
 		rd->epoch_read = true;
 	}
-	if (ft_rank_heat_at(m, rd->epoch) < FT_RANK_PROMOTE_T)
-		rd->nf = nf;
+	if (ft_rank_heat_at(m, rd->epoch) >= FT_RANK_RD_T)
+		return;
+#ifdef FT_BENCH_RANK_READER
+	{
+		unsigned int i;
+
+		for (i = 0; i < rd->bench_nr; i++)
+			if (rd->bench_nf[i] == nf)
+				return;
+		rd->bench_nf[rd->bench_nr++] = nf;
+		/* Keep noting until k candidates: @nf stays NULL. */
+		if (rd->bench_nr < uatomic_load(&ft_bench_rd_k, CMM_RELAXED))
+			return;
+	}
+#endif
+	rd->nf = nf;
 }
 
 /*
@@ -22053,7 +22143,8 @@ enum {
 	FT_RRD_NR
 };
 
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG) || \
+	defined(FT_BENCH_RANK_READER)
 static unsigned long ft_rank_rd_dbg[FT_RRD_NR];
 # define FT_RRD_INC(i)	uatomic_inc(&ft_rank_rd_dbg[FT_RRD_##i])
 #else
@@ -22089,6 +22180,9 @@ bool ft_rank_rd_begin(struct cds_ft *ft, struct ft_rank_rd *rd)
 	rd->ft = ft;
 	rd->nf = NULL;
 	rd->epoch_read = false;
+#ifdef FT_BENCH_RANK_READER
+	rd->bench_nr = 0;
+#endif
 	ft_rank_rd_cur = rd;
 	return true;
 }
@@ -22164,6 +22258,9 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 	switch (r) {
 	case FT_RANK_PROMOTE_DONE:
 		FT_RRD_INC(DONE);
+#ifdef FT_BENCH_RANK_READER
+		ft_bench_rd_mark(m);
+#endif
 		break;
 	case FT_RANK_PROMOTE_NONE:
 		FT_RRD_INC(NONE);
@@ -22192,6 +22289,16 @@ void ft_rank_rd_end(struct cds_ft *ft, struct ft_rank_rd *rd)
 	ft_rank_rd_cur = NULL;
 #ifdef FT_RED_RANK_READER_UNLOCKED_SUM
 	ft_red_rd_sum = rd->red_sum;
+#endif
+#ifdef FT_BENCH_RANK_READER
+	{
+		unsigned int i;
+
+		/* One attempt per candidate; with k = 1, the same as below. */
+		for (i = 0; i < rd->bench_nr; i++)
+			ft_rank_promote_reader(ft, rd->bench_nf[i]);
+		return;
+	}
 #endif
 	if (rd->nf)
 		ft_rank_promote_reader(ft, rd->nf);
@@ -22923,6 +23030,9 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 				if (ft_rank_force_demote)
 					ft_rank_force_demote--;
 				uatomic_inc(&ft->rank_demotions);
+#ifdef FT_BENCH_RANK_READER
+				ft_bench_rd_demoted(m);
+#endif
 				break;
 			}
 		}
