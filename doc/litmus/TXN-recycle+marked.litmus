@@ -1,0 +1,80 @@
+C TXN-recycle+marked
+
+(*
+ * Result: Never
+ *
+ * TXN-recycle with the accesses of the race marked: P1 loads the record
+ * with READ_ONCE(), and P2 stores junk into it with WRITE_ONCE().  The
+ * rest is the same.  herd7 then finds no execution with the bad outcome,
+ * and flags no race.  So in TXN-recycle the grace period and the batch's
+ * done mark forbid the bad outcome, and the Sometimes there comes from
+ * the race rule for plain accesses alone.
+ *)
+
+{
+int junk = 9;
+int sel = 0;
+int o = 1;
+int n = 1;
+int *rg = &sel;
+int *ro = &o;
+int *rn = &n;
+int *a = &rg;
+int done = 0;
+}
+
+P0(int **a, int *sel, int *n, int *done)
+{
+	int rx;
+
+	smp_store_release(sel, 1);	// urcu_txn_sw_group_commit()
+	rcu_assign_pointer(*a, n);	// settle; the batch goes to call_rcu()
+	synchronize_rcu();		// the flavor's grace period
+	rx = xchg(done, 1);	// urcu_txn_sw_batch_done(): xchg()
+}
+
+P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
+{
+	int *v;
+	int *r0;
+	int *r1;
+	int r2;
+	int *t;
+	int idx;
+
+	rcu_read_lock();
+	v = rcu_dereference(*a);
+	if (v == rg) {
+		idx = srcu_read_lock(s);	// urcu_txn_cache_read_begin()
+		r0 = smp_load_acquire(a);	// urcu_txn_sw_resolve_slow(): load the slot again
+		if (r0 == rg) {
+			r1 = READ_ONCE(*r0);
+			r2 = smp_load_acquire(r1);
+			if (r2) {
+				t = READ_ONCE(*rn);
+			} else {
+				t = READ_ONCE(*ro);
+			}
+		} else {
+			t = r0;
+		}
+		srcu_read_unlock(s, idx);	// urcu_txn_cache_read_end()
+	} else {
+		t = v;
+	}
+	rcu_read_unlock();
+}
+
+P2(int **rg, int **ro, int **rn, int *junk, int *done)
+{
+	int r0;
+
+	r0 = smp_load_acquire(done);	// urcu_txn_sw_pool_reap(): acquire
+	if (r0) {			// URCU_TXN_SW_BATCH_DONE
+		WRITE_ONCE(*rg, junk);	// urcu_slab_free(), reused
+		WRITE_ONCE(*ro, junk);
+		WRITE_ONCE(*rn, junk);
+	}
+}
+
+exists (1:r0=rg /\ (1:r1=junk \/ 1:t=junk))

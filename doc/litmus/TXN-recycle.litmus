@@ -1,7 +1,19 @@
 C TXN-recycle
 
 (*
- * Result: Never
+ * Result: Sometimes DATARACE
+ *
+ * The bad outcome itself is forbidden: see TXN-recycle+marked, which
+ * gives Never.  herd7 flags a data race instead.  It races the reader's
+ * plain loads of the record (P1's t = *rn and t = *ro, which stand for
+ * the plain proxy->ptr[sel] load of urcu_txn_sw_proxy_get()) with the
+ * plain stores of the reuse (P2: the slab free and a new transaction's
+ * init).  The model's rule for racing plain accesses does not credit
+ * the chain of the grace period and the batch's done mark.  With those
+ * accesses marked, the result is Never with no race flag.  The code
+ * keeps them plain, and so does this test.  P1's READ_ONCE() of r0
+ * stands for the load of proxy->group, which is a plain load in the code
+ * too.
  *
  * A descriptor that is not stolen is freed one grace period of the
  * caller's flavor after its settle.  The pool of the retiring CPU gathers

@@ -95,7 +95,8 @@ or a target that the other use left in the block.
 | TXN-steal+nosync | the steal does not wait | Sometimes DATARACE |
 | TXN-steal+reuse | the reuse is a whole second transaction on the same block | Never |
 | TXN-steal+reuse+nosync | the same, and the steal does not wait | Sometimes DATARACE |
-| TXN-recycle | a flavor grace period, then the batch is marked done (xchg), then the reap (acquire) | Never |
+| TXN-recycle | a flavor grace period, then the batch is marked done (xchg), then the reap (acquire); plain loads and stores of the record, as in the code | Sometimes DATARACE |
+| TXN-recycle+marked | the same, with the loads and stores of the record marked (READ_ONCE, WRITE_ONCE) | Never |
 | TXN-recycle+nosync | the batch is marked done with no grace period | Sometimes DATARACE |
 | TXN-recycle+once-mark | the mark is a relaxed store, read with a relaxed load | Sometimes DATARACE |
 | TXN-reuse+monotonic | a reused block's selector is reset before the install | Never |
@@ -104,6 +105,12 @@ or a target that the other use left in the block.
 The kernel's recycle test marks the batch with a store-release. Here
 the mark is an xchg(), as in urcu_txn_sw_batch_done(), which is fully
 ordered.
+
+TXN-recycle keeps the record's loads and stores plain, as in the code.
+herd7 flags them as a data race: the model's rule for racing plain
+accesses does not credit the grace period and the done mark between
+them. TXN-recycle+marked marks them, and gives Never with no race flag.
+So the bad outcome itself is forbidden.
 
 ## TXN-cache: the counters and fences of the cache's read side
 
@@ -160,7 +167,9 @@ tests to kernel primitives gives:
 
 Checked with herd7 7.58 on 2026-11-28: the TXN tests with the memory
 model of the Linux tree, the TXN-cache tests with rc11.cat. Every
-result matches its header.
+result matches its header. Rechecked on 2026-12-04: TXN-recycle,
+whose header said Never, gives Sometimes DATARACE; its header now says
+so, and TXN-recycle+marked gives Never.
 
 ## FM: the orderings of the fair mutex
 
