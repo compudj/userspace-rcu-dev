@@ -2950,6 +2950,8 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 */
 	bool already_unlinked = false;
 	struct ft_flip_txn *run_splice_txn = NULL;
+	/* Sampled before any attempt: see ft_fault_any_armed(). */
+	const bool fault_armed = ft_fault_any_armed();
 
 	*handled = false;
 
@@ -3394,6 +3396,13 @@ retry_merge:
 			 *   failure.  Both retry; they are kept distinct so
 			 *   a conflict never has to be read as an OOM.
 			 */
+			/*
+			 * No peer can make the store report BUSY: see
+			 * ft_store_at_graft_point_prepare.  Only a fault
+			 * knob can.
+			 */
+			urcu_assert_debug(st != CDS_FT_STATUS_BUSY_ERROR
+				|| fault_armed);
 			if (st == CDS_FT_STATUS_POPULATED_ERROR) {
 				assert(!already_unlinked);
 				ft_txn_attempt_end(&optxn, rm_open);
@@ -3922,6 +3931,7 @@ merge_spine_retry:
 		struct ft_flip_txn *appear_txn = NULL;
 		size_t sm;
 		int fence_ret;
+		bool fault_armed;
 		/* The root split counter: the count which the swap moves. */
 		unsigned long rs_count = 0;
 
@@ -3938,12 +3948,15 @@ merge_spine_retry:
 		 * fence reports BUSY.  None is expected: see WHY THE BULK
 		 * ROOT TAKES NEED NO LANE.
 		 */
+		fault_armed = ft_fault_lock_armed();
 		fence_ret = ft_root_attach_fence_empty(dst_ft, &dst_root_fenced,
 			&dst_rmeta, &dst_root_snap, &dst_root_shared,
 			&optxn);
 		if (fence_ret == -EEXIST)
 			goto diverged;
 		if (fence_ret) {
+			/* Only the lock fault knob: see ft_graft_keylen. */
+			urcu_assert_debug(fault_armed);
 			/* As in ft_graft_keylen: no attempt owns the refusal. */
 			ft_acq_contended = 0;
 			status = CDS_FT_STATUS_BUSY_ERROR;

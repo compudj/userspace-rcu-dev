@@ -4570,7 +4570,57 @@ extern long cds_ft_fault_compact_repeat;
 extern unsigned long cds_ft_fault_compact_refused;
 extern unsigned long cds_ft_cov_rekey_single_canon;
 extern long cds_ft_fault_removeall_countdown;
+extern long cds_ft_fault_alloc_countdown;
+extern long cds_ft_fault_lock_countdown;
+extern long cds_ft_fault_commit_countdown;
+extern int cds_ft_fault_commit_oom;
+extern long cds_ft_fault_rekey_countdown;
 #endif
+
+/*
+ * Is a test fault knob armed?  For the debug asserts which say that no
+ * peer can refuse a bulk op's step.  Such a step can still be refused
+ * by an injected fault, so the assert must let that case through.
+ *
+ * Sample it when the op starts.  A knob disarms itself when it fires,
+ * so a sample taken after the refusal reads "not armed".  An armed
+ * knob may fire in another op, or not at all.  Then the assert lets a
+ * real refusal through, but only in a fault test.
+ *
+ * ft_fault_lock_armed() is the lock knob alone.  It is the only fault
+ * which reaches a one-member acquire with no frame (the empty-root
+ * fence).  ft_fault_any_armed() is any countdown knob, for a step
+ * which several faults can refuse (a graft point's reserve or commit).
+ */
+static inline
+bool ft_fault_lock_armed(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	return CMM_LOAD_SHARED(cds_ft_fault_lock_countdown) >= 0;
+#else
+	return false;
+#endif
+}
+
+static inline
+bool ft_fault_any_armed(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	return CMM_LOAD_SHARED(cds_ft_fault_alloc_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_flip_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_lock_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_commit_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_commit_oom)
+		|| CMM_LOAD_SHARED(cds_ft_fault_reserve_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_lockreg_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_replace_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_compact_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_removeall_countdown) >= 0
+		|| CMM_LOAD_SHARED(cds_ft_fault_rekey_countdown) >= 0;
+#else
+	return false;
+#endif
+}
 
 /* Defined below; the bounded constructor is a composition over it. */
 static inline

@@ -1189,6 +1189,15 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 		 * every non-OK status but POPULATED: cds_ft_merge_at at
 		 * retry_merge, cds_ft_graft at retry_attach.  So this is a
 		 * truthfulness fix, not a control-flow change.
+		 *
+		 * Who can fill the byte?  For cds_ft_graft, cds_ft_merge_at
+		 * and cds_ft_graft_swap, no peer.  They call this inside the
+		 * bulk window, where no other op of @ft holds, takes or
+		 * flips a word (see WHY THE BULK ROOT TAKES NEED NO LANE).
+		 * Only a test fault knob refuses the reserve there.  Their
+		 * retry absorbs the BUSY, so their caller never sees it,
+		 * and they assert it in debug builds.  The same-trie rekey
+		 * also calls this, and it can meet a real peer.
 		 */
 		if (ret)
 			return ret == -EAGAIN ?
@@ -2126,6 +2135,10 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 		 * on either.  So this changes only what the wrapper
 		 * REPORTS.  But a conflict reported as ENOMEM sends a
 		 * future reader after an allocator bug that never existed.
+		 *
+		 * The only caller is cds_ft_merge_at.  It commits inside the
+		 * bulk window, so no peer aborts this commit (see the
+		 * reserve's -EAGAIN above).  Only a test fault knob does.
 		 */
 		return cst == URCU_TXN_STATUS_ABORT ?
 			CDS_FT_STATUS_BUSY_ERROR :
@@ -2456,6 +2469,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		unsigned long root_split_count = src_ft->rank_root_split ?
 			ft_rank_count_at(src_ft, src_ft->root) : 0;
 		int fence_ret;
+		bool fault_armed;
 
 		/*
 		 * A root-level graft needs an empty destination.  Decide
@@ -2467,12 +2481,19 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * and be freed with the old root.
 		 */
 		ft_txn_op_init(dst_ft, &optxn);
+		fault_armed = ft_fault_lock_armed();
 		fence_ret = ft_root_attach_fence_empty(dst_ft, &dst_root_fenced,
 			&dst_rmeta, &dst_root_snap, &dst_root_shared,
 			&optxn);
 		if (fence_ret == -EEXIST)
 			return CDS_FT_STATUS_POPULATED_ERROR;
 		if (fence_ret) {
+			/*
+			 * Only the lock fault knob can refuse the fence (see
+			 * WHY THE BULK ROOT TAKES NEED NO LANE).  The return
+			 * stays as a defence; the assert catches a peer.
+			 */
+			urcu_assert_debug(fault_armed);
 			/*
 			 * No attempt owns the refusal the fence counted.  Drop
 			 * it, or the next op on this thread is aged for it.
@@ -2891,6 +2912,8 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 */
 		const bool ra_txn = dst_ft->lock_fine;
 		unsigned long ra_depth __attribute__((unused)) = 0;
+		/* Sampled before any attempt: see ft_fault_any_armed(). */
+		const bool fault_armed = ft_fault_any_armed();
 
 		ft_txn_op_init(dst_ft, &optxn);
 
@@ -3299,6 +3322,14 @@ retry_attach:
 				self_secured = false;
 			}
 			if (pstatus != CDS_FT_STATUS_OK) {
+				/*
+				 * No peer can make the prepare report BUSY:
+				 * see ft_store_at_graft_point_prepare.  Only a
+				 * fault knob can.
+				 */
+				urcu_assert_debug(pstatus !=
+						CDS_FT_STATUS_BUSY_ERROR
+					|| fault_armed);
 				/*
 				 * Prepare failed BEFORE the swap: src is pristine,
 				 * only the invisible dst build + reserved txns need
