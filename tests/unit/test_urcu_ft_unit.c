@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 406 in every build, and 56
+ * NR_TESTS_DLM_FAULT groups counted above: 406 in every build, and 57
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (473 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (474 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (417 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -40282,6 +40282,159 @@ static int test_merge_oom_subpos_branch(void)
 }
 
 /*
+ * A sub-position cds_ft_merge_at whose glue txn create or reserve fails.
+ * ft_merge_graft_subpos_inplace used to return MEMORY_ERROR there before
+ * it told its caller that it had handled the merge.  The caller then fell
+ * through to its unreachable tail: an assert in a debug build, and an OK
+ * with nothing moved in a release build.
+ *
+ * The reserve knob reaches that return: the first reserve of this merge
+ * is that of the glue txn, so n = 0 of that knob must report
+ * MEMORY_ERROR.  No knob fails the create itself: the glue txn comes from
+ * ft_flip_txn_create, and the flip knob only fails the bounded create.
+ *
+ * Sweep the flip-txn create, reserve and node allocation knobs, with the
+ * ordered list off and on.  A refused merge must report MEMORY_ERROR and
+ * leave both tries as they were.  An OK must have moved the keys.  Each
+ * sweep ends with a run that the knob does not reach, and that run must
+ * move the keys.
+ */
+static const char *const msf_dst[] = { "kcq", "keq", "kgq", "kiq" };
+static const char *const msf_src[] = { "ma", "mb", "mc" };
+static const char *const msf_moved[] = { "kba", "kbb", "kbc" };
+
+/* 1: both tries as before the merge; 2: the keys moved; 0: neither. */
+static int msf_state(struct cds_ft *dst, struct cds_ft *src)
+{
+	unsigned long cd = cds_ft_count_keys(dst), cs = cds_ft_count_keys(src);
+	int in_place = 1, moved = 1;
+	unsigned int i;
+
+	for (i = 0; i < 4; i++) {
+		if (!graft_swap_oom_has_key(dst, msf_dst[i]))
+			in_place = moved = 0;
+	}
+	for (i = 0; i < 3; i++) {
+		if (graft_swap_oom_has_key(src, msf_src[i]))
+			moved = 0;
+		else
+			in_place = 0;
+		if (graft_swap_oom_has_key(dst, msf_moved[i]))
+			in_place = 0;
+		else
+			moved = 0;
+	}
+	if (in_place && cd == 4 && cs == 3)
+		return 1;
+	if (moved && cd == 7 && cs == 0)
+		return 2;
+	return 0;
+}
+
+static int test_merge_at_subpos_txn_fault(void)
+{
+	long *const knob[] = { &cds_ft_fault_flip_countdown,
+		&cds_ft_fault_reserve_countdown, &cds_ft_fault_alloc_countdown };
+	static const char *const kname[] = { "flip", "reserve", "alloc" };
+	unsigned int k, list;
+	int rc = 0;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_merge_at_subpos_txn_fault: skipped, merge compiled "
+			"out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (k = 0; k < 3 && !rc; k++) {
+		for (list = 0; list < 2 && !rc; list++) {
+			int done = 0;
+			long n;
+
+			for (n = 0; n < 1000 && !done && !rc; n++) {
+				struct cds_ft_group_attr *attr;
+				struct cds_ft_group *group;
+				struct cds_ft *dst, *src;
+				enum cds_ft_status s;
+				int fired, verified, st;
+				unsigned int i;
+
+				if (cds_ft_group_attr_create(&attr) < 0)
+					abort();
+				cds_ft_group_attr_set_key_len(attr,
+					CDS_FT_LEN_VARIABLE);
+				cds_ft_group_attr_set_ordered_list(attr, list);
+				if (cds_ft_group_create(attr, &group) < 0)
+					abort();
+				cds_ft_group_attr_destroy(attr);
+				if (cds_ft_create(group, NULL, &dst) < 0 ||
+				    cds_ft_create(group, NULL, &src) < 0)
+					abort();
+				rcu_read_lock();
+				for (i = 0; i < 4; i++) {
+					if (cds_ft_insert(dst,
+						(const uint8_t *) msf_dst[i], 3,
+						&node_alloc(i)->node) < 0)
+						abort();
+				}
+				for (i = 0; i < 3; i++) {
+					if (cds_ft_insert(src,
+						(const uint8_t *) msf_src[i], 2,
+						&node_alloc(10 + i)->node) < 0)
+						abort();
+				}
+				rcu_read_unlock();
+				cds_ft_make_exclusive(src);
+
+				*knob[k] = n;
+				s = cds_ft_merge_at(dst, (const uint8_t *) "kb", 2,
+					src, (const uint8_t *) "m", 1);
+				fired = *knob[k] < 0;
+				*knob[k] = -1;
+
+				rcu_read_lock();
+				verified = cds_ft_verify(dst, stderr) ==
+						CDS_FT_STATUS_OK &&
+					cds_ft_verify(src, stderr) ==
+						CDS_FT_STATUS_OK;
+				st = msf_state(dst, src);
+				rcu_read_unlock();
+				if (!verified ||
+				    (s == CDS_FT_STATUS_OK && st != 2) ||
+				    (s != CDS_FT_STATUS_OK &&
+				     (s != CDS_FT_STATUS_MEMORY_ERROR || st != 1)) ||
+				    (n == 0 && k == 1 &&
+				     s != CDS_FT_STATUS_MEMORY_ERROR) ||
+				    (!fired && s != CDS_FT_STATUS_OK)) {
+					fprintf(stderr, "merge_at_subpos_txn_fault: "
+						"%s list=%u n=%ld fired=%d: %s, "
+						"verify %s, tries %s\n",
+						kname[k], list, n, fired,
+						cds_ft_status_to_string(s),
+						verified ? "ok" : "FAILED",
+						st == 1 ? "unchanged" :
+						st == 2 ? "moved" : "WRONG");
+					rc = -1;
+				}
+				done = !fired;
+
+				if (drain_trie(dst) < 0 || drain_trie(src) < 0)
+					rc = -1;
+				rcu_barrier();
+				cds_ft_destroy(dst);
+				cds_ft_destroy(src);
+				cds_ft_group_destroy(group);
+			}
+			if (!rc && !done) {
+				fprintf(stderr, "merge_at_subpos_txn_fault: %s "
+					"list=%u: the knob still fires at n=%ld\n",
+					kname[k], list, n);
+				rc = -1;
+			}
+		}
+	}
+	return rc;
+}
+
+/*
  * OOM coverage for the RE-ROOTED source, GLUE diverge dst: a sub-position
  * source whose subtree root is EXTERNAL (@shape 0: src@"a", a single key) or
  * COMPRESSED (@shape 1: src@"x", a compressed "ab" run), merged at "mb" which
@@ -49523,6 +49676,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_oom_subpos_residual);
 	RUN_TEST(test_merge_oom_subpos_glue);
 	RUN_TEST(test_merge_oom_subpos_branch);
+	RUN_TEST(test_merge_at_subpos_txn_fault);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);
