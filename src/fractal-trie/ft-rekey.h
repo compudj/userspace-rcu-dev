@@ -7794,10 +7794,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			ft_flip_txn_destroy(txn);
 			ft_glue_abort(ft, &glue);
-	if (src_glue_live) {		/* merged cluster's src side */
-		ft_glue_abort(ft, &src_glue);
-		src_glue_live = false;
-	}
+			if (src_glue_live) {	/* merged cluster's src side */
+				ft_glue_abort(ft, &src_glue);
+				src_glue_live = false;
+			}
 			/*
 			 * ☠ FREE S_top' ONLY AFTER ft_glue_abort AND
 			 * ft_flip_txn_destroy.  Each of them can release a
@@ -9450,10 +9450,10 @@ bail_build:
 	pp_meta = NULL;
 	ft_flip_txn_destroy(txn);
 	ft_glue_abort(ft, &glue);
-			if (src_glue_live) {	/* merged cluster's src side */
-				ft_glue_abort(ft, &src_glue);
-				src_glue_live = false;
-			}
+	if (src_glue_live) {		/* merged cluster's src side */
+		ft_glue_abort(ft, &src_glue);
+		src_glue_live = false;
+	}
 	/* NULL on the merge path: no COW.  AFTER the txn:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);
