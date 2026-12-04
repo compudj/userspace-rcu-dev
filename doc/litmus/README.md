@@ -68,9 +68,20 @@ Checked with herd7 7.58 and the memory model of the Linux tree, on
 These are ports of the kernel's RCU-txn tests
 (Documentation/litmus-tests/rcu/RCU-txn+*.litmus, from the patch
 "Documentation/litmus-tests: Add RCU pseudo-transaction tests") to the
-single-writer engine of <urcu/rcu-txn-sw.h>. They run under the kernel
-model, like the FT tests. SRCU stands for the read side of the
-descriptor cache (<urcu/rcu-txn-cache.h>):
+single-writer engine of <urcu/rcu-txn-sw.h>. They run under the
+memory model of the rcu-txn kernel tree, which carries commit
+90aff78db146 ("tools/memory-model: Let a grace period bound a plain
+load"). Run them from that tree's `tools/memory-model`:
+
+    herd7 -conf linux-kernel.cfg <path>/TXN-steal.litmus
+
+Without that commit, the LKMM reports a data race in TXN-recycle. There,
+rcu_read_unlock() and the grace period do not bound the reader's plain
+loads when another process does the reuse after a release/acquire
+hand-off (the commit's RCU+sync+handoff.litmus).
+
+SRCU stands for the read side of the descriptor cache
+(<urcu/rcu-txn-cache.h>):
 
 - `srcu_read_lock` and `srcu_read_unlock` are
   `urcu_txn_cache_read_begin` and `urcu_txn_cache_read_end`;
@@ -88,6 +99,13 @@ TXN-steal and TXN-recycle, it reads what the next use stored. In
 TXN-steal+reuse and TXN-reuse, it resolves a proxy through a selector
 or a target that the other use left in the block.
 
+The reader resolves a proxy as the code does: it loads the slot with
+acquire, then proxy->group, the selector through it (acquire), and
+proxy->ptr[selector]. The loads of the record are plain, and each one is
+address-dependent on the proxy. Litmus C has no arrays, so the selector
+holds the address of the chosen target cell instead of an index. The
+base test of each group lists its stand-ins.
+
 | Test | What it models | Result |
 |------|----------------|--------|
 | TXN-steal | the steal waits for the cache's readers, then the block is reused | Never |
@@ -95,8 +113,7 @@ or a target that the other use left in the block.
 | TXN-steal+nosync | the steal does not wait | Sometimes DATARACE |
 | TXN-steal+reuse | the reuse is a whole second transaction on the same block | Never |
 | TXN-steal+reuse+nosync | the same, and the steal does not wait | Sometimes DATARACE |
-| TXN-recycle | a flavor grace period, then the batch is marked done (xchg), then the reap (acquire); plain loads and stores of the record, as in the code | Sometimes DATARACE |
-| TXN-recycle+marked | the same, with the loads and stores of the record marked (READ_ONCE, WRITE_ONCE) | Never |
+| TXN-recycle | a flavor grace period, then the batch is marked done (xchg), then the reap (acquire) | Never |
 | TXN-recycle+nosync | the batch is marked done with no grace period | Sometimes DATARACE |
 | TXN-recycle+once-mark | the mark is a relaxed store, read with a relaxed load | Sometimes DATARACE |
 | TXN-reuse+monotonic | a reused block's selector is reset before the install | Never |
@@ -106,11 +123,8 @@ The kernel's recycle test marks the batch with a store-release. Here
 the mark is an xchg(), as in urcu_txn_sw_batch_done(), which is fully
 ordered.
 
-TXN-recycle keeps the record's loads and stores plain, as in the code.
-herd7 flags them as a data race: the model's rule for racing plain
-accesses does not credit the grace period and the done mark between
-them. TXN-recycle+marked marks them, and gives Never with no race flag.
-So the bad outcome itself is forbidden.
+The variants (+noreload, +nosync, +once-mark, +once-install) are error
+injections into the base test above them. Each drops one ordering.
 
 ## TXN-cache: the counters and fences of the cache's read side
 
@@ -168,11 +182,9 @@ and `atomic_read`. It gives:
   count. The reader keeps its full barrier, so this is store buffering
   with a full barrier on the reader's side only.
 
-Checked with herd7 7.58 on 2026-11-28: the TXN tests with the memory
-model of the Linux tree, the TXN-cache tests with rc11.cat. Every
-result matches its header. Rechecked on 2026-12-04: TXN-recycle,
-whose header said Never, gives Sometimes DATARACE; its header now says
-so, and TXN-recycle+marked gives Never.
+Checked with herd7 7.58 on 2026-12-04: the TXN tests with the memory
+model of the rcu-txn kernel tree at a6de24cbaf2b, the TXN-cache tests
+with rc11.cat. Every result matches its header.
 
 ## FM: the orderings of the fair mutex
 

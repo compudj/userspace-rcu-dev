@@ -1,19 +1,7 @@
 C TXN-recycle
 
 (*
- * Result: Sometimes DATARACE
- *
- * The bad outcome itself is forbidden: see TXN-recycle+marked, which
- * gives Never.  herd7 flags a data race instead.  It races the reader's
- * plain loads of the record (P1's t = *rn and t = *ro, which stand for
- * the plain proxy->ptr[sel] load of urcu_txn_sw_proxy_get()) with the
- * plain stores of the reuse (P2: the slab free and a new transaction's
- * init).  The model's rule for racing plain accesses does not credit
- * the chain of the grace period and the batch's done mark.  With those
- * accesses marked, the result is Never with no race flag.  The code
- * keeps them plain, and so does this test.  P1's READ_ONCE() of r0
- * stands for the load of proxy->group, which is a plain load in the code
- * too.
+ * Result: Never
  *
  * A descriptor that is not stolen is freed one grace period of the
  * caller's flavor after its settle.  The pool of the retiring CPU gathers
@@ -26,18 +14,42 @@ C TXN-recycle
  * within a read section of the cache, as in TXN-steal.  It never reads the
  * record reused.
  *
- * The record's proxy is installed in slot a when the writer starts, and
- * the selector holds 0.  call_rcu() is not in the model.  P0 is the
- * writer, then the callback: it flips and settles, waits for the grace
- * period itself, then marks the batch done.  P2 is a later retire on the
- * owning pool.  If it finds the batch done, it stores junk into the
- * record, as urcu_slab_free() and a new transaction may.  These are plain
- * stores, as in the code.
+ * The record is rg, ro and rn: the proxy's group pointer and its two
+ * targets (proxy->group, proxy->ptr[0] and proxy->ptr[1]).  Its proxy is
+ * installed in slot a when the writer starts, and the selector holds 0.
+ * call_rcu() is not in the model.  P0 is the writer, then the callback:
+ * it flips and settles, waits for the grace period itself, then marks the
+ * batch done.  P2 is a later retire on the owning pool.  If it finds the
+ * batch done, it stores junk into the record, as urcu_slab_free() and a
+ * new transaction may.  These are plain stores, as in the code.
+ *
+ * P1 resolves as urcu_txn_sw_resolve_slow() and urcu_txn_sw_proxy_get()
+ * do.  It loads the slot with acquire, which gives the proxy (r0).  Then
+ * it loads proxy->group (plain), the selector through it (acquire), and
+ * proxy->ptr[selector] (plain).  Each load of the record is
+ * address-dependent on r0.  Stand-ins, as litmus C has no arrays or
+ * structures:
+ *   - the selector holds the address of the chosen target cell (&ro for
+ *     0, &rn for 1), not an index.  The flip stores &rn;
+ *   - "r2 + (r0 - r0)" is the address of proxy->ptr[selector]: it depends
+ *     on the selector and, as in the code, on the proxy itself;
+ *   - every pointer cell is declared "int *", as herd7 accepts only one
+ *     "*" in the initial state;
+ *   - junk points to an int (jv), so a reader which loads junk as the
+ *     group pointer still loads the selector from a valid address.
  *
  * The result relies on the grace period: see TXN-recycle+nosync.  It also
  * relies on how the batch is marked: see TXN-recycle+once-mark.  The
  * kernel's test marks it with a store-release.  The xchg() here is fully
  * ordered, which is stronger.
+ *
+ * Run under the memory model of the rcu-txn kernel tree.  It carries
+ * commit 90aff78db146 ("tools/memory-model: Let a grace period bound a
+ * plain load") and its test RCU+sync+handoff.litmus.  Without that
+ * commit, the LKMM reports a data race between P1's plain loads and P2's
+ * stores (Sometimes, with a data-race flag).  There, rcu_read_unlock()
+ * and the grace period do not bound a plain load, when another process
+ * does the store after a release/acquire hand-off.
  *
  * Port of the kernel's RCU-txn+recycle.litmus, in
  * Documentation/litmus-tests/rcu, from the patch "Documentation/litmus-tests:
@@ -50,33 +62,35 @@ C TXN-recycle
  *)
 
 {
-int junk = 9;
-int sel = 0;
 int o = 1;
 int n = 1;
-int *rg = &sel;
+int jv = 9;
+int *junk = &jv;
 int *ro = &o;
 int *rn = &n;
+int *sel = &ro;
+int *rg = &sel;
 int *a = &rg;
 int done = 0;
 }
 
-P0(int **a, int *sel, int *n, int *done)
+P0(int **a, int **sel, int **rn, int *n, int *done)
 {
 	int rx;
 
-	smp_store_release(sel, 1);	// urcu_txn_sw_group_commit()
+	smp_store_release(sel, rn);	// urcu_txn_sw_group_commit()
 	rcu_assign_pointer(*a, n);	// settle; the batch goes to call_rcu()
 	synchronize_rcu();		// the flavor's grace period
-	rx = xchg(done, 1);	// urcu_txn_sw_batch_done(): xchg()
+	rx = xchg(done, 1);		// urcu_txn_sw_batch_done(): xchg()
 }
 
-P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
+P1(int **a, int **rg, struct srcu_struct *s)
 {
 	int *v;
 	int *r0;
 	int *r1;
-	int r2;
+	int *r2;
+	int *r3;
 	int *t;
 	int idx;
 
@@ -84,15 +98,12 @@ P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
 	v = rcu_dereference(*a);
 	if (v == rg) {
 		idx = srcu_read_lock(s);	// urcu_txn_cache_read_begin()
-		r0 = smp_load_acquire(a);	// urcu_txn_sw_resolve_slow(): load the slot again
+		r0 = smp_load_acquire(a);	// urcu_txn_sw_resolve_slow(): the proxy
 		if (r0 == rg) {
-			r1 = READ_ONCE(*r0);
-			r2 = smp_load_acquire(r1);
-			if (r2) {
-				t = *rn;
-			} else {
-				t = *ro;
-			}
+			r1 = *r0;			// proxy->group
+			r2 = smp_load_acquire(r1);	// proxy->group->selector
+			r3 = r2 + (r0 - r0);		// &proxy->ptr[selector]
+			t = *r3;			// proxy->ptr[selector]
 		} else {
 			t = r0;
 		}
@@ -103,7 +114,7 @@ P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
 	rcu_read_unlock();
 }
 
-P2(int **rg, int **ro, int **rn, int *junk, int *done)
+P2(int **rg, int **ro, int **rn, int **junk, int *done)
 {
 	int r0;
 

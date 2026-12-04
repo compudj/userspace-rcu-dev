@@ -12,12 +12,31 @@ C TXN-steal
  * urcu_txn_cache_synchronize().  So the reader never reads the stolen
  * record, which a new transaction may then reuse.
  *
- * The record is rg, ro and rn: the group selector and the two targets of
- * the proxy.  Its proxy is installed in slot a when the writer starts, and
+ * The record is rg, ro and rn: the proxy's group pointer and its two
+ * targets (proxy->group, proxy->ptr[0] and proxy->ptr[1]).  Its proxy is installed in slot a when the writer starts, and
  * the selector holds 0.  After the steal, the writer stores junk into the
  * record, as urcu_slab_free() and a new transaction may.  These are plain
  * stores, as in the code.  See TXN-steal+reuse for a whole second
  * transaction.
+ *
+ * P1 resolves as urcu_txn_sw_resolve_slow() and urcu_txn_sw_proxy_get()
+ * do.  It loads the slot with acquire, which gives the proxy (r0).  Then
+ * it loads proxy->group (plain), the selector through it (acquire), and
+ * proxy->ptr[selector] (plain).  Each load of the record is
+ * address-dependent on r0.  Stand-ins, as litmus C has no arrays or
+ * structures:
+ *   - the selector holds the address of the chosen target cell (&ro for
+ *     0, &rn for 1), not an index.  The flip stores &rn;
+ *   - "r2 + (r0 - r0)" is the address of proxy->ptr[selector]: it depends
+ *     on the selector and, as in the code, on the proxy itself;
+ *   - every pointer cell is declared "int *", as herd7 accepts only one
+ *     "*" in the initial state;
+ *   - junk points to an int (jv), so a reader which loads junk as the
+ *     group pointer still loads the selector from a valid address.
+ *
+ * Run under the memory model of the rcu-txn kernel tree, which carries
+ * commit 90aff78db146 ("tools/memory-model: Let a grace period bound a
+ * plain load"): see doc/litmus/README.md.
  *
  * herd7 has no RCU flavor other than its own, so rcu_read_lock() stands
  * for the caller flavor's read-side critical section.
@@ -33,20 +52,21 @@ C TXN-steal
  *)
 
 {
-int junk = 9;
-int sel = 0;
+int jv = 9;
+int *junk = &jv;
 int o = 1;
 int n = 1;
 int *rg = &sel;
 int *ro = &o;
 int *rn = &n;
+int *sel = &ro;
 int *a = &rg;
 }
 
-P0(int **a, int **rg, int **ro, int **rn, int *sel, int *n, int *junk,
+P0(int **a, int **rg, int **ro, int **rn, int **sel, int *n, int *junk,
    struct srcu_struct *s)
 {
-	smp_store_release(sel, 1);	// urcu_txn_sw_group_commit()
+	smp_store_release(sel, rn);	// urcu_txn_sw_group_commit()
 	rcu_assign_pointer(*a, n);	// settle, then urcu_txn_sw_retire()
 	synchronize_srcu(s);		// steal: urcu_txn_cache_synchronize()
 	*rg = junk;			// urcu_slab_free(), reused
@@ -54,12 +74,13 @@ P0(int **a, int **rg, int **ro, int **rn, int *sel, int *n, int *junk,
 	*rn = junk;
 }
 
-P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
+P1(int **a, int **rg, struct srcu_struct *s)
 {
 	int *v;
 	int *r0;
 	int *r1;
-	int r2;
+	int *r2;
+	int *r3;
 	int *t;
 	int idx;
 
@@ -69,13 +90,10 @@ P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
 		idx = srcu_read_lock(s);	// urcu_txn_cache_read_begin()
 		r0 = smp_load_acquire(a);	// urcu_txn_sw_resolve_slow(): load the slot again
 		if (r0 == rg) {
-			r1 = READ_ONCE(*r0);
-			r2 = smp_load_acquire(r1);
-			if (r2) {
-				t = *rn;
-			} else {
-				t = *ro;
-			}
+			r1 = *r0;			// proxy->group
+			r2 = smp_load_acquire(r1);	// proxy->group->selector
+			r3 = r2 + (r0 - r0);		// &proxy->ptr[selector]
+			t = *r3;			// proxy->ptr[selector]
 		} else {
 			t = r0;
 		}

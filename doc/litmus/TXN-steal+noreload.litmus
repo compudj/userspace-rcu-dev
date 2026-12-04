@@ -14,20 +14,21 @@ C TXN-steal+noreload
  *)
 
 {
-int junk = 9;
-int sel = 0;
+int jv = 9;
+int *junk = &jv;
 int o = 1;
 int n = 1;
 int *rg = &sel;
 int *ro = &o;
 int *rn = &n;
+int *sel = &ro;
 int *a = &rg;
 }
 
-P0(int **a, int **rg, int **ro, int **rn, int *sel, int *n, int *junk,
+P0(int **a, int **rg, int **ro, int **rn, int **sel, int *n, int *junk,
    struct srcu_struct *s)
 {
-	smp_store_release(sel, 1);	// urcu_txn_sw_group_commit()
+	smp_store_release(sel, rn);	// urcu_txn_sw_group_commit()
 	rcu_assign_pointer(*a, n);	// settle, then urcu_txn_sw_retire()
 	synchronize_srcu(s);		// steal: urcu_txn_cache_synchronize()
 	*rg = junk;			// urcu_slab_free(), reused
@@ -35,12 +36,13 @@ P0(int **a, int **rg, int **ro, int **rn, int *sel, int *n, int *junk,
 	*rn = junk;
 }
 
-P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
+P1(int **a, int **rg, struct srcu_struct *s)
 {
 	int *v;
 	int *r0;
 	int *r1;
-	int r2;
+	int *r2;
+	int *r3;
 	int *t;
 	int idx;
 
@@ -50,13 +52,10 @@ P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
 		idx = srcu_read_lock(s);	// urcu_txn_cache_read_begin()
 		r0 = v;			// resolve the proxy loaded before
 		if (r0 == rg) {
-			r1 = READ_ONCE(*r0);
-			r2 = smp_load_acquire(r1);
-			if (r2) {
-				t = *rn;
-			} else {
-				t = *ro;
-			}
+			r1 = *r0;			// proxy->group
+			r2 = smp_load_acquire(r1);	// proxy->group->selector
+			r3 = r2 + (r0 - r0);		// &proxy->ptr[selector]
+			t = *r3;			// proxy->ptr[selector]
 		} else {
 			t = r0;
 		}

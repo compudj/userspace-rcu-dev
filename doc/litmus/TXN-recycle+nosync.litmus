@@ -5,42 +5,45 @@ C TXN-recycle+nosync
  *
  * The batch is marked done without a grace period after the settle.  The
  * next retire can then free the descriptor while a reader is still within
- * its read section.  A new transaction then reuses it.  The reader can
- * read the reused record.  herd7 also reports a data race between the
- * reuse and the reader.
+ * its read section.  A new transaction then reuses it.  The outcome which
+ * shows it: P1 found the proxy (r0 = rg) and read junk, as the group
+ * pointer (r1) or as the target (t).  herd7 also reports a data race
+ * between the reuse and the reader's plain loads.
  *
  * Error injection into TXN-recycle.  The rest is the same.  Port of the
  * kernel's RCU-txn+recycle+nosync.
  *)
 
 {
-int junk = 9;
-int sel = 0;
 int o = 1;
 int n = 1;
-int *rg = &sel;
+int jv = 9;
+int *junk = &jv;
 int *ro = &o;
 int *rn = &n;
+int *sel = &ro;
+int *rg = &sel;
 int *a = &rg;
 int done = 0;
 }
 
-P0(int **a, int *sel, int *n, int *done)
+P0(int **a, int **sel, int **rn, int *n, int *done)
 {
 	int rx;
 
-	smp_store_release(sel, 1);	// urcu_txn_sw_group_commit()
+	smp_store_release(sel, rn);	// urcu_txn_sw_group_commit()
 	rcu_assign_pointer(*a, n);	// settle; the batch goes to call_rcu()
 					// no grace period
-	rx = xchg(done, 1);	// urcu_txn_sw_batch_done(): xchg()
+	rx = xchg(done, 1);		// urcu_txn_sw_batch_done(): xchg()
 }
 
-P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
+P1(int **a, int **rg, struct srcu_struct *s)
 {
 	int *v;
 	int *r0;
 	int *r1;
-	int r2;
+	int *r2;
+	int *r3;
 	int *t;
 	int idx;
 
@@ -48,15 +51,12 @@ P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
 	v = rcu_dereference(*a);
 	if (v == rg) {
 		idx = srcu_read_lock(s);	// urcu_txn_cache_read_begin()
-		r0 = smp_load_acquire(a);	// urcu_txn_sw_resolve_slow(): load the slot again
+		r0 = smp_load_acquire(a);	// urcu_txn_sw_resolve_slow(): the proxy
 		if (r0 == rg) {
-			r1 = READ_ONCE(*r0);
-			r2 = smp_load_acquire(r1);
-			if (r2) {
-				t = *rn;
-			} else {
-				t = *ro;
-			}
+			r1 = *r0;			// proxy->group
+			r2 = smp_load_acquire(r1);	// proxy->group->selector
+			r3 = r2 + (r0 - r0);		// &proxy->ptr[selector]
+			t = *r3;			// proxy->ptr[selector]
 		} else {
 			t = r0;
 		}
@@ -67,7 +67,7 @@ P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
 	rcu_read_unlock();
 }
 
-P2(int **rg, int **ro, int **rn, int *junk, int *done)
+P2(int **rg, int **ro, int **rn, int **junk, int *done)
 {
 	int r0;
 

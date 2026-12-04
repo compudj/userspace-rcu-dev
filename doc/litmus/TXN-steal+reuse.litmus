@@ -21,6 +21,25 @@ C TXN-steal+reuse
  * bold means that slot a resolved to b before slot b's proxy was
  * installed.
  *
+ * P1 resolves as urcu_txn_sw_resolve_slow() and urcu_txn_sw_proxy_get()
+ * do.  It loads the slot with acquire, which gives the proxy (r0).  Then
+ * it loads proxy->group (plain), the selector through it (acquire), and
+ * proxy->ptr[selector] (plain).  Each load of the record is
+ * address-dependent on r0.  Stand-ins, as litmus C has no arrays or
+ * structures:
+ *   - the selector holds the address of the chosen target cell (&rao for
+ *     0, &ran for 1), not an index.  The flip stores &ran;
+ *   - "r2 + (r0 - r0)" is the address of proxy->ptr[selector]: it depends
+ *     on the selector and, as in the code, on the proxy itself;
+ *   - every pointer cell is declared "int *", as herd7 accepts only one
+ *     "*" in the initial state;
+ *   - slot b's proxy shares the group, but the reader never resolves it.
+ *     So the selector's values name slot a's target cells only.
+ *
+ * Run under the memory model of the rcu-txn kernel tree, which carries
+ * commit 90aff78db146 ("tools/memory-model: Let a grace period bound a
+ * plain load"): see doc/litmus/README.md.
+ *
  * Port of the kernel's RCU-txn+steal+reuse.litmus, in
  * Documentation/litmus-tests/rcu, from the patch "Documentation/litmus-tests:
  * Add RCU pseudo-transaction tests".  SRCU stands for the read side of the
@@ -32,7 +51,6 @@ C TXN-steal+reuse
  *)
 
 {
-int sel = 0;
 int x1 = 0;
 int aold = 0;
 int bold = 0;
@@ -44,17 +62,18 @@ int *ran = &aold;
 int *rbg = &sel;
 int *rbo = &x1;
 int *rbn = &x1;
+int *sel = &rao;
 int *a = &rag;
 }
 
 P0(int **a, int **b, int **rag, int **rao, int **ran, int **rbg,
-   int **rbo, int **rbn, int *sel, int *aold, int *bold, int *bnew,
+   int **rbo, int **rbn, int **sel, int *aold, int *bold, int *bnew,
    struct srcu_struct *s)
 {
-	smp_store_release(sel, 1);	// first transaction: urcu_txn_sw_group_commit()
+	smp_store_release(sel, ran);	// first transaction: urcu_txn_sw_group_commit()
 	rcu_assign_pointer(*a, aold);	// settle, then urcu_txn_sw_retire()
 	synchronize_srcu(s);		// steal: urcu_txn_cache_synchronize()
-	*sel = 0;			// urcu_txn_sw_group_init()
+	*sel = rao;			// urcu_txn_sw_group_init()
 	*rao = aold;			// urcu_txn_sw_latch_set()
 	*ran = b;
 	*rbo = bold;
@@ -63,18 +82,19 @@ P0(int **a, int **b, int **rag, int **rao, int **ran, int **rbg,
 	rcu_assign_pointer(*a, rag);
 	*rbg = sel;
 	rcu_assign_pointer(*b, rbg);
-	smp_store_release(sel, 1);	// urcu_txn_sw_group_commit()
+	smp_store_release(sel, ran);	// urcu_txn_sw_group_commit()
 	rcu_assign_pointer(*a, b);	// settle: a now points to b's node
 	rcu_assign_pointer(*b, bnew);
 }
 
-P1(int **a, int **b, int **rag, int **rao, int **ran,
+P1(int **a, int **b, int **rag,
    struct srcu_struct *s)
 {
 	int *v;
 	int *r0;
 	int *r1;
-	int r2;
+	int *r2;
+	int *r3;
 	int *ta;
 	int *s0;
 	int idx;
@@ -85,13 +105,10 @@ P1(int **a, int **b, int **rag, int **rao, int **ran,
 		idx = srcu_read_lock(s);	// urcu_txn_cache_read_begin()
 		r0 = smp_load_acquire(a);	// urcu_txn_sw_resolve_slow(): load the slot again
 		if (r0 == rag) {
-			r1 = READ_ONCE(*r0);
-			r2 = smp_load_acquire(r1);
-			if (r2) {
-				ta = *ran;
-			} else {
-				ta = *rao;
-			}
+			r1 = *r0;			// proxy->group
+			r2 = smp_load_acquire(r1);	// proxy->group->selector
+			r3 = r2 + (r0 - r0);		// &proxy->ptr[selector]
+			ta = *r3;			// proxy->ptr[selector]
 		} else {
 			ta = r0;
 		}
