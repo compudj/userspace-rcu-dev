@@ -428,6 +428,7 @@ promote.  A writer promotes a node only from a sampled stop at it
   happens beside steady writers, when the writes move to another part
   of the trie.
 - A node which stays warm.  Its writers keep it uncounted, by design.
+  A reader promotes it only while its heat is below 2T (decision 8).
 
 Readers sum the first kind anyway.  The sum finds the node at no extra
 cost.  This section lets a reader promote it, when the group opts in.
@@ -455,25 +456,23 @@ Each decision has its reasons in the section it names.
    dynamic mode demotes nothing with COARSE or EXTERNAL_SYNC writers
    (section 5.6.4).  No behaviour changes.
 7. The reader enters no writer scope (section 5.6.6).
-8. The reader's heat threshold is the writers' T.  A higher threshold
-   would also promote warm nodes, which writers would demote again.
-   Test 13 decides whether a higher one is worth it (section 5.6.12).
-   Proposed, awaiting the maintainer: a reader threshold of 2T.
-   Beside steady writers, it lowered the count_keys median by 13% to
-   49% against T.  The writers' throughput moved by at most 1.5%.
-   The cost is churn: 3 to 7 times the re-demotions of T, and 1.2 to
-   1.5 times the demotions.  4T lowered reads further, but cost the
-   writers up to 2% with 16 writers.  8T cost up to 4%.
+8. The reader's heat threshold is 2T, twice the writers' T
+   (`FT_RANK_READER_PROMOTE_T`).  Only the reader's candidate test
+   uses it.  The writers' follow-on, the demotion and the recount keep
+   T.  So a reader also promotes a node whose writes slowed down but
+   did not stop.  Writers may demote it again.  Decided after test 13
+   (section 5.6.12).  Beside steady writers, 2T made the count_keys
+   median 13% to 49% faster than T.  The writers' throughput showed
+   no measurable cost (at most 1.5%, within noise).  4T and 8T read
+   faster still, but cost the writers 2% to 4% with 16 writers, and
+   caused 2 to 3 times more churn.  The churn of 2T: 3 to 7 times the
+   re-demotions of T, and 1.2 to 1.5 times the demotions.
 9. One attempt per call.  320 uncounted nodes then take at least 320
-   calls.  A batch per attempt would converge faster, at a longer
-   reader stall.  Revisit after test 13.
-   Proposed, awaiting the maintainer: keep one attempt per call.  At
-   rest, one attempt per call cleared every demoted node in 2.5 to
-   10 ms.  A batch of 16 cleared them in 0.5 to 0.9 ms.  Its calls
-   took 92 to 141 us at p99, against 24 to 102 us for one attempt.
-   Beside writers, its longest promoting call took up to 0.8 ms (1 ms
-   with a batch of 4), against 0.46 ms, and it read no faster.  The
-   few ms saved at rest do not pay for the longer stall.
+   calls.  Decided after test 13: a batch only saves a few ms at rest.
+   One attempt per call cleared every demoted node in 2.5 to 10 ms, a
+   batch of 16 in 0.5 to 0.9 ms.  A batch lengthens each promoting
+   call, up to about 1 ms beside writers (0.46 ms for one attempt).
+   And beside writers it read no faster.
 10. No per-thread opt-out.  A thread-local switch would change no
     signature.  It can be added when a user needs some readers kept
     read-only, for example real-time readers.
@@ -626,7 +625,8 @@ in the caller's read section throughout.
    it notes the first node N which meets all of these:
    - N's word is UNCOUNTED and not pinned;
    - every child of N was counted in this sum (N has height 0);
-   - N's heat, decayed to now, is below `FT_RANK_PROMOTE_T`.
+   - N's heat, decayed to now, is below `FT_RANK_READER_PROMOTE_T`
+     (2T, decision 8).
    The heat check runs only for a node which meets the first two.  It
    reads the coarse clock once per call, and N's heat and heat epoch
    with two relaxed loads.  The noted node is a pointer, valid in the
@@ -693,7 +693,8 @@ in the caller's read section throughout.
    On REFUSED or MISS, saturate N's heat (`ft_rank_heat_saturate`,
    `ft-helpers.h:3981`).  In debug builds only, count a give-up, as
    `ft_rank_promote` does (`ft-mutation-helpers.h:21830`, decision
-   11).  Readers then skip N for about 100 ms (section 5.6.1).  On DONE
+   11).  Readers then skip N for about 84 ms: five epochs halve a
+   saturated heat of 255 to 7, below 2T = 8.  On DONE
    or NONE, store nothing more.
 
 Bounded waits.  The reader holds no lock when it starts.  It takes the
@@ -848,13 +849,13 @@ wait with no bound.  So the try is a new public call of `fair-mutex.h`,
 5. Bounded stores.  A reader stores only when all of these hold:
    - N is uncounted and unpinned;
    - its children were counted;
-   - its heat is below T;
+   - its heat is below 2T;
    - no bulk op is active;
    - the lane's `active` was 0 before and after the reader's try, and
      the try took the lane.
    A DONE makes N counted, so the first condition fails for later
    readers.  A give-up saturates the heat, so the third condition
-   fails for about 100 ms.  A reader which loses a race finds the
+   fails for about 84 ms.  A reader which loses a race finds the
    lane busy, or N counted.  It then stores nothing more than its CAS
    and its release.  So the stores are per promotion, not per read.
    Outside debug builds, it updates no statistic (decision 11).
@@ -886,8 +887,11 @@ lock and unlock (section 5.6.12, test 11).
  *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
  *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
  * They do so only for a node which they had to add up, whose children
- * are all counted, and whose writes have cooled down.  The result of
- * the call does not change.
+ * are all counted, and whose writes have slowed down.  They accept a
+ * recent write rate twice as high as the writers' own promotions do.
+ * So a node which still gets a few writes may be made counted again,
+ * and the writers may make it uncounted again later.  The result of the
+ * call does not change.
  *
  * Such a call makes at most one attempt, inside the caller's read-side
  * section.  It takes an internal lock of the trie only if that lock is
@@ -1082,6 +1086,12 @@ promotion itself.
 - Writers: each reader promotion is one lane episode, as a writer's
   follow-on (section 8).  The episodes are per promotion: at most one
   per node per cool-down.  At rest there is no writer to hold back.
+- Churn: readers promote below 2T, writers below T (decision 8).  So
+  a reader may promote a node which still gets writes, and a writer
+  may demote it again.  Beside steady writers, test 13 counted 7 to
+  114 such re-demotions per 3 s run (1 to 20 at T), and 1.2 to 1.5
+  times the demotions.  The writers' throughput did not change
+  measurably.
 - Memory: no per-node state.  One bool per group and per trie.  The
   candidate is one pointer per query.
 
@@ -1159,7 +1169,15 @@ promotion itself.
 13. Measure on the DNS benchmark: the reads at rest after the writers
     stop, against the rows of section 6.  Then the reads beside the
     writers (section 10, item 1), with the longest `synchronize_rcu`.
-    This decides whether a reader threshold above T is worth it.
+    It decided the reader threshold (decision 8) and the attempts per
+    call (decision 9).
+14. The reader threshold at its edge.  Set the heat of a node N whose
+    children are counted (`_cds_ft_debug_rank_node_set_heat`).  At
+    2T, a query makes no attempt and N stays uncounted.  At 2T - 1, a
+    query promotes N.  At T, writes below N with the writers'
+    follow-on on do not promote N, and a query then does.  A control:
+    at 0, the same writes promote N.  A case during which an epoch
+    ends is retried, since the epoch halves the heat.
 
 The code round implements these tests as follows:
 
@@ -1172,7 +1190,8 @@ The code round implements these tests as follows:
   - test 4: `test_rank_reader_promote_hot`;
   - test 5: `test_rank_reader_promote_lane_busy`;
   - tests 6 and 7: `test_rank_reader_promote_giveup`;
-  - tests 8 and 9: `test_rank_reader_promote_bulk_exclusive`.
+  - tests 8 and 9: `test_rank_reader_promote_bulk_exclusive`;
+  - test 14: `test_rank_reader_promote_threshold`.
 - Test 10: `inv_rank_reader_promote_vs_writers` in `test_urcu_ft_inv`,
   and the bulk legs of `inv_rank_bulk_vs_writers` with
   `FT_INV_RANK_READER_PROMOTE` set to a non-zero number.
@@ -1225,7 +1244,7 @@ directory (rprom-work).
   (k = 4) and 0.8 ms (k = 16), and reads were no faster.  The writers
   did not see k.
 
-Decisions 8 and 9 have a proposed answer (section 5.6.2).  Limits:
+Decisions 8 and 9 were then made (section 5.6.2).  Limits:
 one host, one key set, one paced reader.  The re-demotion count is a
 hint: it matches a node by its address.
 
@@ -2655,7 +2674,9 @@ Still to measure:
    uses K = 8 and W = 10 ms, which no measurement has tuned.
 2. The epoch length and the promotion threshold T (section 5.4).  The
    code uses fixed defines: an epoch of 2^24 ns (about 16.8 ms), T = 4,
-   and a sample of 1 stop in 16.  No measurement has tuned them.
+   and a sample of 1 stop in 16.  No measurement has tuned them.  The
+   readers' threshold of 2T (section 5.6.2, decision 8) was chosen on
+   the DNS bench, relative to this T.
 3. Done, as history: Spin models of the earlier promotion designs
    (section 5.3).  They are not in the tree.  The lane design rests on
    the lock orderings of the FT-rankpro-locks herd7 tests, and on the
