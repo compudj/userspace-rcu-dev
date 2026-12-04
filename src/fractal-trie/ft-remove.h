@@ -6265,7 +6265,7 @@ int ft_detach_node(struct cds_ft *ft,
 		/*
 		 * Test-only: fail a record_only detach right after its
 		 * recompaction, as a peer's lock or a stale plan does below.
-		 * Nothing is committed: the copy is born locked on the
+		 * Nothing is committed: the DEL copy is born locked on the
 		 * caller's txn, unpublished.
 		 */
 		if (!ret && record_only && old_recompacted_node &&

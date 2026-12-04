@@ -3847,16 +3847,17 @@ static __thread unsigned long ft_wlock_depth;
  *
  * So the count is taken at the check, from two facts:
  *   - @ft_nlc_ring: the last FT_NLC_RING words this thread took
- *     (FT_NLC_TAKE at ft_meta_lock_acquire, ft_dlm_lock_now and
- *     ft_flip_txn_lock_born).  These are the only three stores which
- *     set FT_STATE_LOCK.  A fresh node starts with a clear state word,
- *     and a copy does not inherit its original's LOCK bit.  So a copy
- *     born locked is taken by ft_flip_txn_lock_born, and is in the
- *     ring (red control: _cds_ft_debug_seam_red_born).  A commit store
- *     which leaves the word unlocked, or tombstones it, drops it from
- *     the ring (ft_nlc_forget in ft_dt_will_write).  The tracker misses
- *     the tombstone: it keeps LOCK, and the tracker clears the owner
- *     only at the node's free.
+ *     (FT_NLC_TAKE).  Only three stores set FT_STATE_LOCK on a node:
+ *     ft_meta_lock_acquire, ft_dlm_lock_now and ft_flip_txn_lock_born.
+ *     Each one puts the word in the ring.  A fresh node starts with a
+ *     clear state word, and a copy does not inherit its original's
+ *     LOCK bit.  So a lock taken at a node's birth is in the ring too
+ *     (red control: _cds_ft_debug_seam_red_born).
+ *     A commit store which leaves the word unlocked, or tombstones it,
+ *     drops it from the ring (ft_nlc_forget in ft_dt_will_write).  A
+ *     tombstoned word can keep its LOCK bit, and the tracker clears the
+ *     owner only when the node is freed.  Without the drop, the check
+ *     would count a tombstoned word as held.
  *   - the lock tracker's owner of each word (FT_DT_ARMED, also armed by
  *     --enable-rcu-debug).  The tracker clears the owner at each release
  *     and when the word's node is freed.  It also clears it at each

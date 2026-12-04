@@ -7659,19 +7659,25 @@ static void ft_rel_after_report(void)
 /*
  * Stage @meta's release after the txn.
  *
- * The list grows past its floor (FT_FLIP_TXN_FLOOR_LOCKS) by malloc.  If
- * that fails, the release cannot be staged, so the txn must not commit.
- * Latch the engine's sticky out-of-memory mark: the commit then reports
- * MEMORY_ERROR, and the op unwinds as for any other record that could
- * not be stored.  That unwind needs no staged release.  The releases
- * run only after a commit OK, and on MEMORY_ERROR the commit clears
- * every registered lock.  An unregistered word (the orphan freeze of
- * ft_detach_freeze_one) is released by its sweep, which sees no commit.
+ * The list grows past its floor (FT_FLIP_TXN_FLOOR_LOCKS) by malloc().
+ * If that fails, the release cannot be staged, so the txn must not
+ * commit.  Latch the engine's sticky out-of-memory mark instead.  The
+ * commit then reports MEMORY_ERROR, and the op unwinds as for any other
+ * record which could not be stored.
  *
- * A pre-reserved txn (@reserved) promises an infallible commit, and its
- * caller does not unwind a MEMORY_ERROR.  It stages at most a few
- * releases, far below the floor.  So a growth there means a wrong bound,
- * and it still stops the process.
+ * That unwind needs no staged release, because the staged releases run
+ * only after a commit OK:
+ *   - on MEMORY_ERROR, the commit clears every registered lock;
+ *   - an unregistered word (the orphan freeze of ft_detach_freeze_one)
+ *     keeps its lock.  Its tombstone was never applied, so the sweep at
+ *     the end of ft_detach_node releases it.
+ *
+ * A pre-reserved txn (@reserved) promises an infallible commit: its
+ * caller does not unwind a MEMORY_ERROR.  No reservation bounds its
+ * staged releases.  ft_flip_txn_reserve sizes the records, and
+ * ft_flip_txn_reserve_locks and ft_flip_txn_reserve_lockset size the
+ * lock registry, not this list.  So a failed growth there still stops
+ * the process.
  */
 static inline
 void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
@@ -7684,7 +7690,6 @@ void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
 	if (caa_unlikely(t->nr_rel_after == t->cap_rel_after)) {
 		unsigned int cap = t->cap_rel_after * 2;
 		struct cds_ft_metadata **p;
-
 		bool fault = false;
 
 		if (ft_txn_oom(t->mtxn))
@@ -12047,7 +12052,10 @@ void ft_flip_txn_record_pub_rec(struct ft_flip_txn *t,
  * clears the peer's LOCK: two owners.  ft_flip_txn_record_nr_child_inc
  * masks LOCK; its callers stage the release first, and nothing else
  * enforces that.  Under ft_flip_txn_excludes_all() no peer can take the
- * word, so the order does not matter there.  Nor does it in the
+ * word, so the order does not matter there.  Nor does it on a txn whose
+ * out-of-memory mark is latched.  Its commit writes none of its records,
+ * and its list of staged releases may lack some
+ * (ft_flip_txn_release_after_add).  Nor does it in the
  * single-threaded test hook which FT_INTXN_REL_ASSERT exempts
  * (@dbg_single_writer_hook, _cds_ft_debug_cow_replace_root).
  *

@@ -1554,17 +1554,17 @@ long cds_ft_fault_lockreg_countdown = -1;
  * release list (@rel_after, ft_flip_txn_release_after_add).  Same
  * arm-to-N semantics: the (N+1)-th growth fails, as malloc() would.
  * The txn then latches its out-of-memory mark, and its commit reports
- * MEMORY_ERROR.
+ * MEMORY_ERROR.  A pre-reserved txn stops the process instead.
  */
 long cds_ft_fault_relafter_countdown = -1;
 
 /*
  * Test-only fault injection for a record_only detach (ft_detach_node)
  * which fails after its junction recompaction.  The real failures there
- * need a peer.  Counts down over the record_only detaches which built a
- * recompaction copy, and makes the (N+1)-th return -EAGAIN at once.
- * The detach then hands the unpublished copy to its caller, which frees
- * it after it destroys its txn.
+ * need a peer.  It counts down over the record_only detaches which built
+ * a DEL copy, and makes the (N+1)-th return -EAGAIN at once.  The detach
+ * then hands the unpublished DEL copy to its caller, which frees it after
+ * it destroys its txn.
  */
 long cds_ft_fault_detach_copy_countdown = -1;
 

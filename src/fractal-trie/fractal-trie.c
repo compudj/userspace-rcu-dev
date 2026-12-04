@@ -1271,9 +1271,11 @@ void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg)
 }
 
 /*
- * Return the record_only detaches which failed after their junction
- * recompaction, and handed the unpublished copy to their caller
- * (ft_detach_node).  0 in a build without FEATURE_FT_FAULT_INJECT.
+ * Return the number of record_only detaches (ft_detach_node) which
+ * failed after their junction recompaction, and so handed their
+ * unpublished DEL copy to the caller.  The count is summed over every
+ * trie in the process.  Return 0 in a build without
+ * FEATURE_FT_FAULT_INJECT.
  */
 unsigned long _cds_ft_debug_detach_copy_handouts(void)
 {

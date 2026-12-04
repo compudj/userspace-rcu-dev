@@ -1160,16 +1160,21 @@ int _cds_ft_debug_seam_red(struct cds_ft *ft)
  * Test hook: the red control of the seam check for a BORN lock.  Build a
  * fresh node and lock it at birth on a flip txn (ft_flip_txn_lock_born).
  * Then run the seam check (ft_seam_held_check) while the txn holds that
- * lock.  The check then aborts the process.
+ * lock.  The check must abort the process.
  *
  * The hook calls the check directly, not ft_writer_lock_gp_wait.  A born
- * lock lives on an open flip txn, and on a shared trie the seam aborts
- * first on the open txn ("FT TXN ACROSS SEAM").  That would hide whether
- * the ring sees the born lock.
+ * lock is held by an open flip txn.  On a shared trie,
+ * ft_writer_lock_gp_wait aborts first on that open txn ("FT TXN ACROSS
+ * SEAM").  That abort would hide whether the seam check sees the born
+ * lock.  The hook keeps the trie shared because the spine takes its
+ * born locks only on a shared FINE trie (ft_flip_txn_lock_born_spine,
+ * called from ft-insert.h and ft-remove.h).
  *
  * Return -ENOMEM if the node or the txn cannot be allocated.  Return 0
- * if the check did not fire.  The txn is then destroyed, and the node is
- * freed unpublished.  Call it outside any read section and writer scope.
+ * if the check did not fire: the txn is then destroyed, and the node is
+ * freed unpublished.  The check exists only in an rcu-debug build
+ * (FT_NLC_ARMED).  In other builds the hook always returns 0.  Call it
+ * outside any read section and writer scope.
  */
 int _cds_ft_debug_seam_red_born(struct cds_ft *ft);
 int _cds_ft_debug_seam_red_born(struct cds_ft *ft)
@@ -1241,17 +1246,22 @@ int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
 /*
  * Test hook for the growth of a flip txn's staged release list
  * (ft_flip_txn_release_after_add).  On one flip txn, take the lock of
- * @ft's root node and record its release, then build @n fresh nodes
- * locked at birth.  Each lock stages one release, so @n + 1 releases
- * fill the list past its floor, and it grows.  Arm
- * cds_ft_fault_relafter_countdown to fail that growth.  Then commit.
+ * @ft's root node and record its release.  Then build @n fresh nodes
+ * locked at birth.  Each lock stages one release.  When @n + 1 is above
+ * the floor (FT_FLIP_TXN_FLOOR_LOCKS), the list grows.  Then commit.  To
+ * fail that growth, arm cds_ft_fault_relafter_countdown before the call.
  *
- * Store the commit's outcome in @status: 0 for OK, -ENOMEM for
- * MEMORY_ERROR, -EAGAIN for ABORT.  Return -EINVAL if the root is
- * not a plain internal node, -EAGAIN if its lock is already taken,
- * -ENOMEM if a node or the txn cannot be allocated, or -EBUSY if the
- * root's lock is still held after the commit.  Return 0 otherwise.  The
- * fresh nodes are freed unpublished.  Call it from an online thread,
+ * Store the commit's status in @status: 0 for OK, -ENOMEM for
+ * MEMORY_ERROR, -EAGAIN for any other status.  @status is written only
+ * when the hook returns 0 or -EBUSY.
+ *
+ * Return:
+ *   - -EINVAL if the root is not a plain internal node;
+ *   - -EAGAIN if the root's lock is already taken;
+ *   - -ENOMEM if a node or the txn cannot be allocated;
+ *   - -EBUSY if the root's lock is still held after the commit;
+ *   - 0 otherwise.
+ * The fresh nodes are freed unpublished.  Call it from an online thread,
  * outside any read section and writer scope.
  */
 int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,

@@ -447,7 +447,7 @@ void ft_txn_oom_latch(struct ft_txn *h)
 	h->e.state = URCU_TXN_SW_OOM;
 }
 
-/* Is the sticky out-of-memory mark of @h latched? */
+/* Return true if the sticky out-of-memory mark of @h is latched. */
 FT_TXN_INLINE
 bool ft_txn_oom(const struct ft_txn *h)
 {
@@ -522,8 +522,9 @@ enum urcu_txn_status ft_txn_commit(struct ft_txn *h,
 		void (*reclaim)(struct rcu_head *, void (*)(struct rcu_head *)))
 {
 	/*
-	 * An out-of-memory txn stores none of its records: the commit
-	 * reports MEMORY_ERROR.  So the instruments must not see them.
+	 * An out-of-memory txn writes none of its records: its commit
+	 * reports MEMORY_ERROR.  So skip the instruments, which note each
+	 * record as written (ft_rec_dbg_will_commit).
 	 */
 	if (FT_REC_DBG && !ft_txn_oom(h)) {
 		unsigned int i, nr = ft_txn_nr_records(h);
