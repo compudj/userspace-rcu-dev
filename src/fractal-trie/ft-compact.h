@@ -1237,6 +1237,90 @@ int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
 }
 #endif
 
+#ifdef FEATURE_FT_FAULT_INJECT
+/*
+ * Test hook for the growth of a flip txn's staged release list
+ * (ft_flip_txn_release_after_add).  On one flip txn, take the lock of
+ * @ft's root node and record its release, then build @n fresh nodes
+ * locked at birth.  Each lock stages one release, so @n + 1 releases
+ * fill the list past its floor, and it grows.  Arm
+ * cds_ft_fault_relafter_countdown to fail that growth.  Then commit.
+ *
+ * Store the commit's outcome in @status: 0 for OK, -ENOMEM for
+ * MEMORY_ERROR, -EAGAIN for ABORT.  Return -EINVAL if the root is
+ * not a plain internal node, -EAGAIN if its lock is already taken,
+ * -ENOMEM if a node or the txn cannot be allocated, or -EBUSY if the
+ * root's lock is still held after the commit.  Return 0 otherwise.  The
+ * fresh nodes are freed unpublished.  Call it from an online thread,
+ * outside any read section and writer scope.
+ */
+int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
+		int *status);
+int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
+		int *status)
+{
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	struct cds_ft_inode **fresh;
+	struct cds_ft_inode_flag *nf;
+	struct cds_ft_metadata *m = NULL, *fm;
+	struct ft_flip_txn *t;
+	unsigned int i, nr = 0;
+	uintptr_t snap;
+	int ret = -EINVAL;
+
+	fresh = (struct cds_ft_inode **) calloc(n ? n : 1, sizeof(*fresh));
+	if (!fresh)
+		return -ENOMEM;
+	flavor->read_lock();
+	nf = rcu_dereference(ft->root);
+	if (nf && !ft_node_external(nf) && !ft_node_compressed(nf) &&
+			!ft_node_skip_compressed(nf) &&
+			!ft_node_flip_proxy(nf)) {
+		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
+		ret = ft_dlm_lock_now(m, &snap);
+	}
+	if (ret)
+		goto out;
+	t = ft_flip_txn_create(ft);
+	if (!t) {
+		ft_meta_lock_release(m);
+		ret = -ENOMEM;
+		goto out;
+	}
+	ft_flip_txn_lock_register(t, m, snap);
+	ft_flip_txn_record_release_lock(t, m, snap);
+	for (nr = 0; nr < n; nr++) {
+		fresh[nr] = alloc_cds_ft_node(ft, &ft_types[0], &fm);
+		if (!fresh[nr])
+			break;
+		ft_flip_txn_lock_born(t, fm);
+	}
+	if (nr < n) {
+		ft_flip_txn_destroy(t);
+		ret = -ENOMEM;
+		goto out;
+	}
+	switch (ft_flip_txn_commit(ft, t)) {
+	case URCU_TXN_STATUS_OK:
+		*status = 0;
+		break;
+	case URCU_TXN_STATUS_MEMORY_ERROR:
+		*status = -ENOMEM;
+		break;
+	default:
+		*status = -EAGAIN;
+		break;
+	}
+	ret = (ft_meta_state_load(m) & FT_STATE_LOCK) ? -EBUSY : 0;
+out:
+	flavor->read_unlock();
+	for (i = 0; i < nr; i++)
+		free_cds_ft_node_unpublished(ft, fresh[i]);
+	free(fresh);
+	return ret;
+}
+#endif
+
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /* When this thread's compaction op entered the lane. */
 static __thread struct timespec ft_compact_lane_t0;

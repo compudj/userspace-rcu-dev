@@ -434,6 +434,26 @@ bool ft_txn_reserve(struct ft_txn *h, unsigned int cap)
 	return urcu_txn_sw_reserve(&h->e, cap);
 }
 
+/*
+ * Latch the engine's sticky out-of-memory mark on @h, for an FT
+ * allocation which fails while the txn is being built.  The records
+ * which follow are dropped, and the commit reports MEMORY_ERROR.
+ */
+FT_TXN_INLINE
+void ft_txn_oom_latch(struct ft_txn *h)
+{
+	urcu_posix_assert(h->e.state == URCU_TXN_SW_PREPARE ||
+			h->e.state == URCU_TXN_SW_OOM);
+	h->e.state = URCU_TXN_SW_OOM;
+}
+
+/* Is the sticky out-of-memory mark of @h latched? */
+FT_TXN_INLINE
+bool ft_txn_oom(const struct ft_txn *h)
+{
+	return h->e.state == URCU_TXN_SW_OOM;
+}
+
 #ifdef FEATURE_FT_FAULT_INJECT
 /*
  * Test-only: fail a reserve of @h as an allocation failure does.  Latch the
@@ -501,7 +521,11 @@ FT_TXN_INLINE
 enum urcu_txn_status ft_txn_commit(struct ft_txn *h,
 		void (*reclaim)(struct rcu_head *, void (*)(struct rcu_head *)))
 {
-	if (FT_REC_DBG) {
+	/*
+	 * An out-of-memory txn stores none of its records: the commit
+	 * reports MEMORY_ERROR.  So the instruments must not see them.
+	 */
+	if (FT_REC_DBG && !ft_txn_oom(h)) {
 		unsigned int i, nr = ft_txn_nr_records(h);
 
 		for (i = 0; i < nr; i++) {

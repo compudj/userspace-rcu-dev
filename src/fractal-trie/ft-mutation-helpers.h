@@ -4564,6 +4564,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 extern long cds_ft_fault_flip_countdown;
 extern long cds_ft_fault_reserve_countdown;
 extern long cds_ft_fault_lockreg_countdown;
+extern long cds_ft_fault_relafter_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
 extern long cds_ft_fault_compact_repeat;
@@ -7654,7 +7655,23 @@ static void ft_rel_after_report(void)
 # define FT_REL_AFTER_COUNT(i)	do { } while (0)
 #endif
 
-/* Stage @meta's release after the txn. */
+/*
+ * Stage @meta's release after the txn.
+ *
+ * The list grows past its floor (FT_FLIP_TXN_FLOOR_LOCKS) by malloc.  If
+ * that fails, the release cannot be staged, so the txn must not commit.
+ * Latch the engine's sticky out-of-memory mark: the commit then reports
+ * MEMORY_ERROR, and the op unwinds as for any other record that could
+ * not be stored.  That unwind needs no staged release.  The releases
+ * run only after a commit OK, and on MEMORY_ERROR the commit clears
+ * every registered lock.  An unregistered word (the orphan freeze of
+ * ft_detach_freeze_one) is released by its sweep, which sees no commit.
+ *
+ * A pre-reserved txn (@reserved) promises an infallible commit, and its
+ * caller does not unwind a MEMORY_ERROR.  It stages at most a few
+ * releases, far below the floor.  So a growth there means a wrong bound,
+ * and it still stops the process.
+ */
 static inline
 void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
 		struct cds_ft_metadata *meta)
@@ -7665,15 +7682,31 @@ void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
 	}
 	if (caa_unlikely(t->nr_rel_after == t->cap_rel_after)) {
 		unsigned int cap = t->cap_rel_after * 2;
-		struct cds_ft_metadata **p = (struct cds_ft_metadata **)
-			malloc((size_t) cap * sizeof(*p));
+		struct cds_ft_metadata **p;
 
+		bool fault = false;
+
+		if (ft_txn_oom(t->mtxn))
+			return;		/* the commit fails anyway */
+#ifdef FEATURE_FT_FAULT_INJECT
+		/* Test-only: the (N+1)-th growth fails, as malloc() does. */
+		fault = cds_ft_fault_relafter_countdown == 0;
+		if (cds_ft_fault_relafter_countdown >= 0)
+			cds_ft_fault_relafter_countdown--;
+#endif
+		p = fault ? NULL : (struct cds_ft_metadata **)
+			malloc((size_t) cap * sizeof(*p));
 		if (!p) {
-			fprintf(stderr, "FT: out of memory growing the staged "
-				"release list (%u staged) -- cannot drop a "
-				"release without leaking the lock\n",
-				t->nr_rel_after);
-			abort();
+			if (t->reserved) {
+				fprintf(stderr, "FT: out of memory growing "
+					"the staged release list of a "
+					"pre-reserved txn (%u staged): its "
+					"commit cannot fail, so it cannot "
+					"unwind\n", t->nr_rel_after);
+				abort();
+			}
+			ft_txn_oom_latch(t->mtxn);
+			return;
 		}
 		memcpy(p, t->rel_after, (size_t) t->nr_rel_after * sizeof(*p));
 		if (t->rel_after != t->rel_after_floor)
@@ -12022,6 +12055,7 @@ void ft_flip_txn_rel_order_check(struct ft_flip_txn *t,
 	uintptr_t pend;
 
 	if ((o & FT_STATE_LOCK) || ft_flip_txn_releases_after(t, meta) ||
+			ft_txn_oom(t->mtxn) ||
 			ft_flip_txn_excludes_all(t, t->ft) ||
 			t->dbg_single_writer_hook ||
 			!ft_flip_txn_owns(t, meta))

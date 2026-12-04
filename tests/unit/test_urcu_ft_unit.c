@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 417 in every build, and 59
+ * NR_TESTS_DLM_FAULT groups counted above: 417 in every build, and 60
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (476 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (477 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (417 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -412,6 +412,8 @@ extern void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
 extern void _cds_ft_debug_restate_bails(unsigned long *bails,
 		unsigned long *reg);
+extern int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
+		int *status);
 #ifdef __cplusplus
 }
 #endif
@@ -38927,6 +38929,75 @@ static int test_rekey_lockreg_fault(void)
 	return ret;
 }
 
+extern long cds_ft_fault_relafter_countdown;
+
+/*
+ * Fail the growth of a flip txn's staged release list
+ * (cds_ft_fault_relafter_countdown).  The list's floor holds
+ * FT_FLIP_TXN_FLOOR_LOCKS (257) releases.  The hook
+ * _cds_ft_debug_rel_after_grow takes the root's lock, records its
+ * release, then stages 300 more releases with fresh nodes locked at
+ * birth.  So the list grows once, before the commit.
+ *
+ * A failed growth must not stop the process.  The txn latches its
+ * out-of-memory mark and the commit reports MEMORY_ERROR.  The commit
+ * then releases the root's lock, and every key stays in place.  A run
+ * with no failure commits OK and releases the root's lock too.  The knob
+ * must be consumed, or the growth was never reached.
+ */
+static int test_rel_after_grow_fault(void)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1" };
+	int fail, ret = 0;
+
+	for (fail = 1; fail >= 0 && !ret; fail--) {
+		struct cds_ft_group *group;
+		struct cds_ft *ft = create_varlen_pernode_ft(&group);
+		struct cds_ft_node *out;
+		unsigned int i;
+		int st = 1, r;
+
+		rcu_read_lock();
+		for (i = 0; i < 4; i++)
+			cds_ft_insert(ft, (const uint8_t *) keys[i], 2,
+				&node_alloc(i)->node);
+		rcu_read_unlock();
+		cds_ft_fault_relafter_countdown = fail ? 0 : -1;
+		r = _cds_ft_debug_rel_after_grow(ft, 300, &st);
+		if (fail && cds_ft_fault_relafter_countdown != -1) {
+			fprintf(stderr, "rel_after fault: the growth was "
+				"never reached\n");
+			ret = -1;
+		}
+		cds_ft_fault_relafter_countdown = -1;
+		diag("rel_after growth, %s: hook %d, commit %d",
+			fail ? "failed" : "not failed", r, st);
+		if (r || st != (fail ? -ENOMEM : 0)) {
+			fprintf(stderr, "rel_after fault (%s): hook %d, "
+				"commit %d\n", fail ? "failed" : "not failed",
+				r, st);
+			ret = -1;
+		}
+		rcu_read_lock();
+		for (i = 0; i < 4 && !ret; i++) {
+			out = NULL;
+			if (cds_ft_eager_lookup_key(ft,
+					(const uint8_t *) keys[i], 2, 0,
+					&out) != CDS_FT_STATUS_OK) {
+				fprintf(stderr, "rel_after fault: key %s "
+					"lost\n", keys[i]);
+				ret = -1;
+			}
+		}
+		if (!ret && cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+			ret = -1;
+		rcu_read_unlock();
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
 /*
  * REKEY-coherence re-descend arm: arm cds_ft_fault_rekey_countdown so the first
  * second-walk reports a coherence MISS, then look up a PRESENT key.  The lookup
@@ -50096,6 +50167,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_reserve_fault_sweep);
 	RUN_TEST(test_rekey_reserve_fault_sweep_rank);
 	RUN_TEST(test_rekey_lockreg_fault);
+	RUN_TEST(test_rel_after_grow_fault);
 	RUN_TEST(test_rekey_coherence_relational_fault);
 	RUN_TEST(test_recompact_oom_lock_release);
 	RUN_TEST(test_split_oom_backpointer);

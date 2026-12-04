@@ -1550,6 +1550,15 @@ long cds_ft_fault_reserve_countdown = -1;
 long cds_ft_fault_lockreg_countdown = -1;
 
 /*
+ * Test-only fault injection for the growth of a flip-txn's staged
+ * release list (@rel_after, ft_flip_txn_release_after_add).  Same
+ * arm-to-N semantics: the (N+1)-th growth fails, as malloc() would.
+ * The txn then latches its out-of-memory mark, and its commit reports
+ * MEMORY_ERROR.
+ */
+long cds_ft_fault_relafter_countdown = -1;
+
+/*
  * Test-only COMMIT-abort injection for the REPLACE FAMILY:
  *
  *   - _cds_ft_insert_replace's chain + one-commit publishes;
