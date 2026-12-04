@@ -2493,6 +2493,9 @@ bool ft_alloc_reserve_refund(struct cds_ft *ft, struct cds_ft_metadata *metadata
 void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
 		struct cds_ft_metadata *metadata)
 {
+#if FT_OPEN_TXN_LIST
+	ft_open_txn_free_check(metadata);
+#endif
 #ifdef FT_DEBUG_TOMBSTONE_AUDIT
 	/*
 	 * Count the calls.  A green is then a claim about the CODE, not

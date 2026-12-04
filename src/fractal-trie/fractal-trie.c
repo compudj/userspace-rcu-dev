@@ -1270,6 +1270,33 @@ void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg)
 #endif
 }
 
+#if FT_OPEN_TXN_LIST
+/*
+ * Stop the process if a flip txn still open on this thread has
+ * @metadata in its lock registry.  See FT_OPEN_TXN_LIST.
+ */
+void ft_open_txn_free_check(const struct cds_ft_metadata *metadata)
+{
+	const struct ft_flip_txn *t;
+	unsigned int i;
+
+	for (t = ft_open_txns; t; t = t->open_next) {
+		for (i = 0; i < t->nr_locks; i++) {
+			if (t->locks[i].meta != metadata)
+				continue;
+			fprintf(stderr, "FT UNPUBLISHED FREE OF A REGISTERED "
+				"LOCK: item %p is entry %u%s of open flip txn "
+				"%p, freed before the txn's destroy\n",
+				(const void *) metadata, i,
+				t->locks[i].born ? " (born)" : "",
+				(const void *) t);
+			fflush(stderr);
+			abort();
+		}
+	}
+}
+#endif
+
 /*
  * Return the number of record_only detaches (ft_detach_node) which
  * failed after their junction recompaction, and so handed their

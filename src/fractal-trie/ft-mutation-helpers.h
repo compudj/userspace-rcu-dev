@@ -2911,6 +2911,10 @@ struct ft_flip_txn {
 	unsigned int resv;		/* records last reserved: what is owed */
 	bool list_locked;		/* holds class-1 words (ft_list_locked_txns) */
 	bool open_shared;		/* counted in ft_flip_txn_open_shared */
+#if FT_OPEN_TXN_LIST
+	/* This thread's open txns (@ft_open_txns). */
+	struct ft_flip_txn *open_prev, *open_next;
+#endif
 	unsigned char glue_anchors;	/* ft_glue_lock_anchors: 0 not yet, 1 taken, 2 refused */
 	/*
 	 * ☠ DID THIS TXN COMMIT?  ft_flip_txn_destroy documents itself as
@@ -4442,6 +4446,38 @@ bool ft_txn_bulk_window(const struct cds_ft *ft)
  */
 static inline void ft_flip_txn_free(struct ft_flip_txn *t);
 
+#if FT_OPEN_TXN_LIST
+/*
+ * The flip txns open on this thread, newest first: linked at the
+ * create, unlinked in ft_flip_txn_free.  Read by ft_open_txn_free_check.
+ */
+static __thread struct ft_flip_txn *ft_open_txns;
+
+static inline
+void ft_open_txn_link(struct ft_flip_txn *t)
+{
+	t->open_prev = NULL;
+	t->open_next = ft_open_txns;
+	if (ft_open_txns)
+		ft_open_txns->open_prev = t;
+	ft_open_txns = t;
+}
+
+static inline
+void ft_open_txn_unlink(struct ft_flip_txn *t)
+{
+	if (t->open_prev)
+		t->open_prev->open_next = t->open_next;
+	else
+		ft_open_txns = t->open_next;
+	if (t->open_next)
+		t->open_next->open_prev = t->open_prev;
+}
+#else
+# define ft_open_txn_link(t)	do { } while (0)
+# define ft_open_txn_unlink(t)	do { } while (0)
+#endif
+
 static inline
 struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 {
@@ -4450,6 +4486,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	if (!t)
 		return NULL;
 	FT_TXN_OPEN_INC();
+	ft_open_txn_link(t);
 	t->open_shared = ft && !ft->exclusive;
 	if (t->open_shared)
 		ft_flip_txn_open_shared++;
@@ -4797,6 +4834,7 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	if (!t)
 		return NULL;
 	FT_TXN_OPEN_INC();
+	ft_open_txn_link(t);
 	t->open_shared = ft && !ft->exclusive;
 	if (t->open_shared)
 		ft_flip_txn_open_shared++;
@@ -7503,6 +7541,7 @@ static inline
 void ft_flip_txn_free(struct ft_flip_txn *t)
 {
 	FT_TXN_OPEN_DEC();
+	ft_open_txn_unlink(t);
 	if (t->open_shared)
 		ft_flip_txn_open_shared--;
 	if (t->list_locked)

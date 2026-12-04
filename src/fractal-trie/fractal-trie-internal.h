@@ -6678,6 +6678,23 @@ __attribute__((visibility("hidden")))
 void cds_ft_free_item_unpublished(struct cds_ft *ft, struct cds_ft_metadata *metadata);
 
 /*
+ * Debug and fault builds keep a list of the flip txns open on each
+ * thread (@ft_open_txns in ft-mutation-helpers.h).
+ * cds_ft_free_item_unpublished then checks that no open txn of this
+ * thread has the freed item in its lock registry.  Such a txn would
+ * still own the item's lock word, and its destroy could release it
+ * after the free (87f6a7b8).  The check stops the process.
+ */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG) || \
+	defined(FEATURE_FT_FAULT_INJECT)
+# define FT_OPEN_TXN_LIST	1
+__attribute__((visibility("hidden")))
+void ft_open_txn_free_check(const struct cds_ft_metadata *metadata);
+#else
+# define FT_OPEN_TXN_LIST	0
+#endif
+
+/*
  * Recompaction allocation context (cds_ft_compact).
  * ft_recompact_alloc_set_active makes it active on the recompacting thread.
  * While it is active, cds_ft_arena_alloc routes that thread's allocations
