@@ -109,7 +109,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 404 in every build, and 56
+ * NR_TESTS_DLM_FAULT groups counted above: 405 in every build, and 56
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -119,9 +119,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (471 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (472 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (415 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (416 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -392,6 +392,11 @@ extern unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
 		unsigned int nr);
 extern void _cds_ft_debug_rank_reader_miss(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_reader_lane_max(void);
+extern int _cds_ft_debug_rank_node_set_heat(struct cds_ft *ft,
+		const uint8_t *key, size_t len, unsigned long heat);
+extern void _cds_ft_debug_rank_promote_t(unsigned long *writer,
+		unsigned long *reader);
+extern unsigned long _cds_ft_debug_rank_epoch(void);
 extern void _cds_ft_debug_rank_lane_hold(struct cds_ft *ft, int mode);
 extern unsigned long _cds_ft_debug_rank_gaveup(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_take_gaveup(void);
@@ -48637,6 +48642,147 @@ static int test_rank_reader_promote_stats(void)
 	return ret;
 }
 
+/* Store @heat as Y's heat, at the current epoch. */
+static void rrp_set_y_heat(struct cds_ft *ft, unsigned long heat)
+{
+	static const uint8_t p[1] = { 0x10 };
+
+	rcu_read_lock();
+	if (_cds_ft_debug_rank_node_set_heat(ft, p, 1, heat))
+		abort();
+	rcu_read_unlock();
+}
+
+/*
+ * One case of test_rank_reader_promote_threshold, on a new trie.  Set
+ * Y's heat to @heat.  With @writes, turn the writers' follow-on on and
+ * insert 32 keys below Y; else run one query on Y.  Set *@promoted to
+ * whether Y is counted then, and *@attempts to the move of the reader
+ * attempts.  With @then_query, a query on Y follows, and *@promoted2
+ * tells whether Y is counted after it.  Return 1 when the heat clock
+ * moved meanwhile: the heat then halved, and the case must be retried.
+ */
+static int rrp_threshold_case(unsigned long heat, bool writes,
+		bool then_query, bool *promoted, unsigned long *attempts,
+		bool *promoted2)
+{
+	struct cds_ft_group *group;
+	unsigned long c0[RRP_NR], e0, h;
+	struct cds_ft *ft;
+	unsigned int i;
+	int unc, moved;
+
+	ft = rrp_fill(true, &group);
+	(void) rrp_counts(c0);
+	e0 = _cds_ft_debug_rank_epoch();
+	rrp_set_y_heat(ft, heat);
+	if (writes) {
+		_cds_ft_debug_rank_promote_off(0);
+		/* Each insert's count walk stops at Y; 1 in 16 is sampled. */
+		for (i = 0; i < 32; i++)
+			(void) rdyn_insert(ft, rln_key(0x10, 60 + i), NULL, 0);
+		_cds_ft_debug_rank_promote_off(1);
+	} else {
+		(void) rrp_query(ft);
+	}
+	if (rrp_y(ft, &unc, &h))
+		abort();
+	*promoted = !unc;
+	*attempts = rrp_delta(c0, RRP_ATTEMPT);
+	moved = _cds_ft_debug_rank_epoch() != e0;
+	if (then_query) {
+		(void) rrp_query(ft);
+		if (rrp_y(ft, &unc, &h))
+			abort();
+		*promoted2 = !unc;
+	}
+	if (runc_check_all(ft, "reader promote threshold"))
+		moved = -1;
+	if (rln_finish(ft, group))
+		moved = -1;
+	return moved;
+}
+
+/*
+ * Test 14 (decision 8 of section 5.6.2): a rank query notes a candidate
+ * below 2T (FT_RANK_READER_PROMOTE_T); the writers' follow-on keeps T
+ * (FT_RANK_PROMOTE_T).  _cds_ft_debug_rank_promote_t gives both.  Each
+ * case sets Y's heat on a new trie, and is retried when an epoch ends
+ * before its check (about every 16.8 ms), since that halves the heat:
+ *   - heat 2T: a query makes no attempt, and Y stays uncounted;
+ *   - heat 2T - 1: a query promotes Y;
+ *   - heat T, with the writers' follow-on on: the count walks of 32
+ *     inserts below Y stop at Y, and 2 of these stops are sampled (1 in
+ *     16).  Each sample adds one, so the heat stays below 2T.  No writer
+ *     promotes Y.  A query then does;
+ *   - the control of the last case: at heat 0, the same inserts make a
+ *     writer promote Y.  So those inserts reach the follow-on.
+ */
+static int test_rank_reader_promote_threshold(void)
+{
+	static const char *const name[4] = {
+		"2T, query", "2T - 1, query", "T, writers", "0, writers"
+	};
+	unsigned long wt, rt, heat[4], att;
+	unsigned int c, tries;
+	bool p, p2 = false;
+	int ret = 0, r;
+
+	_cds_ft_debug_rank_promote_t(&wt, &rt);
+	diag("reader promote threshold: writers' T %lu, readers' %lu", wt,
+		rt);
+	if (rt != 2 * wt || wt < 3) {
+		fprintf(stderr, "reader promote threshold: T %lu, reader "
+			"%lu, want 2T with T >= 3\n", wt, rt);
+		return -1;
+	}
+	heat[0] = rt;
+	heat[1] = rt - 1;
+	heat[2] = wt;
+	heat[3] = 0;
+	for (c = 0; c < 4 && !ret; c++) {
+		for (tries = 0; tries < 20; tries++) {
+			r = rrp_threshold_case(heat[c], c >= 2, c == 2, &p,
+				&att, &p2);
+			if (r != 1)
+				break;
+		}
+		diag("reader promote threshold, heat %s (%lu): promoted %d, "
+			"then %d, %lu attempts, %u retries", name[c], heat[c],
+			p, c == 2 ? p2 : p, att, tries);
+		if (r) {
+			fprintf(stderr, "reader promote threshold %s: %s\n",
+				name[c], r < 0 ? "check failed" :
+				"the heat clock moved in every try");
+			ret = -1;
+			break;
+		}
+		switch (c) {
+		case 0:
+			if (p || (rrp_kept() && att))
+				ret = -1;
+			break;
+		case 1:
+			if (!p || (rrp_kept() && att != 1))
+				ret = -1;
+			break;
+		case 2:
+			if (p || !p2)
+				ret = -1;
+			break;
+		case 3:
+			if (!p)
+				ret = -1;
+			break;
+		}
+		if (ret)
+			fprintf(stderr, "reader promote threshold %s: Y "
+				"promoted %d, then %d, %lu attempts\n", name[c],
+				p, p2, att);
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -48707,6 +48853,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_reader_promote_giveup);
 	RUN_TEST(test_rank_reader_promote_bulk_exclusive);
 	RUN_TEST(test_rank_reader_promote_stats);
+	RUN_TEST(test_rank_reader_promote_threshold);
 	RUN_TEST(test_rank_promote_follow_on_gate);
 	RUN_TEST(test_rank_recount);
 	RUN_TEST(test_rank_recount_steps);

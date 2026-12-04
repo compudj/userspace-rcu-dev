@@ -1330,23 +1330,21 @@ unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft)
 }
 
 /*
- * _cds_ft_debug_rank_node_at: find the node which starts at depth @len on
- * the path of @key.  Set *@uncounted to its state and *@heat to its heat,
- * decayed to the current epoch.  Return 0, or -1 when no node starts
- * there.  Call it when no writer runs.
+ * The metadata of the node which starts at depth @len on the path of
+ * @key, or NULL when no node starts there.
  */
-int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
-		size_t len, int *uncounted, unsigned long *heat)
+static
+struct cds_ft_metadata *ft_debug_rank_meta_at(struct cds_ft *ft,
+		const uint8_t *key, size_t len)
 {
 	struct cds_ft_inode_flag *nf;
-	struct cds_ft_metadata *m;
 	struct ft_descent d;
 	const uint8_t *ik = key;
 
 	ft_descent_init(&d, ft);
 	while (d.depth < len) {
 		if (!d.nf || ft_node_external(d.nf))
-			return -1;
+			return NULL;
 		d.nf = ft_resolve_skip_compressed(ft, d.nf);
 		if (ft_node_compressed(d.nf)) {
 			struct cds_ft_compressed_node *cn =
@@ -1355,7 +1353,7 @@ int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
 			if (d.depth + cn->len > len ||
 					ft_match_compressed_key(ik, cn,
 						cn->len) != cn->len)
-				return -1;
+				return NULL;
 			ft_descent_traverse_compressed(ft, &d, cn, &ik);
 			continue;
 		}
@@ -1363,12 +1361,68 @@ int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
 	}
 	nf = d.nf;
 	if (!nf || ft_node_external(nf))
-		return -1;
+		return NULL;
 	nf = ft_resolve_skip_compressed(ft, nf);
-	m = ft_flag_to_metadata(ft, nf);
+	return ft_flag_to_metadata(ft, nf);
+}
+
+/*
+ * _cds_ft_debug_rank_node_at: find the node which starts at depth @len on
+ * the path of @key.  Set *@uncounted to its state and *@heat to its heat,
+ * decayed to the current epoch.  Return 0, or -1 when no node starts
+ * there.  Call it when no writer runs.
+ */
+int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
+		size_t len, int *uncounted, unsigned long *heat)
+{
+	struct cds_ft_metadata *m = ft_debug_rank_meta_at(ft, key, len);
+
+	if (!m)
+		return -1;
 	*uncounted = ft_rank_word_uncounted(ft_rank_word_load(m));
 	*heat = ft_rank_heat_at(m, ft_rank_epoch_now());
 	return 0;
+}
+
+/*
+ * _cds_ft_debug_rank_node_set_heat: find the node as
+ * _cds_ft_debug_rank_node_at does, and store @heat as its heat at the
+ * current epoch.  Return 0, or -1 when no node starts there.  Call it
+ * when no writer runs.
+ */
+int _cds_ft_debug_rank_node_set_heat(struct cds_ft *ft, const uint8_t *key,
+		size_t len, unsigned long heat);
+int _cds_ft_debug_rank_node_set_heat(struct cds_ft *ft, const uint8_t *key,
+		size_t len, unsigned long heat)
+{
+	struct cds_ft_metadata *m = ft_debug_rank_meta_at(ft, key, len);
+
+	if (!m)
+		return -1;
+	ft_rank_heat_store(m, heat, ft_rank_epoch_now());
+	return 0;
+}
+
+/*
+ * _cds_ft_debug_rank_promote_t: set *@writer to the heat below which a
+ * writer promotes a node (FT_RANK_PROMOTE_T, T), and *@reader to the
+ * heat below which a rank query notes a candidate (FT_RANK_RD_T: 2T,
+ * or the bench knob).
+ * _cds_ft_debug_rank_epoch: the current epoch of the heat clock.
+ */
+void _cds_ft_debug_rank_promote_t(unsigned long *writer,
+		unsigned long *reader);
+void _cds_ft_debug_rank_promote_t(unsigned long *writer,
+		unsigned long *reader)
+{
+	*writer = FT_RANK_PROMOTE_T;
+	*reader = FT_RANK_RD_T;
+}
+
+unsigned long _cds_ft_debug_rank_epoch(void);
+unsigned long _cds_ft_debug_rank_epoch(void)
+{
+	return ft_rank_epoch_now();
 }
 
 /*
