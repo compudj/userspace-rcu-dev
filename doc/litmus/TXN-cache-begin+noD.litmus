@@ -3,6 +3,8 @@ C TXN-cache-begin+noD
 (*
  * Result: Sometimes
  *
+ * C11 model: run it with herd7 -model rc11.cat (see README.md).
+ *
  * The grace period without its fence (D).  The scan's load of the begin
  * count can then pass the settle, and miss a reader whose reload still
  * finds the proxy.

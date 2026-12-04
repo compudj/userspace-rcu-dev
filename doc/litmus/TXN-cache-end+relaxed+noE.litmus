@@ -3,6 +3,8 @@ C TXN-cache-end+relaxed+noE
 (*
  * Result: Never DATARACE
  *
+ * C11 model: run it with herd7 -model rc11.cat (see README.md).
+ *
  * The end count loaded relaxed, and no fence (E).  Nothing orders the
  * reader's read before the free.  herd7 finds no execution where the read
  * sees the free, so the exists clause stays Never.  It flags the data race

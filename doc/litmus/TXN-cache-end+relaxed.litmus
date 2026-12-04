@@ -3,6 +3,8 @@ C TXN-cache-end+relaxed
 (*
  * Result: Never
  *
+ * C11 model: run it with herd7 -model rc11.cat (see README.md).
+ *
  * The end count loaded relaxed, as before commit "urcu-txn-cache: load
  * the end counts with acquire in the grace period".  The fence (E) still
  * orders the read before the free: in C11, a relaxed load that reads a

@@ -3,6 +3,8 @@ C TXN-cache-peer+nofence
 (*
  * Result: Sometimes
  *
+ * C11 model: run it with herd7 -model rc11.cat (see README.md).
+ *
  * The reader of TXN-cache-peer without the fence (A).
  *
  * Error injection into TXN-cache-peer: (A) is dropped.  The rest is the

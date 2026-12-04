@@ -3,6 +3,8 @@ C TXN-cache-end+noE
 (*
  * Result: Never
  *
+ * C11 model: run it with herd7 -model rc11.cat (see README.md).
+ *
  * No fence (E) after the scan.  The acquire load of the end count alone
  * orders the reader's read before the free.
  *

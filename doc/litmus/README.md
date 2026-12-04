@@ -116,6 +116,11 @@ read-modify-write is not. Run them with:
 
     herd7 -model rc11.cat <path>/TXN-cache-begin.litmus
 
+Under linux-kernel.cfg, TXN-cache-begin+nofence, TXN-cache-begin+noD,
+TXN-cache-peer+nofence and TXN-cache-wakeup+nofence give Never, not
+Sometimes, because `atomic_add_return` is fully ordered there. So
+those results hold for rc11.cat only.
+
 The letters (A) to (H) name the fences of src/urcu-txn-cache.c.
 
 | Test | What it models | Result |

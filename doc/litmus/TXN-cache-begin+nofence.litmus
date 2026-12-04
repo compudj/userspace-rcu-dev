@@ -3,6 +3,8 @@ C TXN-cache-begin+nofence
 (*
  * Result: Sometimes
  *
+ * C11 model: run it with herd7 -model rc11.cat (see README.md).
+ *
  * The "begin" increment without its fence (A), as before commit
  * "urcu-txn-domain: fence the read-side counter increments".  A C11 seq_cst
  * read-modify-write does not order the later acquire load of the slot.

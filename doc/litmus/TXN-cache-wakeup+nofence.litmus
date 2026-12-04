@@ -3,6 +3,8 @@ C TXN-cache-wakeup+nofence
 (*
  * Result: Sometimes
  *
+ * C11 model: run it with herd7 -model rc11.cat (see README.md).
+ *
  * The "end" increment without its fence (F), as before commit
  * "urcu-txn-domain: fence the read-side counter increments".  The load of
  * the futex word can pass the increment: a lost wakeup.
