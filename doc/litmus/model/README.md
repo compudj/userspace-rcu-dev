@@ -15,7 +15,8 @@ they are not copied here.
 ## Where the files come from
 
 They come from the rcu-txn work: a Linux tree which carries the RCU
-pseudo-transaction patches. It is at <RCU-TXN-TREE-URL-AND-BRANCH>.
+pseudo-transaction patches. It is at
+https://github.com/compudj/linux-dev, branch `rcu-txn`.
 The five files are copied from its `tools/memory-model` directory, at
 commit a6de24cbaf2b ("samples: Add a cache on RCU pseudo-transactions
 with a lock per node"). That tree also holds commit 90aff78db146
