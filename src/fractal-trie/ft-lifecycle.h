@@ -559,10 +559,10 @@ void ft_assert_no_read_section(struct cds_ft *ft, const char *what)
 }
 
 /*
- * TEST/DEBUG (NOT public API).  In debug builds, cds_ft_make_exclusive
- * calls @fn(@ft, @arg) after its grace period, before it sets
- * @exclusive.  A test makes the call long with it, to run a reader
- * there.  NULL removes it.
+ * TEST/DEBUG (NOT public API).  Make cds_ft_make_exclusive call
+ * @fn(@ft, @arg) between its grace period and its store to
+ * @exclusive, in debug builds.  A test uses it to run a reader
+ * there.  A NULL @fn removes the hook.
  */
 static void (*ft_test_make_exclusive_hook)(struct cds_ft *, void *);
 static void *ft_test_make_exclusive_arg;
@@ -584,7 +584,7 @@ void cds_ft_make_exclusive(struct cds_ft *ft)
 	urcu_assert_debug(!uatomic_load(&ft->active_compact));
 	if (ft->exclusive)
 		return;
-	/* Before the grace period: see ft_excl_going_check_enter(). */
+	/* The debug detector: see FT_EXCL_GOING_DRAINED. */
 	ft_excl_going_set(ft, FT_EXCL_GOING_GP);
 	ft_writer_lock_gp_wait(ft);
 	ft_excl_going_set(ft, FT_EXCL_GOING_DRAINED);
@@ -1307,7 +1307,6 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
  */
 void cds_ft_destroy(struct cds_ft *ft)
 {
-	ft_excl_going_set(ft, FT_EXCL_GOING_NONE);
 	assert(ft->move_gate_nr == 0);		/* no move may still hold the gate */
 	assert(ft->bulk_gate_nr == 0);		/* nor any other bulk op */
 	/*

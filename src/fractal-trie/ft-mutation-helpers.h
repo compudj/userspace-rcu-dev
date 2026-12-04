@@ -22359,7 +22359,7 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 	if (!ft_rank_word_uncounted(w)) {
 		ft_op_lane_exit(&op);
 		FT_RRD_INC(COUNTED_IN_LANE);
-		return;
+		goto end;
 	}
 	ft_op_lane_publish(&op);
 	t0 = ft_rank_ns();
@@ -22398,7 +22398,8 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 			uatomic_inc(&ft->rank_gaveup);
 		break;
 	}
-	/* After the last store: see ft_excl_going_check_promote(). */
+end:
+	/* The debug detector: see FT_EXCL_GOING_DRAINED. */
 	ft_excl_going_check_promote(ft, true);
 }
 

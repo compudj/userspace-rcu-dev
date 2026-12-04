@@ -2843,7 +2843,7 @@ struct cds_ft {
 	 */
 	bool exclusive;
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-	/* Debug builds: how far cds_ft_make_exclusive got (ft_excl_going). */
+	/* Debug builds: how far cds_ft_make_exclusive got (FT_EXCL_GOING_*). */
 	int excl_going;
 #endif
 
@@ -3636,36 +3636,46 @@ struct cds_ft_inode_flag *ft_parent_word(const struct cds_ft *ft,
  * The debug detector of the cds_ft_make_exclusive contract: no reader
  * may enter the trie once that call is made.  The grace period of the
  * call waits for the readers which entered before it.  A reader which
- * entered after the grace period began may not be waited for.  It
- * could then run beside the exclusive owner, which writes without
- * locks and frees without grace periods.
+ * enters after the grace period began may not be waited for.  It could
+ * then run beside the exclusive owner, which writes without locks and
+ * frees without grace periods.
  *
  * @excl_going takes three values, in debug builds only:
- *   - FT_EXCL_GOING_NONE: no call was made, or cds_ft_make_shared (or
- *     a graft_swap which gives the trie a new discipline) ran since.
- *   - FT_EXCL_GOING_GP: the call stores it before its grace period.  A
- *     reader which sees it may have entered before the call, and the
- *     grace period waits for it.  So it proves nothing.
- *   - FT_EXCL_GOING_DRAINED: the call stores it after its grace
- *     period, and before it sets @exclusive.  A reader section which
- *     was running when the grace period began cannot see this store.
- *     So a reader which sees it entered after the call began.
+ *   - FT_EXCL_GOING_NONE: no call was made since the trie was created
+ *     or last made shared.  cds_ft_make_shared stores it.  So does
+ *     graft_swap on @swap_ft, which gets a new discipline.
+ *   - FT_EXCL_GOING_GP: the call stores it before its grace period.  No
+ *     check reads it.  It tells a debugger, or a core, that the call
+ *     is waiting in its grace period.
+ *   - FT_EXCL_GOING_DRAINED: the call stores it after its grace period,
+ *     and before it sets @exclusive.  A reader section which was
+ *     running when the grace period began cannot see this store.  So a
+ *     reader which sees it entered after the grace period began.
  *
  * Two checks read it:
- *   - ft_excl_going_check_enter(): a reader which enters a trie not yet
- *     exclusive, and sees DRAINED, entered during the call.  Every
- *     reader API entry runs it (ft_excl_reader_enter).
+ *   - ft_excl_going_check_enter(): every reader API entry runs it
+ *     (ft_excl_reader_enter).  A reader which sees DRAINED on a trie
+ *     which is not exclusive yet entered during the call.
  *   - ft_excl_going_check_promote(): the reader promotion is the only
- *     reader which writes.  It checks once before its first store and
- *     once after its last one.  At the start the trie is not exclusive,
- *     or it would have returned, so DRAINED means the same as above.
- *     At the end, DRAINED means that the attempt was still running
- *     when the grace period ended, so the grace period did not wait
- *     for it.  Its stores may then meet the owner's.
+ *     reader which writes.  It runs the check before its first store,
+ *     and again at the end of every attempt which took the lane.  The
+ *     first check catches an attempt which began after the DRAINED
+ *     store.  The second catches an attempt which began earlier, but
+ *     after the grace period began.  The grace period did not wait for
+ *     it, so its stores may meet the owner's.
+ *
+ * No test reaches the two promotion checks.  A reader which enters
+ * after the DRAINED store meets the entry check first.  A reader which
+ * entered before the grace period began is waited for.  Only a reader
+ * which enters between the start of the grace period and the DRAINED
+ * store reaches them, and no test hook stops the call there.
+ *
  * Neither check fires for a legal reader.  The owner, and readers which
- * the caller serializes with it, read the trie while it is exclusive:
- * both checks skip an exclusive trie, and the promotion returns before
- * its first check.  Release builds store and load nothing.
+ * the caller serializes with it, read the trie while it is exclusive.
+ * ft_excl_going_check_enter() skips an exclusive trie.  The promotion
+ * returns before its first check on an exclusive trie.
+ *
+ * Release builds store and load nothing.
  */
 enum {
 	FT_EXCL_GOING_NONE = 0,
@@ -3706,7 +3716,10 @@ void ft_excl_going_check_enter(const struct cds_ft *ft)
 #endif
 }
 
-/* @end: after the last store of the attempt, else before the first. */
+/*
+ * Abort if the call has passed its grace period.  @end is true for the
+ * check after the attempt, false for the one before it.
+ */
 static inline
 void ft_excl_going_check_promote(const struct cds_ft *ft, bool end)
 {
