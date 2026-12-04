@@ -1157,6 +1157,43 @@ int _cds_ft_debug_seam_red(struct cds_ft *ft)
 }
 
 /*
+ * Test hook: the red control of the seam check for a BORN lock.  Build a
+ * fresh node and lock it at birth on a flip txn (ft_flip_txn_lock_born).
+ * Then run the seam check (ft_seam_held_check) while the txn holds that
+ * lock.  The check then aborts the process.
+ *
+ * The hook calls the check directly, not ft_writer_lock_gp_wait.  A born
+ * lock lives on an open flip txn, and on a shared trie the seam aborts
+ * first on the open txn ("FT TXN ACROSS SEAM").  That would hide whether
+ * the ring sees the born lock.
+ *
+ * Return -ENOMEM if the node or the txn cannot be allocated.  Return 0
+ * if the check did not fire.  The txn is then destroyed, and the node is
+ * freed unpublished.  Call it outside any read section and writer scope.
+ */
+int _cds_ft_debug_seam_red_born(struct cds_ft *ft);
+int _cds_ft_debug_seam_red_born(struct cds_ft *ft)
+{
+	struct cds_ft_metadata *m;
+	struct cds_ft_inode *node;
+	struct ft_flip_txn *t;
+
+	node = alloc_cds_ft_node(ft, &ft_types[0], &m);
+	if (!node)
+		return -ENOMEM;
+	t = ft_flip_txn_create(ft);
+	if (!t) {
+		free_cds_ft_node_unpublished(ft, node);
+		return -ENOMEM;
+	}
+	ft_flip_txn_lock_born(t, m);
+	ft_seam_held_check("_cds_ft_debug_seam_red_born");
+	ft_flip_txn_destroy(t);
+	free_cds_ft_node_unpublished(ft, node);
+	return 0;
+}
+
+/*
  * Test hook: the red control of ft_flip_txn_rel_order_check, a run which
  * must fail.  On a FINE shared trie, take the lock of @ft's root node,
  * register it on a flip txn, then record a count edit on it before any

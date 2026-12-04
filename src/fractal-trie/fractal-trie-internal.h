@@ -3843,16 +3843,20 @@ static __thread unsigned long ft_wlock_depth;
  *
  * A running count (+1 per take, -1 per release) does not work here.  A
  * lock can end without a release on this thread: a commit tombstones
- * the word and keeps its LOCK bit, or the node is freed.  And a copy
- * can be born locked from its original's state word, with no take.
+ * the word and keeps its LOCK bit, or the node is freed.
  *
  * So the count is taken at the check, from two facts:
  *   - @ft_nlc_ring: the last FT_NLC_RING words this thread took
  *     (FT_NLC_TAKE at ft_meta_lock_acquire, ft_dlm_lock_now and
- *     ft_flip_txn_lock_born).  A commit store which leaves the word
- *     unlocked, or tombstones it, drops it from the ring (ft_nlc_forget
- *     in ft_dt_will_write).  The tracker misses the tombstone: it keeps
- *     LOCK, and the tracker clears the owner only at the node's free.
+ *     ft_flip_txn_lock_born).  These are the only three stores which
+ *     set FT_STATE_LOCK.  A fresh node starts with a clear state word,
+ *     and a copy does not inherit its original's LOCK bit.  So a copy
+ *     born locked is taken by ft_flip_txn_lock_born, and is in the
+ *     ring (red control: _cds_ft_debug_seam_red_born).  A commit store
+ *     which leaves the word unlocked, or tombstones it, drops it from
+ *     the ring (ft_nlc_forget in ft_dt_will_write).  The tracker misses
+ *     the tombstone: it keeps LOCK, and the tracker clears the owner
+ *     only at the node's free.
  *   - the lock tracker's owner of each word (FT_DT_ARMED, also armed by
  *     --enable-rcu-debug).  The tracker clears the owner at each release
  *     and when the word's node is freed.  It also clears it at each
@@ -3866,8 +3870,7 @@ static __thread unsigned long ft_wlock_depth;
  *
  * The check can miss a held lock when:
  *   - more than FT_NLC_RING takes overwrote it in the ring;
- *   - another word took its tracker entry;
- *   - its copy was born locked with no take.
+ *   - another word took its tracker entry.
  * It reports a lock that is not held only if a lock ends by another path
  * than those above.  The suites show none.
  */
