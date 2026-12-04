@@ -41017,11 +41017,11 @@ static int test_graft_point_lock_fault(void)
  * this test does too.  A build without fault injection has no knob: it
  * stops the process at the first refusal.
  *
- * mur_make builds the tries of test_graft_point_lock_fault.  dst holds
- * "kcq", "keq", "kgq" and "kiq".  src holds "ma", "mb" and "mc", and is
- * exclusive.  cds_ft_fault_unlink_refusals, set to N, makes the next N
- * unlinks refuse.  Run cds_ft_merge_at of "m" from src on each path
- * which calls the unlink:
+ * mur_make builds the same tries as test_graft_point_lock_fault.  dst
+ * holds "kcq", "keq", "kgq" and "kiq".  src holds "ma", "mb" and "mc",
+ * and is exclusive.  cds_ft_fault_unlink_refusals, set to N, makes the
+ * next N unlinks refuse.  Run cds_ft_merge_at of "m" from src on each
+ * path which calls the unlink:
  * - at "kb", a sub-position merge (ft_merge_graft_subpos_inplace).  It
  *   retries at retry_merge;
  * - at "k", where dst holds keys: a spine copy (ft_merge_spine_copy).
@@ -41031,10 +41031,12 @@ static int test_graft_point_lock_fault(void)
  *   moved and both tries verified.  It must use all 1024 refusals.  So
  *   the bound is not lower than 1024, and the path reached the unlink.
  * - Endless refusals, in a forked child.  The child must die of SIGABRT.
- *   Its stderr must carry the message with 1025 refusals.  The knob
- *   passes the debug assert, so a debug build reaches the bound too.
+ *   Its stderr must carry the message with 1025 refusals.  The debug
+ *   assert at the refusal (urcu_assert_debug in
+ *   ft_merge_unlink_src_subtree) accepts a refusal by this knob, so a
+ *   debug build also reaches the bound.
  */
-/* FT_MERGE_UNLINK_REFUSALS_MAX, which is private to ft-merge.h. */
+/* A copy of FT_MERGE_UNLINK_REFUSALS_MAX, which ft-merge.h keeps private. */
 #define MUR_BOUND	1024L
 
 static void mur_make(unsigned int list, struct cds_ft_group **group,

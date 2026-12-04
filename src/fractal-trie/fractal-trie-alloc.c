@@ -1666,10 +1666,10 @@ long cds_ft_fault_removeall_countdown = -1;
 /*
  * Test-only refusal of the merge source unlink.  While it is > 0,
  * ft_merge_unlink_src_subtree decrements it and returns -EAGAIN without
- * calling ft_detach_node.  The source stays as after a refused lock.
- * The knob drives the bound on the refusals in one op
- * (FT_MERGE_UNLINK_REFUSALS_MAX).  The lock knob cannot reach that
- * bound: it refuses once and disarms itself.
+ * calling ft_detach_node.  The source is left unchanged, as after a
+ * refused lock.  test_merge_unlink_refusal_bound uses it to reach the
+ * bound on the refusals in one op (FT_MERGE_UNLINK_REFUSALS_MAX).  The
+ * lock knob cannot reach that bound: it refuses once and disarms itself.
  */
 long cds_ft_fault_unlink_refusals;
 #endif

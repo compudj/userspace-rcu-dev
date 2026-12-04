@@ -101,15 +101,21 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
  * The refusals of the merge source unlink.  The source is exclusive, so
  * no peer can make the unlink refuse.  Only a fault knob can.  So in a
  * build without FEATURE_FT_FAULT_INJECT, the first refusal means a
- * broken invariant: ft_merge_unlink_src_subtree stops the process at
+ * broken invariant.  A source word may still be locked while no op
+ * runs on the source (a leaked lock).  Or a plan check may fail on a
+ * quiescent trie.  ft_merge_unlink_src_subtree stops the process at
  * once.  That build has no count.
  *
- * A fault build has two knobs which refuse.  The lock knob refuses once,
- * then disarms itself.  cds_ft_fault_unlink_refusals refuses as many
- * times as the test asks.  So a fault build counts the refusals in one
- * op, and stops the process past FT_MERGE_UNLINK_REFUSALS_MAX.  The
- * bound must be far above the one refusal of the lock knob, and 1024
- * reruns of the attempt still end in little time.
+ * A fault build has two knobs which make the unlink refuse:
+ * - the lock knob (cds_ft_fault_lock_countdown) refuses once, then
+ *   disarms itself;
+ * - cds_ft_fault_unlink_refusals refuses as many times as the test
+ *   asks.
+ * There, the caller retries the merge after a refusal.  A refusal which
+ * never ends would retry forever.  So a fault build counts the refusals
+ * in one op, and stops the process past FT_MERGE_UNLINK_REFUSALS_MAX.
+ * The bound only has to exceed the one refusal of the lock knob.  1024
+ * is far above it, and 1024 reruns of the merge still take little time.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 #define FT_MERGE_UNLINK_REFUSALS_MAX	1024U
@@ -171,21 +177,17 @@ void ft_merge_unlink_refusals_abort(const struct cds_ft *src_ft,
  * commit tail.  On failure, @src_ft is left pristine.  The caller aborts
  * the still-invisible build with both tries intact, and needs no
  * rollback.  There are two failures:
- * - -EAGAIN, in a FEATURE_FT_FAULT_INJECT build only: the unlink was
- *   refused.  ft_detach_node could not take a lock, or found its plan
- *   stale.  @src_ft is exclusive, so no peer holds a lock or changes
- *   the plan.  Only two fault knobs refuse here:
- *   - the lock knob (test_graft_point_lock_fault).  It disarms itself
- *     when it fires, so the retry ends.
- *   - cds_ft_fault_unlink_refusals, which refuses without calling
+ * - -EAGAIN, in a FEATURE_FT_FAULT_INJECT build only: a fault knob
+ *   refused the unlink.  @src_ft is exclusive, so no peer can cause a
+ *   refusal (see FT_MERGE_UNLINK_REFUSALS_MAX).  Two knobs do:
+ *   - the lock knob makes ft_detach_node fail to take a lock
+ *     (test_graft_point_lock_fault);
+ *   - cds_ft_fault_unlink_refusals refuses without calling
  *     ft_detach_node (test_merge_unlink_refusal_bound).
- *   The refusal is transient: the caller retries the merge.  It must
- *   not report it as BUSY, which means a live source, nor as
- *   MEMORY_ERROR.  Each refusal increments *@unlink_refusals, which
- *   counts the refusals of the op.  Past FT_MERGE_UNLINK_REFUSALS_MAX,
- *   ft_merge_unlink_refusals_abort stops the process.  A build without
- *   fault injection has no knob: ft_merge_unlink_refusals_abort stops
- *   the process at the first refusal.
+ *   The caller retries the merge.  It must not report the refusal as
+ *   BUSY, which means a live source, nor as MEMORY_ERROR.  Each refusal
+ *   increments *@unlink_refusals.  A build without fault injection
+ *   stops the process at the first refusal instead.
  * - -ENOMEM: any other failure, an allocation failure of the
  *   recompaction or of its txn.  The caller reports MEMORY_ERROR.
  */
@@ -316,8 +318,9 @@ refused:
 		 * uncommitted txn, and an abort applies nothing.  So src is
 		 * pristine and there is no propagation to undo.
 		 *
-		 * Return -EAGAIN as is, so that the caller retries (see
-		 * above).  Map every other failure to -ENOMEM.
+		 * In a fault build, return -EAGAIN as is, so that the
+		 * caller retries (see above).  Map every other failure to
+		 * -ENOMEM.
 		 */
 		if (ret == -EAGAIN) {
 #ifdef FEATURE_FT_FAULT_INJECT
