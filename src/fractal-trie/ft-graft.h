@@ -1182,22 +1182,20 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			 */
 			false, &st->count_deferred);
 		/*
-		 * -EAGAIN is a TRANSIENT peer conflict, not an allocation
-		 * failure: the reserve found its byte filled under it.  Report
-		 * it as BUSY.  A retry-driving caller then need not read "out
-		 * of memory" to mean "re-descend".  Both callers already retry
-		 * every non-OK status but POPULATED: cds_ft_merge_at at
-		 * retry_merge, cds_ft_graft at retry_attach.  So this is a
-		 * truthfulness fix, not a control-flow change.
+		 * -EAGAIN is a transient conflict, not an allocation
+		 * failure.  Report it as BUSY.  A caller which retries then
+		 * need not read "out of memory" to mean "re-descend".
 		 *
-		 * Who can fill the byte?  For cds_ft_graft, cds_ft_merge_at
-		 * and cds_ft_graft_swap, no peer.  They call this inside the
-		 * bulk window, where no other op of @ft holds, takes or
-		 * flips a word (see WHY THE BULK ROOT TAKES NEED NO LANE).
-		 * Only a test fault knob refuses the reserve there.  Their
-		 * retry absorbs the BUSY, so their caller never sees it,
-		 * and they assert it in debug builds.  The same-trie rekey
-		 * also calls this, and it can meet a real peer.
+		 * Who can cause it depends on the caller:
+		 * - cds_ft_graft, cds_ft_merge_at and cds_ft_graft_swap: no
+		 *   peer.  No other op of @ft holds, takes or flips a word
+		 *   while they run (see WHY THE BULK ROOT TAKES NEED NO
+		 *   LANE).  Only the lock fault knob refuses the reserve, in
+		 *   a COARSE trie (see ft_fault_lock_armed()).  They retry
+		 *   this BUSY (retry_attach, retry_merge), so their caller
+		 *   never sees it.  They assert in debug builds that the
+		 *   knob was armed.
+		 * - The same-trie rekey: a real peer can.
 		 */
 		if (ret)
 			return ret == -EAGAIN ?
@@ -1294,7 +1292,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 				&gctx,
 				/* Bulk reserve: see the depth == key_len arm. */
 				false, &st->count_deferred);
-			/* Transient peer conflict, not OOM: see the
+			/* Transient conflict, not OOM: see the
 			 * depth == key_len arm above. */
 			if (ret)
 				return ret == -EAGAIN ?
@@ -2064,10 +2062,10 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 			/*outer*/ NULL, &st);
 	if (status != CDS_FT_STATUS_OK) {
 		/*
-		 * MW LOCK_FINE drop: prepare can FAIL here.  The recompact
-		 * of the contended spine could not lock or reserve
-		 * (-EAGAIN / MEMORY_ERROR).  Under the FT-wide lock it
-		 * "cannot fail".
+		 * Prepare failed.  It reports BUSY when its reserve could
+		 * not lock the attach node: only the lock fault knob does
+		 * that here (see ft_store_at_graft_point_prepare).  It also
+		 * reports MEMORY_ERROR, and POPULATED for an occupied point.
 		 *
 		 * Nothing is committed and @glue->txn is still alive.
 		 * Free the invisible build and the txn.  The caller
@@ -2103,10 +2101,9 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 			run, &st, count_delta);
 	if (cst != URCU_TXN_STATUS_OK) {
 		/*
-		 * Drop: the store commit's MCAS footprint conflicted with
-		 * a peer and ABORTED.  The commit consumed @glue->txn.
-		 * The retire rolled back, so the OLD nodes stay LIVE.
-		 * Whoever finally commits reclaims them.
+		 * Drop: the store commit failed.  The commit consumed
+		 * @glue->txn.  The retire rolled back, so the OLD nodes
+		 * stay LIVE.  Whoever finally commits reclaims them.
 		 *
 		 * Free this attempt's UNPUBLISHED new nodes:
 		 *  - the glue cluster (every fresh node ft_glue_track'd);
@@ -2130,19 +2127,18 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 		 *    published, so it is BUSY.
 		 *  - Only a genuine URCU_TXN_STATUS_MEMORY_ERROR is an
 		 *    allocation failure.
+		 * The only caller, cds_ft_merge_at, retries on either.  But
+		 * a conflict reported as ENOMEM sends a future reader after
+		 * an allocator bug that never existed.
 		 *
-		 * Both are transient here, and both callers already retry
-		 * on either.  So this changes only what the wrapper
-		 * REPORTS.  But a conflict reported as ENOMEM sends a
-		 * future reader after an allocator bug that never existed.
-		 *
-		 * The only caller is cds_ft_merge_at.  It commits inside the
-		 * bulk window, so no peer aborts this commit (see the
-		 * reserve's -EAGAIN above).  Only a test fault knob does:
-		 * the lock knob, in a FINE trie, on the anchor lock which
-		 * ft_glue_txn_commit takes (ft_glue_lock_anchors) when the
-		 * graft point displaces an external
-		 * (test_graft_point_lock_fault).
+		 * No peer aborts this commit.  cds_ft_merge_at runs it
+		 * while no other op of @ft holds, takes or flips a word
+		 * (see ft_store_at_graft_point_prepare).  Only the lock
+		 * fault knob does, in a FINE trie, when the graft point
+		 * displaces an external.  It refuses the lock of the
+		 * publish parent, the node which holds that external.
+		 * ft_glue_txn_commit takes that lock through
+		 * ft_glue_lock_anchors (test_graft_point_lock_fault).
 		 */
 		return cst == URCU_TXN_STATUS_ABORT ?
 			CDS_FT_STATUS_BUSY_ERROR :

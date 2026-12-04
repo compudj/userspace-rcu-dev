@@ -3341,11 +3341,10 @@ retry_merge:
 		/*
 		 * NOSPLIT: graft the in-place payload at @d.  Node allocations draw
 		 * from the reserve and the slot proxy + run-splice edges from the
-		 * pre-reserved @glue.txn.  Under the drop, the store's
-		 * recompact of the (contended) spine can still FAIL its prepare
-		 * after the source is already excised.  ft_store_at_graft_point
-		 * then returns -EAGAIN / MEMORY_ERROR, not the FT-wide-lock
-		 * "cannot fail".  Re-attach the owned @payload via the retry.
+		 * pre-reserved @glue.txn.  The store can still fail after the
+		 * source is already excised: BUSY (only the lock fault knob)
+		 * or MEMORY_ERROR.  Re-attach the owned @payload via the
+		 * retry.
 		 */
 		unsigned int adepth = 0;
 		enum cds_ft_status st;
@@ -3385,17 +3384,16 @@ retry_merge:
 			 *   flip.  It is a deferred parity follow-up (not
 			 *   needed for any disjoint use).
 			 * - Everything else is transient: re-descend and
-			 *   re-attach the owned @payload.  BUSY_ERROR is
-			 *   contention: a peer filled the reserve's byte, a
-			 *   recompact could not lock, or the store's MCAS
-			 *   commit ABORTed.  MEMORY_ERROR is a real allocation
-			 *   failure.  Both retry; they are kept distinct so
-			 *   a conflict never has to be read as an OOM.
-			 */
-			/*
-			 * No peer can make the store report BUSY: see
-			 * ft_store_at_graft_point_prepare.  Only a fault
-			 * knob can (test_graft_point_lock_fault).
+			 *   re-attach the owned @payload.  BUSY_ERROR means
+			 *   that the reserve could not lock, or that the
+			 *   store's commit ABORTed.  No peer causes either
+			 *   here.  Only the lock fault knob does
+			 *   (test_graft_point_lock_fault; see
+			 *   ft_store_at_graft_point_prepare and
+			 *   ft_store_at_graft_point).  MEMORY_ERROR is a real
+			 *   allocation failure.  Both retry.  They are kept
+			 *   distinct, so that a conflict never has to be read
+			 *   as an OOM.
 			 */
 			urcu_assert_debug(st != CDS_FT_STATUS_BUSY_ERROR
 				|| fault_armed);
@@ -3932,26 +3930,29 @@ merge_spine_retry:
 		unsigned long rs_count = 0;
 
 		/*
-		 * @cnt_dst was sampled far above.  An ENTIRE
-		 * ft_detach_keylen of the source runs before the swap below.
-		 * This is the widest empty-dst window in the FT.  Re-decide
-		 * emptiness UNDER the old root's node lock.  The swap then
-		 * consumes that lock.
+		 * Fence the old root of dst: decide emptiness again under
+		 * its node lock.  The swap below consumes that lock.
 		 *
-		 * No peer populates dst in this window.  The bulk ops on
-		 * @dst_ft take turns, and @cnt_dst was read in this op's
-		 * turn.  So an earlier bulk op which populated dst is
-		 * already counted in @cnt_dst.  Nothing in this op writes
-		 * @dst_ft between that read and the fence.  So -EEXIST
-		 * means that the fence and @cnt_dst disagree on the same
-		 * root: no key counted, but a child or an external node
-		 * there (for example, a child subtree with no key left).
-		 * Then fall through to the DIVERGED path below.  That path
+		 * @cnt_dst was read far above, and an entire
+		 * ft_detach_keylen of the source runs before the swap.  No
+		 * other op populates dst in that window.  @cnt_dst was
+		 * read in this op's turn.  No other op of @dst_ft holds,
+		 * takes or flips a word in that turn: see WHY THE BULK
+		 * ROOT TAKES NEED NO LANE.  Nothing in this op writes
+		 * @dst_ft between that read and the fence.
+		 *
+		 * So -EEXIST means that the fence and @cnt_dst disagree on
+		 * the same root.  @cnt_dst counts no key, but the root has
+		 * a child or an external node.  No known path leaves that
+		 * shape.  In this turn, ft_node_key_count counts every key
+		 * of dst, whichever count it reads.  A dst emptied by
+		 * removes fences as empty.  So this arm is a defence.  It
+		 * falls through to the DIVERGED path below.  That path
 		 * merges into a populated destination, as an up-front
 		 * cnt_dst != 0 would have.
 		 *
-		 * A refused fence reports BUSY.  Only a test fault knob
-		 * refuses it: see WHY THE BULK ROOT TAKES NEED NO LANE.
+		 * A refused fence reports BUSY.  Only the lock fault knob
+		 * refuses it (same section).
 		 */
 		fault_armed = ft_fault_lock_armed();
 		fence_ret = ft_root_attach_fence_empty(dst_ft, &dst_root_fenced,

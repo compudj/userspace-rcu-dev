@@ -2367,9 +2367,9 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  *   its point ops onto the FT-wide writer lock for the window.  Bulk peers
  *   queue on that same lock.  @src_ft must be EXCLUSIVE, as there.
  *
- *   A point op on @dst_ft may run at a drain seam, between two commits of
- *   this op.  Bulk ops serialize on a second lock, held across those
- *   seams.  See enum cds_ft_writer_sync.
+ *   The source is exclusive, so this op has no drain seam: it waits for
+ *   no grace period between two of its commits, and no point op on
+ *   @dst_ft runs between them.
  *
  *   CDS_FT_WRITER_LOCK_COARSE: writers serialize on one FT-wide writer
  *   lock per trie, so any mix of update operations may be called

@@ -29001,7 +29001,7 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 		/*
 		 * Test-only: fail this acquire exactly as a peer holding the
 		 * holder would (cds_ft_fault_lock_countdown, shared with
-		 * ft_lock_member and ft_flip_txn_lock_or_guard_parent).
+		 * ft_acquire_member_at and ft_glue_acquire_reparent_marks).
 		 * Drives the caller's bail + re-descend, which the natural rate
 		 * of same-key collisions under contention makes rare.
 		 */
