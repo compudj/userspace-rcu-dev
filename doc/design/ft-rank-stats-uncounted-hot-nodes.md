@@ -458,9 +458,22 @@ Each decision has its reasons in the section it names.
 8. The reader's heat threshold is the writers' T.  A higher threshold
    would also promote warm nodes, which writers would demote again.
    Test 13 decides whether a higher one is worth it (section 5.6.12).
+   Proposed, awaiting the maintainer: a reader threshold of 2T.
+   Beside steady writers, it lowered the count_keys median by 13% to
+   49% against T.  The writers' throughput moved by at most 1.5%.
+   The cost is churn: 3 to 7 times the re-demotions of T, and 1.2 to
+   1.5 times the demotions.  4T lowered reads further, but cost the
+   writers up to 2% with 16 writers.  8T cost up to 4%.
 9. One attempt per call.  320 uncounted nodes then take at least 320
    calls.  A batch per attempt would converge faster, at a longer
    reader stall.  Revisit after test 13.
+   Proposed, awaiting the maintainer: keep one attempt per call.  At
+   rest, one attempt per call cleared every demoted node in 2.5 to
+   10 ms.  A batch of 16 cleared them in 0.5 to 0.9 ms.  Its calls
+   took 92 to 141 us at p99, against 24 to 102 us for one attempt.
+   Beside writers, its longest promoting call took up to 0.8 ms (1 ms
+   with a batch of 4), against 0.46 ms, and it read no faster.  The
+   few ms saved at rest do not pay for the longer stall.
 10. No per-thread opt-out.  A thread-local switch would change no
     signature.  It can be added when a user needs some readers kept
     read-only, for example real-time readers.
@@ -1168,11 +1181,53 @@ The code round implements these tests as follows:
 
 Test 12 runs in each gate, alone (by name or by test range), on the
 builds without skip-compressed nodes and without in-place updates.
-No gate build turns compressed nodes off.  Test 13 ran in part on
-2026-12-03: at rest, the readers cleared every demoted node in one
-call per node.  Beside steady writers, they did not help: the nodes
-stay warm, or writers demote them again.  The longest
-`synchronize_rcu` was not measured, so decisions 8 and 9 stay open.
+No gate build turns compressed nodes off.
+
+Test 13 ran on 2026-12-03, in two benches.  Both use the DNS churn
+bench with FINE writers in the dynamic mode, 8 and 16 writers, and
+three key patterns (uniform, Zipf 0.99 over keys, Zipf 1.2 over
+domains).  Each point is the median of 3 runs of 3 s, on one NUMA
+node (8 cores, 16 hardware threads), with the memory on that node.
+One paced reader runs count_keys and lookup_nth once per ms beside
+the writers.  The tables are in the bench handoffs of the work
+directory (rprom-work).
+
+- At rest (first bench): the readers cleared every demoted node in
+  one call per node, 2 to 6 ms in all.  count_keys went from 13 to
+  28 us to 15 ns.
+- Grace periods: a thread called `synchronize_rcu` in a loop.  Beside
+  the writers, the distribution was the same with and without reader
+  promotion: median 53 us (8 writers) or 0.5 ms (16 writers), p99 3 ms
+  or 10 to 13 ms, longest 14 to 16 ms.  The runs without reader
+  promotion show the same tail, so it does not come from the readers.
+  After the writers stopped, while the readers cleared the demoted
+  nodes, the longest grace period was 0.13 to
+  0.31 ms.  Without reader promotion, the count_keys walks of the same
+  loop made it 0.25 to 0.34 ms.  So the reader's attempt did not
+  lengthen the longest grace period.
+- Beside steady writers, at T: the count_keys median moved by -19% to
+  +5% against no reader promotion, and the demoted nodes by -13% to
+  +3%.  The writers' throughput stayed within noise (-1% to +3%).
+- A higher reader threshold (bench knob, beside steady writers):
+
+  | reader T | count_keys vs T | re-demotions per 3 s | writers     |
+  |----------|-----------------|----------------------|-------------|
+  | 2T       | -13% to -49%    | 7 to 114             | up to -1.5% |
+  | 4T       | -30% to -60%    | 31 to 147            | up to -2%   |
+  | 8T       | -36% to -64%    | 63 to 169            | up to -4%   |
+
+  At T, the re-demotions were 1 to 20 per run.
+- Several attempts per call (bench knob, up to k nodes per call): at
+  rest, k = 1, 4 and 16 cleared the demoted nodes in 2.5 to 10 ms,
+  0.9 to 2.6 ms and 0.5 to 0.9 ms.  The longest promoting call was 65
+  to 272 us, 61 to 126 us and 92 to 141 us.  Beside writers, the
+  longest promoting call grew from 0.2-0.46 ms (k = 1) to up to 1 ms
+  (k = 4) and 0.8 ms (k = 16), and reads were no faster.  The writers
+  did not see k.
+
+Decisions 8 and 9 have a proposed answer (section 5.6.2).  Limits:
+one host, one key set, one paced reader.  The re-demotion count is a
+hint: it matches a node by its address.
 
 ## 6. Reads
 
