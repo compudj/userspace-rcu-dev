@@ -1250,7 +1250,7 @@ int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
  * (ft_flip_txn_release_after_add).  On one flip txn, take the lock of
  * @ft's root node and record its release.  Then build @n fresh nodes
  * locked at birth.  Each lock stages one release.  When @n + 1 is above
- * the floor (FT_FLIP_TXN_FLOOR_LOCKS), the list grows.  Then commit.  To
+ * the floor (FT_FLIP_TXN_FLOOR_REL_AFTER), the list grows.  Then commit.  To
  * fail that growth, arm cds_ft_fault_relafter_countdown before the call.
  *
  * Store the commit's status in @status: 0 for OK, -ENOMEM for

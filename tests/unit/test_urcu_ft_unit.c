@@ -39357,7 +39357,7 @@ extern long cds_ft_fault_relafter_countdown;
 /*
  * Fail the growth of a flip txn's staged release list
  * (cds_ft_fault_relafter_countdown).  The list's floor holds
- * FT_FLIP_TXN_FLOOR_LOCKS (257) releases.  The hook
+ * FT_FLIP_TXN_FLOOR_REL_AFTER (257) releases.  The hook
  * _cds_ft_debug_rel_after_grow takes the root's lock, records its
  * release, then stages 300 more releases with fresh nodes locked at
  * birth.  So the list grows once, before the commit.

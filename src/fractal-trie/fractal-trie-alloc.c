@@ -1532,7 +1532,9 @@ int cds_ft_fault_commit_oom;
  * a real failure does (ft_txn_reserve_fault).  The arena and flip-txn
  * counters fail other allocations.  So only this knob reaches the bails
  * after a failed ft_flip_txn_reserve_extra, such as the rekey's marks
- * loop.
+ * loop.  A call which must also grow the staged release list consults
+ * the knob a second time, for that growth
+ * (ft_flip_txn_rel_after_reserve).
  */
 long cds_ft_fault_reserve_countdown = -1;
 
@@ -1554,9 +1556,19 @@ long cds_ft_fault_lockreg_countdown = -1;
  * release list (@rel_after, ft_flip_txn_release_after_add).  Same
  * arm-to-N semantics: the (N+1)-th growth fails, as malloc() would.
  * The txn then latches its out-of-memory mark, and its commit reports
- * MEMORY_ERROR.  A pre-reserved txn stops the process instead.
+ * MEMORY_ERROR.  A pre-reserved txn never reaches this growth.  Its
+ * record reservation already sized the list
+ * (ft_flip_txn_rel_after_reserve).
  */
 long cds_ft_fault_relafter_countdown = -1;
+
+/*
+ * Test-only arm-yield counter: the releases which a pre-reserved txn
+ * staged past the list's inline floor (FT_FLIP_TXN_FLOOR_REL_AFTER).
+ * They fill the room which its record reservation added.  A test reads
+ * the counter to show that a txn used that room.
+ */
+unsigned long cds_ft_fault_relafter_resv_staged;
 
 /*
  * Test-only fault injection for a record_only detach (ft_detach_node)

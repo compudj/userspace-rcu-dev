@@ -845,6 +845,16 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
  * registry.
  */
 #define FT_FLIP_TXN_MAX_LOCKS	FT_FLIP_TXN_FLOOR_LOCKS
+/*
+ * The inline floor of the staged release list (@rel_after): 257 entries,
+ * the value of the lock registry's floor (FT_FLIP_TXN_FLOOR_LOCKS), for
+ * the same reason: the fan-out.  The widest lock set an op takes is a
+ * node's children plus the node itself.  Each held lock is staged for
+ * release at most once.  So a txn which stays within that set never grows
+ * the list.  A txn which reserves more records than this grows the list
+ * at its reservation (ft_flip_txn_rel_after_reserve).
+ */
+#define FT_FLIP_TXN_FLOOR_REL_AFTER	(FT_ENTRY_PER_NODE + 1)
 
 /*
  * The widened ceiling: an op's own members plus, under G5.5, every ancestor of
@@ -3095,16 +3105,17 @@ struct ft_flip_txn {
 	 * is the registry (ft_flip_txn_lock_release_all), or the frame / glue
 	 * sweep that asked ft_lock_terminal_query.
 	 *
-	 * It grows like @locks.  Like @locks, a growth that cannot allocate
-	 * STOPS.  A release is staged on paths past the point where the op
-	 * can still unwind, so there is no fallback.  The SW engine could not
-	 * take one either: a lock word's release recorded in the txn would
-	 * need the late-last settle, an MCAS-engine feature.
+	 * It has an inline floor, then the heap.  The record reservation
+	 * (ft_flip_txn_reserve) grows it to the number of records reserved.
+	 * So a pre-reserved txn never allocates when it stages a release
+	 * (ft_flip_txn_rel_after_reserve).  Any other txn may grow it while
+	 * it records.  A growth which fails latches the txn's out-of-memory
+	 * mark (ft_flip_txn_release_after_add).
 	 */
 	struct cds_ft_metadata **rel_after;	/* @rel_after_floor, or heap */
 	unsigned int nr_rel_after;
 	unsigned int cap_rel_after;
-	struct cds_ft_metadata *rel_after_floor[FT_FLIP_TXN_FLOOR_LOCKS];
+	struct cds_ft_metadata *rel_after_floor[FT_FLIP_TXN_FLOOR_REL_AFTER];
 	/*
 	 * Set when a per-node lock acquire MISSED (see
 	 * ft_flip_txn_lock_or_guard_parent).  The op then structurally writes a
@@ -4516,7 +4527,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->locks_bound = 0;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
-	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
+	t->cap_rel_after = FT_FLIP_TXN_FLOOR_REL_AFTER;
 	/*
 	 * ☠ AND @sw_per_op, WHICH NOTHING USED TO SET.  Its only other writer is
 	 * ft_flip_txn_arm_per_op.  So a txn armed TRIE-WIDE (door 1 / door 3)
@@ -4605,6 +4616,7 @@ extern long cds_ft_fault_flip_countdown;
 extern long cds_ft_fault_reserve_countdown;
 extern long cds_ft_fault_lockreg_countdown;
 extern long cds_ft_fault_relafter_countdown;
+extern unsigned long cds_ft_fault_relafter_resv_staged;
 extern long cds_ft_fault_detach_copy_countdown;
 extern long cds_ft_fault_insert_commit_countdown;
 extern long cds_ft_fault_replace_countdown;
@@ -4888,7 +4900,7 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->locks_bound = 0;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
-	t->cap_rel_after = FT_FLIP_TXN_FLOOR_LOCKS;
+	t->cap_rel_after = FT_FLIP_TXN_FLOOR_REL_AFTER;
 	/*
 	 * ☠ AND @sw_per_op, WHICH NOTHING USED TO SET.  Its only other writer is
 	 * ft_flip_txn_arm_per_op.  So a txn armed TRIE-WIDE (door 1 / door 3)
@@ -5011,11 +5023,74 @@ struct ft_flip_txn *ft_flip_txn_acquire_bounded_at(FT_TK_SITE_PARAM
 #endif
 
 /*
+ * Grow the staged release list (@rel_after) of @t to hold at least @want
+ * entries.  Return false when out of memory.
+ *
+ * ft_flip_txn_reserve calls it with the number of records it reserves.
+ * A pre-reserved txn then has room for every release it stages:
+ *   - only a state record stages a release
+ *     (ft_flip_txn_record_state_kind_ctx).  It stages one when its
+ *     expected-old has LOCK and its new value does not;
+ *   - the list holds each word once;
+ *   - a bounded op counts each of these records in its reservation.
+ *     That includes a pure release, which stores nothing in the end.
+ *     The counts date from when each release was a record of the txn
+ *     (see @rel_after);
+ *   - a txn which staged releases before its first reservation widens
+ *     from at least the number staged (ft_flip_txn_reserve_extra).  The
+ *     direct callers of ft_flip_txn_reserve reserve a fresh txn, which
+ *     has staged nothing.
+ * So the list never holds more words than the records the txn reserved.
+ * Only the third point depends on the callers: each one must count its
+ * pure releases.  Debug builds check the bound each time a release is
+ * staged (ft_flip_txn_release_after_add).
+ *
+ * Fault builds fail this growth with cds_ft_fault_reserve_countdown, the
+ * knob of the record reservation.  The growth is part of that
+ * reservation, so it fails through the same bails as a failed
+ * ft_flip_txn_reserve.  The growth at record time keeps its own knob
+ * (cds_ft_fault_relafter_countdown).  So a test can arm that knob alone,
+ * and check that a pre-reserved txn never consumes it.  The
+ * reservation's knob is consulted only when the list must grow.
+ */
+static inline
+bool ft_flip_txn_rel_after_reserve(struct ft_flip_txn *t, unsigned int want)
+{
+	unsigned int cap = t->cap_rel_after;
+	struct cds_ft_metadata **p;
+
+	if (caa_likely(want <= cap))
+		return true;
+#ifdef FEATURE_FT_FAULT_INJECT
+	/* Test-only: the knob of the record reservation. */
+	if (cds_ft_fault_reserve_countdown >= 0) {
+		if (cds_ft_fault_reserve_countdown == 0) {
+			cds_ft_fault_reserve_countdown = -1;
+			return false;
+		}
+		cds_ft_fault_reserve_countdown--;
+	}
+#endif
+	while (cap < want)
+		cap *= 2;
+	p = (struct cds_ft_metadata **) malloc((size_t) cap * sizeof(*p));
+	if (!p)
+		return false;
+	memcpy(p, t->rel_after, (size_t) t->nr_rel_after * sizeof(*p));
+	if (t->rel_after != t->rel_after_floor)
+		free(t->rel_after);
+	t->rel_after = p;
+	t->cap_rel_after = cap;
+	return true;
+}
+
+/*
  * Reserve @cap records on an already-created (unbounded) flip-txn.  The glue
  * path pre-sizes @mtxn to its bounded cluster count before it records.  Its
  * later stores then append without allocating, and its commit is infallible.
- * Returns true on success, false on OOM (the caller aborts before any
- * side-effect).
+ * The staged release list grows to @cap as well
+ * (ft_flip_txn_rel_after_reserve).  Returns true on success, false on OOM
+ * (the caller aborts before any side-effect).
  */
 static inline
 bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
@@ -5032,6 +5107,11 @@ bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
 #endif
 	if (!ft_txn_reserve(t->mtxn, cap))
 		return false;
+	if (!ft_flip_txn_rel_after_reserve(t, cap)) {
+		/* Sticky, as a failed record reservation is. */
+		ft_txn_oom_latch(t->mtxn);
+		return false;
+	}
 	t->reserved = true;
 	t->resv = cap;
 	t->committed = false;
@@ -5069,7 +5149,8 @@ bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
  * @t->resv is the outstanding reservation: it still covers records
  * promised but not yet recorded.  @nr is what is already recorded.  The
  * floor is the larger of the two, since a caller may widen either before or
- * after spending what it first asked for.
+ * after spending what it first asked for.  The floor of the widening is
+ * also at least the number of releases already staged (@nr_rel_after).
  */
 static inline
 bool ft_flip_txn_reserve_extra(struct ft_flip_txn *t, unsigned int extra)
@@ -5103,6 +5184,17 @@ bool ft_flip_txn_reserve_extra(struct ft_flip_txn *t, unsigned int extra)
 	 * A floor from an attempt that bailed is owed to nobody.
 	 */
 	unsigned int cur = t->reserved && t->resv > nr ? t->resv : nr;
+
+	/*
+	 * The staged release list is sized from the reservation too
+	 * (ft_flip_txn_rel_after_reserve).  A pure release stages a word
+	 * but stores no record, so @nr does not count it.  A txn which
+	 * staged pure releases before its first reservation would end
+	 * with more staged words than its reservation.  So never widen
+	 * from less than the words already staged.
+	 */
+	if (cur < t->nr_rel_after)
+		cur = t->nr_rel_after;
 
 #ifdef FT_DEBUG_RESERVE_RATCHET
 	{
@@ -7726,7 +7818,7 @@ static void ft_rel_after_report(void)
 /*
  * Stage @meta's release after the txn.
  *
- * The list grows past its floor (FT_FLIP_TXN_FLOOR_LOCKS) by malloc().
+ * The list grows past its floor (FT_FLIP_TXN_FLOOR_REL_AFTER) by malloc().
  * If that fails, the release cannot be staged, so the txn must not
  * commit.  Latch the engine's sticky out-of-memory mark instead.  The
  * commit then reports MEMORY_ERROR, and the op unwinds as for any other
@@ -7740,11 +7832,12 @@ static void ft_rel_after_report(void)
  *     the end of ft_detach_node releases it.
  *
  * A pre-reserved txn (@reserved) promises an infallible commit: its
- * caller does not unwind a MEMORY_ERROR.  No reservation bounds its
- * staged releases.  ft_flip_txn_reserve sizes the records, and
- * ft_flip_txn_reserve_locks and ft_flip_txn_reserve_lockset size the
- * lock registry, not this list.  So a failed growth there still stops
- * the process.
+ * caller does not unwind a MEMORY_ERROR.  So it must never grow this
+ * list.  Its record reservation already sized the list for every
+ * release it stages (ft_flip_txn_rel_after_reserve).  Debug builds
+ * assert that it stages no more releases than the records it reserved,
+ * and that it never reaches the growth.  In a release build, if such a
+ * growth fails, the process stops.
  */
 static inline
 void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
@@ -7754,11 +7847,22 @@ void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
 		FT_REL_AFTER_COUNT(1);
 		return;
 	}
+	/*
+	 * The bound of ft_flip_txn_rel_after_reserve: one staged release at
+	 * most per record reserved.
+	 */
+	urcu_assert_debug(!t->reserved || t->nr_rel_after < t->resv);
 	if (caa_unlikely(t->nr_rel_after == t->cap_rel_after)) {
 		unsigned int cap = t->cap_rel_after * 2;
 		struct cds_ft_metadata **p;
 		bool fault = false;
 
+		/*
+		 * A pre-reserved txn within the bound above has room: its
+		 * reservation sized the list.  Reaching the growth means it
+		 * did not.
+		 */
+		urcu_assert_debug(!t->reserved);
 		if (ft_txn_oom(t->mtxn))
 			return;		/* the commit fails anyway */
 #ifdef FEATURE_FT_FAULT_INJECT
@@ -7788,6 +7892,11 @@ void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
 		t->cap_rel_after = cap;
 		FT_REL_AFTER_COUNT(2);
 	}
+#ifdef FEATURE_FT_FAULT_INJECT
+	/* Test-only: a pre-reserved txn staging past the inline floor. */
+	if (t->reserved && t->nr_rel_after >= FT_FLIP_TXN_FLOOR_REL_AFTER)
+		uatomic_inc(&cds_ft_fault_relafter_resv_staged);
+#endif
 	t->rel_after[t->nr_rel_after++] = meta;
 	FT_REL_AFTER_COUNT(0);
 }
