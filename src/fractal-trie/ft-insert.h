@@ -285,6 +285,49 @@ void ft_insert_abort_cb(void *arg)
 	ft_free_unpublished_split_cluster(ic->ft, ic->created, ic->nr_created);
 }
 
+#ifdef FEATURE_FT_FAULT_INJECT
+/*
+ * Count the nodes of @ic's fresh cluster which @ic->txn's lock registry
+ * names.  The metadata is the one ft_free_unpublished_split_cluster
+ * frees, so it is the one ft_open_txn_free_check would look up.
+ * With -DFT_RED_INSERT_ABORT_FREE_IN_TXN and @check, also run that
+ * check on each node, as a free inside the open txn would.
+ */
+static
+unsigned int ft_insert_created_registered(struct cds_ft *ft,
+		const struct ft_insert_commit *ic, bool check)
+{
+	unsigned int n = 0, j;
+	int i;
+
+	for (i = 0; i < ic->nr_created; i++) {
+		struct cds_ft_inode_flag *f = ic->created[i];
+		struct cds_ft_metadata *m;
+
+		if (ft_node_compressed(f))
+			m = cds_ft_item_to_metadata((struct cds_ft_inode *)
+				ft_compressed_node_ptr(f));
+		else if (ft_node_skip_compressed(f))
+			m = cds_ft_item_to_metadata((struct cds_ft_inode *)
+				ft_skip_to_compressed(ft, f));
+		else
+			m = cds_ft_item_to_metadata(ft_node_ptr(f));
+		for (j = 0; j < ic->txn->nr_locks; j++) {
+			if (ic->txn->locks[j].meta == m) {
+				n++;
+				break;
+			}
+		}
+#ifdef FT_RED_INSERT_ABORT_FREE_IN_TXN
+		if (check)
+			ft_open_txn_free_check(m);
+#endif
+	}
+	(void) check;
+	return n;
+}
+#endif
+
 /*
  * Park the deferred LIVE re-parent edge (split-compressed one-commit) into
  * @txn.  The live old child's back-pointer then flips to its new cluster
@@ -746,6 +789,17 @@ spliced:;
 	 * @ic outlives the commit (the caller's retry frame).
 	 */
 	ic->ft = ft;
+#ifdef FEATURE_FT_FAULT_INJECT
+	/*
+	 * Test-only: force this commit to abort when
+	 * cds_ft_fault_insert_commit_countdown reaches 0.  Count now the
+	 * cluster nodes which the registry names, for ft_yield_ia_reg
+	 * below.
+	 */
+	bool ia_forced = ft_insert_fault_arm_abort(ic->txn);
+	unsigned int ia_reg = ft_insert_created_registered(ft, ic,
+		ia_forced);
+#endif
 	st = ft_flip_txn_commit(ft, ic->txn);
 	ic->txn = NULL;
 #ifdef FT_DEBUG_DEL_TOMB
@@ -765,10 +819,17 @@ spliced:;
 	 * outcome has already settled.  Running them here is therefore
 	 * equivalent to running them inside the commit.
 	 */
-	if (st == URCU_TXN_STATUS_OK)
+	if (st == URCU_TXN_STATUS_OK) {
 		ft_insert_finalize_cb(ic);
-	else
+	} else {
+#ifdef FEATURE_FT_FAULT_INJECT
+		if (ic->nr_created > 0) {
+			uatomic_inc(&ft_yield_ia_frees);
+			uatomic_add(&ft_yield_ia_reg, ia_reg);
+		}
+#endif
 		ft_insert_abort_cb(ic);
+	}
 	return st;
 }
 

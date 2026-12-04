@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 419 in every build, and 61
+ * NR_TESTS_DLM_FAULT groups counted above: 419 in every build, and 62
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (480 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (481 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (419 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -415,6 +415,8 @@ extern void _cds_ft_debug_restate_bails(unsigned long *bails,
 extern int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
 		int *status);
 extern unsigned long _cds_ft_debug_detach_copy_handouts(void);
+extern void _cds_ft_debug_insert_abort_frees(unsigned long *frees,
+		unsigned long *reg);
 #ifdef __cplusplus
 }
 #endif
@@ -39189,6 +39191,167 @@ static int test_rekey_detach_copy_fault(void)
 	return ret;
 }
 
+extern long cds_ft_fault_insert_commit_countdown;
+
+/*
+ * Insert @k into @ft with its first one-commit forced to abort
+ * (cds_ft_fault_insert_commit_countdown).  The insert retries without
+ * the fault, so it must return OK.  Then check that:
+ *   - cds_ft_verify is clean;
+ *   - the first @nk keys of @keys are present;
+ *   - no lock release underflowed, when @armed (the lock tracker is
+ *     armed in this build).
+ * Count in @fired the inserts which reached the knob.
+ */
+static int icaf_insert(struct cds_ft *ft, const char *k, char (*keys)[9],
+		int nk, uint64_t id, int armed, unsigned long *fired)
+{
+	unsigned long uf0 = _cds_ft_debug_lock_underflows();
+	enum cds_ft_status st;
+	int i;
+
+	cds_ft_fault_insert_commit_countdown = 0;
+	st = cds_ft_insert(ft, (const uint8_t *) k, 8, &node_alloc(id)->node);
+	if (cds_ft_fault_insert_commit_countdown < 0)
+		(*fired)++;
+	cds_ft_fault_insert_commit_countdown = -1;
+	if (st != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "insert %s: %s, expected OK\n", k,
+			cds_ft_status_to_string(st));
+		return -1;
+	}
+	if (armed && _cds_ft_debug_lock_underflows() != uf0) {
+		fprintf(stderr, "insert %s: a lock release underflowed\n", k);
+		return -1;
+	}
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "insert %s: verify failed\n", k);
+		return -1;
+	}
+	for (i = 0; i < nk; i++) {
+		if (!ft_test_has_key(ft, keys[i])) {
+			fprintf(stderr, "insert %s: key %s lost\n", k,
+				keys[i]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Abort the one-commit of fresh-key inserts on FINE tries which are not
+ * exclusive, with the ordered list on and off.  Only such a trie locks
+ * the born spine (ft_insert_one_commit).  Each insert has its first
+ * commit forced to abort (icaf_insert).  The rollback
+ * (ft_insert_abort_cb) then frees the fresh cluster.  Some of its nodes
+ * can be born locks of the commit txn:
+ *   - the split spine above the live child of a compressed node;
+ *   - the relocated copy of an internal node which grows.
+ * The free must come after that txn is destroyed, or the open-txn check
+ * (FT_OPEN_TXN_LIST) stops the process.  Each shape starts from an
+ * empty trie:
+ *   - split: "aaaaaaaa" and "aaaaaaab", then a key which diverges from
+ *     them at byte d (0..6) of their compressed path;
+ *   - grow: 64 keys "aaaaaaa" + one byte;
+ *   - random: up to 48 distinct keys over a 3-letter alphabet, for 16
+ *     seeds.
+ * At the end the rollback must have freed a cluster, and the registry
+ * must have named some of its nodes (_cds_ft_debug_insert_abort_frees).
+ * Otherwise no shape reached the case, and the test proves nothing.
+ * Red control: -DFT_RED_INSERT_ABORT_FREE_IN_TXN runs the open-txn check
+ * on each node of an aborted cluster before the commit, as a free
+ * inside the txn would.  The process then stops with "FT UNPUBLISHED
+ * FREE OF A REGISTERED LOCK".
+ */
+static int test_insert_commit_abort_fault(void)
+{
+	int armed = _cds_ft_debug_lock_underflows_armed();
+	unsigned long f0, r0, f1, r1, fired = 0;
+	int ret = 0, listoff;
+
+	_cds_ft_debug_insert_abort_frees(&f0, &r0);
+	for (listoff = 0; listoff < 2 && !ret; listoff++) {
+		struct cds_ft_group *group;
+		struct cds_ft *ft;
+		char keys[64][9];
+		unsigned int seed;
+		int d, c, i, nk;
+
+		for (d = 0; d < 7 && !ret; d++) {
+			ft = listoff ?
+				create_fixed_fine_lock_listoff_ft(8, &group) :
+				create_fixed_fine_lock_ft(8, &group);
+			strcpy(keys[0], "aaaaaaaa");
+			strcpy(keys[1], "aaaaaaab");
+			strcpy(keys[2], "aaaaaaaa");
+			keys[2][d] = 'z';
+			rcu_read_lock();
+			for (i = 0; i < 3 && !ret; i++)
+				ret = icaf_insert(ft, keys[i], keys, i + 1,
+					(uint64_t) i + 1, armed, &fired);
+			rcu_read_unlock();
+			if (drain_and_destroy(ft, group))
+				ret = -1;
+		}
+		if (ret)
+			break;
+		ft = listoff ? create_fixed_fine_lock_listoff_ft(8, &group) :
+			create_fixed_fine_lock_ft(8, &group);
+		rcu_read_lock();
+		for (c = 0; c < 64 && !ret; c++) {
+			snprintf(keys[c], sizeof(keys[c]), "aaaaaaa%c", 'A' + c);
+			ret = icaf_insert(ft, keys[c], keys, c + 1,
+				(uint64_t) c + 1, armed, &fired);
+		}
+		rcu_read_unlock();
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+		for (seed = 1; seed <= 16 && !ret; seed++) {
+			unsigned int r = seed * 2654435761U;
+
+			ft = listoff ?
+				create_fixed_fine_lock_listoff_ft(8, &group) :
+				create_fixed_fine_lock_ft(8, &group);
+			nk = 0;
+			rcu_read_lock();
+			for (i = 0; i < 48 && !ret; i++) {
+				char k[9];
+				int j, dup = 0;
+
+				for (j = 0; j < 8; j++) {
+					r = r * 1103515245U + 12345U;
+					k[j] = (char) ('a' + (r >> 16) % 3);
+				}
+				k[8] = '\0';
+				for (j = 0; j < nk; j++)
+					dup |= !strcmp(keys[j], k);
+				if (dup)
+					continue;
+				strcpy(keys[nk], k);
+				nk++;
+				ret = icaf_insert(ft, k, keys, nk,
+					(uint64_t) nk, armed, &fired);
+			}
+			rcu_read_unlock();
+			if (drain_and_destroy(ft, group))
+				ret = -1;
+		}
+	}
+	_cds_ft_debug_insert_abort_frees(&f1, &r1);
+	diag("insert commit abort fault: %lu inserts aborted, %lu clusters "
+		"freed, %lu registered nodes in them", fired, f1 - f0,
+		r1 - r0);
+	if (!armed)
+		diag("insert commit abort fault: underflow check SKIPPED (lock "
+			"tracker not armed in this build)");
+	if (!ret && (!fired || f1 == f0 || r1 == r0)) {
+		fprintf(stderr, "insert commit abort fault: no aborted cluster "
+			"with a registered node\n");
+		ret = -1;
+	}
+	return ret;
+}
+
 extern long cds_ft_fault_relafter_countdown;
 
 /*
@@ -50433,6 +50596,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_lockreg_fault);
 	RUN_TEST(test_rel_after_grow_fault);
 	RUN_TEST(test_rekey_detach_copy_fault);
+	RUN_TEST(test_insert_commit_abort_fault);
 	RUN_TEST(test_rekey_coherence_relational_fault);
 	RUN_TEST(test_recompact_oom_lock_release);
 	RUN_TEST(test_split_oom_backpointer);

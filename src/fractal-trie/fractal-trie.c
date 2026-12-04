@@ -1129,6 +1129,8 @@ void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
 void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg);
 unsigned long _cds_ft_debug_detach_copy_handouts(void);
+void _cds_ft_debug_insert_abort_frees(unsigned long *frees,
+		unsigned long *reg);
 unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 unsigned long _cds_ft_debug_gate_seq_overtaken(struct cds_ft *ft);
@@ -1296,6 +1298,26 @@ void ft_open_txn_free_check(const struct cds_ft_metadata *metadata)
 	}
 }
 #endif
+
+/*
+ * Store two test counters, summed over every trie in the process:
+ *   - in *@frees, the failed insert commits whose rollback
+ *     (ft_insert_abort_cb) freed a fresh cluster;
+ *   - in *@reg, the nodes of those clusters which had an entry in the
+ *     commit txn's lock registry just before the commit.
+ * Both are 0 in a build without FEATURE_FT_FAULT_INJECT.
+ */
+void _cds_ft_debug_insert_abort_frees(unsigned long *frees,
+		unsigned long *reg)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	*frees = uatomic_read(&ft_yield_ia_frees);
+	*reg = uatomic_read(&ft_yield_ia_reg);
+#else
+	*frees = 0;
+	*reg = 0;
+#endif
+}
 
 /*
  * Return the number of record_only detaches (ft_detach_node) which

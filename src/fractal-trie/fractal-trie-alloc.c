@@ -1569,6 +1569,19 @@ long cds_ft_fault_relafter_countdown = -1;
 long cds_ft_fault_detach_copy_countdown = -1;
 
 /*
+ * Test-only commit abort for the one-commit of a fresh key
+ * (ft_insert_one_commit, reached from cds_ft_insert,
+ * cds_ft_insert_unique and cds_ft_insert_replace).  A real abort there
+ * needs a peer.  A value N >= 0 lets N of those commits pass and forces
+ * the next one to abort, through the engine's own discard path
+ * (@acquire_miss).  The knob then resets itself to -1.  The insert's
+ * rollback (ft_insert_abort_cb) frees the fresh cluster, and the insert
+ * retries without the fault.  cds_ft_fault_replace_countdown also
+ * counts the fresh-key commit of cds_ft_insert_replace.
+ */
+long cds_ft_fault_insert_commit_countdown = -1;
+
+/*
  * Test-only COMMIT-abort injection for the REPLACE FAMILY:
  *
  *   - _cds_ft_insert_replace's chain + one-commit publishes;

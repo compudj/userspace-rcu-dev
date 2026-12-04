@@ -4606,6 +4606,7 @@ extern long cds_ft_fault_reserve_countdown;
 extern long cds_ft_fault_lockreg_countdown;
 extern long cds_ft_fault_relafter_countdown;
 extern long cds_ft_fault_detach_copy_countdown;
+extern long cds_ft_fault_insert_commit_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
 extern long cds_ft_fault_compact_repeat;
@@ -4680,6 +4681,30 @@ void ft_replace_fault_arm_abort(struct ft_flip_txn *t)
 #else
 	(void) t;
 #endif
+}
+
+/*
+ * Arm the next commit of @t to ABORT, for the one-commit of a fresh key
+ * (cds_ft_fault_insert_commit_countdown), as ft_replace_fault_arm_abort
+ * does for the replace family.  Return true if it armed.  Always false
+ * without FEATURE_FT_FAULT_INJECT.
+ */
+static inline
+bool ft_insert_fault_arm_abort(struct ft_flip_txn *t)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	if (cds_ft_fault_insert_commit_countdown >= 0) {
+		if (cds_ft_fault_insert_commit_countdown == 0) {
+			cds_ft_fault_insert_commit_countdown = -1;
+			t->acquire_miss = true;
+			return true;
+		}
+		cds_ft_fault_insert_commit_countdown--;
+	}
+#else
+	(void) t;
+#endif
+	return false;
 }
 
 /*
@@ -8097,11 +8122,17 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
  *   - ft_yield_dc_handout counts the record_only detaches which failed
  *     after their recompaction, and handed the unpublished DEL copy to
  *     the caller to free after its txn.
+ * And by _cds_ft_debug_insert_abort_frees:
+ *   - ft_yield_ia_frees counts the insert commits which failed with a
+ *     fresh cluster, so that ft_insert_abort_cb freed it;
+ *   - ft_yield_ia_reg counts the nodes of those clusters which had an
+ *     entry in the commit txn's lock registry just before the commit.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;
 static unsigned long ft_yield_rs_bail, ft_yield_rs_reg;
 static unsigned long ft_yield_dc_handout;
+static unsigned long ft_yield_ia_frees, ft_yield_ia_reg;
 #endif
 
 /*
