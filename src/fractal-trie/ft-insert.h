@@ -630,8 +630,11 @@ splice_conflict:
 		ft_flip_txn_destroy(ic->txn);
 		ic->txn = NULL;
 		/*
-		 * After the destroy: the spine may be locked at birth on
-		 * ic->txn, so its registry may hold the fresh nodes.
+		 * Free the cluster only after the destroy.  ic->txn may hold
+		 * a born lock on one of its nodes: on the attach path,
+		 * ft_node_recompact locks the relocated copy at birth on
+		 * ic->txn, and ft_attach_node tracks that copy in
+		 * ic->created.
 		 */
 		ft_free_unpublished_split_cluster(ft, ic->created,
 			ic->nr_created);

@@ -3855,9 +3855,9 @@ static __thread unsigned long ft_wlock_depth;
  *     (red control: _cds_ft_debug_seam_red_born).
  *     A commit store which leaves the word unlocked, or tombstones it,
  *     drops it from the ring (ft_nlc_forget in ft_dt_will_write).  A
- *     tombstoned word can keep its LOCK bit, and the tracker clears the
- *     owner only when the node is freed.  Without the drop, the check
- *     would count a tombstoned word as held.
+ *     tombstoned word can keep its LOCK bit, and the lock tracker
+ *     (below) clears its owner only when the node is freed.  Without
+ *     the drop, the check would count a tombstoned word as held.
  *   - the lock tracker's owner of each word (FT_DT_ARMED, also armed by
  *     --enable-rcu-debug).  The tracker clears the owner at each release
  *     and when the word's node is freed.  It also clears it at each
@@ -6680,10 +6680,14 @@ void cds_ft_free_item_unpublished(struct cds_ft *ft, struct cds_ft_metadata *met
 /*
  * Debug and fault builds keep a list of the flip txns open on each
  * thread (@ft_open_txns in ft-mutation-helpers.h).
- * cds_ft_free_item_unpublished then checks that no open txn of this
- * thread has the freed item in its lock registry.  Such a txn would
- * still own the item's lock word, and its destroy could release it
- * after the free (87f6a7b8).  The check stops the process.
+ * cds_ft_free_item_unpublished then stops the process when an open txn
+ * of this thread has the freed item in its lock registry.  Such an item
+ * must be freed only after that txn is destroyed.  Before the destroy,
+ * the registry still names it:
+ *   - the destroy releases a non-born entry, and would then write into
+ *     the freed node (S_top' in a rekey bail);
+ *   - the destroy skips a born entry, which then names a freed node
+ *     (the DEL copy of 87f6a7b8).
  */
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG) || \
 	defined(FEATURE_FT_FAULT_INJECT)

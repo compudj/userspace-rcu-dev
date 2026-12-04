@@ -1166,15 +1166,17 @@ int _cds_ft_debug_seam_red(struct cds_ft *ft)
  * lock is held by an open flip txn.  On a shared trie,
  * ft_writer_lock_gp_wait aborts first on that open txn ("FT TXN ACROSS
  * SEAM").  That abort would hide whether the seam check sees the born
- * lock.  The hook keeps the trie shared because the spine takes its
- * born locks only on a shared FINE trie (ft_flip_txn_lock_born_spine,
- * called from ft-insert.h and ft-remove.h).
+ * lock.  The hook does not make the trie exclusive to avoid that abort.
+ * The spine takes its born locks only on a shared FINE trie
+ * (ft_flip_txn_lock_born_spine, called from ft-insert.h and
+ * ft-remove.h).
  *
  * Return -ENOMEM if the node or the txn cannot be allocated.  Return 0
  * if the check did not fire: the txn is then destroyed, and the node is
- * freed unpublished.  The check exists only in an rcu-debug build
- * (FT_NLC_ARMED).  In other builds the hook always returns 0.  Call it
- * outside any read section and writer scope.
+ * freed unpublished.  Call it outside any read section and writer
+ * scope.
+ * The hook exists only in an rcu-debug build, as the check does
+ * (FT_NLC_ARMED).
  */
 int _cds_ft_debug_seam_red_born(struct cds_ft *ft);
 int _cds_ft_debug_seam_red_born(struct cds_ft *ft)

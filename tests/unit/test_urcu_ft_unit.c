@@ -39071,16 +39071,17 @@ extern long cds_ft_fault_detach_copy_countdown;
 
 /*
  * A rekey's record_only detach which fails after its junction
- * recompaction (cds_ft_fault_detach_copy_countdown).  Under record_only,
- * the detach records into the rekey's txn, and the rekey commits it.
- * The real failures there need a peer: a lock it holds, or a node it
- * changed since the plan.  The detach has then built the junction's DEL
- * copy, born locked on the rekey's txn.  It must hand the copy out, and
- * the rekey frees it after it destroys the txn (87f6a7b8).  Freed
- * before, the copy's lock word would stay in the txn's lock registry
- * until the destroy.  The destroy skips born entries, so it would not
- * release that word.  The check of cds_ft_free_item_unpublished catches
- * the early free instead (FT_OPEN_TXN_LIST, in debug and fault builds).
+ * recompaction (cds_ft_fault_detach_copy_countdown, the knob below).
+ * Under record_only, the detach records into the rekey's txn, and the
+ * rekey commits it.  The real failures there need a peer: a lock it
+ * holds, or a node it changed since the plan.  The detach has then
+ * built the junction's DEL copy, born locked on the rekey's txn.  It
+ * must hand the copy out, and the rekey frees it after it destroys the
+ * txn (87f6a7b8).  Freed before, the copy would still have an entry in the
+ * txn's lock registry, which would then name a freed node.  The destroy
+ * skips born entries, so today nothing reads that entry.  The check of
+ * cds_ft_free_item_unpublished aborts on such a free (FT_OPEN_TXN_LIST,
+ * in debug and fault builds).
  *
  * Run the shapes of rrf_sweep, for cds_ft_rekey_merge and
  * cds_ft_rekey_graft, and fail the first such detach of each op.  The
@@ -39092,8 +39093,8 @@ extern long cds_ft_fault_detach_copy_countdown;
  *     (FT_DT_ARMED);
  *   - an op whose detach failed returns CDS_FT_STATUS_OK, and the keys
  *     are those after the move;
- *   - an op which never reached the knob keeps the keys of its outcome:
- *     those after the move when it succeeded, those before it otherwise.
+ *   - for an op whose detach did not fail, the keys are those after the
+ *     move when it returned OK, and those before it otherwise.
  * At the end, the detach must have handed the copy out
  * (_cds_ft_debug_detach_copy_handouts) at least once.  Otherwise no
  * shape reaches the knob, and the test proves nothing.

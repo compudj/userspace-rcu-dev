@@ -3021,8 +3021,11 @@ struct ft_flip_txn {
 		 * (ft_flip_txn_lock_born), not by an acquire.  Its only terminal
 		 * is this txn's COMMIT.  On any other terminal (ABORT, a
 		 * pre-commit destroy) the node never escaped and is discarded.
-		 * Callers may already have freed it.  So
-		 * ft_flip_txn_lock_release_all must not write its word.
+		 * Callers free it only after the txn is destroyed
+		 * (ft_open_txn_free_check).  ft_flip_txn_lock_release_all does
+		 * not write its word: no reader or peer can reach the node, so
+		 * nothing waits for its LOCK bit, and the free discards the
+		 * word.  The lock tracker drops its owner at that free.
 		 */
 		bool born;
 	} *locks;			/* @locks_floor, or a heap growth */
@@ -7704,9 +7707,9 @@ static void ft_rel_after_report(void)
  * commit then reports MEMORY_ERROR, and the op unwinds as for any other
  * record which could not be stored.
  *
- * That unwind needs no staged release, because the staged releases run
- * only after a commit OK:
- *   - on MEMORY_ERROR, the commit clears every registered lock;
+ * That unwind needs no staged release.  The staged releases run only
+ * after a commit OK.  After a MEMORY_ERROR, each lock ends another way:
+ *   - the commit clears every registered lock;
  *   - an unregistered word (the orphan freeze of ft_detach_freeze_one)
  *     keeps its lock.  Its tombstone was never applied, so the sweep at
  *     the end of ft_detach_node releases it.
@@ -12090,13 +12093,13 @@ void ft_flip_txn_record_pub_rec(struct ft_flip_txn *t,
  * clears LOCK, a peer can take the word, and the staged cmpxchg then
  * clears the peer's LOCK: two owners.  ft_flip_txn_record_nr_child_inc
  * masks LOCK; its callers stage the release first, and nothing else
- * enforces that.  Under ft_flip_txn_excludes_all() no peer can take the
- * word, so the order does not matter there.  Nor does it on a txn whose
- * out-of-memory mark is latched.  Its commit writes none of its records,
- * and its list of staged releases may lack some
- * (ft_flip_txn_release_after_add).  Nor does it in the
- * single-threaded test hook which FT_INTXN_REL_ASSERT exempts
- * (@dbg_single_writer_hook, _cds_ft_debug_cow_replace_root).
+ * enforces that.  The order does not matter in three cases:
+ *   - under ft_flip_txn_excludes_all(): no peer can take the word;
+ *   - on a txn whose out-of-memory mark is latched: its commit writes
+ *     none of its records, and its list of staged releases may lack
+ *     some (ft_flip_txn_release_after_add);
+ *   - in the single-threaded test hook which FT_INTXN_REL_ASSERT
+ *     exempts (@dbg_single_writer_hook, _cds_ft_debug_cow_replace_root).
  *
  * Debug builds only: the ownership test scans the registry.
  * _cds_ft_debug_rel_order_red is its red control.
