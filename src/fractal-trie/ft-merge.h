@@ -118,9 +118,10 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
  * commit tail.  On failure, @src_ft is left pristine.  The caller aborts
  * the still-invisible build with both tries intact, and needs no
  * rollback.  There are two failures:
- * - -EAGAIN: ft_detach_node could not take a lock.  @src_ft is
- *   exclusive, so no peer holds one.  Only the lock fault knob refuses
- *   here (test_graft_point_lock_fault).  The refusal is transient: the
+ * - -EAGAIN: ft_detach_node could not take a lock, or found its plan
+ *   stale.  @src_ft is exclusive, so no peer holds a lock or changes
+ *   the plan.  Only the lock fault knob refuses here
+ *   (test_graft_point_lock_fault).  The refusal is transient: the
  *   caller retries the merge.  It must not report it as BUSY, which
  *   means a live source, nor as MEMORY_ERROR.  The knob disarms itself
  *   when it fires, so the retry ends.
@@ -142,8 +143,8 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 	struct ft_descent d;
 	int ret;
 	/*
-	 * Sampled before the detach: see ft_fault_lock_armed().  The
-	 * source is exclusive, so a refused lock needs the lock knob.
+	 * Sample it before the detach: the knob disarms itself when it
+	 * fires (see ft_fault_lock_armed()).
 	 */
 	const bool fault_armed = ft_fault_lock_armed();
 
@@ -238,10 +239,8 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 		 * uncommitted txn, and an abort applies nothing.  So src is
 		 * pristine and there is no propagation to undo.
 		 *
-		 * ft_detach_node returns -EAGAIN for a lock it could not
-		 * take, and -ENOMEM for an allocation failure.  Keep them
-		 * apart: a refused lock is retried, an allocation failure
-		 * is reported.
+		 * Return -EAGAIN as is, so that the caller retries (see
+		 * above).  Map every other failure to -ENOMEM.
 		 */
 		if (ret == -EAGAIN) {
 			urcu_assert_debug(fault_armed);
@@ -2525,8 +2524,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 *
 		 * -EAGAIN is a refused lock (only the lock fault knob, see
 		 * ft_merge_unlink_src_subtree).  Report it as contention, as
-		 * the two acquires above do: the caller retries.  -ENOMEM is
-		 * an allocation failure.
+		 * the splice holder and publish parent acquires above do: the
+		 * caller re-descends.  -ENOMEM is an allocation failure.
 		 */
 		free(ms_src_pool);
 		free(ms_src_caps);
@@ -2961,9 +2960,7 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * The commit below cannot conflict with a peer.  The merge is the
 	 * bulk op: it holds the FT-wide lock from the descent to the commit.
 	 * The source is exclusive, so no drain seam runs in a merge.  The
-	 * retry serves an acquire miss only.  Before the unlink, it also
-	 * serves a lock the unlink could not take (only the lock fault
-	 * knob).  Both tries are then as they were.
+	 * retry serves an acquire miss.
 	 *
 	 * Such a miss fails the commit AFTER @ft_merge_unlink_src_subtree
 	 * already excised the source subtree.  That unlink PRESERVES @payload
@@ -2975,6 +2972,11 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 *   cds_ft_graft).  A fence miss goes FT_GRAFT_PREP_RETRY ->
 	 *   re-descend.
 	 * Mirrors cds_ft_graft's post-swap store retry.
+	 *
+	 * The retry also serves the source unlink itself, when the unlink
+	 * could not take a lock (only the lock fault knob).  Nothing is
+	 * unlinked then: @already_unlinked stays false, both tries are as
+	 * they were, and the retry runs the whole attempt again.
 	 *
 	 * Under the MCAS engine, with the MW LOCK_FINE drop, the MCAS commit
 	 * (GLUE) or the recompact prepare (NOSPLIT) could conflict with a
