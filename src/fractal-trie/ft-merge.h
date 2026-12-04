@@ -98,6 +98,39 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
 
 #ifdef FEATURE_FT_MERGE
 /*
+ * The bound on the refusals of the merge source unlink in one op.  The
+ * source is exclusive, so only the lock fault knob makes the unlink
+ * refuse, and that knob refuses once, then disarms itself.  So an op
+ * sees at most one refusal from it.  The bound is far above that, and
+ * still small next to the cost of an op: each refusal reruns the
+ * attempt.
+ *
+ * Without it, a refusal which never ends would loop through the retry
+ * of the merge with no end.  In a release build, the debug assert which
+ * checks the knob is not there to stop it.
+ */
+#define FT_MERGE_UNLINK_REFUSALS_MAX	1024U
+
+/*
+ * The unlink of an exclusive source refused more than
+ * FT_MERGE_UNLINK_REFUSALS_MAX times in one op.  No peer can hold its
+ * locks or change its plan, so an invariant is broken.  The op cannot
+ * report it: BUSY means a live source, and MEMORY_ERROR an allocation
+ * failure.  So stop the process.
+ */
+static __attribute__((noinline, cold, noreturn))
+void ft_merge_unlink_refusals_abort(const struct cds_ft *src_ft,
+		unsigned int refusals)
+{
+	fprintf(stderr, "FT MERGE: the unlink of the exclusive source "
+		"cds_ft %p refused %u times in one op (bound %u).  No peer "
+		"can refuse it: an invariant is broken.  Aborting.\n",
+		(const void *) src_ft, refusals,
+		FT_MERGE_UNLINK_REFUSALS_MAX);
+	abort();
+}
+
+/*
  * Unlink the EXACT subtree at @src_key from @src_ft IN PLACE.  Keep the
  * subtree node, because the spine-copy merge still references it.  The commit
  * re-parents it into the merged cluster.  This is the non-root-src analogue
@@ -124,7 +157,8 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
  *   (test_graft_point_lock_fault).  The refusal is transient: the
  *   caller retries the merge.  It must not report it as BUSY, which
  *   means a live source, nor as MEMORY_ERROR.  The knob disarms itself
- *   when it fires, so the retry ends.
+ *   when it fires, so the retry ends.  @refusals counts the refusals of
+ *   the op.  Past FT_MERGE_UNLINK_REFUSALS_MAX, the process is stopped.
  * - -ENOMEM: any other failure, an allocation failure of the
  *   recompaction or of its txn.  The caller reports MEMORY_ERROR.
  */
@@ -132,7 +166,7 @@ static
 int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 		const uint8_t *_src_key, size_t src_key_len,
 		unsigned long detached_count, struct ft_detach_run *run,
-		struct ft_glue *retire_glue)
+		struct ft_glue *retire_glue, unsigned int *refusals)
 {
 	/*
 	 * @src_key is ALREADY ORDINAL: cds_ft_merge_at converts it once at its
@@ -147,6 +181,7 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 	 * fires (see ft_fault_lock_armed()).
 	 */
 	const bool fault_armed = ft_fault_lock_armed();
+	bool forced = false;
 
 	ik = key;
 
@@ -220,6 +255,16 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 
 		ft_lock_ctx_init(&lctx, NULL,
 			retire_glue ? retire_glue->op : NULL);
+#ifdef FEATURE_FT_FAULT_INJECT
+		if (CMM_LOAD_SHARED(cds_ft_fault_unlink_refusals) > 0) {
+			CMM_STORE_SHARED(cds_ft_fault_unlink_refusals,
+				CMM_LOAD_SHARED(cds_ft_fault_unlink_refusals)
+					- 1);
+			forced = true;
+			ret = -EAGAIN;
+			goto refused;
+		}
+#endif
 		ret = ft_detach_node(src_ft, &lctx, d.nfp, d.up[0].slot,
 				d.depth, /*free_detached_subtree=*/ false, NULL, pubp, run,
 				retire_glue, NULL, 0,
@@ -233,6 +278,9 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 				-(long) detached_count, NULL, false, NULL, NULL,
 				false /*bulk: never in place*/);
 	}
+#ifdef FEATURE_FT_FAULT_INJECT
+refused:
+#endif
 	if (ret < 0) {
 		/*
 		 * Nothing committed.  The folded count edges rode the
@@ -243,7 +291,10 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 		 * above).  Map every other failure to -ENOMEM.
 		 */
 		if (ret == -EAGAIN) {
-			urcu_assert_debug(fault_armed);
+			urcu_assert_debug(fault_armed || forced);
+			if (++*refusals > FT_MERGE_UNLINK_REFUSALS_MAX)
+				ft_merge_unlink_refusals_abort(src_ft,
+						*refusals);
 			return -EAGAIN;
 		}
 		return -ENOMEM;
@@ -1726,6 +1777,9 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
  * forgets to check @contended then still reports a no-op on two pristine
  * tries, not a false success.  The retry belongs to the caller, the only one
  * that can re-descend.
+ *
+ * @unlink_refusals counts the refusals of the source unlink in the op,
+ * across the caller's retries (see ft_merge_unlink_src_subtree).
  */
 static
 enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
@@ -1734,7 +1788,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		unsigned int off_src, struct ft_descent *d_dst,
 		unsigned long cnt_dst, unsigned long cd_seam,
 		unsigned int off_dst, size_t dst_key_len, bool *contended,
-		struct ft_op *op)
+		struct ft_op *op, unsigned int *unlink_refusals)
 {
 	struct ft_glue gd, gs;
 	struct ft_merge_ctx ctx = { .dst_ft = dst_ft, .gd = &gd, .gs = &gs };
@@ -2515,7 +2569,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		FT_TP(root_publish, (const void *) src_ft, (const void *) src_ft->root);
 	} else if ((uret = ft_merge_unlink_src_subtree(src_ft, src_key,
 				src_key_len, cnt_src, ms_ord ? &sdrun : NULL,
-				&gs)) < 0) {
+				&gs, unlink_refusals)) < 0) {
 		/*
 		 * The last fallible step failed.  @src_ft is left pristine:
 		 * the run was not yet applied.  The run commits in
@@ -2934,13 +2988,17 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
  *   caller's reduction to EXACT).
  * @okey_src / @src_key_len remain the ORIGINAL source key (the unlink
  * overshoots cn_s on its own).
+ *
+ * @unlink_refusals counts the refusals of the source unlink in the op
+ * (see ft_merge_unlink_src_subtree).
  */
 static
 enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 		struct cds_ft *src_ft,
 		const uint8_t *okey_dst, const uint8_t *dst_key, size_t dst_key_len,
 		const uint8_t *okey_src, size_t src_key_len,
-		struct cds_ft_inode_flag *payload, unsigned long cnt_src)
+		struct cds_ft_inode_flag *payload, unsigned long cnt_src,
+		unsigned int *unlink_refusals)
 {
 	struct ft_glue glue;
 	struct cds_ft_alloc_reserve reserve;
@@ -3293,7 +3351,7 @@ retry_merge:
 		 */
 		int uret = ft_merge_unlink_src_subtree(src_ft, okey_src,
 				src_key_len, cnt_src, srunp,
-				/*retire_glue=*/ NULL);
+				/*retire_glue=*/ NULL, unlink_refusals);
 
 		if (uret < 0) {
 			if (run_splice_txn)
@@ -3748,6 +3806,8 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 	bool md_open = false;
 	bool md_contended;
 	unsigned long md_spin = 0;	/* this op's merge_spine_retry depth (probe) */
+	/* The source unlink refusals of the op: ft_merge_unlink_src_subtree. */
+	unsigned int unlink_refusals = 0;
 	/*
 	 * The op's PERSISTENT engine handle.  It spans the whole
 	 * merge_spine_retry loop, the way ft_txn_op_init does for insert,
@@ -3847,7 +3907,8 @@ merge_spine_retry:
 		status = ft_merge_spine_copy(dst_ft, src_ft, &d_src,
 				okey_src, src_key_len, cnt_src, off_src,
 				&d_dst, cnt_dst, cd_seam, off_dst,
-				dst_key_len, &md_contended, &optxn);
+				dst_key_len, &md_contended, &optxn,
+				&unlink_refusals);
 		if (md_contended) {
 			/*
 			 * Contention, nothing moved.  Re-pin, re-descend
@@ -4241,7 +4302,7 @@ diverged:
 
 		status = ft_merge_graft_subpos_inplace(dst_ft, src_ft,
 			gokey, gappkey, glen, okey_src, src_key_len,
-			payload, cnt_src);
+			payload, cnt_src, &unlink_refusals);
 		FT_TP(merge_exit, (int) status);
 		return status;
 	}

@@ -1643,6 +1643,16 @@ void (*cds_ft_fault_seam_hook)(struct cds_ft *ft);
  *   - NIL-commit: 7.
  */
 long cds_ft_fault_removeall_countdown = -1;
+
+/*
+ * Test-only refusal of the merge source unlink.  While it is > 0,
+ * ft_merge_unlink_src_subtree skips its ft_detach_node, returns -EAGAIN
+ * as a refused lock would, and decrements it.  The source is left as it
+ * was, as after a real refusal.  It drives the bound on consecutive
+ * refusals (FT_MERGE_UNLINK_REFUSALS_MAX), which the lock knob cannot
+ * reach: that knob refuses once and disarms itself.
+ */
+long cds_ft_fault_unlink_refusals;
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT

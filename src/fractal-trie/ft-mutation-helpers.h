@@ -4575,6 +4575,7 @@ extern long cds_ft_fault_lock_countdown;
 extern long cds_ft_fault_commit_countdown;
 extern int cds_ft_fault_commit_oom;
 extern long cds_ft_fault_rekey_countdown;
+extern long cds_ft_fault_unlink_refusals;
 #endif
 
 /*
