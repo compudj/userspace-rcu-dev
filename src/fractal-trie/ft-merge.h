@@ -113,11 +113,19 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
  * @detached_count is the subtree's unique-key count, from ft_merge_descend.
  * It is propagated out of the ancestors.
  *
- * The caller must call this as the LAST fallible commit step.  Return
- * -ENOMEM when the ft_detach_node recompaction fails.  @src_ft is then left
- * pristine.  The caller aborts the still-invisible build with both tries
- * intact, and needs no rollback.  Return 0 on success.  The caller then
- * drains @src_ft and runs the failure-free commit tail.
+ * The caller must call this as the LAST fallible commit step.  Return 0
+ * on success.  The caller then drains @src_ft and runs the failure-free
+ * commit tail.  On failure, @src_ft is left pristine.  The caller aborts
+ * the still-invisible build with both tries intact, and needs no
+ * rollback.  There are two failures:
+ * - -EAGAIN: ft_detach_node could not take a lock.  @src_ft is
+ *   exclusive, so no peer holds one.  Only the lock fault knob refuses
+ *   here (test_graft_point_lock_fault).  The refusal is transient: the
+ *   caller retries the merge.  It must not report it as BUSY, which
+ *   means a live source, nor as MEMORY_ERROR.  The knob disarms itself
+ *   when it fires, so the retry ends.
+ * - -ENOMEM: any other failure, an allocation failure of the
+ *   recompaction or of its txn.  The caller reports MEMORY_ERROR.
  */
 static
 int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
@@ -133,6 +141,11 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 	const uint8_t *key = _src_key, *ik;
 	struct ft_descent d;
 	int ret;
+	/*
+	 * Sampled before the detach: see ft_fault_lock_armed().  The
+	 * source is exclusive, so a refused lock needs the lock knob.
+	 */
+	const bool fault_armed = ft_fault_lock_armed();
 
 	ik = key;
 
@@ -221,10 +234,19 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 	}
 	if (ret < 0) {
 		/*
-		 * Recompaction OOM.  The folded count edges rode the
+		 * Nothing committed.  The folded count edges rode the
 		 * uncommitted txn, and an abort applies nothing.  So src is
 		 * pristine and there is no propagation to undo.
+		 *
+		 * ft_detach_node returns -EAGAIN for a lock it could not
+		 * take, and -ENOMEM for an allocation failure.  Keep them
+		 * apart: a refused lock is retried, an allocation failure
+		 * is reported.
 		 */
+		if (ret == -EAGAIN) {
+			urcu_assert_debug(fault_armed);
+			return -EAGAIN;
+		}
 		return -ENOMEM;
 	}
 	return 0;
@@ -1766,6 +1788,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	unsigned long ms_nsrc = 0;			/* src run cells captured */
 	unsigned int ms_cap = 0;	/* interleave edge cap, set once merged_keys is known */
 	unsigned int ms_n = 0;		/* interleave edges collected (staged pre-commit) */
+	int uret;			/* ft_merge_unlink_src_subtree */
 	*contended = false;
 
 	/*
@@ -2491,13 +2514,19 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 				src_ft->root, ft_node_flag(fresh_root, 0));
 		}
 		FT_TP(root_publish, (const void *) src_ft, (const void *) src_ft->root);
-	} else if (ft_merge_unlink_src_subtree(src_ft, src_key, src_key_len,
-				cnt_src, ms_ord ? &sdrun : NULL, &gs) < 0) {
+	} else if ((uret = ft_merge_unlink_src_subtree(src_ft, src_key,
+				src_key_len, cnt_src, ms_ord ? &sdrun : NULL,
+				&gs)) < 0) {
 		/*
-		 * OOM in the last fallible step.  @src_ft is left pristine: the
-		 * run was not yet applied.  The run commits in ft_detach_node's
-		 * flip, which is past the fallible alloc.  So abort the
-		 * still-invisible build.
+		 * The last fallible step failed.  @src_ft is left pristine:
+		 * the run was not yet applied.  The run commits in
+		 * ft_detach_node's flip, which is past the failure.  So abort
+		 * the still-invisible build.
+		 *
+		 * -EAGAIN is a refused lock (only the lock fault knob, see
+		 * ft_merge_unlink_src_subtree).  Report it as contention, as
+		 * the two acquires above do: the caller retries.  -ENOMEM is
+		 * an allocation failure.
 		 */
 		free(ms_src_pool);
 		free(ms_src_caps);
@@ -2507,6 +2536,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			ft_flip_txn_destroy(src_side_txn);
 		ft_glue_abort(dst_ft, &gd);
 		ft_glue_abort(src_ft, &gs);
+		if (uret == -EAGAIN)
+			*contended = true;
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
 	/*
@@ -2930,7 +2961,9 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * The commit below cannot conflict with a peer.  The merge is the
 	 * bulk op: it holds the FT-wide lock from the descent to the commit.
 	 * The source is exclusive, so no drain seam runs in a merge.  The
-	 * retry serves an acquire miss only.
+	 * retry serves an acquire miss only.  Before the unlink, it also
+	 * serves a lock the unlink could not take (only the lock fault
+	 * knob).  Both tries are then as they were.
 	 *
 	 * Such a miss fails the commit AFTER @ft_merge_unlink_src_subtree
 	 * already excised the source subtree.  That unlink PRESERVES @payload
@@ -3249,17 +3282,29 @@ retry_merge:
 
 		/*
 		 * Last fallible SRC step: unlink the source subtree in place,
-		 * preserving @payload.  On OOM the unlink self-undoes (src pristine)
-		 * and the still-invisible cluster / reserve is released -- no rollback.
+		 * preserving @payload.  On failure the unlink self-undoes (src
+		 * pristine) and the still-invisible cluster / reserve is
+		 * released -- no rollback.  Both tries are as they were, so:
+		 * - -EAGAIN, a refused lock (only the lock fault knob, see
+		 *   ft_merge_unlink_src_subtree): retry the whole attempt;
+		 * - -ENOMEM: report MEMORY_ERROR.
 		 */
-		if (ft_merge_unlink_src_subtree(src_ft, okey_src, src_key_len,
-				cnt_src, srunp, /*retire_glue=*/ NULL) < 0) {
+		int uret = ft_merge_unlink_src_subtree(src_ft, okey_src,
+				src_key_len, cnt_src, srunp,
+				/*retire_glue=*/ NULL);
+
+		if (uret < 0) {
 			if (run_splice_txn)
 				ft_flip_txn_destroy(run_splice_txn);
 			run_splice_txn = NULL;
 			cds_ft_alloc_reserve_drain(dst_ft, &reserve);
 			ft_glue_abort(dst_ft, &glue);
 			ft_flip_txn_destroy(glue.txn);
+			if (uret == -EAGAIN) {
+				ft_txn_attempt_bail(&optxn, rm_open);
+				rm_open = false;
+				goto retry_merge;
+			}
 			ft_txn_attempt_end(&optxn, rm_open);
 			rm_open = false;
 			return CDS_FT_STATUS_MEMORY_ERROR;

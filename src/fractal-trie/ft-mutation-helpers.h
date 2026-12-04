@@ -4593,7 +4593,9 @@ extern long cds_ft_fault_rekey_countdown;
  *  - the reserve of a graft point, in a COARSE trie: its recompact
  *    takes the node with ft_acquire_member();
  *  - the commit of a graft point which displaces an external: it takes
- *    the lock of the publish parent.
+ *    the lock of the publish parent;
+ *  - the unlink of a merge source, in a COARSE trie: its recompact
+ *    takes the node with ft_acquire_member().
  * The other knobs fail an allocation, which reports MEMORY_ERROR, or
  * no such step reaches them (test_graft_point_lock_fault).
  */
