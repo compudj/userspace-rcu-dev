@@ -7785,12 +7785,14 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * pre-filled.  A record-only commit leaves the shared
 			 * txn intact (the terminal commit is gated off).  So
 			 * the caller owns cleanup, in this order:
+			 *   - destroy the txn.  It may hold the born locks of
+			 *     the built nodes, so it goes before ft_glue_abort;
 			 *   - abort the glue build;
-			 *   - destroy the txn;
 			 *   - free S_top' and @gst_st.dest.
 			 * (A prepare failure freed its own invisible build and
 			 * left glue clean.)
 			 */
+			ft_flip_txn_destroy(txn);
 			ft_glue_abort(ft, &glue);
 	if (src_glue_live) {		/* merged cluster's src side */
 		ft_glue_abort(ft, &src_glue);
@@ -7820,7 +7822,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * with an entry in the txn registry is freed only
 			 * after the txn is destroyed.
 			 */
-			ft_flip_txn_destroy(txn);
 			/* NULL on the merge path: no COW */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
 			/*
@@ -8355,12 +8356,12 @@ detach_bail:
 		 * That helper has already released every mark it took.
 		 */
 		pp_meta = NULL;		/* ft_glue_abort below is the single owner */
+		ft_flip_txn_destroy(txn);
 		ft_glue_abort(ft, &glue);
 		if (src_glue_live) {	/* merged cluster's src side */
 			ft_glue_abort(ft, &src_glue);
 			src_glue_live = false;
 		}
-		ft_flip_txn_destroy(txn);
 		/* NULL on the merge path: no COW.  AFTER the txn:
 		 * see the store bail's ☠ S_top' note. */
 		ft_rekey_free_stop_prime(ft, s_top_prime);
@@ -8488,12 +8489,12 @@ detach_bail:
 				uatomic_inc(&ft_yield_rs_reg);
 #endif
 			pp_meta = NULL;	/* ft_glue_abort: single owner */
+			ft_flip_txn_destroy(txn);
 			ft_glue_abort(ft, &glue);
 			if (src_glue_live) {
 				ft_glue_abort(ft, &src_glue);
 				src_glue_live = false;
 			}
-			ft_flip_txn_destroy(txn);
 			ft_rekey_free_stop_prime(ft, s_top_prime);
 			ft_rekey_detach_free_unpublished(ft, &detach_rc);
 			if (gst_st.old_recompacted_node)
@@ -8734,12 +8735,12 @@ detach_bail:
 			}
 			if (iret) {
 				pp_meta = NULL;	/* ft_glue_abort: single owner */
+				ft_flip_txn_destroy(txn);
 				ft_glue_abort(ft, &glue);
 				if (src_glue_live) {
 					ft_glue_abort(ft, &src_glue);
 					src_glue_live = false;
 				}
-				ft_flip_txn_destroy(txn);
 				/* NULL on the merge path: no COW.  AFTER the txn:
 				 * see the store bail's ☠ S_top' note. */
 				ft_rekey_free_stop_prime(ft, s_top_prime);
@@ -8800,12 +8801,12 @@ detach_bail:
 		if (src_pred == ft_ord_or_sentinel(ft, run_dpred) ||
 				src_succ == ft_ord_or_sentinel(ft, run_dsucc)) {
 			pp_meta = NULL;		/* ft_glue_abort: single owner */
+			ft_flip_txn_destroy(txn);
 			ft_glue_abort(ft, &glue);
 			if (src_glue_live) {	/* merged cluster's src side */
 				ft_glue_abort(ft, &src_glue);
 				src_glue_live = false;
 			}
-			ft_flip_txn_destroy(txn);
 			/* NULL on the merge path: no COW.  AFTER the txn:
 			 * see the store bail's ☠ S_top' note. */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
@@ -8938,12 +8939,12 @@ cells_done:
 			 * double up.
 			 */
 			pp_meta = NULL;
+			ft_flip_txn_destroy(txn);
 			ft_glue_abort(ft, &glue);
 			if (src_glue_live) {	/* merged cluster's src side */
 				ft_glue_abort(ft, &src_glue);
 				src_glue_live = false;
 			}
-			ft_flip_txn_destroy(txn);
 			/* NULL on the merge path: no COW.  AFTER the txn:
 			 * see the store bail's ☠ S_top' note. */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
@@ -9397,12 +9398,12 @@ cells_bail:
 	 * @gst_st.dest is freed.
 	 */
 	pp_meta = NULL;		/* ft_glue_abort: single owner */
+	ft_flip_txn_destroy(txn);
 	ft_glue_abort(ft, &glue);
 	if (src_glue_live) {	/* merged cluster's src side */
 		ft_glue_abort(ft, &src_glue);
 		src_glue_live = false;
 	}
-	ft_flip_txn_destroy(txn);
 	/* NULL on the merge path: no COW.  AFTER the txn:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);
@@ -9418,11 +9419,12 @@ bail_build:
 	 * where the graft's own step has committed its records.  The build
 	 * published nothing, so, in this order:
 	 *  - drop the (possibly filled) node reserve;
+	 *  - destroy the txn.  Its registry may hold the born lock of a
+	 *    node of the cluster, so it goes before ft_glue_abort;
 	 *  - let ft_glue_abort free the invisible cluster and release the
 	 *    publish parent's and the split node's fences (their single
 	 *    clear point; once ft_glue_txn_commit_edges has run, the txn
 	 *    registry owns the publish parent's fence instead);
-	 *  - destroy the txn;
 	 *  - free the unpublished copies: S_top', the detach's copies and
 	 *    @gst_st.dest.
 	 * @marks is swept below, as on every path.
@@ -9446,12 +9448,12 @@ bail_build:
 	 * it.
 	 */
 	pp_meta = NULL;
+	ft_flip_txn_destroy(txn);
 	ft_glue_abort(ft, &glue);
 			if (src_glue_live) {	/* merged cluster's src side */
 				ft_glue_abort(ft, &src_glue);
 				src_glue_live = false;
 			}
-	ft_flip_txn_destroy(txn);
 	/* NULL on the merge path: no COW.  AFTER the txn:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);

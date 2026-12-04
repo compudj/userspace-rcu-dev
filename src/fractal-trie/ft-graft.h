@@ -2068,17 +2068,17 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 		 * reports MEMORY_ERROR, and POPULATED for an occupied point.
 		 *
 		 * Nothing is committed and @glue->txn is still alive.
-		 * Free the invisible build and the txn.  The caller
-		 * (cds_ft_merge_at's post-unlink retry) then only needs to
-		 * re-descend.
+		 * Destroy the txn, then free the invisible build (see
+		 * ft_glue_abort).  The caller (cds_ft_merge_at's
+		 * post-unlink retry) then only needs to re-descend.
 		 *
 		 * Only cds_ft_merge_at calls this combined wrapper.
 		 * cds_ft_graft drives prepare and commit separately and
 		 * does its own cleanup.
 		 */
-		ft_glue_abort(ft, glue);
 		if (glue->txn)
 			ft_flip_txn_destroy(glue->txn);
+		ft_glue_abort(ft, glue);
 		return status;
 	}
 	/*
@@ -3031,9 +3031,9 @@ retry_attach:
 			 * releases it (single clear point).  So @cn stays
 			 * LIVE for the re-descend.
 			 */
-			ft_glue_abort(dst_ft, &glue);
 			if (glue.txn)
 				ft_flip_txn_destroy(glue.txn);
+			ft_glue_abort(dst_ft, &glue);
 			if (already_swapped) {
 				ft_txn_attempt_bail(&optxn, ra_txn);
 				goto retry_attach;	/* src consumed: OOM is transient */
@@ -3057,7 +3057,6 @@ retry_attach:
 			 * @cn's try-or-bail LOCK mark guarantees a winner
 			 * each contention round (no livelock).
 			 */
-			ft_glue_abort(dst_ft, &glue);
 			if (glue.txn)
 				ft_flip_txn_destroy(glue.txn);
 			if (src_retire_txn) {
@@ -3068,6 +3067,7 @@ retry_attach:
 				ft_flip_txn_destroy(run_splice_txn);
 				run_splice_txn = NULL;
 			}
+			ft_glue_abort(dst_ft, &glue);
 			if (!already_swapped)
 				free_cds_ft_node_unpublished(src_ft, fresh_node);
 			ft_txn_attempt_bail(&optxn, ra_txn);
@@ -3111,9 +3111,9 @@ retry_attach:
 		 * reserved txn and the fresh root, then re-descend.
 		 */
 		if (caa_unlikely(d.skip_conflict)) {
-			ft_glue_abort(dst_ft, &glue);
 			if (glue.txn)
 				ft_flip_txn_destroy(glue.txn);
+			ft_glue_abort(dst_ft, &glue);
 			if (!already_swapped)
 				free_cds_ft_node_unpublished(src_ft, fresh_node);
 			ft_txn_attempt_bail(&optxn, ra_txn);
@@ -3224,12 +3224,12 @@ retry_attach:
 			memset(&graft_reserve, 0, sizeof(graft_reserve));
 			if (ft_bulk_node_reserve_fill(dst_ft, &graft_reserve)) {
 				cds_ft_alloc_reserve_drain(dst_ft, &graft_reserve);
-				ft_glue_abort(dst_ft, &glue);
 				ft_flip_txn_destroy(glue.txn);
 				if (src_retire_txn)
 					ft_flip_txn_destroy(src_retire_txn);
 				if (run_splice_txn)
 					ft_flip_txn_destroy(run_splice_txn);
+				ft_glue_abort(dst_ft, &glue);
 				if (already_swapped) {
 					ft_txn_attempt_bail(&optxn, ra_txn);
 					goto retry_attach;	/* src consumed: OOM is transient */
@@ -3338,7 +3338,6 @@ retry_attach:
 				 * unwinding.  Re-descend -- {p}'s node lock
 				 * guarantees a winner each contention round.
 				 */
-				ft_glue_abort(dst_ft, &glue);
 				if (glue.txn)
 					ft_flip_txn_destroy(glue.txn);
 				if (src_retire_txn) {
@@ -3349,6 +3348,7 @@ retry_attach:
 					ft_flip_txn_destroy(run_splice_txn);
 					run_splice_txn = NULL;
 				}
+				ft_glue_abort(dst_ft, &glue);
 				if (!already_swapped)
 					free_cds_ft_node_unpublished(src_ft, fresh_node);
 				ft_txn_attempt_bail(&optxn, ra_txn);
@@ -3484,7 +3484,6 @@ retry_attach:
 					 * fence held by the GLUE build (if any), so no fence
 					 * leaks (the commit never registered it).
 					 */
-					ft_glue_abort(dst_ft, &glue);
 					if (glue.txn)
 						ft_flip_txn_destroy(glue.txn);
 					if (src_retire_txn) {
@@ -3495,6 +3494,7 @@ retry_attach:
 						ft_flip_txn_destroy(run_splice_txn);
 						run_splice_txn = NULL;
 					}
+					ft_glue_abort(dst_ft, &glue);
 					if (!already_swapped)
 						free_cds_ft_node_unpublished(src_ft, fresh_node);
 					ft_txn_attempt_bail(&optxn, ra_txn);
@@ -5423,6 +5423,18 @@ retry_swap:
 			 * reports this as "parent mismatch: got (nil)".
 			 */
 			if (ins_cst != URCU_TXN_STATUS_OK) {
+				if (swap_retire_txn) {
+					ft_flip_txn_destroy(swap_retire_txn);
+					swap_retire_txn = NULL;
+				}
+				if (extract_txn) {
+					ft_flip_txn_destroy(extract_txn);
+					extract_txn = NULL;
+				}
+				if (run_replace_txn) {
+					ft_flip_txn_destroy(run_replace_txn);
+					run_replace_txn = NULL;
+				}
 				ft_glue_abort(dst_ft, &glue_insert);
 				ft_glue_abort(swap_ft, &glue_extract);
 				if (fresh) {
@@ -5438,18 +5450,6 @@ retry_swap:
 					 */
 					free_cds_ft_node_unpublished(swap_ft, fresh);
 					fresh = NULL;
-				}
-				if (swap_retire_txn) {
-					ft_flip_txn_destroy(swap_retire_txn);
-					swap_retire_txn = NULL;
-				}
-				if (extract_txn) {
-					ft_flip_txn_destroy(extract_txn);
-					extract_txn = NULL;
-				}
-				if (run_replace_txn) {
-					ft_flip_txn_destroy(run_replace_txn);
-					run_replace_txn = NULL;
 				}
 				if (gs_reserved) {
 					cds_ft_alloc_reserve_drain(dst_ft, &gs_reserve);
@@ -5653,8 +5653,6 @@ retry_swap:
 			 *    pin, frees every handle and returns MEMORY_ERROR.
 			 */
 			if (dret == -EAGAIN) {
-				ft_glue_abort(swap_ft, &glue_extract);
-				ft_glue_abort(dst_ft, &glue_insert);
 				if (extract_txn) {
 					ft_flip_txn_destroy(extract_txn);
 					extract_txn = NULL;
@@ -5663,6 +5661,8 @@ retry_swap:
 					ft_flip_txn_destroy(run_replace_txn);
 					run_replace_txn = NULL;
 				}
+				ft_glue_abort(swap_ft, &glue_extract);
+				ft_glue_abort(dst_ft, &glue_insert);
 				if (gs_reserved) {
 					cds_ft_alloc_reserve_drain(dst_ft, &gs_reserve);
 					gs_reserved = false;
@@ -6044,8 +6044,6 @@ retry_swap:
 		 */
 		ft_txn_attempt_end(&optxn, gs_open);
 		gs_open = false;
-		ft_glue_abort(dst_ft, &glue_insert);
-		ft_glue_abort(swap_ft, &glue_extract);
 		if (glue_insert.txn)
 			ft_flip_txn_destroy(glue_insert.txn);
 		if (glue_publish_txn)
@@ -6056,6 +6054,8 @@ retry_swap:
 			ft_flip_txn_destroy(extract_txn);
 		if (run_replace_txn)
 			ft_flip_txn_destroy(run_replace_txn);
+		ft_glue_abort(dst_ft, &glue_insert);
+		ft_glue_abort(swap_ft, &glue_extract);
 		if (fresh)
 			free_cds_ft_node_unpublished(swap_ft, fresh);	/* never published */
 		if (gs_reserved)

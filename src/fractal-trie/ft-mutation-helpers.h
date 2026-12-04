@@ -27512,6 +27512,13 @@ bool ft_glue_splice_holder_take(struct ft_glue *g,
  * Abort the build: free every freshly-built (never-observed) glue node, then
  * release the malloc'd backing.  Both tries are left pristine -- no deferred
  * edge was applied, so no live back-pointer references the glue.
+ *
+ * Call it only after every flip txn of the op is destroyed.  A
+ * recompaction in the build can lock a built node at birth on such a txn
+ * (ft_flip_txn_lock_born).  The txn's registry then names that node until
+ * the destroy, and such a node is freed only after it (see
+ * FT_OPEN_TXN_LIST).  This function does not read @g->txn, which may
+ * then be dangling.
  */
 static
 void ft_glue_abort(struct cds_ft *ft, struct ft_glue *g)

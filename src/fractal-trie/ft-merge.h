@@ -3206,15 +3206,15 @@ retry_merge:
 		 * built; a clean re-descend (pre-unlink both tries pristine, post-
 		 * unlink src is empty + @payload owned).
 		 */
-		ft_glue_abort(dst_ft, &glue);
 		ft_flip_txn_destroy(glue.txn);
+		ft_glue_abort(dst_ft, &glue);
 		ft_txn_attempt_bail(&optxn, rm_open);
 		rm_open = false;
 		goto retry_merge;
 	}
 	if (prep == FT_GRAFT_PREP_OOM) {
-		ft_glue_abort(dst_ft, &glue);
 		ft_flip_txn_destroy(glue.txn);
+		ft_glue_abort(dst_ft, &glue);
 		if (already_unlinked) {
 			ft_txn_attempt_bail(&optxn, rm_open);
 			rm_open = false;
@@ -3258,8 +3258,8 @@ retry_merge:
 		 */
 		if (ft_bulk_node_reserve_fill(dst_ft, &reserve)) {
 			cds_ft_alloc_reserve_drain(dst_ft, &reserve);
-			ft_glue_abort(dst_ft, &glue);
 			ft_flip_txn_destroy(glue.txn);
+			ft_glue_abort(dst_ft, &glue);
 			if (already_unlinked) {
 				ft_txn_attempt_bail(&optxn, rm_open);
 				rm_open = false;
@@ -3306,8 +3306,8 @@ retry_merge:
 	if (!already_unlinked && prep == FT_GRAFT_PREP_NOSPLIT
 			&& d.depth == dst_key_len && d.nf) {
 		cds_ft_alloc_reserve_drain(dst_ft, &reserve);
-		ft_glue_abort(dst_ft, &glue);
 		ft_flip_txn_destroy(glue.txn);
+		ft_glue_abort(dst_ft, &glue);
 		ft_txn_attempt_end(&optxn, rm_open);
 		rm_open = false;
 		return CDS_FT_STATUS_POPULATED_ERROR;
@@ -3367,8 +3367,8 @@ retry_merge:
 				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES);
 			if (!run_splice_txn) {
 				cds_ft_alloc_reserve_drain(dst_ft, &reserve);
-				ft_glue_abort(dst_ft, &glue);
 				ft_flip_txn_destroy(glue.txn);
+				ft_glue_abort(dst_ft, &glue);
 				ft_txn_attempt_end(&optxn, rm_open);
 				rm_open = false;
 				return CDS_FT_STATUS_MEMORY_ERROR;
@@ -3394,8 +3394,8 @@ retry_merge:
 				ft_flip_txn_destroy(run_splice_txn);
 			run_splice_txn = NULL;
 			cds_ft_alloc_reserve_drain(dst_ft, &reserve);
-			ft_glue_abort(dst_ft, &glue);
 			ft_flip_txn_destroy(glue.txn);
+			ft_glue_abort(dst_ft, &glue);
 			if (uret == -EAGAIN) {
 				ft_txn_attempt_bail(&optxn, rm_open);
 				rm_open = false;
