@@ -118,10 +118,15 @@ The read side of the descriptor cache (src/urcu-txn-cache.c) is a
 per-CPU counter RCU, ported from libside. These tests check its fences.
 They use the C11 model, because the code uses the compiler's atomic
 builtins. The kernel model would hide the question: its
-`atomic_add_return` is fully ordered, which a C11 seq_cst
+`atomic_fetch_add` is fully ordered, which a C11 seq_cst
 read-modify-write is not. Run them with:
 
     herd7 -model rc11.cat <path>/TXN-cache-begin.litmus
+
+Do not run them under linux-kernel.cfg. Its linux-kernel.def maps none
+of the C11 calls they use (`atomic_*_explicit`, `atomic_thread_fence`).
+herd7 then finds no execution at all ("States 0", "Never 0 0") for
+every test, the base tests included. That Never is not a result.
 
 The letters (A) to (H) name the fences of src/urcu-txn-cache.c.
 
@@ -149,21 +154,19 @@ model fences. In TXN-cache-end+relaxed+noE, herd7 finds no execution
 where the read sees the free. It flags a data race instead
 (`Flag *undef*`), which is the bad outcome there.
 
-Do not run the TXN-cache tests under linux-kernel.cfg. Its
-linux-kernel.def maps none of the C11 calls they use
-(`atomic_*_explicit`, `atomic_thread_fence`). herd7 then finds no
-execution at all ("States 0", "Never 0 0") for every test, the base
-tests included. That Never is not a result. A hand translation of two
-tests to kernel primitives gives:
+A hand translation of two tests to kernel primitives maps a seq_cst
+`atomic_fetch_add_explicit` to `atomic_fetch_add`, a seq_cst fence to
+`smp_mb`, release and acquire to `smp_store_release` and
+`smp_load_acquire`, and relaxed accesses to `READ_ONCE`, `WRITE_ONCE`
+and `atomic_read`. It gives:
 
 - TXN-cache-begin+nofence: Never. Its increment becomes
-  `atomic_fetch_add()`, which is fully ordered there, so the dropped
+  `atomic_fetch_add`, which is fully ordered there, so the dropped
   fence (A) is not needed.
 - TXN-cache-begin+noD: Sometimes, as under rc11.cat. Its dropped fence
   (D) is on the writer, between the settle and the scan of the begin
-  count. With the reader's fence (A) kept, this is a store-buffering
-  shape with a full barrier on one side only. The full ordering of the
-  reader's increment does not close it.
+  count. The reader keeps its full barrier, so this is store buffering
+  with a full barrier on the reader's side only.
 
 Checked with herd7 7.58 on 2026-11-28: the TXN tests with the memory
 model of the Linux tree, the TXN-cache tests with rc11.cat. Every
