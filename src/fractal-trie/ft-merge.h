@@ -143,14 +143,15 @@ void ft_merge_unlink_refusals_abort(const struct cds_ft *src_ft,
 #ifdef FEATURE_FT_FAULT_INJECT
 	fprintf(stderr, "FT MERGE: the unlink of the exclusive source "
 		"cds_ft %p refused %u times in one op (bound %u).  No peer "
-		"can hold its locks: an invariant is broken.  Aborting.\n",
+		"can lock or change an exclusive source: an invariant is "
+		"broken.  Aborting.\n",
 		(const void *) src_ft, refusals,
 		FT_MERGE_UNLINK_REFUSALS_MAX);
 #else
 	(void) refusals;
 	fprintf(stderr, "FT MERGE: the unlink of the exclusive source "
-		"cds_ft %p refused once.  No peer can hold its locks: an "
-		"invariant is broken.  Aborting.\n",
+		"cds_ft %p refused once.  No peer can lock or change an "
+		"exclusive source: an invariant is broken.  Aborting.\n",
 		(const void *) src_ft);
 #endif
 	abort();
