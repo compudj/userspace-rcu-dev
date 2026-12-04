@@ -40485,19 +40485,25 @@ static int test_merge_at_subpos_txn_fault(void)
  * At "kb" and "kbxy", the knob at n = 0 refuses the first take of the
  * merge: the recompact which unlinks "m" from src.
  * ft_merge_unlink_src_subtree returns -EAGAIN, before the source is
- * excised, and the merge retries.  At "kcqxy" that take is a
- * multi-member ft_dlm_acquire_set.
+ * excised.  In a debug build, it asserts that the knob was armed.  The
+ * merge retries.  At "kcqxy" that take is a multi-member
+ * ft_dlm_acquire_set, which the lock knob does not reach.
  *
  * A real allocation failure in that unlink must still report
  * MEMORY_ERROR, with both tries as they were.  So also sweep the alloc
- * and flip knobs over the merge at "kb" and "kbxy".  Both reach
- * ft_detach_node in the unlink: the alloc knob fails the node of its
- * recompact, the flip knob fails its commit txn.  The unlink is the last
- * fallible step.  The store after it draws from a reserve filled before
- * it, and these two knobs fire nowhere after it in these shapes.  So
- * every run where the knob fires must report MEMORY_ERROR with both
- * tries as they were.  The last such run fails the unlink.  (The reserve
- * knob also fires after the unlink, in the store, which then retries.)
+ * and flip knobs over the merge at "kb" and "kbxy".  In the unlink, the
+ * alloc knob fails the node of the recompact, and the flip knob fails
+ * the commit txn of ft_detach_node.  These two knobs fire nowhere after
+ * the unlink in these shapes: the store takes its nodes from a reserve
+ * filled before the unlink.  So a run where the knob fires must report
+ * MEMORY_ERROR with both tries as they were.  A run where it does not
+ * fire must report OK with the keys moved.  The last run where the knob
+ * fires fails the unlink.
+ *
+ * The reserve knob (cds_ft_fault_reserve_countdown) fails
+ * ft_flip_txn_reserve.  It is not swept here: it also fires after the
+ * unlink, in the store, and the merge then retries.  So a run where it
+ * fires does not always report MEMORY_ERROR.
  *
  * Each sweep must fire the knob at least once, and ends with a run that
  * the knob does not reach.
