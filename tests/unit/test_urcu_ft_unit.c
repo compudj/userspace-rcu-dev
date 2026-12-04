@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 406 in every build, and 59
+ * NR_TESTS_DLM_FAULT groups counted above: 417 in every build, and 59
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -40680,28 +40680,30 @@ static int test_graft_point_lock_fault(void)
 }
 
 /*
- * The bound on the refusals of the merge source unlink.  The source of
- * a merge is exclusive, so only a broken invariant makes its unlink
- * refuse more than once in an op (the lock knob refuses once).  Such an
- * op would retry with no end.  So past FT_MERGE_UNLINK_REFUSALS_MAX
- * refusals in one op, ft_merge_unlink_src_subtree stops the process
- * with a message.
+ * Test the bound on the refusals of the merge source unlink in one op
+ * (FT_MERGE_UNLINK_REFUSALS_MAX, see ft_merge_unlink_src_subtree).  The
+ * bound and its knob exist only in a FEATURE_FT_FAULT_INJECT build, so
+ * this test does too.  A build without fault injection has no knob: it
+ * stops the process at the first refusal.
  *
- * cds_ft_fault_unlink_refusals makes the next N unlinks refuse, without
- * the lock knob.  Run cds_ft_merge_at of "m" from src on each path
+ * mur_make builds the tries of test_graft_point_lock_fault.  dst holds
+ * "kcq", "keq", "kgq" and "kiq".  src holds "ma", "mb" and "mc", and is
+ * exclusive.  cds_ft_fault_unlink_refusals, set to N, makes the next N
+ * unlinks refuse.  Run cds_ft_merge_at of "m" from src on each path
  * which calls the unlink:
  * - at "kb", a sub-position merge (ft_merge_graft_subpos_inplace).  It
  *   retries at retry_merge;
  * - at "k", where dst holds keys: a spine copy (ft_merge_spine_copy).
  *   It reports contention, and ft_merge_at_inner re-descends.
- * On each path, with the ordered list off and on:
- * - 1024 refusals, the bound: the op must report OK with the keys
- *   moved, and must use all 1024 refusals.  So the bound is not lower
- *   than 1024, and the path did reach the unlink;
- * - endless refusals, in a child: the child must die of SIGABRT, and
- *   its stderr must carry the message with 1025 refusals.  This is the
- *   case of a release build, where no debug assert stops the loop.
+ * Run both legs below on each path, with the ordered list off and on:
+ * - 1024 refusals, the bound.  The op must report OK, with the keys
+ *   moved and both tries verified.  It must use all 1024 refusals.  So
+ *   the bound is not lower than 1024, and the path reached the unlink.
+ * - Endless refusals, in a forked child.  The child must die of SIGABRT.
+ *   Its stderr must carry the message with 1025 refusals.  The knob
+ *   passes the debug assert, so a debug build reaches the bound too.
  */
+/* FT_MERGE_UNLINK_REFUSALS_MAX, which is private to ft-merge.h. */
 #define MUR_BOUND	1024L
 
 static void mur_make(unsigned int list, struct cds_ft_group **group,
@@ -40743,7 +40745,8 @@ static enum cds_ft_status mur_merge(struct cds_ft *dst, struct cds_ft *src,
 }
 
 /* The child: refuse every unlink.  The merge must not return. */
-static void mur_child(const char *point, unsigned int list)
+static __attribute__((noreturn))
+void mur_child(const char *point, unsigned int list)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *dst, *src;
@@ -40772,7 +40775,7 @@ static int mur_expect_abort(const char *point, unsigned int list)
 		return -1;
 	}
 	if (pid == 0) {
-		/* The abort is the pass condition: no core. */
+		/* The abort is expected: do not dump a core. */
 		struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
 
 		call_rcu_after_fork_child();
@@ -40782,7 +40785,6 @@ static int mur_expect_abort(const char *point, unsigned int list)
 		if (dup2(pipefd[1], 2) < 0)
 			_exit(2);
 		mur_child(point, list);
-		_exit(42);	/* unreachable */
 	}
 	call_rcu_after_fork_parent();
 	rcu_thread_online();
