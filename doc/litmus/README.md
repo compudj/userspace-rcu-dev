@@ -14,9 +14,16 @@ primitives the two share:
 
 This is a mapping, not an identity. Each test says what it leaves out.
 
-Run them from the `tools/memory-model` directory of a kernel tree:
+Run them with the copy of the memory model in `model/`, from this
+directory:
 
-    herd7 -conf linux-kernel.cfg <path>/FT-floor+gp.litmus
+    herd7 -I model -conf linux-kernel.cfg FT-floor+gp.litmus
+
+That copy carries one change which upstream does not have yet: see
+`model/README.md`. Until upstream merges it, upstream LKMM gives
+Sometimes with a data-race flag (DATARACE) for TXN-recycle. Every other
+test in this directory gives the same result under the copy and under
+upstream LKMM.
 
 Each test writes the bad outcome in its `exists` clause. "Never" means
 that herd7 finds no execution with that outcome. The `Result:` line of
@@ -61,7 +68,8 @@ merge or rekey reads the hint after its gate's grace period, and the
 scope's read-side section is what that grace period waits for.
 
 Checked with herd7 7.58 and the memory model of the Linux tree, on
-2026-11-26. Each test takes about 25 s.
+2026-11-26. On 2026-12-04, each test took 2 s to 3 minutes, and
+FT-floor+gp+during-max about 9 minutes.
 
 ## TXN-steal, TXN-recycle, TXN-reuse: reuse of a descriptor block
 
@@ -69,16 +77,17 @@ These are ports of the kernel's RCU-txn tests
 (Documentation/litmus-tests/rcu/RCU-txn+*.litmus, from the patch
 "Documentation/litmus-tests: Add RCU pseudo-transaction tests") to the
 single-writer engine of <urcu/rcu-txn-sw.h>. They run under the
-memory model of the rcu-txn kernel tree, which carries commit
-90aff78db146 ("tools/memory-model: Let a grace period bound a plain
-load"). Run them from that tree's `tools/memory-model`:
+memory model in `model/`, which carries commit 90aff78db146
+("tools/memory-model: Let a grace period bound a plain load"):
 
-    herd7 -conf linux-kernel.cfg <path>/TXN-steal.litmus
+    herd7 -I model -conf linux-kernel.cfg TXN-steal.litmus
 
-Without that commit, the LKMM reports a data race in TXN-recycle. There,
-rcu_read_unlock() and the grace period do not bound the reader's plain
-loads when another process does the reuse after a release/acquire
-hand-off (the commit's RCU+sync+handoff.litmus).
+Without that commit, the LKMM reports a data race in TXN-recycle. Its
+rules do not let rcu_read_unlock() and the grace period bound the
+reader's plain loads when another process does the reuse, after a
+release/acquire hand-off. The commit adds a test of that pattern,
+Documentation/litmus-tests/rcu/RCU+sync+handoff.litmus. The other TXN
+tests give the same result with and without the commit.
 
 SRCU stands for the read side of the descriptor cache
 (<urcu/rcu-txn-cache.h>):
@@ -99,12 +108,14 @@ TXN-steal and TXN-recycle, it reads what the next use stored. In
 TXN-steal+reuse and TXN-reuse, it resolves a proxy through a selector
 or a target that the other use left in the block.
 
-The reader resolves a proxy as the code does: it loads the slot with
-acquire, then proxy->group, the selector through it (acquire), and
-proxy->ptr[selector]. The loads of the record are plain, and each one is
-address-dependent on the proxy. Litmus C has no arrays, so the selector
-holds the address of the chosen target cell instead of an index. The
-base test of each group lists its stand-ins.
+The reader resolves a proxy as urcu_txn_sw_resolve_slow() and
+urcu_txn_sw_proxy_get() do. It loads the slot with acquire, which gives
+the proxy. Then it loads proxy->group, the selector through it with
+acquire, and proxy->ptr[selector]. The loads of proxy->group and
+proxy->ptr[] are plain, and each one is address-dependent on the proxy.
+Litmus C has no arrays, so the selector holds the address of the chosen
+target cell instead of an index. TXN-steal, TXN-steal+reuse,
+TXN-recycle and TXN-reuse+monotonic list their stand-ins.
 
 | Test | What it models | Result |
 |------|----------------|--------|
@@ -124,7 +135,8 @@ the mark is an xchg(), as in urcu_txn_sw_batch_done(), which is fully
 ordered.
 
 The variants (+noreload, +nosync, +once-mark, +once-install) are error
-injections into the base test above them. Each drops one ordering.
+injections into the base test above them. Each removes one thing which
+the base test relies on, and herd7 then finds the bad outcome.
 
 ## TXN-cache: the counters and fences of the cache's read side
 
@@ -183,8 +195,8 @@ and `atomic_read`. It gives:
   with a full barrier on the reader's side only.
 
 Checked with herd7 7.58 on 2026-12-04: the TXN tests with the memory
-model of the rcu-txn kernel tree at a6de24cbaf2b, the TXN-cache tests
-with rc11.cat. Every result matches its header.
+model in `model/`, the TXN-cache tests with rc11.cat. Every result
+matches its header.
 
 ## FM: the orderings of the fair mutex
 

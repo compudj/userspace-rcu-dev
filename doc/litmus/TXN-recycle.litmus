@@ -14,42 +14,53 @@ C TXN-recycle
  * within a read section of the cache, as in TXN-steal.  It never reads the
  * record reused.
  *
- * The record is rg, ro and rn: the proxy's group pointer and its two
- * targets (proxy->group, proxy->ptr[0] and proxy->ptr[1]).  Its proxy is
- * installed in slot a when the writer starts, and the selector holds 0.
- * call_rcu() is not in the model.  P0 is the writer, then the callback:
- * it flips and settles, waits for the grace period itself, then marks the
- * batch done.  P2 is a later retire on the owning pool.  If it finds the
- * batch done, it stores junk into the record, as urcu_slab_free() and a
- * new transaction may.  These are plain stores, as in the code.
+ * The record is rg (proxy->group), ro (proxy->ptr[0], the old target) and
+ * rn (proxy->ptr[1], the new one).  Its proxy is installed in slot a when
+ * the writer starts, and the selector holds 0.  call_rcu() is not in the
+ * model.  P0 is the writer, then the callback.  It flips and settles,
+ * waits for the grace period itself, then marks the batch done.  P2 is a
+ * later retire on the owning pool.  If it finds the batch done, it stores
+ * junk into the record, as urcu_slab_free() and a new transaction may.
+ * These are plain stores, as in the code.  The selector is in the same
+ * descriptor, but this test leaves it as is.
  *
  * P1 resolves as urcu_txn_sw_resolve_slow() and urcu_txn_sw_proxy_get()
  * do.  It loads the slot with acquire, which gives the proxy (r0).  Then
  * it loads proxy->group (plain), the selector through it (acquire), and
  * proxy->ptr[selector] (plain).  Each load of the record is
- * address-dependent on r0.  Stand-ins, as litmus C has no arrays or
- * structures:
- *   - the selector holds the address of the chosen target cell (&ro for
- *     0, &rn for 1), not an index.  The flip stores &rn;
- *   - "r2 + (r0 - r0)" is the address of proxy->ptr[selector]: it depends
- *     on the selector and, as in the code, on the proxy itself;
- *   - every pointer cell is declared "int *", as herd7 accepts only one
- *     "*" in the initial state;
- *   - junk points to an int (jv), so a reader which loads junk as the
- *     group pointer still loads the selector from a valid address.
+ * address-dependent on r0.  The bad outcome: P1 found the proxy
+ * (r0 = rg) and read junk, as the group pointer (r1) or as the target (t).
+ *
+ * Stand-ins:
+ *   - litmus C has no arrays.  So the selector holds the address of the
+ *     chosen target cell, not an index.  &ro stands for 0 and &rn for 1.
+ *     The flip stores &rn.
+ *   - "r2 + (r0 - r0)" is the address of proxy->ptr[selector].  It
+ *     depends on the selector and, as in the code, on the proxy.
+ *   - every pointer cell is declared "int *": herd7 accepts only one "*"
+ *     in the initial state.
+ *   - junk holds &jv, not an int.  A reader which takes junk as the group
+ *     pointer then gets &jv as the selector, and reads jv as the target.
+ *     If junk held an int, this target load would use the int as an
+ *     address.  herd7 drops such an execution without a warning, so the
+ *     r1 = junk case could never show.
  *
  * The result relies on the grace period: see TXN-recycle+nosync.  It also
  * relies on how the batch is marked: see TXN-recycle+once-mark.  The
  * kernel's test marks it with a store-release.  The xchg() here is fully
  * ordered, which is stronger.
  *
- * Run under the memory model of the rcu-txn kernel tree.  It carries
- * commit 90aff78db146 ("tools/memory-model: Let a grace period bound a
- * plain load") and its test RCU+sync+handoff.litmus.  Without that
- * commit, the LKMM reports a data race between P1's plain loads and P2's
- * stores (Sometimes, with a data-race flag).  There, rcu_read_unlock()
- * and the grace period do not bound a plain load, when another process
- * does the store after a release/acquire hand-off.
+ * Run under the memory model in doc/litmus/model/: see
+ * doc/litmus/README.md.  That copy carries commit 90aff78db146
+ * ("tools/memory-model: Let a grace period bound a plain load").
+ * Without that commit, herd7 gives Sometimes with a data-race flag, for
+ * P1's plain loads against P2's stores.  Upstream LKMM does not let
+ * rcu_read_unlock() and the grace period bound a plain load when another
+ * process does the store, after a release/acquire hand-off.  Here, P0
+ * waits for the grace period, then marks the batch done with its xchg()
+ * (the release side).  P2 finds the mark with its acquire load, then
+ * stores.  The commit's test of this pattern is
+ * Documentation/litmus-tests/rcu/RCU+sync+handoff.litmus.
  *
  * Port of the kernel's RCU-txn+recycle.litmus, in
  * Documentation/litmus-tests/rcu, from the patch "Documentation/litmus-tests:
@@ -114,7 +125,7 @@ P1(int **a, int **rg, struct srcu_struct *s)
 	rcu_read_unlock();
 }
 
-P2(int **rg, int **ro, int **rn, int **junk, int *done)
+P2(int **rg, int **ro, int **rn, int *junk, int *done)
 {
 	int r0;
 

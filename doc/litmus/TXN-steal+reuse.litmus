@@ -25,20 +25,22 @@ C TXN-steal+reuse
  * do.  It loads the slot with acquire, which gives the proxy (r0).  Then
  * it loads proxy->group (plain), the selector through it (acquire), and
  * proxy->ptr[selector] (plain).  Each load of the record is
- * address-dependent on r0.  Stand-ins, as litmus C has no arrays or
- * structures:
- *   - the selector holds the address of the chosen target cell (&rao for
- *     0, &ran for 1), not an index.  The flip stores &ran;
- *   - "r2 + (r0 - r0)" is the address of proxy->ptr[selector]: it depends
- *     on the selector and, as in the code, on the proxy itself;
- *   - every pointer cell is declared "int *", as herd7 accepts only one
- *     "*" in the initial state;
+ * address-dependent on r0.
+ *
+ * Stand-ins:
+ *   - litmus C has no arrays.  So the selector holds the address of the
+ *     chosen target cell, not an index.  &rao stands for 0 and &ran for 1.
+ *     The flip stores &ran.
+ *   - "r2 + (r0 - r0)" is the address of proxy->ptr[selector].  It
+ *     depends on the selector and, as in the code, on the proxy.
+ *   - every pointer cell is declared "int *": herd7 accepts only one "*"
+ *     in the initial state.
  *   - slot b's proxy shares the group, but the reader never resolves it.
  *     So the selector's values name slot a's target cells only.
  *
- * Run under the memory model of the rcu-txn kernel tree, which carries
- * commit 90aff78db146 ("tools/memory-model: Let a grace period bound a
- * plain load"): see doc/litmus/README.md.
+ * Run under the memory model in doc/litmus/model/: see
+ * doc/litmus/README.md.  This test gives the same result without the
+ * commit which that copy adds.
  *
  * Port of the kernel's RCU-txn+steal+reuse.litmus, in
  * Documentation/litmus-tests/rcu, from the patch "Documentation/litmus-tests:
