@@ -2009,8 +2009,9 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  * @src_ft: Source Fractal Trie. Must be in the same group as @dst_ft.
  *          Under every writer sync, @src_ft must be EXCLUSIVE
  *          (cds_ft_make_exclusive): it has no
- *          concurrent readers or writers. A live concurrent source is
- *          rejected with CDS_FT_STATUS_BUSY_ERROR (see below). On
+ *          concurrent readers or writers. It must stay exclusive for
+ *          the whole call, until this call returns. A live concurrent
+ *          source is rejected with CDS_FT_STATUS_BUSY_ERROR (see below). On
  *          success, @src_ft becomes empty. The caller retains ownership
  *          of the (now empty) @src_ft object.
  *
@@ -2122,7 +2123,8 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  *           group as @dst_ft. Under every writer sync, @swap_ft
  *           must be EXCLUSIVE
  *           (cds_ft_make_exclusive): it has no concurrent readers or
- *           writers. A live concurrent @swap_ft is rejected with
+ *           writers. It must stay exclusive for the whole call, until
+ *           this call returns. A live concurrent @swap_ft is rejected with
  *           CDS_FT_STATUS_BUSY_ERROR (see below). On entry, its content is
  *           grafted into @dst_ft at @key. On success, it receives the
  *           content that was previously at @key in @dst_ft, or is empty if
@@ -2310,8 +2312,12 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  *          @dst_ft and must not equal @dst_ft.  Under every writer
  *          sync it must be EXCLUSIVE
  *          (cds_ft_make_exclusive), exactly as for cds_ft_merge_at and
- *          cds_ft_graft.  A live concurrent source would need a second
- *          trie's writer lock with no lock order.  It is rejected with
+ *          cds_ft_graft.  It must stay exclusive for the whole call: no
+ *          reader and no other writer may access @src_ft before this
+ *          call returns.  If another writer changes @src_ft during the
+ *          call, the merge can abort the process.  A live concurrent
+ *          source would need a second trie's writer lock with no lock
+ *          order.  It is rejected with
  *          CDS_FT_STATUS_BUSY_ERROR.  Detach the region first if the source
  *          must stay live to its readers.  cds_ft_detach returns the
  *          detached trie exclusive, so detach-then-merge is the supported
@@ -2393,8 +2399,11 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  *          @dst_ft and must NOT equal @dst_ft -- a same-trie move is a
  *          REKEY (see cds_ft_rekey_graft / cds_ft_rekey_merge).  Must be
  *          EXCLUSIVE (cds_ft_make_exclusive), under every writer
- *          sync.  A live source is rejected with
- *          CDS_FT_STATUS_BUSY_ERROR.
+ *          sync.  It must stay exclusive for the whole call: no reader
+ *          and no other writer may access @src_ft before this call
+ *          returns.  If another writer changes @src_ft during the call,
+ *          the merge can abort the process.  A live source is rejected
+ *          with CDS_FT_STATUS_BUSY_ERROR.
  * @src_key: Source-side prefix selecting which @src_ft sub-trie to
  *           move.  May be NULL if @src_key_len is 0.
  * @src_key_len: Length of @src_key in bytes.
