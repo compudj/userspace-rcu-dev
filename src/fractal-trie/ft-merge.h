@@ -3395,7 +3395,7 @@ retry_merge:
 			/*
 			 * No peer can make the store report BUSY: see
 			 * ft_store_at_graft_point_prepare.  Only a fault
-			 * knob can.
+			 * knob can (test_graft_point_lock_fault).
 			 */
 			urcu_assert_debug(st != CDS_FT_STATUS_BUSY_ERROR
 				|| fault_armed);

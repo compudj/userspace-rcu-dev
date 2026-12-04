@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 406 in every build, and 57
+ * NR_TESTS_DLM_FAULT groups counted above: 406 in every build, and 58
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (474 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (475 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (417 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -40435,6 +40435,188 @@ static int test_merge_at_subpos_txn_fault(void)
 }
 
 /*
+ * The retry asserts of the graft point: ft_graft_keylen at retry_attach
+ * and ft_merge_graft_subpos_inplace at retry_merge.  Each asserts that
+ * a BUSY from ft_store_at_graft_point_prepare, or (merge only) from the
+ * ABORT of the ft_store_at_graft_point commit, comes from a fault knob.
+ * Only the lock knob reaches them, and only in these shapes:
+ *
+ * - "kb" and "kbxy", COARSE: the reserve adds a slot to node "k" and
+ *   recompacts it.  Under LOCK_COARSE the recompact takes the node with
+ *   ft_acquire_member, which the lock knob refuses, so the prepare
+ *   reports BUSY.  At "kb" the descent ends at the free slot (the
+ *   depth == key_len arm); at "kbxy" it stops there and the prepare
+ *   builds a branch.  Under LOCK_FINE the take is a multi-member
+ *   ft_dlm_acquire_set, which no knob refuses.
+ * - "kcqxy", FINE: the graft point displaces the external "kcq".  The
+ *   merge commits through ft_glue_txn_commit.  The lock knob refuses
+ *   the anchor lock which it takes (ft_glue_lock_anchors).  The commit
+ *   ABORTs, and the store reports BUSY.
+ *
+ * Sweep the lock knob over a non-root cds_ft_graft and a sub-position
+ * cds_ft_merge_at at each shape, with the ordered list off and on.
+ * Each must report OK with the keys moved, or MEMORY_ERROR with both
+ * tries as they were.  Each sweep must fire the knob at least once, and
+ * ends with a run that it does not reach.
+ */
+/* The graft point of each shape, and whether its trie is COARSE. */
+static const char *const gplf_point[3] = { "kb", "kbxy", "kcqxy" };
+static const bool gplf_coarse[3] = { true, true, false };
+
+/*
+ * 1: both tries as before the op; 2: the keys moved; 0: neither.  A
+ * graft moves "ma" to @point || "ma", a merge_at of "m" to @point || "a".
+ */
+static int gplf_state(struct cds_ft *dst, struct cds_ft *src,
+		unsigned int merge, const char *point)
+{
+	unsigned long cd = cds_ft_count_keys(dst), cs = cds_ft_count_keys(src);
+	int in_place = 1, moved = 1;
+	unsigned int i;
+
+	for (i = 0; i < 4; i++) {
+		if (!graft_swap_oom_has_key(dst, msf_dst[i]))
+			in_place = moved = 0;
+	}
+	for (i = 0; i < 3; i++) {
+		char k[16];
+
+		snprintf(k, sizeof(k), "%s%s", point,
+			msf_src[i] + (merge ? 1 : 0));
+		if (graft_swap_oom_has_key(src, msf_src[i]))
+			moved = 0;
+		else
+			in_place = 0;
+		if (graft_swap_oom_has_key(dst, k))
+			in_place = 0;
+		else
+			moved = 0;
+	}
+	if (in_place && cd == 4 && cs == 3)
+		return 1;
+	if (moved && cd == 7 && cs == 0)
+		return 2;
+	return 0;
+}
+
+static int test_graft_point_lock_fault(void)
+{
+	static const char *const mname[] = { "graft", "merge_at" };
+	unsigned int merge, list, shape;
+	int rc = 0;
+
+	for (shape = 0; shape < 3 && !rc; shape++)
+	for (merge = 0; merge < 2 && !rc; merge++) {
+		if (merge && !cds_ft_merge_enabled()) {
+			diag("test_graft_point_lock_fault: merge_at "
+				"skipped, merge compiled out "
+				"(-DNO_FEATURE_FT_MERGE)");
+			break;
+		}
+		for (list = 0; list < 2 && !rc; list++) {
+			const char *point = gplf_point[shape];
+			size_t plen = strlen(point);
+			int done = 0, nfired = 0;
+			long n;
+
+			for (n = 0; n < 1000 && !done && !rc; n++) {
+				struct cds_ft_group_attr *attr;
+				struct cds_ft_group *group;
+				struct cds_ft *dst, *src;
+				enum cds_ft_status s;
+				int fired, verified, st;
+				unsigned int i;
+
+				if (cds_ft_group_attr_create(&attr) < 0)
+					abort();
+				cds_ft_group_attr_set_key_len(attr,
+					CDS_FT_LEN_VARIABLE);
+				cds_ft_group_attr_set_ordered_list(attr, list);
+				if (gplf_coarse[shape] &&
+				    cds_ft_group_attr_set_writer_sync(attr,
+						CDS_FT_WRITER_LOCK_COARSE) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				if (cds_ft_group_create(attr, &group) < 0)
+					abort();
+				cds_ft_group_attr_destroy(attr);
+				if (cds_ft_create(group, NULL, &dst) < 0 ||
+				    cds_ft_create(group, NULL, &src) < 0)
+					abort();
+				rcu_read_lock();
+				for (i = 0; i < 4; i++) {
+					if (cds_ft_insert(dst,
+						(const uint8_t *) msf_dst[i], 3,
+						&node_alloc(i)->node) < 0)
+						abort();
+				}
+				for (i = 0; i < 3; i++) {
+					if (cds_ft_insert(src,
+						(const uint8_t *) msf_src[i], 2,
+						&node_alloc(10 + i)->node) < 0)
+						abort();
+				}
+				rcu_read_unlock();
+				cds_ft_make_exclusive(src);
+
+				cds_ft_fault_lock_countdown = n;
+				if (merge)
+					s = cds_ft_merge_at(dst,
+						(const uint8_t *) point, plen,
+						src, (const uint8_t *) "m", 1);
+				else
+					s = cds_ft_graft(dst,
+						(const uint8_t *) point, plen,
+						src);
+				fired = cds_ft_fault_lock_countdown < 0;
+				cds_ft_fault_lock_countdown = -1;
+				nfired += fired;
+
+				rcu_read_lock();
+				verified = cds_ft_verify(dst, stderr) ==
+						CDS_FT_STATUS_OK &&
+					cds_ft_verify(src, stderr) ==
+						CDS_FT_STATUS_OK;
+				st = gplf_state(dst, src, merge, point);
+				rcu_read_unlock();
+				if (!verified ||
+				    (s == CDS_FT_STATUS_OK && st != 2) ||
+				    (s != CDS_FT_STATUS_OK &&
+				     (s != CDS_FT_STATUS_MEMORY_ERROR || st != 1)) ||
+				    (!fired && s != CDS_FT_STATUS_OK)) {
+					fprintf(stderr, "graft_point_lock_"
+						"fault: %s at %s list=%u n=%ld "
+						"fired=%d: %s, verify %s, tries %s\n",
+						mname[merge], point, list, n, fired,
+						cds_ft_status_to_string(s),
+						verified ? "ok" : "FAILED",
+						st == 1 ? "unchanged" :
+						st == 2 ? "moved" : "WRONG");
+					rc = -1;
+				}
+				done = !fired;
+
+				if (drain_trie(dst) < 0 || drain_trie(src) < 0)
+					rc = -1;
+				rcu_barrier();
+				cds_ft_destroy(dst);
+				cds_ft_destroy(src);
+				cds_ft_group_destroy(group);
+			}
+			if (!rc && (!done || !nfired)) {
+				fprintf(stderr, "graft_point_lock_fault: "
+					"%s at %s list=%u: %s at n=%ld\n",
+					mname[merge], point, list,
+					done ? "the knob never fired" :
+					"the knob still fires", n);
+				rc = -1;
+			}
+		}
+	}
+	return rc;
+}
+
+/*
  * OOM coverage for the RE-ROOTED source, GLUE diverge dst: a sub-position
  * source whose subtree root is EXTERNAL (@shape 0: src@"a", a single key) or
  * COMPRESSED (@shape 1: src@"x", a compressed "ab" run), merged at "mb" which
@@ -49677,6 +49859,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_oom_subpos_glue);
 	RUN_TEST(test_merge_oom_subpos_branch);
 	RUN_TEST(test_merge_at_subpos_txn_fault);
+	RUN_TEST(test_graft_point_lock_fault);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);

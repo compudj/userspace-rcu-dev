@@ -2138,7 +2138,11 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 		 *
 		 * The only caller is cds_ft_merge_at.  It commits inside the
 		 * bulk window, so no peer aborts this commit (see the
-		 * reserve's -EAGAIN above).  Only a test fault knob does.
+		 * reserve's -EAGAIN above).  Only a test fault knob does:
+		 * the lock knob, in a FINE trie, on the anchor lock which
+		 * ft_glue_txn_commit takes (ft_glue_lock_anchors) when the
+		 * graft point displaces an external
+		 * (test_graft_point_lock_fault).
 		 */
 		return cst == URCU_TXN_STATUS_ABORT ?
 			CDS_FT_STATUS_BUSY_ERROR :
@@ -3325,7 +3329,9 @@ retry_attach:
 				/*
 				 * No peer can make the prepare report BUSY:
 				 * see ft_store_at_graft_point_prepare.  Only a
-				 * fault knob can.
+				 * fault knob can: the lock knob, in a COARSE
+				 * trie, when the reserve recompacts the attach
+				 * node (test_graft_point_lock_fault).
 				 */
 				urcu_assert_debug(pstatus !=
 						CDS_FT_STATUS_BUSY_ERROR
