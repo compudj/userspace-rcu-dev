@@ -35058,8 +35058,9 @@ static int inv_rank_root_split_vs_writers(void)
  * exists to reach, and fails if one of them did not run.  NOT_FOUND for a
  * target of both key sets is then allowed only as often as the retries of
  * a short pass ran out.  cds_ft_lookup_nth() documents that NOT_FOUND.  A
- * release build counts nothing.  It checks no claim, and fails on every
- * such NOT_FOUND.
+ * build without skip compression checks no claim on the arms in
+ * RSK_SKIP_ARMS: it never merges a node into a run.  A release build
+ * counts nothing.  It checks no claim, and fails on every such NOT_FOUND.
  */
 /* The order of enum ft_rank_dbg in ft-ordered-query.h. */
 enum { RSK_A_FWD_EXT_MERGE, RSK_A_FWD_UP_MERGE, RSK_A_FWD_DESC_MERGE,
@@ -35080,7 +35081,26 @@ static const char *rsk_a_name[RSK_A_NR] = { "fwd_ext_merge",
 	"end_run_before_fwd", "end_run_before_rev" };
 extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,
 		unsigned int nr);
+extern int _cds_ft_debug_skip_compressed_enabled(void);
 #define RSK_CLAIM(a)	(1UL << (a))
+/*
+ * The arms which the cases reach only through a merge into a run.  Only
+ * skip compression makes that merge.  Without it, a node with one child
+ * and no key stays in place (see _cds_ft_debug_skip_compressed_enabled).
+ * So a build with -DNO_FEATURE_FT_SKIP_COMPRESSED checks no claim on
+ * them.
+ */
+#define RSK_SKIP_ARMS	(RSK_CLAIM(RSK_A_FWD_EXT_MERGE) |		\
+		RSK_CLAIM(RSK_A_FWD_UP_MERGE) |				\
+		RSK_CLAIM(RSK_A_FWD_DESC_MERGE) |			\
+		RSK_CLAIM(RSK_A_REV_UP_MERGE_COUNT) |			\
+		RSK_CLAIM(RSK_A_REV_UP_MERGE_DESC) |			\
+		RSK_CLAIM(RSK_A_REV_DESC_MERGE) |			\
+		RSK_CLAIM(RSK_A_REWIND2) |				\
+		RSK_CLAIM(RSK_A_END_RUN_AFTER_FWD) |			\
+		RSK_CLAIM(RSK_A_END_RUN_AFTER_REV) |			\
+		RSK_CLAIM(RSK_A_END_RUN_BEFORE_FWD) |			\
+		RSK_CLAIM(RSK_A_END_RUN_BEFORE_REV))
 #define RSK_MAXK	8
 #define RSK_MAXKEYS	10
 #define RSK_MAXPROBES	8
@@ -35420,6 +35440,7 @@ static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
 {
 	static struct rsk_ctx x;
 	unsigned long a0[RSK_A_NR], a1[RSK_A_NR];
+	unsigned long claims = c->claims;
 	int counted;
 	struct cds_ft_attr *fattr;
 	struct cds_ft_group_attr *attr;
@@ -35505,11 +35526,15 @@ static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
 			fprintf(stderr, ", %lu %s", x.errs[e], rsk_e_name[e]);
 			ret = -1;
 		}
-	fprintf(stderr, "\n#   arms:%s", counted ? "" : " (not counted)");
+	if (!_cds_ft_debug_skip_compressed_enabled())
+		claims &= ~RSK_SKIP_ARMS;
+	fprintf(stderr, "\n#   arms:%s%s", counted ? "" : " (not counted)",
+		claims != c->claims ? " (skip-compressed arms not claimed)" :
+		"");
 	for (e = 0; counted && e < RSK_A_NR; e++) {
 		if (a1[e])
 			fprintf(stderr, " %s=%lu", rsk_a_name[e], a1[e]);
-		if ((c->claims & RSK_CLAIM(e)) && !a1[e]) {
+		if ((claims & RSK_CLAIM(e)) && !a1[e]) {
 			fprintf(stderr, " %s=0(CLAIMED)", rsk_a_name[e]);
 			ret = -1;
 		}
