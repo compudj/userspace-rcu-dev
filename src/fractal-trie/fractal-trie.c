@@ -1128,6 +1128,7 @@ unsigned long _cds_ft_debug_lock_owned_self(void);
 void _cds_ft_debug_registry_yields(unsigned long *orphan_reg,
 		unsigned long *stp_reg);
 void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg);
+unsigned long _cds_ft_debug_detach_copy_handouts(void);
 unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 unsigned long _cds_ft_debug_gate_seq_overtaken(struct cds_ft *ft);
@@ -1266,6 +1267,20 @@ void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg)
 #else
 	*bails = 0;
 	*reg = 0;
+#endif
+}
+
+/*
+ * Return the record_only detaches which failed after their junction
+ * recompaction, and handed the unpublished copy to their caller
+ * (ft_detach_node).  0 in a build without FEATURE_FT_FAULT_INJECT.
+ */
+unsigned long _cds_ft_debug_detach_copy_handouts(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	return uatomic_read(&ft_yield_dc_handout);
+#else
+	return 0;
 #endif
 }
 

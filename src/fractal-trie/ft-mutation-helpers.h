@@ -4565,6 +4565,7 @@ extern long cds_ft_fault_flip_countdown;
 extern long cds_ft_fault_reserve_countdown;
 extern long cds_ft_fault_lockreg_countdown;
 extern long cds_ft_fault_relafter_countdown;
+extern long cds_ft_fault_detach_copy_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
 extern long cds_ft_fault_compact_repeat;
@@ -8045,10 +8046,15 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
  *   - ft_yield_rs_reg counts those of them which found S_top', or the
  *     detach's DEL copy, with an entry in the txn's registry.  Such a
  *     node must be freed after the txn is destroyed.
+ * And by _cds_ft_debug_detach_copy_handouts:
+ *   - ft_yield_dc_handout counts the record_only detaches which failed
+ *     after their recompaction, and handed the unpublished DEL copy to
+ *     the caller to free after its txn.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;
 static unsigned long ft_yield_rs_bail, ft_yield_rs_reg;
+static unsigned long ft_yield_dc_handout;
 #endif
 
 /*

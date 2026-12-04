@@ -6261,6 +6261,18 @@ int ft_detach_node(struct cds_ft *ft,
 				ret = -EAGAIN;
 		}
 #endif
+#ifdef FEATURE_FT_FAULT_INJECT
+		/*
+		 * Test-only: fail a record_only detach right after its
+		 * recompaction, as a peer's lock or a stale plan does below.
+		 * Nothing is committed: the copy is born locked on the
+		 * caller's txn, unpublished.
+		 */
+		if (!ret && record_only && old_recompacted_node &&
+				cds_ft_fault_detach_copy_countdown >= 0 &&
+				cds_ft_fault_detach_copy_countdown-- == 0)
+			ret = -EAGAIN;
+#endif
 		if (!ret) {
 			/*
 			 * Freeze the collected orphan chain (+ trailing
@@ -7555,6 +7567,9 @@ end:
 			recompact_out->old_node = NULL;
 			recompact_out->new_flag = iter_node_flag;
 		}
+#ifdef FEATURE_FT_FAULT_INJECT
+		uatomic_inc(&ft_yield_dc_handout);
+#endif
 	} else if (record_only && old_recompacted_node) {
 		/*
 		 * Hand BOTH copies to the caller:

@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 417 in every build, and 60
+ * NR_TESTS_DLM_FAULT groups counted above: 417 in every build, and 61
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (477 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (478 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (417 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -414,6 +414,7 @@ extern void _cds_ft_debug_restate_bails(unsigned long *bails,
 		unsigned long *reg);
 extern int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
 		int *status);
+extern unsigned long _cds_ft_debug_detach_copy_handouts(void);
 #ifdef __cplusplus
 }
 #endif
@@ -38929,6 +38930,110 @@ static int test_rekey_lockreg_fault(void)
 	return ret;
 }
 
+extern long cds_ft_fault_detach_copy_countdown;
+
+/*
+ * A rekey's record_only detach which fails after its junction
+ * recompaction (cds_ft_fault_detach_copy_countdown).  The real failures
+ * there need a peer: a lock it holds, or a node it changed since the
+ * plan.  The detach has then built the junction's DEL copy, born locked
+ * on the rekey's txn.  It must hand the copy out, and the rekey frees it
+ * after it destroys the txn (87f6a7b8).  Freeing it before would make
+ * the destroy release a lock word inside a freed node.
+ *
+ * Run the shapes of rrf_sweep, for cds_ft_rekey_merge and
+ * cds_ft_rekey_graft, and fail the first such detach of each op.  The
+ * rekey then retries.  After each op:
+ *   - cds_ft_verify is clean;
+ *   - no lock release underflows, when the detector is armed;
+ *   - the keys are those after the move when the op succeeded, those
+ *     before it otherwise.
+ * At the end, the detach must have handed the copy out
+ * (_cds_ft_debug_detach_copy_handouts) at least once.  Otherwise no
+ * shape reaches the arm, and the test proves nothing.
+ */
+static int test_rekey_detach_copy_fault(void)
+{
+	int armed = _cds_ft_debug_lock_underflows_armed();
+	unsigned long h0 = _cds_ft_debug_detach_copy_handouts();
+	unsigned long seed, fired = 0, h1, uf0;
+	int ret = 0;
+
+	for (seed = 1; seed <= 64 && !ret; seed++) {
+		char keys[8][7], src[7], dst[7];
+		int nk = rrf_shape(seed, keys, src, dst), merge;
+
+		if (!nk)
+			continue;
+		for (merge = 0; merge < 2 && !ret; merge++) {
+			const char *op = merge ? "merge" : "graft";
+			struct cds_ft_group *group;
+			struct cds_ft *ft = rrf_create(&group, 0);
+			enum cds_ft_status st;
+			int i;
+
+			rcu_read_lock();
+			for (i = 0; i < nk; i++)
+				cds_ft_insert(ft, (const uint8_t *) keys[i],
+					strlen(keys[i]),
+					&node_alloc(i + 1)->node);
+			uf0 = _cds_ft_debug_lock_underflows();
+			cds_ft_fault_detach_copy_countdown = 0;
+			st = merge ? cds_ft_rekey_merge(ft,
+					(const uint8_t *) dst, strlen(dst),
+					(const uint8_t *) src, strlen(src)) :
+				cds_ft_rekey_graft(ft,
+					(const uint8_t *) dst, strlen(dst),
+					(const uint8_t *) src, strlen(src));
+			if (cds_ft_fault_detach_copy_countdown < 0)
+				fired++;
+			cds_ft_fault_detach_copy_countdown = -1;
+			if (armed && _cds_ft_debug_lock_underflows() != uf0) {
+				fprintf(stderr, "seed %lu %s: a lock release "
+					"underflowed\n", seed, op);
+				ret = -1;
+			}
+			if (!ret && cds_ft_verify(ft, stderr) !=
+					CDS_FT_STATUS_OK) {
+				fprintf(stderr, "seed %lu %s: %s: verify "
+					"failed\n", seed, op,
+					cds_ft_status_to_string(st));
+				ret = -1;
+			}
+			for (i = 0; i < nk && !ret; i++) {
+				bool moves = rrf_prefix(src, keys[i]);
+				char want[16];
+
+				snprintf(want, sizeof(want), "%s%s", dst,
+					keys[i] + strlen(src));
+				if (!ft_test_has_key(ft,
+						st == CDS_FT_STATUS_OK &&
+						moves ? want : keys[i])) {
+					fprintf(stderr, "seed %lu %s: %s: key "
+						"lost\n", seed, op,
+						cds_ft_status_to_string(st));
+					ret = -1;
+				}
+			}
+			rcu_read_unlock();
+			if (drain_and_destroy(ft, group))
+				ret = -1;
+		}
+	}
+	h1 = _cds_ft_debug_detach_copy_handouts();
+	diag("rekey detach copy fault: %lu failed detaches, %lu copies "
+		"handed out", fired, h1 - h0);
+	if (!armed)
+		diag("rekey detach copy fault: underflow check SKIPPED (lock "
+			"tracker not armed in this build)");
+	if (!ret && (!fired || h1 == h0)) {
+		fprintf(stderr, "rekey detach copy fault: the knob or the "
+			"hand-out was never reached\n");
+		ret = -1;
+	}
+	return ret;
+}
+
 extern long cds_ft_fault_relafter_countdown;
 
 /*
@@ -50168,6 +50273,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_reserve_fault_sweep_rank);
 	RUN_TEST(test_rekey_lockreg_fault);
 	RUN_TEST(test_rel_after_grow_fault);
+	RUN_TEST(test_rekey_detach_copy_fault);
 	RUN_TEST(test_rekey_coherence_relational_fault);
 	RUN_TEST(test_recompact_oom_lock_release);
 	RUN_TEST(test_split_oom_backpointer);

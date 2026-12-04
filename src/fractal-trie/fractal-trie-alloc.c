@@ -1559,6 +1559,16 @@ long cds_ft_fault_lockreg_countdown = -1;
 long cds_ft_fault_relafter_countdown = -1;
 
 /*
+ * Test-only fault injection for a record_only detach (ft_detach_node)
+ * which fails after its junction recompaction.  The real failures there
+ * need a peer.  Counts down over the record_only detaches which built a
+ * recompaction copy, and makes the (N+1)-th return -EAGAIN at once.
+ * The detach then hands the unpublished copy to its caller, which frees
+ * it after it destroys its txn.
+ */
+long cds_ft_fault_detach_copy_countdown = -1;
+
+/*
  * Test-only COMMIT-abort injection for the REPLACE FAMILY:
  *
  *   - _cds_ft_insert_replace's chain + one-commit publishes;
