@@ -3939,14 +3939,23 @@ merge_spine_retry:
 		 * @cnt_dst was sampled far above.  An ENTIRE
 		 * ft_detach_keylen of the source runs before the swap below.
 		 * This is the widest empty-dst window in the FT.  Re-decide
-		 * emptiness UNDER the old root's node lock.  A contract-legal
-		 * peer attach can then no longer land inside that window and
-		 * be freed with the root it landed on.  If a peer populated
-		 * dst, fall through to the DIVERGED path below.  That path
-		 * merges into a populated destination.  An up-front
-		 * cnt_dst != 0 would have taken the same path.  A refused
-		 * fence reports BUSY.  None is expected: see WHY THE BULK
-		 * ROOT TAKES NEED NO LANE.
+		 * emptiness UNDER the old root's node lock.  The swap then
+		 * consumes that lock.
+		 *
+		 * No peer populates dst in this window.  The bulk ops on
+		 * @dst_ft take turns, and @cnt_dst was read in this op's
+		 * turn.  So an earlier bulk op which populated dst is
+		 * already counted in @cnt_dst.  Nothing in this op writes
+		 * @dst_ft between that read and the fence.  So -EEXIST
+		 * means that the fence and @cnt_dst disagree on the same
+		 * root: no key counted, but a child or an external node
+		 * there (for example, a child subtree with no key left).
+		 * Then fall through to the DIVERGED path below.  That path
+		 * merges into a populated destination, as an up-front
+		 * cnt_dst != 0 would have.
+		 *
+		 * A refused fence reports BUSY.  Only a test fault knob
+		 * refuses it: see WHY THE BULK ROOT TAKES NEED NO LANE.
 		 */
 		fault_armed = ft_fault_lock_armed();
 		fence_ret = ft_root_attach_fence_empty(dst_ft, &dst_root_fenced,

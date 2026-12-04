@@ -2045,7 +2045,8 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *
  * Returns CDS_FT_STATUS_OK on success (@src_ft left empty).
  * Returns CDS_FT_STATUS_BUSY_ERROR if @src_ft is a live concurrent trie
- * (make it exclusive first).
+ * (make it exclusive first).  Contention and the state of @dst_ft never
+ * cause it.
  * Returns CDS_FT_STATUS_POPULATED_ERROR if the graft point is already
  * populated (destination has content at or below @key).
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if the grafted keys would
@@ -2164,7 +2165,8 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  *
  * Returns CDS_FT_STATUS_OK on success.
  * Returns CDS_FT_STATUS_BUSY_ERROR if @swap_ft is a live concurrent trie
- * (make it exclusive first).
+ * (make it exclusive first).  Contention and the state of @dst_ft never
+ * cause it.
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if the grafted keys would
  * exceed the group's maximum key length.
  * Returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR if the tries are not
@@ -2344,10 +2346,10 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  * - @dst_ft == @src_ft;
  * - the tries are not in the same group;
  * - @key_len exceeds the group's maximum key length.
- * Returns CDS_FT_STATUS_BUSY_ERROR in these cases, with both tries
- * unchanged, and the caller may retry:
- * - @src_ft is not exclusive;
- * - a peer holds the destination root during a root-level attach.
+ * Returns CDS_FT_STATUS_BUSY_ERROR, with both tries unchanged, if
+ * @src_ft is not exclusive.  Make it exclusive first
+ * (cds_ft_make_exclusive).  Contention and the state of @dst_ft never
+ * cause it.
  * Returns a negative cds_ft_status on memory allocation failure.  Both
  * tries are then left individually valid AND no moved entry is stranded.
  * The merge is built invisibly.  The source is emptied only once the
