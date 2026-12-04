@@ -21357,14 +21357,13 @@ bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
 /*
  * FT_RANK_READER_PROMOTE_T is the heat below which a rank query with
  * reader promotion notes a candidate: 2T (design section 5.6.2,
- * decision 8).  Only the reader's candidate test uses it.  The writers'
- * follow-on, the demotion and the recount keep FT_RANK_PROMOTE_T.  So a
- * reader also promotes a node which writers still find warm.  Beside
- * steady writers, this made count_keys 13% to 49% faster than T, with
- * no measurable cost to the writers.  4T and 8T cost the writers 2% to
- * 4% with 16 writers, and caused 2 to 3 times more churn.
- * A just demoted node (heat 255) falls below 8 after 5 epochs without
- * writes, about 84 ms.
+ * decision 8, with the bench results in section 5.6.12).  Only the
+ * reader's candidate test uses it.  The writers' follow-on, the
+ * demotion and the recount keep FT_RANK_PROMOTE_T.  So a reader also
+ * promotes a node which writers still find warm, and a writer may
+ * demote it again.  With 8, and an epoch of about 16.8 ms, a node just
+ * demoted (heat 255) falls below 8 after 5 epochs without writes,
+ * about 84 ms.
  */
 #ifndef FT_RANK_READER_PROMOTE_T
 # define FT_RANK_READER_PROMOTE_T	(2 * FT_RANK_PROMOTE_T)
@@ -21379,8 +21378,10 @@ bool ft_rank_demote_survivor(struct cds_ft *ft, struct ft_flip_txn *t,
  *     one attempt each.  Default 1, at most FT_BENCH_RD_K_MAX;
  *   - ft_bench_rd_set: the nodes which a reader promoted.  A demotion
  *     record which finds its node there counts a re-demotion and
- *     removes it.  The set is a hint: a full probe drops the node, and
- *     a freed node's address can come back as another node.
+ *     removes it.  The count is a hint.  A node is dropped when its 8
+ *     probed slots are full.  A freed node's address can come back as
+ *     another node.  A demotion of a fresh copy
+ *     (ft_rank_demote_survivor) is not counted.
  * _cds_ft_bench_rank_reader_set and _cds_ft_bench_rank_reader_redemotions
  * use them.  This build also keeps the reader counts
  * (_cds_ft_debug_rank_reader_counts).
@@ -22106,9 +22107,7 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
  * (ft_rank_promote_reader).
  *
  * The candidate's heat must be below FT_RANK_READER_PROMOTE_T (2T), not
- * the writers' T.  So a reader also promotes a node whose writes have
- * slowed down but not stopped.  A writer may demote it again.  The
- * writers' own promotions keep T.
+ * the writers' T.  See the comment of that define.
  *
  * The reader enters no writer scope.  It needs none:
  *   - the caller's read section keeps the node allocated;

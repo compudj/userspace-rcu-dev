@@ -3853,7 +3853,7 @@ enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
 
 /*
  * cds_ft_group_attr_set_rank_reader_promote - Let the rank queries make
- *                                             cold nodes counted again.
+ *                                             uncounted nodes counted again.
  * @attr: Fractal Trie group attributes.
  * @reader_promote: true to turn reader participation on.
  *
@@ -3869,12 +3869,12 @@ enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
  *   - cds_ft_count_keys and cds_ft_count_keys_prefix;
  *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
  *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
- * They do so only for a node which they had to add up, whose children
- * are all counted, and whose writes have slowed down.  They accept a
- * recent write rate twice as high as the writers' own promotions do.
- * So a node which still gets a few writes may be made counted again,
- * and the writers may make it uncounted again later.  The result of the
- * call does not change.
+ * They do so only for a node which they had to add up, and whose
+ * children are all counted.  A writer finds a node cold when its recent
+ * write rate is low.  These calls accept a rate up to twice as high.
+ * So a node which still gets a few writes may also be made counted
+ * again, and a writer may make it uncounted again later.  The result of
+ * the call does not change.
  *
  * Such a call makes at most one attempt, inside the caller's read-side
  * section.  It takes an internal lock of the trie only if that lock is

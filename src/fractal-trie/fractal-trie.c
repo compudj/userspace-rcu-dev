@@ -1565,15 +1565,18 @@ unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
 
 #ifdef FT_BENCH_RANK_READER
 /*
- * BENCH ONLY (NOT public API; built with FT_BENCH_RANK_READER).  Design
- * section 5.6.12, test 13.
+ * BENCH ONLY, not public API: built with FT_BENCH_RANK_READER, for
+ * design section 5.6.12, test 13.
  *
- * _cds_ft_bench_rank_reader_set: the rank queries note a candidate whose
- * heat is below @t (default FT_RANK_READER_PROMOTE_T, 2T; the writers'
- * T is FT_RANK_PROMOTE_T), and try up to @k candidates per call, @k
- * clamped to [1, FT_BENCH_RD_K_MAX].  Set it before the readers start.
- * _cds_ft_bench_rank_reader_redemotions: the demotion records which
- * found a node that a reader had promoted (see ft_bench_rd_set).
+ * _cds_ft_bench_rank_reader_set: make the rank queries note candidates
+ * whose heat is below @t, and try up to @k of them per call.  @t
+ * defaults to FT_RANK_READER_PROMOTE_T (2T).  The writers' T is
+ * FT_RANK_PROMOTE_T.  @k is clamped to [1, FT_BENCH_RD_K_MAX].  Call it
+ * before the readers start.
+ *
+ * _cds_ft_bench_rank_reader_redemotions: return the number of demotion
+ * records which found a node that a reader had promoted (see
+ * ft_bench_rd_set).
  */
 void _cds_ft_bench_rank_reader_set(unsigned long t, unsigned int k);
 unsigned long _cds_ft_bench_rank_reader_redemotions(void);
