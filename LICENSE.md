@@ -52,10 +52,12 @@ files under `tests/` for details.
 
 The documentation is distributed under the `CC-BY-4.0` license.
 
-The copy of the Linux kernel memory model in `doc/litmus/model/` is
-distributed under `GPL-2.0-or-later`, except `linux-kernel.cfg`, which is
-under `GPL-2.0-only`. These files are input to the herd7 tool. See their
-headers and `doc/litmus/model/README.md` for details.
+The files of the Linux kernel memory model in `doc/litmus/model/` are
+input to the herd7 tool. They are distributed under `GPL-2.0-or-later`,
+except `linux-kernel.cfg`, which is under
+`GPL-2.0-only WITH Linux-syscall-note`. See their headers and
+`doc/litmus/model/README.md` for details. That `README.md` is
+documentation, under `CC-BY-4.0`.
 
 
 ## Build system

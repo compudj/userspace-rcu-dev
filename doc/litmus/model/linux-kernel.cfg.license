@@ -1,3 +1,4 @@
 SPDX-FileCopyrightText: 2018 Alan Stern, Andrea Parri, Jade Alglave, Luc Maranget, Paul E. McKenney
+SPDX-FileCopyrightText: 2024 Jonas Oberhauser
 
-SPDX-License-Identifier: GPL-2.0-only
+SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note
