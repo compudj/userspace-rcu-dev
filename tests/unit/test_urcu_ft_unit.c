@@ -40480,14 +40480,27 @@ static int test_merge_at_subpos_txn_fault(void)
  *
  * Sweep the lock knob over a non-root cds_ft_graft and a sub-position
  * cds_ft_merge_at at each shape, with the ordered list off and on.
- * Each op must report OK with the keys moved, or MEMORY_ERROR with both
- * tries as they were.  Only the merge at "kb" and "kbxy" reports
- * MEMORY_ERROR, at n = 0.  There the knob refuses the first take of the
+ * Each op must report OK with the keys moved.  A refused lock is
+ * transient: the op retries, and the knob disarms itself when it fires.
+ * At "kb" and "kbxy", the knob at n = 0 refuses the first take of the
  * merge: the recompact which unlinks "m" from src.
- * ft_merge_unlink_src_subtree reports that refusal as -ENOMEM, before
- * the source is excised.  At "kcqxy" that take is a multi-member
- * ft_dlm_acquire_set.  Each sweep must fire the knob at least once, and
- * ends with a run that the knob does not reach.
+ * ft_merge_unlink_src_subtree returns -EAGAIN, before the source is
+ * excised, and the merge retries.  At "kcqxy" that take is a
+ * multi-member ft_dlm_acquire_set.
+ *
+ * A real allocation failure in that unlink must still report
+ * MEMORY_ERROR, with both tries as they were.  So also sweep the alloc
+ * and flip knobs over the merge at "kb" and "kbxy".  Both reach
+ * ft_detach_node in the unlink: the alloc knob fails the node of its
+ * recompact, the flip knob fails its commit txn.  The unlink is the last
+ * fallible step.  The store after it draws from a reserve filled before
+ * it, and these two knobs fire nowhere after it in these shapes.  So
+ * every run where the knob fires must report MEMORY_ERROR with both
+ * tries as they were.  The last such run fails the unlink.  (The reserve
+ * knob also fires after the unlink, in the store, which then retries.)
+ *
+ * Each sweep must fire the knob at least once, and ends with a run that
+ * the knob does not reach.
  */
 /* The graft point of each shape, and whether its trie is COARSE. */
 static const char *const gplf_point[3] = { "kb", "kbxy", "kcqxy" };
@@ -40533,17 +40546,26 @@ static int gplf_state(struct cds_ft *dst, struct cds_ft *src,
 static int test_graft_point_lock_fault(void)
 {
 	static const char *const mname[] = { "graft", "merge_at" };
-	unsigned int merge, list, shape;
+	long *const knob[] = { &cds_ft_fault_lock_countdown,
+		&cds_ft_fault_alloc_countdown,
+		&cds_ft_fault_flip_countdown };
+	static const char *const kname[] = { "lock", "alloc", "flip" };
+	unsigned int k, merge, list, shape;
 	int rc = 0;
 
+	for (k = 0; k < 3 && !rc; k++)
 	for (shape = 0; shape < 3 && !rc; shape++)
 	for (merge = 0; merge < 2 && !rc; merge++) {
 		if (merge && !cds_ft_merge_enabled()) {
-			diag("test_graft_point_lock_fault: merge_at "
-				"skipped, merge compiled out "
-				"(-DNO_FEATURE_FT_MERGE)");
+			if (!k && !shape)
+				diag("test_graft_point_lock_fault: merge_at "
+					"skipped, merge compiled out "
+					"(-DNO_FEATURE_FT_MERGE)");
 			break;
 		}
+		/* The allocation knobs: the merge at "kb" and "kbxy". */
+		if (k && (!merge || !gplf_coarse[shape]))
+			continue;
 		for (list = 0; list < 2 && !rc; list++) {
 			const char *point = gplf_point[shape];
 			size_t plen = strlen(point);
@@ -40590,7 +40612,7 @@ static int test_graft_point_lock_fault(void)
 				rcu_read_unlock();
 				cds_ft_make_exclusive(src);
 
-				cds_ft_fault_lock_countdown = n;
+				*knob[k] = n;
 				if (merge)
 					s = cds_ft_merge_at(dst,
 						(const uint8_t *) point, plen,
@@ -40599,8 +40621,8 @@ static int test_graft_point_lock_fault(void)
 					s = cds_ft_graft(dst,
 						(const uint8_t *) point, plen,
 						src);
-				fired = cds_ft_fault_lock_countdown < 0;
-				cds_ft_fault_lock_countdown = -1;
+				fired = *knob[k] < 0;
+				*knob[k] = -1;
 				nfired += fired;
 
 				rcu_read_lock();
@@ -40611,17 +40633,16 @@ static int test_graft_point_lock_fault(void)
 				st = gplf_state(dst, src, merge, point);
 				rcu_read_unlock();
 				if (!verified ||
-				    (s == CDS_FT_STATUS_OK && st != 2) ||
-				    (s != CDS_FT_STATUS_OK &&
+				    ((k && fired) ?
 				     (s != CDS_FT_STATUS_MEMORY_ERROR ||
-				      st != 1)) ||
-				    (!fired && s != CDS_FT_STATUS_OK)) {
+				      st != 1) :
+				     (s != CDS_FT_STATUS_OK || st != 2))) {
 					fprintf(stderr, "graft_point_lock_"
-						"fault: %s at %s list=%u "
-						"n=%ld fired=%d: %s, "
+						"fault: %s knob, %s at %s "
+						"list=%u n=%ld fired=%d: %s, "
 						"verify %s, tries %s\n",
-						mname[merge], point, list,
-						n, fired,
+						kname[k], mname[merge],
+						point, list, n, fired,
 						cds_ft_status_to_string(s),
 						verified ? "ok" : "FAILED",
 						st == 1 ? "unchanged" :
@@ -40639,8 +40660,9 @@ static int test_graft_point_lock_fault(void)
 			}
 			if (!rc && (!done || !nfired)) {
 				fprintf(stderr, "graft_point_lock_fault: "
-					"%s at %s list=%u: %s at n=%ld\n",
-					mname[merge], point, list,
+					"%s knob, %s at %s list=%u: %s at "
+					"n=%ld\n",
+					kname[k], mname[merge], point, list,
 					done ? "the knob never fired" :
 					"the knob still fires", n);
 				rc = -1;
