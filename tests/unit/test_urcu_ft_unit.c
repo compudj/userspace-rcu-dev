@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 406 in every build, and 58
+ * NR_TESTS_DLM_FAULT groups counted above: 406 in every build, and 59
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (475 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (476 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (417 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -38506,6 +38506,7 @@ extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_rekey_countdown;
 
 extern long cds_ft_fault_reserve_countdown;
+extern long cds_ft_fault_unlink_refusals;
 
 /*
  * Shapes like those of the rekey corpus (ft_corpus_gen): 2 to 8 keys of
@@ -40674,6 +40675,189 @@ static int test_graft_point_lock_fault(void)
 				rc = -1;
 			}
 		}
+	}
+	return rc;
+}
+
+/*
+ * The bound on the refusals of the merge source unlink.  The source of
+ * a merge is exclusive, so only a broken invariant makes its unlink
+ * refuse more than once in an op (the lock knob refuses once).  Such an
+ * op would retry with no end.  So past FT_MERGE_UNLINK_REFUSALS_MAX
+ * refusals in one op, ft_merge_unlink_src_subtree stops the process
+ * with a message.
+ *
+ * cds_ft_fault_unlink_refusals makes the next N unlinks refuse, without
+ * the lock knob.  Run cds_ft_merge_at of "m" from src on each path
+ * which calls the unlink:
+ * - at "kb", a sub-position merge (ft_merge_graft_subpos_inplace).  It
+ *   retries at retry_merge;
+ * - at "k", where dst holds keys: a spine copy (ft_merge_spine_copy).
+ *   It reports contention, and ft_merge_at_inner re-descends.
+ * On each path, with the ordered list off and on:
+ * - 1024 refusals, the bound: the op must report OK with the keys
+ *   moved, and must use all 1024 refusals.  So the bound is not lower
+ *   than 1024, and the path did reach the unlink;
+ * - endless refusals, in a child: the child must die of SIGABRT, and
+ *   its stderr must carry the message with 1025 refusals.  This is the
+ *   case of a release build, where no debug assert stops the loop.
+ */
+#define MUR_BOUND	1024L
+
+static void mur_make(unsigned int list, struct cds_ft_group **group,
+		struct cds_ft **dst, struct cds_ft **src)
+{
+	struct cds_ft_group_attr *attr;
+	unsigned int i;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
+	cds_ft_group_attr_set_ordered_list(attr, list);
+	if (cds_ft_group_create(attr, group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(*group, NULL, dst) < 0 ||
+	    cds_ft_create(*group, NULL, src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < 4; i++) {
+		if (cds_ft_insert(*dst, (const uint8_t *) msf_dst[i], 3,
+				&node_alloc(i)->node) < 0)
+			abort();
+	}
+	for (i = 0; i < 3; i++) {
+		if (cds_ft_insert(*src, (const uint8_t *) msf_src[i], 2,
+				&node_alloc(10 + i)->node) < 0)
+			abort();
+	}
+	rcu_read_unlock();
+	cds_ft_make_exclusive(*src);
+}
+
+static enum cds_ft_status mur_merge(struct cds_ft *dst, struct cds_ft *src,
+		const char *point)
+{
+	return cds_ft_merge_at(dst, (const uint8_t *) point, strlen(point),
+			src, (const uint8_t *) "m", 1);
+}
+
+/* The child: refuse every unlink.  The merge must not return. */
+static void mur_child(const char *point, unsigned int list)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+
+	mur_make(list, &group, &dst, &src);
+	cds_ft_fault_unlink_refusals = LONG_MAX;
+	(void) mur_merge(dst, src, point);
+	_exit(4);
+}
+
+static int mur_expect_abort(const char *point, unsigned int list)
+{
+	char buf[1024];
+	int pipefd[2], status;
+	ssize_t n, len = 0;
+	pid_t pid;
+
+	if (pipe(pipefd))
+		return -1;
+	rcu_thread_offline();
+	call_rcu_before_fork();
+	pid = fork();
+	if (pid < 0) {
+		call_rcu_after_fork_parent();
+		rcu_thread_online();
+		return -1;
+	}
+	if (pid == 0) {
+		/* The abort is the pass condition: no core. */
+		struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
+
+		call_rcu_after_fork_child();
+		rcu_thread_online();
+		(void) setrlimit(RLIMIT_CORE, &rl);
+		close(pipefd[0]);
+		if (dup2(pipefd[1], 2) < 0)
+			_exit(2);
+		mur_child(point, list);
+		_exit(42);	/* unreachable */
+	}
+	call_rcu_after_fork_parent();
+	rcu_thread_online();
+	close(pipefd[1]);
+	while (len < (ssize_t) sizeof(buf) - 1 &&
+			(n = read(pipefd[0], buf + len,
+				sizeof(buf) - 1 - len)) > 0)
+		len += n;
+	buf[len] = '\0';
+	close(pipefd[0]);
+	if (waitpid(pid, &status, 0) != pid)
+		return -1;
+	if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT ||
+			!strstr(buf, "FT MERGE: the unlink of the exclusive "
+				"source") ||
+			!strstr(buf, "refused 1025 times in one op "
+				"(bound 1024)")) {
+		fprintf(stderr, "merge_unlink_refusal_bound: at %s list=%u: "
+			"status 0x%x, stderr \"%s\", expected SIGABRT\n",
+			point, list, status, buf);
+		return -1;
+	}
+	return 0;
+}
+
+static int test_merge_unlink_refusal_bound(void)
+{
+	static const char *const point[2] = { "kb", "k" };
+	unsigned int p, list;
+	int rc = 0;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_merge_unlink_refusal_bound: skipped, merge "
+			"compiled out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (p = 0; p < 2; p++)
+	for (list = 0; list < 2; list++) {
+		struct cds_ft_group *group;
+		struct cds_ft *dst, *src;
+		enum cds_ft_status s;
+		long left;
+		int verified, st;
+
+		mur_make(list, &group, &dst, &src);
+		cds_ft_fault_unlink_refusals = MUR_BOUND;
+		s = mur_merge(dst, src, point[p]);
+		left = cds_ft_fault_unlink_refusals;
+		cds_ft_fault_unlink_refusals = 0;
+		rcu_read_lock();
+		verified = cds_ft_verify(dst, stderr) == CDS_FT_STATUS_OK &&
+			cds_ft_verify(src, stderr) == CDS_FT_STATUS_OK;
+		st = gplf_state(dst, src, 1, point[p]);
+		rcu_read_unlock();
+		if (s != CDS_FT_STATUS_OK || !verified || st != 2 ||
+				left != 0) {
+			fprintf(stderr, "merge_unlink_refusal_bound: at %s "
+				"list=%u, %ld refusals: %s, verify %s, "
+				"tries %s, %ld refusals left\n",
+				point[p], list, MUR_BOUND,
+				cds_ft_status_to_string(s),
+				verified ? "ok" : "FAILED",
+				st == 1 ? "unchanged" :
+				st == 2 ? "moved" : "WRONG", left);
+			rc = -1;
+		}
+		if (drain_trie(dst) < 0 || drain_trie(src) < 0)
+			rc = -1;
+		rcu_barrier();
+		cds_ft_destroy(dst);
+		cds_ft_destroy(src);
+		cds_ft_group_destroy(group);
+
+		if (mur_expect_abort(point[p], list))
+			rc = -1;
 	}
 	return rc;
 }
@@ -49922,6 +50106,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_oom_subpos_branch);
 	RUN_TEST(test_merge_at_subpos_txn_fault);
 	RUN_TEST(test_graft_point_lock_fault);
+	RUN_TEST(test_merge_unlink_refusal_bound);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);
