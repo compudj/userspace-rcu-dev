@@ -40283,27 +40283,36 @@ static int test_merge_oom_subpos_branch(void)
 
 /*
  * A sub-position cds_ft_merge_at whose glue txn create or reserve fails.
- * ft_merge_graft_subpos_inplace used to return MEMORY_ERROR there before
- * it told its caller that it had handled the merge.  The caller then fell
- * through to its unreachable tail: an assert in a debug build, and an OK
- * with nothing moved in a release build.
+ * dst holds "kcq", "keq", "kgq" and "kiq".  The merge moves src's keys
+ * "ma", "mb" and "mc" to "kba", "kbb" and "kbc".  "kb" is absent from
+ * dst.
  *
- * The reserve knob reaches that return: the first reserve of this merge
+ * ft_merge_graft_subpos_inplace used to return MEMORY_ERROR on that
+ * failure before it marked the merge as handled.  Its caller then fell
+ * through to its unreachable tail.  A debug build aborted on an assert
+ * there.  A release build reported OK with nothing moved.
+ *
+ * The reserve knob reaches that return.  The first reserve of this merge
  * is that of the glue txn, so n = 0 of that knob must report
- * MEMORY_ERROR.  No knob fails the create itself: the glue txn comes from
- * ft_flip_txn_create, and the flip knob only fails the bounded create.
+ * MEMORY_ERROR.  No knob fails the create itself: the glue txn comes
+ * from ft_flip_txn_create, and the flip knob only fails
+ * ft_flip_txn_create_bounded.
  *
- * Sweep the flip-txn create, reserve and node allocation knobs, with the
- * ordered list off and on.  A refused merge must report MEMORY_ERROR and
- * leave both tries as they were.  An OK must have moved the keys.  Each
- * sweep ends with a run that the knob does not reach, and that run must
- * move the keys.
+ * Sweep three knobs, with the ordered list off and on.  They are the
+ * flip knob (the bounded txn creates), the reserve knob and the node
+ * allocation knob.  A refused merge must report MEMORY_ERROR and leave
+ * both tries as they were.  An OK must have moved the keys.  Each sweep
+ * ends with a run that the knob does not reach, and that run must move
+ * the keys.
  */
 static const char *const msf_dst[] = { "kcq", "keq", "kgq", "kiq" };
 static const char *const msf_src[] = { "ma", "mb", "mc" };
 static const char *const msf_moved[] = { "kba", "kbb", "kbc" };
 
-/* 1: both tries as before the merge; 2: the keys moved; 0: neither. */
+/*
+ * Return 1 if both tries are as before the merge, 2 if the keys moved,
+ * and 0 otherwise.
+ */
 static int msf_state(struct cds_ft *dst, struct cds_ft *src)
 {
 	unsigned long cd = cds_ft_count_keys(dst), cs = cds_ft_count_keys(src);
@@ -40334,7 +40343,8 @@ static int msf_state(struct cds_ft *dst, struct cds_ft *src)
 static int test_merge_at_subpos_txn_fault(void)
 {
 	long *const knob[] = { &cds_ft_fault_flip_countdown,
-		&cds_ft_fault_reserve_countdown, &cds_ft_fault_alloc_countdown };
+		&cds_ft_fault_reserve_countdown,
+		&cds_ft_fault_alloc_countdown };
 	static const char *const kname[] = { "flip", "reserve", "alloc" };
 	unsigned int k, list;
 	int rc = 0;
@@ -40385,7 +40395,8 @@ static int test_merge_at_subpos_txn_fault(void)
 				cds_ft_make_exclusive(src);
 
 				*knob[k] = n;
-				s = cds_ft_merge_at(dst, (const uint8_t *) "kb", 2,
+				s = cds_ft_merge_at(dst,
+					(const uint8_t *) "kb", 2,
 					src, (const uint8_t *) "m", 1);
 				fired = *knob[k] < 0;
 				*knob[k] = -1;
@@ -40400,12 +40411,15 @@ static int test_merge_at_subpos_txn_fault(void)
 				if (!verified ||
 				    (s == CDS_FT_STATUS_OK && st != 2) ||
 				    (s != CDS_FT_STATUS_OK &&
-				     (s != CDS_FT_STATUS_MEMORY_ERROR || st != 1)) ||
+				     (s != CDS_FT_STATUS_MEMORY_ERROR ||
+				      st != 1)) ||
 				    (n == 0 && k == 1 &&
 				     s != CDS_FT_STATUS_MEMORY_ERROR) ||
 				    (!fired && s != CDS_FT_STATUS_OK)) {
-					fprintf(stderr, "merge_at_subpos_txn_fault: "
-						"%s list=%u n=%ld fired=%d: %s, "
+					fprintf(stderr,
+						"merge_at_subpos_txn_fault: "
+						"%s list=%u n=%ld "
+						"fired=%d: %s, "
 						"verify %s, tries %s\n",
 						kname[k], list, n, fired,
 						cds_ft_status_to_string(s),
@@ -40425,7 +40439,8 @@ static int test_merge_at_subpos_txn_fault(void)
 			}
 			if (!rc && !done) {
 				fprintf(stderr, "merge_at_subpos_txn_fault: %s "
-					"list=%u: the knob still fires at n=%ld\n",
+					"list=%u: the knob still fires "
+					"at n=%ld\n",
 					kname[k], list, n);
 				rc = -1;
 			}
@@ -40435,37 +40450,53 @@ static int test_merge_at_subpos_txn_fault(void)
 }
 
 /*
- * The retry asserts of the graft point: ft_graft_keylen at retry_attach
- * and ft_merge_graft_subpos_inplace at retry_merge.  Each asserts that
- * a BUSY from ft_store_at_graft_point_prepare, or (merge only) from the
- * ABORT of the ft_store_at_graft_point commit, comes from a fault knob.
- * Only the lock knob reaches them, and only in these shapes:
+ * Reach the retry asserts of the graft point: ft_graft_keylen at
+ * retry_attach, and ft_merge_graft_subpos_inplace at retry_merge.  Each
+ * asserts that the lock fault knob caused the BUSY.  The BUSY comes from
+ * ft_store_at_graft_point_prepare.  For the merge only, it can also
+ * come from the ABORT of the ft_store_at_graft_point commit.
  *
- * - "kb" and "kbxy", COARSE: the reserve adds a slot to node "k" and
- *   recompacts it.  Under LOCK_COARSE the recompact takes the node with
- *   ft_acquire_member, which the lock knob refuses, so the prepare
+ * dst holds "kcq", "keq", "kgq" and "kiq".  src holds "ma", "mb" and
+ * "mc".  The lock knob reaches the asserts in these shapes:
+ *
+ * - "kb" and "kbxy", COARSE.  The reserve adds slot "b" to node "k".  A
+ *   bulk reserve never writes in place, so it recompacts the node.
+ *   Under LOCK_COARSE the recompact takes the node with
+ *   ft_acquire_member.  The lock knob refuses that take, and the prepare
  *   reports BUSY.  At "kb" the descent ends at the free slot (the
- *   depth == key_len arm); at "kbxy" it stops there and the prepare
- *   builds a branch.  Under LOCK_FINE the take is a multi-member
- *   ft_dlm_acquire_set, which no knob refuses.
- * - "kcqxy", FINE: the graft point displaces the external "kcq".  The
- *   merge commits through ft_glue_txn_commit.  The lock knob refuses
- *   the anchor lock which it takes (ft_glue_lock_anchors).  The commit
+ *   prepare's depth == key_len arm).  At "kbxy" it stops at the same
+ *   slot, and the prepare builds a branch for the rest of the key.
+ *   Under LOCK_FINE the take is a multi-member ft_dlm_acquire_set,
+ *   which the lock knob does not reach.
+ * - "kcqxy", FINE (the default).  The graft point displaces the
+ *   external "kcq".  The merge commits through ft_glue_txn_commit.  The
+ *   lock knob refuses the lock of the publish parent, the node which
+ *   holds "kcq".  ft_glue_lock_anchors takes that lock.  The commit
  *   ABORTs, and the store reports BUSY.
+ *   The graft takes the same lock earlier, as the fence of the publish
+ *   parent in ft_graft_keylen.  The knob refuses it there.  The graft
+ *   then re-descends without a status, so it does not reach its
+ *   assert.  Its leg checks that the retry still moves the keys.
  *
  * Sweep the lock knob over a non-root cds_ft_graft and a sub-position
  * cds_ft_merge_at at each shape, with the ordered list off and on.
- * Each must report OK with the keys moved, or MEMORY_ERROR with both
- * tries as they were.  Each sweep must fire the knob at least once, and
- * ends with a run that it does not reach.
+ * Each op must report OK with the keys moved, or MEMORY_ERROR with both
+ * tries as they were.  Only the merge at "kb" and "kbxy" reports
+ * MEMORY_ERROR, at n = 0.  There the knob refuses the first take of the
+ * merge: the recompact which unlinks "m" from src.
+ * ft_merge_unlink_src_subtree reports that refusal as -ENOMEM, before
+ * the source is excised.  At "kcqxy" that take is a multi-member
+ * ft_dlm_acquire_set.  Each sweep must fire the knob at least once, and
+ * ends with a run that the knob does not reach.
  */
 /* The graft point of each shape, and whether its trie is COARSE. */
 static const char *const gplf_point[3] = { "kb", "kbxy", "kcqxy" };
 static const bool gplf_coarse[3] = { true, true, false };
 
 /*
- * 1: both tries as before the op; 2: the keys moved; 0: neither.  A
- * graft moves "ma" to @point || "ma", a merge_at of "m" to @point || "a".
+ * Return 1 if both tries are as before the op, 2 if the keys moved, and
+ * 0 otherwise.  A graft moves "ma" to @point || "ma".  A merge_at of "m"
+ * moves it to @point || "a".
  */
 static int gplf_state(struct cds_ft *dst, struct cds_ft *src,
 		unsigned int merge, const char *point)
@@ -40582,12 +40613,15 @@ static int test_graft_point_lock_fault(void)
 				if (!verified ||
 				    (s == CDS_FT_STATUS_OK && st != 2) ||
 				    (s != CDS_FT_STATUS_OK &&
-				     (s != CDS_FT_STATUS_MEMORY_ERROR || st != 1)) ||
+				     (s != CDS_FT_STATUS_MEMORY_ERROR ||
+				      st != 1)) ||
 				    (!fired && s != CDS_FT_STATUS_OK)) {
 					fprintf(stderr, "graft_point_lock_"
-						"fault: %s at %s list=%u n=%ld "
-						"fired=%d: %s, verify %s, tries %s\n",
-						mname[merge], point, list, n, fired,
+						"fault: %s at %s list=%u "
+						"n=%ld fired=%d: %s, "
+						"verify %s, tries %s\n",
+						mname[merge], point, list,
+						n, fired,
 						cds_ft_status_to_string(s),
 						verified ? "ok" : "FAILED",
 						st == 1 ? "unchanged" :
