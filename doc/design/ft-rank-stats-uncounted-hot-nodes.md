@@ -428,11 +428,12 @@ promote.  A writer promotes a node only from a sampled stop at it
   happens beside steady writers, when the writes move to another part
   of the trie.
 - A node which stays warm.  Its writers keep it uncounted, by design.
-  A reader promotes it only while its heat is below 2T (decision 8).
 
 Readers sum the first kind anyway.  The sum finds the node at no extra
 cost.  This section lets a reader promote it, when the group opts in.
-The second kind stays the price of the writers' speed.
+A reader also promotes a node of the second kind once its heat falls
+below 2T, when its writes slow down (decision 8).  Above 2T, the second
+kind stays the price of the writers' speed.
 
 #### 5.6.2 Decisions (maintainer, 2026-12-03, final)
 
@@ -456,23 +457,24 @@ Each decision has its reasons in the section it names.
    dynamic mode demotes nothing with COARSE or EXTERNAL_SYNC writers
    (section 5.6.4).  No behaviour changes.
 7. The reader enters no writer scope (section 5.6.6).
-8. The reader's heat threshold is 2T, twice the writers' T
-   (`FT_RANK_READER_PROMOTE_T`).  Only the reader's candidate test
-   uses it.  The writers' follow-on, the demotion and the recount keep
-   T.  So a reader also promotes a node whose writes slowed down but
-   did not stop.  Writers may demote it again.  Decided after test 13
-   (section 5.6.12).  Beside steady writers, 2T made the count_keys
-   median 13% to 49% faster than T.  The writers' throughput showed
-   no measurable cost (at most 1.5%, within noise).  4T and 8T read
-   faster still, but cost the writers 2% to 4% with 16 writers, and
-   caused 2 to 3 times more churn.  The churn of 2T: 3 to 7 times the
-   re-demotions of T, and 1.2 to 1.5 times the demotions.
+8. The reader's heat threshold is 2T (`FT_RANK_READER_PROMOTE_T`),
+   twice the writers' T.  Only the reader's candidate test uses it.
+   The writers' follow-on, the demotion and the recount keep T.  So a
+   reader also promotes a node whose writes slowed down but did not
+   stop, and writers may demote it again.  Test 13 measured T, 2T, 4T
+   and 8T beside steady writers (section 5.6.12).  2T is the cautious
+   step.  It is the smallest step above T, and it gets most of the
+   read gain: the count_keys median was 13% to 49% faster than at T.
+   It has the fewest re-demotions: 4T had 0.9 to 5.3 times more.  The
+   writers' throughput at T, 2T and 4T was within noise: -1.8%, -1.5%
+   and -2.2% against no reader promotion, in the worst case.  Only 8T
+   stands out, at -4.3%.  4T stays an option for later measurements.
 9. One attempt per call.  320 uncounted nodes then take at least 320
-   calls.  Decided after test 13: a batch only saves a few ms at rest.
-   One attempt per call cleared every demoted node in 2.5 to 10 ms, a
-   batch of 16 in 0.5 to 0.9 ms.  A batch lengthens each promoting
-   call, up to about 1 ms beside writers (0.46 ms for one attempt).
-   And beside writers it read no faster.
+   calls.  Test 13 measured batches of up to 16 attempts (section
+   5.6.12).  At rest, a batch cleared the nodes a few ms sooner.
+   Beside writers, it read no faster, and its longest promoting call
+   grew from about 0.46 ms to about 1 ms.  The few ms saved at rest do
+   not pay for that longer stall.
 10. No per-thread opt-out.  A thread-local switch would change no
     signature.  It can be added when a user needs some readers kept
     read-only, for example real-time readers.
@@ -870,7 +872,7 @@ lock and unlock (section 5.6.12, test 11).
 ```c
 /*
  * cds_ft_group_attr_set_rank_reader_promote - Let the rank queries make
- *                                             cold nodes counted again.
+ *                                             uncounted nodes counted again.
  * @attr: Fractal Trie group attributes.
  * @reader_promote: true to turn reader participation on.
  *
@@ -886,12 +888,12 @@ lock and unlock (section 5.6.12, test 11).
  *   - cds_ft_count_keys and cds_ft_count_keys_prefix;
  *   - cds_ft_lookup_nth and cds_ft_lookup_nth_last;
  *   - cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
- * They do so only for a node which they had to add up, whose children
- * are all counted, and whose writes have slowed down.  They accept a
- * recent write rate twice as high as the writers' own promotions do.
- * So a node which still gets a few writes may be made counted again,
- * and the writers may make it uncounted again later.  The result of the
- * call does not change.
+ * They do so only for a node which they had to add up, and whose
+ * children are all counted.  A writer finds a node cold when its recent
+ * write rate is low.  These calls accept a rate up to twice as high.
+ * So a node which still gets a few writes may also be made counted
+ * again, and a writer may make it uncounted again later.  The result of
+ * the call does not change.
  *
  * Such a call makes at most one attempt, inside the caller's read-side
  * section.  It takes an internal lock of the trie only if that lock is
@@ -1088,10 +1090,11 @@ promotion itself.
   per node per cool-down.  At rest there is no writer to hold back.
 - Churn: readers promote below 2T, writers below T (decision 8).  So
   a reader may promote a node which still gets writes, and a writer
-  may demote it again.  Beside steady writers, test 13 counted 7 to
-  114 such re-demotions per 3 s run (1 to 20 at T), and 1.2 to 1.5
-  times the demotions.  The writers' throughput did not change
-  measurably.
+  may demote it again.  Test 13 counted these re-demotions beside
+  steady writers: 7 to 114 per 3 s run, against 1 to 20 at T.  The
+  demotions were 1.15 to 1.5 times those at T.  The writers'
+  throughput was within noise: -1.5% against no reader promotion in
+  the worst case, and -1.8% at T.
 - Memory: no per-node state.  One bool per group and per trie.  The
   candidate is one pointer per query.
 
@@ -1171,13 +1174,19 @@ promotion itself.
     writers (section 10, item 1), with the longest `synchronize_rcu`.
     It decided the reader threshold (decision 8) and the attempts per
     call (decision 9).
-14. The reader threshold at its edge.  Set the heat of a node N whose
-    children are counted (`_cds_ft_debug_rank_node_set_heat`).  At
-    2T, a query makes no attempt and N stays uncounted.  At 2T - 1, a
-    query promotes N.  At T, writes below N with the writers'
-    follow-on on do not promote N, and a query then does.  A control:
-    at 0, the same writes promote N.  A case during which an epoch
-    ends is retried, since the epoch halves the heat.
+14. The reader threshold at its edge.  Each case starts on a new trie,
+    with an uncounted node N whose children are counted.  It sets N's
+    heat (`_cds_ft_debug_rank_node_set_heat`), then checks:
+    - at 2T, a query makes no attempt, and N stays uncounted;
+    - at 2T - 1, a query promotes N;
+    - at T, 32 inserts below N run with the writers' follow-on on.
+      Two of their stops at N are sampled, so N's heat ends at T + 2:
+      at T or more, and below 2T.  No writer promotes N, and a query
+      then does.  This checks that the writers keep T;
+    - a control of the last case: at 0, the same inserts make a writer
+      promote N.
+    An epoch halves the heat, so a case during which an epoch ends is
+    retried.
 
 The code round implements these tests as follows:
 
@@ -1202,51 +1211,75 @@ Test 12 runs in each gate, alone (by name or by test range), on the
 builds without skip-compressed nodes and without in-place updates.
 No gate build turns compressed nodes off.
 
-Test 13 ran on 2026-12-03, in two benches.  Both use the DNS churn
-bench with FINE writers in the dynamic mode, 8 and 16 writers, and
-three key patterns (uniform, Zipf 0.99 over keys, Zipf 1.2 over
-domains).  Each point is the median of 3 runs of 3 s, on one NUMA
-node (8 cores, 16 hardware threads), with the memory on that node.
-One paced reader runs count_keys and lookup_nth once per ms beside
-the writers.  The tables are in the bench handoffs of the work
-directory (rprom-work).
+Test 13 ran on 2026-12-03, in two benches.  Both run the DNS churn
+bench with FINE writers in the dynamic mode.  They vary:
+- the writers: 8 or 16;
+- the key pattern: uniform, Zipf 0.99 over keys, or Zipf 1.2 over
+  domains.
 
-- At rest (first bench): the readers cleared every demoted node in
-  one call per node, 2 to 6 ms in all.  count_keys went from 13 to
-  28 us to 15 ns.
-- Grace periods: a thread called `synchronize_rcu` in a loop.  Beside
-  the writers, the distribution was the same with and without reader
-  promotion: median 53 us (8 writers) or 0.5 ms (16 writers), p99 3 ms
-  or 10 to 13 ms, longest 14 to 16 ms.  The runs without reader
-  promotion show the same tail, so it does not come from the readers.
-  After the writers stopped, while the readers cleared the demoted
-  nodes, the longest grace period was 0.13 to
-  0.31 ms.  Without reader promotion, the count_keys walks of the same
-  loop made it 0.25 to 0.34 ms.  So the reader's attempt did not
-  lengthen the longest grace period.
-- Beside steady writers, at T: the count_keys median moved by -19% to
-  +5% against no reader promotion, and the demoted nodes by -13% to
-  +3%.  The writers' throughput stayed within noise (-1% to +3%).
-- A higher reader threshold (bench knob, beside steady writers):
+Each point is the median of 3 runs of 3 s, on an idle node.  The
+writers run on one NUMA node (8 cores, 16 hardware threads), with the
+memory on that node.  The second bench also binds the other threads
+of the bench to that node.  With 16 writers there, every hardware
+thread runs a writer, and the other threads preempt writers.  One
+paced reader runs count_keys and lookup_nth once per ms beside the
+writers.  The writers stop after 3 s.  150 ms later, a thread calls
+count_keys in a loop until no demoted node is left, at most 20000
+times.  This is the clear loop.  In part of the second bench, a
+thread also calls `synchronize_rcu` in a loop.
 
-  | reader T | count_keys vs T | re-demotions per 3 s | writers     |
-  |----------|-----------------|----------------------|-------------|
-  | 2T       | -13% to -49%    | 7 to 114             | up to -1.5% |
-  | 4T       | -30% to -60%    | 31 to 147            | up to -2%   |
-  | 8T       | -36% to -64%    | 63 to 169            | up to -4%   |
+- At rest, at T, with one attempt per call (first bench).  The clear
+  loop promoted one node per call, 148 to 223 nodes in 1.6 to 5.6 ms.
+  count_keys then took 15 ns, against 13 to 28 us before.
+- Grace periods (second bench).  Beside the writers, they were the
+  same with and without reader promotion.  The median was 53 us with
+  8 writers and 0.5 ms with 16.  The longest was 14 to 16 ms.  During
+  the clear loop, the longest grace period was 0.13 to 0.31 ms with
+  reader promotion.  Without it, the loop's full count_keys walks made
+  it 0.25 to 0.34 ms.  So the reader's attempt did not lengthen the
+  longest grace period.
+- Beside steady writers, at T.  Against no reader promotion, the
+  second bench moved the count_keys median by -19% to +5%, and the
+  demoted nodes by -13% to +3%.  It measured the writers' throughput
+  twice, with and without the `synchronize_rcu` thread: it moved by
+  -1% to +3% in all 12 points.  The first bench saw -5% (Zipf 1.2,
+  16 writers) and -4% (uniform, 8 writers), within run-to-run ranges
+  which overlap.  The second bench is the one kept: it repeats the
+  comparison, and it binds all its threads to the node.
+- A higher reader threshold, set with the bench knob (second bench,
+  one attempt per call).  The re-demotions are per 3 s run.  The last
+  column is the writers' throughput against no reader promotion, in
+  the worst of the six points:
 
-  At T, the re-demotions were 1 to 20 per run.
-- Several attempts per call (bench knob, up to k nodes per call): at
-  rest, k = 1, 4 and 16 cleared the demoted nodes in 2.5 to 10 ms,
-  0.9 to 2.6 ms and 0.5 to 0.9 ms.  The longest promoting call was 65
-  to 272 us, 61 to 126 us and 92 to 141 us.  Beside writers, the
-  longest promoting call grew from 0.2-0.46 ms (k = 1) to up to 1 ms
-  (k = 4) and 0.8 ms (k = 16), and reads were no faster.  The writers
-  did not see k.
+  | reader threshold | count_keys median vs T | re-demotions | writers |
+  |------------------|------------------------|--------------|---------|
+  | T                | -                      | 1 to 20      | -1.8%   |
+  | 2T               | -13% to -49%           | 7 to 114     | -1.5%   |
+  | 4T               | -30% to -60%           | 31 to 147    | -2.2%   |
+  | 8T               | -36% to -64%           | 63 to 169    | -4.3%   |
 
-Decisions 8 and 9 were then made (section 5.6.2).  Limits:
-one host, one key set, one paced reader.  The re-demotion count is a
-hint: it matches a node by its address.
+  Against 2T, 4T had 0.9 to 5.3 times the re-demotions.
+- Several attempts per call, set with the bench knob (second bench,
+  at T).  A call tries up to k nodes:
+
+  | k  | clear loop at rest | longest call at rest | longest promoting call beside writers |
+  |----|--------------------|----------------------|---------------------------------------|
+  | 1  | 2.5 to 10 ms       | 65 to 272 us         | 0.20 to 0.46 ms                       |
+  | 4  | 0.9 to 2.6 ms      | 61 to 126 us         | 0.24 to 1.0 ms                        |
+  | 16 | 0.5 to 0.9 ms      | 92 to 141 us         | 0.22 to 0.78 ms                       |
+
+  Beside writers, count_keys was no faster with k = 4 or 16 than with
+  k = 1.  The writers' throughput did not change with k.
+  At k = 1, the clear loop took 2.5 to 10 ms here, against 1.6 to
+  5.6 ms in the first bench.  The second bench started it with more
+  demoted nodes (154 to 271), and each call took longer.  Its
+  `synchronize_rcu` thread is not the cause: its runs without that
+  thread took as long.  No run shows the cause.
+
+Decisions 8 and 9 were then made (section 5.6.2).  Limits: one host,
+one key set, one paced reader.  The re-demotion count is a hint.  It
+matches a node by its address, and it misses the demotion of a fresh
+copy (`ft_rank_demote_survivor`).
 
 ## 6. Reads
 
