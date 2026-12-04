@@ -276,6 +276,24 @@ void ft_insert_finalize_cb(void *arg)
  * attempt built.  Free it at once (no grace period needed), so that the
  * re-descend starts clean.  The retire targets stay live and untouched.  The
  * caller resets @node's list linkage before retrying.
+ *
+ * The cluster is freed only after the commit has freed its txn.  Some
+ * of its nodes can be born locks in @ic->txn's registry:
+ *   - the split spine (ft_flip_txn_lock_born_spine);
+ *   - the attach path's relocated copy (ft_node_recompact, with @ic->txn
+ *     as its retire txn).
+ * No other txn registers them: this attempt built them.  A free while
+ * @ic->txn is open would leave its registry naming freed nodes (see
+ * FT_OPEN_TXN_LIST).  The only caller, ft_insert_one_commit, calls this
+ * after ft_flip_txn_commit has returned.  That function frees the txn
+ * (ft_flip_txn_free) before each of its returns:
+ *   - the acquire-miss return, through ft_flip_txn_destroy;
+ *   - every other return, at its end.
+ * ft_flip_txn_free unlinks the txn from the open-txn list and frees its
+ * registry.  So no registry names a node of the cluster when it is
+ * freed.  ft_insert_one_commit has also set @ic->txn to NULL.
+ * test_insert_commit_abort_fault forces this path on clusters with
+ * registered nodes (_cds_ft_debug_insert_abort_frees).
  */
 static
 void ft_insert_abort_cb(void *arg)
@@ -816,8 +834,8 @@ spliced:;
 	 *     frees the fresh unpublished cluster.
 	 *
 	 * Both callbacks only touch memory whose reachability the commit
-	 * outcome has already settled.  Running them here is therefore
-	 * equivalent to running them inside the commit.
+	 * outcome has already settled.  The rollback must also run after
+	 * ft_flip_txn_commit has freed the txn (see ft_insert_abort_cb).
 	 */
 	if (st == URCU_TXN_STATUS_OK) {
 		ft_insert_finalize_cb(ic);
@@ -1543,10 +1561,17 @@ int ft_insert_park_external_nodes(struct cds_ft *ft,
 
 /*
  * Free a freshly-built, never-published split cluster: the nodes tracked in
- * @created[0 .. @nr_created).  Two kinds of paths share it:
- *   - the -ENOMEM error paths of both compressed-split helpers;
- *   - the abort-fully path in ft_insert_compressed_key_shorter, when the
- *     one-commit arm fails after a successful build.
+ * @created[0 .. @nr_created).  Its callers:
+ *   - the error paths of the compressed-split helpers: a build
+ *     allocation failure (-ENOMEM) in both, and in
+ *     ft_split_compressed_insert a failed arm or a parent slot which a
+ *     peer moved;
+ *   - ft_insert_compressed_key_shorter, after a successful build, when
+ *     the one-commit arm fails or a peer moved the parent slot;
+ *   - the splice_conflict path of ft_insert_one_commit, after it
+ *     destroys its txn;
+ *   - ft_insert_abort_cb, the rollback of every failed fresh-key
+ *     commit, after the commit has freed its txn.
  *
  * The live old child (cn->child) is never tracked in @created.
  * free_*_unpublished free only the node, not its children.  The live subtree
