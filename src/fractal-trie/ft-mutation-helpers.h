@@ -13355,6 +13355,19 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 		 * DIRECTION, but the PREDICATE is not finished.  It must be
 		 * exact for every node kind (external heads, duplicate chains,
 		 * compressed runs) before it can gate a real acquire.
+		 *
+		 * ☠ IT IS ALSO INCOMPATIBLE WITH THE MERGE SOURCE UNLINK.  That
+		 * unlink takes its locks here: ft_detach_node calls
+		 * ft_acquire_member, which calls this function.  Its source is
+		 * exclusive, so ft_merge_unlink_src_subtree takes any refusal
+		 * as a broken invariant (see FT_MERGE_UNLINK_REFUSALS_MAX).  A
+		 * false refusal of this gate there stops the process in every
+		 * build:
+		 *   - without fault injection, at the first refusal;
+		 *   - in a fault debug build, at the debug assert of the first
+		 *     refusal, since no fault knob is armed;
+		 *   - in a fault release build, past
+		 *     FT_MERGE_UNLINK_REFUSALS_MAX refusals.
 		 */
 		if (!ft_dlm_member_linked(ft, node)) {
 			do { FT_DBG_ACQ_SITE(); goto eagain; } while (0);
