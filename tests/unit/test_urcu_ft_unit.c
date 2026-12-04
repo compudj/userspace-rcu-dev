@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 417 in every build, and 61
+ * NR_TESTS_DLM_FAULT groups counted above: 419 in every build, and 61
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,9 +120,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (478 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (480 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (417 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (419 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -32313,6 +32313,143 @@ static int test_excl_validate_concurrent_reader_writer_no_rcu(void)
 	return excl_neg_expect_sigabrt(excl_neg_concurrent_reader_writer_child);
 }
 
+/*
+ * The red controls of the seam check (ft_seam_held_check).  Each hook
+ * holds a node lock where the check runs, so the check must abort:
+ *   - _cds_ft_debug_seam_red takes the root's lock, then waits at a
+ *     drain seam (ft_writer_lock_gp_wait);
+ *   - _cds_ft_debug_seam_red_born locks a fresh node at birth on a flip
+ *     txn (ft_flip_txn_lock_born), then runs the check.
+ * The check and the hooks exist only in an rcu-debug build
+ * (FT_NLC_ARMED).  The hooks are weak symbols here, NULL in any other
+ * build, where the test is skipped.
+ *
+ * The hook runs in a forked child, on a trie of four keys whose root is
+ * a plain internal node.  The child must die of SIGABRT, and its stderr
+ * must hold "FT SEAM: ".  Another abort, such as "FT TXN ACROSS SEAM",
+ * would not show that the check sees the lock.
+ */
+extern int _cds_ft_debug_seam_red(struct cds_ft *ft) __attribute__((weak));
+extern int _cds_ft_debug_seam_red_born(struct cds_ft *ft)
+		__attribute__((weak));
+
+static int (*seam_red_hook)(struct cds_ft *ft);
+
+__attribute__((noreturn))
+static void seam_red_child(void)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1" };
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_varlen_pernode_ft(&group);
+	unsigned int i;
+	int ret;
+
+	alarm(30);
+	rcu_read_lock();
+	for (i = 0; i < 4; i++)
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i], 2,
+				&node_alloc(i)->node) != CDS_FT_STATUS_OK)
+			_exit(3);
+	rcu_read_unlock();
+	ret = seam_red_hook(ft);
+	fprintf(stderr, "seam red: the hook returned %d\n", ret);
+	_exit(42);
+}
+
+static int seam_red_expect_abort(int (*hook)(struct cds_ft *ft),
+		const char *name)
+{
+	char buf[4096];
+	size_t len = 0;
+	ssize_t n;
+	int fds[2], status;
+	pid_t pid;
+
+	if (!hook) {
+		diag("%s: no hook (no rcu-debug build); skipped", name);
+		return 0;
+	}
+	if (pipe(fds) < 0) {
+		fprintf(stderr, "%s: pipe failed\n", name);
+		return -1;
+	}
+	seam_red_hook = hook;
+	/* Same fork discipline as excl_neg_expect_sigabrt. */
+	rcu_thread_offline();
+	call_rcu_before_fork();
+	pid = fork();
+	if (pid < 0) {
+		call_rcu_after_fork_parent();
+		rcu_thread_online();
+		close(fds[0]);
+		close(fds[1]);
+		fprintf(stderr, "%s: fork failed\n", name);
+		return -1;
+	}
+	if (pid == 0) {
+		/* The abort is the pass condition: leave no core. */
+		struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
+
+		call_rcu_after_fork_child();
+		rcu_thread_online();
+		(void) setrlimit(RLIMIT_CORE, &rl);
+		close(fds[0]);
+		if (dup2(fds[1], STDERR_FILENO) < 0)
+			_exit(4);
+		close(fds[1]);
+		seam_red_child();
+	}
+	call_rcu_after_fork_parent();
+	rcu_thread_online();
+	close(fds[1]);
+	/* Drain the pipe before the wait, so the child never blocks on it. */
+	while ((n = read(fds[0], buf + len, sizeof(buf) - 1 - len)) != 0) {
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		len += (size_t) n;
+		if (len == sizeof(buf) - 1) {
+			char sink[4096];
+
+			while ((n = read(fds[0], sink, sizeof(sink))) > 0 ||
+					(n < 0 && errno == EINTR))
+				;
+			break;
+		}
+	}
+	buf[len] = '\0';
+	close(fds[0]);
+	if (waitpid(pid, &status, 0) != pid) {
+		fprintf(stderr, "%s: waitpid failed\n", name);
+		return -1;
+	}
+	if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT ||
+			!strstr(buf, "FT SEAM: ")) {
+		fprintf(stderr, "%s: child %s %d, expected SIGABRT with "
+			"\"FT SEAM: \"; its stderr:\n%s\n", name,
+			WIFSIGNALED(status) ? "killed by signal" :
+				"exited with code",
+			WIFSIGNALED(status) ? WTERMSIG(status) :
+				WEXITSTATUS(status), buf);
+		return -1;
+	}
+	return 0;
+}
+
+static int test_seam_red_root(void)
+{
+	return seam_red_expect_abort(_cds_ft_debug_seam_red,
+		"seam red (root lock)");
+}
+
+static int test_seam_red_born(void)
+{
+	return seam_red_expect_abort(_cds_ft_debug_seam_red_born,
+		"seam red (born lock)");
+}
+
 /* ------------------------------------------------------------------ */
 /* CDS_FT_WRITER_EXTERNAL_SYNC: the caller synchronizes its writers.  */
 /*                                                                    */
@@ -50188,6 +50325,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_excl_validate_writer_writer);
 	RUN_TEST(test_excl_validate_excl_reader_writer);
 	RUN_TEST(test_excl_validate_concurrent_reader_writer_no_rcu);
+	RUN_TEST(test_seam_red_root);
+	RUN_TEST(test_seam_red_born);
 	RUN_TEST(test_external_sync_in_contract);
 	RUN_TEST(test_external_sync_coarse_control);
 	RUN_TEST(test_excl_validate_external_sync_unserialized);
