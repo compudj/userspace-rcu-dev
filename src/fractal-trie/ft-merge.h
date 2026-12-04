@@ -2892,7 +2892,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
  * - a NOSPLIT point: an empty slot at @dst_key, or a built branch /
  *   displaced external.  ft_store_at_graft_point grafts it post-drain.  It
  *   draws from a pre-filled reserve, so it cannot fail on the arena.
- * *handled is always set true here, so the caller never falls through.
+ * The caller returns the status as is: every return here ends the merge.
  *
  * @okey_dst / @okey_src are ORDINAL.  @dst_key is the APPLICATION dst key
  * (the ordered-list splice-pos descent remaps it).
@@ -2910,8 +2910,7 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 		struct cds_ft *src_ft,
 		const uint8_t *okey_dst, const uint8_t *dst_key, size_t dst_key_len,
 		const uint8_t *okey_src, size_t src_key_len,
-		struct cds_ft_inode_flag *payload, unsigned long cnt_src,
-		bool *handled)
+		struct cds_ft_inode_flag *payload, unsigned long cnt_src)
 {
 	struct ft_glue glue;
 	struct cds_ft_alloc_reserve reserve;
@@ -2952,8 +2951,6 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	struct ft_flip_txn *run_splice_txn = NULL;
 	/* Sampled before any attempt: see ft_fault_any_armed(). */
 	const bool fault_armed = ft_fault_any_armed();
-
-	*handled = false;
 
 	/*
 	 * Classify the dst graft point with a build-invisible prep.  A GLUE
@@ -3075,7 +3072,6 @@ retry_merge:
 	glue.fuse_free_list = true;	/* reserved free-list headroom above (§4.B) */
 	prep = ft_graft_build(dst_ft, okey_dst, dst_key_len, payload, cnt_src,
 			&d, &glue, /*outer*/ NULL);
-	*handled = true;
 	if (prep == FT_GRAFT_PREP_RETRY) {
 		/*
 		 * Compressed-divergence @cn fence miss: a peer owns @cn.  Nothing
@@ -4162,7 +4158,6 @@ diverged:
 	 * reclaimed by that unlink.
 	 */
 	if (ks == FT_GRAFT_SWAP_EXACT || ks == FT_GRAFT_SWAP_KEY_SHORTER) {
-		bool handled;
 		struct cds_ft_inode_flag *payload;
 		const uint8_t *gokey = okey_dst, *gappkey = dst_key;
 		size_t glen = dst_key_len;
@@ -4198,11 +4193,9 @@ diverged:
 
 		status = ft_merge_graft_subpos_inplace(dst_ft, src_ft,
 			gokey, gappkey, glen, okey_src, src_key_len,
-			payload, cnt_src, &handled);
-		if (handled) {
-			FT_TP(merge_exit, (int) status);
-			return status;
-		}
+			payload, cnt_src);
+		FT_TP(merge_exit, (int) status);
+		return status;
 	}
 
 	/*
@@ -4212,14 +4205,19 @@ diverged:
 	 * - a non-empty dst by the build-invisible spine copy;
 	 * - an empty dst root or whole-source move by their failure-free root
 	 *   swaps;
-	 * - a diverged / absent dst point by ft_merge_graft_subpos_inplace
-	 *   (which always reports handled).
+	 * - a diverged / absent dst point by ft_merge_graft_subpos_inplace,
+	 *   whose status is returned as is.
 	 * No shape falls through.  So the old detach-then-graft fallback and
 	 * its rollback are gone.  That fallback was the last path that carried
 	 * the double-OOM leak.
+	 *
+	 * Abort in every build.  Nothing has moved here, so an OK would
+	 * report a merge that did not happen.
 	 */
-	assert(0 && "cds_ft_merge_at: unhandled merge shape");
-	status = CDS_FT_STATUS_OK;
+	fprintf(stderr, "FT: cds_ft_merge_at: unhandled merge shape %d\n",
+		(int) ks);
+	fflush(stderr);
+	abort();
 out:
 	FT_TP(merge_exit, (int) status);
 	return status;
