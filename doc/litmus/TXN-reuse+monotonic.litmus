@@ -33,8 +33,8 @@ C TXN-reuse+monotonic
  *     So the selector's values name slot a's target cells only.
  *
  * Run under the memory model in doc/litmus/model/: see
- * doc/litmus/README.md.  This test gives the same result without the
- * commit which that copy adds.
+ * doc/litmus/README.md.  This test gives the same result without
+ * commit 90aff78db146, which that copy carries.
  *
  * Port of the kernel's RCU-txn+reuse+monotonic.
  *)

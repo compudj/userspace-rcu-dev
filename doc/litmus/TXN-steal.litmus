@@ -42,8 +42,8 @@ C TXN-steal
  *     r1 = junk case could never show.
  *
  * Run under the memory model in doc/litmus/model/: see
- * doc/litmus/README.md.  This test gives the same result without the
- * commit which that copy adds.
+ * doc/litmus/README.md.  This test gives the same result without
+ * commit 90aff78db146, which that copy carries.
  *
  * herd7 has no RCU flavor other than its own, so rcu_read_lock() stands
  * for the caller flavor's read-side critical section.

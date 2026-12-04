@@ -20,10 +20,12 @@ directory:
     herd7 -I model -conf linux-kernel.cfg FT-floor+gp.litmus
 
 That copy carries one change which upstream does not have yet: see
-`model/README.md`. Until upstream merges it, upstream LKMM gives
-Sometimes with a data-race flag (DATARACE) for TXN-recycle. Every other
-test in this directory gives the same result under the copy and under
-upstream LKMM.
+`model/README.md`. Under upstream LKMM, TXN-recycle gives Sometimes
+with a data-race flag (DATARACE). Its section below says why. Every
+other LKMM test here gives the same result under both models: on
+2026-12-04, each of them ran with herd7 7.58 under the copy and under
+upstream LKMM (Linux 29a091362b99). The TXN-cache tests run under the
+C11 model, so this does not concern them.
 
 Each test writes the bad outcome in its `exists` clause. "Never" means
 that herd7 finds no execution with that outcome. The `Result:` line of
@@ -67,27 +69,26 @@ The raise must also stay inside the insert's writer scope. A graft,
 merge or rekey reads the hint after its gate's grace period, and the
 scope's read-side section is what that grace period waits for.
 
-Checked with herd7 7.58 and the memory model of the Linux tree, on
-2026-11-26. On 2026-12-04, each test took 2 s to 3 minutes, and
-FT-floor+gp+during-max about 9 minutes.
+Checked with herd7 7.58 on 2026-11-26, with the memory model of a
+kernel tree's `tools/memory-model`. Checked again on 2026-12-04 with
+the copy in `model/` and with upstream LKMM: same results. On
+2026-12-04, FT-floor+gp+during-max took about 9 minutes, and each other
+test of this section 2 s to 3 minutes.
 
 ## TXN-steal, TXN-recycle, TXN-reuse: reuse of a descriptor block
 
 These are ports of the kernel's RCU-txn tests
 (Documentation/litmus-tests/rcu/RCU-txn+*.litmus, from the patch
 "Documentation/litmus-tests: Add RCU pseudo-transaction tests") to the
-single-writer engine of <urcu/rcu-txn-sw.h>. They run under the
-memory model in `model/`, which carries commit 90aff78db146
-("tools/memory-model: Let a grace period bound a plain load"):
+single-writer engine of <urcu/rcu-txn-sw.h>.
 
-    herd7 -I model -conf linux-kernel.cfg TXN-steal.litmus
-
-Without that commit, the LKMM reports a data race in TXN-recycle. Its
-rules do not let rcu_read_unlock() and the grace period bound the
+TXN-recycle needs the change which the copy in `model/` carries:
+commit 90aff78db146 ("tools/memory-model: Let a grace period bound a
+plain load"). Without it, the LKMM reports a data race in TXN-recycle.
+Its rules do not let rcu_read_unlock() and the grace period bound the
 reader's plain loads when another process does the reuse, after a
 release/acquire hand-off. The commit adds a test of that pattern,
-Documentation/litmus-tests/rcu/RCU+sync+handoff.litmus. The other TXN
-tests give the same result with and without the commit.
+Documentation/litmus-tests/rcu/RCU+sync+handoff.litmus.
 
 SRCU stands for the read side of the descriptor cache
 (<urcu/rcu-txn-cache.h>):
