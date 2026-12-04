@@ -14923,6 +14923,54 @@ unsigned int ft_ord_sentinel_edges(struct cds_ft *ft,
  * Returns -EEXIST if the destination is not, or no longer, empty.
  */
 #define FT_ROOT_FENCE_REREAD_MAX	4
+
+/*
+ * WHY THE BULK ROOT TAKES NEED NO LANE.  Two helpers take a root word
+ * outside ft_op_begin(): this fence, on the old root of the destination,
+ * and ft_root_lock_take(), on @root_lock.  So they never queue behind
+ * the lane's @active.  Their callers are the bodies of graft, merge_at
+ * and graft_swap:
+ *   - ft-graft.h, ft_graft_keylen(): the fence of the key_len == 0 path,
+ *     and the take on the source root;
+ *   - ft-merge.h, ft_merge_at_inner(): the fence of the empty-dst path,
+ *     and the take on the destination root after it;
+ *   - ft-merge.h, ft_merge_spine_copy(): the take on the source root.
+ * An op which earned the lane cannot lose to these takes, and they
+ * cannot lose to it.  The trie of each take is one of these:
+ *   - EXCLUSIVE: the source of every one of these ops (graft, merge_at
+ *     and graft_swap refuse a live source with BUSY).  No other op runs
+ *     on an exclusive trie, so no op of it holds or wants the word.
+ *   - FINE and shared: the destination.  The body runs inside the bulk
+ *     gate, with @bulk_lock and the FT-wide writer lock held
+ *     (ft_bulk_window_owner).  The gate's grace period drained every
+ *     op which sampled the gate clear.  Every later op queues on the
+ *     writer lock for its whole scope: point ops, compaction steps,
+ *     rank recount steps and the writers' rank promotions.  Reader
+ *     promotions sample the gate and skip.  @bulk_lock excludes the other bulk ops.  No lock of an
+ *     op outlives its scope: its txn releases it at commit or abort.
+ *     So while the body holds the writer lock, no other op holds a lock
+ *     word of the trie, or tries to take one.  The body holds the writer
+ *     lock from before the fence until after its commit.  A compaction
+ *     may keep @active raised between its steps, but it holds no lock
+ *     word there.
+ *   - COARSE: every writer holds the FT-wide writer lock, and the body
+ *     holds it.  EXTERNAL_SYNC: the application excludes every writer.
+ * A refused fence is not retried: the op returns BUSY.  So it ages no
+ * op either.
+ *
+ * ft_root_take_excludes_peers() asserts the trie side of this in debug
+ * builds.
+ */
+static inline
+bool ft_root_take_excludes_peers(const struct cds_ft *ft)
+{
+	if (ft->exclusive)
+		return true;
+	if (ft->lock_fine)
+		return ft_bulk_window_owner(ft);
+	return ft->external_sync || ft_wlock_held == ft;
+}
+
 static inline
 /*
  * @shared_out: did this call DEDUPE onto a fence an outer frame already holds,
@@ -14945,6 +14993,8 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 {
 	unsigned int attempt;
 
+	/* No lane op can meet this fence: see above. */
+	urcu_assert_debug(ft_root_take_excludes_peers(dst_ft));
 	for (attempt = 0; attempt < FT_ROOT_FENCE_REREAD_MAX; attempt++) {
 		/*
 		 * Resolve a peer's parked flip proxy, exactly as
@@ -16049,6 +16099,11 @@ int ft_root_lock_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 
 	if (!txn)
 		return 0;
+	/*
+	 * Only bulk bodies call this, outside ft_op_begin().  No lane op can
+	 * meet the take: see ft_root_take_excludes_peers().
+	 */
+	urcu_assert_debug(ft_root_take_excludes_peers(ft));
 	set[0].anchor = &ft->root_lock;
 	set[0].lock_only = true;
 	ret = ft_dlm_acquire_set(ft, ctx, set, 1);
