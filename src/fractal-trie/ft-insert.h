@@ -626,11 +626,15 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 				ft_ord_cell_lnode(succ0)) >= 0)
 			goto spliced;
 splice_conflict:
-		ft_free_unpublished_split_cluster(ft, ic->created,
-			ic->nr_created);
 		ft_flip_txn_conflict(ic->txn);
 		ft_flip_txn_destroy(ic->txn);
 		ic->txn = NULL;
+		/*
+		 * After the destroy: the spine may be locked at birth on
+		 * ic->txn, so its registry may hold the fresh nodes.
+		 */
+		ft_free_unpublished_split_cluster(ft, ic->created,
+			ic->nr_created);
 		return URCU_TXN_STATUS_ABORT;
 spliced:;
 	}
@@ -2492,6 +2496,7 @@ int ft_attach_node(struct cds_ft *ft,
 	struct cds_ft_inode_flag *iter_node_flag, *iter_dest_node_flag,
 				*created_nodes[FT_MAX_DEPTH];
 	struct cds_ft_inode *old_recompacted_node = NULL;
+	struct cds_ft_inode *dest_unpub = NULL;	/* freed after ic->txn */
 	/* Nested held-set frame for the reserve; see its use below. */
 	struct ft_lock_ctx rctx;
 	int ret, i, nr_created_nodes = 0;
@@ -3126,12 +3131,14 @@ int ft_attach_node(struct cds_ft *ft,
 			 * back-pointer.  No-op under exclusion.
 			 *
 			 * @iter_dest is a successfully-built fresh copy that is
-			 * NOT tracked in created_nodes[].  So free it here,
-			 * before the shared unwind.
+			 * NOT tracked in created_nodes[].  The recompaction may
+			 * have locked it at birth on ic->txn, so the txn's lock
+			 * registry may hold it.  So the shared unwind frees it,
+			 * after it destroys ic->txn, as for the detach's DEL
+			 * copy (87f6a7b8).
 			 */
 			if (ft_get_parent_slot(idest_meta, ft) != attach_node_flag_ptr) {
-				free_cds_ft_node_unpublished(ft,
-					ft_node_ptr(iter_dest_node_flag));
+				dest_unpub = ft_node_ptr(iter_dest_node_flag);
 				ret = -EAGAIN;
 				goto check_error;
 			}
@@ -3464,6 +3471,8 @@ check_error:
 			ft_flip_txn_destroy(ic->txn);
 			ic->txn = NULL;
 		}
+		if (dest_unpub)
+			free_cds_ft_node_unpublished(ft, dest_unpub);
 		for (i = 0; i < nr_created_nodes; i++) {
 			if (ft_node_compressed(created_nodes[i]))
 				free_compressed_node_unpublished(ft,
