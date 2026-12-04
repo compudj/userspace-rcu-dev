@@ -48655,12 +48655,14 @@ static void rrp_set_y_heat(struct cds_ft *ft, unsigned long heat)
 
 /*
  * One case of test_rank_reader_promote_threshold, on a new trie.  Set
- * Y's heat to @heat.  With @writes, turn the writers' follow-on on and
- * insert 32 keys below Y; else run one query on Y.  Set *@promoted to
- * whether Y is counted then, and *@attempts to the move of the reader
- * attempts.  With @then_query, a query on Y follows, and *@promoted2
- * tells whether Y is counted after it.  Return 1 when the heat clock
- * moved meanwhile: the heat then halved, and the case must be retried.
+ * Y's heat to @heat.  With @writes, turn the writers' follow-on on,
+ * insert 32 keys below Y, and turn it off again.  Else run one query on
+ * Y.  Set *@promoted to whether Y is counted then, and *@attempts to the
+ * move of the reader attempts.  With @then_query, run a query on Y next,
+ * and set *@promoted2 to whether Y is counted after it.  Return 1 when
+ * the heat clock moved before *@promoted was read: the heat then halved,
+ * and the case must be retried.  Return -1 when a check of the trie
+ * fails, else 0.
  */
 static int rrp_threshold_case(unsigned long heat, bool writes,
 		bool then_query, bool *promoted, unsigned long *attempts,
@@ -48704,17 +48706,18 @@ static int rrp_threshold_case(unsigned long heat, bool writes,
 }
 
 /*
- * Test 14 (decision 8 of section 5.6.2): a rank query notes a candidate
- * below 2T (FT_RANK_READER_PROMOTE_T); the writers' follow-on keeps T
+ * Test 14 (decision 8 of section 5.6.2).  A rank query notes a candidate
+ * below 2T (FT_RANK_READER_PROMOTE_T).  The writers' follow-on keeps T
  * (FT_RANK_PROMOTE_T).  _cds_ft_debug_rank_promote_t gives both.  Each
- * case sets Y's heat on a new trie, and is retried when an epoch ends
- * before its check (about every 16.8 ms), since that halves the heat:
+ * case sets Y's heat on a new trie.  An epoch ends about every 16.8 ms
+ * and halves the heat, so a case during which one ends is retried.
  *   - heat 2T: a query makes no attempt, and Y stays uncounted;
  *   - heat 2T - 1: a query promotes Y;
  *   - heat T, with the writers' follow-on on: the count walks of 32
  *     inserts below Y stop at Y, and 2 of these stops are sampled (1 in
- *     16).  Each sample adds one, so the heat stays below 2T.  No writer
- *     promotes Y.  A query then does;
+ *     16).  Each sample adds one, so the heat goes from T to T + 2.  It
+ *     stays at T or more, so no writer promotes Y.  It stays below 2T
+ *     when T >= 3, so a query then promotes Y;
  *   - the control of the last case: at heat 0, the same inserts make a
  *     writer promote Y.  So those inserts reach the follow-on.
  */

@@ -1330,8 +1330,8 @@ unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft)
 }
 
 /*
- * The metadata of the node which starts at depth @len on the path of
- * @key, or NULL when no node starts there.
+ * Return the metadata of the node which starts at depth @len on the path
+ * of @key, or NULL when no node starts there.
  */
 static
 struct cds_ft_metadata *ft_debug_rank_meta_at(struct cds_ft *ft,
@@ -1405,10 +1405,11 @@ int _cds_ft_debug_rank_node_set_heat(struct cds_ft *ft, const uint8_t *key,
 
 /*
  * _cds_ft_debug_rank_promote_t: set *@writer to the heat below which a
- * writer promotes a node (FT_RANK_PROMOTE_T, T), and *@reader to the
- * heat below which a rank query notes a candidate (FT_RANK_RD_T: 2T,
- * or the bench knob).
- * _cds_ft_debug_rank_epoch: the current epoch of the heat clock.
+ * writer promotes a node (FT_RANK_PROMOTE_T, T).  Set *@reader to the
+ * heat below which a rank query notes a candidate (FT_RANK_RD_T: 2T, or
+ * the bench knob).
+ *
+ * _cds_ft_debug_rank_epoch: return the current epoch of the heat clock.
  */
 void _cds_ft_debug_rank_promote_t(unsigned long *writer,
 		unsigned long *reader);
