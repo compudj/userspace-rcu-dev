@@ -1434,8 +1434,8 @@ bool cds_ft_empty(struct cds_ft *ft)
 	 * Empty trie: the root has no children and no NIL-key entries.
 	 * For popcount root, nr_child is derived from the bitmap.  A
 	 * freshly-allocated (calloc'd) root with bitmap == 0 correctly
-	 * reports nr_child == 0.  Resolve the state word through the MCAS
-	 * proxy (§9): a peer's mid-commit FT_STATE_PROXY word would
+	 * reports nr_child == 0.  Resolve a parked proxy in the state
+	 * word (§9): a peer's mid-commit FT_STATE_PROXY word would
 	 * otherwise read as garbage count bits.
 	 */
 	if (ft_meta_nr_child_load(rmeta) != 0)

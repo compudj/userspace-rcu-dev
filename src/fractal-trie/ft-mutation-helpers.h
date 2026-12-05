@@ -1432,9 +1432,10 @@ static void ft_dt_will_write(const struct ft_rec_dbg *r)
 	/*
 	 * ☠ THE ENGINE CAN ONLY END OWNERSHIP, NEVER ESTABLISH IT.  A settle
 	 * that writes LOCK|s back is an ABORT-RESTORE of a take the op already
-	 * made with its own CAS.  It is not a new take.  (The commit is
-	 * single-driver, rcu-txn-mcas.h "no helping": the settling thread IS
-	 * the committing op.)  Treating such a write as a take reported
+	 * made with its own CAS.  It is not a new take.  One thread drives a
+	 * commit end to end (urcu_txn_sw__excl_owner checks it in debug
+	 * builds), so the settling thread IS the committing op.  Treating such
+	 * a write as a take reported
 	 * 644-12,644 phantom double takes per run.
 	 *
 	 * Only the FT's own acquire CASes and the born store take a word.
@@ -1500,10 +1501,11 @@ static void ft_dt_will_write(const struct ft_rec_dbg *r)
 			(const void *) r->slot, ft_ll_violation_tid(),
 			(uint64_t) 0);
 	/*
-	 * ☠ AN ENGINE SETTLE THAT CLEARS ANOTHER THREAD'S FENCE.  The commit
-	 * is single-driver (rcu-txn-mcas.h: "no helping"), so this thread IS
-	 * the committing op.  When it settles a release-shaped record on a
-	 * word a DIFFERENT tid took, that is a steal through a record.  The
+	 * ☠ AN ENGINE SETTLE THAT CLEARS ANOTHER THREAD'S FENCE.  One thread
+	 * drives a commit end to end (urcu_txn_sw__excl_owner checks it in
+	 * debug builds).  So this thread IS the committing op.  When it
+	 * settles a release-shaped record on a word a DIFFERENT tid took, that
+	 * is a steal through a record.  The
 	 * plain-release check cannot see it: its report is off for the engine.
 	 *
 	 * The count is NOT filtered on the live word; the comment below says
@@ -4031,8 +4033,8 @@ static __thread unsigned int ft_acq_contended;
  * refused acquire actually saw:
  *  - a LOCKed word: a holder, preemption-stretched or not;
  *  - a PROXY/TOMBSTONE word: the replan class;
- *  - a set commit that lost the MCAS race on words whose pre-checks all
- *    passed CLEAN.
+ *  - a read-set guard that failed after every take succeeded
+ *    (ft_acq_guards_ok).
  */
 static __thread unsigned int ft_dbg_acq_dirty_lock;
 static __thread unsigned int ft_dbg_acq_dirty_other;
@@ -9113,9 +9115,9 @@ static void ft_sa_pend_bailed(const struct ft_flip_txn *t);
 /*
  * Drop an FT flip-txn that was NOT committed: an op aborted before publishing,
  * on an OOM or a no-op path.  Nothing was stored into any slot
- * (freeze-before-install).  So this frees any live (uncommitted) MCAS
- * descriptor and the handle.  No grace period is owed.  Registered LOCK fences
- * are cleared.  The marked nodes stay live: nothing retires them.
+ * (freeze-before-install).  So this frees the txn's record set
+ * (ft_txn_discard) and the handle.  No grace period is owed.  Registered
+ * LOCK fences are cleared.  The marked nodes stay live: nothing retires them.
  */
 
 static inline
@@ -9142,8 +9144,7 @@ void ft_flip_txn_destroy(struct ft_flip_txn *t)
 		t->nr_locks = 0;
 	}
 	/*
-	 * Leave a BOUND persistent handle clean for the op's next attempt and
-	 * for its urcu_txn_end(), which would otherwise double-destroy.  A
+	 * Leave a BOUND persistent handle clean for the op's next attempt.  A
 	 * sticky out-of-memory mark is kept, so an OOM already recorded on the
 	 * handle still surfaces.  Harmless for a standalone txn (@own dies with
 	 * the wrapper).
@@ -9925,9 +9926,10 @@ void ft_guard_unheld_abort(const char *what, const void *slot,
  * handle.  The op recorded its edge set straight into @mtxn as it built.  @t is
  * consumed.
  *
- * The commit publishes the whole recorded edge set atomically (one status-word
- * flip).  It OWNS the descriptor reclaim.  It defers the reclaim through the
- * FT's RCU flavor, or frees the descriptor in place on the exclusive build.
+ * The commit publishes the whole recorded edge set atomically: one store
+ * flips the selector of its flip group (urcu_txn_sw_group_commit).  It OWNS
+ * the descriptor reclaim.  It defers the reclaim through the FT's RCU flavor,
+ * or frees the descriptor in place on the exclusive build.
  *
  * The commit returns:
  * - OK.  A bounded (or glue-reserved) txn pre-sized @mtxn, so its commit is
@@ -9936,14 +9938,14 @@ void ft_guard_unheld_abort(const char *what, const void *slot,
  *   sticky-ENOMEM.  Nothing is parked (freeze-before-install): the structure
  *   is byte-for-byte untouched.
  * - ABORT.  An acquire miss: a lock-set member was not acquired.  Nothing
- *   is parked.  A commit cannot fail on a peer.  Under the MCAS engine,
+ *   is parked.  A commit cannot fail on a peer: the engine commit never
+ *   returns ABORT (urcu_txn_sw_commit_flavor).  Under the MCAS engine,
  *   ABORT also meant that a peer writer froze a guarded node, or won a
  *   forward-slot expected-value CAS, between this op's descent and its
  *   commit.
  *
- * ABORT is SURFACED to the caller, not retried in place.  The commit consumes
- * the descriptor: urcu_txn_commit reclaims it even on abort.  So re-driving
- * the same @mtxn would short-circuit to a spurious OK with nothing published.
+ * ABORT is SURFACED to the caller, not retried in place.  On an acquire miss
+ * the commit destroys @t and discards its records (ft_flip_txn_destroy).
  * The FT op re-reads the tree and rebuilds a fresh txn (re-descend), per
  * doc/design/step4-concurrent-engine-plan.md.  The ABORT return is what tells
  * it to.  Under the retained single-writer exclusion ABORT never occurs, so
@@ -11003,9 +11005,9 @@ void __ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 	 * ({live_state -> live_state}):
 	 *   - ft_flip_txn_guard_installed_child;
 	 *   - the recompaction sweep's child validate.
-	 * Their whole product is the CAS's expected-old comparison.  rcu-txn.h
-	 * calls that shape urcu_txn_validate.  Parking one does TWO wrong
-	 * things, NEITHER of which needs a peer writer:
+	 * Under the MCAS engine, their whole product was the CAS's expected-old
+	 * comparison (urcu_txn_validate in rcu-txn.h).  Parking one does TWO
+	 * wrong things, NEITHER of which needs a peer writer:
 	 *
 	 *   1. The check disappears (a park cannot fail).  That check is what
 	 *      catches a node ALREADY frozen or locked when the record was
@@ -11014,9 +11016,7 @@ void __ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 	 *   2. Worse, the value parked is @live_state: the word with TOMBSTONE
 	 *      and LOCK MASKED OUT.  So the commit CLEARS a tombstone (on a
 	 *      node whose grace period is running) or a DLM lock the op does
-	 *      not hold.  And settle() writes old_ptr BLIND.  So even an
-	 *      ABORTED commit stomps those bits: the abort stops being
-	 *      byte-for-byte clean.
+	 *      not hold.
 	 *
 	 * The guard's own header already said it, under the MCAS engine: an
 	 * SW park validates nothing (it cannot fail), so recording this
@@ -11359,9 +11359,9 @@ void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
  * trusting an assert the shipping flags disable.
  *
  * ☞ AND IT RESOLVES THE PARK, IT DOES NOT REFUSE IT.  The owner is not unknown
- * when the word is parked.  It is one indirection away, through the record's
- * MCAS status word.  ft_resolve_flip_proxy does exactly that for every reader
- * that loads a parent pointer.
+ * when the word is parked.  It is one indirection away, through the proxy's
+ * commit decision (ft_txn_parked_resolve).  ft_resolve_flip_proxy does exactly
+ * that for every reader that loads a parent pointer.
  *
  * Answering NULL instead would count a KNOWABLE owner as "there was nothing to
  * hold".  Every owner column is guarded on that result.  So NULL would push
@@ -12469,30 +12469,22 @@ void ft_flip_txn_record_state_kind(struct ft_flip_txn *t,
 
 /*
  * MW LOCK_FINE DLM (Step 1, see
- * doc/design/mw-writer-lock-escalation-model.md): the composable
- * one-commit lock-set acquire.
+ * doc/design/mw-writer-lock-escalation-model.md): the lock-set acquire.
  *
  * An op derives its lock-set + read-set by a read-only plan (following
- * back-edges).  It records both onto a DEDICATED acquire flip-txn, NOT onto
- * the content lane: acquiring on the content txn circular-waits on the
- * domain (escalation model §5).  It commits the acquire txn as ONE
- * all-or-none MCAS.  Compose:
+ * back-edges).  ft_dlm_acquire_set_at then takes each word with a plain
+ * CAS (ft_dlm_lock_now), in address order.  It checks the read set once,
+ * after the last take (ft_acq_guards_ok).  On a refusal it releases what it
+ * took.
  *
- *   struct ft_flip_txn *acq = ft_flip_txn_create_bounded(nr_lock + nr_guard);
- *   if (ft_dlm_lock(acq, C_meta, &snapC)) { ft_flip_txn_destroy(acq); goto replan; }
- *   ft_dlm_guard_parent(acq, C_meta, pf_P);   // read-set: C.parent still == P
- *   if (ft_dlm_lock(acq, P_meta, &snapP)) { ... }
- *   if (ft_flip_txn_commit(ft, acq) != URCU_TXN_STATUS_OK) goto replan;
- *
- * On commit OK, every locked node holds LOCK and every guarded back-edge was
- * validated at the linearization point.  The caller then registers each node
- * in its CONTENT txn's locks[].  It records the terminal from the captured
- * @snap, exactly as the incremental scheme does today.  The terminal is a
- * release {LOCK|snap -> snap} or a retire {-> TOMBSTONE|snap}.
+ * On success, every locked node holds LOCK and every guarded back-edge was
+ * validated.  The caller then registers each node in its CONTENT txn's
+ * locks[].  It records the terminal from the captured snapshot.  The
+ * terminal is a release {LOCK|snap -> snap} or a retire {-> TOMBSTONE|snap}.
  *
  * This is deadlock-free.  The take fails on a dirty or held member, or on a
- * re-homed guarded back-edge.  It never blocks.  On failure NOTHING is
- * acquired (all-or-none -> abort-and-regrow).
+ * re-homed guarded back-edge.  It never blocks.  On failure NOTHING stays
+ * acquired (abort-and-regrow).
  */
 
 
@@ -12507,10 +12499,10 @@ void ft_flip_txn_record_state_kind(struct ft_flip_txn *t,
  * set is IDENTICAL to ft_dlm_lock's: PROXY, dead, or already LOCKED.  So
  * this function refuses exactly the words that ft_dlm_lock refuses.
  *
- * ☞ THIS IS THE POINT OF THE EXERCISE.  An engine acquire that loses its CAS
- * has already PLANTED proxies.  So its descriptor owes a grace period
- * (rcu-txn-mcas.h: the abort path calls call_rcu_fn unconditionally).
- * MEASURED: 1.2M such aborts per leg once contention feeds back on itself,
+ * ☞ THIS IS THE POINT OF THE EXERCISE.  Under the MCAS engine, an engine
+ * acquire that lost its CAS had already PLANTED proxies.  So its descriptor
+ * owed a grace period (the abort path called call_rcu_fn unconditionally).
+ * MEASURED then: 1.2M such aborts per leg once contention fed back on itself,
  * against ~150k healthy.  A failed CAS here writes nothing that anyone can
  * reference: no descriptor, no proxy, no reclaim, nothing to defer.  The
  * retry costs a re-descend, not a grace period.
@@ -14076,16 +14068,14 @@ eagain:
 	ft_dlm_acquire_set_at(__func__, __LINE__, (ft), (ctx), (set), (nr))
 
 /*
- * THE ENGINE-LANE COUNTER, declared here because its first user is below and a
- * macro must exist before it is used.
+ * THE ENGINE-LANE COUNTER.
  *
- * It counts a cell word recorded by a producer that never ASKED who owns it:
+ * It counted a cell word recorded by a producer that never ASKED who owns it:
  *   - the engine's urcu_txn_list_replace_prepare lanes;
  *   - the direct urcu_txn_store_mw pair in
  *     ft_txn_list_insert_between_prepare.
- * This lane is invisible to every FT_CELL_OWNER bucket, because those are
- * counted INSIDE the predicate this lane skips.  So it needs a counter of its
- * own.  It cannot be inferred from a shortfall in the total.
+ * Both lanes are gone with the MCAS engine.  Nothing calls
+ * FT_COW_ENGINE_LANE now, so the counter stays at 0.
  */
 #ifdef FT_DEBUG_CELL_OWNER
 __attribute__((weak)) unsigned long ft_cow_engine_lane;
@@ -14450,25 +14440,25 @@ uintptr_t ft_edge_tag(const struct ft_ord_cell_edge *edge)
  *   blind store lands on top of it
  *                                     committed edge is gone
  *
- * A lost list link is a lost key.  The other order is safe: X stores, then
- * Y's CAS sees a changed word and retries.  That is why this is rare and
+ * A lost list link is a lost key.  The other order was safe: X stored, then
+ * Y's CAS saw a changed word and retried.  That is why the loss was rare and
  * load-shaped, not deterministic.
  *
- * ☠ THE ENGINE'S SW/MW KIND DETECTOR CANNOT SEE IT, so a green
- * --enable-rcu-debug gate is not evidence either way.  urcu_txn_record_chain
- * resolves via urcu_txn_find(t, slot).  The duplicate-slot assert loops over
- * t->recs[].  Both look at ONE descriptor.  Two CONCURRENT txns recording one
- * slot with different kinds is outside what it examines.
+ * ☠ THE MCAS ENGINE'S SW/MW KIND DETECTOR COULD NOT SEE IT, so a green
+ * --enable-rcu-debug gate was not evidence either way.  urcu_txn_record_chain
+ * resolved via urcu_txn_find(t, slot).  The duplicate-slot assert looped over
+ * t->recs[].  Both looked at ONE descriptor.  Two CONCURRENT txns recording
+ * one slot with different kinds were outside what it examined.
  *
- * MEASURED, this commit's shape, per-node, 78,447 cell edges:
+ * MEASURED under the MCAS engine, per-node, 78,447 cell edges:
  *
  *   CONVERTED (anchor held)     43,936   56.0%
  *   neighbour is the sentinel   10,306   13.1%   no holder exists at all
  *   anchor NOT HELD             24,205   30.9%   3 acquires, all ft-remove.h
  *
- * There is also a SECOND LANE, which the census above does not even count.
- * ft_txn_list_insert_between_prepare records BOTH its edges
- * urcu_txn_store_mw unconditionally (FT_AB_OWN_NA).  That is 19,628 stores
+ * There was also a SECOND LANE, which the census above did not count.
+ * ft_txn_list_insert_between_prepare recorded BOTH its edges with
+ * urcu_txn_store_mw unconditionally (FT_AB_OWN_NA).  That was 19,628 stores
  * from ft-insert.h:459, on the same words this function parks SW.
  *
  * ☞ SO THE RULE IS ONE DISCIPLINE PER WORD.  The transition completes only
@@ -14719,12 +14709,8 @@ static void ft_cow_report(void)
 		ft_cow_note_site((t), true);				\
 	} while (0)
 /*
- * A cell word recorded by a producer that never ASKED who owns it: the engine
- * lanes (urcu_txn_list_replace_prepare) and the direct urcu_txn_store_mw pair
- * in ft_txn_list_insert_between_prepare.  Invisible to every bucket above,
- * because those bucket counts are taken inside the predicate this lane skips --
- * which is exactly why it needs a counter of its own rather than being inferred
- * from a shortfall.
+ * The engine lane (see FT_COW_ENGINE_LANE above).  It no longer exists, so
+ * nothing counts it.
  */
 #else
 # define FT_COW(c)	do { } while (0)
@@ -15190,7 +15176,7 @@ void ft_ord_cell_flip_one(struct ft_ord_cell_edge *edge)
  * Edge old/new TARGET for an ordinal-cell link: a real cell @c, or the trie's
  * circular-sentinel pseudo-cell when the link points "off the end" (@c NULL).
  * lnode is the cell's first field (offset 0), so this ft_ord_cell * value is
- * bit-identical to the urcu_txn_list_node * actually stored in the slot.
+ * bit-identical to the urcu_txn_sw_list_node * actually stored in the slot.
  *
  * In the sentinel topology the per-trie head/tail endpoint flips are no longer
  * separate edges.  The first/last cell's neighbour IS the sentinel.  So
@@ -15696,10 +15682,9 @@ void ft_root_edge_flip(struct cds_ft *ft,
  * @state_slot is a scalar uintptr_t, not a pointer slot.  But a uintptr_t and
  * a void * are the same width.  So the word rides the SAME {slot, old, new}
  * edge machinery as a structural pointer edge.  (The existing flips already
- * cast cds_ft_inode_flag ** to ft_ord_cell **.)  The commit depends on the
- * writer count:
- *   - under one writer it is a plain store of @new_state;
- *   - under multi-writer MCAS it becomes a CAS-with-expected on the word.
+ * cast cds_ft_inode_flag ** to ft_ord_cell **.)  The commit writes it like
+ * any recorded edge.  A lone edge is a plain store of @new_state.  Otherwise
+ * it is parked, flipped with the rest, then settled to @new_state.
  *
  * This is the "commit it" primitive.  It lets a node-state change (e.g. the
  * remove-side nr_child--) ride the op's flip commit instead of mutating the
@@ -15745,10 +15730,10 @@ void ft_state_edge(struct ft_ord_cell_edge *edge, uintptr_t *state_slot,
  * Apply @f(s) to the state word through a proxy-tolerant CAS loop.
  *
  * The prior shape was a raw read plus one release store of the derived value.
- * When a peer's MCAS proxy was parked at the read, it wrote f(latch-pointer)
- * back into the word.  For example, proxy|TOMBSTONE is a corrupted record
- * pointer.  The peer's settle then CAS-misses it, leaving a dangling latch
- * forever.
+ * Under the MCAS engine, when a peer's proxy was parked at the read, it wrote
+ * f(latch-pointer) back into the word.  For example, proxy|TOMBSTONE is a
+ * corrupted record pointer.  The peer's settle then CAS-missed it, leaving a
+ * dangling latch forever.
  *
  * The loop does two things:
  *   - It waits out a parked proxy.  The owner settles in bounded steps.  Under
@@ -15833,9 +15818,9 @@ void ft_meta_nr_child_dec_flip(struct cds_ft_metadata *meta)
  * DETACHED from the trie.
  *
  * Under one writer this is one uncontended CAS on a node about to be
- * reclaimed (behaviour-identical).  Under multi-writer MCAS, a concurrent
- * writer targeting the node validates the mark (expected = live).  So its
- * commit fails once the node is dead (doc §4.B).  The CAS loop keeps the mark
+ * reclaimed (behaviour-identical).  A peer's lock take refuses a dead word
+ * (ft_dlm_lock_now), so no peer can lock the node once it is dead
+ * (doc §4.B).  The CAS loop keeps the mark
  * from trampling a parked latch or a peer's concurrent state commit.
  *
  * Infallible.  Idempotent: re-marking a dead node is a same-value CAS.  The
@@ -15857,7 +15842,7 @@ void ft_meta_tombstone_set_flip(struct cds_ft_metadata *meta)
  * flip-txn commit.
  *
  * The state word reserves bit 0 (FT_STATE_PROXY) for the engine's in-band
- * proxy marker.  So the mark rides an MCAS edge like any structural slot.  A
+ * proxy marker.  So the mark rides a recorded edge like any structural slot.  A
  * concurrent reader of nr_child resolves the transient proxy via
  * ft_meta_nr_child_load.
  *
@@ -16030,17 +16015,10 @@ uintptr_t ft_flip_txn_record_tombstone(struct ft_flip_txn *t,
  * is strictly stronger, so a converted site REPLACES its guard rather than
  * adding to it".
  *
- * ★ WHY THAT MATTERS FOR SPEED, not just tidiness.  A guard recorded BESIDE
- * this edge lands on the SAME state word.  That is a second touch of a slot
- * the transaction has already touched.  The engine's age-0 fast path refuses
- * to resolve precisely that: it keeps a Bloom filter but never calls find.  So
- * any same-slot coincidence sets esc_pending and FORCES the commit to ABORT
- * unpublished.  It is re-run at age 1+, where the full chaining path runs
- * (rcu-txn.h, "the trade: age 0 never runs find, at the price of a whole extra
- * attempt").  Keeping both records therefore costs EVERY such insert a second
- * commit attempt.  One in-place ft_unit run measured 650460 age-0 aborts with
- * both records, versus 2256 with the single fused record: a 278x difference.
- * Same-slot chaining is CORRECT, but on this path it is never free.
+ * ★ UNDER THE MCAS ENGINE IT ALSO MATTERED FOR SPEED.  A second record on
+ * the same state word forced an age-0 abort and a second commit attempt.
+ * One ft_unit run measured 650460 age-0 aborts with both records, versus
+ * 2256 with the single fused record.
  *
  * ORDERING / RESERVATION.  The edge is recorded in the guard's slot.  So it
  * inherits the arm's existing guard reservation (net-zero).  It also stays on
@@ -16379,9 +16357,9 @@ bool ft_cell_deleted(const struct ft_ord_cell *c)
  * mark whose edge did not move.  The SENTINEL is never deleted and its two
  * ends are two locks, so it is excluded from T3/T4.
  *
- * Every producer of a mark (urcu_txn_list_del_prepare, _replace_prepare,
- * ft_ord_cell_unsplice_edges, the cell-swap site) records the mark AND both
- * neighbour edges in ONE descriptor, so a committed mark whose neighbour edge
+ * Every producer of a mark (ft_ord_cell_unsplice_edges,
+ * ft_ord_cell_swap_edges, ft_rekey_fresh_cell_substitute) records the mark
+ * AND both neighbour edges in ONE txn, so a committed mark whose neighbour edge
  * did not move is the defect.  A disagreement pointing at a LIVE cell is
  * one-way staleness (a whole-trie graft_swap's displaced run) and the
  * staleness answer below re-plans it.
@@ -19381,14 +19359,16 @@ int ft_ord_cell_find_pred_from_head(struct cds_ft *ft,
  *   pred->next: cell -> succ
  *   succ->prev: cell -> pred
  *   cell->next: succ -> succ|FT_LIST_MARK    (the DELETION MARK)
- * They are EXACTLY urcu_txn_list_del_prepare's edge set on @cell->lnode; the
- * public op is used directly where the cell records straight into a held txn
- * (the point ops), while the fused removes build into this edge array to
- * commit the cell unsplice and the structural unlink in one flip.
+ * They are the edge set of the concurrent list's delete on @cell->lnode
+ * (urcu_txn_list_del_prepare, which FT no longer calls).  The fused removes
+ * build into this edge array to commit the cell unsplice and the structural
+ * unlink in one flip.
  *
- * THE MARK IS LOAD-BEARING under concurrent writers.  It is the ONLY thing
- * that two checks of urcu_txn_list_insert_after_prepare can see: deleted-pos
- * (-ENOENT) and deleted-neighbour (-EAGAIN).  An unmarked dead cell keeps
+ * THE MARK IS LOAD-BEARING under concurrent writers.  Two checks see a
+ * deleted cell only through it:
+ *  - ft_txn_list_insert_between_prepare refuses a deleted @pos (-ENOENT);
+ *  - ft_cell_plan_still_valid reads a neighbour's mark under the take.
+ * An unmarked dead cell keeps
  * bit-identical links.  Take a peer's splice whose position search captured
  * this cell as pred/succ before the unsplice.  Without the mark, that splice
  * would commit INTO the dead segment whenever the neighbour values still
@@ -19637,7 +19617,7 @@ unsigned int ft_ord_cell_swap_edges(struct cds_ft *ft,
 	 * Sentinel topology: @pred / @succ resolve to the sentinel when
 	 * @old_cell is the list first / last.  So &pred->lnode.next /
 	 * &succ->lnode.prev IS the old head / tail relocation.  These are the
-	 * same two edges as urcu_txn_list_replace_prepare.  They are built
+	 * same two edges as urcu_txn_sw_list_replace_prepare.  They are built
 	 * into the fusion array so that the head swap rides the SAME flip as
 	 * a second reader-visible structural edge.
 	 */
@@ -19654,11 +19634,10 @@ unsigned int ft_ord_cell_swap_edges(struct cds_ft *ft,
 	edges[n].new_target = new_cell;
 	n++;
 	/*
-	 * Deletion mark on the RETIRED cell.  This is urcu_txn_list_del_prepare
-	 * parity: see ft_ord_cell_unsplice_edges.  Take a peer's splice that
-	 * captured @old_cell as its pred/succ before this swap.  Without the
-	 * mark, it would find its bit-identical links and commit into the
-	 * retired cell.  Readers mask the bit.
+	 * Deletion mark on the RETIRED cell, as in ft_ord_cell_unsplice_edges.
+	 * Take a peer's splice that captured @old_cell as its pred/succ before
+	 * this swap.  Without the mark, it would find its bit-identical links
+	 * and commit into the retired cell.  Readers mask the bit.
 	 */
 	edges[n].tag = FT_TXN_TAG;
 	edges[n].slot = (struct ft_ord_cell **) &old_cell->lnode.next;
@@ -28233,8 +28212,9 @@ void ft_glue_tombstone_free_list(struct ft_glue *g)
 		/*
 		 * Fuse the freeze into @txn (committed with the forward publish
 		 * below) when the committer reserved for it; else a standalone
-		 * lone-edge flip.  urcu_txn_store upgrades a repeat slot in place,
-		 * so a second apply_deferred pass costs no extra reservation.
+		 * lone-edge flip.  ft_txn_record merges a repeat slot onto its
+		 * first record.  So a second apply_deferred pass costs no extra
+		 * reservation.
 		 */
 		if (g->fuse_free_list) {
 			uintptr_t old = ft_flip_txn_record_tombstone(g->txn, meta);
@@ -29698,8 +29678,8 @@ void ft_glue_record_splices(struct cds_ft *ft, struct ft_glue *g,
 					prev_old, (void *) tail, FT_HLIST_PREV_TAG);
 			/*
 			 * Reserved up front (two edges per splice), so this
-			 * cannot fail.  If it ever did, -ENOMEM is STICKY to
-			 * the commit (rcu-txn.h).  Then the whole flip fails,
+			 * cannot fail.  If it ever did, -ENOMEM is STICKY
+			 * (ft_txn_record).  Then the whole flip fails,
 			 * the forward link beside it never installs, and no
 			 * member is left with a head's word.
 			 */
@@ -29785,9 +29765,8 @@ enum urcu_txn_status ft_glue_publish(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 * ONE flip instead of a bare ft_publish_to_parent.  The stores are
 	 * the forward slot and, for a compressed parent, its SKIP_X dual.  A
 	 * lone edge still reduces to a single release store.  But both stores
-	 * now ride a {slot, old, new} descriptor:
-	 * - the compressed dual flips atomically (no torn window);
-	 * - a future MCAS commit covers the publish uniformly.
+	 * now ride a {slot, old, new} descriptor, so the compressed dual flips
+	 * atomically (no torn window).
 	 * Un-abortable (the op's failure-free section), so it commits through
 	 * the caller-PRE-RESERVED @txn (ft_ord_cell_flip_into, infallible).
 	 */

@@ -2393,8 +2393,8 @@ void ft_rekey_detach_free_unpublished(struct cds_ft *ft,
  *
  * ft_rekey_cow_stop's fences live in a fn-scope array, not in a lock-SET.
  * cow_stop reaches 17 distinct anchors on the unit fixture.  A set is the unit
- * the MCAS install SORTS for deadlock-free acquisition, so the array is the
- * right home for them.  But "not a set" was read as "not in the registry
+ * ft_dlm_acquire_set_at SORTS for deadlock-free acquisition, so the array is
+ * the right home for them.  But "not a set" was read as "not in the registry
  * either".  The registry is a different question: it is what a RECORD-time
  * owner check can see (ft_flip_txn_owns reads locks[] and nothing else).
  *
@@ -3147,8 +3147,8 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * child takes ft_glue_defer_edge's DEFERRED arm.  The copy's own
 	 * parent word is then RECORDED at apply time instead of stored.  That
 	 * word already carries a record of a different KIND from the forward
-	 * publish, and urcu_txn_record_chain refuses this
-	 * (`r->kind == kind`).  It was measured: an abort on
+	 * publish.  Under the MCAS engine, urcu_txn_record_chain refused
+	 * this (`r->kind == kind`).  It was measured: an abort on
 	 * rekey_merge(dst "ba", src "aab").  Every other glue publish top is
 	 * glue-built and therefore takes the FRESH arm, a plain store into
 	 * an unpublished body.  Tracking puts this copy on the same path.
@@ -3755,9 +3755,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * It was measured twice on inv_rekey_coarse_mixed_writers, with both
 	 * halves of the gate lifted. First 400 runs (2026-08-16). Then 16,711
 	 * moves with 0 retries. The refusal histogram inverts the story.
-	 * Coarse refuses ~0.47% per move. Its dominant refusal is the final
+	 * Coarse refused ~0.47% per move. Its dominant refusal was the final
 	 * MCAS commit aborting, which is exactly what the retry lane
-	 * absorbs.  FINE, the mode that ships, refuses ~390% per move and
+	 * absorbs.  FINE, the mode that ships, refused ~390% per move and
 	 * terminates fine.
 	 *
 	 * EXCLUSION was the real reason. It was fixed, not refuted. This
@@ -8700,8 +8700,7 @@ detach_bail:
 		unsigned int cn;
 
 		/*
-		 * DISTINCT-SLOT precondition.  It is the engine's
-		 * (rcu-txn-mcas.h): a txn's records must target
+		 * DISTINCT-SLOT precondition: this txn's records must target
 		 * pairwise-distinct slots.  Two of the six edges coincide iff
 		 * a dst neighbour IS a src neighbour:
 		 *  - dst_pred == src_pred puts two records on

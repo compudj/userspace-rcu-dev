@@ -1745,9 +1745,9 @@ int ft_node_recompact(enum ft_recompact mode,
 	 */
 	/*
 	 * DLM Step 1 (see doc/design/mw-writer-lock-escalation-model.md):
-	 * acquire the WHOLE lock-set {C, P, (GP)} in ONE all-or-none MCAS up
-	 * front.  This replaces the incremental marks (C here, P at the
-	 * inherit, GP at the skip-dual).
+	 * acquire the WHOLE lock-set {C, P, (GP)} up front, all or none
+	 * (ft_dlm_acquire_set).  This replaces the incremental marks (C here,
+	 * P at the inherit, GP at the skip-dual).
 	 *
 	 * §9.3: P is resolved from C and validated.  The read-set guard
 	 * C.parent==P (and P.parent==GP) rides the SAME commit.  So a re-home
@@ -1879,7 +1879,7 @@ int ft_node_recompact(enum ft_recompact mode,
 			return -EAGAIN;
 
 		/*
-		 * ACQUIRE {C, (P), (GP)} + read-set guards in one MCAS.
+		 * ACQUIRE {C, (P), (GP)} + read-set guards, all or none.
 		 *
 		 * C's guard validates the plan's racy read of its parent.  With
 		 * a hint the parent identity is the CALLER's.  An ordinary
@@ -2220,7 +2220,7 @@ int ft_node_recompact(enum ft_recompact mode,
 			 * fresh copy would then invert its publish slot
 			 * against the wrong parent and fault
 			 * ft_slot_to_byte.  ft_resolve_parent_slot recovers
-			 * the pair from a single MCAS status snapshot.  That
+			 * the pair from a single decision snapshot.  That
 			 * is a plain read when no re-home is in flight, so
 			 * single-writer is unchanged.
 			 */
@@ -3865,8 +3865,8 @@ skip_copy:
 	 * @metadata is the old node's metadata):
 	 *  - under one writer this is a no-op store: nothing reads the bit,
 	 *    and the arena re-zeroes metadata on reallocation;
-	 *  - under multi-writer it is the freeze mark a concurrent MCAS
-	 *    writer validates.
+	 *  - under fine locking it is the freeze mark: a peer's lock take
+	 *    refuses a TOMBSTONE word (ft_dlm_lock_now).
 	 * This covers every recompact retire: recompact-on-insert, delete
 	 * shrink (DEL), and cds_ft_compact relocation.
 	 *

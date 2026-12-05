@@ -2599,7 +2599,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			 * reader-visible slot.  Express the lone root edge as a
 			 * single-edge flip descriptor.  It is one release
 			 * store, like a bare rcu_assign_pointer.  This keeps
-			 * the swap MCAS-expressible like the list-on path.
+			 * the swap a recorded edge like the list-on path.
 			 */
 			ft_root_edge_flip(src_ft, &src_ft->root,
 				src_ft->root, ft_node_flag(fresh_root, 0));

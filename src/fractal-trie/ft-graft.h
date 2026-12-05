@@ -2602,7 +2602,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * overwrites them.
 		 *
 		 * List off: head/tail are unused.  The swap reduces to the
-		 * two lone root edges, MCAS-expressible like the list-on
+		 * two lone root edges, recorded as txn edges like the list-on
 		 * path.  Both are root positions with parent == NULL, so no
 		 * internal synchronize_rcu is required.
 		 */
@@ -2725,9 +2725,10 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		bool nosplit_prepared = false;
 		/*
 		 * Post-swap store commit status (§11 drop abort-safety).
-		 * Under the drop the attach commit CAN abort.  Its MCAS
-		 * footprint conflicts with a peer beyond the single fenced
-		 * word of the pre-swap fence.
+		 * Under the drop the attach commit CAN abort: an acquire
+		 * miss returns ABORT (ft_flip_txn_commit).  (Under the MCAS
+		 * engine its footprint could also conflict with a peer beyond
+		 * the single fenced word of the pre-swap fence.)
 		 *
 		 * Both commit arms set it.  It gates the OLD-node reclaim on
 		 * a real retire.  On abort the store is attempted again.
@@ -4582,11 +4583,10 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * See the two close sites.
 	 *
 	 * @optxn is NEVER bound into a commit: they all use standalone
-	 * ft_flip_txn_create_bounded.  So optxn->desc stays NULL and
-	 * urcu_txn_end() never reaches urcu_txn_destroy().  An earlier attempt
-	 * at this pattern was reverted for a double free.  That double free is
-	 * designed out here.  The invariant is the grep "optxn appears only
-	 * in init/begin/end/bail".
+	 * ft_flip_txn_create_bounded.  So @optxn.txn never holds a record set.
+	 * An earlier attempt at this pattern was reverted for a double free.
+	 * That double free is designed out here.  The invariant is the grep
+	 * "optxn appears only in init/begin/end/bail".
 	 *
 	 * @gs_open is a VARIABLE, not a re-test of @gs_bracket at each exit.
 	 * A re-evaluated condition is a second chance to disagree with the

@@ -716,7 +716,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		fresh_meta->parent_word = ft_parent_word(ft, pub_parent);
 		/*
 		 * DLM Step 1: acquire {src_cn (RETIRE), pub_parent (RELEASE)}
-		 * in one MCAS up front, with the guard
+		 * up front, all or none, with the guard
 		 * src_cn.parent==pub_parent.  This replaces the pub_parent
 		 * lock_or_guard and the plain src_cn tombstone: a peer state
 		 * change under the fence now aborts.  This
@@ -1444,7 +1444,7 @@ struct ft_chain_compress_reclaim {
  *    as before.
  *
  * The replaced nodes (@boundary, @parent_cn, @child_cn) are enumerated
- * explicitly at the commit.  So a future MCAS can fold each one's sequence
+ * explicitly at the commit.  So a later change can fold each one's sequence
  * counter into the same transaction.
  */
 /*
@@ -1862,8 +1862,8 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 */
 	if (ft->lock_fine) {
 		/*
-		 * Acquire the WHOLE chain-compress lock-set in ONE all-or-none
-		 * MCAS: {B, parent_CN, child_CN, publish_parent}.  It replaces
+		 * Acquire the WHOLE chain-compress lock-set, all or none:
+		 * {B, parent_CN, child_CN, publish_parent}.  It replaces
 		 * the three incremental retire-marks and the publish_parent
 		 * lock_or_guard.
 		 *  - B, parent_CN and child_CN are RETIRE members: their bodies
@@ -3518,7 +3518,7 @@ int ft_detach_node(struct cds_ft *ft,
 	 *
 	 *  - Flip-proxy: @detach_parent_flag_ptr is a forward child slot (the
 	 *    grandparent's slot to the holder).  A concurrent recompaction
-	 *    re-home transiently parks a type-7 MCAS proxy in it.  A raw
+	 *    re-home transiently parks a type-7 flip proxy in it.  A raw
 	 *    load feeds that proxy to cds_ft_item_to_metadata() at the top
 	 *    of the up-walk below and faults.  That is the SAME crash the
 	 *    loop-body parent read guards against, but on iteration 0.
@@ -4416,8 +4416,8 @@ int ft_detach_node(struct cds_ft *ft,
 		 * tombstones are RECORDED into the replace's publish txn
 		 * just below.  They flip ATOMICALLY with the commit that
 		 * unlinks the chain.  So:
-		 *   - a concurrent MCAS writer targeting any of these nodes
-		 *     validates the mark (expected = live) and fails;
+		 *   - once they commit, a concurrent writer's lock take
+		 *     refuses these nodes (ft_dlm_lock_now refuses TOMBSTONE);
 		 *   - an aborted replace leaves them live and unmarked (no
 		 *     stranded dead-but-linked node).
 		 * The walk is read-only on the orphan subtree.  The replace

@@ -66,7 +66,7 @@ static __attribute__((destructor)) void ft_ipd_report(void)
  * The attach machinery parks a flip proxy in the structural slot.  The proxy
  * resolves to the OLD value, so the key stays invisible.  The attach
  * machinery records the settle information here.  insert_done then adds the
- * ordered-list neighbour edges to the SAME batch.  One MCAS flip commit makes
+ * ordered-list neighbour edges to the SAME batch.  One flip commit makes
  * the key reachable in the structural index AND splices it into the cell
  * list.  A reader can never observe the fresh head without its cell in the
  * list (2026-06 review, 2.13).
@@ -349,7 +349,7 @@ unsigned int ft_insert_created_registered(struct cds_ft *ft,
 /*
  * Park the deferred LIVE re-parent edge (split-compressed one-commit) into
  * @txn.  The live old child's back-pointer then flips to its new cluster
- * parent at the single MCAS flip commit.  It flips ATOMICALLY with the
+ * parent at the single flip commit.  It flips ATOMICALLY with the
  * forward structural edge and the ordered-list neighbour edges.
  *
  * That back-pointer is the only field a reanchor up-walk reads to recover a
@@ -1224,7 +1224,8 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 
 /*
  * DLM Step 1 (see doc/design/mw-writer-lock-escalation-model.md).  Acquire
- * the compressed-split lock-set {CN, P} in ONE all-or-none MCAS up front.
+ * the compressed-split lock-set {CN, P} up front, all or none
+ * (ft_dlm_acquire_set).
  * This replaces the incremental CN lock-acquire here plus the P
  * lock_or_guard inside ft_insert_publish_or_park.  It mirrors the recompact
  * hoist ({C,P}).
@@ -1307,7 +1308,8 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 #endif
 
 	/*
-	 * ACQUIRE {CN, P, child} + the read-set guard CN.parent==P in ONE MCAS.
+	 * ACQUIRE {CN, P, child} + the read-set guard CN.parent==P, all or
+	 * none (ft_dlm_acquire_set).
 	 *
 	 * The acquire is bound to the op's PERSISTENT handle when there is one.
 	 * It then ages and takes its lane turn (struct ft_lock_ctx.op).
@@ -1452,7 +1454,7 @@ int ft_insert_commit_arm(struct cds_ft *ft, struct ft_insert_commit *ic,
  * batch.  The head is published by storing it into @metadata->external_nodes
  * (not a child slot).  So park a flip proxy THERE: readers resolve it via
  * ft_dereference_external.  The structural publish then commits atomically
- * with the ordinal-cell splice at the single MCAS flip commit.  There is no
+ * with the ordinal-cell splice at the single flip commit.  There is no
  * transient half-spliced list state.  The slot settles direct
  * (publish_to_parent false: there is no parent child-slot to re-encode).
  * @ic must be armed.
@@ -1647,7 +1649,7 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 
 	/*
 	 * DLM Step 1.  Under LOCK_FINE, acquire the whole split lock-set
-	 * {CN, P} in one all-or-none MCAS up front.  P is CN's parent, the
+	 * {CN, P} up front, all or none.  P is CN's parent, the
 	 * value-swap publish target ft_insert_publish_or_park writes into
 	 * below.  This replaces the incremental CN mark here plus the P lock
 	 * inside publish_or_park.  Non-DLM / non-lock_fine keeps the single
@@ -2009,7 +2011,7 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	 *
 	 * Capture @cur_parent from the SAME resolved snapshot that validates
 	 * the slot.  A peer re-home commits cn_meta->parent and the
-	 * state-word slot offset as ONE co-committed MCAS pair.  A separate
+	 * state-word slot offset as ONE co-committed pair.  A separate
 	 * raw re-read of the parent below could return a peer's freshly
 	 * re-homed parent P2 while @parent_slot still indexes the old parent
 	 * P1.  ft_set_parent would then invert (P2, @parent_slot) and fault
@@ -2050,8 +2052,9 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	/*
 	 * @cur_parent came from the guard's ft_resolve_parent_slot snapshot.
 	 * It is consistent with @parent_slot: a peer re-home commits the
-	 * parent and its slot offset as one MCAS pair.  The pair is resolved
-	 * from a single status snapshot, so it cannot tear.
+	 * parent and its slot offset in one commit.  The pair is resolved
+	 * from a single decision snapshot (ft_resolve_parent_slot), so it
+	 * cannot tear.
 	 *
 	 * Do NOT re-read cn_meta->parent here.  A raw reload could observe a
 	 * peer's re-homed parent while @parent_slot still indexes the old
@@ -2482,7 +2485,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 	 *
 	 * Wire top_flag's back-pointer from ONE resolved (parent, slot)
 	 * snapshot (§9 / see ft_split_compressed_insert).  A peer re-home
-	 * commits cn_meta->parent and its slot offset as one MCAS pair.  So a
+	 * commits cn_meta->parent and its slot offset in one commit.  So a
 	 * raw re-read of the parent could pair a re-homed parent P2 with
 	 * @parent_slot, which still indexes the old parent P1.  That would
 	 * fault ft_slot_to_byte with an out-of-range rank against P2's
@@ -3978,7 +3981,7 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	 */
 	/*
 	 * DLM Step 1: under LOCK_FINE, acquire the whole split lock-set up
-	 * front, in one all-or-none MCAS: CN, P, and CN's child when it is
+	 * front, all or none: CN, P, and CN's child when it is
 	 * an internal node (ft_insert_dlm_acquire_split).  P is CN's parent
 	 * @d->up[0].nf, the value-swap publish target below.  This mirrors the
 	 * diverge builder.  Non-DLM / non-lock_fine keeps the single CN
@@ -4056,8 +4059,8 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 		 * so wiring it before the forward exposes the unpublished
 		 * cluster to an up-walk.  An atomic flip needs the one-commit
 		 * txn we just failed to allocate.  There is no
-		 * MCAS-expressible publish on this path: a bare forward store
-		 * would sit outside the descriptor set.  Only a clean abort
+		 * atomic publish on this path: a bare forward store
+		 * would sit outside the txn's record set.  Only a clean abort
 		 * remains.  The caller surfaces MEMORY_ERROR.  insert_done
 		 * resets node->prev for a retry.
 		 */
@@ -8191,9 +8194,8 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			 *  - it swings the predecessor's next and the
 			 *    successor's prev from @old_node to @new_node;
 			 *  - it builds @new_node's links.
-			 * The freeze rides the swap (doc §4.B).  So a racing
-			 * del/insert_after fails its old-value check once
-			 * this is a concurrent engine.  Multi-edge: readers
+			 * The freeze rides the swap (doc §4.B).  The swap has
+			 * several edges, so readers
 			 * resolve the transient interior-next proxies via
 			 * cds_ft_node_next_rcu.  It marks @old_node, so the
 			 * common freeze below is skipped for this case.

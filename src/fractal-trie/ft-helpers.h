@@ -1075,7 +1075,7 @@ void ft_metadata_set_external_nodes(struct cds_ft_inode_flag *node_flag,
  * to 4 cycles.
  */
 /*
- * nr_keys is an MCAS-transacted scalar.  On the rank-stats-ON path the
+ * nr_keys is a transacted scalar.  On the rank-stats-ON path the
  * order-statistics count is folded into the op's flip-txn.  So it is exact
  * under concurrent writers, and not a drifting approximate aggregate.
  *
@@ -1426,7 +1426,7 @@ struct cds_ft_inode_flag *ft_head_parent_word_carry(
  * RESOLVED-POINTER CONTRACT.
  *
  * A slot under an in-flight commit does not hold a node.  It holds a pointer
- * to the transaction's MCAS record, tagged FT_FLIP_PROXY_TAG (low nibble 0xF).
+ * to the transaction's proxy, tagged FT_FLIP_PROXY_TAG (low nibble 0xF).
  * Every structural predicate MISREADS such a flag and does not reject it:
  *
  *	ft_node_external(proxy)   -> (0xF & 0b11) == 0b00  -> false
@@ -1585,8 +1585,8 @@ unsigned long ft_node_type(struct cds_ft_inode_flag *node)
  * Flip-proxy encoding (see <urcu/rcu-txn-sw.h>).  cds_ft_merge_at needs
  * to switch a whole set of back-pointers (and the merge-point forward
  * slot) from their old to their new target with no mixed-regime window.
- * Each such slot transiently holds a tagged pointer to a MCAS proxy
- * latch; a single MCAS flip commit store flips them all atomically.
+ * Each such slot transiently holds a tagged pointer to a proxy latch.  One
+ * store to the flip group's selector flips them all atomically.
  *
  * A proxy is tagged as a synthetic INTERNAL node of type-index 7, the
  * maximal tag value (low nibble (FT_INTERNAL_MASK | FT_TYPE_MASK) == 0xF).
@@ -1785,7 +1785,7 @@ void ft_maybe_prefetch_nta(const void *ptr)
  *
  * It also RESOLVES a parked flip proxy.  A "new key at an existing internal
  * node" publish parks a proxy in external_nodes.  The proxy lets the publish
- * commit atomically with the ordinal-cell splice, in one MCAS flip commit.
+ * commit atomically with the ordinal-cell splice, in one flip commit.
  * So a reader loading external_nodes must resolve it to the old/new head,
  * exactly as it does for a child slot.  In the common case the word holds a
  * real head with the proxy tag clear.  The cost is then a single
@@ -3253,20 +3253,20 @@ static void ft_dt_glue_report(void)
  * a CONSISTENT snapshot.  It tolerates a mid-commit atomic re-home (Phase 4.3).
  *
  * A re-home commits @meta->parent_word (a type-7 flip-proxy) and
- * @meta->parent_slot_offset (FT_STATE_PROXY) as ONE 2-edge MCAS txn.
- * Resolving each field with a SEPARATE status load can tear across the
- * commit's status flip:
+ * @meta->parent_slot_offset (FT_STATE_PROXY) as ONE 2-edge txn.
+ * Resolving each field with a SEPARATE decision load can tear across the
+ * commit's flip:
  *
  *   resolver                           re-home commit
  *   --------                           --------------
  *   read parent -> OLD
- *                                      flip the status
+ *                                      flip the selector
  *   read offset -> NEW
  *   compute a slot address off the
  *   wrong parent body
  *   ft_slot_to_byte: OOB
  *
- * So the two edges must be driven from a SINGLE status snapshot.  When
+ * So the two edges must be driven from a SINGLE decision snapshot.  When
  * @meta->parent_word carries the proxy, take its commit's decision @t and
  * read it ONCE (ft_txn_decision_committed).  Resolve BOTH edges through it.
  * A re-home that begins mid-snapshot is caught by the coherence re-read of
@@ -3436,7 +3436,7 @@ struct cds_ft_inode_flag **ft_get_parent_slot(const struct cds_ft_metadata *meta
  *
  * When it recorded neither, the pair is a PEER's to change, and a peer's
  * re-home may be parked on both words right now.  Two independent loads can
- * then tear.  The MCAS engine waits each one out until that commit decides.
+ * then tear.  The MCAS engine waited each one out until that commit decided.
  * But an SW proxy flips at any instant, so the parent could resolve old and
  * the offset new.  So take the reader's snapshot (ft_resolve_parent_slot).
  * It resolves both through one decision and re-reads the parent word.
@@ -4339,8 +4339,8 @@ static void ft_dual_site_report(void)
  * per-site is safe here because a site that cannot vouch answers false and
  * is REFUSED: the attempt is doomed, or the recorder calls abort().  It is
  * never safe because "MW and SW serialise" on its own.  For a word that
- * carries no lock in its own bits, urcu_txn_store_sw in <urcu/rcu-txn.h> is
- * categorical: "a slot is SW xor MW, globally."
+ * carries no lock in its own bits, urcu_txn_store_sw in <urcu/rcu-txn.h> was
+ * categorical under the MCAS engine: "a slot is SW xor MW, globally."
  */
 #ifdef FT_DEBUG_DUAL_SITE
 /*
@@ -4478,9 +4478,10 @@ void ft_pub_rec_add_at(const char *fn, int line,
 	 * @expected_old is the value the slot held in the snapshot the
 	 * publishing PLAN was derived from.  It is NOT a fresh *slot re-read
 	 * at record time.  A peer may publish into this slot between the plan
-	 * and the record.  Recording the plan snapshot makes the commit-time
-	 * MCAS reject (abort) that case.  A fresh raw capture would match the
-	 * peer's value and ratify the stale plan (CORE_682870 defect #1:
+	 * and the record.  Under the MCAS engine, recording the plan snapshot
+	 * made the commit-time CAS reject (abort) that case.  A fresh raw
+	 * capture would match the peer's value and ratify the stale plan
+	 * (CORE_682870 defect #1:
 	 * "stale plan ratified by fresh expected-old").
 	 */
 	rec->old_val[rec->n] = expected_old;

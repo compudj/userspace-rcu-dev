@@ -1542,7 +1542,7 @@ int ft_verify_one(const struct cds_ft *ft, FILE *out,
  * quiescence).  This is stronger than "the caller is a writer", for
  * two reasons.
  *
- * First, the walk reads slots and state words raw, with no MCAS proxy
+ * First, the walk reads slots and state words raw, with no proxy
  * resolution.  ft_verify_no_proxy_at_rest treats ANY reachable
  * in-flight proxy as an integrity error, because at rest a committed
  * txn leaves none.

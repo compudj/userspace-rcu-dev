@@ -227,7 +227,7 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 			 * reader-visible slot.  Still express it as a
 			 * single-edge flip descriptor.  It commits as one
 			 * release store, like a bare rcu_assign_pointer.
-			 * This keeps the root swap MCAS-expressible like
+			 * This keeps the root swap a recorded edge like
 			 * every other structural publish.
 			 */
 			ft_root_edge_flip(ft, &ft->root, ft->root,

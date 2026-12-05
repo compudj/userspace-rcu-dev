@@ -235,7 +235,7 @@ int ft_op_in_lane(void)
 /*
  * FT-wide-lock DROP is the DEFAULT for a FINE-locking trie (§11 rollout,
  * 2026-07-19).  A FINE trie skips the FT-wide writer mutex and relies solely
- * on its per-node node lock-sets + MCAS arbitration for writer exclusion --
+ * on its per-node node lock-sets for writer exclusion --
  * so disjoint writers run in parallel instead of serialising on one mutex
  * (doc/design/ft-wide-lock-drop-mechanics.md; certified by the §11.4 point-op
  * 1600/1600 gate and the cross-trie oracles).  COARSE tries are unaffected
@@ -871,8 +871,8 @@ struct ft_ord_cell {
 	 * are legal only while each holds P or the bulk gate.
 	 *
 	 * @lnode holds the links of the key-ordered doubly-linked list.  It is
-	 * embedded as the public concurrent bidir-list node
-	 * (<urcu/rcu-txn-list.h>).  lnode.next is the old ord_next and
+	 * embedded as the single-writer bidir-list node
+	 * (<urcu/rcu-txn-sw-list.h>).  lnode.next is the old ord_next and
 	 * lnode.prev is the old ord_prev.  ft_ord_cell_of() (container_of)
 	 * recovers the cell from a link.  ft_ord_cell_lnode() returns the link
 	 * node of a cell.
@@ -1306,7 +1306,7 @@ struct ft_pub_rec {
  * same stale reader would then walk a plausible wrong tree in silence.
  */
 /*
- * Bit layout of the per-node MCAS state word (struct cds_ft_metadata.state):
+ * Bit layout of the per-node state word (struct cds_ft_metadata.state):
  *   bit 0       proxy (in-band flip marker)
  *   bit 1       tombstone (LIVE->DEAD)
  *   bits 2-10   nr_child
@@ -1372,7 +1372,7 @@ struct ft_pub_rec {
  * acquire": return -EAGAIN and re-descend.
  *
  * TERMINALS: exactly two on a successful commit.  Both are expressed as a
- * RECORDED MCAS edge on the state word.  The expected old of that edge is the
+ * RECORDED edge on the state word.  The expected old of that edge is the
  * mark's CLEAN snapshot, never a fresh read (the CORE_682870 defect-1
  * contract).
  *
@@ -1413,16 +1413,15 @@ struct ft_pub_rec {
  * above.)
  *
  * The mask has two bits:
- *   - FT_STATE_PROXY: an engine MCAS flip is parked here.  The word holds a
- *     record pointer, not a plain state.  CASing would write
+ *   - FT_STATE_PROXY: an engine flip is parked here.  The word holds a
+ *     proxy pointer, not a plain state.  CASing would write
  *     f(latch-pointer) back.  Always waited out, in every build.
  *   - FT_STATE_LOCK: a peer holds the per-node writer lock.  It may be
  *     SW-parking this word (a retire / lock release / re-home) in an
- *     in-flight mixed sw/mw commit.  An SW park is a plain store that never
- *     validates, so a racing CAS here would clobber it (<urcu/rcu-txn.h>:
- *     "if any other transaction may store_mw() the same slot, this park
- *     races that CAS").  The correct sequence is to wait for the holder's
- *     commit to settle the word first, then CAS onto the settled value:
+ *     in-flight commit.  An SW park is a plain store that never
+ *     validates, so a racing CAS here would clobber it.  The correct
+ *     sequence is to wait for the holder's commit to settle the word
+ *     first, then CAS onto the settled value:
  *       - After a RELEASE the word is the pre-lock snapshot.  A legitimate
  *         +/-1 lands correctly.
  *       - After a RETIRE the word is TOMBSTONE|snap.  The bump is harmless:
@@ -1494,9 +1493,9 @@ struct ft_pub_rec {
  * ☠ IT DOES NOT HAVE TO BE ONE TXN.  Txn 1 takes the lock, txn 2 changes
  * state under it, txn 3 unlocks: that is correct.  The lock is what holds
  * across them, not the txn boundary.  The ORDER is the whole content of the
- * rule: MW-then-SW is the protocol, and SW-then-MW is the bug.  The engine's
- * debug police now trap exactly that bug (urcu_txn_record_chain accepts
- * `r->kind == kind || r->kind == MW`).
+ * rule: MW-then-SW is the protocol, and SW-then-MW is the bug.  The MCAS
+ * engine's debug police trapped exactly that bug (urcu_txn_record_chain
+ * accepted `r->kind == kind || r->kind == MW`).
  *
  * ⇒ SO THE RULE SPLITS BY WHETHER THE WORD CARRIES ITS OWN LOCK:
  *
@@ -2033,7 +2032,7 @@ struct cds_ft_metadata {
 	unsigned long nr_keys;
 
 	/*
-	 * Per-node MCAS state word (doc/design/mcas-multiwriter-readiness.md
+	 * Per-node state word (doc/design/mcas-multiwriter-readiness.md
 	 * §4.2).  One uintptr_t so a single committed flip-latch edge can carry
 	 * a node-state change:
 	 *   bit 0   FT_STATE_PROXY     -- in-band flip marker (set only mid-flip;
@@ -3302,21 +3301,21 @@ struct cds_ft {
 	 *
 	 * It is a PLAIN FIFO-fair mutex (<urcu/fair-mutex.h>), deliberately
 	 * NOT a transacted word driven through the txn engine.  A lock
-	 * acquire cannot ride the MCAS/escalation engine.  That engine's
-	 * progress proof assumes that a transaction AT THE LANE HEAD WILL
+	 * acquire could not ride the MCAS/escalation engine.  That engine's
+	 * progress proof assumed that a transaction AT THE LANE HEAD WILL
 	 * SUCCEED: nothing behind it can invalidate it.  But an acquire
 	 * cannot succeed until an EXTERNAL event, the holder's release.  An
-	 * escalated acquirer would hold its FIFO turn while spinning.
-	 * domain->active then funnels every txn on the domain into the lane
+	 * escalated acquirer held its FIFO turn while spinning.
+	 * domain->active then funnelled every txn on the domain into the lane
 	 * behind that waiter, INCLUDING THE HOLDER'S OWN commit and release.
-	 * This has two effects:
+	 * This had two effects:
 	 * - a circular wait;
 	 * - a fresh MCAS descriptor allocated per retry (unbounded slab
 	 *   growth).
 	 * Both were observed, under the MCAS engine.  A mutex is a mutex.
 	 *
-	 * GRACE-PERIOD RULE (the invariant rcu-txn.h:1126 also relies on): a
-	 * holder must NEVER wait on a grace period while holding this lock.
+	 * GRACE-PERIOD RULE: a holder must NEVER wait on a grace period while
+	 * holding this lock.
 	 * The writers parked on it are RCU-online and non-quiescent, so they
 	 * are exactly what prevents that grace period from completing
 	 * (deadlock).  Ops that synchronize_rcu mid-flight drop and retake
@@ -3395,7 +3394,7 @@ struct cds_ft {
 	 *   back at &ord_sentinel.node.
 	 *
 	 * In an empty (or disabled) list the sentinel points at itself
-	 * (urcu_txn_list_init).  A resolved link that equals
+	 * (urcu_txn_sw_list_init).  A resolved link that equals
 	 * &ord_sentinel.node is "off the end" (ft_ord_is_end).  The head/tail
 	 * endpoint flips are now just the sentinel node's next/prev edges.  A
 	 * normal splice whose boundary neighbour is the sentinel produces
@@ -3491,8 +3490,8 @@ struct cds_ft {
  *
  * ENCODING.  metadata->parent is a TRANSACTED slot: it carries FT's in-band
  * flip proxy.  The proxy tag is FT_INTERNAL_MASK | FT_TYPE_MASK: the low
- * FOUR bits, not one.  (The MCAS engine owns bit 0 by default and lets an
- * embedder widen it.  FT does, with type 7 == 0xF.)  So a value stored
+ * FOUR bits, not one.  (The engine takes the proxy tag from its embedder,
+ * per record.  FT uses type 7 == 0xF, FT_FLIP_PROXY_TAG.)  So a value stored
  * here is unambiguous only when its whole low nibble is clear:
  *
  *   internal          bit 0 set
@@ -4703,8 +4702,7 @@ void ft_writer_lock_scope_exit(struct cds_ft *ft)
  * This is mandatory, not an optimization.  Writers parked on the lock are
  * RCU-online and non-quiescent, so they are precisely what stops this grace
  * period from ever completing.  A holder that waits on a GP while holding the
- * lock deadlocks against its own waiters.  rcu-txn.h:1126 leans on the same
- * invariant: "the lane owner never blocks on a GP while holding the mutex."
+ * lock deadlocks against its own waiters.
  *
  * Dropping here costs no atomicity.  Every mid-op grace period in this
  * codebase sits at a seam BETWEEN two distinct commits.  At that seam:

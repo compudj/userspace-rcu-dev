@@ -883,9 +883,8 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	 *
 	 * Commit it as a lone-edge flip: one release store, no proxy.  It is
 	 * byte-identical to the bare rcu_assign_pointer it replaces.  It is
-	 * captured as a {slot, old, new} descriptor so that a future
-	 * multi-writer MCAS covers head->prev uniformly.  head->prev can be in
-	 * a concurrent head-splice / head-promote writer's word-set.
+	 * captured as a {slot, old, new} descriptor, like every other
+	 * structural edge.
 	 */
 	{
 		struct ft_ord_cell_edge edge = {

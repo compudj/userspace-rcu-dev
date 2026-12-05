@@ -174,8 +174,8 @@ struct ft_ord_cell *ft_ord_cell_resolve_ord(
 	 * Circular topology: a link "off the end" resolves to the per-trie
 	 * sentinel node, NOT NULL.  The returned value is then a pseudo-cell
 	 * (ft_ord_cell_of(&sentinel.node)).  Its ONLY valid use is the
-	 * ft_ord_is_end() boundary test.  It is a bare urcu_txn_list_node, not
-	 * a full cell, so never deref its node/parent.  Use ft_ord_first /
+	 * ft_ord_is_end() boundary test.  It is a bare urcu_txn_sw_list_node,
+	 * not a full cell, so never deref its node/parent.  Use ft_ord_first /
 	 * ft_ord_last when a NULL-if-empty endpoint is wanted.
 	 */
 	return ft_ord_cell_of(p);

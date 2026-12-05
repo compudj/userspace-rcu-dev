@@ -28,9 +28,10 @@
  *                           node-type table, and inline helpers.
  *   fractal-trie-alloc.c    the strided internal-node allocator and the
  *                           external (leaf) buddy arena.
- *   <urcu/rcu-txn.h>        the atomic multi-pointer "flip" primitive
- *   <urcu/rcu-txn-list.h>   (concurrent MCAS transaction + coherent bidir
- *                           list) used to commit a set of edges at once.
+ *   <urcu/rcu-txn-sw.h>     the single-writer atomic multi-pointer "flip"
+ *                           transaction, used to commit a set of edges at
+ *                           once (wrapped by ft-txn-engine.h).
+ *   <urcu/rcu-txn-sw-list.h> the link node of the ordered cell list.
  *
  * Node model
  * ----------
@@ -160,11 +161,10 @@
 
 /*
  * ☠ Include this header BEFORE fractal-trie-internal.h, which pulls
- * <urcu/rcu-txn.h>.  This header DEFINES the engine's abort-attribution
- * hooks.  The engine's static inlines are compiled where <urcu/rcu-txn.h> is
- * parsed.  If this header came later, the hooks would expand to the engine's
- * own inert defaults.  The instrument would then build clean and count
- * nothing.
+ * ft-txn-engine.h.  That file defines ft_txn_record() and ft_txn_commit()
+ * only when this header is included first, because they call the debug
+ * instruments declared here.  In the other order the build would fail at
+ * their first use.
  */
 #include "ft-txn-rec-dbg.h"
 /*

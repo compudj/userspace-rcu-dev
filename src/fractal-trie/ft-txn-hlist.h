@@ -69,10 +69,11 @@
  * when concurrent writers are enabled.
  *
  * Only the composable *_prepare primitives are provided: insert-after, del
- * and replace.  FT folds each into the surrounding op's MCAS txn.  The
- * ordered-cell list folds its splices the same way, via
- * urcu_txn_list_*_prepare.  So FT never needs a self-contained _rcu bracket,
- * and it never head-inserts a duplicate.
+ * and replace.  FT folds each into the surrounding op's txn.  The
+ * ordered-cell list folds its splices the same way, via its own edge
+ * builders (ft_txn_list_insert_between_prepare, ft_ord_cell_unsplice_edges).
+ * So FT never needs a self-contained _rcu bracket, and it never head-inserts
+ * a duplicate.
  */
 
 #include <errno.h>
@@ -121,7 +122,7 @@
 #define FT_HLIST_PREV_TAG	FT_FLIP_PROXY_TAG
 
 /*
- * Worst-case MCAS edge counts, for the caller's txn reservation:
+ * Worst-case edge counts, for the caller's txn reservation:
  *   - A tail append (succ == NULL) records only the single pos->next edge.
  *   - A mid-chain insert also records the succ->next load-validate guard and
  *     the succ->prev back-edge.
