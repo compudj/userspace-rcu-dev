@@ -16176,8 +16176,7 @@ void ft_flip_txn_record_release_lock(struct ft_flip_txn *t,
  * Each taken lock used to add one state-word record, its release
  * {LOCK|s -> s}.  The release now runs after the commit (@rel_after), so a
  * pure release records nothing.  The reservation is kept as it was.  Before
- * it shrinks, each site that adds it needs checking, and so does the edge
- * array that FT_ORD_CELL_SWAP_REC_MAX_EDGES sizes.
+ * it shrinks, each site that adds it needs checking.
  */
 #define FT_CELL_LOCKSET_MAX_RECORDS	6
 
@@ -19535,18 +19534,23 @@ enum urcu_txn_status ft_ord_cell_unsplice(struct cds_ft *ft,
  * reader-visible cell commit rides the latch (readiness §6).
  */
 /*
- * Worst-case records the concurrent list's replace_prepare emits into our
- * flip-txn: the load-validate guard on @next->next (only when next != prev),
- * the logical-deletion mark store on @old->next, and the two splice stores
- * prev->next and next->prev.  The single-updater list recorded only the two
- * splice stores, so migrating to the concurrent op grew the bound from 2 to 4;
- * under-reserving here would let a record-time descriptor grow fail (OOM) turn
- * a swallowed commit into a caller-visible "success" and free a still-linked
- * cell (UAF).
+ * Max edges a cell swap commits (ft_ord_cell_swap_edges): pred->next and
+ * succ->prev, which point at the cell, and the deletion mark on the retired
+ * cell's next.  Each edge is one engine record.
  */
-#define FT_ORD_CELL_SWAP_REC_MAX_EDGES	(4 + FT_CELL_LOCKSET_MAX_RECORDS)
-/* Defined below; ft_ord_cell_swap uses it to build the same edges the engine's
- * replace_prepare used to store without an owner. */
+#define FT_ORD_CELL_SWAP_MAX_EDGES	3
+/*
+ * What a cell swap reserves: its edges, plus the cell lock set.  The lock
+ * set records nothing in the engine.  But ft_flip_txn_reserve also sizes
+ * the staged release list (@rel_after) from this count, and each taken
+ * lock stages one release.  A pre-reserved txn must not grow that list.
+ * Debug builds assert that it stages no more releases than it reserved.
+ * A release build stops the process if the growth fails
+ * (ft_flip_txn_release_after_add).
+ */
+#define FT_ORD_CELL_SWAP_REC_MAX_EDGES	\
+	(FT_ORD_CELL_SWAP_MAX_EDGES + FT_CELL_LOCKSET_MAX_RECORDS)
+/* Defined below; ft_ord_cell_swap uses it to build its edges. */
 static unsigned int ft_ord_cell_swap_edges(struct cds_ft *ft,
 		struct ft_ord_cell *old_cell, struct ft_ord_cell *new_cell,
 		struct ft_ord_cell_edge *edges, unsigned int n);
@@ -19560,41 +19564,24 @@ int ft_ord_cell_swap(struct cds_ft *ft, struct ft_ord_cell *old_cell,
 	if (caa_unlikely(!t))
 		return -ENOMEM;
 	/*
-	 * Single-cell in-place replace via the public composable op: it records
-	 * prev->next: old -> new and next->prev: old -> new (plus the concurrent
-	 * list's deletion mark on old->next and, when @old is not the sole interior
-	 * cell, a load-validate guard on next->next) into our FT flip-txn.
-	 * FT_ORD_CELL_SWAP_REC_MAX_EDGES covers that set, so the pre-reserved commit
-	 * is infallible.  The concurrent list's FT_TXN_TAG applies, so the
-	 * bidirectional ordered reader resolves the splice atomically via
-	 * ft_txn_list_resolve.  Sentinel topology: @old_cell's neighbours are its
-	 * sentinel when it is the list first / last, so the same splice stores ARE
-	 * the old head / tail relocation -- no endpoint edge.  The concurrent op
-	 * takes (old, new), matching the single-updater list and cds_list_replace_rcu().
+	 * Single-cell in-place replace.  ft_ord_cell_swap_edges builds three
+	 * edges: pred->next and succ->prev, both old -> new, and the deletion
+	 * mark on old->next.  ft_ord_cell_record_into_ft records them into
+	 * our FT flip-txn, each under its owner (ft_cell_edge_owner).
+	 * FT_ORD_CELL_SWAP_REC_MAX_EDGES covers them and the lock set, so no
+	 * record grows the txn.  The edges carry FT_TXN_TAG, so the
+	 * bidirectional ordered reader resolves the splice atomically through
+	 * ft_txn_list_resolve.
 	 */
 	/*
-	 * ☠ NEITHER STATUS MAY BE DROPPED.
-	 *   - A prepare that returns -ENOENT (@old already deleted) or
-	 *     -EAGAIN (a neighbour mid-delete) records NOTHING.  The empty
-	 *     txn would then commit OK.
-	 *   - URCU_TXN_STATUS_ABORT is 1, so `commit < 0` read an aborted
-	 *     swap as success.
-	 * Either way the caller went on to retarget @head->prev at a cell the
-	 * list does not hold, and to free @old while still linked.  Both are
-	 * a peer's doing, so -EAGAIN.
+	 * ☠ THE COMMIT STATUS MAY NOT BE DROPPED.  URCU_TXN_STATUS_ABORT is
+	 * 1, so a `< 0` test reads an aborted swap as success.  The caller
+	 * would then point its @head->prev at a cell the list does not hold,
+	 * and free @old_cell while it is still linked.  An abort is a peer's
+	 * doing, so return -EAGAIN.
 	 */
 	{
-		/* Two cell words, recorded without asking who owns them. */
-		/*
-		 * ☞ STAGE 2: THE FT'S OWN RECORDER, NOT THE ENGINE'S.
-		 * urcu_txn_list_replace_prepare stores the two neighbour edges
-		 * with urcu_txn_store_mw and no owner.  So they were invisible
-		 * to the cell census and unreachable by the conversion.
-		 * ft_ord_cell_swap_edges builds the SAME edges, as the comment
-		 * above says.  ft_ord_cell_flip_into derives an owner for
-		 * each.
-		 */
-		struct ft_ord_cell_edge edges[FT_ORD_CELL_SWAP_REC_MAX_EDGES] =
+		struct ft_ord_cell_edge edges[FT_ORD_CELL_SWAP_MAX_EDGES] =
 			{ 0 };
 		struct ft_cell_plan plan = {
 			.cell = old_cell,
@@ -19611,6 +19598,7 @@ int ft_ord_cell_swap(struct cds_ft *ft, struct ft_ord_cell *old_cell,
 			return lret == -ENOMEM ? -ENOMEM : -EAGAIN;
 		}
 		n = ft_ord_cell_swap_edges(ft, old_cell, new_cell, edges, 0);
+		urcu_assert_debug(n <= FT_ORD_CELL_SWAP_MAX_EDGES);
 		ft_ord_cell_record_into_ft(ft, t, edges, n);
 		st = ft_flip_txn_commit(ft, t);
 		if (st == URCU_TXN_STATUS_OK)
@@ -19621,8 +19609,9 @@ int ft_ord_cell_swap(struct cds_ft *ft, struct ft_ord_cell *old_cell,
 
 /*
  * Append @old_cell -> @new_cell's in-place list-slot swap edges to @edges:
- * its <=2 neighbour back-edges plus any head/tail endpoint repair.  Return
- * the new count.
+ * pred->next, succ->prev and the deletion mark on @old_cell.
+ * @edges must have room for FT_ORD_CELL_SWAP_MAX_EDGES more entries.
+ * Return the new count.
  *
  * The cell keeps its list POSITION.  Only its identity moves, so @new_cell
  * inherits @old_cell's resolved predecessor/successor.

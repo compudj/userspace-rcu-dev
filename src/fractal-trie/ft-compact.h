@@ -764,7 +764,8 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 				.succ = ft_ord_cell_resolve_ord(
 					&old->lnode.next),
 			};
-			struct ft_ord_cell_edge edges[4] = { 0 };
+			struct ft_ord_cell_edge
+				edges[FT_ORD_CELL_SWAP_MAX_EDGES] = { 0 };
 			/*
 			 * The holder's lock is registered in @t, and @ctx does
 			 * not name @t.  A refused take queues on the FIFO lane
@@ -788,6 +789,8 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 			if (!sret) {
 				n = ft_ord_cell_swap_edges(ft, old, new_cell,
 					edges, 0);
+				urcu_assert_debug(n <=
+					FT_ORD_CELL_SWAP_MAX_EDGES);
 				ft_ord_cell_record_into_ft(ft, t, edges, n);
 			}
 		}
