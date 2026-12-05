@@ -1529,6 +1529,18 @@ unsigned long _cds_ft_debug_rank_restate_slot_ryw(void)
 }
 
 /*
+ * _cds_ft_debug_rank_restate_absorbed_top: return the number of re-state
+ * walks, over all tries, which started at the detach's collapse run
+ * because the collapse absorbed the top.  See step 3a'' of
+ * ft_rekey_graft_simple_attempt.
+ */
+unsigned long _cds_ft_debug_rank_restate_absorbed_top(void);
+unsigned long _cds_ft_debug_rank_restate_absorbed_top(void)
+{
+	return uatomic_read(&ft_rank_restate_absorbed_top);
+}
+
+/*
  * _cds_ft_debug_rank_restate_counted_parent: return the number of
  * re-state walks, over all tries, whose publish point is below a counted
  * node.

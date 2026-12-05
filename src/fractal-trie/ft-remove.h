@@ -1370,11 +1370,15 @@ bool ft_chain_compress_plan_stale(struct cds_ft_inode_flag *iter_node_flag,
 
 struct ft_chain_compress_reclaim {
 	/*
-	 * Two lifetimes.  Mixing them frees a live node.
+	 * Three lifetimes.  Mixing them frees a live node, or frees a node
+	 * twice.
 	 *  - The first three are the retired chain.  The caller's commit
 	 *    unlinks them, so they are freed when it succeeds.
 	 *  - @new_cn is the merged node this collapse built and recorded but
 	 *    never published.  So it is freed when the caller's commit aborts.
+	 *  - @absorbed is the caller's fresh pending top, when @new_cn
+	 *    absorbed it.  The collapse already freed it.  So compare it
+	 *    only: never read it, never free it.
 	 * ft_detach_recompact_out draws the same split between @old_node and
 	 * @new_flag.
 	 */
@@ -1382,6 +1386,7 @@ struct ft_chain_compress_reclaim {
 	struct cds_ft_compressed_node *parent_cn;
 	struct cds_ft_compressed_node *child_cn;
 	struct cds_ft_compressed_node *new_cn;	/* unpublished: free on ABORT */
+	struct cds_ft_compressed_node *absorbed;	/* freed: compare only */
 };
 
 #ifdef FEATURE_FT_SKIP_COMPRESSED
@@ -1709,6 +1714,8 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	struct cds_ft_compressed_node *pending_cn = NULL;
 	/* ...and the glue that BUILT it, which is the only owner that may free it. */
 	struct ft_glue *pending_glue = NULL;
+	/* @pending_cn once the merged node absorbed it (freed: compare only). */
+	struct cds_ft_compressed_node *absorbed_cn = NULL;
 	/*
 	 * The absorbed run's CHILD is LIVE (not built by @pending_glue).  Its
 	 * back edge is the glue's queued entry, which names the run this fold
@@ -2290,6 +2297,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			shared_txn->pending_pub_val = NULL;
 			shared_txn->pending_pub_plain = NULL;
 		}
+		absorbed_cn = pending_cn;
 		free_compressed_node_unpublished(ft, pending_cn);
 	} else {
 		new_cn->child = build_child;
@@ -2923,6 +2931,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * unpublished: every bail above frees it and returns.)
 		 */
 		reclaim->new_cn = new_cn;
+		reclaim->absorbed = absorbed_cn;
 		/*
 		 * REPORT THE FOLD, at the tail where nothing can bail any
 		 * more.  The caller's pending forward publish is now live in

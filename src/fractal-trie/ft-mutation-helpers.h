@@ -25398,6 +25398,14 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
  * So the walk finds such a run among the fresh nodes, by its child.  A
  * run which is not fresh keeps its child, and decodes as usual.
  */
+/*
+ * Red control: build with -DFT_RED_RESTATE_ABSORBED_TOP to turn off the
+ * absorbed-top arm of step 3a'' of ft_rekey_graft_simple_attempt.  The
+ * walk then starts at the freed run.
+ */
+#ifndef FT_RED_RESTATE_ABSORBED_TOP
+# define FT_RED_RESTATE_ABSORBED_TOP	0
+#endif
 /* Red control: build with -DFT_RED_RANK_NO_RESTATE to skip the walk. */
 #ifdef FT_RED_RANK_NO_RESTATE
 # define FT_RANK_RED_NO_RESTATE	1
@@ -25406,12 +25414,14 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
 #endif
 
 /*
- * Test witnesses (_cds_ft_debug_rank_restate and
- * _cds_ft_debug_rank_restate_counted_parent).
+ * Test witnesses (_cds_ft_debug_rank_restate,
+ * _cds_ft_debug_rank_restate_slot_ryw,
+ * _cds_ft_debug_rank_restate_counted_parent and
+ * _cds_ft_debug_rank_restate_absorbed_top).
  */
 static unsigned long ft_rank_restate_walks, ft_rank_restate_nodes,
 	ft_rank_restate_records, ft_rank_restate_counted_parent,
-	ft_rank_restate_slot_ryw;
+	ft_rank_restate_slot_ryw, ft_rank_restate_absorbed_top;
 
 struct ft_rank_restate {
 	struct cds_ft *ft;		/* the trie the content ends in */

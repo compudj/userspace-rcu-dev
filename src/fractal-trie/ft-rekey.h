@@ -2282,6 +2282,19 @@ void ft_rekey_fold_sweep_orphan_marks(struct ft_held_anchor *held, int *nr_held,
 
 
 /*
+ * Return true when @top is the plain flag of the fresh run which the
+ * collapse @rc absorbed and freed (@rc->absorbed).  Compare addresses
+ * only: that run is freed, so read no node.
+ */
+static inline
+bool ft_rekey_top_absorbed(const struct ft_chain_compress_reclaim *rc,
+		struct cds_ft_inode_flag *top)
+{
+	return rc->absorbed && top && ft_node_compressed(top) &&
+		ft_compressed_node_ptr(top) == rc->absorbed;
+}
+
+/*
  * A FOLDED COLLAPSE'S TWO LIFETIMES (struct ft_chain_compress_reclaim).  The
  * collapse records into this op's txn and commits nothing.  So it hands its
  * nodes back and does not free them.  When it returns, the chain it retires
@@ -3482,6 +3495,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *   - rs_stay: below a split, the node which keeps its depth.
 	 */
 	struct cds_ft_inode_flag *rs_top = NULL, *rs_parent = NULL;
+	/*
+	 * What @rs_top names at the detach.  A NOSPLIT store sets @rs_top
+	 * after the detach, from @gst_st.attached, so take that one then.
+	 */
+	struct cds_ft_inode_flag *rs_detach_top = NULL;
 	struct cds_ft_inode_flag *rs_stay = NULL;
 	struct cds_ft_metadata *rs_replaced = NULL;
 	unsigned int rs_n = 0;
@@ -8042,6 +8060,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			ret = FT_REKEY_UNCOVERED;
 			goto detach_bail;
 		}
+		rs_detach_top = rs_top ? rs_top : gst_st.attached;
 		ret = ft_detach_node(ft, &lctx_src, d_src.nfp, d_src.up[0].slot, d_src.depth,
 				false /*free_detached_subtree: S_top is retired by cow_stop*/,
 				NULL /*fuse_cell: list off*/, &pub, NULL /*run*/,
@@ -8531,22 +8550,70 @@ detach_bail:
 		 * walk at the topmost node which the run replaces.  Use the
 		 * depth and the parent of that node, and put the run in its
 		 * place (@rs.replaced).
+		 *
+		 * The collapse may also absorb the run below the boundary: a
+		 * fresh run which the merge built at the publish point.  The
+		 * top is then the plain flag of that run
+		 * (@detach_rc.collapse.absorbed), and the collapse has freed
+		 * it.  So compare its address only.  Then start the walk at
+		 * the collapse run as above, since that run took its place.
+		 *
+		 * The address compare is sound for two reasons:
+		 *   - @detach_rc is zeroed once per attempt, and only this
+		 *     attempt's detach sets @absorbed;
+		 *   - @rs_top names the same node as at the detach
+		 *     (@rs_detach_top), before the collapse freed the run.
+		 *     A node allocated after the detach can reuse that
+		 *     address.  So @rs_top must not be re-pointed at such a
+		 *     node before this compare.  The debug assert below
+		 *     checks it.
+		 *
+		 * Red control: -DFT_RED_RESTATE_ABSORBED_TOP starts the walk
+		 * at the freed run.
 		 */
+		bool rs_absorbed = !FT_RED_RESTATE_ABSORBED_TOP &&
+			ft_rekey_top_absorbed(&detach_rc.collapse, rs_top);
+
+		urcu_assert_debug(!rs_absorbed || rs_top == rs_detach_top);
+		if (rs_absorbed)
+			uatomic_inc(&ft_rank_restate_absorbed_top);
 		if (detach_rc.collapse.new_cn && !ft_rank_flag_leaf(rs_top) &&
-				ft_rs_resolve(&rs, rs_top) ==
+				(rs_absorbed || ft_rs_resolve(&rs, rs_top) ==
 					ft_compressed_node_flag(
-						detach_rc.collapse.new_cn)) {
+						detach_rc.collapse.new_cn))) {
 			struct cds_ft_inode *b = detach_rc.collapse.boundary;
+			bool rs_frame;
 			int k;
+
+			rs_top = ft_compressed_node_flag(
+				detach_rc.collapse.new_cn);
 
 			for (k = 0; k < FT_DESCENT_WINDOW - 2 &&
 					d_dst.up[k].nf; k++)
 				if (ft_node_ptr(d_dst.up[k].nf) == b)
 					break;
-			urcu_assert_debug(k < FT_DESCENT_WINDOW - 2 &&
-				d_dst.up[k].nf);
-			if (detach_rc.collapse.parent_cn)
+			/*
+			 * The boundary is the dst publish parent, so it has a
+			 * frame in @d_dst's window.  When @parent_cn is set,
+			 * it is the node above the boundary.  So it has the
+			 * next frame.  A miss breaks that invariant, and the
+			 * lines below would then read outside the window.  So
+			 * stop in every build, before the walk restates the
+			 * wrong nodes.  Nothing is published yet, but do not
+			 * bail.  A miss is a broken invariant: a retry would
+			 * re-descend onto the same shape and miss again, so
+			 * the op would never end.
+			 */
+			rs_frame = k < FT_DESCENT_WINDOW - 2 && d_dst.up[k].nf;
+			if (detach_rc.collapse.parent_cn) {
 				k++;
+				rs_frame = rs_frame && d_dst.up[k].nf;
+			}
+			if (caa_unlikely(!rs_frame)) {
+				fprintf(stderr, "FT REKEY RESTATE: the collapse boundary %p, or the node above it, has no frame in the dst descent window\n",
+					(void *) b);
+				abort();
+			}
 			rs_n = d_dst.up[k].depth;
 			rs_parent = d_dst.up[k + 1].nf;
 			rs.replaced = ft_flag_to_metadata(ft, d_dst.up[k].nf);
