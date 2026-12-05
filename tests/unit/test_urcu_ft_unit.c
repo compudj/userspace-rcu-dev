@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 419 in every build, and 64
+ * NR_TESTS_DLM_FAULT groups counted above: 419 in every build, and 65
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (483 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (484 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (419 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -417,6 +417,8 @@ extern int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
 extern unsigned long _cds_ft_debug_detach_copy_handouts(void);
 extern void _cds_ft_debug_insert_abort_frees(unsigned long *frees,
 		unsigned long *reg);
+extern void _cds_ft_debug_key_shorter_slot_frees(unsigned long *frees,
+		unsigned long *nodes, unsigned long *reg);
 #ifdef __cplusplus
 }
 #endif
@@ -39352,6 +39354,138 @@ static int test_insert_commit_abort_fault(void)
 	return ret;
 }
 
+extern long cds_ft_fault_key_shorter_slot_countdown;
+
+/*
+ * Force the parent-slot recheck of a key-shorter split
+ * (ft_insert_compressed_key_shorter) to disagree, as if a peer had
+ * re-homed the compressed node.  The split then frees its fresh
+ * cluster before it destroys its txn, and the insert re-descends.
+ * The free must find no cluster node in the registry of an open txn,
+ * or the open-txn check (FT_OPEN_TXN_LIST) stops the process.
+ *
+ * Each case starts from a fresh trie which holds "aaaaaaaa" and
+ * "aaaaaaab": a compressed node above an internal node.  It then
+ * inserts one short key with the fault armed.  The short keys are
+ * "aaa", "aaaaa" and "aaaaaa".  Each ends inside the compressed path,
+ * and leaves a suffix of 3, 1 and 0 bytes below the junction.  Each
+ * key runs on five tries:
+ *   - default;
+ *   - FINE;
+ *   - FINE made exclusive;
+ *   - rank stats with the ordered list on;
+ *   - rank stats with the ordered list off.
+ * Each insert must return OK, verify clean and keep every key.
+ *
+ * The check walks only the lock registries of the open txns.  Without
+ * an open txn at the free, it has nothing to read and cannot fail.
+ * So the test also checks the counters of
+ * _cds_ft_debug_key_shorter_slot_frees.  The path must run once in
+ * each of the 15 cases and free nodes.  The split's txn must have a
+ * registry entry at each free.
+ *
+ * Red control: -DFT_RED_KEY_SHORTER_FREE_REGISTERED registers the born
+ * spine in the split's txn before the free.  The born spine is part of
+ * the cluster.  The process then stops with "FT UNPUBLISHED FREE OF A
+ * REGISTERED LOCK".
+ */
+static int test_key_shorter_slot_moved_fault(void)
+{
+	static const char *const keys[] = {
+		"aaaaaaaa", "aaaaaaab", "aaa", "aaaaa", "aaaaaa",
+	};
+	unsigned long f0, n0, r0, f1, n1, r1, fired = 0;
+	int ret = 0, kind, sh, i;
+
+	/*
+	 * The path under test splits a compressed node.  Without
+	 * compression there is no compressed node, so the path never runs
+	 * and the counter check below fails.
+	 */
+	if (!_cds_ft_debug_compress_enabled()) {
+		diag("key shorter slot fault: skipped, compression "
+			"compiled out (-DNO_FEATURE_FT_COMPRESS)");
+		return 0;
+	}
+	_cds_ft_debug_key_shorter_slot_frees(&f0, &n0, &r0);
+	for (kind = 0; kind < 5 && !ret; kind++) {
+		for (sh = 2; sh < 5 && !ret; sh++) {
+			struct cds_ft_group *group;
+			struct cds_ft *ft;
+
+			switch (kind) {
+			case 0:
+				ft = create_varlen_ft(&group);
+				break;
+			case 1:
+			case 2:
+				ft = create_varlen_fine_lock_ft(&group);
+				if (kind == 2)
+					cds_ft_make_exclusive(ft);
+				break;
+			default:
+				ft = create_varlen_rankstats_list_ft(kind == 3,
+					&group);
+				break;
+			}
+			rcu_read_lock();
+			for (i = 0; i < 2 && !ret; i++)
+				if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+						8, &node_alloc(i + 1)->node)
+						!= CDS_FT_STATUS_OK)
+					ret = -1;
+			if (!ret) {
+				enum cds_ft_status st;
+
+				cds_ft_fault_key_shorter_slot_countdown = 0;
+				st = cds_ft_insert(ft,
+					(const uint8_t *) keys[sh],
+					strlen(keys[sh]),
+					&node_alloc(sh + 1)->node);
+				if (cds_ft_fault_key_shorter_slot_countdown < 0)
+					fired++;
+				cds_ft_fault_key_shorter_slot_countdown = -1;
+				if (st != CDS_FT_STATUS_OK) {
+					fprintf(stderr, "key shorter slot fault "
+						"[%d] %s: %s, expected OK\n",
+						kind, keys[sh],
+						cds_ft_status_to_string(st));
+					ret = -1;
+				}
+			}
+			if (!ret && cds_ft_verify(ft, stderr)
+					!= CDS_FT_STATUS_OK) {
+				fprintf(stderr, "key shorter slot fault [%d] "
+					"%s: verify failed\n", kind, keys[sh]);
+				ret = -1;
+			}
+			for (i = 0; !ret && i < 3; i++) {
+				const char *k = keys[i < 2 ? i : sh];
+
+				if (!ft_test_has_key(ft, k)) {
+					fprintf(stderr, "key shorter slot fault "
+						"[%d]: key %s lost\n", kind, k);
+					ret = -1;
+				}
+			}
+			rcu_read_unlock();
+			if (drain_and_destroy(ft, group))
+				ret = -1;
+		}
+	}
+	_cds_ft_debug_key_shorter_slot_frees(&f1, &n1, &r1);
+	diag("key shorter slot fault: %lu inserts faulted, %lu clusters "
+		"freed, %lu nodes, %lu registry entries at the free", fired,
+		f1 - f0, n1 - n0, r1 - r0);
+	if (!ret && (fired != 15 || f1 - f0 != fired || n1 == n0 ||
+			r1 - r0 < fired)) {
+		fprintf(stderr, "key shorter slot fault: the path did not run "
+			"once per insert with an open registry\n");
+		ret = -1;
+	}
+	return ret;
+}
+
 extern long cds_ft_fault_relafter_countdown;
 
 /*
@@ -50766,6 +50900,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rel_after_staged_before_reserve);
 	RUN_TEST(test_rekey_detach_copy_fault);
 	RUN_TEST(test_insert_commit_abort_fault);
+	RUN_TEST(test_key_shorter_slot_moved_fault);
 	RUN_TEST(test_rekey_coherence_relational_fault);
 	RUN_TEST(test_recompact_oom_lock_release);
 	RUN_TEST(test_split_oom_backpointer);

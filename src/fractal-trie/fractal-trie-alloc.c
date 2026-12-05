@@ -1594,6 +1594,17 @@ long cds_ft_fault_detach_copy_countdown = -1;
 long cds_ft_fault_insert_commit_countdown = -1;
 
 /*
+ * Test-only parent-slot disagreement for the key-shorter split
+ * (ft_insert_compressed_key_shorter).  A real one needs a peer which
+ * re-homes the compressed node between the descent and the recheck.
+ * A value N >= 0 lets N of those rechecks pass and forces the next
+ * one to disagree.  The knob then resets itself to -1.  The split
+ * then frees its fresh cluster, destroys its txn and returns -EAGAIN,
+ * and the insert re-descends without the fault.
+ */
+long cds_ft_fault_key_shorter_slot_countdown = -1;
+
+/*
  * Test-only COMMIT-abort injection for the REPLACE FAMILY:
  *
  *   - _cds_ft_insert_replace's chain + one-commit publishes;

@@ -4086,9 +4086,23 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	 * pair.  On a disagreement, unwind exactly as the arm-failure above
 	 * (nothing published) and re-descend.
 	 */
-	if (ft_get_parent_slot(cn_meta, ft) != d->nfp) {
+	if (ft_get_parent_slot(cn_meta, ft) != d->nfp ||
+	    ft_key_shorter_fault_slot_moved()) {
 		jct_meta->external_nodes = NULL;
 		node->next = NULL;
+#ifdef FEATURE_FT_FAULT_INJECT
+		uatomic_inc(&ft_yield_ksf_frees);
+		uatomic_add(&ft_yield_ksf_nodes, split_nr_created);
+		uatomic_add(&ft_yield_ksf_reg, ic->txn->nr_locks);
+#endif
+#ifdef FT_RED_KEY_SHORTER_FREE_REGISTERED
+		/*
+		 * Red control: register the born spine here, as if
+		 * ft_insert_one_commit did it before this free.
+		 */
+		ft_flip_txn_lock_born_spine(ft, ic->txn, ic->born,
+			ic->nr_born);
+#endif
 		ft_free_unpublished_split_cluster(ft, split_created,
 			split_nr_created);
 		/* Registered above: the txn owns CN's fence; discard both. */

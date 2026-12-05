@@ -4619,6 +4619,7 @@ extern long cds_ft_fault_relafter_countdown;
 extern unsigned long cds_ft_fault_relafter_resv_staged;
 extern long cds_ft_fault_detach_copy_countdown;
 extern long cds_ft_fault_insert_commit_countdown;
+extern long cds_ft_fault_key_shorter_slot_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
 extern long cds_ft_fault_compact_repeat;
@@ -4715,6 +4716,26 @@ bool ft_insert_fault_arm_abort(struct ft_flip_txn *t)
 	}
 #else
 	(void) t;
+#endif
+	return false;
+}
+
+/*
+ * Count one parent-slot recheck of a key-shorter split down on
+ * cds_ft_fault_key_shorter_slot_countdown.  Return true when this
+ * recheck must disagree.  Always false without FEATURE_FT_FAULT_INJECT.
+ */
+static inline
+bool ft_key_shorter_fault_slot_moved(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	if (cds_ft_fault_key_shorter_slot_countdown >= 0) {
+		if (cds_ft_fault_key_shorter_slot_countdown == 0) {
+			cds_ft_fault_key_shorter_slot_countdown = -1;
+			return true;
+		}
+		cds_ft_fault_key_shorter_slot_countdown--;
+	}
 #endif
 	return false;
 }
@@ -8344,12 +8365,20 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
  *     fresh cluster, so that ft_insert_abort_cb freed it;
  *   - ft_yield_ia_reg counts the nodes of those clusters which had an
  *     entry in the commit txn's lock registry just before the commit.
+ * And by _cds_ft_debug_key_shorter_slot_frees:
+ *   - ft_yield_ksf_frees counts the key-shorter splits which freed
+ *     their fresh cluster on a parent-slot disagreement;
+ *   - ft_yield_ksf_nodes counts the nodes freed there;
+ *   - ft_yield_ksf_reg counts the entries of the split's txn registry
+ *     at those frees.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;
 static unsigned long ft_yield_rs_bail, ft_yield_rs_reg;
 static unsigned long ft_yield_dc_handout;
 static unsigned long ft_yield_ia_frees, ft_yield_ia_reg;
+static unsigned long ft_yield_ksf_frees, ft_yield_ksf_nodes;
+static unsigned long ft_yield_ksf_reg;
 #endif
 
 /*

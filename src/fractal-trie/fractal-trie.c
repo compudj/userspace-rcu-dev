@@ -1131,6 +1131,8 @@ void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg);
 unsigned long _cds_ft_debug_detach_copy_handouts(void);
 void _cds_ft_debug_insert_abort_frees(unsigned long *frees,
 		unsigned long *reg);
+void _cds_ft_debug_key_shorter_slot_frees(unsigned long *frees,
+		unsigned long *nodes, unsigned long *reg);
 unsigned long _cds_ft_debug_gate_gp_waits(struct cds_ft *ft);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 unsigned long _cds_ft_debug_gate_seq_overtaken(struct cds_ft *ft);
@@ -1315,6 +1317,28 @@ void _cds_ft_debug_insert_abort_frees(unsigned long *frees,
 	*reg = uatomic_read(&ft_yield_ia_reg);
 #else
 	*frees = 0;
+	*reg = 0;
+#endif
+}
+
+/*
+ * Store three test counters, summed over every trie in the process:
+ *   - in *@frees, the key-shorter splits which freed their fresh
+ *     cluster on a parent-slot disagreement;
+ *   - in *@nodes, the nodes freed there;
+ *   - in *@reg, the entries of the split's txn registry at those frees.
+ * All are 0 in a build without FEATURE_FT_FAULT_INJECT.
+ */
+void _cds_ft_debug_key_shorter_slot_frees(unsigned long *frees,
+		unsigned long *nodes, unsigned long *reg)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	*frees = uatomic_read(&ft_yield_ksf_frees);
+	*nodes = uatomic_read(&ft_yield_ksf_nodes);
+	*reg = uatomic_read(&ft_yield_ksf_reg);
+#else
+	*frees = 0;
+	*nodes = 0;
 	*reg = 0;
 #endif
 }
