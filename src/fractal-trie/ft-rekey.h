@@ -3143,20 +3143,22 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		return ret;
 	ft_rekey_marks_to_txn(txn, marks, *nr_marks);
 	/*
-	 * ☠ TRACK THE COPY, AND IT IS NOT MERELY BOOKKEEPING.  An untracked
-	 * child takes ft_glue_defer_edge's DEFERRED arm.  The copy's own
-	 * parent word is then RECORDED at apply time instead of stored.  That
-	 * word already carries a record of a different KIND from the forward
-	 * publish.  Under the MCAS engine, urcu_txn_record_chain refused
-	 * this (`r->kind == kind`).  It was measured: an abort on
-	 * rekey_merge(dst "ba", src "aab").  Every other glue publish top is
-	 * glue-built and therefore takes the FRESH arm, a plain store into
-	 * an unpublished body.  Tracking puts this copy on the same path.
+	 * TRACK THE COPY.  It does two things.
 	 *
-	 * Tracking also hands the copy's RECLAIM to the glue, which is where
-	 * it belongs.  ft_glue_abort frees the built set, and every bail
-	 * below it routes through ft_glue_abort.  So the copy needs no free
-	 * of its own.
+	 * It hands the copy's RECLAIM to the glue, which is where it belongs.
+	 * ft_glue_abort frees the built set, and every bail below it routes
+	 * through ft_glue_abort.  So the copy needs no free of its own.  This
+	 * is why the tracking is still needed.
+	 *
+	 * It also sends the copy down the path of every other glue publish
+	 * top.  A glue-built top takes ft_glue_defer_edge's FRESH arm, a
+	 * plain store into an unpublished body.  An untracked child takes the
+	 * DEFERRED arm: its parent word is RECORDED at apply time instead.
+	 * Under the MCAS engine that record had a different KIND from the
+	 * word's earlier record, and urcu_txn_record_chain refused it
+	 * (`r->kind == kind`).  It was measured: an abort on
+	 * rekey_merge(dst "ba", src "aab").  The SW engine has no record
+	 * kind, so that refusal is gone.
 	 */
 	ft_glue_track(glue, pp_prime);
 	/* Without a record set the copy was verbatim, so refuse it. */
@@ -3768,12 +3770,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * protocol every other coarse writer speaks. It is inert under
 	 * lock_fine, where the per-node DLM locks are.
 	 *
-	 * ★ THAT IS CHECKED, not asserted. -DURCU_TXN_DEBUG_SETTLE reports
-	 * every word a peer wrote between our park and our settle.  The
-	 * FT-wide scope was deliberately removed (-DFT_RED_REKEY_NOLOCK,
-	 * 68,655 scopes skipped). The check then found 0 foreign writes in
-	 * 1.37M settle records. The detector itself is proven able to see
-	 * that class (tests/unit/test_rcu_txn_settle_premise.c).
+	 * ☠ NO TEST WITNESSES THAT SCOPE TODAY.  -DFT_RED_REKEY_NOLOCK removes
+	 * it.  On 2026-12-05, a debug build with it skipped 11,282 scopes in
+	 * inv_rekey_coarse_mixed_writers, and the test still passed.  The
+	 * commit-time check (FT SW STALE-AT-COMMIT) also found 0 stale records
+	 * in 4.49M.  So neither one saw the missing exclusion.
+	 * -DURCU_TXN_DEBUG_SETTLE, the check that once covered this, lives in
+	 * the MCAS engine only.  The FT no longer commits with that engine.
 	 */
 	ft_key_to_ordinals(src_ord, src_key, src_len, &ft->group->key_map);
 	ft_key_to_ordinals(dst_ord, dst_key, dst_len, &ft->group->key_map);
@@ -4921,8 +4924,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * mark lands with the unlink or not at all.
 	 *
 	 * MEASURED, and it is a livelock, not a cosmetic window. The mark is
-	 * one-way, and ft_dlm_lock hard-refuses a tombstoned word with no bail.
-	 * So a mark left by an attempt that then aborted makes that word
+	 * one-way, and ft_dlm_lock_now hard-refuses a tombstoned word with no
+	 * bail.  So a mark left by an attempt that then aborted makes that word
 	 * unlockable forever.  Under the exponential lock spacing (a lock
 	 * spacing since removed), the retired node could be the very word the
 	 * next attempt's acquire needed.  ft_unit
@@ -7335,7 +7338,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 *     mark IMMEDIATELY, outside @txn, while this op's
 			 *     single commit was still ahead of it.  The mark
 			 *     is ONE-WAY, so an attempt that then aborted left
-			 *     the word TOMBSTONE forever.  ft_dlm_lock
+			 *     the word TOMBSTONE forever.  ft_dlm_lock_now
 			 *     hard-refuses a tombstoned word with no bail.
 			 *
 			 * Fencing answers both.  The acquire brackets the same
@@ -7480,8 +7483,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * did not absorb.  Then nothing downstream ever
 			 * releases the mark.  ft_glue_clear_fenced is the net,
 			 * but the rekey's SUCCESS path does not run it.
-			 * ft_dlm_lock refuses a LOCKED word, so the node would
-			 * be unmutable for the life of the trie.
+			 * ft_dlm_lock_now refuses a LOCKED word, so the node
+			 * would be unmutable for the life of the trie.
 			 *
 			 * UNREACHABLE BY THE ARMING.  This arm is armed only
 			 * under the same `1 + surv_len <= FT_SKIP_LEN_MAX`
@@ -7959,7 +7962,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * release into @txn.  The collapse ft_chain_compress_fused runs
 	 * inside the same decide.  It meets that LOCK bit still set.
 	 * ft_dlm_acquire_set's dedupe cannot see a hold in a registry this
-	 * frame does not name.  So ft_dlm_lock reads the op's OWN mark as
+	 * frame does not name.  So ft_dlm_lock_now reads the op's OWN mark as
 	 * contention.  The -EAGAIN retry then re-derives the identical plan
 	 * forever.  It is single-threaded, so no peer can ever clear it.
 	 *

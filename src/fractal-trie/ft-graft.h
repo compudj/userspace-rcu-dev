@@ -4583,10 +4583,12 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * See the two close sites.
 	 *
 	 * @optxn is NEVER bound into a commit: they all use standalone
-	 * ft_flip_txn_create_bounded.  So @optxn.txn never holds a record set.
+	 * ft_flip_txn_create_bounded.  So @optxn.txn never holds a record set,
+	 * and the ft_txn_discard() that closes the bracket has nothing to drop.
 	 * An earlier attempt at this pattern was reverted for a double free.
-	 * That double free is designed out here.  The invariant is the grep
-	 * "optxn appears only in init/begin/end/bail".
+	 * Under the MCAS engine, urcu_txn_end() reached urcu_txn_destroy() on
+	 * a bound descriptor.  Keeping @optxn unbound designs it out.  The
+	 * invariant is the grep "optxn appears only in init/begin/end/bail".
 	 *
 	 * @gs_open is a VARIABLE, not a re-test of @gs_bracket at each exit.
 	 * A re-evaluated condition is a second chance to disagree with the

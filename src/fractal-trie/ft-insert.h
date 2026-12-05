@@ -181,14 +181,20 @@ struct ft_insert_commit {
 	unsigned int nr_born;
 	bool publish_to_parent;			/* settle via ft_publish_to_parent */
 	/*
-	 * Concurrent-writer commit-outcome scope (see the deferred-action
-	 * model in <urcu/rcu-txn.h>):
-	 *   - @ft anchors the finalize/rollback callbacks.
+	 * Commit-outcome scope.  ft_insert_one_commit runs the cleanup
+	 * inline, after the commit returns:
+	 *   - @ft anchors the finalize and rollback helpers.
 	 *   - @created[0..nr_created) are this attempt's fresh cluster nodes,
-	 *     still unpublished.  The on-abort rollback frees them when a
-	 *     peer writer wins the commit.  The build's own error path frees
-	 *     them before the commit.
-	 *   - The on-commit finalize frees the retired free_old_* above.
+	 *     still unpublished.  Three paths free them when the attempt
+	 *     publishes nothing:
+	 *       - the build's own error path, before the commit;
+	 *       - the splice_conflict arm of ft_insert_one_commit, before
+	 *         the commit;
+	 *       - ft_insert_abort_cb, when the commit returns ABORT or
+	 *         MEMORY_ERROR.
+	 *     ABORT here means that a lock take missed.  The SW engine
+	 *     itself never aborts a commit, so no peer can win it.
+	 *   - ft_insert_finalize_cb frees the retired free_old_* above on OK.
 	 */
 	struct cds_ft *ft;
 	struct cds_ft_inode_flag *created[FT_MAX_DEPTH];
@@ -271,11 +277,11 @@ void ft_insert_finalize_cb(void *arg)
 }
 
 /*
- * On-abort rollback.  A peer writer won the commit, or the commit hit ENOMEM.
- * NOTHING was installed, so no reader ever reached the fresh cluster this
- * attempt built.  Free it at once (no grace period needed), so that the
- * re-descend starts clean.  The retire targets stay live and untouched.  The
- * caller resets @node's list linkage before retrying.
+ * On-abort rollback.  A lock-set member was not acquired (ABORT), or the
+ * commit hit ENOMEM.  NOTHING was installed, so no reader ever reached the
+ * fresh cluster this attempt built.  Free it at once (no grace period needed),
+ * so that the re-descend starts clean.  The retire targets stay live and
+ * untouched.  The caller resets @node's list linkage before retrying.
  *
  * The cluster is freed only after the commit has freed its txn.  Some
  * of its nodes can be born locks in @ic->txn's registry:
@@ -2804,7 +2810,7 @@ int ft_attach_node(struct cds_ft *ft,
 			 * a word THIS op registered in ic->txn: the hoisted
 			 * attach-node lock, next.  Through @ctx alone:
 			 *  - the word would read as "held by someone else";
-			 *  - ft_dlm_lock would refuse it;
+			 *  - ft_dlm_lock_now would refuse it;
 			 *  - the op would spend an -EAGAIN refusing its OWN
 			 *    lock;
 			 *  - the op would destroy the txn, re-descend and spin
@@ -4782,20 +4788,17 @@ restart_attempt:
 				 * these together:
 				 *  - the structural publish;
 				 *  - the ordinal-cell splice (list on);
-				 *  - the +1 key count (rank stats);
-				 *  - the §4.B VALIDATE guard on the LIVE
-				 *    holder @metadata, which
-				 *    ft_insert_park_external_nodes records.
-				 * The guard makes a concurrent remove that
-				 * froze the holder abort this publish.
-				 *
+				 *  - the +1 key count (rank stats).
 				 * List off + rank off carries only the
-				 * forward external_nodes edge + that guard.
-				 * This is a 2-record MCAS commit.  It is
-				 * slab-allocated and past the engine's nr==1
-				 * fast path (no malloc).  That is the
-				 * multi-writer cost of guarding this in-place
-				 * publish: it is no longer a bare lone flip.
+				 * forward external_nodes edge.
+				 *
+				 * No guard record rides it.  A concurrent
+				 * remove cannot freeze the holder
+				 * @metadata meanwhile.  On a FINE trie
+				 * ft_insert_park_external_nodes takes the
+				 * holder's lock and re-checks the plan
+				 * under it.  A COARSE or exclusive trie
+				 * has no peer writer here at all.
 				 */
 				ret = ft_insert_commit_arm(ft, &ic,
 					ft->rank_stats ? d.depth + 2 : 0);
@@ -6642,18 +6645,12 @@ restart_replace_attempt:
 				/*
 				 * Park external_nodes.  Readers resolve the
 				 * proxy via ft_dereference_external.  The
-				 * park does two things:
-				 * - the publish commits atomically with the
-				 *   ordinal-cell splice (list on);
-				 * - the §4.B VALIDATE guard on the LIVE
-				 *   holder @metadata rides the flip
-				 *   (ft_insert_park_external_nodes records
-				 *   it).
-				 * List off + rank off carries only the
-				 * forward edge and that guard.  This is a
-				 * 2-record slab-allocated MCAS commit, not
-				 * a bare lone flip.  It is the multi-writer
-				 * cost of guarding this in-place publish.
+				 * publish commits atomically with the
+				 * ordinal-cell splice (list on).  List off
+				 * + rank off carries only the forward edge.
+				 * No guard record rides it.  The holder's
+				 * lock (FINE) excludes a concurrent remove.
+				 * See the twin in _cds_ft_insert.
 				 */
 				ret = ft_insert_commit_arm(ft, &ic,
 					ft->rank_stats ? d.depth + 2 : 0);
@@ -7890,9 +7887,10 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * dead node, and the update is lost with no abort anywhere.  That is a
 	 * TOMBSTONE question, not a routing question.  Two things answer it:
 	 *
-	 *   - ft_dlm_lock hard-refuses PROXY | TOMBSTONE | LOCK, so the acquire
-	 *     below IS the holder's tombstone validate.  Once the word carries
-	 *     this op's LOCK, no peer can retire it or edit its body in place.
+	 *   - ft_dlm_lock_now hard-refuses PROXY | TOMBSTONE | LOCK, so the
+	 *     acquire below IS the holder's tombstone validate.  Once the word
+	 *     carries this op's LOCK, no peer can retire it or edit its body in
+	 *     place.
 	 *   - @old_node's OWN tombstone is re-tested under the lock.  A peer
 	 *     remove can freeze it between the pre-lock test above and this
 	 *     acquire.  The pre-lock test is only the fast path.
@@ -7900,7 +7898,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * AND WHY IT HAD TO BE A HOLD, not the §4.B guard the head arms used to
 	 * carry alone.  MEASURED on inv_concurrent_same_key_replace_nolist
 	 * (FINE): a same-key cds_ft_remove livelocked 50,001 attempts.  Every
-	 * one of its ft_dlm_lock refusals was a PROXY on the holder's state
+	 * one of its lock-take refusals was a PROXY on the holder's state
 	 * word.  The PROXY came from a DIFFERENT descriptor (streak=1, switches
 	 * == the refusal count).  It carried an all-MW {0x20 -> 0x20} record.
 	 * That record is ft_flip_txn_guard_parent's {live -> live} state guard,

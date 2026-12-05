@@ -1807,7 +1807,7 @@ int ft_node_recompact(enum ft_recompact mode,
 		 * FOLD (parent_held): P is already LOCK-held by an earlier
 		 * step of the SAME op (a same-trie rekey's graft locked the
 		 * shared spine).  So:
-		 *  - do NOT re-lock it: a second ft_dlm_lock would abort
+		 *  - do NOT re-lock it: a second ft_dlm_lock_now would abort
 		 *    -EAGAIN;
 		 *  - do NOT add it to @rel_held below: the holder owns its
 		 *    release.
@@ -1826,7 +1826,7 @@ int ft_node_recompact(enum ft_recompact mode,
 		 * Re-homing C means rewriting P's child set.  That needs P's
 		 * LOCK, which the holder has for the whole window.  A re-home
 		 * that happened EARLIER tombstoned the old P, so the holder's
-		 * own ft_dlm_lock(P) aborted first.
+		 * own ft_dlm_lock_now(P) refused first.
 		 *
 		 * The guard's value is in what the precondition does not
 		 * cover:
@@ -3278,10 +3278,11 @@ skip_copy:
 					 *     say so.
 					 *
 					 * (2) ACQUIRE it a SECOND time into
-					 *     @retire_txn: ft_unit WEDGES at
+					 *     @retire_txn: under the MCAS
+					 *     engine ft_unit WEDGED at
 					 *     test_rekey_coherence_lookup, in
-					 *     ft_dlm_acquire_set_at ->
-					 *     ft_dlm_guard_parent ->
+					 *     ft_dlm_acquire_set_at -> its
+					 *     read-set guard ->
 					 *     urcu_txn_validate ->
 					 *     urcu_txn_record_chain, at THIS
 					 *     function's OWN acquire set -- not at
@@ -4275,8 +4276,8 @@ int ft_node_replace_ptr(struct cds_ft *ft,
 		 * commit, so a re-home aborts -> re-descend.  Two shapes:
 		 *  - @parent_held: the graft already holds the lock that parent (the
 		 *    two junctions share it).  So this recompaction must REUSE
-		 *    the held lock: a second ft_dlm_lock would abort -EAGAIN.
-		 *    It must not record a second release.
+		 *    the held lock: a second ft_dlm_lock_now would abort
+		 *    -EAGAIN.  It must not record a second release.
 		 *  - @parent_guard: the junctions do NOT share a parent, so this
 		 *    recompaction acquires (and releases) it itself, guarded.
 		 * NULL for every ordinary recompaction (it acquires + releases the

@@ -7347,11 +7347,12 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
  *
  * ★ Measured, not argued: with the coarse rekey's FT-wide lock DELETED
  * (-DFT_RED_REKEY_NOLOCK, a red control), this arm stayed green -- and that is
- * still true, so it is NOT a detector for the exclusion it is named for.  What
- * covers that now is the engine-side check: -DURCU_TXN_DEBUG_SETTLE reports any
- * word a peer wrote between our park and our settle, and with the same red
- * control armed (68,655 scopes skipped) it found 0 foreign writes in 1.37M
- * settle records.
+ * still true, so it is NOT a detector for the exclusion it is named for.
+ * Nothing covers that exclusion today.  -DURCU_TXN_DEBUG_SETTLE once did, but
+ * it lives in the MCAS engine only, which the FT no longer commits with.  On
+ * 2026-12-05 the red control skipped 11,282 scopes here.  FT SW
+ * STALE-AT-COMMIT still found 0 stale records in 4.49M, so it does not
+ * cover the exclusion either.
  *
  * ☑ NOW EXPECTS THE ATOMIC WRITER.  It expected the STAGED one for as long as
  * coarse had no atomic writer; the staged writer has since been DELETED as a

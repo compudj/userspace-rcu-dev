@@ -4483,6 +4483,15 @@ void ft_pub_rec_add_at(const char *fn, int line,
 	 * capture would match the peer's value and ratify the stale plan
 	 * (CORE_682870 defect #1:
 	 * "stale plan ratified by fresh expected-old").
+	 *
+	 * Today no release build compares it.  ft_flip_txn_record_pub_rec
+	 * hands it to the SW engine, whose commit parks without a compare.
+	 * The exclusion is the owner's lock (@owner_held) or a trie that
+	 * excludes every writer.  A debug build (FT_DT_ARMED) compares it
+	 * with the live word in two places.  ft_sw_stale_check runs when the
+	 * record is created, not when it chains onto an earlier record of
+	 * the slot.  ft_sw_commit_check runs just before the commit stores
+	 * it.  They print the FT SW STALE-OLD and FT SW STALE-AT-COMMIT counts.
 	 */
 	rec->old_val[rec->n] = expected_old;
 	rec->new_val[rec->n] = new_val;

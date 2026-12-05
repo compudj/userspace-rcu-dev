@@ -1873,7 +1873,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * parent_CN.parent==pp ride the same commit.  child_CN needs
 		 * no guard.  The post-acquire
 		 * surviving_byte->surviving_child re-validation covers its
-		 * position.  And a peer split retires it, so ft_dlm_lock
+		 * position.  And a peer split retires it, so ft_dlm_lock_now
 		 * returns -EAGAIN.
 		 */
 		struct cds_ft_metadata *parent_cn_meta_l, *child_cn_meta_l = NULL;
@@ -11101,16 +11101,18 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 *   on).  @pub.armed tells the deferred-free
 				 *   block below that it happened;
 				 * - the prefix key's -1 count walk from
-				 *   holder_flag (rank stats on);
-				 * - the §4.B VALIDATE guard on the LIVE
-				 *   holder.
+				 *   holder_flag (rank stats on).
 				 * A reader then never sees the key gone from
 				 * one index but present in the other.  It
 				 * never sees a count out of step with the
 				 * structure either.  Parked proxies resolve
 				 * via ft_dereference_external, and nr_keys
-				 * via ft_nr_keys_load.  A concurrent remove
-				 * that froze the holder aborts this clear.
+				 * via ft_nr_keys_load.  No guard record
+				 * rides the flip.  A concurrent remove cannot
+				 * freeze the holder meanwhile: on a FINE trie
+				 * this op takes the holder's lock below.  A
+				 * COARSE or exclusive trie has no peer
+				 * writer here at all.
 				 *
 				 * The holder stays in place (it keeps its
 				 * children).  So its -1 is the holder->root
@@ -11119,8 +11121,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 * pre-decrement and no OOM rollback.  The
 				 * only abort is the arm, which leaves the
 				 * key in place.  List off + rank off: the
-				 * forward clear + the guard, a 2-record
-				 * slab-allocated MCAS commit.
+				 * forward clear alone.
 				 */
 				struct ft_flip_txn *txn = ft_flip_txn_create_bounded(ft,
 					FT_REMOVE_COMMIT_REC_MAX_EDGES + 1 +
@@ -11133,10 +11134,10 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					*result_node = NULL;
 					return CDS_FT_STATUS_MEMORY_ERROR;
 				}
-				/* VALIDATE (§4.B): lock (or guard-fallback) the LIVE
-				 * holder.  This clear empties its
-				 * external_nodes.  It is the value-swap
-				 * target (§10.5). */
+				/* Lock the LIVE holder (FINE only).  This
+				 * clear empties its external_nodes.  It is
+				 * the value-swap target (§10.5).  No guard
+				 * is planted on a miss: the commit aborts. */
 				ft_flip_txn_lock_or_guard_parent(ft, txn, &lctx,
 					holder_flag);
 				/*

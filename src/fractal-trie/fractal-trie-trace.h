@@ -60,9 +60,9 @@ static unsigned long ft_dbg_unique_ok;		/* capture still good */
  */
 static unsigned long ft_dbg_unique_acqfail;
 /*
- * ★ AND SPLIT THAT REFUSAL BY ITS BIT, or it over-claims.  ft_dlm_lock refuses
- * PROXY | TOMBSTONE | LOCK as one test.  Only one of the three says that the
- * VERDICT is wrong:
+ * ★ AND SPLIT THAT REFUSAL BY ITS BIT, or it over-claims.  ft_dlm_lock_now
+ * refuses PROXY | TOMBSTONE | LOCK as one test.  Only one of the three says
+ * that the VERDICT is wrong:
  *   LOCK       a peer merely holds the word.  The captured head may be perfectly
  *              live.  This is exposure, not error.
  *   PROXY      a commit is mid-flight on the holder: in doubt.
@@ -411,7 +411,7 @@ void ft_dbg_acq_stamp(unsigned int line)
 # define FT_DBG_ACQ_SITE()	ft_dbg_acq_stamp(__LINE__)
 
 /*
- * ★ AND WHICH BIT.  ft_dlm_lock refuses on PROXY | TOMBSTONE | LOCK as one
+ * ★ AND WHICH BIT.  ft_dlm_lock_now refuses on PROXY | TOMBSTONE | LOCK as one
  * test.  The three have different cures:
  * - LOCK is contention.  It clears when the holder commits.
  * - PROXY is a parked flip that settles.

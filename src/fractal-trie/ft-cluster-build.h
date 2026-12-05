@@ -540,7 +540,7 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 	 * unwind.  @record_only is the gate.  It names exactly the callers
 	 * whose commit is still AHEAD of this build.  For them, an unfenced
 	 * retire is also a ONE-WAY mark that an aborting attempt leaves
-	 * behind.  ft_dlm_lock then refuses that word forever.  Every other
+	 * behind.  ft_dlm_lock_now then refuses that word forever.  Every other
 	 * caller keeps its existing unfenced retire.
 	 *
 	 * ☞ A FENCE THE CALLER ALREADY TOOK (@absorb_node) is consumed here,
@@ -586,9 +586,9 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 		 * no choke point owns it.  ft_glue_abort's ft_glue_clear_fenced
 		 * sweeps free-list entries, and this entry does not exist yet.
 		 * So bailing here would leave the word LOCKED with nothing left
-		 * to release it.  ft_dlm_lock refuses a locked word.  So the
-		 * node would be unmutable for the life of the trie.  Release it
-		 * by hand.
+		 * to release it.  ft_dlm_lock_now refuses a locked word.  So
+		 * the node would be unmutable for the life of the trie.
+		 * Release it by hand.
 		 *
 		 * A SHARED anchor took nothing and owes nothing.  The acquire
 		 * that first took that word owns its release, exactly as

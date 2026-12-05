@@ -4043,16 +4043,18 @@ bool ft_bulk_window_owner(const struct cds_ft *ft)
 }
 
 /*
- * RED CONTROL for the rekey's single-recompaction fold.  This is a
- * deliberately BROKEN build, never shipped and never a default.  It stops
+ * RED CONTROL FT_RED_NO_DEL_FOLD, for the rekey's single-recompaction fold.
+ * Its #ifdef is in ft-rekey.h, not below.  This is a deliberately BROKEN
+ * build, never shipped and never a default.  It stops
  * ft_rekey_graft_simple_attempt from arming @pending_del_slot.  A
  * same-junction move then ATTACHES to BP and DETACHES from it as two
  * recompactions again.  The second recompaction:
  * - reads the child count of the copy that the first retired;
  * - fuses a boundary that keeps two children;
  * - retires a child that the attach just re-parented.
- * test_merge_rekey_same_trie then aborts on the engine's SW-xor-MW slot rule
- * (urcu_txn_record_chain, r->kind == kind).  That is the failure the fold
+ * test_merge_rekey_same_trie then fails its deep-canon step.  The rekey
+ * returns OK, but cds_ft_verify reports "ord-cell list longer than trie".
+ * The test binary then dies on SIGSEGV.  That is the failure the fold
  * exists to remove, so this knob keeps that claim falsifiable.
  */
 #ifdef FT_RED_REKEY_NOLOCK

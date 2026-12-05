@@ -124,13 +124,16 @@
 /*
  * Worst-case edge counts, for the caller's txn reservation:
  *   - A tail append (succ == NULL) records only the single pos->next edge.
- *   - A mid-chain insert also records the succ->next load-validate guard and
- *     the succ->prev back-edge.
- *   - del and replace touch elem->next (mark), pred->next and next->prev,
- *     plus the next->next guard.
+ *   - A mid-chain insert also records the succ->prev back-edge: 2 edges.
+ *   - del and replace record elem->next (mark), pred->next and next->prev:
+ *     3 edges.
  *   - A freeze records only the elem->next mark (one edge).  It is folded
  *     into a host op's structural flip-txn.  A chain head leaves through its
  *     FT-structural anchor, not through a predecessor->next store.
+ * The INSERT_AFTER, DEL and REPLACE bounds below are one higher.  The extra
+ * slot held a load-validate guard (succ->next, next->next).  The prepares
+ * no longer record it (see the "multi-writer arbitration ... dropped" notes
+ * on each).
  */
 #define FT_HLIST_INSERT_AFTER_MAX_EDGES	3
 #define FT_HLIST_DEL_MAX_EDGES		4

@@ -153,10 +153,10 @@ struct ft_parent_hint {
 	 * rekey the folded graft and detach share @parent.
 	 *
 	 * So this recompaction must NOT re-acquire @parent: a second
-	 * ft_dlm_lock would see it held and abort with -EAGAIN.  It must NOT
-	 * record a second release either: the holding step owns it.  It still
-	 * locks the recompacted node C.  It republishes into @parent as an SW
-	 * edge under the held lock.
+	 * ft_dlm_lock_now would see it held and abort with -EAGAIN.  It must
+	 * NOT record a second release either: the holding step owns it.  It
+	 * still locks the recompacted node C.  It republishes into @parent as
+	 * an SW edge under the held lock.
 	 *
 	 * False for every ordinary recompaction: each one acquires and
 	 * releases @parent.
@@ -11024,6 +11024,12 @@ void __ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 	 * This recorder BECAME that helper.  So the test is
 	 * STRUCTURAL, not a list of lanes to remember: same value in and out
 	 * never parks.
+	 *
+	 * Today neither lane checks anything, and neither reaches this
+	 * recorder.  Each returns when the op holds the word or the trie
+	 * excludes every writer.  Otherwise it calls abort()
+	 * (FT_GUARD_STOP).  So the same-value test below only stops a new
+	 * caller.
 	 */
 	if (!FT_LANE_FORCE_ABORT && old_ptr != new_ptr &&
 			t->trie_wide_excl &&
@@ -12496,8 +12502,9 @@ void ft_flip_txn_record_state_kind(struct ft_flip_txn *t,
  * atomicity.  The words are taken in a total order (ascending anchor
  * address, see the sort in ft_dlm_acquire_set_at), so no cycle can form.
  * All-or-none buys nothing that ordering does not already give.  The refusal
- * set is IDENTICAL to ft_dlm_lock's: PROXY, dead, or already LOCKED.  So
- * this function refuses exactly the words that ft_dlm_lock refuses.
+ * set is the one the lock take inside the MCAS engine had: PROXY, dead, or
+ * already LOCKED.  So this function refuses exactly the words that take
+ * refused.
  *
  * ☞ THIS IS THE POINT OF THE EXERCISE.  Under the MCAS engine, an engine
  * acquire that lost its CAS had already PLANTED proxies.  So its descriptor
@@ -12556,8 +12563,8 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
  *
  * This is an insertion sort: a lock set is a handful of members, and this runs
  * on the acquire path.  Return false when @nr exceeds the scratch bound.  The
- * caller then keeps the recorded path.  Correctness never depends on which path
- * runs.  Only the reclaim cost does.
+ * caller, ft_dlm_acquire_set_at, then calls abort().  Taking the locks in
+ * this order is what prevents deadlock, and there is no fallback order.
  */
 #define FT_LOCK_ORDER_MAX	16
 /*
@@ -12618,7 +12625,7 @@ bool ft_lock_set_order_by_anchor(const struct ft_dlm_member *set, int nr,
  * ☞ THE ACQUIRE'S READ SET, CARRIED OUTSIDE THE ENGINE.
  *
  * The takes became plain CASes above.  But the acquire also carries GUARDS:
- * pure read-set validations (ft_dlm_guard_parent) with no writes.  The guards
+ * pure read-set validations (now ft_acq_guard_add) with no writes.  The guards
  * were the only remaining reason to build, commit and RCU-free a transaction
  * per acquisition.  The transition was half done: the lock take had left the
  * engine, its validation had not.  So every SUCCESSFUL acquire still owed a
@@ -15879,8 +15886,10 @@ uintptr_t ft_flip_txn_record_tombstone(struct ft_flip_txn *t,
 	 * ☞ ALREADY RETIRED BY THIS TXN: RECORD NOTHING.  That same-value
 	 * {s|T -> s|T} used to chain onto the earlier retire as a no-op
 	 * upgrade.  Under the MCAS engine, the MW front end fused that.  The SW
-	 * engine cannot: its record() appends blindly, and a second record on
-	 * one slot is a second park.  The same-slot census
+	 * engine's urcu_txn_sw_record() appends blindly.  But the FT records
+	 * through ft_txn_record, which chains a second record on one slot
+	 * onto the first (urcu_txn_sw_record_chain).  So such a record would
+	 * be a no-op, and skipping it saves the record.  The same-slot census
 	 * (-DFT_DEBUG_SAME_SLOT) measured it as the whole residue after the
 	 * lock releases left the txn: 19k per ft_inv MW run.  It was the
 	 * graft's commit-time tombstone over the reserve recompact's retire.
@@ -16003,36 +16012,32 @@ uintptr_t ft_flip_txn_record_tombstone(struct ft_flip_txn *t,
  * invisible (NULL slot).  So an eager nr_child counts a child no reader can
  * reach.
  *
- * THIS EDGE *IS* THE §4.B GUARD -- do not plant one beside it.  The expected
- * old is the CLEAN-LIVE value (tombstone and lock masked off).  That is
- * exactly what ft_flip_txn_guard_parent validates.  So:
- *   - a peer that freezes, retires or locks the holder between here and the
- *     commit fails this record's CAS, just as it would have failed the guard;
- *   - a holder already DEAD at record time cannot match a clean-live
- *     expectation, so the publish can never settle into a retired copy.
- * It is the guard plus the increment in ONE record.  The same rule is stated
- * at ft_flip_txn_record_release_lock: "the release record IS the guard, and it
- * is strictly stronger, so a converted site REPLACES its guard rather than
- * adding to it".
+ * NO §4.B GUARD BESIDE THIS EDGE.  The SW commit never fails a record on
+ * its expected-old: it parks.  A guard on a word the op does not hold
+ * calls abort() (FT_GUARD_STOP).  What keeps a peer off the holder is the
+ * take.
+ * This edge parks only where @t owns @meta's lock
+ * (ft_flip_txn_record_state), or where the trie excludes every writer
+ * (ft_flip_txn_record_state_excluded).  Any other park calls abort().  So
+ * no peer can freeze, retire or lock the holder before the commit.
  *
  * ★ UNDER THE MCAS ENGINE IT ALSO MATTERED FOR SPEED.  A second record on
  * the same state word forced an age-0 abort and a second commit attempt.
  * One ft_unit run measured 650460 age-0 aborts with both records, versus
  * 2256 with the single fused record.
  *
- * ORDERING / RESERVATION.  The edge is recorded in the guard's slot.  So it
- * inherits the arm's existing guard reservation (net-zero).  It also stays on
- * the safe side of the release-then-guard rule.  The reserve's recompact
- * records a lock release on this word EARLIER in the same txn.  So this edge
- * chains onto it: {LOCK|s -> s} then {s -> s+1} is release AND increment in
- * one record.
+ * ORDERING / RESERVATION.  The edge takes the reservation of the guard it
+ * replaced.  The reserve's recompact releases this word EARLIER in the same
+ * txn.  That release is staged in @rel_after and records nothing.
+ * ft_flip_txn_record_state_kind_ctx then gives LOCK back to both values of
+ * this edge.  So it records {LOCK|s -> LOCK|s+1}, and the staged release
+ * clears LOCK after the commit.
  *
  * READ-YOUR-OWN-WRITES: expected-old comes from ft_txn_load, not a raw read.
- * The reason is spelled out on ft_flip_txn_record_tombstone.  The word is in
- * this txn's own write set whenever a release/tombstone already touched it.  A
- * raw committed read would then be stale against the pending record.
- * A release recorded earlier makes the RYW value ALREADY clean.  So the mask
- * is a no-op there and the chain is exact.
+ * The reason is spelled out on ft_flip_txn_record_tombstone.  A retire
+ * recorded earlier in this txn puts the word in the txn's write set.  A raw
+ * committed read would then be stale against that pending record.  A staged
+ * release records nothing, so it does not change the loaded value.
  */
 static inline
 void ft_flip_txn_record_nr_child_inc(struct ft_flip_txn *t,
@@ -16874,7 +16879,7 @@ bool ft_cell_edges_same(const struct ft_ord_cell_edge *a,
  * made the first widening attempt livelock.  The commit's OK path does not
  * drain the registry (by design), so such a word stays LOCKED for ever.  This
  * was measured as "widened ok=1 miss=50001", with every later miss at
- * ft_dlm_lock.  ft-compact.h:603-604 already does the same pair.
+ * the lock take.  ft-compact.h:603-604 already does the same pair.
  *
  * @txn MUST already exist.  "A bail before the txn" is the only shape with
  * nothing to release the locks.  This requirement makes it unconstructible.
@@ -17819,9 +17824,8 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 		 * deliberately not a spin.  Waiting for the holder's release
 		 * while occupying a lane turn is the circular wait that
 		 * deadlocked step 2 (see the escalation-lane note at
-		 * ft_writer_lock_scope_enter).  The guard is still planted.
-		 * It is harmless, and it keeps the record shape identical
-		 * between the hit and miss paths.
+		 * ft_writer_lock_scope_enter).  ft_flip_txn_guard_parent_ctx
+		 * then plants no guard: the commit discards a missed txn.
 		 */
 		t->acquire_miss = true;
 		FT_MISS_NOTE(t, fn, line);
@@ -17910,7 +17914,7 @@ void ft_flip_txn_lock_or_guard_parent_at(const char *fn, int line,
  *
  * ☞ THIS IS EXCLUSION, NOT KIND -- AND THE DUAL'S MW WAS BOOKKEEPING, NOT
  * DESIGN.  Under the MCAS engine, the records that stayed MW by design were
- * the DLM lock TAKE (the arbitration point; ft_dlm_lock asserts it), &ft->root
+ * the DLM lock TAKE (the arbitration point), &ft->root
  * (a root lives in no node, so there was no lock word that could make a park
  * legal), the duplicate-chain splices and ordered-cell interleave, and
  * rank-count propagation.  The take is now a plain CAS outside any txn.  The
@@ -20187,13 +20191,13 @@ freeze_done:
 			 * tombstone, and the not-held arm records only on a
 			 * trie that excludes writers (see below).
 			 *
-			 * The recompacting delete never needed it: ft_dlm_lock
-			 * refuses PROXY|TOMBSTONE|LOCK outright.  The §4.B
-			 * guard that would have caught it is gated to the
-			 * external PROMOTE.  A pure leaf delete sets
-			 * @state_meta and skips that guard, on the argument
-			 * that this very CAS "self-guards the holder".  It
-			 * does not: it guards the VALUE, not the node's
+			 * The recompacting delete never needed it:
+			 * ft_dlm_lock_now refuses PROXY|TOMBSTONE|LOCK
+			 * outright.  The §4.B guard that would have caught it
+			 * is gated to the external PROMOTE.  A pure leaf delete
+			 * sets @state_meta and skips that guard, on the
+			 * argument that this very CAS "self-guards the holder".
+			 * It does not: it guards the VALUE, not the node's
 			 * liveness.
 			 *
 			 * ONLY the tombstone.  FT_STATE_LOCK stays in the
@@ -27116,8 +27120,8 @@ void ft_glue_clear_fenced(struct ft_glue *g, bool committed)
 	 * @absorb_node as it files the fenced entry.  Still set here means
 	 * the build bailed before reaching that absorb: a stale plan, an
 	 * OOM.  So the mark is ours and nothing else will ever release it.
-	 * Left behind, it is worse than a leak.  ft_dlm_lock refuses a LOCKED
-	 * word, so the node would be unmutable for the life of the trie.
+	 * Left behind, it is worse than a leak.  ft_dlm_lock_now refuses a
+	 * LOCKED word, so the node would be unmutable for the life of the trie.
 	 *
 	 * Shared takes nothing and owes nothing, the same rule as the loop
 	 * above.
@@ -28241,12 +28245,12 @@ void ft_glue_tombstone_free_list(struct ft_glue *g)
 			 * any txn.  That is correct only where the caller's unlink
 			 * has already happened or cannot fail.  Reached from a
 			 * glue whose committer has not run, it publishes a lie
-			 * that no abort can retract.  ft_dlm_lock hard-refuses
-			 * a tombstoned word, so the marked node becomes
-			 * unlockable FOREVER.  Under a coarse lock spacing
-			 * (since removed), which anchored lock-set members on
-			 * it, that was a livelock.  It was measured that way
-			 * once (ft-rekey.h's fold, 16.6M marks vs 8.3M
+			 * that no abort can retract.  ft_dlm_lock_now
+			 * hard-refuses a tombstoned word, so the marked node
+			 * becomes unlockable FOREVER.  Under a coarse lock
+			 * spacing (since removed), which anchored lock-set
+			 * members on it, that was a livelock.  It was measured
+			 * that way once (ft-rekey.h's fold, 16.6M marks vs 8.3M
 			 * self-refusals).  The cure was to FENCE the retires
 			 * and fuse them.  So the one caller that sets
 			 * @record_only no longer reaches here.

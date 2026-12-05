@@ -3510,25 +3510,15 @@ retry_merge:
 			 *
 			 * - POPULATED is a PERMANENT occupied-point condition, NOT a
 			 *   transient conflict -- retrying it would LIVELOCK and strand
-			 *   the owned @payload.  Post-unlink it is impossible for the
-			 *   supported disjoint exclusive-src contract (no peer creates
-			 *   the moved key), so assert as the pre-unlink PREP_POPULATED
-			 *   arm does.
-			 *   A general (non-disjoint) caller would still orphan
-			 *   @payload here.  That is a peer racing the moved
-			 *   key into the target during the
-			 *   owned-but-unattached window.  The window exists
-			 *   because this retry-based recovery excises the
-			 *   source BEFORE the dst attach.
-			 *   cds_ft_graft no longer has it.  Its exclusive
-			 *   src-swap-fused arm lands the src retire ATOMICALLY
-			 *   with the attach (only on commit success).  So the
-			 *   same race MCAS-aborts, retries, and re-detects
-			 *   POPULATED pre-commit with the source never swapped.
-			 *   Closing this gap for the sub-position move means
-			 *   fusing ft_merge_unlink_src_subtree into the attach
-			 *   flip.  It is a deferred parity follow-up (not
-			 *   needed for any disjoint use).
+			 *   the owned @payload.  It cannot happen after the
+			 *   unlink, so assert, as the pre-unlink PREP_POPULATED
+			 *   arm does.  The prep found the point empty, and no
+			 *   peer writer runs on either trie until this store
+			 *   commits:
+			 *   - cds_ft_merge_at holds dst's bulk gate
+			 *     (CDS_FT_SCOPED_BULK_GATE) around the whole op;
+			 *   - src is exclusive.
+			 *   See WHY THE BULK ROOT TAKES NEED NO LANE.
 			 * - Everything else is transient: re-descend and
 			 *   re-attach the owned @payload.  BUSY_ERROR means
 			 *   that the reserve could not lock, or that the
