@@ -1307,7 +1307,7 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 #endif
 
 	/*
-	 * ACQUIRE {CN, P} + the read-set guard CN.parent==P in ONE MCAS.
+	 * ACQUIRE {CN, P, child} + the read-set guard CN.parent==P in ONE MCAS.
 	 *
 	 * The acquire is bound to the op's PERSISTENT handle when there is one.
 	 * It then ages and takes its lane turn (struct ft_lock_ctx.op).
@@ -3977,8 +3977,9 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	 * first read.  ft_insert_one_commit records the retire from @held.
 	 */
 	/*
-	 * DLM Step 1: under LOCK_FINE, acquire the whole split lock-set
-	 * {CN, P} up front, in one all-or-none MCAS.  P is CN's parent
+	 * DLM Step 1: under LOCK_FINE, acquire the whole split lock-set up
+	 * front, in one all-or-none MCAS: CN, P, and CN's child when it is
+	 * an internal node (ft_insert_dlm_acquire_split).  P is CN's parent
 	 * @d->up[0].nf, the value-swap publish target below.  This mirrors the
 	 * diverge builder.  Non-DLM / non-lock_fine keeps the single CN
 	 * lock-acquire (byte-identical).
