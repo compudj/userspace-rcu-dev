@@ -9146,6 +9146,19 @@ cells_done:
 						FT_STATE_TOMBSTONE))
 					marks[sc_i].shared = true;
 		}
+		/*
+		 * Chain holders are NOT in the txn registry, so the commit
+		 * does not consume them.  Release them here, on the
+		 * committed path.  Every other path reaches ft_glue_abort,
+		 * which does the same release.
+		 *
+		 * The release writes each holder's state word, and this
+		 * commit may have retired a holder.  So release BEFORE
+		 * every free of this arm, starting with ft_glue_free_old
+		 * just below.  Do not move a free above it.  The merge has
+		 * the same order (ft_merge_spine_copy, step 5).
+		 */
+		ft_glue_release_splice_holders(&glue);
 		ft_glue_free_old(ft, &glue);		/* graft old copies */
 		/*
 		 * The merged cluster's SRC side.  Its free list holds S_top
@@ -9157,14 +9170,6 @@ cells_done:
 		 */
 		if (src_glue_live)
 			ft_glue_free_old(ft, &src_glue);
-		/*
-		 * Chain holders are NOT in the txn registry, so the commit
-		 * does not consume them.  Release them here, the committed
-		 * path's own point.  Every non-committed path reaches
-		 * ft_glue_abort, which owns the same release.  That is the
-		 * choke point, not the exits that happen to be visible.
-		 */
-		ft_glue_release_splice_holders(&glue);
 		/*
 		 * The reserve recompaction's relocated old dst-parent copy.
 		 * Its retire committed with the flip (deferred past readers

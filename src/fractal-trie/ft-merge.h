@@ -2936,11 +2936,12 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 
 	/*
 	 * 5. Drop the dup-chain holder locks: the appends are installed, so peers
-	 *    may mutate those chains again.  Do it BEFORE the step-7 reclaim
-	 *    below.  Most holders are dst overlap-spine nodes this merge
-	 *    retires, and the fence has to come off while the node is still
-	 *    there to clear.  (The fence survives the commit: the free-list
-	 *    retire records a plain {LOCK|s -> LOCK|s|TOMBSTONE} upgrade.  The
+	 *    may mutate those chains again.  The release writes each holder's
+	 *    state word.  So it comes BEFORE every reclaim of this merge: the
+	 *    step-7 free lists and the step-8 cells.  A holder can be a node
+	 *    this merge retires: an unfenced entry of @gd's free list, which
+	 *    the commit tombstoned.  The order keeps the release off freed
+	 *    memory in that case too.  Do not move a reclaim above it.  (The
 	 *    one holder that IS the publish target was handed to @txn above
 	 *    and is already released by its flip.)
 	 */

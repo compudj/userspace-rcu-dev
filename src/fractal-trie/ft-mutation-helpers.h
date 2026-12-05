@@ -13384,6 +13384,22 @@ static void ft_ba_report(void)
 }
 #endif
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/* Defined below, after struct ft_glue. */
+static void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
+		const struct cds_ft_metadata *lock, const char *fn, int line);
+#else
+static inline
+void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
+		const struct cds_ft_metadata *lock, const char *fn, int line)
+{
+	(void) ctx;
+	(void) lock;
+	(void) fn;
+	(void) line;
+}
+#endif
+
 static inline
 int ft_dlm_acquire_set_at(const char *fn, int line,
 		const struct cds_ft *ft, const struct ft_lock_ctx *ctx,
@@ -13885,6 +13901,7 @@ e2_closing:
 		}
 		if (ft_dlm_lock_now(lock, &lock_snap)) {
 			ft_hold_trace_refused(lock, fn, line);
+			ft_glue_assert_not_own_holder(ctx, lock, fn, line);
 			do { FT_DBG_ACQ_SITE(); goto eagain; } while (0);
 		}
 		taken_snap[nr_taken] = lock_snap;
@@ -24842,6 +24859,37 @@ static bool ft_glue_holds_any(const struct ft_glue *g)
 		(g->peer && ft_glue_holds_any_one(g->peer));
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Stop when the op's acquire refuses one of the op's own chain holders.
+ * The holders are not in the held set (ft_glue_acquire_splice_holders).
+ * So the take finds the op's own LOCK and refuses.  The op would then
+ * re-descend onto the same shape and refuse again, forever.  The holder
+ * header says that no later acquire of the op takes a holder.  For the
+ * rekey, only measurement backs that.  This check backs it in debug
+ * builds.  It runs only on a refusal, so it costs nothing on a take.
+ */
+static void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
+		const struct cds_ft_metadata *lock, const char *fn, int line)
+{
+	const struct ft_held_set *hs;
+	int i;
+
+	for (hs = ctx ? &ctx->held : NULL; hs; hs = hs->outer) {
+		if (!hs->glue)
+			continue;
+		for (i = 0; i < hs->glue->nr_splices; i++) {
+			if (hs->glue->splices[i].holder != lock)
+				continue;
+			fprintf(stderr, "FT GLUE SELF-REFUSAL: the acquire at "
+				"%s:%d refused %p, a chain holder of its own "
+				"op\n", fn, line, (const void *) lock);
+			abort();
+		}
+	}
+}
+#endif
+
 /*
  * Build the op's lock context, as a glue op carries it.  It has two parts:
  *   - the descent that dates its lock-set members;
@@ -27258,6 +27306,10 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 	bool shared_hit = false;
 	int i;
 
+	/*
+	 * No splices[] arm: no later acquire of the op takes a chain holder
+	 * (see ft_glue_acquire_splice_holders).
+	 */
 	*ratified = true;
 	if (g->publish_parent_holder == meta) {
 		if (caa_unlikely(g->publish_parent_scrubbed)) {
@@ -27730,7 +27782,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 
 /*
  * Drop every dup-chain holder lock ft_glue_acquire_splice_holders still owns
- * (the non-NULL @holder entries).  Those nodes stay LIVE.
+ * (the non-NULL @holder entries).
  *
  * Idempotent: each released entry is cleared.  So the pre-commit bail
  * (ft_glue_abort) and the post-commit release cannot double-clear.  A glue
@@ -27740,12 +27792,22 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
  * The fences are NOT in the flip-txn registry (see the acquire), so nothing
  * else can clear them.  No peer can have re-taken one either:
  *   - ft_meta_lock_acquire refuses an already-locked word;
- *   - the commit records only one transition on a held holder.  It is the
- *     free-list retire's plain {LOCK|s -> LOCK|s|TOMBSTONE} upgrade, which
- *     PRESERVES the fence.
+ *   - the commit keeps LOCK on a held holder.  It can record one
+ *     transition there.  That is the retire of a holder which sits on
+ *     the glue's free list without a fence: ft_glue_fence_holds_node
+ *     skips only a fenced entry.  The retire records
+ *     ft_glue_tombstone_free_list's plain {LOCK|s -> LOCK|s|TOMBSTONE}
+ *     upgrade.  Any other record on a holder needs a second acquire of
+ *     it by this op.  That acquire finds no holder in the held set, so
+ *     it refuses.  A holder that is the publish target leaves this array
+ *     before the commit (ft_glue_splice_holder_take).
  * So the bit is still ours at every release point, and the clear is
- * unambiguous.  The node is either about to be reclaimed (retired) or still
- * live.
+ * unambiguous.
+ *
+ * At the release, a holder is live, or retired by the commit and not yet
+ * reclaimed.  The release writes its state word.  So each caller releases
+ * BEFORE every reclaim of its op (ft_merge_spine_copy step 5, and the
+ * rekey's committed arm in ft_rekey_graft_simple_attempt).
  */
 
 static
@@ -29344,6 +29406,20 @@ void ft_glue_record_splice(struct ft_glue *g,
  * ft_glue_release_splice_holders).  The one exception is the holder that
  * turns out to BE the publish target.  ft_glue_splice_holder_take hands that
  * one to the txn as a release record.
+ *
+ * The holders are NOT in the held set either (ft_glue_held_snap_one has no
+ * splices[] arm).  So a later acquire of a holder by this op would refuse
+ * against the op's own lock.  None happens:
+ *   - in the merge, a holder is a dst overlap-spine node, which the build
+ *     copies and retires;
+ *   - or it is the publish target.  ft_glue_splice_holder_take hands it to
+ *     the publish, which then does not acquire it again;
+ *   - in every rekey measured in ft_unit, ft_inv and the rekey fuzzer,
+ *     the acquire deduped onto a lock the op already held.  So it
+ *     recorded no holder.
+ * In debug builds, ft_glue_assert_not_own_holder backs all three cases.
+ * It stops the process when an acquire of the op refuses one of the op's
+ * own holders.
  *
  * RESIDUAL, and not what this closes: @dst_head itself was captured during
  * the build, before this lock.  A peer that removes that head between the
