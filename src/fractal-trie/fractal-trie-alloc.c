@@ -1918,7 +1918,7 @@ bool cds_ft_alloc_reserve_covers(const struct cds_ft *ft)
 }
 
 static
-struct cds_ft_metadata *cds_ft_alloc_item_from(struct cds_ft *ft,
+struct cds_ft_metadata *cds_ft_alloc_item_from_raw(struct cds_ft *ft,
 		struct cds_ft_alloc_arena **arena_p,
 		const char *arena_name,
 		size_t item_len_order, bool bitmap,
@@ -2006,6 +2006,28 @@ struct cds_ft_metadata *cds_ft_alloc_item_from(struct cds_ft *ft,
 		pthread_mutex_unlock(&ft->group->arena_lock);
 	}
 	return cds_ft_arena_alloc(arena);
+}
+
+/*
+ * Every allocation, from the arena or from the thread's reserve, goes
+ * through here.  So the read-after-free probe clears its stamp here (see
+ * FT_RAF_PROBE).
+ */
+static
+struct cds_ft_metadata *cds_ft_alloc_item_from(struct cds_ft *ft,
+		struct cds_ft_alloc_arena **arena_p,
+		const char *arena_name,
+		size_t item_len_order, bool bitmap,
+		enum cds_ft_alloc_kind kind)
+{
+	struct cds_ft_metadata *m = cds_ft_alloc_item_from_raw(ft, arena_p,
+			arena_name, item_len_order, bitmap, kind);
+
+#ifdef FT_RAF_PROBE
+	if (m)
+		uatomic_store(&m->raf_freed, 0UL, CMM_RELAXED);
+#endif
+	return m;
 }
 
 struct cds_ft_metadata *cds_ft_alloc_item(struct cds_ft *ft, size_t item_len_order, bool bitmap)
@@ -2117,11 +2139,19 @@ void cds_ft_do_free_item(struct cds_ft_metadata *metadata)
 		size_t item_len = 1UL << arena->item_len_order;
 		void *item = cds_ft_metadata_to_item(metadata);
 
+#ifdef FT_RAF_PROBE
+		unsigned long raf = metadata->raf_freed;
+#endif
+
 		/* Single-threaded testing mode: no arena->lock needed. */
 		assert(range->nr_live > 0);
 		range->nr_live--;
 		memset(item, 0xfe, item_len);
 		memset(metadata_alloc, 0xfe, sizeof(*metadata_alloc));
+#ifdef FT_RAF_PROBE
+		/* Keep the probe's stamp, so a read is still reported. */
+		metadata->raf_freed = raf;
+#endif
 	}
 #else
 	{
@@ -2327,6 +2357,62 @@ unsigned long ft_unpub_free_calls;
 #endif
 
 
+#ifdef FT_RAF_PROBE
+/*
+ * The read-after-free probe (see FT_RAF_PROBE).  A probe id is never
+ * reused, unlike a tid.  So a stamp names one thread for the whole run.
+ */
+static unsigned long ft_raf_next_id;
+static __thread unsigned long ft_raf_id;
+static unsigned long ft_raf_hits;
+static int ft_raf_count_mode = -1;
+
+unsigned long ft_raf_self(void)
+{
+	if (caa_unlikely(!ft_raf_id))
+		ft_raf_id = uatomic_add_return(&ft_raf_next_id, 1);
+	return ft_raf_id;
+}
+
+void ft_raf_hit(unsigned long stamp, const char *file, int line)
+{
+	int mode = uatomic_load(&ft_raf_count_mode, CMM_RELAXED);
+
+	if (mode < 0) {
+		const char *e = getenv("FT_RAF_PROBE_COUNT");
+
+		mode = e && atoi(e) > 0;
+		uatomic_store(&ft_raf_count_mode, mode, CMM_RELAXED);
+	}
+	if (uatomic_add_return(&ft_raf_hits, 1) <= 16 || !mode)
+		fprintf(stderr, "FT RAF HIT: %s:%d kind %lu\n",
+			file, line, stamp & 3);
+	if (!mode)
+		abort();
+}
+
+static void __attribute__((destructor)) ft_raf_report(void)
+{
+	fprintf(stderr, "FT RAF PROBE: %lu reads after free\n",
+		uatomic_load(&ft_raf_hits, CMM_RELAXED));
+}
+
+#define FT_RAF_MARK(m, k) uatomic_store(&(m)->raf_freed,		\
+	FT_RAF_STAMP(ft_raf_self(), (unsigned long) (k)), CMM_RELAXED)
+#else
+#define FT_RAF_MARK(m, k) do { } while (0)
+#endif
+/*
+ * The kind to stamp on a free which waits for a grace period.  Under
+ * FT_IMMEDIATE_FREE, cds_ft_free_item_deferred frees at once instead, so
+ * the stamp says immediate.
+ */
+#ifdef FT_IMMEDIATE_FREE
+#define FT_RAF_KIND_GP	FT_RAF_KIND_IMMEDIATE
+#else
+#define FT_RAF_KIND_GP	FT_RAF_KIND_DEFERRED
+#endif
+
 static
 void cds_ft_free_item_rcu(struct rcu_head *rcu_head)
 {
@@ -2354,6 +2440,12 @@ void cds_ft_free_item_rcu(struct rcu_head *rcu_head)
 void cds_ft_free_item(struct cds_ft *ft, struct cds_ft_metadata *metadata)
 {
 	ft_rank_fo_forget(ft, metadata);
+#ifdef FT_IMMEDIATE_FREE
+	FT_RAF_MARK(metadata, FT_RAF_KIND_IMMEDIATE);
+#else
+	FT_RAF_MARK(metadata, ft->exclusive ? FT_RAF_KIND_IMMEDIATE :
+		FT_RAF_KIND_DEFERRED);
+#endif
 #ifdef FT_IMMEDIATE_FREE
 	/*
 	 * Immediate free for use-after-free detection by mutation
@@ -2529,6 +2621,7 @@ bool ft_alloc_reserve_refund(struct cds_ft *ft, struct cds_ft_metadata *metadata
 void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
 		struct cds_ft_metadata *metadata)
 {
+	FT_RAF_MARK(metadata, FT_RAF_KIND_UNPUBLISHED);
 #if FT_OPEN_TXN_LIST
 	ft_open_txn_free_check(metadata);
 #endif
@@ -2647,6 +2740,7 @@ void cds_ft_free_item_deferred(struct cds_ft *ft,
 {
 	ft_rank_fo_forget(ft, metadata);
 	ft_free_item_account(metadata);
+	FT_RAF_MARK(metadata, FT_RAF_KIND_GP);
 #ifdef FT_IMMEDIATE_FREE
 	cds_ft_do_free_item(metadata);
 #else

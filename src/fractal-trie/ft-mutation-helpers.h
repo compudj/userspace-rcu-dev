@@ -1400,19 +1400,23 @@ static unsigned long ft_dt_commit_stores;
  * masking LOCK) are made only while ft_flip_txn_excludes_all() holds:
  * FT_INTXN_REL_ASSERT checks it in every build.  So no peer takes the
  * word between this read and the store either.
+ *
+ * The caller derives @m from a record slot tagged FT_STATE_PROXY.  Not
+ * every such slot is a state word: a parent_slot_offset record has the
+ * same tag, and @m then points into the middle of a node.  So ask the
+ * tracker first.  Its entry matches @m only when this thread took @m as
+ * a lock word.  So such an @m fails before any read of the node.
  */
 static bool ft_dt_own_locked_clear(const struct cds_ft_metadata *m)
 {
 	struct ft_dt_ent *e = ft_dt_slot(m);
 	bool own;
 
-	if (!((uintptr_t) ft_meta_state_load(m) & FT_STATE_LOCK))
-		return false;
 	ft_dt_ent_lock(e);
 	own = uatomic_read(&e->word) == m &&
 		uatomic_read(&e->tid) == ft_ll_violation_tid();
 	ft_dt_ent_unlock(e);
-	return own;
+	return own && ((uintptr_t) ft_meta_state_load(m) & FT_STATE_LOCK);
 }
 
 /*

@@ -1098,6 +1098,9 @@ unsigned long ft_nr_keys_get(const struct cds_ft_metadata *m)
 {
 	return m->nr_keys >> 1;
 }
+#ifdef FT_RAF_PROBE
+#define ft_nr_keys_get(m) FT_RAF_READ(ft_nr_keys_get, m)
+#endif
 
 /*
  * Reader-side count read: acquire-load nr_keys and resolve a parked proxy to
@@ -1112,6 +1115,9 @@ unsigned long ft_nr_keys_load(const struct cds_ft_metadata *m)
 			(void **) (uintptr_t) &m->nr_keys,
 			FT_NR_KEYS_PROXY_TAG) >> 1;
 }
+#ifdef FT_RAF_PROBE
+#define ft_nr_keys_load(m) FT_RAF_READ_RD(ft_nr_keys_load, m)
+#endif
 
 /*
  * UNCOUNTED NODES (doc/design/ft-rank-stats-uncounted-hot-nodes.md).
@@ -1191,6 +1197,9 @@ unsigned long ft_rank_word_load(const struct cds_ft_metadata *m)
 	return (unsigned long) ft_txn_read((void **) (uintptr_t) &m->nr_keys,
 			FT_NR_KEYS_PROXY_TAG);
 }
+#ifdef FT_RAF_PROBE
+#define ft_rank_word_load(m) FT_RAF_READ_RD(ft_rank_word_load, m)
+#endif
 
 /*
  * Return true when @m is UNCOUNTED.  It resolves a parked proxy, so a
@@ -1284,6 +1293,9 @@ unsigned int ft_meta_nr_child_load(const struct cds_ft_metadata *meta)
 			FT_STATE_PROXY) >> FT_STATE_NR_CHILD_SHIFT)
 			& FT_STATE_NR_CHILD_VALMASK);
 }
+#ifdef FT_RAF_PROBE
+#define ft_meta_nr_child_load(m) FT_RAF_READ_RD(ft_meta_nr_child_load, m)
+#endif
 
 /*
  * Proxy-resolving read of a node's parent-slot offset.  This is the Phase 4.3
@@ -1310,6 +1322,10 @@ unsigned int ft_meta_parent_slot_offset_load(const struct cds_ft_metadata *meta)
 			(void **) (uintptr_t) &meta->parent_slot_offset,
 			FT_STATE_PROXY));
 }
+#ifdef FT_RAF_PROBE
+#define ft_meta_parent_slot_offset_load(m)				\
+	FT_RAF_READ_RD(ft_meta_parent_slot_offset_load, m)
+#endif
 
 /*
  * Flip-proxy tag (see the full encoding note above ft_node_flip_proxy's original
@@ -1679,6 +1695,9 @@ bool ft_meta_has_parent_node(struct cds_ft_metadata *meta)
 	return ft_parent_node(ft_load_resolved(meta->parent_word)) !=
 		NULL;
 }
+#ifdef FT_RAF_PROBE
+#define ft_meta_has_parent_node(m) FT_RAF_READ_RD(ft_meta_has_parent_node, m)
+#endif
 
 /*
  * Explicit acquire-load for child pointer dereference.
@@ -1923,6 +1942,7 @@ struct cds_ft_node *ft_node_external_nodes(struct cds_ft_inode_flag *node)
 		metadata = cds_ft_item_to_metadata_fast(ft_node_ptr(node),
 				type->order);
 	}
+	FT_RAF_CHECK_RD(metadata);
 	return ft_dereference_external(metadata->external_nodes);
 }
 
@@ -2537,7 +2557,7 @@ struct cds_ft_inode_flag *ft_get_parent_rcu(struct cds_ft *ft,
 	if (ft_node_external(node))
 		parent = ft_parent_prefix_strip(ft_ext_head_word(ft,
 			(struct cds_ft_node *) node, NULL, false));
-	else if (ft_node_compressed(node))
+	else if (ft_node_compressed(node)) {
 		/*
 		 * A compressed node's metadata lives at a FT_TAG_MASK-cleared
 		 * offset, not the FT_TYPE_MASK-cleared one ft_node_ptr uses.
@@ -2545,14 +2565,19 @@ struct cds_ft_inode_flag *ft_get_parent_rcu(struct cds_ft *ft,
 		 * here.  The caller first resolves any skip form to its raw
 		 * compressed flag.
 		 */
-		parent = ft_parent_node(ft_load_resolved(
-				cds_ft_item_to_metadata(
+		struct cds_ft_metadata *pm = cds_ft_item_to_metadata(
 				(struct cds_ft_inode *) ft_compressed_node_ptr(
-				node))->parent_word));
-	else
-		parent = ft_parent_node(ft_load_resolved(
-				cds_ft_item_to_metadata(ft_node_ptr(
-				node))->parent_word));
+				node));
+
+		FT_RAF_CHECK_RD(pm);
+		parent = ft_parent_node(ft_load_resolved(pm->parent_word));
+	} else {
+		struct cds_ft_metadata *pm =
+			cds_ft_item_to_metadata(ft_node_ptr(node));
+
+		FT_RAF_CHECK_RD(pm);
+		parent = ft_parent_node(ft_load_resolved(pm->parent_word));
+	}
 #ifdef FT_ENABLE_TRACING
 	/*
 	 * FIRE AT DETECTION, not from a signal handler.  The prior rig recorded

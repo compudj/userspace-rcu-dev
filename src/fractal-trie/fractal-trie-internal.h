@@ -1861,6 +1861,69 @@ struct ft_pub_rec {
  * is.
  * ============================================================================
  */
+/*
+ * FT_RAF_PROBE: the read-after-free probe, a debug instrument.
+ *
+ * A thread must not read a node it freed itself.  The three logical free
+ * entry points stamp @raf_freed with the freeing thread's probe id and the
+ * kind of free (FT_RAF_KIND_*):
+ *   - cds_ft_free_item;
+ *   - cds_ft_free_item_unpublished;
+ *   - cds_ft_free_item_deferred.
+ * Every allocation clears the stamp.  A checked accessor reports a read of
+ * a node which the CALLING thread freed, and which nothing has re-allocated
+ * since.
+ *
+ * A writer acts on the words it reads: it locks them, records edits on
+ * them, or decides from them.  A node it freed, even with a deferred free,
+ * is out of the trie.  An edit there is lost, and a decision made from it
+ * is about a dead node.  So the writer-side accessors report every kind of
+ * free:
+ *   - ft_meta_state_load, and the helpers built on it, such as
+ *     ft_meta_lock_acquire, ft_meta_lock_release and ft_meta_tombstone;
+ *   - ft_nr_keys_get;
+ *   - ft_meta_parent_slot_offset.
+ *
+ * A thread may legally read a node whose free it deferred, inside one
+ * read-side critical section.  An iterator which also writes does it.  So
+ * the reader-side accessors report only an immediate or an unpublished
+ * free:
+ *   - ft_nr_keys_load, ft_rank_word_load and ft_meta_nr_child_load;
+ *   - ft_meta_parent_slot_offset_load and ft_meta_incoming_byte;
+ *   - the parent word, through ft_meta_has_parent_node and
+ *     ft_get_parent_rcu;
+ *   - external_nodes, through ft_node_external_nodes.
+ *
+ * The probe misses three kinds of read:
+ *   - a raw read of a field: ->parent_word, ->external_nodes, a
+ *     compressed node's len and key_bytes[], and the child slots.  The
+ *     code also reads these fields directly, outside any accessor;
+ *   - a read made after a peer re-allocated the chunk.  The allocation
+ *     clears the stamp;
+ *   - a read of a node which ANOTHER thread freed.  It is not reported,
+ *     because an RCU reader may still see a node whose free is deferred.
+ *
+ * A hit prints "FT RAF HIT: file:line kind K" and aborts.  With
+ * FT_RAF_PROBE_COUNT=1 in the environment, the probe counts the hits
+ * instead, and prints only the first 16.  So a red control can measure how
+ * often the read happens.  At exit the probe prints "FT RAF PROBE: N reads
+ * after free".  A test run must show 0.
+ *
+ * It costs one word per node, and one load of that word per checked read.
+ */
+#define FT_RAF_KIND_DEFERRED	1	/* freed after a grace period */
+#define FT_RAF_KIND_IMMEDIATE	2	/* freed at once */
+#define FT_RAF_KIND_UNPUBLISHED	3	/* never published */
+/*
+ * The stamp is (probe id << 16) | FT_RAF_MAGIC | kind.  If a check ever
+ * reads memory which is not a node's metadata, the magic keeps a stray
+ * word there from reading as a stamp.
+ */
+#define FT_RAF_MAGIC		0xa5f0UL
+#define FT_RAF_STAMP(id, kind)	(((id) << 16) | FT_RAF_MAGIC | (kind))
+#define FT_RAF_STAMP_OWN(s, id)	\
+	(((s) & 0xfffcUL) == FT_RAF_MAGIC && ((s) >> 16) == (id))
+
 struct cds_ft_metadata {
 	/* 8-byte aligned fields. */
 	/*
@@ -2110,6 +2173,10 @@ struct cds_ft_metadata {
 	/* Bumped by ft_lh_note_take: see THE LANE-HOLDS DETECTOR. */
 	unsigned long dbg_lock_gen;
 #endif
+#ifdef FT_RAF_PROBE
+	/* FT_RAF_PROBE: FT_RAF_STAMP() at the free, 0 once allocated. */
+	unsigned long raf_freed;
+#endif
 };
 
 /*
@@ -2131,12 +2198,50 @@ unsigned int ft_state_nr_child(uintptr_t state)
  * and ThreadSanitizer reports it.  So use an atomic load, and keep the
  * cmm_smp_rmc() of CMM_LOAD_SHARED().
  */
+#ifdef FT_RAF_PROBE
+unsigned long ft_raf_self(void);
+void ft_raf_hit(unsigned long stamp, const char *file, int line);
+/* Report a read of @m if this thread freed it.  See FT_RAF_PROBE. */
+#define FT_RAF_CHECK_KIND(m, rd) do {					\
+	unsigned long __ft_raf_s =					\
+		uatomic_load(&(m)->raf_freed, CMM_RELAXED);		\
+									\
+	if (caa_unlikely(__ft_raf_s &&					\
+			FT_RAF_STAMP_OWN(__ft_raf_s, ft_raf_self()) &&	\
+			!((rd) && (__ft_raf_s & 3) ==			\
+				FT_RAF_KIND_DEFERRED)))			\
+		ft_raf_hit(__ft_raf_s, __FILE__, __LINE__);		\
+} while (0)
+/* Writer side: every kind.  Reader side: not a deferred free. */
+#define FT_RAF_CHECK(m)		FT_RAF_CHECK_KIND(m, 0)
+#define FT_RAF_CHECK_RD(m)	FT_RAF_CHECK_KIND(m, 1)
+/*
+ * Wrap the accessor @fn so the check reports the line of the call.  A hit
+ * inside a helper such as ft_meta_tombstone reports the helper's line.  The
+ * parentheses around @fn call the function, not the macro.
+ */
+#define FT_RAF_READ_KIND(fn, m, rd) ({					\
+	__typeof__(m) __ft_raf_m = (m);					\
+									\
+	FT_RAF_CHECK_KIND(__ft_raf_m, rd);				\
+	(fn)(__ft_raf_m);						\
+})
+#define FT_RAF_READ(fn, m)	FT_RAF_READ_KIND(fn, m, 0)
+#define FT_RAF_READ_RD(fn, m)	FT_RAF_READ_KIND(fn, m, 1)
+#else
+#define FT_RAF_CHECK(m)		do { } while (0)
+#define FT_RAF_CHECK_RD(m)	do { } while (0)
+#endif
+
 static inline
 uintptr_t ft_meta_state_load(const struct cds_ft_metadata *meta)
 {
 	cmm_smp_rmc();
 	return uatomic_load(&meta->state, CMM_RELAXED);
 }
+#ifdef FT_RAF_PROBE
+#define ft_meta_state_load(m) FT_RAF_READ(ft_meta_state_load, m)
+#endif
 
 static inline
 unsigned int ft_meta_nr_child(const struct cds_ft_metadata *meta)
@@ -2224,6 +2329,9 @@ unsigned int ft_meta_parent_slot_offset(const struct cds_ft_metadata *meta)
 {
 	return FT_PSO_DECODE(meta->parent_slot_offset);
 }
+#ifdef FT_RAF_PROBE
+#define ft_meta_parent_slot_offset(m) FT_RAF_READ(ft_meta_parent_slot_offset, m)
+#endif
 
 /*
  * Set parent_slot_offset.
@@ -2300,6 +2408,9 @@ uint8_t ft_meta_incoming_byte(const struct cds_ft_metadata *meta)
 {
 	return uatomic_load(&meta->incoming_byte, CMM_RELAXED);
 }
+#ifdef FT_RAF_PROBE
+#define ft_meta_incoming_byte(m) FT_RAF_READ_RD(ft_meta_incoming_byte, m)
+#endif
 
 static inline
 void ft_meta_incoming_byte_set(struct cds_ft_metadata *meta, uint8_t byte)
