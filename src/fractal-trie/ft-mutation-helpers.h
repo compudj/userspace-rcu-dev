@@ -759,7 +759,8 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
 #define FT_OWNER_UNPLUMBED		NULL
 
 /*
- * FT bridge to the concurrent MCAS transaction engine (<urcu/rcu-txn.h>).
+ * FT bridge to the single-writer transaction engine (<urcu/rcu-txn-sw.h>,
+ * wrapped by ft-txn-engine.h).
  *
  * During its build, an op records its frozen edge set {slot, old, new}
  * DIRECTLY into the engine transaction (@mtxn, a `struct ft_txn *`).  It
@@ -767,16 +768,13 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
  *  - ft_flip_txn_record_reserved / ft_flip_txn_record_tag;
  *  - the ordered-list *_prepare helpers.
  * Then ft_flip_txn_commit commits @mtxn.  The whole set (structural index AND
- * ordered-cell list) publishes atomically, in one status-word flip.  There is
- * no intermediate single-updater buffer.  Every slot is stored straight into
- * the concurrent engine, so no edge can be dropped between a buffer and a
- * replay.
+ * ordered-cell list) publishes atomically, in one selector flip.
  *
  * Two record tag families share the ONE @mtxn.  The engine carries the tag
- * PER record (urcu_txn_record.proxy_tag):
+ * PER record (urcu_txn_sw_record's @tag):
  *  - STRUCTURAL trie edges carry FT's type-7 / 0xF tag (FT_FLIP_PROXY_TAG).
  *    ft_resolve_flip_proxy resolves it on the read hot path.
- *  - ORDERED-CELL list edges carry the concurrent list's engine tag
+ *  - ORDERED-CELL list edges carry the proxy tag of <urcu/rcu-txn-sw-list.h>
  *    (FT_TXN_TAG, bit 0).  ft_txn_list_resolve resolves it.
  *
  * Commit OWNS reclaim.  The committed descriptor is deferred-freed through the
@@ -803,9 +801,9 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
  *  - A LOCK_FINE recompact holds its whole {C, P} lock-set.  It adds {GP}
  *    when P is a compressed node whose SKIP_X dual it re-encodes (§9.3).
  *
- * The bound is the FAN-OUT, though, not those.  A lock-set is the unit the
- * MCAS install can SORT by slot address.  That order makes concurrent
- * acquisition deadlock-free (rcu-txn-mcas.h).  So a site that wants ordering
+ * The bound is the FAN-OUT, though, not those.  A lock-set is the unit
+ * ft_dlm_acquire_set_at SORTS by lock address.  That order makes concurrent
+ * acquisition deadlock-free.  So a site that wants ordering
  * must present its whole set at once.  The widest such set is a node's
  * children plus the node itself.
  *
@@ -4610,10 +4608,10 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
  *  - the point-op commits (insert one-commit, ordered-cell
  *    splice/unsplice/swap);
  *  - bulk-op glue folds.
- * BOTH the edge buffer and the MCAS commit descriptor are reserved up front.
- * So every later record appends without reallocating, and the replay-commit
- * is infallible.  Returns NULL on OOM.  The caller then degrades to a direct
- * / sequential publish.
+ * The engine's record set and the staged release list are reserved up
+ * front (ft_flip_txn_reserve).  So every later record appends without
+ * allocating, and the commit cannot fail for lack of memory.  Returns NULL
+ * on OOM.  The caller then degrades to a direct / sequential publish.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_flip_countdown;
@@ -4846,22 +4844,12 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_at(FT_TK_SITE_PARAM
 #endif
 	/*
 	 * COMPOSITION, not a second implementation.  Reservation is an ENGINE
-	 * capability (urcu_txn_reserve: "optional; call after begin, before the
-	 * first store").  The FT already exposes it as a METHOD:
-	 * ft_flip_txn_reserve.  The glue folds use that method at five sites,
-	 * and it sets the very same @reserved flag.  Spelling it a second time
-	 * as a CONSTRUCTOR duplicated the logic.  Worse, it made boundedness a
-	 * birth attribute, which doubles the constructors along the _on axis.
-	 * One constructor plus one method suffice.
-	 *
-	 * This behaves exactly like the open-coded form it replaces:
-	 *  - create() sets @reserved false and performs the same
-	 *    urcu_txn_init + expect_conflict;
-	 *  - reserve() then makes the same urcu_txn_reserve call and sets
-	 *    @reserved true.
-	 * The reasoning for expect_conflict applies to exactly these commits.
-	 * A dense pre-reserved write set saturates the age-0 RYW Bloom, and
-	 * the false positive becomes a spurious abort.
+	 * capability (ft_txn_reserve, which calls urcu_txn_sw_reserve).
+	 * The FT exposes it as a METHOD, ft_flip_txn_reserve, which
+	 * sets @reserved.  The glue folds call it at five sites.  So this
+	 * constructor is create() plus reserve(), and does not open-code
+	 * the reservation.  Boundedness is then set after creation.
+	 * ft_flip_txn_create_on_at needs no bounded twin.
 	 */
 	t = ft_flip_txn_create_at(FT_TK_SITE_FWD ft);
 	if (!t)
@@ -4886,9 +4874,6 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_at(FT_TK_SITE_PARAM
  *  - ft_op_earned_lane is never reached.
  * A contended writer then livelocks by construction instead of taking its
  * FIFO turn.  Binding to @op is what makes the retry loop terminate.
- *
- * Keeps create()'s expect_conflict: a dense fold write set saturates the
- * age-0 RYW Bloom and would false-positive a same-slot coincidence.
  */
 static inline
 struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
@@ -5257,7 +5242,8 @@ bool ft_flip_txn_reserve_extra(struct ft_flip_txn *t, unsigned int extra)
 }
 
 /*
- * Reclaim deferral passed to urcu_txn_commit_flavor on the exclusive build.
+ * Reclaim deferral passed to urcu_txn_sw_commit_flavor on the exclusive
+ * build.
  * There is no concurrent reader, so a committed txn's parked group block is
  * freed in place, with no grace period.  Matches the flavor call_rcu
  * signature.
@@ -12898,8 +12884,9 @@ void ft_acq_lane_backoff(const struct cds_ft *ft,
 	 * MEASURED as a reproducible hang of ft_inv at test 87
 	 * (inv_prefix_key_park_vs_holder_churn), three lockordered legs.
 	 * Threads were parked in cds_fair_mutex_park under BOTH
-	 * ft_dlm_acquire_set_at and the op's lane entry (then made in
-	 * urcu_txn_begin) at once.  That is the cycle written out.
+	 * ft_dlm_acquire_set_at and the op's lane entry at once.  That
+	 * is the cycle written out.  (At the time, urcu_txn_begin made
+	 * the lane entry.  ft_op_lane_enter makes it now.)
 	 */
 	if (ft_op_in_lane())
 		{ FT_LANE(in_fallback); return; }

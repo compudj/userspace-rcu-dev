@@ -53,7 +53,7 @@ unsigned long ft_tk_ret_held_us, ft_tk_ret_held_other,
 	ft_tk_ret_unlocked_excl, ft_tk_ret_unlocked_wlock;
 
 enum ft_tk_end_class {
-	FT_TK_OK = 0,		/* urcu_txn_commit_flavor -> OK */
+	FT_TK_OK = 0,		/* urcu_txn_sw_commit_flavor -> OK */
 	FT_TK_ABORT,		/* MCAS only: the SW commit never aborts */
 	FT_TK_MEMERR,		/* sticky ENOMEM: nothing was parked */
 	FT_TK_MISS,		/* acquire_miss: discarded before the engine */

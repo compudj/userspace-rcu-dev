@@ -880,7 +880,7 @@ struct ft_ord_cell {
 	 * With the public node embedded, the single-cell
 	 * splice/unsplice/replace use the list's composable _prepare ops,
 	 * folded into the FT structural flip-txn.  The cell edges carry the
-	 * concurrent list's engine proxy tag (FT_TXN_TAG, bit 0).  Readers
+	 * proxy tag of <urcu/rcu-txn-sw-list.h> (FT_TXN_TAG, bit 0).  Readers
 	 * resolve them with ft_txn_list_resolve (ft_ord_cell_resolve_ord).
 	 */
 	struct urcu_txn_sw_list_node lnode;
