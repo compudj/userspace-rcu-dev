@@ -92,7 +92,8 @@ Why it was withdrawn — three independent reasons, each sufficient:
   "reader-invisible reclaim vs reader-visible delete" is a distinction with no
   reader to draw it.
 - **No writer consumer distinguishes the two meanings either.** All four treat any
-  tombstone identically: the lock's own dirty check (`ft_meta_lock_acquire`) bails on
+  tombstone identically: the lock's own dirty check (`ft_meta_lock_acquire`;
+  deleted since, and `ft_dlm_lock_now` refuses the same words) bails on
   it, `ft_flip_txn_guard_parent` masks it into an abort, the recompact reparent sweep
   masks it (the UAF guard), and the freeze-on-free audit accepts it as free-eligible.
   A writer already knows at the call site whether it is retiring keys or deleting

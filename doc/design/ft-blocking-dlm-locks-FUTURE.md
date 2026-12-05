@@ -8,7 +8,7 @@ precondition still to verify it says that too.
 
 * A DLM lock is bit 19 (`FT_STATE_LOCK`) of the node's state word. That word
   also carries `nr_child`, the tombstone and the proxy tag.  A CAS takes the
-  lock (`ft_dlm_lock_now`, `ft_meta_lock_acquire`). Nothing ever waits for
+  lock (`ft_dlm_lock_now`). Nothing ever waits for
   it. A word that is locked, tombstoned or parked is **refused**.
 * One `ft_dlm_acquire_set_at` call takes its members in ascending anchor
   order, all-or-none. A refusal releases what that call took and returns

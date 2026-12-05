@@ -7019,7 +7019,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * publish PARKS a plain store into that node's slot. The fold's
 		 * rule is SW iff the op holds the slot's lock.  A miss (retired
 		 * / proxied / peer-locked) is the clean transient: nothing is
-		 * published, and ft_meta_lock_acquire did not set the fence.
+		 * published, and a refused ft_acquire_member() leaves no fence
+		 * (the acquire releases what it took before it returns).
 		 * Mirrors ft_graft_keylen's own pre-swap fence.
 		 */
 		{

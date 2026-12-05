@@ -2110,10 +2110,9 @@ static __attribute__((constructor)) void ft_dt_selftest_engine(void)
  * context, so it misses a hold which the context does not name.  This
  * detector asks the lock words instead.
  *
- * ft_meta_lock_acquire and ft_dlm_lock_now bump the word's @dbg_lock_gen.
- * They record the word and the new gen in a per-thread ring.  A born lock
- * (ft_flip_txn_lock_born) is not recorded: its node is unpublished, so no
- * peer can wait on it.
+ * ft_dlm_lock_now bumps the word's @dbg_lock_gen.  It records the word
+ * and the new gen in a per-thread ring.  A born lock (ft_flip_txn_lock_born)
+ * is not recorded: its node is unpublished, so no peer can wait on it.
  *
  * ft_op_begin empties the ring, before the attempt takes anything.  So the
  * ring names only words this attempt took, inside its read-side section,
@@ -4459,7 +4458,7 @@ bool ft_txn_bulk_window(const struct cds_ft *ft)
  *
  * ☠ NOT for a DLM lock-set acquire.  Use ft_flip_txn_acquire_bounded().  The
  * lock take {clean -> LOCK|s} is the arbitration point.  It is a plain CAS
- * outside any txn (ft_meta_lock_acquire), even on a trie whose content may
+ * outside any txn (ft_dlm_lock_now), even on a trie whose content may
  * park SW.
  */
 static inline void ft_flip_txn_free(struct ft_flip_txn *t);
@@ -5936,11 +5935,11 @@ void ft_hold_trace_drop(const struct cds_ft_metadata *lock)
  * dirty bit is an ordinary peer refusal.  The tail of the ledger is printed
  * too.  The reason: a commit that CONSUMED a fence never calls a release, so
  * it leaves its entry behind.  (A fenced tombstone leaves TOMBSTONE, no
- * LOCK.)  ☠ That class dates from the fence-path era.  ft_meta_lock_acquire
- * is COLD today: the poison macro routes every take through the DLM choke,
- * and the entries of the choke drop before their commit.  The op-init LEAK
- * CANARY in ft_txn_op_init now polices that class.  Any entry that outlives
- * the lock bit of its word aborts, and the abort names the take.
+ * LOCK.)  ☠ That class dates from the fence-path era.  Its take,
+ * ft_meta_lock_acquire, is deleted.  The DLM choke (ft_dlm_acquire_set)
+ * drops its entries before the commit.  The op-init LEAK CANARY in
+ * ft_txn_op_init now polices that class.  Any entry that outlives the
+ * lock bit of its word aborts, and the abort names the take.
  */
 static inline
 void ft_hold_trace_refused(const struct cds_ft_metadata *lock, const char *fn,
@@ -8380,7 +8379,7 @@ bool ft_flip_txn_holds(const struct ft_flip_txn *t,
  * The orphan freeze is a deliberate counterexample.  ft_detach_freeze_one
  * records the fused {LOCK|s -> TOMBSTONE|s} terminal on this commit.  It
  * registers NOTHING when the anchor IS the retired node.  That terminal
- * leaves the word TOMBSTONE, and ft_meta_lock_acquire refuses a tombstone
+ * leaves the word TOMBSTONE, and ft_dlm_lock_now refuses a tombstone
  * forever.  The release then belongs to the caller's sweep in
  * ft_detach_node.  When the detach commits its own txn, the sweep releases
  * the word or finds it consumed.  Under a deferred commit (@record_only),
@@ -8443,7 +8442,7 @@ extern long cds_ft_fault_lock_countdown;
  * An op can reach an acquire already holding the word: an earlier acquire of
  * the same op took it.  If an acquire does not consult the set, the op waits on
  * ITSELF, forever:
- *   1. A second acquire on a held word returns -EAGAIN.  ft_meta_lock_acquire
+ *   1. A second acquire on a held word returns -EAGAIN.  ft_dlm_lock_now
  *      refuses FT_STATE_LOCK and cannot tell the op's own mark from a peer's.
  *   2. The site reads that as contention and re-plans.
  *   3. The retry rebuilds the identical shape.
@@ -8725,7 +8724,7 @@ int ft_ch_ctx_source(const struct ft_lock_ctx *ctx,
  * ★ THE SHAPE DECIDES, NOT THE CALL PATH.  Registration buys exactly one
  * service -- the transfer of the mark's CLEARING -- and only a record whose new
  * value sets FT_STATE_TOMBSTONE can do without it: that terminal leaves the word
- * tombstoned, ft_meta_lock_acquire refuses a tombstone forever, so no peer can
+ * tombstoned, ft_dlm_lock_now refuses a tombstone forever, so no peer can
  * re-mark it and the caller's release sweep is deterministic on BOTH
  * outcomes.  For every other record the word SURVIVES the
  * commit clean and live, a peer takes it immediately, and a late caller-side
@@ -15983,7 +15982,7 @@ void ft_flip_txn_record_nr_child_inc(struct ft_flip_txn *t,
 }
 
 /*
- * The FENCED variant, for a node the op marked with ft_meta_lock_acquire.  The
+ * The FENCED variant, for a node the op locked (ft_dlm_acquire_set).  The
  * expected old is the mark's CLEAN snapshot with the fence bit, NOT a fresh
  * raw read.  So the commit ratifies exactly the world the copy plan was
  * derived from.  This is the CORE_682870 defect-1 fix: a stale plan can no
@@ -27688,7 +27687,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
  *
  * The fences are NOT in the flip-txn registry (see the acquire), so nothing
  * else can clear them.  No peer can have re-taken one either:
- *   - ft_meta_lock_acquire refuses an already-locked word;
+ *   - ft_dlm_lock_now refuses an already-locked word;
  *   - the commit keeps LOCK on a held holder.  It can record one
  *     transition there.  That is the retire of a holder which sits on
  *     the glue's free list without a fence: ft_glue_fence_holds_node
@@ -29277,16 +29276,17 @@ void ft_glue_record_splice(struct ft_glue *g,
  * Either would leave the lock on a node nobody uses.  A mismatch bails like
  * a miss.  (The mark itself already excludes the settled forms of both.  A
  * retired holder's word carries TOMBSTONE.  An in-flight peer's word carries
- * a parked proxy.  ft_meta_lock_acquire refuses both.  The re-derive covers
+ * a parked proxy.  ft_dlm_lock_now refuses both.  The re-derive covers
  * the change that completed between our read of prev and our CAS.)
  *
  * DEDUP IS MANDATORY FOR TERMINATION, not an optimisation.
- * ft_meta_lock_acquire returns -EAGAIN on an already-locked word.  So two
- * keys colliding under ONE holder would fail against OUR OWN mark.  The
- * caller would then go back into the identical collision forever.  The scan
- * is quadratic in @nr_splices, which is the same-key collision count.  That
- * count is 0 for the batch-staging workload.  Otherwise it is bounded by the
- * smaller trie's key count.
+ * ft_dlm_lock_now returns -EAGAIN on an already-locked word.  The held set
+ * does not list a splice holder (see below).  So two keys colliding under
+ * ONE holder would fail against OUR OWN mark.  The caller would then go
+ * back into the identical collision forever.  The scan is quadratic in
+ * @nr_splices, which is the same-key collision count.  That count is 0
+ * for the batch-staging workload.  Otherwise it is bounded by the smaller
+ * trie's key count.
  *
  * A NULL holder is ASSERTED against, not skipped.  It would mean a
  * never-inserted head (prev NULL).  The only producers of such a head are

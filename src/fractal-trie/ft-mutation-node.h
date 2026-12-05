@@ -1727,9 +1727,9 @@ int ft_node_recompact(enum ft_recompact mode,
 #endif
 
 	/*
-	 * F2 node lock, MARK (doc at ft_meta_lock_acquire): a live-retire
-	 * locks the old node BEFORE any body/state read below.  These all
-	 * read under the fence:
+	 * F2 node lock, MARK (see "FT_STATE_LOCK, ACQUIRE side" in
+	 * ft-mutation-helpers.h): a live-retire locks the old node BEFORE any
+	 * body/state read below.  These all read under the fence:
 	 *  - the sizing nr_child loads;
 	 *  - the (parent, offset) inherit;
 	 *  - the external-head snapshot;
@@ -3071,8 +3071,8 @@ skip_copy:
 		 * writer that parks it is ft_reparent_record_meta(), which ALWAYS
 		 * records the &meta->state edge alongside it.  So there are
 		 * two cases:
-		 *  - the peer parked before our ft_meta_lock_acquire().  The
-		 *    acquire then observed FT_STATE_PROXY and bailed -EAGAIN,
+		 *  - the peer parked before our lock take (ft_dlm_lock_now).
+		 *    The take then observed FT_STATE_PROXY and bailed -EAGAIN,
 		 *    and we never reach here;
 		 *  - the peer parks after.  Its state-word install then fails
 		 *    against the word the fence pinned to
@@ -3531,7 +3531,7 @@ skip_copy:
 					/*
 					 * No per-slot COPY_SLOT freeze.  The
 					 * node-level node lock
-					 * (ft_meta_lock_acquire, set before the
+					 * (ft_dlm_acquire_set, taken before the
 					 * copy loop) already froze every source
 					 * slot of the retiring node against a
 					 * peer republish.  A peer's §4.B

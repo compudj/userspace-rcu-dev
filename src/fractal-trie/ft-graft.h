@@ -3272,8 +3272,8 @@ retry_attach:
 		 * Re-descend.
 		 *
 		 * A tombstoned / proxied / peer-locked {p} is caught INSIDE
-		 * the recompact's lock acquire (ft_meta_lock_acquire ->
-		 * -EAGAIN -> prepare MEMORY_ERROR).
+		 * the recompact's lock acquire (ft_dlm_acquire_set ->
+		 * ft_dlm_lock_now -> -EAGAIN -> prepare MEMORY_ERROR).
 		 */
 		if (prep == FT_GRAFT_PREP_NOSPLIT) {
 			enum cds_ft_status pstatus;
@@ -3415,9 +3415,10 @@ retry_attach:
 		 * @publish_parent_holder, so the commit is truly unfailable.
 		 *
 		 * A miss (already retired / proxied / peer-locked) is a
-		 * clean re-descend with src pristine.  ft_meta_lock_acquire
-		 * did NOT set the fence.  So only the invisible dst build
-		 * needs unwinding.
+		 * clean re-descend with src pristine.  A refused
+		 * ft_acquire_member() leaves no fence: the acquire releases
+		 * what it took before it returns.  So only the invisible dst
+		 * build needs unwinding.
 		 *
 		 * TWO shapes reach an unfenced forward publish into d.up[0].nf:
 		 *  - the GLUE diverge (@glue.publish_parent set at build);

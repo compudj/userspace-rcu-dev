@@ -301,7 +301,7 @@ Two steps, not four -- the sentinel is not a blocker (see the table above).
 
    **What the implementation needs, from reading the DLM.** A "lock" in this
    trie is just the `FT_STATE_LOCK` bit in the `state` word of a
-   `struct cds_ft_metadata`. It is taken by CAS (`ft_meta_lock_acquire`). The
+   `struct cds_ft_metadata`. It is taken by CAS (`ft_dlm_lock_now`). The
    ordered take sorts it by the anchor's ADDRESS. So a dedicated lock is an
    anchor object. Embed three of them in `struct cds_ft`, beside
    `ord_sentinel`. They then get all of that for free, including a sortable

@@ -771,10 +771,11 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 	 * state of the node.
 	 *
 	 * The shared-run recursion may re-enter a compressed run at off_d > 0.
-	 * The frame that entered the run at 0 already fenced it, so it must
-	 * NOT be re-marked.  ft_meta_lock_acquire refuses an already-locked
-	 * word, and we would fail against our own fence.  An EXTERNAL D
-	 * retires nothing here, so it takes no lock.
+	 * The frame that entered the run at 0 has already fenced it and
+	 * recorded its retire.  So this frame takes no lock on it.  A second
+	 * acquire would add nothing: it would find the glue's fenced free-list
+	 * entry and dedupe onto that fence.  An EXTERNAL D retires nothing
+	 * here, so it takes no lock.
 	 */
 	if (c->fence_overlap) {
 		void *dnode = NULL;

@@ -4566,7 +4566,7 @@ splits two ways, and only one of them is a defect.**
   that.
 - Where a caller's SWEEP owns it, the entry is absent by design. The fused
   `{LOCK|s -> TOMBSTONE|s}` of the anchored retire leaves the word
-  tombstoned. `ft_meta_lock_acquire` refuses a tombstone forever. So no peer
+  tombstoned. `ft_dlm_lock_now` refuses a tombstone forever. So no peer
   can re-mark it, and the sweep is deterministic on both outcomes. That
   site also *cannot* register: `FT_MAX_DEPTH == FT_ENTRY_PER_NODE + 1 ==
   257`.

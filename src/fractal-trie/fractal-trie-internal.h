@@ -1573,7 +1573,7 @@ struct ft_pub_rec {
  *   ft_ord_cell.node              BUILD-INVISIBLE (8) -- never transacted
  *
  * ☞ "[DESIGN]" means the word can never convert: it IS the arbitration point.
- * The lock take is a plain CAS on the state word (ft_meta_lock_acquire),
+ * The lock take is a plain CAS on the state word (ft_dlm_lock_now),
  * outside any txn.  Under the MCAS engine, the root slot and the ordered-list
  * words were [DESIGN] too: they had no single owner.  The root now has
  * @root_lock, and each list word has its own cell lock (6).  [debt] marks a
@@ -1888,7 +1888,7 @@ struct ft_pub_rec {
  * is about a dead node.  So the writer-side accessors report every kind of
  * free:
  *   - ft_meta_state_load, and the helpers built on it, such as
- *     ft_meta_lock_acquire, ft_meta_lock_release and ft_meta_tombstone;
+ *     ft_meta_lock_release and ft_meta_tombstone;
  *   - ft_nr_keys_get;
  *   - ft_meta_parent_slot_offset.
  *
@@ -2055,7 +2055,7 @@ struct cds_ft_metadata {
 	 * with a PROTOCOL rather than a single kind.  ft-mutation-helpers.h's
 	 * "THE STATE-WORD PROTOCOL" states it step by step:
 	 *   - The LOCK TAKE is a plain CAS, outside any txn
-	 *     (ft_meta_lock_acquire).  It IS the arbitration point: an SW take
+	 *     (ft_dlm_lock_now).  It IS the arbitration point: an SW take
 	 *     would hand two ops the same node.
 	 *   - The tombstone, the lock release and a recorded nr_child delta
 	 *     are SW on an armed txn.
@@ -3413,7 +3413,7 @@ struct cds_ft {
 	 *
 	 * Each is a full struct cds_ft_metadata and not a bare word, so that
 	 * every existing primitive works unchanged:
-	 * - ft_meta_lock_acquire/release CAS the same @state bit;
+	 * - ft_dlm_lock_now and ft_meta_lock_release CAS the same @state bit;
 	 * - ft_flip_txn_lock_register_held files the same anchor;
 	 * - ft_dlm_acquire_set sorts them by address alongside node anchors.
 	 *
@@ -3966,8 +3966,8 @@ static __thread unsigned long ft_wlock_depth;
  *
  * So the count is taken at the check, from two facts:
  *   - @ft_nlc_ring: the last FT_NLC_RING words this thread took
- *     (FT_NLC_TAKE).  Only three stores set FT_STATE_LOCK on a node:
- *     ft_meta_lock_acquire, ft_dlm_lock_now and ft_flip_txn_lock_born.
+ *     (FT_NLC_TAKE).  Only two stores set FT_STATE_LOCK on a node:
+ *     ft_dlm_lock_now and ft_flip_txn_lock_born.
  *     Each one puts the word in the ring.  A fresh node starts with a
  *     clear state word, and a copy does not inherit its original's
  *     LOCK bit.  So a lock taken at a node's birth is in the ring too

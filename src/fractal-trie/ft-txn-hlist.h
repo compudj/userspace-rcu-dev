@@ -1038,7 +1038,7 @@ struct ft_hlist_why_site {
 	/*
 	 * ☠ THE CONTRADICTION COLUMN.  @excl_foreign says a PEER positively
 	 * claims the chain's holder.  @reg_own says THIS txn's registry holds
-	 * the same word.  Both cannot be true: ft_meta_lock_acquire refuses a
+	 * the same word.  Both cannot be true: ft_dlm_lock_now refuses a
 	 * word that already carries FT_STATE_LOCK.  So an overlap is one of
 	 * two things:
 	 *   - a real exclusion violation;

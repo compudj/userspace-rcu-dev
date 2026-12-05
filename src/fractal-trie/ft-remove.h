@@ -1848,10 +1848,10 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		(const void *) freeze_leaf, (const void *) dead_cell,
 		plan_nr_child, (int) record_only);
 	/*
-	 * F2 node lock (doc at ft_meta_lock_acquire).  Fence the whole
-	 * collapsed chain BEFORE trusting any of its mutable state.  The chain
-	 * is the boundary and the two compressed nodes whose bodies the merged
-	 * node subsumes.
+	 * F2 node lock (see "FT_STATE_LOCK, ACQUIRE side" in
+	 * ft-mutation-helpers.h).  Fence the whole collapsed chain BEFORE
+	 * trusting any of its mutable state.  The chain is the boundary and the
+	 * two compressed nodes whose bodies the merged node subsumes.
 	 *
 	 * Each mark's clean snapshot feeds that node's tombstone expected-old
 	 * at the commit.  So a peer state change under any fence aborts
@@ -9454,7 +9454,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 * root still resolves @node correctly.  The op is then derived against
 	 * a dead node:
 	 *
-	 *  - ft_meta_lock_acquire refuses a tombstone word;
+	 *  - ft_dlm_lock_now refuses a tombstone word;
 	 *  - the caller gets -EAGAIN;
 	 *  - the wrapper's retry re-derives the same dead holder forever.  It
 	 *    holds the per-trie FIFO fair-mutex turn and denies every other

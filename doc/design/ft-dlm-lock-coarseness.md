@@ -380,8 +380,8 @@ with §5.3: it sits under the descent-less node-handle remove.
 ### 7.2 Sets FAN OUT — but only two of them lock the fan
 
 `ft_rekey_cow_stop` (`ft-mutation-node.h:2374`, sweep at 2626-2673) and
-`ft_glue_acquire_reparent_marks` (`ft-mutation-helpers.h:5710`) call
-`ft_meta_lock_acquire` **per child, over `FT_ENTRY_PER_NODE`** — up to **256
+`ft_glue_acquire_reparent_marks` (`ft-mutation-helpers.h:5710`) take
+a lock **per child, over `FT_ENTRY_PER_NODE`** — up to **256
 acquires in one op** — and pass `child_marked=true`.
 
 **The GENERAL recompact reparent sweep does not.** It takes `{C,P,(GP)}` and
@@ -520,12 +520,14 @@ the anchor would.
 
 ### Conversion status
 
-**Every acquire site is converted**, and that is a BUILD property rather than a
-table: past the choke points the raw `ft_meta_lock_acquire` / `ft_dlm_lock` are
-`#define`d to an undeclared identifier under `FEATURE_FT_ANCHOR_VALIDATE`, so a
-new raw acquire cannot compile. Verified against a red control (a raw acquire
-reintroduced into `ft_split_compressed_graft_build` fails the build, naming the
-choke point it must use).
+**Every acquire site was converted.** That was a BUILD property, not a
+table. Past the choke points, the raw `ft_meta_lock_acquire` /
+`ft_dlm_lock` were `#define`d to an undeclared identifier under
+`FEATURE_FT_ANCHOR_VALIDATE`. So a new raw acquire could not compile. A
+red control verified it: a raw acquire reintroduced into
+`ft_split_compressed_graft_build` failed the build, naming the choke
+point it must use. That check is removed now (see "Completeness is a
+machine check" below).
 
 Two supporting pieces landed with it:
 

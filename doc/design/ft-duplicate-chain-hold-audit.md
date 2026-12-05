@@ -97,7 +97,8 @@ The 50/50 split flagged above as "two code paths rather than a race" was exactly
 that: one path registers in the txn, the other keeps its mark in `@extra`.
 
 ☠ **AND "FIXING" THEM WOULD HAVE BEEN THE DEFECT.** A second acquire on a word
-the op already holds returns `-EAGAIN`, `ft_meta_lock_acquire` cannot tell the
+the op already holds returns `-EAGAIN`, `ft_meta_lock_acquire`
+(deleted since; `ft_dlm_lock_now` refuses the same words) cannot tell the
 op's own mark from a peer's, the site reads it as contention and re-plans, and
 the op waits on ITSELF forever (`struct ft_held_set`'s header). That is exactly
 how `FT_RM_ACQUIRE_FIRST` hung test 44 deterministically.

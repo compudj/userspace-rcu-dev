@@ -1325,7 +1325,8 @@ again 100% / 100% registry-owned.
 
 ☠ **AND THE TWO POSITIVE WITNESSES DO NOT CONTRADICT EACH OTHER.** "Our registry
 owns the holder AND a peer claims it" cannot both be true.
-`ft_meta_lock_acquire` refuses a word that already carries `FT_STATE_LOCK`. So
+`ft_meta_lock_acquire`
+(deleted since; `ft_dlm_lock_now` refuses the same words) refuses a word that already carries `FT_STATE_LOCK`. So
 the classifier counts the overlap. It is **0 on every row at both spacings**.
 So the peer claims are DISJOINT from our own holds. They are not an artefact of
 reading two witnesses at once, and they keep their weight as a finding.
