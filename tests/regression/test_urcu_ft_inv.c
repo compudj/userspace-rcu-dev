@@ -1617,6 +1617,12 @@ struct rk_writer_arg {
 	struct ft_test_node *sib[4];	/* fixed straddling sibs: (bp,1)(bp,5)(dp,1)(dp,5) */
 	struct ft_test_node *top[4];	/* S_top's 4 leaves, moving with S_top */
 	int at_dst;			/* 0: S_top at (bp,sb); 1: at (dp,sb) */
+	/*
+	 * A sequence count, odd while a move is in flight.  Only
+	 * rkmix_rekey_writer updates it.  The in-subtree mixers read
+	 * @at_dst under it, as with a seqlock.
+	 */
+	unsigned long seq;
 	unsigned long ops, retries;
 	int failed;
 };
@@ -6470,10 +6476,17 @@ static void *rkmix_rekey_writer(void *arg)
 		uint8_t dst_key[2] = { oth, w->sb };
 		enum cds_ft_status st;
 
-		/* NO read lock: the entry takes the move gate, which waits a GP. */
+		/*
+		 * NO read lock: the entry takes the move gate, which waits a GP.
+		 * @seq is odd across the call, so an in-subtree mixer can tell
+		 * that S_top may be moving.  Each add_return is a full barrier.
+		 */
+		(void) uatomic_add_return(&w->seq, 1);
 		st = cds_ft_rekey_graft(w->ft, dst_key, 2, src_key, 2);
+		if (st == CDS_FT_STATUS_OK)
+			uatomic_set(&w->at_dst, !w->at_dst);
+		(void) uatomic_add_return(&w->seq, 1);
 		if (st == CDS_FT_STATUS_OK) {
-			w->at_dst = !w->at_dst;
 			w->ops++;
 		} else if (st == CDS_FT_STATUS_BUSY_ERROR ||
 				st == CDS_FT_STATUS_POPULATED_ERROR ||
@@ -6488,6 +6501,182 @@ static void *rkmix_rekey_writer(void *arg)
 		/* Same reason as the kv writer: @ops gates on SUCCESS. */
 		rcu_quiescent_state();
 	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * The IN-SUBTREE mixer: an insert/remove writer whose keys lie
+ * INSIDE the subtree that one rekey writer moves.  The band mixers
+ * (rkmix_kv_writer) keep to top-byte bands of their own.  So they
+ * never write a node a rekey moves.  This one writes into S_top
+ * itself, at byte 2 = RKSUB_BYTE + off, beside the four top leaves.
+ * So a rekey that skips its exclusion races these writes on the
+ * node it moves.
+ *
+ * Its keys MOVE with S_top between (bp,sb) and (dp,sb).  The mixer
+ * reads the position under the mover's @seq, as with a seqlock.  An
+ * insert made during a move may land at the old position after
+ * S_top has left.  Such a stray key is legitimate.  It stays there
+ * until this mixer removes it.  Meanwhile the mover cannot move
+ * S_top back there: cds_ft_rekey_graft returns
+ * CDS_FT_STATUS_POPULATED_ERROR.  So the lost-key check (@present /
+ * @node) accepts the key at either position.  It reports the key
+ * LOST when another node sits where the key should be.  It also
+ * does when neither position holds the key and no move ran during
+ * the lookups.  On this arm a move runs during most lookups, so
+ * the check at rest, after the join, does most of the work.
+ *
+ * @landed counts the writes that landed in S_top.  A write landed
+ * there if S_top's first top leaf sits at the position of the
+ * written key.  A stray cannot give a false hit: S_top never comes
+ * back to a position which holds a stray.  @overlapped counts the
+ * writes during which a move was in flight or completed.  On this
+ * COARSE arm most writes overlap a move: a mover waits for the
+ * FT-wide lock inside cds_ft_rekey_graft, with @seq odd.
+ */
+#define RKSUB_BYTE	0x80
+#if RKSUB_BYTE + RKMIX_RANGE > 256
+#error "RKMIX_RANGE too large: the in-subtree band runs off byte 2"
+#endif
+
+struct rkmix_sub_arg {
+	struct cds_ft *ft;
+	struct rk_writer_arg *rk;		/* the mover whose S_top this is */
+	uint8_t present[RKMIX_RANGE];
+	struct ft_test_node *node[RKMIX_RANGE];
+	unsigned long ops, landed, overlapped;
+	int failed;
+};
+
+static uint64_t rksub_key(const struct rk_writer_arg *rk, int at_dst,
+		unsigned int off)
+{
+	uint8_t pos = at_dst ? rk->dp : rk->bp;
+
+	return ((uint64_t) pos << 24) | ((uint64_t) rk->sb << 16) |
+		((uint64_t) (RKSUB_BYTE + off) << 8);
+}
+
+/*
+ * Return true if S_top's first top leaf sits at the position of key
+ * @k.  Call it in a read section.
+ */
+static bool rksub_in_stop(const struct rk_writer_arg *rk, uint64_t k)
+{
+	uint64_t tk = (k & 0xffff0000ULL) | (1ULL << 8);
+	struct cds_ft_node *found = NULL;
+
+	return rkp_lookup(rk->ft, tk, &found) == CDS_FT_STATUS_OK &&
+		found == &rk->top[0]->node;
+}
+
+static void rksub_count(struct rkmix_sub_arg *w, unsigned long s1,
+		bool landed)
+{
+	unsigned long s2;
+
+	cmm_smp_mb();
+	s2 = uatomic_read(&w->rk->seq);
+	w->ops++;
+	if ((s1 & 1) || s2 != s1)
+		w->overlapped++;
+	if (landed)
+		w->landed++;
+}
+
+static void *rkmix_sub_writer(void *arg)
+{
+	struct rkmix_sub_arg *w = (struct rkmix_sub_arg *) arg;
+	unsigned int seed = (unsigned int) (uintptr_t) w;
+	struct cds_ft_iter *iter;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(w->ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+	while (!test_stop_load()) {
+		unsigned int off = (unsigned int) (rand_r(&seed) % RKMIX_RANGE);
+		struct cds_ft_node *found;
+		unsigned long s1, s2;
+		uint64_t here, there;
+		bool at_here = true;
+		int at;
+
+		s1 = uatomic_read(&w->rk->seq);
+		cmm_smp_mb();
+		at = uatomic_read(&w->rk->at_dst);
+		here = rksub_key(w->rk, at, off);
+		there = rksub_key(w->rk, !at, off);
+
+		/* The section spans lookup + remove, as in rkmix_kv_writer. */
+		rcu_read_lock();
+		found = rkp_iter_lookup(iter, w->ft, here);
+		if (!found) {
+			found = rkp_iter_lookup(iter, w->ft, there);
+			at_here = false;
+		}
+		cmm_smp_mb();
+		s2 = uatomic_read(&w->rk->seq);
+		if (w->present[off]) {
+			if (found == &w->node[off]->node) {
+				bool in = rksub_in_stop(w->rk,
+						at_here ? here : there);
+
+				if (cds_ft_remove(w->ft, iter, found) ==
+						CDS_FT_STATUS_OK) {
+					node_free_rcu(to_test_node(found));
+					w->present[off] = 0;
+					w->node[off] = NULL;
+					rksub_count(w, s1, in);
+				}
+			} else if (found || (!(s1 & 1) && s1 == s2)) {
+				fprintf(stderr, "rkmix_sub_writer: key %llu LOST "
+					"(found %p != %p) -- a rekey lost a "
+					"write inside the subtree it moves\n",
+					(unsigned long long) here, (void *) found,
+					(void *) &w->node[off]->node);
+				w->failed = 1;
+				rcu_read_unlock();
+				break;
+			}
+			/* else a move ran during the lookups: try again. */
+			rcu_read_unlock();
+		} else if (found) {
+			fprintf(stderr, "rkmix_sub_writer: key %llu absent but "
+				"found %p -- a foreign edge in my band\n",
+				(unsigned long long) (at_here ? here : there),
+				(void *) found);
+			w->failed = 1;
+			rcu_read_unlock();
+			break;
+		} else {
+			struct ft_test_node *n = node_alloc(here);
+
+			rcu_read_unlock();
+			if (rkp_insert(w->ft, here, n) == CDS_FT_STATUS_OK) {
+				bool in;
+
+				w->present[off] = 1;
+				w->node[off] = n;
+				rcu_read_lock();
+				found = NULL;
+				in = rkp_lookup(w->ft, here, &found) ==
+						CDS_FT_STATUS_OK &&
+					found == &n->node &&
+					rksub_in_stop(w->rk, here);
+				rcu_read_unlock();
+				rksub_count(w, s1, in);
+			} else {
+				node_free(n);
+			}
+		}
+		rcu_quiescent_state();	/* every iteration: see rkmix_kv_writer */
+	}
+	cds_ft_iter_destroy(iter);
 	rcu_unregister_thread();
 	return NULL;
 }
@@ -7062,17 +7251,21 @@ static int inv_widen_deep_junction(void)
 }
 
 static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
-		enum rkmix_writer want, bool contended, const char *name)
+		enum rkmix_writer want, bool contended, bool in_subtree,
+		const char *name)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft;
 	struct rk_writer_arg *w;
 	struct mw_writer_arg *m;
+	struct rkmix_sub_arg *sub;
 	pthread_t writers[RK_NW], mixers[RKMIX_NW], readers[RKMIX_NR];
+	pthread_t subs[RK_NW];
 	struct mw_writer_arg *rd;
 	struct ft_test_node *guard_lo, *guard_hi;
 	struct timespec t0;
 	unsigned long total_ops = 0, total_retries = 0, mix_ops = 0, live = 0;
+	unsigned long sub_ops = 0, sub_landed = 0, sub_overlapped = 0;
 	int i, c, ret = 0;
 
 	if (!getenv("FT_INV_MW")) {
@@ -7107,7 +7300,8 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
 	w = (struct rk_writer_arg *) calloc(RK_NW, sizeof(*w));
 	m = (struct mw_writer_arg *) calloc(RKMIX_NW, sizeof(*m));
 	rd = (struct mw_writer_arg *) calloc(RKMIX_NR, sizeof(*rd));
-	if (!w || !m || !rd)
+	sub = (struct rkmix_sub_arg *) calloc(RK_NW, sizeof(*sub));
+	if (!w || !m || !rd || !sub)
 		abort();
 	for (i = 0; i < RK_NW; i++) {
 		/*
@@ -7193,6 +7387,11 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
 		pthread_create(&writers[i], NULL, rkmix_rekey_writer, &w[i]);
 	for (i = 0; i < RKMIX_NW; i++)
 		pthread_create(&mixers[i], NULL, rkmix_kv_writer, &m[i]);
+	for (i = 0; in_subtree && i < RK_NW; i++) {
+		sub[i].ft = ft;
+		sub[i].rk = &w[i];
+		pthread_create(&subs[i], NULL, rkmix_sub_writer, &sub[i]);
+	}
 	for (i = 0; i < RKMIX_NR; i++) {
 		rd[i].ft = ft;
 		pthread_create(&readers[i], NULL, rkmix_reader, &rd[i]);
@@ -7210,6 +7409,8 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
 		pthread_join(writers[i], NULL);
 	for (i = 0; i < RKMIX_NW; i++)
 		pthread_join(mixers[i], NULL);
+	for (i = 0; in_subtree && i < RK_NW; i++)
+		pthread_join(subs[i], NULL);
 	for (i = 0; i < RKMIX_NR; i++)
 		pthread_join(readers[i], NULL);
 	rcu_thread_online();
@@ -7284,6 +7485,37 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
 			}
 		}
 	}
+	for (i = 0; in_subtree && i < RK_NW; i++) {
+		unsigned int off;
+
+		sub_ops += sub[i].ops;
+		sub_landed += sub[i].landed;
+		sub_overlapped += sub[i].overlapped;
+		if (sub[i].failed)
+			ret = -1;
+		for (off = 0; off < RKMIX_RANGE; off++) {
+			struct cds_ft_node *found = NULL, *other = NULL;
+			uint64_t k = rksub_key(&w[i], w[i].at_dst, off);
+			uint64_t ok = rksub_key(&w[i], !w[i].at_dst, off);
+
+			if (!sub[i].present[off])
+				continue;
+			live++;
+			/* A stray at the old position is legitimate. */
+			(void) rkp_lookup(ft, k, &found);
+			(void) rkp_lookup(ft, ok, &other);
+			if ((found == &sub[i].node[off]->node) ==
+					(other == &sub[i].node[off]->node)) {
+				fprintf(stderr, "%s: in-subtree writer %d key "
+					"%llu LOST or doubled (found %p / %p, "
+					"want %p)\n", name, i,
+					(unsigned long long) k, (void *) found,
+					(void *) other,
+					(void *) &sub[i].node[off]->node);
+				ret = -1;
+			}
+		}
+	}
 	if (cds_ft_count_keys(ft) != live) {
 		fprintf(stderr, "%s: count_keys %lu != live %lu\n", name,
 			cds_ft_count_keys(ft), live);
@@ -7309,6 +7541,18 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
 		"(%lu moves, %lu retries) + %d insert/remove writers (%lu ops), "
 		"%lu live keys\n", name, RK_NW, total_ops, total_retries,
 		RKMIX_NW, mix_ops, live);
+	if (in_subtree) {
+		fprintf(stderr, "# %s: %d in-subtree writers: %lu ops, %lu "
+			"landed on a subtree the rekey moves, %lu overlapped "
+			"a move\n", name, RK_NW, sub_ops, sub_landed,
+			sub_overlapped);
+		/* No write inside a moved subtree: the arm tested nothing. */
+		if (sub_landed == 0) {
+			fprintf(stderr, "%s: no in-subtree write landed\n",
+				name);
+			ret = -1;
+		}
+	}
 
 	{
 		unsigned long rops = 0;
@@ -7326,6 +7570,7 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
 	free(w);
 	free(m);
 	free(rd);
+	free(sub);
 	if (drain_and_destroy(ft, group) < 0)
 		ret = -1;
 	if (leak_check() < 0)
@@ -7334,25 +7579,28 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
 }
 
 /*
- * ☠ THIS ARM CANNOT WITNESS THE SW-PARK CLASS, and its own probe says so.
+ * THE WITNESS OF THE COARSE REKEY'S WRITER SCOPE.  On a COARSE trie every
+ * writer excludes through the FT-wide mutex.  The rekey parks its edges SW,
+ * and a park cannot fail, so the rekey must take that mutex too.
+ * -DFT_RED_REKEY_NOLOCK is the red control: the rekey takes no FT-wide lock.
  *
- * It was written for it -- the reasoning was that on a COARSE trie every OTHER
- * writer excludes through the FT-wide mutex while the rekey took no writer scope
- * at all, so its unfailable SW parks arbitrated with nobody.  That was true only
- * of the (reverted) build in which one_decide's @lock_fine gate had been lifted.
- * With the gate in place a COARSE trie NEVER REACHES the atomic writer, so it
- * never parks an edge SW, so the class does not occur here at all -- and
- * rkmix_probe_writer_reached() asserts exactly that by asking the atomic-only
- * entry for one move and requiring it to refuse.
+ * The band mixers (rkmix_kv_writer) alone cannot see it.  Their
+ * keys live in top-byte bands of their own, so they never write a
+ * node a rekey moves.  With only them, the red control stayed
+ * green.  It skipped 11282 scopes on 2026-12-05.  So this arm also
+ * runs the in-subtree mixers (rkmix_sub_writer): one per mover,
+ * writing keys inside the subtree that mover moves.  The "#" line
+ * prints how many of their writes landed in S_top, and the arm
+ * fails if none did.
  *
- * ★ Measured, not argued: with the coarse rekey's FT-wide lock DELETED
- * (-DFT_RED_REKEY_NOLOCK, a red control), this arm stayed green -- and that is
- * still true, so it is NOT a detector for the exclusion it is named for.
- * Nothing covers that exclusion today.  -DURCU_TXN_DEBUG_SETTLE once did, but
- * it lives in the MCAS engine only, which the FT no longer commits with.  On
- * 2026-12-05 the red control skipped 11,282 scopes here.  FT SW
- * STALE-AT-COMMIT still found 0 stale records in 4.49M, so it does not
- * cover the exclusion either.
+ * Measured on 2026-12-05 in --enable-rcu-debug builds with
+ * -DFEATURE_FT_FAULT_INJECT, and FT_INV_MW=1.  Without the knob the
+ * arm passed, and about 20500 of 21500 in-subtree writes landed in
+ * S_top.  With the knob, 6 runs of 6 went red within a second or
+ * hung:
+ *   - FT SW BLIND RECORD, then an assert in ft_meta_lock_release;
+ *   - a SIGSEGV;
+ *   - a rekey retry loop that never ends.
  *
  * ☑ NOW EXPECTS THE ATOMIC WRITER.  It expected the STAGED one for as long as
  * coarse had no atomic writer; the staged writer has since been DELETED as a
@@ -7363,7 +7611,8 @@ static int inv_rekey_mixed_writers_run(enum rkp_mode mode,
 static int inv_rekey_coarse_mixed_writers(void)
 {
 	return inv_rekey_mixed_writers_run(RKP_COARSE, RKMIX_WRITER_ATOMIC,
-			/*contended=*/ false, "inv_rekey_coarse_mixed_writers");
+			/*contended=*/ false, /*in_subtree=*/ true,
+			"inv_rekey_coarse_mixed_writers");
 }
 
 /*
@@ -7405,7 +7654,7 @@ static int inv_rekey_fine_mixed_writers(void)
 {
 	return inv_rekey_mixed_writers_run(RKP_ATOMIC_VARLEN,
 			RKMIX_WRITER_ATOMIC, /*contended=*/ false,
-			"inv_rekey_fine_mixed_writers");
+			/*in_subtree=*/ false, "inv_rekey_fine_mixed_writers");
 }
 
 /*
@@ -7433,6 +7682,7 @@ static int inv_rekey_contended_mixed_writers(void)
 {
 	return inv_rekey_mixed_writers_run(RKP_ATOMIC_VARLEN,
 			RKMIX_WRITER_ATOMIC, /*contended=*/ true,
+			/*in_subtree=*/ false,
 			"inv_rekey_contended_mixed_writers");
 }
 
@@ -7449,6 +7699,7 @@ static int inv_rekey_coarse_contended_writers(void)
 {
 	return inv_rekey_mixed_writers_run(RKP_COARSE,
 			RKMIX_WRITER_ATOMIC, /*contended=*/ true,
+			/*in_subtree=*/ false,
 			"inv_rekey_coarse_contended_writers");
 }
 

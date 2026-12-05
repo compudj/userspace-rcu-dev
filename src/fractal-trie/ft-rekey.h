@@ -3770,13 +3770,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * protocol every other coarse writer speaks. It is inert under
 	 * lock_fine, where the per-node DLM locks are.
 	 *
-	 * ☠ NO TEST WITNESSES THAT SCOPE TODAY.  -DFT_RED_REKEY_NOLOCK removes
-	 * it.  On 2026-12-05, a debug build with it skipped 11,282 scopes in
-	 * inv_rekey_coarse_mixed_writers, and the test still passed.  The
-	 * commit-time check (FT SW STALE-AT-COMMIT) also found 0 stale records
-	 * in 4.49M.  So neither one saw the missing exclusion.
-	 * -DURCU_TXN_DEBUG_SETTLE, the check that once covered this, lives in
-	 * the MCAS engine only.  The FT no longer commits with that engine.
+	 * The witness of that scope is inv_rekey_coarse_mixed_writers.  Its
+	 * in-subtree mixers write inside the subtree each rekey moves.  With
+	 * -DFT_RED_REKEY_NOLOCK, which removes the scope, that arm fails or
+	 * hangs.
 	 */
 	ft_key_to_ordinals(src_ord, src_key, src_len, &ft->group->key_map);
 	ft_key_to_ordinals(dst_ord, dst_key, dst_len, &ft->group->key_map);
