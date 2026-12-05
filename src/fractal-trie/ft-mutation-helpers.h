@@ -7994,6 +7994,48 @@ static unsigned long ft_orphan_shared_reg;
 				!(s__ & FT_STATE_TOMBSTONE))		\
 			uatomic_inc(&ft_orphan_premise_broken);		\
 	} while (0)
+/*
+ * Check the premise on every word of an orphan chain, AFTER the commit and
+ * BEFORE the op frees the chain.
+ *
+ * After the free the word may be another node's.  On an exclusive trie the
+ * free is immediate (cds_ft_free_item).  The chunk goes back to the group's
+ * arena at once.  A writer of another trie of the group can allocate it and
+ * take its lock before the sweep runs.  A check there reads that writer's
+ * fence and counts it as a leak of ours.  A lock tracker in ft_inv showed
+ * this for 1046 of 1050 counted words.  It had lost the history of the
+ * other 4.
+ *
+ * Before the free, the word is still the orphan's.  If the commit
+ * tombstoned it, no acquire can lock it again.  So a LOCK without the
+ * TOMBSTONE there shows that the commit did not tombstone the word: a real
+ * broken premise.
+ *
+ * The red control -DFT_RED_ORPHAN_PREMISE_AFTER_FREE (ft_detach_node) puts
+ * the check back after the free.  inv_orphan_premise_exclusive_free must
+ * then go red.
+ */
+static inline void ft_orphan_premise_check_held(
+		const struct ft_held_anchor *held, int nr)
+{
+	int i;
+
+	for (i = 0; i < nr; i++)
+		if (!held[i].shared)
+			FT_ORPHAN_PREMISE_CHECK(held[i].lock);
+}
+/* Export two counts to the tests.  They are statics of fractal-trie.c, the
+ * one TU which includes this header. */
+unsigned long _cds_ft_debug_orphan_premise_broken(void);
+unsigned long _cds_ft_debug_orphan_premise_broken(void)
+{
+	return uatomic_read(&ft_orphan_premise_broken);
+}
+unsigned long _cds_ft_debug_orphan_consumed(void);
+unsigned long _cds_ft_debug_orphan_consumed(void)
+{
+	return uatomic_read(&ft_orphan_rel_consumed);
+}
 static __attribute__((destructor)) void ft_orphan_release_report(void)
 {
 	if (!uatomic_read(&ft_orphan_rel_released) &&
@@ -8016,6 +8058,12 @@ static __attribute__((destructor)) void ft_orphan_release_report(void)
 # define FT_ORPHAN_CONSUMED()	do { } while (0)
 # define FT_ORPHAN_SHARED_REG()	do { } while (0)
 # define FT_ORPHAN_PREMISE_CHECK(lock_)	do { } while (0)
+static inline void ft_orphan_premise_check_held(
+		const struct ft_held_anchor *held, int nr)
+{
+	(void) held;
+	(void) nr;
+}
 #endif
 
 /* An acquire's own answer: the anchor word, and the member it was taken for. */

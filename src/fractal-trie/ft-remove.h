@@ -3129,6 +3129,12 @@ int ft_detach_node(struct cds_ft *ft,
 	struct cds_ft_inode_flag *orphan_trailing = NULL;
 	bool free_orphans_pending = false;
 	/*
+	 * Set once the orphan words were checked before their free.  The
+	 * sweep then skips its own check: after the free, a word may be
+	 * another node's (ft_orphan_premise_check_held).
+	 */
+	bool orphans_checked = false;
+	/*
 	 * THE BOUNDARY THE CLIMB ACTUALLY LANDED ON, and its slot.  A caller's
 	 * @src_held_hint describes the DETACH TARGET's junction.  That stops
 	 * being the recompacted node the moment the climb ELEVATES.  It then
@@ -4868,6 +4874,11 @@ int ft_detach_node(struct cds_ft *ft,
 							trailing_skip_cn);
 			}
 		} else {
+#ifndef FT_RED_ORPHAN_PREMISE_AFTER_FREE
+			ft_orphan_premise_check_held(orphan_held,
+				nr_orphan_locked);
+			orphans_checked = true;
+#endif
 			if (trailing_skip_cn)
 				free_compressed_node(ft, trailing_skip_cn);
 			for (fi = 0; fi < nr_to_free; fi++) {
@@ -7284,6 +7295,10 @@ int ft_detach_node(struct cds_ft *ft,
 	if (free_orphans_pending) {
 		int fj;
 
+#ifndef FT_RED_ORPHAN_PREMISE_AFTER_FREE
+		ft_orphan_premise_check_held(orphan_held, nr_orphan_locked);
+		orphans_checked = true;
+#endif
 		if (orphan_trailing)
 			free_compressed_node(ft, ft_skip_to_compressed(ft,
 				orphan_trailing));
@@ -7461,12 +7476,18 @@ end:
 					 *
 					 * Record it, do not refuse.  A word
 					 * that is still LOCKED and not
-					 * TOMBSTONEd here means the premise
-					 * failed.  The count is the thing to
-					 * look at next.
+					 * TOMBSTONEd after the commit means
+					 * the premise failed.  The count is
+					 * the thing to look at next.  A chain
+					 * this op freed was checked before
+					 * its free
+					 * (ft_orphan_premise_check_held).
+					 * Its words may be another node's by
+					 * now, so skip them here.
 					 */
-					FT_ORPHAN_PREMISE_CHECK(
-						orphan_held[oi].lock);
+					if (!orphans_checked)
+						FT_ORPHAN_PREMISE_CHECK(
+							orphan_held[oi].lock);
 					continue;
 				}
 				FT_ORPHAN_RELEASED();
