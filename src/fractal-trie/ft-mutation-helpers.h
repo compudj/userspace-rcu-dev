@@ -5432,6 +5432,54 @@ bool ft_hold_trace_report_ok(void)
 	return true;
 }
 
+/*
+ * The arm-yield counters of the E.2 oracle (ft_owner_stamp_claim).  A zero
+ * violation count means something only if claims were made, and only if
+ * they track the lock takes.
+ *   @ft_e2_takes	every successful ft_dlm_lock_now;
+ *   @ft_e2_set_takes	those made by ft_dlm_acquire_set_at, the only
+ *			caller that files claims;
+ *   @ft_e2_lock_only	set takes of a lock-only member (no node, so no
+ *			stamp to claim: list and dedicated locks);
+ *   @ft_e2_rollback	set takes released unfiled, because a later
+ *			member or the read-set check refused;
+ *   @ft_e2_claims[0]	claims filed for a member the acquire TOOK;
+ *   @ft_e2_claims[1]	claims filed for a member it DEDUPED;
+ *   @ft_e2_unclaimed	members the acquire took or deduped, but filed
+ *			no claim for (oracle_skip, a dedupe hold closed
+ *			before filing, or a full ledger);
+ *   @ft_e2_viol	claims that found a live foreign stamp.
+ * The takes include those that file no claim: ft_rank_take, the
+ * debug hooks, and any other direct ft_dlm_lock_now caller.
+ */
+static unsigned long ft_e2_takes, ft_e2_set_takes, ft_e2_lock_only,
+	ft_e2_rollback, ft_e2_claims[2], ft_e2_unclaimed, ft_e2_viol;
+
+static __attribute__((destructor)) void ft_e2_report(void)
+{
+	unsigned long node_takes = uatomic_read(&ft_e2_set_takes) -
+		uatomic_read(&ft_e2_lock_only);
+	unsigned long took = uatomic_read(&ft_e2_claims[0]);
+
+	/*
+	 * The arm yield is took / node-takes: the share of node takes
+	 * which filed a claim.  A node take files none when the acquire
+	 * rolls it back, or when the ledger is full.
+	 */
+	fprintf(stderr, "FT E2 ORACLE: %lu claims (%lu took, %lu deduped), "
+		"%lu not filed; %lu lock takes, %lu by an acquire set, of "
+		"which %lu lock-only and %lu rolled back; took/node-takes "
+		"%.3f; %lu EXCLUSION VIOLATION\n",
+		took + uatomic_read(&ft_e2_claims[1]), took,
+		uatomic_read(&ft_e2_claims[1]),
+		uatomic_read(&ft_e2_unclaimed), uatomic_read(&ft_e2_takes),
+		uatomic_read(&ft_e2_set_takes),
+		uatomic_read(&ft_e2_lock_only),
+		uatomic_read(&ft_e2_rollback),
+		node_takes ? (double) took / (double) node_takes : 0.0,
+		uatomic_read(&ft_e2_viol));
+}
+
 #ifdef FT_EXCL_REPORT_ONLY
 /*
  * THE POWERED CLASSIFIER (report-only).  The oracle aborts at the FIRST
@@ -5580,11 +5628,14 @@ void ft_owner_stamp_claim(struct cds_ft_metadata *member,
 
 	if (!member)
 		return;
+	uatomic_inc(&ft_e2_claims[shared ? 1 : 0]);
 	old = uatomic_xchg(&member->dbg_owner_tid, self);
 	if (old && old != self) {
 		const struct cds_ft_metadata *oa = member->dbg_owner_anchor;
 		uintptr_t oa_st = oa ? ft_meta_state_load(oa) : 0;
 		bool report = true;
+
+		uatomic_inc(&ft_e2_viol);
 
 #ifdef FT_EXCL_REPORT_ONLY
 		/*
@@ -5833,8 +5884,10 @@ void ft_hold_trace_note(const struct cds_ft_metadata *lock,
 		struct cds_ft_metadata *member, bool shared, const char *fn,
 		int line)
 {
-	if (ft_hold_trace_n >= FT_HOLD_TRACE_MAX)
+	if (ft_hold_trace_n >= FT_HOLD_TRACE_MAX) {
+		uatomic_inc(&ft_e2_unclaimed);
 		return;	/* no entry => no claim: nothing to yield later */
+	}
 	ft_owner_stamp_claim(member, lock, shared, fn, line);
 	FT_TP(stamp_note, (const void *) lock, (const void *) member,
 		(int) shared, fn, line);
@@ -12487,6 +12540,9 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
 #ifdef FT_DEBUG_BORN_RELEASE
 	ft_born_forget(meta);
 #endif
+#ifdef FEATURE_FT_HOLD_TRACE
+	uatomic_inc(&ft_e2_takes);	/* the E.2 oracle's arm-yield count */
+#endif
 	FT_DT_TAKE(meta);
 	FT_NLC_TAKE(meta);
 	FT_LH_TAKE(meta);
@@ -13839,6 +13895,11 @@ e2_closing:
 			ft_glue_assert_not_own_holder(ctx, lock, fn, line);
 			do { FT_DBG_ACQ_SITE(); goto eagain; } while (0);
 		}
+#ifdef FEATURE_FT_HOLD_TRACE
+		uatomic_inc(&ft_e2_set_takes);
+		if (!set[i].nf)
+			uatomic_inc(&ft_e2_lock_only);
+#endif
 		taken_snap[nr_taken] = lock_snap;
 		taken[nr_taken++] = lock;
 		ft_held_anchor_set(&set[i].held, lock, lock_snap, node,
@@ -13866,6 +13927,9 @@ e2_closing:
 		 * forever.  That was measured once as an ft_inv HANG at test 40
 		 * (rc=124), not as a failure.
 		 */
+#ifdef FEATURE_FT_HOLD_TRACE
+		uatomic_add(&ft_e2_rollback, nr_taken);
+#endif
 		while (nr_taken)
 			ft_meta_lock_release(taken[--nr_taken]);
 		free(taken_heap);
@@ -13905,8 +13969,10 @@ e2_closing:
 		if (!set[i].nf)
 			continue;
 #ifdef FEATURE_FT_HOLD_TRACE
-		if (set[i].held.oracle_skip)
+		if (set[i].held.oracle_skip) {
+			uatomic_inc(&ft_e2_unclaimed);
 			continue;
+		}
 		/*
 		 * A covering hold whose word carries NO lock is a STALE PLAN
 		 * answer: a swept mark still listed in a frame's extras.  The
@@ -13935,6 +14001,7 @@ e2_closing:
 			 * filing.  No stamp is claimed, so nothing can leak.
 			 * The op-init canary still polices every real leak.
 			 */
+			uatomic_inc(&ft_e2_unclaimed);
 			if (ft_hold_trace_report_ok())
 				fprintf(stderr, "FT E2: dedupe hold closed "
 					"before filing at %s:%d, not filed\n",
@@ -13997,6 +14064,9 @@ eagain:
 	 * the release the recorded path's commit would have skipped.  Same
 	 * primitive the post-commit stale-anchor bail uses.
 	 */
+#ifdef FEATURE_FT_HOLD_TRACE
+	uatomic_add(&ft_e2_rollback, nr_taken);
+#endif
 	while (nr_taken)
 		ft_meta_lock_release(taken[--nr_taken]);
 	free(taken_heap);
