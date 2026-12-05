@@ -130,14 +130,13 @@
  *   - A freeze records only the elem->next mark (one edge).  It is folded
  *     into a host op's structural flip-txn.  A chain head leaves through its
  *     FT-structural anchor, not through a predecessor->next store.
- * The INSERT_AFTER, DEL and REPLACE bounds below are one higher.  The extra
- * slot held a load-validate guard (succ->next, next->next).  The prepares
- * no longer record it (see the "multi-writer arbitration ... dropped" notes
- * on each).
+ * Each edge is one engine record.  ft_flip_txn_commit asserts that a
+ * pre-reserved txn holds no more records than it reserved.  The assert is
+ * armed only in an --enable-rcu-debug build.
  */
-#define FT_HLIST_INSERT_AFTER_MAX_EDGES	3
-#define FT_HLIST_DEL_MAX_EDGES		4
-#define FT_HLIST_REPLACE_MAX_EDGES	4
+#define FT_HLIST_INSERT_AFTER_MAX_EDGES	2
+#define FT_HLIST_DEL_MAX_EDGES		3
+#define FT_HLIST_REPLACE_MAX_EDGES	3
 #define FT_HLIST_FREEZE_MAX_EDGES	1
 
 /*
