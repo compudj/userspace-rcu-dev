@@ -112,8 +112,9 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +4 inv_prefix_head_*_key_identity; +2 inv_split_point_lookup_identity*;
  * +2 inv_absent_key_never_found* */
 /* +1 inv_graft_swap_whole_seam_points */
+/* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(168 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(169 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -18051,6 +18052,113 @@ static int inv_graft_swap_whole_seam_points(void)
 		"whole-trie swaps (%lu BUSY), %lu point inserts (%lu failed), "
 		"%lu end removes (%lu missed) -> %s\n", nw, round, swaps, busy,
 		c.ins, c.ins_fail, c.rm, c.rm_miss, ret ? "RED" : "ok");
+	return ret;
+}
+
+/*
+ * INVARIANT: the orphan sweep's leak count counts only OUR words.
+ *
+ * ft_detach_node counts a leaked fence when an orphan word it consumed is
+ * still LOCKED and not TOMBSTONEd.  On an exclusive trie the orphan chain is
+ * freed at once.  A writer of another trie of the same group can then lock
+ * the chunk before the sweep reads it (ft_orphan_premise_check_held).
+ *
+ * The test: GSS_W point writers insert and remove keys at both ends of a
+ * shared trie with FINE writer locking.  Each insert allocates nodes from
+ * the group's arena and locks them.  Meanwhile this thread loops.  It fills
+ * an exclusive trie of the same group with GSS_K keys under one 3-byte
+ * prefix, then removes them all (gss_drain).  The last remove detaches the
+ * prefix chain, which the exclusive trie frees at once.
+ *
+ * The leak count must not move.  The consumed count must move, or the sweep
+ * never ran (arm yield).  The shared trie must verify at rest.  Only a debug
+ * build exports the two counts.  Other builds skip the test.
+ */
+extern unsigned long _cds_ft_debug_orphan_premise_broken(void)
+	__attribute__((weak));
+extern unsigned long _cds_ft_debug_orphan_consumed(void)
+	__attribute__((weak));
+
+#define OPX_MS		1500	/* default run time (FT_INV_OPX_MS overrides) */
+#define OPX_TRIES	16	/* exclusive tries per round */
+
+static int inv_orphan_premise_exclusive_free(void)
+{
+	enum cds_ft_writer_sync ws = CDS_FT_WRITER_LOCK_FINE;
+	struct cds_ft_group *group;
+	struct gss_ctx c;
+	struct gss_arg args[GSS_W];
+	pthread_t th[GSS_W];
+	struct timespec t0;
+	const char *env = getenv("FT_INV_OPX_MS");
+	unsigned long long ms = env ? strtoull(env, NULL, 10) : OPX_MS;
+	unsigned long broken0 = 0, consumed0 = 0, broken, consumed;
+	unsigned long tries = 0;
+	unsigned int i, t;
+	int ret = 0;
+
+	if (!_cds_ft_debug_orphan_premise_broken ||
+			!_cds_ft_debug_orphan_consumed) {
+		fprintf(stderr, "# inv_orphan_premise_exclusive_free: "
+			"not a debug build, the counts are not exported\n");
+		return 0;
+	}
+	memset(&c, 0, sizeof(c));
+	c.dst = create_varlen_ord_ft_ws(&group, &ws);
+	cds_ft_make_shared(c.dst);
+	for (i = 0; i < GSS_W; i++) {
+		args[i].c = &c;
+		args[i].w = i;
+		pthread_create(&th[i], NULL, gss_point_writer, &args[i]);
+	}
+	broken0 = _cds_ft_debug_orphan_premise_broken();
+	consumed0 = _cds_ft_debug_orphan_consumed();
+	uatomic_store(&c.run, 1, CMM_RELEASE);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (elapsed_ms(&t0) < ms) {
+		for (t = 0; t < OPX_TRIES; t++, tries++) {
+			struct cds_ft *x;
+			unsigned int k;
+
+			if (cds_ft_create(group, NULL, &x) < 0)
+				abort();
+			for (k = 0; k < GSS_K; k++) {
+				uint8_t key[4] = { 0x80, (uint8_t) (tries >> 8),
+					(uint8_t) tries, (uint8_t) k };
+				struct ft_test_node *n = gss_node(key,
+					sizeof(key), (uint64_t) tries << 8 | k);
+
+				if (cds_ft_insert(x, key, sizeof(key),
+						&n->node) != CDS_FT_STATUS_OK)
+					abort();
+			}
+			cds_ft_make_exclusive(x);
+			gss_drain(x);
+			cds_ft_destroy(x);
+			rcu_quiescent_state();
+		}
+	}
+	broken = _cds_ft_debug_orphan_premise_broken() - broken0;
+	consumed = _cds_ft_debug_orphan_consumed() - consumed0;
+	uatomic_store(&c.stop, 1, CMM_RELEASE);
+	/* Blocked in a join, this thread must not hold back grace periods. */
+	rcu_thread_offline();
+	for (i = 0; i < GSS_W; i++)
+		pthread_join(th[i], NULL);
+	rcu_thread_online();
+	/* At rest: no word of the shared trie may be left LOCKED. */
+	if (cds_ft_verify(c.dst, stderr) != CDS_FT_STATUS_OK)
+		ret = -1;
+	gss_drain(c.dst);
+	rcu_barrier();
+	cds_ft_destroy(c.dst);
+	cds_ft_group_destroy(group);
+	if (broken || !consumed)
+		ret = -1;
+	fprintf(stderr, "# inv_orphan_premise_exclusive_free: %lu exclusive "
+		"tries drained, %lu orphan words consumed, %lu counted as "
+		"leaked, %lu point inserts, %lu end removes -> %s\n",
+		tries, consumed, broken, c.ins, c.rm, ret ? "RED" : "ok");
 	return ret;
 }
 
@@ -36923,6 +37031,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_graft_swap_shared_dst_delegate_nolist);
 	RUN_TEST(inv_graft_swap_shared_dst_delegate_solo);
 	RUN_TEST(inv_graft_swap_whole_seam_points);
+	RUN_TEST(inv_orphan_premise_exclusive_free);
 	RUN_TEST(inv_guard_compressed_publish);
 	RUN_TEST(inv_writer_progress_chainmerge);
 	RUN_TEST(inv_graft_swap_shared_dst_kshort_solo);
