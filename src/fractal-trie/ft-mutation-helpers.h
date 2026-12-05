@@ -7806,6 +7806,18 @@ urcu_static_assert(FT_MAX_DEPTH <= FT_FLIP_TXN_FLOOR_LOCKS,
  *     point remove holds only nodes of the path, so this never
  *     happens.  The rekey fold may hold it, and the rekey reserves
  *     @covered for its whole lock set (ft_rekey_reserve_lockset).
+ *
+ * The bulk detaches hold the survivor in no other frame either.
+ * These are ft_detach_keylen, ft_merge_unlink_src_subtree and the
+ * empty-swap remove of cds_ft_graft_swap.  Each passes
+ * ft_detach_node a fresh context from ft_lock_ctx_init: no txn, no
+ * extras, no glue and no outer frame.  The dedup checks only that
+ * context, and the frames ft_detach_node chains to it.  A word held
+ * outside them can make the take refuse, but never dedup.  So the
+ * only earlier holds are ft_detach_node's own, on the path.
+ * ft_merge_unlink_src_subtree also passes its retire glue to
+ * ft_detach_node.  The glue adds records to the commit txn, and no
+ * hold to the context.
  */
 static inline
 void ft_flip_txn_cover_member(struct ft_flip_txn *t,
