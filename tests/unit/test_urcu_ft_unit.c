@@ -43532,6 +43532,19 @@ static int run_remove_prefix_canonicalize_oom(int nr_faults)
 {
 	int n, rc = 0, saw_mem_err = 0, saw_ok = 0;
 
+	/*
+	 * The fault points this test walks are in the chain-compress
+	 * collapse.  The collapse runs only in skip mode, where a
+	 * one-child keyless internal is illegal.  Without skip mode that
+	 * node is canonical.  Nothing collapses, no fault fires, and the
+	 * coverage check below fails.
+	 */
+	if (!_cds_ft_debug_skip_compressed_enabled()) {
+		diag("remove_prefix_canon_oom: skipped, skip-compressed "
+			"encoding compiled out "
+			"(-DNO_FEATURE_FT_SKIP_COMPRESSED)");
+		return 0;
+	}
 	for (n = 0; n < nr_faults; n++) {
 		struct cds_ft_group *group;
 		struct cds_ft *ft = create_varlen_ft(&group);
@@ -43652,6 +43665,19 @@ static int run_remove_leaf_canonicalize_oom(int nr_faults)
 {
 	int n, rc = 0, saw_mem_err = 0, saw_ok = 0;
 
+	/*
+	 * The fault points this test walks are in the chain-compress
+	 * collapse.  The collapse runs only in skip mode, where a
+	 * one-child keyless internal is illegal.  Without skip mode that
+	 * node is canonical.  Nothing collapses, no fault fires, and the
+	 * coverage check below fails.
+	 */
+	if (!_cds_ft_debug_skip_compressed_enabled()) {
+		diag("remove_leaf_canon_oom: skipped, skip-compressed "
+			"encoding compiled out "
+			"(-DNO_FEATURE_FT_SKIP_COMPRESSED)");
+		return 0;
+	}
 	for (n = 0; n < nr_faults; n++) {
 		struct cds_ft_group *group;
 		struct cds_ft *ft = create_varlen_ft(&group);
