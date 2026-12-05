@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 419 in every build, and 65
+ * NR_TESTS_DLM_FAULT groups counted above: 420 in every build, and 65
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,9 +120,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (484 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (485 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (419 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (420 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -372,6 +372,7 @@ extern void _cds_ft_debug_rank_promote_off(int off);
 extern void _cds_ft_debug_rank_restate(unsigned long *walks,
 		unsigned long *nodes, unsigned long *records);
 extern unsigned long _cds_ft_debug_rank_restate_slot_ryw(void);
+extern unsigned long _cds_ft_debug_rank_restate_absorbed_top(void);
 extern unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft);
 extern int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
 		size_t len, int *uncounted, unsigned long *heat);
@@ -48172,6 +48173,69 @@ static int test_rank_bulk_rekey_runs(void)
 }
 
 /*
+ * Two rekey_merge ops whose source detach leaves the publish parent with
+ * one child, in groups with uncounted nodes.  The forms are static
+ * L = 1, 2, 3 and dynamic L = 0, 1.  In both shapes, the merge builds a
+ * fresh run at the publish point.  The collapse of the source detach
+ * absorbs that run and frees it, and the collapse run takes its place.
+ * So the walk must start at the collapse run, and never read the freed
+ * run.  In debug builds, the read-after-free probe aborts on such a
+ * read.  Both shapes come from the rekey shape corpus:
+ *   - "abc" into "aba": "abcac" becomes "abaac", next to "abaa";
+ *   - "cbacc" into "cc": "cbaccc" becomes "ccc", next to "cccbc".
+ * When the build has compression and skip-compressed nodes, the arm
+ * counter (_cds_ft_debug_rank_restate_absorbed_top) must count both
+ * shapes in every form.  After each op, cds_ft_verify runs, and the rank
+ * queries are checked against a walk.
+ */
+static int test_rank_bulk_rekey_absorbed_top(void)
+{
+	static const char *const k1[] = { "bbcbbb", "caa", "abcac", "abaa" };
+	static const char *const k2[] = {
+		"aa", "cbaccc", "bb", "b", "cccbc" };
+	static const struct {
+		unsigned int depth;
+		bool dynamic;
+	} forms[] = {
+		{ 1, false }, { 2, false }, { 3, false }, { 0, true },
+		{ 1, true },
+	};
+	bool armed = _cds_ft_debug_compress_enabled() &&
+		_cds_ft_debug_skip_compressed_enabled();
+	unsigned long arm = _cds_ft_debug_rank_restate_absorbed_top();
+	unsigned int f;
+	int ret = 0;
+
+	for (f = 0; f < CAA_ARRAY_SIZE(forms) && !ret; f++) {
+		struct cds_ft_group *group;
+		struct cds_ft *ft = runc_create_ex(forms[f].depth,
+			CDS_FT_LEN_VARIABLE, forms[f].dynamic, &group);
+		char fn[32];
+
+		snprintf(fn, sizeof(fn), "%s L=%u",
+			forms[f].dynamic ? "dynamic" : "static",
+			forms[f].depth);
+		cds_ft_destroy(ft);
+		ft = rb_keys(group, k1, CAA_ARRAY_SIZE(k1), NULL, 0);
+		ret = rb_rekey(ft, "aba", "abc", true, fn);
+		runc_drain_trie(ft);
+		ft = rb_keys(group, k2, CAA_ARRAY_SIZE(k2), NULL, 0);
+		if (!ret)
+			ret = rb_rekey(ft, "cc", "cbacc", true, fn);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	arm = _cds_ft_debug_rank_restate_absorbed_top() - arm;
+	diag("absorbed top: %lu walks started at the collapse run", arm);
+	if (!ret && armed && arm != 2 * CAA_ARRAY_SIZE(forms)) {
+		fprintf(stderr, "absorbed top: arm counted %lu of %zu\n",
+			arm, 2 * CAA_ARRAY_SIZE(forms));
+		ret = -1;
+	}
+	return ret;
+}
+
+/*
  * Return a trie of @group (dynamic, L = 0) where the root slot 'x' holds
  * the compressed run "yz".  Below the run, a node branches on "A", "B",
  * "C" and "D".  Forced inserts demote the root, then the run.  So the run
@@ -50434,6 +50498,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_bulk_rekey);
 	RUN_TEST(test_rank_bulk_rekey_leaf_top);
 	RUN_TEST(test_rank_bulk_rekey_runs);
+	RUN_TEST(test_rank_bulk_rekey_absorbed_top);
 	RUN_TEST(test_rank_promote_lane);
 	RUN_TEST(test_rank_promote_refused);
 	RUN_TEST(test_rank_promote_follow_on);
