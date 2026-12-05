@@ -1246,6 +1246,68 @@ int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
 }
 #endif
 
+#ifdef FEATURE_FT_HOLD_TRACE
+/*
+ * The second thread of _cds_ft_debug_excl_red.  It claims the stamp of
+ * @arg's node without taking its lock, as an op that forgot its lock
+ * would.  The oracle aborts the process in the claim.  If it does
+ * not, yield the stamp, so that no stamp of this thread outlives it.
+ */
+static void *ft_excl_red_thread(void *arg)
+{
+	struct cds_ft_metadata *m = (struct cds_ft_metadata *) arg;
+
+	ft_hold_trace_note(m, m, false, __func__, __LINE__);
+	ft_hold_trace_drop_tolerant(m);
+	return NULL;
+}
+
+/*
+ * Test hook: the red control of the E.2 exclusion oracle
+ * (ft_owner_stamp_claim), a run which must fail.  Take the lock of @ft's
+ * root node and claim its stamp, as ft_dlm_acquire_set_at does for a
+ * member it took.  Then let a second thread claim the same stamp
+ * without the lock.  The oracle then aborts the process.  Return
+ * -EINVAL if the root is not a plain internal node, -EAGAIN if
+ * ft_dlm_lock_now refuses its lock, or the negated pthread_create
+ * error.  Return 0 if the process did not abort, as in an
+ * FT_EXCL_REPORT_ONLY build.  Call it outside any read section and
+ * writer scope.  The hook exists only in a FEATURE_FT_HOLD_TRACE build,
+ * as the oracle does.
+ */
+int _cds_ft_debug_excl_red(struct cds_ft *ft);
+int _cds_ft_debug_excl_red(struct cds_ft *ft)
+{
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	struct cds_ft_inode_flag *nf;
+	struct cds_ft_metadata *m = NULL;
+	pthread_t tid;
+	uintptr_t snap;
+	int ret = -EINVAL;
+
+	flavor->read_lock();
+	nf = rcu_dereference(ft->root);
+	if (nf && !ft_node_external(nf) && !ft_node_compressed(nf) &&
+			!ft_node_skip_compressed(nf) &&
+			!ft_node_flip_proxy(nf)) {
+		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
+		ret = ft_dlm_lock_now(m, &snap);
+	}
+	flavor->read_unlock();
+	if (ret)
+		return ret;
+	ft_hold_trace_note(m, m, false, __func__, __LINE__);
+	ret = pthread_create(&tid, NULL, ft_excl_red_thread, m);
+	if (!ret)
+		(void) pthread_join(tid, NULL);
+	else
+		ret = -ret;
+	/* The release drops our entry and yields our stamp. */
+	ft_meta_lock_release(m);
+	return ret;
+}
+#endif
+
 #ifdef FEATURE_FT_FAULT_INJECT
 /*
  * Test hook for the growth of a flip txn's staged release list

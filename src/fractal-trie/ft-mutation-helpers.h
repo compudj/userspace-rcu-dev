@@ -5438,7 +5438,8 @@ bool ft_hold_trace_report_ok(void)
  * they track the lock takes.
  *   @ft_e2_takes	every successful ft_dlm_lock_now;
  *   @ft_e2_set_takes	those made by ft_dlm_acquire_set_at, the only
- *			caller that files claims;
+ *			caller outside the red control
+ *			(_cds_ft_debug_excl_red) that files claims;
  *   @ft_e2_lock_only	set takes of a lock-only member (no node, so no
  *			stamp to claim: list and dedicated locks);
  *   @ft_e2_rollback	set takes released unfiled, because a later
@@ -5449,7 +5450,7 @@ bool ft_hold_trace_report_ok(void)
  *			no claim for (oracle_skip, a dedupe hold closed
  *			before filing, or a full ledger);
  *   @ft_e2_viol	claims that found a live foreign stamp.
- * The takes include those that file no claim: ft_rank_take, the
+ * The takes include those that file no claim: ft_rank_take, the other
  * debug hooks, and any other direct ft_dlm_lock_now caller.
  */
 static unsigned long ft_e2_takes, ft_e2_set_takes, ft_e2_lock_only,
@@ -5590,11 +5591,14 @@ out:
  * The E.2 exclusion oracle.  CLAIM the stamp of the member node at the
  * acquire.  A live foreign stamp IS the violation: two writers cover one
  * node.  They do so in one of two ways:
- *   - through one word, which is no exclusion at all (the
- *     FEATURE_FT_AGREEMENT_RED control);
+ *   - through one word, which is no exclusion at all;
  *   - through two words, which is an anchor disagreement.
  * The report names both owners.  The fn/line store after the xchg is racy
  * only in the already-aborting case.
+ *
+ * Its red control is _cds_ft_debug_excl_red (ft-compact.h), run by
+ * test_excl_red_claim in ft_unit.  The ft_e2_* counters above give
+ * its arm yield in a normal run.
  *
  * ☠☠ IT IS A CLAIM ORACLE, NOT A HOLD ORACLE.  READING IT AS A HOLD ORACLE
  * HAS ALREADY INVERTED A CONCLUSION.  The stamp is set here, and
@@ -7390,17 +7394,6 @@ void ft_meta_lock_release(struct cds_ft_metadata *meta)
 		 * foreign state bits.  So the bit is still set here.  If it
 		 * is not, NDEBUG builds degrade to a harmless same-value CAS.
 		 */
-#ifdef FEATURE_FT_AGREEMENT_RED
-		/*
-		 * The RED control never SET the bit, so its release must not
-		 * demand one.  The point is to remove EXCLUSION and leave the
-		 * protocol's bookkeeping self-consistent.  Any corruption the
-		 * oracle reports then comes from two writers sharing a node,
-		 * not from a half-broken lock discipline.
-		 */
-		if (!(s & FT_STATE_LOCK))
-			return;
-#endif
 #ifdef FT_DEBUG_BORN_RELEASE
 		if (caa_unlikely(!ft_born_rel_after && ft_born_seen(meta))) {
 			if (uatomic_add_return(&ft_born_rel_hits, 1) <= 8) {
@@ -13984,12 +13977,8 @@ e2_closing:
 				!(ft_meta_state_load(set[i].held.lock) &
 					(FT_STATE_LOCK | FT_STATE_PROXY))) {
 			/*
-			 * Unreachable since the dedupe validation takes for
-			 * real on a record-less stale frame; anything landing
-			 * here is a NEW staleness lane.  PROXY counts as
-			 * covered (a parked record owns the word), and under
-			 * the RED control peers strip winners' bits by
-			 * design, so red only reports.
+			 * PROXY counts as covered: a parked record owns the
+			 * word.
 			 */
 			/*
 			 * NOT an abort.  The covering hold can be released

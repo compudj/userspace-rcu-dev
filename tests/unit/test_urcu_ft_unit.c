@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 420 in every build, and 65
+ * NR_TESTS_DLM_FAULT groups counted above: 421 in every build, and 65
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,9 +120,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (485 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (486 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (420 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (421 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -32357,12 +32357,12 @@ static void seam_red_child(void)
 			_exit(3);
 	rcu_read_unlock();
 	ret = seam_red_hook(ft);
-	fprintf(stderr, "seam red: the hook returned %d\n", ret);
+	fprintf(stderr, "red hook returned %d\n", ret);
 	_exit(42);
 }
 
 static int seam_red_expect_abort(int (*hook)(struct cds_ft *ft),
-		const char *name)
+		const char *name, const char *expect)
 {
 	char buf[4096];
 	size_t len = 0;
@@ -32371,7 +32371,7 @@ static int seam_red_expect_abort(int (*hook)(struct cds_ft *ft),
 	pid_t pid;
 
 	if (!hook) {
-		diag("%s: no hook (no rcu-debug build); skipped", name);
+		diag("%s: no hook in this build; skipped", name);
 		return 0;
 	}
 	if (pipe(fds) < 0) {
@@ -32431,13 +32431,13 @@ static int seam_red_expect_abort(int (*hook)(struct cds_ft *ft),
 		return -1;
 	}
 	if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT ||
-			!strstr(buf, "FT SEAM: ")) {
+			!strstr(buf, expect)) {
 		fprintf(stderr, "%s: child %s %d, expected SIGABRT with "
-			"\"FT SEAM: \"; its stderr:\n%s\n", name,
+			"\"%s\"; its stderr:\n%s\n", name,
 			WIFSIGNALED(status) ? "killed by signal" :
 				"exited with code",
 			WIFSIGNALED(status) ? WTERMSIG(status) :
-				WEXITSTATUS(status), buf);
+				WEXITSTATUS(status), expect, buf);
 		return -1;
 	}
 	return 0;
@@ -32446,13 +32446,29 @@ static int seam_red_expect_abort(int (*hook)(struct cds_ft *ft),
 static int test_seam_red_root(void)
 {
 	return seam_red_expect_abort(_cds_ft_debug_seam_red,
-		"seam red (root lock)");
+		"seam red (root lock)", "FT SEAM: ");
 }
 
 static int test_seam_red_born(void)
 {
 	return seam_red_expect_abort(_cds_ft_debug_seam_red_born,
-		"seam red (born lock)");
+		"seam red (born lock)", "FT SEAM: ");
+}
+
+/*
+ * The red control of the E.2 exclusion oracle: see
+ * _cds_ft_debug_excl_red.  The child must die of SIGABRT, and its
+ * stderr must hold "FT EXCLUSION VIOLATION".  The hook exists only
+ * in a FEATURE_FT_HOLD_TRACE build.  In any other build it is
+ * NULL, and the test is skipped.
+ */
+extern int _cds_ft_debug_excl_red(struct cds_ft *ft) __attribute__((weak));
+
+static int test_excl_red_claim(void)
+{
+	return seam_red_expect_abort(_cds_ft_debug_excl_red,
+		"E.2 oracle red (stamp claim without the lock)",
+		"FT EXCLUSION VIOLATION: node ");
 }
 
 /* ------------------------------------------------------------------ */
@@ -50876,6 +50892,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_excl_validate_concurrent_reader_writer_no_rcu);
 	RUN_TEST(test_seam_red_root);
 	RUN_TEST(test_seam_red_born);
+	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_external_sync_in_contract);
 	RUN_TEST(test_external_sync_coarse_control);
 	RUN_TEST(test_excl_validate_external_sync_unserialized);
