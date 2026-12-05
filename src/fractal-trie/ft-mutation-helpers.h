@@ -10160,6 +10160,13 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 #ifdef FT_DEBUG_HIDDEN_FILL
 	ft_hidden_fill_at_commit(t);
 #endif
+	/*
+	 * A pre-reserved txn promises a commit which cannot fail for lack of
+	 * memory.  A record past the reservation grows the record set.  If
+	 * that growth fails, the commit reports MEMORY_ERROR.
+	 */
+	urcu_assert_debug(!t->reserved ||
+		ft_txn_nr_records(t->mtxn) <= t->resv);
 	/* Test hook: the txn's locks are held here. */
 	if (caa_unlikely(ft_rank_commit_hook != NULL) && ft->rank_dynamic)
 		ft_rank_commit_hook(ft);
