@@ -7758,6 +7758,10 @@ void ft_flip_txn_lock_register(struct ft_flip_txn *t,
 #endif
 }
 
+urcu_static_assert(FT_MAX_DEPTH <= FT_FLIP_TXN_FLOOR_LOCKS,
+		"a detach's path must fit in the inline floor of @covered",
+		ft_covered_floor_holds_a_path);
+
 /*
  * FILE A MEMBER THE OP HOLDS BUT DID NOT REGISTER IN @locks[] (see @covered).
  * The entry makes holds() answer yes, so this txn may park its records on
@@ -7773,6 +7777,35 @@ void ft_flip_txn_lock_register(struct ft_flip_txn *t,
  * (FT_FLIP_TXN_FLOOR_LOCKS) reserves @covered up front, where it can still
  * unwind: ft_flip_txn_reserve_lockset reserves both @locks and
  * @covered.  ft_flip_txn_reserve_locks grows @locks only.
+ *
+ * A detach's own txns (ft_detach_node, ft_chain_compress_fused) reserve
+ * no @covered, and need not.  Every member they file is a node on the
+ * path from the root to the removed key:
+ *   - the orphans and the trailing compressed node, all below the
+ *     boundary (ft_detach_freeze_one);
+ *   - the nodes of a lock set taken with the txn in its context
+ *     (ft_dlm_acquire_set_at): the boundary, its parent and
+ *     grandparent, and the compressed run being replaced;
+ *   - a chain-compress member which deduped onto a word the op holds
+ *     (ft_chain_compress_register_retire);
+ *   - the ancestors of the rank walk (ft_rank_own_counted).
+ * Each node of that path sits at its own byte depth, 0 to
+ * FT_MAX_KEY_LEN.  So the path has at most FT_MAX_DEPTH (257) nodes.
+ * The floor, FT_FLIP_TXN_FLOOR_LOCKS, is also 257.  The static assert
+ * ft_covered_floor_holds_a_path, above this comment, keeps it so.
+ * Filing is idempotent, so each node takes one entry.
+ *
+ * Two members could leave the path, and neither does:
+ *   - a cell lock is a lock-only member with no node, so the lock-set
+ *     acquire files nothing for it (ft_cell_lockset_take);
+ *   - the chain-compress survivor is the boundary's other child, off
+ *     the path.  ft_chain_compress_fused takes it in a lock set with
+ *     no txn in the context, so that acquire files nothing.
+ *     ft_chain_compress_register_retire files it only when its word
+ *     deduped, that is when the op holds it in another frame.  A
+ *     point remove holds only nodes of the path, so this never
+ *     happens.  The rekey fold may hold it, and the rekey reserves
+ *     @covered for its whole lock set (ft_rekey_reserve_lockset).
  */
 static inline
 void ft_flip_txn_cover_member(struct ft_flip_txn *t,
