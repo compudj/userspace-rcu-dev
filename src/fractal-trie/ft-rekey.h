@@ -8232,10 +8232,18 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * compressed-aware.  The plain frame is retired
 			 * either way.  That is the witness the same-path
 			 * class already rests on.
+			 *
+			 * The detach's collapse may have absorbed and freed
+			 * @merged_pub (@detach_rc.collapse.absorbed), and
+			 * cleared @glue.top for that reason.  Keep it clear
+			 * then: nothing may name the freed run.  On this
+			 * path, @glue.top has no reader today: the publish in
+			 * ft_glue_txn_commit_edges skips a folded slot.
 			 */
 			glue.publish_parent = d_dst.up[0].nf;
 			glue.publish_slot = d_dst.nfp;
-			glue.top = merged_pub;
+			glue.top = ft_rekey_top_absorbed(&detach_rc.collapse,
+					merged_pub) ? NULL : merged_pub;
 		} else if (!pub.armed && !detach_rc.new_flag &&
 				!detach_rc.collapse.new_cn &&
 				!detach_rc.collapse.boundary &&
