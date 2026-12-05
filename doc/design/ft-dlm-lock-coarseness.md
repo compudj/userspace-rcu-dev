@@ -1230,6 +1230,11 @@ assert the raw `ft_meta_lock_acquire` / `ft_dlm_lock` are unreachable directly.
 "Did we convert them all" is then answered by the build and the suite rather
 than by this table staying accurate.
 
+Status: removed. The check poisoned `ft_meta_lock_acquire` and `ft_dlm_lock`.
+Both names are gone, so it caught nothing. The raw take is now
+`ft_dlm_lock_now`. ft-compact.h and `ft_rank_take` call it directly. A new
+check would first have to route or exempt those callers.
+
 The suites are largely single-writer, so they check the MAPPING (same node →
 same anchor), not exclusion. Proving exclusion holds under a coarser spacing
 needs a multi-writer oracle per setting.

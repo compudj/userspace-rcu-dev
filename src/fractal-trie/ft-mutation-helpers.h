@@ -14074,22 +14074,6 @@ eagain:
 #define ft_dlm_acquire_set(ft, ctx, set, nr)				\
 	ft_dlm_acquire_set_at(__func__, __LINE__, (ft), (ctx), (set), (nr))
 
-/*
- * THE ENGINE-LANE COUNTER.
- *
- * It counted a cell word recorded by a producer that never ASKED who owns it:
- *   - the engine's urcu_txn_list_replace_prepare lanes;
- *   - the direct urcu_txn_store_mw pair in
- *     ft_txn_list_insert_between_prepare.
- * Both lanes are gone with the MCAS engine.  Nothing calls
- * FT_COW_ENGINE_LANE now, so the counter stays at 0.
- */
-#ifdef FT_DEBUG_CELL_OWNER
-__attribute__((weak)) unsigned long ft_cow_engine_lane;
-# define FT_COW_ENGINE_LANE()	uatomic_inc(&ft_cow_engine_lane)
-#else
-# define FT_COW_ENGINE_LANE()	do { } while (0)
-#endif
 
 
 /*
@@ -14569,7 +14553,6 @@ static void ft_cow_report(void)
 		"  WOULD HOLD                  %12lu  %5.1f%%\n"
 		"  not a cell link             %12lu  %5.1f%%\n"
 		"  NOT HELD (the work)         %12lu  %5.1f%%\n"
-		"  ENGINE LANE (never asked)   %12lu   [not in the total]\n"
 		"  --- &ft->root (stage 5) ---\n"
 		"  root HELD                   %12lu\n"
 		"  root NOT HELD, exempt       %12lu  (non-FINE or exclusive trie)\n"
@@ -14578,7 +14561,6 @@ static void ft_cow_report(void)
 		ft_cow_ok, 100.0*ft_cow_ok/t,
 		ft_cow_nocell, 100.0*ft_cow_nocell/t,
 		ft_cow_notheld, 100.0*ft_cow_notheld/t,
-		ft_cow_engine_lane,
 		ft_cow_root_held_e, ft_cow_root_exempt_e,
 		ft_cow_root_notheld_e);
 	fprintf(stderr, "  root TAKES: calls %lu = held %lu + took %lu + "
@@ -14715,10 +14697,6 @@ static void ft_cow_report(void)
 		FT_COW(ok);						\
 		ft_cow_note_site((t), true);				\
 	} while (0)
-/*
- * The engine lane (see FT_COW_ENGINE_LANE above).  It no longer exists, so
- * nothing counts it.
- */
 #else
 # define FT_COW(c)	do { } while (0)
 # define FT_COW_NOTHELD(t)	do { } while (0)
@@ -29938,26 +29916,3 @@ void ft_glue_free_old(struct cds_ft *ft, struct ft_glue *g)
 			free_cds_ft_node(ft, g->free_list[i].node);
 	}
 }
-
-/*
- * COMPLETENESS IS A MACHINE CHECK, NOT AN AUDIT
- * (doc/design/ft-dlm-lock-coarseness.md §9).
- *
- * The dedupe is only sound when EVERY acquire goes through it.  One raw site
- * collides with the choke points inside a SINGLE op:
- * - the raw site takes a word the op already holds;
- * - it reads its own hold as contention;
- * - it retries into the identical shape.
- *
- * "Did we convert them all" is therefore answered by the BUILD.  Past this
- * point the raw primitives do not exist under the validate build.  A new
- * acquire must come through ft_acquire_member or ft_dlm_acquire_set, where
- * the dedupe lives.  Both choke points are defined ABOVE, so
- * they keep their access.
- */
-#ifdef FEATURE_FT_ANCHOR_VALIDATE
-#define ft_meta_lock_acquire(...)	\
-	FT_A_RAW_ACQUIRE_MUST_GO_THROUGH_ft_acquire_member
-#define ft_dlm_lock(...)		\
-	FT_A_RAW_ACQUIRE_MUST_GO_THROUGH_ft_dlm_acquire_set
-#endif
