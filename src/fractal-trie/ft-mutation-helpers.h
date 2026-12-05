@@ -8370,7 +8370,7 @@ void ft_flip_txn_scrub_owned(struct ft_flip_txn *t, bool released_all)
  *     their fresh cluster on a parent-slot disagreement;
  *   - ft_yield_ksf_nodes counts the nodes freed there;
  *   - ft_yield_ksf_reg counts the entries of the split's txn registry
- *     at those frees.
+ *     at those bails, before the txn's destroy.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 static unsigned long ft_yield_orphan_reg, ft_yield_stp_reg;

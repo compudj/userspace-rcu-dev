@@ -1326,7 +1326,8 @@ void _cds_ft_debug_insert_abort_frees(unsigned long *frees,
  *   - in *@frees, the key-shorter splits which freed their fresh
  *     cluster on a parent-slot disagreement;
  *   - in *@nodes, the nodes freed there;
- *   - in *@reg, the entries of the split's txn registry at those frees.
+ *   - in *@reg, the entries of the split's txn registry at those
+ *     bails, before the txn's destroy.
  * All are 0 in a build without FEATURE_FT_FAULT_INJECT.
  */
 void _cds_ft_debug_key_shorter_slot_frees(unsigned long *frees,

@@ -4098,16 +4098,21 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 #ifdef FT_RED_KEY_SHORTER_FREE_REGISTERED
 		/*
 		 * Red control: register the born spine here, as if
-		 * ft_insert_one_commit did it before this free.
+		 * ft_insert_one_commit did it early.  Then free the cluster
+		 * before the destroy, in the old order.
 		 */
 		ft_flip_txn_lock_born_spine(ft, ic->txn, ic->born,
 			ic->nr_born);
-#endif
 		ft_free_unpublished_split_cluster(ft, split_created,
 			split_nr_created);
+		split_nr_created = 0;
+#endif
 		/* Registered above: the txn owns CN's fence; discard both. */
 		ft_flip_txn_destroy(ic->txn);
 		ic->txn = NULL;
+		/* After the destroy: see FT_OPEN_TXN_LIST. */
+		ft_free_unpublished_split_cluster(ft, split_created,
+			split_nr_created);
 		/* P was held up front, not yet registered (publish not reached). */
 		ft_insert_dlm_release_parent(ic);
 		return -EAGAIN;

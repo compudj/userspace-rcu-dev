@@ -39359,8 +39359,8 @@ extern long cds_ft_fault_key_shorter_slot_countdown;
 /*
  * Force the parent-slot recheck of a key-shorter split
  * (ft_insert_compressed_key_shorter) to disagree, as if a peer had
- * re-homed the compressed node.  The split then frees its fresh
- * cluster before it destroys its txn, and the insert re-descends.
+ * re-homed the compressed node.  The split then destroys its txn,
+ * frees its fresh cluster, and the insert re-descends.
  * The free must find no cluster node in the registry of an open txn,
  * or the open-txn check (FT_OPEN_TXN_LIST) stops the process.
  *
@@ -39382,12 +39382,12 @@ extern long cds_ft_fault_key_shorter_slot_countdown;
  * So the test also checks the counters of
  * _cds_ft_debug_key_shorter_slot_frees.  The path must run once in
  * each of the 15 cases and free nodes.  The split's txn must have a
- * registry entry at each free.
+ * registry entry at each bail, before its destroy.
  *
  * Red control: -DFT_RED_KEY_SHORTER_FREE_REGISTERED registers the born
- * spine in the split's txn before the free.  The born spine is part of
- * the cluster.  The process then stops with "FT UNPUBLISHED FREE OF A
- * REGISTERED LOCK".
+ * spine in the split's txn, and frees the cluster before the destroy.
+ * The born spine is part of the cluster.  The process then stops with
+ * "FT UNPUBLISHED FREE OF A REGISTERED LOCK".
  */
 static int test_key_shorter_slot_moved_fault(void)
 {
