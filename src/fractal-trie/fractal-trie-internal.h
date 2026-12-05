@@ -1862,6 +1862,15 @@ struct ft_pub_rec {
  * ============================================================================
  */
 /*
+ * --enable-rcu-debug arms the read-after-free probe below.
+ * -DFT_NO_RAF_PROBE leaves it out of a debug build.
+ */
+#if (defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)) && \
+		!defined(FT_NO_RAF_PROBE) && !defined(FT_RAF_PROBE)
+#define FT_RAF_PROBE
+#endif
+
+/*
  * FT_RAF_PROBE: the read-after-free probe, a debug instrument.
  *
  * A thread must not read a node it freed itself.  The three logical free
