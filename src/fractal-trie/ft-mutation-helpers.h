@@ -7246,7 +7246,8 @@ static __attribute__((destructor)) void ft_born_rel_report(void)
 
 /*
  * FT_STATE_LOCK, ACQUIRE side (MW F2, Option A).  See fractal-trie-internal.h
- * at the bit's definition, and the CORE_682870 fix plan.
+ * at the bit's definition, and the CORE_682870 fix plan.  The take is
+ * ft_dlm_lock_now, reached through ft_dlm_acquire_set.
  *
  * A body copier (recompact retire / chain-compress collapse) CASes
  * {clean -> |LOCK} on the node it is about to read, BEFORE the first body
@@ -7287,68 +7288,6 @@ static __attribute__((destructor)) void ft_born_rel_report(void)
  * unnecessary under that contract (2026-07-06 decision,
  * CORE_682870_FORENSICS.md).
  */
-static FT_LL_INLINE
-int ft_meta_lock_acquire(struct cds_ft_metadata *meta,
-		uintptr_t *state_snapshot)
-{
-	uintptr_t s;
-
-	/*
-	 * THE ACQUIRE SEAM (-DFT_DELAY_INJECT, FT_DELAY_MODE=acquire).  Every
-	 * caller of this helper follows the same shape:
-	 *   1. LOOK UP a node or slot;
-	 *   2. LOCK it;
-	 *   3. RE-CHECK that the sample still holds.
-	 * Every bug of this family lives in the gap between the look-up and
-	 * the re-check.  Injecting HERE, in the shared helper, widens that gap
-	 * for all ~48 call sites at once.  The alternative is one bespoke
-	 * probe at a time.  A site that forgot its re-check then fails on
-	 * essentially every attempt.
-	 *
-	 * Probabilistic by design (FT_DELAY_PCT): delaying every racer equally
-	 * reproduces nothing.  Inert in every build that does not ask for it.
-	 */
-	ft_delay_seam(FT_DELAY_SITE_ACQUIRE);
-	s = ft_meta_state_load(meta);
-
-#ifdef FEATURE_FT_AGREEMENT_RED
-	/*
-	 * RED CONTROL for the agreement oracle (NOT a shipping configuration).
-	 * Report the lock as taken WITHOUT excluding anyone: peers see the word
-	 * clean and acquire it too.  This is exactly what a lock-set that does
-	 * not agree on its mapping produces -- two writers mutating one node,
-	 * each believing it holds it.  An oracle that stays GREEN under this
-	 * cannot certify the anchored conversion.
-	 */
-	if (!(s & (FT_STATE_PROXY | FT_STATE_TOMBSTONE))) {
-		*state_snapshot = s;
-		ft_hold_trace_note(meta, meta, false,
-			"ft_meta_lock_acquire/red", 0);
-		return 0;
-	}
-#endif
-	if (caa_unlikely(s & (FT_STATE_PROXY | FT_STATE_TOMBSTONE |
-			FT_STATE_LOCK))) {
-		if (s & FT_STATE_LOCK)
-			FT_LL_REFUSED(meta, s);
-		return -EAGAIN;
-	}
-	if (caa_unlikely(uatomic_cmpxchg(&meta->state, s,
-			s | FT_STATE_LOCK) != s))
-		return -EAGAIN;
-	*state_snapshot = s;
-#ifdef FT_DEBUG_BORN_RELEASE
-	ft_born_forget(meta);
-#endif
-	FT_DT_TAKE(meta);
-	FT_NLC_TAKE(meta);
-	FT_LH_TAKE(meta);
-	FT_LL_LOG(FT_LL_TAKE, meta, NULL, s, 0);
-	/* Hold longer, so a peer's already-sampled record settles inside it. */
-	ft_delay_seam(FT_DELAY_SITE_HELD);
-	ft_hold_trace_note(meta, meta, false, "ft_meta_lock_acquire", 0);
-	return 0;
-}
 
 /*
  * FT_STATE_LOCK, RELEASE side: drop ONLY the reversible lock bit and preserve
