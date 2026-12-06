@@ -1752,11 +1752,12 @@ bool __cds_fair_mutex_bw_overdue(struct __cds_fair_mutex_bw *t, uint64_t now)
  *     with park_hold alone, a waiter promoted by the release posts its
  *     park after its patience, that release parks it and leaves the
  *     lock free, and nobody wakes it (Spin run pc-ft-onlyflag-22).
- *   - park_hold is what bounds the turns of that release with no clock:
- *     two requests per thread and holder.  With the refusal alone a
- *     refused waiter posts its park again at once, and the release turns
- *     for as long as it does (Spin runs pc-ft-onlyfreepark-sp-22 and
- *     plc-lock3-2-ft-onlyfreepark).
+ *   - park_hold is what bounds most turns of that release: two
+ *     requests per thread and holder, plus the patience posts, which
+ *     the clock bounds (see __cds_fair_mutex_bw_qunlock_free()).  With
+ *     the refusal alone a refused waiter posts its park again at once,
+ *     and the release turns for as long as it does (Spin runs
+ *     pc-ft-onlyfreepark-sp-22 and plc-lock3-2-ft-onlyfreepark).
  *
  * A served node is in RUN or SLEEP, in flight or retracted before QLOCK is
  * released, as if its owner had done the work in its own section.
@@ -2219,9 +2220,9 @@ bool __cds_fair_mutex_bw_active(struct __cds_fair_mutex_bw *t)
  * a post it posts no park until it loads a word with QLOCK clear
  * (node->park_hold), we promote one sleeper at most, and we offer
  * nothing.  So a thread posts an arrival and its join after a promotion,
- * or a park and that join, or one request.  The turns are bounded by
- * 3 x the number of waiting threads, with no clock in the argument.  The
- * statistics count the turns (free_turns, free_turns_max).
+ * or a park and that join, or one request.  Without the patience posts
+ * (below), the turns are bounded by 3 x the number of waiting threads.
+ * The statistics count the turns (free_turns, free_turns_max).
  *
  * The promotion.  @p is promoted once; if that waiter could join RUN and
  * park again while we hold QLOCK, we would leave it asleep next to a free
@@ -2551,9 +2552,9 @@ bool __cds_fair_mutex_bw_may_try(int32_t v, unsigned int stalled)
 }
 
 /*
- * Sleep until the pending request @kind of @w is served.  Return true
- * when it is served.  The return value is for the statistics: true when
- * we first had to wait for the wake pin (see below).
+ * Sleep until the pending request @kind of @w is served.  We always
+ * return after it was served.  The return value is for the statistics:
+ * true when we first had to wait for the wake pin (see below).
  *
  * The wake pin first: the server which reads REQ_WAIT calls FUTEX_WAKE on
  * w->req after the exchange which lets us go on, and after it released
