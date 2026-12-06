@@ -860,22 +860,38 @@ out:
  * What "bounded wait" means here.  The bound is set by time, not by a
  * count of hand-offs.  The oldest waiter is starved once its age passes
  * max(STARVE_MIN_NS, STARVE_C x Q x P): Q waiters, P the measured
- * hand-off period.  A starved waiter is woken if it sleeps, does not
- * park again, and is served at the first release at which it runs.  If
- * it has still not taken the lock RESERVE_NS after its arrival, the next
- * release which leaves the lock free reserves it for that waiter.
+ * hand-off period.  A starved waiter is woken if it sleeps, and is
+ * served at the first release at which it runs.  It spins for
+ * STARVED_SPIN_NS at most.  Then it parks, and the next release leaves
+ * the lock free, reserved for it, and wakes it.  The same reservation is
+ * made when it has still not taken the lock RESERVE_NS after its arrival.
  *
- * The bound holds for a waiter which gets a CPU, and only while every
- * thread queued ahead of its requests gets one too (see "One wait is
- * accepted as it is" below).  The lock does not give them a CPU.  The
- * spins of this mode assume threads of one scheduling class: a
- * real-time waiter can spin on the CPU of a fair-class thread it waits
- * for.
+ * The bound holds for a waiter which gets a CPU, and only while these
+ * threads get one too:
+ *   - the owner of the lock, and a holder of QLOCK;
+ *   - an enqueuer queued ahead of the waiter's requests (see "One wait
+ *     is accepted as it is" below);
+ *   - the server of the waiter's previous request, while it owes that
+ *     waiter a wake (__cds_fair_mutex_bw_wake_pin_wait()).
+ * The lock does not give them a CPU.
+ *
+ * This mode is not meant for real-time (SCHED_FIFO, SCHED_RR) callers
+ * mixed with fair-class threads.  It has no protection against priority
+ * inversion: a real-time waiter can keep off its CPU a fair-class thread
+ * of the list above.
+ *
+ * Whatever the scheduling class, a wait spins or polls for a budget, then
+ * sleeps on a futex.  This holds also for a poster whose node is still in
+ * the wake list of the server of its previous request: it sleeps until
+ * that server drops the node (__cds_fair_mutex_bw_wake_pin_wait()).  The
+ * owner's wait for QLOCK and the wait of unlock() for a pin sleep on the
+ * wait ladder.
  *
  * Names.  The design notes and the Spin model of this mode use the names
  * of this file without the "bw_" or "BW_" part (__cds_fair_mutex_serve(),
- * CDS_FAIR_MUTEX_QLOCK).  The litmus tests named in the comments
- * (FM-A+*, MP+*, PIN+*, C11-*) are the herd7 tests of this mode.
+ * CDS_FAIR_MUTEX_QLOCK).  The litmus tests named in the comments are
+ * herd7 tests, in doc/litmus/ (FM-*) and doc/litmus/fair-mutex-bw/ (the
+ * tests of this mode).
  *
  * The lock word has five bits:
  *   - LOCKED: the lock is held.
@@ -899,7 +915,7 @@ out:
  * Then it waits on its node until a QLOCK holder served the request.  It
  * polls the node for QSPIN_NS, then sleeps on a futex in the node.  The
  * holder which served a sleeping poster wakes it right after it released
- * QLOCK: no futex call is made under QLOCK.  No poster waits on a timer.
+ * QLOCK: no system call is made under QLOCK.  No poster waits on a timer.
  *
  * There are four requests:
  *   - ARRIVE: a new waiter asks to be placed in RUN or SLEEP;
@@ -925,19 +941,27 @@ out:
  * it.
  *
  * A waiter which posted a request posts no park request until it has
- * loaded a word with QLOCK clear (node->park_hold).  So it posts at most
- * two requests while one holder keeps QLOCK, and a waiter promoted by a
- * QLOCK section is not parked by that same section.  The release which
- * leaves the lock free relies on both: see __cds_fair_mutex_bw_qunlock_free().
- * That release also refuses every park request it serves: a second,
- * independent defence for the same promotion.
+ * loaded a word with QLOCK clear (node->park_hold).  One exception: the
+ * patience post of a spinner, QSPIN_NS after its budget, at a holder which
+ * still keeps QLOCK (__cds_fair_mutex_bw_spin()).  So it posts at most two
+ * requests while one holder keeps QLOCK, plus one per such delay.  This
+ * bounds the release which leaves the lock free: see
+ * __cds_fair_mutex_bw_qunlock_free().
+ *
+ * That release refuses every park request it serves.  This is what keeps
+ * a waiter it promoted from being parked by the same section.  (The rule
+ * of node->park_hold did so too, before the patience post.  It no longer
+ * does on its own.)
  *
  * One wait is accepted as it is.  The queue is a wfcqueue: an enqueue is
  * two stores, and a request behind an enqueuer which was preempted between
  * them cannot be reached.  A poster which takes QLOCK and cannot reach its
  * own request leaves, and waits until that enqueuer runs again.  The wait
  * is finite and bounded by that thread's scheduler delay.  Nothing here
- * removes it.
+ * removes it.  The poster does not spin through it: after such a section it
+ * takes QLOCK no more on a free lock for that request, and it sleeps on
+ * its node after QSPIN_NS.  The enqueuer makes its own attempt on QLOCK
+ * when it runs, and whoever serves the poster wakes it.
  *
  * Each QLOCK section starts by serving at most DRAIN_MAX requests, so
  * that its length stays bounded.  Requests left in the queue are counted
@@ -965,7 +989,9 @@ out:
  *
  * A look: a RUN spinner reads the lock word every POLL_CLOCK polls.
  * When the word shows the lock free, or its budget is spent, it makes
- * one attempt on QLOCK.
+ * one attempt on QLOCK.  When its budget is spent and QLOCK is busy, it
+ * posts a park request and sleeps on it; see __cds_fair_mutex_bw_spin()
+ * for the two cases in which it first waits QSPIN_NS more.
  *
  * A retracted waiter is in no list.  The releaser counts it in
  * t->retracted (and marks the node) when it frees the lock, so that the
@@ -988,12 +1014,16 @@ out:
  *   - its age is over PROMO_C x Q x P, and fewer than r promotions are
  *     in flight;
  *   - it is starved.
- * A starved waiter does not time out.  It is the oldest, so it is the
- * RUN head once it joins.  It gets the first release at which it runs
- * (grant on join).  If it has not taken the lock RESERVE_NS after its
- * arrival when the lock goes free, the free lock is reserved for it.
- * This is the only hand-off to a waiter which may be off its CPU.  The
- * reservation ends only when that waiter takes the lock.
+ * A starved waiter is the oldest, so it is the RUN head once it joins.
+ * It gets the first release at which it runs (grant on join).  Its spin
+ * budget is STARVED_SPIN_NS.  When that is spent it parks as any waiter,
+ * and stays the starved waiter (t->starved_parked).  From then on a
+ * release does not offer the lock past it while it is not in RUN: the
+ * release leaves the lock free, reserved for it, and wakes it.  The lock
+ * is also reserved for it when it has not taken the lock RESERVE_NS after
+ * its arrival and the lock goes free.  A reservation is the only hand-off
+ * to a waiter which may be off its CPU.  It ends only when that waiter
+ * takes the lock.
  */
 
 /*
@@ -1013,6 +1043,9 @@ out:
  *   For Q x P above 125 us the starvation rule comes first.
  * RESERVE_NS: last resort: a starved waiter off-CPU for this
  *   long gets the free lock reserved.
+ * STARVED_SPIN_NS: spin budget of the starved waiter.  Long, so that it
+ *   spins through an ordinary hold and takes the offer.  When it is spent
+ *   the waiter parks and the next release reserves the lock for it.
  * L_*: wake latency L, measured (wake issued -> wakee runs), EWMA 1/16,
  *   clamped for use to [L_MIN, L_MAX].
  * SPIN_HOLD_L: a waiter spins through the expected wait only when the
@@ -1044,6 +1077,9 @@ out:
 #define CDS_FAIR_MUTEX_BW_PROMO_C		8
 #endif
 #define CDS_FAIR_MUTEX_BW_RESERVE_NS	100000000ULL
+#ifndef CDS_FAIR_MUTEX_BW_STARVED_SPIN_NS
+#define CDS_FAIR_MUTEX_BW_STARVED_SPIN_NS	1000000ULL
+#endif
 #define CDS_FAIR_MUTEX_BW_L_INIT_NS	4000
 #define CDS_FAIR_MUTEX_BW_L_MIN_NS		1000
 #define CDS_FAIR_MUTEX_BW_L_MAX_NS		50000
@@ -1089,10 +1125,18 @@ struct __cds_fair_mutex_bw_stats {
 	unsigned long free_park_refused, free_park_dropped;
 	/*
 	 * Posters asleep on their request which a server woke (counted when
-	 * the wake is recorded, under QLOCK); looks at which a poster did not
-	 * go to sleep because its node was pinned.
+	 * the wake is recorded, under QLOCK); posters which, before they
+	 * could sleep on their request, slept until the server of their
+	 * previous request dropped their node from its wake list.
 	 */
 	unsigned long req_wake, req_wait_pinned;
+	/*
+	 * The brake of a waiting poster or arrival
+	 * (__cds_fair_mutex_bw_brake()): requests which gave up their
+	 * sections on a free lock, and under a held lock.  Each is counted
+	 * once per request at most.
+	 */
+	unsigned long stall_free, stall_locked;
 };
 #define __CDS_FM_STAT(t, f)	uatomic_inc(&(t)->pol.st.f)
 #define __CDS_FM_STAT_ADD(t, f, v)	uatomic_add(&(t)->pol.st.f, v)
@@ -1118,6 +1162,7 @@ struct __cds_fair_mutex_bw_pol {
 	uint64_t l_ns;		/* EWMA of the wake latency */
 	uint64_t last_ho;	/* time of the last contended hand-off */
 	uint64_t clamp_ns;	/* time of the last clamp refresh */
+	uint32_t clamp_due;	/* feedback found the clamp stale: refresh */
 	uint64_t free_ns;	/* left free with sleepers at, or 0 */
 #ifdef CDS_FAIR_MUTEX_STATS
 	struct __cds_fair_mutex_bw_stats st;
@@ -1144,33 +1189,62 @@ void __cds_fair_mutex_bw_pol_init(struct __cds_fair_mutex_bw_pol *p)
 
 /*
  * The clamp lives in the lock.  It is recomputed from the affinity of
- * the calling thread when it is older than REFRESH_NS, by whichever
- * thread applies feedback to the set (a grow or a shrink).  So an
- * affinity or cpuset change is seen within REFRESH_NS of the next
- * feedback event, and a lock which never gets feedback never pays for
- * sched_getaffinity().
+ * the calling thread, which needs sched_getaffinity().  Feedback to the
+ * set (a grow or a shrink) often runs under QLOCK, where no system call
+ * is made.  So the work is split in two.
+ *
+ * __cds_fair_mutex_bw_clamp() may run under QLOCK.  It returns the clamp
+ * we have.  When that is older than REFRESH_NS it also notes that a
+ * refresh is due.
+ *
+ * __cds_fair_mutex_bw_clamp_refresh() does a refresh which is due.  Its
+ * caller does not hold QLOCK, and may still touch the lock: it owns the
+ * lock, or it is inside lock().
+ *
+ * So an affinity or cpuset change is seen at the first refresh point
+ * after a feedback event which found the clamp older than REFRESH_NS.
+ * That event itself used the old clamp.
+ *
+ * The first refresh is due at once: the init sets clamp_due.  The init
+ * makes no system call.  The first refresh point is then the first
+ * unlock() which finds waiters, before it takes QLOCK.  The clamp is 1
+ * until then, but nothing reads it: a grow needs a lock left free with
+ * waiters asleep, which only such an unlock() does
+ * (__cds_fair_mutex_bw_left_free()), after its refresh.  A lock which is
+ * never contended never calls sched_getaffinity().
  */
 static inline
 int32_t __cds_fair_mutex_bw_clamp(struct __cds_fair_mutex_bw_pol *p, uint64_t now)
 {
 	uint64_t last = uatomic_load(&p->clamp_ns, CMM_RELAXED);
+
+	if ((!last || now - last >= CDS_FAIR_MUTEX_BW_REFRESH_NS) &&
+			!uatomic_load(&p->clamp_due, CMM_RELAXED))
+		uatomic_store(&p->clamp_due, 1, CMM_RELAXED);
+	return uatomic_load(&p->clamp, CMM_RELAXED);
+}
+
+/* Not under QLOCK.  Two threads may refresh at once: harmless. */
+static inline
+void __cds_fair_mutex_bw_clamp_refresh(struct __cds_fair_mutex_bw_pol *p)
+{
 	int32_t c;
 
-	if (last && now - last < CDS_FAIR_MUTEX_BW_REFRESH_NS)
-		return uatomic_load(&p->clamp, CMM_RELAXED);
+	if (!uatomic_load(&p->clamp_due, CMM_RELAXED))
+		return;
+	uatomic_store(&p->clamp_due, 0, CMM_RELAXED);
 	c = (int32_t) __cds_fair_mutex_nr_cpus() - 1;
 	if (c > CDS_FAIR_MUTEX_BW_RMAX)
 		c = CDS_FAIR_MUTEX_BW_RMAX;
 	if (c < 1)
 		c = 1;
 	uatomic_store(&p->clamp, c, CMM_RELAXED);
-	uatomic_store(&p->clamp_ns, now, CMM_RELAXED);
+	uatomic_store(&p->clamp_ns, __cds_fair_mutex_bw_now(), CMM_RELAXED);
 #ifdef CDS_FAIR_MUTEX_STATS
 	uatomic_inc(&p->st.refresh);
 #endif
 	if (uatomic_load(&p->r, CMM_RELAXED) > c)
 		uatomic_store(&p->r, c, CMM_RELAXED);
-	return c;
 }
 
 static inline
@@ -1408,6 +1482,13 @@ struct __cds_fair_mutex_bw {
 	struct __cds_fair_mutex_bw_node *starved;	/* the one starved waiter */
 	int starve_mode;			/* last starved one served */
 	/*
+	 * t->starved spent its spin budget and was parked.  Until it takes
+	 * the lock, a release does not offer past it while it is not in RUN,
+	 * and reserves the lock for it (__cds_fair_mutex_bw_starved_away(),
+	 * __cds_fair_mutex_bw_maybe_reserve()).
+	 */
+	int starved_parked;
+	/*
 	 * Posters to wake when QLOCK is released: those which this QLOCK
 	 * section served and which sleep on their request.  Linked through
 	 * node->wake_next, newest first.  Empty whenever QLOCK is free: each
@@ -1430,6 +1511,12 @@ struct __cds_fair_mutex_bw {
 	int owner_cpu __attribute__((aligned(CAA_CACHE_LINE_SIZE)));
 };
 
+/* node->wake_pinned */
+enum {
+	CDS_FAIR_MUTEX_BW_WPIN		= 1,	/* a wake list may hold the node */
+	CDS_FAIR_MUTEX_BW_WPIN_WAIT	= 2,	/* the owner sleeps until the drop */
+};
+
 struct __cds_fair_mutex_bw_node {
 	struct cds_list_head list;	/* in RUN or SLEEP, under QLOCK */
 	struct cds_wfcq_node qnode;	/* in the request queue */
@@ -1440,17 +1527,38 @@ struct __cds_fair_mutex_bw_node {
 	 * exchange, as its last access to the request.  When that exchange
 	 * returns REQ_WAIT the server owes a wake: it links the node in
 	 * t->req_wake, and once it has released QLOCK it wakes this futex
-	 * and drops the pin which the poster took for it
-	 * (__cds_fair_mutex_bw_req_wait(), __cds_fair_mutex_bw_req_wakes()).
+	 * and drops the wake pin which the poster took for it
+	 * (wake_pinned; __cds_fair_mutex_bw_req_wait(),
+	 * __cds_fair_mutex_bw_req_wakes()).
 	 */
 	int32_t req;
 	int32_t state;			/* futex word */
 	/*
 	 * A waker or offerer may touch us.  Taken under QLOCK by a promoter
-	 * and by an offerer; taken by the node's owner on behalf of the
-	 * server of its request.  unlock() does not return while it is set.
+	 * and by an offerer; taken by the node's owner on behalf of a server
+	 * whose drop of the wake pin it sleeps on
+	 * (__cds_fair_mutex_bw_wake_pin_wait()).  unlock() does not return
+	 * while it is set.  It says nothing about wake_next, so it does not
+	 * keep the owner from sleeping on a request: its holder may be off
+	 * its CPU for long.
 	 */
 	int32_t pinned;
+	/*
+	 * The pin of the wake lists; also a futex word.  WPIN is set by the
+	 * node's owner before it sets REQ_WAIT, on behalf of the server which
+	 * will read that flag.  That server may link the node in its list
+	 * (wake_next), and clears the word after its wake.  When our own
+	 * compare-and-swap on the request fails, nobody saw the flag and we
+	 * clear WPIN ourselves.  While the word is not 0 the owner sets no
+	 * REQ_WAIT, and unlock() does not return.  WPIN_WAIT: the owner
+	 * sleeps on this word until the server clears it.
+	 *
+	 * This is not node->pinned on purpose.  Only a wake list uses
+	 * wake_next, so only this pin has to keep a poster from REQ_WAIT.
+	 * With one count for both, a poster polled for as long as a promoter
+	 * or an offerer held its pin.
+	 */
+	int32_t wake_pinned;
 	uint32_t flags;
 	uint32_t pos;			/* RUN position at join */
 	uint32_t retracted;		/* counted in t->retracted, under QLOCK */
@@ -1462,9 +1570,9 @@ struct __cds_fair_mutex_bw_node {
 	/*
 	 * The next poster to wake (t->req_wake).  Written under QLOCK by the
 	 * server which read REQ_WAIT, read by that same thread after its
-	 * release of QLOCK, before it drops the pin.  The node is in one such
-	 * list at a time: its owner sets REQ_WAIT only when pinned is 0, and
-	 * a node in a list holds its owner's pin
+	 * release of QLOCK, before it drops the wake pin.  The node is in one
+	 * such list at a time: its owner sets REQ_WAIT only when wake_pinned
+	 * is 0, and a node in a list holds its owner's wake pin
 	 * (__cds_fair_mutex_bw_req_wait()).
 	 */
 	struct __cds_fair_mutex_bw_node *wake_next;
@@ -1483,11 +1591,14 @@ void __cds_fair_mutex_bw_init(struct __cds_fair_mutex_bw *t)
 	t->reserved = NULL;
 	t->starved = NULL;
 	t->starve_mode = 0;
+	t->starved_parked = 0;
 	t->req_wake = NULL;
 	__cds_wfcq_init(&t->aq_head, &t->aq_tail);
 	t->arriving = 0;
 	t->arrivals = 0;
 	__cds_fair_mutex_bw_pol_init(&t->pol);
+	/* The first clamp refresh is due at once, at the first refresh point. */
+	t->pol.clamp_due = 1;
 	t->owner_cpu = -1;
 }
 
@@ -1631,9 +1742,21 @@ bool __cds_fair_mutex_bw_overdue(struct __cds_fair_mutex_bw *t, uint64_t now)
  * refuses a park as if LOCKED were clear, also when it is the owner and
  * LOCKED is still set.  This one is safety: that release promotes one
  * sleeper only, so a waiter it parked after that promotion would sleep
- * next to a free lock.  The rule of node->park_hold already keeps the
- * promoted waiter itself from parking there; this refusal does not depend
- * on it, and covers any other waiter too.
+ * next to a free lock.
+ *
+ * Two rules stand against that park: this refusal, and the rule of
+ * node->park_hold (no park request right after a served request).  Both
+ * are kept, and each does what the other cannot:
+ *   - The refusal is what safety rests on.  park_hold stops most such
+ *     requests, but not a patience post (__cds_fair_mutex_bw_spin()):
+ *     with park_hold alone, a waiter promoted by the release posts its
+ *     park after its patience, that release parks it and leaves the
+ *     lock free, and nobody wakes it (Spin run pc-ft-onlyflag-22).
+ *   - park_hold is what bounds the turns of that release with no clock:
+ *     two requests per thread and holder.  With the refusal alone a
+ *     refused waiter posts its park again at once, and the release turns
+ *     for as long as it does (Spin runs pc-ft-onlyfreepark-sp-22 and
+ *     plc-lock3-2-ft-onlyfreepark).
  *
  * A served node is in RUN or SLEEP, in flight or retracted before QLOCK is
  * released, as if its owner had done the work in its own section.
@@ -1650,8 +1773,8 @@ bool __cds_fair_mutex_bw_overdue(struct __cds_fair_mutex_bw *t, uint64_t now)
  * whose wake the promoter owes.
  * Flag clear: the poster is polling, or its compare-and-swap comes after
  * our exchange and fails.  The node stays valid until the wake: the
- * poster pinned it before it set the flag, and the waker drops that pin
- * after the wake.
+ * poster took the wake pin before it set the flag, and the waker drops
+ * that pin after the wake.
  */
 static inline
 void __cds_fair_mutex_bw_serve(struct __cds_fair_mutex_bw *t,
@@ -1702,6 +1825,8 @@ void __cds_fair_mutex_bw_serve(struct __cds_fair_mutex_bw *t,
 			t->run_len--;
 			__cds_fair_mutex_bw_insert(&t->sleep, a);
 			t->sleep_len++;
+			if (t->starved == a)
+				t->starved_parked = 1;
 			uatomic_store(&a->state, CDS_FAIR_MUTEX_BW_SLEEP, CMM_RELAXED);
 		} else if (freeing) {
 			if (uatomic_load(&a->state, CMM_RELAXED) ==
@@ -1866,15 +1991,23 @@ int32_t __cds_fair_mutex_bw_arr_clear(struct __cds_fair_mutex_bw *t)
  * sleep on their request.  @a is the list we detached from t->req_wake
  * under QLOCK.  We do not touch the lock here, only the nodes.
  *
- * Each node is alive through the pin its owner took for us.  The owner
- * may have gone on already (the exchange of __cds_fair_mutex_bw_serve()
- * released it, and a FUTEX_WAIT which comes after that exchange returns
- * at once): its unlock() does not return while the pin is set.  So the
- * order for each node is: read the link, wake, drop the pin (a release).
- * After the drop the node is not ours any more.  Litmus test
- * PIN+reqwake+deferred; a drop before the read of the link, or a relaxed
- * drop, lets the read see a reused node (its variants +unpin-first,
- * +link-after-unpin and +relaxed-unpin).
+ * Each node is alive through the wake pin its owner took for us.  The
+ * owner may have gone on already (the exchange of
+ * __cds_fair_mutex_bw_serve() released it, and a FUTEX_WAIT which comes
+ * after that exchange returns at once): its unlock() does not return
+ * while the wake pin is set.  So the order for each node is: read the
+ * link, wake, drop the wake pin.  After the drop the node is not ours any
+ * more.  Litmus test WPIN+deferred; a read of the link after the drop
+ * sees a reused node (its variant +link-after-unpin), and so does an
+ * unlock() which waits for node->pinned only (+pinned-wait).
+ *
+ * The drop is an exchange, which reads WPIN_WAIT.  Flag set: the owner
+ * posted its next request and sleeps on node->wake_pinned until our drop
+ * (__cds_fair_mutex_bw_wake_pin_wait()).  We owe it a second wake, on
+ * that word, after the drop.  The node is alive for that call too: the
+ * owner took node->pinned for us before it set the flag, and we drop it
+ * last.  Litmus tests WPIN+wait+futex (no wake is lost) and
+ * WPIN+wait+life (the second pin; without it, +nopin).
  *
  * At most one wake per request which the section served: DRAIN_MAX for
  * a section which keeps LOCKED and serves the start batch only, and one
@@ -1890,7 +2023,13 @@ void __cds_fair_mutex_bw_req_wakes(struct __cds_fair_mutex_bw_node *a)
 		next = a->wake_next;
 		(void) futex_noasync(&a->req, CDS_FAIR_MUTEX_FUTEX_WAKE, 1,
 				NULL, NULL, 0);
-		uatomic_add_mo(&a->pinned, -1, CMM_RELEASE);
+		if (uatomic_xchg(&a->wake_pinned, 0) &
+				CDS_FAIR_MUTEX_BW_WPIN_WAIT) {
+			(void) futex_noasync(&a->wake_pinned,
+					CDS_FAIR_MUTEX_FUTEX_WAKE, 1,
+					NULL, NULL, 0);
+			uatomic_add_mo(&a->pinned, -1, CMM_RELEASE);
+		}
 	}
 }
 
@@ -1948,6 +2087,18 @@ struct __cds_fair_mutex_bw_node *__cds_fair_mutex_bw_promote(struct __cds_fair_m
 		(void) __cds_fair_mutex_bw_drain(t, now, 1, false);
 	if (!t->sleep_len)
 		return NULL;
+	/*
+	 * The lock is reserved for a waiter which sleeps: wake that one,
+	 * whatever the rules below say.  Nobody else can take the lock.  This
+	 * is the starved waiter which parked; the release which reserved the
+	 * lock for it calls us right after (__cds_fair_mutex_bw_unlock()).
+	 * It keeps its flag and stays t->starved.
+	 */
+	h = t->reserved;
+	if (h && uatomic_load(&h->state, CMM_RELAXED) == CDS_FAIR_MUTEX_BW_SLEEP) {
+		starved = false;
+		goto wake;
+	}
 	h = cds_list_entry(t->sleep.next, struct __cds_fair_mutex_bw_node, list);
 	q = __cds_fair_mutex_bw_q(t);
 	age = now > h->arr_ns ? now - h->arr_ns : 0;
@@ -1967,6 +2118,7 @@ struct __cds_fair_mutex_bw_node *__cds_fair_mutex_bw_promote(struct __cds_fair_m
 			!(t->inflight < (unsigned int) __cds_fair_mutex_bw_r(&t->pol) &&
 				age > __cds_fair_mutex_bw_promo_ns(&t->pol, q)))
 		return NULL;
+wake:
 	cds_list_del(&h->list);
 	t->sleep_len--;
 	t->inflight++;
@@ -1993,13 +2145,18 @@ struct __cds_fair_mutex_bw_node *__cds_fair_mutex_bw_promote(struct __cds_fair_m
  * under a hold longer than RESERVE_NS nothing is reserved until the
  * owner's unlock, and a starved waiter which crosses RESERVE_NS next to a
  * free lock gets no reservation before the next such unlock().
+ *
+ * A starved waiter which spent its spin budget and parked gets the
+ * reservation at once, whatever its age.  It may be asleep: the caller
+ * promotes it next (__cds_fair_mutex_bw_promote()).
  */
 static inline
 void __cds_fair_mutex_bw_maybe_reserve(struct __cds_fair_mutex_bw *t, uint64_t now)
 {
 	struct __cds_fair_mutex_bw_node *s = t->starved;
 
-	if (s && !t->reserved && now - s->arr_ns > CDS_FAIR_MUTEX_BW_RESERVE_NS) {
+	if (s && !t->reserved && (t->starved_parked ||
+			now - s->arr_ns > CDS_FAIR_MUTEX_BW_RESERVE_NS)) {
 		t->reserved = s;
 		__CDS_FM_STAT(t, reserve);
 	}
@@ -2066,14 +2223,23 @@ bool __cds_fair_mutex_bw_active(struct __cds_fair_mutex_bw *t)
  * 3 x the number of waiting threads, with no clock in the argument.  The
  * statistics count the turns (free_turns, free_turns_max).
  *
- * Two rules keep the promotion sound, each alone.  @p is promoted once; if
- * that waiter could join RUN and park again while we hold QLOCK, we would
- * leave it asleep next to a free lock with nobody to promote it.  First,
- * it posts no park: its join request set its park_hold.  Second, we would
- * refuse that park: we serve with @freeing, so LOCKED, which is still set
- * in the word when we are the owner, does not make us park anybody.  A
+ * The promotion.  @p is promoted once; if that waiter could join RUN and
+ * park again while we hold QLOCK, we would leave it asleep next to a free
+ * lock with nobody to promote it.  We refuse that park: we serve with
+ * @freeing, so LOCKED, which is still set in the word when we are the
+ * owner, does not make us park anybody.  (Its join request also set its
+ * park_hold, so it posts no park at once.  That alone is not enough: after
+ * its budget and QSPIN_NS it posts one all the same.  The refusal alone is
+ * not enough either: park_hold is what bounds our turns.  See
+ * __cds_fair_mutex_bw_serve().)  A
  * park is still served here when the lock is reserved for another node:
- * that node is the starved waiter, which never parks and looks at the word.
+ * that node is the starved waiter.  A park of the starved waiter itself is
+ * refused here, as the lock is free for it; and when the lock was reserved
+ * for it while it slept, the same section promoted it.
+ * A spinner may post more than two requests under one holder, but only
+ * one per budget plus QSPIN_NS of a holder which keeps QLOCK that long
+ * (__cds_fair_mutex_bw_spin()).  Those turns are bounded by the clock: a
+ * turn here is far shorter than that.
  *
  * The posters to wake.  Each request served here may leave one node in
  * t->req_wake, so the list is bounded as the turns are.  We detach it
@@ -2146,10 +2312,31 @@ static inline
 void __cds_fair_mutex_bw_served(struct __cds_fair_mutex_bw *t,
 		struct __cds_fair_mutex_bw_node *w)
 {
-	if (t->starved == w)
+	if (t->starved == w) {
 		t->starved = NULL;
+		t->starved_parked = 0;
+	}
 	if (w->flags & CDS_FAIR_MUTEX_BW_F_STARVED)
 		t->starve_mode = 1;
+}
+
+/*
+ * Under QLOCK: the starved waiter spent its spin budget, parked, and is
+ * not back in RUN (it sleeps, or it was promoted and has not joined yet).
+ * A release then makes no offer: an offer would go to a younger waiter,
+ * and with a waiter in RUN at every release the starved one would never
+ * be served.  The release leaves the lock free and reserved instead.
+ * The states read here change under QLOCK only.
+ */
+static inline
+bool __cds_fair_mutex_bw_starved_away(struct __cds_fair_mutex_bw *t)
+{
+	int32_t s;
+
+	if (!t->starved_parked)
+		return false;
+	s = uatomic_load(&t->starved->state, CMM_RELAXED);
+	return s == CDS_FAIR_MUTEX_BW_SLEEP || s == CDS_FAIR_MUTEX_BW_PROMOTED;
 }
 
 /* Under QLOCK, lock free and ours to take, @w in no list. */
@@ -2167,6 +2354,8 @@ void __cds_fair_mutex_bw_take_free(struct __cds_fair_mutex_bw *t,
 	p = __cds_fair_mutex_bw_promote(t, now);
 	__cds_fair_mutex_bw_qunlock(t, true);
 	__cds_fair_mutex_bw_wake(p);
+	/* We own the lock: the clamp refresh which feedback asked for. */
+	__cds_fair_mutex_bw_clamp_refresh(&t->pol);
 	__cds_fair_mutex_bw_owned(t);
 }
 /*
@@ -2267,30 +2456,129 @@ bool __cds_fair_mutex_bw_req_section(struct __cds_fair_mutex_bw *t,
 }
 
 /*
- * Sleep until the pending request @kind of @w is served.  Return true
- * when it is served, false when we may not sleep now (see below): the
- * caller goes on polling.
+ * Our node is still in the wake list of the server of our previous
+ * request (w->wake_pinned is set), and we have a new request to sleep on.
+ * That server runs its wakes right after its release of QLOCK, but it may
+ * be off its CPU, or still inside its QLOCK section.  We do not poll for
+ * it: we sleep on w->wake_pinned until it clears the word.
  *
- * The pin first: the server which reads REQ_WAIT calls FUTEX_WAKE on
+ * The protocol is the one of REQ_WAIT, one level down.  We set WPIN_WAIT
+ * with a compare-and-swap, the server reads it with the exchange which
+ * drops the wake pin, and FUTEX_WAIT compares the same word with the
+ * flagged value: no wake is lost.  The server calls FUTEX_WAKE on the word
+ * after that exchange, when our unlock() may no longer be held back by
+ * the wake pin.  So we take w->pinned for it first, and it drops that pin
+ * after the wake.  When our compare-and-swap fails the wake pin was
+ * dropped meanwhile, nobody saw the flag, and we drop w->pinned ourselves.
+ *
+ * The caller looks at w->wake_pinned again.  Nobody but us sets it.
+ */
+static inline
+void __cds_fair_mutex_bw_wake_pin_wait(struct __cds_fair_mutex_bw_node *w)
+{
+	int32_t flagged = CDS_FAIR_MUTEX_BW_WPIN | CDS_FAIR_MUTEX_BW_WPIN_WAIT;
+
+	uatomic_add(&w->pinned, 1);
+	if (uatomic_cmpxchg(&w->wake_pinned, CDS_FAIR_MUTEX_BW_WPIN, flagged) !=
+			CDS_FAIR_MUTEX_BW_WPIN) {
+		uatomic_add_mo(&w->pinned, -1, CMM_RELEASE);
+		return;
+	}
+	while (uatomic_load(&w->wake_pinned, CMM_ACQUIRE)) {
+		if (futex_noasync(&w->wake_pinned, CDS_FAIR_MUTEX_FUTEX_WAIT,
+				flagged, NULL, NULL, 0) &&
+				errno != EAGAIN && errno != EINTR)
+			abort();
+	}
+}
+
+/*
+ * The brake of a waiting poster or arrival.  A QLOCK section of ours which
+ * did not serve our request met an enqueuer which has not linked its
+ * node: more sections would not serve us either.  Each kind of section is
+ * given up once, and for the rest of the request:
+ *   - STALL_FREE: a section on a free lock.  It serves every request it
+ *     can reach, so ours is behind that enqueuer.  No section on a free
+ *     word any more.
+ *   - STALL_LOCKED: a section under a held lock whose batch served
+ *     nothing.  No section under LOCKED any more: it would only take
+ *     QLOCK from the owner, which waits for it.
+ * With both set we take nothing, and the clock of the sleep runs.
+ */
+enum {
+	CDS_FAIR_MUTEX_BW_STALL_FREE	= 1,
+	CDS_FAIR_MUTEX_BW_STALL_LOCKED	= 2,
+};
+
+/* The brake after a section which began with the word @v and served @nr. */
+static inline
+unsigned int __cds_fair_mutex_bw_stall(int32_t v, unsigned int nr)
+{
+	if (!(v & CDS_FAIR_MUTEX_BW_LOCKED))
+		return CDS_FAIR_MUTEX_BW_STALL_FREE;
+	return nr ? 0 : CDS_FAIR_MUTEX_BW_STALL_LOCKED;
+}
+
+/*
+ * The brake @stalled after one more section of ours, which began with the
+ * word @v, served @nr requests and not ours.  The statistics count each
+ * bit when it is first set: how often a request gave up its sections.
+ */
+static inline
+unsigned int __cds_fair_mutex_bw_brake(struct __cds_fair_mutex_bw *t,
+		unsigned int stalled, int32_t v, unsigned int nr)
+{
+	unsigned int s = __cds_fair_mutex_bw_stall(v, nr);
+
+	(void) t;
+	if (s & ~stalled) {
+		if (s == CDS_FAIR_MUTEX_BW_STALL_FREE)
+			__CDS_FM_STAT(t, stall_free);
+		else
+			__CDS_FM_STAT(t, stall_locked);
+	}
+	return stalled | s;
+}
+
+/* May a waiting poster with the brake @stalled try QLOCK on the word @v? */
+static inline
+bool __cds_fair_mutex_bw_may_try(int32_t v, unsigned int stalled)
+{
+	if (v & CDS_FAIR_MUTEX_BW_QLOCK)
+		return false;
+	return !(stalled & ((v & CDS_FAIR_MUTEX_BW_LOCKED) ?
+		CDS_FAIR_MUTEX_BW_STALL_LOCKED : CDS_FAIR_MUTEX_BW_STALL_FREE));
+}
+
+/*
+ * Sleep until the pending request @kind of @w is served.  Return true
+ * when it is served.  The return value is for the statistics: true when
+ * we first had to wait for the wake pin (see below).
+ *
+ * The wake pin first: the server which reads REQ_WAIT calls FUTEX_WAKE on
  * w->req after the exchange which lets us go on, and after it released
  * QLOCK.  We may take the lock, release it and return from unlock()
- * before that call.  unlock() waits for the pin.  The server drops it
- * after the wake.  When our compare-and-swap fails the request was
- * served, nobody saw the flag, and we drop the pin ourselves.
+ * before that call.  unlock() waits for the wake pin.  The server drops
+ * it after the wake.  When our compare-and-swap fails the request was
+ * served, nobody saw the flag, and we drop the wake pin ourselves.
  *
- * No sleep while the node is pinned.  A server which read our flag keeps
- * the node in its list of posters to wake, linked through w->wake_next,
- * until it drops our pin.  We may be past that request already (it was
- * served before we called FUTEX_WAIT, or FUTEX_WAIT was interrupted), and
- * be here for the next one.  If we set the flag again now, a second
- * server could link the node in its own list while the first one still
- * reads the link.  So we set the flag only when pinned is 0: each list
- * which holds the node holds one pin which we took, so no list holds it
- * then, and none can before our flag is set.  The acquire load orders the
- * first server's read of the link before the second server's store
- * (litmus test PIN+reqwake+relist; without the look, +nocheck).  A
- * pin of a promoter or of an offerer also makes us poll on: both are
- * dropped by a thread which runs.
+ * No REQ_WAIT while the wake pin is set.  A server which read our flag
+ * keeps the node in its list of posters to wake, linked through
+ * w->wake_next, until it drops our wake pin.  We may be past that request
+ * already (it was served before we called FUTEX_WAIT, or FUTEX_WAIT was
+ * interrupted), and be here for the next one.  If we set the flag again
+ * now, a second server could link the node in its own list while the
+ * first one still reads the link.  So we set the flag only when
+ * wake_pinned is 0: a list which holds the node holds the wake pin which
+ * we took, so no list holds it then, and none can before our flag is
+ * set.  The acquire load orders the first server's read of the link
+ * before the second server's store (litmus test WPIN+relist; without
+ * the look, +nocheck; with a look at w->pinned instead, +pinned-check).
+ *
+ * That first server may be off its CPU for long, so we do not poll for
+ * its drop: we sleep until it (__cds_fair_mutex_bw_wake_pin_wait()).  A
+ * pin of a promoter or of an offerer (w->pinned) does not concern us:
+ * neither uses w->wake_next.
  *
  * No wake is lost: the flag is set with a compare-and-swap and read with
  * an exchange on the same word, and FUTEX_WAIT compares that word with
@@ -2302,14 +2590,19 @@ bool __cds_fair_mutex_bw_req_wait(struct __cds_fair_mutex_bw_node *w,
 		enum __cds_fair_mutex_bw_req kind)
 {
 	int32_t flagged = (int32_t) kind | CDS_FAIR_MUTEX_BW_REQ_WAIT;
+	bool waited = false;
 
-	if (uatomic_load(&w->pinned, CMM_ACQUIRE))
-		return false;
-	uatomic_add(&w->pinned, 1);
+	/* The 0 is read by an acquire load, whatever the path to it. */
+	while (uatomic_load(&w->wake_pinned, CMM_ACQUIRE)) {
+		__cds_fair_mutex_bw_wake_pin_wait(w);
+		waited = true;
+	}
+	uatomic_add(&w->wake_pinned, CDS_FAIR_MUTEX_BW_WPIN);
 	if (uatomic_cmpxchg(&w->req, (int32_t) kind, flagged) !=
 			(int32_t) kind) {
-		uatomic_add_mo(&w->pinned, -1, CMM_RELEASE);
-		return true;
+		uatomic_add_mo(&w->wake_pinned, -CDS_FAIR_MUTEX_BW_WPIN,
+				CMM_RELEASE);
+		return waited;
 	}
 	while (uatomic_load(&w->req, CMM_ACQUIRE) != CDS_FAIR_MUTEX_BW_REQ_NONE) {
 		if (futex_noasync(&w->req, CDS_FAIR_MUTEX_FUTEX_WAIT, flagged,
@@ -2317,7 +2610,7 @@ bool __cds_fair_mutex_bw_req_wait(struct __cds_fair_mutex_bw_node *w,
 				errno != EAGAIN && errno != EINTR)
 			abort();
 	}
-	return true;
+	return waited;
 }
 
 /*
@@ -2337,20 +2630,25 @@ bool __cds_fair_mutex_bw_req_wait(struct __cds_fair_mutex_bw_node *w,
  * Under a held lock we come again only while our last section served a
  * request.  A section which served nothing met an enqueuer which has not
  * linked its node: more sections would only take QLOCK from the owner,
- * which waits for it.  From then on (stalled) we try on a free word only,
- * as before, and the owner's unlock serves us.  So under one hold the
- * number of our sections is bounded by the requests ahead of ours plus
- * one.
+ * which waits for it.  From then on we take no section under LOCKED, and
+ * the owner's unlock serves us.
  *
- * The brake (stalled) stays next to the futex wait.  The poll before the
- * sleep still takes QLOCK under a held lock, and each of our sections
- * restarts its clock.  Without the brake a poster behind an enqueuer
- * which has not linked would take QLOCK from the owner again and again
- * and never reach the sleep.  The brake bounds those sections by a count,
- * with no clock in the argument.
+ * On a free lock we come again until one section of ours has run.  That
+ * section serves every request it can reach.  If ours is still pending
+ * after it, we are behind such an enqueuer, and we take no section on a
+ * free word any more.  That enqueuer makes its own attempt on QLOCK when
+ * it runs, and the holder which then serves us wakes us.
  *
- * The sleep.  We sleep when QLOCK was held at every look for QSPIN_NS, or
- * when we are stalled and the lock was held for QSPIN_NS.  From then on
+ * Both rules are the brake (stalled, see CDS_FAIR_MUTEX_BW_STALL_FREE).
+ * Each of our sections restarts the clock of the sleep.  Without the
+ * brake a poster behind an enqueuer which has not linked would take QLOCK
+ * again and again and never reach the sleep: it would spin for as long as
+ * that enqueuer is off its CPU.  With it, the sections which serve
+ * nothing are at most two per request, and the others are bounded by the
+ * requests ahead of ours.  No clock is in that argument.
+ *
+ * The sleep.  We sleep when no look found a word we may try for QSPIN_NS:
+ * QLOCK was held, or the brake was set for that word.  From then on
  * we take nothing.  That is sound: we made our one attempt after the
  * post, so a QLOCK holder is bound to see the request (see "Request queue" in
  * the comment of the bounded-wait mode), and whoever serves it wakes us.  A stalled poster has more:
@@ -2363,8 +2661,7 @@ bool __cds_fair_mutex_bw_request(struct __cds_fair_mutex_bw *t,
 		struct __cds_fair_mutex_bw_node *w, enum __cds_fair_mutex_bw_req kind)
 {
 	uint64_t t0 = 0, n;
-	unsigned int i = 0, nr;
-	bool stalled = false;
+	unsigned int i = 0, nr, stalled = 0;
 	int32_t v;
 
 	__cds_fair_mutex_bw_post(t, w, kind);
@@ -2379,8 +2676,8 @@ bool __cds_fair_mutex_bw_request(struct __cds_fair_mutex_bw *t,
 				__cds_fair_mutex_bw_qtrylock_nr(t, v, &nr)) {
 			if (__cds_fair_mutex_bw_req_section(t, w, v))
 				return true;
-			/* A section under LOCKED which served nothing. */
-			stalled = (v & CDS_FAIR_MUTEX_BW_LOCKED) && !nr;
+			/* If it did not serve us: the brake. */
+			stalled = __cds_fair_mutex_bw_brake(t, stalled, v, nr);
 			t0 = 0;
 		}
 		for (;;) {
@@ -2391,8 +2688,7 @@ bool __cds_fair_mutex_bw_request(struct __cds_fair_mutex_bw *t,
 			if (++i % CDS_FAIR_MUTEX_BW_POLL_CLOCK)
 				continue;
 			v = uatomic_load(&t->word, CMM_RELAXED);
-			if (!(v & CDS_FAIR_MUTEX_BW_QLOCK) &&
-					(!(v & CDS_FAIR_MUTEX_BW_LOCKED) || !stalled))
+			if (__cds_fair_mutex_bw_may_try(v, stalled))
 				break;
 			n = __cds_fair_mutex_bw_now();
 			if (!t0) {
@@ -2400,12 +2696,8 @@ bool __cds_fair_mutex_bw_request(struct __cds_fair_mutex_bw *t,
 			} else if (n - t0 > CDS_FAIR_MUTEX_BW_QSPIN_NS) {
 				/* Served and woken; no try on QLOCK any more. */
 				if (__cds_fair_mutex_bw_req_wait(w, kind))
-					return false;
-				/*
-				 * The node is pinned: no sleep now.  We poll
-				 * on and come here again at the next look.
-				 */
-				__CDS_FM_STAT(t, req_wait_pinned);
+					__CDS_FM_STAT(t, req_wait_pinned);
+				return false;
 			}
 		}
 	}
@@ -2423,7 +2715,12 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 	unsigned int i = 0;
 	int32_t s, v;
 
-	budget = (w->flags & CDS_FAIR_MUTEX_BW_F_STARVED) ? UINT64_MAX :
+	/*
+	 * Every spin has a budget, the starved waiter's too: when it is
+	 * spent we park, and sleep on a futex.
+	 */
+	budget = (w->flags & CDS_FAIR_MUTEX_BW_F_STARVED) ?
+		CDS_FAIR_MUTEX_BW_STARVED_SPIN_NS :
 		__cds_fair_mutex_bw_budget(&t->pol, w->pos);
 	for (;;) {
 		s = uatomic_load(&w->state, CMM_ACQUIRE);
@@ -2466,8 +2763,11 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 			continue;
 		}
 		n = __cds_fair_mutex_bw_now();
-		if (n - prev > CDS_FAIR_MUTEX_BW_GAP_NS)
+		if (n - prev > CDS_FAIR_MUTEX_BW_GAP_NS) {
 			__cds_fair_mutex_bw_shrink(&t->pol, true);
+			/* Not under QLOCK, inside lock(): a refresh point. */
+			__cds_fair_mutex_bw_clamp_refresh(&t->pol);
+		}
 		prev = n;
 		v = uatomic_load(&t->word, CMM_RELAXED);
 		/*
@@ -2513,16 +2813,40 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 				/*
 				 * Nor when the word shows the lock free for us: such
 				 * a park would be refused, and with three waiters the
-				 * posts alone can keep the lock free for ever (each
+				 * posts alone could keep the lock free for ever (each
 				 * poster wins QLOCK in turn, cannot reach its own
 				 * request behind an enqueuer which has not linked
-				 * yet, and leaves).  With this rule no request is
-				 * posted while every waiter is in RUN and the lock
-				 * stays free, so a look wins and takes the lock.
+				 * yet, and leaves).
+				 *
+				 * Both rules withhold the park for a time only.  A
+				 * holder which keeps QLOCK may be off its CPU, and we
+				 * must not spin for as long as it is.  So QSPIN_NS
+				 * after the budget, at a look which finds QLOCK held,
+				 * we post the park all the same, and sleep on it
+				 * (patience).  The holder serves it when it runs.  If
+				 * it refuses the park, the lock is free for us: it
+				 * wakes us and we look again.
+				 *
+				 * What the two rules were for still holds.  The turns
+				 * of a release which leaves the lock free: one more
+				 * post per waiter and per budget plus QSPIN_NS, a time
+				 * in which a holder which runs has long released.  The
+				 * three posters: a poster whose own section cannot
+				 * reach its request takes QLOCK no more on a free word
+				 * (CDS_FAIR_MUTEX_BW_STALL_FREE), and a patience post
+				 * needs a look which found QLOCK held.
 				 */
-				if (!timeout || w->park_hold ||
+				if (!timeout) {
+					__CDS_FM_STAT(t, look_kept_spinning);
+					caa_cpu_relax();
+					continue;
+				}
+				if ((w->park_hold ||
 						!(v & (CDS_FAIR_MUTEX_BW_LOCKED |
-							CDS_FAIR_MUTEX_BW_RESERVED))) {
+							CDS_FAIR_MUTEX_BW_RESERVED))) &&
+						(!(v & CDS_FAIR_MUTEX_BW_QLOCK) ||
+						 n - t0 <= budget +
+							CDS_FAIR_MUTEX_BW_QSPIN_NS)) {
 					__CDS_FM_STAT(t, look_kept_spinning);
 					caa_cpu_relax();
 					continue;
@@ -2576,6 +2900,8 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 				t->run_len--;
 				__cds_fair_mutex_bw_insert(&t->sleep, w);
 				t->sleep_len++;
+				if (t->starved == w)
+					t->starved_parked = 1;
 				uatomic_store(&w->state, CDS_FAIR_MUTEX_BW_SLEEP,
 					CMM_RELAXED);
 				__cds_fair_mutex_bw_qrelease(t, v, n);
@@ -2631,13 +2957,13 @@ void __cds_fair_mutex_bw_lock_slow(struct __cds_fair_mutex_bw *t,
 		struct __cds_fair_mutex_bw_node *w)
 {
 	uint64_t n = __cds_fair_mutex_bw_now(), t0 = 0;
-	unsigned int i = 0, nr;
-	bool stalled = false;
+	unsigned int i = 0, nr, stalled = 0;
 	int32_t v, s;
 
 	uatomic_store(&w->state, CDS_FAIR_MUTEX_BW_IDLE, CMM_RELAXED);
 	uatomic_store(&w->req, CDS_FAIR_MUTEX_BW_REQ_NONE, CMM_RELAXED);
 	w->pinned = 0;
+	w->wake_pinned = 0;
 	w->flags = 0;
 	w->pos = 0;
 	w->retracted = 0;
@@ -2684,9 +3010,10 @@ void __cds_fair_mutex_bw_lock_slow(struct __cds_fair_mutex_bw *t,
 	 * be served: we take QLOCK whenever we find it clear, also under a
 	 * held lock, and our section's start batch places us when fewer than
 	 * DRAIN_MAX requests are ahead of ours.  Without this an arrival
-	 * which lost its try waits for the whole hold.  The same brake: after
-	 * a section under LOCKED which served nothing (stalled) we try on a
-	 * free word only.
+	 * which lost its try waits for the whole hold.  The same brake
+	 * (stalled): after a section under LOCKED which served nothing we take
+	 * none under LOCKED, and after a section on a free lock which did not
+	 * place us we take none on a free word.
 	 *
 	 * One difference: the sleep.  After QSPIN_NS an arrival sleeps in the
 	 * queue (ARR_SLEEP), stalled or not, where a holder places it in
@@ -2708,8 +3035,8 @@ void __cds_fair_mutex_bw_lock_slow(struct __cds_fair_mutex_bw *t,
 				__cds_fair_mutex_bw_qtrylock_nr(t, v, &nr)) {
 			if (__cds_fair_mutex_bw_req_section(t, w, v))
 				return;
-			/* A section under LOCKED which served nothing. */
-			stalled = (v & CDS_FAIR_MUTEX_BW_LOCKED) && !nr;
+			/* If it did not place us: the brake. */
+			stalled = __cds_fair_mutex_bw_brake(t, stalled, v, nr);
 			t0 = 0;
 		}
 		/* Wait to be placed. */
@@ -2721,8 +3048,7 @@ void __cds_fair_mutex_bw_lock_slow(struct __cds_fair_mutex_bw *t,
 			if (++i % CDS_FAIR_MUTEX_BW_POLL_CLOCK)
 				continue;
 			v = uatomic_load(&t->word, CMM_RELAXED);
-			if (!(v & CDS_FAIR_MUTEX_BW_QLOCK) &&
-					(!(v & CDS_FAIR_MUTEX_BW_LOCKED) || !stalled))
+			if (__cds_fair_mutex_bw_may_try(v, stalled))
 				break;
 			n = __cds_fair_mutex_bw_now();
 			if (!t0) {
@@ -2760,6 +3086,7 @@ void __cds_fair_mutex_bw_lock(struct __cds_fair_mutex_bw *t, struct __cds_fair_m
 {
 	if (uatomic_cmpxchg(&t->word, 0, CDS_FAIR_MUTEX_BW_LOCKED) == 0) {
 		w->pinned = 0;
+		w->wake_pinned = 0;
 		__cds_fair_mutex_bw_owned(t);
 		return;
 	}
@@ -2776,6 +3103,7 @@ bool __cds_fair_mutex_bw_trylock(struct __cds_fair_mutex_bw *t,
 	if (uatomic_cmpxchg(&t->word, 0, CDS_FAIR_MUTEX_BW_LOCKED) != 0)
 		return false;
 	w->pinned = 0;
+	w->wake_pinned = 0;
 	__cds_fair_mutex_bw_owned(t);
 	return true;
 }
@@ -2797,10 +3125,15 @@ bool __cds_fair_mutex_bw_unlock(struct __cds_fair_mutex_bw *t, struct __cds_fair
 		ret = true;
 		goto out;
 	}
+	/*
+	 * We own the lock and do not hold QLOCK yet: the clamp refresh which
+	 * an earlier feedback event asked for.
+	 */
+	__cds_fair_mutex_bw_clamp_refresh(&t->pol);
 	(void) __cds_fair_mutex_bw_qlock(t);
 	now = __cds_fair_mutex_bw_now();
 	__cds_fair_mutex_bw_handoff(&t->pol, now);
-	if (!cds_list_empty(&t->run)) {
+	if (!cds_list_empty(&t->run) && !__cds_fair_mutex_bw_starved_away(t)) {
 		unsigned int i = 0;
 		bool retracted = false, parking, woke;
 
@@ -2888,10 +3221,12 @@ out:
 	 * Our node may be reused once every pin is dropped.  Acquire: pairs
 	 * with the release of each drop (litmus test FM-A+two-pinners).
 	 */
-	if (uatomic_load(&w->pinned, CMM_ACQUIRE)) {
+	if (uatomic_load(&w->pinned, CMM_ACQUIRE) ||
+			uatomic_load(&w->wake_pinned, CMM_ACQUIRE)) {
 		struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
 
-		while (uatomic_load(&w->pinned, CMM_ACQUIRE))
+		while (uatomic_load(&w->pinned, CMM_ACQUIRE) ||
+				uatomic_load(&w->wake_pinned, CMM_ACQUIRE))
 			urcu_wait_ladder_wait(&wl, CDS_FAIR_MUTEX_WAIT_ATTEMPTS);
 	}
 	return ret;
