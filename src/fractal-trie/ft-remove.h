@@ -10149,14 +10149,39 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 * is public, so this unsplice must complete.
 				 * Backing out would leave the key gone from the
 				 * structural index but present in the ordered
-				 * list.  On a peer conflict, drive it forward:
-				 * each ABORT means a peer committed
-				 * (obstruction-free).  Retry the small bounded
-				 * re-reservation too, because the aborted
-				 * commit consumed the txn.
+				 * list.
+				 *
+				 * The loop below never retries.  From the
+				 * code:
+				 *  - The SW engine never returns ABORT
+				 *    (<urcu/rcu-txn-sw.h>).  Only a set
+				 *    @acquire_miss makes this commit abort.
+				 *  - Nothing records into @unsplice_txn
+				 *    before this unsplice.  So no earlier
+				 *    record has set @acquire_miss.
+				 *  - Its edges are cell edges (FT_TXN_TAG).
+				 *    ft_ord_cell_flip_into() records each one
+				 *    under its held cell lock, or through
+				 *    ft_flip_txn_record_unheld_edge() with no
+				 *    owner.  With no owner, that function
+				 *    parks the edge or calls abort().  It
+				 *    never sets @acquire_miss.
+				 * This assumes two things.  A cell edge is
+				 * never recorded with an owner there.  And
+				 * the commit gains no other ABORT source.
+				 *
+				 * A debug build fails an assertion if the
+				 * loop ever retries.  A release build keeps
+				 * the loop, with no bound.  If an ABORT ever
+				 * becomes possible, retrying the unsplice is
+				 * the only way forward.  The aborted commit
+				 * consumed the txn, so each retry reserves a
+				 * new one.
 				 */
 				while (ft_ord_cell_unsplice(ft, unsplice_txn,
 						dead_cell) > 0) {
+					urcu_assert_debug(!"two-commit unsplice "
+						"aborted: see the comment above");
 					do {
 						unsplice_txn =
 							ft_flip_txn_create_bounded(ft,
@@ -11405,29 +11430,25 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			 * pre-reserved before the structural change. */
 			if (!pub.armed) {
 				/*
-				 * ☠ THIS DISCARDED THE STATUS on the premise
-				 * that an "ABORT [is] unreachable under its
-				 * current exclusion".  The fine locking
-				 * conversion DELETES that premise.  The op's
-				 * whole-chain standalone marks are already
-				 * public here.  So the removal cannot be
-				 * retried and the unsplice MUST complete.
-				 * An aborted unsplice left the key gone from
-				 * the structural index but present in the
-				 * ordered list.  @dead_cell was then freed
-				 * while it was still spliced into that list.
+				 * The op's whole-chain standalone marks are
+				 * already public here.  So the removal cannot
+				 * be retried, and the unsplice MUST complete.
+				 * Otherwise the key would stay in the ordered
+				 * list after it left the structural index.
+				 * And @dead_cell would be freed while still
+				 * spliced into that list.
 				 *
-				 * DRIVE IT FORWARD instead.  Each ABORT
-				 * means a peer committed (obstruction-free).
-				 * The aborted commit consumed the txn, so
-				 * the small bounded reservation is retried
-				 * too.  This is byte-for-byte the tail
-				 * cds_ft_remove already runs.
+				 * The loop below never retries, as in
+				 * _cds_ft_remove_locked: see the argument
+				 * there.  A debug build fails an assertion if
+				 * the loop ever retries.
 				 */
 				FT_DBG_RA_UNSPLICE_ARM();
 				while (ft_ord_cell_unsplice(ft, unsplice_txn,
 						dead_cell) > 0) {
 					FT_DBG_RA_UNSPLICE_ABORT();
+					urcu_assert_debug(!"two-commit unsplice "
+						"aborted: see _cds_ft_remove_locked");
 					do {
 						unsplice_txn =
 							ft_flip_txn_create_bounded(ft,
