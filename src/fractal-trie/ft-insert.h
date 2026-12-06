@@ -8628,7 +8628,7 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
 				&need_retry, &optxn);
 		if (!need_retry)
 			break;
-		/* Age the conflict, keep the FIFO turn, close the attempt. */
+		/* Age the conflict, close the attempt, release the turn. */
 		ft_txn_attempt_bail(&optxn, true);
 	}
 	ft_op_end(&optxn);

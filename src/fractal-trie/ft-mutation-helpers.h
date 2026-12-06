@@ -3562,9 +3562,10 @@ struct ft_txn *ft_flip_txn_handle(struct ft_flip_txn *t)
 
 /*
  * Initialize an op's PERSISTENT handle (doc §11).  One handle spans the op's
- * whole restart_attempt retry loop.  So two things survive across attempts
+ * whole restart_attempt retry loop.  So three things survive across attempts
  * instead of resetting with each per-attempt ft_flip_txn:
- *  - contention aging (@retry, the FIFO turn);
+ *  - contention aging (@retry);
+ *  - the lane episode, once the op earned it (@lane_published);
  *  - the engine's learned descriptor size.
  *
  * Bind the trie's escalation lane and the group's RCU flavor to the op.
@@ -3610,8 +3611,9 @@ void ft_txn_op_init(struct cds_ft *ft, struct ft_op *op)
  *
  * Here cost is the op's high-water of loads plus records.  An op that earns
  * the lane raises @active.  While that episode lasts, every op on the trie
- * queues too.  A commit that ABORTED keeps the turn for its re-attempt.  A
- * pre-commit bail forfeits it (see ft_txn_attempt_bail).
+ * queues too.  No attempt keeps the turn: ft_op_attempt_close() always
+ * leaves the lane.  The episode goes on until the op is over, and its next
+ * attempt queues again (see struct ft_lane).
  */
 #ifndef FT_OP_LANE_PER_COST_NUM
 # define FT_OP_LANE_PER_COST_NUM	11	/* 11/4 = 2.75 */
@@ -4007,14 +4009,15 @@ void ft_txn_attempt_end(struct ft_op *op, bool open)
  *     loop an op.  Without it every attempt restarts at retry 0.  The op then
  *     never escalates into its trie's FIFO fair-mutex lane, and the loop has
  *     no termination argument at all.
- *  2. end() FORFEITS the turn.  A pre-commit bail re-descends and asks a peer
- *     for the very thing it just lost.  Keeping the lane across that ask
- *     queues the holder behind the waiter (the insert livelock).
+ *  2. ft_op_attempt_close() FORFEITS the turn, as every attempt close does.
+ *     A pre-commit bail re-descends and asks a peer for the very thing it
+ *     just lost.  Keeping the lane across that ask queues the holder behind
+ *     the waiter (the insert livelock).
  *
- * Use ft_txn_attempt_end() instead where the ABORT came from a commit made
- * THROUGH this handle.  That commit already aged the handle and legitimately
- * keeps the turn.  These loops commit through a separate per-attempt
- * ft_flip_txn, so every one of their retry edges is a bail by this definition.
+ * After an ABORT from a commit made THROUGH this handle, close the attempt
+ * with ft_op_attempt_close() instead: that commit already aged the handle.
+ * These loops commit through a separate per-attempt ft_flip_txn, so every
+ * one of their retry edges is a bail by this definition.
  */
 /*
  * Lock refusals this attempt has taken and not yet aged for.
@@ -12740,9 +12743,10 @@ static __thread struct cds_fair_mutex_node ft_acq_lane_waiter;
  * (@ctx->op->lane).  The lane is reached through the op's persistent handle,
  * with no descriptor and no grace period owed.
  *
- * ☠ QUEUE HOLDING NOTHING (ft_lock_ctx_holds_nothing), and go QUIESCENT across
- * the park: a thread parked online is a non-quiescent reader, which is how the
- * grace periods stall in the first place.
+ * ☠ QUEUE HOLDING NOTHING (ft_lock_ctx_holds_nothing).  The park stays
+ * ONLINE.  The caller may be inside its own RCU read-side section, and
+ * going offline would end that section under QSBR (see the park below).
+ * The cost: a parked thread delays grace periods for as long as it waits.
  *
  * The back-off is aged, not immediate.  @ft_acq_contended already counts
  * this op's refusals.  Escalating on the first one would serialize workloads

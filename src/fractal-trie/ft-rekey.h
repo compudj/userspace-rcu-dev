@@ -9640,11 +9640,13 @@ sweep:
  * that age to zero every time, so the writer never qualifies and spins
  * instead.
  *
- * SCOPE: this arbitrates COMMITS.  It deliberately does NOT wrap the per-node
- * LOCK acquires.  An escalated acquirer would hold its FIFO turn while
- * spinning for a holder that is itself funnelled behind that turn.  That is
- * the circular wait documented at the FT-wide writer lock.  An acquire miss
- * stays a clean bail that re-descends.
+ * SCOPE: ft_op_begin() takes the lane BEFORE the attempt, so an escalated
+ * attempt does its per-node LOCK acquires inside its turn.  No acquire waits
+ * there: each tries its lock once (ft_dlm_lock_now).  So the turn never waits
+ * on a lock holder which is queued behind it on the lane.  That wait was the
+ * circular wait documented at the FT-wide writer lock.  An acquire miss stays
+ * a clean bail that re-descends, and the bail releases the turn
+ * (ft_txn_attempt_bail).
  *
  * -EINVAL (shape) and -ENOMEM are terminal.  The transient contention codes
  * the attempt documents (-EAGAIN, -EIO) are what this loop absorbs.

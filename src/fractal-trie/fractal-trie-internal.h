@@ -4587,9 +4587,12 @@ bool ft_writer_lock_scope_enter(struct cds_ft *ft)
 			 *     has no "acquire before the txn exists" blocker
 			 *     either (the four sites that defeated the
 			 *     widening's coverage);
-			 *   - and it QUEUES.  The widened DLM acquire spins
-			 *     URCU_TXN_WAIT_PATIENCE and then ABORTS, which is the
-			 *     retry-storm hazard.  cds_fair_mutex is FIFO.
+			 *   - and it QUEUES.  The widened DLM acquire tries
+			 *     each lock once (ft_dlm_lock_now) and bails on a
+			 *     miss, which is the retry-storm hazard.  A
+			 *     writer waits on writer_lock instead.  In the
+			 *     bounded-wait mode, the lock goes only to a
+			 *     waiter which runs.
 			 * ★ Sound against the seam rule for free.
 			 * ft_writer_lock_gp_wait DROPS this lock across every
 			 * grace period.  @writer_lock says: "the GP always
