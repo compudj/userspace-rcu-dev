@@ -13,10 +13,11 @@
  *     the concurrent-holder count must never exceed 1;
  *   - liveness: all threads complete (no deadlock);
  *   - trylock on a free lock, a held lock, and a lock with a waiter;
- *   - long holds: each thread takes the lock at least 1/8 as often as
- *     the thread which takes it most, and no acquisition waits longer
- *     than LONG_HOLD_MAX_WAIT_NS.  A pthread mutex in the same loop fails
- *     both checks.
+ *   - long holds: no acquisition waits longer than the bound of
+ *     long_hold_bound_ns().  FIFO: each thread also takes the lock at
+ *     least 1/8 as often as the thread which takes it most.  The
+ *     bounded-wait mode promises a wait bound, not a share: it lets a
+ *     running waiter go first, so only the bound is checked there.
  *
  * FIFO acquisition order is by construction (the wait-free enqueue xchg is the
  * single linearization point) and is not asserted here.
@@ -44,14 +45,11 @@
 
 /*
  * Long holds: each thread holds the lock LONG_HOLD_NS, for
- * LONG_HOLD_RUN_NS in all.  The bounds are loose.  With T threads, the
- * bounded-wait mode serves its oldest waiter first once it has waited
- * max(1 ms, 4 x T x LONG_HOLD_NS).  That is 32 ms with the default 8
- * threads.  The bounds leave room for a loaded test machine.
+ * LONG_HOLD_RUN_NS in all.  See long_hold_bound_ns() for the wait bound.
  */
 #define LONG_HOLD_NS		1000000ULL
 #define LONG_HOLD_RUN_NS	1000000000ULL
-#define LONG_HOLD_MAX_WAIT_NS	500000000ULL
+#define LONG_HOLD_SLACK_NS	250000000ULL
 
 static struct cds_fair_mutex mutex;
 
@@ -201,6 +199,25 @@ static void *long_hold_worker(void *arg)
 		cds_fair_mutex_unlock(&mutex, &w);
 	}
 	return NULL;
+}
+
+/*
+ * The wait bound of the long-hold test.  With T threads, the bounded-wait
+ * mode starves its oldest waiter once it has waited
+ * max(STARVE_MIN_NS, STARVE_C x T x LONG_HOLD_NS), and serves it at the
+ * next release at which it runs.  That is 32 ms with the default 8
+ * threads.  LONG_HOLD_SLACK_NS covers that release and the scheduler
+ * delays of a loaded test machine.  A FIFO waiter waits about
+ * T x LONG_HOLD_NS, so the same bound holds for it.
+ */
+static uint64_t long_hold_bound_ns(void)
+{
+	uint64_t starve = CDS_FAIR_MUTEX_BW_STARVE_C * (uint64_t) nr_threads *
+		LONG_HOLD_NS;
+
+	if (starve < CDS_FAIR_MUTEX_BW_STARVE_MIN_NS)
+		starve = CDS_FAIR_MUTEX_BW_STARVE_MIN_NS;
+	return starve + LONG_HOLD_SLACK_NS;
 }
 
 static void run_workers(void *(*fn)(void *))
@@ -370,15 +387,21 @@ static void run_mode(unsigned int attr, const char *mode)
 			if (long_hold_count[i] > max)
 				max = long_hold_count[i];
 		}
-		ok(min >= 1 && min >= max / 8 &&
-				!uatomic_load(&overlap_detected),
-			"%s: long holds: each thread took the lock at least "
-			"1/8 as often as the most (per thread: min %lu, "
-			"max %lu)", mode, min, max);
-		ok(long_hold_max_wait < LONG_HOLD_MAX_WAIT_NS,
+		if (attr & CDS_FAIR_MUTEX_BOUNDED_WAIT)
+			ok(min >= 1 && !uatomic_load(&overlap_detected),
+				"%s: long holds: each thread took the lock "
+				"(per thread: min %lu, max %lu)",
+				mode, min, max);
+		else
+			ok(min >= 1 && min >= max / 8 &&
+					!uatomic_load(&overlap_detected),
+				"%s: long holds: each thread took the lock "
+				"at least 1/8 as often as the most (per "
+				"thread: min %lu, max %lu)", mode, min, max);
+		ok(long_hold_max_wait < long_hold_bound_ns(),
 			"%s: long holds: worst wait %.1f ms (bound %.0f ms)",
 			mode, long_hold_max_wait / 1e6,
-			LONG_HOLD_MAX_WAIT_NS / 1e6);
+			long_hold_bound_ns() / 1e6);
 		free(tids);
 		free(long_hold_count);
 	}
