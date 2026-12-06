@@ -3299,8 +3299,8 @@ struct cds_ft {
 	 * ONE lock per trie.  Every mutator on a lock-mode trie takes it.
 	 * Readers never take it (classic RCU single-writer).
 	 *
-	 * It is a PLAIN FIFO-fair mutex (<urcu/fair-mutex.h>), deliberately
-	 * NOT a transacted word driven through the txn engine.  A lock
+	 * It is a PLAIN mutex (<urcu/fair-mutex.h>), deliberately NOT a
+	 * transacted word driven through the txn engine.  A lock
 	 * acquire could not ride the MCAS/escalation engine.  That engine's
 	 * progress proof assumed that a transaction AT THE LANE HEAD WILL
 	 * SUCCEED: nothing behind it can invalidate it.  But an acquire
@@ -3313,6 +3313,11 @@ struct cds_ft {
 	 * - a fresh MCAS descriptor allocated per retry (unbounded slab
 	 *   growth).
 	 * Both were observed, under the MCAS engine.  A mutex is a mutex.
+	 *
+	 * It uses the bounded-wait mode, which hands the lock only to a
+	 * waiter which runs.  With more writers than CPUs, a FIFO hand-off
+	 * to a preempted writer idles the lock until that writer runs
+	 * again.
 	 *
 	 * GRACE-PERIOD RULE: a holder must NEVER wait on a grace period while
 	 * holding this lock.
@@ -3878,8 +3883,8 @@ void ft_excl_going_check_promote(const struct cds_ft *ft, bool end)
 /*
  * MW COARSE lock-mode: per-thread FT-wide writer-lock state.
  *
- * @ft_wlock_waiter is this thread's FIFO queue node.  It lives in TLS
- * because cds_fair_mutex_lock() enqueues the node BY ADDRESS.  The address
+ * @ft_wlock_waiter is this thread's lock node.  It lives in TLS because
+ * cds_fair_mutex_lock() keeps the node BY ADDRESS, in both modes.  The address
  * must stay stable from lock to unlock, and these happen in two different
  * functions (the writer-scope enter and its cleanup).
  *
@@ -3901,8 +3906,8 @@ void ft_excl_going_check_promote(const struct cds_ft *ft, bool end)
 static __thread struct cds_fair_mutex_node ft_wlock_waiter;
 /*
  * The same, for @bulk_lock.  It is a SEPARATE node because one thread holds
- * both locks at once (bulk_lock outside, writer_lock inside).  A FIFO node
- * serves one queue at a time.  @ft_bulk_lock_held / @ft_bulk_lock_depth
+ * both locks at once (bulk_lock outside, writer_lock inside).  A node
+ * serves one lock at a time.  @ft_bulk_lock_held / @ft_bulk_lock_depth
  * make the take reentrant.  Bulk bodies NEST: a rekey's staged fallback
  * re-enters the gate.  That is why ft_bulk_self_depth is depth-counted.  A
  * non-reentrant take here would wedge the op on its own lock.

@@ -1248,7 +1248,7 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	 */
 	ft->external_sync = (ft_group->writer_sync
 			== CDS_FT_WRITER_EXTERNAL_SYNC);
-	cds_fair_mutex_init(&ft->writer_lock);
+	cds_fair_mutex_init_attr(&ft->writer_lock, CDS_FAIR_MUTEX_BOUNDED_WAIT);
 	cds_fair_mutex_init(&ft->bulk_lock);
 	/* Move mode gate (struct cds_ft::move_active): movers only. */
 	pthread_mutex_init(&ft->move_gate_lock, NULL);
