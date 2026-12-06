@@ -8,7 +8,7 @@ C WPIN+relist+pinned-check
  * node->wake_pinned.
  * The rest is the same.
  *
- * One node in two wake lists, the code as it is. The pin of the wake
+ * One node in two wake lists. The pin of the wake
  * lists is in a word of its own (node->wake_pinned), and the server's
  * drop is an exchange. Server H1 served the poster's first request, read
  * REQ_WAIT, linked the node in its list (node->wake_next) and released
@@ -32,8 +32,8 @@ C WPIN+relist+pinned-check
  *   The sleep of __cds_fair_mutex_bw_wake_pin_wait() is in
  *   WPIN+wait+futex; every path out of it comes back to this acquire
  *   load. H1's FUTEX_WAKE is left out (WPIN+deferred has it).
- * - node->pinned (promoter, offerer) is not in the test:
- *   __cds_fair_mutex_bw_req_wait() does not read it.
+ * - node->pinned (promoter, offerer) is 0: no promoter or offerer holds
+ *   the node.  Only this injection reads it; the code does not.
  * - The poster's pin takes are atomic_fetch_add(), which is fully
  *   ordered. The code's uatomic_add() is relaxed. With
  *   atomic_fetch_add_relaxed() instead, every test of this family gives

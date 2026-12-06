@@ -3,7 +3,8 @@
 These herd7 tests check the memory orderings of the bounded-wait (BW)
 mode of include/urcu/fair-mutex.h: the `__cds_fair_mutex_bw_*`
 functions. The comments of that header name the tests. The tests of
-the FIFO mode are in the parent directory (FM-*).
+the FIFO mode are in the parent directory. The FM-A+* tests are in this
+one.
 
 Each test writes the bad outcome in its `exists` clause. "Never" means
 that herd7 finds no execution with that outcome. The `Result:` line of

@@ -7,7 +7,7 @@ C WPIN+wait+life+relaxed-unpin
  * relaxed.
  * The rest is the same.
  *
- * Node lifetime across the second wake, the code as it is. The server
+ * Node lifetime across the second wake. The server
  * drops the wake pin with an exchange; when that exchange returns
  * WPIN_WAIT it calls FUTEX_WAKE on node->wake_pinned, after the drop
  * (__cds_fair_mutex_bw_req_wakes()). The drop lets the poster go on: it

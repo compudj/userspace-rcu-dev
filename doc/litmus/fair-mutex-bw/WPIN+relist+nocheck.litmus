@@ -6,7 +6,7 @@ C WPIN+relist+nocheck
  * Error injection into WPIN+relist: no look at wake_pinned.
  * The rest is the same.
  *
- * One node in two wake lists, the code as it is. The pin of the wake
+ * One node in two wake lists. The pin of the wake
  * lists is in a word of its own (node->wake_pinned), and the server's
  * drop is an exchange. Server H1 served the poster's first request, read
  * REQ_WAIT, linked the node in its list (node->wake_next) and released

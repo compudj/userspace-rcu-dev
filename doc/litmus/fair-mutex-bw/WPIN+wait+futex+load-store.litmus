@@ -8,7 +8,7 @@ C WPIN+wait+futex+load-store
  * The rest is the same.
  *
  * No lost wake-up for the poster which sleeps until the server of its
- * previous request drops its node, the code as it is. The poster sets
+ * previous request drops its node. The poster sets
  * WPIN_WAIT on node->wake_pinned with a compare-and-swap and calls
  * FUTEX_WAIT with the flagged value as the expected value
  * (__cds_fair_mutex_bw_wake_pin_wait()). The server drops the wake pin

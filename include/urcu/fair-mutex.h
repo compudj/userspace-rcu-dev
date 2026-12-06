@@ -890,8 +890,9 @@ out:
  * Names.  The design notes and the Spin model of this mode use the names
  * of this file without the "bw_" or "BW_" part (__cds_fair_mutex_serve(),
  * CDS_FAIR_MUTEX_QLOCK).  The litmus tests named in the comments are
- * herd7 tests, in doc/litmus/ (FM-*) and doc/litmus/fair-mutex-bw/ (the
- * tests of this mode).
+ * herd7 tests.  Those of this mode (FM-A+*, MP+*, WPIN+*, C11-*) are in
+ * doc/litmus/fair-mutex-bw/.  The others (FM-grant+mb, FM-predseq+reuse,
+ * FM-served+parked) are in doc/litmus/.
  *
  * The lock word has five bits:
  *   - LOCKED: the lock is held.
@@ -1198,20 +1199,22 @@ void __cds_fair_mutex_bw_pol_init(struct __cds_fair_mutex_bw_pol *p)
  * refresh is due.
  *
  * __cds_fair_mutex_bw_clamp_refresh() does a refresh which is due.  Its
- * caller does not hold QLOCK, and may still touch the lock: it owns the
- * lock, or it is inside lock().
+ * caller does not hold QLOCK.  It owns the lock or is inside lock(), so
+ * the lock stays alive during the refresh.  These calls are the refresh
+ * points: in unlock() before it takes QLOCK, in
+ * __cds_fair_mutex_bw_take_free(), and in the spin of lock() after a
+ * gap.
  *
  * So an affinity or cpuset change is seen at the first refresh point
  * after a feedback event which found the clamp older than REFRESH_NS.
  * That event itself used the old clamp.
  *
- * The first refresh is due at once: the init sets clamp_due.  The init
- * makes no system call.  The first refresh point is then the first
- * unlock() which finds waiters, before it takes QLOCK.  The clamp is 1
- * until then, but nothing reads it: a grow needs a lock left free with
- * waiters asleep, which only such an unlock() does
- * (__cds_fair_mutex_bw_left_free()), after its refresh.  A lock which is
- * never contended never calls sched_getaffinity().
+ * The init sets clamp_due, so the first refresh is due at once.  The
+ * init makes no system call.  The clamp is 1 until the first refresh, but
+ * only a grow reads it.  A grow needs a lock left free with waiters
+ * asleep, which only unlock() does (__cds_fair_mutex_bw_left_free()), and
+ * that unlock() refreshed the clamp first.  A lock which is never
+ * contended never calls sched_getaffinity().
  */
 static inline
 int32_t __cds_fair_mutex_bw_clamp(struct __cds_fair_mutex_bw_pol *p, uint64_t now)
@@ -1555,8 +1558,8 @@ struct __cds_fair_mutex_bw_node {
 	 *
 	 * This is not node->pinned on purpose.  Only a wake list uses
 	 * wake_next, so only this pin has to keep a poster from REQ_WAIT.
-	 * With one count for both, a poster polled for as long as a promoter
-	 * or an offerer held its pin.
+	 * With one count for both, a poster would poll for as long as a
+	 * promoter or an offerer holds its pin.
 	 */
 	int32_t wake_pinned;
 	uint32_t flags;
@@ -2494,9 +2497,9 @@ void __cds_fair_mutex_bw_wake_pin_wait(struct __cds_fair_mutex_bw_node *w)
 }
 
 /*
- * The brake of a waiting poster or arrival.  A QLOCK section of ours which
- * did not serve our request met an enqueuer which has not linked its
- * node: more sections would not serve us either.  Each kind of section is
+ * The brake of a waiting poster or arrival.  Some QLOCK sections of ours
+ * show that an enqueuer ahead of our request has not linked its node.
+ * More sections would not serve us either.  Each kind of section is
  * given up once, and for the rest of the request:
  *   - STALL_FREE: a section on a free lock.  It serves every request it
  *     can reach, so ours is behind that enqueuer.  No section on a free
@@ -2577,8 +2580,8 @@ bool __cds_fair_mutex_bw_may_try(int32_t v, unsigned int stalled)
  * the look, +nocheck; with a look at w->pinned instead, +pinned-check).
  *
  * That first server may be off its CPU for long, so we do not poll for
- * its drop: we sleep until it (__cds_fair_mutex_bw_wake_pin_wait()).  A
- * pin of a promoter or of an offerer (w->pinned) does not concern us:
+ * its drop.  We sleep until it drops the wake pin
+ * (__cds_fair_mutex_bw_wake_pin_wait()).  A pin of a promoter or of an offerer (w->pinned) does not concern us:
  * neither uses w->wake_next.
  *
  * No wake is lost: the flag is set with a compare-and-swap and read with

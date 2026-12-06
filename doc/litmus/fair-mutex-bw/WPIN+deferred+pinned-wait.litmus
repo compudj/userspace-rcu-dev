@@ -7,7 +7,7 @@ C WPIN+deferred+pinned-wait
  * only (0 here), not for node->wake_pinned.
  * The rest is the same.
  *
- * Node lifetime across the deferred wake, the code as it is. The wake
+ * Node lifetime across the deferred wake. The wake
  * pin is in node->wake_pinned. The server's exchange on the request
  * (__cds_fair_mutex_bw_serve()) returned REQ_WAIT: it links the node in
  * t->req_wake (a plain store to node->wake_next), releases QLOCK, and

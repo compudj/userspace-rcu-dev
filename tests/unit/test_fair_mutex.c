@@ -202,13 +202,16 @@ static void *long_hold_worker(void *arg)
 }
 
 /*
- * The wait bound of the long-hold test.  With T threads, the bounded-wait
- * mode starves its oldest waiter once it has waited
- * max(STARVE_MIN_NS, STARVE_C x T x LONG_HOLD_NS), and serves it at the
- * next release at which it runs.  That is 32 ms with the default 8
- * threads.  LONG_HOLD_SLACK_NS covers that release and the scheduler
- * delays of a loaded test machine.  A FIFO waiter waits about
- * T x LONG_HOLD_NS, so the same bound holds for it.
+ * The wait bound of the long-hold test.  The bounded-wait mode starves
+ * its oldest waiter once its age passes max(STARVE_MIN_NS,
+ * STARVE_C x Q x P).  Here Q is the number of waiters, below the number
+ * of threads T.  P, the hand-off period, is about LONG_HOLD_NS.  So the
+ * oldest waiter is starved after about
+ * max(STARVE_MIN_NS, STARVE_C x T x LONG_HOLD_NS): 32 ms with the
+ * default 8 threads.  It then takes the lock at the next release, or at
+ * the release after its park.  LONG_HOLD_SLACK_NS covers that release
+ * and the scheduler delays of a loaded test machine.  A FIFO waiter
+ * waits about T x LONG_HOLD_NS, so the same bound holds for it.
  */
 static uint64_t long_hold_bound_ns(void)
 {
