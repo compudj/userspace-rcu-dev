@@ -184,11 +184,11 @@ int main(int argc, char **argv)
 		bool r;
 
 		r = cds_fair_mutex_trylock(&mutex, &w1);
-		ok(r && uatomic_load(&mutex.tail.p) == (void *) &w1.node,
+		ok(r && uatomic_load(&mutex.u.fifo.tail.p) == (void *) &w1.u.fifo.node,
 			"trylock: a try on a free lock takes it");
-		tail = uatomic_load(&mutex.tail.p);
+		tail = uatomic_load(&mutex.u.fifo.tail.p);
 		r = cds_fair_mutex_trylock(&mutex, &w2);
-		ok(!r && uatomic_load(&mutex.tail.p) == tail,
+		ok(!r && uatomic_load(&mutex.u.fifo.tail.p) == tail,
 			"trylock: a try on a held lock fails, and leaves "
 			"the tail");
 		protected_counter++;
@@ -198,8 +198,8 @@ int main(int argc, char **argv)
 			protected_counter++;
 			(void) cds_fair_mutex_unlock(&mutex, &w2);
 		}
-		ok(r && uatomic_load(&mutex.tail.p) ==
-				(void *) &mutex.head.node,
+		ok(r && uatomic_load(&mutex.u.fifo.tail.p) ==
+				(void *) &mutex.u.fifo.head.node,
 			"trylock: a try after the unlock takes the lock, "
 			"and the unlock frees it");
 		expected += 2;
@@ -216,11 +216,11 @@ int main(int argc, char **argv)
 		if (pthread_create(&tid, NULL, queued_waiter, NULL))
 			abort();
 		/* Wait until the waiter is the tail. */
-		while (uatomic_load(&mutex.tail.p) == (void *) &w1.node)
+		while (uatomic_load(&mutex.u.fifo.tail.p) == (void *) &w1.u.fifo.node)
 			sched_yield();
-		tail = uatomic_load(&mutex.tail.p);
+		tail = uatomic_load(&mutex.u.fifo.tail.p);
 		r = cds_fair_mutex_trylock(&mutex, &w2);
-		ok(!r && uatomic_load(&mutex.tail.p) == tail &&
+		ok(!r && uatomic_load(&mutex.u.fifo.tail.p) == tail &&
 				!uatomic_load(&waiter_done),
 			"trylock: a try on a lock with a waiter fails, "
 			"and leaves the queue");
