@@ -1,0 +1,91 @@
+C WPIN+deferred+pinned-wait
+
+(*
+ * Result: Sometimes DATARACE
+ *
+ * Error injection into WPIN+deferred: unlock() waits for node->pinned
+ * only (0 here), not for node->wake_pinned.
+ * The rest is the same.
+ *
+ * Node lifetime across the deferred wake, the code as it is. The wake
+ * pin is in node->wake_pinned. The server's exchange on the request
+ * (__cds_fair_mutex_bw_serve()) returned REQ_WAIT: it links the node in
+ * t->req_wake (a plain store to node->wake_next), releases QLOCK, and
+ * only then reads the link, calls FUTEX_WAKE on node->req and drops the
+ * wake pin with an exchange (__cds_fair_mutex_bw_req_wakes()). The
+ * poster took the wake pin before it set the flag
+ * (__cds_fair_mutex_bw_req_wait()); its unlock() returns only when
+ * node->pinned and node->wake_pinned both read 0 (acquire loads, at the
+ * end of __cds_fair_mutex_bw_unlock()). The bad outcome: the server's
+ * read of the link, or its wake, addresses a node which was reused.
+ *
+ * Stand-ins and omissions:
+ * - req: 4 = a pending PARK, 12 = PARK | REQ_WAIT, 0 = REQ_NONE. The
+ *   reuse of the node is a store of 9 into req and a plain store of 9
+ *   into next (node->wake_next).
+ * - FUTEX_WAKE does not read the node; a READ_ONCE of req stands for
+ *   "the wake addresses this node".
+ * - word: 2 = QLOCK held by the server, 0 = released (a release store).
+ * - The poster's waits are one sample each: it goes on only if req reads
+ *   0, and reuses the node only if wake_pinned reads 0. node->pinned is
+ *   0 all along here (WPIN+wait+life has the path which takes it).
+ * - WPIN_WAIT is never set here: the exchange returns WPIN.
+ * - The poster's pin takes are atomic_fetch_add(), which is fully
+ *   ordered. The code's uatomic_add() is relaxed. With
+ *   atomic_fetch_add_relaxed() instead, every test of this family gives
+ *   the same result (checked on 2026-12-06).
+ *)
+
+{
+	int req = 4;
+	int wpin = 0;
+	int next = 0;
+	int word = 2;
+	int pinned = 0;
+}
+
+P0(int *req, int *wpin, int *next, int *pinned) /* poster: req_wait(), then unlock() */
+{
+	int r0;
+	int r1;
+	int r4;
+	int r5;
+	int r7;
+
+	r7 = smp_load_acquire(wpin);		/* no REQ_WAIT while wake_pinned */
+	if (r7 == 0) {
+		r1 = atomic_fetch_add(1, wpin);	/* WPIN, for the server */
+		r0 = cmpxchg(req, 4, 12);	/* set REQ_WAIT */
+		if (r0 != 4)
+			r1 = atomic_fetch_add_release(-1, wpin); /* own drop */
+		r4 = smp_load_acquire(req);	/* served? */
+		if (r4 == 0) {
+			r5 = smp_load_acquire(pinned);	/* unlock() waits for pinned only */
+			if (r5 == 0) {
+				WRITE_ONCE(*req, 9);	/* the node is reused */
+				*next = 9;
+			}
+		}
+	}
+}
+
+P1(int *req, int *wpin, int *next, int *word) /* server: serve(), qunlock(), req_wakes() */
+{
+	int r2;
+	int r3;
+	int r6;
+	int r8;
+
+	r3 = 0;
+	r8 = 0;
+	r2 = xchg(req, 0);			/* serve(): the exchange */
+	if (r2 == 12) {
+		*next = 1;			/* link in t->req_wake */
+		smp_store_release(word, 0);	/* QLOCK released */
+		r8 = *next;			/* req_wakes(): read the link */
+		r3 = READ_ONCE(*req);		/* FUTEX_WAKE on node->req */
+		r6 = xchg(wpin, 0);		/* drop the wake pin */
+	}
+}
+
+exists (1:r3=9 \/ 1:r8=9 \/ 1:r2=9)

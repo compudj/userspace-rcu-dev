@@ -1,0 +1,64 @@
+C FM-A+two-pinners+relaxed-wake-drop
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into FM-A+two-pinners: the waker's pin drop is
+ * relaxed.
+ * The rest is the same.
+ *
+ * Both pins up at once. A node can hold two pins: the promoter's (taken
+ * in __cds_fair_mutex_bw_promote(), dropped by
+ * __cds_fair_mutex_bw_wake() after its FUTEX_WAKE) and a later offer's
+ * (taken and dropped in __cds_fair_mutex_bw_unlock()). The owner reuses
+ * the node once it reads pinned == 0 (at the end of
+ * __cds_fair_mutex_bw_unlock()). The two drops are release RMWs on the
+ * same word, so the owner's acquire which reads the last one must also
+ * order the first (the LKMM rmw-sequence). The bad outcome: either
+ * pinner reads the reuse.
+ *
+ * Mapping: see README.md.
+ * Stand-ins and omissions:
+ * - FUTEX_WAKE on &p->state, in __cds_fair_mutex_bw_wake(), is modelled
+ *   as a READ_ONCE of the state word. The real syscall reads no user
+ *   memory for a private futex (it hashes the address); a read is the
+ *   conservative stand-in for "touches the node".
+ * - The two pins are already up (pinned = 2): the order of the adds is
+ *   FM-A+offer+accept+pindrop's question.
+ * - No control dependency to the drops: they are unconditional. The
+ *   reuse condition pinned == 0 is in exists, so no control dependency
+ *   on the owner side either (C11 view).
+ *)
+
+{
+	int state = 5;
+	int pinned = 2;
+}
+
+P0(int *state, int *pinned) /* promoter's waker: __cds_fair_mutex_bw_wake() */
+{
+	int r0;
+	int r9;
+
+	r0 = READ_ONCE(*state);			/* FUTEX_WAKE stand-in */
+	r9 = atomic_add_return_relaxed(-1, pinned); /* pin drop */
+}
+
+P1(int *state, int *pinned) /* releaser: __cds_fair_mutex_bw_unlock() */
+{
+	int r1;
+	int r9;
+
+	r1 = READ_ONCE(*state);			/* poll sees GRANTED */
+	r9 = atomic_add_return_release(-1, pinned); /* pin drop */
+}
+
+P2(int *state, int *pinned) /* owner: unlock() waits, then reuse */
+{
+	int r2;
+
+	r2 = smp_load_acquire(pinned);		/* unlock() waits */
+	WRITE_ONCE(*state, 9);			/* next lock_slow(): IDLE */
+}
+
+exists (2:r2=0 /\ (0:r0=9 \/ 1:r1=9))

@@ -1,0 +1,81 @@
+C WPIN+relist+pinned-check
+
+(*
+ * Result: Sometimes DATARACE
+ *
+ * Error injection into WPIN+relist: the poster looks at node->pinned
+ * (the count of promoters and offerers, 0 here) instead of
+ * node->wake_pinned.
+ * The rest is the same.
+ *
+ * One node in two wake lists, the code as it is. The pin of the wake
+ * lists is in a word of its own (node->wake_pinned), and the server's
+ * drop is an exchange. Server H1 served the poster's first request, read
+ * REQ_WAIT, linked the node in its list (node->wake_next) and released
+ * QLOCK. It still has to read the link and drop the wake pin
+ * (__cds_fair_mutex_bw_req_wakes(): the read of wake_next, then the
+ * exchange). The poster posted a second request and is in
+ * __cds_fair_mutex_bw_req_wait() again. It sets REQ_WAIT only when
+ * wake_pinned reads 0 (an acquire load). Server H2 then links the node
+ * in its own list (__cds_fair_mutex_bw_serve(), a plain store to
+ * node->wake_next). The bad outcome: H1 reads the link which H2 wrote,
+ * or the two plain accesses race.
+ *
+ * Stand-ins and omissions:
+ * - Initial state: wpin = 1 (WPIN, the poster's wake pin for H1), next =
+ *   1 (H1's link), req = 4 (the second request, pending, posted,
+ *   queued).
+ * - next: 1 = H1's link, 2 = H2's link.
+ * - H2's QLOCK section is its exchange and its link store only.
+ * - The poster's look at wake_pinned is one sample of the loop of
+ *   __cds_fair_mutex_bw_req_wait(): it goes on only if the word reads 0.
+ *   The sleep of __cds_fair_mutex_bw_wake_pin_wait() is in
+ *   WPIN+wait+futex; every path out of it comes back to this acquire
+ *   load. H1's FUTEX_WAKE is left out (WPIN+deferred has it).
+ * - node->pinned (promoter, offerer) is not in the test:
+ *   __cds_fair_mutex_bw_req_wait() does not read it.
+ * - The poster's pin takes are atomic_fetch_add(), which is fully
+ *   ordered. The code's uatomic_add() is relaxed. With
+ *   atomic_fetch_add_relaxed() instead, every test of this family gives
+ *   the same result (checked on 2026-12-06).
+ *)
+
+{
+	int req = 4;
+	int wpin = 1;
+	int next = 1;
+	int pinned = 0;
+}
+
+P0(int *req, int *wpin, int *pinned) /* poster: its second req_wait() */
+{
+	int r0;
+	int r1;
+	int r7;
+
+	r7 = smp_load_acquire(pinned);		/* the wrong count */
+	if (r7 == 0) {
+		r1 = atomic_fetch_add(1, wpin);	/* WPIN */
+		r0 = cmpxchg(req, 4, 12);	/* set REQ_WAIT */
+	}
+}
+
+P1(int *wpin, int *next) /* server H1, after its release: req_wakes() */
+{
+	int r8;
+	int r6;
+
+	r8 = *next;				/* read the link */
+	r6 = xchg(wpin, 0);			/* drop the wake pin */
+}
+
+P2(int *req, int *next) /* server H2, under QLOCK: serve() */
+{
+	int r2;
+
+	r2 = xchg(req, 0);			/* the exchange which ends the request */
+	if (r2 == 12)
+		*next = 2;			/* link in t->req_wake */
+}
+
+exists (1:r8=2)

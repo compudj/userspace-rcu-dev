@@ -1,0 +1,71 @@
+C C11-post+qunlock+fix
+
+(*
+ * Result: Never
+ *
+ * Fixed version of C11-post+qunlock, and the code as it is: the OR with
+ * memory_order_release.
+ * The rest is the same.
+ *
+ * Model: RC11 (herd7 -model rc11.cat -macros c11.def), not LKMM.
+ * This base test is the code BEFORE the release order of the OR in
+ * __cds_fair_mutex_bw_post(): the OR of ARRIVALS was relaxed. The code
+ * now has the release order: its +fix variant is the code as it is.
+ *
+ * FM-A+post+qunlock under the C11 memory model which a
+ * CONFIG_RCU_USE_ATOMIC_BUILTINS build compiles to, with legacy-mb off.
+ * The same program, with each uatomic call at its real C11 order: the
+ * tail exchange is a seq_cst exchange (uatomic_xchg_mo(.., CMM_SEQ_CST)
+ * in _cds_wfcq_enqueue()), the link store a release store, the OR
+ * relaxed (__cds_fair_mutex_bw_post()), the AND seq_cst
+ * (__cds_fair_mutex_bw_arr_clear()), the CAS seq_cst
+ * (__cds_fair_mutex_bw_qunlock(); the CMM_SEQ_CST_FENCE fence after it
+ * does not matter here: it comes last; its expected value 3 is held in
+ * cexp, since herd7 cannot take the address of a register). The bad
+ * outcome is the same: word=1 and the poster saw QLOCK. C11 gives no
+ * order from the relaxed count to the relaxed OR as seen by an AND which
+ * reads from the OR: no release on the word.
+ *)
+
+{
+	int word = 3;
+	int arriving = 0;
+	int tail = 0;
+	int link = 0;
+	int cexp = 3;
+}
+
+P0(atomic_int *word, atomic_int *arriving, atomic_int *tail, atomic_int *link)
+{
+	int r0;
+	int r1;
+
+	atomic_fetch_add_explicit(arriving, 1, memory_order_relaxed);	/* count */
+	r0 = atomic_exchange_explicit(tail, 1, memory_order_seq_cst);	/* enqueue */
+	atomic_store_explicit(link, 1, memory_order_release);		/* enqueue */
+	atomic_fetch_or_explicit(word, 16, memory_order_release);	/* ARRIVALS, release (the fix) */
+	r1 = atomic_load_explicit(word, memory_order_relaxed);		/* request(): load of the word */
+}
+
+P1(atomic_int *word, atomic_int *arriving, int *cexp)
+{
+	int c;
+	int r2;
+	int r3;
+	int r4;
+
+	r3 = -1;
+	c = atomic_load_explicit(word, memory_order_relaxed);		/* arr_clear(): load */
+	if (c == 19) {
+		r4 = atomic_fetch_and_explicit(word, 3, memory_order_seq_cst); /* arr_clear(): the AND */
+		c = 3;
+	}
+	r2 = atomic_load_explicit(arriving, memory_order_relaxed);	/* qunlock(): t->arriving */
+	if (r2 == 0) {
+		r3 = atomic_compare_exchange_strong_explicit(word, cexp, 1, memory_order_seq_cst, memory_order_relaxed); /* qunlock(): CAS */
+	} else {
+		atomic_store_explicit(word, 17, memory_order_release);	/* qunlock(): store with ARRIVALS */
+	}
+}
+
+exists (word=1 /\ ~0:r1=1)

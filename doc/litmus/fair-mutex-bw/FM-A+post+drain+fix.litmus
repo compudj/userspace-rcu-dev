@@ -1,0 +1,70 @@
+C FM-A+post+drain+fix
+
+(*
+ * Result: Never
+ *
+ * Fixed version of FM-A+post+drain, and the code as it is: the OR of
+ * ARRIVALS with release order (atomic_fetch_or_release()).
+ * The rest is the same.
+ *
+ * This base test is the code BEFORE the release order of the OR in
+ * __cds_fair_mutex_bw_post(): the OR of ARRIVALS was relaxed. The code
+ * now has the release order: its +fix variant is the code as it is.
+ *
+ * A holder which clears ARRIVALS (__cds_fair_mutex_bw_arr_clear(),
+ * reading from the poster's OR) and reads t->arriving as 1 (the drain
+ * guard of __cds_fair_mutex_bw_qunlock_free(), or the loop guard of
+ * __cds_fair_mutex_bw_drain()) then dequeues
+ * (__cds_fair_mutex_bw_drain(): __cds_wfcq_dequeue_nonblocking(), whose
+ * first loads are the CONSUME loads of head->node.next and tail->p in
+ * _cds_wfcq_empty()). Can it find the queue empty although the count and
+ * the bit show the request? The link store is a release, but the OR
+ * after it is relaxed, so nothing orders the link before the OR.
+ *
+ * The outcome is benign by reading (not run): the drain stops as it
+ * stops at an enqueuer which has not linked yet (CDS_WFCQ_WOULDBLOCK in
+ * __cds_fair_mutex_bw_drain()), the holder keeps ARRIVALS
+ * (__cds_fair_mutex_bw_qunlock_free(), __cds_fair_mutex_bw_qunlock())
+ * because t->arriving is not zero, and the poster or the owner takes
+ * QLOCK again later. It needs eventual visibility only. Listed because
+ * the fix of FM-A+post+qunlock removes it too (+fix).
+ *
+ * Mapping: see README.md. CMM_CONSUME loads -> READ_ONCE() (the dequeue
+ * reads only the pointer here). The AND as in FM-A+post+qunlock.
+ * Stand-ins and omissions:
+ * - head is head->node.next (0 empty, 1 the poster's node), tail is
+ *   tail->p (0 = &head->node). The queue is empty before the post, so
+ *   the link is head->node.next itself.
+ *)
+
+{
+	int word = 2;
+	int arriving = 0;
+	int tail = 0;
+	int head = 0;
+}
+
+P0(int *word, int *arriving, int *tail, int *head) /* poster: post(), request() */
+{
+	int r0;
+
+	atomic_inc(arriving);			/* count */
+	r0 = xchg_relaxed(tail, 1);		/* enqueue, tail exchange */
+	smp_store_release(head, 1);		/* enqueue, link store */
+	r0 = atomic_fetch_or_release(16, word); /* ARRIVALS, release (the fix) */
+}
+
+P1(int *word, int *arriving, int *tail, int *head) /* holder */
+{
+	int r1;
+	int r2;
+	int r3;
+	int r4;
+
+	r1 = atomic_fetch_andnot_acquire(16, word); /* arr_clear(): the AND */
+	r2 = READ_ONCE(*arriving);		/* drain guard: t->arriving */
+	r3 = READ_ONCE(*head);			/* _cds_wfcq_empty(): head->node.next */
+	r4 = READ_ONCE(*tail);			/* _cds_wfcq_empty(): tail->p */
+}
+
+exists (1:r1=18 /\ 1:r2=1 /\ 1:r3=0 /\ 1:r4=0)

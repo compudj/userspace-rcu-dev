@@ -1,0 +1,79 @@
+C FM-A+offer+accept+pindrop+relaxed-offer
+
+(*
+ * Result: Sometimes DATARACE
+ *
+ * Error injection into FM-A+offer+accept+pindrop: the OFFERED store is
+ * relaxed (WRITE_ONCE).
+ * The rest is the same.
+ *
+ * The grant path of __cds_fair_mutex_bw_unlock(), the code as it is. The
+ * releaser pins the RUN head n, offers it the lock, polls n->state,
+ * tries the retract compare-and-swap once and drops the pin. The waiter
+ * accepts with its compare-and-swap in __cds_fair_mutex_bw_spin(), owns
+ * the lock, unlocks, waits for pinned == 0 and reuses the node in its
+ * next __cds_fair_mutex_bw_lock_slow(), which stores IDLE (here 9, to
+ * tell it apart) and a plain 0 into pinned. The bad outcome: a read of
+ * n->state by the releaser sees the reuse. herd7 also flags a data race
+ * if the plain store of pinned is not ordered after the pin drop.
+ *
+ * Mapping: see README.md.
+ * Stand-ins and omissions:
+ * - state: 4 OFFERED, 5 GRANTED, 6 RETRACTED, 9 reuse (IDLE of the next
+ *   use, stored by __cds_fair_mutex_bw_lock_slow()).
+ * - The spin loops (the releaser's poll of n->state, the waiter's
+ *   acquire load of its state in __cds_fair_mutex_bw_spin(), and the
+ *   wait for pinned at the end of __cds_fair_mutex_bw_unlock()) are one
+ *   sample each, as a condition on the step they guard.
+ * - The releaser's poll and its one retract compare-and-swap are both
+ *   kept; the CAS fails here when the waiter accepted first.
+ * - The waiter's critical section and its own
+ *   __cds_fair_mutex_bw_unlock() up to its wait for pinned are left out;
+ *   QLOCK, which the releaser drops right after the offer
+ *   (__cds_fair_mutex_bw_qunlock()), is left out (it only adds order).
+ *)
+
+{
+	int state = 1;
+	int pinned = 0;
+}
+
+P0(int *state, int *pinned) /* releaser: __cds_fair_mutex_bw_unlock() */
+{
+	int r0;
+	int r1;
+	int r9;
+
+	r0 = 0;
+	r1 = 0;
+	atomic_add(1, pinned);			/* pin n */
+	WRITE_ONCE(*state, 4);		/* OFFERED */
+	r0 = READ_ONCE(*state);			/* poll for GRANTED */
+	if (r0 != 5)
+		r1 = cmpxchg(state, 4, 6);	/* retract */
+	if (r1 != 4)				/* !retracted */
+		r9 = atomic_add_return_release(-1, pinned); /* pin drop */
+}
+
+P1(int *state, int *pinned) /* waiter: __cds_fair_mutex_bw_spin(), unlock, reuse */
+{
+	int r2;
+	int r3;
+	int r4;
+
+	r3 = 0;
+	r4 = 1;
+	r2 = smp_load_acquire(state);		/* state, acquire */
+	if (r2 == 4) {
+		r3 = cmpxchg(state, 4, 5);	/* accept */
+		if (r3 == 4) {
+			r4 = smp_load_acquire(pinned);	/* unlock() waits */
+			if (r4 == 0) {
+				WRITE_ONCE(*state, 9);	/* next lock_slow(): IDLE */
+				*pinned = 0;		/* next lock_slow(): pinned = 0 */
+			}
+		}
+	}
+}
+
+exists (0:r0=9 \/ 0:r1=9)

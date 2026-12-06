@@ -1,0 +1,92 @@
+C FM-A+post+qunlock+xchg-mb
+
+(*
+ * Result: Never
+ *
+ * Strength test of FM-A+post+qunlock: the tail exchange as a full
+ * barrier (LKMM xchg(); what a legacy-mb build gives with the
+ * cmm_smp_mb() before it, and what x86 and POWER give).
+ * The rest is the same.
+ *
+ * This base test is the code BEFORE the release order of the OR in
+ * __cds_fair_mutex_bw_post(): the OR of ARRIVALS was relaxed. The code
+ * now has the release order: its +fix variant is the code as it is.
+ *
+ * The weakest mapping of the wfcqueue enqueue is used (legacy-mb off:
+ * --disable-legacy-mb, so no cmm_smp_mb() before the tail exchange; the
+ * exchange itself is a C11 seq_cst RMW on tail->p, which LKMM cannot
+ * express; xchg_relaxed() stands for it here, see the +xchg-* strength
+ * tests for each half).
+ *
+ * A poster (__cds_fair_mutex_bw_post()) counts itself in t->arriving (a
+ * relaxed RMW), enqueues its node (the tail exchange, then a release
+ * store of the link), sets ARRIVALS with an atomic OR, and loads the
+ * word (__cds_fair_mutex_bw_request()). The QLOCK holder releases with
+ * __cds_fair_mutex_bw_qunlock(): __cds_fair_mutex_bw_arr_clear() loads
+ * the word and clears ARRIVALS with a seq_cst AND, then the holder reads
+ * t->arriving (relaxed), and if it is zero does the compare-and-swap,
+ * else stores the word with ARRIVALS (release).
+ *
+ * The bad outcome: the CAS succeeds and leaves the word without ARRIVALS
+ * (word=1), while the poster's load saw QLOCK held (so it waits and does
+ * not try QLOCK itself). Nobody is bound to serve the request: the
+ * owner's fast unlock (the first compare-and-swap of
+ * __cds_fair_mutex_bw_unlock()) then succeeds.
+ *
+ * The AND reads from the OR, so this is message passing from the
+ * poster's count to the holder's read, through the word; not store
+ * buffering.
+ *
+ * Mapping: see README.md. uatomic_and() defaults to CMM_SEQ_CST (no
+ * fence): atomic_fetch_andnot_acquire() stands for it (weaker than a C11
+ * seq_cst RMW, so a Never is sound; the acquire half is what orders the
+ * later read).
+ * Stand-ins and omissions:
+ * - word: 1 LOCKED, 2 QLOCK, 16 ARRIVALS. Initially 3: the holder holds
+ *   QLOCK and the lock is held (__cds_fair_mutex_bw_qunlock() keeps
+ *   LOCKED).
+ * - tail and link are the two words of the enqueue (tail->p, and the
+ *   predecessor's next). The dequeue is not in this test.
+ * - __cds_fair_mutex_bw_bits() is the constant 1 (no waiters).
+ *)
+
+{
+	int word = 3;
+	int arriving = 0;
+	int tail = 0;
+	int link = 0;
+}
+
+P0(int *word, int *arriving, int *tail, int *link) /* poster: post(), request() */
+{
+	int r0;
+	int r1;
+
+	atomic_inc(arriving);			/* count: uatomic_inc, relaxed */
+	r0 = xchg(tail, 1);			/* enqueue, tail exchange, full */
+	smp_store_release(link, 1);		/* enqueue, link store */
+	atomic_or(16, word);			/* ARRIVALS, relaxed */
+	r1 = READ_ONCE(*word);			/* request(): load of the word */
+}
+
+P1(int *word, int *arriving) /* holder: __cds_fair_mutex_bw_qunlock(t, true) */
+{
+	int c;
+	int r2;
+	int r3;
+	int r4;
+
+	r3 = -1;
+	c = READ_ONCE(*word);			/* arr_clear(): load */
+	if (c & 16) {
+		r4 = atomic_fetch_andnot_acquire(16, word); /* arr_clear(): the AND */
+		c = c - 16;
+	}
+	r2 = READ_ONCE(*arriving);		/* qunlock(): t->arriving */
+	if (r2 == 0)
+		r3 = cmpxchg(word, c, 1);	/* qunlock(): CAS */
+	else
+		smp_store_release(word, 17);	/* qunlock(): store with ARRIVALS */
+}
+
+exists (word=1 /\ ~0:r1=1)

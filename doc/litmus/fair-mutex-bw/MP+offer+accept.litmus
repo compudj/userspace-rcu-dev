@@ -1,0 +1,56 @@
+C MP+offer+accept
+
+(*
+ * Result: Never
+ *
+ * The code as it is: the offer publishes the critical section. The
+ * releaser (old owner) wrote data in its critical section, then offers
+ * the lock to the RUN head with a release store of OFFERED
+ * (__cds_fair_mutex_bw_unlock()). The waiter loads its state with
+ * acquire and accepts with a compare-and-swap
+ * (__cds_fair_mutex_bw_spin()), then reads the data in its own critical
+ * section. The bad outcome: the new owner reads stale data. This is
+ * message passing (MP).
+ *
+ * Mapping: see README.md.
+ * Stand-ins and omissions:
+ * - state: 1 RUN, 4 OFFERED, 5 GRANTED. cs is one field of the protected
+ *   data, written and read with plain accesses.
+ * - The releaser's QLOCK compare-and-swap (__cds_fair_mutex_bw_qlock()),
+ *   which comes after its critical section and is a full barrier, is
+ *   left out: this test asks whether the offer orders the data by
+ *   itself.
+ * - The pin is FM-A+offer+accept+pindrop's question.
+ * - The accept under QLOCK (the second accept of
+ *   __cds_fair_mutex_bw_spin(): a relaxed load, then the compare-and-
+ *   swap) is the same shape as +relaxed-acceptload below.
+ *)
+
+{
+	int state = 1;
+	int cs = 0;
+}
+
+P0(int *state, int *cs) /* old owner, then __cds_fair_mutex_bw_unlock() */
+{
+	*cs = 1;				/* critical section */
+	smp_store_release(state, 4);		/* OFFERED */
+}
+
+P1(int *state, int *cs) /* waiter: __cds_fair_mutex_bw_spin() */
+{
+	int r0;
+	int r1;
+	int r2;
+
+	r1 = 0;
+	r2 = 1;
+	r0 = smp_load_acquire(state);		/* state, acquire */
+	if (r0 == 4) {
+		r1 = cmpxchg(state, 4, 5);	/* accept */
+		if (r1 == 4)
+			r2 = *cs;		/* new owner's critical section */
+	}
+}
+
+exists (1:r1=4 /\ 1:r2=0)

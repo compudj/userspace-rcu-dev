@@ -1,0 +1,59 @@
+C MP+promote+sleep+relaxed-sleepload
+
+(*
+ * Result: Sometimes DATARACE
+ *
+ * Error injection into MP+promote+sleep: the sleeper's load of its state
+ * is relaxed (READ_ONCE).
+ * The rest is the same.
+ *
+ * The code as it is: promotion as message passing.
+ * __cds_fair_mutex_bw_promote() sets F_STARVED in h->flags (plain) and
+ * h->wake_ns (plain), then stores PROMOTED with release. The sleeper in
+ * __cds_fair_mutex_bw_sleep() loads its state with acquire, then reads
+ * w->wake_ns with no lock (for __cds_fair_mutex_bw_wake_sample()), and
+ * reads w->flags later in __cds_fair_mutex_bw_spin(). The bad outcome:
+ * the sleeper sees PROMOTED and an old wake_ns or flags.
+ *
+ * Mapping: see README.md.
+ * Stand-ins and omissions:
+ * - state: 2 SLEEP, 3 PROMOTED. flags 1 = F_STARVED; wake_ns 1 = "now"
+ *   of the promote.
+ * - The sleeper's QLOCK attempt in __cds_fair_mutex_bw_sleep() comes
+ *   before __cds_fair_mutex_bw_spin() reads flags, and orders flags a
+ *   second time; it is left out (it only adds order). wake_ns is read
+ *   before that attempt, so only the release store of PROMOTED and the
+ *   sleeper's acquire load order it.
+ * - The pin is FM-A+two-pinners' question. FUTEX_WAIT/WAKE are left out:
+ *   the sleeper's one sample of its state sees PROMOTED or not.
+ *)
+
+{
+	int state = 2;
+	int flags = 0;
+	int wake_ns = 0;
+}
+
+P0(int *state, int *flags, int *wake_ns) /* __cds_fair_mutex_bw_promote() */
+{
+	*flags = 1;				/* F_STARVED */
+	*wake_ns = 1;				/* wake_ns */
+	smp_store_release(state, 3);		/* PROMOTED */
+}
+
+P1(int *state, int *flags, int *wake_ns) /* __cds_fair_mutex_bw_sleep(), spin() */
+{
+	int r0;
+	int r1;
+	int r2;
+
+	r1 = 1;
+	r2 = 1;
+	r0 = READ_ONCE(*state);		/* sleep(): state, acquire */
+	if (r0 == 3) {
+		r1 = *wake_ns;			/* sleep(): wake_ns */
+		r2 = *flags;			/* spin(): flags */
+	}
+}
+
+exists (1:r0=3 /\ (1:r1=0 \/ 1:r2=0))

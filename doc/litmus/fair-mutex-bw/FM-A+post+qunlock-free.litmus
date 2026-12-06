@@ -1,0 +1,82 @@
+C FM-A+post+qunlock-free
+
+(*
+ * Result: Sometimes
+ *
+ * This base test is the code BEFORE the release order of the OR in
+ * __cds_fair_mutex_bw_post(): the OR of ARRIVALS was relaxed. The code
+ * now has the release order: its +fix variant is the code as it is.
+ *
+ * The weakest mapping, as in FM-A+post+qunlock. The release which leaves
+ * the lock free, __cds_fair_mutex_bw_qunlock_free(), one turn of its
+ * loop with no request reachable: __cds_fair_mutex_bw_arr_clear() (a
+ * load, then a seq_cst AND), the read of t->arriving which guards the
+ * drain, the read which decides ARRIVALS, then the compare-and-swap. The
+ * poster is __cds_fair_mutex_bw_post() and its load of the word
+ * (__cds_fair_mutex_bw_request()).
+ *
+ * The bad outcome: the CAS succeeds and leaves the word with neither
+ * QLOCK nor ARRIVALS (word=0) while the poster saw QLOCK held. In the
+ * real code the poster re-reads the word every POLL_CLOCK turns
+ * (__cds_fair_mutex_bw_request()) and finds QLOCK clear and LOCKED
+ * clear, so it takes QLOCK itself: this outcome costs one poll period,
+ * not a lost request (reasoned, not run). It is a lost request in
+ * __cds_fair_mutex_bw_qunlock(), which keeps LOCKED (FM-A+post+qunlock),
+ * and for a poster which is stalled (the brake of
+ * __cds_fair_mutex_bw_request()) under a held lock.
+ *
+ * Mapping: see README.md and FM-A+post+qunlock.
+ * Stand-ins and omissions:
+ * - word: 1 LOCKED, 2 QLOCK, 16 ARRIVALS. Initially 2: the holder holds
+ *   QLOCK, the lock is free. The holder is a poster's own section or a
+ *   free take's release; the owner's release (LOCKED still set) is the
+ *   same with other constants.
+ * - The drain (__cds_fair_mutex_bw_drain()) is left out: in this test it
+ *   finds nothing (the case of interest). FM-A+post+drain asks what it
+ *   can see.
+ * - The promotion (__cds_fair_mutex_bw_promote()) is left out;
+ *   __cds_fair_mutex_bw_bits() is 0.
+ *)
+
+{
+	int word = 2;
+	int arriving = 0;
+	int tail = 0;
+	int link = 0;
+}
+
+P0(int *word, int *arriving, int *tail, int *link) /* poster: post(), request() */
+{
+	int r0;
+	int r1;
+
+	atomic_inc(arriving);			/* count: uatomic_inc, relaxed */
+	r0 = xchg_relaxed(tail, 1);		/* enqueue, tail exchange */
+	smp_store_release(link, 1);		/* enqueue, link store */
+	atomic_or(16, word);			/* ARRIVALS, relaxed */
+	r1 = READ_ONCE(*word);			/* request(): load of the word */
+}
+
+P1(int *word, int *arriving) /* holder: __cds_fair_mutex_bw_qunlock_free() */
+{
+	int c;
+	int v;
+	int r2;
+	int r3;
+	int r4;
+	int r5;
+
+	c = READ_ONCE(*word);			/* arr_clear(): load */
+	if (c & 16) {
+		r4 = atomic_fetch_andnot_acquire(16, word); /* arr_clear(): the AND */
+		c = c - 16;
+	}
+	r5 = READ_ONCE(*arriving);		/* drain guard */
+	v = 0;
+	r2 = READ_ONCE(*arriving);		/* t->arriving, for ARRIVALS */
+	if (r2 != 0)
+		v = 16;
+	r3 = cmpxchg(word, c, v);		/* qunlock_free(): CAS */
+}
+
+exists (word=0 /\ ~0:r1=0 /\ ~0:r1=16)
