@@ -869,10 +869,13 @@ out:
  * The bound holds for a waiter which gets a CPU, and only while these
  * threads get one too:
  *   - the owner of the lock, and a holder of QLOCK;
- *   - an enqueuer queued ahead of the waiter's requests (see "One wait
- *     is accepted as it is" below);
- *   - the server of the waiter's previous request, while it owes that
- *     waiter a wake (__cds_fair_mutex_bw_wake_pin_wait()).
+ *   - an enqueuer whose node hides one of the waiter's requests from the
+ *     QLOCK holders: its node is queued ahead of the request and is not
+ *     linked yet, or it is queued right behind the request and is not
+ *     linked yet (see "One wait is accepted as it is" below);
+ *   - the server of one of the waiter's requests, while it owes that
+ *     waiter a wake (__cds_fair_mutex_bw_req_wakes(),
+ *     __cds_fair_mutex_bw_wake_pin_wait()).
  * The lock does not give them a CPU.
  *
  * This mode is not meant for real-time (SCHED_FIFO, SCHED_RR) callers
@@ -887,8 +890,8 @@ out:
  * owner's wait for QLOCK and the wait of unlock() for a pin sleep on the
  * wait ladder.
  *
- * Names.  The design notes and the Spin model of this mode use the names
- * of this file without the "bw_" or "BW_" part (__cds_fair_mutex_serve(),
+ * Names.  The design notes of this mode use the names of this file
+ * without the "bw_" or "BW_" part (__cds_fair_mutex_serve(),
  * CDS_FAIR_MUTEX_QLOCK).  The litmus tests named in the comments are
  * herd7 tests.  Those of this mode (FM-A+*, MP+*, WPIN+*, C11-*) are in
  * doc/litmus/fair-mutex-bw/.  The others (FM-grant+mb, FM-predseq+reuse,
@@ -955,14 +958,17 @@ out:
  * does on its own.)
  *
  * One wait is accepted as it is.  The queue is a wfcqueue: an enqueue is
- * two stores, and a request behind an enqueuer which was preempted between
- * them cannot be reached.  A poster which takes QLOCK and cannot reach its
- * own request leaves, and waits until that enqueuer runs again.  The wait
- * is finite and bounded by that thread's scheduler delay.  Nothing here
- * removes it.  The poster does not spin through it: after such a section it
- * takes QLOCK no more on a free lock for that request, and it sleeps on
- * its node after QSPIN_NS.  The enqueuer makes its own attempt on QLOCK
- * when it runs, and whoever serves the poster wakes it.
+ * two stores, the tail and then the link.  While an enqueuer is preempted
+ * between them, two kinds of requests cannot be reached: those queued
+ * behind its node, and the one queued right ahead of it (the dequeue
+ * cannot tell that this request is the last linked one).  A poster which
+ * takes QLOCK and cannot reach its own request leaves, and waits until
+ * that enqueuer runs again.  The wait is finite and bounded by that
+ * thread's scheduler delay.  Nothing here removes it.  The poster does not
+ * spin through it: after such a section it takes QLOCK no more on a free
+ * lock for that request, and it sleeps on its node after QSPIN_NS.  The
+ * enqueuer makes its own attempt on QLOCK when it runs, and whoever serves
+ * the poster wakes it.
  *
  * Each QLOCK section starts by serving at most DRAIN_MAX requests, so
  * that its length stays bounded.  Requests left in the queue are counted
@@ -1724,8 +1730,10 @@ bool __cds_fair_mutex_bw_overdue(struct __cds_fair_mutex_bw *t, uint64_t now)
 }
 
 /*
- * Under QLOCK: do what the dequeued request of @a asks.  O(1), except for
- * the ordered insert.
+ * Under QLOCK: do what the dequeued request of @a asks.  Constant time,
+ * except for the ordered insert in RUN or SLEEP
+ * (__cds_fair_mutex_bw_insert()): it walks the list from its tail, so a
+ * QLOCK section grows with the number of waiters.
  *
  * An arrival which runs (ARRIVING) is placed as lock_slow() would place
  * itself.  An arrival which sleeps (ARR_SLEEP) goes to SLEEP: it stays in
@@ -1754,13 +1762,12 @@ bool __cds_fair_mutex_bw_overdue(struct __cds_fair_mutex_bw *t, uint64_t now)
  *     requests, but not a patience post (__cds_fair_mutex_bw_spin()):
  *     with park_hold alone, a waiter promoted by the release posts its
  *     park after its patience, that release parks it and leaves the
- *     lock free, and nobody wakes it (Spin run pc-ft-onlyflag-22).
+ *     lock free, and nobody wakes it.
  *   - park_hold is what bounds most turns of that release: two
  *     requests per thread and holder, plus the patience posts, which
  *     the clock bounds (see __cds_fair_mutex_bw_qunlock_free()).  With
  *     the refusal alone a refused waiter posts its park again at once,
- *     and the release turns for as long as it does (Spin runs
- *     pc-ft-onlyfreepark-sp-22 and plc-lock3-2-ft-onlyfreepark).
+ *     and the release turns for as long as it does.
  *
  * A served node is in RUN or SLEEP, in flight or retracted before QLOCK is
  * released, as if its owner had done the work in its own section.
@@ -1861,7 +1868,7 @@ void __cds_fair_mutex_bw_serve(struct __cds_fair_mutex_bw *t,
 
 /*
  * Under QLOCK: serve at most @max queued requests, oldest first.  Return
- * the number served.  Each one is O(1).
+ * the number served.  Each one is one __cds_fair_mutex_bw_serve().
  *
  * QLOCK is the mutual exclusion which the dequeue needs.  The dequeue is
  * the nonblocking one: when an enqueuer was preempted between its two
@@ -2082,7 +2089,7 @@ struct __cds_fair_mutex_bw_node *__cds_fair_mutex_bw_promote(struct __cds_fair_m
 	/*
 	 * The oldest waiter may still be in the request queue.  When the
 	 * arrival at its head is older than the SLEEP head, place it first
-	 * (one more request, O(1)): the age tests below then see it, and a
+	 * (one more request): the age tests below then see it, and a
 	 * starved arrival is served as a starved sleeper is.
 	 */
 	a = __cds_fair_mutex_bw_queued_arrival(t);
@@ -2216,7 +2223,7 @@ bool __cds_fair_mutex_bw_active(struct __cds_fair_mutex_bw *t)
  * could read the bit, miss the count, and leave with ARRIVALS clear over
  * a queued request.
  *
- * Bound.  Each turn of the two loops is O(1): one request served, or one
+ * Bound.  Each turn of the two loops serves one request or makes one
  * compare-and-swap.  The number of turns is not bounded by a constant:
  * each turn needs a request.  A thread has at most one request pending
  * when we take QLOCK, and posts at most two more while we hold it: after
@@ -2419,9 +2426,10 @@ void __cds_fair_mutex_bw_post(struct __cds_fair_mutex_bw *t,
  *
  * Bound of that loop: the queue is FIFO and a request posted after ours
  * is behind ours, so the loop serves the requests which were ahead of
- * ours when we enqueued, O(1) each.  That is less than the number of
+ * ours when we enqueued.  That is less than the number of
  * waiting threads, since a thread has one request at a time.  The loop
- * also stops at an enqueuer which has not linked its node.  Then our
+ * also stops at an enqueuer which has not linked its node: one queued
+ * ahead of our request, or the one queued right behind it.  Then our
  * request is still pending, we cannot take the lock, and we leave it free
  * and wait.  This is accepted: the wait ends when that enqueuer runs
  * again, so it is bounded by its scheduler delay, and it is inherent to
@@ -2498,11 +2506,12 @@ void __cds_fair_mutex_bw_wake_pin_wait(struct __cds_fair_mutex_bw_node *w)
 
 /*
  * The brake of a waiting poster or arrival.  Some QLOCK sections of ours
- * show that an enqueuer ahead of our request has not linked its node.
+ * show that an enqueuer has not linked its node, and that this node hides
+ * our request: it is queued ahead of ours, or right behind it.
  * More sections would not serve us either.  Each kind of section is
  * given up once, and for the rest of the request:
  *   - STALL_FREE: a section on a free lock.  It serves every request it
- *     can reach, so ours is behind that enqueuer.  No section on a free
+ *     can reach, so that enqueuer hides ours.  No section on a free
  *     word any more.
  *   - STALL_LOCKED: a section under a held lock whose batch served
  *     nothing.  No section under LOCKED any more: it would only take
@@ -2627,7 +2636,7 @@ bool __cds_fair_mutex_bw_req_wait(struct __cds_fair_mutex_bw_node *w,
  * lock is held.  This is for speed, the protocol does not need it: a
  * release which keeps LOCKED leaves the requests to the owner's unlock,
  * and without this we would wait for the whole hold, then be offered the
- * lock while asleep on the wait ladder.  Our section starts with the
+ * lock while asleep on our request.  Our section starts with the
  * batch of DRAIN_MAX requests, so it serves ours when fewer than
  * DRAIN_MAX are ahead; else we come again.
  *
@@ -2639,13 +2648,14 @@ bool __cds_fair_mutex_bw_req_wait(struct __cds_fair_mutex_bw_node *w,
  *
  * On a free lock we come again until one section of ours has run.  That
  * section serves every request it can reach.  If ours is still pending
- * after it, we are behind such an enqueuer, and we take no section on a
- * free word any more.  That enqueuer makes its own attempt on QLOCK when
- * it runs, and the holder which then serves us wakes us.
+ * after it, such an enqueuer hides it (its node is ahead of ours, or
+ * right behind it), and we take no section on a free word any more.
+ * That enqueuer makes its own attempt on QLOCK when it runs, and the
+ * holder which then serves us wakes us.
  *
  * Both rules are the brake (stalled, see CDS_FAIR_MUTEX_BW_STALL_FREE).
  * Each of our sections restarts the clock of the sleep.  Without the
- * brake a poster behind an enqueuer which has not linked would take QLOCK
+ * brake a poster whose request such an enqueuer hides would take QLOCK
  * again and again and never reach the sleep: it would spin for as long as
  * that enqueuer is off its CPU.  With it, the sections which serve
  * nothing are at most two per request, and the others are bounded by the
