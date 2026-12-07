@@ -158,6 +158,23 @@ void ft_merge_unlink_refusals_abort(const struct cds_ft *src_ft,
 }
 
 /*
+ * Stop the process: the unlink's ft_detach_node returned @ret, which the
+ * unlink cannot report.  -EDOM needs a fold (record_only, shared_txn or
+ * src_held_hint), and the unlink asks for none.  -ENOENT needs a peer
+ * writer, and the source is exclusive.
+ */
+static __attribute__((noinline, cold, noreturn))
+void ft_merge_unlink_errno_abort(const struct cds_ft *src_ft, int ret)
+{
+	fprintf(stderr, "FT MERGE: the unlink of the exclusive source "
+		"cds_ft %p returned %d, which needs a fold (-EDOM) or a peer "
+		"writer (-ENOENT).  It has neither: an invariant is broken.  "
+		"Aborting.\n", (const void *) src_ft, ret);
+	fflush(stderr);
+	abort();
+}
+
+/*
  * Unlink the EXACT subtree at @src_key from @src_ft IN PLACE.  Keep the
  * subtree node, because the spine-copy merge still references it.  The commit
  * re-parents it into the merged cluster.  This is the non-root-src analogue
@@ -189,9 +206,11 @@ void ft_merge_unlink_refusals_abort(const struct cds_ft *src_ft,
  *   BUSY, which means a live source, nor as MEMORY_ERROR.  Each refusal
  *   increments *@unlink_refusals.  A build without fault injection
  *   stops the process at the first refusal instead.
- * - -ENOMEM: any other failure.  It is an allocation failure: of the
- *   recompaction, of its txn, or at the commit (FT_COMMIT_ENOMEM from
- *   ft_detach_node).  The caller reports MEMORY_ERROR.
+ * - -ENOMEM: an allocation failed in the recompaction, in its txn, or at
+ *   the commit (FT_COMMIT_ENOMEM from ft_detach_node).  The caller
+ *   reports MEMORY_ERROR.
+ * Any other code of ft_detach_node stops the process (see
+ * ft_merge_unlink_errno_abort()).
  */
 static
 int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
@@ -321,8 +340,8 @@ refused:
 		 * pristine and there is no propagation to undo.
 		 *
 		 * In a fault build, return -EAGAIN as is, so that the
-		 * caller retries (see above).  Map every other failure to
-		 * -ENOMEM.
+		 * caller retries (see above).  Map an allocation failure
+		 * to -ENOMEM.  Stop the process on any other code.
 		 */
 		if (ret == -EAGAIN) {
 #ifdef FEATURE_FT_FAULT_INJECT
@@ -335,7 +354,9 @@ refused:
 			ft_merge_unlink_refusals_abort(src_ft, 1);
 #endif
 		}
-		return -ENOMEM;
+		if (ret == -ENOMEM || ret == FT_COMMIT_ENOMEM)
+			return -ENOMEM;
+		ft_merge_unlink_errno_abort(src_ft, ret);
 	}
 	return 0;
 }
