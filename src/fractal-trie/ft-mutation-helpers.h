@@ -25368,24 +25368,26 @@ void ft_glue_untrack(struct cds_ft *ft, struct ft_glue *g, void *node_ptr)
 }
 
 /*
- * Return the queued edge of @g that will store @skip's child back-pointer,
- * when @skip is a SKIP_X form and that edge hangs the child under the
- * compressed node @skip names.  Return NULL otherwise.
+ * Return the queued edge of @g that will store the back-pointer of
+ * @skip's child.  Return NULL when @skip is not a SKIP_X form.  Return
+ * NULL too when that edge does not hang the child under a compressed node
+ * of @skip's length.
  *
  * ft_skip_to_compressed finds a SKIP_X form's node through the child's
- * back-pointer.  While that back-pointer is still a queued edge of @g, the
- * stored one names the child's OLD parent, and the lookup returns that
- * node.  The graft_swap KEY_SHORTER top is such a form: a fresh compressed
- * prefix over the swap content, whose child edge ft_glue_apply_deferred
- * stores at the commit.  The queued edge names the right node: its parent
- * is compressed, its child slot holds the child, and its length is the
- * form's.
+ * back-pointer.  While the new back-pointer is still a queued edge of @g,
+ * the stored one names the child's OLD parent.  The lookup then returns
+ * that node.  The graft_swap KEY_SHORTER top is such a form.  It is a
+ * fresh compressed prefix over the swap content.  ft_glue_apply_deferred
+ * stores its child edge at the commit.  The queued edge names the right
+ * node.  Its parent is compressed, holds the child in its child slot, and
+ * has the form's length.
  *
  * The answer is the node as of the commit, not the node a slot names now.
  * Several builders queue a live child under a fresh compressed copy, while
  * the old node still holds it.  A SKIP_X value read from a reader-reachable
- * slot then names the OLD node, and this lookup would return the copy when
- * the two lengths are equal.  So do not pass such a value.
+ * slot then names the OLD node.  When the two lengths are equal, this
+ * lookup would return the copy.  So do not pass such a value, here or to
+ * ft_glue_is_fresh.
  *
  * Every queued edge's parent must still be allocated here: the lookup reads
  * its child slot.
@@ -25423,9 +25425,9 @@ const struct ft_glue_deferred_edge *ft_glue_skip_child_edge(
 }
 
 /*
- * Return the compressed node a SKIP_X form @skip names, as @g will leave it
- * at the commit: through its queued child edge when there is one (see
- * ft_glue_skip_child_edge), else through the stored back-pointer.
+ * Return the compressed node that a SKIP_X form @skip names, as @g will
+ * leave it at the commit.  Use the queued child edge when there is one
+ * (ft_glue_skip_child_edge).  Else use the stored back-pointer.
  */
 static
 struct cds_ft_compressed_node *ft_glue_skip_to_compressed(struct cds_ft *ft,
@@ -25443,7 +25445,9 @@ struct cds_ft_compressed_node *ft_glue_skip_to_compressed(struct cds_ft *ft,
  * Test whether @child names a node currently in the glue's tracked
  * (fresh, unpublished) set.  Match by underlying node identity so a
  * plain-flag tracking entry is found even when @child is the skip-
- * encoded form (or vice versa).
+ * encoded form (or vice versa).  A skip-encoded @child is answered as of
+ * the commit: do not pass one read from a reader-reachable slot (see
+ * ft_glue_skip_child_edge).
  */
 static
 bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
@@ -27036,11 +27040,12 @@ void ft_glue_defer_edge_origin(struct cds_ft *ft, struct ft_glue *g,
 	 * instead.  ft_glue_apply_deferred's store pass stores both, in
 	 * order.
 	 *
-	 * That holds only when both edges are HIDDEN: a recorded edge
-	 * resolves the form against the state before the commit, whatever
-	 * the order.  ft_glue_skip_child_edge answers NULL on a record_only
-	 * glue, and no caller queues a dst_origin edge in such a pair; the
-	 * assert says so.
+	 * This needs both edges HIDDEN (not @live), so that the store pass
+	 * stores them.  A recorded edge resolves the form against the state
+	 * before the commit, whatever the order.  ft_glue_skip_child_edge
+	 * returns NULL on a record_only glue.  On any other glue, only a
+	 * @dst_origin edge is @live.  No caller queues one in this case, and
+	 * the assert checks that.
 	 */
 	{
 		const struct ft_glue_deferred_edge *ce =
@@ -27143,7 +27148,9 @@ bool ft_glue_reaim_edge(struct ft_glue *g, struct cds_ft_inode_flag *child,
  *
  * One exception: a SKIP_X top whose child edge is still queued.  Its edge
  * is queued behind the child's, and apply_deferred stores both in order
- * (see ft_glue_defer_edge_origin).
+ * (see ft_glue_defer_edge_origin).  The store pass still runs before the
+ * commit flips any live back-pointer.  So the up-walk path is wired in
+ * time.
  */
 static
 void ft_glue_set_publish(struct cds_ft *ft, struct ft_glue *g,

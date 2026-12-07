@@ -5538,17 +5538,13 @@ retry_swap:
 			 * ft_graft_keylen's store-abort retry_attach.
 			 *
 			 * ★ HONOUR @ins_cst.  The commit can still report
-			 * ABORT or MEMORY_ERROR.  A caller that ignores it
-			 * runs the extract side as if the attach had landed.
-			 * It re-roots into @swap_ft a subtree that dst still
-			 * holds, and NULLs that subtree's parent back-pointer.
-			 *
-			 * A peer graft_swap cannot cause the failure.  This op
-			 * holds dst's FT-wide lock from the descent to here,
-			 * with no grace-period seam in between.  Under the
-			 * MCAS engine two graft_swaps at one dst position
-			 * could both reach here, and inv_graft_swap_shared_dst
-			 * reported "parent mismatch: got (nil)".
+			 * ABORT or MEMORY_ERROR.  Code that ignored it would
+			 * run the extract side as if the attach had landed.
+			 * It would re-root into @swap_ft a subtree that dst
+			 * still holds, and NULL that subtree's parent
+			 * back-pointer.  Under the MCAS engine,
+			 * inv_graft_swap_shared_dst reported this as "parent
+			 * mismatch: got (nil)".
 			 */
 			if (ins_cst != URCU_TXN_STATUS_OK) {
 				bool restored = ft_glue_revert(&glue_insert);
