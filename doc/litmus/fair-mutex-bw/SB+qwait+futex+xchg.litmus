@@ -23,7 +23,7 @@ P0(int *word, int *waiters) /* owner: qlock_sleep() */
 	r1 = -1;
 	r0 = cmpxchg(word, 3, 35);		/* set QWAIT */
 	if (r0 == 3) {
-		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		WRITE_ONCE(*waiters, 1);	/* futex_hb_waiters_inc() */
 		smp_mb();			/* (A) */
 		r1 = READ_ONCE(*word);		/* futex_get_value_locked() */
 	}

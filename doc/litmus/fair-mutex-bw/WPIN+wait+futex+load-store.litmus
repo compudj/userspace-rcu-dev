@@ -43,7 +43,7 @@ P0(int *wpin, int *waiters) /* poster: wake_pin_wait() */
 	r1 = -1;
 	r0 = cmpxchg(wpin, 1, 3);		/* set WPIN_WAIT */
 	if (r0 == 1) {
-		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		WRITE_ONCE(*waiters, 1);	/* futex_hb_waiters_inc() */
 		smp_mb();			/* (A) */
 		r1 = READ_ONCE(*wpin);		/* futex_get_value_locked() */
 	}

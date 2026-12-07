@@ -5,19 +5,22 @@ C SB+qwait+futex
  *
  * No lost wake-up for the lock owner which sleeps on the lock word until
  * QLOCK is released. The owner sets QWAIT with a compare-and-swap on a
- * word which has QLOCK, and calls FUTEX_WAIT with the flagged value as
- * the expected value (__cds_fair_mutex_bw_qlock_sleep()). The holder
- * releases QLOCK with a compare-and-swap from the word it read; when
- * that fails because QWAIT was set meanwhile, it makes it once more
- * from the value it then read (__cds_fair_mutex_bw_qunlock()). A release
- * which read the flag calls FUTEX_WAKE on the word. The bad outcome: the
- * owner's compare-and-swap won, the kernel's compare inside FUTEX_WAIT
- * reads the flagged value, and the holder either released without
- * reading the flag or its FUTEX_WAKE found no waiter.
+ * word which has QLOCK. It calls FUTEX_WAIT with the flagged value as the
+ * expected value (__cds_fair_mutex_bw_qlock_sleep()). The holder releases
+ * QLOCK with a compare-and-swap from the word it read. When that fails
+ * because QWAIT was set meanwhile, it tries once more from the value it
+ * then read (__cds_fair_mutex_bw_qunlock()). A release which read the
+ * flag calls FUTEX_WAKE on the word.
  *
- * The futex calls are modelled from the kernel's documented barriers:
- * (A) after the waiter count increment in futex_wait, (B) before the
- * waiter count read in futex_wake.
+ * The bad outcome: the owner sleeps and nobody wakes it. Its
+ * compare-and-swap succeeded, and the kernel's compare inside FUTEX_WAIT
+ * read the flagged value. But the holder released without reading the
+ * flag, or its FUTEX_WAKE found no waiter.
+ *
+ * The futex calls are modelled from the barriers documented at the top
+ * of kernel/futex/waitwake.c. (A) comes after the waiter count increment
+ * in futex_wait(). (B) comes before the waiter count read in
+ * futex_wake().
  * Stand-ins and omissions:
  * - word: 3 = LOCKED | QLOCK, 35 = LOCKED | QLOCK | QWAIT, 1 = LOCKED.
  * - ARRIVALS and the path which keeps it are left out: see
@@ -38,7 +41,7 @@ P0(int *word, int *waiters) /* owner: qlock_sleep() */
 	r1 = -1;
 	r0 = cmpxchg(word, 3, 35);		/* set QWAIT */
 	if (r0 == 3) {
-		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		WRITE_ONCE(*waiters, 1);	/* futex_hb_waiters_inc() */
 		smp_mb();			/* (A) */
 		r1 = READ_ONCE(*word);		/* futex_get_value_locked() */
 	}
@@ -54,7 +57,7 @@ P1(int *word, int *waiters) /* QLOCK holder: qunlock() */
 	wake = 0;
 	r2 = cmpxchg(word, 3, 1);		/* release from the word read */
 	if (r2 == 35) {
-		r2 = cmpxchg(word, 35, 1);	/* only QWAIT was set: once more */
+		r2 = cmpxchg(word, 35, 1);	/* only QWAIT changed: retry */
 		wake = 1;
 	}
 	if (wake == 1) {

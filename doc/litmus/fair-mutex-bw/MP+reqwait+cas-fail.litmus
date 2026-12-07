@@ -3,13 +3,13 @@ C MP+reqwait+cas-fail
 (*
  * Result: Never
  *
- * C11-reqwait+cas-fail under the Linux-kernel memory model. The model
- * has no compare-and-swap with an order of its own for the failure, so
- * the poster's compare-and-swap is written as what it is when it fails:
- * a load of node->req with the failure order, here acquire. The test
- * only looks at the executions in which that load reads REQ_NONE (the
- * compare-and-swap fails). The bad outcome is the same: the poster
- * reads the old w->pos.
+ * C11-reqwait+cas-fail under the Linux-kernel memory model. In the model,
+ * a compare-and-swap has no order of its own for the failure. So the test
+ * writes the poster's compare-and-swap as what it is when it fails: a load
+ * of node->req with the failure order, here acquire. The test only looks
+ * at the executions in which that load reads REQ_NONE (the
+ * compare-and-swap fails). The bad outcome is the same: the poster reads
+ * the old w->pos.
  *
  * Stand-ins and omissions: as C11-reqwait+cas-fail.
  *)
@@ -33,7 +33,7 @@ P1(int *req, int *pos) /* poster: req_wait(), then spin() */
 	int r1;
 
 	r1 = -1;
-	r0 = smp_load_acquire(req);		/* the compare-and-swap, failing */
+	r0 = smp_load_acquire(req);	/* the compare-and-swap, failing */
 	if (r0 == 0) {
 		r1 = *pos;			/* spin(): w->pos */
 	}

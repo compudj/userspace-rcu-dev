@@ -5,22 +5,25 @@ C SB+pinwait+futex
  *
  * No lost wake-up for unlock() which sleeps on node->pinned until the
  * last pin is dropped. The owner of the node sets PIN_WAIT in the count
- * word with a compare-and-swap and calls FUTEX_WAIT with the flagged
- * value as the expected value (__cds_fair_mutex_bw_pins_wait()). The
- * holder of the pin drops it with an atomic add which returns the new
- * value: it reads the flag in the step which brings the count to 0, and
- * then calls FUTEX_WAKE (__cds_fair_mutex_bw_unpin()). The bad outcome:
- * the owner's compare-and-swap won, the kernel's compare inside
- * FUTEX_WAIT reads the flagged count, and the holder either did not read
- * the flag or its FUTEX_WAKE found no waiter.
+ * word with a compare-and-swap. It calls FUTEX_WAIT with the flagged value
+ * as the expected value (__cds_fair_mutex_bw_pins_wait()). The holder of
+ * the pin drops it with an atomic add which returns the new value. So it
+ * reads the flag in the step which brings the count to 0. Then it calls
+ * FUTEX_WAKE (__cds_fair_mutex_bw_unpin()).
+ *
+ * The bad outcome: the owner sleeps and nobody wakes it. Its
+ * compare-and-swap succeeded, and the kernel's compare inside FUTEX_WAIT
+ * read the flagged count. But the holder did not read the flag, or its
+ * FUTEX_WAKE found no waiter.
  *
  * The futex calls are modelled as in SB+qwait+futex.
  * Stand-ins and omissions:
- * - pinned: 1 = one pin, 5 = one pin | PIN_WAIT (the flag is 4 here),
- *   4 = no pin, flag set; 0 = no pin.
- * - One pin holder. With two, the first drop reads a count which is not
- *   0 and does not wake; the kernel's compare then sees a changed word,
- *   and unlock() looks again.
+ * - pinned: PIN_WAIT is 4 here. 1 = one pin, 5 = one pin and PIN_WAIT,
+ *   4 = no pin and PIN_WAIT, 0 = no pin.
+ * - One pin holder. With two, the first drop reads a count which is not 0
+ *   and does not wake. Then either the kernel's compare sees a changed
+ *   word and unlock() looks again, or unlock() sleeps until the second
+ *   drop wakes it.
  * - The FUTEX_WAKE comes after the drop, which is the holder's last
  *   access to the node. The lifetime of the node at that call is not a
  *   memory-ordering question: see the comment of
@@ -40,7 +43,7 @@ P0(atomic_t *pinned, int *waiters) /* owner: pins_wait() */
 	r1 = -1;
 	r0 = atomic_cmpxchg(pinned, 1, 5);	/* set PIN_WAIT */
 	if (r0 == 1) {
-		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		WRITE_ONCE(*waiters, 1);	/* futex_hb_waiters_inc() */
 		smp_mb();			/* (A) */
 		r1 = atomic_read(pinned);	/* futex_get_value_locked() */
 	}

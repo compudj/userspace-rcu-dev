@@ -22,7 +22,7 @@ P0(atomic_t *pinned, int *waiters) /* owner: pins_wait() */
 	r1 = -1;
 	r0 = atomic_cmpxchg(pinned, 1, 5);	/* set PIN_WAIT */
 	if (r0 == 1) {
-		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		WRITE_ONCE(*waiters, 1);	/* futex_hb_waiters_inc() */
 		smp_mb();			/* (A) */
 		r1 = atomic_read(pinned);	/* futex_get_value_locked() */
 	}

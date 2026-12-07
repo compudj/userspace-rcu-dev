@@ -19,8 +19,9 @@ C C11-reqwait+cas-fail
  * - req: 4 = a pending PARK, 12 = PARK | REQ_WAIT, 0 = REQ_NONE.
  * - rexp holds the expected value of the compare-and-swap.
  * - uatomic_cmpxchg_mo(.., CMM_SEQ_CST_FENCE, CMM_ACQUIRE) is the C11
- *   compare-and-swap (seq_cst, acquire); the fence after a success is
- *   left out (the bad outcome is a failure).
+ *   compare-and-swap with seq_cst success and acquire failure orders. The
+ *   fence after a success is left out, because the bad outcome needs a
+ *   failure.
  * - The other fields the server writes (the lists, the state) are
  *   reduced to w->pos.
  *)

@@ -4,10 +4,10 @@ C C11-reqwait+cas-fail+relaxed-fail
  * Result: Sometimes
  *
  * Error injection into C11-reqwait+cas-fail: the failure order of the
- * compare-and-swap is relaxed (the default of uatomic_cmpxchg()).
- * Nothing orders the poster's read of w->pos after the server's store:
- * the poster can read the old value (and the two plain accesses race in
- * C; rc11.cat does not flag races). The rest is the same.
+ * compare-and-swap is relaxed (the default of uatomic_cmpxchg()). Nothing
+ * orders the poster's read of w->pos after the server's store, so the
+ * poster can read the old value. The two plain accesses also race in C,
+ * but rc11.cat does not flag races. The rest is the same.
  *)
 
 {
