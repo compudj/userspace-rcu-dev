@@ -4690,6 +4690,13 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		bool have_insert = false;
 		unsigned long old_count = 0, swap_count;
 		/*
+		 * The key-end byte stamped in the cell of @swap_ft's prefix
+		 * head (below), and its old value.  A failed attempt puts it
+		 * back before it returns MEMORY_ERROR.
+		 */
+		struct cds_ft_metadata *gs_stamp_meta = NULL;
+		uint8_t gs_stamp_old = 0;
+		/*
 		 * Snapshots of the seam count at the reads of @swap_count and
 		 * @old_count.  The dst adds check that no seam came in between.
 		 */
@@ -4920,10 +4927,14 @@ retry_swap:
 		 * reads the byte of a zero-length key, and swap_ft is
 		 * exclusive, so set it before the build.
 		 */
-		if (key_len && swap_rmeta->external_nodes)
-			(void) ft_head_set_key_end_byte(dst_ft,
+		gs_stamp_meta = NULL;
+		if (key_len && swap_rmeta->external_nodes) {
+			struct ft_ord_cell *sc = ft_head_set_key_end_byte(dst_ft,
 				ft_dereference_external(swap_rmeta->external_nodes),
-				key[key_len - 1], NULL);
+				key[key_len - 1], &gs_stamp_old);
+
+			gs_stamp_meta = sc ? cds_ft_item_to_metadata(sc) : NULL;
+		}
 
 		/*
 		 * Identify the displaced old-child and its key count.  KEY_SHORTER: the
@@ -5581,15 +5592,17 @@ retry_swap:
 			 * before, and @swap_ft still holds its full content.
 			 *
 			 * The replace's apply_deferred did already rewrite
-			 * swap's interior parent back-pointers.  These are
-			 * immediate stores, not rolled back.  They are
-			 * invisible:
-			 * - swap is exclusive;
-			 * - the content nodes are never freed;
-			 * - the rebuild reads forward-only and overwrites them.
+			 * swap's interior parent back-pointers, with plain
+			 * stores.  No reader saw them: swap is exclusive.
+			 * Put them back (ft_glue_revert), before the abort
+			 * frees the cluster they name.  Put back the key-end
+			 * byte stamped above too.  @swap_ft is then as it was.
 			 *
 			 * Free this attempt's build-invisible clusters +
-			 * reserve + txns, then re-descend.  This mirrors
+			 * reserve + txns.  Then a failed allocation returns
+			 * MEMORY_ERROR, both tries as they were: retrying it
+			 * would not end while the memory stays short.  A
+			 * lock-set miss re-descends.  This mirrors
 			 * ft_graft_keylen's store-abort retry_attach.
 			 *
 			 * ★ EVERY SHAPE MUST HONOUR @ins_cst, not just the
@@ -5603,6 +5616,19 @@ retry_swap:
 			 * reports this as "parent mismatch: got (nil)".
 			 */
 			if (ins_cst != URCU_TXN_STATUS_OK) {
+				bool restored = ft_glue_revert(&glue_insert);
+
+				if (gs_stamp_meta) {
+					ft_meta_incoming_byte_set(gs_stamp_meta,
+						gs_stamp_old);
+					gs_stamp_meta = NULL;
+					restored = true;
+				}
+				if (restored)
+					FT_GLUE_REVERT_COUNT(kase ==
+						FT_GRAFT_SWAP_KEY_SHORTER ?
+						FT_GLUE_REVERT_SWAP_LEGACY :
+						FT_GLUE_REVERT_SWAP_FUSED);
 				if (swap_retire_txn) {
 					ft_flip_txn_destroy(swap_retire_txn);
 					swap_retire_txn = NULL;
@@ -5634,6 +5660,13 @@ retry_swap:
 				if (gs_reserved) {
 					cds_ft_alloc_reserve_drain(dst_ft, &gs_reserve);
 					gs_reserved = false;
+				}
+				if (ins_cst == URCU_TXN_STATUS_MEMORY_ERROR) {
+					ft_txn_attempt_end(&optxn, gs_open);
+					gs_open = false;
+					FT_TP(graft_swap_exit,
+						(int) CDS_FT_STATUS_MEMORY_ERROR);
+					return CDS_FT_STATUS_MEMORY_ERROR;
 				}
 				FT_GS_PROBE_INC(cds_ft_probe_gs_retry);
 				ft_txn_attempt_bail(&optxn, gs_open);
@@ -6229,9 +6262,11 @@ retry_swap:
 		/*
 		 * Allocation failed during the build.  Free every fresh glue
 		 * node (both clusters), drop the transient swap root and
-		 * surface MEMORY_ERROR.  No deferred edge was applied and
-		 * nothing was published.  So dst_ft and swap_ft are both
-		 * pristine: there is nothing to roll back.
+		 * surface MEMORY_ERROR.  Every jump here comes before the
+		 * insert commit, so no deferred edge was applied and nothing
+		 * was published.  The one store into @swap_ft is the key-end
+		 * byte of its prefix head: put it back.  Then dst_ft and
+		 * swap_ft are both as they were.
 		 */
 		/* Every build error jumps here before the dst-drain release above. */
 		/*
@@ -6244,6 +6279,8 @@ retry_swap:
 		 */
 		ft_txn_attempt_end(&optxn, gs_open);
 		gs_open = false;
+		if (gs_stamp_meta)
+			ft_meta_incoming_byte_set(gs_stamp_meta, gs_stamp_old);
 		if (glue_insert.txn)
 			ft_flip_txn_destroy(glue_insert.txn);
 		if (glue_publish_txn)
