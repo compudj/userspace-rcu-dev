@@ -20539,8 +20539,8 @@ freeze_done:
  * ft_park_live_parent_edge do:
  *   - metadata->parent for internal/compressed;
  *   - cell->parent / node->prev for an external head.
- * The slot offset rides @txn with the parent word, so the two commit as
- * one pair (ft_reparent_record_meta).
+ * The slot offset is recorded in @txn with the parent word, so the two
+ * commit as one pair (ft_reparent_record_meta).
  *
  * Because the back-edge is deferred, the paired forward publish MUST use
  * _ft_publish_to_parent_meta with @new_parent's metadata.  Otherwise a SKIP_X
@@ -20594,10 +20594,6 @@ void ft_record_child_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		 * but kept the offset.  The result was a mismatched (old
 		 * parent, new offset) pair, which downstream slot derivation
 		 * consumed unvalidated.
-		 *
-		 * The incoming_byte store inside reparent_record_meta finds
-		 * the value already there and is skipped: see the function
-		 * header.
 		 */
 		/*
 		 * @hold_ctx, NOT NULL: the op's whole held set.  So a child
@@ -23944,8 +23940,6 @@ int ft_bulk_node_reserve_fill(struct cds_ft *ft, struct cds_ft_alloc_reserve *r)
  *     (@cell), and the incoming byte of the cell (@meta) when the head
  *     owns one;
  *   - an external head, ordered list off: its prev pointer (@head).
- * The old values are saved and stored back as they were.  None is
- * recomputed.
  */
 struct ft_parent_undo {
 	bool saved;
