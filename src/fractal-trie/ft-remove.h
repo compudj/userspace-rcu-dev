@@ -562,9 +562,9 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 				.mtxn = txn ? txn->mtxn : NULL };
 
 			/*
-			 * Non-fused external-promote.  There is no cell to
-			 * unsplice: the list is off, or fusion is not
-			 * requested / already armed.  Still route the publish
+			 * Non-fused external-promote.  There is no cell or
+			 * run to unsplice: the list is off, or the caller
+			 * asked for no fusion.  Still route the publish
 			 * through the op flip-txn.  The forward slot and a
 			 * compressed grandparent's SKIP_X dual then flip
 			 * atomically, with no torn forward/skip window.  A
@@ -654,6 +654,8 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 				&cn->child,
 				(struct cds_ft_inode_flag *) topmost_external_nodes,
 				elevated_old_child, &rec, dual_gp_held);
+			/* A cell or a run here would lose its unsplice. */
+			urcu_assert_debug(!fuse_cell && !run);
 			if (ft_remove_commit_rec(ft, &rec, NULL, NULL, txn,
 					record_only) != URCU_TXN_STATUS_OK)
 				/* Peer won: nothing installed (txn consumed). */
@@ -970,17 +972,7 @@ int ft_detach_orphan_planlock(const struct cds_ft *ft,
 	locked[(*n)++] = h;
 	return 0;
 }
-/*
- * What a folded collapse owes its caller.  Under @record_only the collapse is
- * recorded and not committed, so the chain it retires is still live and linked
- * when it returns.  The nodes are handed back for the caller to reclaim after
- * its own commit lands.
- *
- * ☠ This is defined outside the FEATURE_FT_SKIP_COMPRESSED block that holds
- * the collapse itself.  struct ft_detach_recompact_out embeds it by value, and
- * that struct exists in every build.  A build with skip-compression off has
- * no collapse to run, but it still needs the type to be complete.
- */
+
 #ifdef FT_ENABLE_TRACING
 /*
  * Arm yield, not arm presence.  "The check compiled in" and "the check ever
@@ -1087,6 +1079,17 @@ bool ft_chain_compress_plan_stale(struct cds_ft_inode_flag *iter_node_flag,
 	return false;
 }
 
+/*
+ * What a folded collapse owes its caller.  Under @record_only the collapse is
+ * recorded and not committed, so the chain it retires is still live and linked
+ * when it returns.  The nodes are handed back for the caller to reclaim after
+ * its own commit lands.
+ *
+ * ☠ This is defined outside the FEATURE_FT_SKIP_COMPRESSED block that holds
+ * the collapse itself.  struct ft_detach_recompact_out embeds it by value, and
+ * that struct exists in every build.  A build with skip-compression off has
+ * no collapse to run, but it still needs the type to be complete.
+ */
 struct ft_chain_compress_reclaim {
 	/*
 	 * Three lifetimes.  Mixing them frees a live node, or frees a node
@@ -6927,6 +6930,8 @@ int ft_detach_node(struct cds_ft *ft,
 					count_delta);
 				count_folded = true;
 			}
+			/* A cell or a run here would lose its unsplice. */
+			urcu_assert_debug(!fuse_cell && !run);
 			if (ft_remove_commit_rec(ft, &rec, NULL, NULL,
 					commit_txn_used ? NULL : commit_txn,
 					record_only) != URCU_TXN_STATUS_OK) {

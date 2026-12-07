@@ -527,7 +527,7 @@ so a peer mid-op finishes at most one commit and then queues.
   them manufacturing the conflicts their retry loops absorb.
 
 **What must move**: the block that builds `cell_was_head` / `dead_cell` /
-`cell_succ` / `fuse_remove` / `pub` / `unsplice_txn` goes BELOW the new acquire
+`cell_succ` / `fuse_remove` / `pub` goes BELOW the new acquire
 (`cell_succ` must be read under the lock, and the txn then never needs
 destroying on a re-derive); the loop label goes above the two existing
 correction arms so `holder_depth` and the descent re-derive; the EXTERNAL-holder
