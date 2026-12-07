@@ -1840,9 +1840,8 @@ void ft_maybe_prefetch_nta(const void *ptr)
  * re-root the trie build the new root as an internal node before they
  * publish it: ft_make_root_internal_glue and ft_build_extracted_root_glue.
  *
- * The detach-side compressed -> fresh-internal replace takes no part in
- * this.  It acts only on a compressed node which is already the root.  So
- * it never commits while the writers above keep the invariant.
+ * ft_detach_node_replace_compressed_parent() asserts it in a debug build,
+ * when it finds a compressed node with no child left.
  *
  * So a reader must never observe a compressed root.
  * ft_root_assert_not_compressed() (defined after the skip-compressed helpers

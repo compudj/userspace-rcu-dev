@@ -46,12 +46,11 @@
  *     external promote: ft_node_replace_ptr recompacts only for a NULL
  *     replacement, and a promote is always replaced in place;
  *   - the external promote into a compressed parent.
- *   One path does not: the compressed-parent replace with no external
- *   head to promote, in ft_detach_node_replace_compressed_parent().  It
- *   commits only when the compressed node is the trie root.  No writer
- *   publishes a compressed root.  Readers assert this on each root load
- *   (ft_root_assert_not_compressed), and cds_ft_verify() checks it.  No
- *   writer checks it before a publish.
+ *   The compressed-parent replace with no external head to promote
+ *   commits nothing.  ft_detach_node_replace_compressed_parent()
+ *   returns -EAGAIN for it.  It could only commit for a compressed node
+ *   at the trie root, and no writer publishes a compressed root.  A
+ *   debug build asserts that.  So every success path arms @pub.
  *
  *   So the two-commit tail of the callers is dead code.  It is not a
  *   working fallback either.  Its unsplice takes no cell lock.  Each
@@ -72,11 +71,9 @@
  *     child slot.  Keep the compressed node (its path is needed for
  *     lookups).  Replace cn->child with the external chain head.
  *
- *   - Otherwise: the compressed parent is no longer needed.
- *     Allocate a fresh empty internal.  It inherits the parent and
- *     skip slot metadata.  Publish it in place of the compressed
- *     node, and free the compressed node.  Returns -ENOMEM if the
- *     fresh allocation failed.
+ *   - Otherwise: the compressed parent would be left with no child.
+ *     Return -EAGAIN: the plan is stale.  The compressed node is never
+ *     the trie root, which a debug build asserts.
  */
 /*
  * @ctx is the op's lock context.  Both acquires below are lock-set members.
@@ -133,9 +130,8 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 	 *  - this publish's structural edges;
 	 *  - one freeze-on-free tombstone per node in the orphaned chain the
 	 *    caller collected below.
-	 * So the sub-case-2 retire here and the caller's entire orphan set
-	 * freeze atomically with the publish that unlinks them (atomic detach,
-	 * §4.B).
+	 * So the caller's entire orphan set freezes atomically with the
+	 * publish that unlinks it (atomic detach, §4.B).
 	 *
 	 * The caller reserves @txn before any side-effect (its orphan walk is
 	 * read-only).  So the pre-flip ft_set_parent here still reaches an
@@ -666,303 +662,38 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		return 0;
 	}
 	{
-		struct cds_ft_inode *fresh;
-		struct cds_ft_metadata *fresh_meta;
-		struct cds_ft_metadata *src_meta;
-
-		fresh = alloc_cds_ft_node(ft, &ft_types[0], &fresh_meta);
-		if (!fresh)
-			return -ENOMEM;	/* nothing published: caller destroys @txn */
-		src_meta = cds_ft_item_to_metadata(
-			(struct cds_ft_inode *) src_cn);
 		/*
-		 * Recover the grandparent (parent, slot) as one coherent
-		 * snapshot from src_meta, exactly as the chain-compress
-		 * publishes do.  Never pair the descent-captured
-		 * @detach_parent_flag_ptr with a fresh src_meta->parent.
+		 * No external head to promote: @src_cn would be left with no
+		 * child.  Replacing it with an empty internal is right only
+		 * at the root, where an empty internal is the empty trie.
 		 *
-		 * Between the descent and here, a peer can recompact the
-		 * grandparent to a larger node type.  Or it can re-home it
-		 * (Phase 4.3).  The captured slot then points into the old
-		 * parent body, which is now replaced.  But src_meta->parent
-		 * already names the new one.  Pairing the stale slot with the
-		 * fresh parent indexes the new parent's bitmap out of bounds
-		 * (ft_slot_to_byte OOB assert).
+		 * Below the root, the same publish would wire a childless
+		 * internal into a live parent slot, and that node would stay
+		 * there.  It is the "dead interior node" that cds_ft_verify
+		 * names, and it breaks ordered navigation.  The plan that led
+		 * here is stale; the tree is not broken.  So bail and let the
+		 * caller re-descend, exactly as the rewind and DLM
+		 * acquire-miss bails above do.  Nothing is acquired, recorded
+		 * or stored here.  The caller skips the destroy of @txn on
+		 * -EAGAIN, so destroy it here.
 		 *
-		 * ft_resolve_parent_slot computes the slot as parent_body +
-		 * offset, so it is in-bounds by construction.  If the
-		 * grandparent or src_cn raced after this snapshot, the txn
-		 * guard, the forward CAS and the tombstone freeze below abort
-		 * the commit.
+		 * And @src_cn is never the root.  No writer publishes a
+		 * compressed root (see ft_root_assert_not_compressed).  A
+		 * debug build asserts it.  A release build takes the same
+		 * -EAGAIN.  That exit publishes nothing, and every caller
+		 * handles it.  A commit here would have to carry the
+		 * caller's cell unsplice (@fuse_cell) or run (@run) too, or
+		 * the remove would exit with @pub unarmed.
 		 */
 		struct cds_ft_inode_flag *pub_parent;
-		struct cds_ft_inode_flag **pub_slot =
-			ft_resolve_parent_slot(src_meta, ft, &pub_parent);
 
-		/*
-		 * The fresh replacement is empty: nothing below sets a child
-		 * on it.  This sub-case exists for a compressed node at the
-		 * root.  No writer publishes one (see the @pub doc of
-		 * ft_detach_node), so this commit does not run.  An empty
-		 * internal at the root is the empty trie, which is legal.
-		 *
-		 * Reached with a non-NULL parent, the same publish wires a
-		 * childless internal into a live parent slot, and that node
-		 * stays there.  Each of its fields is valid: a count of 0, a
-		 * correct back-pointer, the smallest type.  It holds nothing.
-		 * It is the "dead interior node" that cds_ft_verify names, and
-		 * it breaks ordered navigation.  The empty-subtree arm of the
-		 * inequality descent rests on the premise that a slot-emptied
-		 * internal is never left in place.  So a walk that reaches it
-		 * either re-enters the branch forever, or climbs out and skips
-		 * the remaining subtree.  Exact-key lookup still finds every
-		 * stranded key, which is why nothing else reported it.
-		 *
-		 * The plan that led here is stale; the tree is not broken.  So
-		 * bail and let the caller re-descend, exactly as the rewind
-		 * and DLM acquire-miss bails above do.  This is pre-commit.
-		 * Free the unpublished node and destroy the caller-owned txn.
-		 * (The caller skips the destroy on -EAGAIN: it assumes a
-		 * commit consumed it.)  The structure is left byte-for-byte as
-		 * it was.
-		 */
-		if (pub_parent != NULL) {
-			free_cds_ft_node_unpublished(ft, fresh);
-			if (!record_only)
-				ft_flip_txn_destroy(txn);
-			return -EAGAIN;
-		}
-
-		fresh_meta->parent_word = ft_parent_word(ft, pub_parent);
-		/*
-		 * DLM Step 1: acquire {src_cn (RETIRE), pub_parent (RELEASE)}
-		 * up front, all or none, with the guard
-		 * src_cn.parent==pub_parent.  This replaces the pub_parent
-		 * lock_or_guard and the plain src_cn tombstone: a peer state
-		 * change under the fence now aborts.  This
-		 * compressed->fresh-internal sub-case is test-under-covered,
-		 * so it mirrors the chain-compress pattern exactly.  With
-		 * pub_parent NULL (compressed root retire), the set is
-		 * {src_cn} only.
-		 */
-		struct cds_ft_metadata *src_cn_meta_a =
-			cds_ft_item_to_metadata((struct cds_ft_inode *) src_cn);
-		struct ft_held_anchor src_held;
-		bool dlm_a2 = false;
-
-		if (ft->lock_fine) {
-			struct ft_dlm_member set[2];
-			int dret;
-
-			set[0] = (struct ft_dlm_member){
-				.nf = ft_compressed_node_flag(src_cn),
-				.node = src_cn_meta_a,
-				.guard_child = src_cn_meta_a,
-				.guard_pf = pub_parent };
-			set[1] = (struct ft_dlm_member){ .nf = pub_parent,
-				.node = pub_parent ?
-					ft_flag_to_metadata(ft, pub_parent) :
-					NULL };
-			dret = ft_dlm_acquire_set(ft, ctx, set, 2);
-			if (dret) {
-				free_cds_ft_node_unpublished(ft, fresh);
-				/*
-				 * Pre-commit bail.  On -EAGAIN the caller does
-				 * not destroy the caller-owned txn, so destroy
-				 * it here.  On -ENOMEM the caller destroys it
-				 * (its != -EAGAIN arm).
-				 */
-				if (dret == -EAGAIN)
-					if (!record_only)
-						ft_flip_txn_destroy(txn);
-				return dret;	/* nothing acquired (all-or-none) */
-			}
-			src_held = set[0].held;
-			/*
-			 * Per-node locking took src_cn's own word.  So
-			 * ft_flip_txn_record_anchor_release() below is a no-op:
-			 * the tombstone below is the fused {LOCK|s ->
-			 * TOMBSTONE|s} terminal.
-			 */
-			/*
-			 * ☠ Not for a shared hold.  set[0] dedupes onto a word
-			 * this op already holds.  The acquire that first took
-			 * that word has already registered it.
-			 *
-			 * Registering it again here made every pre-commit
-			 * terminal release one word twice:
-			 * ft_flip_txn_lock_release_all does not dedupe.  The
-			 * second release clears a peer's fence if the root was
-			 * re-taken in between.
-			 *
-			 * The helper's own contract says callers gate on
-			 * @shared (its assert), exactly as set[1] below does.
-			 * The retire below handles @shared itself.
-			 *
-			 * History: the adversarial review of an under-lock
-			 * plan check for this arm's freeze found this.  The
-			 * -EAGAIN bail of that check reaches this terminal on
-			 * every stale plan.
-			 */
-			if (!src_held.shared) {
-				ft_flip_txn_lock_register_held(txn, &src_held);
-				ft_flip_txn_record_anchor_release(txn, &src_held,
-					src_cn_meta_a);
-			}
-			if (pub_parent && !set[1].held.shared) {
-				ft_flip_txn_lock_register_held(txn, &set[1].held);
-				ft_flip_txn_record_release_lock(txn,
-					set[1].held.lock, set[1].held.lock_snap);
-			}
-			dlm_a2 = true;
-			/*
-			 * This is the same plan read as the topmost arm's.
-			 * Nothing here records cn->child at all.  Retiring
-			 * src_cn for an empty fresh node is only right while
-			 * its child is still the one the climb condemned.
-			 */
-			if (!record_only &&
-					ft_load_resolved(src_cn->child) !=
-						elevated_old_child) {
-				FT_DBG_RETRY_SITE();
-				free_cds_ft_node_unpublished(ft, fresh);
-				ft_flip_txn_destroy(txn);
-				return -EAGAIN;
-			}
-		}
-		/*
-		 * After the acquire: the leaf sits straight under @src_cn, which
-		 * this arm retires and has just locked.  See the function header.
-		 */
-		if (freeze_leaf) {
-			ft_ch_audit_ctx(ft, txn, ctx, freeze_leaf);
-			ft_chain_store_check(ft, txn, freeze_leaf);
-			/*
-			 * ★ Validate the plan under the lock.  The reason, the
-			 * holder argument and the disposition are the same as
-			 * in the promote arm above.  Only the unpublished
-			 * @fresh exists.  The unwind is the same as the
-			 * acquire's bail above.
-			 */
-			if (ft->lock_fine && !record_only &&
-					!ft_hlist_chain_plan_ok(ft,
-						ft_flip_txn_handle(txn),
-						freeze_leaf, freeze_len)) {
-				FT_HLIST_PLAN_BAIL();
-				FT_DBG_RETRY_SITE();
-				free_cds_ft_node_unpublished(ft, fresh);
-				ft_flip_txn_destroy(txn);
-				return -EAGAIN;
-			}
-			FT_HLIST_PLAN_OBSERVE(ft, ft_flip_txn_handle(txn),
-				freeze_leaf, freeze_len, 2);
-			ft_hlist_freeze_chain_prepare(ft, ft_flip_txn_handle(txn),
-				freeze_leaf, freeze_len);
-		}
-		/*
-		 * nr_keys fold (LEAF Increment 2).  The fresh internal replaces
-		 * the retired compressed node, so it carries the retired node's
-		 * post-removal count.  That count is get(src) + count_delta,
-		 * i.e. src - 1 when this detach retires a key.  It is
-		 * typically 0: a compressed root emptied of its lone leaf.
-		 * The store is plain and build-invisible, on the fresh node
-		 * that is not published yet.  It is a no-op when !rank_stats.
-		 * The -1 walk from the fresh node's stable parent rides the
-		 * publish below.
-		 */
-		ft_rank_copy_state(ft, fresh_meta, src_meta);
-		if (count_delta)
-			ft_nr_keys_store(ft, fresh_meta,
-				ft_nr_keys_get(src_meta) + count_delta, CMM_RELAXED);
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-		ft_meta_parent_slot_offset_set(fresh_meta,
-			ft_meta_parent_slot_offset(src_meta));
-#endif
-		{
-			struct ft_pub_rec rec = { .ctx = ctx, .n = 0,
-				.mtxn = txn ? txn->mtxn : NULL };
-
-			/*
-			 * Compressed -> fresh-internal recompaction publish.
-			 * Route the forward slot (and a compressed
-			 * grandparent's SKIP_X dual) through the op flip-txn,
-			 * so that they flip atomically.  A lone edge stays a
-			 * single release store.
-			 */
-			/* VALIDATE (§4.B): lock (or guard-fallback) the
-			 * coherently-resolved grandparent, which is the
-			 * value-swap target (§10.5).  DLM: pub_parent's
-			 * RELEASE was acquired up front under lock_fine. */
-			if (!ft->lock_fine)
-				ft_flip_txn_lock_or_guard_parent(ft, txn, ctx,
-					pub_parent);
-			/*
-			 * §9.3's third member.  @pub_parent may be compressed.
-			 * This publish then also emits its SKIP_X dual into a
-			 * grandparent the op holds nothing of.  Acquire it from
-			 * the same derivation the record names.  (Kind still
-			 * false -- the eight producers flip TOGETHER; see
-			 * ft_node_recompact's dual site, where the last of them
-			 * was shown to hold its owner after all.)
-			 */
-			dual_gp_held = ft_lock_skip_dual_gp(ft, ctx, txn,
-				pub_parent, txn ? txn->mtxn : NULL);
-			_ft_publish_to_parent(ft, pub_parent,
-				pub_slot,
-				ft_node_flag(fresh, 0),
-				*pub_slot, &rec, dual_gp_held);
-			/*
-			 * Freeze the retired compressed node dead (§4.B
-			 * freeze-on-free).  This compressed->fresh-internal
-			 * recompaction retires the old compressed node like
-			 * every other retire.  Record the tombstone into @txn,
-			 * so that it flips atomically with the publish that
-			 * unlinks the node.  An aborted publish leaves the
-			 * node live (atomic detach).
-			 *
-			 * The current test suite does not reach this detach
-			 * sub-case (verified: zero hits across ft_unit +
-			 * ft_inv, both list modes).  So the freeze-on-free
-			 * audit never exercises it.
-			 *
-			 * DLM: src_cn was LOCK-acquired up front, so record the
-			 * fenced terminal: a peer state change aborts.  The
-			 * terminal is fused with the release: the acquire took
-			 * src_cn's own word.
-			 */
-			if (dlm_a2)
-				ft_flip_txn_record_retire_anchored(txn, ctx,
-					&src_held, src_cn_meta_a);
-			else
-				ft_flip_txn_record_tombstone(txn, cds_ft_item_to_metadata(
-					(struct cds_ft_inode *) src_cn));
-			/*
-			 * nr_keys fold (LEAF Increment 2).  The removed leaf's
-			 * -1 walk goes from the fresh node's stable parent up
-			 * to root and rides this publish.  The fresh node
-			 * itself was baked above.  A compressed root retire
-			 * leaves src_meta->parent == NULL.  The walk then
-			 * records no ancestor edge, and only the baked root
-			 * count changes.
-			 */
-			if (count_delta)
-				ft_flip_txn_record_count_parent_ctx(ft, txn, ctx,
-					pub_parent, count_delta);
-			if (ft_remove_commit_rec(ft, &rec, NULL, NULL, txn,
-					record_only) != URCU_TXN_STATUS_OK) {
-				/*
-				 * Peer won: the fresh internal was never
-				 * published.  The retired compressed node
-				 * stays live and linked: its tombstone was
-				 * discarded with the aborted commit.
-				 */
-				free_cds_ft_node_unpublished(ft, fresh);
-				return -EAGAIN;
-			}
-		}
-		free_compressed_node(ft, src_cn);
+		(void) ft_resolve_parent_slot(cds_ft_item_to_metadata(
+				(struct cds_ft_inode *) src_cn), ft, &pub_parent);
+		urcu_assert_debug(pub_parent != NULL);
+		if (!record_only)
+			ft_flip_txn_destroy(txn);
+		return -EAGAIN;
 	}
-	return 0;
 }
 
 #ifdef FEATURE_FT_SKIP_COMPRESSED
@@ -4425,11 +4156,8 @@ int ft_detach_node(struct cds_ft *ft,
 	 * compressed node (its path is needed for lookups) and replace
 	 * cn->child with the external node directly.
 	 *
-	 * Otherwise, replace the compressed node with a fresh internal
-	 * node.  That commits only for a compressed node at the root,
-	 * which no writer publishes.  Below the root,
-	 * ft_detach_node_replace_compressed_parent() returns -EAGAIN and
-	 * the op re-descends.
+	 * Otherwise, the compressed node would be left with no child.
+	 * The replace returns -EAGAIN: the plan is stale.
 	 */
 	if (ft_node_compressed(iter_node_flag) ||
 	    ft_node_skip_compressed(iter_node_flag)) {

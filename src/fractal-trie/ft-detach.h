@@ -453,9 +453,8 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				 * ONE flip.  A reader never sees the run
 				 * gone from the structure but still in the
 				 * ordered list, or the reverse.  @run.armed
-				 * reports whether a path fused it.  The
-				 * rare unfused shape (compressed
-				 * fresh-internal root) falls back to the
+				 * reports whether a path fused it.  If
+				 * none did, this falls back to the
 				 * standalone two-commit run-detach.  The
 				 * internal-child branch's synchronize_rcu
 				 * below then drains any @ft reader parked
