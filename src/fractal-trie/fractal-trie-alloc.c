@@ -1767,6 +1767,27 @@ unsigned long cds_ft_cov_detach_route_enomem[4];
  * (-EAGAIN).  See FT_GRAFT_SWAP_REFUSALS_MAX.
  */
 unsigned long cds_ft_cov_graft_swap_refusals;
+
+/*
+ * Test-only failure of the commit of a graft, merge or graft_swap attach
+ * (ft_fault_glue_commit).  The knob counts those commits.  Armed to N, it
+ * lets the first N through.  The (N+1)-th commit then fails with nothing
+ * installed, and the knob disarms itself.  With
+ * @cds_ft_fault_glue_commit_oom set, it fails as a failed allocation
+ * (MEMORY_ERROR).  Otherwise it fails as a lock-set miss (ABORT).
+ *
+ * The knob is a plain variable, not an atomic.  Arm it only while one
+ * thread runs these ops.
+ */
+long cds_ft_fault_glue_commit_countdown = -1;
+int cds_ft_fault_glue_commit_oom;
+
+/*
+ * The failed attach commits after which the op restored the source
+ * content, one counter per route (enum ft_glue_revert_route).  A test
+ * reads them to check which routes its run reached.
+ */
+unsigned long cds_ft_cov_glue_revert[6];
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT

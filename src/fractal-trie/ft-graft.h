@@ -1984,6 +1984,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			*attached_depth = st->attached_depth;
 			return URCU_TXN_STATUS_OK;
 		}
+		ft_fault_glue_commit(st->glue->txn);
 		cst = ft_flip_txn_commit(ft, st->glue->txn);
 		st->glue->txn = NULL;
 		/*
@@ -5433,6 +5434,7 @@ retry_swap:
 				 *   exclusive interior.
 				 * So a plain re-descend is clean.
 				 */
+				ft_fault_glue_commit(glue_publish_txn);
 				ins_cst = ft_glue_publish_replace(dst_ft,
 					glue_publish_txn, &glue_insert,
 					swap_run_arg);

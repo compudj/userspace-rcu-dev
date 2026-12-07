@@ -4644,6 +4644,8 @@ extern unsigned long cds_ft_cov_detach_commit_enomem;
 extern long cds_ft_fault_remove_commit_countdown;
 extern unsigned long cds_ft_cov_detach_route_enomem[4];
 extern unsigned long cds_ft_cov_graft_swap_refusals;
+extern long cds_ft_fault_glue_commit_countdown;
+extern int cds_ft_fault_glue_commit_oom;
 
 /*
  * The txn whose commit must fail as an allocation failure, or NULL.
@@ -4672,6 +4674,57 @@ void ft_fault_remove_commit(struct ft_flip_txn *t __attribute__((unused)))
 	cds_ft_fault_remove_commit_countdown--;
 #endif
 }
+
+/*
+ * Count the commit of @t against the attach commit knob
+ * (cds_ft_fault_glue_commit_countdown).  Call it just before the commit
+ * of a graft, merge or graft_swap attach.  When the knob fires, the
+ * commit fails with nothing installed: MEMORY_ERROR when
+ * cds_ft_fault_glue_commit_oom is set, ABORT otherwise.
+ */
+static inline
+void ft_fault_glue_commit(struct ft_flip_txn *t __attribute__((unused)))
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	if (cds_ft_fault_glue_commit_countdown < 0 || !t)
+		return;
+	if (cds_ft_fault_glue_commit_countdown == 0) {
+		cds_ft_fault_glue_commit_countdown = -1;
+		if (cds_ft_fault_glue_commit_oom)
+			ft_fault_oom_commit_txn = t;
+		else
+			t->acquire_miss = true;
+		return;
+	}
+	cds_ft_fault_glue_commit_countdown--;
+#endif
+}
+
+/*
+ * The attach commits whose failure makes the op restore the source
+ * content (ft_glue_revert).  Fault builds count, per route, the failed
+ * commits after which the op restored it (cds_ft_cov_glue_revert).
+ */
+enum ft_glue_revert_route {
+	FT_GLUE_REVERT_GRAFT_GLUE,	/* cds_ft_graft, split attach */
+	FT_GLUE_REVERT_GRAFT_NOSPLIT,	/* cds_ft_graft, store at the point */
+	FT_GLUE_REVERT_MERGE_GLUE,	/* cds_ft_merge_at, split attach */
+	FT_GLUE_REVERT_MERGE_STORE,	/* cds_ft_merge_at, store at the point */
+	FT_GLUE_REVERT_SWAP_FUSED,	/* cds_ft_graft_swap, fused insert */
+	FT_GLUE_REVERT_SWAP_LEGACY,	/* cds_ft_graft_swap, key-shorter insert */
+	FT_GLUE_REVERT_NR,
+};
+#ifdef FEATURE_FT_FAULT_INJECT
+/*
+ * The [6] in fractal-trie-alloc.c and in the test are not checked
+ * against FT_GLUE_REVERT_NR: change them together.
+ */
+extern unsigned long cds_ft_cov_glue_revert[FT_GLUE_REVERT_NR];
+#define FT_GLUE_REVERT_COUNT(route)					\
+	uatomic_inc(&cds_ft_cov_glue_revert[route])
+#else
+#define FT_GLUE_REVERT_COUNT(route)	do { } while (0)
+#endif
 
 /*
  * The commit routes of ft_detach_node.  Fault builds count the commits of
@@ -4724,6 +4777,9 @@ extern unsigned long cds_ft_cov_detach_route_enomem[FT_DETACH_ROUTE_NR];
  *    the lock of the publish parent;
  *  - the unlink of a merge source, in a COARSE trie: its recompact
  *    takes the node with ft_acquire_member().
+ * The attach commit knob makes the commit of a graft point refuse too,
+ * when it fails the commit as a lock-set miss
+ * (cds_ft_fault_glue_commit_countdown, test_glue_commit_revert).
  * The other knobs fail an allocation, which reports MEMORY_ERROR, or
  * no such step reaches them (test_graft_point_lock_fault).
  */
@@ -4731,7 +4787,9 @@ static inline
 bool ft_fault_lock_armed(void)
 {
 #ifdef FEATURE_FT_FAULT_INJECT
-	return CMM_LOAD_SHARED(cds_ft_fault_lock_countdown) >= 0;
+	return CMM_LOAD_SHARED(cds_ft_fault_lock_countdown) >= 0 ||
+		(CMM_LOAD_SHARED(cds_ft_fault_glue_commit_countdown) >= 0 &&
+		 !CMM_LOAD_SHARED(cds_ft_fault_glue_commit_oom));
 #else
 	return false;
 #endif
@@ -29199,6 +29257,7 @@ publish_done:
 	 * reclaim (deferred through the FT flavor when a proxy is owed, freed
 	 * in place otherwise).
 	 */
+	ft_fault_glue_commit(g->txn);
 	cst = ft_flip_txn_commit(ft, g->txn);
 	g->txn = NULL;
 	return cst;
