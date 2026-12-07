@@ -48,12 +48,17 @@
  *   - the external promote into a compressed parent.
  *   One path does not: the compressed-parent replace with no external
  *   head to promote, in ft_detach_node_replace_compressed_parent().  It
- *   commits only when the compressed node is the trie root.  The
- *   root-is-internal invariant rules that out: no mutator publishes a
- *   compressed root, and ft_root_assert_not_compressed checks it on
- *   each reader root load.  The callers still keep their two-commit
- *   tail, so that a break of that invariant is still handled.  Its
- *   debug assert fires only if the unsplice retries.
+ *   commits only when the compressed node is the trie root.  No writer
+ *   publishes a compressed root.  Readers assert this on each root load
+ *   (ft_root_assert_not_compressed), and cds_ft_verify() checks it.  No
+ *   writer checks it before a publish.
+ *
+ *   So the two-commit tail of the callers is dead code.  It is not a
+ *   working fallback either.  Its unsplice takes no cell lock.  Each
+ *   cell edge asks ft_cell_edge_owner() for its lock.  That function
+ *   calls abort() on a cell word which the txn does not hold
+ *   (FT_CELL_OWNED_STRICT, on by default).  So the tail would abort on
+ *   every trie, coarse and exclusive ones included.
  */
 
 /*
@@ -696,10 +701,10 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 
 		/*
 		 * The fresh replacement is empty: nothing below sets a child
-		 * on it.  This sub-case exists for the root: "a compressed
-		 * root from detach/graft_swap must remain internal" (the
-		 * header above).  An empty internal at the root is the empty
-		 * trie, which is legal.
+		 * on it.  This sub-case exists for a compressed node at the
+		 * root.  No writer publishes one (see the @pub doc of
+		 * ft_detach_node), so this commit does not run.  An empty
+		 * internal at the root is the empty trie, which is legal.
 		 *
 		 * Reached with a non-NULL parent, the same publish wires a
 		 * childless internal into a live parent slot, and that node
@@ -4421,8 +4426,10 @@ int ft_detach_node(struct cds_ft *ft,
 	 * cn->child with the external node directly.
 	 *
 	 * Otherwise, replace the compressed node with a fresh internal
-	 * node (e.g. compressed root from detach/graft_swap must remain
-	 * internal).
+	 * node.  That commits only for a compressed node at the root,
+	 * which no writer publishes.  Below the root,
+	 * ft_detach_node_replace_compressed_parent() returns -EAGAIN and
+	 * the op re-descends.
 	 */
 	if (ft_node_compressed(iter_node_flag) ||
 	    ft_node_skip_compressed(iter_node_flag)) {
@@ -9678,7 +9685,8 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 * Key-disappearing detach (head with no successor) + ordered list on:
 	 * fuse the structural unlink with @dead_cell's unsplice in one flip.
 	 * @pub.armed reports whether ft_detach_node fused it.  If it did not,
-	 * the two-commit fallback below unsplices.
+	 * the two-commit tail below would unsplice.  That tail is dead code:
+	 * see the @pub doc of ft_detach_node.
 	 */
 	bool fuse_remove = cell_was_head && !cell_succ;
 	struct ft_remove_pub pub = { .armed = false };
@@ -9687,13 +9695,12 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	/*
 	 * Pre-reserve the dead cell's standalone-unsplice txn here, in the
 	 * fallible prefix, before any structural change.  The two-commit
-	 * tail below needs it.  That tail runs after the structural commit
-	 * is public, so it cannot back out.  So its flip-txn must already be
-	 * reserved.  The tail does not run while the root-is-internal
-	 * invariant holds (see the @pub doc of ft_detach_node).  It is kept
-	 * so that a break of that invariant is still handled.  On OOM here
-	 * the removal aborts cleanly (key untouched).  The fused case frees
-	 * the txn unused at the tail.
+	 * tail below needs it.  That tail would run after the structural
+	 * commit is public, so it could not back out.  So its flip-txn must
+	 * already be reserved.  The tail never runs, and it would abort if
+	 * it did (see the @pub doc of ft_detach_node).  On OOM here the
+	 * removal aborts cleanly (key untouched).  The fused case frees the
+	 * txn unused at the tail.
 	 */
 	struct ft_flip_txn *unsplice_txn = NULL;
 
@@ -10184,30 +10191,23 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			 * txn pre-reserved before the structural change. */
 			if (!pub.armed) {
 				/*
-				 * Two-commit fallback.  The structural commit
-				 * is public, so this unsplice must complete.
-				 * Backing out would leave the key gone from the
-				 * structural index but present in the ordered
-				 * list.
+				 * Two-commit tail.  It is dead code: see the
+				 * @pub doc of ft_detach_node.
 				 *
-				 * The loop below never retries.  From the
-				 * code:
-				 *  - The SW engine never returns ABORT
-				 *    (<urcu/rcu-txn-sw.h>).  Only a set
-				 *    @acquire_miss makes this commit abort.
-				 *  - Nothing records into @unsplice_txn
-				 *    before this unsplice.  So no earlier
-				 *    record has set @acquire_miss.
-				 *  - Its edges are cell edges (FT_TXN_TAG).
-				 *    ft_ord_cell_flip_into() records each one
-				 *    under its held cell lock, or through
-				 *    ft_flip_txn_record_unheld_edge() with no
-				 *    owner.  With no owner, that function
-				 *    parks the edge or calls abort().  It
-				 *    never sets @acquire_miss.
-				 * This assumes two things.  A cell edge is
-				 * never recorded with an owner there.  And
-				 * the commit gains no other ABORT source.
+				 * If it ran, the structural commit would
+				 * already be public, so this unsplice would
+				 * have to complete.  Backing out would leave
+				 * the key gone from the structural index but
+				 * present in the ordered list.
+				 *
+				 * It would not complete.  @unsplice_txn holds
+				 * no cell lock.  ft_ord_cell_flip_into() asks
+				 * ft_cell_edge_owner() for the lock of each
+				 * cell edge.  That function calls abort() on
+				 * a cell word which the txn does not hold
+				 * (FT_CELL_OWNED_STRICT, on by default).  This
+				 * holds on every trie, coarse and exclusive
+				 * ones included.
 				 *
 				 * A debug build fails an assertion if the
 				 * loop ever retries.  A release build keeps
@@ -10965,8 +10965,9 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	 * Ordered list on: the whole key leaves the trie.  So its head's cell
 	 * is unspliced + freed below.  The prefix clear and ft_detach_node
 	 * fuse that unsplice into the structural flip (pub.armed).  The one
-	 * ft_detach_node path which does not fuse cannot commit (see the @pub
-	 * doc of ft_detach_node).  The two-commit tail below is kept for it.
+	 * ft_detach_node path which does not fuse commits only at a
+	 * compressed root, which no writer publishes (see the @pub doc of
+	 * ft_detach_node).  So the two-commit tail below is dead code.
 	 */
 	struct ft_remove_pub pub = { .armed = false };
 	/*
@@ -11012,10 +11013,10 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	 * PRE-RESERVE the dead cell's standalone-unsplice txn before any
 	 * structural change (see _cds_ft_remove_locked).  The two-commit tail
 	 * below needs it.  That tail would unsplice AFTER the structural
-	 * commit is public, which is un-abortable.  It does not run while the
-	 * root-is-internal invariant holds (see the @pub doc of
-	 * ft_detach_node).  OOM here aborts the removal cleanly.  The fused
-	 * case frees the txn unused.
+	 * commit is public, which is un-abortable.  It is dead code, and it
+	 * would abort if it ran (see the @pub doc of ft_detach_node).  OOM
+	 * here aborts the removal cleanly.  The fused case frees the txn
+	 * unused.
 	 */
 	struct ft_flip_txn *unsplice_txn = NULL;
 
@@ -11473,17 +11474,19 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			 * pre-reserved before the structural change. */
 			if (!pub.armed) {
 				/*
-				 * The op's whole-chain standalone marks are
-				 * already public here.  So the removal cannot
-				 * be retried, and the unsplice MUST complete.
-				 * Otherwise the key would stay in the ordered
-				 * list after it left the structural index.
-				 * And @dead_cell would be freed while still
-				 * spliced into that list.
+				 * Dead code, as in _cds_ft_remove_locked (see
+				 * the @pub doc of ft_detach_node).  If it ran,
+				 * the op's whole-chain standalone marks would
+				 * already be public.  So the removal could not
+				 * be retried, and the unsplice would have to
+				 * complete.  Otherwise the key would stay in
+				 * the ordered list after it left the
+				 * structural index.  And @dead_cell would be
+				 * freed while still spliced into that list.
 				 *
-				 * The loop below never retries, as in
-				 * _cds_ft_remove_locked: see the argument
-				 * there.  A debug build fails an assertion if
+				 * As in _cds_ft_remove_locked, the unsplice
+				 * would call abort() on a cell edge, on every
+				 * trie.  A debug build fails an assertion if
 				 * the loop ever retries.
 				 */
 				FT_DBG_RA_UNSPLICE_ARM();

@@ -29711,7 +29711,7 @@ struct skra_node {
 
 struct skra_ctx {
 	struct cds_ft *ft;
-	bool prefix_shape;		/* guard+target keys: reaches the two-commit tail */
+	bool prefix_shape;		/* guard+target keys: the promote shape */
 	unsigned int round;		/* the key generation both peers must agree on */
 	struct skra_node *nodes;	/* [SKRA_K][SKRA_D]: the pre-seeded chain */
 	struct skra_node *fresh;	/* [SKRA_K]: the appender's node per key */
@@ -29754,8 +29754,9 @@ static uint64_t skra_u64(unsigned int r, unsigned int k)
  * internal holder carrying external_nodes (the guard's own chain) with exactly
  * ONE body child (the target's chain).  Emptying that child leaves the holder
  * childless-with-externals, so the detach PROMOTES the guard's chain to the
- * parent -- @topmost_external_nodes, the non-fused publish, @pub unarmed, and
- * the two-commit tail runs.
+ * parent -- @topmost_external_nodes.  That promote fuses the unsplice too
+ * (@pub armed), so the two-commit tail does not run here either: see the @pub
+ * doc of ft_detach_node.
  */
 static size_t skra_key(struct cds_ft *ft, unsigned int r, unsigned int k,
 		bool prefix_shape, bool guard, uint8_t *buf)
@@ -29893,8 +29894,9 @@ static int inv_concurrent_remove_all_run(bool ordered_list, bool coarse,
 	if (prefix_shape) {
 		/*
 		 * Variable-length keys, ordered list ON: both are required.  A
-		 * strict prefix needs per-call key lengths, and the two-commit
-		 * tail this shape exists to reach only exists with the list on.
+		 * strict prefix needs per-call key lengths.  With the list off,
+		 * no cell is unspliced, so the promote's fused unsplice does
+		 * not run.
 		 */
 		enum cds_ft_writer_sync ws = coarse ?
 			CDS_FT_WRITER_LOCK_COARSE : CDS_FT_WRITER_LOCK_FINE;
@@ -30192,9 +30194,9 @@ static int inv_concurrent_remove_all_coarse(void)
 }
 
 /*
- * The PREFIX+PROMOTE arm: the only one of the four that reaches remove_all's
- * two-commit ordered-list tail (verified with -DFT_DBG_RA_UNSPLICE, which
- * counts the arm and its aborts -- the leaf arms report two_commit_arm == 0).
+ * The PREFIX+PROMOTE arm.  Its promote fuses the unsplice too.  So, like the
+ * leaf arms, it does not reach remove_all's two-commit ordered-list tail (see
+ * the @pub doc of ft_detach_node).
  */
 static int inv_concurrent_remove_all_prefix(void)
 {

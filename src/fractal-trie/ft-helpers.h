@@ -1836,11 +1836,13 @@ void ft_maybe_prefetch_nta(const void *ptr)
  */
 /*
  * Root-is-internal invariant enforcement.  No mutator ever publishes a
- * compressed / skip-compressed node at the trie root.  A would-be compressed
- * root is re-internalized build-invisibly BEFORE publish:
+ * compressed / skip-compressed node at the trie root.  The writers which
+ * re-root the trie build the new root as an internal node before they
+ * publish it: ft_make_root_internal_glue and ft_build_extracted_root_glue.
  *
- *   - on the re-root/graft-swap side, by ft_make_root_internal_glue;
- *   - on the detach side, by the compressed -> fresh-internal replace.
+ * The detach-side compressed -> fresh-internal replace takes no part in
+ * this.  It acts only on a compressed node which is already the root.  So
+ * it never commits while the writers above keep the invariant.
  *
  * So a reader must never observe a compressed root.
  * ft_root_assert_not_compressed() (defined after the skip-compressed helpers
