@@ -3343,9 +3343,11 @@ retry_attach:
 		 * (ft_node_set_nth_rec cannot target a compressed node).
 		 * Re-descend.
 		 *
-		 * A tombstoned / proxied / peer-locked {p} is caught INSIDE
-		 * the recompact's lock acquire (ft_dlm_acquire_set ->
-		 * ft_dlm_lock_now -> -EAGAIN -> prepare MEMORY_ERROR).
+		 * A tombstoned / proxied / locked {p} is caught INSIDE the
+		 * recompact's lock acquire (ft_dlm_acquire_set ->
+		 * ft_dlm_lock_now -> -EAGAIN -> prepare BUSY).  Only a fault
+		 * knob gets there: see the assert on the prepare's status
+		 * below.
 		 */
 		if (prep == FT_GRAFT_PREP_NOSPLIT) {
 			enum cds_ft_status pstatus;
