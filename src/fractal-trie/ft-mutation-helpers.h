@@ -27760,16 +27760,18 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		 * acquire that can only refuse, from a caller that is past
 		 * the source unlink and has no bail left.
 		 *
-		 * ☠ AND DO NOT EVEN RESOLVE IT.  A hidden child can be a
-		 * SKIP_X form whose back-pointer is itself a deferred edge,
-		 * not yet stored: this pass runs before
-		 * ft_glue_apply_deferred.  ft_skip_to_compressed then follows
-		 * the child's OLD parent.  The graft_swap KEY_SHORTER top is
-		 * one: a fresh compressed prefix published in SKIP_X form over
-		 * the swap content.  Resolving it here read a node that is not
-		 * compressed and crashed (test_glue_commit_revert, coarse).  A
-		 * live child's back-pointer is not deferred behind another
-		 * edge of this glue, so it resolves.
+		 * ☠ AND DO NOT EVEN RESOLVE IT.  This pass runs before
+		 * ft_glue_apply_deferred.  A hidden child can be in SKIP_X
+		 * form, with its own back-pointer still a deferred edge.
+		 * ft_glue_reparent_park_meta() resolves it with
+		 * ft_skip_to_compressed(), which then follows the child's
+		 * OLD parent.  The graft_swap KEY_SHORTER top is such a
+		 * child: a fresh compressed prefix in SKIP_X form over the
+		 * swap content.  Resolving it here read a node that is not
+		 * compressed and crashed (test_glue_commit_revert, coarse).
+		 * A live edge is recorded, never stored, before the commit.
+		 * So a live child still hangs where readers find it, and it
+		 * resolves.
 		 */
 		if (!g->deferred[i].live)
 			continue;
@@ -29443,7 +29445,8 @@ enum urcu_txn_status ft_glue_txn_commit(struct cds_ft *ft, struct ft_glue *g,
  * replace flip-txn.  run_D leaves dst's ordered list and run_S takes its place.
  * Records the <=4 boundary edges: run_S's two outer links and the two @dst
  * neighbour back-edges.  They join the structural replace publish.  Arms @run
- * when they took effect.  @run NULL => list off.
+ * only when they take effect, as ft_glue_txn_commit does.  @run NULL =>
+ * list off.
  */
 static
 enum urcu_txn_status ft_glue_txn_commit_replace(struct cds_ft *ft,

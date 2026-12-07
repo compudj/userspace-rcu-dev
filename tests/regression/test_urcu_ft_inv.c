@@ -17755,8 +17755,9 @@ static const struct gs_layout gs_lay_ks2_solo = {
 /*
  * SUSTAINED KEY_SHORTER.  Same deep-run layout as "kshort", rebuilt every round
  * so the split the previous round's graft made is undone and the writers
- * descend the KEY_SHORTER arm again.  This is the regression guard for the
- * legacy publish path whose commit status @93fad396 stopped discarding.
+ * descend the KEY_SHORTER arm again.  It guards the KEY_SHORTER commit, which
+ * now runs through ft_glue_txn_commit_replace.  It first guarded the legacy
+ * publish path, whose commit status @93fad396 stopped discarding.
  */
 /*
  * The compressed-grandparent FUSE.  Three conditions must hold at once

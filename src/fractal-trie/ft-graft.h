@@ -5319,13 +5319,14 @@ retry_swap:
 		 * publishes into the drained swap_ft where no reader is present.
 		 *
 		 * KEY_SHORTER (the swap key ends INSIDE the compressed node
-		 * @ks_cn) takes this path too.  Its insert side replaces @ks_cn
-		 * with a fresh branch over the swap content, and retires @ks_cn.
-		 * The retire is a free-list tombstone in this txn
-		 * (FT_GLUE_FLOOR_FREE).  The live child @ks_cn->child moves to
-		 * @swap_ft on the extract side.  So, as for EXACT, every
-		 * back-pointer the insert side writes is in the swap content
-		 * or in the fresh branch: none is reader-visible.
+		 * @ks_cn) takes this path too.  Its insert side replaces
+		 * @ks_cn with a fresh branch over the swap content, and
+		 * retires @ks_cn.  The retire adds a free-list tombstone to
+		 * this txn, which the FT_GLUE_FLOOR_FREE headroom covers.
+		 * The live child @ks_cn->child moves to @swap_ft on the
+		 * extract side.  So, as for EXACT, every back-pointer the
+		 * insert side writes is in the swap content or in the fresh
+		 * branch.  None is reader-visible.
 		 */
 		if (have_insert) {
 			glue_insert.txn = ft_flip_txn_create(dst_ft);
@@ -5536,15 +5537,15 @@ retry_swap:
 			 * lock-set miss re-descends.  This mirrors
 			 * ft_graft_keylen's store-abort retry_attach.
 			 *
-			 * ★ EVERY SHAPE MUST HONOUR @ins_cst, not just the
-			 * fused arm.  Two graft_swaps at ONE dst position can
-			 * both reach here with only one attach landed.  A
-			 * loser that ignores the status still runs its extract
-			 * side.  It re-roots into @swap_ft a subtree that the
-			 * abort left wired into dst.  It NULLs that subtree's
-			 * parent back-pointer where it still hangs at depth 1
-			 * of the destination.  inv_graft_swap_shared_dst
-			 * reports this as "parent mismatch: got (nil)".
+			 * ★ HONOUR @ins_cst.  Two graft_swaps at ONE dst
+			 * position can both reach here with only one attach
+			 * landed.  A loser that ignores the status still runs
+			 * its extract side.  It re-roots into @swap_ft a
+			 * subtree that the abort left wired into dst.  It
+			 * NULLs that subtree's parent back-pointer where it
+			 * still hangs at depth 1 of the destination.
+			 * inv_graft_swap_shared_dst reports this as "parent
+			 * mismatch: got (nil)".
 			 */
 			if (ins_cst != URCU_TXN_STATUS_OK) {
 				bool restored = ft_glue_revert(&glue_insert);
