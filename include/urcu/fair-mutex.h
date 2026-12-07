@@ -2714,6 +2714,14 @@ bool __cds_fair_mutex_bw_may_try(int32_t v, unsigned int stalled)
  * an exchange on the same word, and FUTEX_WAIT compares that word with
  * the flagged value.  The loop absorbs a wake left over from an earlier
  * request of this node.
+ *
+ * The compare-and-swap fails when the request was served already.  We
+ * then go on, and read what the server wrote under QLOCK before its
+ * exchange (w->pos, the lists).  So the failure order is acquire: it
+ * pairs with that exchange, as the acquire loads of the other exits do.
+ * With a relaxed failure order nothing orders those reads after the
+ * server's writes (litmus tests C11-reqwait+cas-fail and
+ * MP+reqwait+cas-fail; +relaxed-fail).
  */
 static inline
 bool __cds_fair_mutex_bw_req_wait(struct __cds_fair_mutex_bw_node *w,
@@ -2728,8 +2736,8 @@ bool __cds_fair_mutex_bw_req_wait(struct __cds_fair_mutex_bw_node *w,
 		waited = true;
 	}
 	uatomic_add(&w->wake_pinned, CDS_FAIR_MUTEX_BW_WPIN);
-	if (uatomic_cmpxchg(&w->req, (int32_t) kind, flagged) !=
-			(int32_t) kind) {
+	if (uatomic_cmpxchg_mo(&w->req, (int32_t) kind, flagged,
+			CMM_SEQ_CST_FENCE, CMM_ACQUIRE) != (int32_t) kind) {
 		uatomic_add_mo(&w->wake_pinned, -CDS_FAIR_MUTEX_BW_WPIN,
 				CMM_RELEASE);
 		return waited;
