@@ -453,18 +453,12 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				 * ONE flip.  A reader never sees the run
 				 * gone from the structure but still in the
 				 * ordered list, or the reverse.  @run.armed
-				 * reports whether a path fused it.  If
-				 * none did, this falls back to the
-				 * standalone two-commit run-detach.  The
-				 * internal-child branch's synchronize_rcu
-				 * below then drains any @ft reader parked
-				 * in the run.
+				 * reports that the flip carried the run.
 				 */
 				struct ft_remove_pub pub = { .armed = false };
 				struct ft_detach_run run = { .armed = false };
 				struct ft_remove_pub *pubp = NULL;
 				struct ft_detach_run *runp = NULL;
-				struct ft_flip_txn *run_txn = NULL;
 				int ret;
 
 				if (ft->group->ordered_list_set) {
@@ -473,25 +467,6 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 					run.rlast = ft_subtree_minmax_head(ft, child, true);
 					pubp = &pub;
 					runp = &run;
-					/*
-					 * Pre-reserve the standalone
-					 * run-detach txn before the
-					 * structural unlink.  The rare
-					 * unfused shape excises the run
-					 * AFTER ft_detach_node is public.
-					 * That step cannot abort.  An OOM
-					 * here aborts cleanly and leaves
-					 * @ft pristine: undo propagation,
-					 * abort the build and destroy
-					 * @detached.
-					 */
-					run_txn = ft_flip_txn_create_bounded(ft,
-						FT_ORD_CELL_RUN_DETACH_MAX_EDGES);
-					if (!run_txn) {
-						ft_glue_abort(detached, &glue);
-						cds_ft_destroy(detached);
-						return CDS_FT_STATUS_MEMORY_ERROR;
-					}
 				}
 				/*
 				 * Fold the whole-subtree count removal onto
@@ -551,8 +526,6 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 					 * An abort applies nothing.  So
 					 * aborting leaves @ft pristine.
 					 */
-					if (run_txn)
-						ft_flip_txn_destroy(run_txn);
 					ft_glue_abort(detached, &glue);
 					cds_ft_destroy(detached);
 					return CDS_FT_STATUS_MEMORY_ERROR;
@@ -570,15 +543,36 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				FT_SEAM_CHECK(dc_seam);
 				ft_root_split_add(ft, -(long) detached_count);
 				ft_root_split_add(detached, (long) detached_count);
-				if (ft->group->ordered_list_set) {
-					/* Fused into the structural flip (run.armed), or commit
-					 * the standalone run-detach through the pre-reserved txn;
-					 * release it unused when the structural flip fused it. */
-					if (!run.armed)
-						ft_ord_cell_run_detach(ft, run_txn, detached,
-							run.rfirst, run.rlast);
-					else
-						ft_flip_txn_destroy(run_txn);
+				/*
+				 * The structural flip carried the run on
+				 * every success path, so nothing is left to
+				 * unsplice.  This rests on two callee facts:
+				 * - _ft_node_replace_ptr arms @pub for every
+				 *   non-NULL newptr, whatever @in_place is
+				 *   (ft_popcount_node_replace_ptr and
+				 *   ft_pigeon_node_replace_ptr in
+				 *   ft-mutation-node.h).  So a promote takes
+				 *   ft_detach_node's pub-armed arm, which
+				 *   commits through ft_remove_one_commit and
+				 *   carries @run.
+				 * - ft_node_recompact sets *@old_node_ret on
+				 *   every 0 return (its FT_RECOMPACT_DEL
+				 *   tail in ft-mutation-node.h).  So a
+				 *   delete takes ft_detach_node's fused
+				 *   recompaction arm, which carries @run.
+				 * The shape-D collapse and the promote into
+				 * a compressed parent need no such fact:
+				 * both pass @run to ft_remove_commit_rec
+				 * directly.
+				 * If either fact changes, the run stays
+				 * linked in @ft's list while its subtree is
+				 * gone.  An unarmed @run stops every build.
+				 */
+				if (caa_unlikely(ft->group->ordered_list_set &&
+						!run.armed)) {
+					fprintf(stderr, "FT DETACH: the subtree detach left its run in the ordered list\n");
+					fflush(stderr);
+					abort();
 				}
 			}
 

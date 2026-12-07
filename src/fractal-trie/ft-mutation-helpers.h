@@ -18693,8 +18693,7 @@ struct cds_ft_node *ft_subtree_minmax_head(struct cds_ft *ft, struct cds_ft_inod
  * This is split out so that a bulk detach can fuse these edges with its
  * structural subtree unlink in one flip (ft_remove_one_commit / _rec with a
  * struct ft_detach_run).  ft_ord_cell_unsplice_edges does exactly that for a
- * point remove.  ft_ord_cell_run_detach is the standalone (two-commit)
- * wrapper.
+ * point remove.
  */
 static
 unsigned int ft_ord_cell_run_detach_edges(struct cds_ft *ft,
@@ -18806,37 +18805,13 @@ void ft_ord_finalize_circular(struct cds_ft *ft)
 #define FT_ORD_CELL_RUN_DETACH_MAX_EDGES	2
 
 /*
- * Excise the run [@first_head .. @last_head] from @ft's ordered list and install
- * it as the exclusive @into trie's whole list.
- *
- * This is the standalone (two-commit) fallback for the rare detach shape
- * that could not fuse the run into its structural flip.  It runs after that
- * structural unlink is public, so it must not abort.  Commit through the
- * caller-pre-reserved txn @txn (ft_ord_cell_flip_into).
- */
-static
-void ft_ord_cell_run_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
-		struct cds_ft *into, struct cds_ft_node *first_head,
-		struct cds_ft_node *last_head)
-{
-	struct ft_ord_cell_edge edges[FT_ORD_CELL_RUN_DETACH_MAX_EDGES] = { 0 };
-	struct ft_ord_cell *first, *last;
-	unsigned int n = ft_ord_cell_run_detach_edges(ft, first_head, last_head,
-		&first, &last, edges, 0);
-
-	/* Bulk op: ABORT is unreachable under its exclusion. */
-	(void) ft_ord_cell_flip_into(ft, txn, edges, n);
-	ft_ord_cell_run_install(into, first, last);
-}
-
-/*
  * Cell-side of a key-disappearing structural unlink, fused into ONE flip.  A
  * point remove unsplices a single dead head cell (@cell); a bulk detach excises
  * a contiguous RUN (@rfirst .. @rlast heads) out of @ft and re-homes it as the
  * exclusive @into trie's whole list.  Exactly one of @cell / @into is set (the
  * other zero); both zero means "structural edges only" (ordered list off).
- * @armed is set once the fused commit runs (so a bulk caller knows the run was
- * fused, not left for the standalone two-commit fallback).
+ * @armed is set once the fused commit runs.  The bulk detach aborts if it is
+ * not set after a success: it has no second commit to unsplice the run.
  */
 struct ft_detach_run {
 	struct cds_ft *into;			/* run re-home target (exclusive), or

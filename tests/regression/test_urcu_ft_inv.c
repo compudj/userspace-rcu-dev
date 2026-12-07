@@ -12736,21 +12736,21 @@ static int inv_remove_cross_view_prefix_siblings_all(void)
 
 /*
  * BULK-OP (disappear-side) cross-view oracle.  A bulk detach severs a whole
- * sub-branch from @ft structurally (one publish) and then moves that run out of
- * @ft's ordered cell list (a separate ft_ord_cell_run_detach flip) -- two
- * commits, unlike the fused point remove.  So a reader doing the same
- * lookup_first -> point(min) -> lookup_first check may observe the ordered
- * minimum present in the list but absent from the structure, if the structural
- * detach raced ahead of the run unsplice.
+ * sub-branch from @ft structurally.  The keys of that sub-branch form a run in
+ * @ft's ordered cell list, and the same flip moves the run out of the list.
+ * A reader runs inv_remove_xview_reader_minvl: lookup_first -> point(min) ->
+ * lookup_first.  It must never see the ordered minimum present in the list
+ * but absent from the structure.  It would, if the structural unlink and the
+ * run move were two commits.
  *
  * @ft is pre-filled with keys [p_hi,p_lo,s] (a 2-byte prefix P plus a suffix s);
  * the writer detaches prefixes in increasing order (cds_ft_detach at the 2-byte
  * P), so each detach removes the current ordered-minimum run and @ft only ever
  * SHRINKS -- no re-inserts, so "present again" can only be the non-atomic
  * detach window.  The detached sub-tries are drained + destroyed (deferred node
- * frees keep concurrent @ft readers safe).  Reuses the varlen min cross-view
- * reader.  Mirrors inv_merge_atomic_completeness: the bulk op + drain run on the
- * registered main thread (the FT bulk ops tolerate an online caller).
+ * frees keep concurrent @ft readers safe).  Mirrors
+ * inv_merge_atomic_completeness: the bulk op + drain run on the registered
+ * main thread (the FT bulk ops tolerate an online caller).
  */
 #ifndef DETACH_XVIEW_PREFIXES
 #define DETACH_XVIEW_PREFIXES	6000
