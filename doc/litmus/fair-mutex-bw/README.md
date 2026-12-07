@@ -93,9 +93,14 @@ under "Stand-ins and omissions".
 
 The tests named C11-* use the C11 model RC11, not the LKMM. Each uatomic
 call is at its C11 order. A CMM_SEQ_CST_FENCE call is that order, then
-`atomic_thread_fence(memory_order_seq_cst)`. They are the C11 versions of
-FM-A+post+qunlock: they check the real seq_cst exchange of the enqueue,
-which the LKMM cannot express.
+`atomic_thread_fence(memory_order_seq_cst)`. They check what the LKMM
+cannot express:
+
+- C11-post+qunlock and its variants are the C11 versions of
+  FM-A+post+qunlock. They check the real seq_cst exchange of the
+  enqueue.
+- C11-reqwait+cas-fail and its variant check the failure order of a
+  compare-and-swap.
 
 run.sh runs them from herd7's own library directory
 (`$HOME/.opam/5.2.1/share/herdtools7/herd`; set C11DIR to change it):
@@ -200,9 +205,10 @@ needed.
 
 In `__cds_fair_mutex_bw_qunlock_free()` the bad outcome costs a poll
 period, not a lost request. The poster re-reads the word every
-POLL_CLOCK polls. Its brake is clear: it saw QLOCK held at its first
-load, so it has had no section of its own for this request. So it takes
-QLOCK when it finds it clear, on a free lock or under a new owner.
+POLL_CLOCK polls. It saw QLOCK held at its first load, so it has had no
+QLOCK section of its own for this request. So its brake
+(`__cds_fair_mutex_bw_brake()`) is not set, and it takes QLOCK when it
+finds it clear, on a free lock or under a new owner.
 
 ## FM-A+post+drain: the queue seen empty after the count
 
@@ -326,7 +332,7 @@ acquire. The bad outcome: the poster reads the old w->pos.
 | C11-reqwait+cas-fail | nothing: the code as it is, under RC11 | Never |
 | C11-reqwait+cas-fail+relaxed-fail | the failure order is relaxed | Sometimes |
 | MP+reqwait+cas-fail | the same under the LKMM: the failing compare-and-swap is an acquire load | Never |
-| MP+reqwait+cas-fail+relaxed-fail | the load is plain | Sometimes DATARACE |
+| MP+reqwait+cas-fail+relaxed-fail | the load is relaxed (`READ_ONCE()`) | Sometimes DATARACE |
 
 The LKMM has no failure order for a compare-and-swap. So the MP tests
 write the failing compare-and-swap as the load it is when it fails.

@@ -4,7 +4,7 @@ C MP+reqwait+cas-fail+relaxed-fail
  * Result: Sometimes DATARACE
  *
  * Error injection into MP+reqwait+cas-fail: the failure order is relaxed
- * (a plain atomic load). The rest is the same.
+ * (READ_ONCE()). The rest is the same.
  *)
 
 {
