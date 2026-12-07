@@ -412,10 +412,16 @@ steps guarded so a retry re-drives only the dst side:
   store-abort, free the unpublished products and re-descend; the fences
   auto-clear on abort so the retry re-locks cleanly.
 - **merge sub-position** (`ft_merge_graft_subpos_inplace`): `retry_merge` +
-  `already_unlinked` (the payload is owned after `ft_merge_unlink_src_subtree`);
-  the combined `ft_store_at_graft_point` now OWNS its failure cleanup and returns
-  non-OK (was an unfailable `assert(st==OK)`), discriminating a permanent
-  POPULATED from a transient MEMORY/-EAGAIN.
+  `already_unlinked` (the payload is owned after `ft_merge_unlink_src_subtree`).
+  The store is split in two.  `ft_store_at_graft_point_prepare` runs before
+  the unlink.  When it fails, both tries are as they were.  It returns
+  POPULATED or MEMORY to the caller, and retries on BUSY, a lock refused by
+  the fault knob.  `ft_merge_store_unprepare` frees the relocated attach copy
+  on each exit that does not commit.  `ft_store_at_graft_point_commit` runs
+  after the unlink and allocates nothing.  It must not fail.  On a failure,
+  `ft_merge_attach_check` aborts, unless a fault knob was armed when the call
+  started.  A build which lets point ops run beside a bulk op does not abort
+  either.
 - **graft_swap** (`cds_ft_graft_swap`): `retry_swap` — the empty-swap prune's
   `ft_detach_node` `-EAGAIN` re-descends (build-invisible, both tries pristine),
   and the non-empty exchange **fuses the swap-root retire into the insert-replace

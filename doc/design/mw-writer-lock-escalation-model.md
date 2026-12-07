@@ -845,7 +845,7 @@ exclusive, then a `dst`-domain attach. Attach outcomes (`ft_graft_build`):
 | Outcome | Shape | dst lock-set |
 |---|---|---|
 | `GLUE` (diverge inside a compressed node) | build split cluster, publish at grandparent | **{GP_dst}** + displaced child (covered) |
-| `NOSPLIT` (graft point located) | `ft_store_at_graft_point` writes graft-pt's child slot (ADD) | **{graft-pt}**; a high-byte add range-recompacts it → pulls its parent via §9.3 |
+| `NOSPLIT` (graft point located) | `ft_store_at_graft_point_prepare` runs `set_nth(graft-pt, byte, NULL)`, `ft_store_at_graft_point_commit` writes the child slot (ADD) | **{graft-pt}**; a high-byte add range-recompacts it → pulls its parent via §9.3 |
 | `POPULATED` | occupied → error, tries pristine | — (no writes) |
 | root / empty-dst | dual root swap | **{dst root}** (auto-guarded) |
 

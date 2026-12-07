@@ -1542,7 +1542,8 @@ section 5.5.  The walk of section 7.4 sets the states instead.
      before the walk: (a).  The publish fold starts at the publish
      parent: (b).  It runs after the walk when the op splits a node or
      merges at the destination.  When the op attaches without a split
-     (`ft_store_at_graft_point`), it runs before the walk
+     (`ft_store_at_graft_point_prepare`, then
+     `ft_store_at_graft_point_commit`), it runs before the walk
      (`glue.deferred_count_base`).
 
    One rekey case differs.  The source removal can leave the publish

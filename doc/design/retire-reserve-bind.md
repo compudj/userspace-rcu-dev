@@ -200,7 +200,8 @@ the `has_reserved` carry has no live caller and was not added.
   - Ordered-list OFF stays a direct `set_nth(real child)` — never used
     reserve+bind. Routing it through the txn is the separate Invariant-1
     campaign step, not part of retiring reserve+bind.
-- **Graft** (both NOSPLIT points, `ft_store_at_graft_point`): both are the fresh
+- **Graft** (both NOSPLIT points, `ft_store_at_graft_point_prepare` then
+  `ft_store_at_graft_point_commit`): both are the fresh
   (`old == NULL`) shape — `set_nth(dest, byte, NULL)` in prepare, then
   `ft_flip_txn_record_reserved(slot, NULL, slot_value)` against the final slot in
   the commit, replacing the `bind_slot`.

@@ -984,6 +984,8 @@ the acquire sets on its way past.
 **Then open, now CLOSED:** `ft_store_at_graft_point` returning
 `CDS_FT_STATUS_BUSY_ERROR` single-threaded (root-only 112
 `test_rekey_fixed_len_atomic_or_refused`, `-EIO`) was the held-set chain, below.
+That function has since been split.  The recompact is now in
+`ft_store_at_graft_point_prepare`.
 
 ### ★★ An op's HELD SET is a CHAIN of frames, not one array
 
