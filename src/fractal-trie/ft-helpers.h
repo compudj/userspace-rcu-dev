@@ -4009,7 +4009,11 @@ unsigned long ft_rank_heat_raw(const struct cds_ft_metadata *m,
 
 /*
  * Return the heat of @m, decayed to the epoch @now.  @w is the nr_keys
- * word of @m which the caller read, and it must be uncounted.
+ * word of @m which the caller read and tested, and it must be
+ * uncounted.  The assert checks that the caller passes the word it
+ * tested.  It cannot see a word which a peer changed since: a lock-free
+ * reader can then read the heat of a word which a promotion just made
+ * counted.  The heat is only a hint, so that read is harmless.
  *
  * NO ONE READS THE HEAT OF A COUNTED WORD.  The heat is only a hint for
  * an uncounted node.  A demotion saturates it before it makes the word

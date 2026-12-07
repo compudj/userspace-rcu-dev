@@ -8667,6 +8667,13 @@ detach_bail:
 			rs.replaced = ft_flag_to_metadata(ft, d_dst.up[k].nf);
 		}
 		(void) ft_rank_restate_walk(&rs, rs_top, rs_n, rs_parent);
+		/*
+		 * The walk frees the adopted nodes on its full path only.
+		 * It returns early for a leaf top, and the collect above
+		 * already ran.  free(NULL) covers the full path.
+		 */
+		free(rs.adopted);
+		rs.adopted = NULL;
 		urcu_assert_debug(rs.nr_records <= rs_bound);
 	}
 

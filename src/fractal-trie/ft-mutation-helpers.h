@@ -26023,8 +26023,9 @@ unsigned long ft_rs_node(struct ft_rank_restate *rs,
 		 * commit aborts or the op bails, that store stays.  But the
 		 * word stays counted.  Its change to uncounted is only a
 		 * record of @rs->t, and a failed commit does not apply it.
-		 * No one reads the heat of a counted word (ft_rank_heat_at
-		 * asserts it).  So the early store is harmless.
+		 * No one reads the heat of a counted word: each reader tests
+		 * the word first (ft_rank_heat_at).  So the early store is
+		 * harmless.
 		 */
 		if (unc && set_heat)
 			ft_rank_heat_store(m, 0, rs->now);
