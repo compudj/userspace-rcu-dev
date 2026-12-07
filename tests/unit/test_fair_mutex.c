@@ -17,7 +17,21 @@
  *     long_hold_bound_ns().  FIFO: each thread also takes the lock at
  *     least 1/8 as often as the thread which takes it most.  The
  *     bounded-wait mode promises a wait bound, not a share: it lets a
- *     running waiter go first, so only the bound is checked there.
+ *     running waiter go first, so only the bound is checked there;
+ *   - oversubscription: at least 32 threads share two CPUs, with short
+ *     critical sections, for SOAK_MS.  The environment variable
+ *     TEST_FAIR_MUTEX_SOAK_MS overrides SOAK_MS.  Mutual exclusion and
+ *     the counter are checked as under contention.  Waiters lose their
+ *     CPU there.  The starvation rule and the reservations of the
+ *     bounded-wait mode exist for that case.
+ *
+ * Built with CDS_FAIR_MUTEX_STATS, the test prints the statistics of the
+ * bounded-wait mode on TAP diagnostic lines ("# ...").  It prints them
+ * for the oversubscription phase, and for the whole mode.  A green run
+ * then shows which paths of that mode ran.  The oversubscription phase
+ * aims at one rare path, reserve_drop.  There, a section which leaves
+ * the lock free drops a park request of the starved waiter, and reserves
+ * the lock for it.  The test does not check that this path ran.
  *
  * FIFO acquisition order is by construction (the wait-free enqueue xchg is the
  * single linearization point) and is not asserted here.
@@ -33,6 +47,7 @@
 #include <stdint.h>
 #include <sched.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <time.h>
 
 #include "tap.h"
@@ -40,7 +55,7 @@
 #include <urcu/fair-mutex.h>
 
 /* Tests run in each mode. */
-#define NR_MODE_TESTS	13
+#define NR_MODE_TESTS	14
 #define NR_TESTS	(2 * NR_MODE_TESTS)
 
 /*
@@ -50,6 +65,10 @@
 #define LONG_HOLD_NS		1000000ULL
 #define LONG_HOLD_RUN_NS	1000000000ULL
 #define LONG_HOLD_SLACK_NS	250000000ULL
+
+/* Oversubscription: duration, and the minimum number of threads. */
+#define SOAK_MS			2000
+#define SOAK_MIN_THREADS	32
 
 static struct cds_fair_mutex mutex;
 
@@ -70,6 +89,9 @@ static unsigned long nr_try_ok, nr_try_fail;
 static int32_t long_hold_stop;
 static uint64_t long_hold_max_wait;
 static unsigned long *long_hold_count;
+
+/* Oversubscription: set once the run is over. */
+static int32_t soak_stop;
 
 static uint64_t now_ns(void)
 {
@@ -199,6 +221,105 @@ static void *long_hold_worker(void *arg)
 		cds_fair_mutex_unlock(&mutex, &w);
 	}
 	return NULL;
+}
+
+/* Run short critical sections until soak_stop is set. */
+static void *soak_worker(void *arg)
+{
+	unsigned long *count = arg;
+	struct cds_fair_mutex_node w;
+
+	while (!uatomic_load(&soak_stop, CMM_RELAXED)) {
+		cds_fair_mutex_lock(&mutex, &w);
+		critical_section(NULL);
+		(*count)++;
+		cds_fair_mutex_unlock(&mutex, &w);
+	}
+	return NULL;
+}
+
+#ifdef CDS_FAIR_MUTEX_STATS
+/* Print the counters of @a, minus those of @b when @b is not NULL. */
+static void print_stats(const char *mode, const char *what,
+		const struct __cds_fair_mutex_bw_stats *a,
+		const struct __cds_fair_mutex_bw_stats *b)
+{
+	static const struct __cds_fair_mutex_bw_stats zero;
+
+	if (!b)
+		b = &zero;
+#define D(f)	(a->f - b->f)
+	diag("%s: %s stats: starve %lu reserve %lu reserve_drop %lu "
+		"look_spent %lu starved_park_refused %lu "
+		"starved_park_dropped %lu qlock_sleep %lu pin_sleep %lu "
+		"pin_woken %lu req_wait_pinned %lu retract %lu "
+		"retract_park %lu free_park_refused %lu "
+		"free_park_dropped %lu req %lu req_wake %lu",
+		mode, what, D(starve), D(reserve), D(reserve_drop),
+		D(look_spent), D(starved_park_refused),
+		D(starved_park_dropped), D(qlock_sleep), D(pin_sleep),
+		D(pin_woken), D(req_wait_pinned), D(retract),
+		D(retract_park), D(free_park_refused), D(free_park_dropped),
+		D(req), D(req_wake));
+#undef D
+}
+#endif
+
+/*
+ * Run max(nr_threads, SOAK_MIN_THREADS) threads on the first two CPUs
+ * which this thread may use.  Stop them when the soak time is over.
+ * Return the number of critical sections run.
+ */
+static unsigned long run_soak(void)
+{
+	int i, j, n = nr_threads > SOAK_MIN_THREADS ?
+		nr_threads : SOAK_MIN_THREADS;
+	unsigned long *count, total = 0, ms = SOAK_MS;
+	const char *env = getenv("TEST_FAIR_MUTEX_SOAK_MS");
+	pthread_attr_t attr;
+	pthread_t *tids;
+	cpu_set_t set, two;
+
+	if (env)
+		ms = strtoul(env, NULL, 10);
+	CPU_ZERO(&two);
+	if (sched_getaffinity(0, sizeof(set), &set))
+		abort();
+	for (i = 0, j = 0; i < CPU_SETSIZE && j < 2; i++) {
+		if (CPU_ISSET(i, &set)) {
+			CPU_SET(i, &two);
+			j++;
+		}
+	}
+	if (pthread_attr_init(&attr) ||
+			pthread_attr_setaffinity_np(&attr, sizeof(two), &two))
+		abort();
+	count = calloc(n, sizeof(*count));
+	tids = calloc(n, sizeof(*tids));
+	if (!count || !tids)
+		abort();
+	uatomic_store(&soak_stop, 0);
+	for (i = 0; i < n; i++) {
+		if (pthread_create(&tids[i], &attr, soak_worker, &count[i]))
+			abort();
+	}
+	{
+		struct timespec ts = {
+			.tv_sec = ms / 1000,
+			.tv_nsec = (ms % 1000) * 1000000,
+		};
+
+		nanosleep(&ts, NULL);
+	}
+	uatomic_store(&soak_stop, 1);
+	for (i = 0; i < n; i++) {
+		pthread_join(tids[i], NULL);
+		total += count[i];
+	}
+	pthread_attr_destroy(&attr);
+	free(tids);
+	free(count);
+	return total;
 }
 
 /*
@@ -407,6 +528,29 @@ static void run_mode(unsigned int attr, const char *mode)
 			long_hold_bound_ns() / 1e6);
 		free(tids);
 		free(long_hold_count);
+	}
+
+	/* 14. Oversubscription. */
+	{
+		unsigned long n, c0 = protected_counter;
+#ifdef CDS_FAIR_MUTEX_STATS
+		struct __cds_fair_mutex_bw_stats st0 = mutex.u.bw.pol.st;
+#endif
+
+		n = run_soak();
+		ok(!uatomic_load(&overlap_detected) &&
+				uatomic_load(&max_in_cs) == 1 &&
+				protected_counter - c0 == n,
+			"%s: oversubscription: never more than one holder, "
+			"%lu critical sections, counter exact", mode, n);
+#ifdef CDS_FAIR_MUTEX_STATS
+		if (attr & CDS_FAIR_MUTEX_BOUNDED_WAIT) {
+			print_stats(mode, "oversubscription",
+				&mutex.u.bw.pol.st, &st0);
+			print_stats(mode, "whole mode", &mutex.u.bw.pol.st,
+				NULL);
+		}
+#endif
 	}
 }
 
