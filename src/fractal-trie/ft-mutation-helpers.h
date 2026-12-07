@@ -29440,10 +29440,10 @@ enum urcu_txn_status ft_glue_txn_commit(struct cds_ft *ft, struct ft_glue *g,
 
 /*
  * Replace wrapper (cds_ft_graft_swap insert side): fuse a run-replace into the
- * replace flip-txn.  run_D leaves dst's ordered list and run_S takes its place;
- * the <=4 boundary edges (run_S's two outer links and the two @dst neighbour
- * back-edges, all recorded) join the structural replace publish.  Arms @run.
- * @run NULL => list off.
+ * replace flip-txn.  run_D leaves dst's ordered list and run_S takes its place.
+ * Records the <=4 boundary edges: run_S's two outer links and the two @dst
+ * neighbour back-edges.  They join the structural replace publish.  Arms @run
+ * when they took effect.  @run NULL => list off.
  */
 static
 enum urcu_txn_status ft_glue_txn_commit_replace(struct cds_ft *ft,
