@@ -3127,6 +3127,9 @@ static uint8_t ft_slot_to_byte(const struct cds_ft_type *type,
  * never skip-encoded, so that last case does not arise.
  */
 static inline
+void ft_meta_incoming_byte_place(struct cds_ft_metadata *meta, uint8_t byte);
+
+static inline
 bool ft_placed_incoming_byte(struct cds_ft_inode_flag *parent,
 		struct cds_ft_inode_flag **slot, uint8_t *byte)
 {
@@ -3167,7 +3170,7 @@ void ft_set_parent_slot(struct cds_ft_metadata *meta,
 	 * covered without passing the byte to each call site.
 	 */
 	if (ft_placed_incoming_byte(parent, slot, &byte))
-		ft_meta_incoming_byte_set(meta, FT_DT_IB_STORE(meta, byte));
+		ft_meta_incoming_byte_place(meta, FT_DT_IB_STORE(meta, byte));
 	if (!slot)
 		return;	/* Slot unknown -- preserve existing offset. */
 	if (!parent) {
@@ -3630,6 +3633,133 @@ bool ft_slot_in_node(struct cds_ft_inode_flag *node_flag,
 	return (const char *) slot >= body &&
 		(const char *) slot < body +
 			((size_t) 1 << ft_types[ft_node_type(node_flag)].order);
+}
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Return true when a reader can reach the node of @meta.  The slot named
+ * by its (parent_word, parent_slot_offset) pair must hold it, and so on
+ * at every hop, up to the root slot of a trie which is not exclusive.  A
+ * hop which cannot be read cleanly (a flip proxy, a parked word) answers
+ * false.  So true is a positive answer, and false may mean "cannot tell".
+ *
+ * It cannot see two cases:
+ *   - a node whose parent word already names a new parent which no
+ *     reader reaches yet, while readers still reach the node through its
+ *     old parent;
+ *   - a node whose parent word or offset a txn has parked.
+ * So a store must be checked before the parent word moves.
+ */
+static
+bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
+{
+	const struct cds_ft_metadata *m = meta;
+	int hops;
+
+	for (hops = 0; hops < FT_MAX_DEPTH; hops++) {
+		struct cds_ft_inode_flag *praw, *parent, *val;
+		struct cds_ft_inode_flag **slot;
+		uintptr_t cur;
+
+		praw = (struct cds_ft_inode_flag *) rcu_dereference(m->parent_word);
+		if (!praw || ft_node_flip_proxy(praw))
+			return false;
+		if (ft_parent_is_root_position(praw)) {
+			struct cds_ft *owner;
+			struct cds_ft_inode_flag *rv;
+
+			/* At hop 0 @meta is a root: it has no incoming byte. */
+			if (!hops)
+				return false;
+			owner = ft_parent_trie(praw);
+			if (owner->exclusive)
+				return false;
+			rv = (struct cds_ft_inode_flag *) rcu_dereference(owner->root);
+			return rv && !ft_node_flip_proxy(rv) &&
+				ft_node_ptr(ft_skip_child_ptr(rv)) ==
+				cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
+		}
+		parent = ft_parent_node(praw);
+		if (!parent || ft_node_flip_proxy(parent) ||
+				ft_node_external(parent))
+			return false;
+		cur = uatomic_load(&m->parent_slot_offset);
+		if (cur & FT_STATE_PROXY)
+			return false;
+		slot = (struct cds_ft_inode_flag **) ((char *) ft_node_ptr(parent) +
+				FT_PSO_DECODE(cur) * sizeof(void *));
+		if (!ft_slot_in_node(parent, slot))
+			return false;
+		val = (struct cds_ft_inode_flag *) rcu_dereference(*slot);
+		if (!val || ft_node_flip_proxy(val))
+			return false;
+		if (ft_node_ptr(ft_skip_child_ptr(val)) !=
+				cds_ft_metadata_to_item((struct cds_ft_metadata *) m))
+			return false;	/* the slot holds another node */
+		m = ft_node_compressed(parent) ?
+			cds_ft_item_to_metadata((struct cds_ft_inode *)
+				ft_compressed_node_ptr(parent)) :
+			cds_ft_item_to_metadata(ft_node_ptr(parent));
+	}
+	return false;
+}
+
+/*
+ * Return true when @cell is linked in its ordered list: the cell before it
+ * names it.  A marked or parked link answers false.  A cell which is not
+ * linked, but which a reader still reaches through its head's @prev, also
+ * answers false.
+ */
+static
+bool ft_ib_cell_linked(struct ft_ord_cell *cell)
+{
+	struct urcu_txn_sw_list_node *pred, *next;
+
+	pred = uatomic_load(&cell->lnode.prev, CMM_RELAXED);
+	if (!pred || ((uintptr_t) pred & 1))
+		return false;
+	next = uatomic_load(&pred->next, CMM_RELAXED);
+	return next == &cell->lnode;
+}
+
+/*
+ * A store which changes @incoming_byte reached an item which readers can
+ * reach.  The byte may only change while no reader can reach the item.
+ */
+static __attribute__((noreturn))
+void ft_ib_changed_on_reachable(const void *item, const char *kind,
+		unsigned int old, unsigned int byte)
+{
+	fprintf(stderr, "FT INCOMING BYTE CHANGED ON A REACHABLE %s: "
+		"item %p, byte %u -> %u\n", kind, item, old, byte);
+	fflush(stderr);
+	abort();
+}
+#endif
+
+/*
+ * Store @byte in the incoming byte of the node of @meta, which is being
+ * placed.  The byte is the last byte of the node's key path, and the key
+ * of a node which readers reach does not change.  So the byte may change
+ * only while no reader can reach the node: a fresh node or a copy, before
+ * it is published.  On a node which readers reach, the store writes the
+ * value which is already there.  Skip it.  A debug build stops the process
+ * when a store which changes the byte reaches a node which readers can
+ * reach (ft_ib_node_reachable says what it cannot see).
+ */
+static inline
+void ft_meta_incoming_byte_place(struct cds_ft_metadata *meta, uint8_t byte)
+{
+	uint8_t old = ft_meta_incoming_byte(meta);
+
+	if (old == byte)
+		return;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (ft_ib_node_reachable(meta))
+		ft_ib_changed_on_reachable(cds_ft_metadata_to_item(meta),
+			"NODE", old, byte);
+#endif
+	ft_meta_incoming_byte_set(meta, byte);
 }
 
 #if defined(FT_DEBUG_DEL_TOMB) || defined(FT_DEBUG_PAIR_STORE)
@@ -5203,7 +5333,8 @@ void ft_head_stamp_incoming_byte(const struct cds_ft *ft,
 	void *prev;
 
 	struct cds_ft_compressed_node *cn = NULL;
-	uint8_t byte;
+	struct cds_ft_metadata *cmeta;
+	uint8_t byte, old;
 
 	if (!ft->ordered_list || !slot || !parent_nf)
 		return;
@@ -5254,8 +5385,24 @@ void ft_head_stamp_incoming_byte(const struct cds_ft *ft,
 	 */
 	if (!prev || !((uintptr_t) prev & FT_ORD_CELL_TAG))
 		return;
-	ft_meta_incoming_byte_set(cds_ft_item_to_metadata(ft_ord_cell_ptr(prev)),
-		byte);
+	/*
+	 * A re-home does not change the head's key, so the byte of a live
+	 * cell is already this one: skip the store.  A head whose key
+	 * changes (a rekey) gets a fresh cell, stamped while hidden.  A
+	 * debug build stops the process when a store which changes the
+	 * byte reaches a cell linked in the list of a trie which readers
+	 * enter.
+	 */
+	cmeta = cds_ft_item_to_metadata(ft_ord_cell_ptr(prev));
+	old = ft_meta_incoming_byte(cmeta);
+	if (old == byte)
+		return;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (!ft->exclusive && ft_ib_cell_linked(ft_ord_cell_ptr(prev)))
+		ft_ib_changed_on_reachable(ft_ord_cell_ptr(prev), "CELL",
+			old, byte);
+#endif
+	ft_meta_incoming_byte_set(cmeta, byte);
 }
 
 /*
@@ -5327,6 +5474,7 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 	 */
 	struct cds_ft_inode_flag *stored_parent = parent_nf ?
 		parent_nf : ft_trie_parent(ft);
+	uint8_t byte;
 
 	if (!child_nf)
 		return;
@@ -5349,6 +5497,10 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		struct cds_ft_metadata *cn_meta =
 			cds_ft_item_to_metadata(
 				(struct cds_ft_inode *) cn);
+		/* The byte before the parent word: see the internal arm. */
+		if (ft_placed_incoming_byte(parent_nf, slot, &byte))
+			ft_meta_incoming_byte_place(cn_meta,
+				FT_DT_IB_STORE(cn_meta, byte));
 		ft_ch_audit_parent_at(fn, line, ft, cn_meta, parent_nf, excl);
 		rcu_assign_pointer(cn_meta->parent_word, stored_parent);
 		ft_set_parent_slot(cn_meta, parent_nf, slot);
@@ -5369,6 +5521,10 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		struct cds_ft_metadata *cn_meta =
 			cds_ft_item_to_metadata(
 				(struct cds_ft_inode *) cn);
+		/* The byte before the parent word: see the internal arm. */
+		if (ft_placed_incoming_byte(parent_nf, slot, &byte))
+			ft_meta_incoming_byte_place(cn_meta,
+				FT_DT_IB_STORE(cn_meta, byte));
 		ft_ch_audit_parent_at(fn, line, ft, cn_meta, parent_nf, excl);
 		rcu_assign_pointer(cn_meta->parent_word, stored_parent);
 		ft_set_parent_slot(cn_meta, parent_nf, slot);
@@ -5419,7 +5575,6 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		 */
 		struct cds_ft_metadata *meta =
 			cds_ft_item_to_metadata(ft_node_ptr(child_nf));
-		uint8_t byte;
 
 		/*
 		 * Store the up-walk key byte BEFORE the parent pointer.
@@ -5431,7 +5586,7 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		 * ft_set_parent_slot below computes the same byte again.
 		 */
 		if (ft_placed_incoming_byte(parent_nf, slot, &byte))
-			ft_meta_incoming_byte_set(meta,
+			ft_meta_incoming_byte_place(meta,
 				FT_DT_IB_STORE(meta, byte));
 		ft_ch_audit_parent_at(fn, line, ft, meta, parent_nf, excl);
 		rcu_assign_pointer(meta->parent_word, stored_parent);

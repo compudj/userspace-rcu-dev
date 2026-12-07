@@ -8073,6 +8073,11 @@ void ft_flip_txn_ib_set(struct ft_flip_txn *t, struct cds_ft_metadata *meta,
 
 	if (old == byte || t->acquire_miss || ft_txn_oom(t->mtxn))
 		return;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (ft_ib_node_reachable(meta))
+		ft_ib_changed_on_reachable(cds_ft_metadata_to_item(meta),
+			"NODE", old, byte);
+#endif
 	urcu_assert_debug(!t->reserved || t->nr_ib_undo < t->resv);
 	if (caa_unlikely(t->nr_ib_undo == t->cap_ib_undo) &&
 			!ft_flip_txn_ib_reserve(t, t->cap_ib_undo * 2)) {
