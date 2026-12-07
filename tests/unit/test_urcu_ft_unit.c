@@ -39099,8 +39099,9 @@ extern unsigned long cds_ft_cov_rekey_fill_enomem;
  * the heat of a counted word, and the re-state walk of a rekey stores it
  * before the commit.  Any other change fails the test.  This includes
  * the incoming byte of a node under a compressed parent.  No reader
- * reads it there.  A failed op must still put it back, so that it leaves
- * the trie byte for byte as it was (ft_flip_txn_ib_set).
+ * reads it there.  But a failed op must still leave the trie byte for
+ * byte as it was.  The byte changes only on a node which no reader
+ * reaches (ft_meta_incoming_byte_place), so it has nothing to undo.
  *
  * After an op which failed:
  *   - cds_ft_verify is clean, and the keys are those before the op;
