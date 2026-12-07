@@ -1,0 +1,35 @@
+C MP+reqwait+cas-fail+relaxed-fail
+
+(*
+ * Result: Sometimes DATARACE
+ *
+ * Error injection into MP+reqwait+cas-fail: the failure order is relaxed
+ * (a plain atomic load). The rest is the same.
+ *)
+
+{
+	int req = 4;
+	int pos = 0;
+}
+
+P0(int *req, int *pos) /* server: serve() under QLOCK */
+{
+	int r9;
+
+	*pos = 1;				/* join_run(): w->pos */
+	r9 = xchg(req, 0);			/* ends the request */
+}
+
+P1(int *req, int *pos) /* poster: req_wait(), then spin() */
+{
+	int r0;
+	int r1;
+
+	r1 = -1;
+	r0 = READ_ONCE(*req);		/* the compare-and-swap, failing */
+	if (r0 == 0) {
+		r1 = *pos;			/* spin(): w->pos */
+	}
+}
+
+exists (1:r0=0 /\ 1:r1=0)

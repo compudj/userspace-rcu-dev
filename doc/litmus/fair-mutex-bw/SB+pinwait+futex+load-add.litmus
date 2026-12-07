@@ -1,0 +1,45 @@
+C SB+pinwait+futex+load-add
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into SB+pinwait+futex: the holder reads the flag with a
+ * load, then drops the pin with an add which returns nothing. The owner
+ * sets PIN_WAIT between the two and sleeps with nobody to wake it. The
+ * rest is the same.
+ *)
+
+{
+	atomic_t pinned = ATOMIC_INIT(1);
+	int waiters = 0;
+}
+
+P0(atomic_t *pinned, int *waiters) /* owner: pins_wait() */
+{
+	int r0;
+	int r1;
+
+	r1 = -1;
+	r0 = atomic_cmpxchg(pinned, 1, 5);	/* set PIN_WAIT */
+	if (r0 == 1) {
+		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		smp_mb();			/* (A) */
+		r1 = atomic_read(pinned);	/* futex_get_value_locked() */
+	}
+}
+
+P1(atomic_t *pinned, int *waiters) /* pin holder: flag read, then drop */
+{
+	int r2;
+	int r3;
+
+	r3 = 1;
+	r2 = atomic_read(pinned);		/* look at the flag */
+	atomic_dec(pinned);			/* the drop */
+	if (r2 == 5) {
+		smp_mb();			/* (B) futex_wake */
+		r3 = READ_ONCE(*waiters);	/* futex_hb_waiters_pending() */
+	}
+}
+
+exists (0:r0=1 /\ 0:r1=5 /\ (1:r2=1 \/ 1:r3=0))

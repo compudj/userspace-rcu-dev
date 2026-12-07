@@ -1,0 +1,39 @@
+C C11-reqwait+cas-fail+relaxed-fail
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into C11-reqwait+cas-fail: the failure order of the
+ * compare-and-swap is relaxed (the default of uatomic_cmpxchg()).
+ * Nothing orders the poster's read of w->pos after the server's store:
+ * the poster can read the old value (and the two plain accesses race in
+ * C; rc11.cat does not flag races). The rest is the same.
+ *)
+
+{
+	int req = 4;
+	int pos = 0;
+	int rexp = 4;
+}
+
+P0(atomic_int *req, int *pos) /* server: serve() under QLOCK */
+{
+	int r9;
+
+	*pos = 1;				/* join_run(): w->pos */
+	r9 = atomic_exchange_explicit(req, 0, memory_order_seq_cst); /* ends the request */
+}
+
+P1(atomic_int *req, int *pos, int *rexp) /* poster: req_wait(), then spin() */
+{
+	int r0;
+	int r1;
+
+	r1 = -1;
+	r0 = atomic_compare_exchange_strong_explicit(req, rexp, 12, memory_order_seq_cst, memory_order_relaxed); /* set REQ_WAIT */
+	if (r0 == 0) {
+		r1 = *pos;			/* spin(): w->pos */
+	}
+}
+
+exists (1:r0=0 /\ 1:r1=0)

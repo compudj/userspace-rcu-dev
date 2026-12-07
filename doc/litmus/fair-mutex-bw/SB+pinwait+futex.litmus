@@ -1,0 +1,62 @@
+C SB+pinwait+futex
+
+(*
+ * Result: Never
+ *
+ * No lost wake-up for unlock() which sleeps on node->pinned until the
+ * last pin is dropped. The owner of the node sets PIN_WAIT in the count
+ * word with a compare-and-swap and calls FUTEX_WAIT with the flagged
+ * value as the expected value (__cds_fair_mutex_bw_pins_wait()). The
+ * holder of the pin drops it with an atomic add which returns the new
+ * value: it reads the flag in the step which brings the count to 0, and
+ * then calls FUTEX_WAKE (__cds_fair_mutex_bw_unpin()). The bad outcome:
+ * the owner's compare-and-swap won, the kernel's compare inside
+ * FUTEX_WAIT reads the flagged count, and the holder either did not read
+ * the flag or its FUTEX_WAKE found no waiter.
+ *
+ * The futex calls are modelled as in SB+qwait+futex.
+ * Stand-ins and omissions:
+ * - pinned: 1 = one pin, 5 = one pin | PIN_WAIT (the flag is 4 here),
+ *   4 = no pin, flag set; 0 = no pin.
+ * - One pin holder. With two, the first drop reads a count which is not
+ *   0 and does not wake; the kernel's compare then sees a changed word,
+ *   and unlock() looks again.
+ * - The FUTEX_WAKE comes after the drop, which is the holder's last
+ *   access to the node. The lifetime of the node at that call is not a
+ *   memory-ordering question: see the comment of
+ *   __cds_fair_mutex_bw_unpin().
+ *)
+
+{
+	atomic_t pinned = ATOMIC_INIT(1);
+	int waiters = 0;
+}
+
+P0(atomic_t *pinned, int *waiters) /* owner: pins_wait() */
+{
+	int r0;
+	int r1;
+
+	r1 = -1;
+	r0 = atomic_cmpxchg(pinned, 1, 5);	/* set PIN_WAIT */
+	if (r0 == 1) {
+		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		smp_mb();			/* (A) */
+		r1 = atomic_read(pinned);	/* futex_get_value_locked() */
+	}
+}
+
+P1(atomic_t *pinned, int *waiters) /* pin holder: unpin() */
+{
+	int r2;
+	int r3;
+
+	r3 = 1;
+	r2 = atomic_dec_return(pinned);		/* the drop, reads the flag */
+	if (r2 == 4) {
+		smp_mb();			/* (B) futex_wake */
+		r3 = READ_ONCE(*waiters);	/* futex_hb_waiters_pending() */
+	}
+}
+
+exists (0:r0=1 /\ 0:r1=5 /\ (1:r2=0 \/ 1:r3=0))

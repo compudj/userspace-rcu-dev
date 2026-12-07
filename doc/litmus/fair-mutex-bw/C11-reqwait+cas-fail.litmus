@@ -1,0 +1,54 @@
+C C11-reqwait+cas-fail
+
+(*
+ * Result: Never
+ *
+ * The compare-and-swap of __cds_fair_mutex_bw_req_wait() when it fails,
+ * under RC11, the code as it is. The poster sets REQ_WAIT on its pending
+ * request with a compare-and-swap. It fails when the server ended the
+ * request already (the exchange of __cds_fair_mutex_bw_serve()). The
+ * poster then goes on and reads what the server wrote under QLOCK
+ * before that exchange: here w->pos, a plain field written by
+ * __cds_fair_mutex_bw_join_run(). The failure order of the
+ * compare-and-swap is acquire, so the failed read of node->req orders
+ * the server's store of w->pos before the poster's read. The bad
+ * outcome: the compare-and-swap failed and the poster reads the old
+ * w->pos.
+ *
+ * Stand-ins and omissions:
+ * - req: 4 = a pending PARK, 12 = PARK | REQ_WAIT, 0 = REQ_NONE.
+ * - rexp holds the expected value of the compare-and-swap.
+ * - uatomic_cmpxchg_mo(.., CMM_SEQ_CST_FENCE, CMM_ACQUIRE) is the C11
+ *   compare-and-swap (seq_cst, acquire); the fence after a success is
+ *   left out (the bad outcome is a failure).
+ * - The other fields the server writes (the lists, the state) are
+ *   reduced to w->pos.
+ *)
+
+{
+	int req = 4;
+	int pos = 0;
+	int rexp = 4;
+}
+
+P0(atomic_int *req, int *pos) /* server: serve() under QLOCK */
+{
+	int r9;
+
+	*pos = 1;				/* join_run(): w->pos */
+	r9 = atomic_exchange_explicit(req, 0, memory_order_seq_cst); /* ends the request */
+}
+
+P1(atomic_int *req, int *pos, int *rexp) /* poster: req_wait(), then spin() */
+{
+	int r0;
+	int r1;
+
+	r1 = -1;
+	r0 = atomic_compare_exchange_strong_explicit(req, rexp, 12, memory_order_seq_cst, memory_order_acquire); /* set REQ_WAIT */
+	if (r0 == 0) {
+		r1 = *pos;			/* spin(): w->pos */
+	}
+}
+
+exists (1:r0=0 /\ 1:r1=0)

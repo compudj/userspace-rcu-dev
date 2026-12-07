@@ -1,0 +1,66 @@
+C SB+qwait+futex
+
+(*
+ * Result: Never
+ *
+ * No lost wake-up for the lock owner which sleeps on the lock word until
+ * QLOCK is released. The owner sets QWAIT with a compare-and-swap on a
+ * word which has QLOCK, and calls FUTEX_WAIT with the flagged value as
+ * the expected value (__cds_fair_mutex_bw_qlock_sleep()). The holder
+ * releases QLOCK with a compare-and-swap from the word it read; when
+ * that fails because QWAIT was set meanwhile, it makes it once more
+ * from the value it then read (__cds_fair_mutex_bw_qunlock()). A release
+ * which read the flag calls FUTEX_WAKE on the word. The bad outcome: the
+ * owner's compare-and-swap won, the kernel's compare inside FUTEX_WAIT
+ * reads the flagged value, and the holder either released without
+ * reading the flag or its FUTEX_WAKE found no waiter.
+ *
+ * The futex calls are modelled from the kernel's documented barriers:
+ * (A) after the waiter count increment in futex_wait, (B) before the
+ * waiter count read in futex_wake.
+ * Stand-ins and omissions:
+ * - word: 3 = LOCKED | QLOCK, 35 = LOCKED | QLOCK | QWAIT, 1 = LOCKED.
+ * - ARRIVALS and the path which keeps it are left out: see
+ *   SB+qwait+futex+xchg.
+ * - wake = 1 stands for "the holder calls FUTEX_WAKE".
+ *)
+
+{
+	int word = 3;
+	int waiters = 0;
+}
+
+P0(int *word, int *waiters) /* owner: qlock_sleep() */
+{
+	int r0;
+	int r1;
+
+	r1 = -1;
+	r0 = cmpxchg(word, 3, 35);		/* set QWAIT */
+	if (r0 == 3) {
+		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		smp_mb();			/* (A) */
+		r1 = READ_ONCE(*word);		/* futex_get_value_locked() */
+	}
+}
+
+P1(int *word, int *waiters) /* QLOCK holder: qunlock() */
+{
+	int r2;
+	int r3;
+	int wake;
+
+	r3 = 1;
+	wake = 0;
+	r2 = cmpxchg(word, 3, 1);		/* release from the word read */
+	if (r2 == 35) {
+		r2 = cmpxchg(word, 35, 1);	/* only QWAIT was set: once more */
+		wake = 1;
+	}
+	if (wake == 1) {
+		smp_mb();			/* (B) futex_wake */
+		r3 = READ_ONCE(*waiters);	/* futex_hb_waiters_pending() */
+	}
+}
+
+exists (0:r0=3 /\ 0:r1=35 /\ (1:wake=0 \/ 1:r3=0))

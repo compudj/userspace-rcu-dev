@@ -62,10 +62,12 @@ CONFIG_RCU_USE_ATOMIC_BUILTINS, and with legacy-mb off
 | `uatomic_store(.., CMM_RELEASE)` | `smp_store_release()` |
 | `uatomic_add()`, `uatomic_inc()`, `uatomic_dec()`, `uatomic_or()` (relaxed by default) | `atomic_add()`, `atomic_inc()`, `atomic_dec_return_relaxed()`, `atomic_or()` |
 | `uatomic_add_mo(a, -1, CMM_RELEASE)` | `atomic_add_return_release(-1, a)` |
+| `uatomic_add_return()` (seq_cst) | `atomic_add_return()`, `atomic_dec_return()`: a full barrier |
 | `uatomic_or_mo(.., CMM_RELEASE)` | `atomic_fetch_or_release()` |
 | `uatomic_and()` (seq_cst, no fence) | `atomic_fetch_andnot_acquire()` |
 | `uatomic_xchg()` | `xchg()`, a full barrier |
 | `uatomic_cmpxchg()` | `cmpxchg()`: a full barrier when it succeeds, no order when it fails |
+| `uatomic_cmpxchg_mo(.., CMM_SEQ_CST_FENCE, CMM_ACQUIRE)` | when it fails: `smp_load_acquire()` (see MP+reqwait+cas-fail) |
 | a plain C access | a plain access |
 
 The LKMM has no acquire-release RMW. So `atomic_fetch_andnot_acquire()`
@@ -197,8 +199,10 @@ the fix, the release OR and the acquire half of the AND are both
 needed.
 
 In `__cds_fair_mutex_bw_qunlock_free()` the bad outcome costs a poll
-period, not a lost request: the poster reads the word again and takes
-QLOCK itself. Its header says why.
+period, not a lost request. The poster re-reads the word every
+POLL_CLOCK polls. Its brake is clear: it saw QLOCK held at its first
+load, so it has had no section of its own for this request. So it takes
+QLOCK when it finds it clear, on a free lock or under a new owner.
 
 ## FM-A+post+drain: the queue seen empty after the count
 
@@ -275,9 +279,61 @@ which is fully ordered. The code's `uatomic_add()` is relaxed. With
 `atomic_fetch_add_relaxed()` instead, each of these tests gives the
 same result.
 
+## SB+qwait+futex: the owner sleeps until QLOCK is released
+
+The lock owner which waits for QLOCK sets QWAIT with a compare-and-swap
+and sleeps on the lock word (`__cds_fair_mutex_bw_qlock_sleep()`). The
+holder releases QLOCK with a compare-and-swap, or with an exchange when
+it keeps ARRIVALS. Either one reads the flag in the step which clears
+it; then the holder calls FUTEX_WAKE (`__cds_fair_mutex_bw_qunlock()`).
+The bad outcome: a lost wake-up.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| SB+qwait+futex | nothing: the code as it is, the release by compare-and-swap | Never |
+| SB+qwait+futex+xchg | nothing: the code as it is, the release by exchange | Never |
+| SB+qwait+futex+store | the release loads the flag, then stores the word | Sometimes |
+
+## SB+pinwait+futex: unlock() sleeps until the last pin is dropped
+
+unlock() sets PIN_WAIT in node->pinned with a compare-and-swap and
+sleeps on that word (`__cds_fair_mutex_bw_pins_wait()`). A pin holder
+drops its pin with an atomic add which returns the new count. It reads
+the flag in the step which brings the count to 0, and then calls
+FUTEX_WAKE (`__cds_fair_mutex_bw_unpin()`). The bad outcome: a lost
+wake-up.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| SB+pinwait+futex | nothing: the code as it is | Never |
+| SB+pinwait+futex+load-add | the drop reads the flag, then decrements | Sometimes |
+
+In both families the FUTEX_WAKE comes after the release, so it may name
+a word whose memory was reused. That is not a memory-ordering question:
+the comment of `__cds_fair_mutex_bw_unpin()` says why it is harmless.
+
+## C11-reqwait+cas-fail: the failure order of the request wait
+
+A poster sets REQ_WAIT on node->req with a compare-and-swap before it
+sleeps on its request (`__cds_fair_mutex_bw_req_wait()`). The
+compare-and-swap fails when the server already ended the request with
+an exchange. The poster then reads what the server wrote under QLOCK
+before that exchange (w->pos, the lists). So the failure order is
+acquire. The bad outcome: the poster reads the old w->pos.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| C11-reqwait+cas-fail | nothing: the code as it is, under RC11 | Never |
+| C11-reqwait+cas-fail+relaxed-fail | the failure order is relaxed | Sometimes |
+| MP+reqwait+cas-fail | the same under the LKMM: the failing compare-and-swap is an acquire load | Never |
+| MP+reqwait+cas-fail+relaxed-fail | the load is plain | Sometimes DATARACE |
+
+The LKMM has no failure order for a compare-and-swap. So the MP tests
+write the failing compare-and-swap as the load it is when it fails.
+
 ## Checked
 
-On 2026-12-06, with herd7 7.58. Every result matches its header: the
+On 2026-12-07, with herd7 7.58. Every result matches its header: the
 LKMM tests with the copy in `../model`, the C11 tests with rc11.cat.
 The LKMM tests give the same results under upstream LKMM too (the
 files of Linux commit dcc5197839f2, without the change which

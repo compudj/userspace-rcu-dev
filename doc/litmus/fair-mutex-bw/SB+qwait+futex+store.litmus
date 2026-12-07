@@ -1,0 +1,46 @@
+C SB+qwait+futex+store
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into SB+qwait+futex+xchg: the release is a store of
+ * the word which the holder computed, after a load of the flag (the
+ * store which the code had before the owner could sleep on the word).
+ * The owner sets QWAIT between the load and the store, and sleeps with
+ * nobody to wake it. The rest is the same.
+ *)
+
+{
+	int word = 3;
+	int waiters = 0;
+}
+
+P0(int *word, int *waiters) /* owner: qlock_sleep() */
+{
+	int r0;
+	int r1;
+
+	r1 = -1;
+	r0 = cmpxchg(word, 3, 35);		/* set QWAIT */
+	if (r0 == 3) {
+		WRITE_ONCE(*waiters, 1);	/* futex_wait: hb_waiters_inc */
+		smp_mb();			/* (A) */
+		r1 = READ_ONCE(*word);		/* futex_get_value_locked() */
+	}
+}
+
+P1(int *word, int *waiters) /* QLOCK holder: a release which stores */
+{
+	int r2;
+	int r3;
+
+	r3 = 1;
+	r2 = READ_ONCE(*word);			/* look at the flag */
+	smp_store_release(word, 17);		/* release QLOCK */
+	if (r2 == 35) {
+		smp_mb();			/* (B) futex_wake */
+		r3 = READ_ONCE(*waiters);	/* futex_hb_waiters_pending() */
+	}
+}
+
+exists (0:r0=3 /\ 0:r1=35 /\ (1:r2=3 \/ 1:r3=0))
