@@ -1840,8 +1840,10 @@ void ft_maybe_prefetch_nta(const void *ptr)
  * re-root the trie build the new root as an internal node before they
  * publish it: ft_make_root_internal_glue and ft_build_extracted_root_glue.
  *
- * ft_detach_node_replace_compressed_parent() asserts it in a debug build,
- * when it finds a compressed node with no child left.
+ * Each root recorder and root publisher asserts it on the value it installs
+ * (ft_root_assert_publishable).  ft_detach_node_replace_compressed_parent()
+ * asserts it in a debug build, when it finds a compressed node with no child
+ * left.
  *
  * So a reader must never observe a compressed root.
  * ft_root_assert_not_compressed() (defined after the skip-compressed helpers

@@ -11178,6 +11178,24 @@ enum { FT_RTAKE_CALL, FT_RTAKE_HELD, FT_RTAKE_TOOK, FT_RTAKE_MISS,
  * ft_graft).  Each root is asked about its own trie and its own @root_lock, so
  * the other trie never decides how a root is recorded.
  */
+/*
+ * The writer side of the root-is-internal invariant.  No writer may publish a
+ * compressed / skip-compressed node at a trie root (see
+ * ft_root_assert_not_compressed, the reader side).  Each root recorder and
+ * root publisher asserts it on the value it installs, so that a writer which
+ * breaks it stops at the publish, not at some later reader.  A flip proxy is
+ * a value in flight and is skipped.  NULL passes.  Compiled out under NDEBUG,
+ * like the reader side.
+ */
+static inline
+void ft_root_assert_publishable(const void *new_root)
+{
+	struct cds_ft_inode_flag *nf = (struct cds_ft_inode_flag *) new_root;
+
+	if (!ft_node_flip_proxy(nf))
+		(void) ft_root_assert_not_compressed(nf);
+}
+
 static inline
 void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 		void *old_ptr, void *new_ptr)
@@ -11190,6 +11208,7 @@ void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 	 */
 	if (t->acquire_miss)
 		return;
+	ft_root_assert_publishable(new_ptr);
 	/*
 	 * ☞ STAGE 5: &ft->root HAS AN OWNER NOW.
 	 *
@@ -15587,6 +15606,7 @@ void ft_root_list_swap_publish(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 * ft_flip_txn_record_root.
 	 */
 	assert(struct_slot == &ft->root);
+	ft_root_assert_publishable(struct_new);
 	edges[n].slot = (struct ft_ord_cell **) struct_slot;
 	edges[n].owner_cell = NULL;	/* not a cell link */
 	edges[n].old_target = (struct ft_ord_cell *) struct_old;
@@ -15663,6 +15683,7 @@ void ft_root_edge_flip(struct cds_ft *ft,
 	};
 
 	(void) ft;	/* a lone edge commits on an on-stack txn (no reclaim) */
+	ft_root_assert_publishable(struct_new);
 	ft_ord_cell_flip_one(&edge);
 }
 
@@ -18507,6 +18528,7 @@ void ft_root_list_swap_publish_dual(struct ft_flip_txn *txn,
 			cds_ft_item_to_metadata(ft_node_ptr(r->new_root))
 				->parent_word = ft_trie_parent(r->ft);
 		assert(r->slot == &r->ft->root);
+		ft_root_assert_publishable(r->new_root);
 		edges[n].slot = (struct ft_ord_cell **) r->slot;
 		edges[n].owner_cell = NULL;	/* not a cell link */
 		edges[n].old_target = (struct ft_ord_cell *) r->old_root;
