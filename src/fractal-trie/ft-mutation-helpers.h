@@ -29473,8 +29473,9 @@ void ft_glue_take_refused(struct ft_glue *g)
 
 /*
  * Splice wrapper (cds_ft_graft): fuse a run-splice into the attach flip-txn.
- * Computes the <=4 run-splice boundary edges (which also pre-set @run's outer
- * links), arms @run, and commits via the edge core.  @run NULL => list off.
+ * Records the <=4 run-splice boundary edges: @run's two outer links and the
+ * two @dst neighbour back-edges.  Commits them via the edge core, and arms
+ * @run when they took effect.  @run NULL => list off.
  */
 static
 enum urcu_txn_status ft_glue_txn_commit(struct cds_ft *ft, struct ft_glue *g,
@@ -29532,8 +29533,9 @@ enum urcu_txn_status ft_glue_txn_commit(struct cds_ft *ft, struct ft_glue *g,
 /*
  * Replace wrapper (cds_ft_graft_swap insert side): fuse a run-replace into the
  * replace flip-txn.  run_D leaves dst's ordered list and run_S takes its place;
- * the <=4 boundary edges (pre-setting run_S's outer links) join the structural
- * replace publish.  Arms @run.  @run NULL => list off.
+ * the <=4 boundary edges (run_S's two outer links and the two @dst neighbour
+ * back-edges, all recorded) join the structural replace publish.  Arms @run.
+ * @run NULL => list off.
  */
 static
 enum urcu_txn_status ft_glue_txn_commit_replace(struct cds_ft *ft,

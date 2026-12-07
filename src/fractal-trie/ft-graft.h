@@ -5320,14 +5320,16 @@ retry_swap:
 		 * The extract side stays on plain rcu_assign: it
 		 * publishes into the drained swap_ft where no reader is present.
 		 *
-		 * NOT for KEY_SHORTER (the swap key ends INSIDE a compressed
-		 * node).  That shape wraps a LIVE dst compressed node.  The
-		 * re-parent of that node is a live pointer not yet classified
-		 * for the txn.  So its EDGE commit stays on the legacy
-		 * apply-deferred + publish-replace path (glue_insert.txn ==
-		 * NULL selects it) until that wrap re-parent is folded in.  Its
-		 * free-list FREEZE still fuses, into glue_publish_txn.  That is
-		 * wired up in the commit below (doc §4.B).
+		 * NOT for KEY_SHORTER (the swap key ends INSIDE the compressed
+		 * node @ks_cn).  Its insert side does not wrap @ks_cn.  It
+		 * replaces @ks_cn with a fresh branch over the swap content and
+		 * retires @ks_cn.  The live grandchild @ks_cn->child moves to
+		 * @swap_ft on the extract side.  So no edge of glue_insert
+		 * names a live dst node.  This shape still commits on the
+		 * legacy apply-deferred + publish-replace path (glue_insert.txn
+		 * == NULL selects it).  That path flips the forward edge and
+		 * the run-replace together in glue_publish_txn, and the
+		 * free-list FREEZE fuses into the same flip (doc §4.B).
 		 */
 		if (have_insert && kase != FT_GRAFT_SWAP_KEY_SHORTER) {
 			glue_insert.txn = ft_flip_txn_create(dst_ft);
