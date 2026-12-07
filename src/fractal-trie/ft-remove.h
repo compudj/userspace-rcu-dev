@@ -654,8 +654,16 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 				&cn->child,
 				(struct cds_ft_inode_flag *) topmost_external_nodes,
 				elevated_old_child, &rec, dual_gp_held);
-			/* A cell or a run here would lose its unsplice. */
-			urcu_assert_debug(!fuse_cell && !run);
+			/*
+			 * A cell or a run here would lose its unsplice.
+			 * Stop in every build.
+			 */
+			if (caa_unlikely(fuse_cell || run)) {
+				fprintf(stderr, "FT UNFUSED UNSPLICE: %s: a non-fused commit would drop the unsplice of a %s\n",
+					__func__, fuse_cell ? "cell" : "run");
+				fflush(stderr);
+				abort();
+			}
 			if (ft_remove_commit_rec(ft, &rec, NULL, NULL, txn,
 					record_only) != URCU_TXN_STATUS_OK)
 				/* Peer won: nothing installed (txn consumed). */
@@ -5528,13 +5536,13 @@ int ft_detach_node(struct cds_ft *ft,
 						 * checks @pub->armed after a
 						 * success.
 						 *
-						 * @pub is non-NULL only on the
-						 * fuse_cell point-remove path.
+						 * @pub is never NULL here:
+						 * ft_detach_node substitutes
+						 * @local_pub for a NULL one.
 						 * ft_remove_commit_rec itself
 						 * arms the bulk @run.
 						 */
-						if (pub)
-							pub->armed = true;
+						pub->armed = true;
 					} else if (cret < 0) {
 						ret = cret;
 						goto end;
@@ -6930,8 +6938,16 @@ int ft_detach_node(struct cds_ft *ft,
 					count_delta);
 				count_folded = true;
 			}
-			/* A cell or a run here would lose its unsplice. */
-			urcu_assert_debug(!fuse_cell && !run);
+			/*
+			 * A cell or a run here would lose its unsplice.
+			 * Stop in every build.
+			 */
+			if (caa_unlikely(fuse_cell || run)) {
+				fprintf(stderr, "FT UNFUSED UNSPLICE: %s: a non-fused commit would drop the unsplice of a %s\n",
+					__func__, fuse_cell ? "cell" : "run");
+				fflush(stderr);
+				abort();
+			}
 			if (ft_remove_commit_rec(ft, &rec, NULL, NULL,
 					commit_txn_used ? NULL : commit_txn,
 					record_only) != URCU_TXN_STATUS_OK) {
