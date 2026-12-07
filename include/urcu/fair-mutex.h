@@ -3222,7 +3222,11 @@ void __cds_fair_mutex_bw_sleep(struct __cds_fair_mutex_bw *t,
 	__cds_fair_mutex_bw_spin(t, w);
 }
 
-static inline
+/*
+ * Not inlined, as __cds_fair_mutex_bw_unlock(): this code is large, and
+ * inlined in cds_fair_mutex_lock() it slows the FIFO mode's lock.
+ */
+static __attribute__((noinline))
 void __cds_fair_mutex_bw_lock_slow(struct __cds_fair_mutex_bw *t,
 		struct __cds_fair_mutex_bw_node *w)
 {
@@ -3435,8 +3439,12 @@ void __cds_fair_mutex_bw_pins_wait(struct __cds_fair_mutex_bw_node *w)
  * offer which a running waiter accepts.  (After that release of QLOCK one
  * FUTEX_WAKE may still name the lock word: see
  * __cds_fair_mutex_bw_qunlock().)
+ *
+ * Not inlined: this function is large, and inlined in
+ * cds_fair_mutex_unlock() it slows the FIFO mode's unlock.  Its own
+ * fast path pays for one call.
  */
-static inline
+static __attribute__((noinline))
 bool __cds_fair_mutex_bw_unlock(struct __cds_fair_mutex_bw *t, struct __cds_fair_mutex_bw_node *w)
 {
 	struct __cds_fair_mutex_bw_node *n, *p;
