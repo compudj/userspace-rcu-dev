@@ -2413,16 +2413,15 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * identity test is exact: a committed occupant is reader-reachable
 		 * and a fresh top is not, so nothing fresh can compare equal.
 		 *
-		 * ☞ ONE PRE-COMMIT STORE REMAINS, AND IT IS A NO-OP HERE.  The
+		 * ☞ ONE PRE-COMMIT STORE REMAINS, AND IT IS SKIPPED HERE.  The
 		 * record arm's external branch stamps the head's incoming byte
 		 * (ft_head_stamp_incoming_byte) before it records.  For a
-		 * bare head that store is reader-visible ahead of the
-		 * publish, and an abort does not undo it.  Its header says
-		 * so.  On this shape the head does not move.  It hangs off
-		 * the same byte of the fresh run as it did off the boundary,
-		 * so the stamped value is the value already there.  That
-		 * stops being true the day this arm serves a head that
-		 * changes slot.  It does not today.
+		 * bare head the cell is reader-visible ahead of the publish.
+		 * On this shape the head keeps its key: it hangs off the same
+		 * byte of the fresh run as it did off the boundary.  So the
+		 * byte is the value already there, and the store is skipped.
+		 * A debug build stops the process if a store which changes
+		 * the byte ever reaches a linked cell.
 		 */
 		bool pending_top_live =
 			(pending_child && pending_child == surviving_child) ||

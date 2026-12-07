@@ -1704,10 +1704,15 @@ struct ft_pub_rec {
  *     A record on a word whose lock is not held calls abort() (FT CELL
  *     UNHELD).
  * (7) ☑ THESE TWO SHARE ONE WORD.  Neither is transacted, so neither took a
- *     KIND and neither was listed here.  But @incoming_byte IS written on a
- *     PLACED node: ft_set_parent_slot, from ft_set_parent AND
- *     ft_publish_to_parent, i.e. every publish path.  The up-walk reads it
- *     at the same time.
+ *     KIND and neither was listed here.  @incoming_byte is stored at every
+ *     placement: ft_set_parent_slot, from ft_set_parent AND
+ *     ft_publish_to_parent, i.e. every publish path, and the txn re-parent
+ *     records.  The up-walk reads it at the same time.  So the byte may
+ *     CHANGE only on an item which no reader reaches: a fresh node, a copy
+ *     or a fresh cell, before it is published.  On an item which readers
+ *     reach, a placement stores the value already there, and skips it
+ *     (ft_meta_incoming_byte_place).  A debug build stops the process when
+ *     a store which changes the byte reaches an item which readers reach.
  *
  *     It used to be a BITFIELD of the tail word: each write was a
  *     read-modify-write of the whole word, @alloc_index included, racing
@@ -2096,12 +2101,14 @@ struct cds_ft_metadata {
 	 */
 	/*
 	 * ☞ Register: THIS TAIL WORD IS NOT TRANSACTED.  @alloc_index is written
-	 * once by the allocator.  @incoming_byte is a pure function of (parent,
-	 * slot) and is re-stored plainly at every child placement.  Across a
-	 * recompact that is a same-value write, which is what makes an unlocked
-	 * store legal.  Its only ordering is the release of the parent pointer
-	 * that follows it.  So a reader's up-walk must acquire @parent_word
-	 * BEFORE reading the byte.
+	 * once by the allocator.  @incoming_byte is the last byte of the item's
+	 * key path.  It is CHANGED only on an item which no reader reaches,
+	 * before it is published.  A placement of a live item finds the value
+	 * already there and skips the store (ft_meta_incoming_byte_place).
+	 * That is what makes an unlocked, untransacted byte legal.  Its only
+	 * ordering is the release of the parent pointer that follows the
+	 * store.  So a reader's up-walk must acquire @parent_word BEFORE
+	 * reading the byte.
 	 * ☞ @incoming_byte IS A BYTE OF ITS OWN, not a bitfield of this word.
 	 * A bitfield store is a read-modify-write of the whole word, done
 	 * while the up-walk reads the byte: a data race, which ThreadSanitizer
@@ -2122,17 +2129,20 @@ struct cds_ft_metadata {
 	 */
 	uint32_t alloc_index:(FT_ALLOC_INDEX_BITS + 3);
 	/*
-	 * Branch byte on the parent->this edge: the key byte consumed entering
-	 * this node.  It is maintained at every child placement.  An UPWARD key
-	 * rebuild (ft_rebuild_key_upwalk) thus recovers each level's byte in
-	 * O(1), with no in-leaf key copy and no parent-bitmap inversion.  This
-	 * is the structural key source that lets the ordered-list walk
-	 * materialize its result key WITHOUT a speculative_key_offset (e.g. an
-	 * EAGER trie).
-	 *   - internal node: the single incoming edge byte.
-	 *   - compressed node: unused -- key_bytes[0] already IS that byte.
+	 * Branch byte on the parent->this edge: the last byte of the key path
+	 * to this node.  An UPWARD key rebuild (ft_rebuild_key_upwalk) thus
+	 * recovers each level's byte in O(1), with no in-leaf key copy and no
+	 * parent-bitmap inversion.  This is the structural key source that
+	 * lets the ordered-list walk materialize its result key WITHOUT a
+	 * speculative_key_offset (e.g. an EAGER trie).
+	 *   - under an internal parent: the byte which indexes the slot.
+	 *   - under a compressed parent: the run's last key byte.  The up-walk
+	 *     takes it from the run there, but a split of the run moves this
+	 *     node under an internal parent, which reads it.
 	 *   - external head: stored in the head's CELL metadata (the cell is the
 	 *     head's metadata record), set to the key's last byte at insert.
+	 * It is stored at every placement, and CHANGED only while no reader
+	 * reaches the item, before it is published.
 	 * Near layout: shares the struct's tail word with @alloc_index, so it
 	 * costs no additional word and leaves every field above it untouched.
 	 */
@@ -2409,7 +2419,9 @@ static unsigned int ft_dt_ib_store_probe(const struct cds_ft_metadata *meta,
 /*
  * @incoming_byte of an item which readers can reach.  The up-walk loads it
  * while a placement stores it, so both are relaxed atomic accesses.  Its only
- * ordering is the release of the parent word which follows the store.
+ * ordering is the release of the parent word which follows the store.  A
+ * store which changes the byte is legal only on an item which no reader
+ * reaches (ft_meta_incoming_byte_place).
  */
 static inline
 uint8_t ft_meta_incoming_byte(const struct cds_ft_metadata *meta)

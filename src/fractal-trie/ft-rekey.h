@@ -9144,10 +9144,9 @@ cells_done:
 	 * ft_head_stamp_incoming_byte cannot serve this one.  It derives the
 	 * byte from (@parent_nf, @slot).  That answers the question only for
 	 * a BODY SLOT.  For a prefix landing the head's key is path(parent),
-	 * and its last byte is NOT derivable there.  The parent's own
-	 * @incoming_byte is documented UNUSED under a compressed grandparent
-	 * (ft_set_parent).  So the generic placement primitive would have to
-	 * climb.  This site has the answer outright.  That is exactly why
+	 * and its last byte is NOT derivable from (@parent_nf, @slot).  The
+	 * generic placement primitive would have to read it off the parent,
+	 * or off the root's lack of one.  This site has the answer outright.  That is exactly why
 	 * the CROSS-TRIE merge stamps `okey_dst[dst_key_len - 1]` directly
 	 * (ft-merge.h) instead of going through a placement helper.
 	 *
