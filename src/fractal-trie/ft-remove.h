@@ -46,14 +46,14 @@
  *   - the external promote into a compressed parent.
  *   The compressed-parent replace with no external head to promote
  *   commits nothing: ft_detach_node_replace_compressed_parent()
- *   returns -EAGAIN.  Replacing the compressed node would be correct
- *   only at the trie root, and no writer publishes a compressed root.
- *   A debug build asserts that the node has a parent.  So every success
- *   path arms @pub.
+ *   returns -EAGAIN.  So every success path arms @pub.  Replacing
+ *   the compressed node would be correct only at the trie root, and
+ *   no writer publishes a compressed root.  Every build aborts if
+ *   the compressed node has no parent.
  *
  *   cds_ft_remove and cds_ft_remove_all rely on it.  After a success
- *   they assert @pub->armed and free the cell.  They have no second
- *   commit to unsplice it.
+ *   they check @pub->armed, abort in every build if it is not, and free
+ *   the cell.  They have no second commit to unsplice it.
  */
 
 /*
@@ -69,8 +69,8 @@
  *
  *   - Otherwise: the compressed parent would be left with no child.
  *     Return -EAGAIN: below the root, the plan is stale (see the
- *     comment at the bail).  A debug build asserts that the compressed
- *     node is not the trie root.
+ *     comment at the bail).  Every build aborts if the compressed node
+ *     is the trie root.
  */
 /*
  * @ctx is the op's lock context.  The acquire of @cn in the promote arm
@@ -675,10 +675,10 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		 * here.
 		 *
 		 * @src_cn is never the root: no writer publishes a compressed
-		 * root (see ft_root_assert_not_compressed).  A debug build
-		 * asserts it.  A release build returns the same -EAGAIN.  If
-		 * the root ever were compressed, the shape would not change,
-		 * so the caller's retry would get -EAGAIN again.
+		 * root (see ft_root_assert_not_compressed).  If the root ever
+		 * were compressed, the shape would not change, and the
+		 * caller would retry for ever.  So every build aborts if
+		 * @src_cn has no parent.
 		 *
 		 * Do not replace @src_cn with an empty internal.  Below the
 		 * root, that leaves the "dead interior node" which
@@ -690,7 +690,8 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 
 		(void) ft_resolve_parent_slot(cds_ft_item_to_metadata(
 				(struct cds_ft_inode *) src_cn), ft, &pub_parent);
-		urcu_assert_debug(pub_parent != NULL);
+		if (caa_unlikely(pub_parent == NULL))
+			abort();	/* compressed root: broken invariant */
 		if (!record_only)
 			ft_flip_txn_destroy(txn);
 		return -EAGAIN;
@@ -5521,7 +5522,7 @@ int ft_detach_node(struct cds_ft *ft,
 						 * (ft_chain_compress_fused ->
 						 * ft_remove_commit_rec).  So
 						 * signal the caller: it
-						 * asserts @pub->armed after a
+						 * checks @pub->armed after a
 						 * success.
 						 *
 						 * @pub is non-NULL only on the
@@ -6533,7 +6534,7 @@ int ft_detach_node(struct cds_ft *ft,
 		 * - a compressed grandparent's SKIP_X dual.
 		 * Commit them in ONE flip with @fuse_cell's unsplice.
 		 * This is the recompaction dual of the in-place fusion
-		 * above.  Signal it via pub->armed: the caller asserts it
+		 * above.  Signal it via pub->armed: the caller checks it
 		 * after a success.
 		 *
 		 * A compressed grandparent publishes into cn->child.  Every
@@ -9827,8 +9828,12 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		 * arms @pub (see the @pub doc of ft_detach_node), so the
 		 * structural commit carried the unsplice.  A failed removal
 		 * left the cell in the list.
+		 *
+		 * An unarmed @pub means the cell is still linked.  Freeing
+		 * it would be a use-after-free, so every build aborts.
 		 */
-		urcu_assert_debug(pub.armed);
+		if (caa_unlikely(!pub.armed))
+			abort();
 		ft_ord_cell_free(ft, dead_cell);
 	}
 
@@ -11026,11 +11031,12 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	 * chain_head->prev is the flagged parent, no cell. */
 	if (ft->ordered_list && ret == 0) {
 		/*
-		 * Every success path arms @pub, as in
-		 * _cds_ft_remove_locked.  A failed removal left the cell in
-		 * the list.
+		 * As in _cds_ft_remove_locked: every success path arms
+		 * @pub, and every build aborts if it is not armed.  A
+		 * failed removal left the cell in the list.
 		 */
-		urcu_assert_debug(pub.armed);
+		if (caa_unlikely(!pub.armed))
+			abort();
 		ft_ord_cell_free(ft, dead_cell);
 	}
 

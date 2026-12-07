@@ -30926,7 +30926,8 @@ static int inv_concurrent_insert_replace_coarse(void)
  * The ORDERED-LIST arm.  It is inv_concurrent_remove_all_nolist with the
  * ordered list on.  Each remove_all then also unsplices the dead head's cell.
  * Its structural flip carries that unsplice (see the @pub doc of
- * ft_detach_node).  A debug build asserts it after each success.
+ * ft_detach_node).  In every build, cds_ft_remove_all aborts after a
+ * success whose flip did not carry it.
  *
  * History: this row was added for remove_all's TWO-COMMIT tail, since
  * removed.  That tail published the removal first and unspliced second.
