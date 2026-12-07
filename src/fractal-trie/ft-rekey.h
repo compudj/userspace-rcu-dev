@@ -7879,13 +7879,22 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			if (gst_st.old_recompacted_node)
 				free_cds_ft_node_unpublished(ft,
 					ft_node_ptr(gst_st.dest));
-#ifdef FEATURE_FT_FAULT_INJECT
-			/* Test witness: a store which ran out of memory. */
+			/*
+			 * Out of memory is terminal: the retry loop retries
+			 * -EIO, and a retry cannot make memory appear.  So it
+			 * returns -ENOMEM, as the rekey's other out-of-memory
+			 * bails do.  A refusal (BUSY, ABORT) stays -EIO.
+			 */
 			if (gst == CDS_FT_STATUS_MEMORY_ERROR ||
-					gcst == URCU_TXN_STATUS_MEMORY_ERROR)
+					gcst == URCU_TXN_STATUS_MEMORY_ERROR) {
+#ifdef FEATURE_FT_FAULT_INJECT
+				/* Test witness. */
 				uatomic_inc(&cds_ft_cov_rekey_store_enomem);
 #endif
-			ret = -EIO;
+				ret = -ENOMEM;
+			} else {
+				ret = -EIO;
+			}
 			goto sweep;
 		}
 		/*

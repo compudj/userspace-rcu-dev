@@ -39001,6 +39001,8 @@ extern unsigned long cds_ft_cov_rekey_fill_enomem;
  *   - cds_ft_verify is clean, and the keys are those before the op;
  *   - the status is MEMORY_ERROR, the only one a knob can cause;
  *   - the same rekey without a knob succeeds.
+ * A graft-point store which ran out of memory must fail the op: the
+ * retry loop must not retry it (cds_ft_cov_rekey_store_enomem).
  *
  * The test sweeps shapes like those of the rekey corpus (rrf_shape), for
  * cds_ft_rekey_graft and cds_ft_rekey_merge, over the writer modes
@@ -39393,6 +39395,9 @@ static int test_rekey_failed_commit_unchanged(void)
 					long n;
 
 					for (n = 0; n <= 400 && !ret; n++) {
+						unsigned long se = uatomic_read(
+							&cds_ft_cov_rekey_store_enomem);
+
 						ret = rfc_run(&s, group, keys,
 							nk, src, dst, merge,
 							(enum rfc_knob) knob, n,
@@ -39400,6 +39405,17 @@ static int test_rekey_failed_commit_unchanged(void)
 							NULL);
 						if (!fired)
 							break;
+						/*
+						 * A store which ran out of
+						 * memory is terminal: no
+						 * retry may absorb it.
+						 */
+						if (!ret && st == CDS_FT_STATUS_OK &&
+								uatomic_read(&cds_ft_cov_rekey_store_enomem) != se) {
+							fprintf(stderr, "seed %lu: knob %s n=%ld: a graft-point store ran out of memory, and the op succeeded\n",
+								seed, rfc_knob_name[knob], n);
+							ret = -1;
+						}
 						fired_n[knob]++;
 						if (st == CDS_FT_STATUS_OK)
 							continue;
@@ -39463,8 +39479,12 @@ static int test_rekey_failed_commit_unchanged(void)
 		"drop %lu promote %lu replace %lu collapse %lu",
 		fold_all[0], fold_all[1], fold_all[2], fold_all[3],
 		fold_all[4]);
-	if (!ret && rfc.diffs)
+	if (!ret && (rfc.diffs || uatomic_read(
+			&cds_ft_cov_rekey_store_enomem) == so0)) {
+		fprintf(stderr, "rekey failed commit: a dump changed, or no "
+			"graft-point store ran out of memory\n");
 		ret = -1;
+	}
 	return ret;
 }
 
