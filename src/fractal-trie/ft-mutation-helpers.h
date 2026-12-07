@@ -5247,8 +5247,8 @@ bool ft_flip_txn_rel_after_reserve(struct ft_flip_txn *t, unsigned int want)
  * path pre-sizes @mtxn to its bounded cluster count before it records.  Its
  * later stores then append without allocating, and its commit is infallible.
  * The staged release list grows to @cap as well
- * (ft_flip_txn_rel_after_reserve).  Returns true on success, false on OOM
- * (the caller aborts before any side-effect).
+ * (ft_flip_txn_rel_after_reserve).  Returns true on success, false on
+ * OOM (the caller aborts before any side-effect).
  */
 static inline
 bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
@@ -26469,12 +26469,15 @@ struct cds_ft_metadata *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
  * into the wrong slot of the old parent.
  *
  * The owner follows ft_reparent_record_meta's offset edge: the parent
- * word's owner when the txn holds it, else @meta.  Every glue back edge
- * passes @child_held true.
+ * word's owner when the txn holds it, else @meta.  The parent word is
+ * recorded with @child_held true, as for every glue back edge.
  *
- * incoming_byte stays a plain store, as in ft_set_parent_slot, made
- * before the parent word is recorded.  On a live child it writes the
- * value already there, and is skipped (ft_meta_incoming_byte_place).
+ * incoming_byte is a plain store, as in ft_set_parent_slot: a byte has
+ * no room for a parked descriptor pointer (ft_head_stamp_incoming_byte).
+ * It is made before the parent word is recorded, so that the debug
+ * check still reads the old parent word (ft_ib_node_reachable).  On a
+ * live child the value is already there, so the store is skipped
+ * (ft_meta_incoming_byte_place).
  */
 static inline
 void ft_glue_record_back_edge_slot(struct cds_ft *ft,
@@ -26646,9 +26649,8 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 
 		/*
 		 * Mirror ft_set_parent's internal branch.  The parent word
-		 * and the offset flip via @txn.  incoming_byte is stored now:
-		 * a node re-homed from a compressed parent gets its real
-		 * branch byte (see the function header).
+		 * and the offset flip via @txn.  incoming_byte is a plain
+		 * store, made now (see the function header).
 		 */
 		ft_glue_record_back_edge_slot(ft, txn, meta, parent_nf,
 			slot);
@@ -26670,7 +26672,7 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
  * incoming_byte is the last byte of the child's key path, which a
  * re-home does not change.  A child under a compressed parent carries it
  * too (ft_placed_incoming_byte).  So its plain store before the commit
- * writes the value already there, and is skipped
+ * finds the value already there, and is skipped
  * (ft_meta_incoming_byte_place).  A failed op thus leaves the byte as it
  * was, with nothing to undo.
  */

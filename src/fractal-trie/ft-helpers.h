@@ -3111,10 +3111,12 @@ struct cds_ft_inode_flag *ft_root_assert_not_compressed(
  * after the popcount layout helpers). */
 static uint8_t ft_slot_to_byte(const struct cds_ft_type *type,
 		struct cds_ft_inode *node, struct cds_ft_inode_flag **slot);
+static inline
+void ft_meta_incoming_byte_place(struct cds_ft_metadata *meta, uint8_t byte);
 
 /*
- * The incoming byte of a node placed under @parent, in @slot.  It is the
- * last byte of the node's key path:
+ * Compute the incoming byte of a node placed under @parent, in @slot.
+ * It is the last byte of the node's key path:
  *   - under an internal parent, the byte which indexes @slot;
  *   - under a compressed parent, the run's last key byte.  The run has a
  *     single child slot, so @slot may be NULL there.
@@ -3122,13 +3124,15 @@ static uint8_t ft_slot_to_byte(const struct cds_ft_type *type,
  * split of the run moves the node under an internal parent, while readers
  * reach it.  So the byte is stamped under a run too, when the node is
  * placed there.  The split then stores the same value.
- * Return false when there is no byte to store: no parent, a slot unknown
- * in an internal parent, or a skip-compressed parent.  A parent word is
- * never skip-encoded, so that last case does not arise.
+ * Store the byte in @byte and return true.  Return false when there is no
+ * byte to store:
+ *   - no parent;
+ *   - an empty run;
+ *   - an internal parent and no @slot;
+ *   - a skip-compressed parent.  @parent names the node which the caller
+ *     stores in the node's parent word, and a parent word is never
+ *     skip-encoded.  So this case does not arise.
  */
-static inline
-void ft_meta_incoming_byte_place(struct cds_ft_metadata *meta, uint8_t byte);
-
 static inline
 bool ft_placed_incoming_byte(struct cds_ft_inode_flag *parent,
 		struct cds_ft_inode_flag **slot, uint8_t *byte)
@@ -3164,8 +3168,8 @@ void ft_set_parent_slot(struct cds_ft_metadata *meta,
 
 	/*
 	 * Record this node's incoming byte for the up-walk key rebuild
-	 * (ft_rebuild_key_upwalk).  This is the central place where a
-	 * slot-placed node (internal or compressed) gets it.  It runs from
+	 * (ft_rebuild_key_upwalk), under an internal parent and under a
+	 * compressed one (ft_placed_incoming_byte).  This runs from
 	 * ft_set_parent AND ft_publish_to_parent, so every publish path is
 	 * covered without passing the byte to each call site.
 	 */
@@ -3637,18 +3641,17 @@ bool ft_slot_in_node(struct cds_ft_inode_flag *node_flag,
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
- * Return true when a reader can reach the node of @meta.  The slot named
- * by its (parent_word, parent_slot_offset) pair must hold it, and so on
- * at every hop, up to the root slot of a trie which is not exclusive.  A
- * hop which cannot be read cleanly (a flip proxy, a parked word) answers
- * false.  So true is a positive answer, and false may mean "cannot tell".
+ * Return true when a reader can reach the node of @meta.  Walk up from
+ * the node.  At each hop, the slot named by the (parent_word,
+ * parent_slot_offset) pair must hold the node.  The walk ends at the root
+ * slot of a trie which is not exclusive.
  *
- * It cannot see two cases:
- *   - a node whose parent word already names a new parent which no
- *     reader reaches yet, while readers still reach the node through its
- *     old parent;
- *   - a node whose parent word or offset a txn has parked.
- * So a store must be checked before the parent word moves.
+ * Return false when a hop cannot be read cleanly, so false may mean
+ * "cannot tell".  Two cases answer false while readers reach the node:
+ *   - a txn has parked the node's parent word or offset (a flip proxy);
+ *   - the parent word already names a new parent which no reader reaches
+ *     yet, while readers still reach the node through its old parent.
+ * So the check only sees a store made before the parent word moves.
  */
 static
 bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
@@ -3723,8 +3726,9 @@ bool ft_ib_cell_linked(struct ft_ord_cell *cell)
 }
 
 /*
- * A store which changes @incoming_byte reached an item which readers can
- * reach.  The byte may only change while no reader can reach the item.
+ * Report a store which changes @incoming_byte on an item which readers
+ * can reach, then abort.  The byte may change only while no reader can
+ * reach the item.
  */
 static __attribute__((noreturn))
 void ft_ib_changed_on_reachable(const void *item, const char *kind,
@@ -3742,10 +3746,10 @@ void ft_ib_changed_on_reachable(const void *item, const char *kind,
  * placed.  The byte is the last byte of the node's key path, and the key
  * of a node which readers reach does not change.  So the byte may change
  * only while no reader can reach the node: a fresh node or a copy, before
- * it is published.  On a node which readers reach, the store writes the
- * value which is already there.  Skip it.  A debug build stops the process
- * when a store which changes the byte reaches a node which readers can
- * reach (ft_ib_node_reachable says what it cannot see).
+ * it is published.  On a node which readers reach, @byte is the value
+ * already there, so skip the store.  In an --enable-rcu-debug build,
+ * abort when the byte changes on a node which ft_ib_node_reachable finds
+ * reachable.  Its comment lists the cases which it cannot see.
  */
 static inline
 void ft_meta_incoming_byte_place(struct cds_ft_metadata *meta, uint8_t byte)
@@ -3948,8 +3952,8 @@ static unsigned int ft_dt_ib_store_probe(const struct cds_ft_metadata *meta,
 	}
 	uatomic_inc(&ft_dt_ib_changed);
 	/*
-	 * Only a node reached through an INTERNAL parent: a compressed parent's
-	 * child has no edge byte of its own, and readers skip it there.
+	 * Only a node reached through an INTERNAL parent: readers do not
+	 * read the byte of a compressed parent's child.
 	 */
 	if (!ft_dt_live_via_pair(meta, &internal) || !internal)
 		return byte;
@@ -5284,11 +5288,10 @@ struct cds_ft_inode_flag *ft_publish_compressed(struct cds_ft *ft,
  *     The test is kept in one predicate here, so the two cannot disagree
  *     about which placement they are describing.
  *
- * ☞ BYTE BEFORE PARENT.  ft_set_parent's internal branch already argues for
- * this order at its own stamp: "Publish the up-walk key byte BEFORE the
- * parent pointer ... a concurrent up-walk that follows the new parent would
- * read the still-stale byte".  A reader that reaches the head through its NEW
- * parent must not find the OLD byte.
+ * ☞ BYTE BEFORE PARENT.  ft_set_parent's internal branch argues for this
+ * order at its own stamp: a concurrent up-walk which follows the new
+ * parent must find the byte already stored.  A reader that reaches the
+ * head through its NEW parent must not find the OLD byte.
  *
  * ★★★ WHY A PLAIN STORE IS THE RIGHT SHAPE HERE, AND WHY THE BYTE MUST NOT BE
  * PUT IN THE TXN.  THE RULE A REKEY WORKS BY IS THAT THE MOVED TOP GETS A FRESH
@@ -5388,10 +5391,9 @@ void ft_head_stamp_incoming_byte(const struct cds_ft *ft,
 	/*
 	 * A re-home does not change the head's key, so the byte of a live
 	 * cell is already this one: skip the store.  A head whose key
-	 * changes (a rekey) gets a fresh cell, stamped while hidden.  A
-	 * debug build stops the process when a store which changes the
-	 * byte reaches a cell linked in the list of a trie which readers
-	 * enter.
+	 * changes (a rekey) gets a fresh cell, stamped before it is
+	 * published.  In a debug build, abort when the byte changes on a
+	 * linked cell (ft_ib_cell_linked) of a trie which is not exclusive.
 	 */
 	cmeta = cds_ft_item_to_metadata(ft_ord_cell_ptr(prev));
 	old = ft_meta_incoming_byte(cmeta);
@@ -5497,7 +5499,7 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		struct cds_ft_metadata *cn_meta =
 			cds_ft_item_to_metadata(
 				(struct cds_ft_inode *) cn);
-		/* The byte before the parent word: see the internal arm. */
+		/* Store the byte first, as the internal arm does. */
 		if (ft_placed_incoming_byte(parent_nf, slot, &byte))
 			ft_meta_incoming_byte_place(cn_meta,
 				FT_DT_IB_STORE(cn_meta, byte));
@@ -5521,7 +5523,7 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		struct cds_ft_metadata *cn_meta =
 			cds_ft_item_to_metadata(
 				(struct cds_ft_inode *) cn);
-		/* The byte before the parent word: see the internal arm. */
+		/* Store the byte first, as the internal arm does. */
 		if (ft_placed_incoming_byte(parent_nf, slot, &byte))
 			ft_meta_incoming_byte_place(cn_meta,
 				FT_DT_IB_STORE(cn_meta, byte));
@@ -5570,20 +5572,19 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		 * Plain internal child: record its parent AND its slot offset
 		 * within the parent.  The parent-pointer backtrack can then
 		 * recover the slot in O(1) (ft_get_parent_slot) without
-		 * re-descending.  ft_set_parent_slot reads meta->parent, so set
-		 * it first.
+		 * re-descending.
 		 */
 		struct cds_ft_metadata *meta =
 			cds_ft_item_to_metadata(ft_node_ptr(child_nf));
 
 		/*
-		 * Store the up-walk key byte BEFORE the parent pointer.
-		 * ft_set_parent_slot needs meta->parent published first to
-		 * compute the offset.  If the parent went first, a concurrent
-		 * up-walk that follows the new parent could read a byte which
-		 * is not yet stored.  So store the byte under the explicit
-		 * @parent_nf here, and let the rcu_assign release order it.
-		 * ft_set_parent_slot below computes the same byte again.
+		 * Store the up-walk key byte BEFORE the parent word.  A
+		 * concurrent up-walk which follows the new parent word must
+		 * find the byte.  The release of rcu_assign_pointer orders
+		 * the two stores.  The debug check of
+		 * ft_meta_incoming_byte_place also needs the old parent word
+		 * (ft_ib_node_reachable).  ft_set_parent_slot below finds the
+		 * same byte and skips the store.
 		 */
 		if (ft_placed_incoming_byte(parent_nf, slot, &byte))
 			ft_meta_incoming_byte_place(meta,

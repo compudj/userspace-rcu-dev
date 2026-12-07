@@ -1705,14 +1705,19 @@ struct ft_pub_rec {
  *     UNHELD).
  * (7) ☑ THESE TWO SHARE ONE WORD.  Neither is transacted, so neither took a
  *     KIND and neither was listed here.  @incoming_byte is stored at every
- *     placement: ft_set_parent_slot, from ft_set_parent AND
- *     ft_publish_to_parent, i.e. every publish path, and the txn re-parent
- *     records.  The up-walk reads it at the same time.  So the byte may
- *     CHANGE only on an item which no reader reaches: a fresh node, a copy
- *     or a fresh cell, before it is published.  On an item which readers
- *     reach, a placement stores the value already there, and skips it
- *     (ft_meta_incoming_byte_place).  A debug build stops the process when
- *     a store which changes the byte reaches an item which readers reach.
+ *     placement, by these functions:
+ *       - ft_set_parent_slot, which ft_set_parent and ft_publish_to_parent
+ *         call, i.e. every publish path;
+ *       - the txn re-parent records, ft_reparent_record_meta and
+ *         ft_glue_record_back_edge_slot;
+ *       - ft_head_stamp_incoming_byte, for the cell of a head.
+ *     The up-walk reads it at the same time, without a lock.  So the byte
+ *     may CHANGE only on an item which no reader reaches.  That is a fresh
+ *     node, a copy or a fresh cell, before it is published.  On an item
+ *     which readers reach, a placement finds the value already there and
+ *     skips the store (ft_meta_incoming_byte_place).  An --enable-rcu-debug
+ *     build aborts when a store which changes the byte reaches an item
+ *     which readers reach.
  *
  *     It used to be a BITFIELD of the tail word: each write was a
  *     read-modify-write of the whole word, @alloc_index included, racing
@@ -2137,8 +2142,8 @@ struct cds_ft_metadata {
 	 * speculative_key_offset (e.g. an EAGER trie).
 	 *   - under an internal parent: the byte which indexes the slot.
 	 *   - under a compressed parent: the run's last key byte.  The up-walk
-	 *     takes it from the run there, but a split of the run moves this
-	 *     node under an internal parent, which reads it.
+	 *     takes it from the run there.  But a split of the run moves this
+	 *     node under an internal parent, where the up-walk reads it.
 	 *   - external head: stored in the head's CELL metadata (the cell is the
 	 *     head's metadata record), set to the key's last byte at insert.
 	 * It is stored at every placement, and CHANGED only while no reader
