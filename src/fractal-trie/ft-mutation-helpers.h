@@ -25342,22 +25342,22 @@ void ft_glue_track(struct ft_glue *g,
 /*
  * Drop a tracked glue node that has been consumed (chain-merge absorbs a
  * freshly-built compressed wrapper and frees it during the build).  Match
- * by underlying node identity so a plain-flag tracking entry is found
- * even when the absorbed reference is skip-encoded.  No-op if absent.
+ * by node address.  An entry of @g->built is never a SKIP_X form
+ * (ft_glue_track asserts it), so it needs no SKIP_X lookup.  No-op if
+ * absent.
  */
 static
 void ft_glue_untrack(struct cds_ft *ft, struct ft_glue *g, void *node_ptr)
 {
 	int i;
 
+	(void) ft;
 	for (i = 0; i < g->nr_built; i++) {
 		struct cds_ft_inode_flag *nf = g->built[i];
 		void *p;
 
 		if (ft_node_compressed(nf))
 			p = ft_compressed_node_ptr(nf);
-		else if (ft_node_skip_compressed(nf))
-			p = ft_skip_to_compressed(ft, nf);
 		else
 			p = ft_node_ptr(nf);
 		if (p == node_ptr) {
@@ -25445,7 +25445,7 @@ struct cds_ft_compressed_node *ft_glue_skip_to_compressed(struct cds_ft *ft,
  * Test whether @child names a node currently in the glue's tracked
  * (fresh, unpublished) set.  Match by underlying node identity so a
  * plain-flag tracking entry is found even when @child is the skip-
- * encoded form (or vice versa).  A skip-encoded @child is answered as of
+ * encoded form.  A skip-encoded @child is answered as of
  * the commit: do not pass one read from a reader-reachable slot (see
  * ft_glue_skip_child_edge).
  */
@@ -25470,10 +25470,9 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
 		struct cds_ft_inode_flag *nf = g->built[i];
 		void *bp;
 
+		/* No SKIP_X form here: ft_glue_track asserts it. */
 		if (ft_node_compressed(nf))
 			bp = ft_compressed_node_ptr(nf);
-		else if (ft_node_skip_compressed(nf))
-			bp = ft_glue_skip_to_compressed(ft, g, nf);
 		else
 			bp = ft_node_ptr(nf);
 		if (bp == cp)
@@ -29492,7 +29491,7 @@ void ft_glue_take_refused(struct ft_glue *g)
  * Splice wrapper (cds_ft_graft): fuse a run-splice into the attach flip-txn.
  * Records the <=4 run-splice boundary edges: @run's two outer links and the
  * two @dst neighbour back-edges.  Commits them via the edge core, and arms
- * @run when they took effect.  @run NULL => list off.
+ * @run only when they take effect.  @run NULL => list off.
  */
 static
 enum urcu_txn_status ft_glue_txn_commit(struct cds_ft *ft, struct ft_glue *g,
