@@ -4374,7 +4374,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 *  - it records no retire for the head, which is app-owned;
 		 *  - it returns a fresh union M.
 		 * The EMPTY-dst graft arm had none of that. It runs
-		 * ft_rekey_cow_stop and ft_store_at_graft_point. The payload
+		 * ft_rekey_cow_stop and the NOSPLIT store. The payload
 		 * back edge of the latter was a plain store, on the premise
 		 * that the payload is a fresh invisible copy. For a live
 		 * head, that store is reader-visible and survives an abort.
@@ -4382,7 +4382,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * The leg that closes it is exactly the two things the old
 		 * comment named, and nothing else:
 		 *  - RECORD THE BACK EDGE. @glue.payload_live routes
-		 *    ft_store_at_graft_point's NOSPLIT arm through
+		 *    the NOSPLIT store's arm through
 		 *    ft_glue_defer_edge_origin. That reaches the same
 		 *    external arm the merge side uses.
 		 *  - SKIP THE RETIRE. There is nothing to COW, so
@@ -5895,7 +5895,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		bctx.held.nr_extra = nr_marks;
 		/*
 		 * THE PAYLOAD IS THE LIVE HEAD, not a COW copy.  So the
-		 * NOSPLIT arm of ft_store_at_graft_point must RECORD its back
+		 * NOSPLIT store must RECORD its back
 		 * edge.  It must not plain-store it ahead of the publish.
 		 * ☞ @payload_live.
 		 * The BRANCH arm needs nothing: there the payload is the branch's
@@ -7220,8 +7220,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		cds_ft_alloc_reserve_drain(ft, &reserve);	/* GLUE builds its own cluster */
 	} else {
 		/*
-		 * Drive prepare + commit SEPARATELY (not the combined
-		 * ft_store_at_graft_point wrapper).  The reserve
+		 * Drive prepare and commit as two calls.  The reserve
 		 * recompaction's relocated old dst-parent copy
 		 * (@gst_st.old_recompacted_node) is then visible here.  The
 		 * graft ALWAYS relocates the attach node for its atomic

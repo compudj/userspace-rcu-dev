@@ -19,7 +19,7 @@
  * Build-invisible diverge split for cds_ft_graft (the merge variant of
  * ft_split_compressed_graft).
  *
- * The legacy split publishes a 1-child branch, and ft_store_at_graft_point
+ * The legacy split publishes a 1-child branch, and the NOSPLIT store
  * then completes it.  That later attach can fail.  An OOM there leaves a
  * non-canonical internal node live.  This function builds the COMPLETE
  * attach cluster invisibly instead:
@@ -981,14 +981,11 @@ old_dir_built:
 /*
  * The NOSPLIT graft-point store.  It is split into a fallible build (prepare)
  * and a failure-free publish (commit), so that the two halves can straddle
- * the caller's source mutation.  The two callers use it differently:
- * - cds_ft_graft runs both halves back-to-back, via the combined
- *   ft_store_at_graft_point wrapper below.  It does so after it has unlinked
- *   the source root and drained.
- * - cds_ft_merge_at's diverged-dst move runs prepare while the source is
- *   still pristine.  It then unlinks the source subtree, drains, and
- *   commits.  So its only fallible dst step finishes before the source is
- *   touched, and there is no rollback to leak from.
+ * the caller's source mutation.  cds_ft_graft and cds_ft_merge_at's
+ * diverged-dst move both run prepare while the source is still as it was,
+ * and commit after their last fallible step.  So the only fallible dst step
+ * finishes before the source is touched, and there is no rollback to leak
+ * from.
  *
  * (The diverging case is built invisibly by ft_split_compressed_graft_build,
  * not here.)
@@ -2033,137 +2030,6 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 	return cst;
 }
 
-#ifdef FEATURE_FT_MERGE	/* only the merge calls it */
-/*
- * Combined NOSPLIT store: run prepare, then commit, back to back.  The
- * callers run it after the source-root unlink and the drain.
- *
- * The slot proxy and the ordered-list run-splice both go through
- * @glue->txn.  The caller created or took that txn, and reserved it before
- * its last fallible step.  So this post-drain store has no fallible
- * allocation left:
- *  - node allocations draw from the reserve;
- *  - flip latches draw from the reserved txn.
- *
- * A non-NULL @run fuses an ordered-list run-splice into the structural
- * publish flip.  This holds for both store shapes: the in-place slot proxy
- * and the displaced-external forward publish.
- */
-static
-enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
-		const uint8_t *key, size_t key_len,
-		struct ft_descent *d,
-		struct cds_ft_inode_flag *graft_payload,
-		unsigned long graft_external_count,
-		struct cds_ft_inode_flag **attached_nf,
-		unsigned int *attached_depth,
-		struct ft_glue *glue,
-			struct ft_graft_run *run,
-		long count_delta, unsigned int rs_bound)
-{
-	struct ft_graft_store_state st;
-	enum cds_ft_status status;
-	enum urcu_txn_status cst;
-
-	status = ft_store_at_graft_point_prepare(ft, key, key_len, d,
-			graft_payload, graft_external_count, glue,
-			/*outer*/ NULL, &st);
-	if (status != CDS_FT_STATUS_OK) {
-		/*
-		 * Prepare failed.  It reports BUSY when its reserve could
-		 * not lock the attach node: only the lock fault knob does
-		 * that here (see ft_store_at_graft_point_prepare).  It also
-		 * reports MEMORY_ERROR, and POPULATED for an occupied point.
-		 *
-		 * Nothing is committed and @glue->txn is still alive.
-		 * Destroy the txn, then free the invisible build (see
-		 * ft_glue_abort).  The caller (cds_ft_merge_at's
-		 * post-unlink retry) then only needs to re-descend.
-		 *
-		 * Only cds_ft_merge_at calls this combined wrapper.
-		 * cds_ft_graft drives prepare and commit separately and
-		 * does its own cleanup.
-		 */
-		if (glue->txn)
-			ft_flip_txn_destroy(glue->txn);
-		ft_glue_abort(ft, glue);
-		return status;
-	}
-	/*
-	 * Re-state the moved and fresh nodes (design section 7.4), as
-	 * ft_graft_keylen does between the same two steps.  The records
-	 * ride the commit below.
-	 */
-	if (ft->rank_state) {
-		struct ft_rank_restate rs = {
-			.ft = ft, .t = glue->txn, .glue = glue,
-		};
-
-		(void) ft_rank_restate_walk(&rs, st.attached,
-			st.attached_depth,
-			st.displaced_shape ? st.pnf : st.dest);
-		/* @rs_bound: the caller's reservation for these records. */
-		urcu_assert_debug(rs.nr_records <= rs_bound);
-	}
-	cst = ft_store_at_graft_point_commit(ft, attached_nf, attached_depth,
-			run, &st, count_delta);
-	if (cst != URCU_TXN_STATUS_OK) {
-		/*
-		 * Drop: the store commit failed.  The commit consumed
-		 * @glue->txn.  The retire rolled back, so the OLD nodes
-		 * stay LIVE.  Whoever finally commits reclaims them.
-		 *
-		 * Free this attempt's UNPUBLISHED new nodes:
-		 *  - the glue cluster (every fresh node ft_glue_track'd);
-		 *  - @st.dest, when the reserve RELOCATED the attach node.
-		 *    It is the unpublished relocated copy.
-		 *    ft_node_recompact allocated it directly, so it is NOT
-		 *    glue-tracked.
-		 *
-		 * An in-place recompact leaves @st.dest == the LIVE
-		 * d->up[0].nf: do NOT free it.  Signal the caller to re-descend
-		 * and retry.
-		 *
-		 * First put back the parent pointers which the commit
-		 * rewrote in the payload, before the abort frees the
-		 * cluster they name.  The payload is out of the source and
-		 * owned by the merge, which no reader reaches.  The retry
-		 * then starts from the payload as the unlink left it.
-		 */
-		if (ft_glue_revert(glue))
-			FT_GLUE_REVERT_COUNT(FT_GLUE_REVERT_MERGE_STORE);
-		ft_glue_abort(ft, glue);
-		if (st.old_recompacted_node)
-			free_cds_ft_node_unpublished(ft, ft_node_ptr(st.dest));
-		/*
-		 * Keep the engine's two outcome spaces apart.  Do not
-		 * collapse both into "out of memory":
-		 *  - URCU_TXN_STATUS_ABORT is contention.  It is "NOT an
-		 *    error", as rcu-txn-status.h puts it.  Nothing was
-		 *    published, so it is BUSY.
-		 *  - Only a genuine URCU_TXN_STATUS_MEMORY_ERROR is an
-		 *    allocation failure.
-		 * The only caller, cds_ft_merge_at, retries on either.  But
-		 * a conflict reported as ENOMEM sends a future reader after
-		 * an allocator bug that never existed.
-		 *
-		 * No peer aborts this commit.  cds_ft_merge_at runs it
-		 * while no other op of @ft holds, takes or flips a word
-		 * (see ft_store_at_graft_point_prepare).  Only the lock
-		 * fault knob does, in a FINE trie, when the graft point
-		 * displaces an external.  It refuses the lock of the
-		 * publish parent, the node which holds that external.
-		 * ft_glue_txn_commit takes that lock through
-		 * ft_glue_lock_anchors (test_graft_point_lock_fault).
-		 */
-		return cst == URCU_TXN_STATUS_ABORT ?
-			CDS_FT_STATUS_BUSY_ERROR :
-			CDS_FT_STATUS_MEMORY_ERROR;
-	}
-	return CDS_FT_STATUS_OK;
-}
-#endif /* FEATURE_FT_MERGE */
-
 /*
  * Outcome of ft_graft_build's build-invisible prep descent.
  */
@@ -2189,7 +2055,7 @@ enum ft_graft_prep {
  *    the glue, and there is nothing to roll back.
  *  - FT_GRAFT_PREP_NOSPLIT: the graft point is only located in @d.
  *    graft_keylen completes via the legacy post-sync
- *    ft_store_at_graft_point.
+ *    NOSPLIT store (prepare, commit).
  *  - FT_GRAFT_PREP_POPULATED: the graft point is occupied.  The key ends
  *    inside an existing compressed path.
  */
@@ -3279,7 +3145,7 @@ retry_attach:
 		 * Self-secure the NOSPLIT store BEFORE the point of no
 		 * return (the source-root swap below).  Draw a generous node
 		 * reserve here, where failure is clean: nothing is published
-		 * yet.  It makes the post-swap ft_store_at_graft_point
+		 * yet.  It makes the post-swap NOSPLIT store commit
 		 * unfailable.
 		 *
 		 * The old rollback re-published the source root on a store
@@ -3841,7 +3707,7 @@ retry_attach:
 			 * Non-split attach: the payload subtrie is built into
 			 * @glue with its back-pointers deferred, recompacted into
 			 * the live graft-point node, and published -- all inside
-			 * ft_store_at_graft_point.  Every node draws from the
+			 * the NOSPLIT store.  Every node draws from the
 			 * reserve (self-secured above, or the caller's) and the
 			 * slot proxy + run-splice edges draw from the pre-reserved
 			 * @glue.txn, so the store has no allocation left to
@@ -4029,7 +3895,7 @@ retry_attach:
 		 * FOLDED onto the attach commit above:
 		 *  - glue.count_delta for the GLUE diverge and
 		 *    displaced-external shapes;
-		 *  - ft_store_at_graft_point's count_delta for the in-place
+		 *  - the store commit's count_delta for the in-place
 		 *    / recompact-relocate slot shapes.
 		 * So it flips ATOMICALLY with the structural publish, and is
 		 * exact under concurrent writers.  There is no post-commit

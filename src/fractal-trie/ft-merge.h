@@ -3016,6 +3016,77 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 }
 
 /*
+ * Return true when a fault knob is armed.  A failed attach commit of
+ * ft_merge_graft_subpos_inplace then retries instead of aborting (see
+ * ft_merge_attach_check).
+ */
+static inline
+bool ft_merge_fault_armed(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	return cds_ft_fault_any_armed();
+#else
+	return false;
+#endif
+}
+
+/*
+ * Abort the process after a failed attach commit of
+ * ft_merge_graft_subpos_inplace.  @status is the commit's status.
+ *
+ * The source subtree is already unlinked from the source trie.  Returning
+ * an error would lose the moved keys.  A retry would loop forever if the
+ * cause lasts, such as an allocation failure.  But the commit cannot fail:
+ * - every allocation it needs is done before the unlink.  The txn and its
+ *   records are reserved, and the nodes are built or drawn from the
+ *   reserve;
+ * - no other writer runs on either trie.  dst is held by the bulk gate
+ *   and the FT-wide lock, and the source is exclusive.  So no lock take
+ *   is refused and no commit aborts.
+ * A failure means that this premise is false.  So abort, as
+ * ft_flip_txn_commit_unfailable does.
+ *
+ * Return instead, and let the caller retry the attach, in two cases:
+ * - a call which started with a fault knob armed (@knob_armed).  The knobs
+ *   force these failures on purpose (test_glue_commit_revert,
+ *   test_graft_point_lock_fault).  Each knob fires once, so the retry ends,
+ *   unless an allocation keeps failing: the retry then waits for memory;
+ * - a build which lets point ops run beside a bulk op, as for
+ *   ft_rekey_check_refusal.
+ */
+static
+void ft_merge_attach_check(struct cds_ft *dst_ft, int status, bool knob_armed)
+{
+	if (knob_armed)
+		return;
+#if !FT_BULK_WIDE_LOCK || defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
+	defined(FT_RED_ACQ_LANE_OFFLINE)
+	return;			/* point ops can run beside this op */
+#endif
+	fprintf(stderr, "FT UNFAILABLE COMMIT FAILED: merge attach, status %d, "
+		"cds_ft=%p -- the source subtree is already unlinked, and no "
+		"other writer runs\n", status, (void *) dst_ft);
+	fflush(stderr);
+	abort();
+}
+
+/*
+ * Free what a prepared NOSPLIT store (@gst) holds which the glue does not
+ * track: the copy of the attach node, when the prepare relocated it.  Call it
+ * when the store is not committed, after the glue's txn is gone (destroyed,
+ * or consumed by the commit) and the glue aborted.  An in-place recompact
+ * leaves @gst->dest the live node: it is not freed.  A GLUE attach has no
+ * store, so @prep says whether @gst is valid.
+ */
+static
+void ft_merge_store_unprepare(struct cds_ft *dst_ft, enum ft_graft_prep prep,
+		struct ft_graft_store_state *gst)
+{
+	if (prep == FT_GRAFT_PREP_NOSPLIT && gst->old_recompacted_node)
+		free_cds_ft_node_unpublished(dst_ft, ft_node_ptr(gst->dest));
+}
+
+/*
  * Graft a SUB-position source subtree into a dst position that is ABSENT at
  * @dst_key (the diverged-dst case).  The graft is build-invisible and does
  * NOT re-root the payload.  It is the leak-free reorder for cds_ft_merge_at's
@@ -3037,8 +3108,13 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
  *   ft_graft_build assembles the whole split cluster invisibly, with no
  *   reserve;
  * - a NOSPLIT point: an empty slot at @dst_key, or a built branch /
- *   displaced external.  ft_store_at_graft_point grafts it post-drain.  It
- *   draws from a pre-filled reserve, so it cannot fail on the arena.
+ *   displaced external.  ft_store_at_graft_point_prepare builds it before
+ *   the unlink, from a pre-filled reserve, and
+ *   ft_store_at_graft_point_commit publishes it after the unlink.
+ * Every allocation of the attach happens before the unlink.  So after the
+ * unlink, the attach commit cannot fail (see
+ * ft_merge_attach_check).  An allocation failure returns MEMORY_ERROR with
+ * both tries as they were.
  * The caller returns the status as is: every return here ends the merge.
  *
  * @okey_dst / @okey_src are ORDINAL.  @dst_key is the APPLICATION dst key
@@ -3078,44 +3154,42 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	struct ft_detach_run *srunp = NULL;
 	size_t src_max, nm, dm;
 	/*
-	 * The commit below cannot conflict with a peer.  The merge is the
+	 * The attach commit cannot conflict with a peer.  The merge is the
 	 * bulk op: it holds the FT-wide lock from the descent to the commit.
-	 * The source is exclusive, so no drain seam runs in a merge.  The
-	 * retry serves an acquire miss.
+	 * The source is exclusive, so no drain seam runs in a merge.
 	 *
-	 * Such a miss fails the commit AFTER @ft_merge_unlink_src_subtree
-	 * already excised the source subtree.  That unlink PRESERVES @payload
-	 * (owned by this op, src pristine-empty).  So the whole dst-side
-	 * attach (re-descend -> build -> commit) is a retryable one-shot:
-	 * - @already_unlinked guards the src-side excise + the ordered-list
-	 *   run capture, so a retry re-runs only the dst attach;
-	 * - @glue.fence_split_cn fences the compressed divergence node (as
-	 *   cds_ft_graft).  A fence miss goes FT_GRAFT_PREP_RETRY ->
-	 *   re-descend.
-	 * Mirrors cds_ft_graft's post-swap store retry.
+	 * Before the source unlink, three refusals go back to retry_merge.
+	 * Each leaves both tries as they were:
+	 * - a fence miss on the compressed divergence node
+	 *   (@glue.fence_split_cn, FT_GRAFT_PREP_RETRY), as in cds_ft_graft;
+	 * - a refused lock of the attach node in the NOSPLIT prepare (BUSY);
+	 * - a refused source unlink.
+	 * With the locks the merge holds, only a fault knob causes them.
 	 *
-	 * The retry also serves the source unlink itself, when the unlink
-	 * was refused (only a fault knob refuses it).  Nothing is
-	 * unlinked then: @already_unlinked stays false, both tries are as
-	 * they were, and the retry runs the whole attempt again.
-	 *
-	 * Under the MCAS engine, with the MW LOCK_FINE drop, the MCAS commit
-	 * (GLUE) or the recompact prepare (NOSPLIT) could conflict with a
-	 * peer.  The commit was unfailable only under the FT-wide lock.
+	 * After the unlink, the attach commit cannot fail (see
+	 * ft_merge_attach_check), unless a fault knob forces it.  The retry
+	 * then attaches @payload again.  The unlink keeps @payload intact and
+	 * owned by this op.  @already_unlinked skips the source unlink and the
+	 * ordered-list run capture on that retry.
 	 */
 	bool already_unlinked = false;
 	struct ft_flip_txn *run_splice_txn = NULL;
 	/* Sampled before any attempt: see ft_fault_lock_armed(). */
 	const bool fault_armed = ft_fault_lock_armed();
+	/* Sampled before any attempt: see ft_merge_attach_check(). */
+	const bool knob_armed = ft_merge_fault_armed();
+	/* The NOSPLIT store, prepared before the unlink. */
+	struct ft_graft_store_state gst = { .glue = NULL };
 
 	/*
 	 * Classify the dst graft point with a build-invisible prep.  A GLUE
 	 * diverge builds the whole split cluster into @glue (referencing @payload
 	 * by deferred edge), published failure-free after the drain.  A NOSPLIT
-	 * point is grafted post-drain by ft_store_at_graft_point drawing from a
-	 * pre-filled reserve, so it likewise cannot fail on an arena allocation.
-	 * Either way the source unlink is the single last fallible step, so an OOM
-	 * leaves both tries pristine -- no rollback, no leak.
+	 * point is built by ft_store_at_graft_point_prepare before the unlink,
+	 * drawing from a pre-filled reserve.  Its commit after the unlink
+	 * allocates nothing.  Either way the source unlink is the single
+	 * last fallible step, so an OOM leaves both tries pristine -- no
+	 * rollback, no leak.
 	 */
 	unsigned long rm_depth __attribute__((unused)) = 0;
 	/*
@@ -3166,9 +3240,9 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * The reservation adds one as a spare for release builds.  No
 	 * record needs it.  The stay node of a GLUE split keeps its depth
 	 * and its state, and ft_rs_node asserts that the walk never records
-	 * it.  The debug assertions nr_records <= rs_bound after the walk
-	 * (here and in ft_store_at_graft_point) check the bound without the
-	 * spare, so they catch an undercount.
+	 * it.  The debug assertions nr_records <= rs_bound, after the GLUE
+	 * and the NOSPLIT walks below, check the bound without the spare.
+	 * So they catch an undercount.
 	 */
 	unsigned int rs_bound = ft_rank_restate_bound(dst_ft, payload,
 		(unsigned int) dst_key_len);
@@ -3270,13 +3344,13 @@ retry_merge:
 		 * Pre-fill the store's node reserve while both tries are still
 		 * pristine.  The store's slot proxy + run-splice edges draw from the
 		 * already-reserved @glue.txn, so no separate flip batch is needed.
-		 * Securing the reserve here, before the source unlink, makes
-		 * the post-drain store wholly failure-free.  So the unlink is
-		 * the true last fallible step and nothing strands.
+		 * The prepare below draws from it before the source unlink.
+		 * So the unlink stays the last fallible step.
 		 *
 		 * Use the GENEROUS superset fill, not a hand-rolled exact
-		 * manifest.  ft_graft_keylen's NOSPLIT attach does the same for
-		 * the same ft_store_at_graft_point.  Predicting the store's
+		 * manifest.  ft_graft_keylen's NOSPLIT attach does the same
+		 * for the same ft_store_at_graft_point_prepare.  Predicting
+		 * the store's
 		 * node set is fragile.  For example, attaching a high byte
 		 * forces a RANGE recompact of the attach node even within its
 		 * child capacity.  An exact count heuristic misses that grow:
@@ -3310,13 +3384,13 @@ retry_merge:
 	 * absent/diverged dst point this is dead code.  That point is d.nf ==
 	 * NULL at key_len, the only shape this helper is dispatched for.  A
 	 * retry (post-unlink) cannot newly occupy the point under the disjoint
-	 * exclusive-src contract.  So the store's own POPULATED discrimination
+	 * exclusive-src contract.  So the prepare's own POPULATED check
 	 * (below) stays a dead assert there too.
 	 */
 	/*
 	 * Re-state the moved and fresh nodes of a GLUE split, as
 	 * ft_graft_keylen does.  The records ride the commit below.  A
-	 * NOSPLIT attach runs its walk in ft_store_at_graft_point.
+	 * NOSPLIT attach runs its walk after the unlink, below.
 	 */
 	if (prep == FT_GRAFT_PREP_GLUE && dst_ft->rank_state) {
 		struct ft_rank_restate rs = {
@@ -3339,6 +3413,61 @@ retry_merge:
 		ft_txn_attempt_end(&optxn, rm_open);
 		rm_open = false;
 		return CDS_FT_STATUS_POPULATED_ERROR;
+	}
+
+	/*
+	 * NOSPLIT: build the store before the unlink, as cds_ft_graft does
+	 * before its source root swap.  The prepare can fail: its recompact
+	 * widens @glue.txn (ft_flip_txn_reserve_extra), and the lock take of
+	 * the attach node can be refused.  It does not change @payload.  The
+	 * new parent pointers of @payload go through @glue, and the commit
+	 * applies them.  So a failure here leaves both tries as they were.
+	 * The commit after the unlink then allocates nothing.  The rank
+	 * re-state walk runs after the unlink: it stores the heat of source
+	 * nodes with plain stores, and its records are reserved.
+	 */
+	if (prep == FT_GRAFT_PREP_NOSPLIT) {
+		enum cds_ft_status pst;
+
+		cds_ft_alloc_reserve_activate(dst_ft, &reserve);
+		pst = ft_store_at_graft_point_prepare(dst_ft, okey_dst,
+				dst_key_len, &d, payload, cnt_src, &glue,
+				/*outer*/ NULL, &gst);
+		cds_ft_alloc_reserve_deactivate(dst_ft);
+		cds_ft_alloc_reserve_drain(dst_ft, &reserve);
+		if (pst != CDS_FT_STATUS_OK) {
+			/*
+			 * Nothing is committed and @glue.txn is still alive.
+			 * Destroy it, then free the invisible build.  Before
+			 * the unlink, return MEMORY_ERROR: both tries are as
+			 * they were.  Retry on BUSY, a refused lock of the
+			 * attach node.  Only the lock fault knob causes it (see
+			 * ft_store_at_graft_point_prepare).  After the unlink,
+			 * retry on any failure: @payload is already out of the
+			 * source.  POPULATED was caught above, before the
+			 * unlink.
+			 */
+			urcu_assert_debug(pst != CDS_FT_STATUS_BUSY_ERROR
+				|| fault_armed);
+			if (glue.txn)
+				ft_flip_txn_destroy(glue.txn);
+			ft_glue_abort(dst_ft, &glue);
+			if (pst == CDS_FT_STATUS_POPULATED_ERROR) {
+				/* Never after the unlink: see above. */
+				assert(!already_unlinked);
+				ft_txn_attempt_end(&optxn, rm_open);
+				rm_open = false;
+				return pst;
+			}
+			if (already_unlinked || pst == CDS_FT_STATUS_BUSY_ERROR) {
+				ft_txn_attempt_bail(&optxn, rm_open);
+				rm_open = false;
+				goto retry_merge;
+			}
+			ft_txn_attempt_end(&optxn, rm_open);
+			rm_open = false;
+			return pst;
+		}
 	}
 
 	/*
@@ -3397,6 +3526,7 @@ retry_merge:
 				cds_ft_alloc_reserve_drain(dst_ft, &reserve);
 				ft_flip_txn_destroy(glue.txn);
 				ft_glue_abort(dst_ft, &glue);
+				ft_merge_store_unprepare(dst_ft, prep, &gst);
 				ft_txn_attempt_end(&optxn, rm_open);
 				rm_open = false;
 				return CDS_FT_STATUS_MEMORY_ERROR;
@@ -3424,6 +3554,7 @@ retry_merge:
 			cds_ft_alloc_reserve_drain(dst_ft, &reserve);
 			ft_flip_txn_destroy(glue.txn);
 			ft_glue_abort(dst_ft, &glue);
+			ft_merge_store_unprepare(dst_ft, prep, &gst);
 			if (uret == -EAGAIN) {
 				ft_txn_attempt_bail(&optxn, rm_open);
 				rm_open = false;
@@ -3485,16 +3616,9 @@ retry_merge:
 		cst = ft_glue_txn_commit(dst_ft, &glue, run_arg);
 		if (cst != URCU_TXN_STATUS_OK) {
 			/*
-			 * An ABORT here is an acquire miss: nothing was
-			 * parked.  A MEMORY_ERROR comes from a cell take, or
-			 * from the attach commit fault knob.  The merge
-			 * retries both, because the payload is already out
-			 * of the source.
-			 *
-			 * The GLUE commit's footprint is the forward
-			 * publish + fused run-splice + fenced retires.  Under
-			 * the MCAS engine, with the MW LOCK_FINE drop, it
-			 * could also conflict with a peer.
+			 * Only a fault knob makes this commit fail.
+			 * ft_merge_attach_check below aborts in the other
+			 * cases (see there).
 			 *
 			 * dst is byte-for-byte unchanged and the run-splice is
 			 * not applied.  ft_glue_txn_commit consumed glue.txn.
@@ -3508,6 +3632,7 @@ retry_merge:
 			 * that none names the cluster the abort frees.  No
 			 * reader reaches the owned payload.
 			 */
+			ft_merge_attach_check(dst_ft, (int) cst, knob_armed);
 			if (ft_glue_revert(&glue))
 				FT_GLUE_REVERT_COUNT(FT_GLUE_REVERT_MERGE_GLUE);
 			ft_glue_abort(dst_ft, &glue);
@@ -3520,63 +3645,56 @@ retry_merge:
 		ft_glue_fini(&glue);
 	} else {
 		/*
-		 * NOSPLIT: graft the in-place payload at @d.  Node allocations draw
-		 * from the reserve and the slot proxy + run-splice edges from the
-		 * pre-reserved @glue.txn.  The store can still fail after the
-		 * source is already excised: BUSY (only the lock fault knob)
-		 * or MEMORY_ERROR.  Re-attach the owned @payload via the
-		 * retry.
+		 * NOSPLIT: publish the store prepared before the unlink.  Its
+		 * slot edge, relocation edges and run-splice edges go into the
+		 * reserved @glue.txn.  It allocates nothing.
 		 */
 		unsigned int adepth = 0;
-		enum cds_ft_status st;
+		enum urcu_txn_status cst;
 
-		cds_ft_alloc_reserve_activate(dst_ft, &reserve);
-		st = ft_store_at_graft_point(dst_ft, okey_dst, dst_key_len, &d,
-				payload, cnt_src, &attached_nf, &adepth, &glue,
-				run_arg,
-				(long) cnt_src, rs_bound);
-		cds_ft_alloc_reserve_deactivate(dst_ft);
-		cds_ft_alloc_reserve_drain(dst_ft, &reserve);
-		if (st != CDS_FT_STATUS_OK) {
+		/*
+		 * Re-state the moved and fresh nodes (design section 7.4), as
+		 * ft_graft_keylen does between the prepare and the commit.
+		 * The records ride the commit.
+		 */
+		if (dst_ft->rank_state) {
+			struct ft_rank_restate rs = {
+				.ft = dst_ft, .t = glue.txn, .glue = &glue,
+			};
+
+			(void) ft_rank_restate_walk(&rs, gst.attached,
+				gst.attached_depth,
+				gst.displaced_shape ? gst.pnf : gst.dest);
+			urcu_assert_debug(rs.nr_records <= rs_bound);
+		}
+		cst = ft_store_at_graft_point_commit(dst_ft, &attached_nf,
+				&adepth, run_arg, &gst, (long) cnt_src);
+		if (cst != URCU_TXN_STATUS_OK) {
 			/*
-			 * ft_store_at_graft_point already freed its invisible build +
-			 * txn (and, on a commit abort, the relocated copy) and cleaned
-			 * up @glue.  Discriminate the failure class:
+			 * Only a fault knob makes this commit fail.
+			 * ft_merge_attach_check below aborts in the other
+			 * cases (see there).  The
+			 * lock knob refuses the lock of the publish parent
+			 * when the graft point displaces an external
+			 * (test_graft_point_lock_fault).
 			 *
-			 * - POPULATED is a PERMANENT occupied-point condition, NOT a
-			 *   transient conflict -- retrying it would LIVELOCK and strand
-			 *   the owned @payload.  It cannot happen after the
-			 *   unlink, so assert, as the pre-unlink PREP_POPULATED
-			 *   arm does.  The prep found the point empty, and no
-			 *   peer writer runs on either trie until this store
-			 *   commits:
-			 *   - cds_ft_merge_at holds dst's bulk gate
-			 *     (CDS_FT_SCOPED_BULK_GATE) around the whole op;
-			 *   - src is exclusive.
-			 *   See WHY THE BULK ROOT TAKES NEED NO LANE.
-			 * - Everything else is transient: re-descend and
-			 *   re-attach the owned @payload.  BUSY_ERROR means
-			 *   that the reserve could not lock, or that the
-			 *   store's commit ABORTed.  No peer causes either
-			 *   here.  Only the lock fault knob does
-			 *   (test_graft_point_lock_fault; see
-			 *   ft_store_at_graft_point_prepare and
-			 *   ft_store_at_graft_point).  MEMORY_ERROR is a real
-			 *   allocation failure.  Both retry.  They are kept
-			 *   distinct, so that a conflict never has to be read
-			 *   as an OOM.
+			 * The commit consumed @glue.txn.  First put back the
+			 * parent pointers which the commit rewrote in the
+			 * payload, before the abort frees the cluster they
+			 * name.  No reader reaches the owned payload.  Then
+			 * free this attempt's unpublished nodes
+			 * (ft_glue_abort, ft_merge_store_unprepare).  The
+			 * retry re-descends and re-attaches the owned
+			 * @payload.
 			 */
-			urcu_assert_debug(st != CDS_FT_STATUS_BUSY_ERROR
-				|| fault_armed);
-			if (st == CDS_FT_STATUS_POPULATED_ERROR) {
-				assert(!already_unlinked);
-				ft_txn_attempt_end(&optxn, rm_open);
-				rm_open = false;
-				return CDS_FT_STATUS_POPULATED_ERROR;
-			}
+			ft_merge_attach_check(dst_ft, (int) cst, knob_armed);
+			if (ft_glue_revert(&glue))
+				FT_GLUE_REVERT_COUNT(FT_GLUE_REVERT_MERGE_STORE);
+			ft_glue_abort(dst_ft, &glue);
+			ft_merge_store_unprepare(dst_ft, prep, &gst);
 			ft_txn_attempt_bail(&optxn, rm_open);
-		rm_open = false;
-		goto retry_merge;
+			rm_open = false;
+			goto retry_merge;
 		}
 		ft_glue_fini(&glue);
 	}
@@ -3585,7 +3703,7 @@ retry_merge:
 	 * Order-statistics: the +cnt_src ancestor walk is now FOLDED onto the
 	 * attach commit above.  The GLUE diverge and displaced-external shapes
 	 * use glue.count_delta.  The in-place / recompact-relocate slot shapes
-	 * use ft_store_at_graft_point's count_delta.  So the walk flips
+	 * use ft_store_at_graft_point_commit's count_delta.  So the walk flips
 	 * ATOMICALLY with the structural publish, which is exact under
 	 * concurrent writers.
 	 */

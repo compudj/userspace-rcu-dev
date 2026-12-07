@@ -21377,7 +21377,7 @@ bool ft_ord_cell_find_splice_pos_coherent(struct cds_ft *dst, const uint8_t *key
  *   - the two @dst neighbour back-edges.  Under the sentinel topology these
  *     double as the @dst head/tail repair.
  * The append is split out so that a bulk graft can FUSE these edges with its
- * structural attach publish in ONE flip (ft_store_at_graft_point's batch).
+ * structural attach publish in ONE flip (the NOSPLIT store's batch).
  * That closes the appear-side cross-view window.  This function is the
  * appear-side dual of ft_ord_cell_run_detach_edges.  ft_ord_cell_run_splice
  * is the standalone (two-commit) wrapper.
@@ -21576,7 +21576,7 @@ void ft_ord_cell_run_splice(struct cds_ft *dst, struct ft_flip_txn *txn,
  * Appear-side run-splice fusion descriptor (the dual of struct
  * ft_detach_run).  A bulk graft attaches the source trie's whole former
  * ordered-list run [@run_first .. @run_last] between @dst's @pred / @succ
- * neighbours.  The descriptor is threaded through ft_store_at_graft_point.
+ * neighbours.  The descriptor is threaded through the NOSPLIT store.
  * The run-splice boundary edges then join the SAME flip as the structural
  * attach publish.  So a reader never observes a grafted key present in the
  * structure but absent from the ordered list, or vice versa.  @armed reports
@@ -24980,7 +24980,7 @@ struct ft_glue {
 	 * THE GRAFTED PAYLOAD IS A LIVE, READER-REACHABLE NODE, not the fresh
 	 * invisible copy every other caller hands over.
 	 *
-	 * ft_store_at_graft_point's NOSPLIT arm (@d->depth == key_len) publishes
+	 * The NOSPLIT store's arm (@d->depth == key_len) publishes
 	 * the payload ITSELF into the destination slot.  Its commit wires the
 	 * payload's back edge with a PLAIN ft_set_parent.  That is sound on the
 	 * premise the payload is invisible until the forward publish.  The
@@ -29504,7 +29504,7 @@ publish_done:
 		 * So bake the delta into the survivor -- a build-invisible plain
 		 * store on a node this commit has not published yet, the same
 		 * thing the store lane does for its own relocation
-		 * (ft_store_at_graft_point's reserve arm) -- and start the walk
+		 * (the NOSPLIT store's reserve arm) -- and start the walk
 		 * at the STABLE PARENT both copies share, taking it from the
 		 * retired copy, whose back-edge is the one still wired.
 		 *
