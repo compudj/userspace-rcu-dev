@@ -316,6 +316,10 @@ void ft_probe_mrg_report(void)
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_commit_countdown;
 extern int cds_ft_fault_commit_oom;
+extern void (*cds_ft_fault_rekey_fail_hook)(struct cds_ft *ft, int ret);
+extern unsigned long cds_ft_cov_rekey_commit_fail[3];
+extern unsigned long cds_ft_cov_rekey_commit_fail_fold[5];
+extern unsigned long cds_ft_cov_rekey_store_enomem;
 #endif
 
 #include "ft-graft.h"

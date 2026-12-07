@@ -7867,6 +7867,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			if (gst_st.old_recompacted_node)
 				free_cds_ft_node_unpublished(ft,
 					ft_node_ptr(gst_st.dest));
+#ifdef FEATURE_FT_FAULT_INJECT
+			/* Test witness: a store which ran out of memory. */
+			if (gst == CDS_FT_STATUS_MEMORY_ERROR ||
+					gcst == URCU_TXN_STATUS_MEMORY_ERROR)
+				uatomic_inc(&cds_ft_cov_rekey_store_enomem);
+#endif
 			ret = -EIO;
 			goto sweep;
 		}
@@ -9132,8 +9138,12 @@ cells_done:
 	 * acquire is AHEAD of the commit and turns the peer away first.
 	 * @acquire_miss is the engine's own discard-unpublished route.  So
 	 * what runs below is the real unwind, not a synthesised status.
+	 * Every route of the rekey reaches this commit: the graft at a
+	 * NOSPLIT or a GLUE graft point, the merge, and each fold mode of
+	 * the source detach.  So the knob serves them all
+	 * (test_rekey_failed_commit_unchanged).
 	 */
-	if (merge_dst && cds_ft_fault_commit_countdown >= 0) {
+	if (cds_ft_fault_commit_countdown >= 0) {
 		if (cds_ft_fault_commit_countdown == 0) {
 			cds_ft_fault_commit_countdown = -1;
 			if (cds_ft_fault_commit_oom) {
@@ -9430,7 +9440,8 @@ cells_done:
 		 *    reserve, or the block allocation of the commit's
 		 *    install.  The commit reports MEMORY_ERROR;
 		 *  - the commit fault knob fired
-		 *    (test_fine_lock_rekey_merge_bail).  It misses an
+		 *    (test_fine_lock_rekey_merge_bail,
+		 *    test_rekey_failed_commit_unchanged).  It misses an
 		 *    acquire (ABORT), or with cds_ft_fault_commit_oom it
 		 *    latches the engine's out-of-memory mark
 		 *    (MEMORY_ERROR).
@@ -9453,6 +9464,12 @@ cells_done:
 		 * fence.  Abort the glues first, then free the copies, as
 		 * the other bails do.  No copy is then freed under a fence.
 		 */
+#ifdef FEATURE_FT_FAULT_INJECT
+		/* Test witness: the route and the fold mode which failed. */
+		uatomic_inc(&cds_ft_cov_rekey_commit_fail[merge_dst ? 2 :
+			prep == FT_GRAFT_PREP_GLUE ? 1 : 0]);
+		uatomic_inc(&cds_ft_cov_rekey_commit_fail_fold[fold_mode]);
+#endif
 		ft_glue_abort(ft, &glue);
 		if (src_glue_live) {	/* merged cluster's src side */
 			ft_glue_abort(ft, &src_glue);
@@ -9883,6 +9900,11 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 		ret = ft_rekey_graft_simple_attempt(ft, src_key, src_len,
 			dst_key, dst_len, require_empty, len_fits, &optxn);
 		flavor->read_unlock();
+#ifdef FEATURE_FT_FAULT_INJECT
+		/* Test-only: the attempt has unwound; see the hook. */
+		if (ret && cds_ft_fault_rekey_fail_hook)
+			cds_ft_fault_rekey_fail_hook(ft, ret);
+#endif
 		if (ret != -EAGAIN && ret != -EIO)
 			break;
 		/* Age the conflict, as cds_ft_replace does; the turn is forfeited. */

@@ -49,6 +49,7 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "tap.h"
 
@@ -120,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (491 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (492 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -347,6 +348,10 @@ extern void _cds_ft_debug_move_gate_exit(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
 extern void *_cds_ft_debug_root(struct cds_ft *ft);
+/* A dump of the trie which two equal tries share (ft-verify.h). */
+extern int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out);
+/* The live arena items of the group of @ft. */
+extern unsigned long _cds_ft_debug_live_items(struct cds_ft *ft);
 extern int _cds_ft_debug_cow_replace_root(struct cds_ft *ft);
 extern int _cds_ft_debug_flag_is_compressed(void *flag);
 extern int _cds_ft_debug_flag_is_external(void *flag);
@@ -38953,6 +38958,515 @@ static int test_rekey_reserve_fault_sweep_rank(void)
 	return ret;
 }
 
+extern void (*cds_ft_fault_rekey_fail_hook)(struct cds_ft *ft, int ret);
+extern unsigned long cds_ft_cov_rekey_commit_fail[3];
+extern unsigned long cds_ft_cov_rekey_commit_fail_fold[5];
+extern unsigned long cds_ft_cov_rekey_store_enomem;
+
+/*
+ * A FAILED REKEY LEAVES THE TRIE AS IT WAS.
+ *
+ * The rekey moves keys inside one live trie with one commit.  When that
+ * commit fails, or the op fails before it, every reader and every later
+ * op must see the trie as it was before the op.  The concurrent oracles
+ * cannot show this: a peer never makes the commit fail (the rekey
+ * excludes every writer).  So this test makes it fail with the fault
+ * knobs, and compares a dump of the whole trie before the op with one
+ * taken at each failed attempt (_cds_ft_debug_snapshot).
+ *
+ * The knobs, each swept over every point of the op:
+ *   - commit: the commit misses an acquire (ABORT).  The retry loop
+ *     absorbs it, so only the hook sees the failed state;
+ *   - commit-oom: the commit latches the engine's out-of-memory mark.
+ *     The op returns MEMORY_ERROR;
+ *   - alloc: an arena allocation fails (cds_ft_fault_alloc_countdown);
+ *   - reserve: a record reservation fails
+ *     (cds_ft_fault_reserve_countdown).
+ *
+ * The dump holds every node reachable from the root, byte for byte, with
+ * its metadata, the app nodes of the duplicate chains, the ordered list
+ * in both directions, and the trie-level fields.  Two dumps must be
+ * equal, with two exceptions, which are counted and reported apart:
+ *   - the RANK HEAT of a node whose nr_keys word is counted.  No reader
+ *     reads the heat of a counted word, and the re-state walk of a
+ *     rekey stores it before the commit;
+ *   - the INCOMING BYTE of a node under a compressed parent.  No reader
+ *     reads it there (the key up-walk takes the edge byte from the
+ *     parent's key bytes), and a re-parent record stores it before the
+ *     commit.
+ * Any other change fails the test.
+ *
+ * After an op which failed:
+ *   - cds_ft_verify is clean, and the keys are those before the op;
+ *   - the status is MEMORY_ERROR, the only one a knob can cause;
+ *   - the same rekey without a knob succeeds.
+ *
+ * The test sweeps shapes like those of the rekey corpus (rrf_shape), for
+ * cds_ft_rekey_graft and cds_ft_rekey_merge, over the writer modes
+ * (coarse, fine), the ordered list (off, on) and rank stats (off, on
+ * with the nodes above depth 3 uncounted).  It reports, per setting, the failed commits on
+ * each route (cds_ft_cov_rekey_commit_fail) and each fold mode, and it
+ * fails if a route or a fold mode got none.
+ */
+struct rfc_setting {
+	bool fine, list;
+	unsigned int unc;
+};
+
+enum rfc_knob {
+	RFC_COMMIT,
+	RFC_COMMIT_OOM,
+	RFC_ALLOC,
+	RFC_RESERVE,
+	RFC_NR_KNOB,
+};
+
+static const char *const rfc_knob_name[RFC_NR_KNOB] = {
+	"commit", "commit-oom", "alloc", "reserve",
+};
+
+static struct {
+	char *before;			/* the dump before the op */
+	unsigned long calls;		/* failed attempts seen by the hook */
+	unsigned long op_calls;		/* ... in the current op */
+	unsigned long diffs;		/* dumps which differ */
+	unsigned long heat_counted;	/* heat-only changes, counted word */
+	unsigned long ib_unread;	/* unread incoming-byte changes */
+	unsigned long eagain, eio, enomem, other;
+	int other_ret;			/* the last of the others */
+	unsigned long extra;		/* failed attempts past the first */
+	unsigned long max_op_calls;
+	const char *ctx;		/* what to print with a difference */
+} rfc;
+
+static char *rfc_dump(struct cds_ft *ft)
+{
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *f = open_memstream(&buf, &len);
+
+	if (!f)
+		abort();
+	if (_cds_ft_debug_snapshot(ft, f) < 0)
+		fprintf(f, "SNAPSHOT FAILED\n");
+	fclose(f);
+	return buf;
+}
+
+/*
+ * Return true when the lines @a and @b are the heat lines of one node,
+ * and its nr_keys word is counted in both.
+ */
+static bool rfc_heat_counted(const char *a, size_t la, const char *b,
+		size_t lb)
+{
+	const char *ha, *hb;
+
+	if (!la || !lb || a[0] != 'H' || b[0] != 'H')
+		return false;
+	ha = (const char *) memmem(a, la, " heat=", 6);
+	hb = (const char *) memmem(b, lb, " heat=", 6);
+	if (!ha || !hb || ha - a != hb - b || memcmp(a, b, (size_t) (ha - a)))
+		return false;
+	return memmem(a, la, " unc=0", 6) && memmem(b, lb, " unc=0", 6);
+}
+
+/*
+ * Return true when the lines @a and @b are the incoming-byte lines of one
+ * node, and no reader reads the byte in either (read=0).
+ */
+static bool rfc_ib_unread(const char *a, size_t la, const char *b,
+		size_t lb)
+{
+	const char *ha, *hb;
+
+	if (!la || !lb || a[0] != 'I' || b[0] != 'I')
+		return false;
+	ha = (const char *) memmem(a, la, " ib=", 4);
+	hb = (const char *) memmem(b, lb, " ib=", 4);
+	if (!ha || !hb || ha - a != hb - b || memcmp(a, b, (size_t) (ha - a)))
+		return false;
+	return memmem(a, la, " read=0", 7) && memmem(b, lb, " read=0", 7);
+}
+
+/*
+ * Compare two dumps line by line.  Return the number of lines which
+ * differ, except two kinds of lines, counted apart: the heat of a
+ * counted word (*@heat_counted), and an incoming byte which no reader
+ * reads (rfc.ib_unread).  Print the first differences.
+ */
+static unsigned long rfc_compare(const char *a, const char *b,
+		unsigned long *heat_counted)
+{
+	unsigned long nd = 0;
+
+	while (*a || *b) {
+		const char *ea = strchrnul(a, '\n'), *eb = strchrnul(b, '\n');
+		size_t la = (size_t) (ea - a), lb = (size_t) (eb - b);
+
+		if (la != lb || memcmp(a, b, la)) {
+			if (rfc_heat_counted(a, la, b, lb)) {
+				(*heat_counted)++;
+			} else if (rfc_ib_unread(a, la, b, lb)) {
+				rfc.ib_unread++;
+			} else {
+				if (nd < 4)
+					fprintf(stderr, "  before: %.*s\n"
+						"  after:  %.*s\n",
+						(int) (la > 200 ? 200 : la), a,
+						(int) (lb > 200 ? 200 : lb), b);
+				nd++;
+			}
+		}
+		a = *ea ? ea + 1 : ea;
+		b = *eb ? eb + 1 : eb;
+	}
+	return nd;
+}
+
+static void rfc_hook(struct cds_ft *ft, int ret)
+{
+	char *now = rfc_dump(ft);
+	unsigned long hc = 0;
+
+	rfc.calls++;
+	if (++rfc.op_calls > 1)
+		rfc.extra++;
+	if (rfc.op_calls > rfc.max_op_calls)
+		rfc.max_op_calls = rfc.op_calls;
+	switch (ret) {
+	case -EAGAIN:	rfc.eagain++; break;
+	case -EIO:	rfc.eio++; break;
+	case -ENOMEM:	rfc.enomem++; break;
+	default:	rfc.other++; rfc.other_ret = ret; break;
+	}
+	if (rfc_compare(rfc.before, now, &hc)) {
+		fprintf(stderr, "rekey failed attempt (ret %d) CHANGED the "
+			"trie: %s\n", ret, rfc.ctx);
+		rfc.diffs++;
+	}
+	rfc.heat_counted += hc;
+	free(now);
+}
+
+static struct cds_ft *rfc_create(const struct rfc_setting *s,
+		struct cds_ft_group **group_out)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+	    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+	    cds_ft_group_attr_set_ordered_list(attr, s->list) < 0 ||
+	    cds_ft_group_attr_set_writer_sync(attr, s->fine ?
+			CDS_FT_WRITER_LOCK_FINE :
+			CDS_FT_WRITER_LOCK_COARSE) < 0)
+		abort();
+	if (s->unc && (cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+	    cds_ft_group_attr_set_rank_uncounted_depth(attr, s->unc) < 0))
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	*group_out = group;
+	return ft;
+}
+
+static enum cds_ft_status rfc_rekey(struct cds_ft *ft, int merge,
+		const char *src, const char *dst)
+{
+	if (merge)
+		return cds_ft_rekey_merge(ft, (const uint8_t *) dst,
+			strlen(dst), (const uint8_t *) src, strlen(src));
+	return cds_ft_rekey_graft(ft, (const uint8_t *) dst, strlen(dst),
+		(const uint8_t *) src, strlen(src));
+}
+
+static long *rfc_knob_word(enum rfc_knob k)
+{
+	switch (k) {
+	case RFC_COMMIT:
+	case RFC_COMMIT_OOM:	return &cds_ft_fault_commit_countdown;
+	case RFC_ALLOC:		return &cds_ft_fault_alloc_countdown;
+	default:		return &cds_ft_fault_reserve_countdown;
+	}
+}
+
+/* Check that every key is where @moved says.  Return 0 or -1. */
+static int rfc_keys(struct cds_ft *ft, char keys[8][7], int nk,
+		const char *src, const char *dst, bool moved)
+{
+	int i;
+
+	for (i = 0; i < nk; i++) {
+		char want[16];
+
+		snprintf(want, sizeof(want), "%s%s", dst,
+			keys[i] + strlen(src));
+		if (!ft_test_has_key(ft, moved && rrf_prefix(src, keys[i]) ?
+				want : keys[i]))
+			return -1;
+	}
+	return 0;
+}
+
+/*
+ * Empty @ft and destroy it, without the rcu_barrier of
+ * drain_and_destroy: the group stays, and the next run's barrier waits
+ * for these frees.  A barrier per op made the sweep slow.
+ */
+static void rfc_destroy(struct cds_ft *ft)
+{
+	struct cds_ft_iter *iter;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	while (cds_ft_lookup_first(ft, iter) == CDS_FT_STATUS_OK) {
+		struct cds_ft_node *head, *tmp;
+
+		if (cds_ft_remove_all(ft, iter, &head) < 0)
+			abort();
+		cds_ft_for_each_duplicate_safe_rcu(head, tmp) {
+			node_free_rcu(to_test_node(head));
+		}
+	}
+	cds_ft_iter_destroy(iter);
+	cds_ft_destroy(ft);
+}
+
+/*
+ * One op of the sweep: build a trie in @group, arm @knob at @n (-1: none), run
+ * the rekey, check.  *@fired tells whether the knob fired.  When @leaked
+ * is not NULL, also count in it a failed op which left arena items
+ * allocated.  Return 0, or -1 on a failed check.
+ */
+static int rfc_run(const struct rfc_setting *s, struct cds_ft_group *group,
+		char keys[8][7], int nk,
+		const char *src, const char *dst, int merge,
+		enum rfc_knob knob, long n, enum cds_ft_status *st_out,
+		bool *fired, unsigned long *leaked)
+{
+	struct cds_ft *ft;
+	enum cds_ft_status st;
+	unsigned long live0, live1, hc = 0;
+	char ctx[160];
+	int i, ret = 0;
+
+	snprintf(ctx, sizeof(ctx), "%s list=%d unc=%u %s %s->%s knob %s n=%ld",
+		s->fine ? "fine" : "coarse", s->list, s->unc,
+		merge ? "merge" : "graft", src, dst,
+		n < 0 ? "none" : rfc_knob_name[knob], n);
+	rfc.ctx = ctx;
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	for (i = 0; i < nk; i++)
+		cds_ft_insert(ft, (const uint8_t *) keys[i], strlen(keys[i]),
+			&node_alloc(i + 1)->node);
+	/*
+	 * The leak check needs the deferred frees done on both sides.  An
+	 * rcu_barrier costs a wake-up of every per-CPU worker, so only the
+	 * runs which check leaks (@leaked non-NULL) pay it.
+	 */
+	if (leaked)
+		rcu_barrier();
+	rfc.before = rfc_dump(ft);
+	live0 = leaked ? _cds_ft_debug_live_items(ft) : 0;
+	rfc.op_calls = 0;
+	if (n >= 0) {
+		*rfc_knob_word(knob) = n;
+		cds_ft_fault_commit_oom = knob == RFC_COMMIT_OOM;
+	}
+	cds_ft_fault_rekey_fail_hook = rfc_hook;
+	st = rfc_rekey(ft, merge, src, dst);
+	cds_ft_fault_rekey_fail_hook = NULL;
+	*fired = n >= 0 && *rfc_knob_word(knob) < 0;
+	*rfc_knob_word(knob) = -1;
+	cds_ft_fault_commit_oom = 0;
+	*st_out = st;
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "%s: %s: verify failed\n", ctx,
+			cds_ft_status_to_string(st));
+		ret = -1;
+	}
+	if (!ret && rfc_keys(ft, keys, nk, src, dst,
+			st == CDS_FT_STATUS_OK) < 0) {
+		fprintf(stderr, "%s: %s: a key is not in place\n", ctx,
+			cds_ft_status_to_string(st));
+		ret = -1;
+	}
+	if (!ret && st != CDS_FT_STATUS_OK) {
+		char *after = rfc_dump(ft);
+
+		if (rfc_compare(rfc.before, after, &hc)) {
+			fprintf(stderr, "%s: the failed rekey (%s) CHANGED "
+				"the trie\n", ctx,
+				cds_ft_status_to_string(st));
+			rfc.diffs++;
+			ret = -1;
+		}
+		rfc.heat_counted += hc;
+		free(after);
+		if (leaked)
+			rcu_barrier();
+		live1 = leaked ? _cds_ft_debug_live_items(ft) : 0;
+		if (live1 != live0) {
+			if (*leaked < 4)
+				fprintf(stderr, "%s: %s: %ld arena items "
+					"leaked\n", ctx,
+					cds_ft_status_to_string(st),
+					(long) (live1 - live0));
+			(*leaked)++;
+		}
+		/* The same rekey, without a knob, must now succeed. */
+		if (!ret && *fired) {
+			enum cds_ft_status st2 = rfc_rekey(ft, merge, src,
+					dst);
+
+			if (st2 != CDS_FT_STATUS_OK ||
+					cds_ft_verify(ft, stderr) !=
+						CDS_FT_STATUS_OK ||
+					rfc_keys(ft, keys, nk, src, dst,
+						true) < 0) {
+				fprintf(stderr, "%s: the retry failed: %s\n",
+					ctx, cds_ft_status_to_string(st2));
+				ret = -1;
+			}
+		}
+	}
+	free(rfc.before);
+	rfc.before = NULL;
+	rfc.ctx = NULL;
+	rfc_destroy(ft);
+	return ret;
+}
+
+static int test_rekey_failed_commit_unchanged(void)
+{
+	static const unsigned int uncs[2] = { 0, 3 };
+	unsigned long fired_n[RFC_NR_KNOB] = { 0 };
+	unsigned long terminal[RFC_NR_KNOB] = { 0 };
+	unsigned long route_all[3] = { 0 }, fold_all[5] = { 0 };
+	unsigned long so0 = uatomic_read(&cds_ft_cov_rekey_store_enomem);
+	int fine, list, u, ret = 0;
+
+	memset(&rfc, 0, sizeof(rfc));
+	for (fine = 0; fine < 2 && !ret; fine++)
+	for (list = 0; list < 2 && !ret; list++)
+	for (u = 0; u < 2 && !ret; u++) {
+		struct rfc_setting s = { fine != 0, list != 0, uncs[u] };
+		unsigned long r0[3], f0[5], seed;
+		struct cds_ft_group *group;
+		struct cds_ft *ft0 = rfc_create(&s, &group);
+		unsigned int k;
+
+		time_t t0 = time(NULL);
+
+		cds_ft_destroy(ft0);	/* only the group is shared */
+
+		for (k = 0; k < 3; k++)
+			r0[k] = uatomic_read(&cds_ft_cov_rekey_commit_fail[k]);
+		for (k = 0; k < 5; k++)
+			f0[k] = uatomic_read(
+				&cds_ft_cov_rekey_commit_fail_fold[k]);
+		for (seed = 1; seed <= 256 && !ret; seed++) {
+			char keys[8][7], src[7], dst[7];
+			int nk = rrf_shape(seed, keys, src, dst), merge;
+
+			if (!nk)
+				continue;
+			for (merge = 0; merge < 2 && !ret; merge++) {
+				enum cds_ft_status st0, st;
+				int knob;
+				bool fired;
+
+				/* The control: the op without a knob. */
+				ret = rfc_run(&s, group, keys, nk, src, dst,
+					merge, RFC_COMMIT, -1, &st0, &fired, NULL);
+				if (ret || st0 != CDS_FT_STATUS_OK)
+					continue;
+				for (knob = 0; knob < RFC_NR_KNOB && !ret;
+						knob++) {
+					long n;
+
+					for (n = 0; n <= 400 && !ret; n++) {
+						ret = rfc_run(&s, group, keys,
+							nk, src, dst, merge,
+							(enum rfc_knob) knob, n,
+							&st, &fired,
+							NULL);
+						if (!fired)
+							break;
+						fired_n[knob]++;
+						if (st == CDS_FT_STATUS_OK)
+							continue;
+						terminal[knob]++;
+						if (st != CDS_FT_STATUS_MEMORY_ERROR) {
+							fprintf(stderr, "seed %lu: knob %s n=%ld: status %s\n",
+								seed, rfc_knob_name[knob], n,
+								cds_ft_status_to_string(st));
+							ret = -1;
+						}
+					}
+				}
+			}
+		}
+		{
+			unsigned long r[3], f[5];
+
+			for (k = 0; k < 3; k++) {
+				r[k] = uatomic_read(
+					&cds_ft_cov_rekey_commit_fail[k]) - r0[k];
+				route_all[k] += r[k];
+			}
+			for (k = 0; k < 5; k++) {
+				f[k] = uatomic_read(
+					&cds_ft_cov_rekey_commit_fail_fold[k]) -
+					f0[k];
+				fold_all[k] += f[k];
+			}
+			diag("rekey failed commit, %s list=%d unc=%u: failed "
+				"commits nosplit %lu glue %lu merge %lu; fold "
+				"none %lu drop %lu promote %lu replace %lu "
+				"collapse %lu (%lds)", fine ? "fine" : "coarse",
+				list, uncs[u], r[0], r[1], r[2], f[0], f[1],
+				f[2], f[3], f[4], (long) (time(NULL) - t0));
+			rcu_barrier();
+			cds_ft_group_destroy(group);
+			if (!ret && (!r[0] || !r[1] || !r[2] || !f[1] ||
+					!f[2] || !f[3] || !f[4])) {
+				fprintf(stderr, "rekey failed commit: a route "
+					"or a fold mode got no failed "
+					"commit\n");
+				ret = -1;
+			}
+		}
+	}
+	diag("rekey failed commit: %lu failed attempts seen (EAGAIN %lu, "
+		"EIO %lu, ENOMEM %lu, other %lu, last %d), %lu past the "
+		"first of their op (max %lu in one op), %lu changed dumps, %lu "
+		"heat-only changes on counted words, %lu unread incoming "
+		"bytes changed",
+		rfc.calls, rfc.eagain, rfc.eio, rfc.enomem, rfc.other,
+		rfc.other_ret, rfc.extra, rfc.max_op_calls, rfc.diffs, rfc.heat_counted,
+		rfc.ib_unread);
+	diag("rekey failed commit: knob fired/terminal ops: commit %lu/%lu, "
+		"commit-oom %lu/%lu, alloc %lu/%lu, reserve %lu/%lu; "
+		"graft-point store ENOMEM %lu",
+		fired_n[0], terminal[0], fired_n[1], terminal[1],
+		fired_n[2], terminal[2], fired_n[3], terminal[3],
+		uatomic_read(&cds_ft_cov_rekey_store_enomem) - so0);
+	diag("rekey failed commit: fold modes over all settings: none %lu "
+		"drop %lu promote %lu replace %lu collapse %lu",
+		fold_all[0], fold_all[1], fold_all[2], fold_all[3],
+		fold_all[4]);
+	if (!ret && rfc.diffs)
+		ret = -1;
+	return ret;
+}
+
 extern long cds_ft_fault_lockreg_countdown;
 
 /* The keys of test_rekey_lockreg_fault: @p, then @b, then 'a' or 'b'. */
@@ -52040,6 +52554,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_coherence_fault_redescend);
 	RUN_TEST(test_rekey_reserve_fault_sweep);
 	RUN_TEST(test_rekey_reserve_fault_sweep_rank);
+	RUN_TEST(test_rekey_failed_commit_unchanged);
 	RUN_TEST(test_rekey_lockreg_fault);
 	RUN_TEST(test_rel_after_grow_fault);
 	RUN_TEST(test_rel_after_reserved_fault);

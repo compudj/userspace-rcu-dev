@@ -54,12 +54,55 @@
  * - A parent-pointer cycle.  It is detected before the upward
  *   adjacency walk in ft_verify_node_compressed can loop forever.
  */
+struct ft_snap_list;
+
 struct ft_visited_set {
 	void **slots;		/* NULL = empty bucket. */
 	size_t cap;		/* Power of two. */
 	size_t mask;		/* cap - 1. */
 	size_t count;
+	/*
+	 * NULL, except in _cds_ft_debug_snapshot: there it lists each node
+	 * the walk reaches once, with its kind.
+	 */
+	struct ft_snap_list *snap;
 };
+
+/* One node reached by the walk of _cds_ft_debug_snapshot. */
+struct ft_snap_ent {
+	void *addr;
+	bool external;		/* an app node of a duplicate chain */
+};
+
+struct ft_snap_list {
+	struct ft_snap_ent *ent;
+	size_t nr, cap;
+	bool oom;
+};
+
+static
+void ft_snap_note(struct ft_visited_set *vs, void *addr, bool external)
+{
+	struct ft_snap_list *l = vs->snap;
+
+	if (!l || l->oom)
+		return;
+	if (l->nr == l->cap) {
+		size_t cap = l->cap ? 2 * l->cap : 64;
+		struct ft_snap_ent *e = (struct ft_snap_ent *)
+			realloc(l->ent, cap * sizeof(*e));
+
+		if (!e) {
+			l->oom = true;
+			return;
+		}
+		l->ent = e;
+		l->cap = cap;
+	}
+	l->ent[l->nr].addr = addr;
+	l->ent[l->nr].external = external;
+	l->nr++;
+}
 
 static
 size_t ft_visited_hash(void *p)
@@ -79,6 +122,7 @@ int ft_visited_init(struct ft_visited_set *vs)
 	vs->cap = 64;
 	vs->mask = vs->cap - 1;
 	vs->count = 0;
+	vs->snap = NULL;
 	vs->slots = calloc(vs->cap, sizeof(void *));
 	return vs->slots ? 0 : -1;
 }
@@ -347,6 +391,8 @@ int ft_verify_external_chain(const struct cds_ft *ft, FILE *out,
 			(void *) owner_flag : (void *) prev;
 		int added = ft_visited_add(visited, node);
 
+		if (added > 0)
+			ft_snap_note(visited, node, true);
 		if (added < 0) {
 			if (out)
 				fprintf(out, "ft_verify: depth %u: visited-set allocation failed in external chain at %p\n",
@@ -916,6 +962,9 @@ int ft_verify_node_recursive(const struct cds_ft *ft, FILE *out,
 		void *node_addr = ft_node_ptr(node_flag);
 		int added = ft_visited_add(visited, node_addr);
 		struct cds_ft_metadata *m = cds_ft_item_to_metadata(node_addr);
+
+		if (added > 0)
+			ft_snap_note(visited, node_addr, false);
 
 		if (added < 0) {
 			if (out)
@@ -1596,6 +1645,154 @@ enum cds_ft_status cds_ft_verify(const struct cds_ft *ft, FILE *out)
 	return ret ? CDS_FT_STATUS_INTEGRITY_ERROR : CDS_FT_STATUS_OK;
 }
 
+static
+int ft_snap_ent_cmp(const void *a, const void *b)
+{
+	uintptr_t x = (uintptr_t) ((const struct ft_snap_ent *) a)->addr;
+	uintptr_t y = (uintptr_t) ((const struct ft_snap_ent *) b)->addr;
+
+	return x < y ? -1 : x > y;
+}
+
+static
+void ft_snap_hex(FILE *out, const void *p, size_t len)
+{
+	const unsigned char *b = (const unsigned char *) p;
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		fprintf(out, "%02x", b[i]);
+}
+
+/*
+ * The metadata fields of @m which a reader or a later op can see.  The
+ * incoming byte goes on its own line for a node (@ib false): see the I
+ * line of _cds_ft_debug_snapshot.
+ */
+static
+void ft_snap_meta(FILE *out, const struct cds_ft_metadata *m, bool ib)
+{
+	fprintf(out, " parent=%p ext=%p off=%#lx keys=%#lx state=%#lx "
+		"ai=%u", (void *) m->parent_word,
+		(void *) m->external_nodes,
+		(unsigned long) m->parent_slot_offset,
+		(unsigned long) m->nr_keys, (unsigned long) m->state,
+		(unsigned int) m->alloc_index);
+	if (ib)
+		fprintf(out, " ib=%u", (unsigned int) m->incoming_byte);
+}
+
+/*
+ * TEST/DEBUG (not public API).
+ *
+ * Write to @out a canonical dump of everything of @ft which a reader or
+ * a later op can see.  Two dumps of a trie which did not change are
+ * equal, line for line.  A test compares a dump taken before an op with
+ * one taken after the op failed.
+ *
+ * The node set is the one which cds_ft_verify reaches from the root.
+ * The lines, nodes sorted by address:
+ *   T  the trie-level fields: root, key-length hints, root-split sum;
+ *   V  the verdict of cds_ft_verify on the trie;
+ *   N  an internal or compressed node: its arena item byte for byte,
+ *      and the fields of its metadata;
+ *   H  the rank heat of that node, and whether its nr_keys word is
+ *      uncounted.  It is a line of its own, so that a test can tell a
+ *      heat-only change from the rest;
+ *   I  the incoming byte of that node, and whether a reader reads it:
+ *      the key up-walk reads it only under an internal parent
+ *      (ft-iter.h).  Under a compressed parent the edge byte is in the
+ *      parent's key bytes, and the field is not read;
+ *   E  an app node of a duplicate chain: its prev and next words;
+ *   C  an ordered-list cell, in list order: its bytes and metadata;
+ *   B  the list walked backwards, cell addresses only;
+ *   BAD  a LOCK or TOMBSTONE bit on a reachable node's state word, or a
+ *      tombstone on a chain link.  None is allowed at rest.
+ *
+ * Writer quiescence is required, as for cds_ft_verify.  Return 0, or -1
+ * when the walk failed or ran out of memory.
+ */
+int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out);
+int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out)
+{
+	struct ft_visited_set visited;
+	struct ft_snap_list snap = { NULL, 0, 0, false };
+	int ret = 0, vret;
+	size_t i;
+
+	if (ft_visited_init(&visited))
+		return -1;
+	visited.snap = &snap;
+	vret = ft_verify_one(ft, stderr, &visited);
+	ft_visited_destroy(&visited);
+	fprintf(out, "T root=%p maxlen=%zu walked=%zu floor=%zu\n",
+		(void *) ft->root, ft->max_used_key_len,
+		ft->max_used_key_len_walked, ft->walk_floor);
+	if (ft->rank_root_split)
+		fprintf(out, "T root-split-sum=%ld\n", ft_root_split_sum(ft));
+	fprintf(out, "V %s\n", vret ? "FAIL" : snap.oom ? "OOM" : "ok");
+	if (vret || snap.oom)
+		ret = -1;
+	qsort(snap.ent, snap.nr, sizeof(*snap.ent), ft_snap_ent_cmp);
+	for (i = 0; i < snap.nr; i++) {
+		void *a = snap.ent[i].addr;
+
+		if (snap.ent[i].external) {
+			struct cds_ft_node *n = (struct cds_ft_node *) a;
+
+			fprintf(out, "E %p prev=%p next=%p\n", a, n->prev,
+				(void *) n->next);
+			if ((uintptr_t) n->next & (CDS_FT_NODE_REMOVED_FLAG |
+					CDS_FT_NODE_TXN_PROXY_TAG))
+				fprintf(out, "BAD tombstone chain link %p\n", a);
+		} else {
+			struct cds_ft_metadata *m = cds_ft_item_to_metadata(a);
+			size_t order = cds_ft_item_order(a);
+
+			struct cds_ft_inode_flag *pn =
+				ft_parent_node(m->parent_word);
+
+			fprintf(out, "N %p order=%zu", a, order);
+			ft_snap_meta(out, m, false);
+			fprintf(out, " item=");
+			ft_snap_hex(out, a, (size_t) 1 << order);
+			fprintf(out, "\n");
+			fprintf(out, "H %p heat=%u epoch=%u unc=%d\n", a,
+				(unsigned int) m->heat,
+				(unsigned int) m->heat_epoch,
+				(int) ft_rank_word_uncounted(m->nr_keys));
+			fprintf(out, "I %p ib=%u read=%d\n", a,
+				(unsigned int) m->incoming_byte,
+				pn && !ft_node_compressed(
+					ft_resolve_skip_compressed(ft, pn)));
+			if (m->state & (FT_STATE_LOCK | FT_STATE_TOMBSTONE))
+				fprintf(out, "BAD state %p %#lx\n", a,
+					(unsigned long) m->state);
+		}
+	}
+	free(snap.ent);
+	if (ft->group->ordered_list_set) {
+		struct ft_ord_cell *c;
+		unsigned long n = 0;
+
+		for (c = ft_ord_cell_resolve_ord(&ft->ord_sentinel.node.next);
+				!ft_ord_is_end(ft, c);
+				c = ft_ord_cell_resolve_ord(&c->lnode.next)) {
+			fprintf(out, "C %lu %p", n++, (void *) c);
+			ft_snap_meta(out, cds_ft_item_to_metadata(c), true);
+			fprintf(out, " cell=");
+			ft_snap_hex(out, c, sizeof(*c));
+			fprintf(out, "\n");
+		}
+		n = 0;
+		for (c = ft_ord_cell_resolve_ord(&ft->ord_sentinel.node.prev);
+				!ft_ord_is_end(ft, c);
+				c = ft_ord_cell_resolve_ord(&c->lnode.prev))
+			fprintf(out, "B %lu %p\n", n++, (void *) c);
+	}
+	return ret;
+}
+
 /*
  * cds_ft_verify_disjoint - Run cds_ft_verify over @nr_fts tries at once.
  * Also check the invariant no single-trie walk can express: the tries
@@ -1715,4 +1912,3 @@ void ft_writer_scope_verify(struct cds_ft *ft)
 	}
 }
 #endif
-

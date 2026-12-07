@@ -1788,6 +1788,30 @@ int cds_ft_fault_glue_commit_oom;
  * reads them to check which routes its run reached.
  */
 unsigned long cds_ft_cov_glue_revert[6];
+
+/*
+ * Test-only: when set, the same-trie rekey calls it after each failed
+ * attempt, with the attempt's return code
+ * (ft_rekey_graft_simple_locked).  The attempt has unwound by then.  So
+ * the trie must be as it was before the op, and a test compares it
+ * there.  This also sees the failures which the retry loop absorbs.
+ */
+void (*cds_ft_fault_rekey_fail_hook)(struct cds_ft *ft, int ret);
+
+/*
+ * The failed commits of a rekey, per route: [0] a graft at a NOSPLIT
+ * graft point, [1] a graft at a GLUE graft point, [2] a merge.  The
+ * second array counts the same failures per fold mode of the source
+ * detach (enum ft_rekey_fold_mode).  A test reads them to check which
+ * routes its run reached.
+ */
+unsigned long cds_ft_cov_rekey_commit_fail[3];
+unsigned long cds_ft_cov_rekey_commit_fail_fold[5];
+
+/*
+ * The graft-point stores of a rekey which failed for lack of memory.
+ */
+unsigned long cds_ft_cov_rekey_store_enomem;
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT
@@ -2825,6 +2849,40 @@ void cds_ft_free_item_deferred(struct cds_ft *ft,
 	flavor->update_call_rcu(&metadata_alloc->rcu_head, cds_ft_free_item_rcu);
 	}
 #endif
+}
+
+/*
+ * TEST/DEBUG (not public API).
+ *
+ * Return the number of live items in the arenas of the group of @ft:
+ * nodes, compressed nodes and cells, reserved items included.  A test
+ * compares it before and after an op which must leave the trie as it
+ * was.  It must run with no writer active, after rcu_barrier().
+ */
+unsigned long _cds_ft_debug_live_items(struct cds_ft *ft);
+unsigned long _cds_ft_debug_live_items(struct cds_ft *ft)
+{
+	struct cds_ft_group *g = ft->group;
+	struct cds_ft_alloc_arena *a[2 * (FT_ALLOC_ORDER_MAX + 1) + 1];
+	unsigned long sum = 0;
+	int i, n = 0;
+
+	for (i = 0; i <= FT_ALLOC_ORDER_MAX; i++) {
+		a[n++] = g->arena_order[i];
+		a[n++] = g->compressed_arena_order[i];
+	}
+	a[n++] = g->cell_arena;
+	for (i = 0; i < n; i++) {
+		struct cds_ft_alloc_range *range;
+
+		if (!a[i])
+			continue;
+		pthread_mutex_lock(&a[i]->lock);
+		cds_list_for_each_entry(range, &a[i]->ranges, node)
+			sum += range->nr_live;
+		pthread_mutex_unlock(&a[i]->lock);
+	}
+	return sum;
 }
 
 void cds_ft_free_all_arenas(struct cds_ft_group *ft_group)
