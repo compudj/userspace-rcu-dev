@@ -4016,10 +4016,10 @@ unsigned long ft_rank_heat_raw(const struct cds_ft_metadata *m,
  * uncounted, and a fresh node which starts uncounted gets its heat from
  * ft_rank_build_state.  So a heat stored while the word is counted is
  * overwritten before any read.  The rekey's re-state walk relies on
- * this: it stores the heat of a node it makes uncounted before its
- * commit, and a failed commit leaves the word counted
- * (ft_rs_node).  The walk reads that word through its txn, which is
- * why @w is the caller's word and not a fresh load.
+ * this (ft_rs_node).  It stores the heat of a node which it makes
+ * uncounted before its commit.  A failed commit leaves the word
+ * counted.  The walk reads that word through its txn.  So @w is the
+ * caller's word, not a fresh load.
  */
 static inline
 unsigned long ft_rank_heat_at(const struct cds_ft_metadata *m,

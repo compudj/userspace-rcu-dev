@@ -1665,9 +1665,9 @@ void ft_snap_hex(FILE *out, const void *p, size_t len)
 }
 
 /*
- * The metadata fields of @m which a reader or a later op can see.  The
- * incoming byte goes on its own line for a node (@ib false): see the I
- * line of _cds_ft_debug_snapshot.
+ * Print the metadata fields of @m which a reader or a later op can see.
+ * Print the incoming byte only when @ib is true.  A node prints it on
+ * its own I line instead (see _cds_ft_debug_snapshot).
  */
 static
 void ft_snap_meta(FILE *out, const struct cds_ft_metadata *m, bool ib)
@@ -1691,7 +1691,8 @@ void ft_snap_meta(FILE *out, const struct cds_ft_metadata *m, bool ib)
  * one taken after the op failed.
  *
  * The node set is the one which cds_ft_verify reaches from the root.
- * The lines, nodes sorted by address:
+ * The dump has these lines.  The node lines (N, H, I, E) are sorted by
+ * address:
  *   T  the trie-level fields: root, key-length hints, root-split sum;
  *   V  the verdict of cds_ft_verify on the trie;
  *   N  an internal or compressed node: its arena item byte for byte,
@@ -1699,10 +1700,10 @@ void ft_snap_meta(FILE *out, const struct cds_ft_metadata *m, bool ib)
  *   H  the rank heat of that node, and whether its nr_keys word is
  *      uncounted.  It is a line of its own, so that a test can tell a
  *      heat-only change from the rest;
- *   I  the incoming byte of that node, and whether a reader reads it:
- *      the key up-walk reads it only under an internal parent
- *      (ft-iter.h).  Under a compressed parent the edge byte is in the
- *      parent's key bytes, and the field is not read;
+ *   I  the incoming byte of that node, and whether a reader reads it.
+ *      The key up-walk (ft-iter.h) reads it only under an internal
+ *      parent.  Under a compressed parent, the parent's key bytes hold
+ *      the edge byte;
  *   E  an app node of a duplicate chain: its prev and next words;
  *   C  an ordered-list cell, in list order: its bytes and metadata;
  *   B  the list walked backwards, cell addresses only;

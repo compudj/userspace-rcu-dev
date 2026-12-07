@@ -4973,7 +4973,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * The fill does not give back what it took before the failed
 		 * allocation: drain it here.  S_top' (the COW above) is ours
 		 * too.  Free it after the txn, as the lock-set bail above
-		 * does: the txn may hold the marks of its children.
+		 * does: the txn may hold the marks of the children of
+		 * S_top'.
 		 */
 #ifdef FEATURE_FT_FAULT_INJECT
 		uatomic_inc(&cds_ft_cov_rekey_fill_enomem);	/* witness */
@@ -8522,8 +8523,11 @@ detach_bail:
 		if (merge_dst)
 			rs.adopt = &glue;
 		/*
-		 * Collect the adopted nodes now, while a failure is clean.
-		 * Without them the walk would treat them as moved nodes.
+		 * Collect the adopted nodes now, while nothing is published
+		 * and the op can still bail.  Without them, the walk treats
+		 * the adopted nodes as moved nodes: it walks below them and
+		 * decides their state again, although they keep their depth
+		 * and their state.
 		 */
 		if (ft_rs_adopt_collect(&rs) < 0 ||
 				!ft_flip_txn_reserve_extra(txn, rs_bound + 2)) {

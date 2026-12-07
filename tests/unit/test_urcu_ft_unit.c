@@ -348,9 +348,9 @@ extern void _cds_ft_debug_move_gate_exit(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
 extern void *_cds_ft_debug_root(struct cds_ft *ft);
-/* A dump of the trie which two equal tries share (ft-verify.h). */
+/* Write a canonical dump of @ft to @out (ft-verify.h). */
 extern int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out);
-/* The live arena items of the group of @ft. */
+/* Return the number of live arena items in the group of @ft. */
 extern unsigned long _cds_ft_debug_live_items(struct cds_ft *ft);
 extern int _cds_ft_debug_cow_replace_root(struct cds_ft *ft);
 extern int _cds_ft_debug_flag_is_compressed(void *flag);
@@ -39009,10 +39009,11 @@ extern unsigned long cds_ft_cov_rekey_fill_enomem;
  *
  * The test sweeps shapes like those of the rekey corpus (rrf_shape), for
  * cds_ft_rekey_graft and cds_ft_rekey_merge, over the writer modes
- * (coarse, fine), the ordered list (off, on) and rank stats (off, on
- * with the nodes above depth 3 uncounted).  It reports, per setting, the failed commits on
- * each route (cds_ft_cov_rekey_commit_fail) and each fold mode, and it
- * fails if a route or a fold mode got none.
+ * (coarse, fine), the ordered list (off, on) and rank stats (off, and
+ * on with uncounted depth 3).  It reports, per setting, the failed
+ * commits on each route (cds_ft_cov_rekey_commit_fail) and each fold
+ * mode.  It fails if a route, or a fold mode other than
+ * FT_REKEY_FOLD_NONE, got no failed commit.
  */
 struct rfc_setting {
 	bool fine, list;
@@ -39098,9 +39099,10 @@ static bool rfc_ib_unread(const char *a, size_t la, const char *b,
 
 /*
  * Compare two dumps line by line.  Return the number of lines which
- * differ, except two kinds of lines, counted apart: the heat of a
- * counted word (*@heat_counted), and an incoming byte which no reader
- * reads (rfc.ib_unread).  Print the first differences.
+ * differ, and print the first ones.  Two kinds of changed lines are
+ * counted apart, and not in the result:
+ *   - the heat of a counted word, in *@heat_counted;
+ *   - an incoming byte which no reader reads, in rfc.ib_unread.
  */
 static unsigned long rfc_compare(const char *a, const char *b,
 		unsigned long *heat_counted)
@@ -39223,8 +39225,9 @@ static int rfc_keys(struct cds_ft *ft, char keys[8][7], int nk,
 
 /*
  * Empty @ft and destroy it, without the rcu_barrier of
- * drain_and_destroy: the group stays, and the next run's barrier waits
- * for these frees.  A barrier per op made the sweep slow.
+ * drain_and_destroy.  The group stays.  The rcu_barrier before
+ * cds_ft_group_destroy waits for these frees.  A barrier per op made
+ * the sweep slow.
  */
 static void rfc_destroy(struct cds_ft *ft)
 {
@@ -39246,10 +39249,10 @@ static void rfc_destroy(struct cds_ft *ft)
 }
 
 /*
- * One op of the sweep: build a trie in @group, arm @knob at @n (-1: none), run
- * the rekey, check.  *@fired tells whether the knob fired.  When @leaked
- * is not NULL, also count in it a failed op which left arena items
- * allocated.  Return 0, or -1 on a failed check.
+ * Run one op of the sweep.  Build a trie in @group, arm @knob at @n
+ * (-1: none), run the rekey and check the result.  Set *@fired when the
+ * knob fired.  When @leaked is not NULL, also count in it a failed op
+ * which left arena items allocated.  Return 0, or -1 on a failed check.
  */
 static int rfc_run(const struct rfc_setting *s, struct cds_ft_group *group,
 		char keys[8][7], int nk,

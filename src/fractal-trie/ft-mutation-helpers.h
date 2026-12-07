@@ -22291,7 +22291,10 @@ struct ft_rank_rd {
 
 static __thread struct ft_rank_rd *ft_rank_rd_cur;
 
-/* Note @nf in @rd if its heat is below 2T.  @m is its metadata. */
+/*
+ * Note @nf in @rd if its heat is below 2T.  @m is its metadata, and @w
+ * is the nr_keys word of @m which the caller read.
+ */
 static
 void ft_rank_rd_note(struct ft_rank_rd *rd, struct cds_ft_inode_flag *nf,
 		const struct cds_ft_metadata *m, unsigned long w)
@@ -25822,9 +25825,11 @@ int ft_rs_ptr_cmp(const void *a, const void *b)
  * finds them in log time.  They are the children of the dst_origin
  * deferred edges of @rs->adopt.  Return 0, or -ENOMEM.
  *
- * A caller which can fail calls it before the walk, and bails on
- * -ENOMEM (the rekey).  Otherwise the walk calls it.  There, on out of
- * memory, it collects none, and the walk goes below those nodes.
+ * The rekey calls it before the walk, while the op can still bail, and
+ * fails the op on -ENOMEM.  Otherwise the walk calls it.  On out of
+ * memory it then collects none, and the walk goes below the adopted
+ * nodes, as if they had moved.  Whether that is correct for the
+ * cross-trie merge is not settled: see the rekey's call.
  */
 static
 int ft_rs_adopt_collect(struct ft_rank_restate *rs)
@@ -26016,8 +26021,9 @@ unsigned long ft_rs_node(struct ft_rank_restate *rs,
 		 * This node is counted now, and the commit makes it
 		 * uncounted.  The heat is stored before the commit.  If the
 		 * commit aborts or the op bails, that store stays.  But the
-		 * word stays counted: its change is a record of @rs->t.  And
-		 * no one reads the heat of a counted word (ft_rank_heat_at
+		 * word stays counted.  Its change to uncounted is only a
+		 * record of @rs->t, and a failed commit does not apply it.
+		 * No one reads the heat of a counted word (ft_rank_heat_at
 		 * asserts it).  So the early store is harmless.
 		 */
 		if (unc && set_heat)
