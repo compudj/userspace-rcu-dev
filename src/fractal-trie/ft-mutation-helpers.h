@@ -20539,18 +20539,19 @@ freeze_done:
  * ft_park_live_parent_edge do:
  *   - metadata->parent for internal/compressed;
  *   - cell->parent / node->prev for an external head.
- * Sets the slot offset up front (write-side).  The parked parent proxy makes
- * a concurrent up-walk reanchor, so the early offset is unobserved until
- * settle.
+ * The slot offset rides @txn with the parent word, so the two commit as
+ * one pair (ft_reparent_record_meta).
  *
  * Because the back-edge is deferred, the paired forward publish MUST use
  * _ft_publish_to_parent_meta with @new_parent's metadata.  Otherwise a SKIP_X
  * forward flag is resolved via ft_skip_to_compressed, which reads this very
  * (not-yet-stored) field.
  *
- * @new_parent must be a COMPRESSED/internal flag.  The child inherits its
- * incoming_byte via the parent's own slot, so no incoming_byte write is
- * needed here (matching ft_park_live_parent_edge).
+ * @new_parent must be a COMPRESSED/internal flag.  The re-home keeps the
+ * child's key path, so its incoming_byte does not change.  For a child with
+ * metadata, ft_reparent_record_meta computes the byte from the new place
+ * (ft_placed_incoming_byte), finds the same value and skips the store.  A
+ * head's cell keeps its byte as is.
  */
 static void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 		struct cds_ft_metadata *meta,
@@ -20594,10 +20595,9 @@ void ft_record_child_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		 * parent, new offset) pair, which downstream slot derivation
 		 * consumed unvalidated.
 		 *
-		 * The incoming_byte settled store inside reparent_record_meta
-		 * is skipped here, because the new parent is always
-		 * compressed.  This matches the "no incoming_byte write"
-		 * contract above.
+		 * The incoming_byte store inside reparent_record_meta finds
+		 * the value already there and is skipped: see the function
+		 * header.
 		 */
 		/*
 		 * @hold_ctx, NOT NULL: the op's whole held set.  So a child
@@ -23944,9 +23944,8 @@ int ft_bulk_node_reserve_fill(struct cds_ft *ft, struct cds_ft_alloc_reserve *r)
  *     (@cell), and the incoming byte of the cell (@meta) when the head
  *     owns one;
  *   - an external head, ordered list off: its prev pointer (@head).
- * The old values are saved, not recomputed.  Under a compressed parent,
- * ft_set_parent leaves the incoming byte as it is.  A recomputed byte
- * could then differ from the old one.
+ * The old values are saved and stored back as they were.  None is
+ * recomputed.
  */
 struct ft_parent_undo {
 	bool saved;
