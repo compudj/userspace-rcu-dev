@@ -3131,7 +3131,8 @@ void ft_meta_incoming_byte_place(struct cds_ft_metadata *meta, uint8_t byte);
  *   - an internal parent and no @slot;
  *   - a skip-compressed parent.  @parent names the node which the caller
  *     stores in the node's parent word, and a parent word is never
- *     skip-encoded.  So this case does not arise.
+ *     skip-encoded.  So this case does not arise, and a debug build
+ *     asserts it.
  */
 static inline
 bool ft_placed_incoming_byte(struct cds_ft_inode_flag *parent,
@@ -3142,8 +3143,10 @@ bool ft_placed_incoming_byte(struct cds_ft_inode_flag *parent,
 	if (!parent)
 		return false;
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-	if (ft_node_skip_compressed(parent))
+	if (ft_node_skip_compressed(parent)) {
+		urcu_assert_debug(0);	/* a parent word is never skip-encoded */
 		return false;
+	}
 #endif
 	if (ft_node_compressed(parent)) {
 		cn = ft_compressed_node_ptr(parent);
@@ -3641,10 +3644,42 @@ bool ft_slot_in_node(struct cds_ft_inode_flag *node_flag,
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
+ * A skip value in a slot names the CHILD of a run, not the run (ft_skip_child_ptr).
+ * Return true when @val is such a value for the run of @m.  When the walk
+ * came up from the run's child, @below is that child, and the test is
+ * exact.  At the first hop the walk cannot tell whether @m is a run.  Then
+ * read @m as a run, and require both its child and its length to match
+ * @val.
+ */
+static
+bool ft_ib_skip_names_run(struct cds_ft_inode_flag *val,
+		const struct cds_ft_metadata *m, const struct cds_ft_inode *below)
+{
+	const struct cds_ft_compressed_node *cn;
+	struct cds_ft_inode_flag *child;
+
+	if (!ft_node_skip_compressed(val))
+		return false;
+	if (below)
+		return ft_node_ptr(ft_skip_child_ptr(val)) == below;
+	cn = (const struct cds_ft_compressed_node *)
+		cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
+	child = (struct cds_ft_inode_flag *) rcu_dereference(cn->child);
+	if (!child || ft_node_flip_proxy(child))
+		return false;
+	return ft_skip_len(val) == cn->len &&
+		ft_node_ptr(ft_skip_child_ptr(val)) ==
+		ft_node_ptr(ft_skip_child_ptr(child));
+}
+
+/*
  * Return true when a reader can reach the node of @meta.  Walk up from
  * the node.  At each hop, the slot named by the (parent_word,
  * parent_slot_offset) pair must hold the node.  The walk ends at the root
- * slot of a trie which is not exclusive.
+ * slot of a trie which is not exclusive.  A slot may hold a run in its
+ * skip form, which names the run's child (ft_ib_skip_names_run).  The walk
+ * reads ancestors of the node, so it runs inside the writer's read-side
+ * critical section.
  *
  * Return false when a hop cannot be read cleanly, so false may mean
  * "cannot tell".  Two cases answer false while readers reach the node:
@@ -3657,6 +3692,7 @@ static
 bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
 {
 	const struct cds_ft_metadata *m = meta;
+	const struct cds_ft_inode *below = NULL;	/* @m's child, when @m is a run */
 	int hops;
 
 	for (hops = 0; hops < FT_MAX_DEPTH; hops++) {
@@ -3697,12 +3733,17 @@ bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
 		if (!val || ft_node_flip_proxy(val))
 			return false;
 		if (ft_node_ptr(ft_skip_child_ptr(val)) !=
-				cds_ft_metadata_to_item((struct cds_ft_metadata *) m))
+				cds_ft_metadata_to_item((struct cds_ft_metadata *) m) &&
+				!ft_ib_skip_names_run(val, m, below))
 			return false;	/* the slot holds another node */
-		m = ft_node_compressed(parent) ?
-			cds_ft_item_to_metadata((struct cds_ft_inode *)
-				ft_compressed_node_ptr(parent)) :
-			cds_ft_item_to_metadata(ft_node_ptr(parent));
+		below = cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
+		if (ft_node_compressed(parent)) {
+			m = cds_ft_item_to_metadata((struct cds_ft_inode *)
+				ft_compressed_node_ptr(parent));
+		} else {
+			m = cds_ft_item_to_metadata(ft_node_ptr(parent));
+			below = NULL;
+		}
 	}
 	return false;
 }

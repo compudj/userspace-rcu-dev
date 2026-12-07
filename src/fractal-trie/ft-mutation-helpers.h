@@ -26457,6 +26457,19 @@ struct cds_ft_metadata *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
 }
 
 /*
+ * Return false when @t cannot commit: an acquire of the op missed, or the
+ * txn ran out of memory.  The op then retries or fails, and its records
+ * are dropped.  Its plain stores are not.  So a re-parent record of such a
+ * txn makes no plain store of the incoming byte.  It may not hold the
+ * child, and its (parent, slot) pair may be stale.
+ */
+static inline
+bool ft_flip_txn_can_commit(const struct ft_flip_txn *t)
+{
+	return !t->acquire_miss && !ft_txn_oom(t->mtxn);
+}
+
+/*
  * ft_glue_record_back_edge_slot: a glue back edge of a metadata-bearing
  * child.
  *
@@ -26477,7 +26490,8 @@ struct cds_ft_metadata *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
  * It is made before the parent word is recorded, so that the debug
  * check still reads the old parent word (ft_ib_node_reachable).  On a
  * live child the value is already there, so the store is skipped
- * (ft_meta_incoming_byte_place).
+ * (ft_meta_incoming_byte_place).  A txn which cannot commit stores
+ * nothing (ft_flip_txn_can_commit).
  */
 static inline
 void ft_glue_record_back_edge_slot(struct cds_ft *ft,
@@ -26491,7 +26505,8 @@ void ft_glue_record_back_edge_slot(struct cds_ft *ft,
 	uint8_t byte;
 	struct cds_ft_metadata *pow, *owner;
 
-	if (ft_placed_incoming_byte(parent_nf, slot, &byte))
+	if (ft_flip_txn_can_commit(txn) &&
+			ft_placed_incoming_byte(parent_nf, slot, &byte))
 		ft_meta_incoming_byte_place(meta, FT_DT_IB_STORE(meta, byte));
 	pow = ft_flip_txn_record_parent_word(ft, txn, meta, parent_nf,
 		/*child_held=*/ true);
@@ -26521,10 +26536,10 @@ void ft_glue_record_back_edge_slot(struct cds_ft *ft,
  * dispatch exactly.  parent_slot_offset is recorded into @txn too, so the
  * (parent, offset) pair commits together or not at all
  * (ft_glue_record_back_edge_slot).  incoming_byte alone runs EARLY, as a
- * plain store.  It changes only on a node which no reader reaches: a
- * payload node, reachable only after the forward flip.  A live child,
- * such as the displaced child of a split compressed node, already
+ * plain store.  The children which reach here are live, such as the
+ * displaced child of a split compressed node.  A live child already
  * carries the byte, so the store is skipped (ft_meta_incoming_byte_place).
+ * The byte changes only on a node which no reader reaches.
  *
  * @child_nf is LIVE (the caller took the fresh fast path) and never a flip
  * proxy.  That says nothing about the child's PARENT WORD, which a peer can
@@ -26726,7 +26741,8 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 	uintptr_t old_pso = 0, new_pso = 0;
 	uint8_t byte;
 
-	if (ft_placed_incoming_byte(parent_nf, slot, &byte))
+	if (ft_flip_txn_can_commit(txn) &&
+			ft_placed_incoming_byte(parent_nf, slot, &byte))
 		ft_meta_incoming_byte_place(meta, FT_DT_IB_STORE(meta, byte));
 	if (slot) {
 		unsigned int off = parent_nf ? (unsigned int) ((char *) slot -
