@@ -4638,6 +4638,9 @@ extern long cds_ft_fault_commit_countdown;
 extern int cds_ft_fault_commit_oom;
 extern long cds_ft_fault_rekey_countdown;
 extern long cds_ft_fault_unlink_refusals;
+extern long cds_ft_fault_cell_take_countdown;
+extern unsigned long cds_ft_cov_detach_refusals;
+extern unsigned long cds_ft_cov_detach_commit_enomem;
 #endif
 
 /*
@@ -16952,6 +16955,19 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		n++;
 	if (!n)
 		return 0;
+#ifdef FEATURE_FT_FAULT_INJECT
+	/*
+	 * The cell-take knob: fail as the acquire fails when it cannot
+	 * allocate (see cds_ft_fault_cell_take_countdown).
+	 */
+	if (cds_ft_fault_cell_take_countdown >= 0) {
+		if (cds_ft_fault_cell_take_countdown == 0) {
+			cds_ft_fault_cell_take_countdown = -1;
+			return -ENOMEM;
+		}
+		cds_ft_fault_cell_take_countdown--;
+	}
+#endif
 	ret = ft_dlm_acquire_set(ft, ctx, set, n);
 	if (ret)
 		return ret;		/* all-or-none: @txn untouched */

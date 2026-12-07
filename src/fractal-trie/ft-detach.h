@@ -16,6 +16,50 @@
 #endif
 
 /*
+ * The refusals of the subtree detach.  No peer writer can make
+ * ft_detach_node refuse there:
+ *  - cds_ft_detach holds the bulk gate and the FT-wide lock;
+ *  - the merge detaches an exclusive source, whose caller serializes
+ *    its writers;
+ *  - an externally synchronized trie has its writers serialized by the
+ *    caller too.
+ * Only the lock fault knob can (cds_ft_fault_lock_countdown).  It
+ * refuses once, then disarms itself.
+ * So in a build without FEATURE_FT_FAULT_INJECT, the first refusal
+ * means a broken invariant, and the process stops.
+ *
+ * A fault build re-descends after a refusal.  A refusal which never
+ * ends would retry forever, so the process stops past
+ * FT_DETACH_REFUSALS_MAX refusals in one op.  The bound only has to
+ * exceed the one refusal of the lock knob.
+ */
+#ifdef FEATURE_FT_FAULT_INJECT
+#define FT_DETACH_REFUSALS_MAX	1024U
+#endif
+
+/*
+ * Stop the process: ft_detach_node returned @ret, which the subtree
+ * detach cannot report.  @refusals is the count of refusals in this op.
+ */
+static __attribute__((noinline, cold, noreturn))
+void ft_detach_keylen_abort(const struct cds_ft *ft, int ret,
+		unsigned int refusals)
+{
+	if (ret == -EAGAIN)
+		fprintf(stderr, "FT DETACH: the subtree detach of cds_ft %p "
+			"refused %u times in one op.  No peer writer can "
+			"refuse it: an invariant is broken.  Aborting.\n",
+			(const void *) ft, refusals);
+	else
+		fprintf(stderr, "FT DETACH: the subtree detach of cds_ft %p "
+			"returned %d, which needs a fold (-EDOM) or a peer "
+			"writer (-ENOENT).  It has neither: an invariant is "
+			"broken.  Aborting.\n", (const void *) ft, ret);
+	fflush(stderr);
+	abort();
+}
+
+/*
  * ft_detach_keylen - Internal detach helper.
  *
  * Identical to cds_ft_detach except that:
@@ -39,6 +83,7 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 	struct cds_ft_inode_flag *child;
 	enum cds_ft_status status;
 	struct ft_op optxn;
+	unsigned int refusals = 0;
 
 	*result_ft = NULL;
 
@@ -272,7 +317,11 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 	 * climbing parent pointers, the same upward walk as cds_ft_remove's
 	 * count==1 prune.  So the descent only has to locate @child, its
 	 * slot and its parent.
+	 *
+	 * A refused ft_detach_node comes back here (see
+	 * FT_DETACH_REFUSALS_MAX).
 	 */
+retry:
 	{
 		struct ft_descent d;
 		const uint8_t *ik = key;
@@ -507,6 +556,14 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				 * in ft-remove.h.  So a bracket around exactly
 				 * this call is provably clear of one.
 				 */
+#ifdef FEATURE_FT_FAULT_INJECT
+				/*
+				 * Sample the knob before the detach: it
+				 * disarms itself when it fires.
+				 */
+				const bool fault_armed = ft_fault_lock_armed();
+#endif
+
 				ft_op_begin(&optxn);
 				ft_lock_ctx_init(&lctx, NULL, &optxn);
 				ret = ft_detach_node(ft, &lctx, d.nfp, d.up[0].slot, d.depth,
@@ -518,17 +575,37 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 				assert(ret != -ENOENT);
 				if (ret < 0) {
 					/*
-					 * Recompaction -ENOMEM: nothing
-					 * was published.  The deferred
-					 * flip never ran, and run.armed
-					 * stays false.  The folded count
-					 * edges rode the uncommitted txn.
-					 * An abort applies nothing.  So
-					 * aborting leaves @ft pristine.
+					 * Every error here leaves @ft
+					 * pristine.  The deferred flip
+					 * never ran, and run.armed
+					 * stays false.  The folded
+					 * count edges were in a txn
+					 * which did not commit, so none
+					 * of them was applied.
 					 */
 					ft_glue_abort(detached, &glue);
 					cds_ft_destroy(detached);
-					return CDS_FT_STATUS_MEMORY_ERROR;
+					switch (ret) {
+					case -ENOMEM:
+					case FT_COMMIT_ENOMEM:
+#ifdef FEATURE_FT_FAULT_INJECT
+						if (ret == FT_COMMIT_ENOMEM)
+							uatomic_inc(&cds_ft_cov_detach_commit_enomem);
+#endif
+						return CDS_FT_STATUS_MEMORY_ERROR;
+					case -EAGAIN:
+						refusals++;
+#ifdef FEATURE_FT_FAULT_INJECT
+						urcu_assert_debug(fault_armed);
+						uatomic_inc(&cds_ft_cov_detach_refusals);
+						if (refusals <= FT_DETACH_REFUSALS_MAX)
+							goto retry;
+#endif
+						/* fallthrough */
+					default:
+						ft_detach_keylen_abort(ft, ret,
+							refusals);
+					}
 				}
 				/*
 				 * The root split counter: the detach commit

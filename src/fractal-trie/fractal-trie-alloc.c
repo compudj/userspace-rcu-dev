@@ -1708,6 +1708,32 @@ long cds_ft_fault_removeall_countdown = -1;
  * lock knob cannot reach that bound: it refuses once and disarms itself.
  */
 long cds_ft_fault_unlink_refusals;
+
+/*
+ * Test-only allocation failure of the cell-lock take
+ * (ft_cell_lockset_take).  The knob counts the takes which lock at least
+ * one cell.  Armed to N, it lets the first N through.  It makes the
+ * (N+1)-th return -ENOMEM with nothing taken, then disarms itself.  This
+ * is what the take returns when ft_dlm_acquire_set cannot allocate its
+ * lock array.  The lock knob cannot reach that path.  It does not count
+ * a take through ft_dlm_acquire_set, and it fails with -EAGAIN.
+ *
+ * The knob is a plain variable, not an atomic.  Arm it only while one
+ * thread runs cell takes.
+ */
+long cds_ft_fault_cell_take_countdown = -1;
+
+/*
+ * Coverage of the error paths of the subtree detach (ft_detach_keylen).
+ * A test reads them to check that its run reached the path:
+ *  - @cds_ft_cov_detach_refusals counts the refused detaches which
+ *    re-descend (-EAGAIN);
+ *  - @cds_ft_cov_detach_commit_enomem counts the detaches which report
+ *    MEMORY_ERROR for a failed allocation at the commit
+ *    (FT_COMMIT_ENOMEM).
+ */
+unsigned long cds_ft_cov_detach_refusals;
+unsigned long cds_ft_cov_detach_commit_enomem;
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT

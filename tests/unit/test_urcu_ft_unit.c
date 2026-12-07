@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 65
+ * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 67
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (487 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (489 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -38668,6 +38668,9 @@ extern long cds_ft_fault_rekey_countdown;
 
 extern long cds_ft_fault_reserve_countdown;
 extern long cds_ft_fault_unlink_refusals;
+extern long cds_ft_fault_cell_take_countdown;
+extern unsigned long cds_ft_cov_detach_refusals;
+extern unsigned long cds_ft_cov_detach_commit_enomem;
 
 /*
  * Shapes like those of the rekey corpus (ft_corpus_gen): 2 to 8 keys of
@@ -41648,6 +41651,216 @@ static int test_merge_unlink_refusal_bound(void)
 
 		if (mur_expect_abort(point[p], list))
 			rc = -1;
+	}
+	return rc;
+}
+
+/*
+ * The error paths of the subtree detach (ft_detach_keylen), driven by two
+ * fault knobs.
+ *
+ * src holds "ma", "mb" and "mc", and with @shape 1 also "ka" and "za".
+ * cds_ft_detach(src, "m") moves the three "m" keys to a new trie.  Each
+ * test sweeps its knob over n = 0, 1, ... until a run where the knob does
+ * not fire.  The knob fails the (n+1)-th call it counts.
+ *
+ * test_detach_lock_fault sweeps the lock knob
+ * (cds_ft_fault_lock_countdown).  A refused lock makes ft_detach_node
+ * return -EAGAIN with nothing installed.  ft_detach_keylen then
+ * re-descends, and the knob is disarmed by then.  So every run must
+ * report OK with the keys moved.  cds_ft_cov_detach_refusals counts the
+ * re-descents: the sweep must reach at least one.
+ *
+ * test_detach_cell_take_enomem sweeps the cell-take knob
+ * (cds_ft_fault_cell_take_countdown), with the ordered list on.  It
+ * fails the cell-lock take before the commit as an allocation failure.
+ * ft_detach_node returns FT_COMMIT_ENOMEM, and the detach must report
+ * MEMORY_ERROR with src as it was.  cds_ft_cov_detach_commit_enomem
+ * counts these: a run where it grows must report MEMORY_ERROR, and the
+ * sweep must reach at least one.  A run where it does not grow must
+ * report OK with the keys moved.
+ *
+ * The cell-take test runs on a COARSE and a FINE trie.  The lock test
+ * runs on a COARSE trie only (see test_detach_lock_fault).
+ */
+static const char *const dlf_keys[] = { "ma", "mb", "mc", "ka", "za" };
+
+/*
+ * Run one detach of "m" with *@knob armed to @n.  Return 0 if the result
+ * is as expected, -1 otherwise.  *@fired tells whether the knob fired.
+ * *@refused and *@enomem return how much this run added to
+ * cds_ft_cov_detach_refusals and cds_ft_cov_detach_commit_enomem.  A run
+ * which adds to *@enomem must report MEMORY_ERROR with src unchanged.  Any
+ * other run must report OK with the keys moved.
+ */
+static int dlf_run(long *knob, const char *kname, long n, unsigned int shape,
+		bool coarse, bool list, int *fired, unsigned long *refused,
+		unsigned long *enomem)
+{
+	unsigned int nr = shape ? 5 : 3, i;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *src, *det = NULL;
+	unsigned long r0, e0;
+	enum cds_ft_status s;
+	bool unchanged, moved;
+	int rc = 0, verified;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
+	cds_ft_group_attr_set_ordered_list(attr, list);
+	if (cds_ft_group_attr_set_writer_sync(attr, coarse ?
+			CDS_FT_WRITER_LOCK_COARSE : CDS_FT_WRITER_LOCK_FINE) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < nr; i++) {
+		if (cds_ft_insert(src, (const uint8_t *) dlf_keys[i], 2,
+				&node_alloc(i)->node) < 0)
+			abort();
+	}
+	rcu_read_unlock();
+
+	r0 = uatomic_read(&cds_ft_cov_detach_refusals);
+	e0 = uatomic_read(&cds_ft_cov_detach_commit_enomem);
+	*knob = n;
+	s = cds_ft_detach(src, (const uint8_t *) "m", 1, &det);
+	*fired = *knob < 0;
+	*knob = -1;
+	*refused = uatomic_read(&cds_ft_cov_detach_refusals) - r0;
+	*enomem = uatomic_read(&cds_ft_cov_detach_commit_enomem) - e0;
+
+	rcu_read_lock();
+	verified = cds_ft_verify(src, stderr) == CDS_FT_STATUS_OK &&
+		(!det || cds_ft_verify(det, stderr) == CDS_FT_STATUS_OK);
+	unchanged = !det && cds_ft_count_keys(src) == nr;
+	moved = det && cds_ft_count_keys(src) == nr - 3 &&
+		cds_ft_count_keys(det) == 3;
+	for (i = 0; i < nr; i++) {
+		bool is_m = dlf_keys[i][0] == 'm';
+
+		if (!graft_swap_oom_has_key(src, dlf_keys[i]))
+			unchanged = false;
+		if (graft_swap_oom_has_key(src, dlf_keys[i]) == is_m)
+			moved = false;
+		if (is_m && det && !graft_swap_oom_has_key(det,
+				dlf_keys[i] + 1))
+			moved = false;
+	}
+	rcu_read_unlock();
+
+	if (!verified || (*enomem ?
+			s != CDS_FT_STATUS_MEMORY_ERROR || !unchanged :
+			s != CDS_FT_STATUS_OK || !moved)) {
+		fprintf(stderr, "detach_fault: %s knob, shape %u %s list=%d "
+			"n=%ld fired=%d refused=%lu enomem=%lu: %s, verify %s, "
+			"src %s\n", kname, shape, coarse ? "coarse" : "fine",
+			list, n, *fired, *refused, *enomem,
+			cds_ft_status_to_string(s),
+			verified ? "ok" : "FAILED",
+			unchanged ? "unchanged" : moved ? "moved" : "WRONG");
+		rc = -1;
+	}
+
+	if (drain_trie(src) < 0 || (det && drain_trie(det) < 0))
+		rc = -1;
+	rcu_barrier();
+	if (det)
+		cds_ft_destroy(det);
+	cds_ft_destroy(src);
+	cds_ft_group_destroy(group);
+	return rc;
+}
+
+/*
+ * Sweep *@knob over every shape, writer sync and list setting.  @syncs
+ * and @lists are bit masks of the settings to run.  In @syncs, bit 0 is
+ * FINE and bit 1 is COARSE.  In @lists, bit 0 is list off and bit 1 is
+ * list on.  Return 0 if every run is as expected, and if in each setting
+ * the knob fired, then stopped firing before n = 1000.  Return -1
+ * otherwise.  *@nr_refused and *@nr_enomem return the total counts.
+ */
+static int dlf_sweep(long *knob, const char *kname, unsigned int syncs,
+		unsigned int lists, unsigned long *nr_refused,
+		unsigned long *nr_enomem)
+{
+	unsigned int shape, coarse, list;
+	int rc = 0;
+
+	*nr_refused = *nr_enomem = 0;
+	for (shape = 0; shape < 2 && !rc; shape++)
+	for (coarse = 0; coarse < 2 && !rc; coarse++)
+	for (list = 0; list < 2 && !rc; list++) {
+		int fired = 1, nfired = 0;
+		long n;
+
+		if (!(syncs & (1U << coarse)) || !(lists & (1U << list)))
+			continue;
+		for (n = 0; n < 1000 && fired && !rc; n++) {
+			unsigned long refused, enomem;
+
+			rc = dlf_run(knob, kname, n, shape, coarse, list,
+				&fired, &refused, &enomem);
+			nfired += fired;
+			*nr_refused += refused;
+			*nr_enomem += enomem;
+		}
+		if (!rc && (fired || !nfired)) {
+			fprintf(stderr, "detach_fault: %s knob, shape %u %s "
+				"list=%u: %s at n=%ld\n", kname, shape,
+				coarse ? "coarse" : "fine", list,
+				fired ? "the knob still fires" :
+				"the knob never fired", n);
+			rc = -1;
+		}
+	}
+	return rc;
+}
+
+static int test_detach_lock_fault(void)
+{
+	unsigned long refused, enomem;
+	int rc;
+
+	/*
+	 * COARSE only.  The knob fails single-member takes, which the
+	 * recompaction of a COARSE detach makes (ft_acquire_member).  A
+	 * FINE detach takes its locks as sets, which the knob does not
+	 * count.
+	 */
+	rc = dlf_sweep(&cds_ft_fault_lock_countdown, "lock", 2, 3, &refused,
+		&enomem);
+	diag("test_detach_lock_fault: %lu refused detaches re-descended, "
+		"%lu reported MEMORY_ERROR", refused, enomem);
+	if (!rc && (!refused || enomem)) {
+		fprintf(stderr, "test_detach_lock_fault: expected some "
+			"refusals and no MEMORY_ERROR\n");
+		rc = -1;
+	}
+	return rc;
+}
+
+static int test_detach_cell_take_enomem(void)
+{
+	unsigned long refused, enomem;
+	int rc;
+
+	/* The ordered list on only: with it off, no cell lock is taken. */
+	rc = dlf_sweep(&cds_ft_fault_cell_take_countdown, "cell-take", 3, 2,
+		&refused, &enomem);
+	diag("test_detach_cell_take_enomem: %lu detaches reported "
+		"MEMORY_ERROR at the commit, %lu re-descended", enomem,
+		refused);
+	if (!rc && !enomem) {
+		fprintf(stderr, "test_detach_cell_take_enomem: no detach "
+			"reached FT_COMMIT_ENOMEM\n");
+		rc = -1;
 	}
 	return rc;
 }
@@ -51317,6 +51530,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_at_subpos_txn_fault);
 	RUN_TEST(test_graft_point_lock_fault);
 	RUN_TEST(test_merge_unlink_refusal_bound);
+	RUN_TEST(test_detach_lock_fault);
+	RUN_TEST(test_detach_cell_take_enomem);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);
