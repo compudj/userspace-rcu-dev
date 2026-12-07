@@ -1504,11 +1504,15 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * record_only).  So the head's parent flips with the slot that
 		 * adopts it.  ☞ @glue->payload_live.
 		 */
-		if (st->glue->payload_live)
+		if (st->glue->payload_live) {
 			ft_glue_defer_edge_origin(ft, st->glue, st->attached,
 				st->dest, slot, /*dst_origin=*/ false);
-		else
+		} else {
+			/* Keep the old words for ft_glue_revert. */
+			ft_parent_undo_save(ft, st->attached,
+				&st->glue->attach_undo);
 			ft_set_parent(ft, st->attached, st->dest, slot);
+		}
 		ft_glue_apply_deferred(ft, st->glue);
 		if (st->old_recompacted_node) {
 			/*
@@ -2119,7 +2123,15 @@ enum cds_ft_status ft_store_at_graft_point(struct cds_ft *ft,
 		 * An in-place recompact leaves @st.dest == the LIVE
 		 * d->up[0].nf: do NOT free it.  Signal the caller to re-descend
 		 * and retry.
+		 *
+		 * First put back the parent pointers which the commit
+		 * rewrote in the payload, before the abort frees the
+		 * cluster they name.  The payload is out of the source and
+		 * owned by the merge, which no reader reaches.  The retry
+		 * then starts from the payload as the unlink left it.
 		 */
+		if (ft_glue_revert(glue))
+			FT_GLUE_REVERT_COUNT(FT_GLUE_REVERT_MERGE_STORE);
 		ft_glue_abort(ft, glue);
 		if (st.old_recompacted_node)
 			free_cds_ft_node_unpublished(ft, ft_node_ptr(st.dest));

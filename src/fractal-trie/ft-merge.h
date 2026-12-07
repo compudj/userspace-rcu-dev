@@ -3497,7 +3497,14 @@ retry_merge:
 			 * re-attach the owned @payload via the retry.
 			 * @run_splice_txn / @run_first / @run_last persist
 			 * (src already excised).
+			 *
+			 * The commit rewrote the parent pointers of the
+			 * payload with plain stores.  Put them back first, so
+			 * that none names the cluster the abort frees.  No
+			 * reader reaches the owned payload.
 			 */
+			if (ft_glue_revert(&glue))
+				FT_GLUE_REVERT_COUNT(FT_GLUE_REVERT_MERGE_GLUE);
 			ft_glue_abort(dst_ft, &glue);
 			ft_txn_attempt_bail(&optxn, rm_open);
 			rm_open = false;

@@ -23998,6 +23998,40 @@ int ft_bulk_node_reserve_fill(struct cds_ft *ft, struct cds_ft_alloc_reserve *r)
  * declarations.
  */
 /*
+ * The words which ft_set_parent writes for one child, as they were before
+ * the write.  ft_parent_undo_save takes them just before the store, and
+ * ft_parent_undo_restore puts them back with plain stores.
+ *
+ * A cross-trie bulk op uses it on the content of its EXCLUSIVE source.
+ * ft_glue_apply_deferred re-parents that content with plain stores before
+ * the attach commit.  If the commit then fails, the op restores the old
+ * words (ft_glue_revert).  No reader saw them change: the source has no
+ * reader, and the commit published nothing.
+ *
+ * The words depend on the kind of the child, as in ft_set_parent:
+ *   - an internal or compressed node: its parent word, its parent slot
+ *     offset and its incoming byte (@meta);
+ *   - an external head, list on: the parent of its cell (@cell), and the
+ *     incoming byte of the cell (@meta) when the head owns one;
+ *   - an external head, list off: its prev pointer (@head).
+ * The old values are kept as they are, not recomputed: ft_set_parent
+ * leaves the incoming byte alone under a compressed parent, so a
+ * recomputed byte could differ from the old one.
+ */
+struct ft_parent_undo {
+	bool saved;
+	struct cds_ft_metadata *meta;
+	struct cds_ft_inode_flag *parent_word;
+	uintptr_t pso;
+	bool has_parent;		/* @parent_word and @pso were taken */
+	uint8_t incoming_byte;
+	struct ft_ord_cell *cell;
+	struct cds_ft_inode_flag *cell_parent;
+	struct cds_ft_node *head;
+	void *head_prev;
+};
+
+/*
  * Write-path attach-transaction glue (build-invisible / publish / reclaim --
  * see the rcu-mutation discipline).  The motivating case: a graft attaches a
  * payload subtrie at a non-root key.  The attach cluster ("glue") is built
@@ -24100,6 +24134,12 @@ struct ft_glue_deferred_edge {
 	 * acquired ONCE.
 	 */
 	struct cds_ft_metadata *lock_word;
+	/*
+	 * The words of @child as they were before ft_glue_apply_deferred
+	 * stored the edge.  Taken only for an edge it stores.  See
+	 * struct ft_parent_undo.
+	 */
+	struct ft_parent_undo undo;
 };
 
 struct ft_glue_free_item {
@@ -24311,6 +24351,12 @@ struct ft_glue {
 	struct ft_glue_deferred_edge *deferred;
 	int nr_deferred;
 	int cap_deferred;
+	/*
+	 * The words of the payload of a graft point store, before
+	 * ft_store_at_graft_point_commit re-parented it with a plain store.
+	 * That store is outside @deferred.  See struct ft_parent_undo.
+	 */
+	struct ft_parent_undo attach_undo;
 	struct ft_glue_free_item *free_list;
 	int nr_free;
 	int cap_free;
@@ -25056,6 +25102,7 @@ void ft_glue_init(struct ft_glue *g)
 	g->deferred = g->deferred_floor;
 	g->nr_deferred = 0;
 	g->cap_deferred = FT_GLUE_FLOOR_DEFERRED;
+	g->attach_undo.saved = false;
 	g->free_list = g->free_floor;
 	g->nr_free = 0;
 	g->cap_free = FT_GLUE_FLOOR_FREE;
@@ -27038,6 +27085,7 @@ void ft_glue_defer_edge_origin(struct cds_ft *ft, struct ft_glue *g,
 	 */
 	g->deferred[g->nr_deferred].held_lock = false;
 	g->deferred[g->nr_deferred].lock_word = NULL;
+	g->deferred[g->nr_deferred].undo.saved = false;
 	g->nr_deferred++;
 }
 
@@ -28437,6 +28485,92 @@ void ft_glue_tombstone_free_list(struct ft_glue *g)
 	}
 }
 
+/*
+ * Take into @u the words which ft_set_parent(@ft, @child_nf, ...) would
+ * write.  The dispatch follows ft_set_parent_at's, so it resolves to the
+ * same words, as long as nothing writes in between.
+ */
+static
+void ft_parent_undo_save(struct cds_ft *ft, struct cds_ft_inode_flag *child_nf,
+		struct ft_parent_undo *u)
+{
+	struct cds_ft_metadata *meta;
+
+	memset(u, 0, sizeof(*u));
+	/* ft_set_parent writes nothing for these. */
+	if (!child_nf || ft_node_flip_proxy(child_nf))
+		return;
+	u->saved = true;
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+	if (ft_node_skip_compressed(child_nf)) {
+		meta = cds_ft_item_to_metadata((struct cds_ft_inode *)
+			ft_skip_to_compressed(ft, child_nf));
+		goto node;
+	}
+	if (ft_node_compressed(child_nf)) {
+		meta = cds_ft_item_to_metadata((struct cds_ft_inode *)
+			ft_compressed_node_ptr(child_nf));
+		goto node;
+	}
+#endif
+	if (ft_node_external(child_nf)) {
+		struct cds_ft_node *en = (struct cds_ft_node *) child_nf;
+		void *prev;
+
+		if (!ft->ordered_list) {
+			u->head = en;
+			u->head_prev = uatomic_load(&en->prev, CMM_RELAXED);
+			return;
+		}
+		prev = ft_dereference_prev_resolved(en);
+		u->cell = ft_ord_cell_ptr(prev);
+		u->cell_parent = uatomic_load(&u->cell->parent, CMM_RELAXED);
+		/* ft_head_stamp_incoming_byte writes only a tagged cell. */
+		if ((uintptr_t) prev & FT_ORD_CELL_TAG) {
+			u->meta = cds_ft_item_to_metadata(u->cell);
+			u->incoming_byte = ft_meta_incoming_byte(u->meta);
+		}
+		return;
+	}
+	meta = cds_ft_item_to_metadata(ft_node_ptr(child_nf));
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+node:
+#endif
+	u->meta = meta;
+	u->has_parent = true;
+	u->parent_word = uatomic_load(&meta->parent_word, CMM_RELAXED);
+	u->pso = uatomic_load(&meta->parent_slot_offset, CMM_RELAXED);
+	/* No engine record is parked on a word of the exclusive source. */
+	urcu_assert_debug(!(u->pso & FT_STATE_PROXY));
+	u->incoming_byte = ft_meta_incoming_byte(meta);
+}
+
+/*
+ * Put back the words taken in @u, if any, with plain stores.  Return true
+ * if it restored them.  The caller guarantees that no reader reaches
+ * them (struct ft_parent_undo).
+ */
+static
+bool ft_parent_undo_restore(struct ft_parent_undo *u)
+{
+	if (!u->saved)
+		return false;
+	u->saved = false;
+	if (u->head)
+		uatomic_store(&u->head->prev, u->head_prev, CMM_RELAXED);
+	if (u->cell)
+		uatomic_store(&u->cell->parent, u->cell_parent, CMM_RELAXED);
+	if (u->meta)
+		ft_meta_incoming_byte_set(u->meta, u->incoming_byte);
+	if (u->has_parent) {
+		uatomic_store(&u->meta->parent_slot_offset, u->pso,
+			CMM_RELAXED);
+		uatomic_store(&u->meta->parent_word, u->parent_word,
+			CMM_RELAXED);
+	}
+	return true;
+}
+
 static
 void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 {
@@ -28616,9 +28750,48 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 				/*check_child=*/ true);
 			continue;
 		}
+		/*
+		 * Keep the old words for ft_glue_revert.  A second pass over
+		 * the same edge keeps the words of the first: they are the
+		 * ones from before the op.
+		 */
+		if (!g->deferred[i].undo.saved)
+			ft_parent_undo_save(ft, g->deferred[i].child,
+				&g->deferred[i].undo);
 		ft_set_parent(ft, g->deferred[i].child, g->deferred[i].parent,
 			g->deferred[i].slot);
 	}
+}
+
+/*
+ * Undo the plain stores of ft_glue_apply_deferred on @g, and the payload
+ * store of a graft point (@g->attach_undo), in the reverse order.  Return
+ * true if it restored any.
+ *
+ * Call it after a failed commit of @g, and before ft_glue_abort frees the
+ * fresh nodes: a fresh child is restored too, so it must not be freed
+ * yet.  Only a cross-trie bulk op calls it.  Its stored children are the
+ * content of its exclusive source and fresh nodes, which no reader can
+ * reach.  So the plain stores are not seen.  A recorded edge needs no
+ * undo: the failed commit dropped it.
+ */
+static
+bool ft_glue_revert(struct ft_glue *g)
+{
+	bool any = false;
+	int i;
+
+#ifdef FT_RED_NO_GLUE_REVERT
+	/*
+	 * RED CONTROL (never shipped): leave the stores in place.
+	 * test_glue_commit_revert must then fail.
+	 */
+	return false;
+#endif
+	for (i = g->nr_deferred - 1; i >= 0; i--)
+		any |= ft_parent_undo_restore(&g->deferred[i].undo);
+	any |= ft_parent_undo_restore(&g->attach_undo);
+	return any;
 }
 
 /*
