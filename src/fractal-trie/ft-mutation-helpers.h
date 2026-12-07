@@ -853,6 +853,19 @@ bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
 #define FT_FLIP_TXN_FLOOR_REL_AFTER	(FT_ENTRY_PER_NODE + 1)
 
 /*
+ * The inline floor of the incoming-byte undo log (@ib_undo).  It is the
+ * floor of the staged release list, for the same reason: a txn which
+ * reserves no more records than that never grows the log.
+ */
+#define FT_FLIP_TXN_FLOOR_IB_UNDO	FT_FLIP_TXN_FLOOR_REL_AFTER
+
+/* One entry of the incoming-byte undo log (ft_flip_txn_ib_set). */
+struct ft_flip_txn_ib {
+	struct cds_ft_metadata *meta;
+	uint8_t old;
+};
+
+/*
  * The widened ceiling: an op's own members plus, under G5.5, every ancestor of
  * the deepest of them.  Anything past this is a caller bug.  The acquire
  * refuses it before taking a single word, so it never writes past its arrays.
@@ -3118,6 +3131,15 @@ struct ft_flip_txn {
 	unsigned int cap_rel_after;
 	struct cds_ft_metadata *rel_after_floor[FT_FLIP_TXN_FLOOR_REL_AFTER];
 	/*
+	 * The incoming bytes which this txn stored before its commit, with
+	 * their old values (ft_flip_txn_ib_set).  A terminal other than a
+	 * successful commit puts them back (ft_flip_txn_ib_restore).
+	 */
+	struct ft_flip_txn_ib *ib_undo;	/* @ib_undo_floor, or heap */
+	unsigned int nr_ib_undo;
+	unsigned int cap_ib_undo;
+	struct ft_flip_txn_ib ib_undo_floor[FT_FLIP_TXN_FLOOR_IB_UNDO];
+	/*
 	 * Set when a per-node lock acquire MISSED (see
 	 * ft_flip_txn_lock_or_guard_parent).  The op then structurally writes a
 	 * slot whose owner it does not hold.  So the commit must ABORT rather
@@ -4532,6 +4554,9 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_REL_AFTER;
+	t->nr_ib_undo = 0;
+	t->ib_undo = t->ib_undo_floor;
+	t->cap_ib_undo = FT_FLIP_TXN_FLOOR_IB_UNDO;
 	/*
 	 * ☠ AND @sw_per_op, WHICH NOTHING USED TO SET.  Its only other writer is
 	 * ft_flip_txn_arm_per_op.  So a txn armed TRIE-WIDE (door 1 / door 3)
@@ -5050,6 +5075,9 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
 	t->cap_rel_after = FT_FLIP_TXN_FLOOR_REL_AFTER;
+	t->nr_ib_undo = 0;
+	t->ib_undo = t->ib_undo_floor;
+	t->cap_ib_undo = FT_FLIP_TXN_FLOOR_IB_UNDO;
 	/*
 	 * ☠ AND @sw_per_op, WHICH NOTHING USED TO SET.  Its only other writer is
 	 * ft_flip_txn_arm_per_op.  So a txn armed TRIE-WIDE (door 1 / door 3)
@@ -5243,11 +5271,37 @@ bool ft_flip_txn_rel_after_reserve(struct ft_flip_txn *t, unsigned int want)
 }
 
 /*
+ * Grow the incoming-byte undo log (@ib_undo) to hold @want entries.  A
+ * byte is logged only with a record of the same child, so a pre-reserved
+ * txn logs no more bytes than it reserved records.  Return false on OOM.
+ */
+static inline
+bool ft_flip_txn_ib_reserve(struct ft_flip_txn *t, unsigned int want)
+{
+	unsigned int cap = t->cap_ib_undo;
+	struct ft_flip_txn_ib *p;
+
+	if (caa_likely(want <= cap))
+		return true;
+	while (cap < want)
+		cap *= 2;
+	p = (struct ft_flip_txn_ib *) malloc((size_t) cap * sizeof(*p));
+	if (!p)
+		return false;
+	memcpy(p, t->ib_undo, (size_t) t->nr_ib_undo * sizeof(*p));
+	if (t->ib_undo != t->ib_undo_floor)
+		free(t->ib_undo);
+	t->ib_undo = p;
+	t->cap_ib_undo = cap;
+	return true;
+}
+
+/*
  * Reserve @cap records on an already-created (unbounded) flip-txn.  The glue
  * path pre-sizes @mtxn to its bounded cluster count before it records.  Its
  * later stores then append without allocating, and its commit is infallible.
- * The staged release list grows to @cap as well
- * (ft_flip_txn_rel_after_reserve).  Returns true on success, false on OOM
+ * The staged release list and the incoming-byte undo log grow to @cap as
+ * well (ft_flip_txn_rel_after_reserve, ft_flip_txn_ib_reserve).  Returns true on success, false on OOM
  * (the caller aborts before any side-effect).
  */
 static inline
@@ -5265,7 +5319,8 @@ bool ft_flip_txn_reserve(struct ft_flip_txn *t, unsigned int cap)
 #endif
 	if (!ft_txn_reserve(t->mtxn, cap))
 		return false;
-	if (!ft_flip_txn_rel_after_reserve(t, cap)) {
+	if (!ft_flip_txn_rel_after_reserve(t, cap) ||
+			!ft_flip_txn_ib_reserve(t, cap)) {
 		/* Sticky, as a failed record reservation is. */
 		ft_txn_oom_latch(t->mtxn);
 		return false;
@@ -7822,6 +7877,8 @@ void ft_flip_txn_free(struct ft_flip_txn *t)
 		free(t->covered);
 	if (t->rel_after != t->rel_after_floor)
 		free(t->rel_after);
+	if (t->ib_undo != t->ib_undo_floor)
+		free(t->ib_undo);
 	free(t->rank_restate_set);
 	free(t);
 }
@@ -7980,6 +8037,75 @@ void ft_flip_txn_cover_member(struct ft_flip_txn *t,
 		abort();
 	}
 	t->covered[t->nr_covered++] = member;
+}
+
+/*
+ * Store @byte in the incoming byte of @meta, before @t's commit.  @meta is
+ * a child which @t re-parents.  A reader which sees the new parent word
+ * reads this byte, so the byte must be in place before the commit.  A byte
+ * is not a word, so it cannot be a txn record.  So the store is plain, and
+ * @t->ib_undo keeps the old byte.  A terminal other than a successful
+ * commit puts it back (ft_flip_txn_ib_restore).  Then a failed op leaves
+ * the node byte for byte as it was, like every other word it wrote.
+ * test_rekey_failed_commit_unchanged checks that.
+ *
+ * A store of the same value is skipped, and not logged.  So is any store
+ * into a txn which cannot commit: one with a missed acquire
+ * (@acquire_miss) or with its out-of-memory mark.  Its byte is not needed.
+ * And a txn with a missed acquire may not hold the node: its restore could
+ * then overwrite the byte of a peer which does.
+ *
+ * A node in the log must stay allocated until @t's terminal, as a node
+ * in the lock registry must (ft_open_txn_free_check checks both).
+ *
+ * The record reservation sizes the log (ft_flip_txn_ib_reserve).  So a
+ * pre-reserved txn does not grow it.  Any other txn may grow it here.  A
+ * growth which fails latches the txn's out-of-memory mark, as
+ * ft_flip_txn_release_after_add does, and the byte is not stored.  A
+ * pre-reserved txn which reaches a failed growth stops the process: its
+ * caller does not unwind a MEMORY_ERROR.
+ */
+static inline
+void ft_flip_txn_ib_set(struct ft_flip_txn *t, struct cds_ft_metadata *meta,
+		uint8_t byte)
+{
+	uint8_t old = ft_meta_incoming_byte(meta);
+
+	if (old == byte || t->acquire_miss || ft_txn_oom(t->mtxn))
+		return;
+	urcu_assert_debug(!t->reserved || t->nr_ib_undo < t->resv);
+	if (caa_unlikely(t->nr_ib_undo == t->cap_ib_undo) &&
+			!ft_flip_txn_ib_reserve(t, t->cap_ib_undo * 2)) {
+		if (t->reserved) {
+			fprintf(stderr, "FT: out of memory growing the "
+				"incoming-byte undo log of a pre-reserved "
+				"txn (%u logged)\n", t->nr_ib_undo);
+			abort();
+		}
+		ft_txn_oom_latch(t->mtxn);
+		return;
+	}
+	t->ib_undo[t->nr_ib_undo].meta = meta;
+	t->ib_undo[t->nr_ib_undo].old = old;
+	t->nr_ib_undo++;
+	ft_meta_incoming_byte_set(meta, byte);
+}
+
+/*
+ * Put back the incoming bytes which @t stored, newest first.  So a byte
+ * stored twice gets its first old value.  Call it at a terminal other than
+ * a successful commit, before @t releases its locks.  Once a lock is
+ * released, a peer may re-parent the node and store its own byte, which
+ * this would overwrite.
+ */
+static inline
+void ft_flip_txn_ib_restore(struct ft_flip_txn *t)
+{
+	while (t->nr_ib_undo > 0) {
+		const struct ft_flip_txn_ib *e = &t->ib_undo[--t->nr_ib_undo];
+
+		ft_meta_incoming_byte_set(e->meta, e->old);
+	}
 }
 
 /* Is @meta's release staged after this txn (see @rel_after)? */
@@ -9260,6 +9386,7 @@ void ft_flip_txn_destroy(struct ft_flip_txn *t)
 	 * @committed is the op's own answer.  The word cannot give one.
 	 */
 	if (!t->committed) {
+		ft_flip_txn_ib_restore(t);
 		ft_flip_txn_lock_release_all(t);
 	} else {
 		FT_ORPHAN_CONSUMED();
@@ -10552,6 +10679,7 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 	 * later peer guard forever.
 	 */
 	if (caa_unlikely(st != URCU_TXN_STATUS_OK)) {
+		ft_flip_txn_ib_restore(t);
 		ft_flip_txn_lock_release_all(t);
 	} else {
 		/*
@@ -26465,7 +26593,8 @@ struct cds_ft_metadata *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
  *
  * incoming_byte stays a plain store, as in ft_set_parent_slot.  The
  * reader up-walk skips it while the old parent is compressed, and that
- * holds for every glue back edge (see ft_glue_record_back_edge).
+ * holds for every glue back edge (see ft_glue_record_back_edge).  @txn
+ * keeps the old byte, and a failed op puts it back (ft_flip_txn_ib_set).
  */
 static inline
 void ft_glue_record_back_edge_slot(struct ft_flip_txn *txn,
@@ -26499,7 +26628,7 @@ void ft_glue_record_back_edge_slot(struct ft_flip_txn *txn,
 		ft_node_skip_compressed(parent_nf);
 #endif
 	if (!parent_compressed)
-		ft_meta_incoming_byte_set(meta, FT_DT_IB_STORE(meta,
+		ft_flip_txn_ib_set(txn, meta, FT_DT_IB_STORE(meta,
 			ft_slot_to_byte(&ft_types[ft_node_type(parent_nf)],
 			ft_node_ptr(parent_nf), slot)));
 }
@@ -26520,7 +26649,8 @@ void ft_glue_record_back_edge_slot(struct ft_flip_txn *txn,
  * while @child_nf's OLD parent is compressed/NULL.
  * That condition holds for every graft live re-parent.  The displaced
  * child's old parent is the compressed node being split.  Every payload
- * back-edge sits on a node unreachable until the forward flip.
+ * back-edge sits on a node unreachable until the forward flip.  A failed
+ * op puts the old byte back (ft_flip_txn_ib_set).
  *
  * @child_nf is LIVE (the caller took the fresh fast path) and never a flip
  * proxy.  That says nothing about the child's PARENT WORD, which a peer can
@@ -26669,8 +26799,10 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
  * plain.  ft_resolve_parent_slot then waits until the commit settles the
  * parent word.
  *
- * incoming_byte is key-invariant across a recompact, so its plain store is a
- * same-value write, safe before the commit.
+ * incoming_byte is key-invariant across a recompact, so its plain store
+ * before the commit mostly writes the same value.  It changes only for a
+ * child which leaves a compressed parent.  No reader reads the byte there.
+ * A failed op puts the old byte back (ft_flip_txn_ib_set).
  */
 static
 void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
@@ -26752,7 +26884,7 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 				&& !ft_node_skip_compressed(parent_nf)
 #endif
 		   )
-			ft_meta_incoming_byte_set(meta, FT_DT_IB_STORE(meta,
+			ft_flip_txn_ib_set(txn, meta, FT_DT_IB_STORE(meta,
 				ft_slot_to_byte(&ft_types[ft_node_type(parent_nf)],
 				ft_node_ptr(parent_nf), slot)));
 	}

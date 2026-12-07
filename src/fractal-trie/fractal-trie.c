@@ -1283,7 +1283,8 @@ void _cds_ft_debug_restate_bails(unsigned long *bails, unsigned long *reg)
 #if FT_OPEN_TXN_LIST
 /*
  * Stop the process if a flip txn still open on this thread has
- * @metadata in its lock registry.  See FT_OPEN_TXN_LIST.
+ * @metadata in its lock registry or in its incoming-byte undo log.  See
+ * FT_OPEN_TXN_LIST.
  */
 void ft_open_txn_free_check(const struct cds_ft_metadata *metadata)
 {
@@ -1299,6 +1300,17 @@ void ft_open_txn_free_check(const struct cds_ft_metadata *metadata)
 				"%p, freed before the txn's destroy\n",
 				(const void *) metadata, i,
 				t->locks[i].born ? " (born)" : "",
+				(const void *) t);
+			fflush(stderr);
+			abort();
+		}
+		for (i = 0; i < t->nr_ib_undo; i++) {
+			if (t->ib_undo[i].meta != metadata)
+				continue;
+			fprintf(stderr, "FT UNPUBLISHED FREE OF A LOGGED "
+				"INCOMING BYTE: item %p is entry %u of open "
+				"flip txn %p, freed before the txn's "
+				"terminal\n", (const void *) metadata, i,
 				(const void *) t);
 			fflush(stderr);
 			abort();

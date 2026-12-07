@@ -39094,15 +39094,13 @@ extern unsigned long cds_ft_cov_rekey_fill_enomem;
  * The dump holds every node reachable from the root, byte for byte, with
  * its metadata, the app nodes of the duplicate chains, the ordered list
  * in both directions, and the trie-level fields.  Two dumps must be
- * equal, with two exceptions, which are counted and reported apart:
- *   - the RANK HEAT of a node whose nr_keys word is counted.  No reader
- *     reads the heat of a counted word, and the re-state walk of a
- *     rekey stores it before the commit;
- *   - the INCOMING BYTE of a node under a compressed parent.  No reader
- *     reads it there (the key up-walk takes the edge byte from the
- *     parent's key bytes), and a re-parent record stores it before the
- *     commit.
- * Any other change fails the test.
+ * equal, with one exception, which is counted and reported apart: the
+ * RANK HEAT of a node whose nr_keys word is counted.  No reader reads
+ * the heat of a counted word, and the re-state walk of a rekey stores it
+ * before the commit.  Any other change fails the test.  This includes
+ * the incoming byte of a node under a compressed parent.  No reader
+ * reads it there.  A failed op must still put it back, so that it leaves
+ * the trie byte for byte as it was (ft_flip_txn_ib_set).
  *
  * After an op which failed:
  *   - cds_ft_verify is clean, and the keys are those before the op;
@@ -39143,7 +39141,6 @@ static struct {
 	unsigned long op_calls;		/* ... in the current op */
 	unsigned long diffs;		/* dumps which differ */
 	unsigned long heat_counted;	/* heat-only changes, counted word */
-	unsigned long ib_unread;	/* unread incoming-byte changes */
 	unsigned long eagain, eio, enomem, other;
 	int other_ret;			/* the last of the others */
 	unsigned long extra;		/* failed attempts past the first */
@@ -39184,29 +39181,9 @@ static bool rfc_heat_counted(const char *a, size_t la, const char *b,
 }
 
 /*
- * Return true when the lines @a and @b are the incoming-byte lines of one
- * node, and no reader reads the byte in either (read=0).
- */
-static bool rfc_ib_unread(const char *a, size_t la, const char *b,
-		size_t lb)
-{
-	const char *ha, *hb;
-
-	if (!la || !lb || a[0] != 'I' || b[0] != 'I')
-		return false;
-	ha = (const char *) memmem(a, la, " ib=", 4);
-	hb = (const char *) memmem(b, lb, " ib=", 4);
-	if (!ha || !hb || ha - a != hb - b || memcmp(a, b, (size_t) (ha - a)))
-		return false;
-	return memmem(a, la, " read=0", 7) && memmem(b, lb, " read=0", 7);
-}
-
-/*
  * Compare two dumps line by line.  Return the number of lines which
- * differ, and print the first ones.  Two kinds of changed lines are
- * counted apart, and not in the result:
- *   - the heat of a counted word, in *@heat_counted;
- *   - an incoming byte which no reader reads, in rfc.ib_unread.
+ * differ, and print the first ones.  A changed heat of a counted word
+ * is counted apart, in *@heat_counted, and not in the result.
  */
 static unsigned long rfc_compare(const char *a, const char *b,
 		unsigned long *heat_counted)
@@ -39220,8 +39197,6 @@ static unsigned long rfc_compare(const char *a, const char *b,
 		if (la != lb || memcmp(a, b, la)) {
 			if (rfc_heat_counted(a, la, b, lb)) {
 				(*heat_counted)++;
-			} else if (rfc_ib_unread(a, la, b, lb)) {
-				rfc.ib_unread++;
 			} else {
 				if (nd < 4)
 					fprintf(stderr, "  before: %.*s\n"
@@ -39576,11 +39551,9 @@ static int test_rekey_failed_commit_unchanged(void)
 	diag("rekey failed commit: %lu failed attempts seen (EAGAIN %lu, "
 		"EIO %lu, ENOMEM %lu, other %lu, last %d), %lu past the "
 		"first of their op (max %lu in one op), %lu changed dumps, %lu "
-		"heat-only changes on counted words, %lu unread incoming "
-		"bytes changed",
+		"heat-only changes on counted words",
 		rfc.calls, rfc.eagain, rfc.eio, rfc.enomem, rfc.other,
-		rfc.other_ret, rfc.extra, rfc.max_op_calls, rfc.diffs, rfc.heat_counted,
-		rfc.ib_unread);
+		rfc.other_ret, rfc.extra, rfc.max_op_calls, rfc.diffs, rfc.heat_counted);
 	diag("rekey failed commit: knob fired/terminal ops: commit %lu/%lu, "
 		"commit-oom %lu/%lu, alloc %lu/%lu, reserve %lu/%lu, "
 		"adopt %lu/%lu; graft-point store ENOMEM %lu",
