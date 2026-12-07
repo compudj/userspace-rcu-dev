@@ -495,8 +495,6 @@ struct cds_ft_inode_flag *ft_descent_step(struct cds_ft *ft, struct ft_descent *
 }
 
 #ifdef FEATURE_FT_PROBE_GRAFT_SWAP
-extern unsigned long cds_ft_probe_gs_pubabort;
-extern unsigned long cds_ft_probe_gs_pubok;
 #define FT_GS_PROBE_INC(c)	__atomic_fetch_add(&(c), 1, __ATOMIC_RELAXED)
 #else
 #define FT_GS_PROBE_INC(c)	do { } while (0)
@@ -4723,8 +4721,8 @@ enum ft_glue_revert_route {
 	FT_GLUE_REVERT_GRAFT_NOSPLIT,	/* cds_ft_graft, store at the point */
 	FT_GLUE_REVERT_MERGE_GLUE,	/* cds_ft_merge_at, split attach */
 	FT_GLUE_REVERT_MERGE_STORE,	/* cds_ft_merge_at, store at the point */
-	FT_GLUE_REVERT_SWAP_FUSED,	/* cds_ft_graft_swap, fused insert */
-	FT_GLUE_REVERT_SWAP_LEGACY,	/* cds_ft_graft_swap, key-shorter insert */
+	FT_GLUE_REVERT_SWAP_EXACT,	/* cds_ft_graft_swap, key at a node */
+	FT_GLUE_REVERT_SWAP_KEY_SHORTER, /* cds_ft_graft_swap, key in a span */
 	FT_GLUE_REVERT_NR,
 };
 #ifdef FEATURE_FT_FAULT_INJECT
@@ -12421,7 +12419,7 @@ void ft_flip_txn_record_publish(struct ft_flip_txn *t, struct cds_ft *ft,
  *
  * The rule lives here once, for the callers that record a rec STRAIGHT into
  * a txn.  Other callers first convert a rec into ft_ord_cell_edges
- * (ft_remove_commit_rec, ft_pub_rec_sedges, ft_ord_cell_flip_rec_replace).
+ * (ft_remove_commit_rec, ft_pub_rec_sedges).
  * They carry BOTH per-edge answers, @root and @owner, across the conversion.
  * They dispatch them in ft_ord_cell_flip_into / ft_ord_cell_record_into_ft.
  * The two answers travel together because neither can be derived again at
@@ -16666,10 +16664,8 @@ bool ft_cell_plan_still_valid(const struct cds_ft *ft,
  *     txn is @t, so ft_flip_txn_holds() answers first.  No outer
  *     frame or glue mark holds the root lock: it is only ever taken
  *     into a txn's registry.
- *   - ft_cell_lockset_take_edges(): two callers pass a lock context.
- *     ft_merge_take_interleave_locks() passes no root edge.
- *     ft_ord_cell_flip_rec_replace() can pass one.  Its only caller,
- *     ft_glue_publish_replace(), leaves rec.ctx NULL.
+ *   - ft_cell_lockset_take_edges(): one caller passes a lock context,
+ *     ft_merge_take_interleave_locks(), and it passes no root edge.
  * ft_node_recompact() checks the same case.  No reason found by
  * reading excludes it, and it did not happen in testing (the ft_unit
  * and ft_inv suites, release and debug builds).
@@ -21471,7 +21467,7 @@ struct ft_graft_run {
  * run_S [@s_first .. @s_last] (at run_D's position) in @dst's ordered list.
  * The append is split out, mirroring ft_ord_cell_run_splice_edges.  A bulk
  * graft_swap can then FUSE these edges with its structural attach publish in
- * ONE flip (ft_ord_cell_flip_rec_replace).  That closes the sub-key
+ * ONE flip (ft_glue_txn_commit_replace).  That closes the sub-key
  * cross-view window.  ft_ord_cell_run_replace is the standalone (two-commit)
  * wrapper.  @s_first NULL (empty swap) degrades to run_D removal.
  */
@@ -21578,99 +21574,6 @@ struct ft_graft_swap_run {
 	struct ft_ord_cell *s_first, *s_last;	/* run_S (in), NULL = empty swap */
 	bool armed;
 };
-
-/*
- * Max edges a glue-path publish-replace commits.  It is the sum of:
- *   - the recorded structural publish stores (struct ft_pub_rec, bounded at
- *     3 by its arrays).  These are the forward parent slot plus a compressed
- *     parent's SKIP_X dual;
- *   - the WHOLE run-replace boundary set.
- * The second term is DERIVED from FT_ORD_CELL_RUN_REPLACE_MAX_EDGES rather
- * than spelled out, so it tracks that set automatically.  The set grew from
- * 2 to 4 when run_S's outer links stopped being plain stores and became
- * recorded edges.
- */
-#define FT_GLUE_PUBLISH_REPLACE_MAX_EDGES	\
-	(3 + FT_ORD_CELL_RUN_REPLACE_MAX_EDGES)
-
-/*
- * Commit a graft_swap's RECORDED structural publish edges ATOMICALLY with
- * @run's ordered-list run-replace.  @rec holds the publish edges: the
- * forward parent slot, plus a compressed parent's SKIP_X dual.  Both sets go
- * in ONE flip through @txn, which the caller PRE-RESERVED.  This is the
- * legacy KEY_SHORTER graft_swap commit path.
- *
- * The caller reserves @txn (capacity >= FT_GLUE_PUBLISH_REPLACE_MAX_EDGES)
- * in the graft_swap fallible prefix.  So the commit cannot fail for want of
- * memory.  The cell-lock take before it can: it then returns MEMORY_ERROR.
- * It can also ABORT on a peer.  The returned status is the caller's cue to
- * re-plan.  @run is armed only when the flip committed.
- */
-static
-enum urcu_txn_status ft_ord_cell_flip_rec_replace(struct cds_ft *ft,
-		struct ft_flip_txn *txn,
-		struct ft_pub_rec *rec, struct ft_graft_swap_run *run)
-{
-	struct ft_ord_cell_edge edges[FT_GLUE_PUBLISH_REPLACE_MAX_EDGES] = { 0 };
-	unsigned int n = 0, i;
-	int tret;
-
-	for (i = 0; i < rec->n; i++) {
-		edges[n].slot = (struct ft_ord_cell **) rec->slot[i];
-		edges[n].owner_cell = NULL;	/* not a cell link */
-		edges[n].old_target = (struct ft_ord_cell *) rec->old_val[i];
-		edges[n].new_target = (struct ft_ord_cell *) rec->new_val[i];
-		edges[n].root = rec->root[i];
-		edges[n].owner = rec->owner[i];
-		edges[n].owner_held = rec->owner_held[i];
-		edges[n].ctx = rec->ctx;
-		n++;
-	}
-	{
-		struct ft_ord_cell_edge again[FT_GLUE_PUBLISH_REPLACE_MAX_EDGES]
-			= { 0 };
-		unsigned int base = n, n2;
-
-		n = ft_ord_cell_run_replace_edges(ft, run->d_first,
-			run->d_last, run->s_first, run->s_last, edges, n);
-		tret = ft_cell_lockset_take_edges(ft, rec->ctx, txn, edges, n);
-		if (tret) {
-			ft_flip_txn_destroy(txn);
-			return ft_cell_take_status(tret);
-		}
-		/*
-		 * Re-derive the CELL edges under the locks and compare: the
-		 * written set is the locked set.  Only the run's own edges are
-		 * re-derived -- the @rec prefix is the caller's, copied above.
-		 */
-		n2 = ft_ord_cell_run_replace_edges(ft, run->d_first,
-			run->d_last, run->s_first, run->s_last, again, 0);
-		if (n2 != n - base ||
-		    !ft_cell_edges_same(&edges[base], again, n2)) {
-			ft_flip_txn_destroy(txn);
-			return URCU_TXN_STATUS_ABORT;
-		}
-	}
-	/*
-	 * ★ ABORT IS REACHABLE HERE TOO -- see ft_glue_publish.  The "exclusion"
-	 * the old comment relied on does not exist on a SHARED destination, which
-	 * the public contract explicitly grants.  Arm @run only when the flip
-	 * actually committed.  An armed run tells the caller that the ordered
-	 * list was re-homed.  On an abort it was not.
-	 */
-	{
-		enum urcu_txn_status pst =
-			ft_ord_cell_flip_into(ft, txn, edges, n);
-
-		if (pst == URCU_TXN_STATUS_OK) {
-			run->armed = true;
-			FT_GS_PROBE_INC(cds_ft_probe_gs_pubok);
-		} else {
-			FT_GS_PROBE_INC(cds_ft_probe_gs_pubabort);
-		}
-		return pst;
-	}
-}
 
 /*
  * Set @child's parent back-pointer to a raw flag @value (a flip-proxy)
@@ -24122,12 +24025,6 @@ struct ft_glue_deferred_edge {
 	 *     see a merely recorded re-parent;
 	 *   - a SKIP_X top resolves its ft_set_parent_slot dual against the
 	 *     pre-loop parent.
-	 *
-	 * ☠ NOT A COMPLETE REACHABILITY ORACLE, and its one gap is where it
-	 * already was.  The graft_swap KEY_SHORTER wrap re-parents a LIVE dst
-	 * child on a glue with no @txn to record into.  So that child stays
-	 * @live false and keeps its immediate store.  ft-graft.h states that
-	 * classification at the site that defers it.
 	 */
 	bool live;
 	/*
@@ -27844,8 +27741,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 	if (!g->txn || !g->txn->txn_armed)
 		return 0;
 	for (i = 0; i < g->nr_deferred; i++) {
-		struct cds_ft_metadata *cm =
-			ft_glue_reparent_park_meta(ft, g->deferred[i].child);
+		struct cds_ft_metadata *cm;
 		struct cds_ft_metadata *anchor;
 		struct ft_lock_ctx gctx;
 		struct ft_held_anchor h;
@@ -27863,9 +27759,21 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		 * build-invisible child.  That is pure cost.  It is also an
 		 * acquire that can only refuse, from a caller that is past
 		 * the source unlink and has no bail left.
+		 *
+		 * ☠ AND DO NOT EVEN RESOLVE IT.  A hidden child can be a
+		 * SKIP_X form whose back-pointer is itself a deferred edge,
+		 * not yet stored: this pass runs before
+		 * ft_glue_apply_deferred.  ft_skip_to_compressed then follows
+		 * the child's OLD parent.  The graft_swap KEY_SHORTER top is
+		 * one: a fresh compressed prefix published in SKIP_X form over
+		 * the swap content.  Resolving it here read a node that is not
+		 * compressed and crashed (test_glue_commit_revert, coarse).  A
+		 * live child's back-pointer is not deferred behind another
+		 * edge of this glue, so it resolves.
 		 */
 		if (!g->deferred[i].live)
 			continue;
+		cm = ft_glue_reparent_park_meta(ft, g->deferred[i].child);
 		if (!cm)
 			continue;
 		if (detect_only) {
@@ -28887,7 +28795,7 @@ enum urcu_txn_status ft_glue_lock_anchors(struct cds_ft *ft, struct ft_glue *g)
 		/*
 		 * No publish parent: the slot is &ft->root, whose own lock is
 		 * P's.  A miss sets @acquire_miss -- this commit is abortable
-		 * (see ft_glue_publish: a shared destination is contracted).
+		 * (a shared destination is contracted).
 		 */
 		if (!g->publish_parent && g->publish_slot == &ft->root)
 			(void) ft_flip_txn_lock_root(g->txn, &gctx,
@@ -29143,7 +29051,7 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 	 * helper is not a shared argument (fd88fa8e).  The dual parks only if
 	 * the trie is coarse or this thread is the bulk op
 	 * (ft_pub_slot_excluded).  Otherwise ft_flip_txn_record_unheld_edge
-	 * dooms the attempt.  ft_glue_publish passes true: see there.
+	 * dooms the attempt.
 	 */
 	_ft_publish_to_parent(ft, g->publish_parent, g->publish_slot, g->top,
 		ft_glue_publish_expected_old(g), &rec, false);
@@ -30102,153 +30010,6 @@ void ft_glue_free_collided_cells(struct cds_ft *ft,
 			ft_ord_cell_free(ft, g->splices[i].src_cell);
 }
 #endif /* FEATURE_FT_MERGE */
-
-/*
- * Commit step 2: the single forward publish that makes the whole cluster
- * reachable in dst.  Call after ft_glue_apply_deferred.  The
- * cluster top's parent is wired into publish_parent at set_publish time
- * (build phase, fresh-child store).  The rest of the cluster's internal
- * back-pointers are also already set.  So by the time we publish, every
- * back-pointer needed for an up-walk is in place.  Such an up-walk goes
- * from any re-parented live node up through the cluster to publish_parent.
- */
-static
-enum urcu_txn_status ft_glue_publish(struct cds_ft *ft, struct ft_flip_txn *txn,
-		struct ft_glue *g)
-{
-	/*
-	 * NO ft_lock_skip_dual_gp here.  A glue publish is a BULK op (graft /
-	 * merge / rekey).  It runs under the FT-wide writer lock with point
-	 * ops parked by the bulk gate.  So no peer recompaction can be copying
-	 * the SKIP_X dual's owner under it.  ☞ ft_lock_skip_dual_gp.
-	 */
-	struct ft_pub_rec rec = { .n = 0, .mtxn = txn ? txn->mtxn : NULL };
-	struct ft_ord_cell_edge sedges[2] = { 0 };	/* forward slot + compressed SKIP_X dual */
-	unsigned int n;
-
-	/*
-	 * Record the 1-2 reader-visible structural stores and commit them in
-	 * ONE flip instead of a bare ft_publish_to_parent.  The stores are
-	 * the forward slot and, for a compressed parent, its SKIP_X dual.  A
-	 * lone edge still reduces to a single release store.  But both stores
-	 * now ride a {slot, old, new} descriptor, so the compressed dual flips
-	 * atomically (no torn window).
-	 * Un-abortable (the op's failure-free section), so it commits through
-	 * the caller-PRE-RESERVED @txn (ft_ord_cell_flip_into, infallible).
-	 */
-	/*
-	 * VALIDATE (§4.B) / LOCK_FINE (step 6, §9.5).  Acquire publish_parent
-	 * as a RELEASE lock.  It is a value-swap REPLACE survivor.  An acquire
-	 * miss falls back to the guard.  See ft_glue_txn_commit_edges for the
-	 * full rationale.
-	 */
-	{
-		struct ft_lock_ctx gctx;
-
-		ft_glue_lock_ctx(g, &gctx);
-		ft_flip_txn_lock_or_guard_parent(ft, txn, &gctx,
-			g->publish_parent);
-	}
-	/*
-	 * ☑ @dual_owner_held TRUE.  A glue publish is a BULK op (graft, merge,
-	 * rekey).  Its exclusion over the SKIP_X dual's grandparent is the
-	 * FT-WIDE WRITER LOCK.  The comment at the top of this function says
-	 * so.  That is also why it does NOT call ft_lock_skip_dual_gp.  This
-	 * is the design's bulk-vs-everything mechanism, not an absence of
-	 * ownership.
-	 * So recording MW here understated what the op holds.
-	 *
-	 * ☠ IT NEEDED THE ASSERT TAUGHT FIRST.  FT_OWNER_ASSERT_OWNED asked a
-	 * PER-NODE question: ft_flip_txn_owns reads @locks[] only.  So a true
-	 * here would have aborted a correctly excluded op under
-	 * --enable-rcu-debug.  It now also accepts "this op holds THIS trie's
-	 * FT-wide lock", keyed on the txn's own trie.
-	 *
-	 * ☞ ft_glue_txn_commit_edges' publish is NOT flipped with it.  It
-	 * carries no such statement of its exclusion, and a shared helper is
-	 * not a shared argument.  fd88fa8e put this comment and the true flag
-	 * in ft_glue_txn_commit_edges by mistake.
-	 */
-	_ft_publish_to_parent(ft, g->publish_parent, g->publish_slot, g->top,
-		ft_glue_publish_expected_old(g), &rec, true);
-	n = ft_pub_rec_sedges(&rec, sedges);
-	/*
-	 * Order-statistics fold (BULK): record the +count_delta nr_keys walk
-	 * from @publish_parent into the SAME txn before the flip.  The count
-	 * then goes live ATOMICALLY with the forward publish.  A no-op when
-	 * @count_delta is 0 or rank stats are off.
-	 */
-	if (g->count_delta)
-		ft_flip_txn_record_count_parent(ft, txn, g->publish_parent,
-			g->count_delta);
-	/*
-	 * ★ ABORT IS REACHABLE HERE; RETURN THE STATUS.  Two cds_ft_graft_swap
-	 * KEY_SHORTER swaps at ONE destination both take this legacy path, and
-	 * the loser's flip aborts.  A SHARED destination removes the exclusion
-	 * that would otherwise make this un-abortable, and the public contract
-	 * grants one.  A caller that assumes it published will re-root the
-	 * displaced subtree into @swap_ft.  It will also free the dst node the
-	 * publish never replaced.  That leaves a live dst grandchild naming a
-	 * parent inside the OTHER trie ("depth 3 ... parent mismatch: expected
-	 * P1, got P2", inv_graft_swap_shared_dst_deep_nolist).
-	 */
-	{
-		enum urcu_txn_status pst =
-			ft_ord_cell_flip_into(ft, txn, sedges, n);
-
-		if (pst != URCU_TXN_STATUS_OK)
-			FT_GS_PROBE_INC(cds_ft_probe_gs_pubabort);
-		else
-			FT_GS_PROBE_INC(cds_ft_probe_gs_pubok);
-		return pst;
-	}
-}
-
-/*
- * GLUE-path graft_swap publish FUSED with an ordered-list run-REPLACE (the
- * legacy KEY_SHORTER graft_swap commit path).  When @run is set:
- * - RECORD the cluster's forward publish edge (plus a compressed parent's
- *   SKIP_X dual) via a ft_pub_rec instead of storing it;
- * - append the run-replace boundary edges;
- * - commit them all in ONE flip.
- * A reader then never sees run_S's keys reachable in the structure but
- * absent from the ordered list (or run_D the reverse).  @run NULL (ordered
- * list off) falls back to the plain publish.  Both commit through the
- * caller-PRE-RESERVED @txn, so neither can fail for want of memory.  @txn
- * capacity must be >= FT_GLUE_PUBLISH_REPLACE_MAX_EDGES.  RETURNS the commit
- * status.  On a SHARED destination a peer can still make it ABORT.  The
- * caller must then re-plan rather than assume it published.
- */
-static
-enum urcu_txn_status ft_glue_publish_replace(struct cds_ft *ft,
-		struct ft_flip_txn *txn,
-		struct ft_glue *g, struct ft_graft_swap_run *run)
-{
-	struct ft_pub_rec rec = { .n = 0, .mtxn = txn ? txn->mtxn : NULL };
-
-	if (!run)
-		return ft_glue_publish(ft, txn, g);
-	/*
-	 * VALIDATE (§4.B) / LOCK_FINE (step 6, §9.5).  Acquire publish_parent
-	 * as a RELEASE lock.  It is a value-swap REPLACE survivor.  An acquire
-	 * miss falls back to the guard.  See ft_glue_txn_commit_edges for the
-	 * full rationale.
-	 */
-	{
-		struct ft_lock_ctx gctx;
-
-		ft_glue_lock_ctx(g, &gctx);
-		ft_flip_txn_lock_or_guard_parent(ft, txn, &gctx,
-			g->publish_parent);
-	}
-	_ft_publish_to_parent(ft, g->publish_parent, g->publish_slot, g->top,
-		ft_glue_publish_expected_old(g), &rec, false);
-	/* Order-statistics fold (BULK): see ft_glue_publish. */
-	if (g->count_delta)
-		ft_flip_txn_record_count_parent(ft, txn, g->publish_parent,
-			g->count_delta);
-	return ft_ord_cell_flip_rec_replace(ft, txn, &rec, run);
-}
 
 /*
  * Return true if ft_glue_free_old() will free @node: @node is on the free

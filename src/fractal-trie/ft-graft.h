@@ -4294,9 +4294,9 @@ bool ft_graft_swap_settle(struct cds_ft *ft, struct ft_descent *d,
  *
  * ★ IT MUST BE THE SLOT, NOT @d->nf.  ft_descent_step stores the REANCHORED
  * resolution of the slot (ft_node_get_nth_reanchor_slot) while @d->nfp names
- * the raw slot, so for a SKIP_X occupant the two differ -- and an expected-old
- * that can never match turns the KEY_SHORTER legacy publish, whose commit
- * status is dropped, into a silent no-op that still frees the replaced node.
+ * the raw slot, so for a SKIP_X occupant the two differ.  The publish would
+ * then quote an expected-old that can never match, and its commit would
+ * abort on every attempt.
  *
  * ★ AND IT MUST BE THE SAME LOAD THAT PRODUCED @d->nf.  A second read of the
  * slot here is the gap that the ft_graft_swap_settle exit closes.  The pair
@@ -4668,7 +4668,6 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		struct cds_ft_metadata *fresh_meta = NULL;
 		struct ft_flip_txn *swap_retire_txn = NULL;
 		struct ft_flip_txn *extract_txn = NULL;
-		struct ft_flip_txn *glue_publish_txn = NULL;
 		struct ft_flip_txn *run_replace_txn = NULL;
 		struct ft_glue glue_insert, glue_extract;
 		struct cds_ft_inode_flag *canon = NULL;
@@ -4837,7 +4836,6 @@ retry_swap:
 		fresh_meta = NULL;
 		swap_retire_txn = NULL;
 		extract_txn = NULL;
-		glue_publish_txn = NULL;
 		run_replace_txn = NULL;
 		canon = NULL;
 		top_B = NULL;
@@ -5320,18 +5318,16 @@ retry_swap:
 		 * The extract side stays on plain rcu_assign: it
 		 * publishes into the drained swap_ft where no reader is present.
 		 *
-		 * NOT for KEY_SHORTER (the swap key ends INSIDE the compressed
-		 * node @ks_cn).  Its insert side does not wrap @ks_cn.  It
-		 * replaces @ks_cn with a fresh branch over the swap content and
-		 * retires @ks_cn.  The live grandchild @ks_cn->child moves to
-		 * @swap_ft on the extract side.  So no edge of glue_insert
-		 * names a live dst node.  This shape still commits on the
-		 * legacy apply-deferred + publish-replace path (glue_insert.txn
-		 * == NULL selects it).  That path flips the forward edge and
-		 * the run-replace together in glue_publish_txn, and the
-		 * free-list FREEZE fuses into the same flip (doc §4.B).
+		 * KEY_SHORTER (the swap key ends INSIDE the compressed node
+		 * @ks_cn) takes this path too.  Its insert side replaces @ks_cn
+		 * with a fresh branch over the swap content, and retires @ks_cn.
+		 * The retire is a free-list tombstone in this txn
+		 * (FT_GLUE_FLOOR_FREE).  The live child @ks_cn->child moves to
+		 * @swap_ft on the extract side.  So, as for EXACT, every
+		 * back-pointer the insert side writes is in the swap content
+		 * or in the fresh branch: none is reader-visible.
 		 */
-		if (have_insert && kase != FT_GRAFT_SWAP_KEY_SHORTER) {
+		if (have_insert) {
 			glue_insert.txn = ft_flip_txn_create(dst_ft);
 			if (!glue_insert.txn || !ft_flip_txn_reserve(glue_insert.txn,
 					/* +1: fused recompact-relocate tombstone (§4.B);
@@ -5341,36 +5337,6 @@ retry_swap:
 					+ rs_bound /* re-state records */))
 				goto prep_oom;
 			glue_insert.fuse_free_list = true;
-		} else if (have_insert) {
-			/*
-			 * KEY_SHORTER legacy publish.  glue_insert.txn stays
-			 * NULL here, which selects ft_glue_apply_deferred +
-			 * ft_glue_publish_replace below.
-			 *
-			 * The publish-replace runs in the failure-free section.
-			 * So pre-reserve its commit txn here, where an OOM is
-			 * still a clean prep_oom.  The txn covers the
-			 * forward(+SKIP_X dual) + run-replace.  It is always
-			 * consumed on the legacy path: the reservation
-			 * condition mirrors the consume condition.  A later
-			 * prep_oom frees it.
-			 *
-			 * The +FT_GLUE_FLOOR_FREE headroom lets the free-list
-			 * FREEZE fuse into this same flip (doc §4.B atomic
-			 * detach).  glue_insert's retired-node tombstones ride
-			 * the publish-replace flip that unlinks them (wired up
-			 * in the commit below).  They do not take a standalone
-			 * lone-edge flip.  Only the free-list freeze fuses.
-			 * The live wrap re-parent stays on the immediate
-			 * apply_deferred path (not yet txn-classified).
-			 */
-			glue_publish_txn = ft_flip_txn_create_bounded(dst_ft,
-				FT_GLUE_PUBLISH_REPLACE_MAX_EDGES + FT_GLUE_FLOOR_FREE
-				+ 1 /* +1 §4.B parent guard */
-				+ (dst_ft->rank_stats ? (int) key_len + 1 : 0) /* nr_keys fold walk */
-				+ rs_bound /* re-state records */);
-			if (!glue_publish_txn)
-				goto prep_oom;
 		}
 
 		/* Transient empty swap root for the unlink window (fallible). */
@@ -5513,8 +5479,7 @@ retry_swap:
 		if (have_insert && dst_ft->rank_state) {
 			struct ft_rank_restate rs = {
 				.ft = dst_ft, .glue = &glue_insert,
-				.t = glue_insert.txn ? glue_insert.txn :
-					glue_publish_txn,
+				.t = glue_insert.txn,
 				.replaced = rs_replaced,
 			};
 
@@ -5529,65 +5494,12 @@ retry_swap:
 			 * Order-statistics (BULK): the replace swaps @old_count
 			 * keys for @swap_count.  So the dst NET delta rides the
 			 * replace publish instead of a post-commit walk.
-			 * ft_glue_txn_commit_edges / ft_glue_publish_replace
-			 * record it from @glue_insert.publish_parent.
+			 * ft_glue_txn_commit_edges records it from
+			 * @glue_insert.publish_parent.
 			 */
 			glue_insert.count_delta = (long) swap_count - (long) old_count;
-			if (glue_insert.txn)
-				ins_cst = ft_glue_txn_commit_replace(dst_ft,
-					&glue_insert, swap_run_arg);
-			else {
-				/*
-				 * Fuse glue_insert's free-list FREEZE into
-				 * the publish-replace flip (doc §4.B atomic
-				 * detach).  Point glue_insert at
-				 * glue_publish_txn HERE.  This is AFTER the
-				 * glue_insert.txn dispatch above already
-				 * chose this legacy branch.  Then:
-				 * - ft_glue_apply_deferred records the
-				 *   retired-node tombstones into it;
-				 * - ft_glue_publish_replace commits them
-				 *   with the forward replace that unlinks
-				 *   them.
-				 * apply_deferred still applies the live wrap
-				 * re-parent immediately (a hidden, drained
-				 * back-edge).  Only the freeze rides the
-				 * txn.
-				 */
-				glue_insert.txn = glue_publish_txn;
-				glue_insert.fuse_free_list = true;
-				ft_glue_apply_deferred(dst_ft, &glue_insert);
-				/*
-				 * ★ HONOUR THIS STATUS.  This is the same
-				 * point of no return as the fused arm above.
-				 * It aborts for the same reason: a peer took
-				 * the graft point.  Ignoring the status
-				 * would:
-				 * - retire @swap_ft's root;
-				 * - re-root the displaced subtree into it;
-				 * - FREE the dst node the publish never
-				 *   replaced.
-				 * That leaves a live dst grandchild whose
-				 * parent points into the OTHER trie.
-				 *
-				 * Route it into the same unwind.  The abort
-				 * is build-invisible on both sides:
-				 * - dst: nothing published;
-				 * - @swap_ft: it still holds its content,
-				 *   and ft_glue_revert puts back the parent
-				 *   pointers which apply_deferred rewrote.
-				 * The unwind then re-descends, or returns
-				 * MEMORY_ERROR after a failed allocation.
-				 */
-				ft_fault_glue_commit(glue_publish_txn);
-				ins_cst = ft_glue_publish_replace(dst_ft,
-					glue_publish_txn, &glue_insert,
-					swap_run_arg);
-				/* It can destroy the txn without a commit. */
-				ft_fault_glue_commit_disarm();
-				glue_publish_txn = NULL;	/* consumed */
-				glue_insert.txn = NULL;	/* the commit reclaimed it */
-			}
+			ins_cst = ft_glue_txn_commit_replace(dst_ft, &glue_insert,
+				swap_run_arg);
 			/*
 			 * ABORT here means a lock-set member was not acquired.
 			 * No peer can swap the graft point.  The graft is the
@@ -5646,8 +5558,8 @@ retry_swap:
 				if (restored)
 					FT_GLUE_REVERT_COUNT(kase ==
 						FT_GRAFT_SWAP_KEY_SHORTER ?
-						FT_GLUE_REVERT_SWAP_LEGACY :
-						FT_GLUE_REVERT_SWAP_FUSED);
+						FT_GLUE_REVERT_SWAP_KEY_SHORTER :
+						FT_GLUE_REVERT_SWAP_EXACT);
 				if (swap_retire_txn) {
 					ft_flip_txn_destroy(swap_retire_txn);
 					swap_retire_txn = NULL;
@@ -6302,8 +6214,6 @@ retry_swap:
 			ft_meta_incoming_byte_set(gs_stamp_meta, gs_stamp_old);
 		if (glue_insert.txn)
 			ft_flip_txn_destroy(glue_insert.txn);
-		if (glue_publish_txn)
-			ft_flip_txn_destroy(glue_publish_txn);
 		if (swap_retire_txn)
 			ft_flip_txn_destroy(swap_retire_txn);
 		if (extract_txn)

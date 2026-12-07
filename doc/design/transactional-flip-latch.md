@@ -536,6 +536,13 @@ ASAN clean (library; a pre-existing `populate_at_prefix` stack over-read in the
 test harness was fixed alongside).  The now-unnecessary `atomic_parent` plumbing
 on `_ft_publish_to_parent` (added by the folded-back-pointer sketch) is removed.
 
+2026-12-07: KEY_SHORTER now commits this way too.  Its insert side replaces
+the compressed node `ks_cn` with a fresh branch and retires it; the live
+`ks_cn->child` moves to the swap trie on the extract side.  So none of its
+insert back-pointers is live either.  `ft_glue_publish_replace`,
+`ft_glue_publish` and `ft_ord_cell_flip_rec_replace` had no other caller and
+are removed.
+
 Next: realign **graft** (re-tag the diverge-split's displaced `cn->child` as
 `dst_origin` — it is reachable via the old `cn` spine, hence live — so it rides
 the txn in every graft path, list-on included) and **merge** to the same rule.

@@ -8470,14 +8470,13 @@ out:
 
 /*
  * Order-statistics ON, KEY_SHORTER graft-swap exactness.  The swap key ends
- * INSIDE a compressed span, so graft_swap splits the span and wraps a fresh
- * prefix over the swap content -- the shape that commits via
- * ft_glue_publish_replace (glue_insert.txn stays NULL), distinct from the EXACT
- * ft_glue_txn_commit_replace path above.  dst holds one long key "PKABCD" (a
- * compressed span) plus root sibling "R"; graft_swap at "PK" replaces the
- * single-key "ABCD" tail (old_count 1) with @nswap swap keys, so the dst net
- * delta (nswap - 1) folds onto the publish-replace flip.  The extracted tail
- * ({ABCD} = 1 key) lands in @swap.
+ * INSIDE a compressed span, so graft_swap replaces the span with a fresh
+ * prefix over the swap content.  It commits through the same
+ * ft_glue_txn_commit_replace as the EXACT shape above.  dst holds one long key
+ * "PKABCD" (a compressed span) plus root sibling "R"; graft_swap at "PK"
+ * replaces the single-key "ABCD" tail (old_count 1) with @nswap swap keys, so
+ * the dst net delta (nswap - 1) folds onto the replace commit.  The extracted
+ * tail ({ABCD} = 1 key) lands in @swap.
  */
 static int rank_stats_graft_swap_ks_one(bool ordered_list, int nswap)
 {
@@ -42117,7 +42116,7 @@ static const char *const gr_op_name[] = { "graft", "merge_at", "graft_swap" };
 #define GR_NR_ROUTES	6
 static const char *const gr_route_name[GR_NR_ROUTES] = {
 	"graft-glue", "graft-nosplit", "merge-glue", "merge-store",
-	"swap-fused", "swap-legacy",
+	"swap-exact", "swap-key-shorter",
 };
 
 struct gr_shape {
@@ -45599,12 +45598,12 @@ static int test_fine_lock_acquire_fault(void)
 
 	/*
 	 * Cross-trie graft phase (step 6): force the forward-publish acquire --
-	 * the 6A RELEASE lock in ft_glue_publish / ft_glue_txn_commit_edges -- to
+	 * the 6A RELEASE lock in ft_glue_txn_commit_edges -- to
 	 * MISS, so the §4.B guard fallback fires under lock_fine.  A lock-acquire
 	 * fault only ever costs a fallback or a re-descend, never a lost key, so
 	 * every armed cross-trie graft (exclusive source into a live dst) must
 	 * still return OK, move the source, and verify clean.  A pre-inserted "hz"
-	 * makes the graft at "he" DIVERGE (GLUE), so ft_glue_publish is on the
+	 * makes the graft at "he" DIVERGE (GLUE), so the glue publish is on the
 	 * path; sweeping the fault walks it across the op's acquires (probe-
 	 * confirmed: f=0 faults the publish acquire and the guard fallback carries
 	 * the graft).
