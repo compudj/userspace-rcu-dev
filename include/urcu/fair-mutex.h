@@ -865,6 +865,9 @@ out:
  * STARVED_SPIN_NS at most.  Then it parks, and the next release leaves
  * the lock free, reserved for it, and wakes it.  The same reservation is
  * made when it has still not taken the lock RESERVE_NS after its arrival.
+ * A spin budget is spent once.  A waiter whose park request was refused
+ * or dropped does not spin a second budget: it asks to park again at its
+ * next look at a held lock.
  *
  * The bound holds for a waiter which gets a CPU, and only while these
  * threads get one too:
@@ -2850,7 +2853,7 @@ static inline
 void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 		struct __cds_fair_mutex_bw_node *w)
 {
-	uint64_t t0 = __cds_fair_mutex_bw_now(), prev = t0, n, budget;
+	uint64_t t0 = __cds_fair_mutex_bw_now(), prev = t0, n, budget, tpat;
 	unsigned int i = 0;
 	int32_t s, v;
 
@@ -2861,6 +2864,8 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 	budget = (w->flags & CDS_FAIR_MUTEX_BW_F_STARVED) ?
 		CDS_FAIR_MUTEX_BW_STARVED_SPIN_NS :
 		__cds_fair_mutex_bw_budget(&t->pol, w->pos);
+	/* The clock of the patience post starts when the budget is spent. */
+	tpat = t0 + budget;
 	for (;;) {
 		s = uatomic_load(&w->state, CMM_ACQUIRE);
 		if (s == CDS_FAIR_MUTEX_BW_OFFERED) {
@@ -2960,11 +2965,13 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 				 * Both rules withhold the park for a time only.  A
 				 * holder which keeps QLOCK may be off its CPU, and we
 				 * must not spin for as long as it is.  So QSPIN_NS
-				 * after the budget, at a look which finds QLOCK held,
-				 * we post the park all the same, and sleep on it
-				 * (patience).  The holder serves it when it runs.  If
-				 * it refuses the park, the lock is free for us: it
-				 * wakes us and we look again.
+				 * after the budget, or after our last park request
+				 * was served without parking us (tpat), at a look
+				 * which finds QLOCK held, we post the park all the
+				 * same, and sleep on it (patience).  The holder
+				 * serves it when it runs.  If it refuses the park,
+				 * the lock is free for us: it wakes us and we look
+				 * again.
 				 *
 				 * What the two rules were for still holds.  The turns
 				 * of a release which leaves the lock free: one more
@@ -2984,7 +2991,7 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 						!(v & (CDS_FAIR_MUTEX_BW_LOCKED |
 							CDS_FAIR_MUTEX_BW_RESERVED))) &&
 						(!(v & CDS_FAIR_MUTEX_BW_QLOCK) ||
-						 n - t0 <= budget +
+						 n - tpat <=
 							CDS_FAIR_MUTEX_BW_QSPIN_NS)) {
 					__CDS_FM_STAT(t, look_kept_spinning);
 					caa_cpu_relax();
@@ -3001,12 +3008,20 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 				}
 				/*
 				 * Not parked: the lock was free for us, or we
-				 * were offered it or retracted.  A new budget: a
-				 * rate limit, so that we do not post a park per
-				 * QLOCK section.  (Within one section park_hold
-				 * is the limit, and needs no clock.)
+				 * were offered it or retracted.  The budget stays
+				 * spent: t0 is not moved.  A second budget here
+				 * would let a waiter whose park was dropped spin
+				 * on, in RUN, where no age rule looks at it, for as
+				 * many budgets as parks are dropped.  So we ask
+				 * again at the next look which finds the lock held
+				 * and QLOCK lost.  That is one post per QLOCK
+				 * section at most (park_hold), and each post which
+				 * does not park us means that the lock was released
+				 * or offered meanwhile.  Only the clock of the
+				 * patience post restarts: a patience post needs
+				 * QSPIN_NS of a holder which keeps QLOCK, again.
 				 */
-				t0 = prev = __cds_fair_mutex_bw_now();
+				prev = tpat = __cds_fair_mutex_bw_now();
 				continue;
 			}
 			s = uatomic_load(&w->state, CMM_RELAXED);
