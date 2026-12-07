@@ -3486,7 +3486,12 @@ retry_merge:
 		if (cst != URCU_TXN_STATUS_OK) {
 			/*
 			 * An ABORT here is an acquire miss: nothing was
-			 * parked.  The GLUE commit's footprint is the forward
+			 * parked.  A MEMORY_ERROR comes from a cell take, or
+			 * from the attach commit fault knob.  The merge
+			 * retries both, because the payload is already out
+			 * of the source.
+			 *
+			 * The GLUE commit's footprint is the forward
 			 * publish + fused run-splice + fenced retires.  Under
 			 * the MCAS engine, with the MW LOCK_FINE drop, it
 			 * could also conflict with a peer.

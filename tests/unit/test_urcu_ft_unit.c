@@ -42106,8 +42106,9 @@ static int test_remove_commit_enomem(void)
  * After a MEMORY_ERROR the test runs the op again, which must succeed.
  * Each run checks both tries with cds_ft_verify and checks their keys.
  *
- * The test sweeps the knob over n = 0, 1, ... until a run where it does
- * not fire, for each shape, writer sync, list setting and failure kind.
+ * For each shape, writer sync, list setting and failure kind, the test
+ * sweeps the knob over n = 0, 1, ...  It stops at the first run where the
+ * knob does not fire.
  * Each route must fail at least once.
  */
 enum gr_op { GR_GRAFT, GR_MERGE, GR_SWAP };
@@ -42178,8 +42179,9 @@ static void gr_keys_add(struct gr_keys *ks, const char *a, const char *b)
 }
 
 /*
- * Fill @d and @s with the keys dst and src must hold: as they were when
- * @done is false, after the op when it is true.
+ * Fill @d and @s with the keys which dst and src must hold.  With @done
+ * false, these are the keys before the op.  With @done true, they are the
+ * keys after it.
  */
 static void gr_expect(const struct gr_shape *sh, bool done,
 		struct gr_keys *d, struct gr_keys *s)

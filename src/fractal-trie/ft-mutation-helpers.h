@@ -4772,16 +4772,16 @@ extern unsigned long cds_ft_cov_detach_route_enomem[FT_DETACH_ROUTE_NR];
 #endif
 
 /*
- * Is the lock fault knob armed?  For the debug asserts which say that
- * no peer can refuse a step of a bulk op.  The lock knob can still
- * refuse such a step, so the assert must let that case through.
+ * Is a fault knob armed which can make a step of a bulk op refuse?  For
+ * the debug asserts which say that no peer can refuse such a step.  A
+ * knob can still refuse it, so the assert must let that case through.
  *
  * Sample it when the op starts.  A knob disarms itself when it fires,
  * so a sample taken after the refusal reads "not armed".  An armed knob
  * may fire in another op, or not at all.  Then the assert lets a real
  * refusal through, but only in a fault test.
  *
- * Only the lock knob makes these steps refuse:
+ * The lock knob makes these steps refuse:
  *  - the empty-root fence: it makes one ft_acquire_member() call, with
  *    no txn;
  *  - the reserve of a graft point, in a COARSE trie: its recompact
@@ -24024,12 +24024,13 @@ int ft_bulk_node_reserve_fill(struct cds_ft *ft, struct cds_ft_alloc_reserve *r)
  * The words depend on the kind of the child, as in ft_set_parent:
  *   - an internal or compressed node: its parent word, its parent slot
  *     offset and its incoming byte (@meta);
- *   - an external head, list on: the parent of its cell (@cell), and the
- *     incoming byte of the cell (@meta) when the head owns one;
- *   - an external head, list off: its prev pointer (@head).
- * The old values are kept as they are, not recomputed: ft_set_parent
- * leaves the incoming byte alone under a compressed parent, so a
- * recomputed byte could differ from the old one.
+ *   - an external head, ordered list on: the parent of its cell
+ *     (@cell), and the incoming byte of the cell (@meta) when the head
+ *     owns one;
+ *   - an external head, ordered list off: its prev pointer (@head).
+ * The old values are saved, not recomputed.  Under a compressed parent,
+ * ft_set_parent leaves the incoming byte as it is.  A recomputed byte
+ * could then differ from the old one.
  */
 struct ft_parent_undo {
 	bool saved;
@@ -28558,7 +28559,7 @@ node:
 
 /*
  * Put back the words taken in @u, if any, with plain stores.  Return true
- * if it restored them.  The caller guarantees that no reader reaches
+ * if it restored them.  The caller must make sure that no reader reaches
  * them (struct ft_parent_undo).
  */
 static
@@ -28779,9 +28780,9 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
  * store of a graft point (@g->attach_undo), in the reverse order.  Return
  * true if it restored any.
  *
- * Call it after a failed commit of @g, and before ft_glue_abort frees the
- * fresh nodes: a fresh child is restored too, so it must not be freed
- * yet.  Only a cross-trie bulk op calls it.  Its stored children are the
+ * Call it after a failed commit of @g.  Call it before ft_glue_abort
+ * frees the fresh nodes, because it also writes into a fresh child.
+ * Only a cross-trie bulk op calls it.  Its stored children are the
  * content of its exclusive source and fresh nodes, which no reader can
  * reach.  So the plain stores are not seen.  A recorded edge needs no
  * undo: the failed commit dropped it.
