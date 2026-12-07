@@ -1422,7 +1422,7 @@ void _cds_ft_debug_rank_restate(unsigned long *walks, unsigned long *nodes,
  */
 unsigned long _cds_ft_debug_rank_root_heat(struct cds_ft *ft)
 {
-	return ft_rank_heat_at(ft_root_metadata(ft), ft_rank_epoch_now());
+	return ft_rank_heat_raw(ft_root_metadata(ft), ft_rank_epoch_now());
 }
 
 /*
@@ -1476,7 +1476,7 @@ int _cds_ft_debug_rank_node_at(struct cds_ft *ft, const uint8_t *key,
 	if (!m)
 		return -1;
 	*uncounted = ft_rank_word_uncounted(ft_rank_word_load(m));
-	*heat = ft_rank_heat_at(m, ft_rank_epoch_now());
+	*heat = ft_rank_heat_raw(m, ft_rank_epoch_now());
 	return 0;
 }
 

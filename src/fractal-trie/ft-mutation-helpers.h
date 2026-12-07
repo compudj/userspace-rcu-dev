@@ -22052,7 +22052,7 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
 			ft_rank_word_pinned(w))
 		return false;
 	now = ft_rank_epoch_now();
-	h = ft_rank_heat_at(m, now);
+	h = ft_rank_heat_at(m, w, now);
 	if (h == FT_RANK_HEAT_MAX &&
 			uatomic_load(&m->heat_epoch, CMM_RELAXED) == now)
 		return false;
@@ -22294,13 +22294,13 @@ static __thread struct ft_rank_rd *ft_rank_rd_cur;
 /* Note @nf in @rd if its heat is below 2T.  @m is its metadata. */
 static
 void ft_rank_rd_note(struct ft_rank_rd *rd, struct cds_ft_inode_flag *nf,
-		const struct cds_ft_metadata *m)
+		const struct cds_ft_metadata *m, unsigned long w)
 {
 	if (!rd->epoch_read) {
 		rd->epoch = ft_rank_epoch_now();
 		rd->epoch_read = true;
 	}
-	if (ft_rank_heat_at(m, rd->epoch) >= FT_RANK_RD_T)
+	if (ft_rank_heat_at(m, w, rd->epoch) >= FT_RANK_RD_T)
 		return;
 #ifdef FT_BENCH_RANK_READER
 	{
@@ -22384,7 +22384,7 @@ note:
 	/* A sum of another trie notes nothing (a nested query). */
 	if (rd && !rd->nf && rd->ft == ft && !below &&
 			!ft_rank_word_pinned(w)) {
-		ft_rank_rd_note(rd, nf, m);
+		ft_rank_rd_note(rd, nf, m, w);
 #ifdef FT_RED_RANK_READER_UNLOCKED_SUM
 		rd->red_sum = count;
 #endif
@@ -22660,7 +22660,7 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
 	w = ft_rank_word_load(m);
 	if (!ft_rank_word_uncounted(w) || ft_rank_word_pinned(w))
 		return FT_RANK_PROMOTE_NONE;
-	if (!force && ft_rank_heat_at(m, ft_rank_epoch_now()) >=
+	if (!force && ft_rank_heat_at(m, w, ft_rank_epoch_now()) >=
 			FT_RANK_PROMOTE_T)
 		return FT_RANK_PROMOTE_NONE;
 	if (!ft->lock_fine || ft->exclusive)
@@ -25892,16 +25892,17 @@ bool ft_rs_fresh_unc(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf,
 	struct cds_ft_metadata *m = ft_flag_to_metadata(rs->ft, nf);
 	struct cds_ft_inode_flag *c;
 	const struct cds_ft_metadata *src;
+	unsigned long sw;
 	unsigned int cd;
 	bool unc = false;
 	int pos = 0, slot;
 
 	*heat = 0;
 	src = top && rs->replaced ? rs->replaced : m;
-	if (ft_rank_word_uncounted(src == m ?
-			uatomic_load(&m->nr_keys, CMM_RELAXED) :
-			ft_rank_word_load(src))) {
-		*heat = ft_rank_heat_at(src, rs->now);
+	sw = src == m ? uatomic_load(&m->nr_keys, CMM_RELAXED) :
+		ft_rank_word_load(src);
+	if (ft_rank_word_uncounted(sw)) {
+		*heat = ft_rank_heat_at(src, sw, rs->now);
 		return true;
 	}
 	while ((slot = ft_rs_next_child(rs, nf, pos, n, &c, &cd)) >= 0) {
@@ -25918,9 +25919,11 @@ bool ft_rs_fresh_unc(struct ft_rank_restate *rs, struct cds_ft_inode_flag *nf,
 			struct cds_ft_metadata *cm =
 				ft_flag_to_metadata(rs->ft, c);
 
-			cu = ft_rank_word_uncounted(ft_rs_word(rs, cm));
+			unsigned long cw = ft_rs_word(rs, cm);
+
+			cu = ft_rank_word_uncounted(cw);
 			if (cu)
-				h = ft_rank_heat_at(cm, rs->now);
+				h = ft_rank_heat_at(cm, cw, rs->now);
 		}
 		if (cu) {
 			unc = true;
@@ -26013,8 +26016,9 @@ unsigned long ft_rs_node(struct ft_rank_restate *rs,
 		 * This node is counted now, and the commit makes it
 		 * uncounted.  The heat is stored before the commit.  If the
 		 * commit aborts or the op bails, that store stays.  But the
-		 * word stays counted, and no one reads the heat of a counted
-		 * word.  So the early store is harmless.
+		 * word stays counted: its change is a record of @rs->t.  And
+		 * no one reads the heat of a counted word (ft_rank_heat_at
+		 * asserts it).  So the early store is harmless.
 		 */
 		if (unc && set_heat)
 			ft_rank_heat_store(m, 0, rs->now);

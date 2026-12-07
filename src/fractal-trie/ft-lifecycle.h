@@ -1813,7 +1813,7 @@ bool ft_rank_rc_visit(struct cds_ft_rank_recount_state *st,
 
 		if (ft_rank_word_pinned(w)) {
 			/* Never promoted: the walk goes through. */
-		} else if (!st->force && ft_rank_heat_at(m,
+		} else if (!st->force && ft_rank_heat_at(m, w,
 				ft_rank_epoch_now()) >= FT_RANK_PROMOTE_T) {
 			/* Hot: writers stop here. */
 			st->cur.hot++;

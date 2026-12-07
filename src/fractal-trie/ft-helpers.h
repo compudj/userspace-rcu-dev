@@ -3992,9 +3992,12 @@ void ft_rank_heat_store(struct cds_ft_metadata *m, unsigned long heat,
 	uatomic_store(&m->heat, (uint8_t) heat, CMM_RELAXED);
 }
 
-/* Return the heat of @m, decayed to the epoch @now. */
+/*
+ * Return the heat of @m, decayed to the epoch @now.  Test hooks only:
+ * the library reads the heat with ft_rank_heat_at.
+ */
 static inline
-unsigned long ft_rank_heat_at(const struct cds_ft_metadata *m,
+unsigned long ft_rank_heat_raw(const struct cds_ft_metadata *m,
 		unsigned long now)
 {
 	unsigned long epoch = uatomic_load(&m->heat_epoch, CMM_RELAXED);
@@ -4002,6 +4005,29 @@ unsigned long ft_rank_heat_at(const struct cds_ft_metadata *m,
 	unsigned long age = (now - epoch) & FT_RANK_EPOCH_MASK;
 
 	return age >= 8 ? 0 : heat >> age;
+}
+
+/*
+ * Return the heat of @m, decayed to the epoch @now.  @w is the nr_keys
+ * word of @m which the caller read, and it must be uncounted.
+ *
+ * NO ONE READS THE HEAT OF A COUNTED WORD.  The heat is only a hint for
+ * an uncounted node.  A demotion saturates it before it makes the word
+ * uncounted, and a fresh node which starts uncounted gets its heat from
+ * ft_rank_build_state.  So a heat stored while the word is counted is
+ * overwritten before any read.  The rekey's re-state walk relies on
+ * this: it stores the heat of a node it makes uncounted before its
+ * commit, and a failed commit leaves the word counted
+ * (ft_rs_node).  The walk reads that word through its txn, which is
+ * why @w is the caller's word and not a fresh load.
+ */
+static inline
+unsigned long ft_rank_heat_at(const struct cds_ft_metadata *m,
+		unsigned long w, unsigned long now)
+{
+	urcu_assert_debug(ft_rank_word_uncounted(w));
+	(void) w;
+	return ft_rank_heat_raw(m, now);
 }
 
 /* Store the saturated heat on @m: a demotion, a give-up. */
