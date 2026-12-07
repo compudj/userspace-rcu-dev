@@ -2386,6 +2386,42 @@ bool ft_moved_keys_overflow(struct cds_ft *src_ft, const uint8_t *src_key,
  * A diverge split is fully build-invisible (no rollback).  The non-split
  * attach still uses the legacy post-sync store with a clean rollback.
  */
+
+/*
+ * Undo the separate src-root swap of an ordered-list graft, after its
+ * store commit failed.  The swap made @src_ft empty: it published a fresh
+ * root, emptied the sentinel of the ordered list, and tombstoned a NIL-key
+ * root wrapper.  Put back @old_root, the sentinel links @next and @prev,
+ * the root's state word @root_state and the root split counter.  The run
+ * of cells still links to the sentinel: the failed commit did not splice
+ * it into the destination.
+ *
+ * Plain stores: @src_ft is exclusive, so no reader sees them.  The caller
+ * frees the fresh root.
+ */
+static
+void ft_graft_unswap_src(struct cds_ft *src_ft,
+		struct cds_ft_inode_flag *old_root,
+		struct urcu_txn_sw_list_node *next,
+		struct urcu_txn_sw_list_node *prev,
+		uintptr_t root_state, unsigned long src_count)
+{
+	struct cds_ft_metadata *rmeta =
+		cds_ft_item_to_metadata(ft_node_ptr(old_root));
+
+	urcu_assert_debug(src_ft->exclusive);
+#ifndef FT_RED_NO_GRAFT_UNSWAP_LIST
+	/*
+	 * RED CONTROL (never shipped): with the define, the sentinel stays
+	 * empty.  test_glue_commit_revert must then fail.
+	 */
+	uatomic_store(&src_ft->ord_sentinel.node.next, next, CMM_RELAXED);
+	uatomic_store(&src_ft->ord_sentinel.node.prev, prev, CMM_RELAXED);
+#endif
+	uatomic_store(&rmeta->state, root_state, CMM_RELAXED);
+	uatomic_store(&src_ft->root, old_root, CMM_RELAXED);
+	ft_root_split_add(src_ft, (long) src_count);
+}
 static
 enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		const uint8_t *_key, size_t key_len,
@@ -2721,7 +2757,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		unsigned long src_count = ft_rank_uncounted_on(src_ft) ?
 			ft_rank_count_at(src_ft, src_ft->root) :
 			ft_nr_keys_get(src_rmeta);
-		struct cds_ft_inode_flag *old_src_root;
+		struct cds_ft_inode_flag *old_src_root = NULL;
 		struct cds_ft_inode_flag *attached_nf = NULL;
 		struct ft_ord_cell *graft_run_first = NULL, *graft_run_last = NULL;
 		struct ft_ord_cell *graft_pred = NULL, *graft_succ = NULL;
@@ -2756,21 +2792,22 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 *
 		 * The source-root swap commits below.  After it, the payload
 		 * is detached from the EXCLUSIVE (reader-free) src and OWNED
-		 * by this writer.  src stays empty across retries, with no
-		 * reader-visible flicker.
+		 * by this writer.
 		 *
-		 * So the whole dst-side attach is a self-contained,
-		 * retryable operation: re-descend -> build -> prepare ->
-		 * commit.  On a commit ABORT we re-run ONLY the dst-side
-		 * steps via @retry_attach.  We never touch src again.
+		 * A failed store commit UNDOES that swap with plain stores
+		 * (ft_graft_unswap_src), together with the parent pointers
+		 * the commit rewrote in the payload.  No reader sees either:
+		 * src is exclusive, and the commit published nothing.  So the
+		 * failure leaves src as it was.  Then a failed allocation
+		 * returns MEMORY_ERROR, and a lock-set miss re-runs the whole
+		 * attempt via @retry_attach.
 		 *
 		 * @already_swapped guards the one-shot src-side steps: the
-		 * fresh-root alloc, the swap and the src-retire txn.  A
-		 * retry skips them.
-		 *
-		 * It also turns the pre-swap OOM exits into re-attempts,
-		 * since src is already consumed.  Returning MEMORY_ERROR
-		 * there would orphan the payload.
+		 * fresh-root alloc, the swap and the src-retire txn.  Since
+		 * the undo resets it, a retry finds it false.  The OOM exits
+		 * which retry when it is true ("src consumed") stay as a
+		 * guard: returning MEMORY_ERROR there would orphan the
+		 * payload.
 		 */
 		bool already_swapped = false;
 		/*
@@ -2822,6 +2859,23 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * at every fallible exit below, and consumed by the retire.
 		 */
 		struct ft_flip_txn *src_retire_txn = NULL;
+		/*
+		 * The separate src-root swap of the ordered list (above), as
+		 * src was before it.  A failed store commit puts src back
+		 * (ft_graft_unswap_src): src is exclusive, so plain stores
+		 * do.  @swap_fresh is the empty root the swap published,
+		 * NULL when no separate swap is in place.
+		 */
+		struct cds_ft_inode *swap_fresh = NULL;
+		struct urcu_txn_sw_list_node *swap_next = NULL, *swap_prev = NULL;
+		uintptr_t swap_root_state = 0;
+		/*
+		 * The key-end byte stamped in a cell of the src content for
+		 * the ordered list (below), and its old value.  A failed
+		 * store commit puts it back.
+		 */
+		struct cds_ft_metadata *stamp_meta = NULL;
+		uint8_t stamp_old = 0;
 		/*
 		 * Standalone run-splice fallback txn.  Every attach shape
 		 * FUSES the run-splice into its structural flip
@@ -3651,6 +3705,11 @@ retry_attach:
 					ft_flip_txn_record_tombstone(src_retire_txn,
 						cds_ft_item_to_metadata(
 							ft_node_ptr(old_src_root)));
+				swap_next = src_ft->ord_sentinel.node.next;
+				swap_prev = src_ft->ord_sentinel.node.prev;
+				swap_root_state = ft_meta_state_load(
+					cds_ft_item_to_metadata(
+						ft_node_ptr(old_src_root)));
 				ft_root_list_swap_publish(src_ft, src_retire_txn,
 					&src_ft->root,
 					old_src_root, ft_node_flag(fresh_node, 0),
@@ -3673,6 +3732,7 @@ retry_attach:
 				FT_TP(root_publish, (const void *) src_ft,
 					(const void *) src_ft->root);
 				already_swapped = true;
+				swap_fresh = fresh_node;
 				fresh_node = NULL;	/* now src's live root: never freed below */
 				src_retire_txn = NULL;	/* consumed by the swap above */
 			}
@@ -3697,20 +3757,27 @@ retry_attach:
 			 * The stamp is harmless when the parent is
 			 * compressed: the up-walk ignores it there.
 			 */
-			if (nil_key_root)
-				cds_ft_item_to_metadata(graft_run_first)->incoming_byte =
-					key[key_len - 1];
+			if (nil_key_root) {
+				stamp_meta = cds_ft_item_to_metadata(
+					graft_run_first);
+				stamp_old = stamp_meta->incoming_byte;
+				stamp_meta->incoming_byte = key[key_len - 1];
+			}
 			/*
 			 * A source root with children keeps its zero-length
 			 * key as a prefix head, now of the key @key.  No
 			 * placement stamps a prefix head, but its cell holds
 			 * the last byte of its key all the same.
 			 */
-			else if (key_len)
-				(void) ft_head_set_key_end_byte(dst_ft,
-					ft_dereference_external(
+			else if (key_len) {
+				struct ft_ord_cell *sc = ft_head_set_key_end_byte(
+					dst_ft, ft_dereference_external(
 						src_rmeta->external_nodes),
-					key[key_len - 1], NULL);
+					key[key_len - 1], &stamp_old);
+
+				stamp_meta = sc ? cds_ft_item_to_metadata(sc) :
+					NULL;
+			}
 			graft_run.run_first = graft_run_first;
 			graft_run.run_last = graft_run_last;
 			graft_run.pred = graft_pred;
@@ -3874,7 +3941,38 @@ retry_attach:
 			 * Never ft_glue_free_old here.  Those OLD nodes stay
 			 * LIVE, because the abort rolled their retire back.
 			 * Whoever finally commits reclaims them.
+			 *
+			 * Before that, put src back as it was before this
+			 * attempt.  src is exclusive, so plain stores do:
+			 *  - the parent pointers which the commit rewrote in
+			 *    the payload (ft_glue_revert).  It runs before
+			 *    the abort frees the cluster they name;
+			 *  - the key-end byte stamped for the ordered list;
+			 *  - the separate src-root swap of the ordered list.
+			 * The FUSED move needs no unswap: the failed commit
+			 * dropped its src-root edge.
 			 */
+			bool restored = ft_glue_revert(&glue);
+
+			if (stamp_meta) {
+				ft_meta_incoming_byte_set(stamp_meta,
+					stamp_old);
+				stamp_meta = NULL;
+				restored = true;
+			}
+			if (swap_fresh) {
+				ft_graft_unswap_src(src_ft, old_src_root,
+					swap_next, swap_prev, swap_root_state,
+					src_count);
+				fresh_node = swap_fresh;
+				swap_fresh = NULL;
+				already_swapped = false;
+				restored = true;
+			}
+			if (restored)
+				FT_GLUE_REVERT_COUNT(prep == FT_GRAFT_PREP_GLUE ?
+					FT_GLUE_REVERT_GRAFT_GLUE :
+					FT_GLUE_REVERT_GRAFT_NOSPLIT);
 			ft_glue_abort(dst_ft, &glue);
 			if (prep != FT_GRAFT_PREP_GLUE && st.old_recompacted_node)
 				free_cds_ft_node_unpublished(dst_ft,
@@ -3890,17 +3988,20 @@ retry_attach:
 			 * glue.txn.  Drop it.  A retry stays fused and needs
 			 * none.
 			 *
-			 * SEPARATE swap (@already_swapped): @fresh_node and
-			 * @src_retire_txn are the one-shot src state.  The
-			 * swap guard holds them across the retry.
+			 * Both kinds of move leave @already_swapped FALSE
+			 * here.  The FUSED move never set it: the abort rolled
+			 * its src-root edge back.  The SEPARATE swap was
+			 * undone above.  So @fresh_node is this attempt's
+			 * empty root, which no reader reached.  Free it,
+			 * exactly as the fallible-prefix retries do.  The
+			 * retry re-allocs a fresh one at the loop top.
+			 * Without the free, each aborted round leaks one
+			 * arena node.
 			 *
-			 * FUSED move: the abort rolled the src-root edge back
-			 * too.  So @already_swapped stayed FALSE, and
-			 * @fresh_node is this attempt's UNPUBLISHED empty
-			 * root.  Free it, exactly as the fallible-prefix
-			 * retries do.  The retry re-allocs a fresh one at the
-			 * loop top.  Without the free, each aborted round
-			 * leaks one arena node.
+			 * A failed allocation ends the graft with
+			 * MEMORY_ERROR, both tries as they were.  Retrying it
+			 * would not end while the memory stays short.  A
+			 * lock-set miss re-descends.
 			 */
 			nosplit_prepared = false;
 			if (run_splice_txn) {
@@ -3909,6 +4010,10 @@ retry_attach:
 			}
 			if (!already_swapped)
 				free_cds_ft_node_unpublished(src_ft, fresh_node);
+			if (store_cst == URCU_TXN_STATUS_MEMORY_ERROR) {
+				ft_txn_attempt_end(&optxn, ra_txn);
+				return CDS_FT_STATUS_MEMORY_ERROR;
+			}
 			ft_txn_attempt_bail(&optxn, ra_txn);
 			goto retry_attach;
 		}
