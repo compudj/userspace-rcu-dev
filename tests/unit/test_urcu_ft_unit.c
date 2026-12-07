@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 494
+ * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 495
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (494 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (495 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -46957,6 +46957,197 @@ static int test_fine_lock_merge_overlap_fence(void)
 }
 
 /*
+ * Reach each contended exit of the merge spine copy with a fault knob.
+ * At such an exit the attempt moved nothing, and the merge re-descends.
+ * No peer writer runs during a merge, so a contended exit with no knob
+ * armed stops the process (ft_merge_contended_check).  This test arms a
+ * knob, so the merge must retry and end with the keys moved.
+ *
+ * The library counts each exit in cds_ft_cov_merge_contended[]:
+ *   0: an overlap fence of the build is refused;
+ *   1: a holder of a duplicate chain is refused;
+ *   2: the publish parent is refused;
+ *   3: the source unlink is refused.
+ *
+ * Exits 0, 1 and 2: each shape of mce_shapes is merged in a LOCK_FINE
+ * trie.  The merge maps src "Mx" to dst "<point>x".  A src key which dst
+ * already holds makes its dst head a chain holder.  For each shape, arm
+ * the lock knob to refuse the n-th lock take.  Raise n from 0 until a
+ * run ends before the knob fires.
+ * Exit 3: the shape of test_merge_unlink_refusal_bound at "k", with one
+ * refusal of the unlink (cds_ft_fault_unlink_refusals).
+ *
+ * Each merge must report OK, with every key in dst, src empty and both
+ * tries verified.  Each exit must be reached at least once.
+ */
+extern unsigned long cds_ft_cov_merge_contended[4];
+
+/* A merge of src "M" into dst at @point. */
+struct mce_shape {
+	const char *dst[3];	/* at most 3; a NULL ends a shorter list */
+	const char *point;
+	const char *src[3];	/* the same; each starts with 'M' */
+};
+
+static const struct mce_shape mce_shapes[] = {
+	/* Both src keys collide: chain holders. */
+	{ { "PQa", "PQe", "PZ" }, "PQ", { "Ma", "Me" } },
+	/* No src key collides. */
+	{ { "PQa", "PQe", "PZ" }, "PQ", { "Mb", "Mc" } },
+	/*
+	 * The point ends inside the compressed run "xyz" (KEY_SHORTER).
+	 * "Myz" collides with "PQxyz", whose holder is that run.
+	 */
+	{ { "PQxyz", "PZ" }, "PQx", { "Myz", "Mab" } },
+};
+
+static int mce_has_all(struct cds_ft *dst, const struct mce_shape *sh)
+{
+	char k[16];
+	int i;
+
+	for (i = 0; i < 3 && sh->dst[i]; i++) {
+		if (!ft_test_has_key(dst, sh->dst[i]))
+			return 0;
+	}
+	for (i = 0; i < 3 && sh->src[i]; i++) {
+		snprintf(k, sizeof(k), "%s%s", sh->point, sh->src[i] + 1);
+		if (!ft_test_has_key(dst, k))
+			return 0;
+	}
+	return 1;
+}
+
+static int mce_run(const struct mce_shape *sh, long n, int *fired)
+{
+	struct cds_ft_group *group = NULL;
+	struct cds_ft *dst = create_varlen_fine_lock_ft(&group);
+	struct cds_ft *src = NULL;
+	enum cds_ft_status s;
+	int i, rc = -1;
+
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < 3 && sh->dst[i]; i++) {
+		if (cds_ft_insert(dst, (const uint8_t *) sh->dst[i],
+				strlen(sh->dst[i]),
+				&node_alloc((uint64_t) i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	for (i = 0; i < 3 && sh->src[i]; i++) {
+		if (cds_ft_insert(src, (const uint8_t *) sh->src[i],
+				strlen(sh->src[i]),
+				&node_alloc((uint64_t) (i + 100))->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();	/* make_exclusive waits for readers */
+	cds_ft_make_exclusive(src);
+	rcu_read_lock();
+	cds_ft_fault_lock_countdown = n;
+	s = cds_ft_merge_at(dst, (const uint8_t *) sh->point,
+			strlen(sh->point), src, (const uint8_t *) "M", 1);
+	*fired = cds_ft_fault_lock_countdown < 0;
+	cds_ft_fault_lock_countdown = -1;
+	if (s != CDS_FT_STATUS_OK || !cds_ft_empty(src) ||
+	    !mce_has_all(dst, sh) ||
+	    cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_contended_exits: at %s n=%ld "
+			"fired=%d: %s, or keys or verify wrong\n",
+			sh->point, n, *fired, cds_ft_status_to_string(s));
+		goto out;
+	}
+	rc = 0;
+out:
+	rcu_read_unlock();
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	if (drain_and_destroy(dst, group) < 0)
+		rc = -1;
+	return rc;
+}
+
+static int test_merge_contended_exits(void)
+{
+	static const char *const ename[4] = { "overlap fence",
+		"chain holder", "publish parent", "source unlink" };
+	unsigned long c0[4], c1[4];
+	unsigned int sh, list, e;
+	int rc = 0;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_merge_contended_exits: skipped, merge compiled "
+			"out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (e = 0; e < 4; e++)
+		c0[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
+	for (sh = 0; sh < CAA_ARRAY_SIZE(mce_shapes) && !rc; sh++) {
+		int fired = 1;
+		long n;
+
+		for (n = 0; n < 1000 && fired && !rc; n++)
+			rc = mce_run(&mce_shapes[sh], n, &fired);
+		if (!rc && fired) {
+			fprintf(stderr, "merge_contended_exits: at %s: the "
+				"knob still fires at n=%ld\n",
+				mce_shapes[sh].point, n);
+			rc = -1;
+		}
+	}
+	for (list = 0; list < 2 && !rc; list++) {
+		struct cds_ft_group *group;
+		struct cds_ft *dst, *src;
+		enum cds_ft_status s;
+		long left;
+		int verified, st;
+
+		mur_make(list, &group, &dst, &src);
+		cds_ft_fault_unlink_refusals = 1;
+		s = mur_merge(dst, src, "k");
+		left = cds_ft_fault_unlink_refusals;
+		cds_ft_fault_unlink_refusals = 0;
+		rcu_read_lock();
+		verified = cds_ft_verify(dst, stderr) == CDS_FT_STATUS_OK &&
+			cds_ft_verify(src, stderr) == CDS_FT_STATUS_OK;
+		st = gplf_state(dst, src, 1, "k");
+		rcu_read_unlock();
+		if (s != CDS_FT_STATUS_OK || !verified || st != 2 ||
+				left != 0) {
+			fprintf(stderr, "merge_contended_exits: unlink "
+				"list=%u: %s, verify %s, tries %s, %ld "
+				"refusals left\n", list,
+				cds_ft_status_to_string(s),
+				verified ? "ok" : "FAILED",
+				st == 1 ? "unchanged" :
+				st == 2 ? "moved" : "WRONG", left);
+			rc = -1;
+		}
+		if (drain_trie(dst) < 0 || drain_trie(src) < 0)
+			rc = -1;
+		rcu_barrier();
+		cds_ft_destroy(dst);
+		cds_ft_destroy(src);
+		cds_ft_group_destroy(group);
+	}
+	for (e = 0; e < 4; e++) {
+		c1[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
+		diag("merge_contended_exits: %s: %lu", ename[e],
+			c1[e] - c0[e]);
+		if (!rc && c1[e] == c0[e]) {
+			fprintf(stderr, "merge_contended_exits: the %s exit "
+				"was never reached\n", ename[e]);
+			rc = -1;
+		}
+	}
+	return rc;
+}
+
+/*
  * FOLD: the RE-PARENT MARK acquire's BAIL and its release sweep.
  *
  * ft_glue_acquire_reparent_marks takes the lock acquire on every live child the
@@ -52942,6 +53133,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_remove_commit_enomem);
 	RUN_TEST(test_glue_commit_revert);
 	RUN_TEST(test_merge_cut_unchanged);
+	RUN_TEST(test_merge_contended_exits);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);

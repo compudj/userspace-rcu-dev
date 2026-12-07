@@ -9754,21 +9754,17 @@ bool ft_rekey_fault_armed(void)
  * Judge a refusal (-EAGAIN or -EIO) which an attempt just returned.  No
  * peer writer runs during a rekey (see FT_REKEY_EAGAIN).  So abort, unless
  * a fault knob was armed at the start of the call, or the build lets peers
- * in again.
+ * in again (ft_bulk_failure_allowed).
  */
 static
 void ft_rekey_check_refusal(struct cds_ft *ft, int ret, bool fault_armed)
 {
-	if (fault_armed)
-		return;
 #ifdef FT_RED_REKEY_NOLOCK
 	if (ft_red_rekey_nolock)
 		return;		/* red control: peers run beside this op */
 #endif
-#if !FT_BULK_WIDE_LOCK || defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
-	defined(FT_RED_ACQ_LANE_OFFLINE)
-	return;			/* point ops can run beside this op */
-#endif
+	if (ft_bulk_failure_allowed(fault_armed))
+		return;
 	fprintf(stderr, "[Fatal] FT REKEY REFUSAL WITH NO PEER WRITER: "
 		"%s, ret=%d at ft-rekey.h:%d (0 if a callee returned it), "
 		"cds_ft=%p.  No peer writer runs during a rekey, so no "

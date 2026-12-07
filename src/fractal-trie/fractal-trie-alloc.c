@@ -1828,6 +1828,12 @@ unsigned long cds_ft_cov_rekey_store_enomem;
  * The rekeys which failed to fill their node reserve.
  */
 unsigned long cds_ft_cov_rekey_fill_enomem;
+
+/*
+ * The contended exits of the merge spine copy, per exit (enum
+ * ft_merge_contended_exit in ft-merge.h).
+ */
+unsigned long cds_ft_cov_merge_contended[4];
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT

@@ -96,6 +96,35 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
 	return kase;
 }
 
+/*
+ * Return true when a bulk op may retry a refusal or a failed commit.
+ *
+ * A bulk op runs with no peer writer.  It holds the bulk gate and the
+ * FT-wide lock of its trie, and a source trie it consumes is exclusive.  So
+ * no peer can refuse its lock takes or make its commit fail, and a retry
+ * meets the same state again.  Without a cause from outside, such a
+ * failure means a broken invariant, and the op must stop the process.
+ *
+ * Two causes from outside are allowed:
+ * - a fault knob armed at the start of the call or attempt (@knob_armed).
+ *   The knobs force these failures on purpose, and each one fires a
+ *   bounded number of times;
+ * - a build which lets point ops run beside a bulk op.  A point op is
+ *   then a peer.
+ */
+static inline
+bool ft_bulk_failure_allowed(bool knob_armed)
+{
+	if (knob_armed)
+		return true;
+#if !FT_BULK_WIDE_LOCK || defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
+	defined(FT_RED_ACQ_LANE_OFFLINE)
+	return true;			/* point ops can run beside this op */
+#else
+	return false;
+#endif
+}
+
 #ifdef FEATURE_FT_MERGE
 /*
  * The refusals of the merge source unlink.  The source is exclusive, so
@@ -952,7 +981,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 		 * Bail on the CONTENTION channel instead, exactly as a missed
 		 * overlap fence does.  FT_MERGE_OOM is the one unwind
 		 * sentinel.  @overlap_contended tells the caller that the
-		 * cause was a peer, not memory.  The caller then re-descends
+		 * cause was contention, not memory.  The caller then re-descends
 		 * instead of reporting MEMORY_ERROR.  Both tries are pristine
 		 * at this point: the build has published nothing, and
 		 * ft_glue_abort releases every fence it took.
@@ -1778,6 +1807,36 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 }
 
 /*
+ * The contended exits of ft_merge_spine_copy.  A fault build counts each
+ * in cds_ft_cov_merge_contended[], so a test can check that it reached
+ * them.
+ */
+enum ft_merge_contended_exit {
+	FT_MERGE_CONT_OVERLAP,		/* overlap fence of the build */
+	FT_MERGE_CONT_SPLICE,		/* duplicate chain holders */
+	FT_MERGE_CONT_PUB_PARENT,	/* the publish parent */
+	FT_MERGE_CONT_UNLINK,		/* the source unlink */
+};
+
+/* The line of the last contended exit, for ft_merge_contended_check. */
+static __thread int ft_merge_contended_line;
+
+#ifdef FEATURE_FT_FAULT_INJECT
+# define FT_MERGE_CONT_COUNT(_exit)					\
+	uatomic_inc(&cds_ft_cov_merge_contended[_exit])
+#else
+# define FT_MERGE_CONT_COUNT(_exit)	do { } while (0)
+#endif
+
+/* Report a contended exit @_exit through @_contended. */
+#define FT_MERGE_CONTENDED(_contended, _exit)				\
+	do {								\
+		ft_merge_contended_line = __LINE__;			\
+		FT_MERGE_CONT_COUNT(_exit);				\
+		*(_contended) = true;					\
+	} while (0)
+
+/*
  * Merge @src_ft's subtree at @src_key into @dst_ft at the live EXACT subtree
  * @d_dst.  The merge is a build-invisible spine copy.
  *
@@ -1820,8 +1879,7 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
  *
  * @contended is the CONTENTION channel.  It is deliberately kept OUT of enum
  * cds_ft_status.  Under MW LOCK_FINE, this attempt may fail to acquire a
- * dup-chain holder lock.  That means "the tree moved, rebuild and try
- * again".  It is not one of merge's outcomes.  cds_ft_merge_at consumes an
+ * lock.  That means "the attempt moved nothing: rebuild and try again".  It is not one of merge's outcomes.  cds_ft_merge_at consumes an
  * EXCLUSIVE source, so it has no transient failure to report.  An attempt
  * that bails has moved nothing and is trivially undone.  The caller just
  * re-descends.
@@ -1836,7 +1894,9 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
  * other bail here already uses that conservative surface.  A caller that
  * forgets to check @contended then still reports a no-op on two pristine
  * tries, not a false success.  The retry belongs to the caller, the only one
- * that can re-descend.
+ * that can re-descend.  It first checks that something outside the op can
+ * cause the contention (ft_merge_contended_check): in the default build,
+ * only a fault knob can.
  *
  * In a fault build, @unlink_refusals counts the refusals of the source
  * unlink in the op, across the caller's retries (see
@@ -1983,7 +2043,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 * the caller re-descend.
 		 */
 		if (ctx.overlap_contended)
-			*contended = true;
+			FT_MERGE_CONTENDED(contended, FT_MERGE_CONT_OVERLAP);
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
 	/*
@@ -2481,7 +2541,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			free_cds_ft_node_unpublished(src_ft, fresh_root);
 		ft_glue_abort(dst_ft, &gd);
 		ft_glue_abort(src_ft, &gs);
-		*contended = true;
+		FT_MERGE_CONTENDED(contended, FT_MERGE_CONT_SPLICE);
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
 
@@ -2531,7 +2591,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 				free_cds_ft_node_unpublished(src_ft, fresh_root);
 			ft_glue_abort(dst_ft, &gd);
 			ft_glue_abort(src_ft, &gs);
-			*contended = true;
+			FT_MERGE_CONTENDED(contended,
+				FT_MERGE_CONT_PUB_PARENT);
 			return CDS_FT_STATUS_MEMORY_ERROR;
 		}
 		/*
@@ -2652,7 +2713,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		ft_glue_abort(dst_ft, &gd);
 		ft_glue_abort(src_ft, &gs);
 		if (uret == -EAGAIN)
-			*contended = true;
+			FT_MERGE_CONTENDED(contended, FT_MERGE_CONT_UNLINK);
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
 	/*
@@ -3051,21 +3112,47 @@ bool ft_merge_fault_armed(void)
  *   force these failures on purpose (test_glue_commit_revert,
  *   test_graft_point_lock_fault).  Each knob fires once, so the retry ends,
  *   unless an allocation keeps failing: the retry then waits for memory;
- * - a build which lets point ops run beside a bulk op, as for
- *   ft_rekey_check_refusal.
+ * - a build which lets point ops run beside a bulk op
+ *   (ft_bulk_failure_allowed).
  */
 static
 void ft_merge_attach_check(struct cds_ft *dst_ft, int status, bool knob_armed)
 {
-	if (knob_armed)
+	if (ft_bulk_failure_allowed(knob_armed))
 		return;
-#if !FT_BULK_WIDE_LOCK || defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
-	defined(FT_RED_ACQ_LANE_OFFLINE)
-	return;			/* point ops can run beside this op */
-#endif
 	fprintf(stderr, "FT UNFAILABLE COMMIT FAILED: merge attach, status %d, "
 		"cds_ft=%p -- the source subtree is already unlinked, and no "
 		"other writer runs\n", status, (void *) dst_ft);
+	fflush(stderr);
+	abort();
+}
+
+/*
+ * Judge a contended exit of ft_merge_spine_copy.  At such an exit a lock
+ * take was refused, and the attempt moved nothing.  ft_merge_at_inner then
+ * re-descends and tries again.
+ *
+ * With no peer writer, a retry meets the same state, so the loop never
+ * ends.  So abort and print the line of the exit, unless
+ * ft_bulk_failure_allowed(@knob_armed) says a cause from outside exists.
+ */
+static
+void ft_merge_contended_check(struct cds_ft *dst_ft, bool knob_armed)
+{
+#ifdef FT_RED_MERGE_CONTENDED_NO_KNOB
+	/*
+	 * RED CONTROL (never shipped): ignore the knob.  The tests which
+	 * force a contended exit with a knob must then stop here.
+	 */
+	knob_armed = false;
+#endif
+	if (ft_bulk_failure_allowed(knob_armed))
+		return;
+	fprintf(stderr, "[Fatal] FT MERGE CONTENTION WITH NO PEER WRITER: "
+		"spine copy exit at ft-merge.h:%d, cds_ft=%p.  No peer "
+		"writer runs during a merge, so no retry can change what "
+		"this attempt met.\n", ft_merge_contended_line,
+		(void *) dst_ft);
 	fflush(stderr);
 	abort();
 }
@@ -3750,6 +3837,8 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 		struct cds_ft *src_ft,
 		const uint8_t *src_key, size_t src_key_len)
 {
+	/* Sampled at merge_spine_retry. */
+	bool knob_armed;
 	struct cds_ft *subtree = NULL;
 	enum cds_ft_status status;
 	struct ft_descent d_src, d_dst;
@@ -4015,16 +4104,23 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 	ft_txn_op_init(dst_ft, &optxn);
 
 	/*
-	 * Re-entered when a spine-copy attempt could not take its dup-chain lock
-	 * set (@md_contended).  The attempt moved nothing.  An EXCLUSIVE source
+	 * Re-entered after a contended exit of the spine copy (@md_contended): a
+	 * lock take was refused, and the attempt moved nothing.  An EXCLUSIVE source
 	 * means the merge is build-invisible until its one commit.  So a
 	 * declined attempt is trivially undone: both tries are byte-for-byte as
-	 * they were.  Re-descend and rebuild.  The acquire declined because a
-	 * peer is reshaping the dst spine we planned against.  This is the same
+	 * they were.  Re-descend and rebuild.  A fault knob forces such a
+	 * refusal.  So does a peer, in a build which lets point ops run beside
+	 * a bulk op (ft_bulk_failure_allowed).  This is the same
 	 * plan->commit retry shape as cds_ft_graft's retry_attach and
 	 * cds_ft_graft_swap's retry_swap.
 	 */
 merge_spine_retry:
+	/*
+	 * Sample the knobs per attempt, not per op.  A knob which fired in an
+	 * earlier attempt must not excuse a contended exit in this one
+	 * (ft_merge_contended_check).
+	 */
+	knob_armed = ft_merge_fault_armed();
 	/*
 	 * The spine-copy path below descends the live dst here.  It then node
 	 * locks descent-captured dst nodes (@d_dst->up[0].nf and up[1].nf, the
@@ -4097,9 +4193,11 @@ merge_spine_retry:
 				FT_UNLINK_REFUSALS_ARG(&unlink_refusals));
 		if (md_contended) {
 			/*
-			 * Contention, nothing moved.  Re-pin, re-descend
-			 * and rebuild.
+			 * Contention, nothing moved.  It needs a cause from
+			 * outside the op: check for one first.  Then re-pin,
+			 * re-descend and rebuild.
 			 */
+			ft_merge_contended_check(dst_ft, knob_armed);
 			if (md_open) {
 				/*
 				 * AGE IT.  This is the arm that spun 348 deep
@@ -4111,7 +4209,9 @@ merge_spine_retry:
 				 * turn.  This is a pre-commit bail.  A bail
 				 * that keeps its turn while the peer it waits
 				 * on queues behind that same turn is the
-				 * insert livelock.
+				 * insert livelock.  Only a build which lets
+				 * point ops run beside a bulk op has such a
+				 * peer.
 				 */
 				ft_txn_attempt_bail(&optxn, true);
 				md_open = false;
