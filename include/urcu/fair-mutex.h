@@ -887,8 +887,11 @@ out:
  * sleeps on a futex.  This holds also for a poster whose node is still in
  * the wake list of the server of its previous request: it sleeps until
  * that server drops the node (__cds_fair_mutex_bw_wake_pin_wait()).  The
- * owner's wait for QLOCK and the wait of unlock() for a pin sleep on the
- * wait ladder.
+ * owner which waits for QLOCK sleeps on the lock word until the holder
+ * releases QLOCK (__cds_fair_mutex_bw_qlock_sleep()).  unlock() sleeps on
+ * its node until the last pin is dropped
+ * (__cds_fair_mutex_bw_pins_wait()).  No wait of this mode sleeps on a
+ * timer.
  *
  * Names.  The design notes of this mode use the names of this file
  * without the "bw_" or "BW_" part (__cds_fair_mutex_serve(),
@@ -897,16 +900,18 @@ out:
  * doc/litmus/fair-mutex-bw/.  The others (FM-grant+mb, FM-predseq+reuse,
  * FM-served+parked) are in doc/litmus/.
  *
- * The lock word has five bits:
+ * The lock word has six bits:
  *   - LOCKED: the lock is held.
  *   - QLOCK: a bit lock which protects the queues and the counts (the
  *     fields under "Under QLOCK" in struct __cds_fair_mutex_bw).
  *   - WAITERS: run_len, sleep_len, inflight or t->retracted is not 0.
  *   - RESERVED: last resort, the free lock is kept for t->reserved.
  *   - ARRIVALS: a request is in the request queue, or is about to be.
+ *   - QWAIT: the lock owner sleeps on the word until QLOCK is released.
  * The fast paths compare the word with exact values (0, LOCKED).  Under
- * QLOCK only its holder changes the word.  The exception is ARRIVALS: a
- * poster sets it with an atomic OR at any time.
+ * QLOCK only its holder changes the word, with two exceptions.  A poster
+ * sets ARRIVALS with an atomic OR at any time.  The lock owner sets QWAIT
+ * with a compare-and-swap; the release of QLOCK clears it.
  *
  * Request queue.  Only the lock owner waits for QLOCK: in its unlock,
  * and in the section of a starved waiter which accepted an offer.  Every
@@ -1064,8 +1069,8 @@ out:
  * SURPLUS: hand-offs in a row with a spare running waiter before the set
  *   shrinks by one.
  * REFRESH_NS: the affinity clamp is recomputed at most this often.
- * QSPIN_NS: the owner's QLOCK spin before the wait ladder, and the poll
- *   of a poster (or an arrival) before it sleeps on its node.
+ * QSPIN_NS: the owner's QLOCK spin before it sleeps on the lock word, and
+ *   the poll of a poster (or an arrival) before it sleeps on its node.
  * IDLE_NS: underrun = the lock stayed free longer than this while
  *   waiters slept.  A running waiter takes a free word within one or two
  *   cache-line transfers (< 0.5 us on one socket), so a longer idle
@@ -1144,6 +1149,8 @@ struct __cds_fair_mutex_bw_stats {
 	 * once per request at most.
 	 */
 	unsigned long stall_free, stall_locked;
+	/* Sleeps of the lock owner on the word, until QLOCK was released. */
+	unsigned long qlock_sleep;
 };
 #define __CDS_FM_STAT(t, f)	uatomic_inc(&(t)->pol.st.f)
 #define __CDS_FM_STAT_ADD(t, f, v)	uatomic_add(&(t)->pol.st.f, v)
@@ -1447,6 +1454,12 @@ enum {
 	CDS_FAIR_MUTEX_BW_WAITERS	= 4,
 	CDS_FAIR_MUTEX_BW_RESERVED	= 8,
 	CDS_FAIR_MUTEX_BW_ARRIVALS	= 16,
+	/*
+	 * Set by the lock owner, with a compare-and-swap, while QLOCK is
+	 * set: it sleeps on the word.  Cleared by the release of QLOCK,
+	 * whose holder then wakes the owner (__cds_fair_mutex_bw_qunlock()).
+	 */
+	CDS_FAIR_MUTEX_BW_QWAIT	= 32,
 };
 
 enum __cds_fair_mutex_bw_state {
@@ -1526,6 +1539,12 @@ enum {
 	CDS_FAIR_MUTEX_BW_WPIN_WAIT	= 2,	/* the owner sleeps until the drop */
 };
 
+/*
+ * node->pinned is a count of pins, plus this flag: the owner sleeps in
+ * unlock() until the count is 0 (__cds_fair_mutex_bw_pins_wait()).
+ */
+#define CDS_FAIR_MUTEX_BW_PIN_WAIT	(1 << 30)
+
 struct __cds_fair_mutex_bw_node {
 	struct cds_list_head list;	/* in RUN or SLEEP, under QLOCK */
 	struct cds_wfcq_node qnode;	/* in the request queue */
@@ -1543,13 +1562,15 @@ struct __cds_fair_mutex_bw_node {
 	int32_t req;
 	int32_t state;			/* futex word */
 	/*
-	 * A waker or offerer may touch us.  Taken under QLOCK by a promoter
-	 * and by an offerer; taken by the node's owner on behalf of a server
-	 * whose drop of the wake pin it sleeps on
-	 * (__cds_fair_mutex_bw_wake_pin_wait()).  unlock() does not return
-	 * while it is set.  It says nothing about wake_next, so it does not
-	 * keep the owner from sleeping on a request: its holder may be off
-	 * its CPU for long.
+	 * A waker or offerer may touch us; also a futex word.  A count of
+	 * pins.  Taken under QLOCK by a promoter and by an offerer; taken by
+	 * the node's owner on behalf of a server whose drop of the wake pin
+	 * it sleeps on (__cds_fair_mutex_bw_wake_pin_wait()).  unlock() does
+	 * not return while the count is not 0: it sets PIN_WAIT and sleeps
+	 * on this word, and the drop which brings the count to 0 wakes it
+	 * (__cds_fair_mutex_bw_unpin()).  The count says nothing about
+	 * wake_next, so it does not keep the owner from sleeping on a
+	 * request: its holder may be off its CPU for long.
 	 */
 	int32_t pinned;
 	/*
@@ -1925,6 +1946,37 @@ bool __cds_fair_mutex_bw_qtrylock(struct __cds_fair_mutex_bw *t, int32_t v)
 }
 
 /*
+ * The lock owner waited QSPIN_NS for QLOCK: sleep on the lock word until
+ * the holder releases QLOCK.  We set QWAIT with a compare-and-swap on a
+ * word which has QLOCK, and FUTEX_WAIT compares the word with the flagged
+ * value.  The release of QLOCK writes the whole word with a
+ * compare-and-swap or an exchange, so it reads the flag in the step
+ * which clears it, and then calls FUTEX_WAKE
+ * (__cds_fair_mutex_bw_qunlock()).  No wake is lost: litmus test
+ * SB+qwait+futex; a release which stores the word, +store.  A poster's OR
+ * of ARRIVALS only makes FUTEX_WAIT return at once; the caller looks
+ * again.  Only the lock owner sleeps here, so one wake is enough.
+ */
+static inline
+void __cds_fair_mutex_bw_qlock_sleep(struct __cds_fair_mutex_bw *t)
+{
+	int32_t v = uatomic_load(&t->word, CMM_RELAXED);
+
+	if (!(v & CDS_FAIR_MUTEX_BW_QLOCK))
+		return;
+	if (!(v & CDS_FAIR_MUTEX_BW_QWAIT)) {
+		if (uatomic_cmpxchg(&t->word, v, v | CDS_FAIR_MUTEX_BW_QWAIT) != v)
+			return;
+		v |= CDS_FAIR_MUTEX_BW_QWAIT;
+	}
+	__CDS_FM_STAT(t, qlock_sleep);
+	if (futex_noasync(&t->word, CDS_FAIR_MUTEX_FUTEX_WAIT, v,
+			NULL, NULL, 0) &&
+			errno != EAGAIN && errno != EINTR)
+		abort();
+}
+
+/*
  * Take QLOCK, waiting for it.  For the lock owner only.  The owner does
  * not starve here: while LOCKED is set nothing is promoted or offered, so
  * every other thread makes a bounded number of attempts on QLOCK (it
@@ -1932,12 +1984,15 @@ bool __cds_fair_mutex_bw_qtrylock(struct __cds_fair_mutex_bw *t, int32_t v)
  * waiting poster takes QLOCK again under LOCKED only while each of its
  * sections serves a request (see __cds_fair_mutex_bw_request()), and the
  * requests posted under one hold are bounded as well.
+ *
+ * We poll for QSPIN_NS, then sleep until the holder releases QLOCK
+ * (__cds_fair_mutex_bw_qlock_sleep()).  When another thread takes QLOCK
+ * before we run again, we sleep again at our next clock read.
  * Return the word without QLOCK.
  */
 static inline
 int32_t __cds_fair_mutex_bw_qlock(struct __cds_fair_mutex_bw *t)
 {
-	struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
 	uint64_t t0 = 0;
 	unsigned int i = 0;
 	int32_t v;
@@ -1953,7 +2008,7 @@ int32_t __cds_fair_mutex_bw_qlock(struct __cds_fair_mutex_bw *t)
 			if (!t0)
 				t0 = n;
 			else if (n - t0 > CDS_FAIR_MUTEX_BW_QSPIN_NS)
-				urcu_wait_ladder_wait(&wl, 0);
+				__cds_fair_mutex_bw_qlock_sleep(t);
 		}
 		caa_cpu_relax();
 	}
@@ -1998,6 +2053,32 @@ int32_t __cds_fair_mutex_bw_arr_clear(struct __cds_fair_mutex_bw *t)
 }
 
 /*
+ * Drop a pin of @p.  The drop reads PIN_WAIT in the step which brings
+ * the count to 0: the owner of @p then sleeps in unlock() on this word
+ * (__cds_fair_mutex_bw_pins_wait()), and we wake it.  The add is
+ * sequentially consistent: it has the release half which the acquire
+ * loads of unlock() pair with (litmus test FM-A+two-pinners), and it
+ * orders itself against the compare-and-swap which sets the flag (litmus
+ * test SB+pinwait+futex).
+ *
+ * The drop is our last access to the memory of @p.  FUTEX_WAKE comes
+ * after it, as it must: a wake which comes before the drop is lost when
+ * the owner looks again and sleeps again.  So that call may name the
+ * address of a node which its owner has reused or freed: the owner was
+ * not asleep yet and saw the count at 0.  The call reads and writes
+ * nothing there (a private futex is keyed by its address).  The worst it
+ * can do is wake a thread which sleeps on a futex at that same address,
+ * and every futex wait has to tolerate a spurious wake-up (futex(2)).
+ */
+static inline
+void __cds_fair_mutex_bw_unpin(struct __cds_fair_mutex_bw_node *p)
+{
+	if (uatomic_add_return(&p->pinned, -1) == CDS_FAIR_MUTEX_BW_PIN_WAIT)
+		(void) futex_noasync(&p->pinned, CDS_FAIR_MUTEX_FUTEX_WAKE, 1,
+				NULL, NULL, 0);
+}
+
+/*
  * QLOCK released: wake the posters which our section served and which
  * sleep on their request.  @a is the list we detached from t->req_wake
  * under QLOCK.  We do not touch the lock here, only the nodes.
@@ -2039,7 +2120,7 @@ void __cds_fair_mutex_bw_req_wakes(struct __cds_fair_mutex_bw_node *a)
 			(void) futex_noasync(&a->wake_pinned,
 					CDS_FAIR_MUTEX_FUTEX_WAKE, 1,
 					NULL, NULL, 0);
-			uatomic_add_mo(&a->pinned, -1, CMM_RELEASE);
+			__cds_fair_mutex_bw_unpin(a);
 		}
 	}
 }
@@ -2050,9 +2131,23 @@ void __cds_fair_mutex_bw_req_wakes(struct __cds_fair_mutex_bw_node *a)
  * fail.  ARRIVALS is cleared only when no request is counted and none
  * set the bit since __cds_fair_mutex_bw_arr_clear().  The read of the count
  * comes after that clear, which orders it after every OR the clear read
- * (release OR, acquire clear).  The lock is not touched after the store
- * or the successful compare-and-swap: the wakes which follow touch
- * pinned nodes only.  Return true if we woke a poster.
+ * (release OR, acquire clear).  Return true if we woke a poster.
+ *
+ * QWAIT.  The lock owner may sleep on the word until we release QLOCK
+ * (__cds_fair_mutex_bw_qlock_sleep()).  It sets QWAIT at any time while
+ * we hold QLOCK, so the write which releases is a compare-and-swap or an
+ * exchange: it reads the flag in the step which clears it.  A
+ * compare-and-swap which fails on QWAIT alone is made once more.  Flag
+ * read: we wake the owner after the release.
+ *
+ * After the release we do not read or write the lock.  The wakes of the
+ * posters touch pinned nodes only.  The wake of the owner names the
+ * address of the word and reads nothing there.  When we are the offerer
+ * (__cds_fair_mutex_bw_unlock()) and the starved waiter accepted before
+ * our release, that waiter is the owner we wake: it may have run on,
+ * unlocked and destroyed the lock before our call.  The call is then a
+ * FUTEX_WAKE on a stale address, with the effect described at
+ * __cds_fair_mutex_bw_unpin().
  */
 static inline
 bool __cds_fair_mutex_bw_qunlock(struct __cds_fair_mutex_bw *t, bool locked)
@@ -2061,16 +2156,33 @@ bool __cds_fair_mutex_bw_qunlock(struct __cds_fair_mutex_bw *t, bool locked)
 	int32_t v = __cds_fair_mutex_bw_bits(t, locked);
 	/* The posters we owe a wake: detached under QLOCK. */
 	struct __cds_fair_mutex_bw_node *rw = t->req_wake;
+	int32_t old;
 	bool woke;
 
 	urcu_posix_assert(locked);
 	t->req_wake = NULL;
-	if (uatomic_load(&t->arriving, CMM_RELAXED) ||
-			uatomic_cmpxchg(&t->word, cur, v) != cur) {
-		/* ARRIVALS stays: once set, nothing changes the word under QLOCK. */
-		uatomic_store(&t->word, v | CDS_FAIR_MUTEX_BW_ARRIVALS, CMM_RELEASE);
+	for (;;) {
+		if (!uatomic_load(&t->arriving, CMM_RELAXED)) {
+			old = uatomic_cmpxchg(&t->word, cur, v);
+			if (old == cur)
+				break;
+			if (!(old & CDS_FAIR_MUTEX_BW_ARRIVALS)) {
+				/* Only QWAIT was set since the clear. */
+				cur = old;
+				continue;
+			}
+		}
+		/*
+		 * ARRIVALS stays: once it is set, only QWAIT can still
+		 * change under QLOCK, and the exchange reads it.
+		 */
+		old = uatomic_xchg(&t->word, v | CDS_FAIR_MUTEX_BW_ARRIVALS);
+		break;
 	}
 	woke = rw != NULL;	/* before the wakes: then rw may be freed */
+	if (old & CDS_FAIR_MUTEX_BW_QWAIT)
+		(void) futex_noasync(&t->word, CDS_FAIR_MUTEX_FUTEX_WAKE, 1,
+				NULL, NULL, 0);
 	__cds_fair_mutex_bw_req_wakes(rw);
 	return woke;
 }
@@ -2180,7 +2292,7 @@ void __cds_fair_mutex_bw_wake(struct __cds_fair_mutex_bw_node *p)
 		return;
 	(void) futex_noasync(&p->state, CDS_FAIR_MUTEX_FUTEX_WAKE, 1,
 			NULL, NULL, 0);
-	uatomic_add_mo(&p->pinned, -1, CMM_RELEASE);
+	__cds_fair_mutex_bw_unpin(p);
 }
 
 /*
@@ -2208,6 +2320,11 @@ bool __cds_fair_mutex_bw_active(struct __cds_fair_mutex_bw *t)
 /*
  * Release QLOCK and leave the lock free (or reserved).  @p is the node
  * the caller has to wake, or NULL.  Return the node to wake.
+ *
+ * QWAIT is never set here.  Only the lock owner sets it, and no other
+ * thread owns the lock during this section: either we are the owner, or
+ * we took QLOCK on a free lock, and nobody takes a lock whose QLOCK is
+ * held.  So the compare-and-swap below needs no look at that flag.
  *
  * Nobody owns the lock, so nobody is bound to take QLOCK again, and a
  * poster which saw QLOCK held waits for us.  So we serve every request we
@@ -3123,9 +3240,62 @@ bool __cds_fair_mutex_bw_trylock(struct __cds_fair_mutex_bw *t,
 }
 
 /*
+ * unlock(): our node @w may be reused once every pin is dropped.  Wait
+ * for that.  A drop is a few instructions away when its holder runs, so
+ * we poll first.  Then we sleep, since the holder may be off its CPU:
+ *   - on w->wake_pinned, as a poster does
+ *     (__cds_fair_mutex_bw_wake_pin_wait()): the server which holds the
+ *     wake pin wakes us when it drops it;
+ *   - then on w->pinned.  We set PIN_WAIT with a compare-and-swap, and
+ *     FUTEX_WAIT compares the word with the flagged value.  The drop
+ *     which brings the count to 0 reads the flag in that same step and
+ *     wakes us (__cds_fair_mutex_bw_unpin()).  No wake is lost: litmus
+ *     test SB+pinwait+futex; with a drop which reads the flag first,
+ *     +load-add.
+ * Nobody takes a new pin meanwhile: a promoter and an offerer pin a node
+ * which is in SLEEP or RUN, and ours is in no list.  The loads are
+ * acquire: they pair with the release of each drop (litmus test
+ * FM-A+two-pinners).
+ */
+static inline
+void __cds_fair_mutex_bw_pins_wait(struct __cds_fair_mutex_bw_node *w)
+{
+	unsigned int i;
+	int32_t v;
+
+	for (i = 0; i < CDS_FAIR_MUTEX_WAIT_ATTEMPTS; i++) {
+		if (!uatomic_load(&w->wake_pinned, CMM_ACQUIRE) &&
+				!uatomic_load(&w->pinned, CMM_ACQUIRE))
+			return;
+		caa_cpu_relax();
+	}
+	while (uatomic_load(&w->wake_pinned, CMM_ACQUIRE))
+		__cds_fair_mutex_bw_wake_pin_wait(w);
+	for (;;) {
+		v = uatomic_load(&w->pinned, CMM_ACQUIRE);
+		if (!(v & ~CDS_FAIR_MUTEX_BW_PIN_WAIT))
+			break;
+		if (!(v & CDS_FAIR_MUTEX_BW_PIN_WAIT)) {
+			if (uatomic_cmpxchg(&w->pinned, v,
+					v | CDS_FAIR_MUTEX_BW_PIN_WAIT) != v)
+				continue;
+			v |= CDS_FAIR_MUTEX_BW_PIN_WAIT;
+		}
+		if (futex_noasync(&w->pinned, CDS_FAIR_MUTEX_FUTEX_WAIT, v,
+				NULL, NULL, 0) &&
+				errno != EAGAIN && errno != EINTR)
+			abort();
+	}
+	/* The count is 0 and stays 0: drop our flag. */
+	uatomic_store(&w->pinned, 0, CMM_RELAXED);
+}
+
+/*
  * Release.  Return true if nobody waited.  The last access to the lock
  * is the store which leaves it free, or the release of QLOCK before an
- * offer which a running waiter accepts.
+ * offer which a running waiter accepts.  (After that release of QLOCK one
+ * FUTEX_WAKE may still name the lock word: see
+ * __cds_fair_mutex_bw_qunlock().)
  */
 static inline
 bool __cds_fair_mutex_bw_unlock(struct __cds_fair_mutex_bw *t, struct __cds_fair_mutex_bw_node *w)
@@ -3191,8 +3361,11 @@ bool __cds_fair_mutex_bw_unlock(struct __cds_fair_mutex_bw *t, struct __cds_fair
 			caa_cpu_relax();
 		}
 		if (!retracted) {
-			/* Our last access to @n: a release (as above). */
-			uatomic_add_mo(&n->pinned, -1, CMM_RELEASE);
+			/*
+			 * Our last access to @n: the drop (as above).  @n
+			 * may be in its unlock() already, asleep on this pin.
+			 */
+			__cds_fair_mutex_bw_unpin(n);
 			goto out;
 		}
 		/*
@@ -3216,6 +3389,11 @@ bool __cds_fair_mutex_bw_unlock(struct __cds_fair_mutex_bw *t, struct __cds_fair
 			n->retracted = 1;
 			t->retracted++;
 		}
+		/*
+		 * @n waits inside lock() while we own the lock: it does not
+		 * sleep on this pin (PIN_WAIT), and we make no futex call
+		 * under QLOCK.
+		 */
 		uatomic_add_mo(&n->pinned, -1, CMM_RELEASE);
 		__CDS_FM_STAT(t, retract);
 		if (parking)
@@ -3236,13 +3414,8 @@ out:
 	 * with the release of each drop (litmus test FM-A+two-pinners).
 	 */
 	if (uatomic_load(&w->pinned, CMM_ACQUIRE) ||
-			uatomic_load(&w->wake_pinned, CMM_ACQUIRE)) {
-		struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
-
-		while (uatomic_load(&w->pinned, CMM_ACQUIRE) ||
-				uatomic_load(&w->wake_pinned, CMM_ACQUIRE))
-			urcu_wait_ladder_wait(&wl, CDS_FAIR_MUTEX_WAIT_ATTEMPTS);
-	}
+			uatomic_load(&w->wake_pinned, CMM_ACQUIRE))
+		__cds_fair_mutex_bw_pins_wait(w);
 	return ret;
 }
 
