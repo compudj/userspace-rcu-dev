@@ -26585,11 +26585,12 @@ struct cds_ft_metadata *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
 }
 
 /*
- * ft_glue_record_back_edge_slot: the slot half of a glue back edge.
+ * ft_glue_record_back_edge_slot: a glue back edge of a metadata-bearing
+ * child.
  *
- * Record @meta's parent_slot_offset {old -> the offset of @slot in
- * @parent_nf} into @txn, beside the parent word that
- * ft_flip_txn_record_parent_word just recorded.  The two then commit
+ * Record @meta's parent word {old -> @parent_nf}
+ * (ft_flip_txn_record_parent_word), then its parent_slot_offset {old ->
+ * the offset of @slot in @parent_nf}, into @txn.  The two then commit
  * together, or not at all.  The offset used to be a plain store made
  * before the commit.  A commit that aborted then left a live child with
  * its OLD parent and its NEW offset.  ft_get_parent_slot then pointed
@@ -26597,27 +26598,29 @@ struct cds_ft_metadata *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
  *
  * The owner follows ft_reparent_record_meta's offset edge: the parent
  * word's owner when the txn holds it, else @meta.  Every glue back edge
- * passes @child_held true.  @pow is the owner that
- * ft_flip_txn_record_parent_word returned.
+ * passes @child_held true.
  *
- * incoming_byte stays a plain store, as in ft_set_parent_slot.  The
- * reader up-walk skips it while the old parent is compressed, and that
- * holds for every glue back edge (see ft_glue_record_back_edge).  @txn
- * keeps the old byte, and a failed op puts it back (ft_flip_txn_ib_set).
+ * incoming_byte stays a plain store, as in ft_set_parent_slot, made
+ * before the parent word is recorded.  @txn keeps the old byte, and a
+ * failed op puts it back (ft_flip_txn_ib_set).
  */
 static inline
-void ft_glue_record_back_edge_slot(struct ft_flip_txn *txn,
+void ft_glue_record_back_edge_slot(struct cds_ft *ft,
+		struct ft_flip_txn *txn,
 		struct cds_ft_metadata *meta,
 		struct cds_ft_inode_flag *parent_nf,
-		struct cds_ft_inode_flag **slot,
-		struct cds_ft_metadata *pow)
+		struct cds_ft_inode_flag **slot)
 {
 	unsigned int off;
 	uintptr_t old_pso, new_pso;
-	bool parent_compressed;
-	struct cds_ft_metadata *owner =
-		(pow && ft_flip_txn_owns(txn, pow)) ? pow : meta;
+	uint8_t byte;
+	struct cds_ft_metadata *pow, *owner;
 
+	if (ft_placed_incoming_byte(parent_nf, slot, &byte))
+		ft_flip_txn_ib_set(txn, meta, FT_DT_IB_STORE(meta, byte));
+	pow = ft_flip_txn_record_parent_word(ft, txn, meta, parent_nf,
+		/*child_held=*/ true);
+	owner = (pow && ft_flip_txn_owns(txn, pow)) ? pow : meta;
 	if (!slot)
 		return;	/* Slot unknown: preserve the existing offset. */
 	off = parent_nf ? (unsigned int) ((char *) slot -
@@ -26629,17 +26632,6 @@ void ft_glue_record_back_edge_slot(struct ft_flip_txn *txn,
 		ft_flip_txn_record_tag(txn, owner,
 			(void **) &meta->parent_slot_offset,
 			(void *) old_pso, (void *) new_pso, FT_STATE_PROXY);
-	if (!parent_nf)
-		return;
-	parent_compressed = ft_node_compressed(parent_nf);
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-	parent_compressed = parent_compressed ||
-		ft_node_skip_compressed(parent_nf);
-#endif
-	if (!parent_compressed)
-		ft_flip_txn_ib_set(txn, meta, FT_DT_IB_STORE(meta,
-			ft_slot_to_byte(&ft_types[ft_node_type(parent_nf)],
-			ft_node_ptr(parent_nf), slot)));
 }
 
 /*
@@ -26729,9 +26721,8 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		struct cds_ft_metadata *cn_meta =
 			cds_ft_item_to_metadata((struct cds_ft_inode *) cn);
 
-		ft_glue_record_back_edge_slot(txn, cn_meta, parent_nf, slot,
-			ft_flip_txn_record_parent_word(ft, txn, cn_meta,
-				parent_nf, /*child_held=*/ true));
+		ft_glue_record_back_edge_slot(ft, txn, cn_meta, parent_nf,
+			slot);
 		return;
 	}
 	if (ft_node_compressed(child_nf)) {
@@ -26740,9 +26731,8 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		struct cds_ft_metadata *cn_meta =
 			cds_ft_item_to_metadata((struct cds_ft_inode *) cn);
 
-		ft_glue_record_back_edge_slot(txn, cn_meta, parent_nf, slot,
-			ft_flip_txn_record_parent_word(ft, txn, cn_meta,
-				parent_nf, /*child_held=*/ true));
+		ft_glue_record_back_edge_slot(ft, txn, cn_meta, parent_nf,
+			slot);
 		return;
 	}
 #endif
@@ -26790,9 +26780,8 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		 * a node re-homed from a compressed parent gets its real
 		 * branch byte (see the function header).
 		 */
-		ft_glue_record_back_edge_slot(txn, meta, parent_nf, slot,
-			ft_flip_txn_record_parent_word(ft, txn, meta,
-				parent_nf, /*child_held=*/ true));
+		ft_glue_record_back_edge_slot(ft, txn, meta, parent_nf,
+			slot);
 	}
 }
 
@@ -26861,7 +26850,10 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 	}
 	bool record_pso = false;
 	uintptr_t old_pso = 0, new_pso = 0;
+	uint8_t byte;
 
+	if (ft_placed_incoming_byte(parent_nf, slot, &byte))
+		ft_flip_txn_ib_set(txn, meta, FT_DT_IB_STORE(meta, byte));
 	if (slot) {
 		unsigned int off = parent_nf ? (unsigned int) ((char *) slot -
 			(char *) ft_node_ptr(parent_nf)) / sizeof(void *) : 0;
@@ -26888,14 +26880,6 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 			(void **) &meta->parent_slot_offset, FT_STATE_PROXY);
 		new_pso = FT_PSO_ENCODE(off);
 		record_pso = (old_pso != new_pso);
-		if (parent_nf && !ft_node_compressed(parent_nf)
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-				&& !ft_node_skip_compressed(parent_nf)
-#endif
-		   )
-			ft_flip_txn_ib_set(txn, meta, FT_DT_IB_STORE(meta,
-				ft_slot_to_byte(&ft_types[ft_node_type(parent_nf)],
-				ft_node_ptr(parent_nf), slot)));
 	}
 	/*
 	 * @parent_nf stays the parent NODE above, because the offset and

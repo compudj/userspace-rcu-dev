@@ -3112,14 +3112,62 @@ struct cds_ft_inode_flag *ft_root_assert_not_compressed(
 static uint8_t ft_slot_to_byte(const struct cds_ft_type *type,
 		struct cds_ft_inode *node, struct cds_ft_inode_flag **slot);
 
+/*
+ * The incoming byte of a node placed under @parent, in @slot.  It is the
+ * last byte of the node's key path:
+ *   - under an internal parent, the byte which indexes @slot;
+ *   - under a compressed parent, the run's last key byte.  The run has a
+ *     single child slot, so @slot may be NULL there.
+ * The up-walk reads the byte only under an internal parent.  But a later
+ * split of the run moves the node under an internal parent, while readers
+ * reach it.  So the byte is stamped under a run too, when the node is
+ * placed there.  The split then stores the same value.
+ * Return false when there is no byte to store: no parent, a slot unknown
+ * in an internal parent, or a skip-compressed parent.  A parent word is
+ * never skip-encoded, so that last case does not arise.
+ */
+static inline
+bool ft_placed_incoming_byte(struct cds_ft_inode_flag *parent,
+		struct cds_ft_inode_flag **slot, uint8_t *byte)
+{
+	const struct cds_ft_compressed_node *cn;
+
+	if (!parent)
+		return false;
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+	if (ft_node_skip_compressed(parent))
+		return false;
+#endif
+	if (ft_node_compressed(parent)) {
+		cn = ft_compressed_node_ptr(parent);
+		if (!cn->len)
+			return false;
+		*byte = cn->key_bytes[cn->len - 1];
+		return true;
+	}
+	if (!slot)
+		return false;
+	*byte = ft_slot_to_byte(&ft_types[ft_node_type(parent)],
+		ft_node_ptr(parent), slot);
+	return true;
+}
+
 static inline
 void ft_set_parent_slot(struct cds_ft_metadata *meta,
 		struct cds_ft_inode_flag *parent,
 		struct cds_ft_inode_flag **slot)
 {
-	struct cds_ft_inode_flag *p;
-	bool parent_compressed;
+	uint8_t byte;
 
+	/*
+	 * Record this node's incoming byte for the up-walk key rebuild
+	 * (ft_rebuild_key_upwalk).  This is the central place where a
+	 * slot-placed node (internal or compressed) gets it.  It runs from
+	 * ft_set_parent AND ft_publish_to_parent, so every publish path is
+	 * covered without passing the byte to each call site.
+	 */
+	if (ft_placed_incoming_byte(parent, slot, &byte))
+		ft_meta_incoming_byte_set(meta, FT_DT_IB_STORE(meta, byte));
 	if (!slot)
 		return;	/* Slot unknown -- preserve existing offset. */
 	if (!parent) {
@@ -3155,27 +3203,6 @@ void ft_set_parent_slot(struct cds_ft_metadata *meta,
 #endif
 	ft_meta_parent_slot_offset_set(meta, (unsigned int)((char *) slot -
 		(char *) ft_node_ptr(parent)) / sizeof(void *));
-	/*
-	 * Record this node's incoming branch byte for the up-walk key rebuild
-	 * (ft_rebuild_key_upwalk).  This is THE central populate point for
-	 * every slot-placed node (internal + compressed).  It runs from
-	 * ft_set_parent AND ft_publish_to_parent.  So all publish paths are
-	 * covered without threading the byte to each call site.  Derive the
-	 * byte by inverting @slot against the parent's bitmap (cold path).
-	 *
-	 * The byte is only meaningful when the parent is an internal
-	 * (slot-array) node.  A compressed parent has no slot array: the edge
-	 * byte lives in its key_bytes.  So skip it.  The up-walk likewise
-	 * skips a node whose parent is compressed.
-	 */
-	p = parent;
-	parent_compressed = ft_node_compressed(p);
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-	parent_compressed = parent_compressed || ft_node_skip_compressed(p);
-#endif
-	if (!parent_compressed)
-		ft_meta_incoming_byte_set(meta, FT_DT_IB_STORE(meta,
-			ft_slot_to_byte(&ft_types[ft_node_type(p)], ft_node_ptr(p), slot)));
 }
 
 /*
@@ -5392,28 +5419,20 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		 */
 		struct cds_ft_metadata *meta =
 			cds_ft_item_to_metadata(ft_node_ptr(child_nf));
+		uint8_t byte;
 
 		/*
-		 * Publish the up-walk key byte BEFORE the parent pointer.  A node
-		 * re-homed from a COMPRESSED parent (which skips incoming_byte,
-		 * leaving it 0) to an INTERNAL parent gets its real branch byte
-		 * here.  ft_set_parent_slot needs meta->parent published first
-		 * to compute the offset.  But if we published it before the
-		 * byte, a concurrent up-walk that follows the new parent would
-		 * read the still-stale 0 byte.  It would reconstruct a key with
-		 * a hole at this level.  So pre-store the byte under the
-		 * explicit @parent_nf, and let the rcu_assign release order it.
-		 * ft_set_parent_slot below recomputes the same byte
-		 * (idempotent) plus the offset.
+		 * Store the up-walk key byte BEFORE the parent pointer.
+		 * ft_set_parent_slot needs meta->parent published first to
+		 * compute the offset.  If the parent went first, a concurrent
+		 * up-walk that follows the new parent could read a byte which
+		 * is not yet stored.  So store the byte under the explicit
+		 * @parent_nf here, and let the rcu_assign release order it.
+		 * ft_set_parent_slot below computes the same byte again.
 		 */
-		if (slot && parent_nf && !ft_node_compressed(parent_nf)
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-				&& !ft_node_skip_compressed(parent_nf)
-#endif
-		   )
-			ft_meta_incoming_byte_set(meta, FT_DT_IB_STORE(meta,
-				ft_slot_to_byte(&ft_types[ft_node_type(parent_nf)],
-				ft_node_ptr(parent_nf), slot)));
+		if (ft_placed_incoming_byte(parent_nf, slot, &byte))
+			ft_meta_incoming_byte_set(meta,
+				FT_DT_IB_STORE(meta, byte));
 		ft_ch_audit_parent_at(fn, line, ft, meta, parent_nf, excl);
 		rcu_assign_pointer(meta->parent_word, stored_parent);
 		ft_set_parent_slot(meta, parent_nf, slot);
