@@ -869,6 +869,17 @@ out:
  * or dropped does not spin a second budget: it asks to park again at its
  * next look at a held lock.
  *
+ * A park request which is still in the request queue is not a record
+ * yet.  Until a QLOCK section serves the park request of the starved
+ * waiter, nothing knows that its budget is spent.  A thread which finds
+ * the lock free, and whose section does not reach that request, takes
+ * the lock past it.  This is finite.  A section misses a request only
+ * when DRAIN_MAX others are ahead of it, or when an enqueuer has not
+ * linked its node (that enqueuer is in the list below).  The unlock() of
+ * the thread which took the lock serves DRAIN_MAX more requests, or every
+ * request it can reach when it leaves the lock free.  So the queue ahead
+ * of the request shrinks at each such take, and a drain reaches it.
+ *
  * The bound holds for a waiter which gets a CPU, and only while these
  * threads get one too:
  *   - the owner of the lock, and a holder of QLOCK;
@@ -878,7 +889,15 @@ out:
  *     linked yet (see "One wait is accepted as it is" below);
  *   - the server of one of the waiter's requests, while it owes that
  *     waiter a wake (__cds_fair_mutex_bw_req_wakes(),
- *     __cds_fair_mutex_bw_wake_pin_wait()).
+ *     __cds_fair_mutex_bw_wake_pin_wait());
+ *   - the waiter which the free lock is reserved for, and the releaser
+ *     which owes that waiter its wake.  The releaser wakes it after it
+ *     released QLOCK.  Until that wake the lock is free and nobody else
+ *     can take it;
+ *   - the waiters which a release that leaves the lock free counts as
+ *     active (__cds_fair_mutex_bw_active(): in RUN, promoted, or
+ *     retracted), and the threads which owe them a wake.  The release
+ *     promotes no sleeper while one of them is counted.
  * The lock does not give them a CPU.
  *
  * This mode is not meant for real-time (SCHED_FIFO, SCHED_RR) callers
@@ -1033,12 +1052,32 @@ out:
  * It gets the first release at which it runs (grant on join).  Its spin
  * budget is STARVED_SPIN_NS.  When that is spent it parks as any waiter,
  * and stays the starved waiter (t->starved_parked).  From then on a
- * release does not offer the lock past it while it is not in RUN: the
- * release leaves the lock free, reserved for it, and wakes it.  The lock
- * is also reserved for it when it has not taken the lock RESERVE_NS after
- * its arrival and the lock goes free.  A reservation is the only hand-off
- * to a waiter which may be off its CPU.  It ends only when that waiter
- * takes the lock.
+ * release does not offer the lock past it while it is not in RUN (it
+ * sleeps, it was promoted and has not joined yet, or it is retracted):
+ * the release leaves the lock free, reserved for it, and wakes it if it
+ * sleeps (__cds_fair_mutex_bw_starved_away()).
+ *
+ * A park request of the starved waiter can be dropped: the waiter was
+ * offered the lock while it waited for the request, could not accept,
+ * and the offer was taken back.  That counts as a park:
+ * t->starved_parked is set all the same.  Any QLOCK section can be the
+ * one which drops the request: the release which took the offer back, a
+ * later unlock(), or the section of a newcomer on a free lock.  What
+ * happens next depends on the lock at that time:
+ *   - held: the owner's release makes no offer past the retracted
+ *     waiter, and reserves the lock for it;
+ *   - free, or about to be left free: the section which drops the
+ *     request reserves the lock at once (__cds_fair_mutex_bw_serve()).
+ *     It does not take the lock itself, also when it found the lock
+ *     free and not reserved before it took QLOCK
+ *     (__cds_fair_mutex_bw_may_take()).
+ * So no thread takes the lock past the starved waiter after the drop,
+ * except the owner at that time.
+ *
+ * The lock is also reserved for the starved waiter when it has not taken
+ * the lock RESERVE_NS after its arrival and the lock goes free.  A
+ * reservation is the only hand-off to a waiter which may be off its CPU.
+ * It ends only when that waiter takes the lock.
  */
 
 /*
@@ -1507,10 +1546,14 @@ struct __cds_fair_mutex_bw {
 	struct __cds_fair_mutex_bw_node *starved;	/* the one starved waiter */
 	int starve_mode;			/* last starved one served */
 	/*
-	 * t->starved spent its spin budget and was parked.  Until it takes
-	 * the lock, a release does not offer past it while it is not in RUN,
-	 * and reserves the lock for it (__cds_fair_mutex_bw_starved_away(),
-	 * __cds_fair_mutex_bw_maybe_reserve()).
+	 * t->starved spent its spin budget: it was parked, or its park
+	 * request was dropped because an offer was open on it or had been
+	 * taken back (__cds_fair_mutex_bw_serve()).  Until it takes the
+	 * lock, a release does not offer past it while it is not in RUN
+	 * (asleep, promoted or retracted), and reserves the lock for it
+	 * (__cds_fair_mutex_bw_starved_away(),
+	 * __cds_fair_mutex_bw_maybe_reserve()).  A section which drops the
+	 * request on a free lock reserves at once.
 	 */
 	int starved_parked;
 	/*
@@ -1773,6 +1816,30 @@ bool __cds_fair_mutex_bw_overdue(struct __cds_fair_mutex_bw *t, uint64_t now)
  * still in RUN and looks at the word.  A park is also dropped when @a was
  * offered the lock or retracted meanwhile.
  *
+ * A dropped park of the starved waiter.  That waiter did not accept the
+ * offer because it waited for this request, and it does not accept while
+ * it sleeps on it.  Its spin budget is spent all the same.  Without a
+ * record here no rule would look at it: it is not parked, its age may be
+ * under RESERVE_NS, and the releaser which took the offer back would
+ * leave the lock free for any newcomer.  So we set t->starved_parked, as
+ * a park does.  Any section may be the one which drops the request, so
+ * the record alone is not enough:
+ *   - Under a held lock, the owner's release comes next.  It makes no
+ *     offer past @a while @a is retracted, and reserves the lock for it
+ *     (__cds_fair_mutex_bw_starved_away(),
+ *     __cds_fair_mutex_bw_maybe_reserve()).
+ *   - On a free lock (or with @freeing) no release is bound to come
+ *     before the next take.  The section itself could be that take: a
+ *     newcomer serves the queue first, then looks at the lock.  So we
+ *     reserve the lock for @a here, and __cds_fair_mutex_bw_may_take()
+ *     reads t->reserved, not the bit of the word which the section
+ *     started from.  @a is retracted then (an offer is open only under a
+ *     held lock).  It is counted in t->retracted, it runs or we owe it
+ *     the wake of this request, and it takes the reserved lock when it
+ *     asks to re-join.  Nobody has to be promoted for it.
+ * A park which is refused (@a is in RUN and the lock is free for it)
+ * leaves no record: @a is told to look at the free lock.
+ *
  * @freeing: the caller is the release which leaves the lock free.  It
  * refuses a park as if LOCKED were clear, also when it is the owner and
  * LOCKED is still set.  This one is safety: that release promotes one
@@ -1863,12 +1930,29 @@ void __cds_fair_mutex_bw_serve(struct __cds_fair_mutex_bw *t,
 			if (t->starved == a)
 				t->starved_parked = 1;
 			uatomic_store(&a->state, CDS_FAIR_MUTEX_BW_SLEEP, CMM_RELAXED);
-		} else if (freeing) {
-			if (uatomic_load(&a->state, CMM_RELAXED) ==
-					CDS_FAIR_MUTEX_BW_RUN)
-				__CDS_FM_STAT(t, free_park_refused);
-			else
-				__CDS_FM_STAT(t, free_park_dropped);
+		} else {
+			bool run = uatomic_load(&a->state, CMM_RELAXED) ==
+				CDS_FAIR_MUTEX_BW_RUN;
+
+			/*
+			 * Dropped (OFFERED or RETRACTED): the starved waiter
+			 * spent its budget all the same.  See above.
+			 */
+			if (!run && t->starved == a) {
+				t->starved_parked = 1;
+				if (!t->reserved &&
+						__cds_fair_mutex_bw_free_for(t, a,
+							freeing)) {
+					t->reserved = a;
+					__CDS_FM_STAT(t, reserve);
+				}
+			}
+			if (freeing) {
+				if (run)
+					__CDS_FM_STAT(t, free_park_refused);
+				else
+					__CDS_FM_STAT(t, free_park_dropped);
+			}
 		}
 		break;
 	default:
@@ -2272,9 +2356,11 @@ wake:
  * owner's unlock, and a starved waiter which crosses RESERVE_NS next to a
  * free lock gets no reservation before the next such unlock().
  *
- * A starved waiter which spent its spin budget and parked gets the
- * reservation at once, whatever its age.  It may be asleep: the caller
- * promotes it next (__cds_fair_mutex_bw_promote()).
+ * A starved waiter which spent its spin budget (t->starved_parked: it
+ * parked, or its park request was dropped) gets the reservation at once,
+ * whatever its age.  It may be asleep in SLEEP: the caller promotes it
+ * next (__cds_fair_mutex_bw_promote()).  When its park was dropped it is
+ * retracted, and it runs or the server of that request owes it a wake.
  */
 static inline
 void __cds_fair_mutex_bw_maybe_reserve(struct __cds_fair_mutex_bw *t, uint64_t now)
@@ -2426,12 +2512,19 @@ void __cds_fair_mutex_bw_owned(struct __cds_fair_mutex_bw *t)
 	uatomic_store(&t->owner_cpu, sched_getcpu(), CMM_RELAXED);
 }
 
+/*
+ * Under QLOCK, taken from the word @v: may @w take the lock?  LOCKED is
+ * stable under QLOCK, so @v is good for it.  The reservation is read in
+ * t->reserved and not in @v: the requests which this section served
+ * since it took QLOCK may have reserved the lock (a dropped park of the
+ * starved waiter, __cds_fair_mutex_bw_serve()).
+ */
 static inline
 bool __cds_fair_mutex_bw_may_take(struct __cds_fair_mutex_bw *t, int32_t v,
 		struct __cds_fair_mutex_bw_node *w)
 {
 	return !(v & CDS_FAIR_MUTEX_BW_LOCKED) &&
-		(!(v & CDS_FAIR_MUTEX_BW_RESERVED) || t->reserved == w);
+		(!t->reserved || t->reserved == w);
 }
 
 /*
@@ -2452,11 +2545,18 @@ void __cds_fair_mutex_bw_served(struct __cds_fair_mutex_bw *t,
 }
 
 /*
- * Under QLOCK: the starved waiter spent its spin budget, parked, and is
- * not back in RUN (it sleeps, or it was promoted and has not joined yet).
+ * Under QLOCK, in unlock(): the starved waiter spent its spin budget
+ * and is not in RUN.  It sleeps, or it was promoted and has not joined
+ * yet (it parked); or it is retracted (its park request was dropped, or
+ * it parked, came back, and an offer to it was taken back).
  * A release then makes no offer: an offer would go to a younger waiter,
  * and with a waiter in RUN at every release the starved one would never
  * be served.  The release leaves the lock free and reserved instead.
+ * A retracted waiter is not asleep in SLEEP: it runs, or the server of
+ * its request owes it a wake, and it takes the reserved lock when it
+ * asks to re-join.
+ * No other state is possible here: OFFERED and GRANTED need an offer,
+ * and only the owner, which is the caller, makes one.
  * The states read here change under QLOCK only.
  */
 static inline
@@ -2467,7 +2567,8 @@ bool __cds_fair_mutex_bw_starved_away(struct __cds_fair_mutex_bw *t)
 	if (!t->starved_parked)
 		return false;
 	s = uatomic_load(&t->starved->state, CMM_RELAXED);
-	return s == CDS_FAIR_MUTEX_BW_SLEEP || s == CDS_FAIR_MUTEX_BW_PROMOTED;
+	return s == CDS_FAIR_MUTEX_BW_SLEEP || s == CDS_FAIR_MUTEX_BW_PROMOTED ||
+		s == CDS_FAIR_MUTEX_BW_RETRACTED;
 }
 
 /* Under QLOCK, lock free and ours to take, @w in no list. */
