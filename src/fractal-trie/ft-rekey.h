@@ -4969,7 +4969,19 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * allocate a batch per move only to drain it untouched.
 	 */
 	if (!merge_dst && ft_bulk_node_reserve_fill(ft, &reserve)) {
+		/*
+		 * The fill does not give back what it took before the failed
+		 * allocation: drain it here.  S_top' (the COW above) is ours
+		 * too.  Free it after the txn, as the lock-set bail above
+		 * does: the txn may hold the marks of its children.
+		 */
+#ifdef FEATURE_FT_FAULT_INJECT
+		uatomic_inc(&cds_ft_cov_rekey_fill_enomem);	/* witness */
+#endif
+		cds_ft_alloc_reserve_drain(ft, &reserve);
 		ft_flip_txn_destroy(txn);
+		ft_rekey_free_stop_prime(ft, s_top_prime);
+		s_top_prime = NULL;
 		ret = -ENOMEM;
 		goto sweep;
 	}

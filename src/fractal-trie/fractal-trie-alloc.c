@@ -1812,6 +1812,11 @@ unsigned long cds_ft_cov_rekey_commit_fail_fold[5];
  * The graft-point stores of a rekey which failed for lack of memory.
  */
 unsigned long cds_ft_cov_rekey_store_enomem;
+
+/*
+ * The rekeys which failed to fill their node reserve.
+ */
+unsigned long cds_ft_cov_rekey_fill_enomem;
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT

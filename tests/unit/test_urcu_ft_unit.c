@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (492 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (493 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -38962,6 +38962,7 @@ extern void (*cds_ft_fault_rekey_fail_hook)(struct cds_ft *ft, int ret);
 extern unsigned long cds_ft_cov_rekey_commit_fail[3];
 extern unsigned long cds_ft_cov_rekey_commit_fail_fold[5];
 extern unsigned long cds_ft_cov_rekey_store_enomem;
+extern unsigned long cds_ft_cov_rekey_fill_enomem;
 
 /*
  * A FAILED REKEY LEAVES THE TRIE AS IT WAS.
@@ -39463,6 +39464,59 @@ static int test_rekey_failed_commit_unchanged(void)
 		fold_all[0], fold_all[1], fold_all[2], fold_all[3],
 		fold_all[4]);
 	if (!ret && rfc.diffs)
+		ret = -1;
+	return ret;
+}
+
+/*
+ * The rekey fills a node reserve before its graft.  When an allocation
+ * of the fill fails, the op returns MEMORY_ERROR.  It must give back what
+ * the fill took, and S_top', the copy of the moved top which it made
+ * before.  Sweep the alloc knob over the graft shapes of
+ * test_rekey_failed_commit_unchanged, and count the arena items left
+ * live after each failed op (_cds_ft_debug_live_items).  Fail on any
+ * leak, or if no op failed in the fill (cds_ft_cov_rekey_fill_enomem).
+ * Each op pays two rcu_barrier calls for the count, so this sweep takes
+ * fewer shapes and one setting.
+ */
+static int test_rekey_reserve_fill_enomem(void)
+{
+	struct rfc_setting s = { false, true, 0 };
+	struct cds_ft_group *group;
+	struct cds_ft *ft0 = rfc_create(&s, &group);
+	unsigned long leaked = 0, fired = 0, seed;
+	unsigned long f0 = uatomic_read(&cds_ft_cov_rekey_fill_enomem), f1;
+	int ret = 0;
+
+	cds_ft_destroy(ft0);
+	memset(&rfc, 0, sizeof(rfc));
+	for (seed = 1; seed <= 16 && !ret; seed++) {
+		char keys[8][7], src[7], dst[7];
+		int nk = rrf_shape(seed, keys, src, dst);
+		enum cds_ft_status st;
+		bool hit;
+		long n;
+
+		if (!nk)
+			continue;
+		ret = rfc_run(&s, group, keys, nk, src, dst, 0, RFC_COMMIT,
+			-1, &st, &hit, NULL);
+		if (ret || st != CDS_FT_STATUS_OK)
+			continue;
+		for (n = 0; n <= 400 && !ret; n++) {
+			ret = rfc_run(&s, group, keys, nk, src, dst, 0,
+				RFC_ALLOC, n, &st, &hit, &leaked);
+			if (!hit)
+				break;
+			fired++;
+		}
+	}
+	rcu_barrier();
+	cds_ft_group_destroy(group);
+	f1 = uatomic_read(&cds_ft_cov_rekey_fill_enomem);
+	diag("rekey reserve fill: %lu failed allocations, %lu in the fill, "
+		"%lu ops leaked", fired, f1 - f0, leaked);
+	if (!ret && (leaked || f1 == f0 || rfc.diffs))
 		ret = -1;
 	return ret;
 }
@@ -52555,6 +52609,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_reserve_fault_sweep);
 	RUN_TEST(test_rekey_reserve_fault_sweep_rank);
 	RUN_TEST(test_rekey_failed_commit_unchanged);
+	RUN_TEST(test_rekey_reserve_fill_enomem);
 	RUN_TEST(test_rekey_lockreg_fault);
 	RUN_TEST(test_rel_after_grow_fault);
 	RUN_TEST(test_rel_after_reserved_fault);
