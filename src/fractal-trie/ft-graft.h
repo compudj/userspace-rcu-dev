@@ -5537,15 +5537,18 @@ retry_swap:
 			 * lock-set miss re-descends.  This mirrors
 			 * ft_graft_keylen's store-abort retry_attach.
 			 *
-			 * ★ HONOUR @ins_cst.  Two graft_swaps at ONE dst
-			 * position can both reach here with only one attach
-			 * landed.  A loser that ignores the status still runs
-			 * its extract side.  It re-roots into @swap_ft a
-			 * subtree that the abort left wired into dst.  It
-			 * NULLs that subtree's parent back-pointer where it
-			 * still hangs at depth 1 of the destination.
-			 * inv_graft_swap_shared_dst reports this as "parent
-			 * mismatch: got (nil)".
+			 * ★ HONOUR @ins_cst.  The commit can still report
+			 * ABORT or MEMORY_ERROR.  A caller that ignores it
+			 * runs the extract side as if the attach had landed.
+			 * It re-roots into @swap_ft a subtree that dst still
+			 * holds, and NULLs that subtree's parent back-pointer.
+			 *
+			 * A peer graft_swap cannot cause the failure.  This op
+			 * holds dst's FT-wide lock from the descent to here,
+			 * with no grace-period seam in between.  Under the
+			 * MCAS engine two graft_swaps at one dst position
+			 * could both reach here, and inv_graft_swap_shared_dst
+			 * reported "parent mismatch: got (nil)".
 			 */
 			if (ins_cst != URCU_TXN_STATUS_OK) {
 				bool restored = ft_glue_revert(&glue_insert);
