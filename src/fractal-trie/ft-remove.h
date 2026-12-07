@@ -1230,21 +1230,33 @@ int ft_detach_orphan_planlock(const struct cds_ft *ft,
  */
 #ifdef FT_DBG_RA_UNSPLICE
 /*
- * Arm and yield counters for cds_ft_remove_all's two-commit ordered-list
- * tail.  They were built because a red control lied.
+ * Counters for the two-commit ordered-list tail of cds_ft_remove_all
+ * (ra) and of cds_ft_remove (rm).  The one knob FT_DBG_RA_UNSPLICE
+ * enables both sets.  In each set:
+ *  - arm counts the entries into the two-commit tail;
+ *  - abort counts the retries of its unsplice;
+ *  - fused counts the removes whose structural commit carried the
+ *    unsplice.
  *
- * Restoring the discarded-status form of that unsplice left
+ * The ra counters were built because a red control lied.
+ *
+ * Restoring the discarded-status form of the remove_all unsplice left
  * inv_concurrent_remove_all_list green.  That reads as "the drive-forward
  * buys nothing".  The truth was "the branch never ran".  Every removal in
  * that row's leaf shapes fuses the unsplice into its structural flip.  So
  * @pub is always armed and the two-commit tail is dead code there.  Measured
- * with this counter: two_commit_arm=0 over 150 rounds x 64 keys x 3 lanes.
+ * with the ra arm counter: two_commit_arm=0 over 150 rounds x 64 keys x 3
+ * lanes.
  *
  * Arm presence and arm yield are different facts.  Only the counter tells a
  * green control apart from an unexecuted one.
+ *
+ * The rm counters ask the same question of cds_ft_remove.
  */
 unsigned long ft_dbg_ra_unsplice_arm, ft_dbg_ra_unsplice_abort;
 unsigned long ft_dbg_ra_unsplice_fused;
+unsigned long ft_dbg_rm_unsplice_arm, ft_dbg_rm_unsplice_abort;
+unsigned long ft_dbg_rm_unsplice_fused;
 
 __attribute__((destructor))
 static void ft_dbg_ra_unsplice_report(void)
@@ -1252,14 +1264,23 @@ static void ft_dbg_ra_unsplice_report(void)
 	fprintf(stderr, "FT RA UNSPLICE: two_commit_arm=%lu abort=%lu fused=%lu\n",
 		ft_dbg_ra_unsplice_arm, ft_dbg_ra_unsplice_abort,
 		ft_dbg_ra_unsplice_fused);
+	fprintf(stderr, "FT RM UNSPLICE: two_commit_arm=%lu abort=%lu fused=%lu\n",
+		ft_dbg_rm_unsplice_arm, ft_dbg_rm_unsplice_abort,
+		ft_dbg_rm_unsplice_fused);
 }
 # define FT_DBG_RA_UNSPLICE_ARM()	uatomic_inc(&ft_dbg_ra_unsplice_arm)
 # define FT_DBG_RA_UNSPLICE_ABORT()	uatomic_inc(&ft_dbg_ra_unsplice_abort)
 # define FT_DBG_RA_UNSPLICE_FUSED()	uatomic_inc(&ft_dbg_ra_unsplice_fused)
+# define FT_DBG_RM_UNSPLICE_ARM()	uatomic_inc(&ft_dbg_rm_unsplice_arm)
+# define FT_DBG_RM_UNSPLICE_ABORT()	uatomic_inc(&ft_dbg_rm_unsplice_abort)
+# define FT_DBG_RM_UNSPLICE_FUSED()	uatomic_inc(&ft_dbg_rm_unsplice_fused)
 #else
 # define FT_DBG_RA_UNSPLICE_ARM()	do { } while (0)
 # define FT_DBG_RA_UNSPLICE_ABORT()	do { } while (0)
 # define FT_DBG_RA_UNSPLICE_FUSED()	do { } while (0)
+# define FT_DBG_RM_UNSPLICE_ARM()	do { } while (0)
+# define FT_DBG_RM_UNSPLICE_ABORT()	do { } while (0)
+# define FT_DBG_RM_UNSPLICE_FUSED()	do { } while (0)
 #endif
 
 #ifdef FT_ENABLE_TRACING
@@ -10178,8 +10199,10 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 * consumed the txn, so each retry reserves a
 				 * new one.
 				 */
+				FT_DBG_RM_UNSPLICE_ARM();
 				while (ft_ord_cell_unsplice(ft, unsplice_txn,
 						dead_cell) > 0) {
+					FT_DBG_RM_UNSPLICE_ABORT();
 					urcu_assert_debug(!"two-commit unsplice "
 						"aborted: see the comment above");
 					do {
@@ -10188,8 +10211,10 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 							FT_ORD_CELL_UNSPLICE_MAX_EDGES);
 					} while (caa_unlikely(!unsplice_txn));
 				}
-			} else
+			} else {
+				FT_DBG_RM_UNSPLICE_FUSED();
 				ft_flip_txn_destroy(unsplice_txn);
+			}
 			ft_ord_cell_free(ft, dead_cell);
 		} else {
 			/* Removal aborted (MEMORY_ERROR or a peer conflict):
