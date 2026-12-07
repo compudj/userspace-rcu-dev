@@ -4592,6 +4592,7 @@ int ft_detach_node(struct cds_ft *ft,
 				fuse_cell,
 				pub, run, orphan_txn, fold_replace,
 				count_delta, freeze_leaf, freeze_len);
+			FT_DETACH_ROUTE_COUNT(FT_DETACH_ROUTE_CPARENT, ret);
 			if (ret) {
 				/*
 				 * -EAGAIN or FT_COMMIT_ENOMEM: @orphan_txn
@@ -5541,6 +5542,8 @@ int ft_detach_node(struct cds_ft *ft,
 				record_only && recompact_out ?
 					&recompact_out->collapse : NULL);
 
+					FT_DETACH_ROUTE_COUNT(
+						FT_DETACH_ROUTE_SHAPE_D, cret);
 					if (cret == 0) {
 						ret = 0;
 						boundary_fused = true;
@@ -6457,6 +6460,8 @@ int ft_detach_node(struct cds_ft *ft,
 					pub->old_val, pub->new_val,
 					pub->state_meta,
 					fuse_cell, run, commit_txn, NULL, record_only);
+				FT_DETACH_ROUTE_COUNT(FT_DETACH_ROUTE_IN_PLACE,
+					ret);
 				commit_txn_used = (commit_txn != NULL);
 			}
 			/*
@@ -6750,6 +6755,7 @@ int ft_detach_node(struct cds_ft *ft,
 				ft_remove_commit_rec(ft, &rec, fuse_cell, run,
 					commit_txn_used ? NULL : commit_txn,
 					record_only));
+			FT_DETACH_ROUTE_COUNT(FT_DETACH_ROUTE_RECOMPACT, ret);
 			if (ret) {
 				/* Nothing installed (txn consumed). */
 				commit_txn_used = (commit_txn != NULL);
@@ -6971,6 +6977,9 @@ int ft_detach_node(struct cds_ft *ft,
 				ft_remove_commit_rec(ft, &rec, NULL, NULL,
 					commit_txn_used ? NULL : commit_txn,
 					record_only));
+			FT_DETACH_ROUTE_COUNT(old_recompacted_node ?
+				FT_DETACH_ROUTE_RECOMPACT :
+				FT_DETACH_ROUTE_PROMOTE, ret);
 			if (ret) {
 				/* Nothing installed (txn consumed). */
 				commit_txn_used = (commit_txn != NULL);

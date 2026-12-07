@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 67
+ * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 68
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (489 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (490 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -38671,6 +38671,9 @@ extern long cds_ft_fault_unlink_refusals;
 extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;
+extern long cds_ft_fault_remove_commit_countdown;
+extern unsigned long cds_ft_cov_detach_route_enomem[5];
+extern unsigned long cds_ft_cov_graft_swap_refusals;
 
 /*
  * Shapes like those of the rekey corpus (ft_corpus_gen): 2 to 8 keys of
@@ -41656,55 +41659,114 @@ static int test_merge_unlink_refusal_bound(void)
 }
 
 /*
- * The error paths of the subtree detach (ft_detach_keylen), driven by two
- * fault knobs.
+ * The error paths of the remove commits, driven by three fault knobs.
+ * The tests run three ops:
+ *  - the subtree detach (cds_ft_detach);
+ *  - graft_swap with an empty swap trie, which detaches the subtree;
+ *  - a point remove.
  *
- * src holds "ma", "mb" and "mc", and with @shape 1 also "ka" and "za".
- * cds_ft_detach(src, "m") moves the three "m" keys to a new trie.  Each
- * test sweeps its knob over n = 0, 1, ... until a run where the knob does
- * not fire.  The knob fails the (n+1)-th call it counts.
+ * Each shape names the keys of src, the prefix the detach and graft_swap
+ * move out, and the key the point remove takes out.  The shapes aim at
+ * the commit routes of ft_detach_node (enum ft_detach_route in the
+ * library).  Each test sweeps its knob over n = 0, 1, ... until a run
+ * where the knob does not fire.  The knob fails the (n+1)-th call it
+ * counts.
  *
- * test_detach_lock_fault sweeps the lock knob
- * (cds_ft_fault_lock_countdown).  A refused lock makes ft_detach_node
- * return -EAGAIN with nothing installed.  ft_detach_keylen then
- * re-descends, and the knob is disarmed by then.  So every run must
- * report OK with the keys moved.  cds_ft_cov_detach_refusals counts the
- * re-descents: the sweep must reach at least one.
+ * cds_ft_cov_detach_route_enomem counts, per route, the detach commits
+ * which failed with FT_COMMIT_ENOMEM.  A run where one of them grows
+ * must report MEMORY_ERROR with src as it was.  Any other run must
+ * report OK, with the keys moved or the key removed.
  *
- * test_detach_cell_take_enomem sweeps the cell-take knob
- * (cds_ft_fault_cell_take_countdown), with the ordered list on.  It
- * fails the cell-lock take before the commit as an allocation failure.
- * ft_detach_node returns FT_COMMIT_ENOMEM, and the detach must report
- * MEMORY_ERROR with src as it was.  cds_ft_cov_detach_commit_enomem
- * counts these: a run where it grows must report MEMORY_ERROR, and the
- * sweep must reach at least one.  A run where it does not grow must
- * report OK with the keys moved.
- *
- * The cell-take test runs on a COARSE and a FINE trie.  The lock test
- * runs on a COARSE trie only (see test_detach_lock_fault).
+ * - test_detach_lock_fault sweeps the lock knob
+ *   (cds_ft_fault_lock_countdown) over the detach and graft_swap, on a
+ *   COARSE trie.  A refused lock makes ft_detach_node return -EAGAIN,
+ *   and the op re-descends.  The knob has disarmed itself by then, so
+ *   every run must report OK.
+ *   cds_ft_cov_detach_refusals and cds_ft_cov_graft_swap_refusals count
+ *   the re-descents: each op must reach at least one.
+ * - test_detach_cell_take_enomem sweeps the cell-take knob
+ *   (cds_ft_fault_cell_take_countdown) over the detach, with the ordered
+ *   list on.  It fails the cell-lock take before a commit as an
+ *   allocation failure.
+ * - test_remove_commit_enomem sweeps the remove commit knob
+ *   (cds_ft_fault_remove_commit_countdown) over the three ops.  It fails
+ *   the commit itself as an allocation failure.  Each route must fail at
+ *   least once over the shapes, ops and settings, unless its feature is
+ *   compiled out.  The promote route is the exception: no shape here
+ *   reaches it (see test_remove_commit_enomem).
  */
-static const char *const dlf_keys[] = { "ma", "mb", "mc", "ka", "za" };
+struct dlf_shape {
+	const char *const *keys;
+	unsigned int nr;
+	const char *prefix;	/* moved by the detach and graft_swap */
+	const char *remove;	/* taken out by the point remove */
+};
+
+enum { DLF_IN_PLACE, DLF_RECOMPACT, DLF_PROMOTE, DLF_CPARENT, DLF_SHAPE_D,
+	DLF_NR_ROUTES };
+static const char *const dlf_route_name[DLF_NR_ROUTES] = {
+	"in-place", "recompact", "promote", "cparent", "shape-D",
+};
+
+static const char *const dlf_k0[] = { "ma", "mb", "mc" };
+static const char *const dlf_k1[] = { "ma", "mb", "mc", "ka", "za" };
+/* "x" has two children: moving "xm" out leaves it one (shape D). */
+static const char *const dlf_k2[] = { "xma", "xmb", "xzq", "ka" };
+/*
+ * "abcd" sits under the compressed "bcd": its head is promoted there.
+ * That promote is the compressed-parent replace route.
+ */
+static const char *const dlf_k3[] = { "abcd", "abcdmx", "za" };
+/*
+ * "a" sits under the root: its head is promoted into the root slot.  The
+ * promote is in place: it takes the in-place route.
+ */
+static const char *const dlf_k4[] = { "a", "amx", "z" };
+
+static const struct dlf_shape dlf_shapes[] = {
+	{ dlf_k0, 3, "m", "mb" },
+	{ dlf_k1, 5, "m", "ka" },
+	{ dlf_k2, 4, "xm", "xzq" },
+	{ dlf_k3, 3, "abcdm", "abcdmx" },
+	{ dlf_k4, 3, "am", "amx" },
+};
+#define DLF_NR_SHAPES	CAA_ARRAY_SIZE(dlf_shapes)
+
+enum dlf_op { DLF_DETACH, DLF_SWAP, DLF_REMOVE };
+static const char *const dlf_op_name[] = { "detach", "graft_swap", "remove" };
+
+/* What one run, or one setting, added to the coverage counters. */
+struct dlf_count {
+	unsigned long refused;		/* re-descents of the op */
+	unsigned long enomem;		/* runs which failed on a route */
+	unsigned long route[DLF_NR_ROUTES];
+};
+
+static bool dlf_has_prefix(const char *k, const char *prefix)
+{
+	return !strncmp(k, prefix, strlen(prefix));
+}
 
 /*
- * Run one detach of "m" with *@knob armed to @n.  Return 0 if the result
- * is as expected, -1 otherwise.  *@fired tells whether the knob fired.
- * *@refused and *@enomem return how much this run added to
- * cds_ft_cov_detach_refusals and cds_ft_cov_detach_commit_enomem.  A run
- * which adds to *@enomem must report MEMORY_ERROR with src unchanged.  Any
- * other run must report OK with the keys moved.
+ * Run @op once on @sh with *@knob armed to @n.  Return 0 if the result is
+ * as expected, -1 otherwise.  *@fired tells whether the knob fired.  @c
+ * returns what this run added to the coverage counters.
  */
-static int dlf_run(long *knob, const char *kname, long n, unsigned int shape,
-		bool coarse, bool list, int *fired, unsigned long *refused,
-		unsigned long *enomem)
+static int dlf_run(long *knob, const char *kname, long n,
+		const struct dlf_shape *sh, enum dlf_op op, bool coarse,
+		bool list, int *fired, struct dlf_count *c)
 {
-	unsigned int nr = shape ? 5 : 3, i;
+	struct ft_test_node *nodes[8];
+	unsigned long r0, e0, rt0[DLF_NR_ROUTES], nr_moved = 0, nr_out;
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
-	struct cds_ft *src, *det = NULL;
-	unsigned long r0, e0;
+	struct cds_ft *src, *out = NULL, *swap = NULL;
+	struct cds_ft_iter *iter = NULL;
+	unsigned long *refusals;
 	enum cds_ft_status s;
-	bool unchanged, moved;
-	int rc = 0, verified;
+	bool unchanged, done;
+	int rc = 0, verified, rm = -1;
+	unsigned int i;
 
 	if (cds_ft_group_attr_create(&attr) < 0)
 		abort();
@@ -41720,127 +41782,239 @@ static int dlf_run(long *knob, const char *kname, long n, unsigned int shape,
 	if (cds_ft_create(group, NULL, &src) < 0)
 		abort();
 	rcu_read_lock();
-	for (i = 0; i < nr; i++) {
-		if (cds_ft_insert(src, (const uint8_t *) dlf_keys[i], 2,
-				&node_alloc(i)->node) < 0)
+	for (i = 0; i < sh->nr; i++) {
+		nodes[i] = node_alloc(i);
+		if (cds_ft_insert(src, (const uint8_t *) sh->keys[i],
+				strlen(sh->keys[i]), &nodes[i]->node) < 0)
 			abort();
+		if (dlf_has_prefix(sh->keys[i], sh->prefix))
+			nr_moved++;
+		if (!strcmp(sh->keys[i], sh->remove))
+			rm = (int) i;
 	}
 	rcu_read_unlock();
+	if (rm < 0)
+		abort();
+	if (op == DLF_SWAP) {
+		if (cds_ft_create(group, NULL, &swap) < 0)
+			abort();
+		cds_ft_make_exclusive(swap);
+	}
+	if (op == DLF_REMOVE && cds_ft_iter_create(src, &iter) < 0)
+		abort();
+	refusals = op == DLF_SWAP ? &cds_ft_cov_graft_swap_refusals :
+		&cds_ft_cov_detach_refusals;
 
-	r0 = uatomic_read(&cds_ft_cov_detach_refusals);
+	r0 = uatomic_read(refusals);
 	e0 = uatomic_read(&cds_ft_cov_detach_commit_enomem);
-	*knob = n;
-	s = cds_ft_detach(src, (const uint8_t *) "m", 1, &det);
+	for (i = 0; i < DLF_NR_ROUTES; i++)
+		rt0[i] = uatomic_read(&cds_ft_cov_detach_route_enomem[i]);
+	switch (op) {
+	case DLF_DETACH:
+		*knob = n;
+		s = cds_ft_detach(src, (const uint8_t *) sh->prefix,
+			strlen(sh->prefix), &out);
+		break;
+	case DLF_SWAP:
+		*knob = n;
+		s = cds_ft_graft_swap(src, (const uint8_t *) sh->prefix,
+			strlen(sh->prefix), swap);
+		out = swap;
+		break;
+	default:
+		rcu_read_lock();
+		cds_ft_iter_set_key(iter, (const uint8_t *) sh->remove,
+			strlen(sh->remove));
+		if (cds_ft_lookup(src, iter) != CDS_FT_STATUS_OK)
+			abort();
+		*knob = n;
+		s = cds_ft_remove(src, iter, &nodes[rm]->node);
+		rcu_read_unlock();
+		break;
+	}
 	*fired = *knob < 0;
 	*knob = -1;
-	*refused = uatomic_read(&cds_ft_cov_detach_refusals) - r0;
-	*enomem = uatomic_read(&cds_ft_cov_detach_commit_enomem) - e0;
+	memset(c, 0, sizeof(*c));
+	c->refused = uatomic_read(refusals) - r0;
+	for (i = 0; i < DLF_NR_ROUTES; i++) {
+		c->route[i] = uatomic_read(&cds_ft_cov_detach_route_enomem[i]) -
+			rt0[i];
+		c->enomem += c->route[i];
+	}
+	/*
+	 * The subtree detach also counts each FT_COMMIT_ENOMEM in
+	 * cds_ft_cov_detach_commit_enomem.  The two counts must agree.
+	 */
+	if (op == DLF_DETACH && uatomic_read(&cds_ft_cov_detach_commit_enomem) -
+			e0 != c->enomem) {
+		fprintf(stderr, "detach_fault: the detach counted %lu "
+			"FT_COMMIT_ENOMEM, its routes %lu\n",
+			uatomic_read(&cds_ft_cov_detach_commit_enomem) - e0,
+			c->enomem);
+		rc = -1;
+	}
+	if (c->enomem > 1) {
+		fprintf(stderr, "detach_fault: one op failed on %lu routes\n",
+			c->enomem);
+		rc = -1;
+	}
+	/*
+	 * The remove commit knob fails a commit, and the cell-take knob a
+	 * take of the detach: the op must fail.
+	 */
+	if ((knob == &cds_ft_fault_remove_commit_countdown ||
+			(knob == &cds_ft_fault_cell_take_countdown &&
+			 op == DLF_DETACH)) && *fired && !c->enomem) {
+		fprintf(stderr, "detach_fault: the %s knob fired outside the "
+			"counted routes\n", kname);
+		rc = -1;
+	}
 
 	rcu_read_lock();
 	verified = cds_ft_verify(src, stderr) == CDS_FT_STATUS_OK &&
-		(!det || cds_ft_verify(det, stderr) == CDS_FT_STATUS_OK);
-	unchanged = !det && cds_ft_count_keys(src) == nr;
-	moved = det && cds_ft_count_keys(src) == nr - 3 &&
-		cds_ft_count_keys(det) == 3;
-	for (i = 0; i < nr; i++) {
-		bool is_m = dlf_keys[i][0] == 'm';
+		(!out || cds_ft_verify(out, stderr) == CDS_FT_STATUS_OK);
+	nr_out = out ? cds_ft_count_keys(out) : 0;
+	unchanged = !nr_out && cds_ft_count_keys(src) == sh->nr;
+	if (op == DLF_REMOVE)
+		done = cds_ft_count_keys(src) == sh->nr - 1;
+	else
+		done = nr_out == nr_moved &&
+			cds_ft_count_keys(src) == sh->nr - nr_moved;
+	for (i = 0; i < sh->nr; i++) {
+		bool gone = op == DLF_REMOVE ? (int) i == rm :
+			dlf_has_prefix(sh->keys[i], sh->prefix);
 
-		if (!graft_swap_oom_has_key(src, dlf_keys[i]))
+		if (!graft_swap_oom_has_key(src, sh->keys[i]))
 			unchanged = false;
-		if (graft_swap_oom_has_key(src, dlf_keys[i]) == is_m)
-			moved = false;
-		if (is_m && det && !graft_swap_oom_has_key(det,
-				dlf_keys[i] + 1))
-			moved = false;
+		if (graft_swap_oom_has_key(src, sh->keys[i]) == gone)
+			done = false;
+		if (gone && op != DLF_REMOVE && (!out ||
+				!graft_swap_oom_has_key(out, sh->keys[i] +
+					strlen(sh->prefix))))
+			done = false;
 	}
 	rcu_read_unlock();
 
-	if (!verified || (*enomem ?
+	if (!verified || (c->enomem ?
 			s != CDS_FT_STATUS_MEMORY_ERROR || !unchanged :
-			s != CDS_FT_STATUS_OK || !moved)) {
-		fprintf(stderr, "detach_fault: %s knob, shape %u %s list=%d "
-			"n=%ld fired=%d refused=%lu enomem=%lu: %s, verify %s, "
-			"src %s\n", kname, shape, coarse ? "coarse" : "fine",
-			list, n, *fired, *refused, *enomem,
-			cds_ft_status_to_string(s),
+			s != CDS_FT_STATUS_OK || !done)) {
+		fprintf(stderr, "detach_fault: %s knob, %s of \"%s\" %s "
+			"list=%d n=%ld fired=%d refused=%lu enomem=%lu: %s, "
+			"verify %s, src %s\n", kname, dlf_op_name[op],
+			op == DLF_REMOVE ? sh->remove : sh->prefix,
+			coarse ? "coarse" : "fine", list, n, *fired,
+			c->refused, c->enomem, cds_ft_status_to_string(s),
 			verified ? "ok" : "FAILED",
-			unchanged ? "unchanged" : moved ? "moved" : "WRONG");
+			unchanged ? "unchanged" : done ? "done" : "WRONG");
 		rc = -1;
 	}
 
-	if (drain_trie(src) < 0 || (det && drain_trie(det) < 0))
+	if (op == DLF_REMOVE && s == CDS_FT_STATUS_OK)
+		node_free_rcu(nodes[rm]);
+	if (iter)
+		cds_ft_iter_destroy(iter);
+	if (drain_trie(src) < 0 || (out && drain_trie(out) < 0))
 		rc = -1;
 	rcu_barrier();
-	if (det)
-		cds_ft_destroy(det);
+	if (out)
+		cds_ft_destroy(out);
 	cds_ft_destroy(src);
 	cds_ft_group_destroy(group);
 	return rc;
 }
 
 /*
- * Sweep *@knob over every shape, writer sync and list setting.  @syncs
- * and @lists are bit masks of the settings to run.  In @syncs, bit 0 is
- * FINE and bit 1 is COARSE.  In @lists, bit 0 is list off and bit 1 is
- * list on.  Return 0 if every run is as expected, and if in each setting
- * the knob fired, then stopped firing before n = 1000.  Return -1
- * otherwise.  *@nr_refused and *@nr_enomem return the total counts.
+ * Sweep *@knob over every shape, writer sync and list setting, for @op.
+ * @syncs and @lists are bit masks of the settings to run.  In @syncs,
+ * bit 0 is FINE and bit 1 is COARSE.  In @lists, bit 0 is list off and
+ * bit 1 is list on.  Print the routes which failed in each setting.
+ * Return 0 if all of these hold, and -1 otherwise:
+ *  - every run is as expected;
+ *  - in each setting, the knob stopped firing before n = 1000;
+ *  - with @need_fire, the knob fired at least once in each setting.
+ * @tot returns the sum over the settings.
  */
-static int dlf_sweep(long *knob, const char *kname, unsigned int syncs,
-		unsigned int lists, unsigned long *nr_refused,
-		unsigned long *nr_enomem)
+static int dlf_sweep(long *knob, const char *kname, enum dlf_op op,
+		unsigned int syncs, unsigned int lists, bool need_fire,
+		struct dlf_count *tot)
 {
-	unsigned int shape, coarse, list;
+	unsigned int shape, coarse, list, r;
 	int rc = 0;
 
-	*nr_refused = *nr_enomem = 0;
-	for (shape = 0; shape < 2 && !rc; shape++)
+	memset(tot, 0, sizeof(*tot));
+	for (shape = 0; shape < DLF_NR_SHAPES && !rc; shape++)
 	for (coarse = 0; coarse < 2 && !rc; coarse++)
 	for (list = 0; list < 2 && !rc; list++) {
+		const struct dlf_shape *sh = &dlf_shapes[shape];
+		struct dlf_count set = { 0 };
 		int fired = 1, nfired = 0;
+		char routes[128] = "";
 		long n;
 
 		if (!(syncs & (1U << coarse)) || !(lists & (1U << list)))
 			continue;
 		for (n = 0; n < 1000 && fired && !rc; n++) {
-			unsigned long refused, enomem;
+			struct dlf_count c;
 
-			rc = dlf_run(knob, kname, n, shape, coarse, list,
-				&fired, &refused, &enomem);
+			rc = dlf_run(knob, kname, n, sh, op, coarse, list,
+				&fired, &c);
 			nfired += fired;
-			*nr_refused += refused;
-			*nr_enomem += enomem;
+			set.refused += c.refused;
+			set.enomem += c.enomem;
+			for (r = 0; r < DLF_NR_ROUTES; r++)
+				set.route[r] += c.route[r];
 		}
-		if (!rc && (fired || !nfired)) {
-			fprintf(stderr, "detach_fault: %s knob, shape %u %s "
-				"list=%u: %s at n=%ld\n", kname, shape,
+		if (!rc && (fired || (need_fire && !nfired))) {
+			fprintf(stderr, "detach_fault: %s knob, %s of "
+				"shape %u %s list=%u: %s at n=%ld\n", kname,
+				dlf_op_name[op], shape,
 				coarse ? "coarse" : "fine", list,
 				fired ? "the knob still fires" :
 				"the knob never fired", n);
 			rc = -1;
 		}
+		tot->refused += set.refused;
+		tot->enomem += set.enomem;
+		for (r = 0; r < DLF_NR_ROUTES; r++) {
+			tot->route[r] += set.route[r];
+			if (set.route[r])
+				snprintf(routes + strlen(routes),
+					sizeof(routes) - strlen(routes),
+					" %s=%lu", dlf_route_name[r],
+					set.route[r]);
+		}
+		diag("%s knob, %s of shape %u %s list=%u: %d runs fired, "
+			"%lu re-descents, failed routes:%s", kname,
+			dlf_op_name[op], shape, coarse ? "coarse" : "fine",
+			list, nfired, set.refused, set.enomem ? routes :
+			" none");
 	}
 	return rc;
 }
 
 static int test_detach_lock_fault(void)
 {
-	unsigned long refused, enomem;
+	struct dlf_count det, swp;
 	int rc;
 
 	/*
 	 * COARSE only.  The knob fails single-member takes, which the
 	 * recompaction of a COARSE detach makes (ft_acquire_member).  A
 	 * FINE detach takes its locks as sets, which the knob does not
-	 * count.
+	 * count.  A shape whose detach does not recompact makes no such
+	 * take, so the knob need not fire in each setting.
 	 */
-	rc = dlf_sweep(&cds_ft_fault_lock_countdown, "lock", 2, 3, &refused,
-		&enomem);
-	diag("test_detach_lock_fault: %lu refused detaches re-descended, "
-		"%lu reported MEMORY_ERROR", refused, enomem);
-	if (!rc && (!refused || enomem)) {
+	rc = dlf_sweep(&cds_ft_fault_lock_countdown, "lock", DLF_DETACH, 2,
+		3, false, &det);
+	if (!rc)
+		rc = dlf_sweep(&cds_ft_fault_lock_countdown, "lock", DLF_SWAP,
+			2, 3, false, &swp);
+	if (!rc && (!det.refused || det.enomem || !swp.refused ||
+			swp.enomem)) {
 		fprintf(stderr, "test_detach_lock_fault: expected some "
-			"refusals and no MEMORY_ERROR\n");
+			"refusals of each op and no MEMORY_ERROR: detach "
+			"%lu/%lu, graft_swap %lu/%lu\n", det.refused,
+			det.enomem, swp.refused, swp.enomem);
 		rc = -1;
 	}
 	return rc;
@@ -41848,19 +42022,78 @@ static int test_detach_lock_fault(void)
 
 static int test_detach_cell_take_enomem(void)
 {
-	unsigned long refused, enomem;
+	struct dlf_count tot;
 	int rc;
 
 	/* The ordered list on only: with it off, no cell lock is taken. */
-	rc = dlf_sweep(&cds_ft_fault_cell_take_countdown, "cell-take", 3, 2,
-		&refused, &enomem);
-	diag("test_detach_cell_take_enomem: %lu detaches reported "
-		"MEMORY_ERROR at the commit, %lu re-descended", enomem,
-		refused);
-	if (!rc && !enomem) {
+	rc = dlf_sweep(&cds_ft_fault_cell_take_countdown, "cell-take",
+		DLF_DETACH, 3, 2, true, &tot);
+	if (!rc && !tot.enomem) {
 		fprintf(stderr, "test_detach_cell_take_enomem: no detach "
 			"reached FT_COMMIT_ENOMEM\n");
 		rc = -1;
+	}
+	return rc;
+}
+
+/*
+ * Return true if @route is compiled into this build.  The routes need
+ * these features:
+ *  - shape D: the skip-compressed encoding;
+ *  - compressed parent: path compression.
+ * The in-place route needs none: shape 4's promote takes it in any build.
+ */
+static bool dlf_route_built(int route)
+{
+	switch (route) {
+	case DLF_SHAPE_D:
+		return _cds_ft_debug_skip_compressed_enabled();
+	case DLF_CPARENT:
+		return _cds_ft_debug_compress_enabled();
+	default:
+		return true;
+	}
+}
+
+static int test_remove_commit_enomem(void)
+{
+	unsigned long all[DLF_NR_ROUTES] = { 0 };
+	unsigned int op, r;
+	int rc = 0;
+
+	for (op = DLF_DETACH; op <= DLF_REMOVE && !rc; op++) {
+		struct dlf_count tot;
+
+		rc = dlf_sweep(&cds_ft_fault_remove_commit_countdown,
+			"remove-commit", (enum dlf_op) op, 3, 3, true, &tot);
+		for (r = 0; r < DLF_NR_ROUTES; r++)
+			all[r] += tot.route[r];
+	}
+	/*
+	 * The promote route needs an external promote which neither armed
+	 * the in-place publish nor recompacted the holder.  Shape 4's
+	 * promote arms the in-place publish.  No shape here reaches the
+	 * route, so its count is only reported.
+	 */
+	for (r = 0; r < DLF_NR_ROUTES && !rc; r++) {
+		if (r == DLF_PROMOTE) {
+			diag("test_remove_commit_enomem: route %s failed %lu "
+				"times (not required)", dlf_route_name[r],
+				all[r]);
+			continue;
+		}
+		if (!dlf_route_built((int) r)) {
+			diag("test_remove_commit_enomem: route %s compiled out",
+				dlf_route_name[r]);
+			continue;
+		}
+		diag("test_remove_commit_enomem: route %s failed %lu times",
+			dlf_route_name[r], all[r]);
+		if (!all[r]) {
+			fprintf(stderr, "test_remove_commit_enomem: route %s "
+				"never failed\n", dlf_route_name[r]);
+			rc = -1;
+		}
 	}
 	return rc;
 }
@@ -51532,6 +51765,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_unlink_refusal_bound);
 	RUN_TEST(test_detach_lock_fault);
 	RUN_TEST(test_detach_cell_take_enomem);
+	RUN_TEST(test_remove_commit_enomem);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);

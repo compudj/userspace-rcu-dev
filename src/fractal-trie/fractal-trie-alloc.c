@@ -1736,6 +1736,33 @@ unsigned long cds_ft_cov_detach_refusals;
 unsigned long cds_ft_cov_detach_commit_enomem;
 
 /*
+ * Test-only allocation failure of a remove commit.  The knob counts the
+ * commits which ft_remove_commit_rec and ft_remove_one_commit run on a
+ * flip txn.  It skips a record-only fold into the caller's txn, and a
+ * commit with a NULL txn.  Armed to N, it lets the first N through.  The
+ * (N+1)-th commit then reports MEMORY_ERROR with nothing installed, and
+ * the knob disarms itself.
+ *
+ * A real commit fails this way when its record set must grow past its
+ * reservation and the allocation fails.  The commit latches the same
+ * sticky out-of-memory mark (ft_txn_reserve_fault), after its last
+ * record.  Latched earlier, the mark would fail the records which
+ * follow, and a debug build asserts on a record which fails
+ * (__ft_flip_txn_record_tag_ctx).
+ *
+ * The knob is a plain variable, not an atomic.  Arm it only while one
+ * thread runs remove commits.
+ */
+long cds_ft_fault_remove_commit_countdown = -1;
+
+/*
+ * The detach commits which failed with FT_COMMIT_ENOMEM, one counter per
+ * commit route of ft_detach_node (enum ft_detach_route).  A test reads
+ * them to check which routes its run reached.
+ */
+unsigned long cds_ft_cov_detach_route_enomem[5];
+
+/*
  * The refused empty-swap detaches of cds_ft_graft_swap which re-descend
  * (-EAGAIN).  See FT_GRAFT_SWAP_REFUSALS_MAX.
  */

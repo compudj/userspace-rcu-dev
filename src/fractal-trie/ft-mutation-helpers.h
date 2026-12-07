@@ -4641,7 +4641,69 @@ extern long cds_ft_fault_unlink_refusals;
 extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;
+extern long cds_ft_fault_remove_commit_countdown;
+extern unsigned long cds_ft_cov_detach_route_enomem[5];
 extern unsigned long cds_ft_cov_graft_swap_refusals;
+
+/*
+ * The txn whose commit must fail as an allocation failure, or NULL.
+ * ft_fault_remove_commit() sets it, and ft_flip_txn_commit() consumes it.
+ */
+static struct ft_flip_txn *ft_fault_oom_commit_txn;
+#endif
+
+/*
+ * Count the commit of @t against the remove commit knob
+ * (cds_ft_fault_remove_commit_countdown).  Call it just before that
+ * commit.  When the knob fires, the commit reports MEMORY_ERROR with
+ * nothing installed.
+ */
+static inline
+void ft_fault_remove_commit(struct ft_flip_txn *t __attribute__((unused)))
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	if (cds_ft_fault_remove_commit_countdown < 0)
+		return;
+	if (cds_ft_fault_remove_commit_countdown == 0) {
+		cds_ft_fault_remove_commit_countdown = -1;
+		ft_fault_oom_commit_txn = t;
+		return;
+	}
+	cds_ft_fault_remove_commit_countdown--;
+#endif
+}
+
+/*
+ * The commit routes of ft_detach_node.  Fault builds count the commits of
+ * each route which fail with FT_COMMIT_ENOMEM
+ * (cds_ft_cov_detach_route_enomem).
+ */
+enum ft_detach_route {
+	FT_DETACH_ROUTE_IN_PLACE,	/* ft_remove_one_commit */
+	FT_DETACH_ROUTE_RECOMPACT,	/* the republish of a rebuilt node */
+	FT_DETACH_ROUTE_PROMOTE,	/* republish of an external promote */
+	FT_DETACH_ROUTE_CPARENT,	/* compressed-parent replace */
+	FT_DETACH_ROUTE_SHAPE_D,	/* ft_chain_compress_fused */
+	FT_DETACH_ROUTE_NR,
+};
+#ifdef FEATURE_FT_FAULT_INJECT
+/*
+ * The build fails if the [5] above differs from FT_DETACH_ROUTE_NR.  The
+ * [5] in fractal-trie-alloc.c and in the test are not checked: change
+ * them together.
+ */
+extern unsigned long cds_ft_cov_detach_route_enomem[FT_DETACH_ROUTE_NR];
+#endif
+
+/* Count @ret against @route when it is FT_COMMIT_ENOMEM (fault builds). */
+#ifdef FEATURE_FT_FAULT_INJECT
+#define FT_DETACH_ROUTE_COUNT(route, ret)				\
+	do {								\
+		if ((ret) == FT_COMMIT_ENOMEM)				\
+			uatomic_inc(&cds_ft_cov_detach_route_enomem[route]); \
+	} while (0)
+#else
+#define FT_DETACH_ROUTE_COUNT(route, ret)	do { } while (0)
 #endif
 
 /*
@@ -10158,6 +10220,19 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 	 */
 	urcu_assert_debug(!t->reserved ||
 		ft_txn_nr_records(t->mtxn) <= t->resv);
+#ifdef FEATURE_FT_FAULT_INJECT
+	/*
+	 * The remove commit knob fired for @t (ft_fault_remove_commit): fail
+	 * as a failed growth of the record set does.  The records are all in,
+	 * so no record sees the mark.
+	 */
+	if (caa_unlikely(t == ft_fault_oom_commit_txn)) {
+		ft_fault_oom_commit_txn = NULL;
+		(void) ft_txn_reserve_fault(t->mtxn);
+		/* A doomed attempt reports the same failure (see below). */
+		t->acquire_enomem = true;
+	}
+#endif
 	/* Test hook: the txn's locks are held here. */
 	if (caa_unlikely(ft_rank_commit_hook != NULL) && ft->rank_dynamic)
 		ft_rank_commit_hook(ft);
@@ -20348,6 +20423,7 @@ freeze_done:
 			ft_ord_cell_record_into_ft(ft, txn, edges, n);
 			return 0;
 		}
+		ft_fault_remove_commit(txn);
 		int cret = ft_commit_status_to_errno(
 			ft_ord_cell_flip_into(ft, txn, edges, n));
 
@@ -20698,9 +20774,10 @@ enum urcu_txn_status ft_remove_commit_rec(struct cds_ft *ft,
 		return URCU_TXN_STATUS_OK;
 	}
 	if (txn) {
-		enum urcu_txn_status st = ft_ord_cell_flip_into(ft, txn,
-				edges, n);
+		enum urcu_txn_status st;
 
+		ft_fault_remove_commit(txn);
+		st = ft_ord_cell_flip_into(ft, txn, edges, n);
 		if (st != URCU_TXN_STATUS_OK)
 			return st;	/* nothing installed, no run arm */
 	} else {
