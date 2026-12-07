@@ -50457,28 +50457,23 @@ static int test_rank_reader_promote_threshold(void)
 
 /*
  * test_remove_unsplice_shapes and its unsplice_* helpers cover the
- * two-commit unsplice tail of cds_ft_remove and cds_ft_remove_all.
+ * ordered-list unsplice of cds_ft_remove and cds_ft_remove_all.
  *
  * With the ordered list on, a remove that makes a key disappear must
- * also unsplice the key's cell from the list.  Normally the structural
- * commit carries that unsplice: the remove is "fused".  When the
- * structural commit cannot carry it, the remove unsplices in a second
- * commit, after the first one is public.  A debug assert sits at the
- * first retry of that second commit.
+ * also unsplice the key's cell from the list.  The structural commit
+ * carries that unsplice: the remove is "fused".  There is no second
+ * commit.  After a success, both removes assert in a debug build that
+ * the structural commit carried it, and then free the cell.
  *
- * ft_unit and ft_inv never run the second commit: its arm counter stays
- * at 0.  Reading the code says why.  Every success path of
- * ft_detach_node fuses the unsplice, with one exception: the
- * compressed-parent replace with no external head to promote.
- * ft_detach_node_replace_compressed_parent() returns -EAGAIN for it when
- * the compressed node has a parent (pub_parent != NULL).  So it commits
- * only when the compressed node is the trie root.  No mutator publishes
- * a compressed root (see ft_root_assert_not_compressed).  So the second
- * commit is unreachable while that invariant holds.
+ * Every success path of ft_detach_node fuses the unsplice.  The
+ * compressed-parent replace with no external head to promote returns
+ * -EAGAIN: it could only commit at a compressed root, which no writer
+ * publishes.  ft_detach_node_replace_compressed_parent() asserts that
+ * in a debug build.
  *
- * The exception itself cannot be built.  So this test builds the shapes
- * closest to it, and removes every key.  unsplice_build_keys() builds
- * them as key families:
+ * That shape cannot be built.  So this test builds the shapes closest
+ * to it, and removes every key.  unsplice_build_keys() builds them as
+ * key families:
  *  - a lone key, short (0) and long (1): the root empties;
  *  - a prefix key above long tails (2, 3, 6, 7): an external head is
  *    promoted, into a compressed parent or a plain one;
@@ -50494,22 +50489,9 @@ static int test_rank_reader_promote_threshold(void)
  *  - the remove: point removes, remove_all, or both alternated.  Two
  *    more runs insert two entries per key.  Their point removes promote,
  *    then remove the last entry.  Their remove_all retires the chain.
- * cds_ft_verify runs after each remove.
- *
- * In a build with -DFT_DBG_RA_UNSPLICE, the test also reads the debug
- * counters.  It requires that every key-disappearing remove was fused,
- * and that the two-commit arm never ran.  If a future change makes the
- * second commit reachable from one of these shapes, this test fails in
- * that build.  In other builds the counters do not exist (they are weak
- * symbols here), and the test only checks the trie.
+ * cds_ft_verify runs after each remove.  The debug asserts above check
+ * each key-disappearing remove.
  */
-extern unsigned long ft_dbg_rm_unsplice_arm __attribute__((weak));
-extern unsigned long ft_dbg_rm_unsplice_abort __attribute__((weak));
-extern unsigned long ft_dbg_rm_unsplice_fused __attribute__((weak));
-extern unsigned long ft_dbg_ra_unsplice_arm __attribute__((weak));
-extern unsigned long ft_dbg_ra_unsplice_abort __attribute__((weak));
-extern unsigned long ft_dbg_ra_unsplice_fused __attribute__((weak));
-
 #define UNSPLICE_MAX_KEYS	128
 #define UNSPLICE_MAX_KLEN	32
 
@@ -50770,24 +50752,11 @@ end:
 
 static int test_remove_unsplice_shapes(void)
 {
-	bool counted = &ft_dbg_rm_unsplice_arm && &ft_dbg_rm_unsplice_abort &&
-		&ft_dbg_rm_unsplice_fused && &ft_dbg_ra_unsplice_arm &&
-		&ft_dbg_ra_unsplice_abort && &ft_dbg_ra_unsplice_fused;
-	unsigned long rm0[3] = { 0 }, ra0[3] = { 0 }, rm1[3] = { 0 },
-		ra1[3] = { 0 };
 	unsigned long nr_point_gone = 0, nr_all_gone = 0;
 	unsigned int cfg, order;
-	int family, op, ret = 0;
+	int family, op;
 
 	unsplice_build_keys();
-	if (counted) {
-		rm0[0] = __atomic_load_n(&ft_dbg_rm_unsplice_arm, __ATOMIC_RELAXED);
-		rm0[1] = __atomic_load_n(&ft_dbg_rm_unsplice_abort, __ATOMIC_RELAXED);
-		rm0[2] = __atomic_load_n(&ft_dbg_rm_unsplice_fused, __ATOMIC_RELAXED);
-		ra0[0] = __atomic_load_n(&ft_dbg_ra_unsplice_arm, __ATOMIC_RELAXED);
-		ra0[1] = __atomic_load_n(&ft_dbg_ra_unsplice_abort, __ATOMIC_RELAXED);
-		ra0[2] = __atomic_load_n(&ft_dbg_ra_unsplice_fused, __ATOMIC_RELAXED);
-	}
 	for (cfg = 0; cfg < 3; cfg++)
 		for (family = -1; family < UNSPLICE_NR_FAMILIES; family++)
 			for (order = 0; order < 5; order++)
@@ -50797,24 +50766,10 @@ static int test_remove_unsplice_shapes(void)
 							&nr_point_gone,
 							&nr_all_gone))
 						return -1;
-	if (!counted) {
-		fprintf(stderr, "# remove_unsplice_shapes: point %lu, remove_all %lu keys removed; no FT_DBG_RA_UNSPLICE counters in this build\n",
-			nr_point_gone, nr_all_gone);
-		return 0;
-	}
-	rm1[0] = __atomic_load_n(&ft_dbg_rm_unsplice_arm, __ATOMIC_RELAXED) - rm0[0];
-	rm1[1] = __atomic_load_n(&ft_dbg_rm_unsplice_abort, __ATOMIC_RELAXED) - rm0[1];
-	rm1[2] = __atomic_load_n(&ft_dbg_rm_unsplice_fused, __ATOMIC_RELAXED) - rm0[2];
-	ra1[0] = __atomic_load_n(&ft_dbg_ra_unsplice_arm, __ATOMIC_RELAXED) - ra0[0];
-	ra1[1] = __atomic_load_n(&ft_dbg_ra_unsplice_abort, __ATOMIC_RELAXED) - ra0[1];
-	ra1[2] = __atomic_load_n(&ft_dbg_ra_unsplice_fused, __ATOMIC_RELAXED) - ra0[2];
-	if (rm1[0] || rm1[1] || rm1[2] != nr_point_gone ||
-	    ra1[0] || ra1[1] || ra1[2] != nr_all_gone)
-		ret = -1;
-	fprintf(stderr, "# remove_unsplice_shapes: point removed %lu: two_commit_arm=%lu abort=%lu fused=%lu; remove_all removed %lu: two_commit_arm=%lu abort=%lu fused=%lu -> %s\n",
-		nr_point_gone, rm1[0], rm1[1], rm1[2],
-		nr_all_gone, ra1[0], ra1[1], ra1[2], ret ? "RED" : "ok");
-	return ret;
+	fprintf(stderr, "# remove_unsplice_shapes: point %lu, remove_all %lu keys removed\n",
+		nr_point_gone, nr_all_gone);
+	/* A run which removed no key would check nothing. */
+	return (nr_point_gone && nr_all_gone) ? 0 : -1;
 }
 
 int main(int argc, char **argv)

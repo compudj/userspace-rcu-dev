@@ -19343,7 +19343,6 @@ int ft_ord_cell_find_pred_from_head(struct cds_ft *ft,
  *
  * This is split out so that a key-disappearing remove can fuse these edges
  * with its structural unlink in a single flip (ft_remove_one_commit).
- * ft_ord_cell_unsplice is the standalone (two-commit) wrapper.
  *
  * This records three edges:
  *   pred->next: cell -> succ
@@ -19449,38 +19448,6 @@ unsigned int ft_ord_cell_unsplice_edges(struct cds_ft *ft,
 		ft_list_set_mark(ft_ord_cell_lnode(succ));
 	n++;
 	return n;
-}
-
-/* Max edges an unsplice commits: two neighbour back-edges + the deletion mark. */
-#define FT_ORD_CELL_UNSPLICE_MAX_EDGES	3
-
-/*
- * Remove @cell from the ordered cell list (its key disappeared).  Commit its
- * unsplice edges through @txn, which the caller PRE-RESERVED.
- *
- * This is the standalone (two-commit) path.  It would run AFTER the
- * structural removal is already public, so it could not back out.  The caller
- * reserves @txn in its fallible prefix, before the structural change.  There
- * OOM aborts the whole removal cleanly.
- *
- * No caller reaches it: see the @pub doc of ft_detach_node.  It takes no cell
- * lock.  So its cell edges would call abort() in ft_cell_edge_owner()
- * (FT_CELL_OWNED_STRICT), on every trie.
- */
-static
-enum urcu_txn_status ft_ord_cell_unsplice(struct cds_ft *ft,
-		struct ft_flip_txn *txn,
-		struct ft_ord_cell *cell)
-{
-	struct ft_ord_cell_edge edges[FT_ORD_CELL_UNSPLICE_MAX_EDGES] = { 0 };
-	unsigned int n = ft_ord_cell_unsplice_edges(ft, cell, edges, 0);
-
-	/*
-	 * ABORT (>0) propagates.  This would be the two-commit tail's SECOND
-	 * commit, after the structural commit is public.  So the caller
-	 * could only re-attempt the unsplice, not the whole op.
-	 */
-	return ft_ord_cell_flip_into(ft, txn, edges, n);
 }
 
 /*

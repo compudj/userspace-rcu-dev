@@ -29746,9 +29746,10 @@ static uint64_t skra_u64(unsigned int r, unsigned int k)
  * above every key is a full fixed-width key, so a removal that empties its slot
  * is an IN-PLACE leaf detach and fuses the dead cell's unsplice into its own
  * structural flip.  remove_all's TWO-COMMIT tail -- publish the removal first,
- * unsplice second -- is then dead code: measured with the FT_DBG_RA_UNSPLICE
- * arm counter, two_commit_arm == 0 over 150 rounds x 64 keys x 3 lanes, which
- * is why restoring the tail's discarded-status form left the row GREEN.
+ * unsplice second -- was then dead code: measured with an arm counter (since
+ * removed with the tail), two_commit_arm == 0 over 150 rounds x 64 keys x 3
+ * lanes, which is why restoring the tail's discarded-status form left the row
+ * GREEN.
  *
  * @guard "Bk" is a strict PREFIX of the target "Bkd", so the node at "Bk" is an
  * internal holder carrying external_nodes (the guard's own chain) with exactly

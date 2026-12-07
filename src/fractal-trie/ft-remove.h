@@ -34,10 +34,8 @@
  *   the ordered list on.  It is unspliced atomically with the structural
  *   unlink.  NULL otherwise (move/merge callers, or list off).
  * @pub: armed when the structural commit carries @fuse_cell's unsplice.
- *   If @pub->armed is false on return, the caller must unsplice in a
- *   second commit.  The rest of this paragraph is about a call with
- *   @fuse_cell set.  Other callers pass @pub with @run, or with
- *   neither.
+ *   The rest of this paragraph is about a call with @fuse_cell set.
+ *   Other callers pass @pub with @run, or with neither.
  *
  *   When @fuse_cell is set, these success paths arm @pub:
  *   - the in-place delete or promote (ft_remove_one_commit);
@@ -52,12 +50,8 @@
  *   at the trie root, and no writer publishes a compressed root.  A
  *   debug build asserts that.  So every success path arms @pub.
  *
- *   So the two-commit tail of the callers is dead code.  It is not a
- *   working fallback either.  Its unsplice takes no cell lock.  Each
- *   cell edge asks ft_cell_edge_owner() for its lock.  That function
- *   calls abort() on a cell word which the txn does not hold
- *   (FT_CELL_OWNED_STRICT, on by default).  So the tail would abort on
- *   every trie, coarse and exclusive ones included.
+ *   The callers rely on it.  After a success they assert @pub->armed
+ *   and free the cell.  They have no second commit to unsplice it.
  */
 
 /*
@@ -979,62 +973,6 @@ int ft_detach_orphan_planlock(const struct cds_ft *ft,
  * that struct exists in every build.  A build with skip-compression off has
  * no collapse to run, but it still needs the type to be complete.
  */
-#ifdef FT_DBG_RA_UNSPLICE
-/*
- * Counters for the two-commit ordered-list tail of cds_ft_remove_all
- * (ra) and of cds_ft_remove (rm).  The one knob FT_DBG_RA_UNSPLICE
- * enables both sets.  In each set:
- *  - arm counts the entries into the two-commit tail;
- *  - abort counts the retries of its unsplice;
- *  - fused counts the removes whose structural commit carried the
- *    unsplice.
- *
- * The ra counters were built because a red control lied.
- *
- * Restoring the discarded-status form of the remove_all unsplice left
- * inv_concurrent_remove_all_list green.  That reads as "the drive-forward
- * buys nothing".  The truth was "the branch never ran".  Every removal in
- * that row's leaf shapes fuses the unsplice into its structural flip.  So
- * @pub is always armed and the two-commit tail is dead code there.  Measured
- * with the ra arm counter: two_commit_arm=0 over 150 rounds x 64 keys x 3
- * lanes.
- *
- * Arm presence and arm yield are different facts.  Only the counter tells a
- * green control apart from an unexecuted one.
- *
- * The rm counters ask the same question of cds_ft_remove.
- * test_remove_unsplice_shapes reads both sets.
- */
-unsigned long ft_dbg_ra_unsplice_arm, ft_dbg_ra_unsplice_abort;
-unsigned long ft_dbg_ra_unsplice_fused;
-unsigned long ft_dbg_rm_unsplice_arm, ft_dbg_rm_unsplice_abort;
-unsigned long ft_dbg_rm_unsplice_fused;
-
-__attribute__((destructor))
-static void ft_dbg_ra_unsplice_report(void)
-{
-	fprintf(stderr, "FT RA UNSPLICE: two_commit_arm=%lu abort=%lu fused=%lu\n",
-		ft_dbg_ra_unsplice_arm, ft_dbg_ra_unsplice_abort,
-		ft_dbg_ra_unsplice_fused);
-	fprintf(stderr, "FT RM UNSPLICE: two_commit_arm=%lu abort=%lu fused=%lu\n",
-		ft_dbg_rm_unsplice_arm, ft_dbg_rm_unsplice_abort,
-		ft_dbg_rm_unsplice_fused);
-}
-# define FT_DBG_RA_UNSPLICE_ARM()	uatomic_inc(&ft_dbg_ra_unsplice_arm)
-# define FT_DBG_RA_UNSPLICE_ABORT()	uatomic_inc(&ft_dbg_ra_unsplice_abort)
-# define FT_DBG_RA_UNSPLICE_FUSED()	uatomic_inc(&ft_dbg_ra_unsplice_fused)
-# define FT_DBG_RM_UNSPLICE_ARM()	uatomic_inc(&ft_dbg_rm_unsplice_arm)
-# define FT_DBG_RM_UNSPLICE_ABORT()	uatomic_inc(&ft_dbg_rm_unsplice_abort)
-# define FT_DBG_RM_UNSPLICE_FUSED()	uatomic_inc(&ft_dbg_rm_unsplice_fused)
-#else
-# define FT_DBG_RA_UNSPLICE_ARM()	do { } while (0)
-# define FT_DBG_RA_UNSPLICE_ABORT()	do { } while (0)
-# define FT_DBG_RA_UNSPLICE_FUSED()	do { } while (0)
-# define FT_DBG_RM_UNSPLICE_ARM()	do { } while (0)
-# define FT_DBG_RM_UNSPLICE_ABORT()	do { } while (0)
-# define FT_DBG_RM_UNSPLICE_FUSED()	do { } while (0)
-#endif
-
 #ifdef FT_ENABLE_TRACING
 /*
  * Arm yield, not arm presence.  "The check compiled in" and "the check ever
@@ -9412,35 +9350,13 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	/*
 	 * Key-disappearing detach (head with no successor) + ordered list on:
 	 * fuse the structural unlink with @dead_cell's unsplice in one flip.
-	 * @pub.armed reports whether ft_detach_node fused it.  If it did not,
-	 * the two-commit tail below would unsplice.  That tail is dead code:
-	 * see the @pub doc of ft_detach_node.
+	 * Every successful path fuses it and arms @pub: see the @pub
+	 * doc of ft_detach_node.
 	 */
 	bool fuse_remove = cell_was_head && !cell_succ;
 	struct ft_remove_pub pub = { .armed = false };
 	struct ft_remove_pub *pubp = fuse_remove ? &pub : NULL;
 	struct ft_ord_cell *fuse_cell = fuse_remove ? dead_cell : NULL;
-	/*
-	 * Pre-reserve the dead cell's standalone-unsplice txn here, in the
-	 * fallible prefix, before any structural change.  The two-commit
-	 * tail below needs it.  That tail would run after the structural
-	 * commit is public, so it could not back out.  So its flip-txn must
-	 * already be reserved.  The tail never runs, and it would abort if
-	 * it did (see the @pub doc of ft_detach_node).  On OOM here the
-	 * removal aborts cleanly (key untouched).  The fused case frees the
-	 * txn unused at the tail.
-	 */
-	struct ft_flip_txn *unsplice_txn = NULL;
-
-	if (fuse_remove) {
-		unsplice_txn = ft_flip_txn_create_bounded(ft,
-			FT_ORD_CELL_UNSPLICE_MAX_EDGES);
-		if (!unsplice_txn) {
-			FT_TP(remove_exit, (int) CDS_FT_STATUS_MEMORY_ERROR);
-			return CDS_FT_STATUS_MEMORY_ERROR;
-		}
-	}
-
 	if (ft_node_external(holder_flag)) {
 		/*
 		 * node->prev is a cds_ft_node: @node is a non-head duplicate.
@@ -9478,9 +9394,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		if ((struct cds_ft_node *) ft_node_ptr(ft_load_resolved(
 				*head_slot)) != node) {
 			dbg_printf("cds_ft_remove: node %p not at compressed child slot\n", node);
-			/* Drop the pre-reserved unsplice txn (nothing published yet). */
-			if (unsplice_txn)
-				ft_flip_txn_destroy(unsplice_txn);
 			/*
 			 * RE-HOMED UNDER A LIVE HOLDER -> RETRY THE WHOLE OP.
 			 * See ft_rm_holder_rehomed: the liveness test is what
@@ -9712,7 +9625,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 * There is no pre-decrement and no OOM
 				 * rollback.  The pre-reserved txn commits
 				 * infallibly.  The only abort is the arm, which
-				 * frees the pre-reserved unsplice txn and
 				 * leaves the key in place.
 				 *
 				 * List off + rank stats off: the infallible
@@ -9724,8 +9636,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 						(ft_rank_walk_reserve(ft, key_len + 1)));
 
 					if (!txn) {
-						if (unsplice_txn)
-							ft_flip_txn_destroy(unsplice_txn);
 						FT_TP(remove_exit, (int) CDS_FT_STATUS_MEMORY_ERROR);
 						return CDS_FT_STATUS_MEMORY_ERROR;
 					}
@@ -9853,9 +9763,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		if (!child ||
 		    (struct cds_ft_node *) ft_node_ptr(child) != node) {
 			dbg_printf("cds_ft_remove: node %p not at key slot\n", node);
-			/* Drop the pre-reserved unsplice txn (nothing published yet). */
-			if (unsplice_txn)
-				ft_flip_txn_destroy(unsplice_txn);
 			/*
 			 * RE-HOMED UNDER A LIVE HOLDER -> RETRY THE WHOLE OP.
 			 * See ft_rm_holder_rehomed: the liveness test is what
@@ -9907,67 +9814,19 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 * from the ordered list (when enabled) and freed.  The free is
 	 * deferred, for parked up-walkers.  A promotion (cell_succ) keeps the
 	 * cell in place: the key is the same, and only cell->node is
-	 * retargeted in ft_unchain_node.  So there is no list op.  A fused
+	 * retargeted in ft_unchain_node.  So there is no list op.  The
 	 * structural commit already carried the unsplice (pub.armed).  Only
 	 * the deferred cell free remains here.
 	 */
-	if (fuse_remove) {
-		/* cell_was_head implies ordered_list, so the list op always runs. */
-		if (ret == 0) {
-			/* An in-place / fused structural commit already carried the
-			 * unsplice (pub.armed); otherwise commit it now through the
-			 * txn pre-reserved before the structural change. */
-			if (!pub.armed) {
-				/*
-				 * Two-commit tail.  It is dead code: see the
-				 * @pub doc of ft_detach_node.
-				 *
-				 * If it ran, the structural commit would
-				 * already be public, so this unsplice would
-				 * have to complete.  Backing out would leave
-				 * the key gone from the structural index but
-				 * present in the ordered list.
-				 *
-				 * It would not complete.  @unsplice_txn holds
-				 * no cell lock.  ft_ord_cell_flip_into() asks
-				 * ft_cell_edge_owner() for the lock of each
-				 * cell edge.  That function calls abort() on
-				 * a cell word which the txn does not hold
-				 * (FT_CELL_OWNED_STRICT, on by default).  This
-				 * holds on every trie, coarse and exclusive
-				 * ones included.
-				 *
-				 * A debug build fails an assertion if the
-				 * loop ever retries.  A release build keeps
-				 * the loop, with no bound.  If an ABORT ever
-				 * becomes possible, retrying the unsplice is
-				 * the only way forward.  The aborted commit
-				 * consumed the txn, so each retry reserves a
-				 * new one.
-				 */
-				FT_DBG_RM_UNSPLICE_ARM();
-				while (ft_ord_cell_unsplice(ft, unsplice_txn,
-						dead_cell) > 0) {
-					FT_DBG_RM_UNSPLICE_ABORT();
-					urcu_assert_debug(!"two-commit unsplice "
-						"aborted: see the comment above");
-					do {
-						unsplice_txn =
-							ft_flip_txn_create_bounded(ft,
-							FT_ORD_CELL_UNSPLICE_MAX_EDGES);
-					} while (caa_unlikely(!unsplice_txn));
-				}
-			} else {
-				FT_DBG_RM_UNSPLICE_FUSED();
-				ft_flip_txn_destroy(unsplice_txn);
-			}
-			ft_ord_cell_free(ft, dead_cell);
-		} else {
-			/* Removal aborted (MEMORY_ERROR or a peer conflict):
-			 * nothing left the trie, the cell stays in the list --
-			 * release the unused reservation. */
-			ft_flip_txn_destroy(unsplice_txn);
-		}
+	if (fuse_remove && ret == 0) {
+		/*
+		 * cell_was_head implies ordered_list.  Every success path
+		 * arms @pub (see the @pub doc of ft_detach_node), so the
+		 * structural commit carried the unsplice.  A failed removal
+		 * left the cell in the list.
+		 */
+		urcu_assert_debug(pub.armed);
+		ft_ord_cell_free(ft, dead_cell);
 	}
 
 	/*
@@ -10692,10 +10551,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	/*
 	 * Ordered list on: the whole key leaves the trie.  So its head's cell
 	 * is unspliced + freed below.  The prefix clear and ft_detach_node
-	 * fuse that unsplice into the structural flip (pub.armed).  The one
-	 * ft_detach_node path which does not fuse commits only at a
-	 * compressed root, which no writer publishes (see the @pub doc of
-	 * ft_detach_node).  So the two-commit tail below is dead code.
+	 * fuse that unsplice into the structural flip (pub.armed): see the
+	 * @pub doc of ft_detach_node.
 	 */
 	struct ft_remove_pub pub = { .armed = false };
 	/*
@@ -10737,26 +10594,6 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		dead_cell = ft_ord_cell_ptr(head_prev);
 	}
 #endif
-	/*
-	 * PRE-RESERVE the dead cell's standalone-unsplice txn before any
-	 * structural change (see _cds_ft_remove_locked).  The two-commit tail
-	 * below needs it.  That tail would unsplice AFTER the structural
-	 * commit is public, which is un-abortable.  It is dead code, and it
-	 * would abort if it ran (see the @pub doc of ft_detach_node).  OOM
-	 * here aborts the removal cleanly.  The fused case frees the txn
-	 * unused.
-	 */
-	struct ft_flip_txn *unsplice_txn = NULL;
-
-	if (dead_cell) {
-		unsplice_txn = ft_flip_txn_create_bounded(ft,
-			FT_ORD_CELL_UNSPLICE_MAX_EDGES);
-		if (!unsplice_txn) {
-			*result_node = NULL;
-			return CDS_FT_STATUS_MEMORY_ERROR;
-		}
-	}
-
 	if (is_prefix) {
 		/*
 		 * Prefix key: the chain hangs off the internal holder's
@@ -10926,8 +10763,6 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					nr_frozen * FT_HLIST_FREEZE_MAX_EDGES);
 
 				if (!txn) {
-					if (unsplice_txn)
-						ft_flip_txn_destroy(unsplice_txn);
 					*result_node = NULL;
 					return CDS_FT_STATUS_MEMORY_ERROR;
 				}
@@ -10952,8 +10787,6 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 */
 				if (caa_unlikely(txn->acquire_miss)) {
 					ft_flip_txn_destroy(txn);
-					if (unsplice_txn)
-						ft_flip_txn_destroy(unsplice_txn);
 					*result_node = NULL;
 					FT_DBG_RETRY_SITE();
 					*need_retry = true;
@@ -10987,8 +10820,6 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				    ft_meta_nr_child_load(holder_meta) == 1 &&
 				    ft_meta_has_parent_node(holder_meta)) {
 					ft_flip_txn_destroy(txn);
-					if (unsplice_txn)
-						ft_flip_txn_destroy(unsplice_txn);
 					*result_node = NULL;
 					FT_DBG_RETRY_SITE();
 					*need_retry = true;
@@ -11037,24 +10868,19 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 * arbitrates.  It does not replace the CAS;
 				 * see ft_hlist_chain_plan_ok's header.)
 				 *
-				 * ☠ PRE-COMMIT TERMINAL, BOTH HANDLES.  @txn
-				 * already carries the §4.B guard, the count
-				 * records and the registered holder lock.
-				 * @unsplice_txn is a reservation that this
-				 * return would otherwise strand.  The tail
-				 * that frees them is below.  So is
-				 * ft_remove_one_commit, which drains @txn on
-				 * a failed commit.  A retry return skips
-				 * both.  Leaving without both destroys is
-				 * how a bail leaks FT_STATE_LOCK and refuses
-				 * every peer the holder forever.
+				 * ☠ PRE-COMMIT TERMINAL.  @txn already
+				 * carries the §4.B guard, the count records
+				 * and the registered holder lock.
+				 * ft_remove_one_commit, below, drains @txn on
+				 * a failed commit.  A retry return skips it.
+				 * Leaving without the destroy is how a bail
+				 * leaks FT_STATE_LOCK and refuses every peer
+				 * the holder forever.
 				 */
 				if (!ft_hlist_chain_plan_ok(ft, ft_flip_txn_handle(txn),
 						chain_head, nr_frozen)) {
 					FT_HLIST_PLAN_BAIL();
 					ft_flip_txn_destroy(txn);
-					if (unsplice_txn)
-						ft_flip_txn_destroy(unsplice_txn);
 					*result_node = NULL;
 					FT_DBG_RETRY_SITE();
 					*need_retry = true;
@@ -11191,54 +11017,17 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	/* Ordered list on: the whole key left the trie.  Its head's cell is
 	 * unspliced and freed (deferred).  chain_head->prev still carries the
 	 * cell: detach reshapes ancestors and head_slot, not the head's prev.
-	 * A fused structural commit already carried the unsplice
+	 * The structural commit already carried the unsplice
 	 * (pub.armed).  Then only the deferred free remains.  List off:
 	 * chain_head->prev is the flagged parent, no cell. */
-	if (ft->ordered_list) {
-		if (ret == 0) {
-			/* An in-place / fused structural commit may
-			 * already have carried the unsplice (pub.armed).
-			 * Otherwise commit it now, through the txn
-			 * pre-reserved before the structural change. */
-			if (!pub.armed) {
-				/*
-				 * Dead code, as in _cds_ft_remove_locked (see
-				 * the @pub doc of ft_detach_node).  If it ran,
-				 * the op's whole-chain standalone marks would
-				 * already be public.  So the removal could not
-				 * be retried, and the unsplice would have to
-				 * complete.  Otherwise the key would stay in
-				 * the ordered list after it left the
-				 * structural index.  And @dead_cell would be
-				 * freed while still spliced into that list.
-				 *
-				 * As in _cds_ft_remove_locked, the unsplice
-				 * would call abort() on a cell edge, on every
-				 * trie.  A debug build fails an assertion if
-				 * the loop ever retries.
-				 */
-				FT_DBG_RA_UNSPLICE_ARM();
-				while (ft_ord_cell_unsplice(ft, unsplice_txn,
-						dead_cell) > 0) {
-					FT_DBG_RA_UNSPLICE_ABORT();
-					urcu_assert_debug(!"two-commit unsplice "
-						"aborted: see _cds_ft_remove_locked");
-					do {
-						unsplice_txn =
-							ft_flip_txn_create_bounded(ft,
-							FT_ORD_CELL_UNSPLICE_MAX_EDGES);
-					} while (caa_unlikely(!unsplice_txn));
-				}
-			} else {
-				FT_DBG_RA_UNSPLICE_FUSED();
-				ft_flip_txn_destroy(unsplice_txn);
-			}
-			ft_ord_cell_free(ft, dead_cell);
-		} else {
-			/* Removal aborted: the cell stays in the list.
-			 * Release the unused reservation. */
-			ft_flip_txn_destroy(unsplice_txn);
-		}
+	if (ft->ordered_list && ret == 0) {
+		/*
+		 * Every success path arms @pub, as in
+		 * _cds_ft_remove_locked.  A failed removal left the cell in
+		 * the list.
+		 */
+		urcu_assert_debug(pub.armed);
+		ft_ord_cell_free(ft, dead_cell);
 	}
 
 	/*
