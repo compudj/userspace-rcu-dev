@@ -1193,6 +1193,18 @@ struct __cds_fair_mutex_bw_stats {
 	unsigned long stall_free, stall_locked;
 	/* Sleeps of the lock owner on the word, until QLOCK was released. */
 	unsigned long qlock_sleep;
+	/*
+	 * Reservations made where a park request of the starved waiter was
+	 * dropped (__cds_fair_mutex_bw_serve()).  They are counted in
+	 * reserve too.
+	 */
+	unsigned long reserve_drop;
+	/*
+	 * Clock looks of a spinner in RUN whose spin budget is spent
+	 * (__cds_fair_mutex_bw_spin()).  Each one ends in a park request,
+	 * or in more spinning.
+	 */
+	unsigned long look_spent;
 };
 #define __CDS_FM_STAT(t, f)	uatomic_inc(&(t)->pol.st.f)
 #define __CDS_FM_STAT_ADD(t, f, v)	uatomic_add(&(t)->pol.st.f, v)
@@ -1945,6 +1957,7 @@ void __cds_fair_mutex_bw_serve(struct __cds_fair_mutex_bw *t,
 							freeing)) {
 					t->reserved = a;
 					__CDS_FM_STAT(t, reserve);
+					__CDS_FM_STAT(t, reserve_drop);
 				}
 			}
 			if (freeing) {
@@ -3014,6 +3027,8 @@ void __cds_fair_mutex_bw_spin(struct __cds_fair_mutex_bw *t,
 			__cds_fair_mutex_bw_clamp_refresh(&t->pol);
 		}
 		prev = n;
+		if (n - t0 > budget)
+			__CDS_FM_STAT(t, look_spent);
 		v = uatomic_load(&t->word, CMM_RELAXED);
 		/*
 		 * The QLOCK section which was open at our last post is over:
