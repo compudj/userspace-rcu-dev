@@ -54,6 +54,17 @@
  *   cds_ft_remove and cds_ft_remove_all rely on it.  After a success
  *   they check @pub->armed, abort in every build if it is not, and free
  *   the cell.  They have no second commit to unsplice it.
+ *
+ * Return 0 on success.  On an error, nothing of this detach is installed.
+ * These are the errors:
+ *   - -EAGAIN: a lock was not taken, or a plan went stale.  The caller
+ *     re-descends.
+ *   - FT_COMMIT_ENOMEM: an allocation failed at a commit, or in the
+ *     cell-lock take just before it.  The txn is consumed.  A retry
+ *     cannot fix it.
+ *   - -ENOMEM: an allocation failed before any commit.
+ *   - -EDOM: a fold (@record_only, @shared_txn, @src_held_hint) cannot
+ *     build this shape.
  */
 
 /*
@@ -132,12 +143,13 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 	 * publish that unlinks it (atomic detach, §4.B).
 	 *
 	 * The caller reserves @txn before any side-effect (its orphan walk is
-	 * read-only).  It commits through ft_ord_cell_flip_into, which cannot
-	 * fail for lack of memory.  Who owns @txn on return:
+	 * read-only).  It commits through ft_ord_cell_flip_into.  Who owns
+	 * @txn on return:
 	 *  - 0: the commit consumed it, or (@record_only) the records are
 	 *    left in it for a later commit;
-	 *  - -EAGAIN: unless @record_only, it is gone.  Either the commit
-	 *    consumed it, or this function destroyed it before the commit;
+	 *  - -EAGAIN or FT_COMMIT_ENOMEM: unless @record_only, it is gone.
+	 *    Either the commit consumed it, or this function destroyed it
+	 *    before the commit;
 	 *  - -EDOM: returned only with @record_only, before any record.  The
 	 *    caller keeps it.
 	 */
@@ -552,10 +564,12 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 				&cn->child,
 				(struct cds_ft_inode_flag *) topmost_external_nodes,
 				elevated_old_child, &rec, dual_gp_held);
-			if (ft_remove_commit_rec(ft, &rec, fuse_cell, run,
-					txn, false) != URCU_TXN_STATUS_OK)
-				/* Peer won: nothing installed (txn consumed). */
-				return -EAGAIN;
+			int cret = ft_commit_status_to_errno(
+				ft_remove_commit_rec(ft, &rec, fuse_cell, run,
+					txn, false));
+
+			if (cret)
+				return cret;	/* nothing installed, txn consumed */
 			pub->armed = true;
 		} else {
 			struct ft_pub_rec rec = { .ctx = ctx, .n = 0,
@@ -664,10 +678,12 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 				fflush(stderr);
 				abort();
 			}
-			if (ft_remove_commit_rec(ft, &rec, NULL, NULL, txn,
-					record_only) != URCU_TXN_STATUS_OK)
-				/* Peer won: nothing installed (txn consumed). */
-				return -EAGAIN;
+			int cret = ft_commit_status_to_errno(
+				ft_remove_commit_rec(ft, &rec, NULL, NULL, txn,
+					record_only));
+
+			if (cret)
+				return cret;	/* nothing installed, txn consumed */
 		}
 		return 0;
 	}
@@ -2627,18 +2643,22 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			(const void *) iter_meta,
 			(const void *) rcu_dereference(iter_meta->external_nodes),
 			-1);
-		if (ft_remove_commit_rec(ft, &rec, dead_cell, run, txn,
-				record_only) != URCU_TXN_STATUS_OK) {
+		int cret = ft_commit_status_to_errno(
+			ft_remove_commit_rec(ft, &rec, dead_cell, run, txn,
+				record_only));
+
+		if (cret) {
 			/*
-			 * Peer won: NOTHING installed.  The collapsed chain
-			 * (boundary + parent_cn/child_cn) is still live and
-			 * linked.  Its tombstones, freezes, and count edges
-			 * were discarded with the aborted commit.  Only the
-			 * never-published merged node is ours to reclaim.  The
-			 * caller retries and re-plans against the current tree.
+			 * -EAGAIN or FT_COMMIT_ENOMEM: NOTHING installed.  The
+			 * collapsed chain (boundary + parent_cn/child_cn) is
+			 * still live and linked.  Its tombstones, freezes, and
+			 * count edges were discarded with the aborted commit.
+			 * Only the never-published merged node is ours to
+			 * reclaim.  On -EAGAIN the caller retries and re-plans
+			 * against the current tree.
 			 */
 			free_compressed_node_unpublished(ft, new_cn);
-			return -EAGAIN;
+			return cret;
 		}
 	}
 
@@ -4574,14 +4594,15 @@ int ft_detach_node(struct cds_ft *ft,
 				count_delta, freeze_leaf, freeze_len);
 			if (ret) {
 				/*
-				 * -EAGAIN: @orphan_txn is gone.  Either the
-				 * commit consumed it (a peer won mid-flip),
+				 * -EAGAIN or FT_COMMIT_ENOMEM: @orphan_txn
+				 * is gone.  Either the commit consumed it,
 				 * or the replace destroyed it before the
 				 * commit.  On -EDOM it is still live, and
 				 * destroyed here unless it is the fold's
 				 * shared txn.
 				 */
-				if (ret != -EAGAIN && !fold_replace)
+				if (ret != -EAGAIN && ret != FT_COMMIT_ENOMEM &&
+				    !fold_replace)
 					ft_flip_txn_destroy(orphan_txn);
 				goto end;
 			}
@@ -6157,18 +6178,15 @@ int ft_detach_node(struct cds_ft *ft,
 					/*
 					 * ☠ THE ERRNO IS LOAD-BEARING, not
 					 * just a status.  @end's
-					 * recompaction arm keys on it
-					 * EXACTLY:
-					 * - `ret == -EAGAIN` frees the
-					 *   UNPUBLISHED fresh copy;
-					 * - anything else call_rcu-frees
-					 *   @old_recompacted_node, the OLD,
-					 *   still-linked node.
-					 * -ENOENT is already a legal detach
-					 * return elsewhere.  So a later
-					 * edit of this bail to any other
-					 * negative value is a
-					 * use-after-free one token away.
+					 * recompaction arm frees the
+					 * UNPUBLISHED fresh copy on any
+					 * non-zero @ret.  On 0 it
+					 * call_rcu-frees
+					 * @old_recompacted_node, the OLD
+					 * node.  It asserts that @ret is
+					 * 0, -EAGAIN or FT_COMMIT_ENOMEM.
+					 * So a later edit of this bail to
+					 * another value fails that assert.
 					 */
 					ret = -EAGAIN;
 					goto end;
@@ -6728,12 +6746,13 @@ int ft_detach_node(struct cds_ft *ft,
 			 * fail.  The txn was reserved above; this arm
 			 * requires fuse_cell/run.
 			 */
-			if (ft_remove_commit_rec(ft, &rec, fuse_cell, run,
+			ret = ft_commit_status_to_errno(
+				ft_remove_commit_rec(ft, &rec, fuse_cell, run,
 					commit_txn_used ? NULL : commit_txn,
-					record_only) != URCU_TXN_STATUS_OK) {
-				/* Peer won: nothing installed (txn consumed). */
+					record_only));
+			if (ret) {
+				/* Nothing installed (txn consumed). */
 				commit_txn_used = (commit_txn != NULL);
-				ret = -EAGAIN;
 				goto end;
 			}
 			commit_txn_used = (commit_txn != NULL);
@@ -6948,12 +6967,13 @@ int ft_detach_node(struct cds_ft *ft,
 				fflush(stderr);
 				abort();
 			}
-			if (ft_remove_commit_rec(ft, &rec, NULL, NULL,
+			ret = ft_commit_status_to_errno(
+				ft_remove_commit_rec(ft, &rec, NULL, NULL,
 					commit_txn_used ? NULL : commit_txn,
-					record_only) != URCU_TXN_STATUS_OK) {
-				/* Peer won: nothing installed (txn consumed). */
+					record_only));
+			if (ret) {
+				/* Nothing installed (txn consumed). */
 				commit_txn_used = (commit_txn != NULL);
-				ret = -EAGAIN;
 				goto end;
 			}
 			commit_txn_used = (commit_txn != NULL);
@@ -7323,10 +7343,11 @@ end:
 	if (record_only && old_recompacted_node && ret) {
 		/*
 		 * Once the recompaction has set @old_recompacted_node, every
-		 * exit returns 0 or -EAGAIN (see the arm below).  The OLD node
-		 * stays live and linked: nothing of this detach committed.
+		 * exit returns 0, -EAGAIN or FT_COMMIT_ENOMEM (see the arm
+		 * below).  The OLD node stays live and linked: nothing of this
+		 * detach committed.
 		 */
-		urcu_assert_debug(ret == -EAGAIN);
+		urcu_assert_debug(ret == -EAGAIN || ret == FT_COMMIT_ENOMEM);
 		urcu_assert_debug(recompact_out);
 		if (recompact_out) {
 			recompact_out->old_node = NULL;
@@ -7352,19 +7373,21 @@ end:
 	} else if (old_recompacted_node) {
 		/*
 		 * The recompaction sets @old_recompacted_node only on its
-		 * success path.  Every exit after that returns 0 or -EAGAIN:
+		 * success path.  Every exit after that returns 0, -EAGAIN or
+		 * FT_COMMIT_ENOMEM:
 		 *   - the re-plans after it return -EAGAIN;
-		 *   - a failed ft_remove_commit_rec returns -EAGAIN, even on
-		 *     an out-of-memory status;
+		 *   - a failed ft_remove_commit_rec returns -EAGAIN, or
+		 *     FT_COMMIT_ENOMEM on an out-of-memory status;
 		 *   - the orphan sweep does not change @ret;
-		 *   - ft_remove_one_commit can return -ENOMEM, but it runs
-		 *     only on the in-place arm (@pub->armed), never beside a
-		 *     recompaction.
+		 *   - ft_remove_one_commit can return -ENOMEM (with a NULL
+		 *     txn), but it runs only on the in-place arm
+		 *     (@pub->armed), never beside a recompaction.
 		 * So the OLD node is freed only after a commit of this detach
 		 * unlinked it.  This arm never runs under @record_only: the
 		 * two arms above hand both copies to the caller.
 		 */
-		urcu_assert_debug(ret == 0 || ret == -EAGAIN);
+		urcu_assert_debug(ret == 0 || ret == -EAGAIN ||
+			ret == FT_COMMIT_ENOMEM);
 		urcu_assert_debug(!record_only);
 		if (ret) {
 			/*
@@ -9886,6 +9909,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		FT_TP(remove_exit, (int) CDS_FT_STATUS_OK);
 		return CDS_FT_STATUS_OK;
 	case -ENOMEM:
+	case FT_COMMIT_ENOMEM:
 		FT_TP(remove_exit, (int) CDS_FT_STATUS_MEMORY_ERROR);
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	case -ESTALE:
@@ -10451,22 +10475,27 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			 * frees @dead while it is still spliced into the list.
 			 */
 			/*
-			 * PRE-RESERVED => the commit cannot fail to allocate.
-			 * So its only non-zero status is -EAGAIN: a peer won
-			 * this flip and NOTHING was installed.  The fused cell
-			 * and count edges were discarded with it.  Reporting
-			 * that as MEMORY_ERROR sent the caller freeing memory
-			 * over a lock it merely lost.  It is the NIL key's copy
-			 * of the mislabel that the tail below fixed for every
-			 * other shape.  It is retriable: re-read external_nodes
-			 * and re-attempt.
+			 * On a failure NOTHING was installed.  The fused cell
+			 * and count edges were discarded with it.
+			 *   - -EAGAIN: a lock was not taken, or the plan went
+			 *     stale.  Reporting that as MEMORY_ERROR sent the
+			 *     caller freeing memory over a lock it merely lost.
+			 *     It is retriable: re-read external_nodes and
+			 *     re-attempt.
+			 *   - FT_COMMIT_ENOMEM: the txn is pre-reserved, but
+			 *     the cell-lock take or the commit can still fail
+			 *     to allocate.  Report MEMORY_ERROR.
 			 */
-			if (ft_remove_one_commit(ft,
+			int cret = ft_remove_one_commit(ft,
 					(struct cds_ft_inode_flag **) &metadata->external_nodes,
 					metadata,
 					(struct cds_ft_inode_flag *) external_nodes, NULL,
-					NULL, dead, NULL, txn, NULL, false)) {
+					NULL, dead, NULL, txn, NULL, false);
+
+			if (cret) {
 				*result_node = NULL;
+				if (cret == FT_COMMIT_ENOMEM)
+					return CDS_FT_STATUS_MEMORY_ERROR;
 				FT_DBG_RETRY_SITE();
 				*need_retry = true;
 				return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
@@ -10496,12 +10525,16 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			ft_hlist_freeze_chain_prepare_checked(ft,
 				ft_flip_txn_handle(txn),
 				external_nodes, nr_frozen);
-			if (ft_remove_one_commit(ft,
+			int cret = ft_remove_one_commit(ft,
 					(struct cds_ft_inode_flag **) &metadata->external_nodes,
 					metadata,
 					(struct cds_ft_inode_flag *) external_nodes, NULL,
-					NULL, NULL, NULL, txn, NULL, false)) {
+					NULL, NULL, NULL, txn, NULL, false);
+
+			if (cret) {
 				*result_node = NULL;
+				if (cret == FT_COMMIT_ENOMEM)
+					return CDS_FT_STATUS_MEMORY_ERROR;
 				FT_DBG_RETRY_SITE();
 				*need_retry = true;
 				return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
@@ -11084,14 +11117,16 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		 * header contract says.  The caller then cannot reclaim the
 		 * still-reachable chain.
 		 *
-		 * -EAGAIN is a peer, -ENOMEM is memory, and the two report
-		 * differently.  The distinction is only as good as the sources.
-		 * That is what blocked this mapping before.  An acquire that
-		 * could not allocate its own lock txn used to reach the commit
-		 * as @acquire_miss and abort.  It arrived here as -EAGAIN, with
-		 * no allocation failure anywhere in the errno.  That path now
-		 * carries @acquire_enomem and commits MEMORY_ERROR instead.  So
-		 * every -EAGAIN landing here is a peer.
+		 * -EAGAIN is a peer.  -ENOMEM and FT_COMMIT_ENOMEM are memory.
+		 * A peer and memory report differently.  The distinction is
+		 * only as good as the sources.  That is what blocked this mapping before.  An
+		 * acquire that could not allocate its own lock txn used to
+		 * reach the commit as @acquire_miss and abort.  It arrived here
+		 * as -EAGAIN, with no allocation failure anywhere in the errno.
+		 * That path now carries @acquire_enomem and commits
+		 * MEMORY_ERROR instead.  A cell-lock take that cannot allocate
+		 * returns FT_COMMIT_ENOMEM.  So every -EAGAIN landing here is a
+		 * peer.
 		 *
 		 * ⇒ A PEER IS NOW THIS OP'S OWN PROBLEM, not the caller's.  It
 		 * used to be reported as BUSY_ERROR and handed back.  That is

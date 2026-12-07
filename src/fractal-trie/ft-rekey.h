@@ -10240,6 +10240,7 @@ enum cds_ft_status ft_rekey_dispatch(struct cds_ft *ft,
 			status = CDS_FT_STATUS_POPULATED_ERROR;
 			goto out;
 		case -ENOMEM:
+		case FT_COMMIT_ENOMEM:
 			status = CDS_FT_STATUS_MEMORY_ERROR;
 			goto out;
 		case -ENOTSUP:

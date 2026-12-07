@@ -5676,7 +5676,8 @@ retry_swap:
 				goto retry_swap;
 			}
 			if (dret != 0) {
-				assert(dret == -ENOMEM);
+				assert(dret == -ENOMEM ||
+					dret == FT_COMMIT_ENOMEM);
 				goto prep_oom;
 			}
 			(void) dret;

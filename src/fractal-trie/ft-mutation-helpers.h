@@ -18869,6 +18869,49 @@ int ft_flip_status_to_errno(enum urcu_txn_status st)
 	return 0;
 }
 
+/*
+ * An allocation failed at the commit.  Nothing was installed, and the
+ * txn is consumed, as on -EAGAIN.  The failure is either the commit's
+ * own MEMORY_ERROR, or an -ENOMEM of the cell-lock take just before it.
+ * The take mallocs only past FT_ACQ_EMBED_LOCKS members
+ * (ft_dlm_acquire_set), and a cell take has at most six.  So its
+ * -ENOMEM arises only under -DFT_DEBUG_FORCE_ACQ_HEAP, or from the
+ * cell-take fault knob.
+ *
+ * ft_detach_node and the commit helpers it calls return this code.
+ * They cannot use -ENOMEM: there, -ENOMEM means that the txn is still
+ * live.  They cannot use -EAGAIN either: -EAGAIN asks the caller to
+ * retry, and a retry cannot fix an allocation failure.
+ */
+#define FT_COMMIT_ENOMEM	(-ENOBUFS)
+
+/*
+ * Map a commit status to the errno of ft_detach_node and of its commit
+ * helpers.  Return 0 for OK, -EAGAIN for ABORT, and FT_COMMIT_ENOMEM for
+ * MEMORY_ERROR.
+ */
+static inline
+int ft_commit_status_to_errno(enum urcu_txn_status st)
+{
+	if (st > 0)
+		return -EAGAIN;
+	if (st < 0)
+		return FT_COMMIT_ENOMEM;
+	return 0;
+}
+
+/*
+ * Return the commit status for a cell-lock take which failed with
+ * @take_ret.  The take returns -ENOMEM when it cannot allocate.  It
+ * returns -EAGAIN when a lock is held, or when the cell plan went stale.
+ */
+static inline
+enum urcu_txn_status ft_cell_take_status(int take_ret)
+{
+	return take_ret == -ENOMEM ? URCU_TXN_STATUS_MEMORY_ERROR :
+		URCU_TXN_STATUS_ABORT;
+}
+
 static
 enum urcu_txn_status ft_ord_cell_flip_into(struct cds_ft *ft,
 		struct ft_flip_txn *t,
@@ -19984,9 +20027,13 @@ int ft_remove_one_commit(struct cds_ft *ft,
 						&rl->lnode.next),
 				};
 
-				if (ft_cell_lockset_take(ft, NULL, txn, &plan)) {
+				int tret = ft_cell_lockset_take(ft, NULL,
+					txn, &plan);
+
+				if (tret) {
 					ft_remove_take_refused(txn, record_only);
-					return -EAGAIN;
+					return ft_commit_status_to_errno(
+						ft_cell_take_status(tret));
 				}
 			}
 			n = ft_ord_cell_run_detach_edges(ft, run->rfirst,
@@ -20024,9 +20071,13 @@ int ft_remove_one_commit(struct cds_ft *ft,
 						&dead_cell->lnode.next),
 				};
 
-				if (ft_cell_lockset_take(ft, NULL, txn, &plan)) {
+				int tret = ft_cell_lockset_take(ft, NULL,
+					txn, &plan);
+
+				if (tret) {
 					ft_remove_take_refused(txn, record_only);
-					return -EAGAIN;
+					return ft_commit_status_to_errno(
+						ft_cell_take_status(tret));
 				}
 			}
 			n = ft_ord_cell_unsplice_edges(ft, dead_cell, edges, n);
@@ -20110,10 +20161,12 @@ freeze_done:
 	 * just not atomic with the structure, as in the pre-fusion path.
 	 *
 	 * @txn non-NULL: a bounded txn that the caller PRE-RESERVED.  The flip
-	 * commits through it (ft_ord_cell_flip_into, OOM-infallible).
-	 * Returns 0, or -EAGAIN on a concurrent-writer commit ABORT.  On
-	 * -EAGAIN nothing is installed: the fused count/freeze/tombstone
-	 * edges were discarded with the commit.  The caller retries.
+	 * commits through it (ft_ord_cell_flip_into).  Return 0 on success.
+	 * Return -EAGAIN on contention: a lock was not taken, or a plan went
+	 * stale.  Return FT_COMMIT_ENOMEM when the cell-lock take or the
+	 * commit could not allocate.  On either error nothing is installed:
+	 * the fused count/freeze/tombstone edges were discarded with the
+	 * commit.  The caller retries on -EAGAIN.
 	 *
 	 * @txn NULL: commit via ft_ord_cell_flip_try, which installs nothing
 	 * on OOM.  A lone edge is the infallible on-stack store.  Return
@@ -20275,13 +20328,12 @@ freeze_done:
 			ft_ord_cell_record_into_ft(ft, txn, edges, n);
 			return 0;
 		}
-		int cret = ft_flip_status_to_errno(
+		int cret = ft_commit_status_to_errno(
 			ft_ord_cell_flip_into(ft, txn, edges, n));
 
 		if (cret)
-			return cret;	/* nothing installed: -EAGAIN peer won and the
-					 * caller retries; -ENOMEM an acquire could
-					 * not allocate and retrying cannot help */
+			return cret;	/* nothing installed, txn consumed:
+					 * -EAGAIN or FT_COMMIT_ENOMEM */
 	} else {
 		assert(!record_only);	/* record-only requires a caller-supplied txn */
 		int cret = ft_ord_cell_flip_try(ft, edges, n);
@@ -20492,12 +20544,14 @@ void ft_record_child_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
  * for callers not yet migrated.
  *
  * RETURNS the commit status.  Anything but OK means NOTHING was installed (all
- * fused edges discarded) and the commit consumed @txn: ABORT (>0) when a peer
- * writer won, MEMORY_ERROR (<0) when an acquire could not allocate.  The caller
- * unwinds and re-descends in both cases.  It cannot report -ENOMEM: to the
- * callers above it, -ENOMEM means a txn that is still live.  A retry under
- * the same memory pressure fails in its build phase instead, and reports it
- * there.  The @txn-NULL lone-store path cannot fail (returns OK).
+ * fused edges discarded) and the commit consumed @txn:
+ *   - ABORT (>0) on contention: a lock was not taken, or the cell plan
+ *     went stale;
+ *   - MEMORY_ERROR (<0) when an allocation failed: in the cell-lock take,
+ *     or in the commit itself.
+ * ft_detach_node and its helpers map MEMORY_ERROR to FT_COMMIT_ENOMEM, not
+ * to -ENOMEM: to them, -ENOMEM means a txn that is still live.  The
+ * @txn-NULL lone-store path cannot fail (returns OK).
  */
 #define FT_REMOVE_COMMIT_REC_MAX_EDGES	12	/* <=3 structural (+back-edge) + <=5 cell/run (unsplice = 2 back-edges + deletion mark) + 1 DEL-recompact tombstone + 1 promote head re-parent + 1 detached-prefix mark on the dead cell + 1 the SKIP_X dual GP's release-or-guard (ft_lock_skip_dual_gp, §9.3's third member) */
 static
@@ -20554,9 +20608,12 @@ enum urcu_txn_status ft_remove_commit_rec(struct cds_ft *ft,
 						&rl->lnode.next),
 				};
 
-				if (ft_cell_lockset_take(ft, rec->ctx, txn, &plan)) {
+				int tret = ft_cell_lockset_take(ft, rec->ctx,
+					txn, &plan);
+
+				if (tret) {
 					ft_remove_take_refused(txn, record_only);
-					return URCU_TXN_STATUS_ABORT;
+					return ft_cell_take_status(tret);
 				}
 			}
 			n = ft_ord_cell_run_detach_edges(ft, run->rfirst,
@@ -20594,9 +20651,12 @@ enum urcu_txn_status ft_remove_commit_rec(struct cds_ft *ft,
 						&dead_cell->lnode.next),
 				};
 
-				if (ft_cell_lockset_take(ft, rec->ctx, txn, &plan)) {
+				int tret = ft_cell_lockset_take(ft, rec->ctx,
+					txn, &plan);
+
+				if (tret) {
 					ft_remove_take_refused(txn, record_only);
-					return URCU_TXN_STATUS_ABORT;
+					return ft_cell_take_status(tret);
 				}
 			}
 			n = ft_ord_cell_unsplice_edges(ft, dead_cell, edges, n);

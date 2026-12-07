@@ -189,8 +189,9 @@ void ft_merge_unlink_refusals_abort(const struct cds_ft *src_ft,
  *   BUSY, which means a live source, nor as MEMORY_ERROR.  Each refusal
  *   increments *@unlink_refusals.  A build without fault injection
  *   stops the process at the first refusal instead.
- * - -ENOMEM: any other failure, an allocation failure of the
- *   recompaction or of its txn.  The caller reports MEMORY_ERROR.
+ * - -ENOMEM: any other failure.  It is an allocation failure: of the
+ *   recompaction, of its txn, or at the commit (FT_COMMIT_ENOMEM from
+ *   ft_detach_node).  The caller reports MEMORY_ERROR.
  */
 static
 int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
