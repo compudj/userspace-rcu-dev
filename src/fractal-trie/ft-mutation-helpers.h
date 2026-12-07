@@ -4642,7 +4642,7 @@ extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;
 extern long cds_ft_fault_remove_commit_countdown;
-extern unsigned long cds_ft_cov_detach_route_enomem[5];
+extern unsigned long cds_ft_cov_detach_route_enomem[4];
 extern unsigned long cds_ft_cov_graft_swap_refusals;
 
 /*
@@ -4681,15 +4681,14 @@ void ft_fault_remove_commit(struct ft_flip_txn *t __attribute__((unused)))
 enum ft_detach_route {
 	FT_DETACH_ROUTE_IN_PLACE,	/* ft_remove_one_commit */
 	FT_DETACH_ROUTE_RECOMPACT,	/* the republish of a rebuilt node */
-	FT_DETACH_ROUTE_PROMOTE,	/* republish of an external promote */
 	FT_DETACH_ROUTE_CPARENT,	/* compressed-parent replace */
 	FT_DETACH_ROUTE_SHAPE_D,	/* ft_chain_compress_fused */
 	FT_DETACH_ROUTE_NR,
 };
 #ifdef FEATURE_FT_FAULT_INJECT
 /*
- * The build fails if the [5] above differs from FT_DETACH_ROUTE_NR.  The
- * [5] in fractal-trie-alloc.c and in the test are not checked: change
+ * The build fails if the [4] above differs from FT_DETACH_ROUTE_NR.  The
+ * [4] in fractal-trie-alloc.c and in the test are not checked: change
  * them together.
  */
 extern unsigned long cds_ft_cov_detach_route_enomem[FT_DETACH_ROUTE_NR];

@@ -1100,9 +1100,9 @@ Then the fine-grained (`rank_stats`-OFF) op-domains, smallest / most-local lock-
    `LOCK_FINE`, `ft_node_recompact` acquires `{C, P}` (+ `{GP}` when `P` is a compressed
    node whose SKIP_X dual it re-encodes) and resolves the surviving members through the
    new RELEASE terminal (§2); the three §4.B guard sites that guarded `P` are REPLACED
-   by that lock (insert's relocation republish, remove's two detach republish arms —
-   the second only when a recompact actually ran, since its external-promote sub-case
-   reaches the same publish with no recompact and no lock).*
+   by that lock (insert's relocation republish, remove's two detach republish arms;
+   both run only after a recompact, since every external promote commits through the
+   pub-armed arm).*
    **Two things this step was expected to carry, and does not:**
    *(a) the tombstone split is WITHDRAWN — see §2; what was needed was the release
    terminal, which touches neither the `locks[]` drain nor the CORE_682870

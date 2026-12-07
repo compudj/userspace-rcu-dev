@@ -3059,9 +3059,7 @@ int ft_detach_node(struct cds_ft *ft,
 	 * BEFORE ft_node_replace_ptr overwrites @iter_node_flag with the
 	 * fresh recompacted copy.  It is the plan-snapshot expected-old for
 	 * the forward republish that flips the holder slot to that copy
-	 * (defect #1).  In the external-promote sub-case (no recompaction)
-	 * it equals the unchanged @iter_node_flag, so the same-value
-	 * republish still holds.
+	 * (defect #1).
 	 */
 	struct cds_ft_inode_flag *holder_old_flag;
 	/*
@@ -6576,8 +6574,10 @@ int ft_detach_node(struct cds_ft *ft,
 		 * proxy there (ft_cn_child_dereference_acquire_prefetch).  So
 		 * the parked forward edge is safe.
 		 *
-		 * Publish directly for an in-place redundant republish, an
-		 * external-promote, or list off.
+		 * Without fusion, the last arm below publishes the
+		 * recompaction.  An in-place delete or an external promote
+		 * armed @pub instead, and ft_remove_one_commit above already
+		 * committed it.
 		 */
 		if ((fuse_cell || run) && pub && !pub->armed &&
 		    old_recompacted_node && !topmost_external_nodes) {
@@ -6763,68 +6763,45 @@ int ft_detach_node(struct cds_ft *ft,
 			}
 			commit_txn_used = (commit_txn != NULL);
 			pub->armed = true;
-		} else if (!(pub && pub->armed) &&
-		    (old_recompacted_node || topmost_external_nodes)) {
+		} else if (!pub->armed && topmost_external_nodes) {
+			/*
+			 * Not reachable.  ft_node_replace_ptr recompacts only
+			 * for a NULL replacement.  So it replaces an external
+			 * promote in place, and arms @pub.  The in-place commit
+			 * above (ft_remove_one_commit) then published the
+			 * promote.  If a promote came here with @pub unarmed,
+			 * nothing would be published, yet this detach would
+			 * return 0.  Stop in every build.
+			 */
+			fprintf(stderr, "FT UNARMED PROMOTE: %s: an external promote left pub unarmed, so nothing would be published\n",
+				__func__);
+			fflush(stderr);
+			abort();
+		} else if (!pub->armed && old_recompacted_node) {
 			/* @mtxn: as the fused arm above -- the dual's home must
 			 * be resolved against this op's own pending re-parent. */
 			struct ft_pub_rec rec = { .ctx = &lctx, .n = 0,
 				.mtxn = commit_txn ? commit_txn->mtxn : NULL };
 
 			/*
-			 * A real forward-slot change is not yet committed.
-			 * It is one of:
-			 * - a non-fused recompaction (rebuilt node);
-			 * - a non-in-place external promote.
-			 * Commit the forward slot + any
+			 * A non-fused recompaction: the rebuilt node is not
+			 * yet published.  Commit the forward slot + any
 			 * compressed-grandparent SKIP_X dual atomically
 			 * through @commit_txn.  The recompaction's child
-			 * re-parent already ran.  A lone-edge promote
-			 * stays one release store.
+			 * re-parent already ran.
 			 *
-			 * The !pub->armed guard excludes the IN-PLACE
-			 * external promote.  There the holder never moves.
-			 * The promoted head goes into a slot below it.
-			 * ft_remove_one_commit already committed that slot,
-			 * fused with the cell unsplice, and consumed
-			 * @commit_txn.  Re-emitting the unchanged
-			 * parent->holder edge here is an old==new no-op.
-			 * With @commit_txn spent, it would also trip the
-			 * NULL-txn assert(n<=1) once a compressed
-			 * grandparent makes it multi-edge.  So it falls
-			 * through to the no-op else.  (pub->armed and
-			 * old_recompacted_node are mutually exclusive.)
+			 * An armed @pub never has old_recompacted_node set:
+			 * the in-place delete and the external promote did not
+			 * recompact.  ft_remove_one_commit above committed
+			 * them (see the else below).
 			 */
 			/*
-			 * MW consistency, RECOMPACTION sub-case ONLY
-			 * (old_recompacted_node set).  A non-fused
-			 * recompaction publishes a build-invisible fresh
-			 * copy.  The recompact inherited its (parent,
-			 * offset) as ONE plain snapshot.  So
-			 * ft_get_parent_slot(iter_meta) is a STABLE value
-			 * no peer can write.  A grandparent re-home can
-			 * tear it against @detach_parent_flag_ptr.  That
-			 * would fault ft_slot_to_byte in
-			 * _ft_publish_to_parent_meta.  So bail to a
-			 * re-descend.  The fresh copy is freed at end:, and
-			 * the recorded (unconsumed) txn is destroyed.
-			 * Nothing is published yet, as at the fused site
-			 * above.
-			 *
-			 * Do NOT guard the external-promote sub-case
-			 * (old_recompacted_node == NULL).  It is reachable
-			 * list-off with pub == NULL.  There @iter_node_flag
-			 * is the LIVE holder.  Its promoted head was
-			 * already published reader-visibly above.  So a
-			 * -EAGAIN here would STRAND that mutation: the
-			 * caller retries as "nothing published".  Its
-			 * parent is also peer-writable.  A check-then-use
-			 * cannot make the raw re-read in
-			 * _ft_publish_to_parent_meta atomic anyway.  That
-			 * torn pair is a separate, pre-existing list-off
-			 * gap.
+			 * MW consistency: the same check as at the fused site
+			 * above, for the same reason.  Nothing is published
+			 * yet, so the end: unwind frees the fresh copy and
+			 * destroys the unconsumed txn.
 			 */
-			if (old_recompacted_node &&
-			    ft_get_parent_slot(iter_meta, ft) !=
+			if (ft_get_parent_slot(iter_meta, ft) !=
 					detach_parent_flag_ptr) {
 				ret = -EAGAIN;
 				goto end;
@@ -6834,21 +6811,13 @@ int ft_detach_node(struct cds_ft *ft,
 			 * grandparent iter_meta->parent.  It is the
 			 * value-swap target (§10.5).
 			 *
-			 * LOCK_FINE (§9.3): skip entirely ONLY when a
-			 * recompact actually ran.  Then this grandparent is
-			 * its P, already locked.  Its recorded
+			 * LOCK_FINE (§9.3): skip it.  The recompact's P is
+			 * this grandparent, already locked.  Its recorded
 			 * {LOCK|s -> s} release IS the guard, and is
 			 * strictly stronger.  See the ordering rule at
-			 * ft_flip_txn_record_release_lock.  The
-			 * external-promote sub-case below reaches here with
-			 * @old_recompacted_node == NULL and NO recompact.
-			 * So there is no lock on this parent.
-			 * lock_or_guard acquires it, or falls back to a
-			 * guard.
+			 * ft_flip_txn_record_release_lock.
 			 */
-			if (ft->lock_fine && old_recompacted_node)
-				; /* recompact's P already locked; release IS the guard */
-			else
+			if (!ft->lock_fine)
 				ft_flip_txn_lock_or_guard_parent(ft, commit_txn,
 					&lctx,
 					ft_parent_node(iter_meta->parent_word));
@@ -6876,13 +6845,12 @@ int ft_detach_node(struct cds_ft *ft,
 				commit_txn ? commit_txn->mtxn : NULL);
 			/*
 			 * PHASE B, STEP B2 -- THE ARM, RECOMPACTION PUBLISH
-			 * (non-fused) and the non-in-place external promote.
-			 * The argument is the fused arm's above, with one
-			 * difference.  That difference decides the placement.
-			 * On the else arm, the lock_or_guard beside this line
-			 * IS this path's last register.  (The recompact arm's
-			 * was ft_node_recompact's release loop.)  So the arm
-			 * sits below BOTH.
+			 * (non-fused).  The argument is the fused arm's above,
+			 * with one difference.  That difference decides the
+			 * placement.  On the else arm, the lock_or_guard beside
+			 * this line IS this path's last register.  (The
+			 * recompact arm's was ft_node_recompact's release
+			 * loop.)  So the arm sits below BOTH.
 			 */
 			if (commit_txn && !commit_txn_used && !record_only)
 				ft_flip_txn_arm_per_op(ft, commit_txn);
@@ -6950,14 +6918,9 @@ int ft_detach_node(struct cds_ft *ft,
 			 * nr_keys fold (LEAF Increment 2).  A non-fused
 			 * RECOMPACTION folds the -1 walk from the stable
 			 * grandparent onto this republish.  The rebuilt
-			 * copy was baked above.  A non-in-place external
-			 * PROMOTE (old_recompacted_node NULL) does NOT.
-			 * The holder never moved, and this republish
-			 * re-emits an old==new no-op.  The promote's count
-			 * falls to the standalone residual below (base
-			 * @iter_node_flag).
+			 * copy was baked above.
 			 */
-			if (old_recompacted_node && count_delta) {
+			if (count_delta) {
 				ft_flip_txn_record_count_parent_ctx(ft, commit_txn, &lctx,
 					ft_parent_node(iter_meta->parent_word),
 					count_delta);
@@ -6977,9 +6940,7 @@ int ft_detach_node(struct cds_ft *ft,
 				ft_remove_commit_rec(ft, &rec, NULL, NULL,
 					commit_txn_used ? NULL : commit_txn,
 					record_only));
-			FT_DETACH_ROUTE_COUNT(old_recompacted_node ?
-				FT_DETACH_ROUTE_RECOMPACT :
-				FT_DETACH_ROUTE_PROMOTE, ret);
+			FT_DETACH_ROUTE_COUNT(FT_DETACH_ROUTE_RECOMPACT, ret);
 			if (ret) {
 				/* Nothing installed (txn consumed). */
 				commit_txn_used = (commit_txn != NULL);

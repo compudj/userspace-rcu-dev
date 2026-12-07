@@ -38672,7 +38672,7 @@ extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;
 extern long cds_ft_fault_remove_commit_countdown;
-extern unsigned long cds_ft_cov_detach_route_enomem[5];
+extern unsigned long cds_ft_cov_detach_route_enomem[4];
 extern unsigned long cds_ft_cov_graft_swap_refusals;
 
 /*
@@ -41692,8 +41692,9 @@ static int test_merge_unlink_refusal_bound(void)
  *   (cds_ft_fault_remove_commit_countdown) over the three ops.  It fails
  *   the commit itself as an allocation failure.  Each route must fail at
  *   least once over the shapes, ops and settings, unless its feature is
- *   compiled out.  The promote route is the exception: no shape here
- *   reaches it (see test_remove_commit_enomem).
+ *   compiled out.  An external promote has no route of its own.  It
+ *   takes the in-place route, or the compressed-parent route when its
+ *   parent is a compressed node.
  */
 struct dlf_shape {
 	const char *const *keys;
@@ -41702,10 +41703,10 @@ struct dlf_shape {
 	const char *remove;	/* taken out by the point remove */
 };
 
-enum { DLF_IN_PLACE, DLF_RECOMPACT, DLF_PROMOTE, DLF_CPARENT, DLF_SHAPE_D,
+enum { DLF_IN_PLACE, DLF_RECOMPACT, DLF_CPARENT, DLF_SHAPE_D,
 	DLF_NR_ROUTES };
 static const char *const dlf_route_name[DLF_NR_ROUTES] = {
-	"in-place", "recompact", "promote", "cparent", "shape-D",
+	"in-place", "recompact", "cparent", "shape-D",
 };
 
 static const char *const dlf_k0[] = { "ma", "mb", "mc" };
@@ -42069,19 +42070,7 @@ static int test_remove_commit_enomem(void)
 		for (r = 0; r < DLF_NR_ROUTES; r++)
 			all[r] += tot.route[r];
 	}
-	/*
-	 * The promote route needs an external promote which neither armed
-	 * the in-place publish nor recompacted the holder.  Shape 4's
-	 * promote arms the in-place publish.  No shape here reaches the
-	 * route, so its count is only reported.
-	 */
 	for (r = 0; r < DLF_NR_ROUTES && !rc; r++) {
-		if (r == DLF_PROMOTE) {
-			diag("test_remove_commit_enomem: route %s failed %lu "
-				"times (not required)", dlf_route_name[r],
-				all[r]);
-			continue;
-		}
 		if (!dlf_route_built((int) r)) {
 			diag("test_remove_commit_enomem: route %s compiled out",
 				dlf_route_name[r]);

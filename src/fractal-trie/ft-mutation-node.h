@@ -1205,6 +1205,10 @@ int ft_popcount_node_replace_ptr(struct cds_ft *ft, const struct cds_ft_type *ty
 	}
 	pub->old_val = node_flag_expected;
 	pub->new_val = newptr;
+	/*
+	 * Arm for every promote: ft_detach_node aborts on an unarmed
+	 * one ("FT UNARMED PROMOTE").
+	 */
 	pub->armed = true;
 	if (!newptr)
 		pub->state_meta = metadata;	/* nr_child-- fuses into the commit flip */
@@ -1290,6 +1294,10 @@ int ft_pigeon_node_replace_ptr(struct cds_ft *ft, const struct cds_ft_type *type
 	}
 	pub->old_val = node_flag_expected;
 	pub->new_val = newptr;
+	/*
+	 * Arm for every promote: ft_detach_node aborts on an unarmed
+	 * one ("FT UNARMED PROMOTE").
+	 */
 	pub->armed = true;
 	if (!newptr)
 		pub->state_meta = metadata;	/* nr_child-- fuses into the commit flip */

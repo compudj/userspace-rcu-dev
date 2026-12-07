@@ -1760,7 +1760,7 @@ long cds_ft_fault_remove_commit_countdown = -1;
  * commit route of ft_detach_node (enum ft_detach_route).  A test reads
  * them to check which routes its run reached.
  */
-unsigned long cds_ft_cov_detach_route_enomem[5];
+unsigned long cds_ft_cov_detach_route_enomem[4];
 
 /*
  * The refused empty-swap detaches of cds_ft_graft_swap which re-descend
