@@ -8894,10 +8894,10 @@ detach_bail:
 				goto sweep;
 			}
 			/*
-			 * ☞ The interleave's edge set is built dynamically
-			 * and names an arbitrary number of cells.  So the
-			 * generic take is the only form that fits: lock what
-			 * the edges name.  There is no re-derive here.  The
+			 * ☞ The interleave's edge set is built dynamically,
+			 * and its size grows with the keys.  So the generic
+			 * take is the only form that fits: lock what the
+			 * edges name.  There is no re-derive here.  The
 			 * builder consumed the plan it was given, so there
 			 * is nothing to derive again.  The move gate and the
 			 * cell locks exclude a peer that would move a cell in

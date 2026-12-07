@@ -17065,8 +17065,16 @@ have_lock:
 				break;
 		if (j < n)
 			continue;	/* two edges, one owning cell */
+		/*
+		 * More lock words than @set holds (FT_LOCK_ORDER_MAX).  A
+		 * retry names the same words, so -EAGAIN would make a
+		 * retrying caller spin.  So fail the op with -ENOMEM, as
+		 * ft_dlm_acquire_set_at does above its own cap.  Nothing is
+		 * acquired yet.  No caller reaches this today: each edge set
+		 * names at most 10 lock words.
+		 */
 		if (n == CAA_ARRAY_SIZE(set))
-			return -EAGAIN;	/* more cells than the order can hold */
+			return -ENOMEM;
 		set[n].anchor = lock;
 		set[n].lock_only = true;
 		set[n].list_lock = true;
@@ -19189,8 +19197,9 @@ int ft_commit_status_to_errno(enum urcu_txn_status st)
 
 /*
  * Return the commit status for a cell-lock take which failed with
- * @take_ret.  The take returns -ENOMEM when it cannot allocate.  It
- * returns -EAGAIN when a lock is held, or when the cell plan went stale.
+ * @take_ret.  The take returns -ENOMEM when it cannot allocate, or when
+ * the set has more lock words than it can hold.  It returns -EAGAIN when
+ * a lock is held, or when the cell plan went stale.
  */
 static inline
 enum urcu_txn_status ft_cell_take_status(int take_ret)
