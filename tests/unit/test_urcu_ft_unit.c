@@ -111,8 +111,8 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 69
- * more in a FEATURE_FT_FAULT_INJECT build.
+ * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 494
+ * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
  * count as well, and raising only one leaves a TAP PLAN MISMATCH in the other
@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (493 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (494 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -43073,6 +43073,202 @@ static int test_glue_commit_revert(void)
 }
 
 /*
+ * A failed allocation in a cds_ft_merge_at into an empty dst point leaves
+ * both tries as they were.
+ *
+ * Such a merge builds its attach, cuts the source subtree out of the
+ * source trie, then commits the attach.  After the cut, the merge can no
+ * longer give up.  So every allocation of the attach must come before the
+ * cut.  When a knob fails an allocation, the merge must report
+ * MEMORY_ERROR.  Both tries must then be byte for byte as before
+ * (_cds_ft_debug_snapshot, as in test_rekey_failed_commit_unchanged).  A
+ * knob which fires after the cut makes the merge retry instead
+ * (ft_merge_attach_check), and report OK.  This test fails on that.
+ *
+ * The knobs are the node allocation, the record reservation and the
+ * bounded txn create.  The shapes are:
+ * - glue: a split of a compressed node, with an internal payload;
+ * - glue-ext: the same, with an external payload;
+ * - slot: a free slot of a node;
+ * - slot-relocate: the same, with a relocated attach node;
+ * - branch-displaced: a branch which displaces an external.
+ * Each runs with both writer syncs, the ordered list off and on, and
+ * rank stats off and on.  For each, the test sweeps each knob over
+ * n = 0, 1, ... until a run where it does not fire.
+ * After a failed run, cds_ft_verify is clean, the keys are those before
+ * the op, and the same merge without a knob succeeds.  Each shape and
+ * setting must fail at least once.
+ */
+static const char *const mcu_dst_k[] = { "kcq", "keq", "kgq", "kiq" };
+static const char *const mcu_src_m[] = { "ma", "mb", "mc" };
+static const char *const mcu_dst_m[] = { "m" };
+static const char *const mcu_src_ca[] = { "cax", "cay" };
+
+static const struct gr_shape mcu_shapes[] = {
+	{ GR_MERGE, gr_dst_run, 3, gr_src_run, 3, "qa", "p", 0 },
+	{ GR_MERGE, gr_dst_run, 3, gr_src_ext, 2, "qa", "p", 0 },
+	{ GR_MERGE, gr_dst_flat, 2, gr_src_run, 3, "s", "pab", 0 },
+	{ GR_MERGE, mcu_dst_k, 4, mcu_src_m, 3, "kb", "m", 0 },
+	{ GR_MERGE, mcu_dst_m, 1, mcu_src_ca, 2, "mxyz", "ca", 0 },
+};
+static const char *const mcu_shape_name[] = {
+	"glue", "glue-ext", "slot", "slot-relocate", "branch-displaced",
+};
+
+/*
+ * Run the merge of @sh once with @knob armed to @n.  Return 0 if the
+ * result is as expected, -1 otherwise.  *@fired tells whether the knob
+ * fired.
+ */
+static int mcu_run(const struct gr_shape *sh, unsigned int shape,
+		long *knob, const char *kname, long n, bool fine, bool list,
+		bool rank, int *fired)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+	struct gr_keys d0, s0, d1, s1;
+	char *dbefore, *sbefore, *dafter = NULL, *safter = NULL;
+	unsigned long nd = 0, hc = 0;
+	enum cds_ft_status s, s2 = CDS_FT_STATUS_OK;
+	bool as_was = true, moved;
+	unsigned int i, id = 0;
+	int rc = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
+	cds_ft_group_attr_set_ordered_list(attr, list);
+	if (cds_ft_group_attr_set_rank_stats(attr, rank) != CDS_FT_STATUS_OK ||
+			cds_ft_group_attr_set_writer_sync(attr, fine ?
+			CDS_FT_WRITER_LOCK_FINE : CDS_FT_WRITER_LOCK_COARSE) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &dst) < 0 ||
+			cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < sh->nr_dst; i++)
+		if (cds_ft_insert(dst, (const uint8_t *) sh->dst[i],
+				strlen(sh->dst[i]),
+				&node_alloc(id++)->node) < 0)
+			abort();
+	for (i = 0; i < sh->nr_src; i++)
+		if (cds_ft_insert(src, (const uint8_t *) sh->src[i],
+				strlen(sh->src[i]),
+				&node_alloc(id++)->node) < 0)
+			abort();
+	rcu_read_unlock();
+	cds_ft_make_exclusive(src);
+	gr_expect(sh, false, &d0, &s0);
+	gr_expect(sh, true, &d1, &s1);
+	dbefore = rfc_dump(dst);
+	sbefore = rfc_dump(src);
+
+	*knob = n;
+	s = gr_op_run(sh, dst, src);
+	*fired = *knob < 0;
+	*knob = -1;
+
+	if (*fired) {
+		dafter = rfc_dump(dst);
+		safter = rfc_dump(src);
+		nd = rfc_compare(dbefore, dafter, &hc) +
+			rfc_compare(sbefore, safter, &hc);
+		as_was = !nd && gr_holds(dst, &d0) && gr_holds(src, &s0);
+		if (s == CDS_FT_STATUS_MEMORY_ERROR)
+			s2 = gr_op_run(sh, dst, src);
+	}
+	moved = gr_holds(dst, &d1) && gr_holds(src, &s1);
+	if ((*fired && (s != CDS_FT_STATUS_MEMORY_ERROR || !as_was ||
+			s2 != CDS_FT_STATUS_OK)) ||
+			(!*fired && s != CDS_FT_STATUS_OK) || !moved) {
+		fprintf(stderr, "merge_cut_unchanged: %s %s list=%d "
+			"rank=%d %s n=%ld fired=%d: %s, retry %s, %lu lines "
+			"changed (%lu heat), before %s, after %s\n",
+			mcu_shape_name[shape], fine ? "fine" : "coarse",
+			list, rank, kname, n, *fired,
+			cds_ft_status_to_string(s),
+			cds_ft_status_to_string(s2), nd, hc,
+			!*fired ? "-" : as_was ? "as was" : "WRONG",
+			moved ? "moved" : "WRONG");
+		rc = -1;
+	}
+
+	free(dbefore);
+	free(sbefore);
+	free(dafter);
+	free(safter);
+	if (drain_trie(dst) < 0 || drain_trie(src) < 0)
+		rc = -1;
+	rcu_barrier();
+	cds_ft_destroy(dst);
+	cds_ft_destroy(src);
+	cds_ft_group_destroy(group);
+	return rc;
+}
+
+static int test_merge_cut_unchanged(void)
+{
+	long *const knob[] = { &cds_ft_fault_alloc_countdown,
+		&cds_ft_fault_reserve_countdown,
+		&cds_ft_fault_flip_countdown };
+	static const char *const kname[] = { "alloc", "reserve", "flip" };
+	unsigned int shape, k, fine, list, rank;
+	unsigned long total = 0;
+	int rc = 0;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_merge_cut_unchanged: skipped, merge compiled out "
+			"(-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (shape = 0; shape < CAA_ARRAY_SIZE(mcu_shapes); shape++)
+	for (fine = 0; fine < 2; fine++)
+	for (list = 0; list < 2; list++)
+	for (rank = 0; rank < 2; rank++) {
+		unsigned long failed[CAA_ARRAY_SIZE(knob)] = { 0 }, nr = 0;
+
+		for (k = 0; k < CAA_ARRAY_SIZE(knob); k++) {
+			int fired = 1;
+			long n;
+
+			for (n = 0; n < 1000 && fired; n++) {
+				if (mcu_run(&mcu_shapes[shape], shape,
+						knob[k], kname[k], n, fine,
+						list, rank, &fired))
+					rc = -1;
+				failed[k] += fired;
+			}
+			if (fired) {
+				fprintf(stderr, "merge_cut_unchanged: %s "
+					"knob %s still fires\n",
+					mcu_shape_name[shape], kname[k]);
+				rc = -1;
+			}
+			nr += failed[k];
+		}
+		diag("merge_cut_unchanged: %s %s list=%u rank=%u: failed "
+			"alloc=%lu reserve=%lu flip=%lu",
+			mcu_shape_name[shape], fine ? "fine" : "coarse", list,
+			rank, failed[0], failed[1], failed[2]);
+		if (!nr) {
+			fprintf(stderr, "merge_cut_unchanged: %s %s list=%u "
+				"rank=%u: no run failed\n",
+				mcu_shape_name[shape], fine ? "fine" : "coarse",
+				list, rank);
+			rc = -1;
+		}
+		total += nr;
+	}
+	diag("merge_cut_unchanged: %lu failed merges", total);
+	return rc;
+}
+
+/*
  * OOM coverage for the RE-ROOTED source, GLUE diverge dst: a sub-position
  * source whose subtree root is EXTERNAL (@shape 0: src@"a", a single key) or
  * COMPRESSED (@shape 1: src@"x", a compressed "ab" run), merged at "mb" which
@@ -52744,6 +52940,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_detach_cell_take_enomem);
 	RUN_TEST(test_remove_commit_enomem);
 	RUN_TEST(test_glue_commit_revert);
+	RUN_TEST(test_merge_cut_unchanged);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);
