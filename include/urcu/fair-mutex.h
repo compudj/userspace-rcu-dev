@@ -1211,6 +1211,21 @@ struct __cds_fair_mutex_bw_stats {
 	 * request, or spins on.
 	 */
 	unsigned long look_spent;
+	/*
+	 * Park requests of the starved waiter which a section did not
+	 * grant (__cds_fair_mutex_bw_serve()).  Refused: the lock was free
+	 * for it.  Dropped: it was offered the lock, and the offer may since
+	 * have been taken back.  Unlike free_park_*, these count in every
+	 * QLOCK section, not only in a release which leaves the lock free.
+	 */
+	unsigned long starved_park_refused, starved_park_dropped;
+	/*
+	 * FUTEX_WAIT calls of unlock() on node->pinned with PIN_WAIT set
+	 * (__cds_fair_mutex_bw_pins_wait()).  pin_woken counts those which
+	 * returned 0: a wake, or a spurious wake-up.  The others returned
+	 * at once (EAGAIN) or on a signal (EINTR).
+	 */
+	unsigned long pin_sleep, pin_woken;
 };
 #define __CDS_FM_STAT(t, f)	uatomic_inc(&(t)->pol.st.f)
 #define __CDS_FM_STAT_ADD(t, f, v)	uatomic_add(&(t)->pol.st.f, v)
@@ -1952,6 +1967,12 @@ void __cds_fair_mutex_bw_serve(struct __cds_fair_mutex_bw *t,
 			bool run = uatomic_load(&a->state, CMM_RELAXED) ==
 				CDS_FAIR_MUTEX_BW_RUN;
 
+			if (t->starved == a) {
+				if (run)
+					__CDS_FM_STAT(t, starved_park_refused);
+				else
+					__CDS_FM_STAT(t, starved_park_dropped);
+			}
 			/*
 			 * Dropped (OFFERED or RETRACTED): the starved waiter
 			 * spent its budget all the same.  See above.
@@ -3422,11 +3443,14 @@ bool __cds_fair_mutex_bw_trylock(struct __cds_fair_mutex_bw *t,
  * FM-A+two-pinners).
  */
 static inline
-void __cds_fair_mutex_bw_pins_wait(struct __cds_fair_mutex_bw_node *w)
+void __cds_fair_mutex_bw_pins_wait(struct __cds_fair_mutex_bw *t,
+		struct __cds_fair_mutex_bw_node *w)
 {
 	unsigned int i;
 	int32_t v;
+	int ret;
 
+	(void) t;	/* Statistics only. */
 	for (i = 0; i < CDS_FAIR_MUTEX_WAIT_ATTEMPTS; i++) {
 		if (!uatomic_load(&w->wake_pinned, CMM_ACQUIRE) &&
 				!uatomic_load(&w->pinned, CMM_ACQUIRE))
@@ -3445,10 +3469,13 @@ void __cds_fair_mutex_bw_pins_wait(struct __cds_fair_mutex_bw_node *w)
 				continue;
 			v |= CDS_FAIR_MUTEX_BW_PIN_WAIT;
 		}
-		if (futex_noasync(&w->pinned, CDS_FAIR_MUTEX_FUTEX_WAIT, v,
-				NULL, NULL, 0) &&
-				errno != EAGAIN && errno != EINTR)
+		__CDS_FM_STAT(t, pin_sleep);
+		ret = futex_noasync(&w->pinned, CDS_FAIR_MUTEX_FUTEX_WAIT, v,
+				NULL, NULL, 0);
+		if (ret && errno != EAGAIN && errno != EINTR)
 			abort();
+		if (!ret)
+			__CDS_FM_STAT(t, pin_woken);
 	}
 	/* The count is 0 and stays 0: drop our flag. */
 	uatomic_store(&w->pinned, 0, CMM_RELAXED);
@@ -3583,7 +3610,7 @@ out:
 	 */
 	if (uatomic_load(&w->pinned, CMM_ACQUIRE) ||
 			uatomic_load(&w->wake_pinned, CMM_ACQUIRE))
-		__cds_fair_mutex_bw_pins_wait(w);
+		__cds_fair_mutex_bw_pins_wait(t, w);
 	return ret;
 }
 
