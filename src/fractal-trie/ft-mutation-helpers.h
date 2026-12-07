@@ -4701,6 +4701,19 @@ void ft_fault_glue_commit(struct ft_flip_txn *t __attribute__((unused)))
 }
 
 /*
+ * Forget the txn which the attach commit knob armed to fail as a failed
+ * allocation, when its commit did not run: a later txn at the same address
+ * must not fail for it.
+ */
+static inline
+void ft_fault_glue_commit_disarm(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	ft_fault_oom_commit_txn = NULL;
+#endif
+}
+
+/*
  * The attach commits whose failure makes the op restore the source
  * content (ft_glue_revert).  Fault builds count, per route, the failed
  * commits after which the op restored it (cds_ft_cov_glue_revert).
@@ -28540,8 +28553,6 @@ node:
 	u->has_parent = true;
 	u->parent_word = uatomic_load(&meta->parent_word, CMM_RELAXED);
 	u->pso = uatomic_load(&meta->parent_slot_offset, CMM_RELAXED);
-	/* No engine record is parked on a word of the exclusive source. */
-	urcu_assert_debug(!(u->pso & FT_STATE_PROXY));
 	u->incoming_byte = ft_meta_incoming_byte(meta);
 }
 

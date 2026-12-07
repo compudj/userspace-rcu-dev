@@ -4690,13 +4690,6 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		bool have_insert = false;
 		unsigned long old_count = 0, swap_count;
 		/*
-		 * The key-end byte stamped in the cell of @swap_ft's prefix
-		 * head (below), and its old value.  A failed attempt puts it
-		 * back before it returns MEMORY_ERROR.
-		 */
-		struct cds_ft_metadata *gs_stamp_meta = NULL;
-		uint8_t gs_stamp_old = 0;
-		/*
 		 * Snapshots of the seam count at the reads of @swap_count and
 		 * @old_count.  The dst adds check that no seam came in between.
 		 */
@@ -4783,6 +4776,14 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	bool gs_open = false;
 	/* The refusals of the empty-swap detach in this op. */
 	unsigned int gs_refusals = 0;
+	/*
+	 * The key-end byte stamped in the cell of @swap_ft's prefix head
+	 * (below), and its old value.  An attempt which fails puts it back:
+	 * at the top of the next attempt, or before it returns
+	 * MEMORY_ERROR.
+	 */
+	struct cds_ft_metadata *gs_stamp_meta = NULL;
+	uint8_t gs_stamp_old = 0;
 
 	/*
 	 * Initialized even when the loop brackets no attempt:
@@ -4791,6 +4792,14 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 */
 	ft_txn_op_init(dst_ft, &optxn);
 retry_swap:
+	/*
+	 * A bail of the previous attempt may come after the stamp: put the
+	 * byte back before this attempt reads or stamps it again.
+	 */
+	if (gs_stamp_meta) {
+		ft_meta_incoming_byte_set(gs_stamp_meta, gs_stamp_old);
+		gs_stamp_meta = NULL;
+	}
 	if (gs_bracket) {
 		ft_op_begin(&optxn);
 		gs_open = true;
@@ -4927,7 +4936,6 @@ retry_swap:
 		 * reads the byte of a zero-length key, and swap_ft is
 		 * exclusive, so set it before the build.
 		 */
-		gs_stamp_meta = NULL;
 		if (key_len && swap_rmeta->external_nodes) {
 			struct ft_ord_cell *sc = ft_head_set_key_end_byte(dst_ft,
 				ft_dereference_external(swap_rmeta->external_nodes),
@@ -5566,6 +5574,8 @@ retry_swap:
 				ins_cst = ft_glue_publish_replace(dst_ft,
 					glue_publish_txn, &glue_insert,
 					swap_run_arg);
+				/* It can destroy the txn without a commit. */
+				ft_fault_glue_commit_disarm();
 				glue_publish_txn = NULL;	/* consumed */
 				glue_insert.txn = NULL;	/* the commit reclaimed it */
 			}
