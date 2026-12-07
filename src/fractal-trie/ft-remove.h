@@ -45,13 +45,15 @@
  *     replacement, and a promote is always replaced in place;
  *   - the external promote into a compressed parent.
  *   The compressed-parent replace with no external head to promote
- *   commits nothing.  ft_detach_node_replace_compressed_parent()
- *   returns -EAGAIN for it.  It could only commit for a compressed node
- *   at the trie root, and no writer publishes a compressed root.  A
- *   debug build asserts that.  So every success path arms @pub.
+ *   commits nothing: ft_detach_node_replace_compressed_parent()
+ *   returns -EAGAIN.  Replacing the compressed node would be correct
+ *   only at the trie root, and no writer publishes a compressed root.
+ *   A debug build asserts that the node has a parent.  So every success
+ *   path arms @pub.
  *
- *   The callers rely on it.  After a success they assert @pub->armed
- *   and free the cell.  They have no second commit to unsplice it.
+ *   cds_ft_remove and cds_ft_remove_all rely on it.  After a success
+ *   they assert @pub->armed and free the cell.  They have no second
+ *   commit to unsplice it.
  */
 
 /*
@@ -66,22 +68,24 @@
  *     lookups).  Replace cn->child with the external chain head.
  *
  *   - Otherwise: the compressed parent would be left with no child.
- *     Return -EAGAIN: the plan is stale.  The compressed node is never
- *     the trie root, which a debug build asserts.
+ *     Return -EAGAIN: below the root, the plan is stale (see the
+ *     comment at the bail).  A debug build asserts that the compressed
+ *     node is not the trie root.
  */
 /*
- * @ctx is the op's lock context.  Both acquires below are lock-set members.
- * Each takes its node's own word.
+ * @ctx is the op's lock context.  The acquire of @cn in the promote arm
+ * below is a lock-set member.  It takes the node's own word.
  *
  * @freeze_leaf (@freeze_len entries), when set, is the removed external leaf
- * whose chain freezes in @txn.  It is recorded here, after each arm's
+ * whose chain freezes in @txn.  The promote arm records it after its
  * acquire.  The reason: its chain's holder can be @iter_node_flag itself (a
- * leaf straight under the compressed parent), and only these acquires take
- * that node.
+ * leaf straight under the compressed parent).  Only that acquire takes that
+ * node.
  *
  * History: the caller used to record it first.  -DFT_DEBUG_CHAIN_HOLD then read
  * it holding nothing 4 / 19 / 1 times per ft_inv leg (per-node / exponential /
- * root-only, two lock spacings since removed), all in the retiring arm below.
+ * root-only, two lock spacings since removed).  All of them were in the
+ * compressed -> fresh-internal replace, since removed.
  */
 static
 int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
@@ -101,7 +105,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 {
 	/*
 	 * Does the op hold the SKIP_X dual's derived grandparent?  The acquire
-	 * answers this at each of the three publishes below.  The answer is
+	 * answers this at each of the two publishes below.  The answer is
 	 * the return value of ft_lock_skip_dual_gp.  It is true for REGISTERED
 	 * or SHARED, which is the assert's own predicate.
 	 *
@@ -128,10 +132,14 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 	 * publish that unlinks it (atomic detach, §4.B).
 	 *
 	 * The caller reserves @txn before any side-effect (its orphan walk is
-	 * read-only).  So the pre-flip ft_set_parent here still reaches an
-	 * allocation-free point of no return.  It commits through
-	 * ft_ord_cell_flip_into, which cannot fail.  On any failure below the
-	 * caller destroys @txn.
+	 * read-only).  It commits through ft_ord_cell_flip_into, which cannot
+	 * fail for lack of memory.  Who owns @txn on return:
+	 *  - 0: the commit consumed it, or (@record_only) the records are
+	 *    left in it for a later commit;
+	 *  - -EAGAIN: unless @record_only, it is gone.  Either the commit
+	 *    consumed it, or this function destroyed it before the commit;
+	 *  - -EDOM: returned only with @record_only, before any record.  The
+	 *    caller keeps it.
 	 */
 	/*
 	 * Resolve the retired compressed node once, through the shared
@@ -143,14 +151,12 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 	 * cds_ft_item_to_metadata() faults on the skip_len bits (the
 	 * ft-remove.h detach segv).
 	 *
-	 * @src_cn is the live compressed node.  The deref sites (src_meta, the
-	 * tombstone freeze, the free) must use it.  The raw @iter_node_flag is
-	 * kept only as the expected-old of the forward CAS: it must match the
-	 * SKIP_X stored in the grandparent slot.
+	 * @src_cn is the live compressed node.  Dereference it, never the raw
+	 * @iter_node_flag.
 	 *
 	 * A rewind > 0 means that a peer chain-merge moved the encoded
 	 * position shallower.  The detach premise is then stale.  Bail before
-	 * any build, so that the caller re-descends.
+	 * any acquire or record, so that the caller re-descends.
 	 */
 	unsigned int iter_rewind;
 	struct cds_ft_compressed_node *src_cn = ft_compressed_node_ptr(
@@ -658,26 +664,27 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 	{
 		/*
 		 * No external head to promote: @src_cn would be left with no
-		 * child.  Replacing it with an empty internal is right only
-		 * at the root, where an empty internal is the empty trie.
+		 * child.  ft_detach_node prunes single-child ancestors up to
+		 * the root, and a compressed node has a single child.  So the
+		 * climb ends at a childless compressed node only when that
+		 * node is the root.  Below the root, a peer changed the tree
+		 * after the climb read it: the plan is stale.  Bail and let
+		 * the caller re-descend, as the rewind and acquire-miss bails
+		 * above do.  Nothing is acquired, recorded or stored here.
+		 * The caller does not destroy @txn on -EAGAIN, so destroy it
+		 * here.
 		 *
-		 * Below the root, the same publish would wire a childless
-		 * internal into a live parent slot, and that node would stay
-		 * there.  It is the "dead interior node" that cds_ft_verify
-		 * names, and it breaks ordered navigation.  The plan that led
-		 * here is stale; the tree is not broken.  So bail and let the
-		 * caller re-descend, exactly as the rewind and DLM
-		 * acquire-miss bails above do.  Nothing is acquired, recorded
-		 * or stored here.  The caller skips the destroy of @txn on
-		 * -EAGAIN, so destroy it here.
+		 * @src_cn is never the root: no writer publishes a compressed
+		 * root (see ft_root_assert_not_compressed).  A debug build
+		 * asserts it.  A release build returns the same -EAGAIN.  If
+		 * the root ever were compressed, the shape would not change,
+		 * so the caller's retry would get -EAGAIN again.
 		 *
-		 * And @src_cn is never the root.  No writer publishes a
-		 * compressed root (see ft_root_assert_not_compressed).  A
-		 * debug build asserts it.  A release build takes the same
-		 * -EAGAIN.  That exit publishes nothing, and every caller
-		 * handles it.  A commit here would have to carry the
-		 * caller's cell unsplice (@fuse_cell) or run (@run) too, or
-		 * the remove would exit with @pub unarmed.
+		 * Do not replace @src_cn with an empty internal.  Below the
+		 * root, that leaves the "dead interior node" which
+		 * cds_ft_verify reports.  A commit here would also have to
+		 * carry the caller's @fuse_cell or @run, or @pub would stay
+		 * unarmed.
 		 */
 		struct cds_ft_inode_flag *pub_parent;
 
@@ -4095,7 +4102,7 @@ int ft_detach_node(struct cds_ft *ft,
 	 * cn->child with the external node directly.
 	 *
 	 * Otherwise, the compressed node would be left with no child.
-	 * The replace returns -EAGAIN: the plan is stale.
+	 * The replace returns -EAGAIN (see the comment at its bail).
 	 */
 	if (ft_node_compressed(iter_node_flag) ||
 	    ft_node_skip_compressed(iter_node_flag)) {
@@ -4555,9 +4562,12 @@ int ft_detach_node(struct cds_ft *ft,
 				count_delta, freeze_leaf, freeze_len);
 			if (ret) {
 				/*
-				 * -EAGAIN: the commit CONSUMED @orphan_txn
-				 * (a peer won mid-flip).  Only a failure
-				 * before the commit (-ENOMEM) leaves it live.
+				 * -EAGAIN: @orphan_txn is gone.  Either the
+				 * commit consumed it (a peer won mid-flip),
+				 * or the replace destroyed it before the
+				 * commit.  On -EDOM it is still live, and
+				 * destroyed here unless it is the fold's
+				 * shared txn.
 				 */
 				if (ret != -EAGAIN && !fold_replace)
 					ft_flip_txn_destroy(orphan_txn);
@@ -5510,16 +5520,9 @@ int ft_detach_node(struct cds_ft *ft,
 						 * this commit
 						 * (ft_chain_compress_fused ->
 						 * ft_remove_commit_rec).  So
-						 * signal the caller.  A
-						 * standalone two-commit
-						 * unsplice would re-record the
-						 * (now stale) head/tail
-						 * neighbour edge.  That would
-						 * reopen a cross-view window:
-						 * a reader sees the removed
-						 * key's cell as the ordered
-						 * min after its structural
-						 * removal.
+						 * signal the caller: it
+						 * asserts @pub->armed after a
+						 * success.
 						 *
 						 * @pub is non-NULL only on the
 						 * fuse_cell point-remove path.
@@ -6530,8 +6533,8 @@ int ft_detach_node(struct cds_ft *ft,
 		 * - a compressed grandparent's SKIP_X dual.
 		 * Commit them in ONE flip with @fuse_cell's unsplice.
 		 * This is the recompaction dual of the in-place fusion
-		 * above.  Signal it via pub->armed, so the caller skips
-		 * the standalone unsplice.
+		 * above.  Signal it via pub->armed: the caller asserts it
+		 * after a success.
 		 *
 		 * A compressed grandparent publishes into cn->child.  Every
 		 * reader that descends a compressed child now resolves a flip
@@ -9328,10 +9331,10 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 * peer:
 	 *
 	 *  - A successor was appended between the reads.  A "sole entry"
-	 *    (@fuse_remove, unsplice txn reserved) then went down the PROMOTE
-	 *    lane, which swapped the head's cell for a fresh one.  The
-	 *    two-commit tail then drove the unsplice of the swapped-out cell
-	 *    forward forever, because its expected-olds can never match.
+	 *    (@fuse_remove) then went down the PROMOTE lane, which swapped
+	 *    the head's cell for a fresh one.  The two-commit tail (since
+	 *    removed) then drove the unsplice of the swapped-out cell
+	 *    forward forever, because its expected-olds could never match.
 	 *    Measured as a memcg kill within seconds.
 	 *  - A successor was removed between the reads.  This is the mirror
 	 *    image: a key was pruned with its cell left in the list
@@ -10870,12 +10873,13 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 *
 				 * ☠ PRE-COMMIT TERMINAL.  @txn already
 				 * carries the §4.B guard, the count records
-				 * and the registered holder lock.
-				 * ft_remove_one_commit, below, drains @txn on
-				 * a failed commit.  A retry return skips it.
-				 * Leaving without the destroy is how a bail
-				 * leaks FT_STATE_LOCK and refuses every peer
-				 * the holder forever.
+				 * and the registered holder lock.  On a
+				 * failed commit, ft_remove_one_commit (below)
+				 * drains @txn.  A retry return never reaches
+				 * it, so it must destroy @txn itself.  A bail
+				 * without that destroy leaks FT_STATE_LOCK on
+				 * the holder.  Every peer is then refused the
+				 * holder forever.
 				 */
 				if (!ft_hlist_chain_plan_ok(ft, ft_flip_txn_handle(txn),
 						chain_head, nr_frozen)) {

@@ -1840,11 +1840,6 @@ void ft_maybe_prefetch_nta(const void *ptr)
  * re-root the trie build the new root as an internal node before they
  * publish it: ft_make_root_internal_glue and ft_build_extracted_root_glue.
  *
- * Each root recorder and root publisher asserts it on the value it installs
- * (ft_root_assert_publishable).  ft_detach_node_replace_compressed_parent()
- * asserts it in a debug build, when it finds a compressed node with no child
- * left.
- *
  * So a reader must never observe a compressed root.
  * ft_root_assert_not_compressed() (defined after the skip-compressed helpers
  * below) asserts it on EVERY reader root load.  The assert runs after
@@ -1853,6 +1848,11 @@ void ft_maybe_prefetch_nta(const void *ptr)
  * root is then caught at first observation, not as downstream descent
  * corruption.  A NULL root (untagged) passes.  The assert is compiled out
  * under NDEBUG.
+ *
+ * The writers check it too.  Each root recorder and root publisher asserts
+ * it on the value it installs (ft_root_assert_publishable).
+ * ft_detach_node_replace_compressed_parent() checks it with
+ * urcu_assert_debug(), when it finds a compressed node with no child left.
  */
 #define ft_root_dereference_prefetch(ft)				\
 	ft_root_assert_not_compressed(					\

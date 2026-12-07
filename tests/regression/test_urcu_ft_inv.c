@@ -29745,19 +29745,18 @@ static uint64_t skra_u64(unsigned int r, unsigned int k)
  * THE PREFIX SHAPE, and why the row needs a second one.  In the leaf shape
  * above every key is a full fixed-width key, so a removal that empties its slot
  * is an IN-PLACE leaf detach and fuses the dead cell's unsplice into its own
- * structural flip.  remove_all's TWO-COMMIT tail -- publish the removal first,
- * unsplice second -- was then dead code: measured with an arm counter (since
- * removed with the tail), two_commit_arm == 0 over 150 rounds x 64 keys x 3
- * lanes, which is why restoring the tail's discarded-status form left the row
- * GREEN.
+ * structural flip.  remove_all used to have a TWO-COMMIT tail: publish the
+ * removal first, unsplice second.  In the leaf shape, that tail was dead code.
+ * An arm counter, since removed with the tail, measured two_commit_arm == 0
+ * over 150 rounds x 64 keys x 3 lanes.  This is why restoring the tail's
+ * discarded-status form left the row GREEN.
  *
  * @guard "Bk" is a strict PREFIX of the target "Bkd", so the node at "Bk" is an
  * internal holder carrying external_nodes (the guard's own chain) with exactly
  * ONE body child (the target's chain).  Emptying that child leaves the holder
  * childless-with-externals, so the detach PROMOTES the guard's chain to the
- * parent -- @topmost_external_nodes.  That promote fuses the unsplice too
- * (@pub armed), so the two-commit tail does not run here either: see the @pub
- * doc of ft_detach_node.
+ * parent (@topmost_external_nodes).  That promote fuses the unsplice too
+ * (@pub armed): see the @pub doc of ft_detach_node.
  */
 static size_t skra_key(struct cds_ft *ft, unsigned int r, unsigned int k,
 		bool prefix_shape, bool guard, uint8_t *buf)
@@ -30036,10 +30035,9 @@ static int inv_concurrent_remove_all_run(bool ordered_list, bool coarse,
 			 * THE GUARD MUST HAVE SURVIVED.  It shares the target's
 			 * holder, and the removal that empties that holder
 			 * PROMOTES the guard's chain to the parent.  A promote
-			 * that loses it -- or a two-commit tail that unspliced
-			 * its cell and freed it -- shows up here and nowhere
-			 * else: the guard is not part of the target's chain, so
-			 * the accounting below would never miss it.
+			 * that loses it shows up here and nowhere else.  The
+			 * guard is not part of the target's chain, so the
+			 * accounting below would not notice its loss.
 			 */
 			if (prefix_shape) {
 				klen = skra_key(c.ft, r, k, true, true, key);
@@ -30195,9 +30193,8 @@ static int inv_concurrent_remove_all_coarse(void)
 }
 
 /*
- * The PREFIX+PROMOTE arm.  Its promote fuses the unsplice too.  So, like the
- * leaf arms, it does not reach remove_all's two-commit ordered-list tail (see
- * the @pub doc of ft_detach_node).
+ * The PREFIX+PROMOTE arm.  Its promote fuses the unsplice too, like the leaf
+ * arms (see the @pub doc of ft_detach_node).
  */
 static int inv_concurrent_remove_all_prefix(void)
 {
@@ -30926,16 +30923,13 @@ static int inv_concurrent_insert_replace_coarse(void)
 }
 
 /*
- * The ORDERED-LIST arm, and it is not a duplicate of the row above: it is the
- * only one that reaches remove_all's TWO-COMMIT TAIL.  With the list on, a
- * shape that could not fuse the dead head cell's unsplice into its structural
- * flip (@pub unarmed -- the prefix, recompaction and compressed-parent shapes)
- * publishes the removal FIRST and unsplices SECOND.  That second commit used to
- * have its status discarded, on the premise that an "ABORT [is] unreachable
- * under its current exclusion" -- true only while remove_all demanded caller
- * writer-exclusion.  Converting it deletes the premise, and an aborted unsplice
- * leaves the key gone from the structural index but still in the ordered list,
- * then frees its cell while the list still points at it.
+ * The ORDERED-LIST arm.  It is inv_concurrent_remove_all_nolist with the
+ * ordered list on.  Each remove_all then also unsplices the dead head's cell.
+ * Its structural flip carries that unsplice (see the @pub doc of
+ * ft_detach_node).  A debug build asserts it after each success.
+ *
+ * History: this row was added for remove_all's TWO-COMMIT tail, since
+ * removed.  That tail published the removal first and unspliced second.
  */
 static int inv_concurrent_remove_all_list(void)
 {

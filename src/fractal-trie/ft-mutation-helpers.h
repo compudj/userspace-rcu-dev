@@ -11124,6 +11124,24 @@ enum { FT_RTAKE_CALL, FT_RTAKE_HELD, FT_RTAKE_TOOK, FT_RTAKE_MISS,
 #endif
 
 /*
+ * Assert that @new_root may be installed at a trie root: it is not a
+ * compressed or skip-compressed node.  This is the writer side of the
+ * root-is-internal invariant; ft_root_assert_not_compressed is the reader
+ * side.  Each root recorder and root publisher calls it on the value it
+ * installs.  A writer which breaks the invariant then stops at the publish,
+ * not at a later reader.  Skip a flip proxy: it is a value in flight.  NULL
+ * passes.  Like the reader side, this is compiled out under NDEBUG.
+ */
+static inline
+void ft_root_assert_publishable(const void *new_root)
+{
+	struct cds_ft_inode_flag *nf = (struct cds_ft_inode_flag *) new_root;
+
+	if (!ft_node_flip_proxy(nf))
+		(void) ft_root_assert_not_compressed(nf);
+}
+
+/*
  * Record a TRIE ROOT edge.  The kind depends on the trie the slot belongs to,
  * not on @t's named trie (see the body):
  *   - @t holds that trie's @root_lock: record through ft_flip_txn_record_tag
@@ -11178,24 +11196,6 @@ enum { FT_RTAKE_CALL, FT_RTAKE_HELD, FT_RTAKE_TOOK, FT_RTAKE_MISS,
  * ft_graft).  Each root is asked about its own trie and its own @root_lock, so
  * the other trie never decides how a root is recorded.
  */
-/*
- * The writer side of the root-is-internal invariant.  No writer may publish a
- * compressed / skip-compressed node at a trie root (see
- * ft_root_assert_not_compressed, the reader side).  Each root recorder and
- * root publisher asserts it on the value it installs, so that a writer which
- * breaks it stops at the publish, not at some later reader.  A flip proxy is
- * a value in flight and is skipped.  NULL passes.  Compiled out under NDEBUG,
- * like the reader side.
- */
-static inline
-void ft_root_assert_publishable(const void *new_root)
-{
-	struct cds_ft_inode_flag *nf = (struct cds_ft_inode_flag *) new_root;
-
-	if (!ft_node_flip_proxy(nf))
-		(void) ft_root_assert_not_compressed(nf);
-}
-
 static inline
 void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 		void *old_ptr, void *new_ptr)

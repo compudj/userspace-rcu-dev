@@ -50467,12 +50467,13 @@ static int test_rank_reader_promote_threshold(void)
  *
  * Every success path of ft_detach_node fuses the unsplice.  The
  * compressed-parent replace with no external head to promote returns
- * -EAGAIN: it could only commit at a compressed root, which no writer
- * publishes.  ft_detach_node_replace_compressed_parent() asserts that
- * in a debug build.
+ * -EAGAIN.  Replacing the compressed node would be correct only at a
+ * compressed root, which no writer publishes.
+ * ft_detach_node_replace_compressed_parent() asserts in a debug build
+ * that the node is not the root.
  *
- * That shape cannot be built.  So this test builds the shapes closest
- * to it, and removes every key.  unsplice_build_keys() builds them as
+ * A compressed root cannot be built.  So this test builds the shapes
+ * closest to it, and removes every key.  unsplice_build_keys() builds them as
  * key families:
  *  - a lone key, short (0) and long (1): the root empties;
  *  - a prefix key above long tails (2, 3, 6, 7): an external head is
@@ -50768,7 +50769,10 @@ static int test_remove_unsplice_shapes(void)
 						return -1;
 	fprintf(stderr, "# remove_unsplice_shapes: point %lu, remove_all %lu keys removed\n",
 		nr_point_gone, nr_all_gone);
-	/* A run which removed no key would check nothing. */
+	/*
+	 * Fail when no point remove or no remove_all removed a key: the
+	 * test would then check nothing.
+	 */
 	return (nr_point_gone && nr_all_gone) ? 0 : -1;
 }
 
