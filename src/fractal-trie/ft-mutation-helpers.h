@@ -4641,6 +4641,7 @@ extern long cds_ft_fault_unlink_refusals;
 extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;
+extern unsigned long cds_ft_cov_graft_swap_refusals;
 #endif
 
 /*

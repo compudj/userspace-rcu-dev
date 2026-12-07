@@ -1734,6 +1734,12 @@ long cds_ft_fault_cell_take_countdown = -1;
  */
 unsigned long cds_ft_cov_detach_refusals;
 unsigned long cds_ft_cov_detach_commit_enomem;
+
+/*
+ * The refused empty-swap detaches of cds_ft_graft_swap which re-descend
+ * (-EAGAIN).  See FT_GRAFT_SWAP_REFUSALS_MAX.
+ */
+unsigned long cds_ft_cov_graft_swap_refusals;
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT

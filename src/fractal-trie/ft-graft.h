@@ -4229,6 +4229,61 @@ enum ft_graft_swap_case ft_graft_swap_descend(struct cds_ft *ft,
 	return FT_GRAFT_SWAP_EXACT;
 }
 
+/*
+ * The refusals of graft_swap's empty-swap detach.  No peer writer can
+ * make that ft_detach_node refuse:
+ *  - the bulk gate sends the point ops of dst to the FT-wide lock, which
+ *    the op holds;
+ *  - the bulk lock excludes the other bulk ops;
+ *  - an exclusive or externally synchronized dst has its writers
+ *    serialized by the caller.
+ * The op itself holds none of the locks which that detach takes.  Only
+ * the lock fault knob can make it refuse (cds_ft_fault_lock_countdown).
+ * It refuses once, then disarms itself.  So in a build without
+ * FEATURE_FT_FAULT_INJECT, the first refusal means a broken invariant,
+ * and the process stops.
+ *
+ * A fault build re-descends after a refusal.  A detach which kept
+ * refusing would make the op retry forever.  So the process stops past
+ * FT_GRAFT_SWAP_REFUSALS_MAX refusals in one op.  The bound only has to
+ * exceed the one refusal of the lock knob.
+ */
+#ifdef FEATURE_FT_FAULT_INJECT
+#define FT_GRAFT_SWAP_REFUSALS_MAX	1024U
+#endif
+
+/*
+ * Stop the process: graft_swap's empty-swap detach was refused
+ * @refusals times in one op.  No peer writer can refuse it.
+ */
+static __attribute__((noinline, cold, noreturn))
+void ft_graft_swap_refusals_abort(const struct cds_ft *dst_ft,
+		unsigned int refusals)
+{
+	fprintf(stderr, "FT GRAFT SWAP: the empty-swap detach of cds_ft %p "
+		"refused %u times in one op.  No peer writer can refuse it: "
+		"an invariant is broken.  Aborting.\n",
+		(const void *) dst_ft, refusals);
+	fflush(stderr);
+	abort();
+}
+
+/*
+ * Stop the process: graft_swap's empty-swap detach returned @ret, which
+ * the op cannot report.  -EDOM needs a fold, and the detach asks for
+ * none.  -ENOENT needs a peer writer, and none runs there.
+ */
+static __attribute__((noinline, cold, noreturn))
+void ft_graft_swap_errno_abort(const struct cds_ft *dst_ft, int ret)
+{
+	fprintf(stderr, "FT GRAFT SWAP: the empty-swap detach of cds_ft %p "
+		"returned %d, which needs a fold (-EDOM) or a peer writer "
+		"(-ENOENT).  It has neither: an invariant is broken.  "
+		"Aborting.\n", (const void *) dst_ft, ret);
+	fflush(stderr);
+	abort();
+}
+
 enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		const uint8_t *_key, size_t _key_len,
 		struct cds_ft *swap_ft)
@@ -4601,6 +4656,8 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	const bool gs_bracket = dst_ft->lock_fine && swap_ft->exclusive;
 	struct ft_op optxn;
 	bool gs_open = false;
+	/* The refusals of the empty-swap detach in this op. */
+	unsigned int gs_refusals = 0;
 
 	/*
 	 * Initialized even when the loop brackets no attempt:
@@ -4622,13 +4679,11 @@ retry_swap:
 	RSPIN_ENTER_X(4, rs_depth, 2, gs_bracket);
 	RSPIN_SITE_ENTER(2, rs_depth, gs_bracket);
 		/*
-		 * MW LOCK_FINE drop: the re-descend point.  graft_swap's commit
-		 * is failure-free under the FT-wide lock.  With the lock
-		 * dropped, a peer can relocate the contended dst spine between
-		 * this op's descent and its commit.  The empty-swap prune's
-		 * ft_detach_node then cannot lock the recompacting ancestor and
-		 * returns -EAGAIN.  That failure is build-invisible: nothing
-		 * published, dst byte-for-byte as before.
+		 * The re-descend point.  An attempt which fails before it
+		 * publishes anything comes back here, with dst byte-for-byte
+		 * as before.  The empty-swap detach can be refused by the lock
+		 * fault knob (see FT_GRAFT_SWAP_REFUSALS_MAX).  The descent can
+		 * also report a conflict (@d.skip_conflict).
 		 *
 		 * Re-plan against the settled tree.  This mirrors
 		 * ft_graft_keylen's retry_attach and
@@ -5625,6 +5680,13 @@ retry_swap:
 				drun.rlast = ft_subtree_minmax_head(dst_ft, old_child,
 						true);
 			}
+#ifdef FEATURE_FT_FAULT_INJECT
+			/*
+			 * Sample the knob before the detach: it disarms
+			 * itself when it fires.
+			 */
+			const bool fault_armed = ft_fault_lock_armed();
+#endif
 			cds_ft_alloc_reserve_activate(dst_ft, &gs_reserve);
 			struct ft_lock_ctx lctx;
 
@@ -5642,17 +5704,13 @@ retry_swap:
 			 * empty-swap REMOVE, so no swap content is consumed.
 			 * So both tries stay pristine.  It can fail two ways:
 			 *
-			 *  - -EAGAIN: a lock was not taken.  No peer writer
-			 *    holds one here.  The bulk gate sends the point
-			 *    ops of @dst_ft to the FT-wide lock, which this op
-			 *    holds.  The bulk lock excludes the other bulk
-			 *    ops.  An exclusive or externally synchronized
-			 *    @dst_ft has its writers serialized by the caller.
-			 *    So only the lock fault knob refuses a lock here
-			 *    (cds_ft_fault_lock_countdown).  Free this
-			 *    attempt's build-invisible extract cluster +
-			 *    reserve + txns and re-descend (mirrors
-			 *    retry_attach / retry_merge).
+			 *  - -EAGAIN: a lock was not taken.  Only the lock
+			 *    fault knob refuses one here.  A build without
+			 *    it stops the process (see
+			 *    FT_GRAFT_SWAP_REFUSALS_MAX).  A fault build
+			 *    frees this attempt's build-invisible extract
+			 *    cluster + reserve + txns and re-descends
+			 *    (mirrors retry_attach / retry_merge).
 			 *  - -ENOMEM or FT_COMMIT_ENOMEM: an allocation
 			 *    failed.  The detach's txns and its commit use
 			 *    malloc, NOT the node reserve.  So they can still
@@ -5662,6 +5720,17 @@ retry_swap:
 			 *    pin, frees every handle and returns MEMORY_ERROR.
 			 */
 			if (dret == -EAGAIN) {
+				gs_refusals++;
+#ifdef FEATURE_FT_FAULT_INJECT
+				urcu_assert_debug(fault_armed);
+				uatomic_inc(&cds_ft_cov_graft_swap_refusals);
+				if (gs_refusals > FT_GRAFT_SWAP_REFUSALS_MAX)
+					ft_graft_swap_refusals_abort(dst_ft,
+						gs_refusals);
+#else
+				ft_graft_swap_refusals_abort(dst_ft,
+					gs_refusals);
+#endif
 				if (extract_txn) {
 					ft_flip_txn_destroy(extract_txn);
 					extract_txn = NULL;
@@ -5682,8 +5751,10 @@ retry_swap:
 				goto retry_swap;
 			}
 			if (dret != 0) {
-				assert(dret == -ENOMEM ||
-					dret == FT_COMMIT_ENOMEM);
+				if (dret != -ENOMEM &&
+						dret != FT_COMMIT_ENOMEM)
+					ft_graft_swap_errno_abort(dst_ft,
+						dret);
 				goto prep_oom;
 			}
 			(void) dret;
