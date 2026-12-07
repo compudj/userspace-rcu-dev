@@ -1539,6 +1539,13 @@ int cds_ft_fault_commit_oom;
 long cds_ft_fault_reserve_countdown = -1;
 
 /*
+ * Test-only fault injection for the collect of the nodes which a rekey
+ * merge adopts (ft_rs_adopt_collect).  Same arm-to-N semantics: the
+ * (N+1)-th collect fails as its allocation would.
+ */
+long cds_ft_fault_adopt_countdown = -1;
+
+/*
  * Test-only fault injection for the growth of a flip-txn's lock registry
  * (ft_flip_txn_locks_grow) and of its @covered set
  * (ft_flip_txn_covered_grow).  Only a growth past the current capacity

@@ -4618,6 +4618,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_flip_countdown;
 extern long cds_ft_fault_reserve_countdown;
+extern long cds_ft_fault_adopt_countdown;
 extern long cds_ft_fault_lockreg_countdown;
 extern long cds_ft_fault_relafter_countdown;
 extern unsigned long cds_ft_fault_relafter_resv_staged;
@@ -25610,6 +25611,7 @@ struct ft_rank_restate {
 	struct ft_glue *adopt;
 	void **adopted;			/* sorted nodes of @adopt, or NULL */
 	int nr_adopted;
+	bool adopt_done;		/* ft_rs_adopt_collect has run */
 	unsigned long now;		/* the heat epoch */
 	unsigned int nr_nodes;		/* nodes not cut by the stop rule */
 	unsigned int nr_records;	/* existing nodes whose word changes */
@@ -25818,20 +25820,35 @@ int ft_rs_ptr_cmp(const void *a, const void *b)
 /*
  * Collect the nodes which a merge adopts, sorted, so that ft_rs_stays
  * finds them in log time.  They are the children of the dst_origin
- * deferred edges of @rs->adopt.  On out of memory, collect none.  The
- * walk then goes below those nodes.  That is slower, and the result is
- * the same: each of them keeps its depth and its state.
+ * deferred edges of @rs->adopt.  Return 0, or -ENOMEM.
+ *
+ * A caller which can fail calls it before the walk, and bails on
+ * -ENOMEM (the rekey).  Otherwise the walk calls it.  There, on out of
+ * memory, it collects none, and the walk goes below those nodes.
  */
 static
-void ft_rs_adopt_collect(struct ft_rank_restate *rs)
+int ft_rs_adopt_collect(struct ft_rank_restate *rs)
 {
 	int i, n = 0;
 
+	if (rs->adopt_done)
+		return 0;
+	rs->adopt_done = true;
 	if (!rs->adopt || !rs->adopt->nr_deferred)
-		return;
+		return 0;
+#ifdef FEATURE_FT_FAULT_INJECT
+	/* Test-only: fail the allocation below. */
+	if (cds_ft_fault_adopt_countdown >= 0) {
+		if (cds_ft_fault_adopt_countdown == 0) {
+			cds_ft_fault_adopt_countdown = -1;
+			return -ENOMEM;
+		}
+		cds_ft_fault_adopt_countdown--;
+	}
+#endif
 	rs->adopted = malloc(sizeof(void *) * rs->adopt->nr_deferred);
 	if (!rs->adopted)
-		return;
+		return -ENOMEM;
 	for (i = 0; i < rs->adopt->nr_deferred; i++) {
 		const struct ft_glue_deferred_edge *e = &rs->adopt->deferred[i];
 
@@ -25841,6 +25858,7 @@ void ft_rs_adopt_collect(struct ft_rank_restate *rs)
 	}
 	qsort(rs->adopted, (size_t) n, sizeof(void *), ft_rs_ptr_cmp);
 	rs->nr_adopted = n;
+	return 0;
 }
 
 /*
@@ -26048,7 +26066,7 @@ unsigned long ft_rank_restate_walk(struct ft_rank_restate *rs,
 	nf = ft_rs_resolve(rs, top);
 	if (rs->t && ft_rs_fresh(rs, nf))
 		rs->t->rank_restate_top = ft_flag_to_metadata(rs->ft, nf);
-	ft_rs_adopt_collect(rs);
+	(void) ft_rs_adopt_collect(rs);
 	count = ft_rs_node(rs, nf, n, parent_unc, true,
 		ft_rs_stays(rs, nf));
 	free(rs->adopted);

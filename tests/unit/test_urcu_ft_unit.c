@@ -38671,6 +38671,7 @@ extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_rekey_countdown;
 
 extern long cds_ft_fault_reserve_countdown;
+extern long cds_ft_fault_adopt_countdown;
 extern long cds_ft_fault_unlink_refusals;
 extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
@@ -38982,7 +38983,9 @@ extern unsigned long cds_ft_cov_rekey_fill_enomem;
  *     The op returns MEMORY_ERROR;
  *   - alloc: an arena allocation fails (cds_ft_fault_alloc_countdown);
  *   - reserve: a record reservation fails
- *     (cds_ft_fault_reserve_countdown).
+ *     (cds_ft_fault_reserve_countdown);
+ *   - adopt: the merge's collect of the nodes it adopts, before the
+ *     rank re-state walk, fails (cds_ft_fault_adopt_countdown).
  *
  * The dump holds every node reachable from the root, byte for byte, with
  * its metadata, the app nodes of the duplicate chains, the ordered list
@@ -39021,11 +39024,12 @@ enum rfc_knob {
 	RFC_COMMIT_OOM,
 	RFC_ALLOC,
 	RFC_RESERVE,
+	RFC_ADOPT,
 	RFC_NR_KNOB,
 };
 
 static const char *const rfc_knob_name[RFC_NR_KNOB] = {
-	"commit", "commit-oom", "alloc", "reserve",
+	"commit", "commit-oom", "alloc", "reserve", "adopt",
 };
 
 static struct {
@@ -39194,6 +39198,7 @@ static long *rfc_knob_word(enum rfc_knob k)
 	case RFC_COMMIT:
 	case RFC_COMMIT_OOM:	return &cds_ft_fault_commit_countdown;
 	case RFC_ALLOC:		return &cds_ft_fault_alloc_countdown;
+	case RFC_ADOPT:		return &cds_ft_fault_adopt_countdown;
 	default:		return &cds_ft_fault_reserve_countdown;
 	}
 }
@@ -39470,19 +39475,23 @@ static int test_rekey_failed_commit_unchanged(void)
 		rfc.other_ret, rfc.extra, rfc.max_op_calls, rfc.diffs, rfc.heat_counted,
 		rfc.ib_unread);
 	diag("rekey failed commit: knob fired/terminal ops: commit %lu/%lu, "
-		"commit-oom %lu/%lu, alloc %lu/%lu, reserve %lu/%lu; "
-		"graft-point store ENOMEM %lu",
+		"commit-oom %lu/%lu, alloc %lu/%lu, reserve %lu/%lu, "
+		"adopt %lu/%lu; graft-point store ENOMEM %lu",
 		fired_n[0], terminal[0], fired_n[1], terminal[1],
 		fired_n[2], terminal[2], fired_n[3], terminal[3],
+		fired_n[4], terminal[4],
 		uatomic_read(&cds_ft_cov_rekey_store_enomem) - so0);
 	diag("rekey failed commit: fold modes over all settings: none %lu "
 		"drop %lu promote %lu replace %lu collapse %lu",
 		fold_all[0], fold_all[1], fold_all[2], fold_all[3],
 		fold_all[4]);
 	if (!ret && (rfc.diffs || uatomic_read(
-			&cds_ft_cov_rekey_store_enomem) == so0)) {
-		fprintf(stderr, "rekey failed commit: a dump changed, or no "
-			"graft-point store ran out of memory\n");
+			&cds_ft_cov_rekey_store_enomem) == so0 ||
+			terminal[RFC_ADOPT] == 0 ||
+			terminal[RFC_ADOPT] != fired_n[RFC_ADOPT])) {
+		fprintf(stderr, "rekey failed commit: a dump changed, no "
+			"graft-point store ran out of memory, or the adopt "
+			"collect never failed an op\n");
 		ret = -1;
 	}
 	return ret;

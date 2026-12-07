@@ -8521,7 +8521,13 @@ detach_bail:
 		rs.stay = rs_stay;
 		if (merge_dst)
 			rs.adopt = &glue;
-		if (!ft_flip_txn_reserve_extra(txn, rs_bound + 2)) {
+		/*
+		 * Collect the adopted nodes now, while a failure is clean.
+		 * Without them the walk would treat them as moved nodes.
+		 */
+		if (ft_rs_adopt_collect(&rs) < 0 ||
+				!ft_flip_txn_reserve_extra(txn, rs_bound + 2)) {
+			free(rs.adopted);
 			/*
 			 * Nothing is published yet: bail as the cells do.
 			 * S_top' and the detach's copies are freed after the
