@@ -25368,6 +25368,78 @@ void ft_glue_untrack(struct cds_ft *ft, struct ft_glue *g, void *node_ptr)
 }
 
 /*
+ * Return the queued edge of @g that will store @skip's child back-pointer,
+ * when @skip is a SKIP_X form and that edge hangs the child under the
+ * compressed node @skip names.  Return NULL otherwise.
+ *
+ * ft_skip_to_compressed finds a SKIP_X form's node through the child's
+ * back-pointer.  While that back-pointer is still a queued edge of @g, the
+ * stored one names the child's OLD parent, and the lookup returns that
+ * node.  The graft_swap KEY_SHORTER top is such a form: a fresh compressed
+ * prefix over the swap content, whose child edge ft_glue_apply_deferred
+ * stores at the commit.  The queued edge names the right node: its parent
+ * is compressed, its child slot holds the child, and its length is the
+ * form's.
+ *
+ * The answer is the node as of the commit, not the node a slot names now.
+ * Several builders queue a live child under a fresh compressed copy, while
+ * the old node still holds it.  A SKIP_X value read from a reader-reachable
+ * slot then names the OLD node, and this lookup would return the copy when
+ * the two lengths are equal.  So do not pass such a value.
+ *
+ * Every queued edge's parent must still be allocated here: the lookup reads
+ * its child slot.
+ *
+ * NOT for a record_only glue (the rekey fold).  There every queued edge is
+ * RECORDED, and a recorded edge resolves the form against the state before
+ * the commit, whatever the queue order.  So the stored back-pointer is the
+ * answer the fold works with.  Answering through the queued edge instead
+ * made test_rekey_same_path_atomic_or_refused abort in the txn engine
+ * (urcu_txn_sw_record_chain).
+ */
+static
+const struct ft_glue_deferred_edge *ft_glue_skip_child_edge(
+		const struct ft_glue *g, struct cds_ft_inode_flag *skip)
+{
+	struct cds_ft_inode_flag *c;
+	int i;
+
+	if (g->record_only || !ft_node_skip_compressed(skip))
+		return NULL;
+	c = ft_skip_child_ptr(skip);
+	for (i = 0; i < g->nr_deferred; i++) {
+		const struct ft_glue_deferred_edge *e = &g->deferred[i];
+
+		if (e->child != c)
+			continue;
+		if (e->parent && ft_node_compressed(e->parent) &&
+				ft_compressed_node_ptr(e->parent)->child == c &&
+				ft_compressed_node_ptr(e->parent)->len ==
+					ft_skip_len(skip))
+			return e;
+		return NULL;
+	}
+	return NULL;
+}
+
+/*
+ * Return the compressed node a SKIP_X form @skip names, as @g will leave it
+ * at the commit: through its queued child edge when there is one (see
+ * ft_glue_skip_child_edge), else through the stored back-pointer.
+ */
+static
+struct cds_ft_compressed_node *ft_glue_skip_to_compressed(struct cds_ft *ft,
+		const struct ft_glue *g, struct cds_ft_inode_flag *skip)
+{
+	const struct ft_glue_deferred_edge *e;
+
+	e = ft_glue_skip_child_edge(g, skip);
+	if (e)
+		return ft_compressed_node_ptr(e->parent);
+	return ft_skip_to_compressed(ft, skip);
+}
+
+/*
  * Test whether @child names a node currently in the glue's tracked
  * (fresh, unpublished) set.  Match by underlying node identity so a
  * plain-flag tracking entry is found even when @child is the skip-
@@ -25385,7 +25457,7 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
 	if (ft_node_compressed(child))
 		cp = ft_compressed_node_ptr(child);
 	else if (ft_node_skip_compressed(child))
-		cp = ft_skip_to_compressed(ft, child);
+		cp = ft_glue_skip_to_compressed(ft, g, child);
 	else if (ft_node_external(child))
 		return false;	/* externals are never glue-tracked */
 	else
@@ -25397,7 +25469,7 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
 		if (ft_node_compressed(nf))
 			bp = ft_compressed_node_ptr(nf);
 		else if (ft_node_skip_compressed(nf))
-			bp = ft_skip_to_compressed(ft, nf);
+			bp = ft_glue_skip_to_compressed(ft, g, nf);
 		else
 			bp = ft_node_ptr(nf);
 		if (bp == cp)
@@ -26955,9 +27027,33 @@ void ft_glue_defer_edge_origin(struct cds_ft *ft, struct ft_glue *g,
 {
 	int i;
 
-	if (ft_glue_is_fresh(ft, g, child)) {
-		ft_set_parent(ft, child, parent, slot);
-		return;
+	/*
+	 * A fresh child is stored now, unless it is a SKIP_X form whose own
+	 * child edge is still queued (ft_glue_skip_child_edge).
+	 * ft_set_parent finds that form's node through the child's stored
+	 * back-pointer, which still names the OLD parent: the store would
+	 * land on the wrong node.  Queue this edge behind the child's edge
+	 * instead.  ft_glue_apply_deferred's store pass stores both, in
+	 * order.
+	 *
+	 * That holds only when both edges are HIDDEN: a recorded edge
+	 * resolves the form against the state before the commit, whatever
+	 * the order.  ft_glue_skip_child_edge answers NULL on a record_only
+	 * glue, and no caller queues a dst_origin edge in such a pair; the
+	 * assert says so.
+	 */
+	{
+		const struct ft_glue_deferred_edge *ce =
+			ft_glue_skip_child_edge(g, child);
+
+		bool fresh = ft_glue_is_fresh(ft, g, child);
+
+		if (ce && fresh)
+			urcu_assert_debug(!ce->dst_origin && !dst_origin);
+		if (fresh && !ce) {
+			ft_set_parent(ft, child, parent, slot);
+			return;
+		}
 	}
 	for (i = 0; i < g->nr_deferred; i++) {
 		if (g->deferred[i].child == child) {
@@ -27044,6 +27140,10 @@ bool ft_glue_reaim_edge(struct ft_glue *g, struct cds_ft_inode_flag *child,
  * other commit-time mutation.  So the up-walk path is already wired by the
  * time apply_deferred flips any live back-pointer into the cluster.  That
  * path goes from cluster nodes through top into publish_parent.
+ *
+ * One exception: a SKIP_X top whose child edge is still queued.  Its edge
+ * is queued behind the child's, and apply_deferred stores both in order
+ * (see ft_glue_defer_edge_origin).
  */
 static
 void ft_glue_set_publish(struct cds_ft *ft, struct ft_glue *g,
