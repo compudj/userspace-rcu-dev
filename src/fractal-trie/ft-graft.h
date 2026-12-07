@@ -1868,9 +1868,12 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 				.succ = ft_ord_or_sentinel(ft, run->succ),
 			};
 
-			if (ft_cell_lockset_take(ft, NULL, st->glue->txn, &plan)) {
+			int tret = ft_cell_lockset_take(ft, NULL,
+				st->glue->txn, &plan);
+
+			if (tret) {
 				ft_glue_take_refused(st->glue);	/* see its header */
-				return URCU_TXN_STATUS_ABORT;
+				return ft_cell_take_status(tret);
 			}
 			rn = ft_ord_cell_run_splice_edges(ft, run->run_first,
 				run->run_last, run->pred, run->succ, redges, 0);

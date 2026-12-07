@@ -3432,6 +3432,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	struct ft_ord_cell *run_dpred = NULL, *run_dsucc = NULL;
 	struct cds_ft_metadata *s_top_meta, *bp_meta;
 	struct ft_detach_recompact_out detach_rc = { 0 };
+	/* The error of the failed cell-lock take, for cells_bail. */
+	int cells_ret = 0;
 	/*
 	 * The merge arm relied on the src detach to relocate the parent of
 	 * the dst attach point. This is the same-parent splice,
@@ -8841,8 +8843,9 @@ detach_bail:
 			 * (Under the MCAS engine, it caught such a peer at
 			 * the commit.)
 			 */
-			if (ft_cell_lockset_take_edges(ft, NULL, txn, iedges,
-					in)) {
+			cells_ret = ft_cell_lockset_take_edges(ft, NULL, txn,
+				iedges, in);
+			if (cells_ret) {
 				free(iedges);
 				goto cells_bail;
 			}
@@ -8929,7 +8932,8 @@ detach_bail:
 				.succ2 = ft_ord_or_sentinel(ft, run_dsucc),
 			};
 
-			if (ft_cell_lockset_take(ft, NULL, txn, &plan))
+			cells_ret = ft_cell_lockset_take(ft, NULL, txn, &plan);
+			if (cells_ret)
 				goto cells_bail;
 		}
 		cn = ft_ord_cell_run_resplice_edges(ft, rfc, rlc, run_dpred,
@@ -8946,7 +8950,9 @@ fresh_edges:
 		assert(rfc == fresh_old);
 		cn = ft_rekey_fresh_cell_substitute(ft, rfc, fresh_cell, cedges,
 				cn);
-		if (ft_cell_lockset_take_edges(ft, NULL, txn, cedges, cn))
+		cells_ret = ft_cell_lockset_take_edges(ft, NULL, txn, cedges,
+			cn);
+		if (cells_ret)
 			goto cells_bail;
 		ft_ord_cell_record_into_ft(ft, txn, cedges, cn);
 		ft_rekey_fresh_cell_swap(txn, fresh_old, fresh_cell);
@@ -9490,7 +9496,8 @@ cells_bail:
 	ft_rekey_detach_free_unpublished(ft, &detach_rc);
 	if (gst_st.old_recompacted_node)
 		free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));
-	ret = -EAGAIN;
+	/* A take which cannot allocate fails the move: no retry fixes it. */
+	ret = cells_ret == -ENOMEM ? -ENOMEM : -EAGAIN;
 	goto sweep;
 
 bail_build:

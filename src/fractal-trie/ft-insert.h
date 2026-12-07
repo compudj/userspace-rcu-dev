@@ -553,6 +553,8 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 	if (cell) {
 		struct ft_ord_cell *pred, *pred2, *succ0;
 		struct urcu_txn_sw_list_node *pred_lnode;
+		/* The status of a failed splice: see splice_conflict. */
+		enum urcu_txn_status splice_st = URCU_TXN_STATUS_ABORT;
 
 		/*
 		 * Locate the predecessor.  From-HEAD seeds at the fresh head
@@ -676,6 +678,9 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 		 * splice_conflict: already ends in
 		 * ft_flip_txn_destroy(ic->txn).  That terminal releases
 		 * whatever was registered.
+		 *
+		 * A take which cannot allocate (-ENOMEM) unwinds the same
+		 * way, but reports MEMORY_ERROR: a re-descent cannot fix it.
 		 */
 		{
 			struct ft_cell_plan plan = {
@@ -683,9 +688,13 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 				.pred = ft_ord_cell_of(pred_lnode),
 				.succ = succ0,
 			};
+			int tret = ft_cell_lockset_take(ft, NULL, ic->txn,
+				&plan);
 
-			if (ft_cell_lockset_take(ft, NULL, ic->txn, &plan))
+			if (tret) {
+				splice_st = ft_cell_take_status(tret);
 				goto splice_conflict;
+			}
 		}
 		if (pred2 == pred &&
 		    ft_txn_list_insert_between_prepare(ft, ic->txn,
@@ -693,7 +702,9 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 				ft_ord_cell_lnode(succ0)) >= 0)
 			goto spliced;
 splice_conflict:
-		ft_flip_txn_conflict(ic->txn);
+		/* Age the handle for a conflict only, as a commit does. */
+		if (splice_st == URCU_TXN_STATUS_ABORT)
+			ft_flip_txn_conflict(ic->txn);
 		ft_flip_txn_destroy(ic->txn);
 		ic->txn = NULL;
 		/*
@@ -705,7 +716,7 @@ splice_conflict:
 		 */
 		ft_free_unpublished_split_cluster(ft, ic->created,
 			ic->nr_created);
-		return URCU_TXN_STATUS_ABORT;
+		return splice_st;
 spliced:;
 	}
 
@@ -5179,13 +5190,14 @@ insert_done:
 	}
 	if (caa_unlikely(cst == URCU_TXN_STATUS_MEMORY_ERROR && ret == 0)) {
 		/*
-		 * Unreachable today: the one-commit txn is pre-reserved, so
-		 * its commit is infallible ("reserved => infallible").
-		 * Defensive: should that invariant ever break, the failed
-		 * commit published NOTHING (freeze-before-install; its
-		 * on-abort action already freed the fresh cluster).  Falling
-		 * through with ret == 0 would then silently LOSE the insert.
-		 * Unwind like a failed attempt and surface the error instead.
+		 * The one-commit txn is pre-reserved, so its records cannot
+		 * fail to allocate.  Its lock takes can: the cell-lock take
+		 * (ft_insert_one_commit), and the takes registered on the
+		 * txn (@acquire_enomem).
+		 * Either way NOTHING was published, and the fresh cluster
+		 * is already freed.  Falling through with ret == 0 would
+		 * then silently LOSE the insert.  Unwind like a failed
+		 * attempt and surface the error instead.
 		 */
 		node->prev = NULL;
 		if (ft->ordered_list)
@@ -6246,9 +6258,13 @@ restart_replace_attempt:
 					/* &metadata->external_nodes: the holder's own slot. */
 					ft_sa_lane_ask(txn, &actx, metadata, NULL);
 #endif
-					if (ft_ord_cell_swap_publish_multi(ft, old_cell,
-							precell, &sedge, 1, txn) != 0) {
-						ret = -EAGAIN;
+					ret = ft_ord_cell_swap_publish_multi(ft,
+						old_cell, precell, &sedge, 1,
+						txn);
+					if (ret) {
+						/* Retry, except on -ENOMEM. */
+						if (ret != -ENOMEM)
+							ret = -EAGAIN;
 						goto insert_replace_done;
 					}
 					ft_ord_cell_free(ft, old_cell);
@@ -7081,10 +7097,13 @@ restart_replace_attempt:
 					FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.up[0].nf,
 						n_sedge);
 #endif
-					if (ft_ord_cell_swap_publish_multi(ft, old_cell,
-							precell, sedges, n_sedge,
-							txn) != 0) {
-						ret = -EAGAIN;
+					ret = ft_ord_cell_swap_publish_multi(ft,
+						old_cell, precell, sedges,
+						n_sedge, txn);
+					if (ret) {
+						/* Retry, except on -ENOMEM. */
+						if (ret != -ENOMEM)
+							ret = -EAGAIN;
 						goto insert_replace_done;
 					}
 					ft_ord_cell_free(ft, old_cell);
@@ -7547,8 +7566,8 @@ insert_replace_done:
 	 *
 	 * _cds_ft_insert has always captured this status and re-descended.
 	 * This op does the same on ABORT: see restart_replace_attempt below.
-	 * MEMORY_ERROR stays defensive-only, exactly as in _cds_ft_insert: the
-	 * one-commit txn is pre-reserved, so its commit cannot allocate.
+	 * MEMORY_ERROR is handled as in _cds_ft_insert: the one-commit txn is
+	 * pre-reserved, so only its lock takes can fail to allocate.
 	 */
 	if (caa_unlikely(cst == URCU_TXN_STATUS_ABORT) && ret == 0) {
 		/*
@@ -7570,8 +7589,8 @@ insert_replace_done:
 	}
 	if (caa_unlikely(cst != URCU_TXN_STATUS_OK) && ret == 0) {
 		/*
-		 * Defensive only, as in _cds_ft_insert: the one-commit txn is
-		 * pre-reserved, so its commit cannot allocate.  Publishing
+		 * MEMORY_ERROR, as in _cds_ft_insert: only the lock takes of
+		 * the one-commit txn can fail to allocate.  Publishing
 		 * nothing while reporting OK would lose the insert.
 		 */
 		node->prev = NULL;

@@ -7879,16 +7879,22 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		ft_ch_audit(ft, txn, node);
 		ft_chain_store_check(ft, txn, node);
 		ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), node);
-		if (ft_ord_cell_swap_publish_multi(ft, old_cell, new_cell,
-				sedges, n_s, txn)) {
+		int sret = ft_ord_cell_swap_publish_multi(ft, old_cell,
+				new_cell, sedges, n_s, txn);
+
+		if (sret) {
 			/*
-			 * Peer won the commit: NOTHING installed.  @old_cell
-			 * is still the linked head cell and must NOT be freed.
-			 * The fresh @new_cell never published.  Reclaim only
-			 * ours and retry from a fresh derivation.
+			 * NOTHING installed.  @old_cell is still the linked
+			 * head cell and must NOT be freed.  The fresh
+			 * @new_cell never published.  Reclaim only ours, then
+			 * act on the error:
+			 *  - -EAGAIN (a lock was not taken, or a peer won):
+			 *    retry from a fresh derivation;
+			 *  - -ENOMEM (the cell-lock take could not
+			 *    allocate): fail, as the allocations above do.
 			 */
 			ft_ord_cell_free_unpublished(ft, new_cell);
-			return -EAGAIN;
+			return sret == -ENOMEM ? -ENOMEM : -EAGAIN;
 		}
 		ft_ord_cell_free(ft, old_cell);
 	} else {

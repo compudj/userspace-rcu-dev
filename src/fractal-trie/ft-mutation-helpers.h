@@ -19742,7 +19742,9 @@ int ft_ord_cell_swap_publish_multi(struct cds_ft *ft,
 			.succ = ft_ord_cell_resolve_ord(&old_cell->lnode.next),
 		};
 
-		if (ft_cell_lockset_take(ft, NULL, txn, &plan)) {
+		int tret = ft_cell_lockset_take(ft, NULL, txn, &plan);
+
+		if (tret) {
 			/*
 			 * ☠ PRE-COMMIT, SO THE TERMINAL IS OURS.  The flip
 			 * below consumes @txn on every outcome.  All four
@@ -19752,10 +19754,11 @@ int ft_ord_cell_swap_publish_multi(struct cds_ft *ft,
 			 * good.  That was the ft_inv 136 wedge:
 			 * ft_promote_head's head swap.  Destroy @txn as an
 			 * aborted flip would: release the registry, discard
-			 * the records.
+			 * the records.  A take which cannot allocate returns
+			 * -ENOMEM, as a commit which cannot allocate does.
 			 */
 			ft_flip_txn_destroy(txn);
-			return -EAGAIN;
+			return tret == -ENOMEM ? -ENOMEM : -EAGAIN;
 		}
 	}
 	for (i = 0; i < n_sedge; i++)
@@ -21449,10 +21452,10 @@ struct ft_graft_swap_run {
  * in ONE flip through @txn, which the caller PRE-RESERVED.  This is the
  * legacy KEY_SHORTER graft_swap commit path.
  *
- * This runs in the op's failure-free section, after the per-side drains.  So
- * it cannot fail for want of MEMORY: the caller reserves @txn (capacity >=
- * FT_GLUE_PUBLISH_REPLACE_MAX_EDGES) in the graft_swap fallible prefix.  It
- * can still ABORT on a peer.  The returned status is the caller's cue to
+ * The caller reserves @txn (capacity >= FT_GLUE_PUBLISH_REPLACE_MAX_EDGES)
+ * in the graft_swap fallible prefix.  So the commit cannot fail for want of
+ * memory.  The cell-lock take before it can: it then returns MEMORY_ERROR.
+ * It can also ABORT on a peer.  The returned status is the caller's cue to
  * re-plan.  @run is armed only when the flip committed.
  */
 static
@@ -21462,6 +21465,7 @@ enum urcu_txn_status ft_ord_cell_flip_rec_replace(struct cds_ft *ft,
 {
 	struct ft_ord_cell_edge edges[FT_GLUE_PUBLISH_REPLACE_MAX_EDGES] = { 0 };
 	unsigned int n = 0, i;
+	int tret;
 
 	for (i = 0; i < rec->n; i++) {
 		edges[n].slot = (struct ft_ord_cell **) rec->slot[i];
@@ -21481,9 +21485,10 @@ enum urcu_txn_status ft_ord_cell_flip_rec_replace(struct cds_ft *ft,
 
 		n = ft_ord_cell_run_replace_edges(ft, run->d_first,
 			run->d_last, run->s_first, run->s_last, edges, n);
-		if (ft_cell_lockset_take_edges(ft, rec->ctx, txn, edges, n)) {
+		tret = ft_cell_lockset_take_edges(ft, rec->ctx, txn, edges, n);
+		if (tret) {
 			ft_flip_txn_destroy(txn);
-			return URCU_TXN_STATUS_ABORT;
+			return ft_cell_take_status(tret);
 		}
 		/*
 		 * Re-derive the CELL edges under the locks and compare: the
@@ -29157,6 +29162,7 @@ enum urcu_txn_status ft_glue_txn_commit(struct cds_ft *ft, struct ft_glue *g,
 	struct ft_ord_cell_edge cedges[FT_ORD_CELL_RUN_SPLICE_MAX_EDGES] = { 0 };
 	unsigned int n = 0;
 	enum urcu_txn_status cst;
+	int tret;
 
 	if (run) {
 		/*
@@ -29178,9 +29184,11 @@ enum urcu_txn_status ft_glue_txn_commit(struct cds_ft *ft, struct ft_glue *g,
 		/* Rule C: the glue's class-0 takes first. */
 		if (g->txn && ft_glue_lock_anchors(ft, g) != URCU_TXN_STATUS_OK)
 			return URCU_TXN_STATUS_ABORT;
-		if (g->txn && ft_cell_lockset_take(ft, NULL, g->txn, &plan)) {
+		tret = g->txn ? ft_cell_lockset_take(ft, NULL, g->txn, &plan) :
+			0;
+		if (tret) {
 			ft_glue_take_refused(g);
-			return URCU_TXN_STATUS_ABORT;
+			return ft_cell_take_status(tret);
 		}
 		n = ft_ord_cell_run_splice_edges(ft, run->run_first,
 			run->run_last, run->pred, run->succ, cedges, 0);
@@ -29213,6 +29221,7 @@ enum urcu_txn_status ft_glue_txn_commit_replace(struct cds_ft *ft,
 	struct ft_ord_cell_edge cedges[FT_ORD_CELL_RUN_REPLACE_MAX_EDGES] = { 0 };
 	unsigned int n = 0;
 	enum urcu_txn_status cst;
+	int tret;
 
 	if (run) {
 		struct ft_ord_cell_edge again[FT_ORD_CELL_RUN_REPLACE_MAX_EDGES]
@@ -29224,10 +29233,11 @@ enum urcu_txn_status ft_glue_txn_commit_replace(struct cds_ft *ft,
 		/* Rule C: the glue's class-0 takes first. */
 		if (g->txn && ft_glue_lock_anchors(ft, g) != URCU_TXN_STATUS_OK)
 			return URCU_TXN_STATUS_ABORT;
-		if (g->txn && ft_cell_lockset_take_edges(ft, NULL, g->txn,
-				cedges, n)) {
+		tret = g->txn ? ft_cell_lockset_take_edges(ft, NULL, g->txn,
+			cedges, n) : 0;
+		if (tret) {
 			ft_glue_take_refused(g);
-			return URCU_TXN_STATUS_ABORT;
+			return ft_cell_take_status(tret);
 		}
 		/*
 		 * Re-derive under the locks: if the two derivations agree, the
@@ -29246,9 +29256,9 @@ enum urcu_txn_status ft_glue_txn_commit_replace(struct cds_ft *ft,
 	}
 	/*
 	 * Return the commit status.  cds_ft_graft_swap holds the FT-wide lock
-	 * here, so the replace is failure-free and the caller ignores the
-	 * status.  It drops that lock only at a grace-period seam between two
-	 * commits (ft_writer_lock_gp_wait).
+	 * here, so no peer aborts the replace.  It drops that lock only at a
+	 * grace-period seam between two commits (ft_writer_lock_gp_wait).
+	 * The caller re-descends on any failure.
 	 */
 	cst = ft_glue_txn_commit_edges(ft, g, cedges, n);
 	/* Arm only when the edges took effect (see ft_glue_txn_commit). */
