@@ -1094,7 +1094,8 @@ void _cds_ft_debug_compact_lose(unsigned long n)
  * the lock is taken.  Call it from a thread of its own, online: it holds
  * back grace periods while it holds the lock.  Return 0 after the hold,
  * -EAGAIN if ft_dlm_lock_now refused the take, or -EINVAL if the root is
- * not a plain internal node.
+ * not a plain internal node.  Do not run it beside a rekey: a rekey aborts
+ * on a refused lock take (FT_REKEY_EAGAIN in ft-rekey.h).
  */
 int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 		int *held);

@@ -2382,11 +2382,41 @@ void ft_rekey_detach_free_unpublished(struct cds_ft *ft,
 }
 
 /*
- * Attempt age past which a refusal that COULD be a peer is treated as the shape
- * it also could be.  See the -1 arm of the bracket check below for why the two
- * are indistinguishable from one attempt.
+ * NO PEER WRITER RUNS DURING A REKEY.  The caller entered the move gate.
+ * The gate sets @bulk_state.  While it is set, every point op takes the
+ * FT-wide mutex, on a FINE trie too.  The gate then waits a grace period
+ * for the point ops which started before.  Then it takes @bulk_lock
+ * against the other bulk ops.  ft_rekey_graft_simple_locked takes the
+ * FT-wide mutex last.  The rekey holds the gate and both locks for the
+ * whole retry loop.  An exclusive or external_sync trie has one writer by
+ * contract.
+ *
+ * So no read can tear, no lock take can be refused, and no commit can
+ * fail.  An -EAGAIN or an -EIO out of an attempt is then a bug, of one of
+ * two kinds:
+ *  - the attempt refuses a shape which the next attempt sees unchanged, so
+ *    the loop would spin forever;
+ *  - the op itself left one of its marks set.
+ * The loop aborts instead, and names the site (ft_rekey_check_refusal).
+ *
+ * Each site in the attempt returns through FT_REKEY_EAGAIN or FT_REKEY_EIO,
+ * which record its line.  A failed commit returns through
+ * FT_REKEY_COMMIT_ABORT.  A code that a callee returned has line 0.
+ *
+ * Two cases still retry:
+ *  - a call which starts with a fault knob armed, since the knobs force
+ *    these refusals on purpose.  The knobs are process-wide: arm one only
+ *    while no rekey runs in another thread;
+ *  - a build which lets peers in again: the red controls
+ *    FT_RED_REKEY_NOLOCK and FT_RED_ACQ_LANE_OFFLINE, the cost build
+ *    FT_BULK_WIDE_LOCK=0, and FT_DEBUG_NO_SCOPE_READ_SECTION.
  */
-#define FT_REKEY_UNCOVERED_AFTER	4096
+static __thread int ft_rekey_refusal_line;
+static __thread bool ft_rekey_commit_aborted;
+
+#define FT_REKEY_EAGAIN()	(ft_rekey_refusal_line = __LINE__, -EAGAIN)
+#define FT_REKEY_EIO()		(ft_rekey_refusal_line = __LINE__, -EIO)
+#define FT_REKEY_COMMIT_ABORT()	(ft_rekey_commit_aborted = true, -EAGAIN)
 
 /*
  * HAND THE FOLD'S OUT-OF-REGISTRY MARKS TO @txn, at the TAKE.
@@ -4096,7 +4126,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * torn or superseded read. The answer is to descend again.
 	 */
 	if (ft_meta_nr_child_load(bp_meta) < 1)
-		return -EAGAIN;
+		return FT_REKEY_EAGAIN();
 
 	/*
 	 * INCREMENT 3: an occupied dst is a merge, not an error. The moved
@@ -4540,7 +4570,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			dlast = ft_ord_cell_ptr(rcu_dereference(
 				ft_subtree_minmax_head(ft, probe_D, true)->prev));
 			if (!dfirst || !dlast)
-				return -EAGAIN;		/* region read torn */
+				return FT_REKEY_EAGAIN();	/* read torn */
 			switch (ft_rekey_run_vs_region(ft, rfc, rlc, src_len,
 					dfirst, dlast, dst_len)) {
 			case -1:			/* run below: splice in front */
@@ -4578,12 +4608,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * of checking the answer repairs that. Measured: the
 			 * key-bracket check below, which is itself a
 			 * relational-era read, was fooled too.
-			 * Disagreement means a peer move is restructuring this
-			 * neighbourhood: bail and re-derive.
+			 * The two traversals disagree only when the list is
+			 * torn, and no peer move runs beside this one (see
+			 * FT_REKEY_EAGAIN).
 			 */
 			if (!ft_ord_cell_find_splice_pos_coherent(ft, dst_key,
 					dst_len, &run_dpred, &run_dsucc))
-				return -EAGAIN;	/* torn derivation: re-descend */
+				return FT_REKEY_EAGAIN();	/* torn */
 			/*
 			 * Belt and braces, and cheap: the pair must also
 			 * bracket the dst key range.  Adjacent + bracketing is
@@ -4598,49 +4629,27 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				break;			/* bracketed: proceed */
 			case -1:
 				/*
-				 * A key extends the dst prefix.  ☠ THAT IS NOT
-				 * ALWAYS STRUCTURAL. This bound exists to
-				 * correct that assumption. Single-threaded, it
-				 * means the destination is occupied behind a
-				 * node the @merge_dst probe would not decode.
-				 * No retry can clear it. Under peers, another
-				 * move mid-splice produces the very same
-				 * reading transiently. Then retrying is
-				 * exactly right.
-				 * Measured: inv_rekey_graft_shared (16 writers
-				 * over 2 shared junctions) refuses moves that
-				 * used to succeed if this answers UNCOVERED at
-				 * the first sight of it.
+				 * A key extends the dst prefix.  The
+				 * destination is occupied behind a node the
+				 * @merge_dst probe would not decode.  No
+				 * other move runs beside this one (see
+				 * FT_REKEY_EAGAIN), so a retry would see the
+				 * same reading.
 				 *
-				 * So retry it like the contention it may be.
-				 * Give up only once the attempt age says no
-				 * peer is plausibly still responsible.  The
-				 * bound converts the permanent case from an
-				 * unbounded spin into a refusal. Its exact
-				 * value only has to sit far above real
-				 * contention and far below a livelock. The
-				 * rekey oracles complete their moves with
-				 * single-digit retries. The measured livelock
-				 * ran 193k attempts.
-				 */
-				if (optxn->retry < FT_REKEY_UNCOVERED_AFTER)
-					return -EAGAIN;
-				/*
-				 * Aged out, so the reading is structural: the
-				 * destination really is occupied.  For a graft,
-				 * that is the caller's answer. It is the same
-				 * -EEXIST the decoded @merge_dst probe gives a
-				 * few lines above. No wider cut changes it, so
-				 * reporting UNCOVERED would send a settled
-				 * refusal to a fallback.  Only a merge, which
-				 * would union into that occupant, is the shape
-				 * this writer leaves uncovered here.
+				 * For a graft, that is the caller's answer.
+				 * It is the same -EEXIST the decoded
+				 * @merge_dst probe gives a few lines above.
+				 * No wider cut changes it, so reporting
+				 * UNCOVERED would send a settled refusal to a
+				 * fallback.  Only a merge, which would union
+				 * into that occupant, is the shape this writer
+				 * leaves uncovered here.
 				 */
 				if (require_empty)
 					return -EEXIST;
 				return FT_REKEY_UNCOVERED;
 			default:
-				return -EAGAIN;		/* torn: re-derive */
+				return FT_REKEY_EAGAIN();	/* torn */
 			}
 		}
 		/*
@@ -4779,7 +4788,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 
 		if (!prev || !((uintptr_t) prev & FT_ORD_CELL_TAG)) {
 			ft_flip_txn_destroy(txn);
-			ret = -EAGAIN;
+			ret = FT_REKEY_EAGAIN();
 			goto sweep;
 		}
 		fresh_old = ft_ord_cell_ptr(prev);
@@ -5183,7 +5192,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			if (!pp_meta || ft_acquire_member(ft, &dctx,
 					d_dst.up[0].nf, pp_meta, &pph)) {
 				pp_meta = NULL;
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			pp_meta = pph.lock;
@@ -5241,7 +5250,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * cannot do that behind this fence.)
 			 */
 			if (dual != d_dst.up[0].slot) {
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			if (dual && ft_node_skip_compressed(*dual)) {
@@ -5266,7 +5275,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				if (!gp_meta || ft_acquire_member(ft, &gctx,
 						d_dst.up[1].nf, gp_meta,
 						&gph)) {
-					ret = -EAGAIN;
+					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
 				glue.publish_gp_holder = gph.lock;
@@ -5443,7 +5452,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			if (ft_merge_lock_overlap(ft, &dctx, d_dst.nf,
 					ft_compressed_node_ptr(d_dst.nf),
 					&ks_held)) {
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			ft_glue_defer_free_fenced(&glue,
@@ -5490,7 +5499,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			dst_off_d, 0, &merged_keys);
 		if (merged_nf == FT_MERGE_OOM) {
 			merged_nf = NULL;
-			ret = mctx.overlap_contended ? -EAGAIN : -ENOMEM;
+			ret = mctx.overlap_contended ? FT_REKEY_EAGAIN() : -ENOMEM;
 			goto bail_build;
 		}
 		/*
@@ -5854,7 +5863,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * disjoint union.
 		 */
 		if (ft_glue_acquire_splice_holders(ft, &glue)) {
-			ret = -EAGAIN;
+			ret = FT_REKEY_EAGAIN();
 			goto bail_build;
 		}
 		attached_nf = merged_pub;
@@ -6101,7 +6110,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		goto bail_build;
 	}
 	if (prep == FT_GRAFT_PREP_RETRY) {
-		ret = -EAGAIN;
+		ret = FT_REKEY_EAGAIN();
 		goto bail_build;
 	}
 	if (prep == FT_GRAFT_PREP_POPULATED) {
@@ -6129,7 +6138,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * reader-visible yet.
 	 */
 	if (caa_unlikely(d_dst.skip_conflict)) {
-		ret = -EAGAIN;
+		ret = FT_REKEY_EAGAIN();
 		goto bail_build;
 	}
 	/*
@@ -7071,7 +7080,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 						glue.publish_parent, pp_meta,
 							&pph)) {
 				pp_meta = NULL;
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			/*
@@ -7143,7 +7152,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				dctx.held.glue = &glue;
 				if (ft_acquire_member(ft, &dctx, cn->child, cm,
 					&marks[nr_marks])) {
-					ret = -EAGAIN;
+					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
 				nr_marks++;
@@ -7275,7 +7284,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * A re-descent recaptures @nf_raw with its slot,
 				 * so this cannot self-livelock.
 				 */
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			txn->pending_del_slot = d_src.nfp;
@@ -7316,7 +7325,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			struct cds_ft_compressed_node *surv_cn = NULL;
 
 			if (rcu_dereference(*fold_top_slot) != climb_rest) {
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			/*
@@ -7379,7 +7388,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					cds_ft_item_to_metadata(
 						ft_node_ptr(climb_rest)),
 							&cr_held)) {
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			/*
@@ -7419,7 +7428,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 							(struct cds_ft_inode *)
 								surv_cn),
 						&glue.absorb_held)) {
-					ret = -EAGAIN;
+					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
 				glue.absorb_node = surv_cn;
@@ -7446,7 +7455,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					!ft_rekey_collapse_shape(ft,
 						cds_ft_item_to_metadata(
 							ft_node_ptr(climb_rest)))) {
-				ret = -EAGAIN;	/* stale plan: re-descend */
+				ret = FT_REKEY_EAGAIN();	/* stale plan */
 				goto bail_build;
 			}
 			buf[0] = fold_surv_byte;
@@ -7485,7 +7494,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * makes the miss unlikely here, but the build
 				 * has a second absorb path of its own.
 				 */
-				ret = glue.absorb_miss ? -EAGAIN : -ENOMEM;
+				ret = glue.absorb_miss ? FT_REKEY_EAGAIN() : -ENOMEM;
 				goto bail_build;
 			}
 			/*
@@ -7517,7 +7526,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					ft_meta_lock_release(
 						glue.absorb_held.lock);
 				glue.absorb_node = NULL;
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			/*
@@ -7610,7 +7619,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			uint8_t rn = 0;
 
 			if (rcu_dereference(*fold_top_slot) != climb_rest) {
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			/*
@@ -7635,7 +7644,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			if (!ft_node_find_child(ft, climb_rest, fold_drop_expected,
 					&rn, NULL)) {
-				ret = -EAGAIN;	/* stale plan: re-descend */
+				ret = FT_REKEY_EAGAIN();	/* stale plan */
 				goto bail_build;
 			}
 			memset(&rpub, 0, sizeof(rpub));
@@ -7715,7 +7724,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * that a re-descent clears.
 			 */
 			if (rcu_dereference(*fold_top_slot) != climb_rest) {
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			txn->pending_del_slot = fold_top_slot;
@@ -7747,7 +7756,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			if (!fold_top_expected || rcu_dereference(*fold_top_slot) !=
 					fold_top_expected) {
-				ret = -EAGAIN;
+				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
 			txn->pending_del_slot = fold_top_slot;
@@ -7894,7 +7903,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 #endif
 				ret = -ENOMEM;
 			} else {
-				ret = -EIO;
+				ret = FT_REKEY_EIO();
 			}
 			goto sweep;
 		}
@@ -8938,7 +8947,7 @@ detach_bail:
 			if (gst_st.old_recompacted_node)
 				free_cds_ft_node_unpublished(ft,
 					ft_node_ptr(gst_st.dest));
-			ret = -EAGAIN;
+			ret = FT_REKEY_EAGAIN();
 			goto sweep;
 		}
 
@@ -9074,7 +9083,7 @@ cells_done:
 			 * see the store bail's ☠ S_top' note. */
 			ft_rekey_free_stop_prime(ft, s_top_prime);
 			ft_rekey_detach_free_unpublished(ft, &detach_rc);
-			ret = -EAGAIN;
+			ret = FT_REKEY_EAGAIN();
 			goto sweep;
 		}
 		pp_meta = NULL;		/* ownership transferred to @txn */
@@ -9518,7 +9527,7 @@ cells_done:
 		ft_rekey_detach_free_unpublished(ft, &detach_rc);
 		if (gst_st.old_recompacted_node)
 			free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));
-		ret = st == URCU_TXN_STATUS_MEMORY_ERROR ? -ENOMEM : -EAGAIN;
+		ret = st == URCU_TXN_STATUS_MEMORY_ERROR ? -ENOMEM : FT_REKEY_COMMIT_ABORT();
 	}
 	ft_glue_fini(&glue);
 	if (src_glue_live)
@@ -9552,7 +9561,7 @@ cells_bail:
 	if (gst_st.old_recompacted_node)
 		free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));
 	/* A take which cannot allocate fails the move: no retry fixes it. */
-	ret = cells_ret == -ENOMEM ? -ENOMEM : -EAGAIN;
+	ret = cells_ret == -ENOMEM ? -ENOMEM : FT_REKEY_EAGAIN();
 	goto sweep;
 
 bail_build:
@@ -9722,6 +9731,46 @@ sweep:
 static __thread unsigned int ft_rekey_attempts;
 #endif
 
+/* Return true when a fault knob is armed: see FT_REKEY_EAGAIN. */
+static inline
+bool ft_rekey_fault_armed(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	return cds_ft_fault_any_armed();
+#else
+	return false;
+#endif
+}
+
+/*
+ * Judge a refusal (-EAGAIN or -EIO) which an attempt just returned.  No
+ * peer writer runs during a rekey (see FT_REKEY_EAGAIN).  So abort, unless
+ * a fault knob was armed at the start of the call, or the build lets peers
+ * in again.
+ */
+static
+void ft_rekey_check_refusal(struct cds_ft *ft, int ret, bool fault_armed)
+{
+	if (fault_armed)
+		return;
+#ifdef FT_RED_REKEY_NOLOCK
+	if (ft_red_rekey_nolock)
+		return;		/* red control: peers run beside this op */
+#endif
+#if !FT_BULK_WIDE_LOCK || defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
+	defined(FT_RED_ACQ_LANE_OFFLINE)
+	return;			/* point ops can run beside this op */
+#endif
+	fprintf(stderr, "[Fatal] FT REKEY REFUSAL WITH NO PEER WRITER: "
+		"%s, ret=%d at ft-rekey.h:%d (0 if a callee returned it), "
+		"cds_ft=%p.  No peer writer runs during a rekey, so no "
+		"retry can change what this attempt refused.\n",
+		ft_rekey_commit_aborted ? "commit failed" : "refusal",
+		ret, ft_rekey_refusal_line, (void *) ft);
+	fflush(stderr);
+	abort();
+}
+
 static
 int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 		const uint8_t *src_key, size_t src_len,
@@ -9735,7 +9784,7 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 	 * indeterminate local into a trace field.
 	 */
 	struct ft_op optxn;
-	bool len_fits;
+	bool len_fits, fault_armed;
 	int ret = 0;
 
 	/*
@@ -9872,6 +9921,7 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 #ifdef FT_DEBUG_REKEY_RETRY_CAP
 	ft_rekey_attempts = 0;		/* per MOVE, not per thread lifetime */
 #endif
+	fault_armed = ft_rekey_fault_armed();
 	ft_txn_op_init(ft, &optxn);
 	/*
 	 * PARK THE ESCALATION QUIESCENT.  This op may do that; insert and
@@ -9935,6 +9985,8 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 		 * sufficient and what leaves begin's park unpinned.
 		 */
 		flavor->read_lock();
+		ft_rekey_refusal_line = 0;
+		ft_rekey_commit_aborted = false;
 		ret = ft_rekey_graft_simple_attempt(ft, src_key, src_len,
 			dst_key, dst_len, require_empty, len_fits, &optxn);
 		flavor->read_unlock();
@@ -9945,6 +9997,7 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 #endif
 		if (ret != -EAGAIN && ret != -EIO)
 			break;
+		ft_rekey_check_refusal(ft, ret, fault_armed);
 		/* Age the conflict, as cds_ft_replace does; the turn is forfeited. */
 		ft_txn_attempt_bail(&optxn, true);
 	}

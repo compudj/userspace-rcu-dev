@@ -1435,6 +1435,10 @@ room_left:
 
 #ifdef FEATURE_FT_FAULT_INJECT
 /*
+ * ☞ Every countdown knob below is also listed in cds_ft_fault_any_armed.
+ * Add a new knob there too, or a rekey aborts on the refusal it forces.
+ */
+/*
  * Test-only allocation fault injection (single-threaded use; compiled out
  * unless FEATURE_FT_FAULT_INJECT).
  *
@@ -1964,6 +1968,36 @@ static void cds_ft_probe_promote_report(void)
  * it cannot livelock the loop.
  */
 long cds_ft_fault_rekey_countdown = -1;
+
+bool cds_ft_fault_any_armed(void);
+
+/*
+ * Return true when any fault knob is armed.  A rekey then retries a
+ * refusal instead of aborting (see FT_REKEY_EAGAIN in ft-rekey.h).  A new
+ * knob which can force a refusal or a failed commit must be added here.
+ */
+bool cds_ft_fault_any_armed(void)
+{
+	return cds_ft_fault_alloc_countdown >= 0 ||
+		cds_ft_fault_flip_countdown >= 0 ||
+		cds_ft_fault_lock_countdown >= 0 ||
+		cds_ft_fault_commit_countdown >= 0 ||
+		cds_ft_fault_reserve_countdown >= 0 ||
+		cds_ft_fault_adopt_countdown >= 0 ||
+		cds_ft_fault_lockreg_countdown >= 0 ||
+		cds_ft_fault_relafter_countdown >= 0 ||
+		cds_ft_fault_detach_copy_countdown >= 0 ||
+		cds_ft_fault_insert_commit_countdown >= 0 ||
+		cds_ft_fault_key_shorter_slot_countdown >= 0 ||
+		cds_ft_fault_replace_countdown >= 0 ||
+		cds_ft_fault_compact_countdown >= 0 ||
+		cds_ft_fault_removeall_countdown >= 0 ||
+		cds_ft_fault_unlink_refusals > 0 ||
+		cds_ft_fault_cell_take_countdown >= 0 ||
+		cds_ft_fault_remove_commit_countdown >= 0 ||
+		cds_ft_fault_glue_commit_countdown >= 0 ||
+		cds_ft_fault_rekey_countdown >= 0;
+}
 #endif
 
 /*

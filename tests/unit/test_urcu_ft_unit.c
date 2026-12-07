@@ -96,7 +96,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * at RUNTIME by ft->lock_fine, so the _DLM suffix names this group of lock-set
  * tests -- it does NOT select a build.
  */
-#define NR_TESTS_DLM 14		/* cow_stop_root_inplace, rekey_graft_{simple,liston,cross_junction,glue_dst,glue_dst_branch_child}, rekey_merge_{occupied,occupied_deep,occupied_liston,interleave_liston,collide}_dst, rekey_merge_compressed_top, rekey_lock_tracker_release */
+#define NR_TESTS_DLM 15		/* cow_stop_root_inplace, rekey_graft_{simple,liston,cross_junction,glue_dst,glue_dst_branch_child}, rekey_merge_{occupied,occupied_deep,occupied_liston,interleave_liston,collide}_dst, rekey_merge_interleave_wide, rekey_merge_compressed_top, rekey_lock_tracker_release */
 
 /*
  * Tests needing DLM *and* fault injection in one build: the merge overlap-spine
@@ -2053,6 +2053,110 @@ out:
 	if (drain_and_destroy(ft, group) < 0)
 		ret = -1;
 	return ret;
+}
+
+/*
+ * A WIDE interleave: @n moved keys alternate with @n residents, list on.  The
+ * interleave rewrites links of about 2 * @n cells.  The cell-lock take holds
+ * at most FT_LOCK_ORDER_MAX of them in one set, and refuses a larger set.  No
+ * peer writer runs during a rekey, so that refusal must end the op, not spin
+ * it.  The merge must either land or be refused with a status.
+ */
+static int rekey_merge_interleave_wide(int n)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	struct cds_ft_iter *iter = NULL;
+	uint8_t src_key[2] = { RK_SX, RK_SY }, dst_key[2] = { RK_DX, RK_DZ };
+	enum cds_ft_status s;
+	uint64_t prev = 0;
+	int i, nr = 0, ret = -1, total;
+
+	ft = create_fixed_fine_lock_ft(4, &group);		/* list ON */
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < n; i++) {
+		uint64_t mk = ((uint64_t) RK_SX << 24) | ((uint64_t) RK_SY << 16) |
+			((uint64_t) (2 * i + 2) << 8);
+		uint64_t rk = ((uint64_t) RK_DX << 24) | ((uint64_t) RK_DZ << 16) |
+			((uint64_t) (2 * i + 3) << 8);
+
+		if (insert_u64(ft, mk, node_alloc(mk)) != CDS_FT_STATUS_OK ||
+				insert_u64(ft, rk, node_alloc(rk)) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	for (i = 0; i < RK_NSIB; i++) {			/* junction survives */
+		uint64_t sk = ((uint64_t) RK_SX << 24) |
+			((uint64_t) (i + 5) << 16);
+
+		if (insert_u64(ft, sk, node_alloc(sk)) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	for (i = 1; i <= 2; i++) {			/* dst parent children */
+		uint64_t dk = ((uint64_t) RK_DX << 24) | ((uint64_t) i << 16);
+
+		if (insert_u64(ft, dk, node_alloc(dk)) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();
+	total = 2 * n + RK_NSIB + 2;
+
+	s = cds_ft_rekey_merge(ft, dst_key, 2, src_key, 2);
+	diag("rekey_interleave_wide n=%d: %s", n, cds_ft_status_to_string(s));
+	if (s != CDS_FT_STATUS_OK && s != CDS_FT_STATUS_NOT_SUPPORTED)
+		goto out;
+	rcu_read_lock();
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		rcu_read_unlock();
+		goto out;
+	}
+	for (s = cds_ft_lookup_first(ft, iter); s == CDS_FT_STATUS_OK;
+			s = cds_ft_next(ft, iter)) {
+		uint8_t k[8];
+		size_t l;
+		uint64_t v = 0;
+		unsigned int b;
+
+		if (cds_ft_iter_get_key(iter, k, sizeof k, &l) !=
+				CDS_FT_STATUS_OK || l != 4)
+			break;
+		for (b = 0; b < 4; b++)
+			v = (v << 8) | k[b];
+		if (nr && v <= prev)
+			break;
+		prev = v;
+		nr++;
+	}
+	rcu_read_unlock();
+	if (nr != total || cds_ft_count_keys(ft) != (unsigned long) total) {
+		fprintf(stderr, "rekey_interleave_wide n=%d: walked %d of %d\n",
+			n, nr, total);
+		goto out;
+	}
+	ret = 0;
+out:
+	if (iter)
+		cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group) < 0)
+		ret = -1;
+	return ret;
+}
+
+static int test_rekey_merge_interleave_wide(void)
+{
+	static const int sizes[] = { 3, 7, 8, 9, 12, 20 };
+	unsigned int i;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_rekey_merge_interleave_wide: skipped, merge compiled "
+			"out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (i = 0; i < CAA_ARRAY_SIZE(sizes); i++)
+		if (rekey_merge_interleave_wide(sizes[i]))
+			return -1;
+	return 0;
 }
 
 /*
@@ -52630,6 +52734,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_merge_colocated_chain_refused);
 	RUN_TEST(test_rekey_merge_occupied_dst_liston);
 	RUN_TEST(test_rekey_merge_interleave_liston);
+	RUN_TEST(test_rekey_merge_interleave_wide);
 	RUN_TEST(test_rekey_merge_collide_dst);
 	RUN_TEST(test_rekey_graft_liston);
 	RUN_TEST(test_rekey_graft_cross_junction);

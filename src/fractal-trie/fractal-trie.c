@@ -317,6 +317,7 @@ void ft_probe_mrg_report(void)
 extern long cds_ft_fault_commit_countdown;
 extern int cds_ft_fault_commit_oom;
 extern void (*cds_ft_fault_rekey_fail_hook)(struct cds_ft *ft, int ret);
+extern bool cds_ft_fault_any_armed(void);
 extern unsigned long cds_ft_cov_rekey_commit_fail[3];
 extern unsigned long cds_ft_cov_rekey_commit_fail_fold[5];
 extern unsigned long cds_ft_cov_rekey_store_enomem;
