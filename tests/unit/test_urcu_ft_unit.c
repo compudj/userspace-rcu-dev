@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 68
+ * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 69
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,7 +120,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (490 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (491 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -38674,6 +38674,9 @@ extern unsigned long cds_ft_cov_detach_commit_enomem;
 extern long cds_ft_fault_remove_commit_countdown;
 extern unsigned long cds_ft_cov_detach_route_enomem[4];
 extern unsigned long cds_ft_cov_graft_swap_refusals;
+extern long cds_ft_fault_glue_commit_countdown;
+extern int cds_ft_fault_glue_commit_oom;
+extern unsigned long cds_ft_cov_glue_revert[6];
 
 /*
  * Shapes like those of the rekey corpus (ft_corpus_gen): 2 to 8 keys of
@@ -42081,6 +42084,310 @@ static int test_remove_commit_enomem(void)
 		if (!all[r]) {
 			fprintf(stderr, "test_remove_commit_enomem: route %s "
 				"never failed\n", dlf_route_name[r]);
+			rc = -1;
+		}
+	}
+	return rc;
+}
+
+/*
+ * Failed attach commits of the cross-trie bulk ops: cds_ft_graft,
+ * cds_ft_merge_at and cds_ft_graft_swap.
+ *
+ * The attach commit knob (cds_ft_fault_glue_commit_countdown) fails the
+ * commit of the attach, after the op rewrote the parent pointers of the
+ * source content.  The source is exclusive, so the op restores them, and
+ * cds_ft_cov_glue_revert counts the restores per route.  Then:
+ *  - a failed allocation (cds_ft_fault_glue_commit_oom set) makes
+ *    cds_ft_graft and cds_ft_graft_swap report MEMORY_ERROR, with both
+ *    tries as they were.  cds_ft_merge_at has already taken the moved
+ *    content out of the source at that point: it retries and reports OK;
+ *  - a lock-set miss makes every op retry and report OK.
+ * After a MEMORY_ERROR the test runs the op again, which must succeed.
+ * Each run checks both tries with cds_ft_verify and checks their keys.
+ *
+ * The test sweeps the knob over n = 0, 1, ... until a run where it does
+ * not fire, for each shape, writer sync, list setting and failure kind.
+ * Each route must fail at least once.
+ */
+enum gr_op { GR_GRAFT, GR_MERGE, GR_SWAP };
+static const char *const gr_op_name[] = { "graft", "merge_at", "graft_swap" };
+
+#define GR_NR_ROUTES	6
+static const char *const gr_route_name[GR_NR_ROUTES] = {
+	"graft-glue", "graft-nosplit", "merge-glue", "merge-store",
+	"swap-fused", "swap-legacy",
+};
+
+struct gr_shape {
+	enum gr_op op;
+	const char *const *dst;		/* the keys of dst */
+	unsigned int nr_dst;
+	const char *const *src;		/* the keys of src (the swap trie) */
+	unsigned int nr_src;
+	const char *dkey;		/* the attach point in dst */
+	const char *skey;		/* merge_at: the moved prefix of src */
+	int route;			/* the route its commit takes */
+};
+
+/* "qxyz" is a run: "qa" diverges inside it, and "qx" ends inside it. */
+static const char *const gr_dst_run[] = { "qxyz1", "qxyz2", "r" };
+/* "s" is a free slot of the root. */
+static const char *const gr_dst_flat[] = { "q1", "r1" };
+/* "q" is an internal node with two children. */
+static const char *const gr_dst_q[] = { "qm1", "qn1", "r" };
+static const char *const gr_src_flat[] = { "m1", "m2", "n" };
+/* Under "p", the run "abcd". */
+static const char *const gr_src_run[] = { "pabcd1", "pabcd2", "z" };
+static const char *const gr_src_ext[] = { "p", "z" };
+/* Only the zero-length key: the graft moves its head alone. */
+static const char *const gr_src_nil[] = { "" };
+
+static const struct gr_shape gr_shapes[] = {
+	{ GR_GRAFT, gr_dst_run, 3, gr_src_flat, 3, "qa", NULL, 0 },
+	{ GR_GRAFT, gr_dst_flat, 2, gr_src_flat, 3, "s", NULL, 1 },
+	{ GR_GRAFT, gr_dst_flat, 2, gr_src_run, 3, "s", NULL, 1 },
+	{ GR_GRAFT, gr_dst_flat, 2, gr_src_nil, 1, "s", NULL, 1 },
+	{ GR_GRAFT, gr_dst_run, 3, gr_src_nil, 1, "qa", NULL, 0 },
+	{ GR_MERGE, gr_dst_run, 3, gr_src_run, 3, "qa", "p", 2 },
+	{ GR_MERGE, gr_dst_flat, 2, gr_src_run, 3, "s", "p", 3 },
+	{ GR_MERGE, gr_dst_flat, 2, gr_src_run, 3, "s", "pab", 3 },
+	{ GR_MERGE, gr_dst_flat, 2, gr_src_ext, 2, "s", "p", 3 },
+	{ GR_MERGE, gr_dst_run, 3, gr_src_ext, 2, "qa", "p", 2 },
+	{ GR_SWAP, gr_dst_q, 3, gr_src_flat, 3, "q", NULL, 4 },
+	{ GR_SWAP, gr_dst_q, 3, gr_src_run, 3, "q", NULL, 4 },
+	{ GR_SWAP, gr_dst_run, 3, gr_src_flat, 3, "qx", NULL, 5 },
+	{ GR_SWAP, gr_dst_run, 3, gr_src_run, 3, "qx", NULL, 5 },
+};
+#define GR_NR_SHAPES	CAA_ARRAY_SIZE(gr_shapes)
+
+#define GR_MAX_KEYS	8
+#define GR_KEY_LEN	32
+
+struct gr_keys {
+	char k[GR_MAX_KEYS][GR_KEY_LEN];
+	unsigned int nr;
+};
+
+static void gr_keys_add(struct gr_keys *ks, const char *a, const char *b)
+{
+	if (ks->nr == GR_MAX_KEYS ||
+			strlen(a) + strlen(b) >= GR_KEY_LEN)
+		abort();
+	snprintf(ks->k[ks->nr++], GR_KEY_LEN, "%s%s", a, b);
+}
+
+/*
+ * Fill @d and @s with the keys dst and src must hold: as they were when
+ * @done is false, after the op when it is true.
+ */
+static void gr_expect(const struct gr_shape *sh, bool done,
+		struct gr_keys *d, struct gr_keys *s)
+{
+	size_t dl = strlen(sh->dkey);
+	unsigned int i;
+
+	memset(d, 0, sizeof(*d));
+	memset(s, 0, sizeof(*s));
+	for (i = 0; i < sh->nr_dst; i++) {
+		if (done && sh->op == GR_SWAP &&
+				!strncmp(sh->dst[i], sh->dkey, dl))
+			gr_keys_add(s, sh->dst[i] + dl, "");
+		else
+			gr_keys_add(d, sh->dst[i], "");
+	}
+	for (i = 0; i < sh->nr_src; i++) {
+		const char *pfx = sh->op == GR_MERGE ? sh->skey : "";
+
+		if (!done || strncmp(sh->src[i], pfx, strlen(pfx)))
+			gr_keys_add(s, sh->src[i], "");
+		else
+			gr_keys_add(d, sh->dkey, sh->src[i] + strlen(pfx));
+	}
+}
+
+/* Return true if @ft holds exactly the keys of @ks and verifies. */
+static bool gr_holds(struct cds_ft *ft, const struct gr_keys *ks)
+{
+	bool ok;
+	unsigned int i;
+
+	rcu_read_lock();
+	ok = cds_ft_verify(ft, stderr) == CDS_FT_STATUS_OK &&
+		cds_ft_count_keys(ft) == ks->nr;
+	for (i = 0; i < ks->nr && ok; i++)
+		ok = graft_swap_oom_has_key(ft, ks->k[i]);
+	rcu_read_unlock();
+	return ok;
+}
+
+static enum cds_ft_status gr_op_run(const struct gr_shape *sh,
+		struct cds_ft *dst, struct cds_ft *src)
+{
+	const uint8_t *dk = (const uint8_t *) sh->dkey;
+
+	switch (sh->op) {
+	case GR_GRAFT:
+		return cds_ft_graft(dst, dk, strlen(sh->dkey), src);
+	case GR_MERGE:
+		return cds_ft_merge_at(dst, dk, strlen(sh->dkey), src,
+			(const uint8_t *) sh->skey, strlen(sh->skey));
+	default:
+		return cds_ft_graft_swap(dst, dk, strlen(sh->dkey), src);
+	}
+}
+
+/*
+ * Run the op of @sh once with the knob armed to @n.  Return 0 if the
+ * result is as expected, -1 otherwise.  *@fired tells whether the knob
+ * fired.  @route returns what the run added to cds_ft_cov_glue_revert.
+ */
+static int gr_run(const struct gr_shape *sh, unsigned int shape, long n,
+		bool oom, bool coarse, bool list, int *fired,
+		unsigned long *route)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+	struct gr_keys d0, s0, d1, s1;
+	unsigned long r0[GR_NR_ROUTES], reverted = 0;
+	enum cds_ft_status s, s2 = CDS_FT_STATUS_OK;
+	bool failed, as_was = false, moved = false, again = true;
+	unsigned int i, id = 0;
+	int rc = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
+	cds_ft_group_attr_set_ordered_list(attr, list);
+	if (cds_ft_group_attr_set_writer_sync(attr, coarse ?
+			CDS_FT_WRITER_LOCK_COARSE : CDS_FT_WRITER_LOCK_FINE) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &dst) < 0 ||
+			cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < sh->nr_dst; i++)
+		if (cds_ft_insert(dst, (const uint8_t *) sh->dst[i],
+				strlen(sh->dst[i]),
+				&node_alloc(id++)->node) < 0)
+			abort();
+	for (i = 0; i < sh->nr_src; i++)
+		if (cds_ft_insert(src, (const uint8_t *) sh->src[i],
+				strlen(sh->src[i]),
+				&node_alloc(id++)->node) < 0)
+			abort();
+	rcu_read_unlock();
+	cds_ft_make_exclusive(src);
+	gr_expect(sh, false, &d0, &s0);
+	gr_expect(sh, true, &d1, &s1);
+
+	for (i = 0; i < GR_NR_ROUTES; i++)
+		r0[i] = uatomic_read(&cds_ft_cov_glue_revert[i]);
+	cds_ft_fault_glue_commit_oom = oom;
+	cds_ft_fault_glue_commit_countdown = n;
+	s = gr_op_run(sh, dst, src);
+	*fired = cds_ft_fault_glue_commit_countdown < 0;
+	cds_ft_fault_glue_commit_countdown = -1;
+	cds_ft_fault_glue_commit_oom = 0;
+	for (i = 0; i < GR_NR_ROUTES; i++) {
+		route[i] = uatomic_read(&cds_ft_cov_glue_revert[i]) - r0[i];
+		reverted += route[i];
+	}
+
+	/* Only the graft and the swap give up, and only on a memory error. */
+	failed = *fired && oom && sh->op != GR_MERGE;
+	if (failed) {
+		as_was = gr_holds(dst, &d0) && gr_holds(src, &s0);
+		if (s == CDS_FT_STATUS_MEMORY_ERROR && as_was) {
+			s2 = gr_op_run(sh, dst, src);
+			again = s2 == CDS_FT_STATUS_OK;
+		}
+	}
+	moved = gr_holds(dst, &d1) && gr_holds(src, &s1);
+	if ((failed ? s != CDS_FT_STATUS_MEMORY_ERROR || !as_was || !again :
+			s != CDS_FT_STATUS_OK) || !moved ||
+			(*fired && reverted != 1) || (!*fired && reverted) ||
+			(*fired && !route[sh->route])) {
+		fprintf(stderr, "glue_revert: %s shape %u %s list=%d %s n=%ld "
+			"fired=%d reverted=%lu: %s, retry %s, before %s, "
+			"after %s\n", gr_op_name[sh->op], shape,
+			coarse ? "coarse" : "fine", list,
+			oom ? "oom" : "abort", n, *fired, reverted,
+			cds_ft_status_to_string(s),
+			cds_ft_status_to_string(s2),
+			!failed ? "-" : as_was ? "as was" : "WRONG",
+			moved ? "moved" : "WRONG");
+		rc = -1;
+	}
+
+	if (drain_trie(dst) < 0 || drain_trie(src) < 0)
+		rc = -1;
+	rcu_barrier();
+	cds_ft_destroy(dst);
+	cds_ft_destroy(src);
+	cds_ft_group_destroy(group);
+	return rc;
+}
+
+static int test_glue_commit_revert(void)
+{
+	unsigned long all[GR_NR_ROUTES] = { 0 };
+	unsigned int shape, coarse, list, oom, r;
+	int rc = 0;
+
+	for (shape = 0; shape < GR_NR_SHAPES; shape++)
+	for (coarse = 0; coarse < 2; coarse++)
+	for (list = 0; list < 2; list++)
+	for (oom = 0; oom < 2; oom++) {
+		const struct gr_shape *sh = &gr_shapes[shape];
+		unsigned long set[GR_NR_ROUTES] = { 0 };
+		int fired = 1, nfired = 0;
+		char routes[128] = "";
+		long n;
+
+		for (n = 0; n < 100 && fired; n++) {
+			unsigned long c[GR_NR_ROUTES];
+
+			if (gr_run(sh, shape, n, oom, coarse, list, &fired,
+					c))
+				rc = -1;
+			nfired += fired;
+			for (r = 0; r < GR_NR_ROUTES; r++)
+				set[r] += c[r];
+		}
+		if (fired || !nfired) {
+			fprintf(stderr, "glue_revert: %s shape %u %s list=%u "
+				"%s: %s\n", gr_op_name[sh->op], shape,
+				coarse ? "coarse" : "fine", list,
+				oom ? "oom" : "abort", fired ?
+				"the knob still fires" :
+				"the knob never fired");
+			rc = -1;
+		}
+		for (r = 0; r < GR_NR_ROUTES; r++) {
+			all[r] += set[r];
+			if (set[r])
+				snprintf(routes + strlen(routes),
+					sizeof(routes) - strlen(routes),
+					" %s=%lu", gr_route_name[r], set[r]);
+		}
+		diag("glue_revert: %s shape %u %s list=%u %s: %d runs "
+			"fired, restored:%s", gr_op_name[sh->op], shape,
+			coarse ? "coarse" : "fine", list,
+			oom ? "oom" : "abort", nfired,
+			routes[0] ? routes : " none");
+	}
+	for (r = 0; r < GR_NR_ROUTES; r++) {
+		diag("glue_revert: route %s restored %lu times",
+			gr_route_name[r], all[r]);
+		if (!all[r]) {
+			fprintf(stderr, "glue_revert: route %s never "
+				"failed\n", gr_route_name[r]);
 			rc = -1;
 		}
 	}
@@ -51755,6 +52062,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_detach_lock_fault);
 	RUN_TEST(test_detach_cell_take_enomem);
 	RUN_TEST(test_remove_commit_enomem);
+	RUN_TEST(test_glue_commit_revert);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);
