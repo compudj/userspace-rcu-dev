@@ -3323,8 +3323,6 @@ retry_attach:
 		 *
 		 * Each of these then surfaces as a clean re-descend:
 		 *  - a concurrent relocation of {p};
-		 *  - a peer that holds the node lock of {p} or of the
-		 *    grandparent;
 		 *  - a stale descent.
 		 * NOTHING on src is touched: no reader-visible src flicker,
 		 * no rollback.
@@ -3343,11 +3341,11 @@ retry_attach:
 		 * (ft_node_set_nth_rec cannot target a compressed node).
 		 * Re-descend.
 		 *
-		 * A tombstoned / proxied / locked {p} is caught INSIDE the
-		 * recompact's lock acquire (ft_dlm_acquire_set ->
-		 * ft_dlm_lock_now -> -EAGAIN -> prepare BUSY).  Only a fault
-		 * knob gets there: see the assert on the prepare's status
-		 * below.
+		 * The recompact's lock acquire refuses a tombstoned, proxied
+		 * or locked {p} (ft_dlm_acquire_set -> ft_dlm_lock_now ->
+		 * -EAGAIN).  The prepare then reports BUSY.  No peer causes
+		 * that here.  Only a fault knob does: see the assert on the
+		 * prepare's status below.
 		 */
 		if (prep == FT_GRAFT_PREP_NOSPLIT) {
 			enum cds_ft_status pstatus;

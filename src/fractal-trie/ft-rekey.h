@@ -2921,14 +2921,14 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * after it (ft_rekey_merge_cow_after_decide).  A run frame keeps the
 	 * verbatim rule, because its publish is the compressed-parent kind.
 	 *
-	 * ft_glue_is_fresh answers a SKIP_X form as of the commit, so it
-	 * must not get a live one.  It never gets one in the rekey.  This
-	 * test, the one in the source-path arm below and the one in
-	 * ft_rekey_merge_cow_after_decide refuse a SKIP_X @merged_plain
-	 * before they call it.  ft_rekey_cow_glue_fresh_meta matches a
-	 * SKIP_X child by what it encodes, without it.  And every glue
-	 * these sites get is the rekey's main glue.  It is record_only, so
-	 * ft_glue_skip_child_edge would return NULL anyway.
+	 * ft_glue_is_fresh answers a SKIP_X form as of the commit.  Given a
+	 * form read from a live slot, it can find a fresh copy and call the
+	 * live node fresh.  That cannot happen at the three sites which test
+	 * @merged_plain: this one, the source-path arm below and
+	 * ft_rekey_merge_cow_after_decide.  Each refuses a SKIP_X
+	 * @merged_plain before the call.  And their glue is the rekey's main
+	 * glue.  It is record_only, so ft_glue_skip_child_edge returns NULL
+	 * there.
 	 */
 	if (merged_pub != d_dst->nf && (via_run ||
 			ft_node_skip_compressed(merged_plain) ||
