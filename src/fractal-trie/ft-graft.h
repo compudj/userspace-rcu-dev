@@ -5634,23 +5634,26 @@ retry_swap:
 					false /*bulk: never in place*/);
 			cds_ft_alloc_reserve_deactivate(dst_ft);
 			/*
-			 * MW LOCK_FINE drop: under the FT-wide lock this detach
-			 * is failure-free.  With the lock dropped it can fail
-			 * two ways.  BOTH are build-invisible in
-			 * ft_detach_node: the failure aborts before any
-			 * reader-visible store.  And this is the empty-swap
-			 * REMOVE, so no swap content is consumed.  So both
-			 * tries stay pristine.
+			 * A failed detach installs nothing: it fails before
+			 * any reader-visible store.  And this is the
+			 * empty-swap REMOVE, so no swap content is consumed.
+			 * So both tries stay pristine.  It can fail two ways:
 			 *
-			 *  - -EAGAIN: a peer relocated the contended spine, and
-			 *    the detach's recompaction cannot lock its
-			 *    ancestor.  Free this attempt's build-invisible
-			 *    extract cluster + reserve + txns and re-descend
-			 *    (mirrors retry_attach / retry_merge).
-			 *  - -ENOMEM: the detach's commit flip-txn is a malloc
-			 *    NOT backed by the node reserve.  So it can still
-			 *    fail under memory pressure (ft-remove.h,
-			 *    "aborts before any side-effect").  This is
+			 *  - -EAGAIN: a lock was not taken.  No peer writer
+			 *    holds one here.  The bulk gate sends the point
+			 *    ops of @dst_ft to the FT-wide lock, which this op
+			 *    holds.  The bulk lock excludes the other bulk
+			 *    ops.  An exclusive or externally synchronized
+			 *    @dst_ft has its writers serialized by the caller.
+			 *    So only the lock fault knob refuses a lock here
+			 *    (cds_ft_fault_lock_countdown).  Free this
+			 *    attempt's build-invisible extract cluster +
+			 *    reserve + txns and re-descend (mirrors
+			 *    retry_attach / retry_merge).
+			 *  - -ENOMEM or FT_COMMIT_ENOMEM: an allocation
+			 *    failed.  The detach's txns and its commit use
+			 *    malloc, NOT the node reserve.  So they can still
+			 *    fail under memory pressure.  This is
 			 *    terminal: fall into prep_oom rather than spinning
 			 *    a hopeless re-descend.  prep_oom releases the §11
 			 *    pin, frees every handle and returns MEMORY_ERROR.
