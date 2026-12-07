@@ -1252,6 +1252,7 @@ int ft_detach_orphan_planlock(const struct cds_ft *ft,
  * green control apart from an unexecuted one.
  *
  * The rm counters ask the same question of cds_ft_remove.
+ * test_remove_unsplice_shapes reads both sets.
  */
 unsigned long ft_dbg_ra_unsplice_arm, ft_dbg_ra_unsplice_abort;
 unsigned long ft_dbg_ra_unsplice_fused;

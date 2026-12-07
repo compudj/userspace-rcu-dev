@@ -110,7 +110,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 421 in every build, and 65
+ * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 65
  * more in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -120,9 +120,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (486 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (487 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (421 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -50455,6 +50455,368 @@ static int test_rank_reader_promote_threshold(void)
 	return ret;
 }
 
+/*
+ * test_remove_unsplice_shapes and its unsplice_* helpers cover the
+ * two-commit unsplice tail of cds_ft_remove and cds_ft_remove_all.
+ *
+ * With the ordered list on, a remove that makes a key disappear must
+ * also unsplice the key's cell from the list.  Normally the structural
+ * commit carries that unsplice: the remove is "fused".  When the
+ * structural commit cannot carry it, the remove unsplices in a second
+ * commit, after the first one is public.  A debug assert sits at the
+ * first retry of that second commit.
+ *
+ * ft_unit and ft_inv never run the second commit: its arm counter stays
+ * at 0.  Reading the code says why.  Every success path of
+ * ft_detach_node fuses the unsplice, with one exception: the
+ * compressed-parent replace with no external head to promote.
+ * ft_detach_node_replace_compressed_parent() returns -EAGAIN for it when
+ * the compressed node has a parent (pub_parent != NULL).  So it commits
+ * only when the compressed node is the trie root.  No mutator publishes
+ * a compressed root (see ft_root_assert_not_compressed).  So the second
+ * commit is unreachable while that invariant holds.
+ *
+ * The exception itself cannot be built.  So this test builds the shapes
+ * closest to it, and removes every key.  unsplice_build_keys() builds
+ * them as key families:
+ *  - a lone key, short (0) and long (1): the root empties;
+ *  - a prefix key above long tails (2, 3, 6, 7): an external head is
+ *    promoted, into a compressed parent or a plain one;
+ *  - nested prefixes (4, 8): removing a prefix key clears an external
+ *    head;
+ *  - 48 siblings (5): the holder shrinks below its minimum and is
+ *    rebuilt.
+ *
+ * Each run takes one family, or all of them together.  The runs vary:
+ *  - the trie: fine, coarse, and fine with eager lookup (no
+ *    skip-compressed pointers);
+ *  - the order: forward, reverse, and three shuffles;
+ *  - the remove: point removes, remove_all, or both alternated.  Two
+ *    more runs insert two entries per key.  Their point removes promote,
+ *    then remove the last entry.  Their remove_all retires the chain.
+ * cds_ft_verify runs after each remove.
+ *
+ * In a build with -DFT_DBG_RA_UNSPLICE, the test also reads the debug
+ * counters.  It requires that every key-disappearing remove was fused,
+ * and that the two-commit arm never ran.  If a future change makes the
+ * second commit reachable from one of these shapes, this test fails in
+ * that build.  In other builds the counters do not exist (they are weak
+ * symbols here), and the test only checks the trie.
+ */
+extern unsigned long ft_dbg_rm_unsplice_arm __attribute__((weak));
+extern unsigned long ft_dbg_rm_unsplice_abort __attribute__((weak));
+extern unsigned long ft_dbg_rm_unsplice_fused __attribute__((weak));
+extern unsigned long ft_dbg_ra_unsplice_arm __attribute__((weak));
+extern unsigned long ft_dbg_ra_unsplice_abort __attribute__((weak));
+extern unsigned long ft_dbg_ra_unsplice_fused __attribute__((weak));
+
+#define UNSPLICE_MAX_KEYS	128
+#define UNSPLICE_MAX_KLEN	32
+
+struct unsplice_key {
+	uint8_t b[UNSPLICE_MAX_KLEN];
+	size_t len;
+	unsigned int family;
+};
+
+static struct unsplice_key unsplice_keys[UNSPLICE_MAX_KEYS];
+static unsigned int unsplice_nr_keys;
+
+static void unsplice_add(unsigned int family, const char *prefix,
+		size_t prefix_len, int last_byte)
+{
+	struct unsplice_key *k = &unsplice_keys[unsplice_nr_keys++];
+
+	assert(unsplice_nr_keys <= UNSPLICE_MAX_KEYS);
+	assert(prefix_len + 1 <= UNSPLICE_MAX_KLEN);
+	memcpy(k->b, prefix, prefix_len);
+	k->len = prefix_len;
+	if (last_byte >= 0)
+		k->b[k->len++] = (uint8_t) last_byte;
+	k->family = family;
+}
+
+#define UNSPLICE_STR(f, s)	unsplice_add(f, s, strlen(s), -1)
+
+#define UNSPLICE_NR_FAMILIES	9
+
+static void unsplice_build_keys(void)
+{
+	int i;
+
+	unsplice_nr_keys = 0;
+	UNSPLICE_STR(0, "a");
+	UNSPLICE_STR(1, "bcdefghijklmnopqrstu");
+	UNSPLICE_STR(2, "cd");
+	UNSPLICE_STR(2, "cdefghijkl");
+	UNSPLICE_STR(3, "de");
+	UNSPLICE_STR(3, "defghijklm");
+	UNSPLICE_STR(3, "defghijkln");
+	UNSPLICE_STR(4, "e");
+	UNSPLICE_STR(4, "ex");
+	UNSPLICE_STR(4, "exy");
+	UNSPLICE_STR(4, "exyz");
+	UNSPLICE_STR(4, "exyzw");
+	UNSPLICE_STR(5, "f");
+	for (i = 0; i < 48; i++)
+		unsplice_add(5, "f", 1, i);
+	UNSPLICE_STR(6, "gh");
+	UNSPLICE_STR(6, "ghijklmn");
+	UNSPLICE_STR(6, "ghijklmo");
+	UNSPLICE_STR(6, "ghz");
+	UNSPLICE_STR(7, "hhhhhhhhhh");
+	UNSPLICE_STR(7, "hhhhhhhhhhhhhhhhhhhhA");
+	UNSPLICE_STR(7, "hhhhhhhhhhhhhhhhhhhhB");
+	UNSPLICE_STR(7, "hhhhhhhhhhhhhhhhhhhhC");
+	UNSPLICE_STR(8, "iiiiiiii");
+	UNSPLICE_STR(8, "iiiiiiiiiiiiiiii");
+	UNSPLICE_STR(8, "iiiiiiiiiiiiiiiiiiiiiiii");
+}
+
+enum unsplice_op {
+	UNSPLICE_OP_POINT,
+	UNSPLICE_OP_ALL,
+	UNSPLICE_OP_ALTERNATE,
+	UNSPLICE_OP_DUP_POINT,	/* two entries per key, point removes */
+	UNSPLICE_OP_DUP_ALL,	/* two entries per key, remove_all */
+	UNSPLICE_NR_OPS,
+};
+
+static struct cds_ft *unsplice_create(unsigned int cfg,
+		struct cds_ft_group **group_out)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_ordered_list(attr, true) < 0)
+		abort();
+	switch (cfg) {
+	case 0:
+		if (cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0)
+			abort();
+		break;
+	case 1:
+		if (cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_COARSE) < 0)
+			abort();
+		break;
+	case 2:
+		if (cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0)
+			abort();
+		if (cds_ft_group_attr_set_lookup_optimization(attr,
+				CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0)
+			abort();
+		break;
+	}
+	if (cds_ft_group_create(attr, group_out) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(*group_out, NULL, &ft) < 0)
+		abort();
+	return ft;
+}
+
+/*
+ * Remove one entry of key @k, or all its entries when @all is set.
+ * Return 1 when the key disappeared, 0 when entries remain, and -1 on
+ * error.
+ */
+static int unsplice_remove_one(struct cds_ft *ft, struct cds_ft_iter *iter,
+		const struct unsplice_key *k, bool all)
+{
+	struct cds_ft_node *node, *head, *tmp;
+	enum cds_ft_status s;
+	int gone;
+
+	rcu_read_lock();
+	cds_ft_iter_set_key(iter, k->b, k->len);
+	cds_ft_lookup(ft, iter);
+	node = cds_ft_iter_node(iter);
+	if (!node) {
+		fprintf(stderr, "unsplice: key of family %u, len %zu: not found\n",
+			k->family, k->len);
+		goto fail;
+	}
+	if (all) {
+		s = cds_ft_remove_all(ft, iter, &head);
+		if (s != CDS_FT_STATUS_OK)
+			goto fail_status;
+		cds_ft_for_each_duplicate_safe_rcu(head, tmp)
+			node_free_rcu(to_test_node(head));
+	} else {
+		s = cds_ft_remove(ft, iter, node);
+		if (s != CDS_FT_STATUS_OK)
+			goto fail_status;
+		node_free_rcu(to_test_node(node));
+	}
+	cds_ft_iter_set_key(iter, k->b, k->len);
+	cds_ft_lookup(ft, iter);
+	gone = cds_ft_iter_node(iter) == NULL;
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "unsplice: verify failed after removing a key of family %u, len %zu\n",
+			k->family, k->len);
+		goto fail;
+	}
+	rcu_read_unlock();
+	rcu_quiescent_state();
+	return gone;
+
+fail_status:
+	fprintf(stderr, "unsplice: remove%s of a key of family %u, len %zu: %s\n",
+		all ? "_all" : "", k->family, k->len,
+		cds_ft_status_to_string(s));
+fail:
+	rcu_read_unlock();
+	return -1;
+}
+
+static int unsplice_run(unsigned int cfg, int family, unsigned int order,
+		enum unsplice_op op, unsigned long *nr_point_gone,
+		unsigned long *nr_all_gone)
+{
+	unsigned int idx[UNSPLICE_MAX_KEYS], n = 0, i, j, dup;
+	unsigned int nr_dup = (op == UNSPLICE_OP_DUP_POINT ||
+		op == UNSPLICE_OP_DUP_ALL) ? 2 : 1;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft;
+	uint64_t x = 0x9e3779b97f4a7c15ULL * (order + 1);
+	int ret = -1;
+
+	for (i = 0; i < unsplice_nr_keys; i++)
+		if (family < 0 || unsplice_keys[i].family == (unsigned int) family)
+			idx[n++] = i;
+	if (order == 1) {
+		for (i = 0; i < n / 2; i++) {
+			unsigned int t = idx[i];
+
+			idx[i] = idx[n - 1 - i];
+			idx[n - 1 - i] = t;
+		}
+	} else if (order >= 2) {
+		for (i = n; i > 1; i--) {
+			unsigned int t;
+
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			j = (unsigned int) (x % i);
+			t = idx[i - 1];
+			idx[i - 1] = idx[j];
+			idx[j] = t;
+		}
+	}
+
+	ft = unsplice_create(cfg, &group);
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	for (i = 0; i < n; i++) {
+		const struct unsplice_key *k = &unsplice_keys[idx[i]];
+
+		for (dup = 0; dup < nr_dup; dup++) {
+			struct ft_test_node *tn = node_alloc(idx[i]);
+			enum cds_ft_status s;
+
+			rcu_read_lock();
+			s = cds_ft_insert(ft, k->b, k->len, &tn->node);
+			rcu_read_unlock();
+			if (s != CDS_FT_STATUS_OK) {
+				fprintf(stderr, "unsplice: insert: %s\n",
+					cds_ft_status_to_string(s));
+				node_free(tn);
+				goto end;
+			}
+		}
+	}
+	for (i = 0; i < n; i++) {
+		const struct unsplice_key *k = &unsplice_keys[idx[i]];
+		bool all = op == UNSPLICE_OP_ALL || op == UNSPLICE_OP_DUP_ALL ||
+			(op == UNSPLICE_OP_ALTERNATE && (i & 1));
+		unsigned int nr_rm = all ? 1 : nr_dup;
+
+		for (dup = 0; dup < nr_rm; dup++) {
+			int gone = unsplice_remove_one(ft, iter, k, all);
+
+			if (gone < 0)
+				goto end;
+			if (gone != (dup == nr_rm - 1)) {
+				fprintf(stderr, "unsplice: key of family %u, len %zu: %s after removal %u of %u\n",
+					k->family, k->len,
+					gone ? "gone" : "still present",
+					dup + 1, nr_rm);
+				goto end;
+			}
+			if (gone)
+				(*(all ? nr_all_gone : nr_point_gone))++;
+		}
+	}
+	if (cds_ft_count_keys(ft) != 0) {
+		fprintf(stderr, "unsplice: %lu keys left\n",
+			cds_ft_count_keys(ft));
+		goto end;
+	}
+	ret = 0;
+end:
+	if (ret)
+		fprintf(stderr, "unsplice: failed in config %u, family %d, order %u, op %d\n",
+			cfg, family, order, (int) op);
+	cds_ft_iter_destroy(iter);
+	return drain_and_destroy(ft, group) | ret;
+}
+
+static int test_remove_unsplice_shapes(void)
+{
+	bool counted = &ft_dbg_rm_unsplice_arm && &ft_dbg_rm_unsplice_abort &&
+		&ft_dbg_rm_unsplice_fused && &ft_dbg_ra_unsplice_arm &&
+		&ft_dbg_ra_unsplice_abort && &ft_dbg_ra_unsplice_fused;
+	unsigned long rm0[3] = { 0 }, ra0[3] = { 0 }, rm1[3] = { 0 },
+		ra1[3] = { 0 };
+	unsigned long nr_point_gone = 0, nr_all_gone = 0;
+	unsigned int cfg, order;
+	int family, op, ret = 0;
+
+	unsplice_build_keys();
+	if (counted) {
+		rm0[0] = __atomic_load_n(&ft_dbg_rm_unsplice_arm, __ATOMIC_RELAXED);
+		rm0[1] = __atomic_load_n(&ft_dbg_rm_unsplice_abort, __ATOMIC_RELAXED);
+		rm0[2] = __atomic_load_n(&ft_dbg_rm_unsplice_fused, __ATOMIC_RELAXED);
+		ra0[0] = __atomic_load_n(&ft_dbg_ra_unsplice_arm, __ATOMIC_RELAXED);
+		ra0[1] = __atomic_load_n(&ft_dbg_ra_unsplice_abort, __ATOMIC_RELAXED);
+		ra0[2] = __atomic_load_n(&ft_dbg_ra_unsplice_fused, __ATOMIC_RELAXED);
+	}
+	for (cfg = 0; cfg < 3; cfg++)
+		for (family = -1; family < UNSPLICE_NR_FAMILIES; family++)
+			for (order = 0; order < 5; order++)
+				for (op = 0; op < UNSPLICE_NR_OPS; op++)
+					if (unsplice_run(cfg, family, order,
+							(enum unsplice_op) op,
+							&nr_point_gone,
+							&nr_all_gone))
+						return -1;
+	if (!counted) {
+		fprintf(stderr, "# remove_unsplice_shapes: point %lu, remove_all %lu keys removed; no FT_DBG_RA_UNSPLICE counters in this build\n",
+			nr_point_gone, nr_all_gone);
+		return 0;
+	}
+	rm1[0] = __atomic_load_n(&ft_dbg_rm_unsplice_arm, __ATOMIC_RELAXED) - rm0[0];
+	rm1[1] = __atomic_load_n(&ft_dbg_rm_unsplice_abort, __ATOMIC_RELAXED) - rm0[1];
+	rm1[2] = __atomic_load_n(&ft_dbg_rm_unsplice_fused, __ATOMIC_RELAXED) - rm0[2];
+	ra1[0] = __atomic_load_n(&ft_dbg_ra_unsplice_arm, __ATOMIC_RELAXED) - ra0[0];
+	ra1[1] = __atomic_load_n(&ft_dbg_ra_unsplice_abort, __ATOMIC_RELAXED) - ra0[1];
+	ra1[2] = __atomic_load_n(&ft_dbg_ra_unsplice_fused, __ATOMIC_RELAXED) - ra0[2];
+	if (rm1[0] || rm1[1] || rm1[2] != nr_point_gone ||
+	    ra1[0] || ra1[1] || ra1[2] != nr_all_gone)
+		ret = -1;
+	fprintf(stderr, "# remove_unsplice_shapes: point removed %lu: two_commit_arm=%lu abort=%lu fused=%lu; remove_all removed %lu: two_commit_arm=%lu abort=%lu fused=%lu -> %s\n",
+		nr_point_gone, rm1[0], rm1[1], rm1[2],
+		nr_all_gone, ra1[0], ra1[1], ra1[2], ret ? "RED" : "ok");
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -51053,6 +51415,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_cut_rank_balance);
 	RUN_TEST(test_walk_past_deep_empty_internal);
 	RUN_TEST(test_verify_disjoint_cross_trie);
+	RUN_TEST(test_remove_unsplice_shapes);
 
 	rcu_barrier();
 	rcu_unregister_thread();
