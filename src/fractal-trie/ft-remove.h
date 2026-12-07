@@ -33,12 +33,27 @@
  * @fuse_cell: the dead head's ord cell, when a key-disappearing remove has
  *   the ordered list on.  It is unspliced atomically with the structural
  *   unlink.  NULL otherwise (move/merge callers, or list off).
- * @pub: armed by the in-place (no-recompaction) leaf delete.  The forward
- *   NULL store is then deferred and committed in one flip with @fuse_cell's
- *   unsplice (ft_remove_one_commit).  On return, @pub->armed tells the caller
- *   whether the unsplice was fused here.  True means fused.  False means the
- *   caller must do it separately (recompaction or compressed-parent shape,
- *   still two-commit).  Both are NULL for non-fusing callers.
+ * @pub: armed when the structural commit carries @fuse_cell's unsplice.
+ *   If @pub->armed is false on return, the caller must unsplice in a
+ *   second commit.  The rest of this paragraph is about a call with
+ *   @fuse_cell set.  Other callers pass @pub with @run, or with
+ *   neither.
+ *
+ *   When @fuse_cell is set, these success paths arm @pub:
+ *   - the in-place delete or promote (ft_remove_one_commit);
+ *   - the shape-D collapse;
+ *   - the recompaction publish.  A recompaction never carries an
+ *     external promote: ft_node_replace_ptr recompacts only for a NULL
+ *     replacement, and a promote is always replaced in place;
+ *   - the external promote into a compressed parent.
+ *   One path does not: the compressed-parent replace with no external
+ *   head to promote, in ft_detach_node_replace_compressed_parent().  It
+ *   commits only when the compressed node is the trie root.  The
+ *   root-is-internal invariant rules that out: no mutator publishes a
+ *   compressed root, and ft_root_assert_not_compressed checks it on
+ *   each reader root load.  The callers still keep their two-commit
+ *   tail, so that a break of that invariant is still handled.  Its
+ *   debug assert fires only if the unsplice retries.
  */
 
 /*
@@ -6488,9 +6503,9 @@ int ft_detach_node(struct cds_ft *ft,
 			 * A pigeon delete leaves its occupancy bit set.  The
 			 * bit is a sticky soft-delete hint, and recompact
 			 * rebuilds it clean.  So nothing settles after the
-			 * flip.  Recompaction (pub unarmed) published its
-			 * rebuilt node itself and stays two-commit: the
-			 * caller unsplices.
+			 * flip.  A recompaction leaves @pub unarmed in
+			 * ft_node_replace_ptr.  The recompaction publish
+			 * further down fuses the unsplice and arms @pub.
 			 */
 			if (!boundary_fused && pub && pub->armed) {
 #ifdef FEATURE_FT_PROBE_PROMOTE
@@ -9662,8 +9677,8 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	/*
 	 * Key-disappearing detach (head with no successor) + ordered list on:
 	 * fuse the structural unlink with @dead_cell's unsplice in one flip.
-	 * @pub.armed reports whether ft_detach_node fused it (in-place leaf
-	 * delete) or left it for the two-commit fallback below.
+	 * @pub.armed reports whether ft_detach_node fused it.  If it did not,
+	 * the two-commit fallback below unsplices.
 	 */
 	bool fuse_remove = cell_was_head && !cell_succ;
 	struct ft_remove_pub pub = { .armed = false };
@@ -9671,12 +9686,14 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	struct ft_ord_cell *fuse_cell = fuse_remove ? dead_cell : NULL;
 	/*
 	 * Pre-reserve the dead cell's standalone-unsplice txn here, in the
-	 * fallible prefix, before any structural change.  The structural
-	 * commit cannot always fuse the unsplice: a recompaction /
-	 * external-promote shape leaves pub unarmed.  The unsplice then runs
-	 * after that commit is public and cannot abort, so its flip-txn must
-	 * already be reserved.  On OOM here the removal aborts cleanly (key
-	 * untouched).  The fused common case frees the txn unused at the tail.
+	 * fallible prefix, before any structural change.  The two-commit
+	 * tail below needs it.  That tail runs after the structural commit
+	 * is public, so it cannot back out.  So its flip-txn must already be
+	 * reserved.  The tail does not run while the root-is-internal
+	 * invariant holds (see the @pub doc of ft_detach_node).  It is kept
+	 * so that a break of that invariant is still handled.  On OOM here
+	 * the removal aborts cleanly (key untouched).  The fused case frees
+	 * the txn unused at the tail.
 	 */
 	struct ft_flip_txn *unsplice_txn = NULL;
 
@@ -10155,9 +10172,9 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 * from the ordered list (when enabled) and freed.  The free is
 	 * deferred, for parked up-walkers.  A promotion (cell_succ) keeps the
 	 * cell in place: the key is the same, and only cell->node is
-	 * retargeted in ft_unchain_node.  So there is no list op.  An in-place
-	 * leaf detach already fused the unsplice into its structural flip
-	 * (pub.armed).  Only the deferred cell free remains here.
+	 * retargeted in ft_unchain_node.  So there is no list op.  A fused
+	 * structural commit already carried the unsplice (pub.armed).  Only
+	 * the deferred cell free remains here.
 	 */
 	if (fuse_remove) {
 		/* cell_was_head implies ordered_list, so the list op always runs. */
@@ -10946,11 +10963,10 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 
 	/*
 	 * Ordered list on: the whole key leaves the trie.  So its head's cell
-	 * is unspliced + freed below.  The shapes differ:
-	 * - An in-place leaf detach fuses that unsplice into its structural
-	 *   flip (pub.armed).
-	 * - The prefix and recompaction / compressed-parent shapes stay
-	 *   two-commit (pub unarmed).
+	 * is unspliced + freed below.  The prefix clear and ft_detach_node
+	 * fuse that unsplice into the structural flip (pub.armed).  The one
+	 * ft_detach_node path which does not fuse cannot commit (see the @pub
+	 * doc of ft_detach_node).  The two-commit tail below is kept for it.
 	 */
 	struct ft_remove_pub pub = { .armed = false };
 	/*
@@ -10994,11 +11010,12 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 #endif
 	/*
 	 * PRE-RESERVE the dead cell's standalone-unsplice txn before any
-	 * structural change (see cds_ft_remove).  The prefix / recompaction /
-	 * compressed-parent shapes stay two-commit (pub unarmed).  They
-	 * unsplice AFTER the structural commit is public, which is
-	 * un-abortable.  OOM here aborts the removal cleanly.  The fused case
-	 * frees the txn unused.
+	 * structural change (see _cds_ft_remove_locked).  The two-commit tail
+	 * below needs it.  That tail would unsplice AFTER the structural
+	 * commit is public, which is un-abortable.  It does not run while the
+	 * root-is-internal invariant holds (see the @pub doc of
+	 * ft_detach_node).  OOM here aborts the removal cleanly.  The fused
+	 * case frees the txn unused.
 	 */
 	struct ft_flip_txn *unsplice_txn = NULL;
 
@@ -11445,9 +11462,9 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	/* Ordered list on: the whole key left the trie.  Its head's cell is
 	 * unspliced and freed (deferred).  chain_head->prev still carries the
 	 * cell: detach reshapes ancestors and head_slot, not the head's prev.
-	 * An in-place leaf detach already fused the unsplice (pub.armed).
-	 * Then only the deferred free remains.  List off: chain_head->prev is
-	 * the flagged parent, no cell. */
+	 * A fused structural commit already carried the unsplice
+	 * (pub.armed).  Then only the deferred free remains.  List off:
+	 * chain_head->prev is the flagged parent, no cell. */
 	if (ft->ordered_list) {
 		if (ret == 0) {
 			/* An in-place / fused structural commit may
