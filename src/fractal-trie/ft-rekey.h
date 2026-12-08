@@ -5251,7 +5251,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * fence a node the publish never writes, and the store
 			 * it does make would be an unguarded park.  Answer the
 			 * peer, not the shape: this is precisely a condition a
-			 * re-descent clears.
+			 * re-descent clears.  Only a fault knob, or a build
+			 * which lets point ops run beside a bulk op, gets
+			 * here: see ft_rekey_check_refusal.
 			 *
 			 * (@pcn's own lock is taken above. Holding it makes
 			 * the reading stable from here to the commit. A peer
@@ -7281,9 +7283,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * -EAGAIN, NOT a shape refusal: both halves are
 				 * TRANSIENT.  A parked proxy settles.  A slot
 				 * that moved since the descent is a peer, not
-				 * a property of the trie.  BP's word is never
+				 * a property of the trie.  Only a fault knob,
+				 * or a build which lets point ops run beside a
+				 * bulk op, gets here: see
+				 * ft_rekey_check_refusal.  BP's word is never
 				 * held before this point, so the window is
-				 * open under MW.  Answering UNCOVERED
+				 * open in such a build.  Answering UNCOVERED
 				 * terminally would send a delayed move to a
 				 * worker that refuses every same-trie rekey.
 				 * That reports NOT_SUPPORTED for a call a
@@ -7729,7 +7734,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * own lock.
 			 * Return -EAGAIN, never a shape refusal.  The slot is
 			 * unheld until the freeze.  So a peer is a transient
-			 * that a re-descent clears.
+			 * that a re-descent clears.  Only a fault knob, or a
+			 * build which lets point ops run beside a bulk op, gets
+			 * here: see ft_rekey_check_refusal.
 			 */
 			if (rcu_dereference(*fold_top_slot) != climb_rest) {
 				ret = FT_REKEY_EAGAIN();
@@ -8415,10 +8422,12 @@ detach_bail:
 		 * commit-abort arm below does.  @glue's own build is covered
 		 * by ft_glue_abort.  nr_built is 0 for the NOSPLIT shape.
 		 *
-		 * REACHABLE.  A peer holding BP makes the detach's up-front
-		 * lock-set acquire abort -EAGAIN right here.  In the
-		 * non-shared-parent shape, a peer holding BP's own parent
-		 * does the same.  So does a peer that re-homed BP since this
+		 * REACHABLE with the lock knob, or in a build which lets
+		 * point ops run beside a bulk op: see ft_rekey_check_refusal.
+		 * A peer holding BP makes the detach's up-front lock-set
+		 * acquire abort -EAGAIN right here.  In the non-shared-parent
+		 * shape, a peer holding BP's own parent does the same.  So does
+		 * a peer that re-homed BP since this
 		 * descent (the @parent_guard read-set validation).
 		 * The single-threaded route is a same-junction move: BP is
 		 * the graft's own attach node, hence already LOCK-held.  That

@@ -3583,11 +3583,12 @@ retry_attach:
 		 * @fence_parent.  That parent is d.up[0].nf, a LIVE node from
 		 * the descent.  The commit runs AFTER the src-root swap below.
 		 *
-		 * Under the FT-wide-lock drop a concurrent peer can RETIRE
+		 * Before bulk ops entered the bulk gate, the FT-wide lock
+		 * was dropped here.  A concurrent peer could then RETIRE
 		 * that spine node between this graft's descent and its
-		 * commit.  The peer can be a sibling graft that grows the
+		 * commit.  The peer was a sibling graft that grows the
 		 * node, or a point-remove that recompacts it.  Two bad
-		 * outcomes follow:
+		 * outcomes followed:
 		 *  - The commit's value-swap guard passes on a
 		 *    dead-but-stable state word.  The forward publish then
 		 *    stores into a tombstoned node.  This wild store
@@ -3600,6 +3601,8 @@ retry_attach:
 		 * No peer can then retire it through the commit.  The commit
 		 * records the held {LOCK|s -> s} release via
 		 * @publish_parent_holder, so the commit is truly unfailable.
+		 * No peer runs during a graft now, so the fence stays as a
+		 * check, and only the lock knob refuses it.
 		 *
 		 * A miss (already retired / proxied / peer-locked) is a
 		 * clean re-descend with src pristine.  A refused
@@ -3946,11 +3949,13 @@ retry_attach:
 			 * committed.  They are the compressed graft-point
 			 * node, gathered on glue's free list.
 			 *
-			 * Under the drop ft_glue_txn_commit CAN abort.  A
-			 * peer conflicts on the forward-publish footprint
-			 * that the pre-swap fence does not cover.  An
-			 * aborted commit left those nodes LIVE.  Freeing
-			 * them here would double-free them against the peer.
+			 * ft_glue_txn_commit CAN abort.  Before bulk ops
+			 * entered the bulk gate, a peer conflicted on the
+			 * forward-publish footprint that the pre-swap fence
+			 * does not cover.  Now only a fault knob makes it
+			 * abort (the STORE_COMMIT exit below).  An aborted
+			 * commit leaves those nodes LIVE.
+			 * Freeing them here would double-free them.
 			 *
 			 * Gate on @store_cst.  The post-swap retry below
 			 * re-descends and re-commits.
@@ -4319,9 +4324,13 @@ enum ft_graft_swap_case {
  * it quotes as expected-old.  That is a no-op replace that reports OK.  After
  * it, the extract side NULLs the parent of a node still wired into dst.
  *
- * The window is wide.  The two loads are observed to disagree hundreds of
- * times per run of inv_graft_swap_shared_dst_nolist.  So this is a routine
- * interleaving, not a corner.  FEATURE_FT_PROBE_GRAFT_SWAP counts it.
+ * Before bulk ops entered the bulk gate, the two loads disagreed hundreds
+ * of times per run of inv_graft_swap_shared_dst_nolist.  No peer writer
+ * runs during a graft_swap now, so they cannot disagree.  The second load
+ * is kept as a check.  A disagreement raises @d->skip_conflict.  The
+ * SWAP_REANCHOR exit then stops the process (ft_bulk_retry_check), unless
+ * a fault knob is armed or the build lets point ops run beside the op.
+ * FEATURE_FT_PROBE_GRAFT_SWAP counts the disagreements.
  *
  * Re-derive through the SAME primitive ft_node_get_nth_reanchor_slot uses:
  * resolve the flip proxy, then reanchor.  The comparison is then exact, not a
@@ -5626,9 +5635,11 @@ retry_swap:
 		 * jump out and no ordering to honour.
 		 *
 		 * What the old order did cost was the only thing that mattered.
-		 * A commit that ABORTS (a peer touched the contended dst spine)
-		 * left swap already emptied.  So the abort was unrecoverable
-		 * and its status was DROPPED.  Retiring AFTER the attach makes
+		 * Under the drop, a peer which touched the contended dst spine
+		 * made the commit ABORT.  Now only a fault knob does.  The
+		 * aborted commit left swap already emptied.  So the abort was
+		 * unrecoverable, and its status was DROPPED.  Retiring AFTER
+		 * the attach makes
 		 * every abort build-invisible on both sides.  That is what lets
 		 * the status be honoured with a plain re-descend.
 		 */

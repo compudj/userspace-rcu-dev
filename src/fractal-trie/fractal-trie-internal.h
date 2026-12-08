@@ -4792,22 +4792,23 @@ static inline uint64_t ft_dbg_gp_clock(void)
  * needs no lock of its own.  @bw_t_open lives in struct cds_ft, not here,
  * because the gate is per-trie.
  *
- * ☠☠ THE GATE ALONE MEASURES THE CHEAPEST MEMBER OF THE FAMILY, so it is NOT
- * reported alone.  Only rekey enters the gate today (ft-rekey.h:3667, :5991,
- * plus the ft_unit-only hold-open shim at fractal-trie.c:303, whose windows are
- * a test fixture and not a measurement).  G5.5 must extend it to the other six
- * public bulk entries -- and THOSE have the long windows: exactly two functions
- * in the FT reach update_synchronize_rcu (ft-merge.h:2587), and the second,
- * ft_writer_lock_gp_wait, is called from INSIDE bulk bodies -- graft 4 sites,
- * detach 3, and rekey's own staged fallback 2.  The rekey ONE-DECIDE path the
- * gate hook does see was built to avoid mid-op GPs entirely (ft-rekey.h:3543),
- * so measuring it and calling it the family would bias the answer toward the
- * shortest member, in the direction that flatters G5.5.
+ * ☠☠ THE GATE ALONE MEASURED THE CHEAPEST MEMBER OF THE FAMILY, so it is NOT
+ * reported alone.  When this was written, only rekey entered the gate.  Every
+ * public bulk entry enters it now (ft_move_gate_enter,
+ * CDS_FT_SCOPED_BULK_GATE).  The ft_unit-only hold-open shim in
+ * fractal-trie.c opens windows that are a test fixture, not a measurement.
+ * The bulk ops differ in their windows.  Besides the gate entry
+ * (ft_bulk_gate_enter_gp), ft_writer_lock_gp_wait waits a grace period from
+ * INSIDE some bulk bodies.  cds_ft_graft_swap calls it at 2 sites, and
+ * ft_detach_keylen at 3.  cds_ft_graft and rekey never call it.  The rekey
+ * ONE-DECIDE path was built to avoid mid-op
+ * GPs entirely.  So measuring rekey alone and calling it the family would bias
+ * the answer toward the shortest member, in the direction that flatters G5.5.
  *
  * So the gate hook is the CALIBRATION POINT, and the number G5.5 actually needs
  * is the PER-CLASS BODY: a wall-clock bracket around each of the 7 public bulk
- * entries, which is the window each would open once the gate is extended over
- * it.  BODY already contains that op's in-body GPs; BODY_GP reports how much of
+ * entries, which is the part of the window each one opens.  BODY already
+ * contains that op's in-body GPs; BODY_GP reports how much of
  * it they are.  A run without a given class records ZERO for it, which is a
  * CONFIGURATION MISS, not "that op has no window" -- so the dump says which
  * classes ran, in words.  Read the n= line before reading anything else.

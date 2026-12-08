@@ -3314,9 +3314,11 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * reach update_synchronize_rcu.  They reach it INDIRECTLY through the
 	 * flavor struct, which no call graph sees.  Taking the fixpoint gives
 	 * 19 GP-reaching functions FT-wide.  This function reaches 432, and the
-	 * intersection is EMPTY.  The same tool reproduces ft_graft_keylen's
-	 * known answer, its own direct ft_writer_lock_gp_wait.  That is what
-	 * makes the empty set here credible, not merely convenient.
+	 * intersection is EMPTY.  The positive control was ft_graft_keylen.
+	 * When the analysis ran, it called ft_writer_lock_gp_wait directly,
+	 * and the same tool found that call.  That is what makes the empty
+	 * set here credible, not merely convenient.  ft_graft_keylen no
+	 * longer calls ft_writer_lock_gp_wait.
 	 *
 	 * @dst_ft->lock_fine is the contract the class uses, and the source is
 	 * always exclusive at this label.  The coarse arm is left unbracketed
