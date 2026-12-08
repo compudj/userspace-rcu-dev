@@ -27238,6 +27238,28 @@ void ft_glue_defer_edge(struct cds_ft *ft, struct ft_glue *g,
 }
 
 /*
+ * Remove @child's QUEUED edge, keeping the order of the others.  This is
+ * for a producer whose child keeps its current parent and slot.  Return
+ * false when @child has no queued edge.
+ */
+static inline
+bool ft_glue_drop_edge(struct ft_glue *g, struct cds_ft_inode_flag *child)
+{
+	int i;
+
+	for (i = 0; i < g->nr_deferred; i++) {
+		if (g->deferred[i].child == child) {
+			memmove(&g->deferred[i], &g->deferred[i + 1],
+				(size_t) (g->nr_deferred - i - 1) *
+				sizeof(g->deferred[0]));
+			g->nr_deferred--;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
  * Make @child's QUEUED edge ride the commit, as a @dst_origin edge.  This
  * is for a builder that queued it with a plain ft_glue_defer_edge, over a
  * child that readers still reach.  Return false when @child has no queued

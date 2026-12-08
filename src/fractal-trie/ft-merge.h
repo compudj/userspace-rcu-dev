@@ -2248,6 +2248,15 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	}
 	ft_glue_set_publish(dst_ft, &gd, pub_parent, pub_slot, pub);
 	/*
+	 * When both sides end on the same key at an EXACT external merge
+	 * point, @pub is the live dst head @D, published back into its own
+	 * slot.  Its back-pointer does not change, so drop the edge that
+	 * ft_glue_set_publish queued for it.  Left queued, that edge is a
+	 * plain store into a node readers reach.
+	 */
+	if (pub == D)
+		ft_glue_drop_edge(&gd, pub);
+	/*
 	 * The dst forward publish commits through @txn (step 4 below).  Point
 	 * gd->txn at it.  Then ft_glue_apply_deferred's tombstone_free_list
 	 * records the fused dst retires into the same txn.

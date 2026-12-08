@@ -33771,14 +33771,14 @@ static int test_merge_lone_key_at_root(void)
 }
 
 /*
- * One leg of test_merge_dup_single_child.  dst holds @dkey and "Z".  src
- * holds only @skey, under a root with one child.  cds_ft_merge_at moves
- * the whole src under @dpre, so that @dpre + @skey == @dkey.  Both sides
- * then hold one key, and it is the same key.  The merged node at @dpre has
- * one child, which leads to the dst head of that key.
+ * One leg of test_merge_dup_single_child.  dst holds @dkey and @dkey2.  src
+ * holds only @skey, under a root with one child (or no child, for "").  cds_ft_merge_at moves
+ * the whole src under @dpre, with @dpre + @skey == @dkey.  Return 0 when
+ * dst then holds both nodes at @dkey, and -1 otherwise.
  */
 static int merge_dup_single_child(const char *what, bool ordered_list,
-		const char *dkey, const char *dpre, const char *skey)
+		const char *dkey, const char *dkey2, const char *dpre,
+		const char *skey)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
@@ -33808,7 +33808,7 @@ static int merge_dup_single_child(const char *what, bool ordered_list,
 		goto out;
 	}
 	n = node_alloc(3);
-	if (cds_ft_insert(dst, (const uint8_t *) "Z", 1,
+	if (cds_ft_insert(dst, (const uint8_t *) dkey2, strlen(dkey2),
 			&n->node) != CDS_FT_STATUS_OK) {
 		node_free(n);
 		goto out;
@@ -33876,16 +33876,19 @@ static int test_merge_dup_single_child(void)
 	}
 	for (list = 0; list < 2; list++) {
 		if (merge_dup_single_child("head below M", list,
-				"Pb", "P", "b"))
+				"Pb", "Z", "P", "b"))
 			return -1;
 		if (merge_dup_single_child("head below a run", list,
-				"Pxyz", "P", "xyz"))
+				"Pxyz", "Z", "P", "xyz"))
 			return -1;
 		if (merge_dup_single_child("key shorter, head below M", list,
-				"Pqb", "Pq", "b"))
+				"Pqb", "Z", "Pq", "b"))
 			return -1;
 		if (merge_dup_single_child("key shorter, head below a run",
-				list, "Pqxyz", "Pq", "xyz"))
+				list, "Pqxyz", "Z", "Pq", "xyz"))
+			return -1;
+		if (merge_dup_single_child("merge point at a head below an "
+				"internal", list, "Pb", "Pc", "Pb", ""))
 			return -1;
 	}
 	return 0;
