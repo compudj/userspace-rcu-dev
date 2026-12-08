@@ -2258,8 +2258,10 @@ enum ft_graft_prep {
 	FT_GRAFT_PREP_NOSPLIT,	/* graft point located in @d; legacy attach */
 	FT_GRAFT_PREP_POPULATED,/* graft point occupied; tries pristine */
 	FT_GRAFT_PREP_OOM,	/* allocation failed; caller runs glue_abort */
-	FT_GRAFT_PREP_RETRY,	/* split-retire cn fence miss; re-descend (nothing
-				 * built, cn NOT marked -- clean re-descend) */
+	FT_GRAFT_PREP_RETRY,	/* re-descend; caller runs glue_abort.  On a
+				 * fence miss, nothing is built and cn is not
+				 * marked.  The rekey's -EAGAIN arms come after
+				 * the fence, and may have built nodes. */
 };
 
 /*
@@ -3228,11 +3230,14 @@ retry_attach:
 			 * peer owns @cn.  It is splitting, growing or
 			 * recompacting it, or changing cn->child.
 			 *
-			 * ft_split_compressed_graft_build built NOTHING and
-			 * did NOT mark @cn.  So this is a clean re-descend.
-			 * dst is byte-for-byte unchanged.  src is pristine
-			 * (pre-swap), or empty and owned by this writer
-			 * (post-swap).
+			 * Here this can only be the fence miss: the other
+			 * -EAGAIN arms of ft_split_compressed_graft_build need
+			 * @old_dir_replace, which only the rekey sets.  On a
+			 * fence miss, nothing is built and @cn is not marked.
+			 * ft_glue_abort below would release a mark and free a
+			 * built node all the same.  dst is byte-for-byte
+			 * unchanged.  src is pristine (pre-swap), or empty and
+			 * owned by this writer (post-swap).
 			 *
 			 * No peer runs during a graft, so only the lock knob
 			 * can refuse the fence.
