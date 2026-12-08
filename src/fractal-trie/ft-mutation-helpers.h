@@ -21592,54 +21592,6 @@ struct ft_graft_swap_run {
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
- * Return true when readers can reach the node of @m now.  This is
- * ft_ib_node_reachable, plus the two cases which it does not cover:
- *   - @m is itself a root.  Readers reach it when the root slot of its
- *     trie holds it and that trie is not exclusive.
- *   - A run seen through a skip form at the first hop.  A skip form names
- *     the child of the run, not the run.  A fresh copy of the run has the
- *     same child and the same length, so ft_ib_node_reachable cannot tell
- *     the two apart.  Readers find the run through the back-pointer of its
- *     child (ft_skip_to_compressed), so ask that.
- * Call it under the same conditions as ft_ib_node_reachable.  Like it,
- * it may answer false when it cannot tell.
- */
-static
-bool ft_meta_reachable(struct cds_ft *ft, const struct cds_ft_metadata *m)
-{
-	void *item = cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
-	struct cds_ft_inode_flag *praw, *parent, *val, *rv;
-	struct cds_ft_inode_flag **slot;
-	struct cds_ft *owner = ft;
-
-	praw = (struct cds_ft_inode_flag *) rcu_dereference(m->parent_word);
-	if (!praw || (!ft_node_flip_proxy(praw) &&
-			ft_parent_is_root_position(praw))) {
-		if (praw)
-			owner = ft_parent_trie(praw);
-		if (!owner || owner->exclusive)
-			return false;
-		rv = (struct cds_ft_inode_flag *) rcu_dereference(owner->root);
-		return rv && !ft_node_flip_proxy(rv) &&
-			(void *) ft_node_ptr(ft_skip_child_ptr(rv)) == item;
-	}
-	if (!ft_ib_node_reachable(m))
-		return false;
-	parent = ft_parent_node(praw);
-	if (ft_node_compressed(parent))
-		slot = &ft_compressed_node_ptr(parent)->child;
-	else
-		slot = (struct cds_ft_inode_flag **)
-			((char *) ft_node_ptr(parent) + FT_PSO_DECODE(
-			uatomic_load(&m->parent_slot_offset)) * sizeof(void *));
-	val = (struct cds_ft_inode_flag *) rcu_dereference(*slot);
-	if (!ft_node_skip_compressed(val) ||
-			(void *) ft_node_ptr(ft_skip_child_ptr(val)) == item)
-		return true;
-	return (void *) ft_skip_to_compressed(ft, val) == item;
-}
-
-/*
  * Return true when readers can reach the external head @en now: its
  * parent word names a node which readers reach (or the root slot), and
  * that node holds @en.
@@ -25561,7 +25513,7 @@ bool ft_glue_queues_parent(const struct ft_glue *g, const void *node_ptr)
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * Return true when a HIDDEN queued edge of @g has a child whose current
- * parent readers can reach (ft_ib_node_reachable).  ft_glue_apply_deferred
+ * parent readers can reach (ft_meta_reachable).  ft_glue_apply_deferred
  * stores a hidden edge before the forward publish.  The child is then still
  * reachable through that parent.  Readers would see its back-pointer name a
  * node not yet published.
@@ -25589,7 +25541,8 @@ bool ft_glue_hides_reachable_child(const struct cds_ft *ft,
 				ft_flag_to_metadata(ft, c)->parent_word));
 		if (!pf || ft_node_external(pf) || ft_node_flip_proxy(pf))
 			continue;
-		if (ft_ib_node_reachable(ft_flag_to_metadata(ft, pf)))
+		if (ft_meta_reachable((struct cds_ft *) ft,
+				ft_flag_to_metadata(ft, pf)))
 			return true;
 	}
 	return false;

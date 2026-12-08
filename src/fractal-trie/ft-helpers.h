@@ -3665,15 +3665,20 @@ bool ft_slot_in_node(struct cds_ft_inode_flag *node_flag,
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * A skip value in a slot names the CHILD of a run, not the run (ft_skip_child_ptr).
- * Return true when @val is such a value for the run of @m.  When the walk
- * came up from the run's child, @below is that child, and the test is
- * exact.  At the first hop the walk cannot tell whether @m is a run.  Then
- * read @m as a run, and require both its child and its length to match
- * @val.
+ * Return true when @val may name the run of @m.
+ *   - @below set: the walk came up from the run's child @below.  The test
+ *     is exact.
+ *   - @below NULL and @hops not 0: @m is an internal node, not a run.
+ *     Return false.
+ *   - @hops 0: the walk cannot tell whether @m is a run.  Read @m as a run,
+ *     and require both its child and its length to match @val.  A fresh
+ *     copy of the run passes this test too.  The caller settles that case
+ *     (ft_ib_node_reachable).
  */
 static
 bool ft_ib_skip_names_run(struct cds_ft_inode_flag *val,
-		const struct cds_ft_metadata *m, const struct cds_ft_inode *below)
+		const struct cds_ft_metadata *m, const struct cds_ft_inode *below,
+		int hops)
 {
 	const struct cds_ft_compressed_node *cn;
 	struct cds_ft_inode_flag *child;
@@ -3682,6 +3687,8 @@ bool ft_ib_skip_names_run(struct cds_ft_inode_flag *val,
 		return false;
 	if (below)
 		return ft_node_ptr(ft_skip_child_ptr(val)) == below;
+	if (hops)
+		return false;
 	cn = (const struct cds_ft_compressed_node *)
 		cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
 	child = (struct cds_ft_inode_flag *) rcu_dereference(cn->child);
@@ -3702,6 +3709,19 @@ bool ft_ib_skip_names_run(struct cds_ft_inode_flag *val,
  * critical section, or under the FT-wide writer lock, which keeps every
  * peer that could free them out.
  *
+ * At the first hop, the slot may hold the skip form of a run with the
+ * child and the length of @meta.  @meta may then be a fresh copy of that
+ * run, which readers do not reach.  Readers find the run of a skip form
+ * through the back-pointer of its child (ft_skip_to_compressed).  That
+ * helper needs the trie, which the walk only finds at the root slot.  So
+ * the walk keeps the first hop's skip form, and asks the helper at the
+ * root.  The length test of the first hop stays: readers which re-anchor
+ * a skip form also count its length.
+ *
+ * Return false when @meta is a root, even when readers reach it.  This
+ * walk serves the incoming-byte check (ft_meta_incoming_byte_place), and
+ * a root has no incoming byte.  ft_meta_reachable adds the root case.
+ *
  * Return false when a hop cannot be read cleanly, so false may mean
  * "cannot tell".  Two cases answer false while readers reach the node:
  *   - a txn has parked the node's parent word or offset (a flip proxy);
@@ -3714,6 +3734,7 @@ bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
 {
 	const struct cds_ft_metadata *m = meta;
 	const struct cds_ft_inode *below = NULL;	/* @m's child, when @m is a run */
+	struct cds_ft_inode_flag *skip0 = NULL;	/* first hop's skip form */
 	int hops;
 
 	for (hops = 0; hops < FT_MAX_DEPTH; hops++) {
@@ -3735,9 +3756,13 @@ bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
 			if (owner->exclusive)
 				return false;
 			rv = (struct cds_ft_inode_flag *) rcu_dereference(owner->root);
-			return rv && !ft_node_flip_proxy(rv) &&
-				ft_node_ptr(ft_skip_child_ptr(rv)) ==
-				cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
+			if (!rv || ft_node_flip_proxy(rv) ||
+					ft_node_ptr(ft_skip_child_ptr(rv)) !=
+					cds_ft_metadata_to_item((struct cds_ft_metadata *) m))
+				return false;
+			return !skip0 || (const void *) ft_skip_to_compressed(owner,
+				skip0) == cds_ft_metadata_to_item(
+					(struct cds_ft_metadata *) meta);
 		}
 		parent = ft_parent_node(praw);
 		if (!parent || ft_node_flip_proxy(parent) ||
@@ -3754,9 +3779,12 @@ bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
 		if (!val || ft_node_flip_proxy(val))
 			return false;
 		if (ft_node_ptr(ft_skip_child_ptr(val)) !=
-				cds_ft_metadata_to_item((struct cds_ft_metadata *) m) &&
-				!ft_ib_skip_names_run(val, m, below))
-			return false;	/* the slot holds another node */
+				cds_ft_metadata_to_item((struct cds_ft_metadata *) m)) {
+			if (!ft_ib_skip_names_run(val, m, below, hops))
+				return false;	/* the slot holds another node */
+			if (!hops)
+				skip0 = val;
+		}
 		below = cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
 		if (ft_node_compressed(parent)) {
 			m = cds_ft_item_to_metadata((struct cds_ft_inode *)
@@ -3767,6 +3795,35 @@ bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
 		}
 	}
 	return false;
+}
+
+/*
+ * Return true when readers can reach the node of @m now.  This is
+ * ft_ib_node_reachable, plus the case which it leaves out: @m is itself a
+ * root.  Readers reach a root when the root slot of its trie holds it and
+ * that trie is not exclusive.  A NULL parent word (a transient re-home) is
+ * tested against the root slot of @ft.  Call it under the same conditions
+ * as ft_ib_node_reachable.
+ * Like it, it may answer false when it cannot tell.
+ */
+static
+bool ft_meta_reachable(struct cds_ft *ft, const struct cds_ft_metadata *m)
+{
+	void *item = cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
+	struct cds_ft_inode_flag *praw, *rv;
+	struct cds_ft *owner = ft;
+
+	praw = (struct cds_ft_inode_flag *) rcu_dereference(m->parent_word);
+	if (praw && (ft_node_flip_proxy(praw) ||
+			!ft_parent_is_root_position(praw)))
+		return ft_ib_node_reachable(m);
+	if (praw)
+		owner = ft_parent_trie(praw);
+	if (!owner || owner->exclusive)
+		return false;
+	rv = (struct cds_ft_inode_flag *) rcu_dereference(owner->root);
+	return rv && !ft_node_flip_proxy(rv) &&
+		(void *) ft_node_ptr(ft_skip_child_ptr(rv)) == item;
 }
 
 /*
@@ -3807,40 +3864,21 @@ void ft_ib_changed_on_reachable(const void *item, const char *kind,
  * a plain store into @slot: such a store is safe only in a node which no
  * reader reaches (not yet published, or in an exclusive trie).  @owner
  * is that node's metadata, or NULL when @slot is the root slot of @ft.
- * ft_ib_node_reachable returns false for a root node, so test that case
- * here.  A root node is reachable when the root slot of its trie holds
- * it and that trie is not exclusive.  The check misses what
- * ft_ib_node_reachable misses (see that function).  Like that function,
- * it reads ancestors: call it in a read-side critical section, or under
- * the FT-wide writer lock.
+ * The check misses the cases which ft_ib_node_reachable lists.  Like
+ * ft_meta_reachable, it reads ancestors.  Call it in a read-side critical
+ * section, or under the FT-wide writer lock.
  */
 static
 void ft_plain_slot_store_check(struct cds_ft *ft,
 		struct cds_ft_inode_flag **slot,
 		const struct cds_ft_metadata *owner)
 {
-	struct cds_ft_inode_flag *praw;
 	bool reachable;
 
-	if (!owner) {
+	if (!owner)
 		reachable = slot == &ft->root && !ft->exclusive;
-	} else {
-		praw = (struct cds_ft_inode_flag *)
-			rcu_dereference(owner->parent_word);
-		if (praw && !ft_node_flip_proxy(praw) &&
-				ft_parent_is_root_position(praw)) {
-			struct cds_ft *t = ft_parent_trie(praw);
-			struct cds_ft_inode_flag *rv = (struct cds_ft_inode_flag *)
-				rcu_dereference(t->root);
-
-			reachable = !t->exclusive && rv &&
-				!ft_node_flip_proxy(rv) &&
-				ft_node_ptr(rv) == cds_ft_metadata_to_item(
-					(struct cds_ft_metadata *) owner);
-		} else {
-			reachable = ft_ib_node_reachable(owner);
-		}
-	}
+	else
+		reachable = ft_meta_reachable(ft, owner);
 	if (!reachable)
 		return;
 	fprintf(stderr, "FT PLAIN SLOT STORE ON A REACHABLE NODE: "
