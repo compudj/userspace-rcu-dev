@@ -1747,9 +1747,10 @@ int ft_node_recompact(enum ft_recompact mode,
 	 * one of the two.  A dirty mark (peer proxy / concurrent copier /
 	 * real retire) bails to the op's retry before anything is allocated.
 	 *
-	 * The build-invisible (@cluster_leaf) and legacy no-txn arms copy
-	 * nodes no peer publishes into (unpublished cluster / retained
-	 * exclusion), so they stay unfenced.
+	 * The build-invisible (@cluster_leaf) and no-txn arms copy only
+	 * nodes which are not yet published, so they stay unfenced.  The
+	 * no-txn arm is reached only through ft_node_set_nth, which builds
+	 * into a fresh node.
 	 */
 	/*
 	 * DLM Step 1 (see doc/design/mw-writer-lock-escalation-model.md):

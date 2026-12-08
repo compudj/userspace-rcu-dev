@@ -2331,6 +2331,19 @@ bool ft_head_is_prefix(const struct cds_ft *ft, struct cds_ft_node *head)
  *
  * List off / non-cell: the head's prev IS the flagged parent, so re-parent it
  * directly.
+ *
+ * The store is not recorded in a txn, so readers see it at once.  A
+ * reader which reached the head through its current parent could then
+ * walk up to @node_flag before @node_flag is published.  So each caller
+ * makes sure that no reader can reach the head that way:
+ *   - ft_detach_keylen and cds_ft_graft_swap take the head out of the
+ *     trie, then wait for a grace period.
+ *   - ft_node_recompact calls it only from its unfenced arms (bc_plain).
+ *     Those copy a node which is not yet published, so no reader
+ *     reaches it.  Its fenced arm records the edge in its retire_txn
+ *     instead.
+ * Do not check this inside this function: after a detach, the head's
+ * old parent may already be freed.
  */
 static inline
 void ft_publish_external_nodes_prev(struct cds_ft *ft,
