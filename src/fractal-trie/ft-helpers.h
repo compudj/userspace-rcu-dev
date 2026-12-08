@@ -3780,6 +3780,52 @@ void ft_ib_changed_on_reachable(const void *item, const char *kind,
 	fflush(stderr);
 	abort();
 }
+
+/*
+ * Abort when a plain store goes into @slot while readers can reach the
+ * node which holds it.  @owner is that node's metadata, or NULL when
+ * @slot is the root slot of @ft.  A plain store is safe only in a node
+ * which is not yet published.  ft_ib_node_reachable gives no answer for
+ * a root node, so test that case here: a root node is reachable when its
+ * trie names it and is not exclusive.  The cases which
+ * ft_ib_node_reachable cannot see are missed here too.
+ */
+static
+void ft_plain_slot_store_check(struct cds_ft *ft,
+		struct cds_ft_inode_flag **slot,
+		const struct cds_ft_metadata *owner)
+{
+	struct cds_ft_inode_flag *praw;
+	bool reachable;
+
+	if (!owner) {
+		reachable = slot == &ft->root && !ft->exclusive;
+	} else {
+		praw = (struct cds_ft_inode_flag *)
+			rcu_dereference(owner->parent_word);
+		if (praw && !ft_node_flip_proxy(praw) &&
+				ft_parent_is_root_position(praw)) {
+			struct cds_ft *t = ft_parent_trie(praw);
+			struct cds_ft_inode_flag *rv = (struct cds_ft_inode_flag *)
+				rcu_dereference(t->root);
+
+			reachable = !t->exclusive && rv &&
+				!ft_node_flip_proxy(rv) &&
+				ft_node_ptr(rv) == cds_ft_metadata_to_item(
+					(struct cds_ft_metadata *) owner);
+		} else {
+			reachable = ft_ib_node_reachable(owner);
+		}
+	}
+	if (!reachable)
+		return;
+	fprintf(stderr, "FT PLAIN SLOT STORE ON A REACHABLE NODE: "
+		"node %p, slot %p\n", owner ? cds_ft_metadata_to_item(
+			(struct cds_ft_metadata *) owner) : NULL,
+		(void *) slot);
+	fflush(stderr);
+	abort();
+}
 #endif
 
 /*

@@ -3494,6 +3494,20 @@ skip_copy:
 								skip_slot,
 								gp_held));
 					} else {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+						/*
+						 * No rec: a plain store, safe
+						 * only because every caller here
+						 * builds the node which holds
+						 * @skip_slot, unpublished.
+						 */
+						ft_plain_slot_store_check(ft,
+							skip_slot,
+							skip_owner_nf ?
+							ft_flag_to_metadata(ft,
+								skip_owner_nf) :
+							NULL);
+#endif
 						*skip_slot = skip_new;
 					}
 				}
