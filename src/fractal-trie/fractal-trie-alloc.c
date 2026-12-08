@@ -1778,6 +1778,17 @@ long cds_ft_fault_graft_nosplit_prepare_oom;
 unsigned long cds_ft_cov_graft_nosplit_prepare_enomem;
 
 /*
+ * Coverage of the txn pre-reserve of a GLUE graft (FT_GRAFT_PREP_GLUE:
+ * the key diverges inside a compressed node).  With the ordered list
+ * on, the graft creates its src-root retire txn and its run splice txn
+ * after the build.  This counts the GLUE grafts which failed either
+ * create.  cds_ft_fault_flip_countdown can fail either one.  A test
+ * reads this count to check that its run failed there, with a built
+ * cluster to free.
+ */
+unsigned long cds_ft_cov_graft_retire_txn_enomem;
+
+/*
  * Test-only allocation failure of the cell-lock take
  * (ft_cell_lockset_take).  The knob counts the takes which lock at least
  * one cell.  Armed to N, it lets the first N through.  It makes the

@@ -3359,26 +3359,25 @@ retry_attach:
 			run_splice_txn = ft_flip_txn_create_bounded(dst_ft,
 				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES);
 			if (!src_retire_txn || !run_splice_txn) {
-				/*
-				 * Release the GLUE build's @cn split-retire fence (if
-				 * held) so @cn stays LIVE -- this OOM bail does not route
-				 * through ft_glue_abort.
-				 */
-				if (glue.split_cn_holder) {
-					/* SHARED: the caller's earlier acquire owns the release. */
-					if (!glue.split_cn_shared)
-						ft_meta_lock_release(glue.split_cn_holder);
-					glue.split_cn_holder = NULL;
-					glue.split_cn_shared = false;
-					glue.split_cn_snap = 0;
-					glue.split_cn_node = NULL;
-					glue.split_cn_node_snap = 0;
-				}
+#ifdef FEATURE_FT_FAULT_INJECT
+				if (prep == FT_GRAFT_PREP_GLUE)
+					uatomic_inc(
+					&cds_ft_cov_graft_retire_txn_enomem);
+#endif
 				if (src_retire_txn)
 					ft_flip_txn_destroy(src_retire_txn);
 				if (run_splice_txn)
 					ft_flip_txn_destroy(run_splice_txn);
 				ft_flip_txn_destroy(glue.txn);
+				/*
+				 * ft_glue_abort frees the cluster which the
+				 * GLUE build tracked.  It also releases the
+				 * @cn split-retire fence, so @cn stays LIVE.
+				 * It runs after the txn destroys, as its
+				 * header requires: the build may have locked
+				 * a built node on @glue.txn.
+				 */
+				ft_glue_abort(dst_ft, &glue);
 				free_cds_ft_node_unpublished(src_ft, fresh_node);
 				ft_txn_attempt_end(&optxn, ra_txn);
 				return CDS_FT_STATUS_MEMORY_ERROR;

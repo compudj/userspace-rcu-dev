@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 423 in every build, and 499
+ * NR_TESTS_DLM_FAULT groups counted above: 423 in every build, and 500
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (499 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (500 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (423 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -48014,6 +48014,160 @@ static int test_graft_nosplit_prepare_inner_oom(void)
 }
 
 /*
+ * The txn pre-reserve fails after the build of a GLUE graft
+ * (FT_GRAFT_PREP_GLUE: the key diverges inside a compressed node).
+ * With the ordered list on, the graft creates its src-root retire txn
+ * and its run splice txn after the build.  On a GLUE graft, the build
+ * has already built the attach cluster into the glue.  If a create
+ * fails, the graft returns MEMORY_ERROR and must free that cluster.  Sweep cds_ft_fault_flip_countdown over every flip txn the
+ * graft creates.  For each failed graft, check that:
+ *   - both tries hold their keys and verify clean;
+ *   - no arena item leaked (_cds_ft_debug_live_items);
+ *   - a second graft, with no fault, moves the keys.
+ * At least one failure must come from that create on a GLUE graft
+ * (cds_ft_cov_graft_retire_txn_enomem).  Otherwise the sweep no longer
+ * reaches it, and the test proves nothing.
+ */
+extern unsigned long cds_ft_cov_graft_retire_txn_enomem;
+
+static int grto_run(long n, bool *fired, bool *in_create)
+{
+	static const char * const dkeys[] = { "abcdef", "abcdeg", "zz" };
+	static const char * const skeys[] = { "QR", "QS" };
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+	unsigned long live0, live1, c0;
+	enum cds_ft_status s;
+	unsigned int i;
+	int rc = -1;
+
+	dst = create_varlen_fine_lock_ft(&group);
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < CAA_ARRAY_SIZE(dkeys); i++)
+		if (cds_ft_insert(dst, (const uint8_t *) dkeys[i],
+				strlen(dkeys[i]),
+				&node_alloc((uint64_t) i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	for (i = 0; i < CAA_ARRAY_SIZE(skeys); i++)
+		if (cds_ft_insert(src, (const uint8_t *) skeys[i],
+				strlen(skeys[i]),
+				&node_alloc((uint64_t) (i + 100))->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();	/* make_exclusive waits for readers */
+	cds_ft_make_exclusive(src);
+	rcu_barrier();	/* the leak count needs the deferred frees done */
+	live0 = _cds_ft_debug_live_items(dst);
+
+	/* "abx" diverges inside the compressed "cde...": a GLUE graft. */
+	c0 = uatomic_read(&cds_ft_cov_graft_retire_txn_enomem);
+	cds_ft_fault_flip_countdown = n;
+	s = cds_ft_graft(dst, (const uint8_t *) "abx", 3, src);
+	*fired = cds_ft_fault_flip_countdown < 0;
+	cds_ft_fault_flip_countdown = -1;
+	*in_create = uatomic_read(&cds_ft_cov_graft_retire_txn_enomem) != c0;
+	if (s == CDS_FT_STATUS_OK) {
+		rc = 0;
+		goto check_moved;
+	}
+	rcu_read_lock();
+	if (s != CDS_FT_STATUS_MEMORY_ERROR) {
+		fprintf(stderr, "graft_retire_txn_oom: n=%ld: graft "
+			"returned %s\n", n, cds_ft_status_to_string(s));
+		goto out;
+	}
+	for (i = 0; i < CAA_ARRAY_SIZE(dkeys); i++)
+		if (!ft_test_has_key(dst, dkeys[i]))
+			goto bad_keys;
+	for (i = 0; i < CAA_ARRAY_SIZE(skeys); i++)
+		if (!ft_test_has_key(src, skeys[i]))
+			goto bad_keys;
+	if (cds_ft_count_keys(dst) != CAA_ARRAY_SIZE(dkeys) ||
+	    cds_ft_count_keys(src) != CAA_ARRAY_SIZE(skeys))
+		goto bad_keys;
+	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_retire_txn_oom: n=%ld: verify "
+			"failed after the failed graft\n", n);
+		goto out;
+	}
+	rcu_read_unlock();
+	rcu_barrier();
+	live1 = _cds_ft_debug_live_items(dst);
+	if (live1 != live0) {
+		fprintf(stderr, "graft_retire_txn_oom: n=%ld: %ld arena "
+			"items leaked\n", n, (long) (live1 - live0));
+		rcu_read_lock();
+		goto out;
+	}
+
+	s = cds_ft_graft(dst, (const uint8_t *) "abx", 3, src);
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_retire_txn_oom: n=%ld: second graft "
+			"returned %s\n", n, cds_ft_status_to_string(s));
+		rcu_read_lock();
+		goto out;
+	}
+	rc = 0;
+check_moved:
+	rcu_read_lock();
+	if (!ft_test_has_key(dst, "abxQR") || !ft_test_has_key(dst, "abxQS") ||
+	    cds_ft_count_keys(dst) != CAA_ARRAY_SIZE(dkeys) +
+			CAA_ARRAY_SIZE(skeys) ||
+	    cds_ft_count_keys(src) != 0 ||
+	    cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_retire_txn_oom: n=%ld: keys or "
+			"verify wrong after the graft\n", n);
+		rc = -1;
+	}
+	goto out;
+bad_keys:
+	fprintf(stderr, "graft_retire_txn_oom: n=%ld: keys changed by the "
+		"failed graft\n", n);
+out:
+	rcu_read_unlock();
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	if (drain_and_destroy(dst, group) < 0)
+		rc = -1;
+	return rc;
+}
+
+static int test_graft_retire_txn_oom(void)
+{
+	unsigned long failed = 0, in_create = 0;
+	bool fired = true, hit;
+	long n;
+	int rc = 0;
+
+	for (n = 0; n <= 200 && fired && !rc; n++) {
+		rc = grto_run(n, &fired, &hit);
+		if (fired)
+			failed++;
+		if (hit)
+			in_create++;
+	}
+	diag("graft_retire_txn_oom: %lu txn creates failed, %lu in the "
+		"pre-reserve", failed, in_create);
+	if (!rc && fired) {
+		fprintf(stderr, "graft_retire_txn_oom: the knob still fires "
+			"at n=%ld\n", n);
+		rc = -1;
+	}
+	if (!rc && !in_create) {
+		fprintf(stderr, "graft_retire_txn_oom: no failure in the "
+			"pre-reserve\n");
+		rc = -1;
+	}
+	return rc;
+}
+
+/*
  * FOLD: the RE-PARENT MARK acquire's BAIL and its release sweep.
  *
  * ft_glue_acquire_reparent_marks takes the lock acquire on every live child the
@@ -54004,6 +54158,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_graft_retry_exits);
 	RUN_TEST(test_graft_nosplit_prepare_oom);
 	RUN_TEST(test_graft_nosplit_prepare_inner_oom);
+	RUN_TEST(test_graft_retire_txn_oom);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);
