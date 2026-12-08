@@ -4832,8 +4832,8 @@ static unsigned long ft_bw_gp[FT_BW_BUCKETS];
 static unsigned long ft_bw_win_n, ft_bw_gap_n, ft_bw_gp_n;
 static unsigned long ft_bw_win_sum, ft_bw_gap_sum, ft_bw_gp_sum;
 static unsigned long ft_bw_win_max, ft_bw_gap_max, ft_bw_gp_max;
-static unsigned long ft_bw_opens;	/* 0->1 transitions */
-static unsigned long ft_bw_enters;	/* every enter: /opens = PIGGYBACK */
+static unsigned long ft_bw_opens;	/* 0->1 transitions, at the open */
+static unsigned long ft_bw_enters;	/* enters of the CLOSED windows */
 static unsigned long ft_bw_peak;	/* max movers coalesced in one window */
 static unsigned long ft_bw_piggyback;	/* movers that WAITED on the owner's GP */
 static uint64_t ft_bw_first_open, ft_bw_last_close;
@@ -5027,10 +5027,9 @@ void ft_bw_dump(void)
 	}
 	if (!ft_bw_opens) {
 		fprintf(stderr, "FT BULKWIN: NO WINDOWS -- no bulk gate "
-			"window closed.  Every public bulk entry enters the "
+			"window opened.  Every public bulk entry enters the "
 			"gate after its entry checks.  So each bulk op above "
-			"returned before the gate, or its window was still "
-			"open at exit.  CONFIGURATION MISS, not a "
+			"returned before the gate.  CONFIGURATION MISS, not a "
 			"measurement.\n");
 		return;
 	}
@@ -5041,12 +5040,15 @@ void ft_bw_dump(void)
 			ft_bw_gap_max);
 	/*
 	 * COALESCING is why a rate cannot replace this number: @enters movers
-	 * were served by @opens windows and @opens grace periods.
+	 * were served by @ft_bw_win_n closed windows.  @enters, @piggyback
+	 * and @peak are summed at the close.  So the ratio divides by the
+	 * closed windows, not by @opens.
 	 */
-	fprintf(stderr, "FT BULKWIN: enters=%lu opens=%lu movers_per_window=%.2f "
-		"waited_on_owner_GP=%lu peak_concurrent=%lu\n",
-		ft_bw_enters, ft_bw_opens,
-		ft_bw_opens ? (double) ft_bw_enters / (double) ft_bw_opens : 0.0,
+	fprintf(stderr, "FT BULKWIN: enters=%lu opens=%lu closed=%lu "
+		"movers_per_window=%.2f waited_on_owner_GP=%lu "
+		"peak_concurrent=%lu\n",
+		ft_bw_enters, ft_bw_opens, ft_bw_win_n,
+		ft_bw_win_n ? (double) ft_bw_enters / (double) ft_bw_win_n : 0.0,
 		ft_bw_piggyback, ft_bw_peak);
 	if (ft_bw_win_n != ft_bw_opens)
 		fprintf(stderr, "FT BULKWIN: %lu window(s) STILL OPEN at exit "
@@ -5756,8 +5758,10 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 	 * count is taken in the waiter's branch below, not here.
 	 */
 	ft->bw_enters++;
-	if (ft->bulk_gate_nr == 0)
+	if (ft->bulk_gate_nr == 0) {
 		ft->bw_t_open = ft_bw_now();
+		uatomic_inc(&ft_bw_opens);
+	}
 	if (ft->bulk_gate_nr + 1 > ft->bw_peak)
 		ft->bw_peak = ft->bulk_gate_nr + 1;
 #endif
@@ -6131,7 +6135,6 @@ void ft_bulk_gate_exit(struct cds_ft *ft, enum ft_bulk_kind kind)
 
 			ft_bw_record(ft_bw_win, &ft_bw_win_n, &ft_bw_win_sum,
 					&ft_bw_win_max, now__ - ft->bw_t_open);
-			uatomic_inc(&ft_bw_opens);
 			if (ft->bw_t_close)
 				ft_bw_record(ft_bw_gap, &ft_bw_gap_n,
 						&ft_bw_gap_sum, &ft_bw_gap_max,
