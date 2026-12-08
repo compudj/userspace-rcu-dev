@@ -25419,10 +25419,10 @@ bool ft_glue_queues_parent(const struct ft_glue *g, const void *node_ptr)
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * Return true when a HIDDEN queued edge of @g has a child whose current
- * parent readers can reach (ft_ib_node_reachable).  Debug checks use
- * this.  ft_glue_apply_deferred stores a hidden edge before the forward
- * publish.  The child is then still reachable through that parent, and
- * readers would see its back-pointer name a node not yet published.
+ * parent readers can reach (ft_ib_node_reachable).  ft_glue_apply_deferred
+ * stores a hidden edge before the forward publish.  The child is then still
+ * reachable through that parent.  Readers would see its back-pointer name a
+ * node not yet published.
  *
  * False may mean "cannot tell" (see ft_ib_node_reachable).  A SKIP_X
  * child is not checked: its node is found through a back-pointer, which
@@ -27183,9 +27183,11 @@ void ft_glue_defer_edge_origin(struct cds_ft *ft, struct ft_glue *g,
 			 * Reachability is a property of @child, not of its new
 			 * parent.  A re-aim under a fresh node does not hide a
 			 * child that readers still reach.  So never clear
-			 * @dst_origin here.  The merge folds a single-child M
-			 * with a plain ft_glue_defer_edge, over the entry of a
-			 * live dst head.
+			 * @dst_origin here.  For example, the merge folds a
+			 * single-child M with a plain ft_glue_defer_edge, over
+			 * the entry of a live dst head.  No producer may need
+			 * to demote an entry: a child stays reachable until
+			 * the flip.
 			 */
 			dst_origin = dst_origin || g->deferred[i].dst_origin;
 			g->deferred[i].parent = parent;

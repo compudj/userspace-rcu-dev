@@ -1713,11 +1713,13 @@ unsigned int ft_merge_ord_interleave_collect(struct cds_ft *dst,
  * leaf edge is correct.  M's own children keep the dst_origin that
  * ft_merge_build gave them.  A 1-child-no-external M is first canonicalized
  * to compressed.  Its lone child can lead to a live dst head, when both
- * sides hold the same single key.  The re-aim keeps that head's
- * dst_origin (ft_glue_defer_edge_origin).
+ * sides hold the same single key.  The fold queues that head's edge again,
+ * under the new compressed node.  The de-dup in ft_glue_defer_edge_origin
+ * keeps the entry's dst_origin.
  *
- * @M external: M is the live dst head itself, for the same reason.
- * ft_build_branch queues its edge as src-origin, so mark it dst-origin.
+ * @M external: M is the live dst head itself, when both sides end on the
+ * same key at the merge point.  ft_build_branch queues its edge as
+ * src-origin, so mark it dst-origin.
  *
  * @M compressed: M is a fresh run produced by ft_merge_build_run, the sole
  * path returning a compressed top.  Its child may be a LIVE dst splice head
@@ -1764,10 +1766,7 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 		 */
 		ft_glue_defer_edge_origin(ft, c->gd, mcn->child, mflag,
 				&merged->child, /*dst_origin=*/ true);
-		/*
-		 * M's queued edge, if any, had the same child as the edge of
-		 * @merged.  So the defer above re-aimed it at @merged.
-		 */
+		/* The de-dup above left no queued edge on @mcn. */
 		urcu_assert_debug(!ft_glue_queues_parent(c->gd, mcn));
 		ft_glue_untrack(ft, c->gd, mcn);
 		free_compressed_node_unpublished(ft, mcn);
@@ -1779,7 +1778,7 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 		canon = ft_compress_single_child_if_needed(ft, M, c->gd);
 		if (canon == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 			return FT_MERGE_OOM;
-		/* Before the build: it may absorb and free a fresh @canon. */
+		/* Ask first: ft_build_branch may free a fresh @canon. */
 		live_m = !ft_glue_is_fresh(ft, c->gd, canon);
 		top = ft_build_branch(ft, key, d_depth, key_len, canon, mk,
 				/*has_external_nodes=*/ false, c->gd);
@@ -1791,6 +1790,10 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 		 * ft_build_branch queued its edge as src-origin.  Readers
 		 * still reach the head through the old dst spine, so its edge
 		 * must ride the flip.
+		 */
+		/*
+		 * The wrap has at least one prefix byte, so ft_build_branch
+		 * queued @canon's edge under a node it built.
 		 */
 		if (live_m) {
 			bool queued = ft_glue_mark_dst_origin(c->gd, canon);
@@ -2097,8 +2100,9 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * catches it at the merge depth.  Collapse it to a 1-byte compressed
 	 * via the glue.  Only the TOP M can hit this.  Its lone child can lead
 	 * to a live dst head, when both sides hold the same single key.  The
-	 * re-aim of that head's edge keeps its dst_origin
-	 * (ft_glue_defer_edge_origin).  A root dst
+	 * fold queues that head's edge again, under the new compressed node.
+	 * The de-dup in ft_glue_defer_edge_origin keeps the entry's
+	 * dst_origin.  A root dst
 	 * merge point (d_dst->up[0].nf == NULL) is exempt: a 1-child internal
 	 * is canonical at the root.
 	 */
@@ -2787,12 +2791,11 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 *    invisible.  dst-origin edges are NOT applied here -- they go
 	 *    through the flip.
 	 */
-	/*
-	 * Each dst child still hangs off the old dst spine, which readers
-	 * reach until the flip.  Its edge must ride the flip, not the plain
-	 * store below.
-	 */
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	/*
+	 * No edge which takes the plain store below may have a child that
+	 * readers still reach (dst-origin edges ride the flip, step 3).
+	 */
 	urcu_assert_debug(!ft_glue_hides_reachable_child(dst_ft, &gd));
 #endif
 	ft_glue_apply_deferred(dst_ft, &gd);
@@ -3449,9 +3452,9 @@ retry_merge:
 		 * A fence miss on the compressed divergence node @cn.  It is
 		 * the only -EAGAIN here: the other arms need @old_dir_replace,
 		 * which only the rekey sets.  Nothing was built, so the
-		 * re-descend is clean.  Before the unlink,
-		 * both tries are as they were.  After it, src is empty and this
-		 * op owns @payload.
+		 * re-descend is clean.  Before the unlink, both tries are as
+		 * they were.  After it, src is empty and this op owns
+		 * @payload.
 		 *
 		 * The fence refuses a held or dirty word (LOCK, PROXY or
 		 * TOMBSTONE), or the lock knob.  At rest, only a peer leaves

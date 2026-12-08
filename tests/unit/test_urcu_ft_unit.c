@@ -33858,8 +33858,8 @@ out:
 
 /*
  * A merge where both sides hold the same single key below the merge point.
- * The merged node at the merge point then has one child, and that child
- * leads to the LIVE dst head of the key, not to a fresh node.  A
+ * The merged node at the merge point then has one child.  That child leads
+ * to the LIVE dst head of the key, not to a fresh node.  A
  * single-child internal is not canonical below the root, so the merge folds
  * it into a compressed node.  Cover the head directly below the merged node,
  * and below a fresh compressed run.  Cover a merge point at the start of a
@@ -41777,10 +41777,12 @@ static int test_merge_oom_empty_dst(void)
 /*
  * One leg of test_merge_oom_dup_single_child: the shape of
  * merge_dup_single_child, with the @n-th allocation (@flip false) or the
- * @n-th flip-txn create (@flip true) failing.  Return 1 when the merge
- * succeeded (the sweep has passed the last fallible step), 0 when it failed
- * and left both tries as they were, with no arena item leaked, and -1 on an
- * error.
+ * @n-th flip-txn create (@flip true) failing.  Return:
+ *  - 1 when the merge succeeded: the sweep has passed the last fallible
+ *    step;
+ *  - 0 when the merge failed, left both tries as they were and leaked no
+ *    arena item;
+ *  - -1 when a check failed (the cause is printed).
  */
 static int merge_oom_dup_single_child(const char *what, bool ordered_list,
 		const char *dkey, const char *dpre, const char *skey, long n,
@@ -41902,9 +41904,9 @@ out:
 /*
  * OOM sweep over the shapes of test_merge_dup_single_child: fail each
  * allocation of the merge in turn, then each flip-txn create.  A failed
- * merge must leave both tries as they were and leak nothing.  The merged
- * node and the run it absorbs are fresh, and the fold into a compressed
- * node queues them for a deferred free.
+ * merge must leave both tries as they were and leak nothing.  The sweep
+ * covers the fold into a compressed node.  It queues the fresh merged
+ * node, and the run it absorbs, for a deferred free.
  */
 static int test_merge_oom_dup_single_child(void)
 {

@@ -372,14 +372,20 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 	 * compresseds" invariant.
 	 */
 	/*
-	 * A fresh @node holds a value this build stored.  It can be the SKIP_X
-	 * form of a fresh run whose child is a live head, in the merge.  That
-	 * head's new back-pointer is still a queued edge of @glue, so the
-	 * stored one names its OLD parent.  ft_skip_to_compressed would
-	 * return that node, and the fold would copy its bytes.  Ask the glue
-	 * instead: it answers as of the commit.  A live @node holds a value
-	 * readers reach, so its stored back-pointer is the answer (see
-	 * ft_glue_skip_child_edge).
+	 * When @child is fresh, @single_child is a value this build stored.
+	 * In the merge, it can be the SKIP_X form of a fresh run whose child
+	 * is a live head.  The head's new back-pointer is then still a
+	 * queued edge of @glue.  So the stored one names the head's OLD
+	 * parent.  ft_skip_to_compressed would return that old parent, and
+	 * the fold would copy its key bytes.  Ask the glue instead: it
+	 * answers as of the commit.  When @child is live, @single_child is a
+	 * value readers reach.  The glue lookup could then return a fresh
+	 * copy, so use the stored back-pointer (see ft_glue_skip_child_edge).
+	 *
+	 * A record_only glue (the rekey fold) gets no queued-edge answer, and
+	 * falls back to the stored back-pointer.  It never builds this M: M
+	 * has one child only when the src side is a root with one child, and
+	 * the rekey never moves a whole trie.
 	 */
 	if (ft_node_skip_compressed(single_child)) {
 		if (glue && ft_glue_is_fresh(ft, glue, child))
@@ -420,14 +426,17 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 			uatomic_inc(&cds_ft_cov_rekey_single_canon);
 #endif
 		/*
-		 * Build-invisible path (graft transaction).  On the graft
-		 * paths, @node and @single_cn are LIVE source data that must
-		 * survive an OOM elsewhere in the build.  In the merge, @node
-		 * is the fresh merged node, and @single_cn can be a fresh run.
-		 * A fresh one stays tracked: an abort frees it through the
-		 * tracked set, and a commit through the free list.  It is
-		 * freed once either way.  @cn->child's back-pointer must not
-		 * be flipped until the post-sync commit.  Defer all three.
+		 * Build-invisible path (graft transaction).  Defer these
+		 * three steps to the post-sync commit:
+		 *  - the free of @node;
+		 *  - the free of @single_cn;
+		 *  - the flip of @cn->child's back-pointer.
+		 * On the graft paths, @node and @single_cn are LIVE source
+		 * data that must survive an OOM elsewhere in the build.  In
+		 * the merge, @node is the fresh merged node, and @single_cn
+		 * can be a fresh run.  A fresh node stays tracked.
+		 * ft_glue_abort frees the tracked set and drops the free
+		 * list.  So the abort or the commit frees it, never both.
 		 * Track @cn so the abort path frees it.  The deferred edge
 		 * records the PLAIN @cflag: ft_set_parent recovers @cn
 		 * directly and records its skip_slot at commit.
