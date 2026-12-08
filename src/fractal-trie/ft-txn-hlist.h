@@ -297,8 +297,13 @@ unsigned int ft_canary_hash(const void *slot)
  *   2 SET_PARENT    ft_set_parent's external arm.  Its callers' audit rows read
  *                   HIDDEN with LIVE=0 (ft_attach_node 1.5M, the splits, the
  *                   recompact), i.e. FRESH nodes no reader can reach.
- *   3 SET_PARENT_RAW  ft_set_parent_raw's external arm.  Audited 25,021/25,195
- *                   wlock-held, 174 NOHOLDER.
+ *   3 SET_PARENT_RAW  ft_set_parent_raw's external arm.  Each store there is
+ *                   to a head never placed, so it has no holder yet.  The
+ *                   audit files such a store as WLOCK when the op holds the
+ *                   FT-wide lock, else as NOHOLDER.  ft_inv, 2026-12-08:
+ *                   all 1,204,588 stores had no holder.  A debug build
+ *                   checks that no reader reaches the head
+ *                   (ft_child_reachable).
  */
 #define FT_CANARY_RAW_NR	4
 extern unsigned long ft_canary_mix_raw_after_rec[FT_CANARY_RAW_NR],

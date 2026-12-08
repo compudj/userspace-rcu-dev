@@ -21590,11 +21590,150 @@ struct ft_graft_swap_run {
 	bool armed;
 };
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
- * Set @child's parent back-pointer to a raw flag @value (a flip-proxy)
- * verbatim, WITHOUT touching parent_slot_offset.  Mirrors ft_set_parent's
- * child-kind dispatch; the settle step later replaces @value with the
- * real parent via ft_set_parent (which does maintain skip_slot).
+ * Return true when readers can reach the node of @m now.  This is
+ * ft_ib_node_reachable, plus the two cases which it does not cover:
+ *   - @m is itself a root.  Readers reach it when the root slot of its
+ *     trie holds it and that trie is not exclusive.
+ *   - A run seen through a skip form at the first hop.  A skip form names
+ *     the child of the run, not the run.  A fresh copy of the run has the
+ *     same child and the same length, so ft_ib_node_reachable cannot tell
+ *     the two apart.  Readers find the run through the back-pointer of its
+ *     child (ft_skip_to_compressed), so ask that.
+ * Call it under the same conditions as ft_ib_node_reachable.  Like it,
+ * it may answer false when it cannot tell.
+ */
+static
+bool ft_meta_reachable(struct cds_ft *ft, const struct cds_ft_metadata *m)
+{
+	void *item = cds_ft_metadata_to_item((struct cds_ft_metadata *) m);
+	struct cds_ft_inode_flag *praw, *parent, *val, *rv;
+	struct cds_ft_inode_flag **slot;
+	struct cds_ft *owner = ft;
+
+	praw = (struct cds_ft_inode_flag *) rcu_dereference(m->parent_word);
+	if (!praw || (!ft_node_flip_proxy(praw) &&
+			ft_parent_is_root_position(praw))) {
+		if (praw)
+			owner = ft_parent_trie(praw);
+		if (!owner || owner->exclusive)
+			return false;
+		rv = (struct cds_ft_inode_flag *) rcu_dereference(owner->root);
+		return rv && !ft_node_flip_proxy(rv) &&
+			(void *) ft_node_ptr(ft_skip_child_ptr(rv)) == item;
+	}
+	if (!ft_ib_node_reachable(m))
+		return false;
+	parent = ft_parent_node(praw);
+	if (ft_node_compressed(parent))
+		slot = &ft_compressed_node_ptr(parent)->child;
+	else
+		slot = (struct cds_ft_inode_flag **)
+			((char *) ft_node_ptr(parent) + FT_PSO_DECODE(
+			uatomic_load(&m->parent_slot_offset)) * sizeof(void *));
+	val = (struct cds_ft_inode_flag *) rcu_dereference(*slot);
+	if (!ft_node_skip_compressed(val) ||
+			(void *) ft_node_ptr(ft_skip_child_ptr(val)) == item)
+		return true;
+	return (void *) ft_skip_to_compressed(ft, val) == item;
+}
+
+/*
+ * Return true when readers can reach the external head @en now: its
+ * parent word names a node which readers reach (or the root slot), and
+ * that node holds @en.
+ * A head which was never placed has no parent word yet.
+ */
+static
+bool ft_head_reachable(struct cds_ft *ft, struct cds_ft_node *en)
+{
+	void *prev = ft_dereference_prev_resolved(en);
+	struct cds_ft_inode_flag *pw, *holder, *v, *rv;
+	struct cds_ft_metadata *hm;
+	unsigned int b;
+
+	if (!prev)
+		return false;
+	if (ft->ordered_list) {
+		if (!((uintptr_t) prev & FT_ORD_CELL_TAG))
+			return false;
+		pw = ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
+	} else {
+		pw = (struct cds_ft_inode_flag *) prev;
+	}
+	if (!pw || ft_node_flip_proxy(pw))
+		return false;
+	if (ft_parent_is_root_position(pw)) {
+		struct cds_ft *owner = ft_parent_trie(pw);
+
+		if (!owner || owner->exclusive)
+			return false;
+		rv = (struct cds_ft_inode_flag *) rcu_dereference(owner->root);
+		return rv && !ft_node_flip_proxy(rv) &&
+			(struct cds_ft_node *) ft_node_ptr(rv) == en;
+	}
+	holder = ft_parent_node(ft_parent_prefix_strip(pw));
+	if (!holder || ft_node_flip_proxy(holder) || ft_node_external(holder))
+		return false;
+	hm = ft_flag_to_metadata(ft, holder);
+	if (!hm || !ft_meta_reachable(ft, hm))
+		return false;
+	if (ft_parent_prefix_head(pw))
+		return ft_dereference_external(hm->external_nodes) == en;
+	if (ft_node_compressed(holder)) {
+		v = ft_load_resolved(ft_compressed_node_ptr(holder)->child);
+		return v && !ft_node_flip_proxy(v) &&
+			(struct cds_ft_node *) ft_node_ptr(v) == en;
+	}
+	for (b = 0; b < 256; b++) {
+		v = ft_node_get_nth_skip(holder, NULL, (uint8_t) b, FT_PF_NONE);
+		if (v && !ft_node_flip_proxy(v) &&
+				(struct cds_ft_node *) ft_node_ptr(
+				ft_skip_child_ptr(v)) == en)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Return true when readers can reach @child now.  @child is a node flag
+ * of any kind.  False may also mean "cannot tell", as for
+ * ft_ib_node_reachable: a flip proxy or a parked parent word answers
+ * false.  Use it before a plain store to the parent word of a child
+ * which the caller says is fresh.  Such a store is safe only while no
+ * reader reaches the child.
+ */
+static
+bool ft_child_reachable(struct cds_ft *ft, struct cds_ft_inode_flag *child)
+{
+	struct cds_ft_compressed_node *cn;
+
+	if (!child || ft_node_flip_proxy(child))
+		return false;
+	if (ft_node_skip_compressed(child)) {
+		cn = ft_skip_to_compressed(ft, child);
+		return cn && ft_meta_reachable(ft, cds_ft_item_to_metadata(
+			(struct cds_ft_inode *) cn));
+	}
+	if (ft_node_compressed(child))
+		return ft_meta_reachable(ft, cds_ft_item_to_metadata(
+			(struct cds_ft_inode *) ft_compressed_node_ptr(child)));
+	if (ft_node_external(child))
+		return ft_head_reachable(ft, (struct cds_ft_node *) child);
+	return ft_meta_reachable(ft, cds_ft_item_to_metadata(
+		ft_node_ptr(child)));
+}
+#endif
+
+/*
+ * Set @child's parent back-pointer to @value verbatim, WITHOUT touching
+ * parent_slot_offset.  Mirrors ft_set_parent's child-kind dispatch.  Both
+ * callers are the parent-first stores of ft_popcount_node_set_nth and
+ * ft_pigeon_node_set_nth.  They pass the node which receives the child as
+ * @value, and a fresh child which no reader reaches yet.  The plain store
+ * is safe only for such a child: a debug build checks it.
+ * ft_node_set_nth_rec later stores the parent again, with its slot.
  */
 static
 void ft_set_parent_raw(struct cds_ft *ft, struct cds_ft_inode_flag *child,
@@ -21603,6 +21742,9 @@ void ft_set_parent_raw(struct cds_ft *ft, struct cds_ft_inode_flag *child,
 	(void) ft;
 	if (!child)
 		return;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	urcu_assert_debug(!ft_child_reachable(ft, child));
+#endif
 	/* Flip-proxy child: transient slot value, not a node (see
 	 * ft_set_parent); the parking mutator wires the real child. */
 	if (caa_unlikely(ft_node_flip_proxy(child)))

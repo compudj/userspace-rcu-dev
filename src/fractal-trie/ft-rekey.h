@@ -461,6 +461,9 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 				ft_rekey_cow_glue_fresh_meta(ft, glue, iter);
 
 			if (fm) {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+				urcu_assert_debug(!ft_meta_reachable(ft, fm));
+#endif
 				rcu_assign_pointer(fm->parent_word, new_flag);
 				ft_set_parent_slot(fm, new_flag, slot);
 				return 0;
@@ -485,6 +488,9 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 			pr = ft_txn_find(ryw, (void **) &cm->parent_word);
 			/* 2. an earlier step's unpublished product, NAMED. */
 			if (!pr && ft_rekey_cow_fresh_has(fresh, cm)) {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+				urcu_assert_debug(!ft_meta_reachable(ft, cm));
+#endif
 				rcu_assign_pointer(cm->parent_word, new_flag);
 				ft_set_parent_slot(cm, new_flag, slot);
 				return 0;

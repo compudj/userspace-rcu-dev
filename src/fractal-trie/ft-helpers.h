@@ -2238,6 +2238,20 @@ bool ft_head_is_prefix(const struct cds_ft *ft, struct cds_ft_node *head)
 }
 
 /*
+ * Abort in a debug build if readers can reach the head @node.  The plain
+ * store in ft_external_head_set_parent is safe only while no reader
+ * reaches the head.  ft_child_reachable is defined in
+ * ft-mutation-helpers.h, which is included before the users of the macro.
+ */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+# define FT_FRESH_HEAD_CHECK(ft, node)					\
+	urcu_assert_debug(!ft_child_reachable((ft),			\
+		(struct cds_ft_inode_flag *) (node)))
+#else
+# define FT_FRESH_HEAD_CHECK(ft, node)	do { } while (0)
+#endif
+
+/*
  * Record a fresh head's flagged parent.
  *
  *   - Non-cell builds store it directly into the (pre-publish) head's prev.
@@ -2282,10 +2296,16 @@ bool ft_head_is_prefix(const struct cds_ft *ft, struct cds_ft_node *head)
 		 * owner the audit counts it and returns WITHOUT	\
 		 * scoring.  That left ~4M writes per leg visible but	\
 		 * unverdicted.						\
+		 *						\
+		 * That audit is built only with FT_DEBUG_CHAIN_HOLD.	\
+		 * It scores only a FINE shared trie, outside the	\
+		 * FT-wide lock.  FT_FRESH_HEAD_CHECK checks every	\
+		 * store, in any debug build.				\
 		 */						\
 		ft_ch_audit_head_at(__func__, __LINE__, (ft), (node),	\
 			(struct cds_ft_inode_flag *) (parent),		\
 			FT_EXCL_HIDDEN);				\
+		FT_FRESH_HEAD_CHECK((ft), (node));			\
 		if ((ft)->ordered_list)					\
 			ft_ord_cell_set_parent((node), _hpw);		\
 		else							\
