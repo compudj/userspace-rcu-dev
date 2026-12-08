@@ -618,6 +618,7 @@ int ft_verify_rank_state(const struct cds_ft *ft, FILE *out,
  * - cn->len >= 1,
  * - no external_nodes,
  * - nr_child <= 1,
+ * - cn->child is not NULL,
  * - the parent pointer matches.
  *
  * Then recurse into its child.  Finally check the stored nr_keys
@@ -734,6 +735,19 @@ int ft_verify_node_compressed(const struct cds_ft *ft, FILE *out,
 			fprintf(out, "ft_verify: depth %u: compressed node %p nr_child %u does not match cn->child %p presence\n",
 				depth, node_flag,
 				ft_meta_nr_child(cn_meta), cn->child);
+		return -1;
+	}
+	/*
+	 * A reachable compressed node always has a child.  The node holds
+	 * no key of its own (external_nodes is forbidden below), so with
+	 * no child it leads nowhere.  Insert and the inequality lookup
+	 * abort on such a node, and graft's NOSPLIT retry relies on there
+	 * being none.
+	 */
+	if (!ft_node_ptr(cn->child)) {
+		if (out)
+			fprintf(out, "ft_verify: depth %u: compressed node %p has a NULL child\n",
+				depth, node_flag);
 		return -1;
 	}
 	/* Compressed nodes must not carry external_nodes. */
