@@ -1712,8 +1712,12 @@ unsigned int ft_merge_ord_interleave_collect(struct cds_ft *dst,
  * defer_edge's is_fresh fast path.  So ft_build_branch's dst_origin=false
  * leaf edge is correct.  M's own children keep the dst_origin that
  * ft_merge_build gave them.  A 1-child-no-external M is first canonicalized
- * to compressed.  Its lone child is always a FRESH recursion result, so the
- * fold is dst_origin-safe too.
+ * to compressed.  Its lone child can lead to a live dst head, when both
+ * sides hold the same single key.  The re-aim keeps that head's
+ * dst_origin (ft_glue_defer_edge_origin).
+ *
+ * @M external: M is the live dst head itself, for the same reason.
+ * ft_build_branch queues its edge as src-origin, so mark it dst-origin.
  *
  * @M compressed: M is a fresh run produced by ft_merge_build_run, the sole
  * path returning a compressed top.  Its child may be a LIVE dst splice head
@@ -1765,14 +1769,30 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 		return mflag;	/* PLAIN; caller skip-encodes before publish */
 	} else {
 		struct cds_ft_inode_flag *canon, *top;
+		bool live_m;
 
 		canon = ft_compress_single_child_if_needed(ft, M, c->gd);
 		if (canon == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 			return FT_MERGE_OOM;
+		/* Before the build: it may absorb and free a fresh @canon. */
+		live_m = !ft_glue_is_fresh(ft, c->gd, canon);
 		top = ft_build_branch(ft, key, d_depth, key_len, canon, mk,
 				/*has_external_nodes=*/ false, c->gd);
 		if (!top)
 			return FT_MERGE_OOM;
+		/*
+		 * @M can be the LIVE dst head: ft_merge_build returns it when
+		 * both sides end on the same key at the merge point.
+		 * ft_build_branch queued its edge as src-origin.  Readers
+		 * still reach the head through the old dst spine, so its edge
+		 * must ride the flip.
+		 */
+		if (live_m) {
+			bool queued = ft_glue_mark_dst_origin(c->gd, canon);
+
+			urcu_assert_debug(queued);
+			(void) queued;
+		}
 		return top;	/* PLAIN compressed; caller skip-encodes */
 	}
 }
@@ -2070,9 +2090,10 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * internal with no external_nodes.  That is forbidden at a non-root
 	 * position under skip mode (chain-compress invariant).  cds_ft_verify
 	 * catches it at the merge depth.  Collapse it to a 1-byte compressed
-	 * via the glue.  Only the TOP M can hit this.  Its lone child is always
-	 * a FRESH recursion result, so the deferred child edge carries
-	 * dst_origin=false correctly and disturbs no flip edge.  A root dst
+	 * via the glue.  Only the TOP M can hit this.  Its lone child can lead
+	 * to a live dst head, when both sides hold the same single key.  The
+	 * re-aim of that head's edge keeps its dst_origin
+	 * (ft_glue_defer_edge_origin).  A root dst
 	 * merge point (d_dst->up[0].nf == NULL) is exempt: a 1-child internal
 	 * is canonical at the root.
 	 */
@@ -2752,6 +2773,14 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 *    invisible.  dst-origin edges are NOT applied here -- they go
 	 *    through the flip.
 	 */
+	/*
+	 * Each dst child still hangs off the old dst spine, which readers
+	 * reach until the flip.  Its edge must ride the flip, not the plain
+	 * store below.
+	 */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	urcu_assert_debug(!ft_glue_hides_reachable_child(dst_ft, &gd));
+#endif
 	ft_glue_apply_deferred(dst_ft, &gd);
 
 	/*

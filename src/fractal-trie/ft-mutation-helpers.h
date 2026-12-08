@@ -25416,6 +25416,44 @@ bool ft_glue_queues_parent(const struct ft_glue *g, const void *node_ptr)
 	return false;
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Return true when a HIDDEN queued edge of @g has a child whose current
+ * parent readers can reach (ft_ib_node_reachable).  Debug checks use
+ * this.  ft_glue_apply_deferred stores a hidden edge before the forward
+ * publish.  The child is then still reachable through that parent, and
+ * readers would see its back-pointer name a node not yet published.
+ *
+ * False may mean "cannot tell" (see ft_ib_node_reachable).  A SKIP_X
+ * child is not checked: its node is found through a back-pointer, which
+ * may itself be queued.
+ */
+static inline
+bool ft_glue_hides_reachable_child(const struct cds_ft *ft,
+		const struct ft_glue *g)
+{
+	int i;
+
+	for (i = 0; i < g->nr_deferred; i++) {
+		struct cds_ft_inode_flag *c = g->deferred[i].child, *pf;
+
+		if (g->deferred[i].live || !c || ft_node_skip_compressed(c))
+			continue;
+		if (ft_node_external(c))
+			pf = ft_parent_prefix_strip(ft_ext_head_word(ft,
+				(struct cds_ft_node *) c, NULL, false));
+		else
+			pf = ft_parent_node(ft_load_resolved(
+				ft_flag_to_metadata(ft, c)->parent_word));
+		if (!pf || ft_node_external(pf) || ft_node_flip_proxy(pf))
+			continue;
+		if (ft_ib_node_reachable(ft_flag_to_metadata(ft, pf)))
+			return true;
+	}
+	return false;
+}
+#endif
+
 /*
  * Return the queued edge of @g that will store the back-pointer of
  * @skip's child.  Return NULL when @skip is not a SKIP_X form.  Return
@@ -27141,6 +27179,15 @@ void ft_glue_defer_edge_origin(struct cds_ft *ft, struct ft_glue *g,
 	}
 	for (i = 0; i < g->nr_deferred; i++) {
 		if (g->deferred[i].child == child) {
+			/*
+			 * Reachability is a property of @child, not of its new
+			 * parent.  A re-aim under a fresh node does not hide a
+			 * child that readers still reach.  So never clear
+			 * @dst_origin here.  The merge folds a single-child M
+			 * with a plain ft_glue_defer_edge, over the entry of a
+			 * live dst head.
+			 */
+			dst_origin = dst_origin || g->deferred[i].dst_origin;
 			g->deferred[i].parent = parent;
 			g->deferred[i].slot = slot;
 			g->deferred[i].dst_origin = dst_origin;
@@ -27188,6 +27235,28 @@ void ft_glue_defer_edge(struct cds_ft *ft, struct ft_glue *g,
 {
 	ft_glue_defer_edge_origin(ft, g, child, parent, slot,
 		/*dst_origin*/ false);
+}
+
+/*
+ * Make @child's QUEUED edge ride the commit, as a @dst_origin edge.  This
+ * is for a builder that queued it with a plain ft_glue_defer_edge, over a
+ * child that readers still reach.  Return false when @child has no queued
+ * edge.
+ */
+static inline
+bool ft_glue_mark_dst_origin(struct ft_glue *g,
+		struct cds_ft_inode_flag *child)
+{
+	int i;
+
+	for (i = 0; i < g->nr_deferred; i++) {
+		if (g->deferred[i].child == child) {
+			g->deferred[i].dst_origin = true;
+			g->deferred[i].live = true;
+			return true;
+		}
+	}
+	return false;
 }
 
 /*
