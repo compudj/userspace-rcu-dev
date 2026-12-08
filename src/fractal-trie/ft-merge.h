@@ -1764,6 +1764,11 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 		 */
 		ft_glue_defer_edge_origin(ft, c->gd, mcn->child, mflag,
 				&merged->child, /*dst_origin=*/ true);
+		/*
+		 * M's queued edge, if any, had the same child as the edge of
+		 * @merged.  So the defer above re-aimed it at @merged.
+		 */
+		urcu_assert_debug(!ft_glue_queues_parent(c->gd, mcn));
 		ft_glue_untrack(ft, c->gd, mcn);
 		free_compressed_node_unpublished(ft, mcn);
 		return mflag;	/* PLAIN; caller skip-encodes before publish */

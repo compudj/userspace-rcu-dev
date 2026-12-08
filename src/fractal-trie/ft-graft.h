@@ -5405,6 +5405,8 @@ retry_swap:
 				 * one above, via the defer-edge de-dup on
 				 * @child.
 				 */
+				urcu_assert_debug(!ft_glue_queues_parent(
+					&glue_insert, ccn));
 				ft_glue_untrack(dst_ft, &glue_insert, ccn);
 				free_compressed_node_unpublished(dst_ft, ccn);
 				merged_skip = ft_publish_compressed(dst_ft, merged,
