@@ -651,6 +651,14 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 			if (child_cn) {
 				if (ft_glue_is_fresh(ft, glue,
 						ft_compressed_node_flag(child_cn))) {
+					/*
+					 * The wrapper's queued edge, if
+					 * any, had the same child as the
+					 * edge of @cn.  So the defer above
+					 * re-aimed it at @cn.
+					 */
+					urcu_assert_debug(!ft_glue_queues_parent(
+						glue, child_cn));
 					ft_glue_untrack(ft, glue, child_cn);
 					free_compressed_node_unpublished(ft,
 						child_cn);

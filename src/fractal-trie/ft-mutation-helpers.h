@@ -25383,6 +25383,40 @@ void ft_glue_untrack(struct cds_ft *ft, struct ft_glue *g, void *node_ptr)
 }
 
 /*
+ * Return true when a queued edge of @g names @node_ptr as its parent.
+ * Debug checks use this.  Before a build frees a node it absorbed, no
+ * queued edge may still name it.  Otherwise the commit would read the
+ * freed node, and leave the child's back-pointer naming it.
+ *
+ * A SKIP_X parent is not matched.  Its node is found through its
+ * child's back-pointer, which may still be queued.  This misses no
+ * case: the builds which absorb a node queue its edges with the PLAIN
+ * parent.  An external parent is not matched either: @node_ptr is an
+ * internal or a compressed node.
+ */
+static inline
+bool ft_glue_queues_parent(const struct ft_glue *g, const void *node_ptr)
+{
+	int i;
+
+	for (i = 0; i < g->nr_deferred; i++) {
+		struct cds_ft_inode_flag *pf = g->deferred[i].parent;
+		const void *p;
+
+		if (!pf || ft_node_external(pf) ||
+				ft_node_skip_compressed(pf))
+			continue;
+		if (ft_node_compressed(pf))
+			p = ft_compressed_node_ptr(pf);
+		else
+			p = ft_node_ptr(pf);
+		if (p == node_ptr)
+			return true;
+	}
+	return false;
+}
+
+/*
  * Return the queued edge of @g that will store the back-pointer of
  * @skip's child.  Return NULL when @skip is not a SKIP_X form.  Return
  * NULL too when that edge does not hang the child under a compressed node
