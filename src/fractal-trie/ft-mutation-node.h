@@ -3496,14 +3496,20 @@ skip_copy:
 					} else {
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 						/*
-						 * No rec, so a plain store.  No
-						 * reader reaches the node which
-						 * holds @skip_slot: the
-						 * build-invisible ADD recompacts
-						 * (see above) build it, and the
-						 * in-place tier of
-						 * ft_node_set_nth runs only on
-						 * an exclusive trie.
+						 * No rec, so a plain store.  It
+						 * is safe only in a node which
+						 * no reader reaches.  No current
+						 * caller gets here.  An ADD
+						 * recompact with no rec comes
+						 * from ft_node_set_nth, and each
+						 * of its callers grows a fresh
+						 * node.  A fresh node has no
+						 * parent node until its last
+						 * set_nth, so its parent is
+						 * never compressed here.  The
+						 * check aborts if a future
+						 * caller stores into a node
+						 * which readers reach.
 						 */
 						ft_plain_slot_store_check(ft,
 							skip_slot,
