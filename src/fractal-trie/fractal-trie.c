@@ -322,7 +322,7 @@ extern unsigned long cds_ft_cov_rekey_commit_fail[3];
 extern unsigned long cds_ft_cov_rekey_commit_fail_fold[5];
 extern unsigned long cds_ft_cov_rekey_store_enomem;
 extern unsigned long cds_ft_cov_rekey_fill_enomem;
-extern unsigned long cds_ft_cov_merge_contended[4];
+extern unsigned long cds_ft_cov_merge_contended[5];
 #endif
 
 #include "ft-graft.h"

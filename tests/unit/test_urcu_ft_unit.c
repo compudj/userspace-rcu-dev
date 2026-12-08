@@ -38777,6 +38777,7 @@ extern long cds_ft_fault_rekey_countdown;
 extern long cds_ft_fault_reserve_countdown;
 extern long cds_ft_fault_adopt_countdown;
 extern long cds_ft_fault_unlink_refusals;
+extern long cds_ft_fault_merge_reanchor;
 extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;
@@ -46967,7 +46968,8 @@ static int test_fine_lock_merge_overlap_fence(void)
  *   0: an overlap fence of the build is refused;
  *   1: a holder of a duplicate chain is refused;
  *   2: the publish parent is refused;
- *   3: the source unlink is refused.
+ *   3: the source unlink is refused;
+ *   4: the dst descent reports a level-move (skip_conflict).
  *
  * Exits 0, 1 and 2: each shape of mce_shapes is merged in a LOCK_FINE
  * trie.  The merge maps src "Mx" to dst "<point>x".  A src key which dst
@@ -46976,11 +46978,13 @@ static int test_fine_lock_merge_overlap_fence(void)
  * run ends before the knob fires.
  * Exit 3: the shape of test_merge_unlink_refusal_bound at "k", with one
  * refusal of the unlink (cds_ft_fault_unlink_refusals).
+ * Exit 4: the same shape, with one level-move forced on the dst descent
+ * (cds_ft_fault_merge_reanchor).
  *
  * Each merge must report OK, with every key in dst, src empty and both
  * tries verified.  Each exit must be reached at least once.
  */
-extern unsigned long cds_ft_cov_merge_contended[4];
+extern unsigned long cds_ft_cov_merge_contended[5];
 
 /* A merge of src "M" into dst at @point. */
 struct mce_shape {
@@ -47073,10 +47077,11 @@ out:
 
 static int test_merge_contended_exits(void)
 {
-	static const char *const ename[4] = { "overlap fence",
-		"chain holder", "publish parent", "source unlink" };
-	unsigned long c0[4], c1[4];
-	unsigned int sh, list, e;
+	static const char *const ename[5] = { "overlap fence",
+		"chain holder", "publish parent", "source unlink",
+		"dst level-move" };
+	unsigned long c0[5], c1[5];
+	unsigned int sh, list, e, knob;
 	int rc = 0;
 
 	if (!cds_ft_merge_enabled()) {
@@ -47084,7 +47089,7 @@ static int test_merge_contended_exits(void)
 			"out (-DNO_FEATURE_FT_MERGE)");
 		return 0;
 	}
-	for (e = 0; e < 4; e++)
+	for (e = 0; e < 5; e++)
 		c0[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
 	for (sh = 0; sh < CAA_ARRAY_SIZE(mce_shapes) && !rc; sh++) {
 		int fired = 1;
@@ -47099,7 +47104,11 @@ static int test_merge_contended_exits(void)
 			rc = -1;
 		}
 	}
+	/* knob 0: the unlink refusal (exit 3), 1: the level-move (exit 4). */
+	for (knob = 0; knob < 2 && !rc; knob++)
 	for (list = 0; list < 2 && !rc; list++) {
+		long *const k = knob ? &cds_ft_fault_merge_reanchor :
+				&cds_ft_fault_unlink_refusals;
 		struct cds_ft_group *group;
 		struct cds_ft *dst, *src;
 		enum cds_ft_status s;
@@ -47107,10 +47116,10 @@ static int test_merge_contended_exits(void)
 		int verified, st;
 
 		mur_make(list, &group, &dst, &src);
-		cds_ft_fault_unlink_refusals = 1;
+		*k = 1;
 		s = mur_merge(dst, src, "k");
-		left = cds_ft_fault_unlink_refusals;
-		cds_ft_fault_unlink_refusals = 0;
+		left = *k;
+		*k = 0;
 		rcu_read_lock();
 		verified = cds_ft_verify(dst, stderr) == CDS_FT_STATUS_OK &&
 			cds_ft_verify(src, stderr) == CDS_FT_STATUS_OK;
@@ -47118,9 +47127,9 @@ static int test_merge_contended_exits(void)
 		rcu_read_unlock();
 		if (s != CDS_FT_STATUS_OK || !verified || st != 2 ||
 				left != 0) {
-			fprintf(stderr, "merge_contended_exits: unlink "
+			fprintf(stderr, "merge_contended_exits: %s "
 				"list=%u: %s, verify %s, tries %s, %ld "
-				"refusals left\n", list,
+				"left\n", ename[3 + knob], list,
 				cds_ft_status_to_string(s),
 				verified ? "ok" : "FAILED",
 				st == 1 ? "unchanged" :
@@ -47134,7 +47143,7 @@ static int test_merge_contended_exits(void)
 		cds_ft_destroy(src);
 		cds_ft_group_destroy(group);
 	}
-	for (e = 0; e < 4; e++) {
+	for (e = 0; e < 5; e++) {
 		c1[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
 		diag("merge_contended_exits: %s: %lu", ename[e],
 			c1[e] - c0[e]);

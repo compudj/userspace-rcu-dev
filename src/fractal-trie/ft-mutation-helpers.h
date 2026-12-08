@@ -4637,6 +4637,7 @@ extern long cds_ft_fault_commit_countdown;
 extern int cds_ft_fault_commit_oom;
 extern long cds_ft_fault_rekey_countdown;
 extern long cds_ft_fault_unlink_refusals;
+extern long cds_ft_fault_merge_reanchor;
 extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;

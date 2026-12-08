@@ -1816,6 +1816,7 @@ enum ft_merge_contended_exit {
 	FT_MERGE_CONT_SPLICE,		/* duplicate chain holders */
 	FT_MERGE_CONT_PUB_PARENT,	/* the publish parent */
 	FT_MERGE_CONT_UNLINK,		/* the source unlink */
+	FT_MERGE_CONT_REANCHOR,		/* the dst descent: skip_conflict */
 };
 
 /* The line of the last contended exit, for ft_merge_contended_check. */
@@ -1828,11 +1829,17 @@ static __thread int ft_merge_contended_line;
 # define FT_MERGE_CONT_COUNT(_exit)	do { } while (0)
 #endif
 
-/* Report a contended exit @_exit through @_contended. */
-#define FT_MERGE_CONTENDED(_contended, _exit)				\
+/* Note the line of a contended exit @_exit, and count it. */
+#define FT_MERGE_CONTENDED_AT(_exit)					\
 	do {								\
 		ft_merge_contended_line = __LINE__;			\
 		FT_MERGE_CONT_COUNT(_exit);				\
+	} while (0)
+
+/* Report a contended exit @_exit through @_contended. */
+#define FT_MERGE_CONTENDED(_contended, _exit)				\
+	do {								\
+		FT_MERGE_CONTENDED_AT(_exit);				\
 		*(_contended) = true;					\
 	} while (0)
 
@@ -3092,6 +3099,26 @@ bool ft_merge_fault_armed(void)
 }
 
 /*
+ * Return true when the reanchor knob forces a level-move on the dst
+ * descent of a merge (cds_ft_fault_merge_reanchor).  No peer writer runs
+ * during a merge, so nothing else reaches that re-descend in a test.
+ */
+static inline
+bool ft_merge_fault_reanchor(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	long left = CMM_LOAD_SHARED(cds_ft_fault_merge_reanchor);
+
+	if (left <= 0)
+		return false;
+	CMM_STORE_SHARED(cds_ft_fault_merge_reanchor, left - 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
  * Abort the process after a failed attach commit of
  * ft_merge_graft_subpos_inplace.  @status is the commit's status.
  *
@@ -3128,9 +3155,9 @@ void ft_merge_attach_check(struct cds_ft *dst_ft, int status, bool knob_armed)
 }
 
 /*
- * Judge a contended exit of ft_merge_spine_copy.  At such an exit a lock
- * take was refused, and the attempt moved nothing.  ft_merge_at_inner then
- * re-descends and tries again.
+ * Judge a contended exit of ft_merge_spine_copy, or a level-move on the
+ * dst descent (skip_conflict).  At such an exit the attempt moved
+ * nothing.  ft_merge_at_inner then re-descends and tries again.
  *
  * With no peer writer, a retry meets the same state, so the loop never
  * ends.  So abort and print the line of the exit, unless
@@ -3149,7 +3176,7 @@ void ft_merge_contended_check(struct cds_ft *dst_ft, bool knob_armed)
 	if (ft_bulk_failure_allowed(knob_armed))
 		return;
 	fprintf(stderr, "[Fatal] FT MERGE CONTENTION WITH NO PEER WRITER: "
-		"spine copy exit at ft-merge.h:%d, cds_ft=%p.  No peer "
+		"exit at ft-merge.h:%d, cds_ft=%p.  No peer "
 		"writer runs during a merge, so no retry can change what "
 		"this attempt met.\n", ft_merge_contended_line,
 		(void *) dst_ft);
@@ -4144,12 +4171,20 @@ merge_spine_retry:
 			&off_dst, &cnt_dst);
 	cd_seam = FT_SEAM_SNAP();
 	MRG_SKIPCONF_PROBE(2, d_dst);
+	if (ft_merge_fault_reanchor())
+		d_dst.skip_conflict = true;
 	/*
 	 * Reanchor level-move: a peer chain-merge absorbed this slot's level
 	 * into a longer compressed node while the descent walked it.  So
 	 * @d_dst names a position that has moved.  Every count and offset
 	 * derived from it describes the old shape.  Insert and graft already
 	 * bail on this; merge read it and continued.
+	 *
+	 * Only a peer writer can raise the flag.  At rest, a skip slot's
+	 * length matches its compressed node, and a second load of a slot
+	 * sees the first one's value.  A merge has no peer writer.  So, like
+	 * a contended exit of the spine copy, the flag needs a cause from
+	 * outside the op (ft_merge_contended_check).
 	 *
 	 * Re-descend down the SAME unwind that the spine copy's contention
 	 * path uses.  Nothing is built here: the label is above the attempt's
@@ -4158,6 +4193,8 @@ merge_spine_retry:
 	 * retry opens a new one.
 	 */
 	if (caa_unlikely(d_dst.skip_conflict)) {
+		FT_MERGE_CONTENDED_AT(FT_MERGE_CONT_REANCHOR);
+		ft_merge_contended_check(dst_ft, knob_armed);
 		if (md_open) {
 			/* Nothing moved: age the conflict, close the attempt. */
 			ft_txn_attempt_bail(&optxn, true);

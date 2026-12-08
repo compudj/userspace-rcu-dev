@@ -1721,6 +1721,15 @@ long cds_ft_fault_removeall_countdown = -1;
 long cds_ft_fault_unlink_refusals;
 
 /*
+ * Test-only level-move on the dst descent of a merge.  While it is > 0,
+ * ft_merge_at_inner decrements it and raises skip_conflict on that
+ * descent, as a peer chain-merge would.  The merge then re-descends.
+ * test_merge_contended_exits uses it: no peer writer runs during a
+ * merge, so nothing else reaches that re-descend.
+ */
+long cds_ft_fault_merge_reanchor;
+
+/*
  * Test-only allocation failure of the cell-lock take
  * (ft_cell_lockset_take).  The knob counts the takes which lock at least
  * one cell.  Armed to N, it lets the first N through.  It makes the
@@ -1833,7 +1842,7 @@ unsigned long cds_ft_cov_rekey_fill_enomem;
  * The contended exits of the merge spine copy, per exit (enum
  * ft_merge_contended_exit in ft-merge.h).
  */
-unsigned long cds_ft_cov_merge_contended[4];
+unsigned long cds_ft_cov_merge_contended[5];
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT
@@ -1999,6 +2008,7 @@ bool cds_ft_fault_any_armed(void)
 		cds_ft_fault_compact_countdown >= 0 ||
 		cds_ft_fault_removeall_countdown >= 0 ||
 		cds_ft_fault_unlink_refusals > 0 ||
+		cds_ft_fault_merge_reanchor > 0 ||
 		cds_ft_fault_cell_take_countdown >= 0 ||
 		cds_ft_fault_remove_commit_countdown >= 0 ||
 		cds_ft_fault_glue_commit_countdown >= 0 ||
