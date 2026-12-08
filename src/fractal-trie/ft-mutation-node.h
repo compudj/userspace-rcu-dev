@@ -901,7 +901,18 @@ int ft_pigeon_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 	bool replace_old_ptr = false;
 
 	assert(ft_type_is_pigeon(type->type_class));
-	/* Parent-first (see ft_popcount_node_set_nth). */
+	/*
+	 * Parent-first (see ft_popcount_node_set_nth).
+	 *
+	 * No current caller reaches this store with a child, so no test
+	 * covers it.  A live pigeon only gets a NULL child (a slot reserve).
+	 * A build grows its fresh node from the smallest type.  Only
+	 * ft_merge_build adds enough children to make it a pigeon, and it
+	 * defers the parent.  The store is kept for a caller which stores a
+	 * fresh child in place into an occupied slot of a live pigeon (the
+	 * in-place replace below).  A reader could reach that child before
+	 * its parent is set.
+	 */
 	if (!defer_parent)
 		ft_set_parent_raw(ft, child_node_flag, node_flag);
 	ptr = &((struct cds_ft_inode_flag **) node->data)[n];
