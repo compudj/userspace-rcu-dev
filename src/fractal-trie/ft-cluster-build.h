@@ -371,8 +371,23 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 	 * -> single_cn->child.  Preserves the "no two adjacent
 	 * compresseds" invariant.
 	 */
-	if (ft_node_skip_compressed(single_child))
-		single_cn = ft_skip_to_compressed(ft, single_child);
+	/*
+	 * A fresh @node holds a value this build stored.  It can be the SKIP_X
+	 * form of a fresh run whose child is a live head, in the merge.  That
+	 * head's new back-pointer is still a queued edge of @glue, so the
+	 * stored one names its OLD parent.  ft_skip_to_compressed would
+	 * return that node, and the fold would copy its bytes.  Ask the glue
+	 * instead: it answers as of the commit.  A live @node holds a value
+	 * readers reach, so its stored back-pointer is the answer (see
+	 * ft_glue_skip_child_edge).
+	 */
+	if (ft_node_skip_compressed(single_child)) {
+		if (glue && ft_glue_is_fresh(ft, glue, child))
+			single_cn = ft_glue_skip_to_compressed(ft, glue,
+				single_child);
+		else
+			single_cn = ft_skip_to_compressed(ft, single_child);
+	}
 	else if (ft_node_compressed(single_child))
 		single_cn = ft_compressed_node_ptr(single_child);
 	if (single_cn) {

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 423 in every build, and 500
+ * NR_TESTS_DLM_FAULT groups counted above: 424 in every build, and 501
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (500 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (501 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (423 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (424 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -33771,6 +33771,127 @@ static int test_merge_lone_key_at_root(void)
 }
 
 /*
+ * One leg of test_merge_dup_single_child.  dst holds @dkey and "Z".  src
+ * holds only @skey, under a root with one child.  cds_ft_merge_at moves
+ * the whole src under @dpre, so that @dpre + @skey == @dkey.  Both sides
+ * then hold one key, and it is the same key.  The merged node at @dpre has
+ * one child, which leads to the dst head of that key.
+ */
+static int merge_dup_single_child(const char *what, bool ordered_list,
+		const char *dkey, const char *dpre, const char *skey)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+	struct cds_ft_node *found = NULL, *p;
+	struct ft_test_node *n;
+	unsigned int count = 0;
+	unsigned long keys;
+	enum cds_ft_status s;
+	int ret = -1;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_ordered_list(attr, ordered_list) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &dst) < 0 ||
+			cds_ft_create(group, NULL, &src) < 0)
+		abort();
+
+	n = node_alloc(1);
+	if (cds_ft_insert(dst, (const uint8_t *) dkey, strlen(dkey),
+			&n->node) != CDS_FT_STATUS_OK) {
+		node_free(n);
+		goto out;
+	}
+	n = node_alloc(3);
+	if (cds_ft_insert(dst, (const uint8_t *) "Z", 1,
+			&n->node) != CDS_FT_STATUS_OK) {
+		node_free(n);
+		goto out;
+	}
+	n = node_alloc(2);
+	if (cds_ft_insert(src, (const uint8_t *) skey, strlen(skey),
+			&n->node) != CDS_FT_STATUS_OK) {
+		node_free(n);
+		goto out;
+	}
+	cds_ft_make_exclusive(src);
+	s = cds_ft_merge_at(dst, (const uint8_t *) dpre, strlen(dpre),
+			src, (const uint8_t *) "", 0);
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_dup_single_child(%s, list %s): %s\n",
+			what, ordered_list ? "on" : "off",
+			cds_ft_status_to_string(s));
+		goto out;
+	}
+	rcu_read_lock();
+	if (cds_ft_eager_lookup_key(dst, (const uint8_t *) dkey, strlen(dkey),
+			0, &found) == CDS_FT_STATUS_OK)
+		for (p = found; p; p = cds_ft_node_next_rcu(p))
+			count++;
+	keys = cds_ft_count_keys(dst);
+	if (count != 2 || keys != 2 || !cds_ft_empty(src) ||
+			cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+			cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_dup_single_child(%s, list %s): %u nodes "
+			"at '%s' (expected 2), %lu dst keys (expected 2), src "
+			"%s\n", what, ordered_list ? "on" : "off", count, dkey,
+			keys, cds_ft_empty(src) ? "empty" : "NOT empty");
+		rcu_read_unlock();
+		goto out;
+	}
+	rcu_read_unlock();
+	ret = 0;
+out:
+	drain_trie(dst);
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	cds_ft_destroy(dst);
+	cds_ft_group_destroy(group);
+	return ret;
+}
+
+/*
+ * A merge where both sides hold the same single key below the merge point.
+ * The merged node at the merge point then has one child, and that child
+ * leads to the LIVE dst head of the key, not to a fresh node.  A
+ * single-child internal is not canonical below the root, so the merge folds
+ * it into a compressed node.  Cover the head directly below the merged node,
+ * and below a fresh compressed run.  Cover a merge point at the start of a
+ * compressed dst node, and one inside it (KEY_SHORTER).
+ */
+static int test_merge_dup_single_child(void)
+{
+	int list;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_merge_dup_single_child: skipped, merge compiled out "
+			"(-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (list = 0; list < 2; list++) {
+		if (merge_dup_single_child("head below M", list,
+				"Pb", "P", "b"))
+			return -1;
+		if (merge_dup_single_child("head below a run", list,
+				"Pxyz", "P", "xyz"))
+			return -1;
+		if (merge_dup_single_child("key shorter, head below M", list,
+				"Pqb", "Pq", "b"))
+			return -1;
+		if (merge_dup_single_child("key shorter, head below a run",
+				list, "Pqxyz", "Pq", "xyz"))
+			return -1;
+	}
+	return 0;
+}
+
+/*
  * Argument validation: NULL, dst == src, mismatched groups,
  * out-of-range key_len all return INVALID_ARGUMENT_ERROR.
  *
@@ -54056,6 +54177,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_at_root_empty_dst);
 	RUN_TEST(test_merge_duplicate_chains);
 	RUN_TEST(test_merge_lone_key_at_root);
+	RUN_TEST(test_merge_dup_single_child);
 	RUN_TEST(test_merge_invalid_arguments);
 	RUN_TEST(test_merge_concurrent_source);
 	RUN_TEST(test_merge_prefix_subtree);
