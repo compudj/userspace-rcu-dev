@@ -214,6 +214,26 @@ bool ft_graft_fault_nosplit_stale(void)
 }
 
 /*
+ * Take one count from the NOSPLIT prepare knob
+ * (cds_ft_fault_graft_nosplit_prepare_oom).  Return true if the knob had
+ * a count.  The caller then fails the prepare with MEMORY_ERROR.
+ */
+static inline
+bool ft_graft_fault_nosplit_prepare_oom(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	long left = CMM_LOAD_SHARED(cds_ft_fault_graft_nosplit_prepare_oom);
+
+	if (left <= 0)
+		return false;
+	CMM_STORE_SHARED(cds_ft_fault_graft_nosplit_prepare_oom, left - 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
  * Build-invisible diverge split for cds_ft_graft (the merge variant of
  * ft_split_compressed_graft).
  *
@@ -3491,7 +3511,9 @@ retry_attach:
 				((ft_node_compressed(d.up[0].nf)
 					|| ft_node_skip_compressed(d.up[0].nf))
 					&& !displaced_shape);
-			if (!stale) {
+			if (!stale && ft_graft_fault_nosplit_prepare_oom()) {
+				pstatus = CDS_FT_STATUS_MEMORY_ERROR;
+			} else if (!stale) {
 				if (self_secured)
 					cds_ft_alloc_reserve_activate(dst_ft,
 						&graft_reserve);
@@ -3524,7 +3546,7 @@ retry_attach:
 				/*
 				 * Prepare failed BEFORE the swap: src is pristine,
 				 * only the invisible dst build + reserved txns need
-				 * unwinding.  Re-descend.
+				 * unwinding.
 				 */
 				if (glue.txn)
 					ft_flip_txn_destroy(glue.txn);
@@ -3539,6 +3561,22 @@ retry_attach:
 				ft_glue_abort(dst_ft, &glue);
 				if (!already_swapped)
 					free_cds_ft_node_unpublished(src_ft, fresh_node);
+				/*
+				 * Any other failure is an allocation failure
+				 * (MEMORY_ERROR).  The node reserve covers the
+				 * prepare's nodes, but a release build falls
+				 * back to the allocator when the reserve runs
+				 * short, and the lock registry can grow.  End
+				 * the graft with the error, both tries as they
+				 * were, as the reserve fill above does.  A
+				 * re-descend would not end while the memory
+				 * stays short.
+				 */
+				if (!stale && pstatus != CDS_FT_STATUS_BUSY_ERROR &&
+						!already_swapped) {
+					ft_txn_attempt_end(&optxn, ra_txn);
+					return pstatus;
+				}
 				ft_txn_attempt_bail(&optxn, ra_txn);
 				goto retry_attach;
 			}

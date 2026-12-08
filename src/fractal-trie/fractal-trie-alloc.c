@@ -1759,6 +1759,15 @@ long cds_ft_fault_graft_swap_fuse;
 long cds_ft_fault_graft_nosplit_stale;
 
 /*
+ * Test-only allocation failure of the NOSPLIT prepare of a graft.  While
+ * it is > 0, each graft attempt which reaches that prepare decrements
+ * it, and the prepare reports MEMORY_ERROR without running.  The node
+ * reserve covers the prepare's nodes, so no other knob reaches this
+ * failure.  The knob counts as armed (cds_ft_fault_any_armed).
+ */
+long cds_ft_fault_graft_nosplit_prepare_oom;
+
+/*
  * Test-only allocation failure of the cell-lock take
  * (ft_cell_lockset_take).  The knob counts the takes which lock at least
  * one cell.  Armed to N, it lets the first N through.  It makes the
@@ -2047,6 +2056,7 @@ bool cds_ft_fault_any_armed(void)
 		cds_ft_fault_graft_reanchor > 0 ||
 		cds_ft_fault_graft_swap_fuse > 0 ||
 		cds_ft_fault_graft_nosplit_stale > 0 ||
+		cds_ft_fault_graft_nosplit_prepare_oom > 0 ||
 		cds_ft_fault_cell_take_countdown >= 0 ||
 		cds_ft_fault_remove_commit_countdown >= 0 ||
 		cds_ft_fault_glue_commit_countdown >= 0 ||

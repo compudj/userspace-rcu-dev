@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 423 in every build, and 497
+ * NR_TESTS_DLM_FAULT groups counted above: 423 in every build, and 498
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (497 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (498 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (423 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -47758,6 +47758,103 @@ static int test_graft_retry_exits(void)
 }
 
 /*
+ * A failed allocation in the NOSPLIT prepare of cds_ft_graft ends the
+ * graft with MEMORY_ERROR.  Nothing is published at that point, so both
+ * tries must be as they were.  A second graft, with no fault, must then
+ * move the keys.  cds_ft_fault_graft_nosplit_prepare_oom fails the
+ * prepare once.  The shape is leg 8 of test_graft_retry_exits: the
+ * point "kb" is absent, in a LOCK_FINE trie.
+ */
+extern long cds_ft_fault_graft_nosplit_prepare_oom;
+
+static int test_graft_nosplit_prepare_oom(void)
+{
+	static const char * const dkeys[] = { "kcq", "keq", "kgq", "kiq" };
+	static const char * const skeys[] = { "Ma", "Mb" };
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+	enum cds_ft_status s;
+	unsigned int i;
+	long left;
+	int rc = -1;
+
+	dst = create_varlen_fine_lock_ft(&group);
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < CAA_ARRAY_SIZE(dkeys); i++)
+		if (cds_ft_insert(dst, (const uint8_t *) dkeys[i],
+				strlen(dkeys[i]),
+				&node_alloc((uint64_t) i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	for (i = 0; i < CAA_ARRAY_SIZE(skeys); i++)
+		if (cds_ft_insert(src, (const uint8_t *) skeys[i],
+				strlen(skeys[i]),
+				&node_alloc((uint64_t) (i + 100))->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();	/* make_exclusive waits for readers */
+	cds_ft_make_exclusive(src);
+
+	cds_ft_fault_graft_nosplit_prepare_oom = 1;
+	s = cds_ft_graft(dst, (const uint8_t *) "kb", 2, src);
+	left = cds_ft_fault_graft_nosplit_prepare_oom;
+	cds_ft_fault_graft_nosplit_prepare_oom = 0;
+	rcu_read_lock();
+	if (s != CDS_FT_STATUS_MEMORY_ERROR || left != 0) {
+		fprintf(stderr, "graft_nosplit_prepare_oom: graft returned "
+			"%s, knob left %ld (want MEMORY_ERROR, 0)\n",
+			cds_ft_status_to_string(s), left);
+		goto out;
+	}
+	for (i = 0; i < CAA_ARRAY_SIZE(dkeys); i++)
+		if (!ft_test_has_key(dst, dkeys[i]))
+			goto bad_keys;
+	for (i = 0; i < CAA_ARRAY_SIZE(skeys); i++)
+		if (!ft_test_has_key(src, skeys[i]))
+			goto bad_keys;
+	if (cds_ft_count_keys(dst) != CAA_ARRAY_SIZE(dkeys) ||
+	    cds_ft_count_keys(src) != CAA_ARRAY_SIZE(skeys))
+		goto bad_keys;
+	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_nosplit_prepare_oom: verify failed "
+			"after the failed graft\n");
+		goto out;
+	}
+	rcu_read_unlock();
+
+	s = cds_ft_graft(dst, (const uint8_t *) "kb", 2, src);
+	rcu_read_lock();
+	if (s != CDS_FT_STATUS_OK ||
+	    !ft_test_has_key(dst, "kbMa") || !ft_test_has_key(dst, "kbMb") ||
+	    cds_ft_count_keys(dst) != CAA_ARRAY_SIZE(dkeys) +
+			CAA_ARRAY_SIZE(skeys) ||
+	    cds_ft_count_keys(src) != 0 ||
+	    cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_nosplit_prepare_oom: second graft "
+			"returned %s, or keys or verify wrong\n",
+			cds_ft_status_to_string(s));
+		goto out;
+	}
+	rc = 0;
+	goto out;
+bad_keys:
+	fprintf(stderr, "graft_nosplit_prepare_oom: keys changed by the "
+		"failed graft\n");
+out:
+	rcu_read_unlock();
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	if (drain_and_destroy(dst, group) < 0)
+		rc = -1;
+	return rc;
+}
+
+/*
  * FOLD: the RE-PARENT MARK acquire's BAIL and its release sweep.
  *
  * ft_glue_acquire_reparent_marks takes the lock acquire on every live child the
@@ -53746,6 +53843,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_cut_unchanged);
 	RUN_TEST(test_merge_contended_exits);
 	RUN_TEST(test_graft_retry_exits);
+	RUN_TEST(test_graft_nosplit_prepare_oom);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);
