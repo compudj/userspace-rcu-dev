@@ -3526,6 +3526,11 @@ retry_attach:
 					src_count, &glue, /*outer*/ NULL, &st);
 				if (self_secured)
 					cds_ft_alloc_reserve_deactivate(dst_ft);
+#ifdef FEATURE_FT_FAULT_INJECT
+				if (pstatus == CDS_FT_STATUS_MEMORY_ERROR)
+					uatomic_inc(
+					&cds_ft_cov_graft_nosplit_prepare_enomem);
+#endif
 			}
 			if (self_secured) {
 				cds_ft_alloc_reserve_drain(dst_ft, &graft_reserve);

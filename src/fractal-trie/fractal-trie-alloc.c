@@ -1768,6 +1768,14 @@ long cds_ft_fault_graft_nosplit_stale;
 long cds_ft_fault_graft_nosplit_prepare_oom;
 
 /*
+ * Coverage of the prepare's own failure: the NOSPLIT prepares of a
+ * graft which ran and returned MEMORY_ERROR.  The knob above skips the
+ * prepare, so it does not count here.  A test reads it to check that
+ * its run failed inside the prepare.
+ */
+unsigned long cds_ft_cov_graft_nosplit_prepare_enomem;
+
+/*
  * Test-only allocation failure of the cell-lock take
  * (ft_cell_lockset_take).  The knob counts the takes which lock at least
  * one cell.  Armed to N, it lets the first N through.  It makes the
