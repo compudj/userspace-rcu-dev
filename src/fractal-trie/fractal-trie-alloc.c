@@ -1763,15 +1763,17 @@ long cds_ft_fault_graft_nosplit_stale;
  * it is > 0, each graft attempt which reaches that prepare decrements
  * it.  The graft then fails the prepare with MEMORY_ERROR, without
  * running it.  The node reserve covers the prepare's nodes, so no other
- * knob reaches this failure.  The knob counts as armed (cds_ft_fault_any_armed).
+ * knob fails their allocation.  cds_ft_fault_reserve_countdown can fail
+ * the prepare from inside (test_graft_nosplit_prepare_inner_oom).  The
+ * knob counts as armed (cds_ft_fault_any_armed).
  */
 long cds_ft_fault_graft_nosplit_prepare_oom;
 
 /*
- * Coverage of the prepare's own failure: the NOSPLIT prepares of a
- * graft which ran and returned MEMORY_ERROR.  The knob above skips the
- * prepare, so it does not count here.  A test reads it to check that
- * its run failed inside the prepare.
+ * Coverage of the prepare's own failure: how many times the NOSPLIT
+ * prepare of a graft ran and returned MEMORY_ERROR.  A prepare skipped
+ * by the knob above did not run, so it is not counted.  A test reads
+ * this count to check that its run failed inside the prepare.
  */
 unsigned long cds_ft_cov_graft_nosplit_prepare_enomem;
 

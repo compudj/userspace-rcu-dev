@@ -3194,9 +3194,9 @@ skip_copy:
 				 * skip to the new node, while an exact
 				 * reader following cn->child still sees the
 				 * old.  Defer it entirely to the caller's publish.
-				 * (DEL is the lone live-slot mutator reaching here
-				 * with rec == NULL; the other rec == NULL cases are
-				 * build-invisible ADD recompacts.)
+				 * (DEL is the only caller which reaches here
+				 * with rec == NULL.  See the plain store
+				 * below.)
 				 */
 				if (mode != FT_RECOMPACT_DEL) {
 					struct cds_ft_inode_flag *skip_new =
@@ -3499,17 +3499,16 @@ skip_copy:
 						 * No rec, so a plain store.  It
 						 * is safe only in a node which
 						 * no reader reaches.  No current
-						 * caller gets here.  An ADD
-						 * recompact with no rec comes
-						 * from ft_node_set_nth, and each
-						 * of its callers grows a fresh
-						 * node.  A fresh node has no
-						 * parent node until its last
-						 * set_nth, so its parent is
-						 * never compressed here.  The
-						 * check aborts if a future
-						 * caller stores into a node
-						 * which readers reach.
+						 * caller gets here, because this
+						 * branch needs a compressed
+						 * parent.  An ADD recompact with
+						 * no rec comes from
+						 * ft_node_set_nth.  Its callers
+						 * grow a fresh node, which gets
+						 * its parent only after its last
+						 * set_nth.  The check aborts if
+						 * a future caller stores into a
+						 * node which readers reach.
 						 */
 						ft_plain_slot_store_check(ft,
 							skip_slot,

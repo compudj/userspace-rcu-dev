@@ -47856,12 +47856,13 @@ out:
 }
 
 /*
- * The NOSPLIT prepare's own unwind after a memory failure.  In the shape
- * of test_graft_nosplit_prepare_oom, the prepare recompacts the attach
- * node "k".  The recompact takes its locks, then widens the graft's txn
- * (ft_flip_txn_reserve_extra).  cds_ft_fault_reserve_countdown fails
- * that widening, after the lock take.  Sweep the countdown over every
- * reservation of the graft.  For each failed graft, check that:
+ * The NOSPLIT prepare's own unwind after a memory failure.  The tries
+ * are those of test_graft_nosplit_prepare_oom.  The prepare recompacts
+ * the attach node "k".  The recompact takes its locks, then widens
+ * the graft's txn (ft_flip_txn_reserve_extra).
+ * cds_ft_fault_reserve_countdown fails that widening, after the lock
+ * take.  Sweep the countdown over every reservation of the graft.
+ * For each failed graft, check that:
  *   - both tries hold their keys and verify clean (a lock left held on
  *     a node fails the verify);
  *   - no arena item leaked (_cds_ft_debug_live_items);

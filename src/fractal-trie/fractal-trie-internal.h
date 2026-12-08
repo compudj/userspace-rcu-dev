@@ -5039,10 +5039,10 @@ void ft_bw_dump(void)
 	ft_bw_dump_one("GAP", ft_bw_gap, ft_bw_gap_n, ft_bw_gap_sum,
 			ft_bw_gap_max);
 	/*
-	 * COALESCING is why a rate cannot replace this number: @enters movers
-	 * were served by @ft_bw_win_n closed windows.  @enters, @piggyback
-	 * and @peak are summed at the close.  So the ratio divides by the
-	 * closed windows, not by @opens.
+	 * COALESCING is why a rate cannot replace this number: @enters
+	 * movers were served by @win_n closed windows.  A window updates
+	 * @enters, @piggyback and @peak only when it closes.  So the ratio
+	 * divides by the closed windows, not by @opens.
 	 */
 	fprintf(stderr, "FT BULKWIN: enters=%lu opens=%lu closed=%lu "
 		"movers_per_window=%.2f waited_on_owner_GP=%lu "
