@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 423 in every build, and 496
+ * NR_TESTS_DLM_FAULT groups counted above: 423 in every build, and 497
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (496 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (497 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (423 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -32586,9 +32586,10 @@ static int test_excl_red_claim(void)
 }
 
 /*
- * A bulk op (rekey, merge) runs with no peer writer.  So no lock take of
- * the op is refused.  A refusal stops the process, unless a fault knob
- * is armed.  Check that this abort fires with no knob armed.
+ * A bulk op (rekey, merge, graft, graft_swap) runs with no peer writer.
+ * So no lock take of the op is refused.  A refusal stops the process,
+ * unless a fault knob is armed.  Check that this abort fires with no
+ * knob armed.
  *
  * Each hook below runs in the forked child of seam_red_expect_abort.  The
  * child's trie holds four keys, "a1", "b1", "c1" and "d1".  Its root is a
@@ -32605,13 +32606,30 @@ static int test_excl_red_claim(void)
  *     must stop with "FT MERGE CONTENTION WITH NO PEER WRITER";
  *   - the same merge to "e", where dst holds no key: an attach which
  *     stores into the root.  The NOSPLIT prepare of the attach needs the
- *     root's lock.  It must stop with the same message.
+ *     root's lock.  It must stop with the same message;
+ *   - a graft of the same exclusive trie at "e": the same attach.  It
+ *     must stop with "FT GRAFT CONTENTION WITH NO PEER WRITER";
+ *   - a graft_swap of the same exclusive trie at "a": it replaces the
+ *     content under "a", and its insert commit needs the root's lock.
+ *     It must stop with "FT GRAFT SWAP CONTENTION WITH NO PEER WRITER".
  * Two aborts of a merge have no such test:
  * - the failed attach commit (ft_merge_attach_check).  The held lock is
  *   refused earlier, in the NOSPLIT prepare of the attach, before the
  *   source unlink.  So the attach commit never runs;
  * - the fence of a split compressed node (FT_GRAFT_PREP_RETRY).  That
  *   fence takes the lock of the node it splits, not the root's lock.
+ * The other retries of a graft or a graft_swap have no such test
+ * either.  The held root lock cannot trigger them in this trie:
+ * - the fence of a split compressed node, as for the merge;
+ * - the fence of the publish parent of a graft which displaces an
+ *   external.  In this trie, that parent is not the root, so the held
+ *   lock does not refuse that fence.  Measured: a graft at "a1x" waits
+ *   for the end of the hold and returns OK;
+ * - the failed store commit of a graft.  The held lock is refused
+ *   earlier, in the NOSPLIT prepare;
+ * - a level-move on the descent of a graft or of a graft_swap, and a
+ *   moved parent when a graft_swap fuses.  These come from a changed
+ *   trie, not from a refused lock.
  *
  * The child's stderr goes to a pipe, so its abort message does not reach
  * the suite log.  The hold lasts BNA_HOLD_US, less than the child's
@@ -32705,6 +32723,51 @@ static int bna_merge_at(struct cds_ft *ft, const char *point)
 			strlen(point), src, (const uint8_t *) "M", 1);
 }
 
+/*
+ * Graft the exclusive trie of "Mx" and "My" into @ft at @point, or swap
+ * it with the content of @ft under @point.
+ */
+static int bna_graft_at(struct cds_ft *ft, const char *point, bool swap)
+{
+	static const char *const keys[] = { "Mx", "My" };
+	struct bna_holder h = { NULL, 0, 0, 0 };
+	struct cds_ft *src;
+	unsigned int i;
+
+	if (cds_ft_create(seam_red_group, NULL, &src) < 0)
+		return -1;
+	bna_src = src;
+	rcu_read_lock();
+	for (i = 0; i < 2; i++)
+		if (cds_ft_insert(src, (const uint8_t *) keys[i], 2,
+				&node_alloc(10 + i)->node) !=
+				CDS_FT_STATUS_OK) {
+			rcu_read_unlock();
+			return -1;
+		}
+	rcu_read_unlock();	/* make_exclusive waits for readers */
+	cds_ft_make_exclusive(src);
+	if (!bna_no_hold && bna_hold_root(ft, &h))
+		return -1;
+	if (swap)
+		return (int) cds_ft_graft_swap(ft, (const uint8_t *) point,
+				strlen(point), src);
+	return (int) cds_ft_graft(ft, (const uint8_t *) point,
+			strlen(point), src);
+}
+
+/* A graft which stores into the root: dst holds no key under "e". */
+static int bna_graft_attach_hook(struct cds_ft *ft)
+{
+	return bna_graft_at(ft, "e", false);
+}
+
+/* A graft_swap of the content under "a", a child of the root. */
+static int bna_graft_swap_hook(struct cds_ft *ft)
+{
+	return bna_graft_at(ft, "a", true);
+}
+
 /* A spine copy: dst holds "a1" under "a". */
 static int bna_merge_hook(struct cds_ft *ft)
 {
@@ -32783,6 +32846,16 @@ static int test_bulk_nopeer_abort(void)
 				"FT REKEY REFUSAL WITH NO PEER WRITER"))
 		rc = -1;
 #endif
+	if (bna_control(bna_graft_attach_hook, "graft attach") ||
+			seam_red_expect_abort(bna_graft_attach_hook,
+				"graft attach with a held lock",
+				"FT GRAFT CONTENTION WITH NO PEER WRITER"))
+		rc = -1;
+	if (bna_control(bna_graft_swap_hook, "graft_swap") ||
+			seam_red_expect_abort(bna_graft_swap_hook,
+				"graft_swap with a held lock",
+				"FT GRAFT SWAP CONTENTION WITH NO PEER WRITER"))
+		rc = -1;
 	if (!cds_ft_merge_enabled()) {
 		diag("test_bulk_nopeer_abort: merge skipped, compiled out "
 			"(-DNO_FEATURE_FT_MERGE)");
@@ -47412,6 +47485,270 @@ static int test_merge_contended_exits(void)
 }
 
 /*
+ * Reach each retry exit of cds_ft_graft and cds_ft_graft_swap with a
+ * fault knob.  At such an exit the attempt moved nothing, and the op
+ * re-descends.  No peer writer runs during these ops, so such an exit
+ * with no knob armed stops the process (ft_bulk_retry_check).  This test
+ * arms a knob, so the op must retry and end with the keys moved.
+ *
+ * The library counts each exit in cds_ft_cov_graft_retry[].  One leg per
+ * exit:
+ *   0: the fence of the compressed node which a graft splits is refused
+ *      (FT_GRAFT_PREP_RETRY).  The graft point "PQxa" diverges from the
+ *      run "xyz" after "x", in a LOCK_FINE trie;
+ *   1: the dst descent of a graft reports a level-move (skip_conflict),
+ *      forced by cds_ft_fault_graft_reanchor;
+ *   2: the lock of the attach node is refused in the NOSPLIT prepare
+ *      (BUSY).  The point "kb" is absent, in a COARSE trie;
+ *   3: the fence of the publish parent is refused.  The point "kcqxy"
+ *      displaces the external "kcq", in a LOCK_FINE trie;
+ *   4: the store commit of a graft aborts, forced by the attach commit
+ *      knob (cds_ft_fault_glue_commit_countdown);
+ *   5: the dst descent of a graft_swap reports a level-move, forced by
+ *      cds_ft_fault_graft_reanchor;
+ *   6: the parent of a graft_swap point is found moved when the swap
+ *      fuses into it, forced by cds_ft_fault_graft_swap_fuse.  In dst
+ *      {PKa, PKb, R}, the parent of the point "PK" is a compressed run.
+ *      The swap content {mn, mo, mp} is a compressed run too, so the
+ *      swap fuses the two.  This needs compressed and skip-compressed
+ *      nodes;
+ *   7: the insert commit of a graft_swap aborts, forced by the attach
+ *      commit knob.
+ * A countdown knob (the lock knob, the attach commit knob) is swept:
+ * raise n from 0 until a run ends before the knob fires.  A count knob
+ * is set to 1, and must be used up.
+ *
+ * Each op must report OK, with the keys moved and both tries verified.
+ * Each leg must reach its own exit at least once.
+ *
+ * FT_GRE_LEG=<n> in the environment runs leg n alone.  A red control
+ * build (-DFT_RED_BULK_RETRY_NO_KNOB) must then stop at that leg's exit.
+ */
+extern unsigned long cds_ft_cov_graft_retry[8];
+extern long cds_ft_fault_graft_reanchor;
+extern long cds_ft_fault_graft_swap_fuse;
+
+enum gre_knob { GRE_LOCK, GRE_COMMIT, GRE_REANCHOR, GRE_FUSE };
+
+struct gre_leg {
+	const char *name;
+	bool swap;		/* cds_ft_graft_swap, else cds_ft_graft */
+	bool coarse;		/* a COARSE dst, else LOCK_FINE */
+	enum gre_knob knob;
+	const char *dst[4];	/* at most 4; a NULL ends a shorter list */
+	const char *point;
+	const char *src[3];	/* at most 3 */
+};
+
+static const struct gre_leg gre_legs[8] = {
+	{ "split fence", false, false, GRE_LOCK,
+		{ "PQxyz", "PZ" }, "PQxa", { "Mb", "Mc" } },
+	{ "dst level-move", false, false, GRE_REANCHOR,
+		{ "kcq", "keq", "kgq", "kiq" }, "kb", { "Ma", "Mb" } },
+	{ "attach lock", false, true, GRE_LOCK,
+		{ "kcq", "keq", "kgq", "kiq" }, "kb", { "Ma", "Mb" } },
+	{ "publish parent fence", false, false, GRE_LOCK,
+		{ "kcq", "keq", "kgq", "kiq" }, "kcqxy", { "Ma", "Mb" } },
+	{ "store commit", false, false, GRE_COMMIT,
+		{ "kcq", "keq", "kgq", "kiq" }, "kb", { "Ma", "Mb" } },
+	{ "swap level-move", true, false, GRE_REANCHOR,
+		{ "PKa", "PKb", "R" }, "PK", { "mn", "mo", "mp" } },
+	{ "swap fuse", true, false, GRE_FUSE,
+		{ "PKa", "PKb", "R" }, "PK", { "mn", "mo", "mp" } },
+	{ "swap commit", true, false, GRE_COMMIT,
+		{ "PKa", "PKb", "R" }, "PK", { "mn", "mo", "mp" } },
+};
+
+/*
+ * Return 1 if dst and the source hold the keys they must hold after the
+ * op of @leg.  A graft moves each source key k to the key @point
+ * followed by k.  A graft_swap at @point exchanges the content under
+ * @point.  dst then holds @point followed by k for each source key k,
+ * and keeps its keys outside @point.  The source then holds the dst
+ * keys which were under @point, without the @point prefix.
+ */
+static int gre_moved(const struct gre_leg *leg, struct cds_ft *dst,
+		struct cds_ft *src)
+{
+	size_t plen = strlen(leg->point);
+	unsigned long nd = 0, ns = 0;
+	char k[16];
+	int i;
+
+	for (i = 0; i < 4 && leg->dst[i]; i++) {
+		bool under = leg->swap &&
+			!strncmp(leg->dst[i], leg->point, plen);
+
+		if (under) {
+			/* Swapped out: src now holds its suffix. */
+			if (!ft_test_has_key(src, leg->dst[i] + plen))
+				return 0;
+			ns++;
+		} else {
+			if (!ft_test_has_key(dst, leg->dst[i]))
+				return 0;
+			nd++;
+		}
+	}
+	for (i = 0; i < 3 && leg->src[i]; i++) {
+		snprintf(k, sizeof(k), "%s%s", leg->point, leg->src[i]);
+		if (!ft_test_has_key(dst, k))
+			return 0;
+		nd++;
+	}
+	return cds_ft_count_keys(dst) == nd && cds_ft_count_keys(src) == ns;
+}
+
+/*
+ * Run @leg once, with its knob set to @n.  Set *@fired if the knob
+ * fired.  Return 0 if the op returned OK, with the keys moved and both
+ * tries verified.  Return -1 otherwise.
+ */
+static int gre_run(const struct gre_leg *leg, long n, int *fired)
+{
+	struct cds_ft_group *group = NULL;
+	struct cds_ft *dst = NULL, *src = NULL;
+	enum cds_ft_status s;
+	long *knob = NULL;
+	int i, rc = -1;
+
+	if (leg->coarse) {
+		struct cds_ft_group_attr *attr;
+
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
+		if (cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_COARSE) != CDS_FT_STATUS_OK)
+			abort();
+		if (cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &dst) < 0)
+			abort();
+	} else {
+		dst = create_varlen_fine_lock_ft(&group);
+	}
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < 4 && leg->dst[i]; i++) {
+		if (cds_ft_insert(dst, (const uint8_t *) leg->dst[i],
+				strlen(leg->dst[i]),
+				&node_alloc((uint64_t) i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	for (i = 0; i < 3 && leg->src[i]; i++) {
+		if (cds_ft_insert(src, (const uint8_t *) leg->src[i],
+				strlen(leg->src[i]),
+				&node_alloc((uint64_t) (i + 100))->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();	/* make_exclusive waits for readers */
+	cds_ft_make_exclusive(src);
+	switch (leg->knob) {
+	case GRE_LOCK:
+		knob = &cds_ft_fault_lock_countdown;
+		break;
+	case GRE_COMMIT:
+		knob = &cds_ft_fault_glue_commit_countdown;
+		break;
+	case GRE_REANCHOR:
+		knob = &cds_ft_fault_graft_reanchor;
+		break;
+	case GRE_FUSE:
+		knob = &cds_ft_fault_graft_swap_fuse;
+		break;
+	}
+	*knob = n;
+	if (leg->swap)
+		s = cds_ft_graft_swap(dst, (const uint8_t *) leg->point,
+				strlen(leg->point), src);
+	else
+		s = cds_ft_graft(dst, (const uint8_t *) leg->point,
+				strlen(leg->point), src);
+	if (leg->knob == GRE_LOCK || leg->knob == GRE_COMMIT) {
+		*fired = *knob < 0;
+		*knob = -1;
+	} else {
+		*fired = *knob == 0;
+		*knob = 0;
+	}
+	rcu_read_lock();
+	if (s != CDS_FT_STATUS_OK || !gre_moved(leg, dst, src) ||
+	    cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_retry_exits: %s at %s n=%ld "
+			"fired=%d: %s, or keys or verify wrong\n",
+			leg->name, leg->point, n, *fired,
+			cds_ft_status_to_string(s));
+		goto out;
+	}
+	rc = 0;
+out:
+	rcu_read_unlock();
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	if (drain_and_destroy(dst, group) < 0)
+		rc = -1;
+	return rc;
+}
+
+static int test_graft_retry_exits(void)
+{
+	const char *only = getenv("FT_GRE_LEG");
+	unsigned int e;
+	int rc = 0;
+
+	for (e = 0; e < CAA_ARRAY_SIZE(gre_legs) && !rc; e++) {
+		const struct gre_leg *leg = &gre_legs[e];
+		unsigned long c0, c1;
+		int fired = 1;
+		long n;
+
+		if (only && (unsigned int) atoi(only) != e)
+			continue;
+		if (leg->knob == GRE_FUSE &&
+		    (!_cds_ft_debug_skip_compressed_enabled() ||
+		     !_cds_ft_debug_compress_enabled())) {
+			diag("graft_retry_exits: %s skipped, no "
+				"skip-compressed nodes in this build",
+				leg->name);
+			continue;
+		}
+		c0 = uatomic_read(&cds_ft_cov_graft_retry[e]);
+		if (leg->knob == GRE_LOCK || leg->knob == GRE_COMMIT) {
+			for (n = 0; n < 1000 && fired && !rc; n++)
+				rc = gre_run(leg, n, &fired);
+			if (!rc && fired) {
+				fprintf(stderr, "graft_retry_exits: %s: the "
+					"knob still fires at n=%ld\n",
+					leg->name, n);
+				rc = -1;
+			}
+		} else {
+			rc = gre_run(leg, 1, &fired);
+			if (!rc && !fired) {
+				fprintf(stderr, "graft_retry_exits: %s: the "
+					"knob was not used up\n", leg->name);
+				rc = -1;
+			}
+		}
+		c1 = uatomic_read(&cds_ft_cov_graft_retry[e]);
+		diag("graft_retry_exits: %s: %lu", leg->name, c1 - c0);
+		if (!rc && c1 == c0) {
+			fprintf(stderr, "graft_retry_exits: the %s exit was "
+				"never reached\n", leg->name);
+			rc = -1;
+		}
+	}
+	return rc;
+}
+
+/*
  * FOLD: the RE-PARENT MARK acquire's BAIL and its release sweep.
  *
  * ft_glue_acquire_reparent_marks takes the lock acquire on every live child the
@@ -53399,6 +53736,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_glue_commit_revert);
 	RUN_TEST(test_merge_cut_unchanged);
 	RUN_TEST(test_merge_contended_exits);
+	RUN_TEST(test_graft_retry_exits);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);
 	RUN_TEST(test_merge_oom_rerooted_glue_compressed);
 	RUN_TEST(test_merge_oom_rerooted_nosplit_ext_atnode);

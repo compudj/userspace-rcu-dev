@@ -16,6 +16,182 @@
 #endif
 
 /*
+ * Return true when a bulk op may retry a refusal or a failed commit.
+ *
+ * A bulk op runs with no peer writer.  It holds the bulk gate and the
+ * FT-wide lock of its trie, and a source trie it consumes is exclusive.  So
+ * no peer can refuse its lock takes or make its commit fail, and a retry
+ * meets the same state again.  Without a cause from outside, such a
+ * failure means a broken invariant, and the op must stop the process.
+ *
+ * Two causes from outside are allowed:
+ * - a fault knob which can force this failure (@knob_armed).  The caller
+ *   samples it at the start of the call or attempt, or sets it when the
+ *   knob fired in this attempt.  Each knob fires a bounded number of
+ *   times;
+ * - a build which lets point ops run beside a bulk op.  A point op is
+ *   then a peer.
+ *
+ * The red control FT_RED_REKEY_NOLOCK makes a rekey skip its FT-wide
+ * lock, so point ops run beside that rekey.  ft_rekey_check_refusal
+ * allows the rekey's refusals in that build.  This predicate does not
+ * test FT_RED_REKEY_NOLOCK, because a merge or a graft still has no peer there:
+ * - no rekey of its dst runs beside it: both hold the bulk lock of that
+ *   trie;
+ * - the point ops of its dst still wait for its FT-wide lock;
+ * - its source is exclusive.
+ */
+static inline
+bool ft_bulk_failure_allowed(bool knob_armed)
+{
+	if (knob_armed)
+		return true;
+#if !FT_BULK_WIDE_LOCK || defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
+	defined(FT_RED_ACQ_LANE_OFFLINE)
+	return true;			/* point ops can run beside this op */
+#else
+	return false;
+#endif
+}
+
+/*
+ * Stop the process when a bulk op meets a refusal or a failed commit
+ * which it would retry.  With no peer writer, the retry would meet the
+ * same state again, and the loop would never end.  Return when
+ * ft_bulk_failure_allowed(@knob_armed) finds a cause from outside: the
+ * caller then retries.
+ *
+ * @op names the op in the message, and @file and @line name the exit.
+ */
+static
+void ft_bulk_retry_check(const struct cds_ft *dst_ft, const char *op,
+		const char *file, int line, bool knob_armed)
+{
+#ifdef FT_RED_BULK_RETRY_NO_KNOB
+	/*
+	 * RED CONTROL (never shipped): ignore the knob.  The tests which
+	 * force such a retry with a knob must then stop here.
+	 */
+	knob_armed = false;
+#endif
+	if (ft_bulk_failure_allowed(knob_armed))
+		return;
+	fprintf(stderr, "[Fatal] FT %s CONTENTION WITH NO PEER WRITER: "
+		"exit at %s:%d, cds_ft=%p.  No peer writer runs during "
+		"this bulk op, so no retry can change what this attempt "
+		"met.\n", op, file, line, (const void *) dst_ft);
+	fflush(stderr);
+	abort();
+}
+
+/*
+ * The retry exits of cds_ft_graft (retry_attach) and cds_ft_graft_swap
+ * (retry_swap), after an attempt which moved nothing.  Both ops run
+ * under the bulk gate, and hold the FT-wide lock of dst through the
+ * whole loop.  No seam (ft_writer_lock_gp_wait, which lets point writers
+ * in) comes between two attempts, and the source is exclusive.  So no
+ * peer can cause these exits, except in the builds which
+ * ft_bulk_failure_allowed lists.  Each exit goes through
+ * ft_bulk_retry_check.  A FEATURE_FT_FAULT_INJECT build counts each exit
+ * in cds_ft_cov_graft_retry[], so that a test can check that it reached
+ * it.
+ */
+enum ft_graft_retry_exit {
+	FT_GRAFT_RETRY_SPLIT_FENCE,	/* the fence of the split node */
+	FT_GRAFT_RETRY_REANCHOR,	/* the dst descent: skip_conflict */
+	FT_GRAFT_RETRY_ATTACH_LOCK,	/* the NOSPLIT prepare: BUSY */
+	FT_GRAFT_RETRY_FENCE_PARENT,	/* the publish parent fence */
+	FT_GRAFT_RETRY_STORE_COMMIT,	/* the store commit: ABORT */
+	FT_GRAFT_RETRY_SWAP_REANCHOR,	/* graft_swap: skip_conflict */
+	FT_GRAFT_RETRY_SWAP_FUSE,	/* graft_swap fuse: parent moved */
+	FT_GRAFT_RETRY_SWAP_COMMIT,	/* graft_swap insert commit: ABORT */
+	FT_GRAFT_RETRY_NR,
+};
+
+#ifdef FEATURE_FT_FAULT_INJECT
+urcu_static_assert(sizeof(cds_ft_cov_graft_retry) ==
+	FT_GRAFT_RETRY_NR * sizeof(cds_ft_cov_graft_retry[0]),
+	"one counter per graft retry exit", ft_graft_retry_nr_matches);
+# define FT_GRAFT_RETRY_COUNT(_exit)					\
+	uatomic_inc(&cds_ft_cov_graft_retry[_exit])
+#else
+# define FT_GRAFT_RETRY_COUNT(_exit)	do { } while (0)
+#endif
+
+/*
+ * Count the retry exit @_exit of @_op ("GRAFT" or "GRAFT SWAP") on
+ * @_dst.  Stop the process unless ft_bulk_failure_allowed(@_knob_armed)
+ * excuses it.
+ *
+ * @_seam is FT_SEAM_SNAP() taken before the first attempt.  A debug build
+ * asserts that no seam came since: a seam would let point writers in,
+ * and a retry they cause must not stop the process.
+ */
+#define FT_GRAFT_RETRY_CHECK(_dst, _op, _exit, _knob_armed, _seam)	\
+	do {								\
+		FT_SEAM_CHECK(_seam);					\
+		FT_GRAFT_RETRY_COUNT(_exit);				\
+		ft_bulk_retry_check(_dst, _op, "ft-graft.h", __LINE__,	\
+			_knob_armed);					\
+	} while (0)
+
+/*
+ * Return true when any fault knob is armed.  A failed commit of a graft
+ * attempt is then allowed to retry.
+ */
+static inline
+bool ft_bulk_fault_armed(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	return cds_ft_fault_any_armed();
+#else
+	return false;
+#endif
+}
+
+/*
+ * Take one count from the graft level-move knob
+ * (cds_ft_fault_graft_reanchor).  Return true if it had one: the caller
+ * then raises skip_conflict on its dst descent, as a peer chain-merge
+ * would.
+ */
+static inline
+bool ft_graft_fault_reanchor(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	long left = CMM_LOAD_SHARED(cds_ft_fault_graft_reanchor);
+
+	if (left <= 0)
+		return false;
+	CMM_STORE_SHARED(cds_ft_fault_graft_reanchor, left - 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
+ * Take one count from the graft_swap fuse knob
+ * (cds_ft_fault_graft_swap_fuse).  Return true if it had one: the caller
+ * then treats the parent of the graft point as moved, as a peer would
+ * move it.
+ */
+static inline
+bool ft_graft_fault_swap_fuse(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	long left = CMM_LOAD_SHARED(cds_ft_fault_graft_swap_fuse);
+
+	if (left <= 0)
+		return false;
+	CMM_STORE_SHARED(cds_ft_fault_graft_swap_fuse, left - 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
  * Build-invisible diverge split for cds_ft_graft (the merge variant of
  * ft_split_compressed_graft).
  *
@@ -2637,9 +2813,10 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * The NOSPLIT store is split across the src-root swap (§11
 		 * drop):
 		 *  - PREPARE is the fallible recompact of the graft-point
-		 *    node.  It runs BEFORE the swap.  A concurrent {p}
-		 *    relocation or a stale descent is then a clean -EAGAIN
-		 *    re-descend, with src untouched.
+		 *    node.  It runs BEFORE the swap.  A refusal there is
+		 *    then a clean re-descend, with src untouched.  No peer
+		 *    runs during a graft, so only a fault knob refuses it
+		 *    (ft_bulk_retry_check).
 		 *  - COMMIT is unfailable and runs after the swap.  @st
 		 *    carries the PREPARE result to it.
 		 */
@@ -2647,10 +2824,9 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		bool nosplit_prepared = false;
 		/*
 		 * Post-swap store commit status (§11 drop abort-safety).
-		 * Under the drop the attach commit CAN abort: an acquire
-		 * miss returns ABORT (ft_flip_txn_commit).  (Under the MCAS
-		 * engine its footprint could also conflict with a peer beyond
-		 * the single fenced word of the pre-swap fence.)
+		 * The attach commit returns ABORT on an acquire miss
+		 * (ft_flip_txn_commit).  No peer runs during a graft, so
+		 * only a fault knob causes one (ft_bulk_retry_check).
 		 *
 		 * Both commit arms set it.  It gates the OLD-node reclaim on
 		 * a real retire.  On abort the store is attempted again.
@@ -2796,14 +2972,15 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 			graft_payload, (unsigned int) key_len);
 
 		/*
-		 * MW LOCK_FINE (§11 drop-mechanics): re-entry point for the
-		 * contention retry.
-		 *
-		 * Under the FT-wide-lock drop a concurrent writer can
-		 * RELOCATE the shared graft-point-parent {p}.  This can
-		 * happen between this graft's reserve-fill and its store.
-		 * The reserve manifest is then stale, and the store fails
-		 * (MEMORY_ERROR).
+		 * Re-entry point of the retry.  A graft runs under the bulk
+		 * gate and holds the FT-wide lock of dst for the whole loop,
+		 * with no seam (ft_writer_lock_gp_wait) between attempts.  So
+		 * no peer writer runs here.  A retry which only a peer could
+		 * cause goes through ft_bulk_retry_check.  It is allowed when
+		 * a fault knob forced it, or in a build which lets point ops
+		 * run beside a bulk op (ft_bulk_failure_allowed).  The text
+		 * below dates from the FT-wide-lock drop, when peers ran
+		 * here.
 		 *
 		 * The store is build-invisible (both tries untouched,
 		 * graft.h:436).  The consumed source is EXCLUSIVE (step 6,
@@ -2832,8 +3009,9 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 *
 		 * Unaged, every attempt restarts at retry 0.  The loop then
 		 * has no termination argument at all.  Measured over one inv
-		 * run: 679819 retries, 4214 of them for a single op.  That is
-		 * STARVATION, not livelock.  The system still progresses, so
+		 * run, when peers still ran beside a graft: 679819 retries,
+		 * 4214 of them for a single op.  That is STARVATION, not
+		 * livelock.  The system still progresses, so
 		 * a green suite is not evidence about it.
 		 *
 		 * @ra_txn is the bracket's condition, evaluated ONCE.  A
@@ -2853,12 +3031,31 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 */
 		const bool ra_txn = dst_ft->lock_fine;
 		unsigned long ra_depth __attribute__((unused)) = 0;
-		/* Sampled before any attempt: see ft_fault_lock_armed(). */
-		const bool fault_armed = ft_fault_lock_armed();
+		/*
+		 * Which fault knobs excuse a retry of this attempt
+		 * (ft_bulk_retry_check):
+		 *  - @lock_knob: a lock knob was armed at the start of the
+		 *    attempt (ft_fault_lock_armed()).  Only these knobs
+		 *    refuse a lock take;
+		 *  - @any_knob: any knob was armed at the start of the
+		 *    attempt.  It excuses a failed store commit, as
+		 *    ft_merge_attach_check does for the merge attach;
+		 *  - @reanchor_knob: the level-move knob fired in this
+		 *    attempt.
+		 * Sample at each attempt.  A knob disarms itself when it
+		 * fires.  A sample from the start of the op would still
+		 * excuse a failure in a later attempt, after the knob fired.
+		 */
+		bool lock_knob, any_knob, reanchor_knob;
+		/* No seam may come between two attempts: see above. */
+		const unsigned long gr_seam __attribute__((unused)) =
+			FT_SEAM_SNAP();
 
 		ft_txn_op_init(dst_ft, &optxn);
 
 retry_attach:
+		lock_knob = ft_fault_lock_armed();
+		any_knob = ft_bulk_fault_armed();
 		/*
 		 * Open the attempt BEFORE anything it must undo: an aged retry
 		 * escalates here, and escalation blocks on the lane's fair
@@ -2995,9 +3192,11 @@ retry_attach:
 			 * (pre-swap), or empty and owned by this writer
 			 * (post-swap).
 			 *
-			 * @cn's try-or-bail LOCK mark guarantees a winner
-			 * each contention round (no livelock).
+			 * No peer runs during a graft, so only the lock knob
+			 * can refuse the fence.
 			 */
+			FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
+				FT_GRAFT_RETRY_SPLIT_FENCE, lock_knob, gr_seam);
 			if (glue.txn)
 				ft_flip_txn_destroy(glue.txn);
 			if (src_retire_txn) {
@@ -3050,8 +3249,20 @@ retry_attach:
 		 * d is a pure descent.  So the abort boundary is
 		 * byte-for-byte clean.  Drop the invisible build, the
 		 * reserved txn and the fresh root, then re-descend.
+		 *
+		 * No peer runs during a graft, outside the builds which
+		 * ft_bulk_failure_allowed lists.  At rest a skip slot's
+		 * length matches its compressed node.  So the descent
+		 * never raises the flag: only the level-move knob sets it,
+		 * just below.
 		 */
+		reanchor_knob = ft_graft_fault_reanchor();
+		if (reanchor_knob)
+			d.skip_conflict = true;
 		if (caa_unlikely(d.skip_conflict)) {
+			FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
+				FT_GRAFT_RETRY_REANCHOR, reanchor_knob,
+				gr_seam);
 			if (glue.txn)
 				ft_flip_txn_destroy(glue.txn);
 			ft_glue_abort(dst_ft, &glue);
@@ -3204,10 +3415,10 @@ retry_attach:
 		 * nothing.
 		 *
 		 * Staleness guard: a NOSPLIT graft point is an INTERNAL slot
-		 * owner.  A compressed d.up[0].nf means the descent raced a
-		 * concurrent chain-compress / relocation
-		 * (ft_node_set_nth_rec cannot target a compressed node).
-		 * Re-descend.
+		 * owner.  ft_node_set_nth_rec cannot target a compressed
+		 * node, so a compressed d.up[0].nf re-descends.  Only a
+		 * concurrent chain-compress or relocation can produce it,
+		 * and no peer runs during a graft (see the guard below).
 		 *
 		 * The recompact's lock acquire refuses a tombstoned, proxied
 		 * or locked {p} (ft_dlm_acquire_set -> ft_dlm_lock_now ->
@@ -3237,7 +3448,11 @@ retry_attach:
 			 * non-displaced diverge.  A compressed d.up[0].nf there
 			 * means the descent raced a concurrent chain-compress
 			 * / relocation.  ft_node_set_nth_rec cannot target a
-			 * compressed node, so re-descend.
+			 * compressed node, so re-descend.  No peer runs during
+			 * a graft, and at rest the descent never stops there:
+			 * past a compressed node it either ends on its child
+			 * (POPULATED above) or goes on.  This retry has no
+			 * check yet.
 			 *
 			 * The displaced shape above is EXEMPT.  Guarding it
 			 * spun forever in single-writer.  No peer is there to
@@ -3270,14 +3485,14 @@ retry_attach:
 				 * trie, when the reserve recompacts the attach
 				 * node (test_graft_point_lock_fault).
 				 */
-				urcu_assert_debug(pstatus !=
-						CDS_FT_STATUS_BUSY_ERROR
-					|| fault_armed);
+				if (pstatus == CDS_FT_STATUS_BUSY_ERROR)
+					FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
+						FT_GRAFT_RETRY_ATTACH_LOCK,
+						lock_knob, gr_seam);
 				/*
 				 * Prepare failed BEFORE the swap: src is pristine,
 				 * only the invisible dst build + reserved txns need
-				 * unwinding.  Re-descend -- {p}'s node lock
-				 * guarantees a winner each contention round.
+				 * unwinding.  Re-descend.
 				 */
 				if (glue.txn)
 					ft_flip_txn_destroy(glue.txn);
@@ -3425,7 +3640,13 @@ retry_attach:
 					 * ft_glue_abort below releases the @cn split-retire
 					 * fence held by the GLUE build (if any), so no fence
 					 * leaks (the commit never registered it).
+					 *
+					 * No peer runs during a graft, so only
+					 * the lock knob can refuse the fence.
 					 */
+					FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
+						FT_GRAFT_RETRY_FENCE_PARENT,
+						lock_knob, gr_seam);
 					if (glue.txn)
 						ft_flip_txn_destroy(glue.txn);
 					if (src_retire_txn) {
@@ -3771,10 +3992,10 @@ retry_attach:
 
 		/*
 		 * Post-swap store ABORT (§11 drop, doc
-		 * ft-graft-abort-safe-poststore-retry).  Under the
-		 * FT-wide-lock drop the attach commit can ABORT.  It
-		 * conflicts with a peer beyond the single word that the
-		 * pre-swap fence covers.
+		 * ft-graft-abort-safe-poststore-retry).  The attach commit
+		 * ABORTs when a lock take of its set is refused.  No peer
+		 * runs during a graft, so only a fault knob refuses one
+		 * (ft_bulk_retry_check below).
 		 *
 		 * State after the abort:
 		 *  - the rolled-back flip left dst byte-for-byte unchanged;
@@ -3790,10 +4011,8 @@ retry_attach:
 		 * re-descend on a lock-set miss.  The aborted txn rolled
 		 * its edges back but freed no nodes.
 		 *
-		 * The retry terminates.  A peer committed a conflicting
-		 * flip, so it made progress.  {p}'s LOCK try-lock guarantees
-		 * a winner each round.  The re-descent runs inside the
-		 * next attempt's read section.
+		 * The re-descent runs inside the next attempt's read
+		 * section.
 		 */
 		if (store_cst != URCU_TXN_STATUS_OK) {
 			/*
@@ -3888,6 +4107,8 @@ retry_attach:
 				ft_txn_attempt_end(&optxn, ra_txn);
 				return CDS_FT_STATUS_MEMORY_ERROR;
 			}
+			FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
+				FT_GRAFT_RETRY_STORE_COMMIT, any_knob, gr_seam);
 			ft_txn_attempt_bail(&optxn, ra_txn);
 			goto retry_attach;
 		}
@@ -4663,8 +4884,19 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * ft_txn_attempt_end() reads op->lane_published on every exit, and
 	 * must read 0 then (struct ft_lane).
 	 */
+	/*
+	 * Whether any fault knob was armed at the start of this attempt.  A
+	 * failed insert commit is excused only then (ft_bulk_retry_check).
+	 * Sampled per attempt: a knob which fired in an earlier attempt must
+	 * not excuse a failure in this one.
+	 */
+	bool gs_any_knob;
+	/* No seam may come between two attempts (FT_GRAFT_RETRY_CHECK). */
+	const unsigned long gs_seam __attribute__((unused)) = FT_SEAM_SNAP();
+
 	ft_txn_op_init(dst_ft, &optxn);
 retry_swap:
+	gs_any_knob = ft_bulk_fault_armed();
 	/*
 	 * A bail of the previous attempt may come after the stamp: put the
 	 * byte back before this attempt reads or stamps it again.
@@ -4738,7 +4970,23 @@ retry_swap:
 		 * cds_ft_graft takes the same bail (retry_attach), and so does
 		 * insert (ft-insert.h skip_conflict).  cds_ft_graft_swap had
 		 * never honoured it before.
+		 *
+		 * No peer runs during a graft_swap, outside the builds which
+		 * ft_bulk_failure_allowed lists.  At rest a skip slot's
+		 * length matches its compressed node, and a slot read twice
+		 * gives the same value.  So the descent never raises the
+		 * flag: only the level-move knob sets it, just below.
 		 */
+		{
+			bool reanchor_knob = ft_graft_fault_reanchor();
+
+			if (reanchor_knob)
+				d.skip_conflict = true;
+			if (caa_unlikely(d.skip_conflict))
+				FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT SWAP",
+					FT_GRAFT_RETRY_SWAP_REANCHOR,
+					reanchor_knob, gs_seam);
+		}
 		if (caa_unlikely(d.skip_conflict)) {
 			FT_GS_PROBE_INC(cds_ft_probe_gs_retry);
 			ft_txn_attempt_bail(&optxn, gs_open);
@@ -5025,10 +5273,22 @@ retry_swap:
 				 * build-invisible state.
 				 * ft_graft_swap_settle takes the same bail
 				 * for the graft point itself.
+				 *
+				 * No peer runs during a graft_swap, outside
+				 * the builds which ft_bulk_failure_allowed
+				 * lists.  So only the fuse knob makes the
+				 * slot disagree.
 				 */
-				if (caa_unlikely(ft_resolve_skip_compressed(dst_ft,
-						pub_old)
+				bool fuse_knob = ft_graft_fault_swap_fuse();
+
+				if (caa_unlikely(fuse_knob ||
+						ft_resolve_skip_compressed(
+							dst_ft, pub_old)
 						!= ft_compressed_node_flag(pcn))) {
+					FT_GRAFT_RETRY_CHECK(dst_ft,
+						"GRAFT SWAP",
+						FT_GRAFT_RETRY_SWAP_FUSE,
+						fuse_knob, gs_seam);
 					FT_GS_PROBE_INC(cds_ft_probe_gs_fuse_incoh);
 #ifdef FEATURE_FT_PROBE_GRAFT_SWAP
 					gs_fuse_incoh = true;
@@ -5467,6 +5727,14 @@ retry_swap:
 						(int) CDS_FT_STATUS_MEMORY_ERROR);
 					return CDS_FT_STATUS_MEMORY_ERROR;
 				}
+				/*
+				 * No peer runs during a graft_swap, so no lock
+				 * take of the commit is refused, unless a
+				 * fault knob forces it.
+				 */
+				FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT SWAP",
+					FT_GRAFT_RETRY_SWAP_COMMIT,
+					gs_any_knob, gs_seam);
 				FT_GS_PROBE_INC(cds_ft_probe_gs_retry);
 				ft_txn_attempt_bail(&optxn, gs_open);
 				gs_open = false;

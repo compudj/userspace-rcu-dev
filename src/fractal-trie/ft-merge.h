@@ -96,44 +96,6 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
 	return kase;
 }
 
-/*
- * Return true when a bulk op may retry a refusal or a failed commit.
- *
- * A bulk op runs with no peer writer.  It holds the bulk gate and the
- * FT-wide lock of its trie, and a source trie it consumes is exclusive.  So
- * no peer can refuse its lock takes or make its commit fail, and a retry
- * meets the same state again.  Without a cause from outside, such a
- * failure means a broken invariant, and the op must stop the process.
- *
- * Two causes from outside are allowed:
- * - a fault knob armed at the start of the call or attempt (@knob_armed).
- *   The knobs force these failures on purpose, and each one fires a
- *   bounded number of times;
- * - a build which lets point ops run beside a bulk op.  A point op is
- *   then a peer.
- *
- * The red control FT_RED_REKEY_NOLOCK makes a rekey skip its FT-wide
- * lock, so point ops run beside that rekey.  ft_rekey_check_refusal
- * allows the rekey's refusals in that build.  This predicate does not
- * test the flag, because a merge still has no peer there:
- * - no rekey of its dst runs beside it: both hold the bulk lock of that
- *   trie;
- * - the point ops of its dst still wait for the merge's FT-wide lock;
- * - its source is exclusive.
- */
-static inline
-bool ft_bulk_failure_allowed(bool knob_armed)
-{
-	if (knob_armed)
-		return true;
-#if !FT_BULK_WIDE_LOCK || defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
-	defined(FT_RED_ACQ_LANE_OFFLINE)
-	return true;			/* point ops can run beside this op */
-#else
-	return false;
-#endif
-}
-
 #ifdef FEATURE_FT_MERGE
 /*
  * The refusals of the merge source unlink.  The source is exclusive, so
@@ -3190,22 +3152,8 @@ void ft_merge_attach_check(struct cds_ft *dst_ft, int status, bool knob_armed)
 static
 void ft_merge_contended_check(struct cds_ft *dst_ft, bool knob_armed)
 {
-#ifdef FT_RED_MERGE_CONTENDED_NO_KNOB
-	/*
-	 * RED CONTROL (never shipped): ignore the knob.  The tests which
-	 * force a contended exit with a knob must then stop here.
-	 */
-	knob_armed = false;
-#endif
-	if (ft_bulk_failure_allowed(knob_armed))
-		return;
-	fprintf(stderr, "[Fatal] FT MERGE CONTENTION WITH NO PEER WRITER: "
-		"exit at ft-merge.h:%d, cds_ft=%p.  No peer "
-		"writer runs during a merge, so no retry can change what "
-		"this attempt met.\n", ft_merge_contended_line,
-		(void *) dst_ft);
-	fflush(stderr);
-	abort();
+	ft_bulk_retry_check(dst_ft, "MERGE", "ft-merge.h",
+		ft_merge_contended_line, knob_armed);
 }
 
 /*

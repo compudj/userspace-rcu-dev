@@ -4638,6 +4638,8 @@ extern int cds_ft_fault_commit_oom;
 extern long cds_ft_fault_rekey_countdown;
 extern long cds_ft_fault_unlink_refusals;
 extern long cds_ft_fault_merge_reanchor;
+extern long cds_ft_fault_graft_reanchor;
+extern long cds_ft_fault_graft_swap_fuse;
 extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;
@@ -4773,13 +4775,15 @@ extern unsigned long cds_ft_cov_detach_route_enomem[FT_DETACH_ROUTE_NR];
 
 /*
  * Is a fault knob armed which can make a step of a bulk op refuse?  For
- * the debug asserts which say that no peer can refuse such a step.  A
- * knob can still refuse it, so the assert must let that case through.
+ * the checks which say that no peer can refuse such a step (debug
+ * asserts, ft_bulk_retry_check).  A knob can still refuse it, so the
+ * check must let that case through.
  *
- * Sample it when the op starts.  A knob disarms itself when it fires,
- * so a sample taken after the refusal reads "not armed".  An armed knob
- * may fire in another op, or not at all.  Then the assert lets a real
- * refusal through, but only in a fault test.
+ * Sample it before the step which can refuse: at the start of the op,
+ * or of each attempt of a retry loop.  A knob disarms itself when it
+ * fires, so a sample taken after the refusal reads "not armed".  An
+ * armed knob may fire in another op, or not at all.  Then the check
+ * lets a real refusal through, but only in a fault test.
  *
  * The lock knob makes these steps refuse:
  *  - the empty-root fence: it makes one ft_acquire_member() call, with

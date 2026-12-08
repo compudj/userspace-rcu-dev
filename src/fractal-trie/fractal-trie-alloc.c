@@ -1731,6 +1731,24 @@ long cds_ft_fault_unlink_refusals;
 long cds_ft_fault_merge_reanchor;
 
 /*
+ * Test-only level-move on the dst descent of a graft.  While it is > 0,
+ * each attempt of cds_ft_graft or cds_ft_graft_swap decrements it and
+ * raises skip_conflict on its dst descent, as a peer chain-merge would.
+ * The knob counts as armed (cds_ft_fault_any_armed).  No peer writer
+ * runs during a graft, so without the knob no test reaches that retry.
+ */
+long cds_ft_fault_graft_reanchor;
+
+/*
+ * Test-only move of the parent of a graft_swap point.  It applies when
+ * a graft_swap fuses its content into the compressed parent of the
+ * graft point.  While the knob is > 0, each such attempt decrements it.
+ * The attempt then finds that parent moved, as if a peer had replaced
+ * it.  The knob counts as armed (cds_ft_fault_any_armed).
+ */
+long cds_ft_fault_graft_swap_fuse;
+
+/*
  * Test-only allocation failure of the cell-lock take
  * (ft_cell_lockset_take).  The knob counts the takes which lock at least
  * one cell.  Armed to N, it lets the first N through.  It makes the
@@ -1844,6 +1862,12 @@ unsigned long cds_ft_cov_rekey_fill_enomem;
  * ft_merge_contended_exit in ft-merge.h).
  */
 unsigned long cds_ft_cov_merge_contended[7];
+
+/*
+ * The retry exits of cds_ft_graft and cds_ft_graft_swap, per exit (enum
+ * ft_graft_retry_exit in ft-graft.h).
+ */
+unsigned long cds_ft_cov_graft_retry[8];
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT
@@ -2010,6 +2034,8 @@ bool cds_ft_fault_any_armed(void)
 		cds_ft_fault_removeall_countdown >= 0 ||
 		cds_ft_fault_unlink_refusals > 0 ||
 		cds_ft_fault_merge_reanchor > 0 ||
+		cds_ft_fault_graft_reanchor > 0 ||
+		cds_ft_fault_graft_swap_fuse > 0 ||
 		cds_ft_fault_cell_take_countdown >= 0 ||
 		cds_ft_fault_remove_commit_countdown >= 0 ||
 		cds_ft_fault_glue_commit_countdown >= 0 ||
