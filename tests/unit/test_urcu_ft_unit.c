@@ -41781,18 +41781,19 @@ static int test_merge_oom_empty_dst(void)
  *  - 1 when the merge succeeded: the sweep has passed the last fallible
  *    step;
  *  - 0 when the merge failed, left both tries as they were and leaked no
- *    arena item;
+ *    arena item.  When the lock tracker is built in (FT_DT_ARMED), the
+ *    merge also left no lock held, and no lock release underflowed;
  *  - -1 when a check failed (the cause is printed).
  */
 static int merge_oom_dup_single_child(const char *what, bool ordered_list,
-		const char *dkey, const char *dpre, const char *skey, long n,
-		bool flip)
+		const char *dkey, const char *dkey2, const char *dpre,
+		const char *skey, long n, bool flip)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
 	struct cds_ft *dst, *src;
 	struct ft_test_node *nd;
-	unsigned long live0, live1;
+	unsigned long live0, live1, owned0, uf0;
 	enum cds_ft_status s;
 	int ret = -1;
 
@@ -41814,7 +41815,7 @@ static int merge_oom_dup_single_child(const char *what, bool ordered_list,
 		goto out;
 	}
 	nd = node_alloc(3);
-	if (cds_ft_insert(dst, (const uint8_t *) "Z", 1,
+	if (cds_ft_insert(dst, (const uint8_t *) dkey2, strlen(dkey2),
 			&nd->node) != CDS_FT_STATUS_OK) {
 		node_free(nd);
 		goto out;
@@ -41828,6 +41829,8 @@ static int merge_oom_dup_single_child(const char *what, bool ordered_list,
 	cds_ft_make_exclusive(src);
 	rcu_barrier();
 	live0 = _cds_ft_debug_live_items(dst);
+	owned0 = _cds_ft_debug_lock_owned_self();
+	uf0 = _cds_ft_debug_lock_underflows();
 	if (flip)
 		cds_ft_fault_flip_countdown = n;
 	else
@@ -41869,7 +41872,7 @@ static int merge_oom_dup_single_child(const char *what, bool ordered_list,
 	}
 	if (s != CDS_FT_STATUS_MEMORY_ERROR ||
 			!ft_test_has_key(dst, dkey) ||
-			!ft_test_has_key(dst, "Z") ||
+			!ft_test_has_key(dst, dkey2) ||
 			!ft_test_has_key(src, skey) ||
 			cds_ft_count_keys(dst) != 2 ||
 			cds_ft_count_keys(src) != 1) {
@@ -41890,6 +41893,16 @@ static int merge_oom_dup_single_child(const char *what, bool ordered_list,
 			n, (long) (live1 - live0));
 		goto out;
 	}
+	if (_cds_ft_debug_lock_owned_self() != owned0 ||
+			_cds_ft_debug_lock_underflows() != uf0) {
+		fprintf(stderr, "merge_oom_dup_single_child(%s, list %s, %s "
+			"n=%ld): %lu locks still held, %lu lock underflows\n",
+			what, ordered_list ? "on" : "off",
+			flip ? "flip" : "alloc", n,
+			_cds_ft_debug_lock_owned_self() - owned0,
+			_cds_ft_debug_lock_underflows() - uf0);
+		goto out;
+	}
 	ret = 0;
 out:
 	drain_trie(dst);
@@ -41904,19 +41917,22 @@ out:
 /*
  * OOM sweep over the shapes of test_merge_dup_single_child: fail each
  * allocation of the merge in turn, then each flip-txn create.  A failed
- * merge must leave both tries as they were and leak nothing.  The sweep
- * covers the fold into a compressed node.  It queues the fresh merged
- * node, and the run it absorbs, for a deferred free.
+ * merge must leave both tries as they were, leak nothing and leave no
+ * lock held.  The sweep covers the fold into a compressed node.  It
+ * queues the fresh merged node, and the run it absorbs, for a deferred
+ * free.
  */
 static int test_merge_oom_dup_single_child(void)
 {
 	static const struct {
-		const char *what, *dkey, *dpre, *skey;
+		const char *what, *dkey, *dkey2, *dpre, *skey;
 	} shapes[] = {
-		{ "head below M", "Pb", "P", "b" },
-		{ "head below a run", "Pxyz", "P", "xyz" },
-		{ "key shorter, head below M", "Pqb", "Pq", "b" },
-		{ "key shorter, head below a run", "Pqxyz", "Pq", "xyz" },
+		{ "head below M", "Pb", "Z", "P", "b" },
+		{ "head below a run", "Pxyz", "Z", "P", "xyz" },
+		{ "key shorter, head below M", "Pqb", "Z", "Pq", "b" },
+		{ "key shorter, head below a run", "Pqxyz", "Z", "Pq", "xyz" },
+		{ "merge point at a head below an internal", "Pb", "Pc", "Pb",
+			"" },
 	};
 	unsigned int i, failed = 0;
 	int list, flip;
@@ -41929,31 +41945,40 @@ static int test_merge_oom_dup_single_child(void)
 	for (list = 0; list < 2; list++)
 	for (flip = 0; flip < 2; flip++)
 	for (i = 0; i < CAA_ARRAY_SIZE(shapes); i++) {
+		unsigned int sweep_failed = 0;
 		long n;
 		int r = 0;
 
 		for (n = 0; n < 64; n++) {
 			r = merge_oom_dup_single_child(shapes[i].what, list,
-				shapes[i].dkey, shapes[i].dpre,
-				shapes[i].skey, n, flip);
+				shapes[i].dkey, shapes[i].dkey2,
+				shapes[i].dpre, shapes[i].skey, n, flip);
 			if (r < 0)
 				return -1;
 			if (r == 1)
 				break;
 			failed++;
+			sweep_failed++;
 		}
 		if (r != 1) {
 			fprintf(stderr, "merge_oom_dup_single_child(%s): no "
 				"success after 64 faults\n", shapes[i].what);
 			return -1;
 		}
+		/* A sweep which failed no merge tested nothing. */
+		if (!sweep_failed) {
+			fprintf(stderr, "merge_oom_dup_single_child(%s, list "
+				"%s, %s): no merge failed\n", shapes[i].what,
+				list ? "on" : "off", flip ? "flip" : "alloc");
+			return -1;
+		}
+		diag("test_merge_oom_dup_single_child(%s, list %s, %s): %u "
+			"failed merges", shapes[i].what, list ? "on" : "off",
+			flip ? "flip" : "alloc", sweep_failed);
 	}
-	/* The sweep must have failed some merges, or it tested nothing. */
-	if (!failed) {
-		fprintf(stderr, "test_merge_oom_dup_single_child: no merge "
-			"failed\n");
-		return -1;
-	}
+	if (!_cds_ft_debug_lock_underflows_armed())
+		diag("test_merge_oom_dup_single_child: lock tracker not built "
+			"in, the lock checks are not armed");
 	diag("test_merge_oom_dup_single_child: %u failed merges, all clean",
 		failed);
 	return 0;
