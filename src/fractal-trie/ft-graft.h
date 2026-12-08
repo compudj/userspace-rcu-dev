@@ -3562,15 +3562,19 @@ retry_attach:
 				if (!already_swapped)
 					free_cds_ft_node_unpublished(src_ft, fresh_node);
 				/*
-				 * Any other failure is an allocation failure
-				 * (MEMORY_ERROR).  The node reserve covers the
-				 * prepare's nodes, but a release build falls
+				 * Past stale and BUSY, the prepare failed
+				 * with MEMORY_ERROR, the only other status it
+				 * returns here (POPULATED returned before the
+				 * prepare).  The node reserve covers the
+				 * prepare's nodes.  But a release build falls
 				 * back to the allocator when the reserve runs
-				 * short, and the lock registry can grow.  End
-				 * the graft with the error, both tries as they
-				 * were, as the reserve fill above does.  A
-				 * re-descend would not end while the memory
-				 * stays short.
+				 * short, and the lock registry can grow with
+				 * malloc.  A re-descend would not end while
+				 * memory stays short.  So end the graft with
+				 * the error, as the reserve fill above does.
+				 * Both tries are as they were.
+				 * @already_swapped is the guard explained at
+				 * its declaration.
 				 */
 				if (!stale && pstatus != CDS_FT_STATUS_BUSY_ERROR &&
 						!already_swapped) {

@@ -47759,11 +47759,12 @@ static int test_graft_retry_exits(void)
 
 /*
  * A failed allocation in the NOSPLIT prepare of cds_ft_graft ends the
- * graft with MEMORY_ERROR.  Nothing is published at that point, so both
- * tries must be as they were.  A second graft, with no fault, must then
+ * graft with MEMORY_ERROR.  Nothing is published before the prepare, so
+ * both tries must be as they were.  A second graft, with no fault, must then
  * move the keys.  cds_ft_fault_graft_nosplit_prepare_oom fails the
- * prepare once.  The shape is leg 8 of test_graft_retry_exits: the
- * point "kb" is absent, in a LOCK_FINE trie.
+ * prepare once.  It skips the prepare, so the prepare's own unwind is
+ * not tested here.  The shape is leg 8 of test_graft_retry_exits: the
+ * graft point "kb" is absent, in a LOCK_FINE trie.
  */
 extern long cds_ft_fault_graft_nosplit_prepare_oom;
 

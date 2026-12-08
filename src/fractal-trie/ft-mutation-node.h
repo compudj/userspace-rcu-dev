@@ -3496,10 +3496,14 @@ skip_copy:
 					} else {
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 						/*
-						 * No rec: a plain store, safe
-						 * only because every caller here
-						 * builds the node which holds
-						 * @skip_slot, unpublished.
+						 * No rec, so a plain store.  No
+						 * reader reaches the node which
+						 * holds @skip_slot: the
+						 * build-invisible ADD recompacts
+						 * (see above) build it, and the
+						 * in-place tier of
+						 * ft_node_set_nth runs only on
+						 * an exclusive trie.
 						 */
 						ft_plain_slot_store_check(ft,
 							skip_slot,

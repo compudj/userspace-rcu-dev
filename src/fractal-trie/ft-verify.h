@@ -739,10 +739,10 @@ int ft_verify_node_compressed(const struct cds_ft *ft, FILE *out,
 	}
 	/*
 	 * A reachable compressed node always has a child.  The node holds
-	 * no key of its own (external_nodes is forbidden below), so with
-	 * no child it leads nowhere.  Insert and the inequality lookup
-	 * abort on such a node, and graft's NOSPLIT retry relies on there
-	 * being none.
+	 * no key of its own (the check below forbids external_nodes), so
+	 * with no child it leads nowhere.  Insert and the inequality lookup
+	 * abort on such a node.  The NOSPLIT stale check of cds_ft_graft
+	 * relies on there being none.
 	 */
 	if (!ft_node_ptr(cn->child)) {
 		if (out)

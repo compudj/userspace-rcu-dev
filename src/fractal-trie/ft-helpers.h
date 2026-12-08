@@ -3679,7 +3679,8 @@ bool ft_ib_skip_names_run(struct cds_ft_inode_flag *val,
  * slot of a trie which is not exclusive.  A slot may hold a run in its
  * skip form, which names the run's child (ft_ib_skip_names_run).  The walk
  * reads ancestors of the node, so it runs inside the writer's read-side
- * critical section.
+ * critical section, or under the FT-wide writer lock, which keeps every
+ * peer that could free them out.
  *
  * Return false when a hop cannot be read cleanly, so false may mean
  * "cannot tell".  Two cases answer false while readers reach the node:
@@ -3782,13 +3783,16 @@ void ft_ib_changed_on_reachable(const void *item, const char *kind,
 }
 
 /*
- * Abort when a plain store goes into @slot while readers can reach the
- * node which holds it.  @owner is that node's metadata, or NULL when
- * @slot is the root slot of @ft.  A plain store is safe only in a node
- * which is not yet published.  ft_ib_node_reachable gives no answer for
- * a root node, so test that case here: a root node is reachable when its
- * trie names it and is not exclusive.  The cases which
- * ft_ib_node_reachable cannot see are missed here too.
+ * Abort if readers can reach the node which holds @slot.  Call it before
+ * a plain store into @slot: such a store is safe only in a node which no
+ * reader reaches (not yet published, or in an exclusive trie).  @owner
+ * is that node's metadata, or NULL when @slot is the root slot of @ft.
+ * ft_ib_node_reachable returns false for a root node, so test that case
+ * here.  A root node is reachable when the root slot of its trie holds
+ * it and that trie is not exclusive.  The check misses what
+ * ft_ib_node_reachable misses (see that function).  Like that function,
+ * it reads ancestors: call it in a read-side critical section, or under
+ * the FT-wide writer lock.
  */
 static
 void ft_plain_slot_store_check(struct cds_ft *ft,

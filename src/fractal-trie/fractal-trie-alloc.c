@@ -1761,9 +1761,9 @@ long cds_ft_fault_graft_nosplit_stale;
 /*
  * Test-only allocation failure of the NOSPLIT prepare of a graft.  While
  * it is > 0, each graft attempt which reaches that prepare decrements
- * it, and the prepare reports MEMORY_ERROR without running.  The node
- * reserve covers the prepare's nodes, so no other knob reaches this
- * failure.  The knob counts as armed (cds_ft_fault_any_armed).
+ * it.  The graft then fails the prepare with MEMORY_ERROR, without
+ * running it.  The node reserve covers the prepare's nodes, so no other
+ * knob reaches this failure.  The knob counts as armed (cds_ft_fault_any_armed).
  */
 long cds_ft_fault_graft_nosplit_prepare_oom;
 

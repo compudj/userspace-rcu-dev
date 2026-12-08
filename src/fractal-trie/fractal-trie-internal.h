@@ -4994,10 +4994,11 @@ void ft_bw_dump(void)
 	for (c = 0; c < FT_BW_NR_CLASS; c++)
 		any_body += ft_bw_body_n[c];
 	/*
-	 * THE PER-CLASS BODY IS THE G5.5 NUMBER: the window each op opens.
-	 * Printed FIRST, and printed even when no window closed.  The body
-	 * bracket starts before the entry checks and the gate after them, so
-	 * an op refused by those checks has a body and no window.
+	 * THE PER-CLASS BODY IS THE G5.5 NUMBER: the part of the window each
+	 * op opens (see MEASUREMENT above).  Printed FIRST, and printed even
+	 * when no window closed.  The body bracket starts before the entry
+	 * checks, and the gate is entered after them.  So an op refused by
+	 * those checks has a body and no window.
 	 */
 	if (any_body) {
 		fprintf(stderr, "FT BULKWIN: --- PER-CLASS BODY (the PREDICTED "
@@ -5027,9 +5028,9 @@ void ft_bw_dump(void)
 	if (!ft_bw_opens) {
 		fprintf(stderr, "FT BULKWIN: NO WINDOWS -- no bulk gate "
 			"window closed.  Every public bulk entry enters the "
-			"gate once its entry checks pass, so each bulk op "
-			"above returned before the gate, or its window was "
-			"still open at exit.  CONFIGURATION MISS, not a "
+			"gate after its entry checks.  So each bulk op above "
+			"returned before the gate, or its window was still "
+			"open at exit.  CONFIGURATION MISS, not a "
 			"measurement.\n");
 		return;
 	}
