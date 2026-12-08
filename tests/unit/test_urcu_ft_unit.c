@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 422 in every build, and 495
+ * NR_TESTS_DLM_FAULT groups counted above: 423 in every build, and 496
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (495 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (496 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (422 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (423 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -348,6 +348,9 @@ extern void _cds_ft_debug_move_gate_exit(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
 extern void *_cds_ft_debug_root(struct cds_ft *ft);
+/* Hold the root's lock from this thread: see test_bulk_nopeer_abort. */
+extern int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
+		int *held);
 /* Write a canonical dump of @ft to @out (ft-verify.h). */
 extern int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out);
 /* Return the number of live arena items in the group of @ft. */
@@ -32447,6 +32450,8 @@ extern int _cds_ft_debug_seam_red_born(struct cds_ft *ft)
 		__attribute__((weak));
 
 static int (*seam_red_hook)(struct cds_ft *ft);
+/* The group of the child's trie, for a hook which needs a second trie. */
+static struct cds_ft_group *seam_red_group;
 
 __attribute__((noreturn))
 static void seam_red_child(void)
@@ -32457,6 +32462,7 @@ static void seam_red_child(void)
 	unsigned int i;
 	int ret;
 
+	seam_red_group = group;
 	alarm(30);
 	rcu_read_lock();
 	for (i = 0; i < 4; i++)
@@ -32577,6 +32583,140 @@ static int test_excl_red_claim(void)
 	return seam_red_expect_abort(_cds_ft_debug_excl_red,
 		"E.2 oracle red (stamp claim without the lock)",
 		"FT EXCLUSION VIOLATION: node ");
+}
+
+/*
+ * A bulk op (rekey, merge) runs with no peer writer.  So a lock take it
+ * makes is never refused, and a refusal stops the process, unless a fault
+ * knob is armed.  Check that this abort fires in a normal build, with no
+ * knob armed.
+ *
+ * The hook runs in the forked child of seam_red_expect_abort, on its trie
+ * of four keys "a1", "b1", "c1" and "d1", whose root is a plain internal
+ * node.  The child raises the move gate first
+ * (_cds_ft_debug_move_gate_enter).  The gate waits for a grace period,
+ * so it must be up before a thread holds a lock online.  A second thread
+ * then holds the root's lock (_cds_ft_debug_hold_root_lock): it stands
+ * for a peer which should not exist.  The op nests in the gate, and
+ * needs the root's lock:
+ *   - the rekey moves "a" to "e", from one root slot to another.  It
+ *     must stop with "FT REKEY REFUSAL WITH NO PEER WRITER";
+ *   - the merge moves an exclusive trie of "Mx" and "My" to "a", where
+ *     dst holds "a1": a spine copy whose publish parent is the root.  It
+ *     must stop with "FT MERGE CONTENTION WITH NO PEER WRITER".
+ * The failed attach commit of a merge (ft_merge_attach_check) has no
+ * such test.  The held lock is refused before the unlink, in the build
+ * of the attach, so the attach commit never runs.
+ *
+ * The child's stderr goes to a pipe, so its abort message does not reach
+ * the suite log.  If the op returns, the child exits with code 42, and
+ * the test fails.  The hold lasts BNA_HOLD_US: a refused take which is
+ * retried waits for its end, well before the child's alarm.
+ */
+#define BNA_HOLD_US	10000000UL	/* 10 s */
+
+struct bna_holder {
+	struct cds_ft *ft;
+	int held;
+	int done;
+	int ret;
+};
+
+static void *bna_holder_thread(void *arg)
+{
+	struct bna_holder *h = (struct bna_holder *) arg;
+
+	rcu_register_thread();
+	h->ret = _cds_ft_debug_hold_root_lock(h->ft, BNA_HOLD_US, &h->held);
+	uatomic_set(&h->done, 1);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * Raise the move gate of @ft, then hold its root's lock from a second
+ * thread.  Return 0 once the lock is held.
+ */
+static int bna_hold_root(struct cds_ft *ft, struct bna_holder *h)
+{
+	pthread_t th;
+
+	h->ft = ft;
+	_cds_ft_debug_move_gate_enter(ft);
+	if (pthread_create(&th, NULL, bna_holder_thread, h))
+		return -1;
+	while (!uatomic_read(&h->held)) {
+		if (uatomic_read(&h->done)) {
+			fprintf(stderr, "the hold of the root lock "
+				"failed: %d\n", h->ret);
+			return -1;
+		}
+		rcu_quiescent_state();
+		caa_cpu_relax();
+	}
+	return 0;
+}
+
+static int bna_rekey_hook(struct cds_ft *ft)
+{
+	struct bna_holder h = { 0 };
+
+	if (bna_hold_root(ft, &h))
+		return -1;
+	return (int) cds_ft_rekey_graft(ft, (const uint8_t *) "e", 1,
+			(const uint8_t *) "a", 1);
+}
+
+static int bna_merge_hook(struct cds_ft *ft)
+{
+	static const char *const keys[] = { "Mx", "My" };
+	struct bna_holder h = { 0 };
+	struct cds_ft *src;
+	unsigned int i;
+
+	if (cds_ft_create(seam_red_group, NULL, &src) < 0)
+		return -1;
+	rcu_read_lock();
+	for (i = 0; i < 2; i++)
+		if (cds_ft_insert(src, (const uint8_t *) keys[i], 2,
+				&node_alloc(10 + i)->node) != CDS_FT_STATUS_OK)
+			return -1;
+	rcu_read_unlock();	/* make_exclusive waits for readers */
+	cds_ft_make_exclusive(src);
+	if (bna_hold_root(ft, &h))
+		return -1;
+	return (int) cds_ft_merge_at(ft, (const uint8_t *) "a", 1, src,
+			(const uint8_t *) "M", 1);
+}
+
+static int test_bulk_nopeer_abort(void)
+{
+	int rc = 0;
+
+	/*
+	 * The builds which let point ops run beside a bulk op have no such
+	 * abort.  This is the build test of ft_bulk_failure_allowed: the
+	 * flags reach this file through CPPFLAGS.
+	 */
+#if (defined(FT_BULK_WIDE_LOCK) && !FT_BULK_WIDE_LOCK) || \
+	defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
+	defined(FT_RED_ACQ_LANE_OFFLINE)
+	diag("test_bulk_nopeer_abort: skipped, point ops can run beside a "
+		"bulk op in this build");
+	return 0;
+#endif
+	if (seam_red_expect_abort(bna_rekey_hook, "rekey with a held lock",
+			"FT REKEY REFUSAL WITH NO PEER WRITER"))
+		rc = -1;
+	if (!cds_ft_merge_enabled()) {
+		diag("test_bulk_nopeer_abort: merge skipped, compiled out "
+			"(-DNO_FEATURE_FT_MERGE)");
+		return rc;
+	}
+	if (seam_red_expect_abort(bna_merge_hook, "merge with a held lock",
+			"FT MERGE CONTENTION WITH NO PEER WRITER"))
+		rc = -1;
+	return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -53031,6 +53171,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_seam_red_root);
 	RUN_TEST(test_seam_red_born);
 	RUN_TEST(test_excl_red_claim);
+	RUN_TEST(test_bulk_nopeer_abort);
 	RUN_TEST(test_external_sync_in_contract);
 	RUN_TEST(test_external_sync_coarse_control);
 	RUN_TEST(test_excl_validate_external_sync_unserialized);

@@ -1087,6 +1087,8 @@ void _cds_ft_debug_compact_lose(unsigned long n)
 	uatomic_set(&ft_compact_lose, n);
 }
 
+#endif
+
 /*
  * Test hook: hold the lock of @ft's root node for @us microseconds.  It
  * stands for a point writer at a bulk gate's edge, which holds node locks
@@ -1094,8 +1096,12 @@ void _cds_ft_debug_compact_lose(unsigned long n)
  * the lock is taken.  Call it from a thread of its own, online: it holds
  * back grace periods while it holds the lock.  Return 0 after the hold,
  * -EAGAIN if ft_dlm_lock_now refused the take, or -EINVAL if the root is
- * not a plain internal node.  Do not run it beside a rekey: a rekey aborts
- * on a refused lock take (FT_REKEY_EAGAIN in ft-rekey.h).
+ * not a plain internal node.
+ *
+ * A rekey or a merge which meets the held lock aborts: no peer writer
+ * runs beside a bulk op (ft_bulk_failure_allowed).  So run it beside one
+ * only to see that abort (test_bulk_nopeer_abort).  The hook is built in
+ * every build, so that the test also runs in a release build.
  */
 int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 		int *held);
@@ -1124,6 +1130,8 @@ int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 	flavor->read_unlock();
 	return ret;
 }
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 
 /*
  * Test hook: the red control of the seam check (ft_seam_held_check), a
