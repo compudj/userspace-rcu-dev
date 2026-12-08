@@ -105,6 +105,7 @@ enum ft_graft_retry_exit {
 	FT_GRAFT_RETRY_SWAP_REANCHOR,	/* graft_swap: skip_conflict */
 	FT_GRAFT_RETRY_SWAP_FUSE,	/* graft_swap fuse: parent moved */
 	FT_GRAFT_RETRY_SWAP_COMMIT,	/* graft_swap insert commit: ABORT */
+	FT_GRAFT_RETRY_NOSPLIT_STALE,	/* NOSPLIT store: stale parent */
 	FT_GRAFT_RETRY_NR,
 };
 
@@ -185,6 +186,27 @@ bool ft_graft_fault_swap_fuse(void)
 	if (left <= 0)
 		return false;
 	CMM_STORE_SHARED(cds_ft_fault_graft_swap_fuse, left - 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
+ * Take one count from the stale NOSPLIT knob
+ * (cds_ft_fault_graft_nosplit_stale).  Return true if the knob had a
+ * count.  The caller then re-descends as if the parent of its graft
+ * point were stale.
+ */
+static inline
+bool ft_graft_fault_nosplit_stale(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	long left = CMM_LOAD_SHARED(cds_ft_fault_graft_nosplit_stale);
+
+	if (left <= 0)
+		return false;
+	CMM_STORE_SHARED(cds_ft_fault_graft_nosplit_stale, left - 1);
 	return true;
 #else
 	return false;
@@ -3418,7 +3440,7 @@ retry_attach:
 		 * owner.  ft_node_set_nth_rec cannot target a compressed
 		 * node, so a compressed d.up[0].nf re-descends.  Only a
 		 * concurrent chain-compress or relocation can produce it,
-		 * and no peer runs during a graft (see the guard below).
+		 * and no peer runs during a graft: see the guard below.
 		 *
 		 * The recompact's lock acquire refuses a tombstoned, proxied
 		 * or locked {p} (ft_dlm_acquire_set -> ft_dlm_lock_now ->
@@ -3427,7 +3449,8 @@ retry_attach:
 		 * prepare's status below.
 		 */
 		if (prep == FT_GRAFT_PREP_NOSPLIT) {
-			enum cds_ft_status pstatus;
+			enum cds_ft_status pstatus = CDS_FT_STATUS_OK;
+			bool stale_knob, stale;
 			/*
 			 * Displaced-external shape: the descent broke on an
 			 * external d.nf.  The store re-parents that external
@@ -3451,19 +3474,24 @@ retry_attach:
 			 * compressed node, so re-descend.  No peer runs during
 			 * a graft, and at rest the descent never stops there:
 			 * past a compressed node it either ends on its child
-			 * (POPULATED above) or goes on.  This retry has no
-			 * check yet.
+			 * (POPULATED above) or goes on.  This holds because a
+			 * reachable compressed node always has a child (a
+			 * remove prunes an emptied one in the same commit).
+			 * So only cds_ft_fault_graft_nosplit_stale reaches
+			 * this retry.  Without the knob, ft_bulk_retry_check
+			 * stops the process.
 			 *
 			 * The displaced shape above is EXEMPT.  Guarding it
 			 * spun forever in single-writer.  No peer is there to
 			 * un-compress a stable compressed parent, so the
 			 * re-descend never made progress.
 			 */
-			if ((ft_node_compressed(d.up[0].nf)
+			stale_knob = ft_graft_fault_nosplit_stale();
+			stale = stale_knob ||
+				((ft_node_compressed(d.up[0].nf)
 					|| ft_node_skip_compressed(d.up[0].nf))
-					&& !displaced_shape) {
-				pstatus = CDS_FT_STATUS_MEMORY_ERROR;
-			} else {
+					&& !displaced_shape);
+			if (!stale) {
 				if (self_secured)
 					cds_ft_alloc_reserve_activate(dst_ft,
 						&graft_reserve);
@@ -3477,7 +3505,7 @@ retry_attach:
 				cds_ft_alloc_reserve_drain(dst_ft, &graft_reserve);
 				self_secured = false;
 			}
-			if (pstatus != CDS_FT_STATUS_OK) {
+			if (stale || pstatus != CDS_FT_STATUS_OK) {
 				/*
 				 * No peer can make the prepare report BUSY:
 				 * see ft_store_at_graft_point_prepare.  Only a
@@ -3485,7 +3513,11 @@ retry_attach:
 				 * trie, when the reserve recompacts the attach
 				 * node (test_graft_point_lock_fault).
 				 */
-				if (pstatus == CDS_FT_STATUS_BUSY_ERROR)
+				if (stale)
+					FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
+						FT_GRAFT_RETRY_NOSPLIT_STALE,
+						stale_knob, gr_seam);
+				else if (pstatus == CDS_FT_STATUS_BUSY_ERROR)
 					FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
 						FT_GRAFT_RETRY_ATTACH_LOCK,
 						lock_knob, gr_seam);

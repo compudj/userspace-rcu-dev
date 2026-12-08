@@ -47513,7 +47513,10 @@ static int test_merge_contended_exits(void)
  *      swap fuses the two.  This needs compressed and skip-compressed
  *      nodes;
  *   7: the insert commit of a graft_swap aborts, forced by the attach
- *      commit knob.
+ *      commit knob;
+ *   8: the NOSPLIT store of a graft finds the parent of the graft point
+ *      stale, forced by cds_ft_fault_graft_nosplit_stale.  The point
+ *      "kb" is absent, in a LOCK_FINE trie.
  * A countdown knob (the lock knob, the attach commit knob) is swept:
  * raise n from 0 until a run ends before the knob fires.  A count knob
  * is set to 1, and must be used up.
@@ -47524,11 +47527,12 @@ static int test_merge_contended_exits(void)
  * FT_GRE_LEG=<n> in the environment runs leg n alone.  A red control
  * build (-DFT_RED_BULK_RETRY_NO_KNOB) must then stop at that leg's exit.
  */
-extern unsigned long cds_ft_cov_graft_retry[8];
+extern unsigned long cds_ft_cov_graft_retry[9];
 extern long cds_ft_fault_graft_reanchor;
 extern long cds_ft_fault_graft_swap_fuse;
+extern long cds_ft_fault_graft_nosplit_stale;
 
-enum gre_knob { GRE_LOCK, GRE_COMMIT, GRE_REANCHOR, GRE_FUSE };
+enum gre_knob { GRE_LOCK, GRE_COMMIT, GRE_REANCHOR, GRE_FUSE, GRE_STALE };
 
 struct gre_leg {
 	const char *name;
@@ -47540,7 +47544,7 @@ struct gre_leg {
 	const char *src[3];	/* at most 3 */
 };
 
-static const struct gre_leg gre_legs[8] = {
+static const struct gre_leg gre_legs[9] = {
 	{ "split fence", false, false, GRE_LOCK,
 		{ "PQxyz", "PZ" }, "PQxa", { "Mb", "Mc" } },
 	{ "dst level-move", false, false, GRE_REANCHOR,
@@ -47557,6 +47561,8 @@ static const struct gre_leg gre_legs[8] = {
 		{ "PKa", "PKb", "R" }, "PK", { "mn", "mo", "mp" } },
 	{ "swap commit", true, false, GRE_COMMIT,
 		{ "PKa", "PKb", "R" }, "PK", { "mn", "mo", "mp" } },
+	{ "nosplit stale", false, false, GRE_STALE,
+		{ "kcq", "keq", "kgq", "kiq" }, "kb", { "Ma", "Mb" } },
 };
 
 /*
@@ -47660,6 +47666,9 @@ static int gre_run(const struct gre_leg *leg, long n, int *fired)
 		break;
 	case GRE_FUSE:
 		knob = &cds_ft_fault_graft_swap_fuse;
+		break;
+	case GRE_STALE:
+		knob = &cds_ft_fault_graft_nosplit_stale;
 		break;
 	}
 	*knob = n;
