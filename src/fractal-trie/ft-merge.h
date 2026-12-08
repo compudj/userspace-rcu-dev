@@ -111,6 +111,13 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
  *   bounded number of times;
  * - a build which lets point ops run beside a bulk op.  A point op is
  *   then a peer.
+ *
+ * The red control FT_RED_REKEY_NOLOCK makes a rekey skip its FT-wide
+ * lock, so point ops run beside that rekey.  ft_rekey_check_refusal
+ * allows the rekey's refusals in that build.  A merge needs no such
+ * case.  It never runs beside a rekey of its dst: both hold the bulk lock
+ * of that trie.  The point ops of its dst still wait for its FT-wide
+ * lock.  And its source is exclusive.
  */
 static inline
 bool ft_bulk_failure_allowed(bool knob_armed)
