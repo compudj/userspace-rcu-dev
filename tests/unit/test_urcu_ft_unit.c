@@ -32602,11 +32602,16 @@ static int test_excl_red_claim(void)
  *     must stop with "FT REKEY REFUSAL WITH NO PEER WRITER";
  *   - the merge moves an exclusive trie of "Mx" and "My" to "a", where
  *     dst holds "a1": a spine copy whose publish parent is the root.  It
- *     must stop with "FT MERGE CONTENTION WITH NO PEER WRITER".
- * The failed attach commit of a merge (ft_merge_attach_check) has no
- * such test.  The held lock is refused earlier, in the NOSPLIT prepare
- * of the attach, before the source unlink.  So the attach commit never
- * runs.
+ *     must stop with "FT MERGE CONTENTION WITH NO PEER WRITER";
+ *   - the same merge to "e", where dst holds no key: an attach which
+ *     stores into the root.  The NOSPLIT prepare of the attach needs the
+ *     root's lock.  It must stop with the same message.
+ * Two aborts of a merge have no such test:
+ * - the failed attach commit (ft_merge_attach_check).  The held lock is
+ *   refused earlier, in the NOSPLIT prepare of the attach, before the
+ *   source unlink.  So the attach commit never runs;
+ * - the fence of a split compressed node (FT_GRAFT_PREP_RETRY).  That
+ *   fence takes the lock of the node it splits, not the root's lock.
  *
  * The child's stderr goes to a pipe, so its abort message does not reach
  * the suite log.  The hold lasts BNA_HOLD_US, less than the child's
@@ -32674,7 +32679,8 @@ static int bna_rekey_hook(struct cds_ft *ft)
 			(const uint8_t *) "a", 1);
 }
 
-static int bna_merge_hook(struct cds_ft *ft)
+/* Merge the exclusive trie of "Mx" and "My" into @ft at @point. */
+static int bna_merge_at(struct cds_ft *ft, const char *point)
 {
 	static const char *const keys[] = { "Mx", "My" };
 	struct bna_holder h = { NULL, 0, 0, 0 };
@@ -32695,8 +32701,20 @@ static int bna_merge_hook(struct cds_ft *ft)
 	cds_ft_make_exclusive(src);
 	if (!bna_no_hold && bna_hold_root(ft, &h))
 		return -1;
-	return (int) cds_ft_merge_at(ft, (const uint8_t *) "a", 1, src,
-			(const uint8_t *) "M", 1);
+	return (int) cds_ft_merge_at(ft, (const uint8_t *) point,
+			strlen(point), src, (const uint8_t *) "M", 1);
+}
+
+/* A spine copy: dst holds "a1" under "a". */
+static int bna_merge_hook(struct cds_ft *ft)
+{
+	return bna_merge_at(ft, "a");
+}
+
+/* An attach: dst holds no key under "e". */
+static int bna_attach_hook(struct cds_ft *ft)
+{
+	return bna_merge_at(ft, "e");
 }
 
 /*
@@ -32773,6 +32791,11 @@ static int test_bulk_nopeer_abort(void)
 	if (bna_control(bna_merge_hook, "merge") ||
 			seam_red_expect_abort(bna_merge_hook,
 				"merge with a held lock",
+				"FT MERGE CONTENTION WITH NO PEER WRITER"))
+		rc = -1;
+	if (bna_control(bna_attach_hook, "merge attach") ||
+			seam_red_expect_abort(bna_attach_hook,
+				"merge attach with a held lock",
 				"FT MERGE CONTENTION WITH NO PEER WRITER"))
 		rc = -1;
 	return rc;
@@ -47168,13 +47191,24 @@ static int test_fine_lock_merge_overlap_fence(void)
  *   1: a holder of a duplicate chain is refused;
  *   2: the publish parent is refused;
  *   3: the source unlink is refused;
- *   4: the dst descent reports a level-move (skip_conflict).
+ *   4: the dst descent reports a level-move (skip_conflict);
+ *   5: the fence of the compressed node which an attach splits is
+ *      refused (FT_GRAFT_PREP_RETRY);
+ *   6: the lock of the attach node is refused in the NOSPLIT prepare
+ *      (BUSY).
  *
- * Exits 0, 1 and 2: each shape of mce_shapes is merged in a LOCK_FINE
- * trie.  The merge maps src "Mx" to dst "<point>x".  A src key which dst
- * already holds makes its dst head a chain holder.  For each shape, arm
- * the lock knob to refuse the n-th lock take.  Raise n from 0 until a
- * run ends before the knob fires.
+ * Exits 0, 1, 2, 5 and 6: each shape of mce_shapes is merged.  The
+ * merge maps src "Mx" to dst "<point>x".  A src key which dst already
+ * holds makes its dst head a chain holder.  For each shape, arm the lock
+ * knob to refuse the n-th lock take.  Raise n from 0 until a run ends
+ * before the knob fires.  Exits 5 and 6 come from the shapes where dst
+ * holds no key under the point (ft_merge_graft_subpos_inplace):
+ * - "PQxa" diverges from the compressed run "xyz" after "x", in a
+ *   LOCK_FINE trie.  The attach splits that run and fences it first.
+ *   Only a LOCK_FINE trie has this fence;
+ * - "kb" is absent, in a COARSE trie.  The attach stores into the node
+ *   of "k".  The lock knob refuses this lock take only in a COARSE
+ *   trie (see ft_fault_lock_armed()).
  * Exit 3: the shape of test_merge_unlink_refusal_bound at "k", with one
  * refusal of the unlink (cds_ft_fault_unlink_refusals).
  * Exit 4: the same shape, with one level-move forced on the dst descent
@@ -47183,25 +47217,30 @@ static int test_fine_lock_merge_overlap_fence(void)
  * Each merge must report OK, with every key in dst, src empty and both
  * tries verified.  Each exit must be reached at least once.
  */
-extern unsigned long cds_ft_cov_merge_contended[5];
+extern unsigned long cds_ft_cov_merge_contended[7];
 
 /* A merge of src "M" into dst at @point. */
 struct mce_shape {
-	const char *dst[3];	/* at most 3; a NULL ends a shorter list */
+	const char *dst[4];	/* at most 4; a NULL ends a shorter list */
 	const char *point;
-	const char *src[3];	/* the same; each starts with 'M' */
+	const char *src[3];	/* at most 3; each starts with 'M' */
+	bool coarse;		/* a COARSE dst, else LOCK_FINE */
 };
 
 static const struct mce_shape mce_shapes[] = {
 	/* Both src keys collide: chain holders. */
-	{ { "PQa", "PQe", "PZ" }, "PQ", { "Ma", "Me" } },
+	{ { "PQa", "PQe", "PZ" }, "PQ", { "Ma", "Me" }, false },
 	/* No src key collides. */
-	{ { "PQa", "PQe", "PZ" }, "PQ", { "Mb", "Mc" } },
+	{ { "PQa", "PQe", "PZ" }, "PQ", { "Mb", "Mc" }, false },
 	/*
 	 * The point ends inside the compressed run "xyz" (KEY_SHORTER).
 	 * "Myz" collides with "PQxyz", whose holder is that run.
 	 */
-	{ { "PQxyz", "PZ" }, "PQx", { "Myz", "Mab" } },
+	{ { "PQxyz", "PZ" }, "PQx", { "Myz", "Mab" }, false },
+	/* The point diverges inside the run "xyz": a split. */
+	{ { "PQxyz", "PZ" }, "PQxa", { "Mb", "Mc" }, false },
+	/* The point is absent: a store into the node of "k". */
+	{ { "kcq", "keq", "kgq", "kiq" }, "kb", { "Ma", "Mb" }, true },
 };
 
 static int mce_has_all(struct cds_ft *dst, const struct mce_shape *sh)
@@ -47209,7 +47248,7 @@ static int mce_has_all(struct cds_ft *dst, const struct mce_shape *sh)
 	char k[16];
 	int i;
 
-	for (i = 0; i < 3 && sh->dst[i]; i++) {
+	for (i = 0; i < 4 && sh->dst[i]; i++) {
 		if (!ft_test_has_key(dst, sh->dst[i]))
 			return 0;
 	}
@@ -47224,15 +47263,32 @@ static int mce_has_all(struct cds_ft *dst, const struct mce_shape *sh)
 static int mce_run(const struct mce_shape *sh, long n, int *fired)
 {
 	struct cds_ft_group *group = NULL;
-	struct cds_ft *dst = create_varlen_fine_lock_ft(&group);
+	struct cds_ft *dst = NULL;
 	struct cds_ft *src = NULL;
 	enum cds_ft_status s;
 	int i, rc = -1;
 
+	if (sh->coarse) {
+		struct cds_ft_group_attr *attr;
+
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
+		if (cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_COARSE) != CDS_FT_STATUS_OK)
+			abort();
+		if (cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &dst) < 0)
+			abort();
+	} else {
+		dst = create_varlen_fine_lock_ft(&group);
+	}
 	if (cds_ft_create(group, NULL, &src) < 0)
 		abort();
 	rcu_read_lock();
-	for (i = 0; i < 3 && sh->dst[i]; i++) {
+	for (i = 0; i < 4 && sh->dst[i]; i++) {
 		if (cds_ft_insert(dst, (const uint8_t *) sh->dst[i],
 				strlen(sh->dst[i]),
 				&node_alloc((uint64_t) i)->node) !=
@@ -47276,10 +47332,10 @@ out:
 
 static int test_merge_contended_exits(void)
 {
-	static const char *const ename[5] = { "overlap fence",
+	static const char *const ename[7] = { "overlap fence",
 		"chain holder", "publish parent", "source unlink",
-		"dst level-move" };
-	unsigned long c0[5], c1[5];
+		"dst level-move", "split fence", "attach lock" };
+	unsigned long c0[7], c1[7];
 	unsigned int sh, list, e, knob;
 	int rc = 0;
 
@@ -47288,7 +47344,7 @@ static int test_merge_contended_exits(void)
 			"out (-DNO_FEATURE_FT_MERGE)");
 		return 0;
 	}
-	for (e = 0; e < 5; e++)
+	for (e = 0; e < 7; e++)
 		c0[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
 	for (sh = 0; sh < CAA_ARRAY_SIZE(mce_shapes) && !rc; sh++) {
 		int fired = 1;
@@ -47342,7 +47398,7 @@ static int test_merge_contended_exits(void)
 		cds_ft_destroy(src);
 		cds_ft_group_destroy(group);
 	}
-	for (e = 0; e < 5; e++) {
+	for (e = 0; e < 7; e++) {
 		c1[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
 		diag("merge_contended_exits: %s: %lu", ename[e],
 			c1[e] - c0[e]);

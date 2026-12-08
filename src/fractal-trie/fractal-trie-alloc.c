@@ -1843,7 +1843,7 @@ unsigned long cds_ft_cov_rekey_fill_enomem;
  * The contended exits of a merge attempt, per exit (enum
  * ft_merge_contended_exit in ft-merge.h).
  */
-unsigned long cds_ft_cov_merge_contended[5];
+unsigned long cds_ft_cov_merge_contended[7];
 #endif
 
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT

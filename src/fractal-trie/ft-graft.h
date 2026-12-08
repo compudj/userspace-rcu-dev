@@ -1190,8 +1190,10 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 		 *   LANE).  Only the lock fault knob refuses the reserve, in
 		 *   a COARSE trie (see ft_fault_lock_armed()).  They retry
 		 *   this BUSY (retry_attach, retry_merge), so their caller
-		 *   never sees it.  They assert in debug builds that the
-		 *   knob was armed.
+		 *   never sees it.  cds_ft_graft asserts in debug builds
+		 *   that the knob was armed.  cds_ft_merge_at stops the
+		 *   process when the knob was not armed
+		 *   (ft_merge_contended_check).
 		 * - The same-trie rekey: a real peer can.
 		 */
 		if (ret)

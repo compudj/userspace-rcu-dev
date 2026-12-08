@@ -1816,10 +1816,12 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 }
 
 /*
- * The contended exits of a merge attempt: those of ft_merge_spine_copy,
- * and a level-move on the dst descent.  A fault build counts each in
- * cds_ft_cov_merge_contended[], so a test can check that it reached
- * them.
+ * The contended exits of a merge attempt:
+ * - those of ft_merge_spine_copy;
+ * - a level-move on the dst descent;
+ * - two refused lock takes of ft_merge_graft_subpos_inplace.
+ * A fault build counts each in cds_ft_cov_merge_contended[], so a test
+ * can check that it reached them.
  */
 enum ft_merge_contended_exit {
 	FT_MERGE_CONT_OVERLAP,		/* overlap fence of the build */
@@ -1827,7 +1829,16 @@ enum ft_merge_contended_exit {
 	FT_MERGE_CONT_PUB_PARENT,	/* the publish parent */
 	FT_MERGE_CONT_UNLINK,		/* the source unlink */
 	FT_MERGE_CONT_REANCHOR,		/* the dst descent: skip_conflict */
+	FT_MERGE_CONT_SPLIT_FENCE,	/* the fence of the split node */
+	FT_MERGE_CONT_ATTACH_LOCK,	/* the attach node: NOSPLIT BUSY */
+	FT_MERGE_CONT_NR,
 };
+
+#ifdef FEATURE_FT_FAULT_INJECT
+urcu_static_assert(sizeof(cds_ft_cov_merge_contended) ==
+	FT_MERGE_CONT_NR * sizeof(cds_ft_cov_merge_contended[0]),
+	"one counter per contended exit", ft_merge_cont_nr_matches);
+#endif
 
 /* The line of the last contended exit, for ft_merge_contended_check. */
 static __thread int ft_merge_contended_line;
@@ -3165,9 +3176,12 @@ void ft_merge_attach_check(struct cds_ft *dst_ft, int status, bool knob_armed)
 }
 
 /*
- * Judge a contended exit of ft_merge_spine_copy, or a level-move on the
- * dst descent (skip_conflict).  At such an exit the attempt moved
- * nothing.  ft_merge_at_inner then re-descends and tries again.
+ * Check a contended exit (enum ft_merge_contended_exit).  At such an
+ * exit the attempt moved nothing in dst.  The merge then re-descends and
+ * tries again, from one of two labels:
+ * - merge_spine_retry in ft_merge_at_inner, for the spine copy and the
+ *   dst descent;
+ * - retry_merge in ft_merge_graft_subpos_inplace, for its two exits.
  *
  * With no peer writer, a retry meets the same state, so the loop never
  * ends.  So abort and print the line of the exit, unless
@@ -3289,19 +3303,29 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * - a refused lock of the attach node in the NOSPLIT prepare (BUSY);
 	 * - a refused source unlink.
 	 * With the locks the merge holds, only a fault knob causes them.
+	 * With no knob armed, ft_merge_contended_check stops the process at
+	 * the first two.  ft_merge_unlink_src_subtree stops it at the third
+	 * (see FT_MERGE_UNLINK_REFUSALS_MAX).
 	 *
 	 * After the unlink, the attach commit cannot fail (see
 	 * ft_merge_attach_check), unless a fault knob forces it.  The retry
 	 * then attaches @payload again.  The unlink keeps @payload intact and
 	 * owned by this op.  @already_unlinked skips the source unlink and the
-	 * ordered-list run capture on that retry.
+	 * ordered-list run capture on that retry.  The fence miss and the
+	 * refused lock can also come on that retry.
 	 */
 	bool already_unlinked = false;
 	struct ft_flip_txn *run_splice_txn = NULL;
-	/* Sampled before any attempt: see ft_fault_lock_armed(). */
-	const bool fault_armed = ft_fault_lock_armed();
 	/* Sampled before any attempt: see ft_merge_attach_check(). */
 	const bool knob_armed = ft_merge_fault_armed();
+	/*
+	 * Whether the lock knob was armed at the start of this attempt.  Only
+	 * that knob makes the fence of the split node or the lock of the
+	 * attach node refuse.  The knob fires once.  So sample it per
+	 * attempt: a knob which fired in an earlier attempt must not excuse a
+	 * refusal in this one (ft_merge_contended_check).
+	 */
+	bool lock_knob;
 	/* The NOSPLIT store, prepared before the unlink. */
 	struct ft_graft_store_state gst = { .glue = NULL };
 
@@ -3378,6 +3402,7 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 */
 	ft_txn_op_init(dst_ft, &optxn);
 retry_merge:
+	lock_knob = ft_fault_lock_armed();
 	if (rm_bracket) {
 		ft_op_begin(&optxn);
 		rm_open = true;
@@ -3428,10 +3453,19 @@ retry_merge:
 			&d, &glue, /*outer*/ NULL);
 	if (prep == FT_GRAFT_PREP_RETRY) {
 		/*
-		 * Compressed-divergence @cn fence miss: a peer owns @cn.  Nothing
-		 * built; a clean re-descend (pre-unlink both tries pristine, post-
-		 * unlink src is empty + @payload owned).
+		 * A fence miss on the compressed divergence node @cn.  Nothing
+		 * was built, so the re-descend is clean.  Before the unlink,
+		 * both tries are as they were.  After it, src is empty and this
+		 * op owns @payload.
+		 *
+		 * The fence refuses a held or dirty word (LOCK, PROXY or
+		 * TOMBSTONE), or the lock knob.  At rest, only a peer leaves
+		 * such a word on a node the descent reached.  A merge has no
+		 * peer.  So check for the knob first: with none, the retry
+		 * would meet the same word.
 		 */
+		FT_MERGE_CONTENDED_AT(FT_MERGE_CONT_SPLIT_FENCE);
+		ft_merge_contended_check(dst_ft, lock_knob);
 		ft_flip_txn_destroy(glue.txn);
 		ft_glue_abort(dst_ft, &glue);
 		ft_txn_attempt_bail(&optxn, rm_open);
@@ -3562,17 +3596,23 @@ retry_merge:
 		if (pst != CDS_FT_STATUS_OK) {
 			/*
 			 * Nothing is committed and @glue.txn is still alive.
-			 * Destroy it, then free the invisible build.  Before
-			 * the unlink, return MEMORY_ERROR: both tries are as
-			 * they were.  Retry on BUSY, a refused lock of the
-			 * attach node.  Only the lock fault knob causes it (see
-			 * ft_store_at_graft_point_prepare).  After the unlink,
-			 * retry on any failure: @payload is already out of the
-			 * source.  POPULATED was caught above, before the
-			 * unlink.
+			 * Destroy it, then free the invisible build.  Then:
+			 * - BUSY is a refused lock of the attach node.  Only
+			 *   the lock fault knob causes it (see
+			 *   ft_store_at_graft_point_prepare).  With no knob,
+			 *   the retry would meet the same lock, so check
+			 *   first.  Then retry;
+			 * - after the unlink, retry on any failure: @payload
+			 *   is already out of the source;
+			 * - before the unlink, return MEMORY_ERROR: both tries
+			 *   are as they were.  POPULATED was caught above,
+			 *   before the unlink.
 			 */
-			urcu_assert_debug(pst != CDS_FT_STATUS_BUSY_ERROR
-				|| fault_armed);
+			if (pst == CDS_FT_STATUS_BUSY_ERROR) {
+				FT_MERGE_CONTENDED_AT(
+					FT_MERGE_CONT_ATTACH_LOCK);
+				ft_merge_contended_check(dst_ft, lock_knob);
+			}
 			if (glue.txn)
 				ft_flip_txn_destroy(glue.txn);
 			ft_glue_abort(dst_ft, &glue);
