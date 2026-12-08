@@ -32586,32 +32586,33 @@ static int test_excl_red_claim(void)
 }
 
 /*
- * A bulk op (rekey, merge) runs with no peer writer.  So a lock take it
- * makes is never refused, and a refusal stops the process, unless a fault
- * knob is armed.  Check that this abort fires in a normal build, with no
- * knob armed.
+ * A bulk op (rekey, merge) runs with no peer writer.  So no lock take of
+ * the op is refused.  A refusal stops the process, unless a fault knob
+ * is armed.  Check that this abort fires with no knob armed.
  *
- * The hook runs in the forked child of seam_red_expect_abort, on its trie
- * of four keys "a1", "b1", "c1" and "d1", whose root is a plain internal
- * node.  The child raises the move gate first
+ * Each hook below runs in the forked child of seam_red_expect_abort.  The
+ * child's trie holds four keys, "a1", "b1", "c1" and "d1".  Its root is a
+ * plain internal node.  The child raises the move gate first
  * (_cds_ft_debug_move_gate_enter).  The gate waits for a grace period,
- * so it must be up before a thread holds a lock online.  A second thread
- * then holds the root's lock (_cds_ft_debug_hold_root_lock): it stands
- * for a peer which should not exist.  The op nests in the gate, and
- * needs the root's lock:
+ * and the lock holder below holds grace periods back.  So the gate must
+ * be up before the hold starts.  A second thread then holds the root's
+ * lock (_cds_ft_debug_hold_root_lock): it stands for a peer which should
+ * not exist.  The op nests in the gate, and needs the root's lock:
  *   - the rekey moves "a" to "e", from one root slot to another.  It
  *     must stop with "FT REKEY REFUSAL WITH NO PEER WRITER";
  *   - the merge moves an exclusive trie of "Mx" and "My" to "a", where
  *     dst holds "a1": a spine copy whose publish parent is the root.  It
  *     must stop with "FT MERGE CONTENTION WITH NO PEER WRITER".
  * The failed attach commit of a merge (ft_merge_attach_check) has no
- * such test.  The held lock is refused before the unlink, in the build
- * of the attach, so the attach commit never runs.
+ * such test.  The held lock is refused earlier, in the NOSPLIT prepare
+ * of the attach, before the source unlink.  So the attach commit never
+ * runs.
  *
  * The child's stderr goes to a pipe, so its abort message does not reach
- * the suite log.  If the op returns, the child exits with code 42, and
- * the test fails.  The hold lasts BNA_HOLD_US: a refused take which is
- * retried waits for its end, well before the child's alarm.
+ * the suite log.  The hold lasts BNA_HOLD_US, less than the child's
+ * alarm.  So if the op waits for the hold instead of aborting, it returns
+ * before the alarm.  The child then exits with code 42, and the test
+ * fails.
  */
 #define BNA_HOLD_US	10000000UL	/* 10 s */
 
@@ -32635,7 +32636,8 @@ static void *bna_holder_thread(void *arg)
 
 /*
  * Raise the move gate of @ft, then hold its root's lock from a second
- * thread.  Return 0 once the lock is held.
+ * thread.  Return 0 once the lock is held, or -1 if the thread or the
+ * hold failed.
  */
 static int bna_hold_root(struct cds_ft *ft, struct bna_holder *h)
 {
@@ -32657,11 +32659,16 @@ static int bna_hold_root(struct cds_ft *ft, struct bna_holder *h)
 	return 0;
 }
 
+/* Set for the control runs: the hooks then hold no lock. */
+static bool bna_no_hold;
+/* The source trie of the last merge hook, for the control to destroy. */
+static struct cds_ft *bna_src;
+
 static int bna_rekey_hook(struct cds_ft *ft)
 {
-	struct bna_holder h = { 0 };
+	struct bna_holder h = { NULL, 0, 0, 0 };
 
-	if (bna_hold_root(ft, &h))
+	if (!bna_no_hold && bna_hold_root(ft, &h))
 		return -1;
 	return (int) cds_ft_rekey_graft(ft, (const uint8_t *) "e", 1,
 			(const uint8_t *) "a", 1);
@@ -32670,23 +32677,65 @@ static int bna_rekey_hook(struct cds_ft *ft)
 static int bna_merge_hook(struct cds_ft *ft)
 {
 	static const char *const keys[] = { "Mx", "My" };
-	struct bna_holder h = { 0 };
+	struct bna_holder h = { NULL, 0, 0, 0 };
 	struct cds_ft *src;
 	unsigned int i;
 
 	if (cds_ft_create(seam_red_group, NULL, &src) < 0)
 		return -1;
+	bna_src = src;
 	rcu_read_lock();
 	for (i = 0; i < 2; i++)
 		if (cds_ft_insert(src, (const uint8_t *) keys[i], 2,
-				&node_alloc(10 + i)->node) != CDS_FT_STATUS_OK)
+				&node_alloc(10 + i)->node) != CDS_FT_STATUS_OK) {
+			rcu_read_unlock();
 			return -1;
+		}
 	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);
-	if (bna_hold_root(ft, &h))
+	if (!bna_no_hold && bna_hold_root(ft, &h))
 		return -1;
 	return (int) cds_ft_merge_at(ft, (const uint8_t *) "a", 1, src,
 			(const uint8_t *) "M", 1);
+}
+
+/*
+ * The control: run @hook in this process on the same trie, with no lock
+ * held.  The op must return OK.  So the abort of the child comes from the
+ * held lock, not from the shape.
+ */
+static int bna_control(int (*hook)(struct cds_ft *ft), const char *name)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1" };
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_varlen_pernode_ft(&group);
+	unsigned int i;
+	int ret;
+
+	rcu_read_lock();
+	for (i = 0; i < 4; i++)
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i], 2,
+				&node_alloc(i)->node) != CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();
+	seam_red_group = group;
+	bna_no_hold = true;
+	ret = hook(ft);
+	bna_no_hold = false;
+	if (bna_src) {
+		(void) drain_trie(bna_src);
+		rcu_barrier();
+		cds_ft_destroy(bna_src);
+		bna_src = NULL;
+	}
+	if (ret != (int) CDS_FT_STATUS_OK)
+		fprintf(stderr, "%s: control with no held lock returned %d\n",
+			name, ret);
+	(void) drain_trie(ft);
+	rcu_barrier();
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	return ret == (int) CDS_FT_STATUS_OK ? 0 : -1;
 }
 
 static int test_bulk_nopeer_abort(void)
@@ -32695,8 +32744,8 @@ static int test_bulk_nopeer_abort(void)
 
 	/*
 	 * The builds which let point ops run beside a bulk op have no such
-	 * abort.  This is the build test of ft_bulk_failure_allowed: the
-	 * flags reach this file through CPPFLAGS.
+	 * abort.  This #if repeats the build test of ft_bulk_failure_allowed.
+	 * The flags reach this file through CPPFLAGS.
 	 */
 #if (defined(FT_BULK_WIDE_LOCK) && !FT_BULK_WIDE_LOCK) || \
 	defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
@@ -32705,16 +32754,26 @@ static int test_bulk_nopeer_abort(void)
 		"bulk op in this build");
 	return 0;
 #endif
-	if (seam_red_expect_abort(bna_rekey_hook, "rekey with a held lock",
-			"FT REKEY REFUSAL WITH NO PEER WRITER"))
+	/*
+	 * In a -DFT_RED_REKEY_NOLOCK build, ft_rekey_check_refusal allows
+	 * the refusal: the rekey waits for the end of the hold.
+	 */
+#ifndef FT_RED_REKEY_NOLOCK
+	if (bna_control(bna_rekey_hook, "rekey") ||
+			seam_red_expect_abort(bna_rekey_hook,
+				"rekey with a held lock",
+				"FT REKEY REFUSAL WITH NO PEER WRITER"))
 		rc = -1;
+#endif
 	if (!cds_ft_merge_enabled()) {
 		diag("test_bulk_nopeer_abort: merge skipped, compiled out "
 			"(-DNO_FEATURE_FT_MERGE)");
 		return rc;
 	}
-	if (seam_red_expect_abort(bna_merge_hook, "merge with a held lock",
-			"FT MERGE CONTENTION WITH NO PEER WRITER"))
+	if (bna_control(bna_merge_hook, "merge") ||
+			seam_red_expect_abort(bna_merge_hook,
+				"merge with a held lock",
+				"FT MERGE CONTENTION WITH NO PEER WRITER"))
 		rc = -1;
 	return rc;
 }
@@ -47098,7 +47157,7 @@ static int test_fine_lock_merge_overlap_fence(void)
 }
 
 /*
- * Reach each contended exit of the merge spine copy with a fault knob.
+ * Reach each contended exit of a merge attempt with a fault knob.
  * At such an exit the attempt moved nothing, and the merge re-descends.
  * No peer writer runs during a merge, so a contended exit with no knob
  * armed stops the process (ft_merge_contended_check).  This test arms a
