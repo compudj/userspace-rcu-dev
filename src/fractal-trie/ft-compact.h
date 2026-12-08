@@ -1098,10 +1098,13 @@ void _cds_ft_debug_compact_lose(unsigned long n)
  * -EAGAIN if ft_dlm_lock_now refused the take, or -EINVAL if the root is
  * not a plain internal node.
  *
- * A rekey or a merge which meets the held lock aborts: no peer writer
- * runs beside a bulk op (ft_bulk_failure_allowed).  So run it beside one
- * only to see that abort (test_bulk_nopeer_abort).  The hook is built in
- * every build, so that the test also runs in a release build.
+ * A rekey or a merge has no such peer.  Its bulk gate waits for a grace
+ * period, so a point writer which started before the gate has ended.  A
+ * later one waits for the FT-wide lock, which the op holds.  So a rekey
+ * or a merge which meets the held lock aborts (ft_bulk_failure_allowed).
+ * Run the hook beside one only to see that abort
+ * (test_bulk_nopeer_abort).  The hook is built in every build, so that
+ * the test also runs in a release build.
  */
 int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 		int *held);

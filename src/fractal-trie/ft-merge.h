@@ -114,10 +114,12 @@ enum ft_graft_swap_case ft_merge_descend(struct cds_ft *ft,
  *
  * The red control FT_RED_REKEY_NOLOCK makes a rekey skip its FT-wide
  * lock, so point ops run beside that rekey.  ft_rekey_check_refusal
- * allows the rekey's refusals in that build.  A merge needs no such
- * case.  It never runs beside a rekey of its dst: both hold the bulk lock
- * of that trie.  The point ops of its dst still wait for its FT-wide
- * lock.  And its source is exclusive.
+ * allows the rekey's refusals in that build.  This predicate does not
+ * test the flag, because a merge still has no peer there:
+ * - no rekey of its dst runs beside it: both hold the bulk lock of that
+ *   trie;
+ * - the point ops of its dst still wait for the merge's FT-wide lock;
+ * - its source is exclusive.
  */
 static inline
 bool ft_bulk_failure_allowed(bool knob_armed)
@@ -1814,8 +1816,9 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 }
 
 /*
- * The contended exits of ft_merge_spine_copy.  A fault build counts each
- * in cds_ft_cov_merge_contended[], so a test can check that it reached
+ * The contended exits of a merge attempt: those of ft_merge_spine_copy,
+ * and a level-move on the dst descent.  A fault build counts each in
+ * cds_ft_cov_merge_contended[], so a test can check that it reached
  * them.
  */
 enum ft_merge_contended_exit {
@@ -3106,9 +3109,9 @@ bool ft_merge_fault_armed(void)
 }
 
 /*
- * Return true when the reanchor knob forces a level-move on the dst
- * descent of a merge (cds_ft_fault_merge_reanchor).  No peer writer runs
- * during a merge, so nothing else reaches that re-descend in a test.
+ * Take one count from the reanchor knob (cds_ft_fault_merge_reanchor).
+ * Return true if it had one: the caller then forces a level-move on its
+ * dst descent.
  */
 static inline
 bool ft_merge_fault_reanchor(void)
@@ -4178,8 +4181,11 @@ merge_spine_retry:
 			&off_dst, &cnt_dst);
 	cd_seam = FT_SEAM_SNAP();
 	MRG_SKIPCONF_PROBE(2, d_dst);
-	if (ft_merge_fault_reanchor())
+	if (ft_merge_fault_reanchor()) {
+		/* This attempt's own knob fired: it excuses the flag. */
 		d_dst.skip_conflict = true;
+		knob_armed = true;
+	}
 	/*
 	 * Reanchor level-move: a peer chain-merge absorbed this slot's level
 	 * into a longer compressed node while the descent walked it.  So
@@ -4187,11 +4193,16 @@ merge_spine_retry:
 	 * derived from it describes the old shape.  Insert and graft already
 	 * bail on this; merge read it and continued.
 	 *
-	 * Only a peer writer can raise the flag.  At rest, a skip slot's
-	 * length matches its compressed node, and a second load of a slot
-	 * sees the first one's value.  A merge has no peer writer.  So, like
-	 * a contended exit of the spine copy, the flag needs a cause from
-	 * outside the op (ft_merge_contended_check).
+	 * Only a peer writer, or the test knob above, can raise the flag.  The
+	 * descent raises it in two cases, and neither happens at rest:
+	 * - a reanchor lands shallower than the slot.  At rest, a skip slot's
+	 *   length matches its compressed node;
+	 * - the graft point slot reads differently from the descent's load
+	 *   (ft_graft_swap_settle).  At rest, a second load of a slot sees the
+	 *   first one's value.
+	 * A merge has no peer writer.  So, as for a contended exit of the spine
+	 * copy, check for a cause from outside the op first
+	 * (ft_merge_contended_check).
 	 *
 	 * Re-descend down the SAME unwind that the spine copy's contention
 	 * path uses.  Nothing is built here: the label is above the attempt's

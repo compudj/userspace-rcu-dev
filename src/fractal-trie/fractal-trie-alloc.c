@@ -1722,10 +1722,11 @@ long cds_ft_fault_unlink_refusals;
 
 /*
  * Test-only level-move on the dst descent of a merge.  While it is > 0,
- * ft_merge_at_inner decrements it and raises skip_conflict on that
- * descent, as a peer chain-merge would.  The merge then re-descends.
- * test_merge_contended_exits uses it: no peer writer runs during a
- * merge, so nothing else reaches that re-descend.
+ * each merge attempt decrements it and raises skip_conflict on its dst
+ * descent, as a peer chain-merge would.  The knob counts as armed
+ * (cds_ft_fault_any_armed), so ft_merge_contended_check lets the merge
+ * re-descend.  test_merge_contended_exits uses it: no peer writer runs
+ * during a merge, so nothing else reaches that re-descend.
  */
 long cds_ft_fault_merge_reanchor;
 
@@ -1839,7 +1840,7 @@ unsigned long cds_ft_cov_rekey_store_enomem;
 unsigned long cds_ft_cov_rekey_fill_enomem;
 
 /*
- * The contended exits of the merge spine copy, per exit (enum
+ * The contended exits of a merge attempt, per exit (enum
  * ft_merge_contended_exit in ft-merge.h).
  */
 unsigned long cds_ft_cov_merge_contended[5];
