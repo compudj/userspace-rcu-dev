@@ -420,10 +420,14 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 			uatomic_inc(&cds_ft_cov_rekey_single_canon);
 #endif
 		/*
-		 * Build-invisible path (graft transaction).  @node and
-		 * @single_cn are LIVE source data that must survive an OOM
-		 * elsewhere in the build.  @cn->child's back-pointer must
-		 * not be flipped until the post-sync commit.  Defer all three.
+		 * Build-invisible path (graft transaction).  On the graft
+		 * paths, @node and @single_cn are LIVE source data that must
+		 * survive an OOM elsewhere in the build.  In the merge, @node
+		 * is the fresh merged node, and @single_cn can be a fresh run.
+		 * A fresh one stays tracked: an abort frees it through the
+		 * tracked set, and a commit through the free list.  It is
+		 * freed once either way.  @cn->child's back-pointer must not
+		 * be flipped until the post-sync commit.  Defer all three.
 		 * Track @cn so the abort path frees it.  The deferred edge
 		 * records the PLAIN @cflag: ft_set_parent recovers @cn
 		 * directly and records its skip_slot at commit.

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 424 in every build, and 501
+ * NR_TESTS_DLM_FAULT groups counted above: 424 in every build, and 502
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (501 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (502 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (424 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -41772,6 +41772,189 @@ static int test_merge_oom_empty_dst(void)
 }
 
 /*
+ * One leg of test_merge_oom_dup_single_child: the shape of
+ * merge_dup_single_child, with the @n-th allocation (@flip false) or the
+ * @n-th flip-txn create (@flip true) failing.  Return 1 when the merge
+ * succeeded (the sweep has passed the last fallible step), 0 when it failed
+ * and left both tries as they were, with no arena item leaked, and -1 on an
+ * error.
+ */
+static int merge_oom_dup_single_child(const char *what, bool ordered_list,
+		const char *dkey, const char *dpre, const char *skey, long n,
+		bool flip)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+	struct ft_test_node *nd;
+	unsigned long live0, live1;
+	enum cds_ft_status s;
+	int ret = -1;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_ordered_list(attr, ordered_list) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &dst) < 0 ||
+			cds_ft_create(group, NULL, &src) < 0)
+		abort();
+
+	nd = node_alloc(1);
+	if (cds_ft_insert(dst, (const uint8_t *) dkey, strlen(dkey),
+			&nd->node) != CDS_FT_STATUS_OK) {
+		node_free(nd);
+		goto out;
+	}
+	nd = node_alloc(3);
+	if (cds_ft_insert(dst, (const uint8_t *) "Z", 1,
+			&nd->node) != CDS_FT_STATUS_OK) {
+		node_free(nd);
+		goto out;
+	}
+	nd = node_alloc(2);
+	if (cds_ft_insert(src, (const uint8_t *) skey, strlen(skey),
+			&nd->node) != CDS_FT_STATUS_OK) {
+		node_free(nd);
+		goto out;
+	}
+	cds_ft_make_exclusive(src);
+	rcu_barrier();
+	live0 = _cds_ft_debug_live_items(dst);
+	if (flip)
+		cds_ft_fault_flip_countdown = n;
+	else
+		cds_ft_fault_alloc_countdown = n;
+	s = cds_ft_merge_at(dst, (const uint8_t *) dpre, strlen(dpre),
+			src, (const uint8_t *) "", 0);
+	cds_ft_fault_flip_countdown = -1;
+	cds_ft_fault_alloc_countdown = -1;
+	rcu_read_lock();
+	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+			cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_oom_dup_single_child(%s, list %s, %s "
+			"n=%ld): verify failed (merge %s)\n", what,
+			ordered_list ? "on" : "off", flip ? "flip" : "alloc",
+			n, cds_ft_status_to_string(s));
+		rcu_read_unlock();
+		goto out;
+	}
+	if (s == CDS_FT_STATUS_OK) {
+		struct cds_ft_node *found = NULL, *p;
+		unsigned int count = 0;
+
+		if (cds_ft_eager_lookup_key(dst, (const uint8_t *) dkey,
+				strlen(dkey), 0, &found) == CDS_FT_STATUS_OK)
+			for (p = found; p; p = cds_ft_node_next_rcu(p))
+				count++;
+		rcu_read_unlock();
+		if (count != 2 || cds_ft_count_keys(dst) != 2 ||
+				!cds_ft_empty(src)) {
+			fprintf(stderr, "merge_oom_dup_single_child(%s, list "
+				"%s, %s n=%ld): %u nodes at '%s' after the "
+				"merge (expected 2)\n", what,
+				ordered_list ? "on" : "off",
+				flip ? "flip" : "alloc", n, count, dkey);
+			goto out;
+		}
+		ret = 1;
+		goto out;
+	}
+	if (s != CDS_FT_STATUS_MEMORY_ERROR ||
+			!ft_test_has_key(dst, dkey) ||
+			!ft_test_has_key(dst, "Z") ||
+			!ft_test_has_key(src, skey) ||
+			cds_ft_count_keys(dst) != 2 ||
+			cds_ft_count_keys(src) != 1) {
+		fprintf(stderr, "merge_oom_dup_single_child(%s, list %s, %s "
+			"n=%ld): merge %s, tries not as before\n", what,
+			ordered_list ? "on" : "off", flip ? "flip" : "alloc",
+			n, cds_ft_status_to_string(s));
+		rcu_read_unlock();
+		goto out;
+	}
+	rcu_read_unlock();
+	rcu_barrier();
+	live1 = _cds_ft_debug_live_items(dst);
+	if (live1 != live0) {
+		fprintf(stderr, "merge_oom_dup_single_child(%s, list %s, %s "
+			"n=%ld): %ld arena items leaked\n", what,
+			ordered_list ? "on" : "off", flip ? "flip" : "alloc",
+			n, (long) (live1 - live0));
+		goto out;
+	}
+	ret = 0;
+out:
+	drain_trie(dst);
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	cds_ft_destroy(dst);
+	cds_ft_group_destroy(group);
+	return ret;
+}
+
+/*
+ * OOM sweep over the shapes of test_merge_dup_single_child: fail each
+ * allocation of the merge in turn, then each flip-txn create.  A failed
+ * merge must leave both tries as they were and leak nothing.  The merged
+ * node and the run it absorbs are fresh, and the fold into a compressed
+ * node queues them for a deferred free.
+ */
+static int test_merge_oom_dup_single_child(void)
+{
+	static const struct {
+		const char *what, *dkey, *dpre, *skey;
+	} shapes[] = {
+		{ "head below M", "Pb", "P", "b" },
+		{ "head below a run", "Pxyz", "P", "xyz" },
+		{ "key shorter, head below M", "Pqb", "Pq", "b" },
+		{ "key shorter, head below a run", "Pqxyz", "Pq", "xyz" },
+	};
+	unsigned int i, failed = 0;
+	int list, flip;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_merge_oom_dup_single_child: skipped, merge compiled "
+			"out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (list = 0; list < 2; list++)
+	for (flip = 0; flip < 2; flip++)
+	for (i = 0; i < CAA_ARRAY_SIZE(shapes); i++) {
+		long n;
+		int r = 0;
+
+		for (n = 0; n < 64; n++) {
+			r = merge_oom_dup_single_child(shapes[i].what, list,
+				shapes[i].dkey, shapes[i].dpre,
+				shapes[i].skey, n, flip);
+			if (r < 0)
+				return -1;
+			if (r == 1)
+				break;
+			failed++;
+		}
+		if (r != 1) {
+			fprintf(stderr, "merge_oom_dup_single_child(%s): no "
+				"success after 64 faults\n", shapes[i].what);
+			return -1;
+		}
+	}
+	/* The sweep must have failed some merges, or it tested nothing. */
+	if (!failed) {
+		fprintf(stderr, "test_merge_oom_dup_single_child: no merge "
+			"failed\n");
+		return -1;
+	}
+	diag("test_merge_oom_dup_single_child: %u failed merges, all clean",
+		failed);
+	return 0;
+}
+
+/*
  * OOM coverage for the diverged-dst WHOLE-SOURCE merge (src_key_len == 0 into a
  * @dst that is populated but has no key with @dst_key as a prefix -- the
  * "rekey to a fresh prefix" shape).  This takes the direct-graft path (the
@@ -54264,6 +54447,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_split_oom_key_shorter_arm);
 	RUN_TEST(test_merge_oom);
 	RUN_TEST(test_merge_oom_empty_dst);
+	RUN_TEST(test_merge_oom_dup_single_child);
 	RUN_TEST(test_merge_oom_diverged_dst);
 	RUN_TEST(test_merge_oom_subpos_residual);
 	RUN_TEST(test_merge_oom_subpos_glue);
