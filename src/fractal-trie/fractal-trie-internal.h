@@ -4994,11 +4994,10 @@ void ft_bw_dump(void)
 	for (c = 0; c < FT_BW_NR_CLASS; c++)
 		any_body += ft_bw_body_n[c];
 	/*
-	 * THE PER-CLASS BODY IS THE G5.5 NUMBER: the window each op would open
-	 * once the gate is extended over it.  Printed FIRST, and printed even
-	 * when the gate itself was never entered, because a graft-only or
-	 * detach-only run has no windows today and still has the windows G5.5
-	 * would create.
+	 * THE PER-CLASS BODY IS THE G5.5 NUMBER: the window each op opens.
+	 * Printed FIRST, and printed even when no window closed.  The body
+	 * bracket starts before the entry checks and the gate after them, so
+	 * an op refused by those checks has a body and no window.
 	 */
 	if (any_body) {
 		fprintf(stderr, "FT BULKWIN: --- PER-CLASS BODY (the PREDICTED "
@@ -5026,11 +5025,11 @@ void ft_bw_dump(void)
 			"CONFIGURATION MISS, not a measurement.\n");
 	}
 	if (!ft_bw_opens) {
-		fprintf(stderr, "FT BULKWIN: NO WINDOWS -- the move gate was "
-			"never entered.  Only rekey enters it today "
-			"(ft-rekey.h:3667,:5991); a graft/detach/merge run "
-			"legitimately shows zero here while still having the "
-			"per-class bodies above.  CONFIGURATION MISS, not a "
+		fprintf(stderr, "FT BULKWIN: NO WINDOWS -- no bulk gate "
+			"window closed.  Every public bulk entry enters the "
+			"gate once its entry checks pass, so each bulk op "
+			"above returned before the gate, or its window was "
+			"still open at exit.  CONFIGURATION MISS, not a "
 			"measurement.\n");
 		return;
 	}
