@@ -3419,10 +3419,14 @@ retry_attach:
 			if (ft_bulk_node_reserve_fill(dst_ft, &graft_reserve)) {
 				cds_ft_alloc_reserve_drain(dst_ft, &graft_reserve);
 				ft_flip_txn_destroy(glue.txn);
-				if (src_retire_txn)
+				if (src_retire_txn) {
 					ft_flip_txn_destroy(src_retire_txn);
-				if (run_splice_txn)
+					src_retire_txn = NULL;
+				}
+				if (run_splice_txn) {
 					ft_flip_txn_destroy(run_splice_txn);
+					run_splice_txn = NULL;
+				}
 				ft_glue_abort(dst_ft, &glue);
 				if (already_swapped) {
 					ft_txn_attempt_bail(&optxn, ra_txn);
