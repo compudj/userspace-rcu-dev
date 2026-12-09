@@ -152,11 +152,14 @@
  * (ft_op_lane_publish).  The lane needs progress only, and it relies on
  * the eventual visibility of @active.  A writer which refused the op can
  * miss the increment at its next ft_op_begin(), and skip the lane for
- * that op.  It can miss it again at the following ones, until its next
- * successful take or full barrier.  The increment becomes visible in
- * bounded time, so a later ft_op_begin() of that writer sees @active and
- * queues.  A missed @active costs the lane op a bounded number of rounds
- * (doc/litmus/FT-lane-active*).
+ * that op.  It can miss it again at the following ones.  A barrier of
+ * the writer does not end the miss, since the publish has no barrier to
+ * pair with it.  Even when the writer takes and releases the word with
+ * full barriers, it can still read 0
+ * (FT-lane-active+refused+rebegin+nomb).  The increment becomes visible
+ * in bounded time, so a later ft_op_begin() of that writer sees @active
+ * and queues.  A missed @active costs the lane op a bounded number of
+ * rounds (doc/litmus/FT-lane-active*).
  *
  * No order is needed between the store which clears a word's LOCK and
  * the next load of @active.  So the kind of that store does not matter

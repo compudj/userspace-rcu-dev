@@ -380,9 +380,9 @@ The code has no barrier after the publish (`ft_op_lane_publish`), and a
 commit's settle clears LOCK with a release store for a record which
 masks LOCK. So B can miss `active`, and begin an op without queueing.
 The code accepts this. The lane needs progress only, and relies on the
-eventual visibility of `active`: B misses it until its next successful
-take or full barrier, and a later op of B then queues. So a miss costs
-the lane op a bounded number of rounds (see struct ft_lane in
+eventual visibility of `active`. The increment becomes visible in
+bounded time, and a later op of B then queues. So a miss costs the lane
+op a bounded number of rounds (see struct ft_lane in
 src/fractal-trie/fractal-trie-internal.h). The "+nomb" tests are the
 code as it is.
 
