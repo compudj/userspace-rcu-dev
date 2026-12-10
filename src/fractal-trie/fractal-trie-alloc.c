@@ -1643,7 +1643,8 @@ void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
  * thread was preempted on this CPU, or it moved to another CPU after it
  * read its CPU number.  The op then uses the arena, as without caches.
  * So a preempted holder never makes another thread wait on a cache.
- * Only the flushes of a compaction and of the debug counts wait for it.
+ * Only the flushes and the debug counts wait for it.  A flush comes
+ * from a compaction or from cds_ft_group_cache_shrink.
  * The lock order is the cache's lock, then @arena->lock.  Those waits
  * cannot deadlock as long as:
  *  - a holder of @arena->lock waits on nothing.  It does not wait on a
@@ -1652,13 +1653,14 @@ void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
  *  - a flush holds no lock.  The only thing a compaction holds when it
  *    flushes is its claim on the pass (@active_compact), and no holder
  *    of a cache lock or of @arena->lock waits on that claim.
+ *    cds_ft_group_cache_shrink holds nothing when it flushes.
  *
  * A slot in a cache still counts as live in its range (nr_live), until it
  * goes back to the arena.  So no range with a slot in a cache can drain,
  * be reclaimed or be recycled.  Every reclaim decision reads nr_live under
  * @arena->lock, as without caches.  The cost is memory: a cache holds at
  * most FT_SLAB_CACHE_MAX_FREE_BYTES of free slots, but can keep up to
- * @cache_max_slots ranges resident.  Two things give those slots back:
+ * @cache_max_slots ranges resident.  Three things give those slots back:
  *  - before a fresh range is mapped, the arena flushes the caches whose
  *    lock it can take (cds_ft_arena_alloc), so a cached slot is used
  *    before new memory.  A cache in use at that moment is skipped, and
@@ -1670,7 +1672,9 @@ void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
  *    reclaimed.  Pops stay on, but an empty cache does not refill.  The
  *    pass frees its old nodes with cds_ft_free_item_deferred, whose
  *    callback never fills a cache.  So those frees reach the arena even
- *    when they run after the pass's end.
+ *    when they run after the pass's end;
+ *  - cds_ft_group_cache_shrink flushes the caches of the group, waiting
+ *    for each cache's lock.
  * The bypass serves memory only.  Two other rules keep the slots of a
  * compaction's private ranges apart from the caches:
  *  - ft_cache_free checks recompact_private, so such a slot never
@@ -2051,6 +2055,56 @@ void ft_alloc_cache_bypass_end(struct cds_ft_group *g)
 {
 	(void) uatomic_sub_return(&g->cache_bypass, 1);
 }
+
+/*
+ * Add the slots in the caches of @arena to *@nr.  Return true if @arena
+ * uses caches, even if no CPU has created one yet.
+ */
+static
+bool ft_cache_count_arena(struct cds_ft_alloc_arena *arena, long *nr)
+{
+	unsigned int i;
+
+	if (!arena || !arena->nr_cache)
+		return false;
+	for (i = 0; i < arena->nr_cache; i++) {
+		struct ft_slab_cache *c =
+			uatomic_load(&arena->cache[i], CMM_ACQUIRE);
+
+		if (!c)
+			continue;
+		pthread_mutex_lock(&c->lock);
+		*nr += c->nr;
+		pthread_mutex_unlock(&c->lock);
+	}
+	return true;
+}
+
+/*
+ * Test hook.  Return the number of free slots in the slab caches of @g,
+ * or -1 when no arena of @g uses caches.
+ */
+long _cds_ft_debug_cache_slots(struct cds_ft_group *g);
+long _cds_ft_debug_cache_slots(struct cds_ft_group *g)
+{
+	bool found = false;
+	long nr = 0;
+	int i;
+
+	for (i = 0; i <= FT_ALLOC_ORDER_MAX; i++) {
+		struct cds_ft_alloc_arena *a =
+			uatomic_load(&g->arena_order[i], CMM_ACQUIRE);
+		struct cds_ft_alloc_arena *c =
+			uatomic_load(&g->compressed_arena_order[i], CMM_ACQUIRE);
+
+		found |= ft_cache_count_arena(a, &nr);
+		if (c != a)
+			found |= ft_cache_count_arena(c, &nr);
+	}
+	found |= ft_cache_count_arena(uatomic_load(&g->cell_arena,
+			CMM_ACQUIRE), &nr);
+	return found ? nr : -1;
+}
 #else
 static inline
 void ft_cache_stat_grow_flush(struct cds_ft_alloc_arena *arena __attribute__((unused))) {}
@@ -2081,7 +2135,18 @@ static void ft_cache_flush_group(struct cds_ft_group *g __attribute__((unused)))
 void ft_alloc_cache_bypass_begin(struct cds_ft_group *g __attribute__((unused))) {}
 void ft_alloc_cache_sweep(struct cds_ft_group *g __attribute__((unused))) {}
 void ft_alloc_cache_bypass_end(struct cds_ft_group *g __attribute__((unused))) {}
+
+long _cds_ft_debug_cache_slots(struct cds_ft_group *g);
+long _cds_ft_debug_cache_slots(struct cds_ft_group *g __attribute__((unused)))
+{
+	return -1;
+}
 #endif /* FT_SLAB_CACHE */
+
+void cds_ft_group_cache_shrink(struct cds_ft_group *ft_group)
+{
+	ft_cache_flush_group(ft_group);
+}
 
 static
 struct cds_ft_metadata *cds_ft_arena_alloc(struct cds_ft_alloc_arena *arena)

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 424 in every build, and 502
+ * NR_TESTS_DLM_FAULT groups counted above: 426 in every build, and 504
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (502 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (504 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (424 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (426 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -374,6 +374,7 @@ extern int _cds_ft_debug_empty_holder(struct cds_ft *ft, struct cds_ft_node *lea
 		unsigned int *out_n);
 extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft);
+extern long _cds_ft_debug_cache_slots(struct cds_ft_group *g);
 extern unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
 extern void _cds_ft_debug_rank_promote_off(int off);
@@ -36890,6 +36891,299 @@ out:
 	return ret;
 }
 
+/* Return the resident set size of this process in KiB, or -1 on error. */
+static long shrink_rss_kb(void)
+{
+	long pages = -1, rss = -1;
+	FILE *f = fopen("/proc/self/statm", "r");
+
+	if (!f)
+		return -1;
+	if (fscanf(f, "%ld %ld", &pages, &rss) != 2)
+		rss = -1;
+	fclose(f);
+	return rss < 0 ? -1 : rss * (sysconf(_SC_PAGESIZE) / 1024);
+}
+
+static int shrink_fill_and_drain(struct cds_ft *ft, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		struct ft_test_node *node = node_alloc((uint64_t) i * 7919);
+
+		if (insert_u64(ft, (uint64_t) i * 7919, node) != CDS_FT_STATUS_OK) {
+			node_free(node);
+			return -1;
+		}
+		if ((i & 1023) == 1023)
+			rcu_quiescent_state();
+	}
+	if (drain_trie(ft))
+		return -1;
+	rcu_barrier();
+	return 0;
+}
+
+/*
+ * cds_ft_group_cache_shrink.  Fill a trie, remove every key, and wait
+ * for the node frees with rcu_barrier().  The call_rcu workers have
+ * then left free slots in the caches of their CPUs.  The shrink must
+ * leave none, and the live count of the arenas must be back to its
+ * value before the fill.  The RSS before and after is printed, not
+ * checked.  The arenas keep their newest range, so a trie this small
+ * may see no drop.  A group with CDS_FT_OPTIMIZE_RSS has no cache, and
+ * must still have none after the shrink.
+ */
+static int test_group_cache_shrink(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	long before, after, rss_before, rss_after;
+	unsigned long live0, live1;
+	int ret = 0;
+
+	leak_reset();
+	ft = create_fixed_ft(8, &group);
+	/*
+	 * Measure the live count of the empty trie after one insert and one
+	 * remove.  An emptied trie may keep nodes which a fresh trie has not
+	 * allocated yet.
+	 */
+	if (shrink_fill_and_drain(ft, 1)) {
+		fprintf(stderr, "cache_shrink: warm-up failed\n");
+		ret = -1;
+		goto out;
+	}
+	live0 = _cds_ft_debug_live_items(ft);
+	if (shrink_fill_and_drain(ft, 50000)) {
+		fprintf(stderr, "cache_shrink: fill or drain failed\n");
+		ret = -1;
+		goto out;
+	}
+	before = _cds_ft_debug_cache_slots(group);
+	rss_before = shrink_rss_kb();
+	cds_ft_group_cache_shrink(group);
+	after = _cds_ft_debug_cache_slots(group);
+	rss_after = shrink_rss_kb();
+	diag("cache_shrink: %ld cached slots before, %ld after; RSS %ld -> %ld KiB",
+		before, after, rss_before, rss_after);
+	if (before < 0) {
+		/* A build without slab caches: the count must stay -1. */
+		if (after != -1) {
+			fprintf(stderr, "cache_shrink: no cache before, %ld after\n",
+				after);
+			ret = -1;
+		}
+	} else if (before == 0 || after != 0) {
+		/*
+		 * The frees ran in the call_rcu workers, so the caches of their
+		 * CPUs hold slots.  None may be left after the shrink.
+		 */
+		fprintf(stderr, "cache_shrink: %ld cached slots before, %ld after\n",
+			before, after);
+		ret = -1;
+	}
+	/*
+	 * A slot which a shrink dropped from a cache without giving it back
+	 * stays live in its range.  A slot given back twice makes the count
+	 * too low.  _cds_ft_debug_live_items() flushes the caches before it
+	 * counts, so a slot still in a cache does not change the count.
+	 */
+	live1 = _cds_ft_debug_live_items(ft);
+	if (live1 != live0) {
+		fprintf(stderr, "cache_shrink: %lu live items before the fill, %lu after the shrink\n",
+			live0, live1);
+		ret = -1;
+	}
+out:
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	if (ret)
+		return ret;
+
+	/* CDS_FT_OPTIMIZE_RSS: no cache at all. */
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 8) < 0)
+		abort();
+	if (cds_ft_group_attr_set_optimize(attr, CDS_FT_OPTIMIZE_RSS) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	if (shrink_fill_and_drain(ft, 5000)) {
+		fprintf(stderr, "cache_shrink: RSS group fill or drain failed\n");
+		ret = -1;
+	}
+	cds_ft_group_cache_shrink(group);
+	if (!ret && _cds_ft_debug_cache_slots(group) != -1) {
+		fprintf(stderr, "cache_shrink: an RSS group has a slab cache\n");
+		ret = -1;
+	}
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	if (leak_check())
+		ret = -1;
+	return ret;
+}
+
+/*
+ * cds_ft_group_cache_shrink beside writers.  Four writers insert and
+ * remove their own keys, while the main thread shrinks in a loop.  The
+ * writers and the call_rcu workers push and pop the caches of their
+ * CPUs.  With caches, at least one shrink must find slots to give back.
+ * At the end, no slot may be left in a cache.  The live count of the
+ * arenas must be what it was before the writers: a slot lost or given
+ * back twice changes it.
+ */
+#define SHRINK_CC_WRITERS	4
+#define SHRINK_CC_KEYS		4096
+#define SHRINK_CC_ROUNDS	4
+
+struct shrink_cc_ctx {
+	struct cds_ft *ft;
+	unsigned int id;
+	unsigned long *errors;
+	unsigned long *done;
+};
+
+static void *shrink_cc_writer(void *arg)
+{
+	struct shrink_cc_ctx *ctx = (struct shrink_cc_ctx *) arg;
+	struct cds_ft_iter *iter;
+	unsigned int r, i;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(ctx->ft, &iter) < 0) {
+		uatomic_inc(ctx->errors);
+		goto out;
+	}
+	for (r = 0; r < SHRINK_CC_ROUNDS; r++) {
+		for (i = 0; i < SHRINK_CC_KEYS; i++) {
+			uint64_t v = ((uint64_t) ctx->id << 32) | i;
+			struct ft_test_node *n = node_alloc(v);
+
+			if (insert_u64(ctx->ft, v, n) != CDS_FT_STATUS_OK) {
+				node_free(n);
+				uatomic_inc(ctx->errors);
+			}
+			rcu_quiescent_state();
+		}
+		for (i = 0; i < SHRINK_CC_KEYS; i++) {
+			uint64_t v = ((uint64_t) ctx->id << 32) | i;
+			struct cds_ft_node *head, *tmp;
+			uint8_t k[8];
+
+			cds_ft_u64_to_key(ctx->ft, v, k, CDS_FT_LEN_DEFAULT);
+			cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+			rcu_read_lock();
+			if (cds_ft_lookup(ctx->ft, iter) != CDS_FT_STATUS_OK ||
+					cds_ft_remove_all(ctx->ft, iter, &head) < 0) {
+				uatomic_inc(ctx->errors);
+			} else {
+				cds_ft_for_each_duplicate_safe_rcu(head, tmp) {
+					node_free_rcu(to_test_node(head));
+				}
+			}
+			rcu_read_unlock();
+			rcu_quiescent_state();
+		}
+	}
+	cds_ft_iter_destroy(iter);
+out:
+	uatomic_inc(ctx->done);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int test_group_cache_shrink_concurrent(void)
+{
+	struct shrink_cc_ctx ctx[SHRINK_CC_WRITERS];
+	pthread_t th[SHRINK_CC_WRITERS];
+	unsigned long errors = 0, done = 0, shrinks = 0, busy = 0;
+	unsigned long live0, live1;
+	struct cds_ft_iter *iter;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	long left;
+	unsigned int i;
+	int ret = 0;
+
+	leak_reset();
+	ft = create_fixed_ft(8, &group);
+	/* See test_group_cache_shrink for the warm-up. */
+	if (shrink_fill_and_drain(ft, 1))
+		abort();
+	live0 = _cds_ft_debug_live_items(ft);
+	for (i = 0; i < SHRINK_CC_WRITERS; i++) {
+		ctx[i].ft = ft;
+		ctx[i].id = i + 1;
+		ctx[i].errors = &errors;
+		ctx[i].done = &done;
+		if (pthread_create(&th[i], NULL, shrink_cc_writer, &ctx[i]))
+			abort();
+	}
+	while (uatomic_read(&done) < SHRINK_CC_WRITERS) {
+		/* Count the shrinks which found slots to give back. */
+		if (_cds_ft_debug_cache_slots(group) > 0)
+			busy++;
+		cds_ft_group_cache_shrink(group);
+		shrinks++;
+		rcu_quiescent_state();
+	}
+	rcu_thread_offline();
+	for (i = 0; i < SHRINK_CC_WRITERS; i++)
+		pthread_join(th[i], NULL);
+	rcu_thread_online();
+	if (errors) {
+		fprintf(stderr, "cache_shrink_concurrent: %lu failed ops\n",
+			errors);
+		ret = -1;
+	}
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	if (cds_ft_lookup_first(ft, iter) == CDS_FT_STATUS_OK) {
+		fprintf(stderr, "cache_shrink_concurrent: trie not empty\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	rcu_barrier();
+	cds_ft_group_cache_shrink(group);
+	left = _cds_ft_debug_cache_slots(group);
+	live1 = _cds_ft_debug_live_items(ft);
+	diag("cache_shrink_concurrent: %lu shrinks beside the writers, %lu found slots; %ld cached slots left; live items %lu -> %lu",
+		shrinks, busy, left, live0, live1);
+	if (left > 0) {
+		fprintf(stderr, "cache_shrink_concurrent: %ld cached slots left\n",
+			left);
+		ret = -1;
+	}
+	/* A slot lost or given back twice changes the live count. */
+	if (live1 != live0) {
+		fprintf(stderr, "cache_shrink_concurrent: %lu live items before, %lu after\n",
+			live0, live1);
+		ret = -1;
+	}
+	/* A build with caches must have shrunk a cache which held slots. */
+	if (left >= 0 && busy == 0) {
+		fprintf(stderr, "cache_shrink_concurrent: no shrink found a slot beside the writers\n");
+		ret = -1;
+	}
+	if (drain_trie(ft))
+		ret = -1;
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	if (leak_check())
+		ret = -1;
+	return ret;
+}
+
 /*
  * Compaction of an EXCLUSIVE trie.  Regression for the 2026-06 review's
  * finding 2.14a: the relocation passes freed every old copy through
@@ -54433,6 +54727,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_compact_ordered_list_prefix_heads);
 	RUN_TEST(test_compact_skip_over_leaf);
 	RUN_TEST(test_compact_concurrent_mutation);
+	RUN_TEST(test_group_cache_shrink);
+	RUN_TEST(test_group_cache_shrink_concurrent);
 	RUN_TEST(test_compact_forgotten_end);
 	RUN_TEST(test_compact_exclusive);
 	RUN_TEST(test_remove_compressed_no_leak);

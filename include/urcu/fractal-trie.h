@@ -755,7 +755,7 @@ struct cds_ft_external_arena_attr;
  * each cached slot keeps its whole range resident, and a range is up to
  * 2 MiB.  So one CPU can keep up to (4 KiB / node size) ranges of an
  * arena resident.  This happens after the tries of a group remove most
- * of their keys.  Two things give the cached slots back:
+ * of their keys.  Three things give the cached slots back:
  *   - before an arena maps a new range, it empties the caches which no
  *     thread is using at that moment;
  *   - cds_ft_compact empties all the caches of the group when it begins.
@@ -763,7 +763,8 @@ struct cds_ft_external_arena_attr;
  *     to the arena and never to a cache.  To wait for those frees, call
  *     the rcu_barrier() of the group's RCU flavor after cds_ft_compact or
  *     cds_ft_compact_end.  Nodes which writers free during or after the
- *     pass can still go to a cache.
+ *     pass can still go to a cache;
+ *   - cds_ft_group_cache_shrink empties all the caches of the group.
  * With RSS, the arenas keep no such cache.
  */
 enum cds_ft_optimize {
@@ -2734,6 +2735,43 @@ enum cds_ft_status cds_ft_group_create(const struct cds_ft_group_attr *attr,
  * critical section, nor from a call_rcu callback.
  */
 enum cds_ft_status cds_ft_group_destroy(struct cds_ft_group *ft_group);
+
+/*
+ * cds_ft_group_cache_shrink - Empty the slab caches of a group.
+ * @ft_group: The Fractal Trie group.
+ *
+ * With CDS_FT_OPTIMIZE_THROUGHPUT, each CPU keeps a slab cache of free
+ * node slots for each arena of the group (see enum cds_ft_optimize).  A
+ * cached slot keeps its whole range resident.  This function gives every
+ * cached slot back to its arena.  A range with no live node left then
+ * gives its memory back to the system.  The arena keeps its newest
+ * range even when it is empty, because new nodes are allocated from it.
+ *
+ * It moves no node.  A range which still holds a live node stays
+ * resident.  cds_ft_compact() moves nodes out of sparse ranges.
+ *
+ * A remove frees the internal nodes and ordered-list cells which the
+ * trie no longer needs.  Unless the trie is exclusive
+ * (cds_ft_make_exclusive()), it frees them from a call_rcu callback,
+ * after a grace period.  Until then, their slots are not free.  To give
+ * back the slots of the removes done so far, call the rcu_barrier() of
+ * the group's RCU flavor before this function.
+ *
+ * When it returns, no slot freed before the call is left in a cache.
+ * Slots freed during the call can stay in any cache, and the caches
+ * fill again as the tries change.
+ *
+ * With CDS_FT_OPTIMIZE_RSS, the group has no slab cache, and this
+ * function does nothing.
+ *
+ * It may run concurrently with any operation on the tries of the group,
+ * cds_ft_compact() included, but not with cds_ft_group_destroy().  It
+ * waits for the lock of each cache, which other threads hold only for
+ * short sections.  It does not wait for a grace period, so it may be
+ * called from within a read-side critical section, and from a thread
+ * which is not registered with RCU.  It is not async-signal-safe.
+ */
+void cds_ft_group_cache_shrink(struct cds_ft_group *ft_group);
 
 /*
  * cds_ft_create - Create a Fractal Trie.
