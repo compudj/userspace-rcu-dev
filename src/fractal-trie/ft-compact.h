@@ -1811,6 +1811,7 @@ struct cds_ft_compact_state {
 	unsigned long op_ep;
 	unsigned int op_ep_lost;
 	unsigned long busy_run;	/* BUSY steps in a row on the current key */
+	bool cache_swept;	/* the first step flushed the slab caches */
 };
 
 
@@ -1845,6 +1846,12 @@ struct cds_ft_compact_state *ft_compact_begin_ex(struct cds_ft *ft,
 		free(st);
 		return NULL;
 	}
+	/*
+	 * Empty the slab caches, and send the group's frees to the arenas
+	 * until the end.  A cached slot counts as live, so it would keep a
+	 * range which the pass empties from being reclaimed.
+	 */
+	ft_alloc_cache_bypass_begin(ft->group);
 	return st;
 }
 
@@ -1914,6 +1921,10 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	ft_txn_op_init(ft, &optxn);
 	if (st->done)
 		return CDS_FT_COMPACT_DONE;
+	if (!st->cache_swept) {
+		ft_alloc_cache_sweep(ft->group);
+		st->cache_swept = true;
+	}
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	ft_dbg_no_hold = 1;	/* the hold hook is for the writers */
 #endif
@@ -2134,6 +2145,7 @@ void cds_ft_compact_end(struct cds_ft_compact_state *st)
 	 */
 	ft_compact_episode_end(st);
 	ft_recompact_alloc_merge(&st->ctx);
+	ft_alloc_cache_bypass_end(st->ft->group);
 	cds_ft_iter_destroy(st->iter);
 	/* No other pass began during the merge. */
 	urcu_assert_debug(uatomic_load(&st->ft->active_compact) == st);

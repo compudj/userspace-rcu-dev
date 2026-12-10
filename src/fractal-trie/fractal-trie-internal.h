@@ -2785,6 +2785,13 @@ struct cds_ft_group {
 	/* up-walks that started on a duplicate-chain MEMBER (ft_ext_head_word) */
 	unsigned long nr_ext_member_hops;
 	pthread_mutex_t arena_lock;	/* Protects lazy arena creation. */
+	/*
+	 * Number of compactions running in the group.  While not zero,
+	 * frees bypass the per-CPU slab caches of the arenas, and an empty
+	 * cache does not refill (see PER-CPU SLAB CACHES in
+	 * fractal-trie-alloc.c).
+	 */
+	unsigned long cache_bypass;
 	struct cds_ft_key_map key_map;
 	unsigned long nr_ft_instances;	/* Number of Fractal Trie instances in the group. */
 
@@ -6670,6 +6677,15 @@ void ft_crosstrie_lock_mode_guard(const struct cds_ft *a, const struct cds_ft *b
  */
 struct cds_ft_alloc_arena;
 
+/*
+ * The cache line size the range header is laid out for.  It is not
+ * CAA_CACHE_LINE_SIZE, which is 128 on x86 to cover adjacent-line
+ * prefetch.  Coherence works on 64-byte lines, and a 64-byte split is
+ * enough to keep the writes of one line from invalidating the other.  A
+ * 128-byte split would double the header, from 128 to 256 bytes.
+ */
+#define FT_ALLOC_LINE	64
+
 struct cds_ft_metadata_alloc {
 	struct rcu_head rcu_head;
 	union {
@@ -6679,16 +6695,40 @@ struct cds_ft_metadata_alloc {
 };
 
 struct cds_ft_alloc_range {
-	struct cds_list_head node;			/* Linked list of ranges. */
+	/*
+	 * The first line is read on every item-to-metadata conversion, by
+	 * readers and writers, and on every free.  It is written only at
+	 * range create and by a compaction.  The fields which arena->lock
+	 * protects, written for every slot which leaves or joins the range,
+	 * are on the next line.  perf c2c showed loads of @arena hitting
+	 * lines modified by those writes, from other CPUs.
+	 */
 	struct cds_ft_alloc_arena *arena;		/* Backward reference to arena. */
+	/*
+	 * Set while this range is a private destination of an in-progress
+	 * cds_ft_compact (allocated through the recompaction context, not yet
+	 * merged into the arena).  The compactor descends past nodes.  It
+	 * reads this flag to tell, in O(1), whether a node has already been
+	 * relocated in this pass.  So it relocates each node exactly once.
+	 * Cleared when the range is merged back into the arena's general
+	 * pool.
+	 */
+	bool recompact_private;
+
+	struct cds_list_head node			/* Linked list of ranges. */
+		__attribute__((aligned(FT_ALLOC_LINE)));
 	size_t next_unused;
 	/*
-	 * Number of currently-live (allocated, not free-listed) items in
-	 * this range.  Incremented in cds_ft_arena_alloc (both the
-	 * free-list reuse and bump paths) and decremented in
-	 * cds_ft_do_free_item, all under arena->lock.  A range whose
-	 * nr_live reaches 0 holds no live nodes and is a candidate for
-	 * reclaiming its backing pages to the OS.
+	 * Number of items of this range which are allocated, or held free
+	 * in a per-CPU slab cache.  It changes only under arena->lock.
+	 * ft_arena_take_locked increments it when a slot leaves the range,
+	 * for an allocation or a cache refill.  ft_arena_put_locked
+	 * decrements it when a slot comes back, from a free or a cache
+	 * return.  The private ranges of a compaction are counted in
+	 * cds_ft_arena_alloc and cds_ft_do_free_item directly.  So a range
+	 * with a slot in a cache cannot drain.  A range whose nr_live
+	 * reaches 0 holds no live nodes, and is a candidate for reclaiming
+	 * its backing pages to the OS.
 	 */
 	size_t nr_live;
 	/*
@@ -6703,18 +6743,15 @@ struct cds_ft_alloc_range {
 	 */
 	struct cds_ft_metadata_alloc *free_list_head;
 	struct cds_list_head partial_node;
-	/*
-	 * Set while this range is a private destination of an in-progress
-	 * cds_ft_compact (allocated through the recompaction context, not yet
-	 * merged into the arena).  The compactor descends past nodes.  It
-	 * reads this flag to tell, in O(1), whether a node has already been
-	 * relocated in this pass.  So it relocates each node exactly once.
-	 * Cleared when the range is merged back into the arena's general
-	 * pool.
-	 */
-	bool recompact_private;
 
-	struct cds_ft_metadata_alloc metadata[];
+	/*
+	 * Each entry starts on a line of its own, apart from its
+	 * neighbours, which other CPUs write.  This holds in a release
+	 * build, where struct cds_ft_metadata_alloc is 64 bytes.  Debug
+	 * fields make it larger, and entries then share lines.
+	 */
+	struct cds_ft_metadata_alloc metadata[]
+		__attribute__((aligned(FT_ALLOC_LINE)));
 };
 
 /*
@@ -6982,6 +7019,20 @@ void ft_recompact_alloc_set_active(struct ft_recompact_alloc_ctx *ctx);
  */
 __attribute__((visibility("hidden")))
 void ft_recompact_alloc_merge(struct ft_recompact_alloc_ctx *ctx);
+
+/*
+ * A compaction calls ft_alloc_cache_bypass_begin when it begins,
+ * ft_alloc_cache_sweep at its first step, and ft_alloc_cache_bypass_end
+ * after its merge.  In between, the group's frees bypass the per-CPU slab
+ * caches, which the begin and the sweep flush (see PER-CPU SLAB CACHES in
+ * fractal-trie-alloc.c).
+ */
+__attribute__((visibility("hidden")))
+void ft_alloc_cache_bypass_begin(struct cds_ft_group *g);
+__attribute__((visibility("hidden")))
+void ft_alloc_cache_sweep(struct cds_ft_group *g);
+__attribute__((visibility("hidden")))
+void ft_alloc_cache_bypass_end(struct cds_ft_group *g);
 
 /* True if @metadata's item lives in a range currently flagged recompact_private. */
 __attribute__((visibility("hidden")))

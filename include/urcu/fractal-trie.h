@@ -747,6 +747,19 @@ struct cds_ft_external_arena_attr;
  * with THROUGHPUT (two setups), and 53 KB with RSS.  So a program with many small
  * tries either puts them in one group, or gives each group RSS.  With
  * transparent hugepages disabled system-wide, both behave like RSS.
+ *
+ * With THROUGHPUT, each arena also keeps a per-CPU slab cache of free
+ * node slots.  Writers on many CPUs then do not all take the arena's
+ * lock.  Each CPU which allocates or frees nodes of an arena keeps at
+ * most 4 KiB of free slots for it.  The memory cost is larger than that:
+ * each cached slot keeps its whole range resident, and a range is up to
+ * 2 MiB.  So one CPU can keep up to (4 KiB / node size) ranges of an
+ * arena resident.  This happens after the tries of a group remove most
+ * of their keys.  Two things give the cached slots back:
+ *   - before an arena maps a new range, it empties the caches which no
+ *     thread is using at that moment;
+ *   - cds_ft_compact empties all the caches of the group when it begins.
+ * With RSS, the arenas keep no such cache.
  */
 enum cds_ft_optimize {
 	CDS_FT_OPTIMIZE_THROUGHPUT = 0,
