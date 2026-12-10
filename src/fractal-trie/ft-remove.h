@@ -1630,6 +1630,8 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		iter_parent = (struct cds_ft_inode_flag *)
 			ft_parent_node(rcu_dereference(iter_meta->parent_word));
 		if (caa_unlikely(ft_node_flip_proxy(iter_parent))) {
+			/* A peer mid-commit: the bail waits for its settle. */
+			ft_acq_note_proxy_slot(&iter_meta->parent_word);
 			if (!record_only)
 				ft_flip_txn_destroy(txn);
 			return -EAGAIN;
@@ -1749,6 +1751,8 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		iter_parent = (struct cds_ft_inode_flag *)
 			ft_parent_node(rcu_dereference(iter_meta->parent_word));
 		if (caa_unlikely(ft_node_flip_proxy(iter_parent))) {
+			/* A peer mid-commit: the bail waits for its settle. */
+			ft_acq_note_proxy_slot(&iter_meta->parent_word);
 			if (!record_only)
 				ft_flip_txn_destroy(txn);
 			return -EAGAIN;
@@ -4005,10 +4009,21 @@ int ft_detach_node(struct cds_ft *ft,
 	 * settles.  Resolving in place would be wrong.  A recompaction
 	 * relocates the boundary and retires its old parent body, so
 	 * detach_parent_flag_ptr can point into freed memory.
+	 *
+	 * Stamp the slot, so that the bail waits for the peer to settle
+	 * (ft_acq_proxy_slot).  The retired body stays allocated while the
+	 * wait polls the slot.  The wait runs inside a read-side section
+	 * opened before the attempt's own section closes
+	 * (ft_txn_attempt_bail).
 	 */
-	if (caa_unlikely(ft_node_flip_proxy(iter_node_flag) ||
-			ft_node_flip_proxy(elevated_old_child)))
+	if (caa_unlikely(ft_node_flip_proxy(iter_node_flag))) {
+		ft_acq_note_proxy_slot(detach_parent_flag_ptr);
 		return -EAGAIN;
+	}
+	if (caa_unlikely(ft_node_flip_proxy(elevated_old_child))) {
+		ft_acq_note_proxy_slot(detach_node_flag_ptr);
+		return -EAGAIN;
+	}
 	/*
 	 * ☠ AN EMPTY HOLDER SLOT IS A STALE PLAN, NOT A NODE.  The climb
 	 * validated @detach_parent_flag_ptr against its level's @cur (THE

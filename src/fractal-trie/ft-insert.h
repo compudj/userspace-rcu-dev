@@ -2643,6 +2643,19 @@ int ft_attach_node(struct cds_ft *ft,
 			(attach_node_flag_ptr && ft_node_ptr_raw(
 				rcu_dereference(*attach_node_flag_ptr)) !=
 				ft_node_ptr_raw(attach_node_flag))) {
+		/*
+		 * If a peer's flip proxy is in either slot, stamp it.  The bail
+		 * then waits for the peer to settle (ft_acq_proxy_slot).
+		 * Otherwise drop any older stamp: it did not fail this attempt.
+		 */
+		if (old_node_flag_ptr && ft_node_flip_proxy(
+				rcu_dereference(*old_node_flag_ptr)))
+			ft_acq_note_proxy_slot(old_node_flag_ptr);
+		else if (attach_node_flag_ptr && ft_node_flip_proxy(
+				rcu_dereference(*attach_node_flag_ptr)))
+			ft_acq_note_proxy_slot(attach_node_flag_ptr);
+		else
+			ft_acq_stamps_clear();
 		ret = -EAGAIN;
 		goto check_error;
 	}

@@ -1502,14 +1502,16 @@ void ft_compact_op_end(struct ft_op *op)
 }
 
 /*
- * Between two walks of one key, close the attempt and wait for the lock
- * word which refused it to clear.  Then open the next attempt.  A point op
- * which held the lane waits the same way (ft_txn_attempt_bail).  The pass
- * waits even when it does not hold the lane.  Without the wait, a writer
- * which holds the word for one commit can make every walk of the key lose.
- * The wait yields and is bounded (ft_lane_refused_wait).  No node lock is
- * held here: each relocation releases its own.  ft_compact_op_begin() then
- * enters the lane if the op earned it, or if an episode is active.
+ * Between two walks of one key, close the attempt and wait for the word
+ * which refused it to clear.  The word held a LOCK, or a peer's parked
+ * proxy.  Then open the next attempt.  A point op waits the same way on a
+ * proxy, and on a LOCK only when it held the lane (ft_txn_attempt_bail).
+ * The pass waits even when it does not hold the lane.  Without the wait, a
+ * writer which holds the word for one commit can make every walk of the
+ * key lose.  The wait yields and is bounded (ft_lane_refused_wait).  No
+ * node lock is held here: each relocation releases its own.
+ * ft_compact_op_begin() then enters the lane if the op earned it, or if an
+ * episode is active.
  *
  * The wait runs inside the step's read-side section, which keeps the
  * refused word's node allocated while it is polled.  So it holds back
@@ -1536,6 +1538,8 @@ void ft_compact_op_end(struct ft_op *op)
 static inline
 void ft_compact_replan_wait(struct ft_op *op)
 {
+	struct ft_acq_stamps st;
+
 	if (op->lane_published) {
 		FT_LANE_DBG_INC(FT_LD_KEPT);
 		FT_CD_INC(FT_CD_KEPT);
@@ -1545,9 +1549,10 @@ void ft_compact_replan_wait(struct ft_op *op)
 		ft_op_conflict(op);
 		ft_acq_contended--;
 	}
+	ft_acq_stamps_take(&st);	/* ft_compact_op_end clears them */
 	ft_compact_op_end(op);
 	FT_CD_INC(FT_CD_WAITS);
-	if (ft_lane_refused_wait(op->flavor))
+	if (ft_lane_refused_wait(op->flavor, &st))
 		FT_CD_INC(FT_CD_WAIT_BLOCKED);
 	ft_compact_op_begin(op);
 }

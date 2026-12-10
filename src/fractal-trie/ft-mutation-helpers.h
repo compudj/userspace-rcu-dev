@@ -3629,19 +3629,125 @@ void ft_txn_op_init(struct cds_ft *ft, struct ft_op *op)
 #ifdef FT_DEBUG_LANE
 __attribute__((weak)) unsigned long ft_op_lane_nr_begin, ft_op_lane_nr_want,
 	ft_op_lane_nr_enter, ft_op_lane_maxretry, ft_op_lane_nr_cabort,
-	ft_op_lane_nr_rwait, ft_op_lane_nr_rwait_clear;
+	ft_op_lane_nr_rwait, ft_op_lane_nr_rwait_clear,
+	ft_op_lane_nr_rwait_pstate, ft_op_lane_nr_rwait_pslot;
 # define FT_OP_LANE_STAT(c)	uatomic_inc(&ft_op_lane_nr_##c)
 #else
 # define FT_OP_LANE_STAT(c)	do { } while (0)
 #endif
 
 /*
- * The lock word whose LOCK refused this thread's current attempt (the
- * latest refusal), or NULL.  ft_dlm_lock_now stamps it.  Every ft_op_begin
- * clears it: a word left over from an earlier attempt or op must never drive
- * a wait.  ft_txn_attempt_bail reads it (ft_lane_refused_wait).
+ * The lock word whose LOCK refused this thread's current attempt, or NULL.
+ * ft_dlm_lock_now stamps it.  ft_op_begin() and ft_op_attempt_close()
+ * clear it: a word left over from an earlier attempt or op must never
+ * drive a wait.  ft_acq_stamps_take() hands it to the wait
+ * (ft_lane_refused_wait).
  */
 static __thread const struct cds_ft_metadata *ft_acq_refused_word;
+
+/*
+ * Two more stamps name a word which held a peer's parked proxy when it
+ * refused this thread's current attempt:
+ *  - @ft_acq_proxy_state: a node's state word with PROXY set.
+ *    ft_dlm_lock_now stamps it.
+ *  - @ft_acq_proxy_slot: a node slot or back-edge word which held a flip
+ *    proxy.  A walk which gives up on that word stamps it.
+ *
+ * The peer parked the proxy inside its commit, between the park and the
+ * settle (urcu_txn_sw_commit_flavor).  In that window it only stores, so
+ * the window is short unless the peer is preempted.  A retry cannot pass
+ * the proxy before the settle.  So the attempt's bail waits for the proxy
+ * to go, also outside the lane (ft_txn_attempt_bail).  It does not re-walk
+ * at once.
+ *
+ * Each of the three stamps (@ft_acq_refused_word and these two) clears
+ * the other two.  So the stamps name the latest refusal of the attempt.
+ * A site which handles a refusal and goes on clears the stamps
+ * (ft_rank_take_retry), and so does a walk which gives up on a word which
+ * holds no proxy (ft_attach_node).  A stamp left by another such site
+ * would make the wait poll a word which did not fail the attempt, for at
+ * most ~1.3 ms.  The poll is still safe: the word was read in the same
+ * open section.
+ *
+ * A stamp names a word read in the attempt's read-side section.  It lives
+ * no longer than that section: ft_op_begin() and ft_op_attempt_close()
+ * clear the stamps.  A consumer takes them first (ft_acq_stamps_take),
+ * before it closes the attempt.  It then waits inside a section which it
+ * opened before the close.
+ */
+static __thread const struct cds_ft_metadata *ft_acq_proxy_state;
+static __thread struct cds_ft_inode_flag * const *ft_acq_proxy_slot;
+
+/* Stamp a LOCK refusal on @meta. */
+static inline
+void ft_acq_note_refused_word(const struct cds_ft_metadata *meta)
+{
+	ft_acq_refused_word = meta;
+	ft_acq_proxy_state = NULL;
+	ft_acq_proxy_slot = NULL;
+}
+
+/* Stamp a refusal on @meta's state word, which holds a parked proxy. */
+static inline
+void ft_acq_note_proxy_state(const struct cds_ft_metadata *meta)
+{
+	ft_acq_refused_word = NULL;
+	ft_acq_proxy_state = meta;
+	ft_acq_proxy_slot = NULL;
+}
+
+/* Stamp a refusal on @slot, which holds a flip proxy. */
+static inline
+void ft_acq_note_proxy_slot(struct cds_ft_inode_flag * const *slot)
+{
+	ft_acq_refused_word = NULL;
+	ft_acq_proxy_state = NULL;
+	ft_acq_proxy_slot = slot;
+}
+
+/* Drop every stamp. */
+static inline
+void ft_acq_stamps_clear(void)
+{
+	ft_acq_refused_word = NULL;
+	ft_acq_proxy_state = NULL;
+	ft_acq_proxy_slot = NULL;
+}
+
+/* The stamps, taken by a consumer before it closes the attempt. */
+struct ft_acq_stamps {
+	const struct cds_ft_metadata *w;	/* LOCK refusal */
+	const struct cds_ft_metadata *pw;	/* state word with PROXY */
+	struct cds_ft_inode_flag * const *slot;	/* slot with a flip proxy */
+};
+
+/* Move the stamps into @st, and clear them. */
+static inline
+void ft_acq_stamps_take(struct ft_acq_stamps *st)
+{
+	st->w = ft_acq_refused_word;
+	st->pw = ft_acq_proxy_state;
+	st->slot = ft_acq_proxy_slot;
+	ft_acq_stamps_clear();
+}
+
+/*
+ * Stamp the refusal which the state value @s of @meta caused.  Test PROXY
+ * first.  A parked state word holds the peer's proxy, and none of its
+ * other bits is a state bit, LOCK included.  A dead word, or a word
+ * changed in place (an nr_child update), clears every stamp.
+ */
+static inline
+void ft_acq_note_state_refusal(const struct cds_ft_metadata *meta,
+		uintptr_t s)
+{
+	if (s & FT_STATE_PROXY)
+		ft_acq_note_proxy_state(meta);	/* a peer mid-commit */
+	else if (s & FT_STATE_LOCK)
+		ft_acq_note_refused_word(meta);	/* ft_lane_refused_wait */
+	else
+		ft_acq_stamps_clear();
+}
 
 /* The op's cost: its handle's highest attempt cost (struct ft_txn). */
 static inline
@@ -3888,7 +3994,7 @@ static inline
 void ft_op_begin(struct ft_op *op)
 {
 	FT_OP_LANE_STAT(begin);
-	ft_acq_refused_word = NULL;
+	ft_acq_stamps_clear();
 	FT_LH_RESET();
 #ifdef FT_DEBUG_LANE
 	if (op->retry > ft_op_lane_maxretry)
@@ -3924,6 +4030,7 @@ void ft_op_begin(struct ft_op *op)
 static inline
 void ft_op_attempt_close(struct ft_op *op)
 {
+	ft_acq_stamps_clear();	/* their section closes below */
 	ft_txn_discard(&op->txn);
 	if (op->flavor)
 		op->flavor->read_unlock();
@@ -4127,21 +4234,25 @@ static inline void ft_dbg_held_at(const struct cds_ft_metadata *meta, int line)
  * help: it queues on the lane, which this op already held.
  *
  * So an op that held the lane for the refused attempt waits for the word to
- * clear, then re-attempts at once.  It waits after the bail: the attempt is
- * closed, and its lane turn and its node locks are released.  The caller
- * holds a read-side section across the wait.  The refused word is node
- * metadata: the section keeps its node allocated, so the poll reads that
- * node's word and cannot fault.  ft_txn_attempt_bail opens this section
- * before the attempt's own section closes.  A compaction step waits inside
- * the step's section (ft_compact_replan_wait), also when it holds the
- * FT-wide writer lock.  The wait:
+ * clear, then re-attempts at once.  An op outside the lane waits the same
+ * way when a peer's parked proxy refused it (see ft_acq_proxy_state).  It
+ * waits after the bail: the attempt is closed, and its lane turn and its
+ * node locks are released.  The refused word is a node's state word, or a
+ * slot or back-edge word of a node.  It can also be the trie's root slot:
+ * struct cds_ft outlives every op on it.  The attempt read the word inside
+ * its own read-side section.  ft_txn_attempt_bail opens a second section
+ * before it closes the attempt's section, and waits inside the second one.
+ * This keeps the word's node allocated, so the poll cannot fault.  A
+ * compaction step waits inside the step's section (ft_compact_replan_wait),
+ * also when it holds the FT-wide writer lock.  The wait:
  *  - YIELDS, because spinning here is what starves the holder.  It uses the
  *    ladder's microsecond rungs: 10us doubling to 640us, ~1.3 ms in all.
  *  - stays ONLINE.  A point op may run inside the caller's read section (a
  *    point op is not a quiescent state).
  *  - is bounded.  A word that stays held costs one bounded wait per attempt,
- *    never a hang.  Such a word is a long bulk tail, or a lock this very
- *    thread holds.  Each wait delays grace periods by ~1.3 ms at most.
+ *    never a hang.  Such a word is a long bulk tail, a lock this very
+ *    thread holds, or the proxy of a preempted peer.  Each wait delays
+ *    grace periods by ~1.3 ms at most.
  */
 #ifndef FT_LANE_REFUSED_WAIT_SPIN
 # define FT_LANE_REFUSED_WAIT_SPIN	100	/* cpu_relax before the first sleep */
@@ -4173,23 +4284,43 @@ void ft_refused_wait_probe_report(void)
 #endif
 
 /*
- * Return true when the refused word was still locked, so that the wait
- * polled it at least once (urcu_wait_ladder_wait spins first, then
- * sleeps).  Return false when there was no refused word, or when it was
- * already clear.
+ * Return true while the refused word still holds its LOCK (@w) or the
+ * peer's proxy (@pw or @slot).  Exactly one of the three is non-NULL.
  */
 static inline
-bool ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
+bool ft_refusal_holds(const struct cds_ft_metadata *w,
+		const struct cds_ft_metadata *pw,
+		struct cds_ft_inode_flag * const *slot)
 {
-	const struct cds_ft_metadata *w = ft_acq_refused_word;
+	if (w)
+		return ft_meta_state_load(w) & FT_STATE_LOCK;
+	if (pw)
+		return ft_meta_state_load(pw) & FT_STATE_PROXY;
+	return ft_node_flip_proxy(rcu_dereference(*slot));
+}
+
+/*
+ * Return true when the refusal still held, so that the wait polled it at
+ * least once (urcu_wait_ladder_wait spins first, then sleeps).  Return
+ * false when no refusal was stamped, or when it was already gone.  The
+ * refusal is a LOCK on @st->w, or a parked proxy in @st->pw or
+ * @st->slot (ft_acq_stamps_take).  The caller holds a read-side section
+ * which was open when the word was read.
+ */
+static inline
+bool ft_lane_refused_wait(const struct rcu_flavor_struct *flavor,
+		const struct ft_acq_stamps *st)
+{
+	const struct cds_ft_metadata *w = st->w;
+	const struct cds_ft_metadata *pw = st->pw;
+	struct cds_ft_inode_flag * const *slot = st->slot;
 	struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
 	bool waited = false;
 #ifdef FT_DEBUG_REFUSED_WAIT_PROBE
 	struct urcu_gp_poll_state gp;
 #endif
 
-	ft_acq_refused_word = NULL;
-	if (!w)
+	if (!w && !pw && !slot)
 		return false;
 #ifdef FT_DEBUG_REFUSED_WAIT_PROBE
 	if (flavor)
@@ -4197,8 +4328,12 @@ bool ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
 #else
 	(void) flavor;
 #endif
+	if (pw)
+		FT_OP_LANE_STAT(rwait_pstate);
+	else if (slot)
+		FT_OP_LANE_STAT(rwait_pslot);
 	FT_OP_LANE_STAT(rwait);
-	while (ft_meta_state_load(w) & FT_STATE_LOCK) {
+	while (ft_refusal_holds(w, pw, slot)) {
 		if (wl.step >= FT_LANE_REFUSED_WAIT_SPIN +
 				URCU_WAIT_LADDER_US_RUNGS)
 			return true;		/* the microsecond rungs are spent */
@@ -4213,11 +4348,11 @@ bool ft_lane_refused_wait(const struct rcu_flavor_struct *flavor)
 		int n;
 
 		/*
-		 * 12 rungs, ~32 ms.  ft_meta_state_load(w) keeps reading
-		 * the word meanwhile, as the wait does.
+		 * 12 rungs, ~32 ms.  ft_refusal_holds() keeps reading the
+		 * word meanwhile, as the wait does.
 		 */
 		for (n = 0; n < 12 && !done; n++) {
-			(void) ft_meta_state_load(w);
+			(void) ft_refusal_holds(w, pw, slot);
 			done = flavor->update_poll_state_synchronize_rcu(gp);
 			if (!done)
 				urcu_wait_ladder_wait(&pl, 0);
@@ -4248,18 +4383,38 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 			ft_acq_contended--;
 		}
 #ifndef FT_DEBUG_LANE_REFUSED_SPIN
+		struct ft_acq_stamps st;
+		bool do_wait;
+
+		/*
+		 * An op in the lane waits on any refusal.  An op outside it
+		 * waits only on a peer's parked proxy.  A retry cannot pass
+		 * the proxy before the peer settles it, and the peer only
+		 * stores until then.  On a LOCK refusal, an op outside the
+		 * lane does not wait: the refusal only ages it toward the
+		 * lane.
+		 */
+		ft_acq_stamps_take(&st);
+		if (!laned)
+			st.w = NULL;
+		do_wait = laned || st.pw || st.slot;
+		/*
+		 * No foreign proxy exists on an exclusive trie (no flavor):
+		 * its own commits settle before they return.
+		 */
+		urcu_assert_debug(!(st.pw || st.slot) || op->flavor);
 		/*
 		 * Bridge the attempt's read section into the wait: open one
 		 * before ft_op_attempt_close() closes it, so the refused
 		 * word's node stays allocated while it is polled.
 		 */
-		if (laned && op->flavor)
+		if (do_wait && op->flavor)
 			op->flavor->read_lock();
 		if (op->lane_published)
 			FT_LANE_DBG_INC(FT_LD_KEPT);
 		ft_op_attempt_close(op);	/* a retry follows: keep the episode */
-		if (laned) {
-			ft_lane_refused_wait(op->flavor);
+		if (do_wait) {
+			ft_lane_refused_wait(op->flavor, &st);
 			if (op->flavor)
 				op->flavor->read_unlock();
 		}
@@ -4270,9 +4425,11 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 	}
 	/*
 	 * Refusals from an attempt that went on to SUCCEED belong to no retry.
-	 * Drop them, or the next op on this thread is aged for them.
+	 * Drop them, or the next op on this thread is aged for them.  Drop
+	 * the stamps too: no wait may read a word after its section closed.
 	 */
 	ft_acq_contended = 0;
+	ft_acq_stamps_clear();
 }
 
 /*
@@ -12697,16 +12854,24 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
 
 	if (caa_unlikely(s & (FT_STATE_PROXY | FT_SA_DEAD_REFUSE |
 			FT_STATE_LOCK))) {
-		if (s & FT_STATE_LOCK) {
+		if (!(s & FT_STATE_PROXY) && (s & FT_STATE_LOCK))
 			FT_LL_REFUSED(meta, s);
-			ft_acq_refused_word = meta;	/* ft_lane_refused_wait */
-		}
+		ft_acq_note_state_refusal(meta, s);
 		return -EAGAIN;
 	}
-	if (caa_unlikely(uatomic_cmpxchg(&meta->state, s,
-			s | FT_STATE_LOCK) != s)) {
-		ft_acq_refused_word = meta;	/* a peer won it between load and CAS */
-		return -EAGAIN;
+	{
+		uintptr_t o = uatomic_cmpxchg(&meta->state, s,
+				s | FT_STATE_LOCK);
+
+		if (caa_unlikely(o != s)) {
+			/*
+			 * The word changed between the load and the CAS.  A
+			 * peer took it, parked a proxy in it, or updated it in
+			 * place.  Stamp what the CAS found.
+			 */
+			ft_acq_note_state_refusal(meta, o);
+			return -EAGAIN;
+		}
 	}
 	*snap = s;
 #ifdef FT_DEBUG_BORN_RELEASE
@@ -13009,7 +13174,8 @@ static void ft_lane_report(void)
 		"  op ESCALATED (took the lane) %12lu  %5.1f%% of begins\n"
 		"  max retry seen               %12lu\n"
 		"  insert commit aborts (aged)  %12lu\n"
-		"  lane holder refused waits    %12lu  (word cleared %lu)\n",
+		"  refused waits (lane + proxy) %12lu  (word cleared %lu)\n"
+		"  proxy waits (state / slot)   %12lu / %lu\n",
 		ft_op_lane_nr_begin,
 		ft_op_lane_nr_want,
 		ft_op_lane_nr_begin ?
@@ -13018,7 +13184,8 @@ static void ft_lane_report(void)
 		ft_op_lane_nr_begin ?
 			100.0*ft_op_lane_nr_enter/ft_op_lane_nr_begin : 0.0,
 		ft_op_lane_maxretry, ft_op_lane_nr_cabort,
-		ft_op_lane_nr_rwait, ft_op_lane_nr_rwait_clear);
+		ft_op_lane_nr_rwait, ft_op_lane_nr_rwait_clear,
+		ft_op_lane_nr_rwait_pstate, ft_op_lane_nr_rwait_pslot);
 }
 # define FT_LANE(c)	uatomic_inc(&ft_lane_##c)
 #else
@@ -22549,8 +22716,11 @@ bool ft_rank_take_retry(struct cds_ft_metadata *m, uint64_t deadline,
 	if (end > deadline)
 		end = deadline;
 	for (i = 1;; i++) {
-		if (ft_rank_take(m))
+		if (ft_rank_take(m)) {
+			/* The refusals above are handled: drop their stamps. */
+			ft_acq_stamps_clear();
 			return true;
+		}
 		if (ft_meta_state_load(m) & FT_STATE_TOMBSTONE)
 			return false;
 		caa_cpu_relax();
