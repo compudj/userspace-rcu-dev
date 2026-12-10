@@ -838,13 +838,16 @@ enum cds_ft_status cds_ft_group_destroy(struct cds_ft_group *ft_group)
 		return CDS_FT_STATUS_BUSY_ERROR;
 	FT_TP(group_destroy, (const void *) ft_group);
 	/*
-	 * Wait for the deferred frees of every trie of the group.  Each one
-	 * pushes its slot onto an arena, or returns a drained range's
-	 * pages.  So none may still be pending when the arenas are freed
-	 * below.  This is the one wait of the teardown, and the point where
-	 * the group's memory is known to be returned.
+	 * Wait for the deferred frees of every trie of the group.  A
+	 * pending callback would touch an arena after it is freed below.
+	 * rcu_barrier alone is not enough.  A slot in an open batch of a
+	 * slab cache has no callback queued, and a reader may still use
+	 * it.  So cds_ft_group_cache_shrink first hands the open batches
+	 * to call_rcu, then calls rcu_barrier.  This is the one wait of
+	 * the teardown, and the point where the group's memory is known
+	 * to be returned.
 	 */
-	ft_group->flavor->barrier();
+	cds_ft_group_cache_shrink(ft_group);
 	/*
 	 * All tries are destroyed (nr_ft_instances == 0).  So every
 	 * allocated ordered-list cell and every allocated internal or

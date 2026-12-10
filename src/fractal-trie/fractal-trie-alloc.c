@@ -90,6 +90,10 @@ static void ft_dbg_arena_mutex_lock(pthread_mutex_t *m)
 /* An arena whose cache would hold fewer slots has none. */
 #define FT_SLAB_CACHE_MIN_SLOTS	4
 
+/* A batch holds at most half a cache, and at least one slot. */
+urcu_static_assert(FT_SLAB_CACHE_MIN_SLOTS >= 2,
+		"ft_cache_batch_len would be 0", ft_slab_cache_min_slots_too_small);
+
 #ifdef FT_SLAB_CACHE
 # ifdef FT_SLAB_CACHE_STATS
 /*
@@ -102,19 +106,44 @@ struct ft_slab_cache_stats {
 	struct ft_slab_cache_stats *next;
 	unsigned int order, cpu;
 	unsigned long pop, push, refill, refill_slots, ret, ret_slots, busy,
-		grow_flush;
+		grow_flush, batch, reap;
 };
 # endif
+
+/*
+ * The most slots in one batch of deferred frees.  It is the batch size
+ * of the rcu-txn retire path (URCU_TXN_SW_BATCH), and a quarter of the
+ * cache of 32-byte slots.  It also bounds the freed slots which wait in
+ * the open batch of one CPU and one arena until the batch fills.
+ */
+#define FT_SLAB_BATCH	32
+
+/*
+ * A batch of slots freed on one CPU, which wait for one grace period
+ * together (see BATCHED DEFERRED FREES).
+ */
+struct ft_slab_batch {
+	struct rcu_head head;
+	struct ft_slab_batch *next;	/* on queued or free_batches */
+	int done;			/* the callback ran */
+	unsigned int nr;
+	struct cds_ft_metadata_alloc *slot[FT_SLAB_BATCH];
+};
 
 struct ft_slab_cache {
 	pthread_mutex_t lock;
 	unsigned int nr;			/* slots held */
+	struct ft_slab_batch *open;		/* being filled */
+	struct ft_slab_batch *queued, *queued_tail;	/* oldest first */
+	struct ft_slab_batch *free_batches;	/* records to reuse */
 #ifdef FT_SLAB_CACHE_STATS
 	struct ft_slab_cache_stats *st;
 #endif
 	struct cds_ft_metadata_alloc *slot[];	/* oldest first */
 };
 #endif
+
+static void ft_free_note(struct cds_ft_metadata *metadata);
 
 static void ft_cache_flush_arena(struct cds_ft_alloc_arena *arena, bool wait);
 static void ft_cache_flush_group(struct cds_ft_group *g);
@@ -1026,9 +1055,11 @@ void ft_arena_reclaim_range(struct cds_ft_alloc_arena *arena,
  * Resident node-arena bytes ~= live_ranges * range_bytes.
  *
  * Caller must ensure no concurrent arena mutation: the lists are walked
- * without the arena lock.  It first gives the slots of the group's slab
- * caches back to their ranges.  This can reclaim ranges, so a call
- * changes the allocation pattern which follows.
+ * without the arena lock.  It first calls cds_ft_group_cache_shrink, so
+ * it must not run inside a read-side critical section.  The shrink gives
+ * the slots of the group's slab caches back to their ranges.  This can
+ * reclaim ranges, so a call changes the allocation pattern which
+ * follows.
  */
 void cds_ft_debug_arena_resident(const struct cds_ft *ft, size_t *live_ranges,
 		size_t *reclaimed_ranges, size_t *internal_items,
@@ -1041,8 +1072,11 @@ void cds_ft_debug_arena_resident(const struct cds_ft *ft, size_t *live_ranges,
 	size_t lr = 0, rr = 0, internal_li = 0, compressed_li = 0;
 	int i;
 
-	/* A slot in a slab cache is free, but counts as live in its range. */
-	ft_cache_flush_group(group);
+	/*
+	 * A slot in a slab cache or in a batch is free, but counts as live
+	 * in its range.
+	 */
+	cds_ft_group_cache_shrink(group);
 
 	for (i = 0; i <= FT_ALLOC_ORDER_MAX; i++) {
 		struct cds_ft_alloc_arena *arenas[2];
@@ -1122,12 +1156,24 @@ void ft_cache_arena_init(struct cds_ft_alloc_arena *arena)
 	arena->cache_max_slots = max;
 }
 
+static
+void ft_slab_batch_free_list(struct ft_slab_batch *b)
+{
+	while (b) {
+		struct ft_slab_batch *next = b->next;
+
+		free(b);
+		b = next;
+	}
+}
+
 /*
- * Free the caches of @arena, at arena destroy, without giving their
- * slots back.  The ranges are destroyed whole, and the slots go with
- * them.  No free can arrive any more: rcu_barrier runs before the arenas
- * are freed.  Nothing at destroy checks that nr_live is 0.  A check of
- * that kind would have to flush the caches first.
+ * Free the caches of @arena and their batch records, at arena destroy,
+ * without giving their slots back.  The ranges are destroyed whole, and
+ * the slots go with them.  No free can arrive any more:
+ * rcu_barrier runs before the arenas are freed, so no batch callback is
+ * pending either.  Nothing at destroy checks that nr_live is 0.  A check
+ * of that kind would have to shrink the caches first.
  */
 static
 void ft_cache_arena_fini(struct cds_ft_alloc_arena *arena)
@@ -1135,10 +1181,15 @@ void ft_cache_arena_fini(struct cds_ft_alloc_arena *arena)
 	unsigned int i;
 
 	for (i = 0; i < arena->nr_cache; i++) {
-		if (!arena->cache[i])
+		struct ft_slab_cache *c = arena->cache[i];
+
+		if (!c)
 			continue;
-		pthread_mutex_destroy(&arena->cache[i]->lock);
-		free(arena->cache[i]);
+		free(c->open);
+		ft_slab_batch_free_list(c->queued);
+		ft_slab_batch_free_list(c->free_batches);
+		pthread_mutex_destroy(&c->lock);
+		free(c);
 	}
 	free(arena->cache);
 }
@@ -1381,7 +1432,7 @@ void ft_recompact_alloc_merge(struct ft_recompact_alloc_ctx *ctx)
 			/*
 			 * Slots freed while the range was private were threaded
 			 * on its own free list WITHOUT the partial_ranges
-			 * listing (see ft_do_free_item).  Restore the
+			 * listing (see ft_arena_free_locked).  Restore the
 			 * "listed iff free_list_head != NULL" invariant, so
 			 * that the general allocator can reuse them.
 			 */
@@ -1554,7 +1605,8 @@ room_left:
  * @arena->lock.  Otherwise, put the slot on its range's free list and
  * return false.
  *
- * The range must not be private to a compaction (see ft_do_free_item).
+ * The range must not be private to a compaction (see
+ * ft_arena_free_locked).
  * Call with @arena->lock held.
  */
 static inline
@@ -1596,6 +1648,45 @@ bool ft_arena_put_locked(struct cds_ft_alloc_arena *arena,
 	return false;
 }
 
+/*
+ * Free @metadata_alloc to @arena, whether or not its range is private to
+ * a compaction.  Return true when the caller must reclaim the range, as
+ * ft_arena_put_locked does.  Call with @arena->lock held.
+ */
+static
+bool ft_arena_free_locked(struct cds_ft_alloc_arena *arena,
+		struct cds_ft_alloc_range *range,
+		struct cds_ft_metadata_alloc *metadata_alloc)
+{
+	if (caa_unlikely(range->recompact_private)) {
+		/*
+		 * The range belongs to the private context of an in-flight
+		 * compaction.  Two things must not happen:
+		 *
+		 *  - Unlinking range->node, as the reclaim arm of
+		 *    ft_arena_put_locked does.  range->node sits on the
+		 *    context's own list (ctx->all).  The compactor thread
+		 *    mutates that list under the per-arena locks of OTHER
+		 *    arenas.  The unlink would corrupt it.
+		 *
+		 *  - Pushing the range onto partial_ranges.  Unrelated
+		 *    allocations would then land INSIDE the private range.
+		 *    cds_ft_metadata_in_recompact_private would misclassify
+		 *    them as already-relocated.
+		 *
+		 * So thread the slot on the range's own free list only.
+		 * ft_recompact_alloc_merge restores the partial/reclaim
+		 * invariants when the range becomes ordinary.
+		 */
+		assert(range->nr_live > 0);
+		range->nr_live--;
+		metadata_alloc->free_list_next = range->free_list_head;
+		range->free_list_head = metadata_alloc;
+		return false;
+	}
+	return ft_arena_put_locked(arena, range, metadata_alloc);
+}
+
 /* Reclaim each range of @list (linked by range->node), off every lock. */
 static inline
 void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
@@ -1624,7 +1715,9 @@ void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
  * So a slab cache, a small stack of free slots, sits in front of the
  * arena on each CPU:
  *  - an allocation pops a slot from its CPU's cache;
- *  - a free pushes the slot to the freeing CPU's cache;
+ *  - a free pushes the slot to the freeing CPU's cache.  A free which
+ *    waits for a grace period first waits in a batch of that cache (see
+ *    BATCHED DEFERRED FREES);
  *  - an empty cache takes half its capacity from the arena, and a full
  *    one gives the older half back, each under one hold of
  *    @arena->lock.
@@ -1635,8 +1728,8 @@ void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
  * (urcu/rcu-txn-slab.h), which owns its memory per CPU.  A cache holds
  * pointers to slots of the arena's ranges, and the ranges keep their
  * accounting.  A free goes to the freeing CPU's cache, not to the CPU
- * which allocated the slot.  So the per-CPU call_rcu worker of a CPU
- * frees into that CPU's cache, from which its writers allocate.
+ * which allocated the slot.  That is the cache from which the freeing
+ * CPU's writers allocate.
  *
  * A cache has its own lock.  The allocation and free paths only try to
  * take it.  The try fails when another thread holds the lock.  That
@@ -1649,11 +1742,15 @@ void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
  * cannot deadlock as long as:
  *  - a holder of @arena->lock waits on nothing.  It does not wait on a
  *    cache lock, a grace period, or anything a compaction holds;
- *  - a holder of a cache lock waits only on @arena->lock;
+ *  - a holder of a cache lock waits only on @arena->lock.  It may also
+ *    hand a batch to call_rcu (see ft_cache_close_open).  call_rcu
+ *    waits for no callback and takes no lock of the FT;
  *  - a flush holds no lock.  The only thing a compaction holds when it
  *    flushes is its claim on the pass (@active_compact), and no holder
  *    of a cache lock or of @arena->lock waits on that claim.
- *    cds_ft_group_cache_shrink holds nothing when it flushes.
+ *    cds_ft_group_cache_shrink holds nothing when it flushes, nor when
+ *    it calls rcu_barrier.  So no lock is held while rcu_barrier waits
+ *    for the callbacks, which may take @arena->lock.
  *
  * A slot in a cache still counts as live in its range (nr_live), until it
  * goes back to the arena.  So no range with a slot in a cache can drain,
@@ -1663,22 +1760,26 @@ void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
  * @cache_max_slots ranges resident.  Three things give those slots back:
  *  - before a fresh range is mapped, the arena flushes the caches whose
  *    lock it can take (cds_ft_arena_alloc), so a cached slot is used
- *    before new memory.  A cache in use at that moment is skipped, and
+ *    before new memory.  The flush also hands the open batches to
+ *    call_rcu, so that a later reap or flush can give their slots back.  A cache in use at that moment is skipped, and
  *    an ENOMEM can then come while it holds free slots;
  *  - a compaction flushes the caches of the group when it begins, and
- *    again at its first step.  Until its end, frees bypass the caches.
+ *    again at its first step.  Until its end, frees bypass the caches
+ *    and the batches, and a batch reaped meanwhile goes to the arena.
  *    The free reads the group's @cache_bypass under the cache's lock.
  *    So a range which the pass empties reaches nr_live 0 and is
  *    reclaimed.  Pops stay on, but an empty cache does not refill.  The
  *    pass frees its old nodes with cds_ft_free_item_deferred, whose
  *    callback never fills a cache.  So those frees reach the arena even
  *    when they run after the pass's end;
- *  - cds_ft_group_cache_shrink flushes the caches of the group, waiting
- *    for each cache's lock.
+ *  - cds_ft_group_cache_shrink flushes the caches and the batches of
+ *    the group, waiting for each cache's lock (see BATCHED DEFERRED
+ *    FREES).
  * The bypass serves memory only.  Two other rules keep the slots of a
  * compaction's private ranges apart from the caches:
- *  - ft_cache_free checks recompact_private, so such a slot never
- *    enters a cache;
+ *  - ft_cache_free and ft_cache_defer check recompact_private, so such
+ *    a slot never enters a cache or a batch.  The reap asserts it in
+ *    debug builds;
  *  - while ft_recompact_alloc_tls is set, the compaction thread
  *    allocates from its private ranges only, and never pops a cache.
  *
@@ -1713,15 +1814,17 @@ static void ft_cache_stats_report(void)
 		s->ret += st->ret;
 		s->ret_slots += st->ret_slots;
 		s->busy += uatomic_load(&st->busy, CMM_RELAXED);
+		s->batch += st->batch;
+		s->reap += st->reap;
 	}
 	for (o = 0; o <= FT_ALLOC_ORDER_MAX; o++) {
 		struct ft_slab_cache_stats *s = &sum[o];
 
 		if (!nr[o])
 			continue;
-		fprintf(stderr, "FT_SLAB_CACHE order=%u caches=%u pop=%lu push=%lu refill=%lu refill_slots=%lu ret=%lu ret_slots=%lu busy=%lu\n",
+		fprintf(stderr, "FT_SLAB_CACHE order=%u caches=%u pop=%lu push=%lu refill=%lu refill_slots=%lu ret=%lu ret_slots=%lu busy=%lu batch=%lu reap=%lu\n",
 			o, nr[o], s->pop, s->push, s->refill, s->refill_slots,
-			s->ret, s->ret_slots, s->busy);
+			s->ret, s->ret_slots, s->busy, s->batch, s->reap);
 	}
 	fprintf(stderr, "FT_SLAB_CACHE grow_flushes=%lu\n",
 		uatomic_load(&ft_cache_grow_flushes, CMM_RELAXED));
@@ -1770,6 +1873,7 @@ struct ft_slab_cache *ft_cache_get(struct cds_ft_alloc_arena *arena)
 		return NULL;
 	pthread_mutex_init(&c->lock, NULL);
 	c->nr = 0;
+	c->open = c->queued = c->queued_tail = c->free_batches = NULL;
 #ifdef FT_SLAB_CACHE_STATS
 	c->st = calloc(1, sizeof(*c->st));
 	if (!c->st) {
@@ -1826,6 +1930,298 @@ void ft_cache_return(struct cds_ft_alloc_arena *arena,
 }
 
 /*
+ * Push @metadata_alloc on @c.  A full cache first gives its older half
+ * back to the arena.  Call with @c->lock held.
+ */
+static
+void ft_cache_push_locked(struct cds_ft_alloc_arena *arena,
+		struct ft_slab_cache *c,
+		struct cds_ft_metadata_alloc *metadata_alloc,
+		struct cds_list_head *reclaim)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	{
+		/*
+		 * Catch a double free into this cache.  Both copies would sit
+		 * in it, and two pops would hand the slot to two owners.
+		 * Without the caches, a double free is caught in two cases
+		 * only.  Either it drains the range (the nr_live assert), or
+		 * it repeats at once (the free-list head check in
+		 * ft_arena_put_locked).  This check sees only this cache.
+		 */
+		unsigned int i;
+
+		for (i = 0; i < c->nr; i++)
+			urcu_assert_debug(c->slot[i] != metadata_alloc);
+	}
+#endif
+	if (c->nr == arena->cache_max_slots) {
+		unsigned int half = arena->cache_max_slots / 2;
+
+		ft_cache_return(arena, c->slot, half, reclaim);
+		memmove(c->slot, c->slot + half,
+			(c->nr - half) * sizeof(c->slot[0]));
+		c->nr -= half;
+		FT_CACHE_STAT(c, ret, 1);
+		FT_CACHE_STAT(c, ret_slots, half);
+	}
+	/*
+	 * Write a free-list link over the parent word, as a free to the
+	 * arena does.  A stale reader of this slot is then caught (see
+	 * PER-CPU SLAB CACHES).  The pop clears the link.
+	 */
+	metadata_alloc->free_list_next = c->nr ? c->slot[c->nr - 1] :
+		metadata_alloc;
+	c->slot[c->nr++] = metadata_alloc;
+	FT_CACHE_STAT(c, push, 1);
+}
+
+/*
+ * BATCHED DEFERRED FREES.
+ *
+ * A free in a trie which is not exclusive must wait for a grace period
+ * before its slot is reused.  One call_rcu per slot made the call_rcu
+ * worker run one callback per slot.  The worker also freed each slot
+ * into the cache of the CPU it ran on.  That CPU is often not the one
+ * whose writers allocate the slot again.  The slot then reached those
+ * writers only through the arena: 49% of the frees went back to the
+ * arena, at 14 writers on 4-byte keys.  Instead,
+ * the freeing CPU's cache gathers its frees into a batch of up to
+ * FT_SLAB_BATCH slots, the way the rcu-txn engine retires its
+ * descriptors (urcu_txn_sw_retire):
+ *  - a free adds the slot to the cache's open batch.  It writes nothing
+ *    in the slot: readers may still use it;
+ *  - a full batch is handed to the group flavor's call_rcu, once;
+ *  - the callback only marks the batch done;
+ *  - a later alloc or deferred free on that cache reaps one done batch.
+ *    The reap notes each slot freed (ft_free_note) and pushes it on the
+ *    cache, as ft_cache_free does.
+ * So the worker runs one callback per batch, and no slot's cache line
+ * moves to the worker's CPU.  And a slot goes back to the cache of the
+ * CPU which freed it, where that CPU's writers allocate.
+ *
+ * The callback runs after the grace period.  It stores @done with
+ * release, and the reap loads it with acquire.  So the reap comes after
+ * the grace period: every reader of the batch's slots has finished.
+ * The store is the callback's last access to the batch, so the reap may
+ * reuse the record at once.
+ *
+ * A batch stays in its cache until an op on that cache reaps it, or a
+ * flush does.  So rcu_barrier alone does not give its slots back:
+ *  - an open batch is not handed to call_rcu until it fills;
+ *  - a done batch waits for the next op on its CPU.
+ * cds_ft_group_cache_shrink hands every open batch to call_rcu, calls
+ * rcu_barrier, then flushes.  A flush gives the slots of the done
+ * batches back to the arena, not to the cache.
+ *
+ * A free falls back to one call_rcu for its slot, with
+ * cds_ft_free_item_rcu, when the batch cannot take it:
+ *  - the CPU has no cache, or another thread holds its lock;
+ *  - a compaction is running;
+ *  - the slot's range is private to a compaction;
+ *  - no memory is left for a batch record.
+ */
+
+/*
+ * Return the size of a full batch.  It is FT_SLAB_BATCH, or half the
+ * cache when that is smaller.  One reap then fits in an empty cache.
+ */
+static inline
+unsigned int ft_cache_batch_len(struct cds_ft_alloc_arena *arena)
+{
+	unsigned int half = arena->cache_max_slots / 2;
+
+	return half < FT_SLAB_BATCH ? half : FT_SLAB_BATCH;
+}
+
+static
+void ft_slab_batch_done(struct rcu_head *head)
+{
+	struct ft_slab_batch *b = caa_container_of(head,
+			struct ft_slab_batch, head);
+
+	/* The last access to @b: the reap may reuse it at once. */
+	uatomic_store(&b->done, 1, CMM_RELEASE);
+}
+
+static
+void ft_slab_batch_call_rcu(struct cds_ft_alloc_arena *arena,
+		struct ft_slab_batch *b)
+{
+	arena->ft_group->flavor->update_call_rcu(&b->head, ft_slab_batch_done);
+}
+
+/*
+ * Queue the open batch of @c, if it has one, and hand it to call_rcu.
+ * Call with @c->lock held.  The hand-off is under the lock, so every
+ * batch on the queue has its callback queued.  So once a flush has
+ * taken @c->lock, a later rcu_barrier waits for the callback of every
+ * batch which the flush saw.
+ */
+static
+void ft_cache_close_open(struct cds_ft_alloc_arena *arena,
+		struct ft_slab_cache *c)
+{
+	struct ft_slab_batch *b = c->open;
+
+	if (!b)
+		return;
+	c->open = NULL;
+	b->done = 0;
+	b->next = NULL;
+	if (c->queued_tail)
+		c->queued_tail->next = b;
+	else
+		c->queued = b;
+	c->queued_tail = b;
+	FT_CACHE_STAT(c, batch, 1);
+	ft_slab_batch_call_rcu(arena, b);
+}
+
+/*
+ * Take the oldest batch of @c off its queue if its callback ran.  Return
+ * it, or NULL.  Call with @c->lock held.
+ */
+static
+struct ft_slab_batch *ft_cache_pop_done(struct ft_slab_cache *c)
+{
+	struct ft_slab_batch *b = c->queued;
+
+	if (!b || !uatomic_load(&b->done, CMM_ACQUIRE))
+		return NULL;
+	c->queued = b->next;
+	if (!c->queued)
+		c->queued_tail = NULL;
+	FT_CACHE_STAT(c, reap, 1);
+	return b;
+}
+
+static
+void ft_cache_recycle_batch(struct ft_slab_cache *c, struct ft_slab_batch *b)
+{
+	b->next = c->free_batches;
+	c->free_batches = b;
+}
+
+/*
+ * Give the slots of the done batch @b back.  They go on @c, unless
+ * @to_arena is set.  @b goes on the records to reuse.  Call with
+ * @c->lock held.
+ */
+static
+void ft_cache_reap_batch(struct cds_ft_alloc_arena *arena,
+		struct ft_slab_cache *c, struct ft_slab_batch *b,
+		bool to_arena, struct cds_list_head *reclaim)
+{
+	struct cds_ft_metadata_alloc *slot[FT_SLAB_BATCH];
+	unsigned int i, n = 0;
+
+	for (i = 0; i < b->nr; i++) {
+		struct cds_ft_metadata_alloc *m = b->slot[i];
+
+		ft_free_note(&m->metadata);
+		/*
+		 * ft_cache_defer read the flag false, and the callback's
+		 * release orders that read before this one.  The
+		 * compaction sets the flag only on a range which
+		 * range_create just made, before any slot of it is live.
+		 * A slot in a batch is live, so the flag is still false.
+		 */
+		urcu_assert_debug(!CMM_LOAD_SHARED(
+			cds_ft_metadata_to_range(&m->metadata)->recompact_private));
+		if (to_arena)
+			slot[n++] = m;
+		else
+			ft_cache_push_locked(arena, c, m, reclaim);
+	}
+	if (n) {
+		pthread_mutex_lock(&arena->lock);
+		for (i = 0; i < n; i++) {
+			struct cds_ft_alloc_range *range =
+				cds_ft_metadata_to_range(&slot[i]->metadata);
+
+			if (ft_arena_free_locked(arena, range, slot[i]))
+				cds_list_add(&range->node, reclaim);
+		}
+		pthread_mutex_unlock(&arena->lock);
+	}
+	ft_cache_recycle_batch(c, b);
+}
+
+/*
+ * Reap one done batch of @c, if there is one.  During a compaction, its
+ * slots go to the arena.  Call with @c->lock held.
+ */
+static inline
+void ft_cache_reap_one(struct cds_ft_alloc_arena *arena,
+		struct ft_slab_cache *c, struct cds_list_head *reclaim)
+{
+	struct ft_slab_batch *b = ft_cache_pop_done(c);
+
+	if (b)
+		ft_cache_reap_batch(arena, c, b,
+			uatomic_load(&arena->ft_group->cache_bypass, CMM_RELAXED),
+			reclaim);
+}
+
+/*
+ * Free @metadata_alloc after a grace period, through the current CPU's
+ * open batch (see BATCHED DEFERRED FREES).  Return false when the caller
+ * must use one call_rcu for this slot instead.
+ */
+static
+bool ft_cache_defer(struct cds_ft_alloc_arena *arena,
+		struct cds_ft_alloc_range *range,
+		struct cds_ft_metadata_alloc *metadata_alloc)
+{
+	struct cds_list_head reclaim;
+	struct ft_slab_batch *b;
+	struct ft_slab_cache *c;
+
+	/* The slot would go to the arena anyway (see ft_cache_free). */
+	if (CMM_LOAD_SHARED(range->recompact_private))
+		return false;
+	c = ft_cache_get(arena);
+	if (!c)
+		return false;
+	if (pthread_mutex_trylock(&c->lock)) {
+#ifdef FT_SLAB_CACHE_STATS
+		uatomic_inc(&c->st->busy);
+#endif
+		return false;
+	}
+	/*
+	 * During a compaction, a batch would keep its slots out of the
+	 * arena until a reap.  One call_rcu per slot gives them to the arena
+	 * when its grace period ends.
+	 */
+	if (uatomic_load(&arena->ft_group->cache_bypass, CMM_RELAXED))
+		goto fallback;
+	b = c->open;
+	if (!b) {
+		b = c->free_batches;
+		if (b)
+			c->free_batches = b->next;
+		else if (!(b = malloc(sizeof(*b))))
+			goto fallback;
+		b->nr = 0;
+		c->open = b;
+	}
+	b->slot[b->nr++] = metadata_alloc;
+	if (b->nr == ft_cache_batch_len(arena))
+		ft_cache_close_open(arena, c);
+	CDS_INIT_LIST_HEAD(&reclaim);
+	ft_cache_reap_one(arena, c, &reclaim);
+	pthread_mutex_unlock(&c->lock);
+	ft_arena_reclaim_list(arena, &reclaim);
+	return true;
+
+fallback:
+	pthread_mutex_unlock(&c->lock);
+	return false;
+}
+
+/*
  * Allocate a slot from the current CPU's cache, and clear it.  Return
  * NULL when the caller must use the arena instead:
  *  - the CPU has no cache, or another thread holds its lock;
@@ -1837,6 +2233,7 @@ struct cds_ft_metadata_alloc *ft_cache_alloc(struct cds_ft_alloc_arena *arena)
 {
 	struct cds_ft_metadata_alloc *item;
 	struct ft_slab_cache *c = ft_cache_get(arena);
+	struct cds_list_head reclaim;
 
 	if (!c)
 		return NULL;
@@ -1846,6 +2243,9 @@ struct cds_ft_metadata_alloc *ft_cache_alloc(struct cds_ft_alloc_arena *arena)
 #endif
 		return NULL;
 	}
+	CDS_INIT_LIST_HEAD(&reclaim);
+	if (caa_unlikely(c->queued))
+		ft_cache_reap_one(arena, c, &reclaim);
 	if (!c->nr) {
 		unsigned int want = arena->cache_max_slots / 2;
 		bool bump, need_grow = false;
@@ -1869,11 +2269,13 @@ struct cds_ft_metadata_alloc *ft_cache_alloc(struct cds_ft_alloc_arena *arena)
 	item = c->slot[--c->nr];
 	FT_CACHE_STAT(c, pop, 1);
 	pthread_mutex_unlock(&c->lock);
+	ft_arena_reclaim_list(arena, &reclaim);
 	ft_clear_reused_slot(arena, item);
 	return item;
 
 bypass:
 	pthread_mutex_unlock(&c->lock);
+	ft_arena_reclaim_list(arena, &reclaim);
 	return NULL;
 }
 
@@ -1895,7 +2297,7 @@ bool ft_cache_free(struct cds_ft_alloc_arena *arena,
 
 	/*
 	 * A private range's slots must not be handed out to other ops (see
-	 * ft_do_free_item).  The flag is read without the lock.  The
+	 * ft_arena_free_locked).  The flag is read without the lock.  The
 	 * compaction thread stores it before the range hands out its first
 	 * slot, and every free of such a slot comes after that store:
 	 *  - the compaction thread frees in program order;
@@ -1924,52 +2326,19 @@ bool ft_cache_free(struct cds_ft_alloc_arena *arena,
 		pthread_mutex_unlock(&c->lock);
 		return false;
 	}
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-	{
-		/*
-		 * Catch a double free into this cache.  Both copies would sit
-		 * in it, and two pops would hand the slot to two owners.
-		 * Without the caches, a double free is caught in two cases
-		 * only.  Either it drains the range (the nr_live assert), or
-		 * it repeats at once (the free-list head check in
-		 * ft_arena_put_locked).  This check sees only the current
-		 * CPU's cache.
-		 */
-		unsigned int i;
-
-		for (i = 0; i < c->nr; i++)
-			urcu_assert_debug(c->slot[i] != metadata_alloc);
-	}
-#endif
 	CDS_INIT_LIST_HEAD(&reclaim);
-	if (c->nr == arena->cache_max_slots) {
-		unsigned int half = arena->cache_max_slots / 2;
-
-		ft_cache_return(arena, c->slot, half, &reclaim);
-		memmove(c->slot, c->slot + half,
-			(c->nr - half) * sizeof(c->slot[0]));
-		c->nr -= half;
-		FT_CACHE_STAT(c, ret, 1);
-		FT_CACHE_STAT(c, ret_slots, half);
-	}
-	/*
-	 * Write a free-list link over the parent word, as a free to the
-	 * arena does.  A stale reader of this slot is then caught (see
-	 * PER-CPU SLAB CACHES).  The pop clears the link.
-	 */
-	metadata_alloc->free_list_next = c->nr ? c->slot[c->nr - 1] :
-		metadata_alloc;
-	c->slot[c->nr++] = metadata_alloc;
-	FT_CACHE_STAT(c, push, 1);
+	ft_cache_push_locked(arena, c, metadata_alloc, &reclaim);
 	pthread_mutex_unlock(&c->lock);
 	ft_arena_reclaim_list(arena, &reclaim);
 	return true;
 }
 
 /*
- * Give every slot of every cache of @arena back to it.  With @wait, wait
- * for each cache's lock.  Without it, skip a cache whose lock is held: its
- * holder is using it.
+ * Give every slot of every cache of @arena back to it, and the slots of
+ * every done batch.  With @wait, wait for each cache's lock.  Without
+ * it, skip a cache whose lock is held: its holder is using it.  Also
+ * hand each open batch to call_rcu.  A later reap or flush, once the
+ * batch's callback has run, gives its slots back.
  */
 static
 void ft_cache_flush_arena(struct cds_ft_alloc_arena *arena, bool wait)
@@ -1983,6 +2352,7 @@ void ft_cache_flush_arena(struct cds_ft_alloc_arena *arena, bool wait)
 	for (i = 0; i < arena->nr_cache; i++) {
 		struct ft_slab_cache *c =
 			uatomic_load(&arena->cache[i], CMM_ACQUIRE);
+		struct ft_slab_batch **pb, *b;
 
 		if (!c)
 			continue;
@@ -1990,6 +2360,19 @@ void ft_cache_flush_arena(struct cds_ft_alloc_arena *arena, bool wait)
 			pthread_mutex_lock(&c->lock);
 		else if (pthread_mutex_trylock(&c->lock))
 			continue;
+		ft_cache_close_open(arena, c);
+		/* Every done batch, not only those at the head. */
+		c->queued_tail = NULL;
+		for (pb = &c->queued; (b = *pb); ) {
+			if (!uatomic_load(&b->done, CMM_ACQUIRE)) {
+				c->queued_tail = b;
+				pb = &b->next;
+				continue;
+			}
+			*pb = b->next;
+			FT_CACHE_STAT(c, reap, 1);
+			ft_cache_reap_batch(arena, c, b, true, &reclaim);
+		}
 		if (c->nr) {
 			ft_cache_return(arena, c->slot, c->nr, &reclaim);
 			FT_CACHE_STAT(c, ret, 1);
@@ -2057,8 +2440,8 @@ void ft_alloc_cache_bypass_end(struct cds_ft_group *g)
 }
 
 /*
- * Add the slots in the caches of @arena to *@nr.  Return true if @arena
- * uses caches, even if no CPU has created one yet.
+ * Add the slots in the caches of @arena, and in their batches, to *@nr.
+ * Return true if @arena uses caches, even if no CPU has created one yet.
  */
 static
 bool ft_cache_count_arena(struct cds_ft_alloc_arena *arena, long *nr)
@@ -2070,19 +2453,24 @@ bool ft_cache_count_arena(struct cds_ft_alloc_arena *arena, long *nr)
 	for (i = 0; i < arena->nr_cache; i++) {
 		struct ft_slab_cache *c =
 			uatomic_load(&arena->cache[i], CMM_ACQUIRE);
+		struct ft_slab_batch *b;
 
 		if (!c)
 			continue;
 		pthread_mutex_lock(&c->lock);
 		*nr += c->nr;
+		if (c->open)
+			*nr += c->open->nr;
+		for (b = c->queued; b; b = b->next)
+			*nr += b->nr;
 		pthread_mutex_unlock(&c->lock);
 	}
 	return true;
 }
 
 /*
- * Test hook.  Return the number of free slots in the slab caches of @g,
- * or -1 when no arena of @g uses caches.
+ * Test hook.  Return the number of slots held by the slab caches of @g
+ * and by their batches, or -1 when no arena of @g uses caches.
  */
 long _cds_ft_debug_cache_slots(struct cds_ft_group *g);
 long _cds_ft_debug_cache_slots(struct cds_ft_group *g)
@@ -2131,6 +2519,13 @@ bool ft_cache_free(struct cds_ft_alloc_arena *arena __attribute__((unused)),
 
 static void ft_cache_flush_arena(struct cds_ft_alloc_arena *arena __attribute__((unused)),
 		bool wait __attribute__((unused))) {}
+static inline
+bool ft_cache_defer(struct cds_ft_alloc_arena *arena __attribute__((unused)),
+		struct cds_ft_alloc_range *range __attribute__((unused)),
+		struct cds_ft_metadata_alloc *metadata_alloc __attribute__((unused)))
+{
+	return false;
+}
 static void ft_cache_flush_group(struct cds_ft_group *g __attribute__((unused))) {}
 void ft_alloc_cache_bypass_begin(struct cds_ft_group *g __attribute__((unused))) {}
 void ft_alloc_cache_sweep(struct cds_ft_group *g __attribute__((unused))) {}
@@ -2143,8 +2538,15 @@ long _cds_ft_debug_cache_slots(struct cds_ft_group *g __attribute__((unused)))
 }
 #endif /* FT_SLAB_CACHE */
 
+/*
+ * The first flush hands the open batches to call_rcu.  rcu_barrier waits
+ * for their callbacks, and for the per-slot callbacks of the frees which
+ * fell back.  The second flush gives the slots of the batches back.
+ */
 void cds_ft_group_cache_shrink(struct cds_ft_group *ft_group)
 {
+	ft_cache_flush_group(ft_group);
+	ft_group->flavor->barrier();
 	ft_cache_flush_group(ft_group);
 }
 
@@ -3128,45 +3530,50 @@ struct cds_ft_metadata *cds_ft_alloc_cell_item(struct cds_ft *ft)
 }
 
 /*
+ * Record the free of @metadata in the non-owner-clear detector
+ * (FT_DT_NOTE_FREED) and in the item_reclaim trace event.  Every route
+ * which gives a slot back to an arena or a cache must call this
+ * function.  ft_do_free_item calls it for the
+ * direct frees, the call_rcu callbacks and the arena drain's bulk
+ * reclaim.  ft_cache_reap_batch calls it for the batches.  Do not move
+ * it to the wrappers (cds_ft_free_item and its siblings): they miss
+ * those routes.
+ *
+ * The non-owner-clear table is keyed by ADDRESS.  A free which the table
+ * does not see leaves a stale "held by tid T" against the slot.  When
+ * the allocator hands the slot out again, the next legitimate take of
+ * the NEW item reads as a steal.
+ */
+static
+void ft_free_note(struct cds_ft_metadata *metadata __attribute__((unused)))
+{
+	FT_DT_NOTE_FREED(metadata);
+
+#ifdef FT_ENABLE_TRACING
+	/*
+	 * THE push itself.  It is keyed on the ITEM pointer, to match
+	 * item_alloc / item_free.  @via 0 means that no site set it: a
+	 * call_rcu callback, or the reap of a batch.
+	 */
+	FT_TP(item_reclaim, cds_ft_metadata_to_item(metadata),
+		(unsigned int) (ft_dbg_free_via ? ft_dbg_free_via
+					: FT_DBG_VIA_RCU));
+#endif
+}
+
+/*
  * Free @metadata now.  The call_rcu callbacks and the exclusive-mode
- * fast path share this body.  It frees the extended density counters.
- * Then it poisons the slot (FT_IMMEDIATE_FREE testing mode), or returns
- * the slot to the current CPU's slab cache or to the arena.  With
- * @may_cache false, the slot goes to the arena (see
+ * fast path share this body.  It poisons the slot (FT_IMMEDIATE_FREE
+ * testing mode), or returns the slot to the current CPU's slab cache or
+ * to the arena.  With @may_cache false, the slot goes to the arena (see
  * cds_ft_free_item_deferred for why).
  */
 static
 void ft_do_free_item(struct cds_ft_metadata *metadata,
 		bool may_cache __attribute__((unused)))
 {
-	/*
-	 * ☞ THE HOOK BELONGS AT THE CHOKEPOINT, NOT AT THE WRAPPERS.
-	 *
-	 * The hook used to sit on cds_ft_free_item / _unpublished /
-	 * _deferred.  Between them, those miss TWO routes back to the arena:
-	 *  - the arena drain's bulk reclaim;
-	 *  - cds_ft_free_item_rcu, the call_rcu callback (the common one).
-	 *
-	 * The non-owner-clear table is keyed by ADDRESS.  A free that the
-	 * table does not see leaves a stale "held by tid T" against the
-	 * chunk.  The allocator then hands the chunk out again.  The next
-	 * legitimate take of the NEW item reads as a steal.
-	 *
-	 * Every route ends here.  This is the only place that cannot be
-	 * missed.
-	 */
-	FT_DT_NOTE_FREED(metadata);
+	ft_free_note(metadata);
 
-#ifdef FT_ENABLE_TRACING
-	/*
-	 * THE push itself.  It is keyed on the ITEM pointer, to match
-	 * item_alloc / item_free.  @via 0 means that no site set it.  For
-	 * this function, that means one of the call_rcu callbacks.
-	 */
-	FT_TP(item_reclaim, cds_ft_metadata_to_item(metadata),
-		(unsigned int) (ft_dbg_free_via ? ft_dbg_free_via
-					: FT_DBG_VIA_RCU));
-#endif
 	struct cds_ft_metadata_alloc *metadata_alloc;
 
 	metadata_alloc =
@@ -3211,36 +3618,7 @@ void ft_do_free_item(struct cds_ft_metadata *metadata,
 		if (may_cache && ft_cache_free(arena, range, metadata_alloc))
 			return;
 		pthread_mutex_lock(&arena->lock);
-		if (caa_unlikely(range->recompact_private)) {
-			/*
-			 * The range belongs to the private context of an
-			 * in-flight compaction.  Two things must not happen:
-			 *
-			 *  - Unlinking range->node here, as the reclaim arm
-			 *    below does.  range->node sits on the context's
-			 *    own list (ctx->all).  The compactor thread
-			 *    mutates that list under the per-arena locks of
-			 *    OTHER arenas.  The unlink would corrupt it.
-			 *
-			 *  - Pushing the range onto partial_ranges.
-			 *    Unrelated allocations would then land INSIDE
-			 *    the private range.
-			 *    cds_ft_metadata_in_recompact_private would
-			 *    misclassify them as already-relocated.
-			 *
-			 * So thread the slot on the range's own free list
-			 * only.  ft_recompact_alloc_merge restores the
-			 * partial/reclaim invariants when the range becomes
-			 * ordinary.
-			 */
-			assert(range->nr_live > 0);
-			range->nr_live--;
-			metadata_alloc->free_list_next = range->free_list_head;
-			range->free_list_head = metadata_alloc;
-			pthread_mutex_unlock(&arena->lock);
-			return;
-		}
-		reclaim = ft_arena_put_locked(arena, range, metadata_alloc);
+		reclaim = ft_arena_free_locked(arena, range, metadata_alloc);
 		pthread_mutex_unlock(&arena->lock);
 		if (reclaim)
 			ft_arena_reclaim_range(arena, range);
@@ -3527,6 +3905,9 @@ void cds_ft_free_item(struct cds_ft *ft, struct cds_ft_metadata *metadata)
 		struct cds_ft_alloc_arena *arena = range->arena;
 		const struct rcu_flavor_struct *flavor = arena->ft_group->flavor;
 
+		/* Usually one call_rcu per batch (BATCHED DEFERRED FREES). */
+		if (ft_cache_defer(arena, range, metadata_alloc))
+			return;
 		flavor->update_call_rcu(&metadata_alloc->rcu_head, cds_ft_free_item_rcu);
 	}
 #endif
@@ -3811,7 +4192,10 @@ void cds_ft_free_item_deferred(struct cds_ft *ft,
  * Return the number of live items in the arenas of the group of @ft:
  * nodes, compressed nodes and cells, reserved items included.  A test
  * compares it before and after an op which must leave the trie as it
- * was.  It must run with no writer active, after rcu_barrier().  It first
+ * was.  It must run with no writer active, from a thread registered with
+ * the group's RCU flavor (online under QSBR), outside any read-side
+ * critical section.  It first calls
+ * cds_ft_group_cache_shrink, which waits for the deferred frees and
  * gives the slots of the group's slab caches back to their ranges.  This
  * can reclaim ranges, so a call changes the allocation pattern which
  * follows.
@@ -3824,8 +4208,11 @@ unsigned long _cds_ft_debug_live_items(struct cds_ft *ft)
 	unsigned long sum = 0;
 	int i, n = 0;
 
-	/* A slot in a slab cache is free, but counts as live in its range. */
-	ft_cache_flush_group(g);
+	/*
+	 * A slot in a slab cache or in a batch is free, but counts as live
+	 * in its range.
+	 */
+	cds_ft_group_cache_shrink(g);
 	for (i = 0; i <= FT_ALLOC_ORDER_MAX; i++) {
 		a[n++] = g->arena_order[i];
 		a[n++] = g->compressed_arena_order[i];

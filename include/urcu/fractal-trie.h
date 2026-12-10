@@ -755,16 +755,25 @@ struct cds_ft_external_arena_attr;
  * each cached slot keeps its whole range resident, and a range is up to
  * 2 MiB.  So one CPU can keep up to (4 KiB / node size) ranges of an
  * arena resident.  This happens after the tries of a group remove most
- * of their keys.  Three things give the cached slots back:
+ * of their keys.  A remove in a trie which is not exclusive frees its
+ * nodes only after a grace period.  Each CPU gathers these frees in a
+ * batch of up to 32 slots per arena.  A batch waits for its grace
+ * period only once it is full.  Its slots then reach the cache at the
+ * next allocation on that CPU, or at its next such free.  So
+ * rcu_barrier() alone does not give them back.  Three things give the
+ * cached slots back:
  *   - before an arena maps a new range, it empties the caches which no
- *     thread is using at that moment;
+ *     thread is using at that moment.  Their partial batches then wait
+ *     for their grace period without waiting to fill;
  *   - cds_ft_compact empties all the caches of the group when it begins.
  *     The old copies of the nodes it moved are freed after a grace period,
  *     to the arena and never to a cache.  To wait for those frees, call
  *     the rcu_barrier() of the group's RCU flavor after cds_ft_compact or
  *     cds_ft_compact_end.  Nodes which writers free during or after the
- *     pass can still go to a cache;
- *   - cds_ft_group_cache_shrink empties all the caches of the group.
+ *     pass can still go to a cache.  So can nodes freed before the pass,
+ *     when their batch was still waiting for its grace period;
+ *   - cds_ft_group_cache_shrink empties all the caches and batches of
+ *     the group.
  * With RSS, the arenas keep no such cache.
  */
 enum cds_ft_optimize {
@@ -2728,9 +2737,11 @@ enum cds_ft_status cds_ft_group_create(const struct cds_ft_group_attr *attr,
  *
  * The tries of a group free their nodes after a grace period, and
  * cds_ft_destroy() does not wait for these frees.  This function
- * does: it calls rcu_barrier() before it frees the group's memory.
- * When it returns, the memory of the group and of all its tries is
- * returned.  The call takes about one grace period.  Like
+ * does: it calls cds_ft_group_cache_shrink(), which calls
+ * rcu_barrier(), before it frees the group's memory.  When it returns,
+ * the memory of the group and of all its tries is returned.  The call
+ * takes about one grace period.  The calling thread must be registered
+ * with the group's RCU flavor, and online under QSBR.  Like
  * rcu_barrier(), it must not be called from within a read-side
  * critical section, nor from a call_rcu callback.
  */
@@ -2752,24 +2763,25 @@ enum cds_ft_status cds_ft_group_destroy(struct cds_ft_group *ft_group);
  *
  * A remove frees the internal nodes and ordered-list cells which the
  * trie no longer needs.  Unless the trie is exclusive
- * (cds_ft_make_exclusive()), it frees them from a call_rcu callback,
- * after a grace period.  Until then, their slots are not free.  To give
- * back the slots of the removes done so far, call the rcu_barrier() of
- * the group's RCU flavor before this function.
+ * (cds_ft_make_exclusive()), their slots are free only after a grace
+ * period.  Each CPU gathers the slots it frees into batches, which wait
+ * for a grace period together.  This function waits for those frees: it
+ * calls the rcu_barrier() of the group's RCU flavor.  When it returns,
+ * every slot freed before the call is back in its arena.  Slots freed
+ * during the call can stay in any cache or batch, and the caches fill
+ * again as the tries change.
  *
- * When it returns, no slot freed before the call is left in a cache.
- * Slots freed during the call can stay in any cache, and the caches
- * fill again as the tries change.
- *
- * With CDS_FT_OPTIMIZE_RSS, the group has no slab cache, and this
- * function does nothing.
+ * With CDS_FT_OPTIMIZE_RSS, the group has no slab cache.  This function
+ * then only waits for the frees.
  *
  * It may run concurrently with any operation on the tries of the group,
  * cds_ft_compact() included, but not with cds_ft_group_destroy().  It
  * waits for the lock of each cache, which other threads hold only for
- * short sections.  It does not wait for a grace period, so it may be
- * called from within a read-side critical section, and from a thread
- * which is not registered with RCU.  It is not async-signal-safe.
+ * short sections.  It takes about one grace period.  It hands batches
+ * to call_rcu(), so the calling thread must be registered with the
+ * group's RCU flavor, and online under QSBR.  Like rcu_barrier(), it
+ * must not be called from within a read-side critical section, nor
+ * from a call_rcu callback.  It is not async-signal-safe.
  */
 void cds_ft_group_cache_shrink(struct cds_ft_group *ft_group);
 
