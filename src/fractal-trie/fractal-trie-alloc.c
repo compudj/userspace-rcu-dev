@@ -197,7 +197,7 @@ struct cds_ft_alloc_arena {
 	 * Ranges that currently hold reusable freed slots, in MRU order.
 	 * These are the ranges whose per-range free_list_head != NULL.
 	 *
-	 * cds_ft_do_free_item moves a range to the head when a slot is
+	 * ft_arena_put_locked moves a range to the head when a slot is
 	 * freed into it.  So the next allocation reuses the hottest
 	 * just-freed slot.  This recovers the locality that the former
 	 * single per-arena freelist provided.
@@ -1381,7 +1381,7 @@ void ft_recompact_alloc_merge(struct ft_recompact_alloc_ctx *ctx)
 			/*
 			 * Slots freed while the range was private were threaded
 			 * on its own free list WITHOUT the partial_ranges
-			 * listing (see cds_ft_do_free_item).  Restore the
+			 * listing (see ft_do_free_item).  Restore the
 			 * "listed iff free_list_head != NULL" invariant, so
 			 * that the general allocator can reuse them.
 			 */
@@ -1554,7 +1554,7 @@ room_left:
  * @arena->lock.  Otherwise, put the slot on its range's free list and
  * return false.
  *
- * The range must not be private to a compaction (see cds_ft_do_free_item).
+ * The range must not be private to a compaction (see ft_do_free_item).
  * Call with @arena->lock held.
  */
 static inline
@@ -1668,8 +1668,9 @@ void ft_arena_reclaim_list(struct cds_ft_alloc_arena *arena,
  *    The free reads the group's @cache_bypass under the cache's lock.
  *    So a range which the pass empties reaches nr_live 0 and is
  *    reclaimed.  Pops stay on, but an empty cache does not refill.  The
- *    frees of the pass's old nodes which run after its end go to the
- *    caches again.
+ *    pass frees its old nodes with cds_ft_free_item_deferred, whose
+ *    callback never fills a cache.  So those frees reach the arena even
+ *    when they run after the pass's end.
  * The bypass serves memory only.  Two other rules keep the slots of a
  * compaction's private ranges apart from the caches:
  *  - ft_cache_free checks recompact_private, so such a slot never
@@ -1890,7 +1891,7 @@ bool ft_cache_free(struct cds_ft_alloc_arena *arena,
 
 	/*
 	 * A private range's slots must not be handed out to other ops (see
-	 * cds_ft_do_free_item).  The flag is read without the lock.  The
+	 * ft_do_free_item).  The flag is read without the lock.  The
 	 * compaction thread stores it before the range hands out its first
 	 * slot, and every free of such a slot comes after that store:
 	 *  - the compaction thread frees in program order;
@@ -3062,13 +3063,16 @@ struct cds_ft_metadata *cds_ft_alloc_cell_item(struct cds_ft *ft)
 }
 
 /*
- * Synchronous free body shared by the call_rcu callback and the
- * exclusive-mode fast path.  Frees the extended density counters,
- * then either poisons the slot (FT_IMMEDIATE_FREE testing mode) or
- * returns the slot to the arena free list.
+ * Free @metadata now.  The call_rcu callbacks and the exclusive-mode
+ * fast path share this body.  It frees the extended density counters.
+ * Then it poisons the slot (FT_IMMEDIATE_FREE testing mode), or returns
+ * the slot to the current CPU's slab cache or to the arena.  With
+ * @may_cache false, the slot goes to the arena (see
+ * cds_ft_free_item_deferred for why).
  */
 static
-void cds_ft_do_free_item(struct cds_ft_metadata *metadata)
+void ft_do_free_item(struct cds_ft_metadata *metadata,
+		bool may_cache __attribute__((unused)))
 {
 	/*
 	 * ☞ THE HOOK BELONGS AT THE CHOKEPOINT, NOT AT THE WRAPPERS.
@@ -3092,7 +3096,7 @@ void cds_ft_do_free_item(struct cds_ft_metadata *metadata)
 	/*
 	 * THE push itself.  It is keyed on the ITEM pointer, to match
 	 * item_alloc / item_free.  @via 0 means that no site set it.  For
-	 * this function, that means the call_rcu callback.
+	 * this function, that means one of the call_rcu callbacks.
 	 */
 	FT_TP(item_reclaim, cds_ft_metadata_to_item(metadata),
 		(unsigned int) (ft_dbg_free_via ? ft_dbg_free_via
@@ -3139,7 +3143,7 @@ void cds_ft_do_free_item(struct cds_ft_metadata *metadata)
 		struct cds_ft_alloc_arena *arena = range->arena;
 		bool reclaim;
 
-		if (ft_cache_free(arena, range, metadata_alloc))
+		if (may_cache && ft_cache_free(arena, range, metadata_alloc))
 			return;
 		pthread_mutex_lock(&arena->lock);
 		if (caa_unlikely(range->recompact_private)) {
@@ -3177,6 +3181,12 @@ void cds_ft_do_free_item(struct cds_ft_metadata *metadata)
 			ft_arena_reclaim_range(arena, range);
 	}
 #endif
+}
+
+static
+void cds_ft_do_free_item(struct cds_ft_metadata *metadata)
+{
+	ft_do_free_item(metadata, true);
 }
 
 /*
@@ -3273,7 +3283,7 @@ int ft_trace_frozen;
 
 #ifdef FT_ENABLE_TRACING
 /*
- * The reclaim ROUTE, so cds_ft_do_free_item can say which path pushed an item
+ * The reclaim ROUTE, so ft_do_free_item can say which path pushed an item
  * back on the freelist.  Normally maintained by FT_DEBUG_CLIMB_AUDIT; tracing
  * needs it independently, and the two must not define it twice.
  */
@@ -3367,6 +3377,7 @@ static void __attribute__((destructor)) ft_raf_report(void)
 #define FT_RAF_KIND_GP	FT_RAF_KIND_DEFERRED
 #endif
 
+#ifndef FT_IMMEDIATE_FREE
 static
 void cds_ft_free_item_rcu(struct rcu_head *rcu_head)
 {
@@ -3374,6 +3385,16 @@ void cds_ft_free_item_rcu(struct rcu_head *rcu_head)
 		caa_container_of(rcu_head, struct cds_ft_metadata_alloc, rcu_head);
 	cds_ft_do_free_item(&metadata_alloc->metadata);
 }
+
+/* The callback of cds_ft_free_item_deferred: it never fills a cache. */
+static
+void cds_ft_free_item_rcu_arena(struct rcu_head *rcu_head)
+{
+	struct cds_ft_metadata_alloc *metadata_alloc =
+		caa_container_of(rcu_head, struct cds_ft_metadata_alloc, rcu_head);
+	ft_do_free_item(&metadata_alloc->metadata, false);
+}
+#endif
 
 /*
  * Release a metadata slot back to its arena.
@@ -3389,7 +3410,7 @@ void cds_ft_free_item_rcu(struct rcu_head *rcu_head)
  * immediately.  This avoids the call_rcu round-trip.
  *
  * FT_IMMEDIATE_FREE testing mode poisons every slot in either
- * mode (see cds_ft_do_free_item).
+ * mode (see ft_do_free_item).
  */
 void cds_ft_free_item(struct cds_ft *ft, struct cds_ft_metadata *metadata)
 {
@@ -3640,6 +3661,13 @@ void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
  *
  * (FT_IMMEDIATE_FREE testing mode keeps its poison-now behavior, like
  * cds_ft_free_item.)
+ *
+ * The slot goes back to the arena, never to a slab cache.  The callback
+ * can run after cds_ft_compact_end, when frees use the caches again.  A
+ * cached slot would keep its range resident.  A program which calls
+ * rcu_barrier() after cds_ft_compact would then not get that memory
+ * back.  The other callers (the old root, the rekey's old S_top) are
+ * rare, so their arena lock costs little.
  */
 /*
  * ☠ THE LEAK BALANCE IS THIS FUNCTION'S JOB, NOT ITS CALLERS'.
@@ -3706,7 +3734,8 @@ void cds_ft_free_item_deferred(struct cds_ft *ft,
 	struct cds_ft_alloc_arena *arena = range->arena;
 	const struct rcu_flavor_struct *flavor = arena->ft_group->flavor;
 
-	flavor->update_call_rcu(&metadata_alloc->rcu_head, cds_ft_free_item_rcu);
+	flavor->update_call_rcu(&metadata_alloc->rcu_head,
+		cds_ft_free_item_rcu_arena);
 	}
 #endif
 }

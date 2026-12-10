@@ -6725,7 +6725,7 @@ struct cds_ft_alloc_range {
 	 * for an allocation or a cache refill.  ft_arena_put_locked
 	 * decrements it when a slot comes back, from a free or a cache
 	 * return.  The private ranges of a compaction are counted in
-	 * cds_ft_arena_alloc and cds_ft_do_free_item directly.  So a range
+	 * cds_ft_arena_alloc and ft_do_free_item directly.  So a range
 	 * with a slot in a cache cannot drain.  A range whose nr_live
 	 * reaches 0 holds no live nodes, and is a candidate for reclaiming
 	 * its backing pages to the OS.

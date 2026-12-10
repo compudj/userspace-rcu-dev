@@ -21,7 +21,7 @@
  * Relocate every internal node of a trie into fresh, densely-packed
  * allocations, in DFS descent order.  This defragments the node arenas.
  * The old ranges drain as relocated nodes are freed.  The allocator reclaims
- * the ranges that become empty (see cds_ft_do_free_item).
+ * the ranges that become empty (see ft_do_free_item).
  *
  * The relative layout order is not a measurable performance lever: DFS,
  * BFS+DFS and density-DFS all tie.  The win is to recover the locality lost

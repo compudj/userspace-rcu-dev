@@ -759,6 +759,11 @@ struct cds_ft_external_arena_attr;
  *   - before an arena maps a new range, it empties the caches which no
  *     thread is using at that moment;
  *   - cds_ft_compact empties all the caches of the group when it begins.
+ *     The old copies of the nodes it moved are freed after a grace period,
+ *     to the arena and never to a cache.  To wait for those frees, call
+ *     the rcu_barrier() of the group's RCU flavor after cds_ft_compact or
+ *     cds_ft_compact_end.  Nodes which writers free during or after the
+ *     pass can still go to a cache.
  * With RSS, the arenas keep no such cache.
  */
 enum cds_ft_optimize {
@@ -5048,10 +5053,11 @@ enum cds_ft_compact_status {
  * trie's point writers take the lane too, one at a time.  So the call
  * completes beside steady writers.
  *
- * Memory reclaim is deferred (RCU grace period): resident memory does not
- * drop synchronously when this returns, but once a grace period has
- * elapsed.  A caller that needs to observe the lower RSS (e.g. before
- * measuring) must wait for a grace period itself, for example rcu_barrier().
+ * Memory reclaim is deferred: call_rcu callbacks free the old copies,
+ * after a grace period.  So resident memory does not drop when this
+ * returns.  A caller that needs to observe the lower RSS (e.g. before
+ * measuring) must call the rcu_barrier() of the group's RCU flavor after
+ * this returns.
  *
  * Grace periods must be able to complete DURING the call as well: each
  * relocation retires memory after one, and a pass which holds them all up

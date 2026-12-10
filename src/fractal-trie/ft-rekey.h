@@ -7556,7 +7556,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * GLUE-TRACKED (ft_build_branch took @glue), so
 			 * ft_glue_abort already reclaims it.  Naming it in
 			 * both places frees it twice: measured,
-			 * cds_ft_do_free_item's `range->nr_live > 0`.
+			 * ft_do_free_item's `range->nr_live > 0`.
 			 *
 			 * ☞ THE RESTING NODE'S RETIRE IS ALREADY FILED, fenced,
 			 * at the acquire above.  That is also why this arm may

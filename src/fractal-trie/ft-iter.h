@@ -106,7 +106,7 @@ struct ft_ord_cell *ft_ord_cell_cursor(const struct cds_ft_iter *iter)
 struct ft_upwalk_hist {
 	struct cds_ft_inode_flag *nf;
 	uintptr_t state;
-	void *rcu_func;		/* cds_ft_free_item_rcu => queued/freed */
+	void *rcu_func;		/* cds_ft_free_item_rcu{,_arena} => queued/freed */
 	struct cds_ft_inode_flag *parent_raw;	/* meta->parent_word, unlaundered */
 	struct cds_ft_inode_flag **slot;	/* the (parent, PSO) pair's slot */
 	struct cds_ft_inode_flag *slot_val;	/* what that slot actually holds */
@@ -131,9 +131,9 @@ struct ft_upwalk_hist {
  * The two words at @bad are printed raw.  A metadata slot returned to its
  * range freelist has @free_list_next over @parent_word.  A stale parent read
  * therefore lands on a struct cds_ft_metadata_alloc, whose rcu_head is
- * {next, func}.  A @bad[1] that symbolizes to cds_ft_free_item_rcu is the
- * freed-item signature.  Symbolize offline: that callback is static to
- * fractal-trie-alloc.c.
+ * {next, func}.  A @bad[1] that symbolizes to cds_ft_free_item_rcu or
+ * cds_ft_free_item_rcu_arena is the freed-item signature.  Symbolize
+ * offline: those callbacks are static to fractal-trie-alloc.c.
  *
  * The dump names the node whose parent_word was clobbered.  But the DANGLING
  * LINK is one level BELOW that, on the last node still alive.  That link is
