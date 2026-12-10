@@ -751,17 +751,24 @@ struct cds_ft_external_arena_attr;
  * With THROUGHPUT, each arena also keeps a per-CPU slab cache of free
  * node slots.  Writers on many CPUs then do not all take the arena's
  * lock.  Each CPU which allocates or frees nodes of an arena keeps at
- * most 4 KiB of free slots for it.  The memory cost is larger than that:
- * each cached slot keeps its whole range resident, and a range is up to
- * 2 MiB.  So one CPU can keep up to (4 KiB / node size) ranges of an
- * arena resident.  This happens after the tries of a group remove most
- * of their keys.  A remove in a trie which is not exclusive frees its
- * nodes only after a grace period.  Each CPU gathers these frees in a
- * batch of up to 32 slots per arena.  A batch waits for its grace
- * period only once it is full.  Its slots then reach the cache at the
- * next allocation on that CPU, or at its next such free.  So
- * rcu_barrier() alone does not give them back.  Three things give the
- * cached slots back:
+ * most 4 KiB of free slots for it in the cache.  The memory cost is
+ * larger than that: each cached slot keeps its whole range resident,
+ * and a range is up to 2 MiB.  So the cache of one CPU can keep up to
+ * (4 KiB / node size) ranges of an arena resident.  This happens after
+ * the tries of a group remove most of their keys.
+ *
+ * A CPU also keeps batches of free slots.  A remove in a trie which is
+ * not exclusive frees its nodes only after a grace period.  Each CPU
+ * gathers these frees in a batch of up to 32 slots per arena.  A batch
+ * waits for its grace period only once it is full.  After the grace
+ * period, the CPU keeps the batch for its own next allocations.  It
+ * keeps up to 1.25 times as many batches as it had waiting for a grace
+ * period at its recent peak, plus one.  It gives the others back to the
+ * arena.  Each slot of a batch can keep a range resident too.
+ *
+ * So rcu_barrier() alone does not give these slots back.  A batch which
+ * is not full has not started its grace period.  A batch after its
+ * grace period stays on its CPU.  Three things give these slots back:
  *   - before an arena maps a new range, it empties the caches which no
  *     thread is using at that moment.  Their partial batches then wait
  *     for their grace period without waiting to fill;
