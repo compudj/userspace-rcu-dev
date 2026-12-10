@@ -107,6 +107,12 @@ static uint64_t key_mul = 1ULL;
 
 static int insert_unique, insert_replace;
 
+/*
+ * Steady population (--steady-dup): the mean number of nodes the writers
+ * keep per key of the write pool.  0 disables it.
+ */
+static double steady_dup_mean;
+
 static int leak_detection, show_stats, latency_hist;
 
 /*
@@ -284,6 +290,16 @@ void show_usage(char **argv)
 	printf("  -u, --insert-unique           Add unique keys.\n");
 	printf("  -s, --insert-replace          Replace existing keys.\n");
 	printf("      [neither -u nor -s]       Add entries (supports redundant keys).\n");
+	printf("      --steady-dup <mean>       Steady population: the writers keep\n");
+	printf("                                <mean> nodes per key of the write pool\n");
+	printf("                                (-N), in addition to -k.  Each writer\n");
+	printf("                                inserts at random keys until it holds\n");
+	printf("                                its share.  Then it alternates a remove\n");
+	printf("                                and an insert.  The remove takes one of\n");
+	printf("                                its own nodes at random.  The nodes per\n");
+	printf("                                key then follow about a Poisson law of\n");
+	printf("                                mean <mean>.  -r is ignored.  Not allowed\n");
+	printf("                                with -u or -s.\n");
 	printf("  -r, --insert-ratio <%%>        Insert ratio (in %% of insert+removal).\n");
 	printf("\n");
 	printf("  -k, --populate                Populate init nodes.\n");
@@ -1697,6 +1713,13 @@ void *test_ft_rw_thr_writer(void *_count)
 	uint64_t key;
 	enum cds_ft_status status;
 	struct cds_ft_iter *iter;
+	/*
+	 * Steady population: the nodes this writer inserted and has not
+	 * removed.  Below @own_cap, the writer inserts.  At @own_cap, it
+	 * removes one of its own nodes, chosen at random.
+	 */
+	struct ft_test_node **own = NULL;
+	unsigned long nr_own = 0, own_cap = 0;
 
 	printf_verbose("thread_begin %s, tid %lu\n",
 			"writer", urcu_get_thread_id());
@@ -1710,6 +1733,16 @@ void *test_ft_rw_thr_writer(void *_count)
 	if (cds_ft_iter_create(test_ft, &iter) < 0)
 		abort();
 
+	if (steady_dup_mean > 0) {
+		own_cap = (unsigned long) (steady_dup_mean * write_pool_size
+				/ nr_writers + 0.5);
+		if (!own_cap)
+			own_cap = 1;
+		own = calloc(own_cap, sizeof(*own));
+		if (!own)
+			abort();
+	}
+
 	while (!uatomic_load(&test_go, CMM_ACQUIRE))
 	{
 	}
@@ -1720,7 +1753,51 @@ void *test_ft_rw_thr_writer(void *_count)
 
 		if (latency_hist)
 			lat_t0 = lat_now_ns();
-		if ((insertremove == AR_INSERT)
+		if (own && nr_own < own_cap) {
+			struct ft_test_node *node = node_alloc();
+			uint8_t ftkey[8];
+
+			key = ((unsigned long) rand_r(&URCU_TLS(rand_lookup)) % write_pool_size) + write_pool_offset;
+			key *= key_mul;
+			cds_ft_u64_to_key(test_ft, key, ftkey, CDS_FT_LEN_DEFAULT);
+			ft_test_node_init(node, key);
+			rcu_read_lock();
+			mutex_lock_mt();
+			status = cds_ft_insert(test_ft, ftkey, CDS_FT_LEN_DEFAULT, &node->node);
+			mutex_unlock_mt();
+			rcu_read_unlock();
+			if (status) {
+				fprintf(stderr, "Error in cds_ft_insert: %s\n", cds_ft_status_to_string(status));
+				free_test_node(node);
+			} else {
+				own[nr_own++] = node;
+				URCU_TLS(nr_insert)++;
+			}
+		} else if (own) {
+			unsigned long i = (unsigned long) rand_r(&URCU_TLS(rand_lookup)) % nr_own;
+			struct ft_test_node *node = own[i];
+			uint8_t ftkey[8];
+
+			/*
+			 * Only this writer removes its own nodes, so @node is
+			 * live: no lookup is needed to hold it.
+			 */
+			cds_ft_u64_to_key(test_ft, node->key, ftkey, CDS_FT_LEN_DEFAULT);
+			rcu_read_lock();
+			cds_ft_iter_set_key(iter, ftkey, CDS_FT_LEN_DEFAULT);
+			mutex_lock_mt();
+			status = cds_ft_remove(test_ft, iter, &node->node);
+			mutex_unlock_mt();
+			rcu_read_unlock();
+			if (status == CDS_FT_STATUS_OK) {
+				own[i] = own[--nr_own];
+				rcu_free_test_node(node);
+				URCU_TLS(nr_remove)++;
+			} else {
+				fprintf(stderr, "Error in cds_ft_remove of an own node: %s\n", cds_ft_status_to_string(status));
+				abort();
+			}
+		} else if ((insertremove == AR_INSERT)
 				|| (insertremove == AR_RANDOM && is_insert())) {
 			struct ft_test_node *node = node_alloc();
 			struct cds_ft_node *ret_node;
@@ -1811,6 +1888,8 @@ void *test_ft_rw_thr_writer(void *_count)
 	}
 
 	cds_ft_iter_destroy(iter);
+	/* The nodes left in the trie are freed with the trie. */
+	free(own);
 
 	rcu_unregister_thread();
 
@@ -2237,6 +2316,7 @@ enum {
 	OPT_RANK_READ,
 	OPT_RANK_UNCOUNTED_DEPTH,
 	OPT_RANK_ROOT_SPLIT,
+	OPT_STEADY_DUP,
 };
 
 int main(int argc, char **argv)
@@ -2264,6 +2344,7 @@ int main(int argc, char **argv)
 		{ "key-len",			required_argument,	NULL, 'B' },
 		{ "key-mul",			required_argument,	NULL, 'm' },
 		{ "insert-unique",		no_argument,		NULL, 'u' },
+		{ "steady-dup",			required_argument,	NULL, OPT_STEADY_DUP },
 		{ "insert-replace",		no_argument,		NULL, 's' },
 		{ "leak-detection",		no_argument,		NULL, 'l' },
 		{ "show-stats",			no_argument,		NULL, 'Z' },
@@ -2384,6 +2465,11 @@ int main(int argc, char **argv)
 		case 'u':
 			insert_unique = 1;
 			break;
+		case OPT_STEADY_DUP:
+			steady_dup_mean = strtod(optarg, NULL);
+			if (!(steady_dup_mean > 0))
+				goto usage_error;
+			break;
 		case 's':
 			insert_replace = 1;
 			break;
@@ -2439,6 +2525,10 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (steady_dup_mean > 0 && (insert_unique || insert_replace)) {
+		fprintf(stderr, "--steady-dup does not combine with -u or -s.\n");
+		goto usage_error;
+	}
 	printf_verbose("running test for %lu seconds, %u readers, %u writers.\n",
 		duration, nr_readers, nr_writers);
 	printf_verbose("Writer delay : %lu loops.\n", wdelay);
