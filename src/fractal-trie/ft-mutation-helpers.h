@@ -3596,6 +3596,9 @@ void ft_txn_op_init(struct cds_ft *ft, struct ft_op *op)
 	op->retry = 0;
 	op->in_lane = 0;
 	op->lane_published = 0;
+	op->ep_global = 0;
+	op->ep = 0;
+	op->ep_lost = 0;
 	op->park_quiescent = 0;
 }
 
@@ -3608,10 +3611,11 @@ void ft_txn_op_init(struct cds_ft *ft, struct ft_op *op)
  *	budget = PER_COST_NUM * cost / PER_COST_DEN, within [MIN, MAX]
  *
  * Here cost is the op's high-water of loads plus records.  An op that earns
- * the lane raises @active.  While that episode lasts, every op on the trie
- * queues too.  No attempt keeps the turn: ft_op_attempt_close() always
- * leaves the lane.  The episode goes on until the op is over, and its next
- * attempt queues again (see struct ft_lane).
+ * the lane raises @active.  While that episode lasts, an op which takes a
+ * word that the episode wants queues too, and a global episode queues
+ * every op (see struct ft_lane).  No attempt keeps the turn:
+ * ft_op_attempt_close() always leaves the lane.  The episode goes on
+ * until the op is over, and its next attempt queues again.
  */
 #ifndef FT_OP_LANE_PER_COST_NUM
 # define FT_OP_LANE_PER_COST_NUM	11	/* 11/4 = 2.75 */
@@ -3630,7 +3634,9 @@ void ft_txn_op_init(struct cds_ft *ft, struct ft_op *op)
 __attribute__((weak)) unsigned long ft_op_lane_nr_begin, ft_op_lane_nr_want,
 	ft_op_lane_nr_enter, ft_op_lane_maxretry, ft_op_lane_nr_cabort,
 	ft_op_lane_nr_rwait, ft_op_lane_nr_rwait_clear,
-	ft_op_lane_nr_rwait_pstate, ft_op_lane_nr_rwait_pslot;
+	ft_op_lane_nr_rwait_pstate, ft_op_lane_nr_rwait_pslot,
+	ft_op_lane_nr_wrefuse, ft_op_lane_nr_wadd, ft_op_lane_nr_gfull,
+	ft_op_lane_nr_glost, ft_op_lane_nr_grank, ft_op_lane_nr_publish;
 # define FT_OP_LANE_STAT(c)	uatomic_inc(&ft_op_lane_nr_##c)
 #else
 # define FT_OP_LANE_STAT(c)	do { } while (0)
@@ -3827,12 +3833,20 @@ int ft_op_earned_lane(const struct ft_op *op)
  *     episode was active;
  *   - FT_LD_KEPT: the attempts which failed while their op held an
  *     episode.  Before the episode scheme, each one cleared @active.
+ *   - FT_LD_WANT_REFUSED: the takes which refused themselves on the want
+ *     set (ft_want_refuses);
+ *   - FT_LD_GLOBAL: the episodes which turned global
+ *     (ft_op_lane_turn_global), rank episodes included;
+ *   - FT_LD_WANT_SELF: the want-set refusals on an entry of the thread's
+ *     own episode.  It must stay 0: an earner takes its words in the
+ *     lane, where it ignores the set.
  * Writers only.
  *
  * _cds_ft_debug_lane_set_at() overrides the lane threshold, for the tests
  * which need an op to earn the lane on demand.
  */
-enum { FT_LD_PUBLISHED, FT_LD_ENDED, FT_LD_JOINED, FT_LD_KEPT, FT_LD_NR };
+enum { FT_LD_PUBLISHED, FT_LD_ENDED, FT_LD_JOINED, FT_LD_KEPT,
+	FT_LD_WANT_REFUSED, FT_LD_GLOBAL, FT_LD_WANT_SELF, FT_LD_NR };
 static unsigned long ft_lane_dbg[FT_LD_NR];
 
 int _cds_ft_debug_lane_counts(unsigned long *counts, unsigned int nr);
@@ -3856,9 +3870,53 @@ unsigned long _cds_ft_debug_lane_active(struct cds_ft *ft)
 {
 	return uatomic_load(&ft->lane.active, CMM_RELAXED);
 }
+
+unsigned long _cds_ft_debug_lane_global(struct cds_ft *ft);
+unsigned long _cds_ft_debug_lane_global(struct cds_ft *ft)
+{
+	return uatomic_load(&ft->lane.global, CMM_RELAXED);
+}
+
+/* The entries of @ft's want set in use. */
+unsigned int _cds_ft_debug_lane_want_used(struct cds_ft *ft);
+unsigned int _cds_ft_debug_lane_want_used(struct cds_ft *ft)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < FT_LANE_WANT_K; i++)
+		if (uatomic_load(&ft->lane.want_node[i], CMM_RELAXED))
+			n++;
+	return n;
+}
 # define FT_LANE_DBG_INC(i)	uatomic_inc(&ft_lane_dbg[i])
 #else
 # define FT_LANE_DBG_INC(i)	do { } while (0)
+#endif
+
+/*
+ * The want-set state of this thread (see struct ft_lane).  ft_op_begin()
+ * sets the first two for its attempt, and ft_op_attempt_close() clears
+ * them:
+ *  - @ft_want_lane: the lane whose want set steers this thread's takes.
+ *    It is NULL in the lane, on an exclusive trie, and outside an
+ *    attempt.
+ *  - @ft_want_earner: the op whose scoped episode this attempt adds to,
+ *    or NULL.
+ * The attempt's close leaves the next two:
+ *  - @ft_acq_want_refused: a take of this thread refused itself on the
+ *    want set.  The thread's next ft_op_begin() queues on the lane and
+ *    clears it.  ft_op_end() clears it too.
+ *  - @ft_acq_last_want: the last refused take was such a take.  The
+ *    lock-set acquire reads it, so that it does not count that refusal
+ *    for aging.
+ */
+static __thread struct ft_lane *ft_want_lane;
+static __thread struct ft_op *ft_want_earner;
+static __thread int ft_acq_want_refused;
+static __thread int ft_acq_last_want;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/* The episode of this thread's op, for the FT_LD_WANT_SELF witness. */
+static __thread unsigned long ft_want_own_ep;
 #endif
 
 /* Raise @active once for this op's episode (see struct ft_lane). */
@@ -3871,15 +3929,150 @@ void ft_op_lane_publish(struct ft_op *op)
 	 * No barrier: the lane needs progress only, and eventual visibility
 	 * of the increment gives it (see struct ft_lane).
 	 */
+	op->ep = uatomic_add_return(&op->lane->ep_seq, 1);
+	op->ep_global = 0;
+	op->ep_lost = 0;
 	uatomic_inc(&op->lane->active);
 	op->lane_published = 1;
+	FT_OP_LANE_STAT(publish);
 	FT_LANE_DBG_INC(FT_LD_PUBLISHED);
 }
 
 /*
- * End the op's lane episode: lower @active if this op raised it.  Call it
- * when the op is over, whatever way it ends (see struct ft_lane).  A
- * second call does nothing: the first clears op->lane_published.
+ * Turn the op's episode global: every op queues on the lane at its next
+ * ft_op_begin(), until the episode ends.  Do nothing if the op holds no
+ * episode, or if its episode is global already.  No barrier, as for
+ * @active.
+ */
+static inline
+void ft_op_lane_turn_global(struct ft_op *op)
+{
+	if (!op->lane_published || op->ep_global)
+		return;
+	uatomic_inc(&op->lane->global);
+	op->ep_global = 1;
+	if (ft_want_earner == op)
+		ft_want_earner = NULL;	/* a global episode adds nothing */
+	FT_LANE_DBG_INC(FT_LD_GLOBAL);
+}
+
+/*
+ * Add @meta, a lock word, to the want set of @op's episode.  Do nothing
+ * if the op holds no scoped episode, or if the episode has the word
+ * already.  If the set is full, turn the episode global at once.  The
+ * earner may hold the lane and a first stage of locks, so it must not
+ * wait for a free entry.
+ */
+static inline
+void ft_want_add(struct ft_op *op, const struct cds_ft_metadata *meta)
+{
+	struct ft_lane *lane = op->lane;
+	unsigned int i;
+
+	if (!meta || !op->lane_published || op->ep_global)
+		return;
+	for (i = 0; i < FT_LANE_WANT_K; i++)
+		if (uatomic_load(&lane->want_node[i], CMM_RELAXED) == meta &&
+				uatomic_load(&lane->want_ep[i], CMM_RELAXED) ==
+					op->ep)
+			return;
+	for (i = 0; i < FT_LANE_WANT_K; i++) {
+		if (uatomic_load(&lane->want_node[i], CMM_RELAXED))
+			continue;
+		if (uatomic_cmpxchg(&lane->want_node[i],
+				(const struct cds_ft_metadata *) NULL, meta))
+			continue;
+		uatomic_store(&lane->want_ep[i], op->ep, CMM_RELAXED);
+		FT_OP_LANE_STAT(wadd);
+		return;
+	}
+	FT_OP_LANE_STAT(gfull);
+	ft_op_lane_turn_global(op);
+}
+
+/*
+ * Drop the entries of episode @ep.  Clear the episode word first, then
+ * store NULL in the node word with release.  A claim whose cmpxchg reads
+ * that NULL is ordered after the clear.  So the claim's store of its
+ * episode word lands after the clear, and this end cannot erase it.
+ */
+static inline
+void ft_lane_want_clear(struct ft_lane *lane, unsigned long ep)
+{
+	unsigned int i;
+
+	for (i = 0; i < FT_LANE_WANT_K; i++) {
+		if (uatomic_load(&lane->want_ep[i], CMM_RELAXED) != ep)
+			continue;
+		uatomic_store(&lane->want_ep[i], 0, CMM_RELAXED);
+		uatomic_store(&lane->want_node[i],
+			(const struct cds_ft_metadata *) NULL, CMM_RELEASE);
+	}
+}
+
+/*
+ * Return true if this thread's take of @meta must refuse itself.  That
+ * is when an episode runs, @meta is in the want set, and this thread is
+ * steered (struct ft_lane lists who ignores the set).  Compare addresses
+ * only: never read @meta.
+ */
+static inline
+bool ft_want_refuses(const struct cds_ft_metadata *meta)
+{
+	struct ft_lane *lane = ft_want_lane;
+	unsigned int i;
+
+#ifdef FT_RED_WANT_NO_STEER
+	/* RED CONTROL, never shipping: inv_lane_episode must fail. */
+	lane = NULL;
+#endif
+	if (caa_likely(!lane))
+		return false;
+	if (caa_likely(!uatomic_load(&lane->active, CMM_RELAXED)))
+		return false;
+	if (ft_op_lane_depth || ft_wlock_held)
+		return false;
+	for (i = 0; i < FT_LANE_WANT_K; i++)
+		if (uatomic_load(&lane->want_node[i], CMM_RELAXED) == meta) {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+			if (ft_want_own_ep && uatomic_load(&lane->want_ep[i],
+					CMM_RELAXED) == ft_want_own_ep)
+				FT_LANE_DBG_INC(FT_LD_WANT_SELF);
+#endif
+			return true;
+		}
+	return false;
+}
+
+/*
+ * Count a lost attempt of @op's scoped episode.  Do nothing if @op holds
+ * no scoped episode.  Add the word which refused the attempt, from the
+ * stamps which the caller took from it (@st, or NULL).  A slot stamp
+ * names a slot, not the lock word of the slot's node, so it adds
+ * nothing.  The op adds that lock word in its next attempt, before it
+ * takes it.  After FT_LANE_WANT_M lost attempts, turn the episode
+ * global.  This bounds the failures which name no word.
+ */
+static inline
+void ft_op_episode_lost(struct ft_op *op, const struct ft_acq_stamps *st)
+{
+	if (!op->lane_published || op->ep_global)
+		return;
+	if (st) {
+		ft_want_add(op, st->w);
+		ft_want_add(op, st->pw);
+	}
+	if (++op->ep_lost >= FT_LANE_WANT_M) {
+		FT_OP_LANE_STAT(glost);
+		ft_op_lane_turn_global(op);
+	}
+}
+
+/*
+ * End the op's lane episode: drop its want-set entries, lower @global if
+ * it turned global, and lower @active.  Call it when the op is over,
+ * whatever way it ends (see struct ft_lane).  A second call does
+ * nothing: the first clears op->lane_published.
  */
 static inline
 void ft_op_episode_end(struct ft_op *op)
@@ -3888,10 +4081,20 @@ void ft_op_episode_end(struct ft_op *op)
 
 	if (!op->lane_published)
 		return;
+	ft_lane_want_clear(op->lane, op->ep);
+	if (op->ep_global) {
+		left = uatomic_sub_return(&op->lane->global, 1);
+		urcu_assert_debug(left != ULONG_MAX);
+	}
 	left = uatomic_sub_return(&op->lane->active, 1);
 	/* An episode ended twice, or never published: the count wrapped. */
 	urcu_assert_debug(left != ULONG_MAX);
+	if (ft_want_earner == op)
+		ft_want_earner = NULL;
 	op->lane_published = 0;
+	op->ep_global = 0;
+	op->ep = 0;
+	op->ep_lost = 0;
 	FT_LANE_DBG_INC(FT_LD_ENDED);
 }
 
@@ -3951,12 +4154,12 @@ enum ft_lane_try {
 /*
  * Take the lane only if it is free, for a reader promotion (design
  * section 5.6.5, step 4).  Never wait, and never queue.  A non-zero
- * @active means that a writer earned the lane: leave it to that
- * writer.  Otherwise try the mutex once.  On FT_LANE_TRY_TAKEN, the op
- * holds the lane as after ft_op_lane_enter, and leaves it with
- * ft_op_lane_exit.  It has not raised @active yet.  On
- * FT_LANE_TRY_BUSY, nothing was stored.  On FT_LANE_TRY_ACTIVE, the op
- * may have taken the mutex and released it at once.
+ * @active means that a writer holds an episode, scoped or global: leave
+ * the lane to that writer.  Otherwise try the mutex once.  On
+ * FT_LANE_TRY_TAKEN, the op holds the lane as after ft_op_lane_enter,
+ * and leaves it with ft_op_lane_exit.  It has not raised @active yet.
+ * On FT_LANE_TRY_BUSY, nothing was stored.  On FT_LANE_TRY_ACTIVE, the
+ * op may have taken the mutex and released it at once.
  */
 static inline
 enum ft_lane_try ft_op_lane_try(struct ft_op *op)
@@ -4001,7 +4204,22 @@ void ft_op_begin(struct ft_op *op)
 		ft_op_lane_maxretry = op->retry;	/* racy max, diagnosis only */
 #endif
 	if (op->lane && !op->in_lane) {
-		if (uatomic_load(&op->lane->active, CMM_RELAXED) ||
+		/*
+		 * Queue on the lane when:
+		 *  - this op holds an episode, or earned one;
+		 *  - a global episode runs;
+		 *  - the want set refused this thread's last attempt.
+		 * An op which holds an episode always queues.  Its threshold
+		 * grows with its learned cost, so the op can stop counting as
+		 * earned while its episode runs.  Outside the lane it would
+		 * then refuse itself on its own entries (struct ft_lane).
+		 */
+		if (
+#ifndef FT_RED_WANT_UNEARNED	/* RED CONTROL, never shipping */
+				op->lane_published ||
+#endif
+				ft_acq_want_refused ||
+				uatomic_load(&op->lane->global, CMM_RELAXED) ||
 				ft_op_earned_lane(op)) {
 			FT_OP_LANE_STAT(want);
 			/*
@@ -4017,6 +4235,14 @@ void ft_op_begin(struct ft_op *op)
 			ft_op_earned_lane(op)) {
 		ft_op_lane_publish(op);
 	}
+	ft_acq_want_refused = 0;
+	ft_acq_last_want = 0;
+	ft_want_lane = op->lane && !op->in_lane ? op->lane : NULL;
+	ft_want_earner = op->in_lane && op->lane_published &&
+		!op->ep_global ? op : NULL;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	ft_want_own_ep = op->lane_published ? op->ep : 0;
+#endif
 	ft_txn_attempt_begin(&op->txn);
 	if (op->flavor)
 		op->flavor->read_lock();
@@ -4031,6 +4257,8 @@ static inline
 void ft_op_attempt_close(struct ft_op *op)
 {
 	ft_acq_stamps_clear();	/* their section closes below */
+	ft_want_lane = NULL;
+	ft_want_earner = NULL;
 	ft_txn_discard(&op->txn);
 	if (op->flavor)
 		op->flavor->read_unlock();
@@ -4047,6 +4275,7 @@ void ft_op_end(struct ft_op *op)
 {
 	ft_op_attempt_close(op);
 	ft_op_episode_end(op);
+	ft_acq_want_refused = 0;	/* the op is over: no attempt follows */
 }
 
 /*
@@ -4371,7 +4600,14 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 	if (open) {
 		bool laned = op->in_lane;
 
-		ft_op_conflict(op);
+		/*
+		 * A take which refused itself on the want set does not age
+		 * the op.  The op only queues on the lane for its next
+		 * attempt (struct ft_lane).  Aging it would soon make it an
+		 * earner too, and fill the set with more episodes.
+		 */
+		if (!ft_acq_want_refused)
+			ft_op_conflict(op);
 		/*
 		 * Then once per refused lock-set.  An attempt that lost three
 		 * acquires waited on three peers.  Folding them into the one
@@ -4395,6 +4631,7 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 		 * lane.
 		 */
 		ft_acq_stamps_take(&st);
+		ft_op_episode_lost(op, &st);
 		if (!laned)
 			st.w = NULL;
 		do_wait = laned || st.pw || st.slot;
@@ -4419,6 +4656,7 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 				op->flavor->read_unlock();
 		}
 #else
+		ft_op_episode_lost(op, NULL);
 		ft_op_attempt_close(op);
 		(void) laned;
 #endif
@@ -12850,7 +13088,24 @@ void ft_flip_txn_record_state_kind(struct ft_flip_txn *t,
 static FT_LL_INLINE
 int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
 {
-	uintptr_t s = ft_meta_state_load(meta);
+	struct ft_op *earner = ft_want_earner;
+	uintptr_t s;
+
+	/*
+	 * The want set (struct ft_lane).  The earner adds the word before it
+	 * takes it.  A steered thread refuses itself on a word in the set.
+	 */
+	if (caa_unlikely(earner)) {
+		ft_want_add(earner, meta);
+	} else if (caa_unlikely(ft_want_refuses(meta))) {
+		ft_acq_want_refused = 1;
+		ft_acq_last_want = 1;
+		ft_acq_stamps_clear();	/* no word to wait on: queue instead */
+		FT_OP_LANE_STAT(wrefuse);
+		FT_LANE_DBG_INC(FT_LD_WANT_REFUSED);
+		return -EAGAIN;
+	}
+	s = ft_meta_state_load(meta);
 
 	if (caa_unlikely(s & (FT_STATE_PROXY | FT_SA_DEAD_REFUSE |
 			FT_STATE_LOCK))) {
@@ -13175,7 +13430,10 @@ static void ft_lane_report(void)
 		"  max retry seen               %12lu\n"
 		"  insert commit aborts (aged)  %12lu\n"
 		"  refused waits (lane + proxy) %12lu  (word cleared %lu)\n"
-		"  proxy waits (state / slot)   %12lu / %lu\n",
+		"  proxy waits (state / slot)   %12lu / %lu\n"
+		"  episodes published           %12lu\n"
+		"  want set: adds / refusals    %12lu / %lu\n"
+		"  global: full / lost / rank   %12lu / %lu / %lu\n",
 		ft_op_lane_nr_begin,
 		ft_op_lane_nr_want,
 		ft_op_lane_nr_begin ?
@@ -13185,7 +13443,10 @@ static void ft_lane_report(void)
 			100.0*ft_op_lane_nr_enter/ft_op_lane_nr_begin : 0.0,
 		ft_op_lane_maxretry, ft_op_lane_nr_cabort,
 		ft_op_lane_nr_rwait, ft_op_lane_nr_rwait_clear,
-		ft_op_lane_nr_rwait_pstate, ft_op_lane_nr_rwait_pslot);
+		ft_op_lane_nr_rwait_pstate, ft_op_lane_nr_rwait_pslot,
+		ft_op_lane_nr_publish,
+		ft_op_lane_nr_wadd, ft_op_lane_nr_wrefuse,
+		ft_op_lane_nr_gfull, ft_op_lane_nr_glost, ft_op_lane_nr_grank);
 }
 # define FT_LANE(c)	uatomic_inc(&ft_lane_##c)
 #else
@@ -13911,6 +14172,24 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 			nr, FT_LOCK_ORDER_MAX, fn, line);
 		abort();
 	}
+	/*
+	 * The earner adds the words of this stage before its first take.
+	 * Steered ops then back off from the words which it has not taken
+	 * yet (struct ft_lane).
+	 */
+	{
+		/*
+		 * Read the earner once: a full set turns the episode global,
+		 * which clears @ft_want_earner.  ft_want_add() then adds
+		 * nothing more.
+		 */
+		struct ft_op *earner = ft_want_earner;
+
+		if (caa_unlikely(earner))
+			for (i = 0; i < nr; i++)
+				if (set[i].nf || set[i].lock_only)
+					ft_want_add(earner, lock_anchor[i]);
+	}
 	for (ii = 0; ii < nr; ii++) {
 		struct cds_ft_metadata *node, *lock;
 		uintptr_t node_snap = 0, lock_snap, held_snap = 0;
@@ -14411,8 +14690,9 @@ eagain:
 	 * caller's retry loop ages once per refused attempt.  Aging here too
 	 * would count one contention event twice.
 	 */
-	if (ctx && ctx->op)
-		ft_acq_contended++;
+	if (ctx && ctx->op && !ft_acq_last_want)
+		ft_acq_contended++;	/* a want-set refusal does not age */
+	ft_acq_last_want = 0;
 	/*
 	 * The arbitration the engine acquire used to provide; see
 	 * ft_acq_lane_backoff.  After the unwind above, so this queues holding
@@ -22342,8 +22622,9 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  *
  * A promotion makes an uncounted node N counted again.  On a FINE
  * shared trie it runs as an episode of the trie's escalation lane
- * (struct ft_lane).  It takes the lane's FIFO mutex and raises @active,
- * as an op that earned the lane does.  Every op then queues on the lane
+ * (struct ft_lane).  It takes the lane's FIFO mutex, raises @active as
+ * an op that earned the lane does, and turns its episode global.  Every
+ * op then queues on the lane
  * at the start of its next attempt (ft_op_begin).  Only the attempts
  * already in flight run on.  An op parks on the lane only at the start
  * of an attempt, with no node lock held (ft_op_lane_enter checks this
@@ -22823,8 +23104,9 @@ release:
 }
 
 /*
- * Begin a lane episode (see THE PROMOTION).  Take the lane's mutex, and
- * raise @active, so that every op queues at its next attempt.  @op is a
+ * Begin a lane episode (see THE PROMOTION).  Take the lane's mutex, raise
+ * @active, and turn the episode global, so that every op queues at its
+ * next attempt.  @op is a
  * fresh op (ft_txn_op_init), bound to the lane of its trie.  Set *@t0 to
  * the start of the episode, in ns.
  */
@@ -22836,6 +23118,13 @@ void ft_rank_lane_enter(struct ft_op *op, uint64_t *t0)
 	ft_op_lane_enter(op);
 	if (!op->lane_published)
 		ft_op_lane_publish(op);
+	/*
+	 * A promotion wants N and all its children: more words than the set
+	 * holds.
+	 */
+	if (!op->ep_global)
+		FT_OP_LANE_STAT(grank);
+	ft_op_lane_turn_global(op);
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	*t0 = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
@@ -23126,6 +23415,8 @@ void ft_rank_promote_reader(struct cds_ft *ft, struct cds_ft_inode_flag *nf)
 		goto end;
 	}
 	ft_op_lane_publish(&op);
+	ft_op_lane_turn_global(&op);	/* as ft_rank_lane_enter */
+	FT_OP_LANE_STAT(grank);
 	t0 = ft_rank_ns();
 	if (caa_unlikely(uatomic_load(&ft_test_rd_miss, CMM_RELAXED))) {
 		uatomic_dec(&ft_test_rd_miss);

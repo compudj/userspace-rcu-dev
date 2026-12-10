@@ -1089,9 +1089,13 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	 * it must clear FT's whole in-band tag.  malloc only promises
 	 * _Alignof(max_align_t).  That is 16 on LP64, but 8 on common 32-bit
 	 * ABIs, which would let a trie pointer alias the tag space.  Freed
-	 * with free() as before.
+	 * with free() as before.  The lane's want set asks for cache-line
+	 * alignment (struct ft_lane): take the larger of the two.
 	 */
-	if (posix_memalign((void **) &ft, FT_PARENT_TRIE_ALIGN, sizeof(*ft))) {
+	if (posix_memalign((void **) &ft,
+			FT_PARENT_TRIE_ALIGN > _Alignof(struct cds_ft) ?
+				FT_PARENT_TRIE_ALIGN : _Alignof(struct cds_ft),
+			sizeof(*ft))) {
 		*result_ft = NULL;
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
@@ -1259,6 +1263,10 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	 */
 	cds_fair_mutex_init(&ft->lane.lock);
 	ft->lane.active = 0;
+	ft->lane.global = 0;
+	ft->lane.ep_seq = 0;
+	memset(ft->lane.want_node, 0, sizeof(ft->lane.want_node));
+	memset(ft->lane.want_ep, 0, sizeof(ft->lane.want_ep));
 
 	/*
 	 * Allocate the root node (smallest popcount_2l type, initially empty).

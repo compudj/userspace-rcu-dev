@@ -972,10 +972,11 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 
 /*
  * A relocation found its plan stale, or ran out of memory.  On -EAGAIN, a
- * point writer changed that part of the trie since the walk read it: walk
- * the key again from the root while retries are left.  Otherwise return
- * with *bail set.  The step then reports BUSY, or OOM for -ENOMEM, and the
- * next step resumes at this key.  This uses the locals of
+ * point writer changed that part of the trie since the walk read it, or
+ * the want set refused a take (struct ft_lane): walk the key again from
+ * the root while retries are left.  Otherwise return with *bail set.  The
+ * step then reports BUSY, or OOM for -ENOMEM, and the next step resumes
+ * at this key.  This uses the locals of
  * ft_compact_descend, and jumps to its restart label.
  */
 #define FT_COMPACT_REPLAN_OR_STOP()					\
@@ -983,7 +984,8 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 		if (*bail == -EAGAIN && retries && !*waits)		\
 			FT_CD_INC(FT_CD_WAIT_CAPPED);			\
 		else if (*bail == -EAGAIN && retries) {			\
-			ft_op_conflict(op);	/* age it, like a retry */\
+			if (!ft_acq_want_refused)			\
+				ft_op_conflict(op);	/* age it */	\
 			retries--;					\
 			*bail = 0;					\
 			(*waits)--;					\
@@ -1510,8 +1512,9 @@ void ft_compact_op_end(struct ft_op *op)
  * writer which holds the word for one commit can make every walk of the
  * key lose.  The wait yields and is bounded (ft_lane_refused_wait).  No
  * node lock is held here: each relocation releases its own.
- * ft_compact_op_begin() then enters the lane if the op earned it, or if an
- * episode is active.
+ * ft_compact_op_begin() then enters the lane if the op holds an episode
+ * or earned one, if a global episode runs, or if the want set refused its
+ * last walk (struct ft_lane).
  *
  * The wait runs inside the step's read-side section, which keeps the
  * refused word's node allocated while it is polled.  So it holds back
@@ -1550,6 +1553,7 @@ void ft_compact_replan_wait(struct ft_op *op)
 		ft_acq_contended--;
 	}
 	ft_acq_stamps_take(&st);	/* ft_compact_op_end clears them */
+	ft_op_episode_lost(op, &st);	/* the want set (struct ft_lane) */
 	ft_compact_op_end(op);
 	FT_CD_INC(FT_CD_WAITS);
 	if (ft_lane_refused_wait(op->flavor, &st))
@@ -1580,10 +1584,12 @@ void ft_compact_descend(struct cds_ft *ft, const uint8_t *key,
 	/*
 	 * On a stale plan, the descent walks the key again, up to
 	 * FT_COMPACT_DESCEND_RETRIES times (FT_COMPACT_REPLAN_OR_STOP).
-	 * Each re-plan ages @op, as a point op's retry does.  The caller's
-	 * ft_op_begin() honours lane->active.  A peer starving
-	 * on one of these anchors is queued in front of this pass rather
-	 * than barged past.
+	 * Each re-plan ages @op, as a point op's retry does, unless the want
+	 * set refused the walk.  A peer which starves on one of these
+	 * anchors has it in its want set (struct ft_lane).  The pass's take
+	 * of it then refuses itself, and the next walk queues on the lane
+	 * behind that peer.  In bulk mode the pass holds the FT-wide lock
+	 * and ignores the want set.
 	 *
 	 * Nothing under this descent waits for a grace period.  So holding a
 	 * lane turn across it cannot stall the readers it would then wait on.
@@ -1800,6 +1806,10 @@ struct cds_ft_compact_state {
 	 * or at cds_ft_compact_end if the pass stops before.
 	 */
 	int op_published;
+	/* The episode's want-set state, carried as op_published is. */
+	int op_ep_global;
+	unsigned long op_ep;
+	unsigned int op_ep_lost;
 	unsigned long busy_run;	/* BUSY steps in a row on the current key */
 };
 
@@ -1871,10 +1881,14 @@ void ft_compact_episode_end(struct cds_ft_compact_state *st)
 {
 	if (st->op_published) {
 		struct ft_op op = { .lane = &st->ft->lane,
-			.lane_published = 1 };
+			.lane_published = 1, .ep_global = st->op_ep_global,
+			.ep = st->op_ep, .ep_lost = st->op_ep_lost };
 
 		ft_op_episode_end(&op);
 		st->op_published = 0;
+		st->op_ep_global = 0;
+		st->op_ep = 0;
+		st->op_ep_lost = 0;
 	}
 }
 
@@ -1906,6 +1920,9 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	optxn.retry = st->op_retry;
 	optxn.txn.cost = st->op_cost;
 	optxn.lane_published = st->op_published;
+	optxn.ep_global = st->op_ep_global;
+	optxn.ep = st->op_ep;
+	optxn.ep_lost = st->op_ep_lost;
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	/* Test hook: start each key aged (_cds_ft_debug_compact_preage). */
 	if (optxn.retry < uatomic_load(&ft_compact_preage, CMM_RELAXED))
@@ -2005,11 +2022,22 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 				ft->group->ordered_list_set ? st->iter->node : NULL,
 				&relocated, &st->bail, &waits, &optxn);
 		if (st->bail == -EAGAIN) {
+			struct ft_acq_stamps lost;
+
 			/* The last walk lost: age it per refused lock-set. */
 			while (ft_acq_contended) {
 				ft_op_conflict(&optxn);
 				ft_acq_contended--;
 			}
+			/*
+			 * The step ends BUSY.  Add the refused word to the
+			 * want set of the key's episode, and count the loss
+			 * toward FT_LANE_WANT_M (struct ft_lane).
+			 * ft_compact_replan_wait does the same between two
+			 * walks.
+			 */
+			ft_acq_stamps_take(&lost);
+			ft_op_episode_lost(&optxn, &lost);
 		}
 		ft_compact_op_end(&optxn);
 		if (!st->bail) {
@@ -2067,6 +2095,9 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	st->op_retry = optxn.retry;
 	st->op_cost = optxn.txn.cost;
 	st->op_published = optxn.lane_published;
+	st->op_ep_global = optxn.ep_global;
+	st->op_ep = optxn.ep;
+	st->op_ep_lost = optxn.ep_lost;
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	ft_dbg_no_hold = 0;
 #endif

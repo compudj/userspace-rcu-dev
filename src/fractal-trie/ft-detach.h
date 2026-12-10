@@ -536,11 +536,14 @@ retry:
 				 * JOIN THE ESCALATION LANE for the lock-set
 				 * this detach takes.  The op has no retry loop
 				 * of its own, so it needs no AGING.  It needs
-				 * DEFERENCE.  ft_op_begin() honours
-				 * lane->active.
-				 * So a peer starving on one of these anchors
-				 * is queued in front of this detach.  This
-				 * detach does not barge past it.
+				 * DEFERENCE.  ft_op_begin() queues it behind a
+				 * global episode.  It ignores the want set of
+				 * a scoped episode, since it holds the FT-wide
+				 * lock.  A refusal here would abort the
+				 * process (ft_detach_keylen_abort).  A peer
+				 * which loses to this detach adds the word to
+				 * the set.  After FT_LANE_WANT_M lost
+				 * attempts, the peer's episode turns global.
 				 *
 				 * ★ THE BRACKET IS THIS CALL AND NOTHING MORE.
 				 * ft_detach_keylen waits for a grace period

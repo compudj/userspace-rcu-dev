@@ -127,14 +127,79 @@
  * queues on it, so a writer that keeps losing makes progress.
  *
  * An op that earned the lane (it aged past its budget) raises @active.
- * @active tells every other op to queue behind that op too, until that op
- * is over, not only until it leaves the lane.  A writer may have taken
- * the word before @active was raised, and refuse the op.  If the op
- * lowered @active at that loss, the writer could begin its next op
- * without queueing.  It could then take the word again, for ever.  The
- * Spin model of the lane found this, writer against writer and compaction
- * against writer (doc/spin/compact-lane/; its knob FIX_EPISODE is this
- * scheme).
+ * It then holds an episode until the op is over, not only until it
+ * leaves the lane.  While the episode runs, the lane steers other ops: it
+ * makes them queue on the lane at their next attempt (see THE WANT SET).
+ * A writer may have taken a word before the episode began, and refuse the
+ * op.  If the op ended its episode at that loss, the writer could begin
+ * its next op without queueing.  It could then take the word again, for
+ * ever.  The Spin model of the lane found this, writer against writer and
+ * compaction against writer (doc/spin/compact-lane/; its knob
+ * FIX_EPISODE is this scheme).  The Spin models and the litmus tests in
+ * doc/ check the episode, and a global episode as defined below.  They do
+ * not model the want set.
+ *
+ * THE WANT SET.  A scoped episode steers only the ops which take a word
+ * that its op wants.  An episode used to steer every op of the trie.  The
+ * earner loses on a few words, yet 93-99% of the lane entries were such
+ * joins, and at 16 writers the lane waits took 45% of the writers' time.
+ * The op which holds the episode is the earner.  It adds to @want_node:
+ *  - the lock word of each node it is about to take, before the take
+ *    (ft_dlm_acquire_set_at, ft_dlm_lock_now);
+ *  - the LOCK or PROXY word which refused its last attempt
+ *    (ft_txn_attempt_bail, ft_compact_replan_wait, ft_compact_step).
+ * While @active is not zero, a thread outside the lane which takes a word
+ * of the set refuses itself (ft_want_refuses).  Its op does not age for
+ * that refusal.  The op queues on the lane at its next ft_op_begin(), for
+ * one attempt, and ignores the set in the lane.  A take of any other word
+ * is unchanged.  An episode's entries only grow while it runs.
+ * ft_op_episode_end() drops them.
+ *
+ * The set only steers.  The cmpxchg on the lock word is the exclusion.  A
+ * taker which loads a stale copy of the set takes the word, as without
+ * the set.  A stale entry costs the taker one turn in the lane, never
+ * safety.  A refusal only sends the taker to the lane, and the check
+ * compares addresses and never reads the word.
+ *
+ * An episode which the set cannot describe is global: it steers every op,
+ * as every episode did before the want set.  While @global is not zero,
+ * every op queues on the lane at its ft_op_begin().  @global counts the
+ * global episodes, as @active counts all of them.  A scoped episode turns
+ * global (ft_op_lane_turn_global):
+ *  - when the set is full;
+ *  - when its op loses FT_LANE_WANT_M attempts in it.  Some failures name
+ *    no word, so they add nothing to the set.  This count bounds them.
+ * A rank episode is global from the start.  It wants a node and all its
+ * children, more words than the set holds.
+ *
+ * An entry holds its node (@want_node) and its episode (@want_ep, a token
+ * from @ep_seq), so that two earners can want one node.  A claim takes a
+ * free entry with a cmpxchg of @want_node from NULL, then stores
+ * @want_ep.  The end of an episode clears @want_ep, then stores NULL in
+ * @want_node with release.  The cmpxchg of a claim is fully ordered, so a
+ * later claim of the entry cannot be erased by that end
+ * (ft_lane_want_clear).
+ *
+ * Who ignores the set:
+ *  - a thread in the lane (ft_op_lane_depth).  An op which holds an
+ *    episode always queues on the lane (ft_op_begin), so an earner never
+ *    meets its own entries;
+ *  - a thread which holds the FT-wide writer lock (ft_wlock_held):
+ *     - a bulk body.  It assumes that no peer can refuse it;
+ *     - any writer of a COARSE trie, so the set steers nothing there;
+ *     - a FINE point op at a raised bulk gate;
+ *  - a take outside an op attempt.
+ *
+ * The want-set state of a thread (ft_want_lane, ft_want_earner,
+ * ft_acq_want_refused) belongs to one op attempt.  Attempts must not nest
+ * on one thread.  A nested ft_op_begin() or ft_op_end() would reset that
+ * state for the rest of the outer attempt.  The outer op would then stop
+ * being steered, or stop adding words.  That costs progress, not safety.
+ * ft_acq_want_refused outlives a compaction step on purpose: the next
+ * step of the pass then queues.
+ *
+ * struct cds_ft is cache-line aligned for the want arrays.  Every
+ * instance of it must keep that alignment (cds_ft_create).
  *
  * @active is a count, since several ops may hold episodes at once:
  *   - ft_op_lane_publish() raises it once per op (op->lane_published).
@@ -151,29 +216,30 @@
  * The publish is a relaxed increment with no barrier
  * (ft_op_lane_publish).  The lane needs progress only, and it relies on
  * the eventual visibility of @active.  A writer which refused the op can
- * miss the increment at its next ft_op_begin(), and skip the lane for
- * that op.  It can miss it again at the following ones.  A barrier of
- * the writer does not end the miss, since the publish has no barrier to
- * pair with it.  Even when the writer takes and releases the word with
- * full barriers, it can still read 0
+ * miss the increment at its next take of the word (ft_want_refuses), and
+ * take the word again.  It can miss it again at the following takes.  A
+ * barrier of the writer does not end the miss, since the publish has no
+ * barrier to pair with it.  Even when the writer takes and releases the
+ * word with full barriers, it can still read 0
  * (FT-lane-active+refused+rebegin+nomb).  The increment becomes visible
- * in bounded time, so a later ft_op_begin() of that writer sees @active
- * and queues.  A missed @active costs the lane op a bounded number of
+ * in bounded time, so a later take of that writer sees @active and
+ * refuses itself.  A missed @active costs the lane op a bounded number of
  * rounds (doc/litmus/FT-lane-active*).
  *
  * No order is needed between the store which clears a word's LOCK and
  * the next load of @active.  So the kind of that store does not matter
  * to the lane: the cmpxchg of ft_meta_lock_release(), or the release
- * store of a commit's settle for a record which masks LOCK.  @active only
- * steers ops into the lane.  The lock word's cmpxchg is the exclusion,
- * and no safety rests on @active.
+ * store of a commit's settle for a record which masks LOCK.  @active and
+ * @global only steer ops into the lane.  The lock word's cmpxchg is the
+ * exclusion, and no safety rests on @active or @global.
  *
  * A BULK op can queue on the lane too.  A compaction keeps its key's
  * lane episode between the walks of the key, and across the steps of one
  * cds_ft_compact call (@keep of ft_compact_step).  So @active can be
  * non-zero while a bulk body runs.  The graft, merge, detach and rekey
  * bodies bracket their attempts with ft_op_begin().  Each such attempt
- * then queues on the lane, as a point op's attempt would.
+ * queues on the lane while a global episode runs.  A bulk body ignores
+ * the want set (see "Who ignores the set").
  *
  * This is safe because no bracket spans a grace period.  The bulk gate's
  * waits run before the body, and ft_writer_lock_gp_wait asserts
@@ -182,9 +248,22 @@
  * two writers, a compaction which keeps its episode, and a bulk op.  It
  * found no violation of the model's safety properties.
  */
+#define FT_LANE_WANT_K	16	/* want-set entries */
+#define FT_LANE_WANT_M	16	/* losses before an episode turns global */
+
 struct ft_lane {
 	struct cds_fair_mutex lock;
-	unsigned long active;
+	unsigned long active;		/* episodes */
+	unsigned long global;		/* global episodes */
+	unsigned long ep_seq;		/* episode tokens */
+	/*
+	 * Each array starts on its own cache line.  Every steered take
+	 * reads them while @active is not zero.  Earners write them at the
+	 * episode rate.
+	 */
+	const struct cds_ft_metadata *want_node[FT_LANE_WANT_K]
+		__attribute__((aligned(64)));
+	unsigned long want_ep[FT_LANE_WANT_K] __attribute__((aligned(64)));
 };
 
 /*
@@ -211,6 +290,9 @@ struct ft_op {
 	struct cds_fair_mutex_node waiter;	/* our node while awaiting the turn */
 	int in_lane;			/* we hold the lane */
 	int lane_published;		/* we raised lane->active and owe the clear */
+	int ep_global;			/* we raised lane->global */
+	unsigned long ep;		/* our episode's want-set token, or 0 */
+	unsigned int ep_lost;		/* attempts lost in the episode */
 	int park_quiescent;		/* park OFFLINE (ft_op_set_park_quiescent) */
 };
 

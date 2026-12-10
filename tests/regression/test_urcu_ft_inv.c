@@ -329,25 +329,37 @@ static int teardown_walk_check(struct cds_ft *ft, const char *what)
 
 /* Free every node reachable through the trie, then destroy the trie. */
 /*
- * A lane episode which an op raised and never lowered (struct ft_lane) leaves
- * lane->active set: every writer of the trie would then queue on the lane
- * for good.  At teardown no op runs, so the count must be 0.  Checked on a
- * debug build, which exports the count.
+ * A lane episode which an op raised and never ended (struct ft_lane)
+ * leaves state behind.  A leaked lane->global queues every writer of the
+ * trie on the lane for good.  Leaked want-set entries make the writers
+ * which take their words queue on the lane, while lane->active is not
+ * zero.  At teardown no op runs, so all three must be 0.  Checked on a
+ * debug build, which exports them.
  */
 extern unsigned long _cds_ft_debug_lane_active(struct cds_ft *ft)
+	__attribute__((weak));
+extern unsigned long _cds_ft_debug_lane_global(struct cds_ft *ft)
+	__attribute__((weak));
+extern unsigned int _cds_ft_debug_lane_want_used(struct cds_ft *ft)
 	__attribute__((weak));
 
 static int lane_leak_check(struct cds_ft *ft, const char *who)
 {
-	unsigned long a;
+	unsigned long a, g = 0;
+	unsigned int u = 0;
 
 	if (!_cds_ft_debug_lane_active)
 		return 0;
 	a = _cds_ft_debug_lane_active(ft);
-	if (!a)
+	if (_cds_ft_debug_lane_global)
+		g = _cds_ft_debug_lane_global(ft);
+	if (_cds_ft_debug_lane_want_used)
+		u = _cds_ft_debug_lane_want_used(ft);
+	if (!a && !g && !u)
 		return 0;
-	fprintf(stderr, "%s: lane->active is %lu at teardown: a lane "
-		"episode was never ended\n", who, a);
+	fprintf(stderr, "%s: at teardown, lane->active is %lu, lane->global "
+		"%lu, want-set entries %u: a lane episode was never ended\n",
+		who, a, g, u);
 	return -1;
 }
 
@@ -32605,14 +32617,19 @@ static int inv_compact_step_wait(void)
 
 /*
  * The lane episode (struct ft_lane).  An op which earned the lane raises
- * lane->active.  Every other op then queues behind it until that op is
- * over, not only until it leaves the lane.  Debug builds only.  The test
+ * lane->active, and adds the words it wants to the want set.  Another op
+ * which takes one of those words refuses itself and queues on the lane.
+ * This lasts until that op is over, not only until it leaves the lane.
+ * Debug builds only.  The test
  * checks the sequence which the Spin model of the lane found (knob
  * FIX_EPISODE of doc/spin/compact-lane/compact-lane.pml).
  *
- * The test has three phases:
+ * The test has four phases:
  *   1. Writer against writer.  Writers A and B insert and remove keys
  *      under one node for LANE_EP_MS.
+ *   1b. The writers of phase 1, while the threshold switches between 1
+ *      and 4096 every millisecond.  So an op stops counting as earned
+ *      during its own episode.
  *   2. Compaction.  cds_ft_compact() runs pass after pass beside three
  *      dense writers.  It stops once one of its walks was lost while its
  *      key held an episode, or after CBUSY_DONE_MS.  Each key starts aged
@@ -32632,9 +32649,14 @@ static int inv_compact_step_wait(void)
  * Checked in every phase:
  *   - at least one episode was published, and every one was ended;
  *   - at least one attempt was lost while its op held an episode;
- *   - lane->active is 0 at the end.
+ *   - lane->active and lane->global are 0 at the end, and the want set is
+ *     empty;
+ *   - no take refused itself on an entry of its own episode.  Phases 1b
+ *     and 3 reach the case where an op's threshold grows during its
+ *     episode (red control: FT_RED_WANT_UNEARNED).
  * Also checked:
- *   - phase 1: both writers made ops;
+ *   - phase 1: both writers made ops, and at least one take refused
+ *     itself on the want set (red control: FT_RED_WANT_NO_STEER);
  *   - phase 2: the pass completed, and one of its own walks was lost
  *     while its key held an episode;
  *   - phase 3: the pass completed, earned the lane, and held no episode
@@ -32642,7 +32664,8 @@ static int inv_compact_step_wait(void)
  * Printed, not checked:
  *   - phase 1: the most commits of B during one loop of A (an insert and
  *     a remove);
- *   - every phase: the lane entries which joined an episode.
+ *   - every phase: the lane entries which joined an episode, the want-set
+ *     refusals, and the episodes which turned global.
  */
 #define LANE_EP_MS	2000
 
@@ -32654,7 +32677,8 @@ extern void _cds_ft_debug_hold_ns(unsigned long ns) __attribute__((weak));
 extern int _cds_ft_debug_compact_episode_open(struct cds_ft_compact_state *st)
 	__attribute__((weak));
 #define LANE_EP_HOLD_NS	200000	/* writers hold a taken word 200 us */
-enum { LE_PUBLISHED, LE_ENDED, LE_JOINED, LE_KEPT, LE_NR };
+enum { LE_PUBLISHED, LE_ENDED, LE_JOINED, LE_KEPT, LE_WANT_REFUSED, LE_GLOBAL,
+	LE_WANT_SELF, LE_NR };
 
 struct lane_ep_ctx {
 	struct cds_ft *ft;
@@ -32705,10 +32729,23 @@ static int lane_ep_counts_check(const char *what, struct cds_ft *ft,
 
 	_cds_ft_debug_lane_counts(l1, LE_NR);
 	fprintf(stderr, "# inv_lane_episode %s: episodes published %lu, "
-		"ended %lu, joined %lu, kept across a lost attempt %lu\n",
+		"ended %lu, joined %lu, kept across a lost attempt %lu, "
+		"want-set refusals %lu (own entries %lu), turned global %lu\n",
 		what, l1[LE_PUBLISHED] - l0[LE_PUBLISHED],
 		l1[LE_ENDED] - l0[LE_ENDED], l1[LE_JOINED] - l0[LE_JOINED],
-		l1[LE_KEPT] - l0[LE_KEPT]);
+		l1[LE_KEPT] - l0[LE_KEPT],
+		l1[LE_WANT_REFUSED] - l0[LE_WANT_REFUSED],
+		l1[LE_WANT_SELF] - l0[LE_WANT_SELF],
+		l1[LE_GLOBAL] - l0[LE_GLOBAL]);
+	/*
+	 * An earner takes its words in the lane, so it never refuses itself
+	 * on its own entries.
+	 */
+	if (l1[LE_WANT_SELF] != l0[LE_WANT_SELF]) {
+		fprintf(stderr, "inv_lane_episode %s: a take refused itself "
+			"on its own episode's want-set entry\n", what);
+		ret = -1;
+	}
 	if (l1[LE_PUBLISHED] - l0[LE_PUBLISHED] !=
 			l1[LE_ENDED] - l0[LE_ENDED] ||
 			!(l1[LE_PUBLISHED] - l0[LE_PUBLISHED]) ||
@@ -32773,6 +32810,63 @@ static int inv_lane_episode(void)
 		ret = -1;
 	}
 	if (lane_ep_counts_check("writers", ft, l0))
+		ret = -1;
+	/*
+	 * The two writers work under one node.  So each one's episode wants
+	 * words which the other takes.  The other must then refuse itself
+	 * on the want set, and queue.  If no take refused itself, the want
+	 * set steers nothing.
+	 */
+	{
+		unsigned long l1[LE_NR];
+
+		_cds_ft_debug_lane_counts(l1, LE_NR);
+		if (l1[LE_WANT_REFUSED] == l0[LE_WANT_REFUSED]) {
+			fprintf(stderr, "inv_lane_episode writers: no take "
+				"refused itself on the want set\n");
+			ret = -1;
+		}
+	}
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+
+	/*
+	 * Phase 1b.  The same writers, while the threshold switches between
+	 * 1 and FT_OP_LANE_MAX (4096) every millisecond.  An op earns the
+	 * lane at 1, then no longer counts as earned while its episode
+	 * runs, as when its learned cost raises its threshold.  It must
+	 * still take its words in the lane, and never refuse itself on its
+	 * own entries (red control: FT_RED_WANT_UNEARNED).
+	 */
+	ft = create_fixed_ft(8, &group);
+	_cds_ft_debug_lane_counts(l0, LE_NR);
+	test_go_set(0);
+	test_stop_set(0);
+	for (i = 0; i < 2; i++) {
+		memset(&w[i], 0, sizeof(w[i]));
+		w[i].ft = ft;
+		w[i].w = i;
+		pthread_create(&th[i], NULL, lane_ep_writer, &w[i]);
+	}
+	test_go_set(1);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	{
+		unsigned long flips = 0;
+
+		while (elapsed_ms(&t0) < LANE_EP_MS / 2) {
+			_cds_ft_debug_lane_set_at(flips++ & 1 ? 4096 : 1);
+			rcu_thread_offline();
+			(void) usleep(1000);
+			rcu_thread_online();
+		}
+	}
+	test_stop_set(1);
+	rcu_thread_offline();
+	for (i = 0; i < 2; i++)
+		pthread_join(th[i], NULL);
+	rcu_thread_online();
+	_cds_ft_debug_lane_set_at(1);
+	if (lane_ep_counts_check("switching threshold", ft, l0))
 		ret = -1;
 	if (drain_and_destroy(ft, group))
 		ret = -1;

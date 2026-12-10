@@ -1651,7 +1651,8 @@ void _cds_ft_debug_rank_promote_off(int off)
  * reader promotion, in ns; 0 outside debug builds.
  * _cds_ft_debug_rank_lane_hold: take the lane of @ft from this thread,
  * so that a reader's try fails.  @mode 1 takes the mutex, 2 also raises
- * @active, 0 undoes the last hold.  One hold at a time per process.
+ * @active and @global (a rank episode is global), 0 undoes the last
+ * hold.  One hold at a time per process.
  */
 unsigned int _cds_ft_debug_rank_reader_counts(unsigned long *counts,
 		unsigned int nr)
@@ -1728,8 +1729,10 @@ void _cds_ft_debug_rank_lane_hold(struct cds_ft *ft, int mode)
 	if (!mode) {
 		if (!ft_rank_hold_ft)
 			return;
-		if (ft_rank_hold_active)
+		if (ft_rank_hold_active) {
+			uatomic_dec(&ft_rank_hold_ft->lane.global);
 			uatomic_dec(&ft_rank_hold_ft->lane.active);
+		}
 		(void) cds_fair_mutex_unlock(&ft_rank_hold_ft->lane.lock,
 			&ft_rank_hold_node);
 		ft_rank_hold_ft = NULL;
@@ -1739,8 +1742,10 @@ void _cds_ft_debug_rank_lane_hold(struct cds_ft *ft, int mode)
 	cds_fair_mutex_lock(&ft->lane.lock, &ft_rank_hold_node);
 	ft_rank_hold_ft = ft;
 	ft_rank_hold_active = mode == 2;
-	if (ft_rank_hold_active)
+	if (ft_rank_hold_active) {
 		uatomic_inc(&ft->lane.active);
+		uatomic_inc(&ft->lane.global);
+	}
 }
 
 void ft_rank_scope_follow_on_ext(struct cds_ft *ft, bool rcu)
