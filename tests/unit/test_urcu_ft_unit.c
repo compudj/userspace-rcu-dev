@@ -375,6 +375,7 @@ extern int _cds_ft_debug_empty_holder(struct cds_ft *ft, struct cds_ft_node *lea
 extern void _cds_ft_debug_rank_force_demote(unsigned int n);
 extern unsigned long _cds_ft_debug_rank_demotions(struct cds_ft *ft);
 extern long _cds_ft_debug_cache_slots(struct cds_ft_group *g);
+extern long _cds_ft_debug_cache_records(struct cds_ft_group *g);
 extern unsigned long _cds_ft_debug_rank_uncounted_nodes(struct cds_ft *ft);
 extern unsigned long _cds_ft_debug_rank_demoted_nodes(struct cds_ft *ft);
 extern void _cds_ft_debug_rank_promote_off(int off);
@@ -36930,17 +36931,18 @@ static int shrink_fill_and_drain(struct cds_ft *ft, unsigned int n)
  * for the node frees with rcu_barrier().  The call_rcu workers have
  * then left free slots in the caches of their CPUs.  The shrink must
  * leave none, and the live count of the arenas must be back to its
- * value before the fill.  The RSS before and after is printed, not
- * checked.  The arenas keep their newest range, so a trie this small
- * may see no drop.  A group with CDS_FT_OPTIMIZE_RSS has no cache, and
- * must still have none after the shrink.
+ * value before the fill.  The frees also left batch records in the
+ * caches.  The shrink must free them all.  The RSS before and after is
+ * printed, not checked.  The arenas keep their newest range, so a trie
+ * this small may see no drop.  A group with CDS_FT_OPTIMIZE_RSS has
+ * no cache, and must still have none after the shrink.
  */
 static int test_group_cache_shrink(void)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
 	struct cds_ft *ft;
-	long before, after, rss_before, rss_after;
+	long before, after, rss_before, rss_after, rec_before, rec_after;
 	unsigned long live0, live1;
 	int ret = 0;
 
@@ -36963,12 +36965,24 @@ static int test_group_cache_shrink(void)
 		goto out;
 	}
 	before = _cds_ft_debug_cache_slots(group);
+	rec_before = _cds_ft_debug_cache_records(group);
 	rss_before = shrink_rss_kb();
 	cds_ft_group_cache_shrink(group);
 	after = _cds_ft_debug_cache_slots(group);
+	rec_after = _cds_ft_debug_cache_records(group);
 	rss_after = shrink_rss_kb();
-	diag("cache_shrink: %ld cached slots before, %ld after; RSS %ld -> %ld KiB",
-		before, after, rss_before, rss_after);
+	diag("cache_shrink: %ld cached slots before, %ld after; %ld batch records before, %ld after; RSS %ld -> %ld KiB",
+		before, after, rec_before, rec_after, rss_before, rss_after);
+	/*
+	 * The frees of the drain went through batches, so the caches hold
+	 * records.  A record left after the shrink is memory it did not give
+	 * back.
+	 */
+	if (before >= 0 && (rec_before <= 0 || rec_after != 0)) {
+		fprintf(stderr, "cache_shrink: %ld batch records before, %ld after\n",
+			rec_before, rec_after);
+		ret = -1;
+	}
 	if (before < 0) {
 		/* A build without slab caches: the count must stay -1. */
 		if (after != -1) {

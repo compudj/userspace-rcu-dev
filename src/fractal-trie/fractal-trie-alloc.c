@@ -124,7 +124,7 @@ struct ft_slab_cache_stats {
  */
 struct ft_slab_batch {
 	struct rcu_head head;
-	struct ft_slab_batch *next;	/* on queued or free_batches */
+	struct ft_slab_batch *next;	/* on queued or free_batches; stale while open */
 	struct cds_list_head ready_node;	/* on ready, newest first */
 	int done;			/* the callback ran */
 	unsigned int nr;
@@ -2025,8 +2025,10 @@ void ft_cache_push_locked(struct cds_ft_alloc_arena *arena,
  * The callback runs after the grace period.  It stores @done with
  * release, and the reap loads it with acquire.  So the reap comes after
  * the grace period: every reader of the batch's slots has finished.
- * The store is the callback's last access to the batch.  So the record
- * can be reused as soon as its last slot has left it.
+ * The store is the callback's last access to the batch.  The call_rcu
+ * of liburcu does not touch the rcu_head after the callback returns
+ * either.  So the record can be reused, or freed, as soon as its last
+ * slot has left it.
  *
  * A batch stays on its CPU until allocs on that CPU take all its slots,
  * a flush gives it back, or the reservoir trims it.  So rcu_barrier
@@ -2212,9 +2214,13 @@ void ft_cache_reap_batch(struct cds_ft_alloc_arena *arena,
  * frees much more than it allocates.  Once its peak has decayed, it
  * gives its slots back at about the rate it frees them.
  *
- * The batch records are freed only when the arena is destroyed.  So
- * free_batches keeps as many records as were ever in use at once, about
- * 300 bytes each.  The bound limits that number too.
+ * A batch record whose last slot has left it goes on free_batches, for
+ * the next batch of its CPU.  So free_batches can keep as many records
+ * as were ever in use at once, about 300 bytes each.  The bound limits
+ * that number too.  Every flush frees the records on free_batches: the
+ * flush before a fresh range is mapped, and the flushes of a compaction
+ * and of cds_ft_group_cache_shrink.  So the shrink gives that memory
+ * back as well.
  */
 
 /*
@@ -2472,12 +2478,14 @@ bool ft_cache_free(struct cds_ft_alloc_arena *arena,
  * every done batch.  With @wait, wait for each cache's lock.  Without
  * it, skip a cache whose lock is held: its holder is using it.  Also
  * hand each open batch to call_rcu.  A later reap or flush, once the
- * batch's callback has run, gives its slots back.
+ * batch's callback has run, gives its slots back.  Free the records of
+ * the batches emptied here, and those already on free_batches.
  */
 static
 void ft_cache_flush_arena(struct cds_ft_alloc_arena *arena, bool wait)
 {
 	struct cds_list_head reclaim;
+	struct ft_slab_batch *unused = NULL;
 	unsigned int i;
 
 	if (!arena)
@@ -2521,9 +2529,20 @@ void ft_cache_flush_arena(struct cds_ft_alloc_arena *arena, bool wait)
 			FT_CACHE_STAT(c, ret_slots, c->nr);
 			c->nr = 0;
 		}
+		/*
+		 * A record on free_batches is no longer in use: its callback
+		 * ran, and its last slot has left it (see BATCHED DEFERRED
+		 * FREES).  Chain the records to free them after the unlock.
+		 */
+		while ((b = c->free_batches)) {
+			c->free_batches = b->next;
+			b->next = unused;
+			unused = b;
+		}
 		pthread_mutex_unlock(&c->lock);
 	}
 	ft_arena_reclaim_list(arena, &reclaim);
+	ft_slab_batch_free_list(unused);
 }
 
 /* Flush the caches of every arena of @g, waiting for each cache's lock. */
@@ -2583,10 +2602,12 @@ void ft_alloc_cache_bypass_end(struct cds_ft_group *g)
 
 /*
  * Add the slots in the caches of @arena, and in their batches, to *@nr.
+ * Add the batch records the caches hold, in use or not, to *@nr_rec.
  * Return true if @arena uses caches, even if no CPU has created one yet.
  */
 static
-bool ft_cache_count_arena(struct cds_ft_alloc_arena *arena, long *nr)
+bool ft_cache_count_arena(struct cds_ft_alloc_arena *arena, long *nr,
+		long *nr_rec)
 {
 	unsigned int i;
 
@@ -2601,15 +2622,49 @@ bool ft_cache_count_arena(struct cds_ft_alloc_arena *arena, long *nr)
 			continue;
 		pthread_mutex_lock(&c->lock);
 		*nr += c->nr;
-		if (c->open)
+		if (c->open) {
 			*nr += c->open->nr;
-		for (b = c->queued; b; b = b->next)
+			(*nr_rec)++;
+		}
+		for (b = c->queued; b; b = b->next) {
 			*nr += b->nr;
-		cds_list_for_each_entry(b, &c->ready, ready_node)
+			(*nr_rec)++;
+		}
+		cds_list_for_each_entry(b, &c->ready, ready_node) {
 			*nr += b->nr;
+			(*nr_rec)++;
+		}
+		for (b = c->free_batches; b; b = b->next)
+			(*nr_rec)++;
 		pthread_mutex_unlock(&c->lock);
 	}
 	return true;
+}
+
+/*
+ * Add to *@nr the slots held by the slab caches of @g and by their
+ * batches.  Add to *@nr_rec the batch records of those caches.  Return
+ * false when no arena of @g uses caches.
+ */
+static
+bool ft_cache_count_group(struct cds_ft_group *g, long *nr, long *nr_rec)
+{
+	bool found = false;
+	int i;
+
+	for (i = 0; i <= FT_ALLOC_ORDER_MAX; i++) {
+		struct cds_ft_alloc_arena *a =
+			uatomic_load(&g->arena_order[i], CMM_ACQUIRE);
+		struct cds_ft_alloc_arena *c =
+			uatomic_load(&g->compressed_arena_order[i], CMM_ACQUIRE);
+
+		found |= ft_cache_count_arena(a, nr, nr_rec);
+		if (c != a)
+			found |= ft_cache_count_arena(c, nr, nr_rec);
+	}
+	found |= ft_cache_count_arena(uatomic_load(&g->cell_arena,
+			CMM_ACQUIRE), nr, nr_rec);
+	return found;
 }
 
 /*
@@ -2619,23 +2674,22 @@ bool ft_cache_count_arena(struct cds_ft_alloc_arena *arena, long *nr)
 long _cds_ft_debug_cache_slots(struct cds_ft_group *g);
 long _cds_ft_debug_cache_slots(struct cds_ft_group *g)
 {
-	bool found = false;
-	long nr = 0;
-	int i;
+	long nr = 0, nr_rec = 0;
 
-	for (i = 0; i <= FT_ALLOC_ORDER_MAX; i++) {
-		struct cds_ft_alloc_arena *a =
-			uatomic_load(&g->arena_order[i], CMM_ACQUIRE);
-		struct cds_ft_alloc_arena *c =
-			uatomic_load(&g->compressed_arena_order[i], CMM_ACQUIRE);
+	return ft_cache_count_group(g, &nr, &nr_rec) ? nr : -1;
+}
 
-		found |= ft_cache_count_arena(a, &nr);
-		if (c != a)
-			found |= ft_cache_count_arena(c, &nr);
-	}
-	found |= ft_cache_count_arena(uatomic_load(&g->cell_arena,
-			CMM_ACQUIRE), &nr);
-	return found ? nr : -1;
+/*
+ * Test hook.  Return the number of batch records held by the slab
+ * caches of @g, in use or kept for reuse, or -1 when no arena of @g
+ * uses caches.
+ */
+long _cds_ft_debug_cache_records(struct cds_ft_group *g);
+long _cds_ft_debug_cache_records(struct cds_ft_group *g)
+{
+	long nr = 0, nr_rec = 0;
+
+	return ft_cache_count_group(g, &nr, &nr_rec) ? nr_rec : -1;
 }
 #else
 static inline
@@ -2677,6 +2731,12 @@ void ft_alloc_cache_bypass_end(struct cds_ft_group *g __attribute__((unused))) {
 
 long _cds_ft_debug_cache_slots(struct cds_ft_group *g);
 long _cds_ft_debug_cache_slots(struct cds_ft_group *g __attribute__((unused)))
+{
+	return -1;
+}
+
+long _cds_ft_debug_cache_records(struct cds_ft_group *g);
+long _cds_ft_debug_cache_records(struct cds_ft_group *g __attribute__((unused)))
 {
 	return -1;
 }
