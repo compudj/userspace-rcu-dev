@@ -5854,6 +5854,7 @@ void ft_bulk_gate_seq_done(struct cds_ft *ft, uint64_t my_seq)
 static inline
 void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 {
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
 	uint64_t my_seq;
 	bool own_gp = false;
 
@@ -5872,6 +5873,27 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 	 */
 	uatomic_inc(&ft_wo_gate_enters);
 #endif
+	/*
+	 * A bulk op on a shared trie waits for grace periods: here, at its
+	 * drain seams, or both.  Called inside a read-side section, it would
+	 * wait for itself and hang.  So abort instead, in every build.  The
+	 * check costs little next to a grace period.  It is the check of
+	 * ft_assert_no_read_section(), which explains the offline round trip.
+	 * Like it, it cannot see a QSBR read-side section.
+	 */
+	if (!ft->exclusive && flavor->read_ongoing()) {
+		int nesting;
+
+		flavor->thread_offline();
+		nesting = flavor->read_ongoing();
+		flavor->thread_online();
+		if (caa_unlikely(nesting)) {
+			fprintf(stderr, "FT: bulk op on trie %p called inside "
+				"a read-side section\n", (void *) ft);
+			fflush(stderr);
+			abort();
+		}
+	}
 	pthread_mutex_lock(&ft->move_gate_lock);
 #ifdef FT_DEBUG_BULK_WINDOW
 	/*
