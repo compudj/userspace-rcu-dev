@@ -29577,7 +29577,7 @@ static int inv_concurrent_same_key_replace_nolist(void)
 	 *
 	 * 2. ☑ behind it, cds_ft_REMOVE livelocked -- 50,001 attempts, ONE exit,
 	 *    always -EAGAIN, never -ENOENT, ZERO commit aborts, already escalated
-	 *    into the FIFO fallback lane whose drain the retry loop cites as why it
+	 *    into the fallback lane whose drain the retry loop cites as why it
 	 *    "terminates (no livelock)".  The stamps chained three levels down to
 	 *    ft_dlm_lock refusing the chain holder's state word, and the PROXY
 	 *    PARKER discriminator named the parker: every refusal saw a DIFFERENT
@@ -29682,7 +29682,7 @@ static int inv_concurrent_same_key_append_coarse(void)
  * cds_ft_writer_sync) and the one whose gap is PROGRESS rather than
  * derivation: cds_ft_remove_all called _cds_ft_remove_all_locked exactly ONCE,
  * so every contention event surfaced to the caller as CDS_FT_STATUS_BUSY_ERROR
- * with no aging and no escalation into the per-trie FIFO lane.  Its failure tail
+ * with no aging and no escalation into the per-trie lane.  Its failure tail
  * had never run: measured over both suites, ZERO times in 4,807,509 calls,
  * because the op required caller writer-exclusion and no peer could refuse it a
  * lock-set.  Nothing in the tree drove it against a peer.

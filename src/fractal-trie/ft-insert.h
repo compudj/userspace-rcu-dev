@@ -79,7 +79,7 @@ struct ft_insert_commit {
 	/*
 	 * The op's PERSISTENT engine handle (ft_txn_op_init'd before the op's
 	 * restart_attempt loop, doc §11): the arm binds @txn to it, so retry
-	 * aging, the FIFO escalation turn, and the learned descriptor size span
+	 * aging, the escalation lane turn, and the learned descriptor size span
 	 * the whole retry loop.  NULL for an op not yet migrated to the
 	 * persistent handle (_cds_ft_insert_replace) -- the arm then creates a
 	 * standalone per-attempt txn as before.
@@ -4430,7 +4430,7 @@ int _cds_ft_insert(struct cds_ft *ft,
 	 * The op's persistent engine handle (doc §11) is initialized ONCE.
 	 * So these span every attempt of the loop below:
 	 *  - contention aging (op->retry);
-	 *  - the FIFO fair-mutex escalation turn;
+	 *  - the escalation lane turn;
 	 *  - the learned descriptor size.
 	 * ft_op_begin() opens each attempt, and ft_op_attempt_close() or
 	 * ft_op_end() closes it: the FT owns its read-side section.  On a concurrent trie the descent
@@ -5096,7 +5096,7 @@ insert_done:
 		 * Age the pre-commit conflict (ft_op_conflict).  Without
 		 * it, a writer that keeps bailing on the same hot slot never
 		 * advances op->retry and never escalates.  It can livelock.
-		 * Aging is all it does here.  The bail forfeits the FIFO
+		 * Aging is all it does here.  The bail forfeits the lane
 		 * turn, because the re-descend below asks a peer for the
 		 * position it just lost.
 		 */
@@ -5700,7 +5700,7 @@ int _cds_ft_insert_replace(struct cds_ft *ft,
 
 	/*
 	 * The op's persistent engine handle.  It is initialised ONCE, exactly
-	 * as _cds_ft_insert does.  Contention aging, the FIFO escalation turn
+	 * as _cds_ft_insert does.  Contention aging, the escalation lane turn
 	 * and the learned descriptor size then span every attempt (doc §11).
 	 * @cell and @precell are allocated above and REUSED.  Only a committing
 	 * attempt splices the cell, so a bailed attempt leaves it ours.
@@ -7941,7 +7941,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * remove's {LOCK|s -> s}, so replace livelocked too (op=3, same row).
 	 * MW settles the record KIND, never the EXCLUSION.  The two ops have to
 	 * queue on ONE primitive.  Then the op txn's aging and the per-trie
-	 * FIFO fallback drain it.
+	 * escalation lane drain it.
 	 *
 	 * Bulk peers need nothing here.  G5.25 has a FINE trie RE-TAKE the
 	 * FT-wide lock for the whole window a bulk op is live.  So
@@ -8624,7 +8624,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
  * the chain's holder lock, or when its commit returns ABORT.  The loop then
  * re-derives from node->prev against the current tree and re-attempts.  Aging
  * is carried on the PERSISTENT @optxn via ft_op_conflict.  After its lane
- * budget of conflicts, this writer escalates into the per-trie FIFO fair-mutex
+ * budget of conflicts, this writer escalates into the per-trie fair-mutex
  * lane.  That lane drains the contention so the retry TERMINATES (no
  * livelock).  An exclusive trie opens nothing and never conflicts.
  *

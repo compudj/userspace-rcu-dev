@@ -3050,7 +3050,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 *
 		 * It is what makes this loop terminate.  ft_op_conflict()
 		 * ages contention ACROSS attempts.  So this writer escalates
-		 * into its per-trie FIFO fair-mutex lane, and the contention
+		 * into its per-trie fair-mutex lane, and the contention
 		 * drains.
 		 *
 		 * Unaged, every attempt restarts at retry 0.  The loop then
@@ -4946,7 +4946,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * - ft_op_earned_lane() is never reached;
 	 * - a standalone handle carries no lane anyway.
 	 * A contended writer then spins with no termination argument instead
-	 * of taking its FIFO turn.
+	 * of taking its lane turn.
 	 *
 	 * SCOPED to the contended region, not the whole op.  All four retry
 	 * edges are above the dst drain, and the bracket is closed before it.
@@ -6161,7 +6161,7 @@ retry_swap:
 		/*
 		 * Close the escalation bracket BEFORE the dst drain below.
 		 * ft_writer_lock_gp_wait() waits a grace period.  A writer
-		 * parked on the trie's FIFO lane is an ONLINE, non-quiescent
+		 * parked on the trie's lane is an ONLINE, non-quiescent
 		 * reader that holds that grace period open.  This is why that
 		 * function asserts !ft_op_in_lane().  Closing the attempt also
 		 * closes its read section.
@@ -6442,7 +6442,7 @@ retry_swap:
 		/*
 		 * Close the escalation bracket BEFORE the build-error unwind.
 		 * ft_writer_lock_gp_wait() waits a grace period.  A writer
-		 * parked on the trie's FIFO lane is an ONLINE, non-quiescent
+		 * parked on the trie's lane is an ONLINE, non-quiescent
 		 * reader that holds that grace period open.  This is why that
 		 * function asserts !ft_op_in_lane().  Closing the attempt also
 		 * closes its read section.

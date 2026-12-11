@@ -1264,9 +1264,9 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	pthread_cond_init(&ft->move_gate_cond, NULL);
 	/*
 	 * Writer-contention escalation lane for the concurrent-mode ops
-	 * (ft_txn_op_init, doc §11).
+	 * (ft_txn_op_init, doc §11).  Bounded wait: see struct ft_lane.
 	 */
-	cds_fair_mutex_init(&ft->lane.lock);
+	cds_fair_mutex_init_attr(&ft->lane.lock, CDS_FAIR_MUTEX_BOUNDED_WAIT);
 	ft->lane.active = 0;
 	ft->lane.global = 0;
 	ft->lane.ep_seq = 0;

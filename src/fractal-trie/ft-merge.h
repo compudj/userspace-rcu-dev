@@ -3339,7 +3339,7 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * built its transaction with the UNBOUND ft_flip_txn_create().  That
 	 * gives a fresh handle whose retry age restarts at zero.  So
 	 * ft_op_conflict() never advances it, ft_op_earned_lane() is never
-	 * reached, and the writer can never take its per-trie FIFO turn.  A
+	 * reached, and the writer can never take its per-trie lane turn.  A
 	 * contended writer then livelocks by construction:
 	 * ft_flip_txn_create's own docstring says so.  This loop was measured
 	 * spinning 266-587 attempts deep on ONE op in runs that PASS, with the
@@ -3351,8 +3351,8 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * disagree with the arm actually opened.
 	 *
 	 * WHY THE BODY MAY BE BRACKETED AT ALL.  ft_op_begin() enters the RCU
-	 * read side, and ft_op_conflict() ages into the trie's FIFO
-	 * lane -- where ft_writer_lock_gp_wait asserts !ft_op_in_lane().
+	 * read side, and ft_op_conflict() ages into the trie's lane --
+	 * where ft_writer_lock_gp_wait asserts !ft_op_in_lane().
 	 * Either one is fatal over a grace period, so the body must take none.
 	 * This was established by REACHABILITY CLOSURE over the whole
 	 * translation unit, not by grep.  The seed is {ft_writer_lock_gp_wait,
@@ -4163,7 +4163,7 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 	 * merge_spine_retry loop, the way ft_txn_op_init does for insert,
 	 * remove and replace (doc §11).  Without it this loop ages nothing.
 	 * Every attempt started at retry 0, so the domain never escalated the
-	 * writer into the per-trie FIFO fair-mutex lane.  The loop had no
+	 * writer into the per-trie fair-mutex lane.  The loop had no
 	 * termination argument at all.  Measured under an exponential spacing:
 	 * 585250 declined lock sets over 235141 merges, one op re-descending
 	 * 348 times.
@@ -4297,7 +4297,7 @@ merge_spine_retry:
 				 * with nothing to make it terminate.
 				 * ft_op_conflict carries the retry count on
 				 * the persistent handle.  So this writer
-				 * escalates into the FIFO lane and the
+				 * escalates into the lane and the
 				 * contention drains.  end() then FORFEITS the
 				 * turn.  This is a pre-commit bail.  A bail
 				 * that keeps its turn while the peer it waits

@@ -4710,7 +4710,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 
 	/*
 	 * Create it on the op's persistent handle, not a standalone one.
-	 * Retry aging and the FIFO escalation turn live in @optxn and must
+	 * Retry aging and the escalation lane turn live in @optxn and must
 	 * survive this attempt. ft_flip_txn_create() inits a handle with no
 	 * domain. With it, every attempt started fresh. No attempt ever
 	 * qualified for a turn. Each one simply spun.
@@ -9728,7 +9728,7 @@ sweep:
  * as before.  So retrying is just calling again.  But calling again is not
  * enough on its own.  Progress under contention comes from AGING a PERSISTENT
  * handle.  ft_op_conflict() advances @optxn->retry.  Once it reaches the
- * lane budget, the writer takes its FIFO turn on the trie's escalation
+ * lane budget, the writer takes its turn on the trie's escalation
  * lane and commits without competition.  The caller's external "just call
  * again" loop produced a fresh handle per attempt.  A fresh handle resets
  * that age to zero every time, so the writer never qualifies and spins

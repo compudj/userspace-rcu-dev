@@ -1914,8 +1914,8 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
  *
  * This function never returns CDS_FT_STATUS_BUSY_ERROR.  A lock lost to
  * a concurrent writer is absorbed by this op's own retry loop.  The loop
- * ages the conflict, so a contended caller escalates into the trie's
- * FIFO writer lane instead of spinning.
+ * ages the conflict, so a contended caller queues on the trie's
+ * escalation lane instead of spinning.
  *
  * Update concurrency depends on the group's writer sync
  * (cds_ft_group_attr_set_writer_sync):
@@ -4176,6 +4176,23 @@ enum cds_ft_writer_sync {
  * Every strategy can be combined with order statistics
  * (cds_ft_group_attr_set_rank_stats).  Under CDS_FT_WRITER_LOCK_FINE, a
  * writer locks each node whose count it changes.
+ *
+ * Real-time writers.  A writer can wait on two fair mutexes of the
+ * trie.  Both are in bounded-wait mode (<urcu/fair-mutex.h>):
+ *   - the writer mutex: every writer takes it under
+ *     CDS_FT_WRITER_LOCK_COARSE, and some operations take it under
+ *     CDS_FT_WRITER_LOCK_FINE;
+ *   - the escalation lane.  Under CDS_FT_WRITER_LOCK_FINE, a writer
+ *     waits there when its attempts keep failing on conflicts with
+ *     other writers.  At times, every writer of the trie waits there.
+ * A waiting writer gets its turn within a time bound, so it does not
+ * starve.  The bound holds only while the threads which use the mutex
+ * get a CPU.  A real-time (SCHED_FIFO or SCHED_RR) writer can keep
+ * another writer off its CPU.  Then a writer's wait has no bound.  So
+ * run the writers of a trie as SCHED_OTHER threads, or run each
+ * real-time writer on CPUs which no other writer of the trie uses.
+ * Under CDS_FT_WRITER_EXTERNAL_SYNC, the application serializes the
+ * writers, so a writer waits only on the application's own exclusion.
  */
 enum cds_ft_status cds_ft_group_attr_set_writer_sync(
 		struct cds_ft_group_attr *attr,
@@ -5102,11 +5119,12 @@ enum cds_ft_compact_status {
  * cds_ft_compact_begin/step/end API instead.  cds_ft_compact does not
  * resume across calls.
  *
- * Writer contention does not stop the call.  Point writers may change the
- * part of the trie that a relocation planned on.  The step then stops on
- * that key, and the call steps again from it.  A key which keeps losing takes
- * the trie's escalation lane, as a point operation does after many lost
- * retries.  The lane is a FIFO lock.  Until that key is relocated, the
+ * Writer contention does not stop the call.  Point writers may change
+ * the part of the trie that a relocation planned on.  The step then
+ * stops on that key, and the call steps again from it.  A key which
+ * keeps losing takes the trie's escalation lane, as a point operation
+ * does after many lost retries.  The lane is a fair mutex: it serves its
+ * oldest waiter within a time bound.  Until that key is relocated, the
  * trie's point writers take the lane too, one at a time.  So the call
  * completes beside steady writers.
  *

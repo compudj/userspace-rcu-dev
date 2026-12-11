@@ -768,7 +768,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 				edges[FT_ORD_CELL_SWAP_MAX_EDGES] = { 0 };
 			/*
 			 * The holder's lock is registered in @t, and @ctx does
-			 * not name @t.  A refused take queues on the FIFO lane
+			 * not name @t.  A refused take queues on the lane
 			 * only when the op holds nothing
 			 * (ft_lock_ctx_holds_nothing).  So pass @cctx, which
 			 * names @t and chains @ctx.  A refused take then sees
@@ -1534,9 +1534,12 @@ void ft_compact_op_end(struct ft_op *op)
  * that part of their delay.
  *
  * The cap does not bound the step's wait to enter the lane.  That wait
- * ends because the lane is a FIFO queue, and no lane holder waits on the
- * step.  No lane holder takes the FT-wide lock (ft_writer_lock_take
- * asserts it), and the step holds no node lock while it waits.
+ * ends because the lane serves its oldest waiter within a time bound
+ * (struct ft_lane).  The bound needs the lane's owner and its running
+ * waiters to run, and none of them waits on the step:
+ *  - no lane holder takes the FT-wide lock (ft_writer_lock_take asserts
+ *    it), and the step holds no node lock while it waits;
+ *  - a waiter waits only inside the lane's own lock call.
  */
 static inline
 void ft_compact_replan_wait(struct ft_op *op)

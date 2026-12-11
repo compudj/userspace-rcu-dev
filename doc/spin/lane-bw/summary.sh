@@ -5,6 +5,9 @@
 #  result   HOLD     errors: 0
 #           FAIL     an assertion, an invalid end state or an acceptance cycle
 #           NONE     pan gave no summary (killed, did not build)
+#           ODD      a liveness run which failed by something else than an
+#                    acceptance cycle: read pan.log
+# A trail in short/ is listed first when there is one (trail.sh replays it).
 #  complete yes      the search ended by itself with no error: HOLD is a proof
 #                    at these sizes
 #           stopped  timeout, depth limit or memory limit: HOLD then only means
@@ -29,7 +32,9 @@ for n in "$@"; do
 	elif grep -qE "Search not completed|max search depth too small|out of memory|Interrupted" $l; then comp=stopped
 	elif [ $res = HOLD ]; then comp=yes; else comp=no; fi
 	if [ "$exp" = "-" ]; then v=-; elif [ $res = "$exp" ] && [ $comp != stopped ]; then v=OK; else v=UNEXPECTED; fi
-	tr=$(ls $n/short/*.trail $n/*.trail 2>/dev/null | head -1)
+	[ $res = FAIL ] && [ $mode != safety ] && ! grep -q "acceptance cycle" $l && res=ODD
+	tr=$(ls $n/short/*.trail 2>/dev/null | head -1)
+	[ -n "$tr" ] || tr=$(ls $n/*.trail 2>/dev/null | head -1)
 	what=$(grep -m1 -E "^pan:1: " $l | sed 's/^pan:1: //')
 	printf "%-28s %-6s %-4s %-4s %-10s %-8s %10s %8s %7s %5s  %s | %s%s\n" \
 		"$n" "$mode" "$exp" "$res" "$v" "$comp" "${states:--}" "${mem:--}" "${t:-0}" "${wall:--}" \

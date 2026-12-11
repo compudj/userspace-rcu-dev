@@ -123,8 +123,33 @@
 #include "compat-getcpu.h"	/* the root split counter's shard index */
 
 /*
- * The escalation lane of a trie.  It is a FIFO fair mutex.  A starving op
- * queues on it, so a writer that keeps losing makes progress.
+ * The escalation lane of a trie.  It is a fair mutex in bounded-wait
+ * mode (include/urcu/fair-mutex.h).  A starving op queues on it, so a
+ * writer that keeps losing makes progress.  The lane does not keep
+ * arrival order, but it serves its oldest waiter within a time bound.
+ * Once the waiters older than a waiter are served, that waiter is the
+ * oldest.  So every waiter is served.
+ *
+ * Why not the FIFO mode.  Under FIFO, a waiter waits for one attempt of
+ * each op queued before it.  With a few ops queued, that outlasts its
+ * spin, and it sleeps.  A FIFO hand-off still goes to that waiter, and
+ * the lane idles until it runs.  Bounded-wait mode gives the lane only
+ * to a waiter which runs.  In testing at 1M 4-byte keys, 32 writers and
+ * one reader, it gave 25% more writes than FIFO under QSBR, and 36% more
+ * under memb.  The 99.99th percentile of op latency fell from 10.5 ms
+ * to about 4 ms.
+ *
+ * The bound is a time, not a count of hand-offs.  A waiter which runs
+ * can take the lane ahead of an older waiter which sleeps.  This lasts
+ * until the lane wakes the sleeper, or the sleeper starves
+ * (fair-mutex.h).  The age of a waiter starts at each
+ * cds_fair_mutex_lock() call, and an op calls it again at each attempt.
+ * So an op which earned the lane may wait for several attempts of
+ * another writer, where FIFO bounds that wait to one.  The bound also
+ * needs the lane's owner and its running waiters to get a CPU.  A
+ * real-time (SCHED_FIFO/RR) writer can keep a fair-class one off its
+ * CPU.  So the bound does not hold when the two classes are mixed.  The
+ * FT-wide writer lock uses the same mode and has the same limit.
  *
  * An op that earned the lane (it aged past its budget) raises @active.
  * It then holds an episode until the op is over, not only until it
@@ -134,10 +159,11 @@
  * op.  If the op ended its episode at that loss, the writer could begin
  * its next op without queueing.  It could then take the word again, for
  * ever.  The Spin model of the lane found this, writer against writer and
- * compaction against writer (doc/spin/compact-lane/; its knob
- * FIX_EPISODE is this scheme).  The Spin models and the litmus tests in
- * doc/ check the episode, and a global episode as defined below.  They do
- * not model the want set.
+ * compaction against writer (doc/spin/lane-bw/; its knob FIX_EPISODE is
+ * this scheme).  That model also checks the want set and a global
+ * episode, as defined below, on the bounded-wait lane (knob WANT).  The
+ * litmus tests in doc/ check the episode and a global episode.  The
+ * bulk-lane model (doc/spin/bulk-lane/) does not model the want set.
  *
  * THE WANT SET.  A scoped episode steers only the ops which take a word
  * that its op wants.  An episode used to steer every op of the trie.  The
@@ -3402,7 +3428,7 @@ struct cds_ft {
 	/*
 	 * Per-trie writer-contention escalation lane (struct ft_lane).  A
 	 * concurrent-mode op binds it (ft_txn_op_init).  A starved writer
-	 * then escalates into the FIFO fair-mutex lane once it has lost its
+	 * then escalates into the fair-mutex lane once it has lost its
 	 * budget of attempts (ft_op_lane_at; doc/design/
 	 * mcas-multiwriter-readiness.md §11).  It is per-trie because writer
 	 * contention is per-trie: ops on different tries share no slots.
@@ -3734,7 +3760,7 @@ extern unsigned long ft_probe_rspin[6];
  * neither:
  * - ft_op_begin() opens an RCU read section.  ft_writer_lock_gp_wait()
  *   self-deadlocks under it.
- * - ft_op_conflict() ages the op into the trie's FIFO lane.
+ * - ft_op_conflict() ages the op into the trie's lane.
  *   ft_writer_lock_gp_wait() asserts !ft_op_in_lane() under it.
  * So a bracket may only span a body that takes NO grace period.  Every
  * grace period on these three paths is gated on a source being LIVE.  The

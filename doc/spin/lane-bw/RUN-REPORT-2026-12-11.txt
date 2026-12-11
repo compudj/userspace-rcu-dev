@@ -1,0 +1,160 @@
+lane-bw.pml: results of the batch run of 2026-12-11
+====================================================
+
+The model is lane-bw.pml in this directory.  It models the commit which
+creates the Fractal Trie escalation lane mutex in bounded-wait mode
+(CDS_FAIR_MUTEX_BOUNDED_WAIT).  Its parent is 297de599.  The current
+code is "-DFIX_EPISODE -DWANT" (C in batch.sh).  The header of
+lane-bw.pml defines every property and knob named below.
+
+Each result says how it was established:
+  [model]  Spin found or checked it, in the rows named.
+  [read]   read in the model or the code, not run.
+
+The lane in the model
+---------------------
+An op earns the lane after LANE_AT failed attempts (default 2).  Any
+waiter which runs may take the free lane: running arrivals barge.  The
+oldest waiter is served after at most B grants to others (-DBW_B,
+default 1).  Each lock() call of an op is a new arrival, so its age
+starts again at every attempt.
+
+Barging is intended.  The goal is that no updater starves, and
+throughput comes before arrival order.  So no property is about the
+order of the grants.
+
+These knobs change the lane:
+  - BW_B=0 is FIFO.  It gives the same state counts as -DLANE_FIFO
+    [model].
+  - PREEMPT=n: a waiter leaves its CPU at most n times per lock() call.
+  - BW_NOBOUND removes the bound.  PREEMPT_INF lets a waiter leave its
+    CPU without end.  Both are red controls.
+
+Claims
+------
+  1. No updater starves.  A writer which earned the lane commits
+     (p_wlive).  The compaction call returns (p_live, p_live_nw).
+  2. p_live and p_wlive fail with no bound, and with unbounded
+     preemption.
+  3. The safety properties hold on the bounded lane.  They are P_MUTEX,
+     P_LANE_ATT, P_NOHOLDWAIT and P_WANT_SELF, and no deadlock.
+
+p_lgrant (one lock() call returns) is a diagnosis, not a claim.
+
+Results
+-------
+regress.sh compares lane-bw.pml, with -DLANE_FIFO and without -DWANT,
+to compact-lane.pml at 297de599.  Both give the same verdict and the
+same state count on its 9 rows [model].
+
+batch.sh ran all 73 rows.  In the run directory, summary.sh shows 69
+rows OK and 4 rows UNEXPECTED:
+  - Three rows stopped at the 28 GB memory limit (see Incomplete).
+  - b1-wlive-nocomp-w2-notmo fails p_wlive.  The run expected HOLD, and
+    batch.sh now expects FAIL (see "One row fails").
+
+Claim 1 holds at B=1, with complete searches [model].  The exception is
+p_wlive with NO_TIMEOUT.
+  - p_live: 1 to 3 writers on 1 word.  2 writers on 2 words with STALE,
+    DOOR2 and W_UNDO.  2 writers with A3 (LANE_AT=3, DRETRIES=2,
+    ACQ_AGE=2), with WANT_M=1 or 3, and with WANT_K0.
+  - p_live_nw: 1 and 2 writers, with NO_TIMEOUT.
+  - p_wlive, without a compactor (NO_COMP): 2 or 3 writers on 1 or 2
+    words.  2 writers with WANT_M=1, WANT_K0 or LANE_AT=3.
+  - p_wlive with a looping compactor (COMP_LOOP): 1 and 2 writers.
+
+Other settings ran fewer rows, and all hold [model]:
+  - B=0 and B=2: p_live and p_wlive.
+  - B=3: p_wlive only, 3 writers without a compactor.
+  - PREEMPT=1: p_live and p_wlive.  PREEMPT=2: p_wlive, 2 writers.
+p_live_nw ran only at B=1, without preemption.
+
+The claims hold per op, so the op's age need not be carried across its
+attempts [read].  After the earner's first attempt in the lane, its
+word is in its want set.  A writer outside the lane then refuses itself
+on that word: it queues for the lane instead.  Inside the lane, the
+lane mutex excludes the other writers.
+
+Claim 2 [model]: every red control fails.
+  - nb-* and ep-nb-*, except the safety row nb-safe-w2: the earner
+    waits on the lane, and another writer is granted past it in every
+    round of the cycle.  One other writer is enough.  The earner's own
+    episode is what sends that writer to the lane: the writer refuses
+    itself on a word the earner wants, and queues.
+  - preinf-*: the waiter leaves its CPU each time it could take the
+    lane.
+  - ctl-noactive-*: writers ignore @active and @global.  So the earner
+    is refused in the lane in every round.
+  - ctl-nocarry-live: the retry count is reset at the BUSY return.  So
+    the compactor never earns the lane.
+
+Claim 3 holds, with complete searches [model]:
+  - up to 3 writers on 1 word;
+  - 2 writers on 2 words with STALE, DOOR2 and W_UNDO, and in other
+    rows with one more of COMP_LOOP, NO_TIMEOUT, A3, B=2 or PREEMPT=1.
+red-nocas breaks P_MUTEX, and red-enterhold breaks P_NOHOLDWAIT.
+
+One row fails, and it is not a control
+--------------------------------------
+b1-wlive-nocomp-w2-notmo fails p_wlive.  Its flags are -DNO_COMP
+-DNWR=2 -DNO_TIMEOUT.  P1 and P2 are writers 1 and 2, and there is no
+compactor.  p_wlive is about P1.  P1 has earned the lane, and P2 holds
+word 0.  The cycle which Spin found:
+
+  P1 (earned the lane)                P2 (holds word 0)
+  refused on word 0 in the lane
+  leaves the lane
+  ft_lane_refused_wait(word 0)
+                                      commits, releases word 0
+                                      next op: word 0 is in P1's want
+                                        set, so it refuses itself and
+                                        queues for the lane
+                                      granted the lane
+                                      takes word 0, commits, releases
+                                      leaves the lane; next op; repeat
+
+With NO_TIMEOUT, P1's wait ends only when it sees word 0 free.  P2
+takes the word again in every round.  So the exit of the wait is
+enabled only from time to time, and weak fairness does not force such
+a step.  The real wait is bounded: ft_lane_refused_wait() in
+src/fractal-trie/ft-mutation-helpers.h stops after a fixed series of
+sleeps [read].  The same row without NO_TIMEOUT, b1-wlive-nocomp-w2,
+holds [model].
+
+The bound plays no part.  The row also fails with these runs, which are
+not in batch.sh [model]:
+  MODE=wlive ./run.sh <name> $C -DNO_COMP -DNWR=2 -DNO_TIMEOUT -DBW_B=0
+  the same with -DBW_B=2, or with -DLANE_FIFO
+  MODE=wlive ./run.sh <name> -DFIX_EPISODE -DNO_COMP -DNWR=2 \
+      -DNO_TIMEOUT -DLANE_FIFO                      (without WANT)
+  the same flags with MODEL=<compact-lane.pml at 297de599>
+
+p_live_nw accepts a compactor which stays in this wait for ever.
+p_wlive has no such variant for a writer.  A p_wlive_nw would turn this
+row into an expected HOLD which checks something.
+
+Incomplete
+----------
+These rows stopped at the 28 GB memory limit, with no error in the
+states visited.  They give no verdict:
+  b1-live-w3-nw2-e         2.95e8 states (also at the depth limit 1e6)
+  b1-wlive-loop-w3-wops1   2.87e8 states
+  b1-safe-w3-nw2-e         2.74e8 states
+They have 3 writers on 2 words, with STALE, DOOR2 and W_UNDO.
+
+Cost
+----
+The 73 rows took 4617 s of pan time.  The largest row used 28 GB.
+
+What the model leaves out
+-------------------------
+  - The inside of the fair mutex: its queues, offers, early wake and
+    reservation.  The model assumes the bound they give.  B is a count
+    of grants.  The code bounds the wait by time.
+  - Time.  The model says nothing about how long an op's lane entries
+    take.
+  - Weak fairness stands for "every thread gets a CPU in time".  The
+    code's bound needs the same, so it does not hold for real-time
+    writers mixed with SCHED_OTHER writers (struct ft_lane).
+  - ft_op_lane_try, rank episodes and bulk ops.  The relaxed publish of
+    @active is the subject of the litmus tests in doc/litmus/.

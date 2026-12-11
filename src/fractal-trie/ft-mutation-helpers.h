@@ -2103,7 +2103,7 @@ static __attribute__((constructor)) void ft_dt_selftest_engine(void)
 
 #ifdef FT_DEBUG_LANE_HOLDS
 /*
- * THE LANE-HOLDS DETECTOR.  A thread may queue on the FIFO lane only when it
+ * THE LANE-HOLDS DETECTOR.  A thread may queue on the lane only when it
  * holds no lock (ft_lock_ctx_holds_nothing).  That guard asks the op's lock
  * context, so it misses a hold which the context does not name.  This
  * detector asks the lock words instead.
@@ -2912,7 +2912,7 @@ struct ft_flip_txn {
 	struct ft_txn *mtxn;	/* the concurrent commit engine handle:
 					 * &own (standalone txn), or the op's
 					 * PERSISTENT handle (create_on)
-					 * whose retry aging / FIFO turn / learned
+					 * whose retry aging / lane turn / learned
 					 * size span the op's restart_attempt loop
 					 * (doc/design/mcas-multiwriter-readiness.md
 					 * §11) */
@@ -3603,7 +3603,7 @@ void ft_txn_op_init(struct cds_ft *ft, struct ft_op *op)
 }
 
 /*
- * THE ESCALATION LANE.  An op that keeps losing queues on its trie's FIFO fair
+ * THE ESCALATION LANE.  An op that keeps losing queues on its trie's fair
  * mutex, so progress is bounded.  The policy is the one the MCAS engine's
  * domain carried.  The header of <urcu/rcu-txn.h> argues each constant.  An op
  * earns the lane once it has lost "budget" attempts:
@@ -4175,11 +4175,18 @@ enum ft_lane_try ft_op_lane_try(struct ft_op *op)
 	op->in_lane = 1;
 	/*
 	 * Load @active again: the first load may be stale.  Between two
-	 * attempts, a writer whose episode runs releases the mutex but
-	 * keeps @active raised (ft_op_lane_exit).  It raised @active before
-	 * that unlock, and the unlock emptied the queue with a full
-	 * barrier.  The try read that empty tail, then ran a full barrier.
-	 * So this load sees the raise: leave the lane to that writer.
+	 * attempts, a writer whose episode runs releases the mutex but keeps
+	 * @active raised (ft_op_lane_exit).  It raised @active while it held
+	 * the mutex.  Our successful trylock is ordered after that unlock, as
+	 * for any mutex.  So this load sees the raise: leave the lane to that
+	 * writer.
+	 *
+	 * In bounded-wait mode, other threads than the owner also write the
+	 * lock word.  Examples are a waiter which accepted an offer, and a
+	 * thread which served queued requests.  The order still holds.  The
+	 * unlock's first write of the word is a fully ordered RMW.  The
+	 * trylock's cmpxchg is one too, and it reads that write or a later
+	 * one.
 	 */
 	if (uatomic_load(&op->lane->active, CMM_RELAXED)) {
 		ft_op_lane_exit(op);
@@ -4341,7 +4348,7 @@ void ft_txn_attempt_end(struct ft_op *op, bool open)
  * Two steps, in this order:
  *  1. ft_op_conflict() AGES the op.  This is the entire point of giving the
  *     loop an op.  Without it every attempt restarts at retry 0.  The op then
- *     never escalates into its trie's FIFO fair-mutex lane, and the loop has
+ *     never escalates into its trie's fair-mutex lane, and the loop has
  *     no termination argument at all.
  *  2. ft_op_attempt_close() FORFEITS the turn, as every attempt close does.
  *     A pre-commit bail re-descends and asks a peer for the very thing it
@@ -4611,7 +4618,7 @@ void ft_txn_attempt_bail(struct ft_op *op, bool open)
 		/*
 		 * Then once per refused lock-set.  An attempt that lost three
 		 * acquires waited on three peers.  Folding them into the one
-		 * conflict above under-ages exactly the op that the FIFO lane
+		 * conflict above under-ages exactly the op that the lane
 		 * exists to rescue.
 		 */
 		while (ft_acq_contended) {
@@ -5416,7 +5423,7 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_at(FT_TK_SITE_PARAM
  *  - retry aging resets to zero;
  *  - ft_op_earned_lane is never reached.
  * A contended writer then livelocks by construction instead of taking its
- * FIFO turn.  Binding to @op is what makes the retry loop terminate.
+ * lane turn.  Binding to @op is what makes the retry loop terminate.
  */
 static inline
 struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
@@ -9120,7 +9127,7 @@ struct ft_lock_ctx {
 	struct ft_held_set held;
 	/*
 	 * The op's PERSISTENT engine handle, when it has one.  A lock-set
-	 * acquire binds to it so the commit AGES and takes its FIFO turn.  A
+	 * acquire binds to it so the commit AGES and takes its lane turn.  A
 	 * per-attempt handle has no op, so no lane, and is never bracketed.
 	 * That makes the acquire a participant the escalation lane cannot
 	 * order.  A peer can then hold a member while a lane-holding writer
@@ -9377,9 +9384,9 @@ bool ft_owner_retire_witnessed(const struct ft_lock_ctx *ctx,
  * used to be initialised to NULL unconditionally.  Three sites out of
  * thirty-two remembered to assign it.  Measured: 6 enrolled acquires against
  * 5,824,454 without an op.  A refused acquire without an op cannot age one
- * (ft_dlm_acquire_set's eagain path).  So the op never reaches the trie's
- * FIFO lane, and a contended anchor starves it.  Making it
- * an argument stops a new site from re-opening that hole silently.
+ * (ft_dlm_acquire_set's eagain path).  So the op never reaches the
+ * trie's lane, and a contended anchor starves it.  Making it an
+ * argument stops a new site from re-opening that hole silently.
  */
 static inline
 void ft_lock_ctx_init(struct ft_lock_ctx *ctx,
@@ -10744,7 +10751,7 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 		 *
 		 * Age the op on ABORT only, as an aborted commit does
 		 * (ft_op_commit_aborted).  Without it the op never advances
-		 * op->retry and never escalates to the FIFO lane.  A contended
+		 * op->retry and never escalates to the lane.  A contended
 		 * node could then starve it indefinitely.
 		 *
 		 * An allocation failure is NOT contention.  Aging for it
@@ -13285,7 +13292,7 @@ static bool ft_glue_holds_any(const struct ft_glue *g);
  * ☞ DOES THE OP HOLD ANYTHING AT ALL?  Check each frame of the ctx chain:
  * its extras, its txn and its glue.
  *
- * This is a required precondition for touching the FIFO lane below.  A
+ * This is a required precondition for touching the lane below.  A
  * thread that queues on the lane WHILE HOLDING A LOCK closes a cycle.  The
  * lane's turn-holder waits for that lock, and the lock's owner waits for the
  * lane.  That deadlock is on record: 5 threads in cds_fair_mutex_park, 2
@@ -13577,12 +13584,13 @@ void ft_acq_lane_backoff(const struct cds_ft *ft,
 #endif
 	/*
 	 * Released immediately: the point is the QUEUE, not the critical
-	 * section.  Passing through a FIFO once per aged refusal gives the
-	 * contenders an arrival order.  The one at the head can then get far
-	 * enough ahead to finish.  It holds nothing meanwhile, so nothing
-	 * can be waiting on us.  Holding the mutex across the retry would
-	 * serialize the whole op and put a lock holder in the lane.  That is
-	 * the cycle above.
+	 * section.  Each aged refusal passes through the lane once.  The
+	 * lane lets the contenders pass one at a time, and the oldest one
+	 * passes within a time bound.  The one that passes can then get
+	 * far enough ahead to finish.  This thread holds nothing while it
+	 * queues, so nothing can be waiting on it.  Holding the mutex
+	 * across the retry would serialize the whole op and put a lock
+	 * holder in the lane.  That is the cycle above.
 	 */
 	(void) cds_fair_mutex_unlock(&lane->lock, &ft_acq_lane_waiter);
 #ifdef FT_RED_ACQ_LANE_OFFLINE
@@ -22622,7 +22630,7 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  *
  * A promotion makes an uncounted node N counted again.  On a FINE
  * shared trie it runs as an episode of the trie's escalation lane
- * (struct ft_lane).  It takes the lane's FIFO mutex, raises @active as
+ * (struct ft_lane).  It takes the lane's fair mutex, raises @active as
  * an op that earned the lane does, and turns its episode global.  Every
  * op then queues on the lane
  * at the start of its next attempt (ft_op_begin).  Only the attempts
@@ -22666,11 +22674,14 @@ bool ft_rank_heat_sample(struct cds_ft *ft, struct cds_ft_metadata *m)
  * period: it runs in a read-side section (the writer scope's, or the
  * recount step's).
  *
- * The lane is FIFO (cds_fair_mutex).  A promotion queues behind ops that
- * starved, and ops that queue behind it wait one episode.  An episode
- * lasts one promotion (a writer's follow-on) or one recount step.  Every
- * writer of the trie waits for that long.  The stall bounds below limit
- * an episode in time.  @batch also limits a recount step in nodes.
+ * The lane is a fair mutex in bounded-wait mode (struct ft_lane).  A
+ * promotion queues on it like an op that starved.  Ops which run can
+ * pass it while it sleeps, until the lane wakes it or it starves.  While
+ * the promotion holds the lane, an op which queues waits one episode.
+ * An episode lasts one promotion (a writer's follow-on) or one recount
+ * step.  Every writer of the trie waits for that long.  The stall bounds
+ * below limit an episode in time once it holds the lane.  They do not
+ * bound its wait to enter.  @batch also limits a recount step in nodes.
  *
  * On a COARSE or external-sync trie, the writer exclusion replaces the
  * locks and the lane.  On an exclusive trie, no other thread runs.  The

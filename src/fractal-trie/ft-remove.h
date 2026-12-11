@@ -9205,7 +9205,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 *  - ft_dlm_lock_now refuses a tombstone word;
 	 *  - the caller gets -EAGAIN;
 	 *  - the wrapper's retry re-derives the same dead holder forever.  It
-	 *    holds the per-trie FIFO fair-mutex turn and denies every other
+	 *    holds the per-trie lane turn and denies every other
 	 *    writer.
 	 *
 	 * Measured: 2,000,000+ consecutive attempts.  11 of 12 writer threads
@@ -10040,7 +10040,7 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 	 * unsplice txn coexists with the main commit txn, so they cannot share
 	 * one handle.  Contention aging is therefore carried manually on the
 	 * persistent @optxn via ft_op_conflict.  After its lane budget of
-	 * conflicts, this writer escalates into the per-trie FIFO fair-mutex
+	 * conflicts, this writer escalates into the per-trie fair-mutex
 	 * lane.  While its episode runs, a writer which takes a word this op
 	 * wants refuses itself and queues on the lane (the want set, struct
 	 * ft_lane).  An episode which the set cannot describe turns global,
@@ -11126,8 +11126,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		 * why 91% of remove_all calls FAILED under a same-key peer
 		 * (measured: BUSY 25634 vs OK 2473 over 150 rounds).  The
 		 * caller's own retry cannot fix that.  A fresh urcu_txn per
-		 * attempt ages NO conflict, so it never escalates into the FIFO
-		 * lane that drains the contention.
+		 * attempt ages NO conflict, so it never escalates into the lane
+		 * that drains the contention.
 		 *
 		 * Signal the wrapper's retry loop instead.  It re-derives the
 		 * chain head against the current tree on the PERSISTENT @optxn.
@@ -11167,7 +11167,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
  *
  * ⇒ the conversion is the LOOP, not new exclusion.  Aging is carried on the
  * PERSISTENT @optxn via ft_op_conflict (ft_txn_attempt_bail).  After its lane
- * budget of conflicts, this writer escalates into the per-trie FIFO
+ * budget of conflicts, this writer escalates into the per-trie
  * fair-mutex lane.  That lane drains the contention, so the retry TERMINATES.
  * That is also why a caller looping on BUSY_ERROR was never an adequate
  * substitute: a fresh txn per attempt ages nothing and can starve.  An
