@@ -3477,9 +3477,9 @@ struct cds_ft {
 	/*
 	 * ☑ BULK-vs-BULK, AND IT IS A SECOND LOCK ON PURPOSE.  @writer_lock
 	 * cannot carry this.  ft_writer_lock_gp_wait DROPS it across every
-	 * mid-body grace period.  There are seven live sites in detach /
-	 * graft / rekey.  So two bulk ops meet at any drain seam.  It cannot
-	 * simply be HELD across those GPs either.  Since G5.25 a point op
+	 * mid-body grace period, so two bulk ops meet at any drain seam.  Bulk
+	 * ops wait there at five sites: three in detach and two in graft_swap.
+	 * @writer_lock cannot simply be HELD across those GPs either.  Since G5.25 a point op
 	 * takes @writer_lock too while a bulk op is live.  That wait stays
 	 * ONLINE by contract (ft_writer_lock_take: the caller may hold
 	 * reader-derived references across it).  So a holder waiting on a GP

@@ -979,9 +979,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 
 	/*
 	 * 5. Retire @stop (SW fenced tombstone {LOCK|snap -> TOMBSTONE|snap}).
-	 *    A peer's ft_meta_nr_child_inc(@stop) now honors the mark and spins, so
-	 *    the SW park is not clobbered.  Not registered -- the caller's sweep
-	 *    owns clearing (marks[0]).
+	 *    Not registered -- the caller's sweep owns clearing (marks[0]).
 	 */
 	if (!stop_held.shared)
 		ft_flip_txn_record_anchor_release(txn, &stop_held, stop_meta);
