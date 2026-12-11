@@ -4861,7 +4861,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	{
 		struct ft_descent d;
 		enum ft_graft_swap_case kase;
-		struct cds_ft_metadata *pmeta, *swap_rmeta;
+		struct cds_ft_metadata *swap_rmeta;
 		struct cds_ft_inode_flag *old_child, *old_swap_root;
 		struct cds_ft_inode *fresh = NULL;
 		struct cds_ft_metadata *fresh_meta = NULL;
@@ -6115,18 +6115,15 @@ retry_swap:
 				(const void *) (have_insert ? glue_insert.top : NULL));
 
 		/*
-		 * Parent nr_child on the non-NULL -> NULL transition (remove) +
-		 * external-count propagation.  Skipped for @empty_pruned: the
-		 * detach above owns nr_child and propagated the count first
-		 * (@d.up[0].nf is freed).
+		 * No parent nr_child-- here.  Only an empty swap removes the
+		 * child at @key, and it always takes the detach branch above:
+		 * that detach owns the parent's nr_child and sets
+		 * @empty_pruned.  A non-empty swap folds its net count delta
+		 * onto the replace publish above.  An in-place decrement here
+		 * could not run, and would spin with no time bound on a held
+		 * lock (section 4.6 of doc/fractal-trie-locking.txt).
 		 */
-		if (!empty_pruned) {
-			pmeta = cds_ft_item_to_metadata(
-					ft_node_ptr(d.up[0].nf));
-			if (!have_insert)
-				ft_meta_nr_child_dec_flip(pmeta);
-			/* NET count delta folded onto the replace publish above. */
-		}
+		urcu_assert_debug(have_insert || empty_pruned);
 
 		/*
 		 * Replace run_D with run_S in dst's ordered list.  run_S now

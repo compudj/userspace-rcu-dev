@@ -16388,15 +16388,8 @@ void ft_meta_state_transition(struct cds_ft_metadata *meta,
 			 * writer death mid-mutation is already fatal to the
 			 * trie by contract.
 			 *
-			 * @wait_mask depends on the transition:
-			 *   - FT_STATE_PROXY for a self-contained one-way mark
-			 *     (tombstone);
-			 *   - FT_STATE_INPLACE_WAIT_MASK for the nr_child count
-			 *     edge.
-			 * Under a DLM build the count edge must also wait out a
-			 * peer's node lock, so that the peer's SW-parked state
-			 * edge is not clobbered (see
-			 * FT_STATE_INPLACE_WAIT_MASK).
+			 * @wait_mask is FT_STATE_PROXY: the one caller sets
+			 * a self-contained one-way mark (tombstone).
 			 */
 			caa_cpu_relax();
 			continue;
@@ -16410,32 +16403,9 @@ void ft_meta_state_transition(struct cds_ft_metadata *meta,
 }
 
 static inline
-uintptr_t ft_state_f_nr_child_dec(uintptr_t s)
-{
-	return s - FT_STATE_NR_CHILD_ONE;
-}
-
-static inline
 uintptr_t ft_state_f_tombstone(uintptr_t s)
 {
 	return s | FT_STATE_TOMBSTONE;
-}
-
-/*
- * The remove-side nr_child-- as a latch-honoring standalone transition.  It
- * replaces the bare in-place ft_meta_nr_child_dec on a LIVE node.  The net
- * effect is the same under one writer.  Under multi-writer the CAS loop
- * re-derives from the current word.  So a peer's concurrent state commit is
- * never overwritten with a stale count
- * (doc/design/mcas-multiwriter-readiness.md §4.2).  The structural child-slot
- * edge still commits separately here.  Fusing the two into one flip (atomic
- * {structure, count}) is a follow-up.
- */
-static
-void ft_meta_nr_child_dec_flip(struct cds_ft_metadata *meta)
-{
-	ft_meta_state_transition(meta, ft_state_f_nr_child_dec,
-			FT_STATE_INPLACE_WAIT_MASK);
 }
 
 /*
@@ -20976,8 +20946,15 @@ freeze_done:
 
 		if (cret)
 			return cret;	/* nothing installed: caller aborts/retries (no dec) */
-		if (state_meta)
-			ft_meta_nr_child_dec_flip(state_meta);
+		/*
+		 * No in-place nr_child-- here.  The only caller which passes
+		 * @state_meta (ft_detach_node's in-place delete) always has a
+		 * txn: it creates one, or uses the rekey's shared txn.  So the
+		 * count rides the commit above.  An in-place decrement would
+		 * spin with no time bound on a held lock (section 4.6 of
+		 * doc/fractal-trie-locking.txt).
+		 */
+		urcu_assert_debug(!state_meta);
 	}
 	if (run) {
 		/* @into NULL = EXCISE-ONLY (the merge source side).  The run is

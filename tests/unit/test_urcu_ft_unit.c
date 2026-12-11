@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 426 in every build, and 504
+ * NR_TESTS_DLM_FAULT groups counted above: 427 in every build, and 505
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (504 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (505 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (426 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (427 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -8740,6 +8740,118 @@ out:
 	if (drain_and_destroy(dst, group) < 0)
 		ret = -1;
 	return ret;
+}
+
+/*
+ * graft_swap with an EMPTY swap trie removes the destination's content at
+ * the key and moves it into the swap trie.  It takes the detach branch of
+ * cds_ft_graft_swap, and the detach owns the parent's child count.  Two
+ * parent shapes:
+ *   - @multi false: dst {PKa, PKb, PZ, R}.  Removing "PK" leaves P with
+ *     one child, so the detach prunes or collapses it.
+ *   - @multi true: dst {PKa, PKb, PY, PZ, R}.  P keeps two children, so
+ *     the detach deletes in place or recompacts P.
+ * @excl_dst runs it on an exclusive destination, which takes no lock.
+ * Rank stats are off here: rank_stats_graft_swap_one covers the empty swap
+ * with them on.  cds_ft_verify checks each node's child count.
+ */
+static int graft_swap_empty_one(bool ordered_list, bool multi, bool excl_dst)
+{
+	static const char *const keep_multi[] = { "PY", "PZ", "R" };
+	static const char *const keep_one[] = { "PZ", "R" };
+	const char *const *keep = multi ? keep_multi : keep_one;
+	unsigned int nkeep = multi ? 3 : 2, i;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *swap = NULL;
+	const char *dst_keys[] = { "PKa", "PKb", "PY", "PZ", "R" };
+	enum cds_ft_status s;
+	int ret = -1;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_ordered_list(attr, ordered_list) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &dst) < 0)
+		abort();
+	if (cds_ft_create(group, NULL, &swap) < 0) {
+		drain_and_destroy(dst, group);
+		return -1;
+	}
+	for (i = 0; i < 5; i++) {
+		struct ft_test_node *n;
+
+		if (!multi && !strcmp(dst_keys[i], "PY"))
+			continue;
+		n = node_alloc(0);
+		if (cds_ft_insert(dst, (const uint8_t *) dst_keys[i],
+				strlen(dst_keys[i]), &n->node)
+				!= CDS_FT_STATUS_OK) {
+			node_free(n);
+			goto out;
+		}
+	}
+	cds_ft_make_exclusive(swap);
+	if (excl_dst)
+		cds_ft_make_exclusive(dst);
+	s = cds_ft_graft_swap(dst, (const uint8_t *) "PK", 2, swap);
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_swap empty(list=%d multi=%d excl=%d): "
+			"%s\n", ordered_list, multi, excl_dst,
+			cds_ft_status_to_string(s));
+		goto out;
+	}
+	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(swap, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_swap empty(list=%d multi=%d excl=%d): "
+			"verify failed\n", ordered_list, multi, excl_dst);
+		goto out;
+	}
+	if (cds_ft_count_keys(dst) != nkeep || cds_ft_count_keys(swap) != 2) {
+		fprintf(stderr, "graft_swap empty(list=%d multi=%d excl=%d): "
+			"dst %lu keys (want %u), swap %lu keys (want 2)\n",
+			ordered_list, multi, excl_dst, cds_ft_count_keys(dst),
+			nkeep, cds_ft_count_keys(swap));
+		goto out;
+	}
+	for (i = 0; i < nkeep; i++) {
+		if (!ft_test_has_key(dst, keep[i])) {
+			fprintf(stderr, "graft_swap empty: dst lost %s\n",
+				keep[i]);
+			goto out;
+		}
+	}
+	if (ft_test_has_key(dst, "PKa") || ft_test_has_key(dst, "PKb") ||
+	    !ft_test_has_key(swap, "a") || !ft_test_has_key(swap, "b")) {
+		fprintf(stderr, "graft_swap empty(list=%d multi=%d excl=%d): "
+			"the PK content did not move to swap\n",
+			ordered_list, multi, excl_dst);
+		goto out;
+	}
+	ret = 0;
+out:
+	drain_trie(swap);
+	rcu_barrier();
+	cds_ft_destroy(swap);
+	if (drain_and_destroy(dst, group) < 0)
+		ret = -1;
+	return ret;
+}
+
+static int test_graft_swap_empty_swap(void)
+{
+	int lm, multi, excl;
+
+	for (lm = 0; lm < 2; lm++)
+		for (multi = 0; multi < 2; multi++)
+			for (excl = 0; excl < 2; excl++)
+				if (graft_swap_empty_one(lm == 0, multi,
+						excl) < 0)
+					return -1;
+	return 0;
 }
 
 static int test_rank_stats_graft_swap_exact(void)
@@ -54382,6 +54494,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_stats_merge_attach_exact);
 	RUN_TEST(test_rank_stats_merge_spine_exact);
 	RUN_TEST(test_rank_stats_graft_swap_exact);
+	RUN_TEST(test_graft_swap_empty_swap);
 	RUN_TEST(test_rank_stats_on_off_parity);
 
 	/* 3. Lookup variants */

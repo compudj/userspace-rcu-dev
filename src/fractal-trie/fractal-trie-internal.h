@@ -1517,8 +1517,7 @@ struct ft_pub_rec {
  * FT_STATE_INPLACE_WAIT_MASK: the state-word bits on which the standalone
  * in-place CAS primitives must WAIT (spin + re-derive) instead of CASing
  * blindly.  A set bit means that a concurrent writer is mid-operation on the
- * word.  The primitives are ft_meta_nr_child_inc / _dec, and
- * ft_meta_nr_child_dec_flip via ft_meta_state_transition.
+ * word.  The one primitive left is ft_meta_nr_child_inc.
  * (ft_meta_parent_slot_offset_set no longer waits on this mask.  The offset
  * has its own word, which carries no LOCK bit.  See the free-bits note
  * above.)
@@ -2392,23 +2391,19 @@ void ft_meta_nr_child_set(struct cds_ft_metadata *meta, unsigned int n)
 }
 
 /*
- * Add or subtract one from nr_child, as a LATCH-HONORING CAS transition
- * (Phase 4.3).
+ * Add one to nr_child in place, with a CAS which waits while the word
+ * holds a parked proxy or a node lock.
  *
- * The former plain read-modify-write raced with concurrent writers on SHARED
- * nodes.  The set_nth type arms run on a LIVE published node whenever an
- * in-place insert (the case-0 reserve) targets a spine node that two writers
- * share.  A plain += then fails in two ways:
- * - It LOSES increments.  nr_child drops below the popcount, which feeds
- *   garbage to every rank-bounded walk.
- * - Worse, it does ARITHMETIC ON A PARKED FT_STATE_PROXY pointer when a
- *   peer's state edge is mid-commit.  The result is a corrupted near-pointer
- *   with tag bits, and a resolver then follows it.
+ * It runs only on a node which no other writer can reach: a fresh,
+ * unpublished node, or a node of an exclusive trie.  On a live node of a
+ * shared trie, the set_nth caller passes @deferred_count instead, and the
+ * commit publishes the increment (ft_node_count_add).  So the wait never
+ * meets another writer.
  *
- * The CAS loop re-derives the value from the current word.  It waits for a
- * parked proxy to clear; the owner's settle bounds that wait.  This mirrors
- * ft_meta_state_transition.  A fresh single-owner node pays one uncontended
- * CAS.
+ * Keep it that way.  The wait has no time bound.  On a node this thread
+ * holds, it would wait for itself.  On a live node, while this thread holds
+ * another node lock, it could wait for a thread which waits for that lock
+ * (section 4.6 of doc/fractal-trie-locking.txt).
  */
 static inline
 void ft_meta_nr_child_inc(struct cds_ft_metadata *meta)
@@ -2422,22 +2417,6 @@ void ft_meta_nr_child_inc(struct cds_ft_metadata *meta)
 		}
 		if (caa_likely(uatomic_cmpxchg(&meta->state, s,
 				s + FT_STATE_NR_CHILD_ONE) == s))
-			return;
-	}
-}
-
-static inline
-void ft_meta_nr_child_dec(struct cds_ft_metadata *meta)
-{
-	for (;;) {
-		uintptr_t s = ft_meta_state_load(meta);
-
-		if (caa_unlikely(s & FT_STATE_INPLACE_WAIT_MASK)) {
-			caa_cpu_relax();
-			continue;
-		}
-		if (caa_likely(uatomic_cmpxchg(&meta->state, s,
-				s - FT_STATE_NR_CHILD_ONE) == s))
 			return;
 	}
 }
