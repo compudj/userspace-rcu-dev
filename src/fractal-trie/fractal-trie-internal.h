@@ -2761,29 +2761,6 @@ struct cds_ft_group {
 	 * and the nr_live draining.
 	 */
 	struct cds_ft_alloc_arena *cell_arena;
-	/*
-	 * Cell leak accounting (ft_debug_counters only).  Cells migrate
-	 * between the group's tries via the bulk ops: a cell is allocated
-	 * in one trie and freed in another.  So they are accounted at
-	 * group granularity.  cds_ft_group_destroy reports a mismatch.
-	 * A free is counted synchronously at the free request, not at the
-	 * deferred reclaim.  So allocated == freed means that the free of
-	 * every cell was issued.
-	 */
-	unsigned long nr_cells_allocated, nr_cells_freed;
-	/*
-	 * Node leak accounting (ft_debug_counters only).  Like the cells
-	 * above, internal and compressed nodes migrate between the group's
-	 * tries via the bulk ops.  A graft allocates a node accounted to
-	 * the source trie and frees it accounted to the destination.  So
-	 * nodes are accounted at group granularity.  cds_ft_group_destroy
-	 * reports a mismatch once every trie has drained its deferred frees.
-	 */
-	unsigned long nr_nodes_allocated, nr_nodes_freed;
-	unsigned long nr_internal_alloc, nr_internal_freed;
-	unsigned long nr_compressed_alloc, nr_compressed_freed;
-	/* up-walks that started on a duplicate-chain MEMBER (ft_ext_head_word) */
-	unsigned long nr_ext_member_hops;
 	pthread_mutex_t arena_lock;	/* Protects lazy arena creation. */
 	/*
 	 * Number of compactions running in the group.  While not zero,
@@ -2913,6 +2890,39 @@ struct cds_ft_group {
 	 *   See cds_ft_group_attr_set_optimize.  Default: THROUGHPUT.
 	 */
 	enum cds_ft_optimize optimize;
+	/*
+	 * In DEBUG_COUNTERS builds, the counters below are written from
+	 * every CPU: at each node and cell allocation and free, and at
+	 * reader up-walks which start on a duplicate-chain member.  The
+	 * fields above are read on those paths and rarely written.  So
+	 * the counters start their own cache line, to avoid false sharing
+	 * with those fields.  The group is allocated aligned to
+	 * CAA_CACHE_LINE_SIZE for this (see _cds_ft_group_create).
+	 */
+	/*
+	 * Cell leak accounting (ft_debug_counters only).  Cells migrate
+	 * between the group's tries via the bulk ops: a cell is allocated
+	 * in one trie and freed in another.  So they are accounted at
+	 * group granularity.  cds_ft_group_destroy reports a mismatch.
+	 * A free is counted synchronously at the free request, not at the
+	 * deferred reclaim.  So allocated == freed means that the free of
+	 * every cell was issued.
+	 */
+	unsigned long nr_cells_allocated __attribute__((aligned(CAA_CACHE_LINE_SIZE)));
+	unsigned long nr_cells_freed;
+	/*
+	 * Node leak accounting (ft_debug_counters only).  Like the cells
+	 * above, internal and compressed nodes migrate between the group's
+	 * tries via the bulk ops.  A graft allocates a node accounted to
+	 * the source trie and frees it accounted to the destination.  So
+	 * nodes are accounted at group granularity.  cds_ft_group_destroy
+	 * reports a mismatch once every trie has drained its deferred frees.
+	 */
+	unsigned long nr_nodes_allocated, nr_nodes_freed;
+	unsigned long nr_internal_alloc, nr_internal_freed;
+	unsigned long nr_compressed_alloc, nr_compressed_freed;
+	/* up-walks that started on a duplicate-chain MEMBER (ft_ext_head_word) */
+	unsigned long nr_ext_member_hops;
 };
 
 

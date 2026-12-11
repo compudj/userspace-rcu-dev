@@ -751,11 +751,13 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		*result_ft_group = NULL;
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
-	ft_group = calloc(1, sizeof(*ft_group));
-	if (!ft_group) {
+	/* Aligned for the counters at its end (see struct cds_ft_group). */
+	if (posix_memalign((void **) &ft_group, CAA_CACHE_LINE_SIZE,
+			sizeof(*ft_group))) {
 		*result_ft_group = NULL;
 		return CDS_FT_STATUS_MEMORY_ERROR;
 	}
+	memset(ft_group, 0, sizeof(*ft_group));
 	/*
 	 * Each group holds a reference on the commit engine's per-CPU state.
 	 * Fail here, not at a commit.
