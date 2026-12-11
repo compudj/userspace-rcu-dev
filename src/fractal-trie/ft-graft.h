@@ -4311,6 +4311,17 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 	}
 
 	/*
+	 * Refuse a shared source before the gate.  The gate waits for a grace
+	 * period and sends the destination's point ops to the FT-wide lock.  A
+	 * call which will be refused should not pay that cost.
+	 * ft_graft_keylen() checks again, for its other callers.
+	 */
+	if (!src_ft->exclusive) {
+		FT_TP(graft_exit, (int) CDS_FT_STATUS_BUSY_ERROR);
+		return CDS_FT_STATUS_BUSY_ERROR;
+	}
+
+	/*
 	 * G5.5: the gate waits a grace period, so no read section may be held
 	 * here.
 	 */

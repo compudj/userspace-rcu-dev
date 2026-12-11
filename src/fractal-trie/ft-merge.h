@@ -4780,6 +4780,17 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 			return ft_merge_at_inner(dst_ft, dst_key, dst_key_len,
 					src_ft, src_key, src_key_len);
 		/*
+		 * A shared source is refused, so skip the gate for it.  The
+		 * gate waits for a grace period and sends the destination's
+		 * point ops to the FT-wide lock.  Still call
+		 * ft_merge_at_inner(), so that it returns the same status as
+		 * past the gate: an argument error or BUSY.  Its checks before
+		 * BUSY need nothing from the destination's gate.
+		 */
+		if (src_ft && src_ft != dst_ft && !src_ft->exclusive)
+			return ft_merge_at_inner(dst_ft, dst_key, dst_key_len,
+					src_ft, src_key, src_key_len);
+		/*
 		 * G5.5: @src_ft is exclusive by contract, so only @dst_ft has
 		 * point-op peers to exclude.
 		 */
