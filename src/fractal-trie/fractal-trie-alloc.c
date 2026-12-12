@@ -4272,7 +4272,6 @@ bool ft_alloc_reserve_refund(struct cds_ft *ft, struct cds_ft_metadata *metadata
 void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
 		struct cds_ft_metadata *metadata)
 {
-	FT_RAF_MARK(metadata, FT_RAF_KIND_UNPUBLISHED);
 #if FT_OPEN_TXN_LIST
 	ft_open_txn_free_check(metadata);
 #endif
@@ -4308,6 +4307,13 @@ void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
 	 */
 	assert(!ft_meta_tombstone(metadata));
 #endif
+	/*
+	 * Stamp the item after the checks above.  The tombstone assert
+	 * reads it through ft_meta_tombstone(), a checked accessor.  A
+	 * stamp placed first would make the read-after-free probe report
+	 * that read.
+	 */
+	FT_RAF_MARK(metadata, FT_RAF_KIND_UNPUBLISHED);
 #ifndef FT_IMMEDIATE_FREE
 	/*
 	 * An attempt that drew this item from a reserve gets it back.  A
