@@ -9473,7 +9473,7 @@ static void drain_trie_local(struct cds_ft *ft);	/* defined below */
  *
  * That is the bulk-vs-point arbitration the G5.25 gate exists for: a bulk op
  * holds CDS_FT_SCOPED_BULK_GATE for its whole body, and a FINE point op's
- * ft_writer_scope_enter sees ft_bulk_active() and ELEVATES to the FT-wide
+ * ft_writer_lock_scope_enter sees ft_bulk_active() and ELEVATES to the FT-wide
  * writer lock for that op (the "mode flip").  The existing bulk-only rows
  * exercise point-REMOVE against an attach; insert is the harder direction
  * (it SPLITS and PROMOTES, where remove only collapses), and @detach_teardown
@@ -10113,7 +10113,7 @@ static int inv_concurrent_crosstrie_graft_rank_fine_lock(void)
  *
  * The mechanism under test is the mode flip: a bulk op holds
  * CDS_FT_SCOPED_BULK_GATE for its whole body, and a FINE point op's
- * ft_writer_scope_enter sees ft_bulk_active() and takes the FT-wide writer lock
+ * ft_writer_lock_scope_enter sees ft_bulk_active() and takes the FT-wide writer lock
  * for that op instead of descending under per-node DLM locks alone.  Point and
  * bulk writers therefore arbitrate on ONE word -- and the gate holder elevates
  * too, so both sides really are on that word (measured: every FT-wide take in
@@ -10124,12 +10124,16 @@ static int inv_concurrent_crosstrie_graft_rank_fine_lock(void)
  * row runs ~6500 point ops but only ~32 BULK ops (two per bulk writer).  The
  * reported "(N bulk)" is the coverage number -- the ~6100 point ops that
  * elevated inside those 32 windows are what is soaked, not 6500 bulk windows.
- * Raising the elevation's cost is visible here too: at FT_BULK_WIDE_LOCK=0 the
- * same rows run ~80 bulk ops, so the flip costs ~2.5x of the bulk leg.
+ * The elevation's cost shows here too.  With the elevation compiled out (see
+ * below), the same rows ran ~80 bulk ops instead of ~32.  So the elevation
+ * made the bulk leg ~2.5x slower.
  *
- * ★ AND WHICH ROW ADJUDICATES.  Built and measured against the no-elevation
- * red control (a -DFT_BULK_WIDE_LOCK=0 build, which by its own comment has "NO
- * bulk-vs-point exclusion at all"):
+ * ★ AND WHICH ROW ADJUDICATES.  The red control was a build with the
+ * elevation compiled out (the knob FT_BULK_WIDE_LOCK=0, since removed).  It
+ * was measured before the single-writer engine.  Such a build cannot run
+ * these rows today.  A bulk op's commit may release a lock inside the
+ * commit while point writers can run, and FT_INTXN_REL_ASSERT then aborts
+ * (seen 2026-12-11).  The red control gave these results:
  *   _detach   4/5 runs RED   <- this is the discriminating row
  *   _overlap  1/6 runs RED
  *   _graft    0/6, _merge 0/6, _ord 0/6
@@ -10157,9 +10161,9 @@ static int inv_concurrent_point_vs_bulk_graft(void)
  * insert that derived its descent before such a collapse is exactly what the
  * elevation has to exclude.
  *
- * ★ THE RED CONTROL FIRES HERE, and only here: on a -DFT_BULK_WIDE_LOCK=0 build
- * this row fails 4 runs in 5, while the shipping build passed 8 for 8.  The
- * signature is the bulk op failing on its OWN live region --
+ * ★ THE RED CONTROL FIRED HERE, and only here: with the elevation compiled out
+ * (see above), this row failed 4 runs in 5, while the shipping build passed 8
+ * for 8.  The signature was the bulk op failing on its OWN live region --
  *   xt writer 3 prefix p=59: detach failed on its own present prefix
  * -- several writers per run, which is a detach walking a spine an unserialized
  * point insert/remove is restructuring underneath it.  That makes this row the

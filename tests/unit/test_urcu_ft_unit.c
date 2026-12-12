@@ -32942,8 +32942,7 @@ static int test_bulk_nopeer_abort(void)
 	 * abort.  This #if repeats the build test of ft_bulk_failure_allowed.
 	 * The flags reach this file through CPPFLAGS.
 	 */
-#if (defined(FT_BULK_WIDE_LOCK) && !FT_BULK_WIDE_LOCK) || \
-	defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
+#if defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
 	defined(FT_RED_ACQ_LANE_OFFLINE)
 	diag("test_bulk_nopeer_abort: skipped, point ops can run beside a "
 		"bulk op in this build");

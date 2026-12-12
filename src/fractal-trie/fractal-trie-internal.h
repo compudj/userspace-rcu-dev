@@ -1932,9 +1932,9 @@ struct ft_pub_rec {
  *              That is legal, but NOT because the child is in the DLM
  *              lock-set: it is not.  Every caller is a BULK op.  Under
  *              lock_fine a POINT op RE-TAKES the FT-wide lock while a bulk
- *              op is live (FT_BULK_WIDE_LOCK + ft_bulk_active).  So bulk
- *              and point writers arbitrate on one word again: "the whole
- *              of G5.5's exclusion".
+ *              op is live (ft_bulk_active).  So bulk and point writers
+ *              arbitrate on one word again: "the whole of G5.5's
+ *              exclusion".
  *              ☞ THE CALLER SET, RE-ENUMERATED FROM THE TREE.  An earlier
  *              text said "merge, rekey, the glue commit".  That names a
  *              MECHANISM, not the ops that reach it, and so omitted GRAFT.
@@ -4524,17 +4524,6 @@ void ft_writer_lock_park(struct cds_ft *ft)
  * or FINE), so there is no optimistic early-out.  A FINE trie skips the
  * FT-wide lock further down, under the lock-set drop.
  */
-/*
- * G5.25: while a bulk op is live, a FINE trie RE-TAKES the FT-wide writer lock
- * instead of widening every point op's lock-set to the root.  On by default:
- * it is the shipping bulk-vs-point exclusion, and the ONLY one.  The per-op
- * lock-set widening it replaced was removed once this landed.  Set to 0 only
- * to measure its cost.  A 0 build has NO bulk-vs-point exclusion at all.
- */
-#ifndef FT_BULK_WIDE_LOCK
-# define FT_BULK_WIDE_LOCK	1
-#endif
-
 /* Defined below with the rest of the bulk gate; needed by the scope enter. */
 static inline bool ft_bulk_active(const struct cds_ft *ft);
 
@@ -4663,8 +4652,7 @@ bool ft_writer_lock_scope_enter(struct cds_ft *ft)
 #ifdef FT_DEBUG_BULK_ELEV
 	if (ft_bulk_gate_depth)
 		uatomic_inc(&ft_bulk_scope_under_gate);
-	if (ft->lock_fine && FT_BULK_WIDE_LOCK
-			&& caa_unlikely(ft_bulk_active(ft)))
+	if (ft->lock_fine && caa_unlikely(ft_bulk_active(ft)))
 		uatomic_inc(ft_bulk_gate_depth ? &ft_bulk_elev_self
 			: &ft_bulk_elev_peer);
 #endif
@@ -4712,7 +4700,7 @@ bool ft_writer_lock_scope_enter(struct cds_ft *ft)
 #endif
 		ft->group->flavor->read_lock();
 #endif
-		if (!(FT_BULK_WIDE_LOCK && caa_unlikely(ft_bulk_active(ft)))) {
+		if (!caa_unlikely(ft_bulk_active(ft))) {
 			/*
 			 * ☑ G5.25 -- AND THE ONE CASE THAT TAKES IT BACK.  While a BULK
 			 * op is live, a FINE trie RE-TAKES the FT-wide lock, so bulk and
@@ -5684,7 +5672,7 @@ bool ft_bulk_state_has_consumer(const struct cds_ft *ft)
 	(void) ft;
 	return true;
 #else
-	return FT_BULK_WIDE_LOCK && ft->lock_fine && !ft->exclusive
+	return ft->lock_fine && !ft->exclusive
 		&& !ft->external_sync;
 #endif
 }

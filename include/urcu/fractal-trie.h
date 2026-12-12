@@ -2106,9 +2106,8 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *   section.
  *   While that state is live, every writer entering a writer scope takes
  *   the FT-wide lock instead of skipping it.  Point ops FLIP OUT of fine
- *   locking for the duration.  This is the `ft->lock_fine &&
- *   !(FT_BULK_WIDE_LOCK && ft_bulk_active(ft))` test in
- *   ft_writer_lock_scope_enter.  Bulk peers first queue on the
+ *   locking for the duration (the `ft->lock_fine && !ft_bulk_active(ft)`
+ *   test in ft_writer_lock_scope_enter).  Bulk peers first queue on the
  *   destination's @bulk_lock, which a bulk op holds from its start to its
  *   end.  Then they queue on the FT-wide lock.  So cross-trie attaches on
  *   one destination SERIALIZE: they take turns and do not run
@@ -2227,9 +2226,8 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  *   section.
  *   While that state is live, every writer entering a writer scope takes
  *   the FT-wide lock instead of skipping it.  Point ops FLIP OUT of fine
- *   locking for the duration.  This is the `ft->lock_fine &&
- *   !(FT_BULK_WIDE_LOCK && ft_bulk_active(ft))` test in
- *   ft_writer_lock_scope_enter.  Bulk peers first queue on the
+ *   locking for the duration (the `ft->lock_fine && !ft_bulk_active(ft)`
+ *   test in ft_writer_lock_scope_enter).  Bulk peers first queue on the
  *   destination's @bulk_lock, which a bulk op holds from its start to its
  *   end.  Then they queue on the FT-wide lock.  So cross-trie attaches on
  *   one destination SERIALIZE: they take turns and do not run
@@ -2495,9 +2493,8 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  *   section.
  *   While that state is live, every writer entering a writer scope takes
  *   the FT-wide lock instead of skipping it.  Point ops FLIP OUT of fine
- *   locking for the duration.  This is the `ft->lock_fine &&
- *   !(FT_BULK_WIDE_LOCK && ft_bulk_active(ft))` test in
- *   ft_writer_lock_scope_enter.  Bulk peers first queue on the
+ *   locking for the duration (the `ft->lock_fine && !ft_bulk_active(ft)`
+ *   test in ft_writer_lock_scope_enter).  Bulk peers first queue on the
  *   destination's @bulk_lock, which a bulk op holds from its start to its
  *   end.  Then they queue on the FT-wide lock.  So cross-trie attaches on
  *   one destination SERIALIZE: they take turns and do not run

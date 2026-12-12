@@ -2416,8 +2416,8 @@ void ft_rekey_detach_free_unpublished(struct cds_ft *ft,
  *    these refusals on purpose.  The knobs are process-wide: arm one only
  *    while no rekey runs in another thread;
  *  - a build which lets peers in again: the red controls
- *    FT_RED_REKEY_NOLOCK and FT_RED_ACQ_LANE_OFFLINE, the cost build
- *    FT_BULK_WIDE_LOCK=0, and FT_DEBUG_NO_SCOPE_READ_SECTION.
+ *    FT_RED_REKEY_NOLOCK and FT_RED_ACQ_LANE_OFFLINE, and
+ *    FT_DEBUG_NO_SCOPE_READ_SECTION.
  */
 static __thread int ft_rekey_refusal_line;
 static __thread bool ft_rekey_commit_aborted;

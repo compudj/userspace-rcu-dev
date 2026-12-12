@@ -46,7 +46,7 @@ bool ft_bulk_failure_allowed(bool knob_armed)
 {
 	if (knob_armed)
 		return true;
-#if !FT_BULK_WIDE_LOCK || defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
+#if defined(FT_DEBUG_NO_SCOPE_READ_SECTION) || \
 	defined(FT_RED_ACQ_LANE_OFFLINE)
 	return true;			/* point ops can run beside this op */
 #else

@@ -27289,8 +27289,7 @@ void ft_glue_record_back_edge_slot(struct cds_ft *ft,
  * DLM lock-set.  The header's "by construction" never said what the
  * construction was.  It is the FT-WIDE LOCK.  Every caller here is a BULK op.
  * Under lock_fine a POINT op RE-TAKES the FT-wide lock while a bulk op is
- * live (FT_BULK_WIDE_LOCK + ft_bulk_active), so the two arbitrate on one
- * word.
+ * live (ft_bulk_active), so the two arbitrate on one word.
  * ☞ THE CALLERS ARE MERGE, REKEY AND GRAFT.  Two record the edge directly
  * (ft-merge.h, ft-rekey.h).  The rest arrive through
  * ft_glue_txn_commit_edges.  An earlier text said "merge, rekey, the glue
