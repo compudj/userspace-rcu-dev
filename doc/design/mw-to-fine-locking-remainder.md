@@ -1,9 +1,8 @@
 # MW → fine locking: the remaining half — transition plan (2026-08-23)
 
-Status 2026-12-11 (at 4cd206cf): **CLOSED** as a transition plan.
+Status 2026-12-12 (at ca3014b0): **CLOSED**.  No item is open.
 The current locking design is `doc/fractal-trie-locking.txt`.  Read
-this file as history: its sections keep their reasoning.  It still
-tracks the open items listed at the end, until they close.
+this file as history: its sections keep their reasoning.
 
 What landed, and where it differs from §1:
 - Phases A to D landed (§11).  Phase B armed every site.
@@ -41,21 +40,44 @@ What landed, and where it differs from §1:
   where it describes readers, or the MCAS engine as history.
 - §9.2 is closed (Mathieu, 2026-12-11).  The cross_view failure has
   not reproduced since August.
+- §8.2, in-place mutation, is closed (2026-12-12).  Point insert and
+  delete are in place by default (03bc5a5d).  Bulk ops stay without
+  it, by design.  The last open case was a copy in the branch split
+  of a point insert.  The split builds a new branch node with two
+  children.  It copied the node to add the second child.  ca3014b0
+  stores that child in place, because no other thread can reach the
+  node yet.
+- Finding A of §7 is closed (2026-12-12).  The case was a glue which
+  answers that its op holds a word, while another writer can take
+  that word.  Under the SW engine, no other writer runs while a glue
+  can be asked:
+  - Only bulk ops build a glue: merge, graft, rekey and detach.
+  - A bulk op holds `@bulk_lock` and `@writer_lock`.  Its gate sends
+    every new point op to `@writer_lock`.  A grace period first
+    drains the point ops which saw the gate clear.
+  - Detach and graft_swap drop `@writer_lock` across a grace period
+    (locking doc §6.3).  Each drop comes after the op's commit.
+    Between the drop and the end of its glue, the op takes no lock.
+    A glue is asked only by a lock acquire, so it is not asked
+    during the drop.
+  The fix of August (ec9e68f8, e49f6c13) stays in place: the glue's
+  lock acquires still use it.
+  Debug runs at ca3014b0 never entered the lane.  The glue answered 0
+  consultations, out of about 1 M hand-offs per ft_inv run.  So the
+  closure rests on the exclusion above, not on the runs.  They report
+  no GLUE STALE and no GLUE SELF-REFUSAL.  They report no ledger
+  leak, and 0 stolen locks in 1.23 G takes.  Build:
+  `--enable-rcu-debug -DFEATURE_FT_HOLD_TRACE`.  Tests: ft_unit
+  (442/442), and ft_inv, ft_inv with `FT_INV_MW=1` and ft_inv_memb
+  (193/193 each).  Runs: ft-mythos `findA-1212-081446`.
 - §8.1, the layout split, is closed (Mathieu, 2026-12-11).
   `parent_slot_offset` and `incoming_byte` have their own words
   (118245b0, cad18267).  `nr_child` stays in `@state`, with its
   in-place spin (rule R12 of the locking doc).
 
-Still open:
-- §8.2, in-place mutation: point insert and delete are in place by
-  default (03bc5a5d).  Bulk ops stay without it, by design.  Open:
-  the build-path wrapper ft_node_set_nth() copies an unpublished
-  node to add a child, where it could write in place.
-- Finding A of §7, the glue's self-consultation lane.  It was not
-  checked again under the SW engine.
-
-Each item was checked against the commits named, against the code at
-4cd206cf, and against the locking doc.
+Each item was checked against the commits named and the locking doc.
+The code checked is at 4cd206cf, and at ca3014b0 for §8.2 and
+finding A.
 
 ---
 
@@ -4380,11 +4402,12 @@ real: a recompaction re-parents every child, two records each. Only after
 this lands is the FINE-vs-COARSE throughput sweep meaningful. Before it,
 FINE still COWs and the bench measures the wrong thing.
 
-> **Status (2026-12-11).**  The point-op tiers landed.  Point insert and
-> delete edit the live node under its lock, by default since 03bc5a5d
-> (`ft-reintroduce-in-place-mutations.md` §6).  Two callers still pass
-> `@in_place` false.  When one of them adds a child at a new byte, the
-> node is recompacted: a copy with the new child replaces it.
+> **Status (2026-12-11, closed 2026-12-12).**  The point-op tiers
+> landed.  Point insert and delete edit the live node under its lock,
+> by default since 03bc5a5d (`ft-reintroduce-in-place-mutations.md`
+> §6).  Two callers still pass `FT_IN_PLACE_NO`.  When one of them
+> adds a child at a new byte, the node is recompacted: a copy with
+> the new child replaces it.
 >
 > - **The bulk reserves and detaches: closed, by design.**  The rekey's
 >   coherence check needs a fresh copy of the move's destination
@@ -4394,13 +4417,17 @@ FINE still COWs and the bench measures the wrong thing.
 >   tiers serves (`test_rekey_exclusive_drain_after_loss`).  A bulk op
 >   edits only a few nodes, so in-place stores would save it a node
 >   copy or two at most.
-> - **The build-path wrapper `ft_node_set_nth()`: open.**  It passes
->   `@in_place` true only on an exclusive trie.  On a shared trie, each
->   new child recompacts the node.  The chain-hold audit
->   (`-DFT_DEBUG_CHAIN_HOLD`) counts these at the `!qp_present` refusal
->   of `ft_popcount_node_set_nth()`, in the `lockVIOL` column with the
->   miss reason `nopw`.  Measured at f0acd94d, with ft_unit (442/442)
->   and ft_inv with `FT_INV_MW=1` (193/193) green:
+> - **The build-path wrapper `ft_node_set_nth()`: closed by
+>   ca3014b0.**  The wrapper passes `FT_IN_PLACE_HELD` only on an
+>   exclusive trie.  On a shared trie, each new child recompacts the
+>   node.  ca3014b0 leaves the wrapper as it is.  It moves the second
+>   child of a point insert's branch split to a new wrapper (see
+>   below).  The chain-hold
+>   audit (`-DFT_DEBUG_CHAIN_HOLD`) counts these recompactions at the
+>   `!qp_present` refusal of `ft_popcount_node_set_nth()`, in the
+>   `lockVIOL` column with the miss reason `nopw`.  Measured at
+>   f0acd94d, with ft_unit (442/442) and ft_inv with `FT_INV_MW=1`
+>   (193/193) green:
 >   - Outside bulk ops, every recompaction is at that arm.  ft_unit
 >     has one more, in COARSE mode.
 >   - Every recompacted node has no parent yet: no reader can reach
@@ -4412,10 +4439,52 @@ FINE still COWs and the bench measures the wrong thing.
 >
 >   So no published node is copied because its lock is missing.  The
 >   cost is a copy of an unpublished node, which could take the child
->   in place without a lock.  An A/B benchmark decides the item: the
->   point-insert branch split adds its second child in place.  If that
->   gains nothing above noise, the copy is accepted and the item
->   closes.
+>   in place without a lock.
+>
+>   ca3014b0 removes that copy from the branch split of a point
+>   insert.  The split builds a new branch node with two children.
+>   The first child allocates the node, and the second one copied it.
+>   The new value `FT_IN_PLACE_FRESH` (enum `ft_in_place`,
+>   ft-helpers.h) marks a node which the caller allocated and has not
+>   published.  No other thread can reach such a node, so a store
+>   needs no lock.  The split does not pass `FT_IN_PLACE_HELD`,
+>   because FRESH does not depend on the in-place tiers.  It passes
+>   FRESH through `ft_node_set_nth_fresh()` for the second child.  A
+>   popcount node takes a new child in place only above its highest
+>   byte.  So the split adds the lower byte first.  The new node holds
+>   at least three children, so the second child always fits in place.
+>
+>   The audit ran again at ca3014b0 with its ledger on
+>   (`--enable-rcu-debug -DFEATURE_FT_HOLD_TRACE
+>   -DFT_DEBUG_CHAIN_HOLD`, ft-mythos `findA-1212-081446`).  In
+>   ft_inv, it counts no recompaction outside bulk ops.  So in these
+>   tests the split was the only such copy.  In ft_unit it counts two,
+>   at the refusals of `ft_popcount_node_set_nth()` at
+>   ft-mutation-node.h:580 (column `coarseFT`) and :789 (column
+>   `exclTrie`).  The audit does not say
+>   which op made them; a bulk op on such a trie takes no lock, so it
+>   would be counted there.  No other writer runs on those tries, so
+>   each costs only the copy itself.  The audit records the stores
+>   into a FRESH node as hidden: no other thread can reach the node.
+>   Its reachability check found none of these nodes reachable.
+>
+>   This is the A/B benchmark which was to decide the item.  It has 5
+>   runs per arm, and two baseline arms (an A/A pair).  A result is
+>   above noise when every run of the patch is above every baseline
+>   run.  Each figure compares the median of the patch with the median
+>   of each baseline arm.
+>   - DNS (memb), 16 writers: +1.8 to 2.9% (uniform) and +1.3 to 1.5%
+>     (zipf 1.2), above noise.
+>   - DNS (memb), 8 writers: +2.1 to 3.6% (uniform) and -0.1 to +0.4%
+>     (zipf 1.2), within noise.  Some runs of the patch are below
+>     baseline runs.
+>   - test_urcu_ft (qsbr; 8-byte keys at 1 M and 4 M, 4-byte keys at
+>     16 M; 16 and 32 writers): no change above noise.  The p99 and
+>     p99.9 of the patch fall in histogram buckets which the baseline
+>     arms also hit.
+>
+>   The gain is small, and there is no loss, so the change was kept.
+>   The runs are in ft-mythos `magazines/runs-freshfix3`.
 
 ### 8.3 Terminology + doc sweep
 
