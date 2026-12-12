@@ -1216,6 +1216,55 @@ int _cds_ft_debug_seam_red_born(struct cds_ft *ft)
 	return 0;
 }
 
+/* Return the metadata of @ft's root if it is a plain internal node. */
+static struct cds_ft_metadata *ft_debug_plain_root(struct cds_ft *ft)
+{
+	struct cds_ft_inode_flag *nf = rcu_dereference(ft->root);
+
+	if (!nf || ft_node_external(nf) || ft_node_compressed(nf) ||
+			ft_node_skip_compressed(nf) || ft_node_flip_proxy(nf))
+		return NULL;
+	return cds_ft_item_to_metadata(ft_node_ptr(nf));
+}
+
+/*
+ * Test hook: the red control of ft_nr_child_live_check, a run which must
+ * fail.  Take the lock of @ft's root node.  Then add one to nr_child of
+ * @live's root, whose lock word is free.  Readers reach that root, and
+ * this thread holds a node lock, so the check must abort the process.
+ * The word is free, so the call does not wait, and
+ * ft_nr_child_wait_check does not run.
+ *
+ * Return -EINVAL if a root is not a plain internal node, if both tries
+ * have the same root, or if @live is exclusive.  Return -EAGAIN if the
+ * lock of @ft's root cannot be taken now.  Return 0 if the check did not
+ * fire: the count is then restored and the lock released.
+ * Call it outside any read section and writer scope.  The hook exists
+ * only in an rcu-debug build, as the check does.
+ */
+int _cds_ft_debug_nr_child_red(struct cds_ft *ft, struct cds_ft *live);
+int _cds_ft_debug_nr_child_red(struct cds_ft *ft, struct cds_ft *live)
+{
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	struct cds_ft_metadata *m, *lm;
+	uintptr_t snap;
+	int ret = -EINVAL;
+
+	flavor->read_lock();
+	m = ft_debug_plain_root(ft);
+	lm = ft_debug_plain_root(live);
+	if (m && lm && m != lm && !live->exclusive) {
+		ret = ft_dlm_lock_now(m, &snap);
+		if (!ret) {
+			ft_meta_nr_child_inc(lm);
+			uatomic_add(&lm->state, -FT_STATE_NR_CHILD_ONE);
+			ft_meta_lock_release(m);
+		}
+	}
+	flavor->read_unlock();
+	return ret;
+}
+
 /*
  * Test hook: the red control of ft_flip_txn_rel_order_check, a run which
  * must fail.  On a FINE shared trie, take the lock of @ft's root node,

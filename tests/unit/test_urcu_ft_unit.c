@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 427 in every build, and 505
+ * NR_TESTS_DLM_FAULT groups counted above: 428 in every build, and 507
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (506 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (507 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (427 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (428 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -32684,6 +32684,45 @@ static int test_seam_red_born(void)
 }
 
 /*
+ * The red control of the R12 check at each increment
+ * (ft_nr_child_live_check).  The test forks a child, which builds a trie.
+ * The hook holds the lock of that trie's root.  Then it adds one to
+ * nr_child of the root of a second trie.  Readers reach that root, and
+ * its lock word is free.  The check and the hook exist only in an
+ * rcu-debug build.  In any other build the weak symbol is NULL, and the
+ * test is skipped.
+ */
+extern int _cds_ft_debug_nr_child_red(struct cds_ft *ft,
+		struct cds_ft *live) __attribute__((weak));
+
+static int nr_child_red_hook(struct cds_ft *ft)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1" };
+	struct cds_ft *live;
+	unsigned int i;
+
+	if (cds_ft_create(seam_red_group, NULL, &live) < 0)
+		return -1;
+	rcu_read_lock();
+	for (i = 0; i < 4; i++)
+		if (cds_ft_insert(live, (const uint8_t *) keys[i], 2,
+				&node_alloc(20 + i)->node) != CDS_FT_STATUS_OK) {
+			rcu_read_unlock();
+			return -1;
+		}
+	rcu_read_unlock();
+	return _cds_ft_debug_nr_child_red(ft, live);
+}
+
+static int test_nr_child_red_live(void)
+{
+	return seam_red_expect_abort(_cds_ft_debug_nr_child_red ?
+			nr_child_red_hook : NULL,
+		"R12 red (increment on a live node)",
+		"FT NR_CHILD: ft_meta_nr_child_inc on word ");
+}
+
+/*
  * The red control of the E.2 exclusion oracle: see
  * _cds_ft_debug_excl_red.  The child must die of SIGABRT, and its
  * stderr must hold "FT EXCLUSION VIOLATION".  The hook exists only
@@ -54969,6 +55008,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_excl_validate_concurrent_reader_writer_no_rcu);
 	RUN_TEST(test_seam_red_root);
 	RUN_TEST(test_seam_red_born);
+	RUN_TEST(test_nr_child_red_live);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);
 	RUN_TEST(test_external_sync_in_contract);

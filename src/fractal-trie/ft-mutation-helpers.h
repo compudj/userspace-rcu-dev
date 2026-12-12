@@ -1414,6 +1414,8 @@ static void ft_lane_held_check(const char *site)
 }
 
 static unsigned long ft_nr_child_waits, ft_nr_child_scans, ft_nr_child_scanned;
+static unsigned long ft_nr_child_calls, ft_nr_child_live,
+	ft_nr_child_live_scans, ft_nr_child_live_scanned;
 
 /*
  * Check rule R12 of doc/fractal-trie-locking.txt when
@@ -1452,6 +1454,41 @@ static void ft_nr_child_wait_check(const struct cds_ft_metadata *meta)
 	abort();
 }
 
+/*
+ * Check rule R12 of doc/fractal-trie-locking.txt at each call of
+ * ft_meta_nr_child_inc().  Abort if readers can reach @meta while this
+ * thread holds a node lock.  ft_nr_child_wait_check() sees this case only
+ * when the call waits, and a free word does not make it wait.
+ *
+ * ft_meta_reachable() decides whether @meta is live.  On a fresh node,
+ * the walk up to the root finds a link which is not published yet, so it
+ * answers false.  It also answers false on an exclusive trie, where the
+ * increment is legal.  It may answer false when it cannot tell, for
+ * example while a txn has parked a parent word.  The check then misses
+ * the call.
+ */
+static void ft_nr_child_live_check(const struct cds_ft_metadata *meta)
+{
+	const void *first = NULL;
+	unsigned int held;
+
+	uatomic_inc(&ft_nr_child_calls);
+	if (caa_likely(!ft_meta_reachable(NULL, meta)))
+		return;
+	uatomic_inc(&ft_nr_child_live);
+	held = ft_nlc_held(&first, &ft_nr_child_live_scans,
+			&ft_nr_child_live_scanned);
+	if (caa_likely(!held))
+		return;
+	fprintf(stderr, "FT NR_CHILD: ft_meta_nr_child_inc on word %p, which "
+		"readers reach, while this thread holds %u node lock(s) "
+		"(first: word %p); the word's last events:\n",
+		(const void *) meta, held, first);
+	ft_dt_hist_dump(ft_dt_slot(meta));
+	fflush(stderr);
+	abort();
+}
+
 static __attribute__((destructor))
 void ft_nlc_dump(void)
 {
@@ -1469,6 +1506,12 @@ void ft_nlc_dump(void)
 		uatomic_load(&ft_nr_child_waits, CMM_RELAXED),
 		uatomic_load(&ft_nr_child_scans, CMM_RELAXED),
 		uatomic_load(&ft_nr_child_scanned, CMM_RELAXED));
+	fprintf(stderr, "FT NR_CHILD LIVE: %lu increments checked, %lu on "
+		"a live node, %lu lock scans, %lu taken words scanned\n",
+		uatomic_load(&ft_nr_child_calls, CMM_RELAXED),
+		uatomic_load(&ft_nr_child_live, CMM_RELAXED),
+		uatomic_load(&ft_nr_child_live_scans, CMM_RELAXED),
+		uatomic_load(&ft_nr_child_live_scanned, CMM_RELAXED));
 }
 #endif
 

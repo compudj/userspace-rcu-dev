@@ -337,12 +337,16 @@ node which no other writer can reach:
     publishes the increment (ft_node_count_add()).  ft_node_set_nth(),
     which passes none, updates in place only on an exclusive trie.
 
-A debug build also checks the rule, when the spin starts
-(ft_nr_child_wait_check()).  So it sees only a call which spins.  A
-check at every call cannot work: the helper cannot tell a fresh node
-from a live one, and a writer counts a fresh node while it holds node
-locks.  For example, an insert which holds a node lock calls
-ft_node_recompact(), which counts the children of a fresh copy.
+A debug build also checks the rule, in two places:
+
+  - At every call, ft_nr_child_live_check() checks the second case.  A
+    writer may count a fresh node while it holds node locks.  For
+    example, an insert which holds a node lock calls
+    ft_node_recompact(), which counts the children of a fresh copy.
+    So the check acts only on a node which readers reach, as
+    ft_meta_reachable() decides.  Section 10 gives the case which it
+    misses.
+  - When the spin starts, ft_nr_child_wait_check() checks both cases.
 
 A probe counted the calls over ft_unit and ft_inv, in three debug
 builds: the default one, one with compression off and one with
@@ -752,15 +756,17 @@ calls it.  FT never calls it by itself.
        Holds by construction: closing an attempt leaves the lane.
   R12  ft_meta_nr_child_inc() never runs on a node this thread
        holds, nor on a live node while it holds a node lock (4.6).
-       Check: ft_meta_nr_child_inc(), debug build, when it starts to
-       spin (ft_nr_child_wait_check()).
+       Check: ft_meta_nr_child_inc(), debug build.  At each call, for
+       a node which readers reach (ft_nr_child_live_check()).  When it
+       starts to spin, for both cases (ft_nr_child_wait_check()).
   R13  @bulk_lock is never taken while holding @writer_lock or the
        lane.
        Check: ft_bulk_lock_enter(), debug build.
 
-One gap: the check of R12 runs only when the call spins.  A thread
-which holds a node lock and calls ft_meta_nr_child_inc() on a live
-node whose word is free breaks R12, and nothing reports it.
+One gap: the check of R12 at each call decides that a node is live
+with ft_meta_reachable().  That walk answers false when it cannot
+tell, for example while a txn has parked a parent word.  A call made
+at such a moment breaks R12, and is reported only if it spins.
 
 
 11. Progress

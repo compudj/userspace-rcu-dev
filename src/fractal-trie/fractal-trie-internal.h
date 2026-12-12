@@ -2391,8 +2391,10 @@ void ft_meta_nr_child_set(struct cds_ft_metadata *meta, unsigned int n)
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 static void ft_nr_child_wait_check(const struct cds_ft_metadata *meta);
+static void ft_nr_child_live_check(const struct cds_ft_metadata *meta);
 #else
 # define ft_nr_child_wait_check(meta)	do { } while (0)
+# define ft_nr_child_live_check(meta)	do { } while (0)
 #endif
 
 /*
@@ -2408,7 +2410,8 @@ static void ft_nr_child_wait_check(const struct cds_ft_metadata *meta);
  * Keep it that way.  The wait has no time bound.  On a node this thread
  * holds, it would wait for itself.  On a live node, while this thread holds
  * another node lock, it could wait for a thread which waits for that lock
- * (section 4.6 of doc/fractal-trie-locking.txt).  A debug build checks both
+ * (section 4.6 of doc/fractal-trie-locking.txt).  A debug build checks the
+ * second case at each call (ft_nr_child_live_check()).  It checks both
  * cases when the wait starts (ft_nr_child_wait_check()).
  */
 static inline
@@ -2416,6 +2419,7 @@ void ft_meta_nr_child_inc(struct cds_ft_metadata *meta)
 {
 	bool waited = false;
 
+	ft_nr_child_live_check(meta);
 	for (;;) {
 		uintptr_t s = ft_meta_state_load(meta);
 
