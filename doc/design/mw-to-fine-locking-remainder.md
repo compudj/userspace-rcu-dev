@@ -29,8 +29,9 @@ What landed, and where it differs from §1:
   - M1.9: by 0d84d7ae.  M1.11 and M1.12: the public header now
     describes the concurrency of each of those functions.
   - G5.26, the deep rekey starved inside one call: not seen in the
-    shipping build (`FT_BULK_WIDE_LOCK=1`, measured 2026-12-11, see
-    G5.26).
+    shipping build (measured 2026-12-11, see G5.26).  That build had
+    `FT_BULK_WIDE_LOCK=1`, the default.  1ba1d368 then removed the
+    knob.  The default code path is now the only one.
   - D.4's ~10 ms residue on chainmerge: a machine-load artifact (end
     of D.5, da868037).
 - M1.13 is replaced: rank stats keep FINE writers (0cee4805).
@@ -2785,7 +2786,8 @@ nothing was kept by keeping it.
 > The configuration below could not be run again.  A
 > `FT_BULK_WIDE_LOCK=0` build has no bulk-vs-point exclusion.  It now
 > aborts at once on the check "a lock released inside the commit while
-> other writers can run".
+> other writers can run".  Since 1ba1d368 such a build cannot be
+> made: the knob is gone.
 
 We isolated `inv_widen_deep_junction`'s movers to explain their tiny bulk-side
 sample (n=32 members from 8 moves). That turned up a liveness result that has
