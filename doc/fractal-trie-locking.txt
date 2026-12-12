@@ -327,7 +327,7 @@ in two cases (R12, section 10):
   - on a live node while it holds another node lock: the node's holder
     may wait for that other lock, and then both wait forever.
 
-Nothing checks this rule.  It holds because the helper runs only on a
+The rule holds by construction, because the helper runs only on a
 node which no other writer can reach:
 
   - The node builders call it on fresh, unpublished nodes.
@@ -336,6 +336,13 @@ node which no other writer can reach:
     (ft_attach_node() and the graft reserves), and the commit then
     publishes the increment (ft_node_count_add()).  ft_node_set_nth(),
     which passes none, updates in place only on an exclusive trie.
+
+A debug build also checks the rule, when the spin starts
+(ft_nr_child_wait_check()).  So it sees only a call which spins.  A
+check at every call cannot work: the helper cannot tell a fresh node
+from a live one, and a writer counts a fresh node while it holds node
+locks.  For example, an insert which holds a node lock calls
+ft_node_recompact(), which counts the children of a fresh copy.
 
 A probe counted the calls over ft_unit and ft_inv, in three debug
 builds: the default one, one with compression off and one with
@@ -745,13 +752,15 @@ calls it.  FT never calls it by itself.
        Holds by construction: closing an attempt leaves the lane.
   R12  ft_meta_nr_child_inc() never runs on a node this thread
        holds, nor on a live node while it holds a node lock (4.6).
-       Check: none.
+       Check: ft_meta_nr_child_inc(), debug build, when it starts to
+       spin (ft_nr_child_wait_check()).
+  R13  @bulk_lock is never taken while holding @writer_lock or the
+       lane.
+       Check: ft_bulk_lock_enter(), debug build.
 
-Two gaps:
-
-  - R12 has no check.
-  - Nothing checks that @bulk_lock is never taken while holding
-    @writer_lock or the lane.  That order holds by construction.
+One gap: the check of R12 runs only when the call spins.  A thread
+which holds a node lock and calls ft_meta_nr_child_inc() on a live
+node whose word is free breaks R12, and nothing reports it.
 
 
 11. Progress
