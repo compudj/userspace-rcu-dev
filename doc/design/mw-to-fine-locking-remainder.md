@@ -71,9 +71,10 @@ What landed, and where it differs from §1:
   (442/442), and ft_inv, ft_inv with `FT_INV_MW=1` and ft_inv_memb
   (193/193 each).  Runs: ft-mythos `findA-1212-081446`.
 - §8.1, the layout split, is closed (Mathieu, 2026-12-11).
-  `parent_slot_offset` and `incoming_byte` have their own words
-  (118245b0, cad18267).  `nr_child` stays in `@state`, with its
-  in-place spin (rule R12 of the locking doc).
+  `parent_slot_offset` has its own word (118245b0).  `incoming_byte`
+  has its own byte in the tail word (cad18267).  `nr_child` stays in
+  `@state`, with its in-place CAS loop (rule R12 of the locking doc).
+  §8.1 gives the reasons.
 
 Each item was checked against the commits named and the locking doc.
 The code checked is at 4cd206cf, and at ca3014b0 for §8.2 and
@@ -4391,6 +4392,31 @@ WORDS, the junction lock alone covers a bulk op's whole written frontier.
 Approved long ago but SEQUENCED: it lands only with the re-home rewrite that
 stops relying on the one-MCAS-state-edge packing. It regressed the soak when
 tried standalone. Do not land it early.
+
+**☑ CLOSED (Mathieu, 2026-12-11).** The reasons were written down on
+2026-12-12.  The split landed for one field:
+- `parent_slot_offset` has its own word (118245b0).
+- `incoming_byte` stays in the tail word, as a byte of its own
+  (cad18267).  The tail word is not transacted, and the byte changes
+  only before the node is published.  So it needs no word of its own.
+- The fan locks of G5(A) were never adopted: G5 chose (E) (4c32efa7).
+
+`nr_child` stays in `@state`, and so does its in-place CAS loop.  The
+plan expected the split to turn that loop into a plain store under the
+held lock.  The loop stays for these reasons:
+- Size.  On 64-bit, the metadata is six words (48 B).  With its
+  `rcu_head`, the allocation is 64 B, one cache line.  A seventh word
+  would make the allocation 72 B.
+- The tail word cannot take the count.  It is not transacted, and a
+  value which must change with a structural commit belongs in
+  `@state`.
+- On a shared trie, a live node's count does not use the loop.  The
+  commit records it on `@state`, under the node lock which the op
+  holds (`ft_flip_txn_record_nr_child_inc`).
+- Otherwise the loop runs only where no other writer can reach the
+  node (locking doc §4.6).  Rule R12 forbids the two calls which could
+  wait forever.  In the probe of §4.6, none of about 514 million calls
+  waited.
 
 ### 8.2 In-place mutation
 
