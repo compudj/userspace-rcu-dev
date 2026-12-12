@@ -4873,9 +4873,25 @@ config. It reports per copy. Each copy keeps its own completeness checks and
 core dir. A red control with a 2-second timeout proved that it goes red, not
 merely that it runs.
 
-**Obligation 2 — ☠ BLOCKED: IT NO LONGER REPRODUCES, and that is not the same
-as fixed.** It was re-run on 2026-08-24 at the very commit where the failure
-was measured (`6815f178`, worktree, `--enable-rcu-debug`, `FT_INV_MW=1`):
+**Obligation 2 — ☑ CLOSED (Mathieu, 2026-12-11), not root-caused.** The
+failure has not been seen since August.  The ft_inv outputs kept from
+November and December 2026 (3742 files, debug and release builds) show no
+failure of `inv_remove_cross_view`.  Older outputs were not kept.  Since
+2026-11-27 the gate runs four ft_inv processes at once, each on its own
+NUMA node.  That is close to the original conditions, but not the same:
+the copies run different builds.  The `imwx` arm, which runs four copies
+of one build, was not run regularly in that time.
+
+This section requires two replacements.  Both are in place:
+- the `imwx` arm of `tests/regression/ft_parallel_gate.sh` (8adf179e);
+- the record-time owner assert of §4 (B0, debug builds).
+
+If the failure comes back, a run of `imwx` shows it.  The record below is
+kept as it was.
+
+**It no longer reproduces, and that is not the same as fixed.** It was
+re-run on 2026-08-24 at the very commit where the failure was measured
+(`6815f178`, worktree, `--enable-rcu-debug`, `FT_INV_MW=1`):
 
     4 concurrent copies x 3 rounds     12/12 clean
     8 concurrent copies x 2 rounds     16/16 clean
@@ -5035,9 +5051,10 @@ converted sites.
     A1  arm COARSE non-exclusive  + protocol §3             ☑ LANDED (four commits, §4 step 2)
     A2  arm exclusive             + protocol §3             ☑ LANDED f6093f8b
     9.2 multi-process gate arm                              ☑ LANDED 8adf179e
-    9.2 root-cause cross_view                               ☠ BLOCKED — 96 clean runs at
-                                                              its own control commit; §9.2
-                                                              names the two stand-ins
+    9.2 root-cause cross_view                               ☑ CLOSED 2026-12-11, not
+                                                              root-caused: 96 clean runs
+                                                              at 6815f178 (2026-08-24),
+                                                              no failure seen since (§9.2)
     9.1 rekey fine-lock completion                         (IN FLIGHT) — the reds are
                                                               110/112/123 now (two
                                                               regression tests shifted the
