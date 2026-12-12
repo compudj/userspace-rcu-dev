@@ -578,7 +578,6 @@ enum cds_ft_iter_cache_mode {
  *
  *   - the chain HOLDER's node lock (the holder is the head's immediate
  *     parent);
- *   - that holder's ANCHOR, under a coarse spacing;
  *   - the FT-wide writer lock instead, for a bulk run-append.
  *
  * A store to @next is a single-writer (SW) park.  It checks no old

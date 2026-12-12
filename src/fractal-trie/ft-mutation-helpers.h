@@ -5082,7 +5082,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->pending_del_replace_pub = NULL;
 	t->pending_pub_plain = NULL;
 	t->pending_del_replace_fresh = false;
-	t->txn_armed = false;	/* all-MW until a caller opts in under lock_fine */
+	t->txn_armed = false;	/* until a caller arms it under lock_fine */
 	FT_ROOT_ASSERT_INIT(t, ft);
 	FT_OWNER_ASSERT_INIT(t);
 	FT_INTXN_REL_INIT(t);
@@ -12806,13 +12806,11 @@ void ft_flip_txn_arm_per_op_at(const struct cds_ft *ft, struct ft_flip_txn *t,
 		return;		/* the constructor armed it trie-wide */
 	}
 	/*
-	 * A BULK WINDOW (ft_txn_bulk_window): the op holds the FT-wide writer
-	 * lock, so no other writer can race its records.  They park SW through
-	 * @held_sw.  A per-op arm would license them by the lock registry
-	 * instead.  A point op serialized behind a bulk op does not register
-	 * the owner of every word it records, so its record would abort.  The
-	 * bulk writer itself is already armed structural (@sw_body), and keeps
-	 * this arm for the audit.
+	 * A BULK WINDOW (ft_txn_bulk_window), not armed structural: this
+	 * thread is the bulk op and holds the FT-wide writer lock.
+	 * ft_flip_txn_licensed licenses its records by that exclusion
+	 * (ft_flip_txn_excludes_all), so do not arm it per op.
+	 * ft_txn_bulk_window says why an arm would be wrong here.
 	 */
 	if (t->trie_wide_excl && !t->txn_armed) {
 		FT_ARM_REACH_HIT(rs, triewide);
@@ -20619,10 +20617,10 @@ int ft_remove_one_commit(struct cds_ft *ft,
 	 * value: the child the caller's climb condemned.  It was read before
 	 * the holder's lock was taken.  It becomes this edge's expected-old.
 	 *
-	 * A record on a word the op holds is parked SW (@held_sw in
-	 * __ft_flip_txn_record_tag_ctx): a plain store.  The install CAS used
-	 * to reject "a peer republished this slot since the plan".  That CAS
-	 * is gone, so the plan has to be checked HERE, holding the owner.
+	 * A record on a word the op holds is parked SW (ft_flip_txn_licensed):
+	 * a plain store.  The install CAS used to reject "a peer republished
+	 * this slot since the plan".  That CAS is gone, so the plan has to be
+	 * checked HERE, holding the owner.
 	 *
 	 * MEASURED (in-place, SW on held owners, this check absent):
 	 * inv_concurrent_remove_all_nolist was RED every round, with keys

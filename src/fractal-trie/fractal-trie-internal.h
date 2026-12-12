@@ -1625,23 +1625,22 @@ struct ft_pub_rec {
  * urcu_txn_store_sw in <urcu/rcu-txn.h>: "a slot is SW xor MW, globally".
  * That is the rule for every word that cannot take a lock in its own bits.
  *
- * WHEN SW IS REACHABLE AT ALL -- three doors:
- *   1. ft_txn_content_sw_ok(): a COARSE or exclusive trie is armed SW
- *      trie-wide.
- *   2. ft_flip_txn_arm_per_op(): under LOCK_FINE.  The KIND IS THEN DECIDED
- *      PER RECORD.  A record parks SW only where the txn owns its owner
- *      (__ft_flip_txn_record_tag_ctx).  It fell back to MW otherwise.
- *      Each registered word is the node's own, so ft_flip_txn_owns
- *      compares exactly.  @covered adds a member whose word deduped onto
- *      another's.
- *   3. ft_flip_txn_arm_structural(): the rekey writer and the root-COW driver
- *      arm SW under FINE (self-labelled "Phase E's DEBT").  Under the MCAS
- *      engine this was the one door through which an SW park and an MW CAS
- *      could meet on one structural word.  What kept them apart was the
- *      FT-wide bulk gate, not the DLM.  Each of its records is still
- *      licensed one by one (ft_flip_txn_licensed).  Its edges sit on words
- *      it fenced itself, so falling back to MW would abort its own commit
- *      forever.
+ * WHEN A RECORD MAY PARK: ft_flip_txn_licensed() asks one question per
+ * record.  It parks when the txn owns the word's owner (ft_flip_txn_owns).
+ * It also parks when the trie excludes every writer
+ * (ft_flip_txn_excludes_all): a COARSE or exclusive trie, or this thread's
+ * bulk window.  Each registered word is the node's own, so ft_flip_txn_owns
+ * compares exactly.  @covered adds a member whose word deduped onto
+ * another's.  An unlicensed record calls abort().  Under the MCAS engine,
+ * three "doors" chose the record kind instead.  A record outside them fell
+ * back to MW:
+ *   1. ft_txn_content_sw_ok(): a COARSE or exclusive trie, armed trie-wide;
+ *   2. ft_flip_txn_arm_per_op(): a per-op arm under LOCK_FINE;
+ *   3. ft_flip_txn_arm_structural(): the rekey writer and the root-COW
+ *      driver.  Their SW parks and a peer's MW CAS could meet on one word.
+ *      The FT-wide bulk gate kept them apart, not the node locks.
+ * The arms remain.  They now decide only how the glue re-homes a child
+ * (@txn_armed).
  *
  * ☠ OWNERSHIP IS TAKEN, NEVER OBSERVED.  An MW {live->live} VALIDATE on a
  * word a peer holds is not arbitrated against that peer's SW parks.  The
@@ -4178,8 +4177,8 @@ void ft_nlc_forget(const void *m)
  *     G5.25).  It takes the writer lock at once.  The gate's grace period may
  *     still be running, or the gate may be about to drop: the bulk op
  *     releases the writer lock before it clears @bulk_state.  Point ops that
- *     sampled the gate clear still run lock-free beside it.  So it excludes
- *     nobody but the writers queued on the same lock.
+ *     sampled the gate clear still run beside it, under their node locks
+ *     only.  So it excludes nobody but the writers queued on the same lock.
  * Only the first holds @bulk_lock, so ask for both.
  */
 static inline
@@ -4681,7 +4680,7 @@ bool ft_writer_lock_scope_enter(struct cds_ft *ft)
 	 *     friends require none).
 	 * Under QSBR an online thread is a reader throughout, so that gap was
 	 * invisible.  Under memb / mb / bp it let a point op that sampled
-	 * "clear" run LOCK-FREE through a bulk body.
+	 * "clear" run through a bulk body without the FT-wide lock.
 	 *
 	 * MEASURED with a memb build of inv_rekey_fine_mixed_writers, rekeys
 	 * paced 2 ms apart.  A probe flagged a point attempt that starts

@@ -354,8 +354,8 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * ☠ @elevated_old_child is a plan read of cn->child,
 			 * taken before this lock.  The publish below records
 			 * it as the expected-old of a word the op now holds.
-			 * That is a blind SW store (ft_flip_txn_record_tag's
-			 * held_sw): it pins nothing.  A peer insert of a
+			 * That is a blind SW store (ft_flip_txn_licensed):
+			 * it pins nothing.  A peer insert of a
 			 * longer key republishes cn->child in place under
 			 * this very word (ft_insert_compressed_past_child),
 			 * without moving cn's state.  So re-read cn->child

@@ -3726,8 +3726,8 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 	 *    external_nodes: an INTERNAL node posing as a prefix head.
 	 *  - the old head.  Its expected-old no longer arbitrates anything.
 	 *    The op holds @cn by the time it records the slot.  So the
-	 *    record is a blind SW store (ft_flip_txn_record_tag's held_sw),
-	 *    and it overwrites the peer's junction, key and all.
+	 *    record is a blind SW store (ft_flip_txn_licensed: the op owns
+	 *    @cn), and it overwrites the peer's junction, key and all.
 	 * MEASURED with inv_prefix_siblings_compressed_holder, 16 of 16 runs,
 	 * pre-existing at adeef9a9:
 	 *  - lost inserts;
@@ -5291,7 +5291,7 @@ enum cds_ft_status cds_ft_insert_unique(struct cds_ft *ft,
  * THE LEAF SLOT, RE-READ UNDER THE LOCK.  @nf is the DESCENT's sample of *@nfp,
  * taken holding nothing.  ft_insert_replace_leaf_sedges plans the forward edge
  * {@nf -> node} from it.  It names @d.up[0].nf, held by now, as the edge's
- * owner.  A held owner records SW (__ft_flip_txn_record_tag_ctx's @held_sw): a
+ * owner.  A record on a held owner is an SW park (ft_flip_txn_licensed): a
  * plain store with no expected-old check.  The install CAS used to reject a
  * peer's republish of this slot between the descent and the acquire.  That CAS
  * is gone.  So the plan has to be the slot's value UNDER the lock.  The order
