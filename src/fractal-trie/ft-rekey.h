@@ -7855,9 +7855,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 *    this shape away today.
 		 *
 		 * The check runs in every build, after the prepare and
-		 * before the commit.  The commit's in-place arm stores into
-		 * live nodes, so a refusal after it would not leave the
-		 * trie as it was.  The reserve passes FT_IN_PLACE_NO, so it
+		 * before the commit.  A refusal here changes nothing a
+		 * reader can see.  The commit cannot refuse: when the
+		 * reserve did not relocate the attach node, it stops the
+		 * process (see THE RESERVE ALWAYS RELOCATES in
+		 * ft-graft.h).  The reserve passes FT_IN_PLACE_NO, so it
 		 * always relocates.  So the prepare stores into fresh nodes
 		 * only, and the check passes today.  A reserve changed to
 		 * FT_IN_PLACE_HELD would be refused here, after leaving a

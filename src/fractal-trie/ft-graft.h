@@ -1241,12 +1241,12 @@ struct ft_graft_store_state {
 	 */
 	struct ft_pub_rec reserve_rec;
 	/*
-	 * Set iff the reserve added its byte's occupancy IN PLACE on the LIVE
-	 * @dest.  This graft then still owes @dest an nr_child++.  The
-	 * commit's in-place arm records it into glue->txn.  So the count goes
-	 * live with the publish, and is dropped with an aborted attempt.  A
-	 * reserve that RELOCATED built the count into its fresh copy and
-	 * leaves this false.  See ft_flip_txn_record_nr_child_inc.
+	 * Out-parameter of the reserve.  It is set when the reserve added
+	 * its byte's occupancy IN PLACE on the LIVE @dest, and so owes @dest
+	 * an nr_child++.  Nothing reads it: the commit stops the process
+	 * when the reserve did not relocate (THE RESERVE ALWAYS RELOCATES).
+	 * It is still passed, because a NULL would make the reserve
+	 * increment a live node's count in place.
 	 */
 	bool count_deferred;
 	struct cds_ft_metadata *publish_pmeta;
@@ -1390,7 +1390,10 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 				.parent_guard = glue->record_only },
 			&gctx,
 			/*
-			 * BULK reserve: never in place.  Nothing here holds
+			 * BULK reserve: never in place.  Keep FT_IN_PLACE_NO
+			 * and cluster_leaf false (above).  The commit stops
+			 * the process when the reserve did not relocate (THE
+			 * RESERVE ALWAYS RELOCATES).  Nothing here holds
 			 * @dest before the reserve writes it.  And a same-trie
 			 * move's reader-coherence witness needs the dst attach
 			 * parent to RELOCATE.
@@ -1659,6 +1662,36 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		unsigned int rn = 0;
 
 		/*
+		 * THE RESERVE ALWAYS RELOCATES.  Both reserves in
+		 * ft_store_at_graft_point_prepare pass FT_IN_PLACE_NO and
+		 * cluster_leaf false.  With these, the set_nth helpers never
+		 * store into the live node.  A free byte, or a bit-set+NULL
+		 * hole, returns -ERANGE and recompacts.  An occupied byte
+		 * returns -EAGAIN.  So a prepare which returned OK relocated
+		 * the attach node: @st->dest is the fresh copy, and
+		 * @old_recompacted_node is the live one.
+		 *
+		 * So this commit has no in-place arm.  The arm it had
+		 * republished the attach node into its parent slot with a
+		 * raw store, outside the txn.  That store would overwrite a
+		 * peer's proxy parked on the slot.
+		 *
+		 * A commit which finds no relocation stops the process, in
+		 * every build, before any store.  It does not return a
+		 * failure: the shape would mean the reserve broke its
+		 * contract.  That is a bug, and a caller's retry would not
+		 * cure it.  The rekey refuses this
+		 * shape earlier, before it calls the commit.
+		 */
+		if (caa_unlikely(!st->old_recompacted_node)) {
+			fprintf(stderr, "FT GRAFT STORE: ft %p -- the reserve "
+				"did not relocate the attach node\n",
+				(void *) ft);
+			fflush(stderr);
+			abort();
+		}
+
+		/*
 		 * THE RE-PARENT ACQUIRE.  ft_glue_txn_commit runs this for the
 		 * displaced arm above.  THIS arm commits by calling
 		 * ft_glue_apply_deferred directly.  So without the call below
@@ -1731,7 +1764,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			ft_set_parent(ft, st->attached, st->dest, slot);
 		}
 		ft_glue_apply_deferred(ft, st->glue);
-		if (st->old_recompacted_node) {
+		{	/* The relocation: see THE RESERVE ALWAYS RELOCATES. */
 			/*
 			 * MW LOCK_FINE drop (§11, cross-trie).  The publish
 			 * slot must come from st->dest's OWN (parent,
@@ -1981,46 +2014,6 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 					ft_nr_keys_get(dm) + count_delta, CMM_RELAXED);
 				count_base = pub_parent;
 			}
-		} else {
-			/*
-			 * In-place reserve: a redundant same-value republish.
-			 * Resolve the grandparent slot COHERENTLY from
-			 * st->dest's own (parent, offset), not from the stale
-			 * descent st->pnfp.  This is the same coherence rule
-			 * as the relocation arm above: a peer may have
-			 * relocated the grandparent since this graft's
-			 * descent.
-			 */
-			struct cds_ft_metadata *dest_meta =
-				cds_ft_item_to_metadata(ft_node_ptr(st->dest));
-			struct cds_ft_inode_flag *pub_parent;
-			struct cds_ft_inode_flag **pub_slot =
-				ft_resolve_parent_slot(dest_meta, ft, &pub_parent);
-
-			ft_publish_to_parent(ft, pub_parent, pub_slot, st->dest);
-			/*
-			 * The in-place reserve owes @st->dest its nr_child++.
-			 * Record it as an edge in glue->txn.  The count then
-			 * goes live with the slot edge below, and is discarded
-			 * with an aborted attempt.  Reserve-then-ABORT must be
-			 * idempotent.  Otherwise a re-descend reserves the byte
-			 * a second time and double-counts it (see
-			 * ft_flip_txn_record_nr_child_inc).
-			 *
-			 * Reservation is net-zero.  This arm records no §4.B
-			 * parent guard; only the relocation arm above does.  So
-			 * it consumes that arm's already-reserved guard record.
-			 */
-			if (st->count_deferred)
-				ft_flip_txn_record_nr_child_inc(st->glue->txn,
-					dest_meta);
-			/*
-			 * Order-statistics fold (BULK): @st->dest
-			 * (== d->up[0].nf, a stable existing node) gains
-			 * +count_delta; walk from it up.
-			 */
-			if (count_delta)
-				count_base = st->dest;
 		}
 		/*
 		 * Record the slot edge against the FINAL slot, now that the
@@ -2038,10 +2031,8 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * reserved txn (no allocation here).
 		 */
 		/*
-		 * ☠ WHETHER THIS SLOT IS RECORDED AT ALL IS AN ARM QUESTION,
-		 * because the two arms write two different KINDS of word.
-		 *
-		 * RELOCATION: @st->dest is the fresh copy the reserve's recompact
+		 * ☠ THIS SLOT TAKES A PLAIN STORE, NOT A RECORD.
+		 * @st->dest is the fresh copy the reserve's recompact
 		 * produced.  It is build-invisible: nothing reaches it until
 		 * the grandparent forward edge above publishes it.  A slot in
 		 * its INTERIOR is not a reachability edge.  So it takes a PLAIN
@@ -2056,21 +2047,9 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * either way a reader sees nothing, and then a fully wired
 		 * @st->dest.  This is ft_glue_apply_deferred's per-edge rule
 		 * ("unreachable until the forward flip is what licenses the
-		 * plain store").  This arm was the one outlier from it.
-		 *
-		 * IN-PLACE: @st->dest is LIVE, so its slot IS reader-visible
-		 * now.  The write must ride the flip.  That is what makes the
-		 * grafted key appear atomically with the ordered-list splice.
-		 * @slot was resolved out of @st->dest itself.  So the node that
-		 * owns it is @st->dest, the same node whose nr_child this arm
-		 * records.
+		 * plain store").
 		 */
-		if (st->old_recompacted_node)
-			*slot = st->slot_value;
-		else
-			ft_flip_txn_record_reserved(st->glue->txn,
-				/*owner=*/ ft_flag_to_metadata(ft, st->dest),
-				(void **) slot, NULL, (void *) st->slot_value);
+		*slot = st->slot_value;
 		if (run) {
 			/*
 			 * ☞ THE RUN SPLICE'S FOUR CELL LOCKS.
@@ -4121,9 +4100,9 @@ retry_attach:
 			 * If the reserve RELOCATED {p}, also free the
 			 * unpublished relocated {p}' (@st.dest).
 			 * ft_node_recompact allocated it directly, so it is
-			 * NOT glue-tracked.  An IN-PLACE recompact
-			 * (old_recompacted_node == NULL) leaves @st.dest ==
-			 * the LIVE d->up[0].nf: do NOT free it.
+			 * NOT glue-tracked.  The displaced arm leaves
+			 * old_recompacted_node NULL and builds no {p}':
+			 * nothing to free there.
 			 *
 			 * Never ft_glue_free_old here.  Those OLD nodes stay
 			 * LIVE, because the abort rolled their retire back.
