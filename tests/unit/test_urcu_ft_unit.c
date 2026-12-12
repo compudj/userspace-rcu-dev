@@ -40283,8 +40283,17 @@ static int test_rekey_failed_commit_unchanged(void)
 	unsigned long terminal[RFC_NR_KNOB] = { 0 };
 	unsigned long route_all[3] = { 0 }, fold_all[5] = { 0 };
 	unsigned long so0 = uatomic_read(&cds_ft_cov_rekey_store_enomem);
+	bool comp = _cds_ft_debug_compress_enabled();
+	bool skip = _cds_ft_debug_skip_compressed_enabled();
 	int fine, list, u, ret = 0;
 
+	if (!comp)
+		diag("rekey failed commit: the glue route and the "
+			"COLLAPSE fold not required: compression "
+			"compiled out");
+	else if (!skip)
+		diag("rekey failed commit: the COLLAPSE fold not "
+			"required: skip-compressed encoding compiled out");
 	memset(&rfc, 0, sizeof(rfc));
 	for (fine = 0; fine < 2 && !ret; fine++)
 	for (list = 0; list < 2 && !ret; list++)
@@ -40382,8 +40391,16 @@ static int test_rekey_failed_commit_unchanged(void)
 				f[2], f[3], f[4], (long) (time(NULL) - t0));
 			rcu_barrier();
 			cds_ft_group_destroy(group);
-			if (!ret && (!r[0] || !r[1] || !r[2] || !f[1] ||
-					!f[2] || !f[3] || !f[4])) {
+			/*
+			 * The glue route needs a key which diverges inside
+			 * a compressed node, so it needs compression.  The
+			 * COLLAPSE fold needs a skip group
+			 * (ft_rekey_collapse_shape), so it needs
+			 * skip-compressed encoding.
+			 */
+			if (!ret && (!r[0] || (!r[1] && comp) || !r[2] ||
+					!f[1] || !f[2] || !f[3] ||
+					(!f[4] && skip))) {
 				fprintf(stderr, "rekey failed commit: a route "
 					"or a fold mode got no failed "
 					"commit\n");
@@ -43917,7 +43934,8 @@ static int test_remove_commit_enomem(void)
  * For each shape, writer sync, list setting and failure kind, the test
  * sweeps the knob over n = 0, 1, ...  It stops at the first run where the
  * knob does not fire.
- * Each route must fail at least once.
+ * Each route must fail at least once, unless compression is compiled
+ * out (gr_route_built).
  */
 enum gr_op { GR_GRAFT, GR_MERGE, GR_SWAP };
 static const char *const gr_op_name[] = { "graft", "merge_at", "graft_swap" };
@@ -43969,6 +43987,23 @@ static const struct gr_shape gr_shapes[] = {
 	{ GR_SWAP, gr_dst_run, 3, gr_src_run, 3, "qx", NULL, 5 },
 };
 #define GR_NR_SHAPES	CAA_ARRAY_SIZE(gr_shapes)
+
+/*
+ * Return false for a route which this build cannot reach.  graft-glue,
+ * merge-glue and swap-key-shorter use the compressed run "qxyz" of
+ * gr_dst_run.  Without compression, their shapes take another route.
+ */
+static bool gr_route_built(int route)
+{
+	switch (route) {
+	case 0:		/* graft-glue */
+	case 2:		/* merge-glue */
+	case 5:		/* swap-key-shorter */
+		return _cds_ft_debug_compress_enabled();
+	default:
+		return true;
+	}
+}
 
 #define GR_MAX_KEYS	8
 #define GR_KEY_LEN	32
@@ -44122,7 +44157,8 @@ static int gr_run(const struct gr_shape *sh, unsigned int shape, long n,
 	if ((failed ? s != CDS_FT_STATUS_MEMORY_ERROR || !as_was || !again :
 			s != CDS_FT_STATUS_OK) || !moved ||
 			(*fired && reverted != 1) || (!*fired && reverted) ||
-			(*fired && !route[sh->route])) {
+			(*fired && gr_route_built(sh->route) &&
+				!route[sh->route])) {
 		fprintf(stderr, "glue_revert: %s shape %u %s list=%d %s n=%ld "
 			"fired=%d reverted=%lu: %s, retry %s, before %s, "
 			"after %s\n", gr_op_name[sh->op], shape,
@@ -44193,6 +44229,11 @@ static int test_glue_commit_revert(void)
 			routes[0] ? routes : " none");
 	}
 	for (r = 0; r < GR_NR_ROUTES; r++) {
+		if (!gr_route_built((int) r)) {
+			diag("glue_revert: route %s not required: "
+				"compression compiled out", gr_route_name[r]);
+			continue;
+		}
 		diag("glue_revert: route %s restored %lu times",
 			gr_route_name[r], all[r]);
 		if (!all[r]) {
@@ -48127,7 +48168,14 @@ static int test_fine_lock_merge_overlap_fence(void)
  * shapes which reach that store take it.
  *
  * Each merge must report OK, with every key in dst, src empty and both
- * tries verified.  Each exit must be reached at least once.
+ * tries verified.  Each exit must be reached at least once.  Two exits
+ * need compression, and are not required without it:
+ * - exit 1: without compression, every chain holder in these shapes is
+ *   a node of the overlap spine.  This is measured, not derived: no
+ *   holder lock take ran outside a fence.  The merge has already fenced
+ *   that spine, so it takes no lock of its own on the holder.  The knob
+ *   then has nothing to refuse;
+ * - exit 5: there is no compressed run to split.
  */
 extern unsigned long cds_ft_cov_merge_contended[8];
 
@@ -48336,6 +48384,12 @@ static int test_merge_contended_exits(void)
 		c1[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
 		diag("merge_contended_exits: %s: %lu", ename[e],
 			c1[e] - c0[e]);
+		/* Exits 1 and 5 need compression: see the header. */
+		if ((e == 1 || e == 5) && !_cds_ft_debug_compress_enabled()) {
+			diag("merge_contended_exits: %s not required: "
+				"compression compiled out", ename[e]);
+			continue;
+		}
 		if (!rc && c1[e] == c0[e]) {
 			fprintf(stderr, "merge_contended_exits: the %s exit "
 				"was never reached\n", ename[e]);
@@ -48356,7 +48410,8 @@ static int test_merge_contended_exits(void)
  * exit:
  *   0: the fence of the compressed node which a graft splits is refused
  *      (FT_GRAFT_PREP_RETRY).  The graft point "PQxa" diverges from the
- *      run "xyz" after "x", in a LOCK_FINE trie;
+ *      run "xyz" after "x", in a LOCK_FINE trie.  This needs compressed
+ *      nodes;
  *   1: the dst descent of a graft reports a level-move (skip_conflict),
  *      forced by cds_ft_fault_graft_reanchor;
  *   2: the lock of the attach node is refused in the NOSPLIT prepare
@@ -48587,6 +48642,12 @@ static int test_graft_retry_exits(void)
 			diag("graft_retry_exits: %s skipped, no "
 				"skip-compressed nodes in this build",
 				leg->name);
+			continue;
+		}
+		/* Leg 0: see the header. */
+		if (e == 0 && !_cds_ft_debug_compress_enabled()) {
+			diag("graft_retry_exits: %s not required: "
+				"compression compiled out", leg->name);
 			continue;
 		}
 		c0 = uatomic_read(&cds_ft_cov_graft_retry[e]);
@@ -48880,14 +48941,16 @@ static int test_graft_nosplit_prepare_inner_oom(void)
  * With the ordered list on, the graft creates its src-root retire txn
  * and its run splice txn after the build.  On a GLUE graft, the build
  * has already built the attach cluster into the glue.  If a create
- * fails, the graft returns MEMORY_ERROR and must free that cluster.  Sweep cds_ft_fault_flip_countdown over every flip txn the
- * graft creates.  For each failed graft, check that:
+ * fails, the graft returns MEMORY_ERROR and must free that cluster.
+ * Sweep cds_ft_fault_flip_countdown over every flip txn the graft
+ * creates.  For each failed graft, check that:
  *   - both tries hold their keys and verify clean;
  *   - no arena item leaked (_cds_ft_debug_live_items);
  *   - a second graft, with no fault, moves the keys.
  * At least one failure must come from that create on a GLUE graft
  * (cds_ft_cov_graft_retire_txn_enomem).  Otherwise the sweep no longer
- * reaches it, and the test proves nothing.
+ * reaches it, and the test proves nothing.  Without compression the
+ * graft is not a GLUE graft, so only the other checks apply.
  */
 extern unsigned long cds_ft_cov_graft_retire_txn_enomem;
 
@@ -49020,7 +49083,10 @@ static int test_graft_retire_txn_oom(void)
 			"at n=%ld\n", n);
 		rc = -1;
 	}
-	if (!rc && !in_create) {
+	if (!_cds_ft_debug_compress_enabled()) {
+		diag("graft_retire_txn_oom: a pre-reserve failure not "
+			"required: compression compiled out, so no GLUE graft");
+	} else if (!rc && !in_create) {
 		fprintf(stderr, "graft_retire_txn_oom: no failure in the "
 			"pre-reserve\n");
 		rc = -1;
