@@ -76,8 +76,9 @@
  *  - the merge arm asks ft_glue_is_fresh about the union node, in every
  *    build.  When the union node is not fresh, the arm relocates the
  *    attach node's parent, or refuses the move;
- *  - the NOSPLIT graft arm asserts, in a debug build only, that the
- *    attach parent was recompacted.
+ *  - the NOSPLIT graft arm checks, in every build, that the attach parent
+ *    was recompacted, or that the branch it built is fresh.  When neither
+ *    holds, the arm refuses the move.
  * This function's copy is what a CUT source and the child duties need.
  * The destination side is what the reader needs.
  *
@@ -2546,7 +2547,8 @@ bool ft_rekey_reserve_lockset(struct ft_flip_txn *txn,
  * exit.  A green run can then state "asked N times, never wrong"
  * instead of "never failed".  The arms are:
  *   [0] the MERGE arm's union node M, checked fresh in every build;
- *   [1] the NOSPLIT graft's recompacted attach parent (a debug assert);
+ *   [1] the NOSPLIT graft's new attach node (the relocated attach
+ *       parent, or the branch it built), checked in every build;
  *   [2] the same-parent splice served by the src DETACH's relocation
  *       (FT_REKEY_WITNESS_BY_DETACH).  Its witness is a fold which the
  *       caller re-checks after the detach, in every build;
@@ -2554,7 +2556,7 @@ bool ft_rekey_reserve_lockset(struct ft_flip_txn *txn,
  *       detach (FT_REKEY_COW_AFTER_DETACH).
  * The counters use the same guard as urcu_assert_debug, so they exist
  * in a debug build only.  A release build still runs the checks of
- * arms [0] and [2], without counting them.
+ * arms [0], [1] and [2], without counting them.
  */
 static unsigned long ft_rekey_dst_fresh_reach[4];
 
@@ -3781,6 +3783,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	enum ft_graft_prep prep;
 	enum cds_ft_status gst;
 	enum urcu_txn_status gcst = URCU_TXN_STATUS_OK, st;
+	bool dst_fresh;
 	unsigned long cnt;
 	int ret;
 
@@ -7832,7 +7835,46 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				dst_len, &d_dst, s_top_prime, cnt, &glue,
 				NULL, &gst_st);
 		}
-		if (gst == CDS_FT_STATUS_OK)
+		/*
+		 * THE DST-FRESHNESS OBLIGATION, the graft arm's half.  The
+		 * merge arm states the reasoning at its own publish.  The
+		 * node at the destination attach point must be one that no
+		 * reader has seen.  Otherwise the coherent reader's
+		 * two-descent witness cannot tell a torn descent from a
+		 * clean one.
+		 *
+		 * Either of two witnesses meets the obligation:
+		 *  - @old_recompacted_node: a node already stood at the
+		 *    attach point, and the reserve relocated it.
+		 *  - @displaced_shape with a fresh @attached: the graft
+		 *    point held an external leaf.  The graft built a branch
+		 *    and displaced the leaf into it.  There was no attach
+		 *    parent to relocate, so @old_recompacted_node is NULL.
+		 *    The glue builds and tracks that branch, so it is
+		 *    fresh.  THE DISPLACED EXTERNAL refusal above turns
+		 *    this shape away today.
+		 *
+		 * The check runs in every build, after the prepare and
+		 * before the commit.  The commit's in-place arm stores into
+		 * live nodes, so a refusal after it would not leave the
+		 * trie as it was.  The reserve passes FT_IN_PLACE_NO, so it
+		 * always relocates.  So the prepare stores into fresh nodes
+		 * only, and the check passes today.  A reserve changed to
+		 * FT_IN_PLACE_HELD would be refused here, after leaving a
+		 * reserved byte (bit set, slot NULL) on the live attach
+		 * node.  Readers see that byte as absent, as after an
+		 * aborted point reserve.  A refusal goes through the bail
+		 * below.
+		 */
+		dst_fresh = true;
+		if (gst == CDS_FT_STATUS_OK) {
+			FT_REKEY_DST_FRESH_REACH(1);
+			dst_fresh = gst_st.old_recompacted_node != NULL ||
+				(gst_st.displaced_shape &&
+					ft_glue_is_fresh(ft, &glue,
+						gst_st.attached));
+		}
+		if (gst == CDS_FT_STATUS_OK && dst_fresh)
 			/*
 			 * NET count.  The drop may be folded into this same
 			 * copy.  Then the subtree LEAVES and RE-ENTERS one
@@ -7847,7 +7889,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 						fold_top_slot) ? 0 : (long) cnt);
 		cds_ft_alloc_reserve_deactivate(ft);
 		cds_ft_alloc_reserve_drain(ft, &reserve);
-		if (gst != CDS_FT_STATUS_OK || gcst != URCU_TXN_STATUS_OK) {
+		if (gst != CDS_FT_STATUS_OK || gcst != URCU_TXN_STATUS_OK ||
+				caa_unlikely(!dst_fresh)) {
 			/*
 			 * Not expected single-threaded with the reserve
 			 * pre-filled.  A record-only commit leaves the shared
@@ -7859,6 +7902,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 *   - free S_top' and @gst_st.dest.
 			 * (A prepare failure freed its own invisible build and
 			 * left glue clean.)
+			 * A broken freshness obligation also lands here, after
+			 * a successful prepare and with no commit.  The same
+			 * steps undo it.
 			 */
 			ft_flip_txn_destroy(txn);
 			ft_glue_abort(ft, &glue);
@@ -7918,9 +7964,16 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * Out of memory is terminal: the retry loop retries
 			 * -EIO, and a retry cannot make memory appear.  So it
 			 * returns -ENOMEM, as the rekey's other out-of-memory
-			 * bails do.  A refusal (BUSY, ABORT) stays -EIO.
+			 * bails do.  A refusal (BUSY, ABORT) stays -EIO.  A
+			 * broken freshness obligation returns
+			 * FT_REKEY_UNCOVERED, as the merge arm does.  It is
+			 * not -EIO: a retry would run the same prepare and
+			 * refuse again.  The dispatcher then falls back for
+			 * this move.
 			 */
-			if (gst == CDS_FT_STATUS_MEMORY_ERROR ||
+			if (!dst_fresh) {
+				ret = FT_REKEY_UNCOVERED;
+			} else if (gst == CDS_FT_STATUS_MEMORY_ERROR ||
 					gcst == URCU_TXN_STATUS_MEMORY_ERROR) {
 #ifdef FEATURE_FT_FAULT_INJECT
 				/* Test witness. */
@@ -7932,55 +7985,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			}
 			goto sweep;
 		}
-		/*
-		 * ☠ THE DST-FRESHNESS OBLIGATION, the graft arm's half.
-		 * The merge arm states the full reasoning at its own
-		 * publish.  The property owed: the destination attach
-		 * point ends up holding a node NO READER HAS SEEN.  Then
-		 * the coherent reader's two-descent witness cannot match a
-		 * torn descent against a clean one.
-		 *
-		 * ☠ AND THE OBLIGATION HAS TWO WITNESSES, not one.  This
-		 * asserted only the first.  Its comment said the first was
-		 * the shape: "the fresh node at the destination attach
-		 * point is the RECOMPACTED ATTACH PARENT ...
-		 * @old_recompacted_node is the witness that it did".  That
-		 * describes one arm: a node ALREADY STANDS at the attach
-		 * point, and the reserve recompaction relocates it.  It is
-		 * not the only arm.
-		 * The graft point may hold an EXTERNAL LEAF, a key ending
-		 * on the dst path.  Then there is no attach parent to
-		 * recompact.  The graft BUILDS A BRANCH and displaces the
-		 * leaf into it.  @gst_st.dest is then NULL by
-		 * construction, and so is @old_recompacted_node.  The node
-		 * published at the attach point is that FRESH BRANCH.  It
-		 * is carried in @gst_st.attached ("payload (at-node) or
-		 * branch") and flagged by @gst_st.displaced_shape.
-		 *
-		 * ☑ MEASURED, and it is not a corner.  Over 3000 generated
-		 * shapes, 219 reach this line with @old_recompacted_node
-		 * NULL.  All 219 are `displaced_shape` with
-		 * `ft_glue_is_fresh(attached)` TRUE.  This holds on the
-		 * default build and on -DNO_FEATURE_FT_COMPRESS alike.
-		 * Every one of them met the obligation.  The ASSERT was
-		 * asking for a witness that arm does not produce.
-		 *
-		 * ☞ A CLAIM WITHOUT AN ARM.  Nothing here changes
-		 * behaviour.  This shape is still refused upstream (the
-		 * displaced-external gate).  So the line is unreachable
-		 * today.  It is corrected NOW because it is the FIRST thing
-		 * in the way of serving that shape.  A wrong witness fires
-		 * as "the obligation is broken" on a move that honours it.
-		 * Whoever lifts the gate would read it that way.
-		 *
-		 * No bulk op edits in place, so the graft reserve always
-		 * relocates.  Should one ever edit in place, this line
-		 * turns the silent witness loss into a loud one.
-		 */
-		FT_REKEY_DST_FRESH_REACH(1);
-		urcu_assert_debug(gst_st.old_recompacted_node != NULL ||
-			(gst_st.displaced_shape &&
-				ft_glue_is_fresh(ft, &glue, gst_st.attached)));
 	}
 
 	/*

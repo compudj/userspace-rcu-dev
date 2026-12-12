@@ -995,8 +995,7 @@ int ft_pigeon_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 	 * node.  ft_rekey_graft_simple_attempt checks both arms at publish
 	 * (see the note above ft_rekey_cow_stop, ft-rekey.h).  Should a bulk
 	 * caller ever pass FT_IN_PLACE_HELD, the merge arm relocates the
-	 * parent or refuses the move.  The graft arm fires an assert, in a
-	 * debug build only.
+	 * parent or refuses the move.  The graft arm refuses the move.
 	 *
 	 * The delete side carries the same dependency
 	 * (ft_popcount_node_replace_ptr / ft_pigeon_node_replace_ptr, -EFBIG),
