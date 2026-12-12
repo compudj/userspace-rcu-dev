@@ -805,7 +805,48 @@ Models which check this:
   - doc/litmus/FT-lane-active*: a writer can miss @active for a while.
 
 No model covers the bounded-wait lane together with bulk ops or rank
-episodes.
+episodes.  doc/spin/lane-bw/ has further limits (its
+RUN-REPORT-2026-12-11.txt gives the runs):
+
+  - With 3 writers, only the progress check of a writer without a
+    compaction covers 2 words.  The other runs of 3 writers on 2
+    words ran out of memory, and give no verdict.
+  - It has no proxy refusals, so it does not cover the wait outside
+    the lane on a peer's parked proxy (8.5).
+  - It counts the bound in grants, not in time, and leaves out the
+    internals of the fair mutex.
+
+The argument above does not cover these cases, and nothing else
+bounds them:
+
+  - A leaked node lock: a thread holds a word outside any attempt.
+    Each attempt of an op which needs that word is refused.  In the
+    lane, the op then waits about 1.3 ms for the word (8.5), and
+    starts again.  Each wait ends, and the loop does not.  This is a
+    defect, not contention.  While writers run, a debug build reports
+    it only when the leaking thread enters the lane again (R2,
+    ft_lane_held_check()).  A release build does not recover from it.
+  - A bulk op refused by its own lock.  The glue of a bulk op
+    (ft_glue_*) does not list its chain holders in its held set.  Per
+    4.5, a chain holder is the parent of a duplicate chain's head.  If
+    a later acquire of the same op takes one, it finds the op's own
+    lock and is refused.  The op then re-descends onto the same shape, and is
+    refused again, forever.  The lane cannot clear this either.  The
+    code assumes that no later acquire takes a holder.  For the rekey,
+    only measurement backs that.  ft_glue_assert_not_own_holder()
+    checks it in debug builds only.
+  - The arena locks of the allocator (section 9).  They are plain
+    pthread mutexes, taken inside attempts when the per-CPU cache
+    cannot serve a request.  A holder which is preempted there stalls
+    every writer which needs the arena, lane holders included.  The
+    per-CPU slab caches make this rarer.  Under the condition above,
+    a preempted holder runs again, so its stall ends.  What has no
+    bound is the wait of one thread: a pthread mutex sets no limit on
+    how often other threads take it first.
+
+The progress of one more step was not examined.  When a bulk op is
+live, remove and replace first re-derive the cached position of the
+iterator (ft_iter_redescend_node()).
 
 
 12. Stale statements elsewhere
