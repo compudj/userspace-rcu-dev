@@ -1,5 +1,13 @@
 # DLM lock coarseness — the anchor rule
 
+> **Superseded (2026-12-11).** This note describes removed code.
+> Commit 7b842e0b removed the lock-spacing knob
+> (`cds_ft_group_attr_set_lock_spacing()`, `enum cds_ft_lock_spacing`).
+> A FINE trie now locks exactly the nodes it mutates, so no op locks an
+> anchor.  The anchor capture (`struct ft_lock_anchor`,
+> `ft_descent_anchor()`) is no longer in the tree.
+> `doc/fractal-trie-locking.txt` describes the locks of the current code.
+
 Status: **anchor rule settled; the descent-side CAPTURE and the GRANULARITY KNOB
 are IMPLEMENTED and INERT** (no acquire site consumes the anchor yet). Extends
 `mw-writer-lock-escalation-model.md` (the DLM whose granularity this

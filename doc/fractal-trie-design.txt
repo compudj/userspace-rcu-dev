@@ -335,6 +335,13 @@ If entire pointer is NULL, children is empty.
 
 * Lookup and Update Algorithms
 
+[Note, 2026-12-11: this section is the original proposal.  The code
+locks differently.  A node lock is a bit in the node's state word, not
+a mutex.  An op takes the locks of a set in address order.  It does
+not wait for a busy node lock: a refused take releases the set, and
+the op retries.  doc/fractal-trie-locking.txt describes the current
+locks.]
+
 Let's propose a quite simple scheme that uses a mutex on nodes to manage
 update concurrency. It's certainly not optimal in terms of concurrency
 management within a node, but it has the advantage of being simple to

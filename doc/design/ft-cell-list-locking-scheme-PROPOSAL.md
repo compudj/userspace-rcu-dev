@@ -1,5 +1,12 @@
 # Ordered-cell sibling list: a locking scheme for 100% SW at BOTH spacings
 
+> **Implemented (status 2026-12-11).** The cell locks and the list's
+> `@ord_begin_lock` and `@ord_end_lock` are in the code.  Section 4 of
+> `doc/fractal-trie-locking.txt` describes them as built.  Commit
+> 7b842e0b later removed exponential spacing.  So the `exponential`
+> column and the arguments for that spacing describe removed code.
+> Below, "today" and every `file:line` refer to @c7f695ed.
+
 Status: **PROPOSAL, 2026-09-21.  Design only -- no source file changed.**
 Tree: `ft/unpub-free-audit` @c7f695ed.  Companion:
 `doc/design/ft-cell-list-sw-transition.md` (the problem statement, the census,

@@ -1,5 +1,17 @@
 # FT-wide-lock DROP mechanics — under MCAS, incremental
 
+> **Superseded in part (2026-12-11).** `doc/fractal-trie-locking.txt`
+> describes the locks of the current code.  Where they disagree, that
+> document is right.  For example:
+>
+> - A rank-stats trie is not coerced to COARSE.  It can use FINE
+>   writers.
+> - The field `ft->lock_mode` is gone.  `ft->lock_fine` selects the
+>   strategy.
+> - The drop and retake of `@writer_lock` around a grace period is not
+>   COARSE-only.  A FINE bulk op holds `@writer_lock` (section 6.2), and
+>   `ft_writer_lock_gp_wait()` drops and retakes it.
+
 Status: **DROP LANDED + SOAKED, point-ops AND cross-trie (2026-07-18).** Extends
 `mw-writer-lock-escalation-model.md` §11; the immediate prerequisite the
 whole-trie sw migration is gated on (`whole-trie-mcas-to-sw-migration.md` §2).

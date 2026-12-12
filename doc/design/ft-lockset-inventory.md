@@ -1,5 +1,17 @@
 # Fractal Trie — lock-set inventory at FINE (per-node) and EXPONENTIAL (2026-09-16)
 
+> **Superseded in part (2026-12-11).** `doc/fractal-trie-locking.txt`
+> describes the locks of the current code.  Where they disagree, that
+> document is right.  For example:
+>
+> - A rank-stats group is not coerced to COARSE.  It can use FINE
+>   writers, and each node's lock covers its `@nr_keys` (section 4.5).
+> - Commit 7b842e0b removed exponential lock spacing.  The
+>   `exponential` columns and §2 describe removed code.
+> - The root pointer and the cell list are no longer MW.  `@root_lock`
+>   covers the root.  Cell locks, `@ord_begin_lock` and `@ord_end_lock`
+>   cover the cell list.
+
 Mathieu's shape for the work: *"we need to complete the missing lock-set
 transition for fine and exponential. only when it is COMPLETE can we turn MW
 into SW."* This is the inventory that transition starts from. It answers one

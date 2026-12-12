@@ -1,5 +1,16 @@
 # MW writer model: optimistic per-node locks + FIFO escalation — design note (2026-07-14)
 
+> **Superseded in part (2026-12-11).** `doc/fractal-trie-locking.txt`
+> describes the locks of the current code.  Where they disagree, that
+> document is right.  For example:
+>
+> - The escalation lane is not FIFO.  Commit aafd395f made it a
+>   bounded-wait fair mutex.  Commit d8b0a343 did the same for
+>   `@writer_lock`.
+> - The Fractal Trie no longer uses the multi-writer (MW) record kind.
+>   Each of its records is single-writer.  The transaction holds the
+>   word's lock, or the trie excludes all other writers (section 4.5).
+
 Status: **IMPLEMENTED (was PROPOSED 2026-07-14; status corrected 2026-07-31).**
 A significant pivot for the Fractal Trie multi-writer (MW) transition, worked
 out in discussion with Mathieu Desnoyers.  The per-node lock (DLM) model

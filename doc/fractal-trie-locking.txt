@@ -812,18 +812,21 @@ episodes.
 ------------------------------
 
 These texts predate the current code.  This document replaces them on
-locking:
+locking, and each carries a note which says so:
 
   - doc/fractal-trie-design.txt: "we acquire locks from child to
     parent".  Lock sets are sorted by address.
-  - doc/design/ft-wide-lock-drop-mechanics.md and
-    doc/design/ft-lockset-inventory.md: rank stats force COARSE; the
-    field @lock_mode; the drop and retake of the writer lock around a
-    grace period "stays only for COARSE".  FINE bulk ops hold
-    @writer_lock, and ft_writer_lock_gp_wait() drops and retakes it.
-  - doc/design/ft-dlm-lock-coarseness.md: the lock-spacing knob is
-    gone.  Every node has its own lock.
+  - doc/design/ft-wide-lock-drop-mechanics.md: rank stats force
+    COARSE; the field @lock_mode; the drop and retake of the writer
+    lock around a grace period "stays only for COARSE".  FINE bulk
+    ops hold @writer_lock, and ft_writer_lock_gp_wait() drops and
+    retakes it.
+  - doc/design/ft-lockset-inventory.md: rank stats force COARSE;
+    exponential spacing; the root pointer and the cell list as MW.
+  - doc/design/ft-dlm-lock-coarseness.md: the lock-spacing knob and
+    the anchor are gone.  A FINE trie locks exactly the nodes it
+    mutates.
   - doc/design/ft-cell-list-locking-scheme-PROPOSAL.md: implemented.
-  - doc/design/mw-writer-lock-escalation-model.md: the lane is no
-    longer FIFO.  The multi-writer record kind is gone: every record
-    is a single-writer park under a held lock.
+  - doc/design/mw-writer-lock-escalation-model.md: the lane and
+    @writer_lock are no longer FIFO.  The Fractal Trie no longer uses the multi-writer
+    record kind: each of its records is single-writer.
