@@ -1060,8 +1060,9 @@ void ft_arena_reclaim_range(struct cds_ft_alloc_arena *arena,
  * Resident node-arena bytes ~= live_ranges * range_bytes.
  *
  * Caller must ensure no concurrent arena mutation: the lists are walked
- * without the arena lock.  It first calls cds_ft_group_cache_shrink, so
- * it must not run inside a read-side critical section.  The shrink gives
+ * without the arena lock.  It first calls ft_group_cache_shrink(), which
+ * does not check its caller.  So it must not run inside a read-side
+ * critical section.  The shrink gives
  * the slots of the group's slab caches back to their ranges.  This can
  * reclaim ranges, so a call changes the allocation pattern which
  * follows.
@@ -1081,7 +1082,7 @@ void cds_ft_debug_arena_resident(const struct cds_ft *ft, size_t *live_ranges,
 	 * A slot in a slab cache or in a batch is free, but counts as live
 	 * in its range.
 	 */
-	cds_ft_group_cache_shrink(group);
+	ft_group_cache_shrink(group);
 
 	for (i = 0; i <= FT_ALLOC_ORDER_MAX; i++) {
 		struct cds_ft_alloc_arena *arenas[2];
@@ -2747,7 +2748,7 @@ long _cds_ft_debug_cache_records(struct cds_ft_group *g __attribute__((unused)))
  * for their callbacks, and for the per-slot callbacks of the frees which
  * fell back.  The second flush gives the slots of the batches back.
  */
-void cds_ft_group_cache_shrink(struct cds_ft_group *ft_group)
+void ft_group_cache_shrink(struct cds_ft_group *ft_group)
 {
 	ft_cache_flush_group(ft_group);
 	ft_group->flavor->barrier();

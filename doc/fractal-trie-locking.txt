@@ -523,8 +523,13 @@ as well as @writer_lock.
   - ft_recompute_stats_fine(): holds @bulk_lock.  Checks: the caller
     is not in a read-side section (run-time); no lane, no @writer_lock,
     no writer-scope read-side section and no node lock (debug build).
-  - cds_ft_group_cache_shrink(): holds nothing; waits in
-    rcu_barrier().  No check in the code.
+  - cds_ft_group_cache_shrink() and cds_ft_group_destroy(): hold
+    nothing; wait in rcu_barrier().  Checks: the caller is not in a
+    read-side section (run-time; blind under QSBR); no lane, no
+    @writer_lock, no writer-scope read-side section and no node lock
+    (debug build).  Inside a read-side section, rcu_barrier() returns
+    without waiting.  cds_ft_group_destroy() would then free arenas
+    which pending callbacks still use.
 
 These checks follow one rule.  A thread waits for a grace period only
 when it holds none of these:

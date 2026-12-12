@@ -114,7 +114,8 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +1 inv_graft_swap_whole_seam_points */
 /* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
-#define NR_TESTS	(169 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+/* +1 inv_group_barrier_in_read_section */
+#define NR_TESTS	(170 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -31952,6 +31953,54 @@ static int inv_compact_one_shot_grace_period(void)
 	return ret;
 }
 
+#define GBR_NR_KEYS	256
+
+/*
+ * Inside a read-side section, rcu_barrier() returns without waiting.
+ * So cds_ft_group_cache_shrink() and cds_ft_group_destroy() must refuse
+ * such a call.  The test removes every key first, so frees are pending.
+ * Inside a read section, the shrink must return, and the destroy must
+ * return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.  Outside one, the
+ * destroy must succeed.  Under QSBR the library cannot detect a read
+ * section, so only the urcu-memb build checks the refusal.
+ */
+static int inv_group_barrier_in_read_section(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_fixed_ft(8, &group);
+	enum cds_ft_status s;
+	uint64_t i;
+
+	rcu_read_lock();
+	for (i = 0; i < GBR_NR_KEYS; i++)
+		if (insert_u64(ft, i, node_alloc(i)) != CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();
+	for (i = 0; i < GBR_NR_KEYS; i++)
+		if (remove_u64(ft, i) != CDS_FT_STATUS_OK)
+			abort();
+	cds_ft_destroy(ft);
+#ifdef RCU_MEMB
+	rcu_read_lock();
+	cds_ft_group_cache_shrink(group);
+	s = cds_ft_group_destroy(group);
+	rcu_read_unlock();
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "inv_group_barrier_in_read_section: destroy "
+			"in a read section returned %s\n",
+			cds_ft_status_to_string(s));
+		return -1;
+	}
+#endif
+	s = cds_ft_group_destroy(group);
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "inv_group_barrier_in_read_section: destroy "
+			"returned %s\n", cds_ft_status_to_string(s));
+		return -1;
+	}
+	return 0;
+}
+
 /*
  * ONE COMPACTION PASS PER TRIE (third review, C-3).
  *
@@ -37525,6 +37574,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_concurrent_insert_replace_coarse);
 	RUN_TEST(inv_nil_key_insert_vs_remove_all);
 	RUN_TEST(inv_compact_one_shot_grace_period);
+	RUN_TEST(inv_group_barrier_in_read_section);
 	RUN_TEST(inv_compact_one_pass);
 	RUN_TEST(inv_compact_vs_writers_done);
 	RUN_TEST(inv_compact_busy_memory);

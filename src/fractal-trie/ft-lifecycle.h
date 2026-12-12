@@ -834,22 +834,27 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 	return CDS_FT_STATUS_OK;
 }
 
+static bool ft_group_barrier_allowed(const struct cds_ft_group *ft_group,
+		const char *site);
+
 enum cds_ft_status cds_ft_group_destroy(struct cds_ft_group *ft_group)
 {
 	if (uatomic_load(&ft_group->nr_ft_instances, CMM_RELAXED) != 0)
 		return CDS_FT_STATUS_BUSY_ERROR;
+	if (!ft_group_barrier_allowed(ft_group, "cds_ft_group_destroy"))
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	FT_TP(group_destroy, (const void *) ft_group);
 	/*
 	 * Wait for the deferred frees of every trie of the group.  A
 	 * pending callback would touch an arena after it is freed below.
 	 * rcu_barrier alone is not enough.  A slot in an open batch of a
 	 * slab cache has no callback queued, and a reader may still use
-	 * it.  So cds_ft_group_cache_shrink first hands the open batches
+	 * it.  So ft_group_cache_shrink() first hands the open batches
 	 * to call_rcu, then calls rcu_barrier.  This is the one wait of
 	 * the teardown, and the point where the group's memory is known
 	 * to be returned.
 	 */
-	cds_ft_group_cache_shrink(ft_group);
+	ft_group_cache_shrink(ft_group);
 	/*
 	 * All tries are destroyed (nr_ft_instances == 0).  So every
 	 * allocated ordered-list cell and every allocated internal or
@@ -1648,6 +1653,43 @@ bool ft_in_read_section(const struct rcu_flavor_struct *flavor)
 	in = flavor->read_ongoing();
 	flavor->thread_online();
 	return in;
+}
+
+/*
+ * Check that this thread may wait in the rcu_barrier() of @ft_group's
+ * flavor.  The barrier waits for callbacks, and so for grace periods.
+ * A point writer can wait for the lane, @writer_lock or a node lock
+ * inside its read-side section.  If this thread held one of them, the
+ * barrier would wait for a writer which waits for this thread.  A debug
+ * build checks that it holds none, as for ft_recompute_stats_fine().
+ *
+ * Return false if this thread is in a read-side section.  rcu_barrier()
+ * would then return at once, without waiting, and
+ * cds_ft_group_destroy() would free arenas which pending callbacks
+ * still use.  Under QSBR this check cannot see a section.  There,
+ * rcu_barrier() puts the thread offline and waits, so it does not
+ * return early.
+ */
+static
+bool ft_group_barrier_allowed(const struct cds_ft_group *ft_group,
+		const char *site)
+{
+	urcu_assert_debug(!ft_op_in_lane());
+	urcu_assert_debug(!ft_wlock_held);
+	urcu_assert_debug(!ft_wscope_rcu_held);
+	ft_seam_held_check(site);
+	return !ft_in_read_section(ft_group->flavor);
+}
+
+void cds_ft_group_cache_shrink(struct cds_ft_group *ft_group)
+{
+	if (!ft_group_barrier_allowed(ft_group, "cds_ft_group_cache_shrink")) {
+		fprintf(stderr, "[error] liburcu: cds_ft_group_cache_shrink() "
+			"called from within a read-side critical section; "
+			"nothing done.\n");
+		return;
+	}
+	ft_group_cache_shrink(ft_group);
 }
 
 /*

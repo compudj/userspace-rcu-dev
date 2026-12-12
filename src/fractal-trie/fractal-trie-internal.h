@@ -6990,6 +6990,14 @@ __attribute__((visibility("hidden")))
 void cds_ft_alloc_reserve_drain(struct cds_ft *ft, struct cds_ft_alloc_reserve *r);
 
 /*
+ * The body of cds_ft_group_cache_shrink(), without its checks of the
+ * caller.  It waits in the rcu_barrier() of the group's flavor, so the
+ * caller must not be in a read-side section.
+ */
+__attribute__((visibility("hidden")))
+void ft_group_cache_shrink(struct cds_ft_group *ft_group);
+
+/*
  * cds_ft_free_item_unpublished - immediate free for items that were
  * never published (no reader can possibly hold a reference).  Bypasses
  * call_rcu and returns the slot directly to the arena free list.
