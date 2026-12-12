@@ -833,8 +833,10 @@ bounds them:
     lock and is refused.  The op then re-descends onto the same shape, and is
     refused again, forever.  The lane cannot clear this either.  The
     code assumes that no later acquire takes a holder.  For the rekey,
-    only measurement backs that.  ft_glue_assert_not_own_holder()
-    checks it in debug builds only.
+    only measurement backs that.  If the assumption fails,
+    ft_glue_assert_not_own_holder() aborts the process at the first
+    such refusal, in every build.  So the op does not loop forever,
+    but it does not complete either.
   - The arena locks of the allocator (section 9).  They are plain
     pthread mutexes, taken inside attempts when the per-CPU cache
     cannot serve a request.  A holder which is preempted there stalls

@@ -14074,21 +14074,9 @@ static void ft_ba_report(void)
 }
 #endif
 
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /* Defined below, after struct ft_glue. */
 static void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
 		const struct cds_ft_metadata *lock, const char *fn, int line);
-#else
-static inline
-void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *lock, const char *fn, int line)
-{
-	(void) ctx;
-	(void) lock;
-	(void) fn;
-	(void) line;
-}
-#endif
 
 static inline
 int ft_dlm_acquire_set_at(const char *fn, int line,
@@ -25595,17 +25583,18 @@ static bool ft_glue_holds_any(const struct ft_glue *g)
 		(g->peer && ft_glue_holds_any_one(g->peer));
 }
 
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * Stop when the op's acquire refuses one of the op's own chain holders.
  * The holders are not in the held set (ft_glue_acquire_splice_holders).
  * So the take finds the op's own LOCK and refuses.  The op would then
  * re-descend onto the same shape and refuse again, forever.  The holder
  * header says that no later acquire of the op takes a holder.  For the
- * rekey, only measurement backs that.  This check backs it in debug
- * builds.  It runs only on a refusal, so it costs nothing on a take.
+ * rekey, only measurement backs that.  So this check runs in every
+ * build: an abort with a message replaces a silent endless loop.  It
+ * runs only on a refusal, so it costs nothing on a take.
  */
-static void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
+static __attribute__((noinline, cold))
+void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
 		const struct cds_ft_metadata *lock, const char *fn, int line)
 {
 	const struct ft_held_set *hs;
@@ -25624,7 +25613,6 @@ static void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
 		}
 	}
 }
-#endif
 
 /*
  * Build the op's lock context, as a glue op carries it.  It has two parts:
@@ -30578,8 +30566,8 @@ void ft_glue_record_splice(struct ft_glue *g,
  *   - in every rekey measured in ft_unit, ft_inv and the rekey fuzzer,
  *     the acquire deduped onto a lock the op already held.  So it
  *     recorded no holder.
- * In debug builds, ft_glue_assert_not_own_holder backs all three cases.
- * It stops the process when an acquire of the op refuses one of the op's
+ * In every build, ft_glue_assert_not_own_holder backs all three cases.
+ * It aborts the process when an acquire of the op refuses one of the op's
  * own holders.
  *
  * RESIDUAL, and not what this closes: @dst_head itself was captured during
