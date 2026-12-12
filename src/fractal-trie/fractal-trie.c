@@ -322,7 +322,8 @@ extern unsigned long cds_ft_cov_rekey_commit_fail[3];
 extern unsigned long cds_ft_cov_rekey_commit_fail_fold[5];
 extern unsigned long cds_ft_cov_rekey_store_enomem;
 extern unsigned long cds_ft_cov_rekey_fill_enomem;
-extern unsigned long cds_ft_cov_merge_contended[7];
+extern unsigned long cds_ft_cov_rekey_nosplit_stale;
+extern unsigned long cds_ft_cov_merge_contended[8];
 extern unsigned long cds_ft_cov_graft_retry[9];
 #endif
 

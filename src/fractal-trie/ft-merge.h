@@ -1809,7 +1809,8 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
  * The contended exits of a merge attempt:
  * - those of ft_merge_spine_copy;
  * - a level-move on the dst descent;
- * - two refused lock takes of ft_merge_graft_subpos_inplace.
+ * - two refused lock takes of ft_merge_graft_subpos_inplace;
+ * - a compressed attach node before its NOSPLIT store.
  * A fault build counts each in cds_ft_cov_merge_contended[], so a test
  * can check that it reached them.
  */
@@ -1821,6 +1822,7 @@ enum ft_merge_contended_exit {
 	FT_MERGE_CONT_REANCHOR,		/* the dst descent: skip_conflict */
 	FT_MERGE_CONT_SPLIT_FENCE,	/* the fence of the split node */
 	FT_MERGE_CONT_ATTACH_LOCK,	/* the attach node: NOSPLIT BUSY */
+	FT_MERGE_CONT_NOSPLIT_STALE,	/* NOSPLIT: compressed attach node */
 	FT_MERGE_CONT_NR,
 };
 
@@ -3203,6 +3205,26 @@ void ft_merge_contended_check(struct cds_ft *dst_ft, bool knob_armed)
 }
 
 /*
+ * Take one count from the stale attach node knob
+ * (cds_ft_fault_merge_nosplit_stale).  Return true if the knob had a
+ * count.  The caller then takes the exit for a compressed attach node.
+ */
+static inline
+bool ft_merge_fault_nosplit_stale(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	long left = CMM_LOAD_SHARED(cds_ft_fault_merge_nosplit_stale);
+
+	if (left <= 0)
+		return false;
+	CMM_STORE_SHARED(cds_ft_fault_merge_nosplit_stale, left - 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
  * Free what a prepared NOSPLIT store (@gst) holds which the glue does not
  * track: the copy of the attach node, when the prepare relocated it.  Call it
  * when the store is not committed, after the glue's txn is gone (destroyed,
@@ -3584,29 +3606,57 @@ retry_merge:
 	 */
 	if (prep == FT_GRAFT_PREP_NOSPLIT) {
 		enum cds_ft_status pst;
+		/*
+		 * The prepare reserves a slot in the attach node.  It
+		 * decodes the node type from the flag which the descent
+		 * captured.  That decode is only valid for a plain internal
+		 * node.  The displaced shape is exempt: d.nf is an external
+		 * leaf, and the store uses the child slot of the attach node
+		 * (see cds_ft_graft).  With no peer writer, this check never
+		 * fires.  A reachable compressed node always has a child, so
+		 * the descent does not stop on it.  Check it in every build
+		 * anyway: if that invariant breaks, a release build would
+		 * decode a wrong node type.  ft_merge_contended_check stops
+		 * the process, unless the test knob took this exit or the
+		 * build lets point ops run beside the merge.  When it
+		 * returns, retry as for a BUSY prepare.
+		 */
+		bool stale_knob = ft_merge_fault_nosplit_stale();
+		bool stale = stale_knob ||
+			((ft_node_compressed(d.up[0].nf) ||
+				ft_node_skip_compressed(d.up[0].nf)) &&
+			!(d.nf && ft_node_external(d.nf)));
 
-		cds_ft_alloc_reserve_activate(dst_ft, &reserve);
-		pst = ft_store_at_graft_point_prepare(dst_ft, okey_dst,
-				dst_key_len, &d, payload, cnt_src, &glue,
-				/*outer*/ NULL, &gst);
-		cds_ft_alloc_reserve_deactivate(dst_ft);
-		cds_ft_alloc_reserve_drain(dst_ft, &reserve);
+		if (caa_unlikely(stale)) {
+			FT_MERGE_CONTENDED_AT(FT_MERGE_CONT_NOSPLIT_STALE);
+			ft_merge_contended_check(dst_ft, stale_knob);
+			cds_ft_alloc_reserve_drain(dst_ft, &reserve);
+			pst = CDS_FT_STATUS_BUSY_ERROR;
+		} else {
+			cds_ft_alloc_reserve_activate(dst_ft, &reserve);
+			pst = ft_store_at_graft_point_prepare(dst_ft, okey_dst,
+					dst_key_len, &d, payload, cnt_src,
+					&glue, /*outer*/ NULL, &gst);
+			cds_ft_alloc_reserve_deactivate(dst_ft);
+			cds_ft_alloc_reserve_drain(dst_ft, &reserve);
+		}
 		if (pst != CDS_FT_STATUS_OK) {
 			/*
 			 * Nothing is committed and @glue.txn is still alive.
 			 * Destroy it, then free the invisible build.  Then:
-			 * - BUSY is a refused lock of the attach node.  Only
-			 *   the lock fault knob causes it (see
+			 * - BUSY: the lock of the attach node was refused,
+			 *   or the attach node was stale (checked above).
+			 *   Only the lock fault knob refuses the lock (see
 			 *   ft_store_at_graft_point_prepare).  With no knob,
-			 *   the retry would meet the same lock, so check
-			 *   first.  Then retry;
+			 *   the retry would meet the same lock, so check a
+			 *   refused lock first.  Then retry both;
 			 * - after the unlink, retry on any failure: @payload
 			 *   is already out of the source;
 			 * - before the unlink, return MEMORY_ERROR: both tries
 			 *   are as they were.  POPULATED was caught above,
 			 *   before the unlink.
 			 */
-			if (pst == CDS_FT_STATUS_BUSY_ERROR) {
+			if (pst == CDS_FT_STATUS_BUSY_ERROR && !stale) {
 				FT_MERGE_CONTENDED_AT(
 					FT_MERGE_CONT_ATTACH_LOCK);
 				ft_merge_contended_check(dst_ft, lock_knob);

@@ -5133,6 +5133,8 @@ extern long cds_ft_fault_merge_reanchor;
 extern long cds_ft_fault_graft_reanchor;
 extern long cds_ft_fault_graft_swap_fuse;
 extern long cds_ft_fault_graft_nosplit_stale;
+extern long cds_ft_fault_merge_nosplit_stale;
+extern long cds_ft_fault_rekey_nosplit_stale;
 extern long cds_ft_fault_graft_nosplit_prepare_oom;
 extern unsigned long cds_ft_cov_graft_nosplit_prepare_enomem;
 extern unsigned long cds_ft_cov_graft_retire_txn_enomem;

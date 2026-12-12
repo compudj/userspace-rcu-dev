@@ -1415,7 +1415,12 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 		 *   that the knob was armed.  cds_ft_merge_at stops the
 		 *   process when the knob was not armed
 		 *   (ft_merge_contended_check).
-		 * - The same-trie rekey: a real peer can.
+		 * - The same-trie rekey: no peer either.  Its move gate
+		 *   sends every point op to the FT-wide lock.  So a refusal
+		 *   with no fault knob armed stops the process
+		 *   (ft_rekey_check_refusal).  Only the builds which let
+		 *   peers run beside it retry: the red controls and
+		 *   FT_DEBUG_NO_SCOPE_READ_SECTION.
 		 */
 		if (ret)
 			return ret == -EAGAIN ?

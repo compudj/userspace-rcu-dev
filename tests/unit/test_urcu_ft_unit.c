@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (505 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (506 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (427 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -39616,6 +39616,9 @@ extern long cds_ft_fault_reserve_countdown;
 extern long cds_ft_fault_adopt_countdown;
 extern long cds_ft_fault_unlink_refusals;
 extern long cds_ft_fault_merge_reanchor;
+extern long cds_ft_fault_merge_nosplit_stale;
+extern long cds_ft_fault_rekey_nosplit_stale;
+extern unsigned long cds_ft_cov_rekey_nosplit_stale;
 extern long cds_ft_fault_cell_take_countdown;
 extern unsigned long cds_ft_cov_detach_refusals;
 extern unsigned long cds_ft_cov_detach_commit_enomem;
@@ -40412,6 +40415,85 @@ static int test_rekey_failed_commit_unchanged(void)
 		fprintf(stderr, "rekey failed commit: a dump changed, no "
 			"graft-point store ran out of memory, or the adopt "
 			"collect never failed an op\n");
+		ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * Reach the exit of a rekey graft for a compressed attach node
+ * (ft_rekey_graft_simple_attempt, before the NOSPLIT store).  No peer
+ * writer runs during a rekey, and at rest the condition of the exit
+ * never holds.  So only the knob cds_ft_fault_rekey_nosplit_stale
+ * reaches it.  The exit returns -EAGAIN, and the armed knob lets the
+ * rekey retry.
+ *
+ * Run each rfc_setting (fine and list each off or on) with each seed
+ * of rrf_shape.  Arm the knob for one hit, and rekey src to dst
+ * (cds_ft_rekey_graft).  The trie must verify, and the keys must be
+ * where the status says.  When the knob was taken, the status must be
+ * OK.  The knob must be taken at least once over all runs.  The library
+ * must count each hit (cds_ft_cov_rekey_nosplit_stale).
+ */
+static int test_rekey_nosplit_stale_exit(void)
+{
+	unsigned long c0 = uatomic_read(&cds_ft_cov_rekey_nosplit_stale);
+	unsigned long taken = 0, c1;
+	int fine, list, ret = 0;
+
+	for (fine = 0; fine < 2 && !ret; fine++)
+	for (list = 0; list < 2 && !ret; list++) {
+		struct rfc_setting s = { fine != 0, list != 0, 0 };
+		struct cds_ft_group *group;
+		struct cds_ft *ft0 = rfc_create(&s, &group);
+		unsigned long seed;
+
+		cds_ft_destroy(ft0);	/* only the group is shared */
+		for (seed = 1; seed <= 256 && !ret; seed++) {
+			char keys[8][7], src[7], dst[7];
+			int nk = rrf_shape(seed, keys, src, dst), i;
+			enum cds_ft_status st;
+			struct cds_ft *ft;
+			bool hit;
+
+			if (!nk)
+				continue;
+			if (cds_ft_create(group, NULL, &ft) < 0)
+				abort();
+			for (i = 0; i < nk; i++)
+				cds_ft_insert(ft, (const uint8_t *) keys[i],
+					strlen(keys[i]),
+					&node_alloc(i + 1)->node);
+			cds_ft_fault_rekey_nosplit_stale = 1;
+			st = rfc_rekey(ft, 0, src, dst);
+			hit = cds_ft_fault_rekey_nosplit_stale == 0;
+			cds_ft_fault_rekey_nosplit_stale = 0;
+			if (hit)
+				taken++;
+			if ((hit && st != CDS_FT_STATUS_OK) ||
+					cds_ft_verify(ft, stderr) !=
+						CDS_FT_STATUS_OK ||
+					rfc_keys(ft, keys, nk, src, dst,
+						st == CDS_FT_STATUS_OK) < 0) {
+				fprintf(stderr, "rekey_nosplit_stale_exit: "
+					"%s list=%d seed %lu %s->%s hit=%d: "
+					"%s, or keys or verify wrong\n",
+					fine ? "fine" : "coarse", list, seed,
+					src, dst, hit,
+					cds_ft_status_to_string(st));
+				ret = -1;
+			}
+			rfc_destroy(ft);
+		}
+		rcu_barrier();
+		cds_ft_group_destroy(group);
+	}
+	c1 = uatomic_read(&cds_ft_cov_rekey_nosplit_stale);
+	diag("rekey_nosplit_stale_exit: knob taken %lu times, exit counted "
+		"%lu times", taken, c1 - c0);
+	if (!ret && (!taken || c1 - c0 != taken)) {
+		fprintf(stderr, "rekey_nosplit_stale_exit: the exit was not "
+			"reached, or not counted once per hit\n");
 		ret = -1;
 	}
 	return ret;
@@ -48021,7 +48103,8 @@ static int test_fine_lock_merge_overlap_fence(void)
  *   5: the fence of the compressed node which an attach splits is
  *      refused (FT_GRAFT_PREP_RETRY);
  *   6: the lock of the attach node is refused in the NOSPLIT prepare
- *      (BUSY).
+ *      (BUSY);
+ *   7: the attach node of the NOSPLIT store is compressed.
  *
  * Exits 0, 1, 2, 5 and 6: each shape of mce_shapes is merged.  The
  * merge maps src "Mx" to dst "<point>x".  A src key which dst already
@@ -48039,11 +48122,14 @@ static int test_fine_lock_merge_overlap_fence(void)
  * refusal of the unlink (cds_ft_fault_unlink_refusals).
  * Exit 4: the same shape, with one level-move forced on the dst descent
  * (cds_ft_fault_merge_reanchor).
+ * Exit 7: each shape of mce_shapes, with one stale attach node forced
+ * before the NOSPLIT store (cds_ft_fault_merge_nosplit_stale).  Only the
+ * shapes which reach that store take it.
  *
  * Each merge must report OK, with every key in dst, src empty and both
  * tries verified.  Each exit must be reached at least once.
  */
-extern unsigned long cds_ft_cov_merge_contended[7];
+extern unsigned long cds_ft_cov_merge_contended[8];
 
 /* A merge of src "M" into dst at @point. */
 struct mce_shape {
@@ -48086,7 +48172,14 @@ static int mce_has_all(struct cds_ft *dst, const struct mce_shape *sh)
 	return 1;
 }
 
-static int mce_run(const struct mce_shape *sh, long n, int *fired)
+/*
+ * Merge src into dst for @sh.  With @stale false, refuse the n-th lock
+ * take (the lock knob).  With @stale true, force one stale attach node
+ * (cds_ft_fault_merge_nosplit_stale) and ignore @n.  Set @fired to
+ * whether the knob fired.  Return 0, or -1 when a check fails.
+ */
+static int mce_run(const struct mce_shape *sh, long n, int *fired,
+		bool stale)
 {
 	struct cds_ft_group *group = NULL;
 	struct cds_ft *dst = NULL;
@@ -48131,11 +48224,19 @@ static int mce_run(const struct mce_shape *sh, long n, int *fired)
 	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);
 	rcu_read_lock();
-	cds_ft_fault_lock_countdown = n;
+	if (stale)
+		cds_ft_fault_merge_nosplit_stale = 1;
+	else
+		cds_ft_fault_lock_countdown = n;
 	s = cds_ft_merge_at(dst, (const uint8_t *) sh->point,
 			strlen(sh->point), src, (const uint8_t *) "M", 1);
-	*fired = cds_ft_fault_lock_countdown < 0;
-	cds_ft_fault_lock_countdown = -1;
+	if (stale) {
+		*fired = cds_ft_fault_merge_nosplit_stale == 0;
+		cds_ft_fault_merge_nosplit_stale = 0;
+	} else {
+		*fired = cds_ft_fault_lock_countdown < 0;
+		cds_ft_fault_lock_countdown = -1;
+	}
 	if (s != CDS_FT_STATUS_OK || !cds_ft_empty(src) ||
 	    !mce_has_all(dst, sh) ||
 	    cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
@@ -48158,10 +48259,11 @@ out:
 
 static int test_merge_contended_exits(void)
 {
-	static const char *const ename[7] = { "overlap fence",
+	static const char *const ename[8] = { "overlap fence",
 		"chain holder", "publish parent", "source unlink",
-		"dst level-move", "split fence", "attach lock" };
-	unsigned long c0[7], c1[7];
+		"dst level-move", "split fence", "attach lock",
+		"stale attach node" };
+	unsigned long c0[8], c1[8];
 	unsigned int sh, list, e, knob;
 	int rc = 0;
 
@@ -48170,20 +48272,26 @@ static int test_merge_contended_exits(void)
 			"out (-DNO_FEATURE_FT_MERGE)");
 		return 0;
 	}
-	for (e = 0; e < 7; e++)
+	for (e = 0; e < 8; e++)
 		c0[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
 	for (sh = 0; sh < CAA_ARRAY_SIZE(mce_shapes) && !rc; sh++) {
 		int fired = 1;
 		long n;
 
 		for (n = 0; n < 1000 && fired && !rc; n++)
-			rc = mce_run(&mce_shapes[sh], n, &fired);
+			rc = mce_run(&mce_shapes[sh], n, &fired, false);
 		if (!rc && fired) {
 			fprintf(stderr, "merge_contended_exits: at %s: the "
 				"knob still fires at n=%ld\n",
 				mce_shapes[sh].point, n);
 			rc = -1;
 		}
+	}
+	/* Exit 7: one stale attach node, on each shape. */
+	for (sh = 0; sh < CAA_ARRAY_SIZE(mce_shapes) && !rc; sh++) {
+		int fired;
+
+		rc = mce_run(&mce_shapes[sh], 0, &fired, true);
 	}
 	/* knob 0: the unlink refusal (exit 3), 1: the level-move (exit 4). */
 	for (knob = 0; knob < 2 && !rc; knob++)
@@ -48224,7 +48332,7 @@ static int test_merge_contended_exits(void)
 		cds_ft_destroy(src);
 		cds_ft_group_destroy(group);
 	}
-	for (e = 0; e < 7; e++) {
+	for (e = 0; e < 8; e++) {
 		c1[e] = uatomic_read(&cds_ft_cov_merge_contended[e]);
 		diag("merge_contended_exits: %s: %lu", ename[e],
 			c1[e] - c0[e]);
@@ -54885,6 +54993,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_reserve_fault_sweep);
 	RUN_TEST(test_rekey_reserve_fault_sweep_rank);
 	RUN_TEST(test_rekey_failed_commit_unchanged);
+	RUN_TEST(test_rekey_nosplit_stale_exit);
 	RUN_TEST(test_rekey_reserve_fill_enomem);
 	RUN_TEST(test_rekey_lockreg_fault);
 	RUN_TEST(test_rel_after_grow_fault);

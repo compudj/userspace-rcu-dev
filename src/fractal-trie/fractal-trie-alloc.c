@@ -3185,6 +3185,24 @@ long cds_ft_fault_graft_swap_fuse;
 long cds_ft_fault_graft_nosplit_stale;
 
 /*
+ * Test-only stale attach node in a merge.  While it is > 0, each merge
+ * attempt which reaches the NOSPLIT store decrements it.  The attempt then
+ * takes the exit for a compressed attach node and retries.  The knob
+ * counts as armed (cds_ft_fault_any_armed).  No peer writer runs during a
+ * merge, so without the knob no test reaches that exit.
+ */
+long cds_ft_fault_merge_nosplit_stale;
+
+/*
+ * Test-only stale attach node in a rekey graft.  While it is > 0, each
+ * rekey attempt which reaches the NOSPLIT graft store decrements it.  The
+ * attempt then takes the exit for a compressed attach node and retries.
+ * The knob counts as armed (cds_ft_fault_any_armed).  No peer writer runs
+ * during a rekey, so without the knob no test reaches that exit.
+ */
+long cds_ft_fault_rekey_nosplit_stale;
+
+/*
  * Test-only allocation failure of the NOSPLIT prepare of a graft.  While
  * it is > 0, each graft attempt which reaches that prepare decrements
  * it.  The graft then fails the prepare with MEMORY_ERROR, without
@@ -3324,10 +3342,15 @@ unsigned long cds_ft_cov_rekey_store_enomem;
 unsigned long cds_ft_cov_rekey_fill_enomem;
 
 /*
+ * The rekey graft attempts which found a compressed attach node.
+ */
+unsigned long cds_ft_cov_rekey_nosplit_stale;
+
+/*
  * The contended exits of a merge attempt, per exit (enum
  * ft_merge_contended_exit in ft-merge.h).
  */
-unsigned long cds_ft_cov_merge_contended[7];
+unsigned long cds_ft_cov_merge_contended[8];
 
 /*
  * The retry exits of cds_ft_graft and cds_ft_graft_swap, per exit (enum
@@ -3503,6 +3526,8 @@ bool cds_ft_fault_any_armed(void)
 		cds_ft_fault_graft_reanchor > 0 ||
 		cds_ft_fault_graft_swap_fuse > 0 ||
 		cds_ft_fault_graft_nosplit_stale > 0 ||
+		cds_ft_fault_merge_nosplit_stale > 0 ||
+		cds_ft_fault_rekey_nosplit_stale > 0 ||
 		cds_ft_fault_graft_nosplit_prepare_oom > 0 ||
 		cds_ft_fault_cell_take_countdown >= 0 ||
 		cds_ft_fault_remove_commit_countdown >= 0 ||

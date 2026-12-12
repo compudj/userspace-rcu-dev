@@ -2428,6 +2428,26 @@ static __thread bool ft_rekey_commit_aborted;
 #define FT_REKEY_COMMIT_ABORT()	(ft_rekey_commit_aborted = true, -EAGAIN)
 
 /*
+ * Take one count from the stale attach node knob
+ * (cds_ft_fault_rekey_nosplit_stale).  Return true if the knob had a
+ * count.  The caller then takes the exit for a compressed attach node.
+ */
+static inline
+bool ft_rekey_fault_nosplit_stale(void)
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	long left = CMM_LOAD_SHARED(cds_ft_fault_rekey_nosplit_stale);
+
+	if (left <= 0)
+		return false;
+	CMM_STORE_SHARED(cds_ft_fault_rekey_nosplit_stale, left - 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
  * HAND THE FOLD'S OUT-OF-REGISTRY MARKS TO @txn, at the TAKE.
  *
  * ft_rekey_cow_stop's fences live in a fn-scope array, not in a lock-SET.
@@ -7789,6 +7809,27 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			}
 			txn->pending_del_slot = fold_top_slot;
 			txn->pending_del_expected = fold_top_expected;
+		}
+		/*
+		 * The same guard as before the NOSPLIT store of
+		 * ft_merge_graft_subpos_inplace and cds_ft_graft: the
+		 * prepare cannot use a compressed attach node, except in the
+		 * displaced shape.  With no peer writer it never fires.
+		 * Return -EAGAIN, not a shape refusal (FT_REKEY_UNCOVERED),
+		 * so that ft_rekey_check_refusal stops the process.  The
+		 * rekey retries instead when a fault knob was armed at the
+		 * start of the call (cds_ft_fault_rekey_nosplit_stale), or
+		 * when the build lets peers in.
+		 */
+		if (caa_unlikely(ft_rekey_fault_nosplit_stale() ||
+				((ft_node_compressed(d_dst.up[0].nf) ||
+				ft_node_skip_compressed(d_dst.up[0].nf)) &&
+				!(d_dst.nf && ft_node_external(d_dst.nf))))) {
+#ifdef FEATURE_FT_FAULT_INJECT
+			uatomic_inc(&cds_ft_cov_rekey_nosplit_stale);
+#endif
+			ret = FT_REKEY_EAGAIN();
+			goto bail_build;
 		}
 		cds_ft_alloc_reserve_activate(ft, &reserve);
 		{
