@@ -2390,6 +2390,12 @@ void ft_meta_nr_child_set(struct cds_ft_metadata *meta, unsigned int n)
 		| (meta->state & ~FT_STATE_NR_CHILD_MASK);
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+static void ft_nr_child_wait_check(const struct cds_ft_metadata *meta);
+#else
+# define ft_nr_child_wait_check(meta)	do { } while (0)
+#endif
+
 /*
  * Add one to nr_child in place, with a CAS which waits while the word
  * holds a parked proxy or a node lock.
@@ -2403,15 +2409,22 @@ void ft_meta_nr_child_set(struct cds_ft_metadata *meta, unsigned int n)
  * Keep it that way.  The wait has no time bound.  On a node this thread
  * holds, it would wait for itself.  On a live node, while this thread holds
  * another node lock, it could wait for a thread which waits for that lock
- * (section 4.6 of doc/fractal-trie-locking.txt).
+ * (section 4.6 of doc/fractal-trie-locking.txt).  A debug build checks both
+ * cases when the wait starts (ft_nr_child_wait_check()).
  */
 static inline
 void ft_meta_nr_child_inc(struct cds_ft_metadata *meta)
 {
+	bool waited = false;
+
 	for (;;) {
 		uintptr_t s = ft_meta_state_load(meta);
 
 		if (caa_unlikely(s & FT_STATE_INPLACE_WAIT_MASK)) {
+			if (!waited) {
+				waited = true;
+				ft_nr_child_wait_check(meta);
+			}
 			caa_cpu_relax();
 			continue;
 		}
@@ -6138,6 +6151,14 @@ void ft_bulk_lock_enter(struct cds_ft *ft)
 		abort();
 	}
 	ft_assert_no_scope_section("ft_bulk_lock_enter");
+	/*
+	 * Lock order: @bulk_lock comes before @writer_lock and the lane (rule
+	 * R13).  The holder of @bulk_lock may wait for either of them.  A
+	 * thread which holds one of them and waits here could deadlock with
+	 * that holder.
+	 */
+	urcu_assert_debug(!ft_wlock_held);
+	urcu_assert_debug(!ft_op_in_lane());
 	flavor->thread_offline();
 	cds_fair_mutex_lock(&ft->bulk_lock, &ft_bulk_lock_waiter);
 	flavor->thread_online();

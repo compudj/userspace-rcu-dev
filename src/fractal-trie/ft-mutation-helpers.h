@@ -1413,6 +1413,45 @@ static void ft_lane_held_check(const char *site)
 	abort();
 }
 
+static unsigned long ft_nr_child_waits, ft_nr_child_scans, ft_nr_child_scanned;
+
+/*
+ * Check rule R12 of doc/fractal-trie-locking.txt when
+ * ft_meta_nr_child_inc() starts to wait on @meta.  Abort if this thread
+ * holds the lock of @meta: it would wait for itself.  Abort if it holds
+ * another node lock: the thread it waits for may wait for that lock.
+ */
+
+static void ft_nr_child_wait_check(const struct cds_ft_metadata *meta)
+{
+	struct ft_dt_ent *e = ft_dt_slot(meta);
+	const void *first = NULL;
+	unsigned int held;
+	bool own;
+
+	uatomic_inc(&ft_nr_child_waits);
+	ft_dt_ent_lock(e);
+	own = uatomic_read(&e->word) == meta &&
+		uatomic_read(&e->tid) == ft_ll_violation_tid();
+	ft_dt_ent_unlock(e);
+	held = own ? 1 : ft_nlc_held(&first, &ft_nr_child_scans,
+			&ft_nr_child_scanned);
+	if (caa_likely(!held))
+		return;
+	if (own)
+		fprintf(stderr, "FT NR_CHILD: ft_meta_nr_child_inc waits on "
+			"word %p, which this thread holds; the waited word's "
+			"last events:\n", (const void *) meta);
+	else
+		fprintf(stderr, "FT NR_CHILD: ft_meta_nr_child_inc waits on "
+			"word %p while this thread holds %u node lock(s) "
+			"(first: word %p); the waited word's last events:\n",
+			(const void *) meta, held, first);
+	ft_dt_hist_dump(e);
+	fflush(stderr);
+	abort();
+}
+
 static __attribute__((destructor))
 void ft_nlc_dump(void)
 {
@@ -1425,6 +1464,11 @@ void ft_nlc_dump(void)
 		"scanned\n",
 		uatomic_load(&ft_nlc_lane_checks, CMM_RELAXED),
 		uatomic_load(&ft_nlc_lane_scanned, CMM_RELAXED));
+	fprintf(stderr, "FT NR_CHILD WAITS: %lu, %lu lock scans, %lu taken "
+		"words scanned\n",
+		uatomic_load(&ft_nr_child_waits, CMM_RELAXED),
+		uatomic_load(&ft_nr_child_scans, CMM_RELAXED),
+		uatomic_load(&ft_nr_child_scanned, CMM_RELAXED));
 }
 #endif
 
