@@ -15739,6 +15739,26 @@ static void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
  *     such a writer arrives.
  *   - With the gate clear at entry, a bulk op starting later waits for this
  *     section before it mutates anything.
+ *
+ * "At entry" means the sample of the gate which the writer scope
+ * takes, not a later load of the gate.  On a FINE trie, a scope which
+ * sees the gate clear keeps its read-side section and takes no FT-wide
+ * lock (@rcu of struct ft_writer_scope).  By the second reason, its op
+ * needs no re-derive, even when a bulk op raises the gate right after
+ * the sample.
+ *
+ * A re-derive there could also retry without end.  The coherent lookup
+ * retries until two descents agree.  Point writers which arrive after
+ * the gate is raised take the FT-wide lock.  The bulk op takes that lock
+ * only after its gate's grace period, and that grace period waits for
+ * this section.  So these writers run, and they can keep changing the
+ * path to the key (test_redescend_scope_gate).
+ *
+ * So the callers re-derive only when the scope did not keep its section
+ * and the gate is set.  Two debug builds never keep that section:
+ * FT_DEBUG_NO_SCOPE_READ_SECTION and the FT_RED_REKEY_NOLOCK red
+ * control.  There a FINE op holds no lock and no section, and the
+ * claims of this comment do not hold.
  */
 static inline
 enum cds_ft_status ft_iter_redescend_node(struct cds_ft *ft,
@@ -15750,8 +15770,10 @@ enum cds_ft_status ft_iter_redescend_node(struct cds_ft *ft,
 	 * SPELL THE KEY FIRST.  A walk step may have deferred it, and only the
 	 * cached position can spell it.  Dropped first, the lookup searched an
 	 * unset key and missed a node that nothing moved.  Spelling it here is
-	 * sound: this op holds the FT-wide lock, so no bulk commit runs while
-	 * it reads.  If a bulk op moved @node out, the chain check below fails.
+	 * sound: this thread holds the FT-wide lock, or the caller excludes
+	 * every writer (an external-sync or exclusive trie).  So no bulk
+	 * commit runs while it reads.  If a bulk op moved @node out, the
+	 * chain check below fails.
 	 */
 	ft_iter_materialize_key(iter);
 	ft_iter_drop_position_keep_key(iter);
@@ -15762,6 +15784,22 @@ enum cds_ft_status ft_iter_redescend_node(struct cds_ft *ft,
 			return CDS_FT_STATUS_OK;
 	return CDS_FT_STATUS_NOT_FOUND;		/* moved away, or already gone */
 }
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook (_cds_ft_debug_point_scope_set_hook): called by cds_ft_remove
+ * after its writer scope sampled the bulk gate, and before the remove
+ * decides whether to re-derive the iterator's position.  A test parks the
+ * remover there while another thread raises the gate.  NULL: no hook.
+ */
+static void (*ft_point_scope_hook)(struct cds_ft *ft);
+# define FT_POINT_SCOPE_HOOK(ft) do {					\
+	if (caa_unlikely(ft_point_scope_hook != NULL))			\
+		ft_point_scope_hook(ft);				\
+} while (0)
+#else
+# define FT_POINT_SCOPE_HOOK(ft) do { } while (0)
+#endif
 
 /*
  * ☠ A NULL ORDERED-LIST NEIGHBOUR UNDER A POINT WRITER IS A BROKEN LIST, NOT A

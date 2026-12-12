@@ -8662,9 +8662,9 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
 	bool need_retry;
 	struct ft_op_retry retry;
 
-	CDS_FT_SCOPED_POINT_WRITER(ft);
-	if (caa_unlikely(ft_bulk_active(ft))) {
-		/* See ft_iter_redescend_node: the gate is set, so re-derive. */
+	CDS_FT_SCOPED_POINT_WRITER_AS(ft, wscope);
+	if (caa_unlikely(!wscope.rcu && ft_bulk_active(ft))) {
+		/* See ft_iter_redescend_node: when to re-derive. */
 		s = ft_iter_redescend_node(ft, iter, old_node);
 		if (s != CDS_FT_STATUS_OK)
 			return s;

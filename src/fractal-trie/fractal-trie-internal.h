@@ -6659,6 +6659,17 @@ struct ft_writer_scope ft_excl_point_writer_scope_enter(struct cds_ft *ft)
 			cleanup(ft_excl_writer_scope_exit))) =		\
 		ft_excl_point_writer_scope_enter(ft)
 
+/*
+ * The same scope, as a variable named @name.  The caller reads
+ * @name.rcu to learn what the scope did at entry.  It is true when
+ * the scope saw the bulk gate clear on a FINE trie.  The scope then
+ * keeps its read-side section and takes no FT-wide lock.
+ */
+#define CDS_FT_SCOPED_POINT_WRITER_AS(ft, name)				\
+	struct ft_writer_scope name					\
+		__attribute__((cleanup(ft_excl_writer_scope_exit))) =	\
+		ft_excl_point_writer_scope_enter(ft)
+
 #define CDS_FT_SCOPED_READER(ft)					\
 	struct ft_excl_reader_scope CDS_FT_CAT_(_ft_excl_scope_, __COUNTER__) \
 		__attribute__((unused,					\

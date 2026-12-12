@@ -10014,9 +10014,10 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 	ft_dbg_arena_waits = 0;
 #endif
 
-	CDS_FT_SCOPED_POINT_WRITER(ft);
-	if (caa_unlikely(ft_bulk_active(ft))) {
-		/* See ft_iter_redescend_node: the gate is set, so re-derive. */
+	CDS_FT_SCOPED_POINT_WRITER_AS(ft, wscope);
+	FT_POINT_SCOPE_HOOK(ft);
+	if (caa_unlikely(!wscope.rcu && ft_bulk_active(ft))) {
+		/* See ft_iter_redescend_node: when to re-derive. */
 		s = ft_iter_redescend_node(ft, iter, node);
 		if (s != CDS_FT_STATUS_OK)
 			return s;
@@ -11185,15 +11186,15 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 	enum cds_ft_status s;
 	bool need_retry;
 
-	CDS_FT_SCOPED_POINT_WRITER(ft);
+	CDS_FT_SCOPED_POINT_WRITER_AS(ft, wscope);
 	/*
-	 * Same rule as cds_ft_remove (ft_iter_redescend_node): with a bulk op
-	 * live, the cached position may predate its flip.  Dropping it is
-	 * enough here.
+	 * Same rule as cds_ft_remove (ft_iter_redescend_node).  When the
+	 * scope did not keep its section and a bulk op is live, the cached
+	 * position may predate its flip.  Dropping it is enough here.
 	 * When the cache is not valid, the locked body already re-seeds by a
 	 * fresh lookup from the root.
 	 */
-	if (caa_unlikely(ft_bulk_active(ft)))
+	if (caa_unlikely(!wscope.rcu && ft_bulk_active(ft)))
 		ft_iter_drop_position_keep_key(iter);
 	ft_op_retry_init(&op_retry, FT_OP_REMOVE_ALL, NULL, 0);
 	ft_txn_op_init(ft, &optxn);

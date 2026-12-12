@@ -475,6 +475,37 @@ void _cds_ft_debug_move_gate_exit(struct cds_ft *ft)
 	ft_move_gate_exit(ft);
 }
 
+/* TEST/DEBUG: return true while a bulk op's gate is raised on @ft. */
+int _cds_ft_debug_bulk_active(struct cds_ft *ft);
+int _cds_ft_debug_bulk_active(struct cds_ft *ft)
+{
+	return ft_bulk_active(ft);
+}
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * TEST/DEBUG: set ft_point_scope_hook to @fn, or remove it with NULL.
+ * Call it while no remove runs.  This exists only in an rcu-debug
+ * build.
+ */
+void _cds_ft_debug_point_scope_set_hook(void (*fn)(struct cds_ft *));
+void _cds_ft_debug_point_scope_set_hook(void (*fn)(struct cds_ft *))
+{
+	ft_point_scope_hook = fn;
+}
+
+/*
+ * TEST/DEBUG: set ft_two_descents_hook to @fn, or remove it with
+ * NULL.  Call it while no lookup runs.  This exists only in an
+ * rcu-debug build.
+ */
+void _cds_ft_debug_two_descents_set_hook(void (*fn)(struct cds_ft *));
+void _cds_ft_debug_two_descents_set_hook(void (*fn)(struct cds_ft *))
+{
+	ft_two_descents_hook = fn;
+}
+#endif
+
 /*
  * TEST/DEBUG (NOT public API).  Raise and lower the gate that detach, graft,
  * graft_swap and merge_at raise.  Only the gate: not the bulk lock that

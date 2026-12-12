@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 428 in every build, and 507
+ * NR_TESTS_DLM_FAULT groups counted above: 429 in every build, and 508
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (507 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (508 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (428 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (429 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -345,6 +345,11 @@ extern "C" {
 #endif
 extern void _cds_ft_debug_move_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_move_gate_exit(struct cds_ft *ft);
+extern int _cds_ft_debug_bulk_active(struct cds_ft *ft);
+extern void _cds_ft_debug_point_scope_set_hook(void (*fn)(struct cds_ft *))
+		__attribute__((weak));
+extern void _cds_ft_debug_two_descents_set_hook(void (*fn)(struct cds_ft *))
+		__attribute__((weak));
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
 extern void *_cds_ft_debug_root(struct cds_ft *ft);
@@ -32671,6 +32676,210 @@ static int seam_red_expect_abort(int (*hook)(struct cds_ft *ft),
 	return 0;
 }
 
+/*
+ * A remove on a FINE trie which can host a rekey.  Its writer scope
+ * sees the bulk gate clear, and a rekey raises the gate right after.
+ * The scope keeps its read-side section and takes no FT-wide lock.
+ * So the rekey waits in its gate's grace period until the remove
+ * ends.  The remove must not re-derive its position (see
+ * ft_iter_redescend_node).
+ *
+ * The test runs three threads:
+ *  1. The main thread starts the remove.  A hook parks it after the
+ *     scope sampled the gate (_cds_ft_debug_point_scope_set_hook).
+ *  2. The gate thread raises a rekey's gate
+ *     (_cds_ft_debug_move_gate_enter).  It then waits in the gate's
+ *     grace period, until the remove ends.
+ *  3. The remove goes on.  If it looks the key up, a hook runs
+ *     between the two descents of each pair
+ *     (_cds_ft_debug_two_descents_set_hook).  For the first
+ *     RSB_FORCE pairs, the hook has the writer thread insert or
+ *     remove RSB_NR_SIB keys next to the removed one.  So the two
+ *     descents disagree.  The cap lets a broken build end and
+ *     report, where it would otherwise retry forever.
+ * The hook does nothing in the writer thread's own lookups.
+ *
+ * The test fails if the remove ran any pair of descents.  The hooks
+ * exist only in an rcu-debug build.  Other builds skip the test.
+ */
+#define RSB_KEY		0x0001020304050600ULL
+#define RSB_NR_SIB	48
+#define RSB_FORCE	50
+
+struct rsb_ctx {
+	struct cds_ft *ft;
+	int in_scope;
+	int req;		/* writer requests made */
+	int done;		/* writer requests served */
+	int stop;
+	unsigned long pairs;	/* pairs of descents seen by the hook */
+	int gate_done_early;	/* gate GP ended during the forcing */
+	int gate_done;
+	pthread_t remover;
+};
+
+static struct rsb_ctx *rsb_cur;
+
+/* Called in the remove: wait until the gate is raised. */
+static void rsb_scope_hook(struct cds_ft *ft)
+{
+	uatomic_set(&rsb_cur->in_scope, 1);
+	while (!_cds_ft_debug_bulk_active(ft))
+		caa_cpu_relax();
+}
+
+/* Called between two descents: have the writer change the path. */
+static void rsb_pair_hook(struct cds_ft *ft)
+{
+	struct rsb_ctx *c = rsb_cur;
+	int r;
+
+	(void) ft;
+	if (!pthread_equal(pthread_self(), c->remover))
+		return;		/* the writer's own lookups */
+	if (c->pairs++ >= RSB_FORCE)
+		return;
+	if (uatomic_read(&c->gate_done))
+		c->gate_done_early = 1;
+	r = uatomic_add_return(&c->req, 1);
+	while (uatomic_read(&c->done) != r)
+		caa_cpu_relax();
+}
+
+static void *rsb_gate_thread(void *arg)
+{
+	struct rsb_ctx *c = (struct rsb_ctx *) arg;
+
+	rcu_register_thread();
+	rcu_thread_offline();
+	while (!uatomic_read(&c->in_scope))
+		caa_cpu_relax();
+	rcu_thread_online();
+	_cds_ft_debug_move_gate_enter(c->ft);
+	uatomic_set(&c->gate_done, 1);
+	_cds_ft_debug_move_gate_exit(c->ft);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/* Serve each request: insert the siblings, or remove them. */
+static void *rsb_writer_thread(void *arg)
+{
+	struct rsb_ctx *c = (struct rsb_ctx *) arg;
+	struct ft_test_node *n[RSB_NR_SIB] = { NULL };
+	int served = 0;
+	unsigned int j;
+
+	rcu_register_thread();
+	while (!uatomic_read(&c->stop)) {
+		if (uatomic_read(&c->req) == served) {
+			rcu_quiescent_state();
+			caa_cpu_relax();
+			continue;
+		}
+		for (j = 0; j < RSB_NR_SIB; j++) {
+			struct cds_ft_iter *iter;
+			uint8_t k[8];
+
+			if (!(served & 1)) {
+				n[j] = node_alloc(RSB_KEY + 1 + j);
+				rcu_read_lock();
+				if (insert_u64(c->ft, RSB_KEY + 1 + j, n[j]) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				rcu_read_unlock();
+				continue;
+			}
+			if (cds_ft_iter_create(c->ft, &iter) < 0)
+				abort();
+			cds_ft_u64_to_key(c->ft, RSB_KEY + 1 + j, k,
+				CDS_FT_LEN_DEFAULT);
+			rcu_read_lock();
+			cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+			cds_ft_lookup(c->ft, iter);
+			if (cds_ft_remove(c->ft, iter, &n[j]->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			node_free_rcu(n[j]);
+			n[j] = NULL;
+			rcu_read_unlock();
+			cds_ft_iter_destroy(iter);
+		}
+		uatomic_set(&c->done, ++served);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int test_redescend_scope_gate(void)
+{
+	struct rsb_ctx c;
+	pthread_t gate, w;
+	struct ft_test_node *target;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	enum cds_ft_status s;
+	uint8_t k[8];
+	int ret = 0;
+
+	if (!_cds_ft_debug_point_scope_set_hook ||
+			!_cds_ft_debug_two_descents_set_hook) {
+		diag("redescend scope gate: no hook in this build; skipped");
+		return 0;
+	}
+	memset(&c, 0, sizeof(c));
+	c.remover = pthread_self();
+	c.ft = create_fixed_ord_rekey_ft(8, &group);
+	target = node_alloc(RSB_KEY);
+	rcu_read_lock();
+	if (insert_u64(c.ft, RSB_KEY, target) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_iter_create(c.ft, &iter) < 0)
+		abort();
+	rsb_cur = &c;
+	_cds_ft_debug_point_scope_set_hook(rsb_scope_hook);
+	_cds_ft_debug_two_descents_set_hook(rsb_pair_hook);
+	if (pthread_create(&gate, NULL, rsb_gate_thread, &c) ||
+			pthread_create(&w, NULL, rsb_writer_thread, &c))
+		abort();
+	cds_ft_u64_to_key(c.ft, RSB_KEY, k, CDS_FT_LEN_DEFAULT);
+	rcu_read_lock();
+	cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+	cds_ft_lookup(c.ft, iter);
+	s = cds_ft_remove(c.ft, iter, &target->node);
+	rcu_read_unlock();
+	_cds_ft_debug_point_scope_set_hook(NULL);
+	_cds_ft_debug_two_descents_set_hook(NULL);
+	rcu_thread_offline();
+	pthread_join(gate, NULL);
+	uatomic_set(&c.stop, 1);
+	pthread_join(w, NULL);
+	rcu_thread_online();
+	cds_ft_iter_destroy(iter);
+	if (c.pairs)
+		diag("redescend scope gate: %lu pair(s) of descents, %d "
+			"forced by the writer; the gate's grace period %s",
+			c.pairs, uatomic_read(&c.done), c.gate_done_early ?
+			"ended while they ran" : "waited for all of them");
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "redescend scope gate: remove: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	} else {
+		node_free_rcu(target);
+	}
+	if (c.pairs) {
+		fprintf(stderr, "redescend scope gate: the remove re-derived "
+			"its position: %lu pair(s) of descents while the "
+			"gate waited\n", c.pairs);
+		ret = -1;
+	}
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
 static int test_seam_red_root(void)
 {
 	return seam_red_expect_abort(_cds_ft_debug_seam_red,
@@ -55009,6 +55218,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_seam_red_root);
 	RUN_TEST(test_seam_red_born);
 	RUN_TEST(test_nr_child_red_live);
+	RUN_TEST(test_redescend_scope_gate);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);
 	RUN_TEST(test_external_sync_in_contract);

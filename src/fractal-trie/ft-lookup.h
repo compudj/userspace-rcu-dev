@@ -86,13 +86,22 @@ bool ft_rekey_fault_miss(void)
 	return false;
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook (_cds_ft_debug_two_descents_set_hook): called between the two
+ * descents of each pair.  A test uses it to commit a change on the path
+ * there, so that the pair disagrees.  NULL: no hook.
+ */
+static void (*ft_two_descents_hook)(struct cds_ft *ft);
+#endif
+
 /*
  * The two descents.  The SECOND (accepted) descent populates @iter.  So the
  * caller's iterator ends up exactly as a single successful descent would leave
  * it.  Retries on disagreement: an incoherent view cannot be repaired, only
  * re-taken.  This makes a reader LOCK-FREE (not wait-free) for as long as
- * moves keep restructuring the path it is reading.  That happens inside a
- * move window, and only there.
+ * writers keep changing the path it is reading.  The two descents run only
+ * inside a move window.
  */
 static
 enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
@@ -110,6 +119,10 @@ enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
 		st1 = do_cds_ft_lookup_precise_wit(ft, key, key_len,
 				key_readable_pad, &n1, iter, &w1,
 				skip_compressed);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		if (caa_unlikely(ft_two_descents_hook != NULL))
+			ft_two_descents_hook(ft);
+#endif
 		ft_witness_init(&w2);
 		st2 = do_cds_ft_lookup_precise_wit(ft, key, key_len,
 				key_readable_pad, &n2, iter, &w2,
