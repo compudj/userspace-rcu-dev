@@ -69,13 +69,17 @@
  * (ft-mutation-node.h) before assuming the destination-side guarantee is
  * free.
  *
- * ★ IT WILL NOT STAY FREE.  In-place mutation without a COW is a PLANNED
- * direction.  When it is re-allowed, the rekey must be SPECIAL-CASED to COW
- * the destination attach parent ITSELF, not inherit the copy from the
- * mutation path.  A publish-time assert must then check that this op
- * superseded the attach node, so the obligation is checked and not merely
- * intended.  Until then, this function's copy is what a CUT source and the
- * child duties need.  The destination side is what the reader needs.
+ * ★ THE GUARANTEE RESTS ON A RULE.  Point ops edit in place since
+ * 03bc5a5d.  The rekey still gets a fresh attach parent because no
+ * bulk op edits in place: its reserves pass FT_IN_PLACE_NO.
+ * ft_rekey_graft_simple_attempt checks the result at publish:
+ *  - the merge arm asks ft_glue_is_fresh about the union node, in every
+ *    build.  When the union node is not fresh, the arm relocates the
+ *    attach node's parent, or refuses the move;
+ *  - the NOSPLIT graft arm asserts, in a debug build only, that the
+ *    attach parent was recompacted.
+ * This function's copy is what a CUT source and the child duties need.
+ * The destination side is what the reader needs.
  *
  * ft_rekey_cow_stop: identity-preserving COW of a LIVE published node
  * @stop_flag (the "S_top" of a same-trie rekey).  It does three things:
@@ -2534,20 +2538,23 @@ bool ft_rekey_reserve_lockset(struct ft_flip_txn *txn,
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
- * THE DST-FRESHNESS OBLIGATION'S REACH COUNTERS.  A SILENT DETECTOR IS NOT
- * COVERAGE (three zeros hide behind one).  The publish-time asserts below pin
- * the invariant the BARE-HEAD src leg rests on: "every move publishes a fresh
- * library node at the destination attach point".  An assert that is compiled
- * in but never REACHED proves nothing about it.  So count each arm's
- * consultations and report at exit.  A green run can then state "asked N
- * times, never wrong" instead of "never failed".  The arms are:
- *   [0] the MERGE arm's union node M;
- *   [1] the NOSPLIT graft's recompacted attach parent;
+ * THE DST-FRESHNESS OBLIGATION'S REACH COUNTERS.  The publish-time
+ * checks below pin the invariant the BARE-HEAD src leg rests on:
+ * "every move publishes a fresh library node at the destination attach
+ * point".  A check that is compiled in but never REACHED proves nothing
+ * about it.  So count how often each arm is reached, and report at
+ * exit.  A green run can then state "asked N times, never wrong"
+ * instead of "never failed".  The arms are:
+ *   [0] the MERGE arm's union node M, checked fresh in every build;
+ *   [1] the NOSPLIT graft's recompacted attach parent (a debug assert);
  *   [2] the same-parent splice served by the src DETACH's relocation
- *       (FT_REKEY_WITNESS_BY_DETACH), whose witness is a fold the caller
- *       re-checks after the detach.
- * The counters are guarded on the same pair urcu_assert_debug itself is.  So
- * they exist exactly where the asserts can fire.
+ *       (FT_REKEY_WITNESS_BY_DETACH).  Its witness is a fold which the
+ *       caller re-checks after the detach, in every build;
+ *   [3] the merge publish whose parent copy is made after the src
+ *       detach (FT_REKEY_COW_AFTER_DETACH).
+ * The counters use the same guard as urcu_assert_debug, so they exist
+ * in a debug build only.  A release build still runs the checks of
+ * arms [0] and [2], without counting them.
  */
 static unsigned long ft_rekey_dst_fresh_reach[4];
 
@@ -5584,14 +5591,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * unconditional. It costs one walk of @glue.built on the arm
 		 * that is already committing.
 		 *
-		 * ☠ THE OBLIGATION IS TEMPORARY BY STATED INTENT. That is why
-		 * it must not rest on construction. The pigeon -ERANGE arm
-		 * carries a planned sticky-bitmap future
-		 * (ft-mutation-node.h). The standing direction is to re-allow
-		 * in-place mutations without COW, with rekey special-cased to
-		 * COW the parent. If that special-case is ever missed, the
-		 * breakage is silent. A torn descent that matches a clean one
-		 * returns a wrong answer. No gate leg reddens.  A refusal
+		 * ☠ THE OBLIGATION RESTS ON A RULE, NOT ON THIS CODE.  Point
+		 * ops edit in place since 03bc5a5d.  Only the rule that no
+		 * bulk op edits in place keeps the union node fresh.  So the
+		 * obligation is checked here, not argued from how
+		 * ft_merge_build works.  Without the check, a broken rule
+		 * would be silent.  A torn descent that matches a clean one
+		 * returns a wrong answer.  No gate leg reddens.  A refusal
 		 * is loud.
 		 *
 		 * REFUSING HERE IS A CLEAN NO-OP. This is upstream of

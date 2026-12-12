@@ -982,20 +982,21 @@ int ft_pigeon_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 	 *
 	 * ★ AND IN-PLACE IS RE-ALLOWED for the POINT ops on every trie type.
 	 * So this arm is exactly where the move's coherence had to stop
-	 * free-riding.  It does so by SITE, not by predicate.  The bulk
-	 * reserves pass FT_IN_PLACE_NO and the bulk detaches pass @in_place
-	 * false: no bulk op
-	 * edits in place (ft-helpers.h).  The bulk reserves are a graft's /
-	 * rekey's dst attach parent (ft_store_at_graft_point_prepare).  So a
-	 * move's dst attach parent still RELOCATES there, while a point
-	 * insert next to it appends in place.  The destination attach
-	 * parent is the load-bearing one.
+	 * free-riding.  It does so by SITE, not by predicate.  No bulk op
+	 * edits in place (ft-helpers.h).  The bulk reserves pass
+	 * FT_IN_PLACE_NO, and the bulk detaches pass @in_place false.  A
+	 * graft or a rekey reserves its slot in the dst attach parent this
+	 * way (ft_store_at_graft_point_prepare).  So a move's dst attach
+	 * parent still RELOCATES at this arm, while a point insert next to
+	 * it appends in place.  The destination attach parent is the
+	 * load-bearing one.
 	 * The src side relocates too, but it is not what the witness needs.
 	 * On the merge arm the carrier is ft_merge_build's fresh union
-	 * node.  ft_rekey_graft_simple_attempt has a publish-time assert
-	 * (FT_REKEY_DST_FRESH_REACH).  Should a bulk caller ever start
-	 * vouching @in_place, that assert turns a silent witness loss into
-	 * a loud one.
+	 * node.  ft_rekey_graft_simple_attempt checks both arms at publish
+	 * (see the note above ft_rekey_cow_stop, ft-rekey.h).  Should a bulk
+	 * caller ever pass FT_IN_PLACE_HELD, the merge arm relocates the
+	 * parent or refuses the move.  The graft arm fires an assert, in a
+	 * debug build only.
 	 *
 	 * The delete side carries the same dependency
 	 * (ft_popcount_node_replace_ptr / ft_pigeon_node_replace_ptr, -EFBIG),
