@@ -47,8 +47,10 @@ What landed, and where it differs from §1:
   in-place spin (rule R12 of the locking doc).
 
 Still open:
-- §8.2: in-place mutation for the bulk reserves and the build path.
-  Point insert and delete are in place by default (03bc5a5d).
+- §8.2, in-place mutation: point insert and delete are in place by
+  default (03bc5a5d).  Bulk ops stay without it, by design.  Open:
+  the build-path wrapper ft_node_set_nth() copies an unpublished
+  node to add a child, where it could write in place.
 - Finding A of §7, the glue's self-consultation lane.  It was not
   checked again under the SW engine.
 
@@ -4377,6 +4379,43 @@ recompaction copy churn. ~130 structural records per insert/remove commit is
 real: a recompaction re-parents every child, two records each. Only after
 this lands is the FINE-vs-COARSE throughput sweep meaningful. Before it,
 FINE still COWs and the bench measures the wrong thing.
+
+> **Status (2026-12-11).**  The point-op tiers landed.  Point insert and
+> delete edit the live node under its lock, by default since 03bc5a5d
+> (`ft-reintroduce-in-place-mutations.md` §6).  Two callers still pass
+> `@in_place` false.  When one of them adds a child at a new byte, the
+> node is recompacted: a copy with the new child replaces it.
+>
+> - **The bulk reserves and detaches: closed, by design.**  The rekey's
+>   coherence check needs a fresh copy of the move's destination
+>   attach parent (comment above the `!*ptr` refusal in
+>   `ft_pigeon_node_set_nth()`).  With the tiers on, the rekey of an
+>   exclusive trie also refused moves which the build without the
+>   tiers serves (`test_rekey_exclusive_drain_after_loss`).  A bulk op
+>   edits only a few nodes, so in-place stores would save it a node
+>   copy or two at most.
+> - **The build-path wrapper `ft_node_set_nth()`: open.**  It passes
+>   `@in_place` true only on an exclusive trie.  On a shared trie, each
+>   new child recompacts the node.  The chain-hold audit
+>   (`-DFT_DEBUG_CHAIN_HOLD`) counts these at the `!qp_present` refusal
+>   of `ft_popcount_node_set_nth()`, in the `lockVIOL` column with the
+>   miss reason `nopw`.  Measured at f0acd94d, with ft_unit (442/442)
+>   and ft_inv with `FT_INV_MW=1` (193/193) green:
+>   - Outside bulk ops, every recompaction is at that arm.  ft_unit
+>     has one more, in COARSE mode.
+>   - Every recompacted node has no parent yet: no reader can reach
+>     it.  This holds for all 35,875 in ft_unit.  The ft_inv counters
+>     of this row disagree by about 3,000, so it holds to that
+>     precision there.
+>   - ft_inv makes 7.26 M such recompactions, against 39.1 M in-place
+>     writes under a held lock.
+>
+>   So no published node is copied because its lock is missing.  The
+>   cost is a copy of an unpublished node, which could take the child
+>   in place without a lock.  An A/B benchmark decides the item: the
+>   point-insert branch split adds its second child in place.  If that
+>   gains nothing above noise, the copy is accepted and the item
+>   closes.
 
 ### 8.3 Terminology + doc sweep
 
