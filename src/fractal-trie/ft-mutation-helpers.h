@@ -27529,12 +27529,14 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 *    lock).  Neither C's lock nor P's excludes either one.
 	 *
 	 * The alternative is to MARK the sweep's children instead of
-	 * validating.  It was implemented in full and does NOT live.  A
-	 * contended child fails the acquire, and escalation cannot rescue
-	 * it.  An escalated acquirer holds its FIFO turn while spinning for
-	 * a holder funnelled behind that turn.  Under the MCAS engine,
-	 * validating aborted the COMMIT instead, which is precisely what the
-	 * escalation lane arbitrated.
+	 * validating.  It was implemented in full, under the MCAS engine,
+	 * and dropped.  There, a contended child failed the acquire.
+	 * Escalation could not rescue it.  An escalated acquirer held its
+	 * FIFO turn while it spun for a holder queued behind that turn.  A
+	 * failed validate aborted the COMMIT instead, which the escalation
+	 * lane did arbitrate.  Today the sweep does neither.  It passes
+	 * !@check_child: the lock on the node it copies excludes every peer
+	 * which could freeze or retire a child (see below).
 	 */
 	if (check_child)
 		FT_GUARD_PLANT("re-parent guard", &meta->state);
