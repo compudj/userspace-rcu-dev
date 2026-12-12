@@ -305,7 +305,8 @@ void static_array_size_check(void)
  * predicate.  A site that EDITS in place asks the tier of the edit it makes.
  *
  * With both tiers compiled out (-DNO_FEATURE_FT_{INSERT,DELETE}_IN_PLACE)
- * every predicate answers no and every caller recompacts.
+ * every predicate answers no.  Every edit of a live node then
+ * recompacts it.
  */
 /*
  * A BULK OP RUNS WITHOUT THE IN-PLACE TIERS, on any trie.  Inside the bulk
@@ -322,6 +323,28 @@ void static_array_size_check(void)
  *
  * The depth is thread-local.  Point ops on other threads keep their tiers.
  */
+
+/*
+ * The @in_place argument of the set_nth helpers gives the caller's reason to
+ * store a new child into the node, instead of recompacting it:
+ *   - FT_IN_PLACE_NO: the caller gives no reason.  A new child of a live
+ *     node recompacts it.
+ *   - FT_IN_PLACE_HELD: the caller holds the node's lock or the FT-wide
+ *     lock, or the trie is exclusive.  The node may be live.
+ *   - FT_IN_PLACE_FRESH: the caller allocated the node and has not
+ *     published it.  No reader or other writer can reach it, so no lock is
+ *     needed, and the in-place tiers do not apply.
+ * The tier predicates below choose between HELD and NO.  FRESH differs from
+ * @defer_parent, which also marks an unpublished node: @defer_parent leaves
+ * the child's back-pointer to the publish, and FRESH writes it at once.  The
+ * chain-hold audit records a FRESH store and that back-pointer as
+ * FT_EXCL_HIDDEN.
+ */
+enum ft_in_place {
+	FT_IN_PLACE_NO = 0,
+	FT_IN_PLACE_HELD,
+	FT_IN_PLACE_FRESH,
+};
 
 static inline
 bool ft_in_place_insert_ok(const struct cds_ft *ft)

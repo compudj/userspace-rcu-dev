@@ -1844,23 +1844,42 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	{
 		struct cds_ft_inode_flag *dest = NULL;
 		struct cds_ft_metadata *branch_meta;
+		/*
+		 * Add the lower byte first.  A popcount node takes a new child
+		 * in place only when its byte is above every byte the node
+		 * holds.  The first call allocates a type 0 node, which holds
+		 * at least 3 children.  So the second child never recompacts
+		 * it, and a debug build checks this below.  The recompaction
+		 * path stays correct if it is ever taken: it moves both
+		 * children to the new node.
+		 */
+		bool old_first = old_ordinal < new_ordinal;
+		uint8_t first_ordinal = old_first ? old_ordinal : new_ordinal;
+		uint8_t second_ordinal = old_first ? new_ordinal : old_ordinal;
+		struct cds_ft_inode_flag *first_flag =
+			old_first ? old_suffix_flag : new_branch_flag;
+		struct cds_ft_inode_flag *second_flag =
+			old_first ? new_branch_flag : old_suffix_flag;
 
-		/* First child: old direction. */
-		ret = ft_node_set_nth(ft, &dest, old_ordinal, old_suffix_flag,
+		ret = ft_node_set_nth(ft, &dest, first_ordinal, first_flag,
 			NULL, NULL, branch_cluster_leaf);
 		if (ret) goto error;
 		created[nr_created++] = dest;
 		branch_flag = dest;
 
-		/* Second child: new direction. */
 		{
 			struct cds_ft_inode *old_recompacted = NULL;
 
+			/*
+			 * @dest was allocated just above and is not published
+			 * yet, so the second child goes in place, with no lock.
+			 */
 			branch_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
-			ret = ft_node_set_nth(ft, &dest, new_ordinal, new_branch_flag,
-					&old_recompacted, branch_meta,
-					branch_cluster_leaf);
+			ret = ft_node_set_nth_fresh(ft, &dest, second_ordinal,
+					second_flag, &old_recompacted,
+					branch_meta, branch_cluster_leaf);
 			if (ret) goto error;
+			urcu_assert_debug(!old_recompacted);
 			if (old_recompacted) {
 				free_cds_ft_node(ft, old_recompacted);
 				/* Update created entry to the recompacted node. */
@@ -2818,7 +2837,7 @@ int ft_attach_node(struct cds_ft *ft,
 			 * May the reserve below write the LIVE attach node IN
 			 * PLACE?  Only once this op HOLDS it -- see the hoist.
 			 */
-			bool in_place = false;
+			enum ft_in_place in_place = FT_IN_PLACE_NO;
 
 			/*
 			 * ★ THE OP'S HELD SET, MADE VISIBLE TO THE RESERVE.
@@ -2930,9 +2949,9 @@ int ft_attach_node(struct cds_ft *ft,
 						goto check_error;
 					}
 					/* REGISTERED, or SHARED through the op's own held set. */
-					in_place = true;
+					in_place = FT_IN_PLACE_HELD;
 				} else {
-					in_place = true;	/* the FT-wide lock */
+					in_place = FT_IN_PLACE_HELD;	/* the FT-wide lock */
 				}
 			} else if (old_node_flag && ft->lock_fine) {
 				/*

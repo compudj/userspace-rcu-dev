@@ -871,7 +871,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			else
 				ret = _ft_node_set_nth(ft, type, new_node, new_flag,
 						new_meta, v, iter, COW_IS_INIT(v),
-						true, /* in_place: build-invisible */ true,
+						true, FT_IN_PLACE_FRESH,
 						NULL FT_CH_TXN_NONE);
 			assert(!ret);
 		}
@@ -904,7 +904,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 				ret = _ft_node_set_nth(ft, type, new_node, new_flag,
 						new_meta, i, iter,
 						COW_IS_INIT((uint8_t) i), true,
-						/* in_place: build-invisible */ true,
+						FT_IN_PLACE_FRESH,
 						NULL FT_CH_TXN_NONE);
 			assert(!ret);
 		}

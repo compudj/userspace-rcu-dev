@@ -1395,7 +1395,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			 * move's reader-coherence witness needs the dst attach
 			 * parent to RELOCATE.
 			 */
-			false, &st->count_deferred);
+			FT_IN_PLACE_NO, &st->count_deferred);
 		/*
 		 * -EAGAIN is a transient conflict, not an allocation
 		 * failure.  Report it as BUSY.  A caller which retries then
@@ -1508,7 +1508,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 					.parent_guard = glue->record_only },
 				&gctx,
 				/* Bulk reserve: see the depth == key_len arm. */
-				false, &st->count_deferred);
+				FT_IN_PLACE_NO, &st->count_deferred);
 			/* Transient conflict, not OOM: see the
 			 * depth == key_len arm above. */
 			if (ret)

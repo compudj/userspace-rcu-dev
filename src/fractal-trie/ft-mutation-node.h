@@ -99,7 +99,7 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		bool *_replace_old_ptr,
 		bool is_init,
 		bool defer_parent,
-		bool in_place,
+		enum ft_in_place in_place,
 		bool *deferred_count FT_CH_TXN_PARAM)
 {
 	assert(ft_type_is_popcount(type->type_class));
@@ -143,31 +143,37 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 				qp_root & ((1U << qp_hi) - 1U));
 		qp_p = (qp_slot1 << 3) | qp_lo;
 
-		/* Recompact-on-insert: a new bitmap occupancy must not be set in
-		 * place on a LIVE node.  Report -ERANGE so the wrapper routes
+		/* Recompact-on-insert (see FEATURE_FT_INSERT_IN_PLACE): a new
+		 * bitmap occupancy is set in place only with a reason.
+		 * Otherwise report -ERANGE, so that the wrapper routes
 		 * through ft_node_recompact(ADD_SAME).  A non-tail (Case 3)
-		 * insert already does exactly that.  A replace at an
-		 * already-occupied slot (Case 1) stays in place (no bitmap
-		 * change).  @defer_parent means the target is an unpublished
-		 * build node (recompact child-copy / cluster-leaf).  That
-		 * node is build-invisible, so keep the in-place store.  See
-		 * FEATURE_FT_INSERT_IN_PLACE. */
+		 * insert already does exactly that.  Three stores pass this
+		 * check:
+		 *   - a replace at an already-occupied slot (Case 1), which
+		 *     changes no bitmap;
+		 *   - an insert into an unpublished build node (@defer_parent:
+		 *     recompact child-copy or cluster-leaf; or @in_place
+		 *     FT_IN_PLACE_FRESH);
+		 *   - an insert into a live node with @in_place
+		 *     FT_IN_PLACE_HELD. */
 		if (!in_place && !defer_parent &&
 		    !((qp_root >> qp_hi & 1U) && ((qp_bms >> qp_p) & 1ULL))) {
 			/*
-			 * @in_place is the CALLER's vouch that it holds this
-			 * node (ft-helpers.h).  A caller that
-			 * declines the tier lands here and recompacts.
-			 * Examples: a bulk reserve, the build-path wrapper.
-			 * The audit still declares LOCKED on this refused
-			 * arm, so that population stays measurable.
+			 * @in_place gives the caller's reason to store in place.
+			 * The caller holds this node, or the node is unpublished
+			 * (enum ft_in_place in ft-helpers.h).  A caller with no
+			 * reason (FT_IN_PLACE_NO) lands here and recompacts.
+			 * Examples: a bulk reserve, the build-path wrapper.  The
+			 * audit still declares LOCKED on this refused arm, so that
+			 * population stays measurable.
 			 */
 			ft_ch_audit_body_at(__func__, __LINE__, ft, metadata, FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
 			return -ERANGE;
 		}
 		ft_ch_audit_body_at(__func__, __LINE__, ft, metadata,
-			defer_parent ? FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
+			(defer_parent || in_place == FT_IN_PLACE_FRESH) ?
+			FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
 		if (qp_root >> qp_hi & 1U) {
 			/* hi already present */
@@ -350,26 +356,31 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		qp_p = (qp_slot1 << 2) | qp_lo;
 
 		/* Recompact-on-insert (see FEATURE_FT_INSERT_IN_PLACE): a new
-		 * bitmap occupancy on a live node (!defer_parent) routes to
-		 * ADD_SAME via -ERANGE.  Two stores stay in place:
+		 * bitmap occupancy routes to ADD_SAME via -ERANGE.  Three
+		 * stores pass this check and go on to the in-place cases below:
 		 *   - a replace at an occupied slot;
-		 *   - a build-into-unpublished-node insert (defer_parent). */
+		 *   - an insert into an unpublished node (@defer_parent, or
+		 *     @in_place FT_IN_PLACE_FRESH);
+		 *   - an insert into a live node with @in_place
+		 *     FT_IN_PLACE_HELD. */
 		if (!in_place && !defer_parent &&
 		    !(((qp_root >> qp_hi) & 1ULL) && ((qp_bms >> qp_p) & 1ULL))) {
 			/*
-			 * @in_place is the CALLER's vouch that it holds this
-			 * node (ft-helpers.h).  A caller that
-			 * declines the tier lands here and recompacts.
-			 * Examples: a bulk reserve, the build-path wrapper.
-			 * The audit still declares LOCKED on this refused
-			 * arm, so that population stays measurable.
+			 * @in_place gives the caller's reason to store in place.
+			 * The caller holds this node, or the node is unpublished
+			 * (enum ft_in_place in ft-helpers.h).  A caller with no
+			 * reason (FT_IN_PLACE_NO) lands here and recompacts.
+			 * Examples: a bulk reserve, the build-path wrapper.  The
+			 * audit still declares LOCKED on this refused arm, so that
+			 * population stays measurable.
 			 */
 			ft_ch_audit_body_at(__func__, __LINE__, ft, metadata, FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
 			return -ERANGE;
 		}
 		ft_ch_audit_body_at(__func__, __LINE__, ft, metadata,
-			defer_parent ? FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
+			(defer_parent || in_place == FT_IN_PLACE_FRESH) ?
+			FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
 		if ((qp_root >> qp_hi) & 1ULL) {
 			/* hi already present */
@@ -541,10 +552,13 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 				qp_root & ((1U << qp_hi) - 1U));
 
 		/* Recompact-on-insert (see FEATURE_FT_INSERT_IN_PLACE): a new
-		 * bitmap occupancy on a live node (!defer_parent) routes to
-		 * ADD_SAME via -ERANGE.  Two stores stay in place:
+		 * bitmap occupancy routes to ADD_SAME via -ERANGE.  Three
+		 * stores pass this check and go on to the in-place cases below:
 		 *   - a replace at an occupied slot;
-		 *   - a build-into-unpublished-node insert (defer_parent). */
+		 *   - an insert into an unpublished node (@defer_parent, or
+		 *     @in_place FT_IN_PLACE_FRESH);
+		 *   - an insert into a live node with @in_place
+		 *     FT_IN_PLACE_HELD. */
 		if (!in_place && !defer_parent) {
 			bool qp_present = false;
 
@@ -555,13 +569,13 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 			}
 			if (!qp_present) {
 				/*
-				 * @in_place is the CALLER's vouch that it
-				 * holds this node (ft-helpers.h).
-				 * A caller that declines the tier lands here
-				 * and recompacts.  Examples: a bulk reserve,
-				 * the build-path wrapper.  The audit still
-				 * declares LOCKED on this refused arm, so
-				 * that population stays measurable.
+				 * @in_place gives the caller's reason to store in place.
+				 * The caller holds this node, or the node is unpublished
+				 * (enum ft_in_place in ft-helpers.h).  A caller with no
+				 * reason (FT_IN_PLACE_NO) lands here and recompacts.
+				 * Examples: a bulk reserve, the build-path wrapper.  The
+				 * audit still declares LOCKED on this refused arm, so that
+				 * population stays measurable.
 				 */
 				ft_ch_audit_body_at(__func__, __LINE__, ft, metadata, FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
@@ -569,7 +583,8 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 			}
 		}
 		ft_ch_audit_body_at(__func__, __LINE__, ft, metadata,
-			defer_parent ? FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
+			(defer_parent || in_place == FT_IN_PLACE_FRESH) ?
+			FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
 
 		if ((qp_root >> qp_hi) & 1U) {
@@ -754,25 +769,30 @@ int ft_popcount_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		unsigned int k;
 
 		/* Recompact-on-insert (see FEATURE_FT_INSERT_IN_PLACE): a new
-		 * bitmap occupancy on a live node (!defer_parent) routes to
-		 * ADD_SAME via -ERANGE.  Two stores stay in place:
+		 * bitmap occupancy routes to ADD_SAME via -ERANGE.  Three
+		 * stores pass this check and go on to the in-place cases below:
 		 *   - a replace at an occupied slot;
-		 *   - a build-into-unpublished-node insert (defer_parent). */
+		 *   - an insert into an unpublished node (@defer_parent, or
+		 *     @in_place FT_IN_PLACE_FRESH);
+		 *   - an insert into a live node with @in_place
+		 *     FT_IN_PLACE_HELD. */
 		if (!in_place && !defer_parent && !(word & bit)) {
 			/*
-			 * @in_place is the CALLER's vouch that it holds this
-			 * node (ft-helpers.h).  A caller that
-			 * declines the tier lands here and recompacts.
-			 * Examples: a bulk reserve, the build-path wrapper.
-			 * The audit still declares LOCKED on this refused
-			 * arm, so that population stays measurable.
+			 * @in_place gives the caller's reason to store in place.
+			 * The caller holds this node, or the node is unpublished
+			 * (enum ft_in_place in ft-helpers.h).  A caller with no
+			 * reason (FT_IN_PLACE_NO) lands here and recompacts.
+			 * Examples: a bulk reserve, the build-path wrapper.  The
+			 * audit still declares LOCKED on this refused arm, so that
+			 * population stays measurable.
 			 */
 			ft_ch_audit_body_at(__func__, __LINE__, ft, metadata, FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
 			return -ERANGE;
 		}
 		ft_ch_audit_body_at(__func__, __LINE__, ft, metadata,
-			defer_parent ? FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
+			(defer_parent || in_place == FT_IN_PLACE_FRESH) ?
+			FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
 		if (word & bit) {
 			/* Case 1: in-place pointer replace. */
@@ -894,7 +914,7 @@ int ft_pigeon_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		uint8_t n,
 		struct cds_ft_inode_flag *child_node_flag,
 		bool defer_parent,
-		bool in_place,
+		enum ft_in_place in_place,
 		bool *deferred_count FT_CH_TXN_PARAM)
 {
 	struct cds_ft_inode_flag **ptr;
@@ -920,10 +940,12 @@ int ft_pigeon_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 	 * Recompact-on-insert (see FEATURE_FT_INSERT_IN_PLACE): retire the
 	 * in-place occupancy-bitmap set on a LIVE pigeon.  Report -ERANGE
 	 * for a new occupancy.  The wrapper then rebuilds the node via
-	 * ft_node_recompact(ADD_SAME) (uniform with popcount).  Two stores
-	 * stay in place:
+	 * ft_node_recompact(ADD_SAME) (uniform with popcount).  Three stores
+	 * pass this check:
 	 *   - a replace at an occupied slot;
-	 *   - a build-into-unpublished-node insert (defer_parent).
+	 *   - an insert into an unpublished node (@defer_parent, or @in_place
+	 *     FT_IN_PLACE_FRESH);
+	 *   - an insert into a live node with @in_place FT_IN_PLACE_HELD.
 	 * Pigeon has no reserved-byte state, so an empty slot is a genuinely
 	 * new key.
 	 *
@@ -961,7 +983,8 @@ int ft_pigeon_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 	 * ★ AND IN-PLACE IS RE-ALLOWED for the POINT ops on every trie type.
 	 * So this arm is exactly where the move's coherence had to stop
 	 * free-riding.  It does so by SITE, not by predicate.  The bulk
-	 * reserves and the bulk detaches pass @in_place false: no bulk op
+	 * reserves pass FT_IN_PLACE_NO and the bulk detaches pass @in_place
+	 * false: no bulk op
 	 * edits in place (ft-helpers.h).  The bulk reserves are a graft's /
 	 * rekey's dst attach parent (ft_store_at_graft_point_prepare).  So a
 	 * move's dst attach parent still RELOCATES there, while a point
@@ -980,18 +1003,21 @@ int ft_pigeon_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 	 */
 	if (!in_place && !defer_parent && !*ptr) {
 		/*
-		 * @in_place is the CALLER's vouch that it holds this node
-		 * (ft-helpers.h).  A caller that declines the tier
-		 * lands here and recompacts.  Examples: a bulk reserve, the
-		 * build-path wrapper.  The audit still declares LOCKED on
-		 * this refused arm, so that population stays measurable.
+		 * @in_place gives the caller's reason to store in place.
+		 * The caller holds this node, or the node is unpublished
+		 * (enum ft_in_place in ft-helpers.h).  A caller with no
+		 * reason (FT_IN_PLACE_NO) lands here and recompacts.
+		 * Examples: a bulk reserve, the build-path wrapper.  The
+		 * audit still declares LOCKED on this refused arm, so that
+		 * population stays measurable.
 		 */
 		ft_ch_audit_body_at(__func__, __LINE__, ft, metadata, FT_EXCL_LOCKED,
 			FT_CH_TXN_USE);
 		return -ERANGE;
 	}
 	ft_ch_audit_body_at(__func__, __LINE__, ft, metadata,
-		defer_parent ? FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
+		(defer_parent || in_place == FT_IN_PLACE_FRESH) ?
+			FT_EXCL_HIDDEN : FT_EXCL_LOCKED,
 		FT_CH_TXN_USE);
 	if (*ptr) {
 		/*
@@ -1060,7 +1086,7 @@ int _ft_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 		struct cds_ft_inode_flag *child_node_flag,
 		bool is_init,
 		bool defer_parent,
-		bool in_place,
+		enum ft_in_place in_place,
 		bool *deferred_count FT_CH_TXN_PARAM)
 {
 	int ret;
@@ -2676,7 +2702,7 @@ int ft_node_recompact(enum ft_recompact mode,
 			ret = _ft_node_set_nth(ft, new_type, new_node, new_node_flag,
 					new_metadata, v, iter,
 					RECOMPACT_IS_INIT(v), true,
-					/* in_place: build-invisible */ true,
+					FT_IN_PLACE_FRESH,
 					NULL FT_CH_TXN_NONE);
 			assert(!ret);
 		}
@@ -2859,7 +2885,7 @@ int ft_node_recompact(enum ft_recompact mode,
 			ret = _ft_node_set_nth(ft, new_type, new_node, new_node_flag,
 					new_metadata, i, iter,
 					RECOMPACT_IS_INIT((uint8_t)i), true,
-					/* in_place: build-invisible */ true,
+					FT_IN_PLACE_FRESH,
 					NULL FT_CH_TXN_NONE);
 			assert(!ret);
 		}
@@ -3019,7 +3045,7 @@ skip_copy:
 		ret = _ft_node_set_nth(ft, new_type, new_node, new_node_flag,
 				new_metadata, n, child_node_flag,
 				RECOMPACT_IS_INIT(n), true,
-				/* in_place: build-invisible */ true,
+				FT_IN_PLACE_FRESH,
 				NULL FT_CH_TXN_NONE);
 		assert(!ret);
 #ifdef FT_DEBUG_DEL_TOMB
@@ -4115,7 +4141,7 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 		struct ft_flip_txn *retire_txn,
 		const struct ft_parent_hint *inh_hint,
 		const struct ft_lock_ctx *ctx,
-		bool in_place,
+		enum ft_in_place in_place,
 		bool *deferred_count)
 {
 	int ret;
@@ -4129,11 +4155,12 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 	type_index = ft_node_type(*node_flag);
 	type = &ft_types[type_index];
 	/*
-	 * Top-level entry: target node is always a published internal
-	 * node (descent end-point or compressed-split destination),
-	 * never a freshly-allocated unpublished node.  Pass is_init =
-	 * false; fresh-init cases funnel here via -ENOSPC / -ERANGE to
-	 * ft_node_recompact, which uses is_init internally.
+	 * Top-level entry.  The target node is live, or an earlier set_nth
+	 * allocated it and it is not published yet (a build, or
+	 * FT_IN_PLACE_FRESH).  Either way this is not the node's first
+	 * set_nth, so pass is_init = false.  Fresh-init cases funnel here
+	 * via -ENOSPC / -ERANGE to ft_node_recompact, which uses is_init
+	 * internally.
 	 */
 	ret = _ft_node_set_nth(ft, type, node, *node_flag, metadata, n,
 			child_node_flag, false, cluster_leaf, in_place,
@@ -4142,9 +4169,10 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 	case 0:
 	{
 		/*
-		 * In-place insert succeeded on the published target node.
-		 * Safe to link child -> target via parent pointer now:
-		 * target is already fully valid to readers.
+		 * In-place insert succeeded on the target node.  Safe to link
+		 * child -> target via parent pointer now: a published target is
+		 * already fully valid to readers, and an FT_IN_PLACE_FRESH
+		 * target cannot be reached by them.
 		 *
 		 * Fetch the parent's child slot for both SKIP_X and plain
 		 * COMPRESSED children.  ft_set_parent's compressed branches
@@ -4173,7 +4201,7 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 		 * Skipping the fetch for externals ("they carry no metadata /
 		 * offset", true before the bit) stamped every such head as
 		 * one.  cds_ft_verify was red on an EXCLUSIVE trie's split
-		 * insert, the only trie this in-place arm serves.  A later
+		 * insert, the only trie this in-place arm served at that time.  A later
 		 * merge_at of that trie carried the stamp along (measured:
 		 * {baaacc, bc}).
 		 */
@@ -4184,7 +4212,9 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 		    !ft_node_external(child_node_flag))
 			ft_node_get_nth_skip(*node_flag, &slot_ptr, n, FT_PF_NONE);
 #endif
-		ft_set_parent(ft, child_node_flag, *node_flag, slot_ptr);
+		ft_set_parent_excl(ft, child_node_flag, *node_flag, slot_ptr,
+			in_place == FT_IN_PLACE_FRESH ?
+				FT_EXCL_HIDDEN : FT_EXCL_UNDECLARED);
 		break;
 	}
 	case -ENOSPC:
@@ -4236,7 +4266,33 @@ int ft_node_set_nth(struct cds_ft *ft,
 	 */
 	return ft_node_set_nth_rec(ft, node_flag, n, child_node_flag,
 			old_node_ret, metadata, cluster_leaf, NULL,
-			NULL, NULL, NULL, ft_in_place_insert_excl_ok(ft), NULL);
+			NULL, NULL, NULL,
+			ft_in_place_insert_excl_ok(ft) ?
+				FT_IN_PLACE_HELD : FT_IN_PLACE_NO, NULL);
+}
+
+/*
+ * Store a new child into a node which the caller allocated and has not
+ * published yet.  No reader or other writer can reach the node, so the
+ * store needs no lock.  It does not depend on the in-place tiers or on a
+ * bulk op.  The node is still recompacted when the new byte is not above
+ * every byte it holds, or when it is full.  @old_node_ret then returns the
+ * old node.  A debug build checks that the node cannot be reached.
+ */
+static
+int ft_node_set_nth_fresh(struct cds_ft *ft,
+		struct cds_ft_inode_flag **node_flag, uint8_t n,
+		struct cds_ft_inode_flag *child_node_flag,
+		struct cds_ft_inode **old_node_ret,
+		struct cds_ft_metadata *metadata,
+		bool cluster_leaf)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	urcu_assert_debug(!ft_meta_reachable(ft, metadata));
+#endif
+	return ft_node_set_nth_rec(ft, node_flag, n, child_node_flag,
+			old_node_ret, metadata, cluster_leaf, NULL,
+			NULL, NULL, NULL, FT_IN_PLACE_FRESH, NULL);
 }
 
 /*
