@@ -690,6 +690,15 @@ neutral (+0.3%).
 
 ### Lock-free (MCAS) direction and the one remaining rework (2026-06-24)
 
+> **Abandoned direction (2026-12-11).** The Fractal Trie had
+> lock-free writers for a time: the OPTIMISTIC strategy, on the MCAS
+> engine.  Commit 27556421 removed it: per-node lock sets gave a
+> better speed trade than its per-slot granularity.  Writers now exclude each
+> other with locks, per node in the default FINE mode.  They commit
+> through the single-writer txn engine (commit 8b583c9c).
+> `doc/fractal-trie-locking.txt` describes the locks of the current
+> code.
+
 The motivation for unifying every mutation onto `urcu_flip_txn` is that the
 flip-latch is a *single-writer* MCAS: the same `{slot, old, new}` descriptor; the
 install is plain stores of a tagged proxy plus one selector flip (safe only

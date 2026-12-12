@@ -7,10 +7,16 @@ speculative-key trie (see §8). Author of direction: Mathieu Desnoyers.
 
 This note is **orthogonal to** the multi-writer lock-escalation pivot
 (`mw-writer-lock-escalation-model.md`): the jump / grace / absence tradeoff below
-is a writer↔**reader** re-home concern that exists identically under today's
-lock-free design and under the pivot. The pivot only supplies the *writer* half
-(a single-domain lock that lets the move commit in one flip); this note supplies
-the *reader* half (a sequence counter that makes that flip reader-atomic).
+is a writer↔**reader** re-home concern that exists identically under the
+lock-free design of the time and under the pivot. The pivot only supplies the
+*writer* half (a single-domain lock that lets the move commit in one flip);
+this note supplies the *reader* half (a sequence counter that makes that flip
+reader-atomic).
+
+> Update (2026-12-11): the pivot has landed.  Commit 27556421
+> (2026-07-27) removed the lock-free writers.
+> `doc/fractal-trie-locking.txt` describes the locks of the current
+> code.
 
 ---
 

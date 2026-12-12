@@ -1,5 +1,11 @@
 # Whole-trie MCAS → single-writer (sw) migration — SCOPE
 
+> **Done.** Commit 8b583c9c (2026-11-24) moved the Fractal Trie to
+> the single-writer txn engine.  Commit 27556421 (2026-07-27) removed
+> the OPTIMISTIC writer strategy, whose "lock-free" results this note
+> discusses.  `doc/fractal-trie-locking.txt` describes the locks of
+> the current code (2026-12-11).
+
 Status: **SCOPING / decisions taken** (2026-07-15). No code written. This
 document scopes moving the Fractal Trie's structural transaction engine:
 - from the multi-writer MCAS engine (`urcu_mcas_txn`, wrapped by

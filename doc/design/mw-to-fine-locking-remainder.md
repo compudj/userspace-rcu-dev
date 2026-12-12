@@ -29,9 +29,16 @@ What landed, and where it differs from §1:
     Class 2 went with the spacings (7b842e0b).
   - M1.9: by 0d84d7ae.  M1.11 and M1.12: the public header now
     describes the concurrency of each of those functions.
+  - G5.26, the deep rekey starved inside one call: not seen in the
+    shipping build (`FT_BULK_WIDE_LOCK=1`, measured 2026-12-11, see
+    G5.26).
   - D.4's ~10 ms residue on chainmerge: a machine-load artifact (end
     of D.5, da868037).
 - M1.13 is replaced: rank stats keep FINE writers (0cee4805).
+- §8.3, the terminology sweep, is closed (2026-12-11).  The code no
+  longer calls writers "lock-free".  The notes which present lock-free
+  writers as the goal now say that it was abandoned.  The word stays
+  where it describes readers, or the MCAS engine as history.
 - §9.2 is closed (Mathieu, 2026-12-11).  The cross_view failure has
   not reproduced since August.
 - §8.1, the layout split, is closed (Mathieu, 2026-12-11).
@@ -42,10 +49,6 @@ What landed, and where it differs from §1:
 Still open:
 - §8.2: in-place mutation for the bulk reserves and the build path.
   Point insert and delete are in place by default (03bc5a5d).
-- §8.3, the terminology sweep: the code no longer calls writers
-  "lock-free".  Notes in `doc/design` still do.
-- G5.26: a deep rekey starved by point ops.  It was seen with
-  `FT_BULK_WIDE_LOCK=0`, and not measured again with the FT-wide lock.
 - Finding A of §7, the glue's self-consultation lane.  It was not
   checked again under the SW engine.
 
@@ -2723,6 +2726,42 @@ nothing was kept by keeping it.
 
 ### G5.26 — ☐ FOUND, NOT CHASED: a DEEP rekey is starved ~12,000x by point-op traffic, INSIDE one call
 
+> **☑ CLOSED (2026-12-11).** Measured again with
+> `inv_widen_deep_junction` at f0acd94d, in the shipping build.  The
+> build was `-O2 -g` with `FT_BULK_WIDE_LOCK=1`.  The widening, and
+> its `FT_FEATURE_WIDEN` switch, are gone.  It ran on one NUMA node:
+> 8 cores, 16 hardware threads.  3 runs per arm:
+>
+>     8 movers alone                          285,309-288,078 moves
+>     + 6 point writers                        71,669-72,187 moves
+>     + 8 readers                              39,772-41,502 moves
+>     + 6 point writers + 8 readers            11,999-12,887 moves
+>
+> The movers now make progress under the full load: about 12,500
+> moves in all.  The run below (2026-08-29) counted 8, one per mover,
+> each stuck inside one call.  The test prints only the total, so it
+> does not show that every single mover made progress.
+>
+> Under the full load, the movers are about 23x slower than alone.
+> Both the point writers and the readers slow them.  Only the full
+> load runs more threads than the node has (22 on 16).  Why the
+> readers alone cost about 7x was not looked at.  A candidate: each
+> rekey waits for grace periods at the bulk gate, and readers make
+> them longer.
+>
+> What removed the starvation was not tested.  The shipping build
+> differs from the run below in the FT-wide lock: while a bulk op is
+> live, point ops take `@writer_lock` (G5.25), so they do not run
+> beside the rekey's internal retry.
+>
+> The arms without point writers print "not ok" for this test.  It
+> reports an arm with 0 point ops as "measured nothing".
+>
+> The configuration below could not be run again.  A
+> `FT_BULK_WIDE_LOCK=0` build has no bulk-vs-point exclusion.  It now
+> aborts at once on the check "a lock released inside the commit while
+> other writers can run".
+
 We isolated `inv_widen_deep_junction`'s movers to explain their tiny bulk-side
 sample (n=32 members from 8 moves). That turned up a liveness result that has
 nothing to do with the widening. It reproduces with `-DFT_FEATURE_WIDEN` OFF
@@ -4340,6 +4379,9 @@ this lands is the FINE-vs-COARSE throughput sweep meaningful. Before it,
 FINE still COWs and the bench measures the wrong thing.
 
 ### 8.3 Terminology + doc sweep
+
+☑ CLOSED 2026-12-11: see the status at the top of this file.  The
+item as it was opened:
 
 "lock-free" → "optimistic" is purged from new code. It is still pervasive in
 older comments and in the design notes. Sweep them once the machinery stops

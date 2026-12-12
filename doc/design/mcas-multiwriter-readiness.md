@@ -1,5 +1,16 @@
 # MCAS multi-writer readiness — design note (2026-06-24)
 
+> **Superseded (2026-12-11).** The end goal below was abandoned:
+> lock-free multi-producer writers on an MCAS commit.  Commit 27556421
+> removed the OPTIMISTIC writer strategy (per-slot CAS through the
+> MCAS engine).  Per-node lock sets gave a better speed trade than its
+> per-slot granularity.  Writers now exclude each other with locks,
+> per node in the default FINE mode
+> (`mw-writer-lock-escalation-model.md`).  They commit through the
+> single-writer txn engine (commit 8b583c9c).
+> `doc/fractal-trie-locking.txt` describes the locks of the current
+> code, and its section 8 the bounded-wait escalation lane.
+
 Status: ANALYSIS / design of record. No implementation yet. This note reframes
 what "MCAS-ready" means for the Fractal Trie and records the two invariants it
 requires, the protocol options for the second, and the cost structure — as the

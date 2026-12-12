@@ -1,5 +1,14 @@
 # Step 4 — concurrent (multi-writer) engine swap: implementation plan (2026-06-30)
 
+> **Superseded (2026-12-11).** The MCAS engine swap below landed
+> (commit dd57e6b4).  The lock-free tiers of §3.5 were not kept:
+> writers exclude each other with locks, per node in the default FINE
+> mode (`mw-writer-lock-escalation-model.md`).  The multi-writer parts
+> of the MCAS engine were then unused: CAS install, abort and conflict
+> aging.  Commit 8b583c9c moved the commit back to the single-writer
+> engine `urcu_txn_sw`.  `doc/fractal-trie-locking.txt` describes the
+> locks of the current code.
+
 The FT↔urcu-txn integration's final step: swap each op's commit body from the
 single-writer flip-latch (`urcu_txn_sw`) to the concurrent MCAS engine
 (`urcu_txn` over `urcu_mcas` / `urcu_txn_list`), wire Invariant-2's freeze
