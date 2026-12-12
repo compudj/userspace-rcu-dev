@@ -1,23 +1,60 @@
 # MW → fine locking: the remaining half — transition plan (2026-08-23)
 
-Status: **IN EXECUTION**, on branch `ft/unpub-free-audit`. Where it stands:
-- Phase A is COMPLETE: G2, A1 and A2 landed.
-- Phase B's mechanism is LANDED as step B0. It is the owner parameter, the
-  record-time assert and its readiness counters.
-- Its first measurement says NO site is owner-complete yet. So each B1-B5
-  step now opens by closing that site's ownership gap (§4).
+Status 2026-12-11 (at 4cd206cf): **CLOSED** as a transition plan.
+The current locking design is `doc/fractal-trie-locking.txt`.  Read
+this file as history: its sections keep their reasoning.  It still
+tracks the open items listed at the end, until they close.
 
-Companion docs:
-- `mw-writer-lock-escalation-model.md`: the pivot's master note (§9
-  lock-sets / §11 migration posture).
-- `ft-dlm-lock-coarseness.md`: the anchor schedule and the acquire-site
-  inventory.
-- `whole-trie-mcas-to-sw-migration.md`: the pure-sw engine scope. It is
-  partially superseded (see gate G3).
+What landed, and where it differs from §1:
+- Phases A to D landed (§11).  Phase B armed every site.
+- Every record is single-writer (SW).  The Fractal Trie commits
+  through the SW txn engine (8b583c9c).  The last multi-writer (MW)
+  records went with the always-MW lane classes (99d126ac).  So G3,
+  G4, C.2 and the kind table of §1 are superseded.
+- G5: a bulk op raises the bulk gate.  Point ops then take the FT-wide
+  `@writer_lock` (a2b683e1).  Bulk ops serialize on `@bulk_lock`,
+  which is held across the drain seams of M1.9 (0d84d7ae).  The
+  widening, the ancestor ledger and the junction level are removed.
+  G5.0 to G5.30 are the history of that design, refuted steps
+  included.
+- Phase E is superseded: per-node is the only lock spacing (7b842e0b).
+  That commit kept the writer strategies, so COARSE stays.
+- `@writer_lock` and the escalation lane are bounded-wait fair mutexes
+  (d8b0a343, aafd395f).  `@bulk_lock` stays FIFO.
+- Closed:
+  - §9.1: §9.1(A) at 64085ea3; the lock registry grows (758f432d).
+  - §9.3: the staged rekey writer is removed (c6b36e1d).  A shape
+    outside the atomic writer returns an error.
+  - §9.5: class 1's assert applies only to a FINE non-exclusive trie.
+    Class 2 went with the spacings (7b842e0b).
+  - M1.9: by 0d84d7ae.  M1.11 and M1.12: the public header now
+    describes the concurrency of each of those functions.
+  - D.4's ~10 ms residue on chainmerge: a machine-load artifact (end
+    of D.5, da868037).
+- M1.13 is replaced: rank stats keep FINE writers (0cee4805).
+- §9.2 is closed (Mathieu, 2026-12-11).  The cross_view failure has
+  not reproduced since August.
+- §8.1, the layout split, is closed (Mathieu, 2026-12-11).
+  `parent_slot_offset` and `incoming_byte` have their own words
+  (118245b0, cad18267).  `nr_child` stays in `@state`, with its
+  in-place spin (rule R12 of the locking doc).
+
+Still open:
+- §8.2: in-place mutation for the bulk reserves and the build path.
+  Point insert and delete are in place by default (03bc5a5d).
+- §8.3, the terminology sweep: the code no longer calls writers
+  "lock-free".  Notes in `doc/design` still do.
+- G5.26: a deep rekey starved by point ops.  It was seen with
+  `FT_BULK_WIDE_LOCK=0`, and not measured again with the FT-wide lock.
+- Finding A of §7, the glue's self-consultation lane.  It was not
+  checked again under the SW engine.
+
+Each item was checked against the commits named, against the code at
+4cd206cf, and against the locking doc.
 
 ---
 
-## Execution guide (implementer: START HERE)
+## Execution guide (history: every step below has landed)
 
 Decisions already taken (2026-08-23, Mathieu):
 - **G1 = YES**: writer exclusion is sufficient for readers, so arming is
