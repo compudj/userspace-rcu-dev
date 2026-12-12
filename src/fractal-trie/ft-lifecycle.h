@@ -1569,6 +1569,18 @@ enum cds_ft_status ft_recompute_stats_fine(struct cds_ft *ft)
 	size_t max_len = 0, f, nm;
 	unsigned long nr_keys = 0;
 
+	/*
+	 * The grace period below waits for every point writer's read-side
+	 * section.  A point writer can wait in it for the lane,
+	 * @writer_lock or a node lock, so this thread must hold none of
+	 * them.  Nor may it be in a writer-scope section: the grace period
+	 * would wait for this thread itself.  cds_ft_recompute_stats
+	 * checked that the caller is in no read-side section.
+	 */
+	urcu_assert_debug(!ft_op_in_lane());
+	urcu_assert_debug(!ft_wlock_held);
+	urcu_assert_debug(!ft_wscope_rcu_held);
+	ft_seam_held_check("ft_recompute_stats_fine");
 	ft_bulk_lock_enter(ft);
 #ifndef FT_RED_RECOMPUTE_NO_FLOOR
 	uatomic_store(&ft->walk_floor, FT_WALK_FLOOR_OPEN, CMM_RELAXED);
