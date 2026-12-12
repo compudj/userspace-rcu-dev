@@ -18,7 +18,6 @@ Terms used below:
 
   - debug build: configure --enable-rcu-debug (DEBUG_RCU).
     urcu_assert_debug() checks run only there.
-  - plain assert: assert(), removed by -DNDEBUG.
   - run-time check: fprintf() then abort(), in every build.
   - grace period (GP): synchronize_rcu() of the trie's RCU flavor.
   - point op: an update of one key: insert, remove, replace, and the
@@ -431,7 +430,10 @@ A bulk op enters in this order:
      always-coherent.  (Checks: section 7.)
   2. @bulk_lock: a FIFO fair mutex, taken offline.  It serializes bulk
      ops on one trie and stays held across their grace periods.
-     Holding a second trie's @bulk_lock is a run-time abort.
+     Holding a second trie's @bulk_lock is a run-time abort.  It stays
+     FIFO, unlike @writer_lock and the lane.  A FIFO hand-off to a
+     waiter off its CPU leaves the lock idle until that waiter runs.
+     Bulk ops are rare and long, so that cost is accepted for them.
   3. The writer scope, which now takes @writer_lock.
 
 The cross-trie ops (graft, graft_swap, merge and merge_at) need the
@@ -450,8 +452,8 @@ graft_swap has two (root, non-root).  The wait:
 
   1. aborts (run-time) if a transaction is open on a shared trie;
   2. drops @writer_lock;
-  3. checks that the thread holds no lane (plain assert) and no node
-     lock (debug build, ft_seam_held_check());
+  3. checks that the thread holds no lane and no node lock
+     (ft_seam_held_check()), in a debug build;
   4. waits for the grace period;
   5. takes @writer_lock back, offline.
 
@@ -500,15 +502,16 @@ as well as @writer_lock.
 -------------------------------------
 
   - ft_writer_lock_gp_wait(): may hold @bulk_lock; @writer_lock is
-    dropped.  Checks: no open transaction (run-time), no lane (plain
-    assert), no node lock (debug build).
+    dropped.  Checks: no open transaction (run-time), no lane and no
+    node lock (debug build).
   - The bulk gate, first and later arrivals: hold nothing; a later
     arrival waits offline.  Checks: the caller is not in a read-side
     section (run-time, on a shared trie; blind under QSBR); no lane, no
-    @writer_lock, no writer-scope read-side section (plain assert); no
-    node lock (debug build).
-  - ft_recompute_stats_fine(): holds @bulk_lock.  Check: the caller is
-    not in a read-side section.  No lane or node-lock check.
+    @writer_lock, no writer-scope read-side section and no node lock
+    (debug build).
+  - ft_recompute_stats_fine(): holds @bulk_lock.  Checks: the caller
+    is not in a read-side section (run-time); no lane, no @writer_lock,
+    no writer-scope read-side section and no node lock (debug build).
   - cds_ft_group_cache_shrink(): holds nothing; waits in
     rcu_barrier().  No check in the code.
 
@@ -628,7 +631,9 @@ at its next attempt.
 
 Some takes ignore the want set:
 
-  - a thread in the lane;
+  - a thread in the lane.  This includes a recount step and a
+    writer's rank promotion on a shared FINE trie.  When the gate is
+    raised, they also hold @writer_lock;
   - a holder of @writer_lock:
       - the body of a bulk op;
       - a FINE point op which read the gate raised;
@@ -707,22 +712,23 @@ calls it.  FT never calls it by itself.
 
   R1   No lane holder takes @writer_lock.
        Check: ft_writer_lock_take(), debug build.
-  R2   No thread queues on the lane while it holds a node lock.
+  R2   No thread takes or queues on the lane while it holds a node
+       lock.
        Check: ft_op_lane_enter() and ft_op_lane_try(), debug build
-       with FEATURE_FT_HOLD_TRACE.  ft_acq_lane_backoff() skips the
-       lane instead, in every build.
+       (ft_lane_held_check()).  ft_acq_lane_backoff() skips the lane
+       instead, in every build.
   R3   The lane is not recursive.
        Check: ft_op_begin(), debug build.  ft_acq_lane_backoff() skips
        the lane instead, in every build.
   R4   No grace-period wait while holding the lane.
-       Check: ft_writer_lock_gp_wait() and the bulk gate, plain
-       assert.
+       Check: ft_writer_lock_gp_wait(), the bulk gate and
+       ft_recompute_stats_fine(), debug build.
   R5   No grace-period wait while holding a node lock.
        Check: ft_seam_held_check(), debug build.
   R6   No grace-period wait while holding @writer_lock or a
        writer-scope read-side section.
-       Check: ft_writer_lock_gp_wait() drops them; the bulk gate
-       checks with a plain assert.
+       Check: ft_writer_lock_gp_wait() drops them.  The bulk gate
+       and ft_recompute_stats_fine() check them, debug build.
   R7   A thread holds at most one @writer_lock and one @bulk_lock.
        Check: at scope entry and at @bulk_lock entry, run-time.
   R8   No transaction is open across a grace period on a shared trie.
@@ -741,12 +747,8 @@ calls it.  FT never calls it by itself.
        holds, nor on a live node while it holds a node lock (4.6).
        Check: none.
 
-Four gaps:
+Two gaps:
 
-  - R2 is checked only in builds with FEATURE_FT_HOLD_TRACE.  In a
-    plain debug build ft_hold_trace_count() always returns 0.
-  - R4 is a plain assert, so a build with -DNDEBUG and
-    --enable-rcu-debug does not check it.
   - R12 has no check.
   - Nothing checks that @bulk_lock is never taken while holding
     @writer_lock or the lane.  That order holds by construction.
@@ -797,23 +799,7 @@ No model covers the bounded-wait lane together with bulk ops or rank
 episodes.
 
 
-12. Open questions
-------------------
-
-  1. R2 and R4 are weakly checked (section 10).  Should R2 be checked
-     in every debug build, and R4 be a urcu_assert_debug()?
-  2. ft_recompute_stats_fine() waits for a grace period with no lane
-     or node-lock check.  Should it have the same checks as the other
-     waits?
-  3. @bulk_lock is still FIFO, while @writer_lock and the lane are
-     bounded-wait.  Is a preempted bulk waiter at the head of its
-     queue acceptable?
-  4. A recount step, and a writer's follow-on promotion, can hold the
-     lane while the scope holds @writer_lock.  The order is allowed,
-     but the list of takes which ignore the want set (8.4) does not
-     name them.
-
-13. Stale statements elsewhere
+12. Stale statements elsewhere
 ------------------------------
 
 These texts predate the current code.  This document replaces them on
