@@ -1330,17 +1330,24 @@ static inline void ft_dt_note_clear(const void *w, const void *pc, bool report,
  * (a destroyed trie's arena).  The tracker entry decides alone.
  */
 static unsigned long ft_nlc_checks, ft_nlc_viol, ft_nlc_scanned;
+static unsigned long ft_nlc_lane_checks, ft_nlc_lane_scanned;
 
-static void ft_seam_held_check(const char *site)
+/*
+ * Count the node locks this thread holds, from the ring and the lock
+ * tracker (see FT_NLC_ARMED), and return the count.  Store the first
+ * one in @first.  When none is held, empty the ring: every take in it
+ * has ended.  Add one to @checks.  Add the number of ring entries read
+ * to @scanned.  The two counters show that the checks ran on real takes.
+ */
+static unsigned int ft_nlc_held(const void **first, unsigned long *checks,
+		unsigned long *scanned)
 {
 	unsigned int self = ft_ll_violation_tid();
 	unsigned int n = ft_nlc_n < FT_NLC_RING ? ft_nlc_n : FT_NLC_RING;
 	unsigned int i, held = 0;
-	const void *first = NULL;
 
-	uatomic_inc(&ft_nlc_checks);
-	/* Shows that the check ran on real takes. */
-	uatomic_add(&ft_nlc_scanned, n);
+	uatomic_inc(checks);
+	uatomic_add(scanned, n);
 	for (i = 0; i < n; i++) {
 		const struct cds_ft_metadata *m = ft_nlc_ring[i];
 		struct ft_dt_ent *e = ft_dt_slot(m);
@@ -1357,18 +1364,49 @@ static void ft_seam_held_check(const char *site)
 		if (uatomic_read(&e->word) == m &&
 				uatomic_read(&e->tid) == self) {
 			if (!held++)
-				first = m;
+				*first = m;
 		}
 		ft_dt_ent_unlock(e);
 	}
-	if (caa_likely(!held)) {
-		/* Nothing held: start the next window empty. */
-		ft_nlc_n = 0;
+	if (caa_likely(!held))
+		ft_nlc_n = 0;	/* start the next window empty */
+	return held;
+}
+
+static void ft_seam_held_check(const char *site)
+{
+	const void *first = NULL;
+	unsigned int held = ft_nlc_held(&first, &ft_nlc_checks,
+			&ft_nlc_scanned);
+
+	if (caa_likely(!held))
 		return;
-	}
 	uatomic_inc(&ft_nlc_viol);
 	fprintf(stderr, "FT SEAM: %u node lock(s) held across a grace "
 		"period at %s (first: word %p); its last events:\n", held,
+		site, first);
+	ft_dt_hist_dump(ft_dt_slot(first));
+	fflush(stderr);
+	abort();
+}
+
+/*
+ * Abort if this thread holds a node lock as it takes the lane (rule R2
+ * of doc/fractal-trie-locking.txt).  A rank promotion or a recount step
+ * in the lane would spin on that lock until its time bound.  The count
+ * is the one of ft_seam_held_check.
+ */
+static void ft_lane_held_check(const char *site)
+{
+	const void *first = NULL;
+	unsigned int held = ft_nlc_held(&first, &ft_nlc_lane_checks,
+			&ft_nlc_lane_scanned);
+
+	if (caa_likely(!held))
+		return;
+	uatomic_inc(&ft_nlc_viol);
+	fprintf(stderr, "FT LANE: %u node lock(s) held while taking "
+		"the lane at %s (first: word %p); its last events:\n", held,
 		site, first);
 	ft_dt_hist_dump(ft_dt_slot(first));
 	fflush(stderr);
@@ -1383,6 +1421,10 @@ void ft_nlc_dump(void)
 		uatomic_load(&ft_nlc_checks, CMM_RELAXED),
 		uatomic_load(&ft_nlc_scanned, CMM_RELAXED),
 		uatomic_load(&ft_nlc_viol, CMM_RELAXED));
+	fprintf(stderr, "FT LANE HELD: %lu checks, %lu taken words "
+		"scanned\n",
+		uatomic_load(&ft_nlc_lane_checks, CMM_RELAXED),
+		uatomic_load(&ft_nlc_lane_scanned, CMM_RELAXED));
 }
 #endif
 
@@ -2122,8 +2164,9 @@ static __attribute__((constructor)) void ft_dt_selftest_engine(void)
  * that stays locked with the same gen.  The ring keeps the attempt's last
  * 256 takes.  An older take is not checked.
  *
- * The op's own lane entry (ft_op_lane_enter) is not checked: it runs in
- * ft_op_begin, before the attempt takes anything.
+ * This detector does not check the op's own lane entry
+ * (ft_op_lane_enter): it runs in ft_op_begin, before the attempt takes
+ * anything.  ft_lane_held_check() checks it, in any debug build.
  *
  * -DFT_RED_LANE_HOLDS removes the guard in ft_acq_lane_backoff.  The
  * detector must then abort.
@@ -4108,9 +4151,11 @@ void ft_op_lane_enter(struct ft_op *op)
 	/*
 	 * An op must not hold a node lock while it waits on the lane.  A
 	 * lane holder (a promotion or a recount step) would spin on that
-	 * lock until its time bound.  The check needs the hold ledger of
-	 * FEATURE_FT_HOLD_TRACE.
+	 * lock until its time bound.  ft_lane_held_check() checks it in
+	 * every debug build.  The hold ledger of FEATURE_FT_HOLD_TRACE
+	 * checks it too.
 	 */
+	ft_lane_held_check("ft_op_lane_enter");
 	urcu_assert_debug(!ft_hold_trace_count());
 
 	FT_OP_LANE_STAT(enter);
@@ -4165,6 +4210,7 @@ static inline
 enum ft_lane_try ft_op_lane_try(struct ft_op *op)
 {
 	/* As ft_op_lane_enter: no node lock held into the lane. */
+	ft_lane_held_check("ft_op_lane_try");
 	urcu_assert_debug(!ft_hold_trace_count());
 
 	if (uatomic_load(&op->lane->active, CMM_RELAXED))

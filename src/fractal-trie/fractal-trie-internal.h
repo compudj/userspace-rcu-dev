@@ -4087,7 +4087,9 @@ static __thread unsigned long ft_wlock_depth;
  *
  * ft_seam_held_check(site) counts the node locks this thread holds, and
  * aborts if the count is not zero.  It runs where this thread waits for
- * a grace period: ft_writer_lock_gp_wait and the bulk gate's two waits.
+ * a grace period: ft_writer_lock_gp_wait, the bulk gate's two waits and
+ * ft_recompute_stats_fine.  ft_lane_held_check(site) counts the same way
+ * before a thread takes the lane (rule R2 of doc/fractal-trie-locking.txt).
  *
  * A running count (+1 per take, -1 per release) does not work here.  A
  * lock can end without a release on this thread: a commit tombstones
@@ -4131,6 +4133,7 @@ static __thread unsigned int ft_nlc_n;
 # define FT_NLC_TAKE(m)							\
 	(ft_nlc_ring[ft_nlc_n++ % FT_NLC_RING] = (const void *) (m))
 static void ft_seam_held_check(const char *site);
+static void ft_lane_held_check(const char *site);
 
 /* Drop @m from this thread's ring: its lock ended without a release. */
 static inline
@@ -4146,6 +4149,7 @@ void ft_nlc_forget(const void *m)
 # define FT_NLC_ARMED	0
 # define FT_NLC_TAKE(m)		do { } while (0)
 # define ft_seam_held_check(site)	do { } while (0)
+# define ft_lane_held_check(site)	do { } while (0)
 #endif
 
 /*
@@ -5442,7 +5446,7 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
 	 * HAS.  It is here to name the cause the one time it is broken, because
 	 * the wedge's own stacks blame the innocent.
 	 */
-	assert(!ft_op_in_lane());
+	urcu_assert_debug(!ft_op_in_lane());
 	ft_seam_held_check("ft_writer_lock_gp_wait");
 #ifdef FEATURE_FT_HOLD_TRACE
 	ft_seam_check("ft_writer_lock_gp_wait");
@@ -5966,15 +5970,15 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * already inside a critical section when the store landed may
 		 * still believe they are in the old mode.  Let them finish.
 		 */
-		assert(!ft_op_in_lane());	/* see gp_wait */
+		urcu_assert_debug(!ft_op_in_lane());	/* see gp_wait */
 		/*
 		 * A bulk op enters its gate before any writer scope, so it
 		 * holds none of the scope read sections this GP would wait on,
 		 * and no writer lock a point writer in its section could wait
 		 * for.
 		 */
-		assert(!ft_wlock_held);
-		assert(!ft_wscope_rcu_held);
+		urcu_assert_debug(!ft_wlock_held);
+		urcu_assert_debug(!ft_wscope_rcu_held);
 		ft_seam_held_check("ft_bulk_gate_enter");
 #ifdef FEATURE_FT_HOLD_TRACE
 		ft_seam_check("ft_bulk_gate_enter");
@@ -6065,9 +6069,9 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		uint64_t snap = ft->gate_seq_started;
 
 		/* We wait on an owner's grace period: same rules as it. */
-		assert(!ft_op_in_lane());
-		assert(!ft_wlock_held);
-		assert(!ft_wscope_rcu_held);
+		urcu_assert_debug(!ft_op_in_lane());
+		urcu_assert_debug(!ft_wlock_held);
+		urcu_assert_debug(!ft_wscope_rcu_held);
 		ft_seam_held_check("ft_bulk_gate_enter/piggyback");
 		ft->gate_gp_waits++;
 #ifdef FT_DEBUG_BULK_WINDOW
