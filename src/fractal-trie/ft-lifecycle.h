@@ -1039,6 +1039,8 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 	else
 		ft->lookup_iter_fn = sc
 			? ft_lookup_iter_precise_sc : ft_lookup_iter_precise_nosc;
+	ft->lookup_iter_plain_fn = sc
+		? ft_lookup_iter_precise_sc : ft_lookup_iter_precise_nosc;
 	/*
 	 * Partial-match (tracking=PARTIAL) is precise descent.  Iter form
 	 * has no non-identity issue (iter holds ordinals already).
@@ -1266,6 +1268,7 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	cds_fair_mutex_init(&ft->bulk_lock);
 	/* Move mode gate (struct cds_ft::move_active): movers only. */
 	pthread_mutex_init(&ft->move_gate_lock, NULL);
+	ft->gate_gen = 1;	/* 0 means "not recorded" in an iterator */
 	pthread_cond_init(&ft->move_gate_cond, NULL);
 	/*
 	 * Writer-contention escalation lane for the concurrent-mode ops

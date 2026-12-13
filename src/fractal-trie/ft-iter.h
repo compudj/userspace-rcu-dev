@@ -1001,6 +1001,7 @@ void cds_ft_iter_reset(struct cds_ft_iter *iter)
 {
 	FT_TP(iter_reset, (const void *) iter->ft, (const void *) iter);
 	iter->cache_valid = false;
+	iter->gate_gen = 0;
 	iter->ord_cell = NULL;
 	iter->ord_cell_node = NULL;
 	iter_debug_path_clear(iter);
@@ -1079,6 +1080,7 @@ void cds_ft_iter_copy(struct cds_ft_iter *dst, const struct cds_ft_iter *src)
 	dst->status = src->status;
 	dst->cache_mode = src->cache_mode;
 	dst->cache_valid = src->cache_valid;
+	dst->gate_gen = src->gate_gen;	/* see ft_iter_note_gate */
 	dst->path_len = src->path_len;
 	dst->key_len = src->key_len;
 	dst->key_off = src->key_off;

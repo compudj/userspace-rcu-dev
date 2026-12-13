@@ -472,6 +472,14 @@ struct cds_ft_iter {
 	enum cds_ft_iter_cache_mode cache_mode;	/* Position-reuse mode (CACHED/UNCACHED). */
 	bool cache_valid;		/* Whether the cached position is valid. */
 	/*
+	 * The trie's @gate_gen for the current position of @iter.  The first
+	 * positioning call after create or reset records it
+	 * (ft_iter_note_gate), and so does a single-descent re-derive
+	 * (ft_point_needs_rederive).  cds_ft_iter_copy copies it.  0 when
+	 * none is recorded.
+	 */
+	unsigned long gate_gen;
+	/*
 	 * Byte offset within the @data buffer at which the current-position key
 	 * begins.
 	 *
@@ -554,6 +562,23 @@ void ft_iter_assert_bound(const struct cds_ft *ft __attribute__((unused)),
 		const struct cds_ft_iter *iter __attribute__((unused)))
 {
 	assert(ft == iter->ft);
+}
+
+/*
+ * Record the trie's gate generation in @iter, unless one is recorded.
+ * The positioning calls of the API call this at entry.  A later call
+ * may continue from a cached position taken earlier.  Its own value
+ * would then hide a bulk op which moved that position.
+ */
+static inline
+void ft_iter_note_gate(const struct cds_ft *ft, struct cds_ft_iter *iter)
+{
+	/*
+	 * Acquire, paired with the release in ft_bulk_gate_exit: read the
+	 * generation before the positioning descent.
+	 */
+	if (!iter->gate_gen)
+		iter->gate_gen = uatomic_load(&ft->gate_gen, CMM_ACQUIRE);
 }
 
 /*

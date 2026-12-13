@@ -4845,6 +4845,8 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 		 * point-op peers to exclude.
 		 */
 		CDS_FT_SCOPED_BULK_GATE(dst_ft, FT_BULK_WRITER_ONLY);
+		if (src_ft && src_ft != dst_ft)
+			ft_gate_gen_bump_source(src_ft);
 
 		end_cell = ft_merge_stamp_key_end(dst_ft, dst_key, dst_key_len,
 				src_ft, src_key, src_key_len, &end_old);

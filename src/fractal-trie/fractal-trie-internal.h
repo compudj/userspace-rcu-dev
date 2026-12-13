@@ -3026,6 +3026,8 @@ struct cds_ft {
 	cds_ft_lookup_key_fn lookup_key_fn;
 	cds_ft_lookup_key_fn lookup_candidate_key_fn;
 	cds_ft_lookup_iter_fn lookup_iter_fn;
+	/* The single-descent form of @lookup_iter_fn (ft_point_rederive). */
+	cds_ft_lookup_iter_fn lookup_iter_plain_fn;
 	cds_ft_lookup_prefix_key_fn lookup_partial_key_fn;
 	cds_ft_lookup_iter_fn lookup_partial_iter_fn;
 	cds_ft_lookup_prefix_key_fn lookup_longest_match_key_fn;
@@ -3313,6 +3315,15 @@ struct cds_ft {
 	 */
 	unsigned long bulk_state;
 	unsigned long bulk_gate_nr;	/* ALL bulk holders, rekey included */
+	/*
+	 * Bumped under @move_gate_lock at each enter and each exit of the
+	 * bulk gate, whatever the writer mode.  A graft or a merge which
+	 * takes nodes from this trie bumps it too (ft_gate_gen_bump_source).
+	 * Never 0 (it starts at 1).  An iterator records it when it is
+	 * positioned (ft_iter_note_gate).  A point op which finds another
+	 * value re-derives its position (ft_point_needs_rederive).
+	 */
+	unsigned long gate_gen;
 	/*
 	 * The gate's sequence pair, both under @move_gate_lock.  An owner is
 	 * a bulk op which publishes a gate word and then runs a grace period
@@ -5902,6 +5913,8 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 	if (ft->bulk_gate_nr + 1 > ft->bw_peak)
 		ft->bw_peak = ft->bulk_gate_nr + 1;
 #endif
+	/* See @gate_gen. */
+	uatomic_store(&ft->gate_gen, ft->gate_gen + 1);
 	/*
 	 * Publish each word this op needs that is not already published, and
 	 * OWN A GRACE PERIOD if it published anything.  Both words need the
@@ -6193,6 +6206,24 @@ void ft_bulk_gate_enter(struct cds_ft *ft, enum ft_bulk_kind kind)
 }
 
 /*
+ * Bump @gate_gen of a trie which a bulk op takes nodes from without
+ * entering its gate.  This is the source of a graft or a merge, or the
+ * swap trie of a graft_swap.  Each is exclusive for the whole call: the
+ * entry refuses a shared one with CDS_FT_STATUS_BUSY_ERROR.  So no point
+ * op runs on it during the call, and the bump may come anywhere in it.
+ * An iterator positioned on that trie before the call then re-derives
+ * (ft_point_needs_rederive).  A shared source would also need a bump
+ * after its flip, as ft_bulk_gate_exit does.
+ */
+static inline
+void ft_gate_gen_bump_source(struct cds_ft *ft)
+{
+	pthread_mutex_lock(&ft->move_gate_lock);
+	uatomic_store(&ft->gate_gen, ft->gate_gen + 1, CMM_RELEASE);
+	pthread_mutex_unlock(&ft->move_gate_lock);
+}
+
+/*
  * The rekey spelling, unchanged for its callers: a move needs BOTH words.
  */
 static inline
@@ -6270,10 +6301,21 @@ void ft_bulk_gate_exit(struct cds_ft *ft, enum ft_bulk_kind kind)
 #endif
 		uatomic_store(&ft->move_active, 0);
 	}
+	/*
+	 * Release: a point op which reads the new value sees the flip.
+	 * Pairs with the acquire in ft_iter_note_gate.
+	 */
+	uatomic_store(&ft->gate_gen, ft->gate_gen + 1, CMM_RELEASE);
 	if (--ft->bulk_gate_nr) {
 		uatomic_store(&ft->bulk_state, ft->bulk_gate_nr);
 	} else {
-		uatomic_store(&ft->bulk_state, 0);
+		/*
+		 * Release, paired with the read barrier in
+		 * ft_point_needs_rederive.
+		 * A point op which then reads the gate clear also reads the
+		 * new @gate_gen, and sees this op's flip whole.
+		 */
+		uatomic_store(&ft->bulk_state, 0, CMM_RELEASE);
 #ifdef FT_DEBUG_BULK_WINDOW
 		{
 			uint64_t now__ = ft_bw_now();

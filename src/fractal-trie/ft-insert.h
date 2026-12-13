@@ -8663,12 +8663,9 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
 	struct ft_op_retry retry;
 
 	CDS_FT_SCOPED_POINT_WRITER_AS(ft, wscope);
-	if (caa_unlikely(!wscope.rcu && ft_bulk_active(ft))) {
-		/* See ft_iter_redescend_node: when to re-derive. */
-		s = ft_iter_redescend_node(ft, iter, old_node);
-		if (s != CDS_FT_STATUS_OK)
-			return s;
-	}
+	s = ft_point_rederive(ft, iter, old_node, wscope.rcu);
+	if (s != CDS_FT_STATUS_OK)
+		return s;
 	ft_op_retry_init(&retry, FT_OP_REPLACE, NULL, 0);
 	ft_txn_op_init(ft, &optxn);
 	for (;;) {

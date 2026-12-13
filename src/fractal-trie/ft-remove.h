@@ -10016,12 +10016,9 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 
 	CDS_FT_SCOPED_POINT_WRITER_AS(ft, wscope);
 	FT_POINT_SCOPE_HOOK(ft);
-	if (caa_unlikely(!wscope.rcu && ft_bulk_active(ft))) {
-		/* See ft_iter_redescend_node: when to re-derive. */
-		s = ft_iter_redescend_node(ft, iter, node);
-		if (s != CDS_FT_STATUS_OK)
-			return s;
-	}
+	s = ft_point_rederive(ft, iter, node, wscope.rcu);
+	if (s != CDS_FT_STATUS_OK)
+		return s;
 	/*
 	 * FT-owned per-op read-side bracket + retry identity (doc §11).
 	 *
@@ -10277,7 +10274,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
 		struct cds_ft_node **result_node,
 		bool *need_retry,
-		struct ft_op *op)
+		struct ft_op *op,
+		bool scope_rcu)
 {
 	struct cds_ft_node *chain_head;
 	struct cds_ft_inode_flag *holder_flag;
@@ -10558,7 +10556,14 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		    &holder_flag, &head_slot, &is_prefix))
 		chain_head = iter->node;
 	if (!chain_head) {
-		enum cds_ft_status s = (*ft->lookup_iter_fn)(ft, iter);
+		/*
+		 * A scope which kept its read-side section re-seeds with a
+		 * single descent, as ft_iter_redescend_node does, and for the
+		 * same reason: the coherent lookup could retry without end
+		 * there.
+		 */
+		enum cds_ft_status s = (*(scope_rcu ? ft->lookup_iter_plain_fn
+				: ft->lookup_iter_fn))(ft, iter);
 		bool found = s == CDS_FT_STATUS_OK && iter->node;
 
 		if (!found || !ft_locate_chain_head(ft, iter->node, iter_key,
@@ -11184,18 +11189,21 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 	struct ft_op optxn;
 	struct ft_op_retry op_retry;
 	enum cds_ft_status s;
-	bool need_retry;
+	bool need_retry, coherent;
 
 	CDS_FT_SCOPED_POINT_WRITER_AS(ft, wscope);
 	/*
-	 * Same rule as cds_ft_remove (ft_iter_redescend_node).  When the
-	 * scope did not keep its section and a bulk op is live, the cached
-	 * position may predate its flip.  Dropping it is enough here.
-	 * When the cache is not valid, the locked body already re-seeds by a
-	 * fresh lookup from the root.
+	 * Same rule as cds_ft_remove (ft_point_rederive): the cached position
+	 * may predate a bulk op's flip.  Dropping it is enough here.  When
+	 * the cache is not valid, the locked body already re-seeds by a fresh
+	 * lookup from the root.
 	 */
-	if (caa_unlikely(!wscope.rcu && ft_bulk_active(ft)))
+	if (caa_unlikely(ft_point_needs_rederive(ft, iter, wscope.rcu,
+			&coherent))) {
+		/* Spell the key first, as ft_iter_redescend_node does. */
+		ft_iter_materialize_key(iter);
 		ft_iter_drop_position_keep_key(iter);
+	}
 	ft_op_retry_init(&op_retry, FT_OP_REMOVE_ALL, NULL, 0);
 	ft_txn_op_init(ft, &optxn);
 	for (;;) {
@@ -11203,7 +11211,7 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 		ft_op_retry_tick(ft, &op_retry, 0);
 		ft_op_begin(&optxn);
 		s = _cds_ft_remove_all_locked(ft, iter, result_node,
-				&need_retry, &optxn);
+				&need_retry, &optxn, wscope.rcu);
 		if (!need_retry)
 			break;
 		/* Age the conflict, close the attempt, release the turn. */

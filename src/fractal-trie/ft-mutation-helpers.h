@@ -15704,8 +15704,9 @@ static void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
  * (read-your-own-writes) handle.
  */
 /*
- * ☠ A NODE-BASED WRITER ENTERED WHILE A BULK OP IS LIVE MUST NOT TRUST THE
- * CALLER'S REFERENCES (cds_ft_remove, cds_ft_replace).
+ * ☠ A NODE-BASED WRITER MUST NOT TRUST THE CALLER'S REFERENCES WHEN A
+ * BULK OP RAN SINCE THE CALLER POSITIONED ITS ITERATOR (cds_ft_remove,
+ * cds_ft_replace).
  *
  * The bulk gate's grace period drains only the readers active when the bulk op
  * began.  A caller's read-side section can begin INSIDE the window.  Such a
@@ -15722,47 +15723,51 @@ static void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
  *   - a remover spinning online against the op's own drain.
  * A rekey moves @node to another KEY of the same trie.
  *
- * THE ITERATOR'S KEY IS THE ABSOLUTE TRUTH of its position (MATHIEU).  So with
- * the gate set:
+ * THE ITERATOR'S KEY IS THE ABSOLUTE TRUTH of its position (MATHIEU).  So
+ * when the position may be stale:
  *   - drop the cached position;
  *   - look the key up from the root;
  *   - act on @node only if it is in the chain at that key.
  * A node that a bulk op moved away, to another trie or to another key, is not
- * at the iterator's position.  NOT_FOUND is the right answer for it.  The
- * lookup is ft->lookup_iter_fn.  On every trie that can host a rekey
- * (rekey_coherence) it is the two-descent coherent variant, so a key in flight
- * is not transiently missed.
+ * at the iterator's position.  NOT_FOUND is the right answer for it.
  *
- * Checking at entry is sufficient, for two reasons:
- *   - A section that spans a bulk op's flip cannot outlive that op's post-flip
- *     grace period.  So the op is still live, and the gate still set, when
- *     such a writer arrives.
- *   - With the gate clear at entry, a bulk op starting later waits for this
- *     section before it mutates anything.
+ * ft_point_needs_rederive decides when the position may be stale, and which
+ * lookup runs.  With @coherent, it is ft->lookup_iter_fn.  On every trie that
+ * can host a rekey (rekey_coherence) that is the two-descent coherent
+ * variant, so a key in flight is not transiently missed.  Without @coherent,
+ * it is the single descent, ft->lookup_iter_plain_fn.
  *
- * "At entry" means the sample of the gate which the writer scope
- * takes, not a later load of the gate.  On a FINE trie, a scope which
- * sees the gate clear keeps its read-side section and takes no FT-wide
- * lock (@rcu of struct ft_writer_scope).  By the second reason, its op
- * needs no re-derive, even when a bulk op raises the gate right after
- * the sample.
+ * The writer scope's sample of the gate is not enough in three cases.
+ * Each has a test:
+ *   - Rekey, graft and merge lower the gate with no grace period after
+ *     their flip.  A caller's section which began inside the window can
+ *     position the iterator before the flip.  It can then call the point
+ *     op after the gate is lowered (test_iter_stale_after_rekey).
+ *   - An always-coherent trie takes no gate grace period at all
+ *     (test_iter_stale_after_rekey_ext).
+ *   - A graft, a graft_swap or a merge never enters the gate of the trie
+ *     it takes nodes from (test_iter_stale_after_graft_source).
+ * The iterator records the trie's gate generation when it is
+ * positioned.  Each of these bulk ops bumps it.  So the point op sees
+ * that the position may be stale.
  *
- * A re-derive there could also retry without end.  The coherent lookup
- * retries until two descents agree.  Point writers which arrive after
- * the gate is raised take the FT-wide lock.  The bulk op takes that lock
- * only after its gate's grace period, and that grace period waits for
- * this section.  So these writers run, and they can keep changing the
- * path to the key (test_redescend_scope_gate).
+ * A scope which kept its read-side section re-derives with a single
+ * descent (@rcu of struct ft_writer_scope, on a FINE trie).  The coherent
+ * lookup could retry without end there.  It retries until two descents
+ * agree.  Point writers which arrive after the gate is raised take the
+ * FT-wide lock.  The bulk op takes that lock only after its gate's grace
+ * period, and that grace period waits for this section.  So these writers
+ * run, and they can keep changing the path to the key
+ * (test_redescend_scope_gate).
  *
- * So the callers re-derive only when the scope did not keep its section
- * and the gate is set.  Two debug builds never keep that section:
- * FT_DEBUG_NO_SCOPE_READ_SECTION and the FT_RED_REKEY_NOLOCK red
- * control.  There a FINE op holds no lock and no section, and the
- * claims of this comment do not hold.
+ * Two debug builds never keep that section: FT_DEBUG_NO_SCOPE_READ_SECTION
+ * and the FT_RED_REKEY_NOLOCK red control.  There a FINE op holds no lock
+ * and no section, and the claims of this comment do not hold.
  */
 static inline
 enum cds_ft_status ft_iter_redescend_node(struct cds_ft *ft,
-		struct cds_ft_iter *iter, struct cds_ft_node *node)
+		struct cds_ft_iter *iter, struct cds_ft_node *node,
+		bool coherent)
 {
 	struct cds_ft_node *h;
 
@@ -15770,19 +15775,86 @@ enum cds_ft_status ft_iter_redescend_node(struct cds_ft *ft,
 	 * SPELL THE KEY FIRST.  A walk step may have deferred it, and only the
 	 * cached position can spell it.  Dropped first, the lookup searched an
 	 * unset key and missed a node that nothing moved.  Spelling it here is
-	 * sound: this thread holds the FT-wide lock, or the caller excludes
-	 * every writer (an external-sync or exclusive trie).  So no bulk
-	 * commit runs while it reads.  If a bulk op moved @node out, the
-	 * chain check below fails.
+	 * sound: no bulk commit runs while it reads (ft_point_needs_rederive).
+	 * If a bulk op moved @node out, the chain check below fails.
 	 */
 	ft_iter_materialize_key(iter);
 	ft_iter_drop_position_keep_key(iter);
-	if ((*ft->lookup_iter_fn)(ft, iter) != CDS_FT_STATUS_OK)
+	if ((*(coherent ? ft->lookup_iter_fn : ft->lookup_iter_plain_fn))(ft,
+			iter) != CDS_FT_STATUS_OK)
 		return CDS_FT_STATUS_NOT_FOUND;
 	for (h = iter->node; h; h = cds_ft_node_next_rcu(h))
 		if (h == node)
 			return CDS_FT_STATUS_OK;
 	return CDS_FT_STATUS_NOT_FOUND;		/* moved away, or already gone */
+}
+
+/*
+ * Return true when a point op must re-derive @iter's position before it
+ * acts on it.  Set *@coherent to the lookup it needs.  @scope_rcu is
+ * @rcu of the op's writer scope.  The caller holds one read-side section,
+ * or its own exclusion, from the call which positioned @iter to this op.
+ *
+ * Two cases need it:
+ *  - The scope did not keep its section and the gate is raised.  The
+ *    scope then holds the FT-wide lock, or the caller excludes every
+ *    writer.  A bulk op may have moved the node before the scope began.
+ *    The coherent lookup runs, because the bulk op may be between two
+ *    steps: it drops the FT-wide lock at its drain seams
+ *    (ft_writer_lock_gp_wait).  The lookup ends, because no writer
+ *    changes the path while this scope excludes them.
+ *  - Otherwise, the gate generation differs from the one @iter
+ *    recorded.  Here the scope kept its section, or the gate is clear.
+ *    Since @iter was positioned, a bulk op entered or left the gate, or
+ *    took nodes from this trie.  It may have moved the node with no
+ *    grace period after its flip.  The release in ft_bulk_gate_exit and
+ *    the read barrier below make its flip visible whole.  A trie which
+ *    a bulk op takes nodes from is exclusive for the whole op, so no
+ *    point op runs on it before that op returns.  A later bulk op moves
+ *    nothing before this op ends.  It waits in its gate's grace period
+ *    for the scope's section, or for the FT-wide lock, or for the
+ *    caller's own exclusion.  So a single descent is exact, and it ends
+ *    (see ft_iter_redescend_node).
+ */
+static inline
+bool ft_point_needs_rederive(struct cds_ft *ft, struct cds_ft_iter *iter,
+		bool scope_rcu, bool *coherent)
+{
+	bool raised = !scope_rcu && ft_bulk_active(ft);
+	unsigned long gen;
+
+	/* The gate read (the scope's sample, or above), then @gate_gen. */
+	cmm_smp_rmb();
+	gen = uatomic_load(&ft->gate_gen);
+	if (caa_likely(!raised && iter->gate_gen == gen))
+		return false;
+	/*
+	 * The re-derive below positions @iter afresh.  With the gate
+	 * raised, the bulk op may still flip after this op.  Its gate exit
+	 * then bumps @gate_gen past @gen, and the next op re-derives.
+	 */
+	iter->gate_gen = gen;
+	*coherent = raised;
+	return true;
+}
+
+/*
+ * Re-derive @iter's position from its key before a point op acts on
+ * @node, when it may be stale (ft_point_needs_rederive).  Return
+ * CDS_FT_STATUS_OK when @node is in the chain at @iter's key, and
+ * CDS_FT_STATUS_NOT_FOUND when it is not.
+ */
+static inline
+enum cds_ft_status ft_point_rederive(struct cds_ft *ft,
+		struct cds_ft_iter *iter, struct cds_ft_node *node,
+		bool scope_rcu)
+{
+	bool coherent;
+
+	if (caa_likely(!ft_point_needs_rederive(ft, iter, scope_rcu,
+			&coherent)))
+		return CDS_FT_STATUS_OK;
+	return ft_iter_redescend_node(ft, iter, node, coherent);
 }
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)

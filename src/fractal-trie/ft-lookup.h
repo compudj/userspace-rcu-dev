@@ -328,6 +328,7 @@ enum cds_ft_status cds_ft_lookup(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	return (*ft->lookup_iter_fn)(ft, iter);
 }
 
@@ -467,6 +468,7 @@ enum cds_ft_status cds_ft_lookup_partial(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	return (*ft->lookup_partial_iter_fn)(ft, iter);
 }
 
@@ -643,5 +645,6 @@ enum cds_ft_status cds_ft_lookup_longest_match(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	return (*ft->lookup_longest_match_iter_fn)(ft, iter);
 }

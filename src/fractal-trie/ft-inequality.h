@@ -2594,6 +2594,7 @@ enum cds_ft_status cds_ft_lookup_le(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	return (*ft->lookup_le_fn)(ft, iter);
 }
 
@@ -2601,6 +2602,7 @@ enum cds_ft_status cds_ft_lookup_ge(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	return (*ft->lookup_ge_fn)(ft, iter);
 }
 
@@ -2608,6 +2610,7 @@ enum cds_ft_status cds_ft_lookup_lt(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	return (*ft->lookup_lt_fn)(ft, iter);
 }
 
@@ -2615,6 +2618,7 @@ enum cds_ft_status cds_ft_lookup_gt(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	return (*ft->lookup_gt_fn)(ft, iter);
 }
 
@@ -2625,6 +2629,7 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 	enum cds_ft_status status;
 
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	CDS_FT_SCOPED_READER(ft);
 	dbg_printf("cds_ft_lookup_first\n");
 	/* O(1) endpoint: the ordinal-cell list's minimum cell (unscoped only).
@@ -2673,6 +2678,7 @@ enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
 	enum cds_ft_status status;
 
 	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
 	CDS_FT_SCOPED_READER(ft);
 	dbg_printf("cds_ft_lookup_last\n");
 	/* O(1) endpoint: the ordinal-cell list's maximum cell (unscoped only).

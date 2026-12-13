@@ -700,6 +700,7 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
 {
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP(lookup_nth_enter, n);
+	ft_iter_note_gate(ft, iter);
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 
@@ -977,6 +978,7 @@ enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
 {
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP(lookup_nth_last_enter, n);
+	ft_iter_note_gate(ft, iter);
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 
@@ -1790,6 +1792,7 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
 {
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP(iter_skip_forward_enter, n);
+	ft_iter_note_gate(ft, iter);
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 
@@ -2411,6 +2414,7 @@ enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
 {
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP(iter_skip_reverse_enter, n);
+	ft_iter_note_gate(ft, iter);
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 429 in every build, and 508
+ * NR_TESTS_DLM_FAULT groups counted above: 433 in every build, and 512
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (508 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (512 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (429 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (433 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -32880,6 +32880,362 @@ static int test_redescend_scope_gate(void)
 	return ret;
 }
 
+/*
+ * A remove whose iterator was positioned before a rekey moved its node.
+ * The gate is lowered with no grace period after the rekey's flip.  So
+ * the remove's writer scope sees the gate clear, although the node is
+ * no longer at the iterator's key.  The remove must answer NOT_FOUND,
+ * and leave the node at its new key.
+ *
+ * The trie holds three keys, so that the rekey moves a subtree and the
+ * trie stays non-empty:
+ *  - the target at k_src;
+ *  - a sibling under the same 7-byte prefix;
+ *  - a key under another prefix.
+ *
+ * The main thread's read-side section must begin after the gate's
+ * grace period.  Otherwise the rekey would wait for that section in the
+ * gate's grace period, while the main thread waits for the rekey.  So
+ * the gate thread raises the gate before the rekey runs:
+ *  1. The gate thread raises the move gate, as a rekey does
+ *     (_cds_ft_debug_move_gate_enter).  It waits in the gate's grace
+ *     period.
+ *  2. The main thread then looks the key up, inside one read-side
+ *     section which lasts until the remove returns.
+ *  3. The gate thread runs cds_ft_rekey_graft from the source prefix
+ *     to the destination prefix.  It nests in the gate which is already
+ *     raised, so it does not wait for the gate's grace period again.
+ *     The gate thread then lowers the gate.
+ *  4. The main thread removes the node through its iterator.
+ */
+static const uint8_t ris_src[7] = { 0, 1, 2, 3, 4, 5, 6 };
+static const uint8_t ris_dst[7] = { 0, 1, 2, 3, 4, 5, 7 };
+
+struct ris_ctx {
+	struct cds_ft *ft;
+	int go;			/* main is offline: raise the gate */
+	int gate_up;		/* the gate's grace period has ended */
+	int positioned;		/* main's iterator is at the key */
+	int rekey_done;		/* rekey committed, gate lowered */
+	enum cds_ft_status rekey;
+};
+
+static void *ris_gate_thread(void *arg)
+{
+	struct ris_ctx *c = (struct ris_ctx *) arg;
+
+	rcu_register_thread();
+	rcu_thread_offline();
+	while (!uatomic_read(&c->go))
+		caa_cpu_relax();
+	rcu_thread_online();
+	_cds_ft_debug_move_gate_enter(c->ft);
+	uatomic_set(&c->gate_up, 1);
+	rcu_thread_offline();
+	while (!uatomic_read(&c->positioned))
+		caa_cpu_relax();
+	rcu_thread_online();
+	c->rekey = cds_ft_rekey_graft(c->ft, ris_dst, sizeof(ris_dst),
+		ris_src, sizeof(ris_src));
+	_cds_ft_debug_move_gate_exit(c->ft);
+	uatomic_set(&c->rekey_done, 1);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * How test_iter_stale_after_rekey positions its iterator:
+ *  - 0: cds_ft_lookup;
+ *  - 1: cds_ft_lookup_first, then cds_ft_next.  cds_ft_lookup_first
+ *    positions on a cell of the ordered list, and the generation it
+ *    records must hold for the position cds_ft_next moves to.
+ */
+static int ris_walk;
+
+static int test_iter_stale_after_rekey(void)
+{
+	uint8_t k_src[8] = { 0, 1, 2, 3, 4, 5, 6, 0x40 };
+	uint8_t k_dst[8] = { 0, 1, 2, 3, 4, 5, 7, 0x40 };
+	uint8_t k_sib[8] = { 0, 1, 2, 3, 4, 5, 6, 0x41 };
+	uint8_t k_other[8] = { 0, 1, 2, 3, 4, 5, 5, 0x40 };
+	struct ft_test_node *target;
+	struct cds_ft_node *found;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct ris_ctx c;
+	enum cds_ft_status s;
+	pthread_t gate;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.ft = create_fixed_ord_rekey_ft(8, &group);
+	target = node_alloc(1);
+	rcu_read_lock();
+	if (cds_ft_insert(c.ft, k_src, 8, &target->node) != CDS_FT_STATUS_OK ||
+			cds_ft_insert(c.ft, k_sib, 8, &node_alloc(2)->node) !=
+				CDS_FT_STATUS_OK ||
+			cds_ft_insert(c.ft, k_other, 8, &node_alloc(3)->node) !=
+				CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_iter_create(c.ft, &iter) < 0)
+		abort();
+	if (pthread_create(&gate, NULL, ris_gate_thread, &c))
+		abort();
+	rcu_thread_offline();
+	uatomic_set(&c.go, 1);
+	while (!uatomic_read(&c.gate_up))
+		caa_cpu_relax();
+	rcu_thread_online();
+	/* One read-side section from here to the remove's return. */
+	rcu_read_lock();
+	if (ris_walk) {
+		/* k_other sorts first, then the target. */
+		if (cds_ft_lookup_first(c.ft, iter) != CDS_FT_STATUS_OK ||
+				cds_ft_next(c.ft, iter) != CDS_FT_STATUS_OK)
+			abort();
+	} else {
+		cds_ft_iter_set_key(iter, k_src, 8);
+		cds_ft_lookup(c.ft, iter);
+	}
+	if (cds_ft_iter_node(iter) != &target->node)
+		abort();
+	uatomic_set(&c.positioned, 1);
+	while (!uatomic_read(&c.rekey_done))
+		caa_cpu_relax();
+	s = cds_ft_remove(c.ft, iter, &target->node);
+	rcu_read_unlock();
+	rcu_thread_offline();
+	pthread_join(gate, NULL);
+	rcu_thread_online();
+	cds_ft_iter_destroy(iter);
+	if (c.rekey != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "iter stale after rekey: rekey refused (%s)\n",
+			cds_ft_status_to_string(c.rekey));
+		ret = -1;
+	}
+	if (s == CDS_FT_STATUS_OK) {
+		fprintf(stderr, "iter stale after rekey: the remove acted on a "
+			"node the rekey had moved to another key\n");
+		node_free_rcu(target);
+		ret = -1;
+	} else if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "iter stale after rekey: remove: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	} else {
+		rcu_read_lock();
+		if (cds_ft_eager_lookup_key(c.ft, k_dst, 8, 0, &found) !=
+				CDS_FT_STATUS_OK || found != &target->node) {
+			fprintf(stderr, "iter stale after rekey: the node is "
+				"not at its new key\n");
+			ret = -1;
+		}
+		rcu_read_unlock();
+	}
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+/* test_iter_stale_after_rekey, positioned by a walk of the list. */
+static int test_iter_stale_after_rekey_walk(void)
+{
+	int ret;
+
+	ris_walk = 1;
+	ret = test_iter_stale_after_rekey();
+	ris_walk = 0;
+	return ret;
+}
+
+/*
+ * The same stale iterator, on an external-sync trie which can host a
+ * rekey.  Such a trie is always coherent, so its bulk gate takes no
+ * grace period at all.  The gate is clear at the lookup and at the
+ * remove.  The remove must still answer NOT_FOUND, and leave the node
+ * at its new key.
+ *
+ * The trie holds the same three keys as in test_iter_stale_after_rekey.
+ * The main thread looks the key up and removes the node in one
+ * read-side section.  Between the two, a second thread runs the whole
+ * rekey.  The test's mutex is the writer exclusion which the
+ * external-sync mode asks of the caller.
+ */
+struct rie_ctx {
+	struct cds_ft *ft;
+	pthread_mutex_t *wlock;
+	int positioned;
+	int rekey_done;
+	enum cds_ft_status rekey;
+};
+
+static void *rie_rekey_thread(void *arg)
+{
+	struct rie_ctx *c = (struct rie_ctx *) arg;
+
+	rcu_register_thread();
+	rcu_thread_offline();
+	while (!uatomic_read(&c->positioned))
+		caa_cpu_relax();
+	rcu_thread_online();
+	pthread_mutex_lock(c->wlock);
+	c->rekey = cds_ft_rekey_graft(c->ft, ris_dst, sizeof(ris_dst),
+		ris_src, sizeof(ris_src));
+	pthread_mutex_unlock(c->wlock);
+	uatomic_set(&c->rekey_done, 1);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int test_iter_stale_after_rekey_ext(void)
+{
+	uint8_t k_src[8] = { 0, 1, 2, 3, 4, 5, 6, 0x40 };
+	uint8_t k_dst[8] = { 0, 1, 2, 3, 4, 5, 7, 0x40 };
+	uint8_t k_sib[8] = { 0, 1, 2, 3, 4, 5, 6, 0x41 };
+	uint8_t k_other[8] = { 0, 1, 2, 3, 4, 5, 5, 0x40 };
+	pthread_mutex_t wlock = PTHREAD_MUTEX_INITIALIZER;
+	struct cds_ft_group_attr *gattr;
+	struct ft_test_node *target;
+	struct cds_ft_node *found;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct rie_ctx c;
+	enum cds_ft_status s;
+	pthread_t t;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.wlock = &wlock;
+	if (cds_ft_group_attr_create(&gattr) < 0 ||
+			cds_ft_group_attr_set_key_len(gattr, 8) < 0 ||
+			cds_ft_group_attr_set_ordered_list(gattr, true) < 0 ||
+			cds_ft_group_attr_set_rekey(gattr, true) < 0 ||
+			cds_ft_group_attr_set_writer_sync(gattr,
+				CDS_FT_WRITER_EXTERNAL_SYNC) < 0 ||
+			cds_ft_group_create(gattr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(gattr);
+	if (cds_ft_create(group, NULL, &c.ft) < 0)
+		abort();
+	target = node_alloc(1);
+	rcu_read_lock();
+	if (cds_ft_insert(c.ft, k_src, 8, &target->node) != CDS_FT_STATUS_OK ||
+			cds_ft_insert(c.ft, k_sib, 8, &node_alloc(2)->node) !=
+				CDS_FT_STATUS_OK ||
+			cds_ft_insert(c.ft, k_other, 8, &node_alloc(3)->node) !=
+				CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_iter_create(c.ft, &iter) < 0)
+		abort();
+	if (pthread_create(&t, NULL, rie_rekey_thread, &c))
+		abort();
+	/* One read-side section from here to the remove's return. */
+	rcu_read_lock();
+	cds_ft_iter_set_key(iter, k_src, 8);
+	cds_ft_lookup(c.ft, iter);
+	if (cds_ft_iter_node(iter) != &target->node)
+		abort();
+	uatomic_set(&c.positioned, 1);
+	while (!uatomic_read(&c.rekey_done))
+		caa_cpu_relax();
+	pthread_mutex_lock(&wlock);
+	s = cds_ft_remove(c.ft, iter, &target->node);
+	pthread_mutex_unlock(&wlock);
+	rcu_read_unlock();
+	rcu_thread_offline();
+	pthread_join(t, NULL);
+	rcu_thread_online();
+	cds_ft_iter_destroy(iter);
+	if (c.rekey != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "iter stale after rekey (ext): rekey refused "
+			"(%s)\n", cds_ft_status_to_string(c.rekey));
+		ret = -1;
+	}
+	if (s == CDS_FT_STATUS_OK) {
+		fprintf(stderr, "iter stale after rekey (ext): the remove acted "
+			"on a node the rekey had moved to another key\n");
+		node_free_rcu(target);
+		ret = -1;
+	} else if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "iter stale after rekey (ext): remove: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	} else {
+		rcu_read_lock();
+		if (cds_ft_eager_lookup_key(c.ft, k_dst, 8, 0, &found) !=
+				CDS_FT_STATUS_OK || found != &target->node) {
+			fprintf(stderr, "iter stale after rekey (ext): the node "
+				"is not at its new key\n");
+			ret = -1;
+		}
+		rcu_read_unlock();
+	}
+	pthread_mutex_lock(&wlock);
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	pthread_mutex_unlock(&wlock);
+	return ret;
+}
+
+/*
+ * A remove through an iterator positioned on the source of a graft.
+ * The graft moves the node into the destination, and enters only the
+ * destination's gate.  The remove on the source must answer NOT_FOUND,
+ * and the node must stay in the destination.
+ */
+static int test_iter_stale_after_graft_source(void)
+{
+	struct ft_test_node *n1 = node_alloc(1), *n2 = node_alloc(2);
+	struct cds_ft *dst, *src = NULL;
+	struct cds_ft_group *group;
+	struct cds_ft_node *found;
+	struct cds_ft_iter *iter;
+	enum cds_ft_status s;
+	int ret = 0;
+
+	dst = create_varlen_fine_lock_ft(&group);
+	if (cds_ft_create(group, NULL, &src) < 0 ||
+			cds_ft_insert(src, (const uint8_t *) "lo", 2,
+				&n1->node) != CDS_FT_STATUS_OK ||
+			cds_ft_insert(src, (const uint8_t *) "lp", 2,
+				&n2->node) != CDS_FT_STATUS_OK)
+		abort();
+	cds_ft_make_exclusive(src);	/* the source must be exclusive to graft */
+	if (cds_ft_iter_create(src, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_iter_set_key(iter, (const uint8_t *) "lo", 2);
+	cds_ft_lookup(src, iter);
+	if (cds_ft_iter_node(iter) != &n1->node)
+		abort();
+	s = cds_ft_graft(dst, (const uint8_t *) "he", 2, src);
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "iter stale after graft: graft: %s\n",
+			cds_ft_status_to_string(s));
+		abort();
+	}
+	s = cds_ft_remove(src, iter, &n1->node);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "iter stale after graft: the remove on the "
+			"source answered %s\n", cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (cds_ft_eager_lookup_key(dst, (const uint8_t *) "helo", 4, 0,
+			&found) != CDS_FT_STATUS_OK || found != &n1->node) {
+		fprintf(stderr, "iter stale after graft: the node is not in "
+			"the destination\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	cds_ft_destroy(src);
+	if (drain_and_destroy(dst, group))
+		ret = -1;
+	return ret;
+}
+
 static int test_seam_red_root(void)
 {
 	return seam_red_expect_abort(_cds_ft_debug_seam_red,
@@ -55219,6 +55575,10 @@ int main(int argc, char **argv)
 	RUN_TEST(test_seam_red_born);
 	RUN_TEST(test_nr_child_red_live);
 	RUN_TEST(test_redescend_scope_gate);
+	RUN_TEST(test_iter_stale_after_rekey);
+	RUN_TEST(test_iter_stale_after_rekey_walk);
+	RUN_TEST(test_iter_stale_after_rekey_ext);
+	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);
 	RUN_TEST(test_external_sync_in_contract);
