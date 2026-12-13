@@ -89,8 +89,9 @@ bool ft_rekey_fault_miss(void)
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * Test hook (_cds_ft_debug_two_descents_set_hook): called between the two
- * descents of each pair.  A test uses it to commit a change on the path
- * there, so that the pair disagrees.  NULL: no hook.
+ * descents of each pair, in ft_lookup_two_descents and ft_ineq_two_pass.  A
+ * test uses it to commit a change on the path there, so that the pair
+ * disagrees.  NULL: no hook.
  */
 static void (*ft_two_descents_hook)(struct cds_ft *ft);
 #endif
@@ -100,8 +101,24 @@ static void (*ft_two_descents_hook)(struct cds_ft *ft);
  * caller's iterator ends up exactly as a single successful descent would leave
  * it.  Retries on disagreement: an incoherent view cannot be repaired, only
  * re-taken.  This makes a reader LOCK-FREE (not wait-free) for as long as
- * writers keep changing the path it is reading.  The two descents run only
- * inside a move window.
+ * writers keep changing the path it is reading.
+ *
+ * The retries last only while the move window the reader started in is
+ * open.  After a disagreement, the loop reads the move gate again
+ * (ft_move_window).  If the gate is lowered, or raised again for a new
+ * window, the loop ends and one descent gives the result.  The gate may
+ * already be lowered at the loop's first read, after the caller's check.
+ * The loop then ends at its first disagreement.  One descent is
+ * then coherent, for two reasons:
+ *  - ft_move_window reads the gate with an acquire, which pairs with the
+ *    releases at the gate.  So the descent sees every flip of the window
+ *    which has ended.
+ *  - A later window flips nothing before this read-side section ends.  It
+ *    waits for the section in its gate's grace period.
+ * Without this, writers which keep changing the path keep the reader
+ * retrying after the move has ended (test_two_descents_gate_lowered).
+ * An always-coherent trie has no gate grace period, so the second reason
+ * does not hold there.  Its readers retry until a pair agrees.
  */
 static
 enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
@@ -112,8 +129,10 @@ enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
 	struct cds_ft_node *n1 = NULL, *n2 = NULL;
 	struct ft_visit_witness w1, w2;
 	enum cds_ft_status st1, st2;
+	unsigned long window, cur;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
+	window = ft_move_window(ft);
 	for (;;) {
 		ft_witness_init(&w1);
 		st1 = do_cds_ft_lookup_precise_wit(ft, key, key_len,
@@ -138,7 +157,16 @@ enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
 				*result_node = n2;
 			return st2;
 		}
+		cur = ft_move_window(ft);
+		if (!cur || cur != window)
+			break;
 	}
+	ft_witness_init(&w1);
+	st1 = do_cds_ft_lookup_precise_wit(ft, key, key_len, key_readable_pad,
+			&n1, iter, &w1, skip_compressed);
+	if (result_node)
+		*result_node = n1;
+	return st1;
 }
 
 /*

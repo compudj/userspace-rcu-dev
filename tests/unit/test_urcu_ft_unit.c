@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 433 in every build, and 512
+ * NR_TESTS_DLM_FAULT groups counted above: 436 in every build, and 515
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (512 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (515 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (433 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (436 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -32881,6 +32881,263 @@ static int test_redescend_scope_gate(void)
 }
 
 /*
+ * A coherent lookup whose pairs of descents keep disagreeing.  The move
+ * gate is lowered during the first pair.  The lookup must then stop
+ * retrying: a single descent is coherent.
+ *
+ * The trie has rekey on and holds TDE_KEY.  The test runs three threads:
+ *  1. The gate thread raises the move gate, as a rekey does
+ *     (_cds_ft_debug_move_gate_enter).  It then waits in the gate's grace
+ *     period.  The main thread stays offline meanwhile, so that the grace
+ *     period can end.
+ *  2. Once the gate is up, the main thread looks TDE_KEY up with
+ *     cds_ft_lookup, so it runs the two descents.  A hook runs between the
+ *     two descents of each pair (_cds_ft_debug_two_descents_set_hook).  At
+ *     the first pair, the hook has the gate thread lower the gate.  For the
+ *     first TDE_FORCE pairs, it has the writer thread change the path.  The
+ *     writer inserts TDE_NR_SIB keys just above TDE_KEY at one request.  It
+ *     removes them at the next.  So the two descents disagree.  After
+ *     TDE_FORCE pairs the hook changes nothing, so that a broken build
+ *     still ends and reports.
+ *  3. The writer thread serves those requests.
+ * The hook does nothing in the writer thread's own lookups.
+ *
+ * Two variants:
+ *  - _ge looks the key up with cds_ft_lookup_ge, which runs the
+ *    relational two-pass (ft_ineq_two_pass).
+ *  - _reraise has the gate thread raise the gate again, right after it
+ *    lowered it.  That new window waits in its grace period for the main
+ *    thread's section.  The lookup must still see that the window it
+ *    started in has ended.  Otherwise the lookup keeps retrying while the
+ *    writer changes the path, and the new window waits for the lookup.
+ *
+ * The test fails if the lookup did not find the key.  It also fails if the
+ * lookup ran no pair, or a pair after the one which lowered the gate.  The
+ * hook exists only in an rcu-debug build.  Other builds skip the test.
+ */
+#define TDE_KEY		0x0001020304050600ULL
+#define TDE_NR_SIB	48
+#define TDE_FORCE	50
+
+struct tde_ctx {
+	struct cds_ft *ft;
+	int go;			/* main is offline: raise the gate */
+	int gate_up;		/* the gate's grace period has ended */
+	int lower;		/* request: lower the gate */
+	int lowered;
+	int reraise;		/* raise the gate again after lowering it */
+	int reraised;		/* the new raise is published */
+	int req;		/* writer requests made */
+	int done;		/* writer requests served */
+	int stop;
+	unsigned long pairs;	/* pairs of descents seen by the hook */
+	pthread_t reader;
+};
+
+static struct tde_ctx *tde_cur;
+static int tde_ge;		/* look up with cds_ft_lookup_ge */
+static int tde_reraise;		/* raise the gate again after lowering */
+
+/* Called between two descents: lower the gate, and change the path. */
+static void tde_pair_hook(struct cds_ft *ft)
+{
+	struct tde_ctx *c = tde_cur;
+	int r;
+
+	(void) ft;
+	if (!pthread_equal(pthread_self(), c->reader))
+		return;		/* the writer's own lookups */
+	if (c->pairs++ >= TDE_FORCE)
+		return;
+	if (c->pairs == 1) {
+		uatomic_set(&c->lower, 1);
+		while (!uatomic_read(&c->lowered))
+			caa_cpu_relax();
+		/* The new raise publishes the gate before its grace period. */
+		while (c->reraise && !_cds_ft_debug_bulk_active(ft))
+			caa_cpu_relax();
+	}
+	r = uatomic_add_return(&c->req, 1);
+	while (uatomic_read(&c->done) != r)
+		caa_cpu_relax();
+}
+
+static void *tde_gate_thread(void *arg)
+{
+	struct tde_ctx *c = (struct tde_ctx *) arg;
+
+	rcu_register_thread();
+	rcu_thread_offline();
+	while (!uatomic_read(&c->go))
+		caa_cpu_relax();
+	rcu_thread_online();
+	_cds_ft_debug_move_gate_enter(c->ft);
+	uatomic_set(&c->gate_up, 1);
+	rcu_thread_offline();
+	while (!uatomic_read(&c->lower))
+		caa_cpu_relax();
+	rcu_thread_online();
+	_cds_ft_debug_move_gate_exit(c->ft);
+	uatomic_set(&c->lowered, 1);
+	if (c->reraise) {
+		/* Waits in its grace period for the main thread's section. */
+		_cds_ft_debug_move_gate_enter(c->ft);
+		_cds_ft_debug_move_gate_exit(c->ft);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/* Serve each request: insert the siblings, or remove them. */
+static void *tde_writer_thread(void *arg)
+{
+	struct tde_ctx *c = (struct tde_ctx *) arg;
+	struct ft_test_node *n[TDE_NR_SIB] = { NULL };
+	int served = 0;
+	unsigned int j;
+
+	rcu_register_thread();
+	while (!uatomic_read(&c->stop)) {
+		if (uatomic_read(&c->req) == served) {
+			rcu_quiescent_state();
+			caa_cpu_relax();
+			continue;
+		}
+		for (j = 0; j < TDE_NR_SIB; j++) {
+			struct cds_ft_iter *iter;
+			uint8_t k[8];
+
+			if (!(served & 1)) {
+				n[j] = node_alloc(TDE_KEY + 1 + j);
+				rcu_read_lock();
+				if (insert_u64(c->ft, TDE_KEY + 1 + j, n[j]) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				rcu_read_unlock();
+				continue;
+			}
+			if (cds_ft_iter_create(c->ft, &iter) < 0)
+				abort();
+			cds_ft_u64_to_key(c->ft, TDE_KEY + 1 + j, k,
+				CDS_FT_LEN_DEFAULT);
+			rcu_read_lock();
+			cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+			cds_ft_lookup(c->ft, iter);
+			if (cds_ft_remove(c->ft, iter, &n[j]->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			node_free_rcu(n[j]);
+			n[j] = NULL;
+			rcu_read_unlock();
+			cds_ft_iter_destroy(iter);
+		}
+		uatomic_set(&c->done, ++served);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int test_two_descents_gate_lowered(void)
+{
+	struct tde_ctx c;
+	pthread_t gate, w;
+	struct ft_test_node *target;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	enum cds_ft_status s;
+	struct cds_ft_node *found;
+	uint8_t k[8];
+	int ret = 0;
+
+	if (!_cds_ft_debug_two_descents_set_hook) {
+		diag("two descents, gate lowered: no hook in this build; "
+			"skipped");
+		return 0;
+	}
+	memset(&c, 0, sizeof(c));
+	c.reader = pthread_self();
+	c.reraise = tde_reraise;
+	c.ft = create_fixed_ord_rekey_ft(8, &group);
+	target = node_alloc(TDE_KEY);
+	rcu_read_lock();
+	if (insert_u64(c.ft, TDE_KEY, target) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_iter_create(c.ft, &iter) < 0)
+		abort();
+	tde_cur = &c;
+	if (pthread_create(&gate, NULL, tde_gate_thread, &c) ||
+			pthread_create(&w, NULL, tde_writer_thread, &c))
+		abort();
+	rcu_thread_offline();
+	uatomic_set(&c.go, 1);
+	while (!uatomic_read(&c.gate_up))
+		caa_cpu_relax();
+	rcu_thread_online();
+	_cds_ft_debug_two_descents_set_hook(tde_pair_hook);
+	cds_ft_u64_to_key(c.ft, TDE_KEY, k, CDS_FT_LEN_DEFAULT);
+	rcu_read_lock();
+	cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+	s = tde_ge ? cds_ft_lookup_ge(c.ft, iter) : cds_ft_lookup(c.ft, iter);
+	found = s == CDS_FT_STATUS_OK ? cds_ft_iter_node(iter) : NULL;
+	rcu_read_unlock();
+	_cds_ft_debug_two_descents_set_hook(NULL);
+	rcu_thread_offline();
+	if (!uatomic_read(&c.lower)) {
+		/* No pair ran: lower the gate here. */
+		uatomic_set(&c.lower, 1);
+	}
+	pthread_join(gate, NULL);
+	uatomic_set(&c.stop, 1);
+	pthread_join(w, NULL);
+	rcu_thread_online();
+	cds_ft_iter_destroy(iter);
+	diag("two descents, gate lowered%s: %lu pair(s) of descents, %d "
+		"forced by the writer", tde_ge ? " (ge)" :
+		tde_reraise ? " (reraise)" : "", c.pairs,
+		uatomic_read(&c.done));
+	if (s != CDS_FT_STATUS_OK || found != &target->node) {
+		fprintf(stderr, "two descents, gate lowered: lookup: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (!c.pairs) {
+		fprintf(stderr, "two descents, gate lowered: the lookup "
+			"ran no pair of descents\n");
+		ret = -1;
+	} else if (c.pairs > 1) {
+		fprintf(stderr, "two descents, gate lowered: %lu pair(s) "
+			"of descents after the gate was lowered\n",
+			c.pairs - 1);
+		ret = -1;
+	}
+	/* This frees the target and what the writer left in. */
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_two_descents_gate_lowered_ge(void)
+{
+	int ret;
+
+	tde_ge = 1;
+	ret = test_two_descents_gate_lowered();
+	tde_ge = 0;
+	return ret;
+}
+
+static int test_two_descents_gate_lowered_reraise(void)
+{
+	int ret;
+
+	tde_reraise = 1;
+	ret = test_two_descents_gate_lowered();
+	tde_reraise = 0;
+	return ret;
+}
+
+/*
  * A remove whose iterator was positioned before a rekey moved its node.
  * The gate is lowered with no grace period after the rekey's flip.  So
  * the remove's writer scope sees the gate clear, although the node is
@@ -55575,6 +55832,9 @@ int main(int argc, char **argv)
 	RUN_TEST(test_seam_red_born);
 	RUN_TEST(test_nr_child_red_live);
 	RUN_TEST(test_redescend_scope_gate);
+	RUN_TEST(test_two_descents_gate_lowered);
+	RUN_TEST(test_two_descents_gate_lowered_ge);
+	RUN_TEST(test_two_descents_gate_lowered_reraise);
 	RUN_TEST(test_iter_stale_after_rekey);
 	RUN_TEST(test_iter_stale_after_rekey_walk);
 	RUN_TEST(test_iter_stale_after_rekey_ext);

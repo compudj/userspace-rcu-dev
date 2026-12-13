@@ -3284,9 +3284,16 @@ struct cds_ft {
 	 * of moves costs ~one GP in total.  This is the batching shape of
 	 * src/urcu-call-rcu-impl.h's splice + single synchronize_rcu.  Access
 	 * only through ft_move_gate_enter / ft_move_gate_exit /
-	 * ft_move_active.
+	 * ft_move_active / ft_move_window.
 	 */
 	unsigned long move_active;
+	/*
+	 * The number of the current move window, never 0.  Each raise
+	 * stores a new number in @move_active.  So a lowering followed by a
+	 * new raise still changes the value which a reader sees
+	 * (ft_lookup_two_descents).  Written under @move_gate_lock.
+	 */
+	unsigned long move_window;
 	pthread_mutex_t move_gate_lock;
 	pthread_cond_t move_gate_cond;
 	unsigned long move_gate_nr;	/* COHERENT holders (rekey) */
@@ -5623,6 +5630,27 @@ bool ft_move_active(const struct cds_ft *ft)
 }
 
 /*
+ * Return the current move window, for a reader on the coherent path
+ * (ft_lookup_two_descents, ft_ineq_two_pass).  Return 0 once the gate is
+ * lowered, otherwise the window's number (@move_window).  The acquire
+ * pairs with the releases in ft_bulk_gate_enter_gp and ft_bulk_gate_exit.
+ * So a reader which finds 0, or a value other than the one it started
+ * with, sees every flip of the window which has ended.
+ */
+static inline
+unsigned long ft_move_window(const struct cds_ft *ft)
+{
+	/*
+	 * This gate takes no grace period, so a later move does not wait
+	 * for the reader.  Return a constant: the reader then retries until
+	 * a pair agrees.
+	 */
+	if (ft->rekey_always_coherent)
+		return 1;
+	return uatomic_load(&ft->move_active, CMM_ACQUIRE);
+}
+
+/*
  * Is any BULK op live?  This is the writer-side tier-1 gate that G5.5 turns
  * on.  It is false in steady state and costs ONE trie-level load.  When it is
  * true, a FINE trie's point op RE-TAKES the FT-wide writer lock instead of
@@ -5940,7 +5968,10 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 			FT_BG_TALLY(ft_bg_gp_saved);
 	}
 	if (kind == FT_BULK_COHERENT && ft->move_gate_nr++ == 0) {
-		uatomic_store(&ft->move_active, 1);
+		if (++ft->move_window == 0)
+			ft->move_window = 1;
+		/* Release: see ft_move_window. */
+		uatomic_store(&ft->move_active, ft->move_window, CMM_RELEASE);
 		/*
 		 * A READER word, so every mode that has a reader to TRANSITION
 		 * needs the fence.  An ALWAYS-COHERENT trie has none.  Its
@@ -5955,8 +5986,8 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * cannot drop (see @rekey_always_coherent).
 		 *
 		 * The store stays, for the reason the @bulk_state store does.
-		 * It is one relaxed word, and it keeps the two paths reading
-		 * alike.
+		 * It is one word, stored with a release, and it keeps the two
+		 * paths reading alike.
 		 */
 		if (!ft->rekey_always_coherent) {
 			own_gp = true;
@@ -6250,7 +6281,8 @@ void ft_move_gate_enter(struct cds_ft *ft)
  * everything before it clears.  Nothing checked it.
  *
  * A flip-txn that is still open is exactly "something not published yet".  So
- * count them per thread and assert none is left at the last bracket.
+ * count them per thread and assert that none is left at each COHERENT
+ * mover's exit.
  *
  * The counter is also REPORTED (max seen).  A silent zero here could mean
  * "the premise holds".  It could also mean "this TU's copy of the counter was
@@ -6294,12 +6326,19 @@ void ft_bulk_gate_exit(struct cds_ft *ft, enum ft_bulk_kind kind)
 	 * on the way out.  A peer that still sees a word set merely runs the
 	 * more conservative rule once more.  That is never wrong, only slower.
 	 */
-	if (kind == FT_BULK_COHERENT && --ft->move_gate_nr == 0) {
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG) || defined(FT_DEBUG_GATE_PENDING)
-		/* Nothing of this mover's may still be unpublished here. */
+	/*
+	 * Each mover must publish its flips before its own exit, not only
+	 * the last one out.  A reader sees an earlier mover's flips only
+	 * through the lock order: that exit comes before the last mover's
+	 * release of @move_active.
+	 */
+	if (kind == FT_BULK_COHERENT)
 		urcu_assert_debug(!ft_flip_txn_open_nr);
 #endif
-		uatomic_store(&ft->move_active, 0);
+	if (kind == FT_BULK_COHERENT && --ft->move_gate_nr == 0) {
+		/* Release: see ft_move_window. */
+		uatomic_store(&ft->move_active, 0, CMM_RELEASE);
 	}
 	/*
 	 * Release: a point op which reads the new value sees the flip.

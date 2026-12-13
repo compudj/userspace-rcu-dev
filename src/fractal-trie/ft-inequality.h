@@ -2447,6 +2447,26 @@ bool ft_ineq_pin_search_key(struct cds_ft *ft, struct cds_ft_iter *iter,
 }
 
 /*
+ * The gate is down, or this reader's move window has ended
+ * (ft_ineq_two_pass).  But @iter may still sit on a position a coherent
+ * step confirmed while a move was in flight.  That move may have completed
+ * since, and moved the node.  The fast path would then hop the cells from
+ * the node's NEW place.  The step could land in the other namespace, below
+ * the key it returned last.  Instead descend once from the carried key:
+ * one descent is now coherent.  Dropping the carry returns the iterator to
+ * the fast path for the steps after that.
+ */
+static inline
+void ft_ineq_drop_carried_position(struct cds_ft_iter *iter)
+{
+	if (caa_unlikely(iter->node && iter->cache_valid &&
+			iter->pos_key_node == iter->node)) {
+		iter->pos_key_node = NULL;
+		iter->cache_valid = false;	/* top-descend from iter_key */
+	}
+}
+
+/*
  * The two-pass relational lookup itself.  Runs under the caller's RCU read-side
  * lock.  Both passes and the input snapshot must be one section.  Only within
  * it are the compared addresses meaningful and the pointers valid.
@@ -2455,7 +2475,11 @@ bool ft_ineq_pin_search_key(struct cds_ft *ft, struct cds_ft_iter *iter,
  * derivation cannot be repaired, only re-taken.  That makes a reader LOCK-FREE
  * (not wait-free) for as long as moves keep restructuring the neighbourhood it
  * is reading.  The design accepts this price inside a move window, and only
- * there.
+ * there.  Once the window the reader started in has ended, or the gate is
+ * found lowered, the loop ends and one pass gives the result, as in
+ * ft_lookup_two_descents.  An
+ * always-coherent trie is the exception: its readers retry until a pass
+ * pair agrees.
  */
 static
 enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -2465,8 +2489,10 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	struct ft_visit_witness w1, w2;
 	struct cds_ft_node *node1;
 	enum cds_ft_status st1, st2;
+	unsigned long window, cur;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
+	window = ft_move_window(ft);
 	ft_ineq_iter_state_save(iter, &in);
 	/*
 	 * AGREED DESIGN (with Mathieu, 2026-07-25): A CONTINUATION DOES NOT HOP
@@ -2512,6 +2538,10 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 					mode, limit, false, false, &w1);
 			node1 = iter->node;
 			ft_ineq_iter_state_restore(iter, &pinned);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+			if (caa_unlikely(ft_two_descents_hook != NULL))
+				ft_two_descents_hook(ft);
+#endif
 			ft_witness_init(&w2);
 			st2 = cds_ft_lookup_inequality_impl_shared(ft, iter,
 					mode, limit, false, false, &w2);
@@ -2527,26 +2557,15 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 			}
 		}
 		ft_ineq_iter_state_restore(iter, &in);
+		cur = ft_move_window(ft);
+		if (!cur || cur != window)
+			break;
 	}
-}
-
-/*
- * The gate is down, but @iter may still sit on a position a coherent step
- * confirmed while a move was in flight.  That move may have completed since,
- * and moved the node.  The fast path would then hop the cells from the
- * node's NEW place, and the step could land in the other namespace, below
- * the key it returned last.  Instead descend once from the carried key:
- * with no move in flight, one descent is coherent.  Dropping the carry
- * returns the iterator to the fast path for the steps after that.
- */
-static inline
-void ft_ineq_drop_carried_position(struct cds_ft_iter *iter)
-{
-	if (caa_unlikely(iter->node && iter->cache_valid &&
-			iter->pos_key_node == iter->node)) {
-		iter->pos_key_node = NULL;
-		iter->cache_valid = false;	/* top-descend from iter_key */
-	}
+	/* The window ended: one pass is coherent (ft_lookup_two_descents). */
+	ft_ineq_drop_carried_position(iter);
+	/* One pass confirms no position (see @pos_key_node). */
+	iter->pos_key_node = NULL;
+	return cds_ft_lookup_inequality(ft, iter, mode, limit);
 }
 
 /*
