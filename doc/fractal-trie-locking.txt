@@ -797,6 +797,15 @@ lane gets a CPU.  The argument, in short (from section 8):
   6. The writers which ignore the want set hold node locks for a
      bounded time (8.4).
 
+A bulk op on a FINE trie ends under the same condition.  Its wait for
+the gate's grace period rests on point 5.  That grace period waits for
+every read-side section, and a writer in ft_lane_refused_wait() keeps
+one.  A writer which holds @writer_lock ignores the want set (8.4).  So
+it can take the refused word again at each of its attempts.  Only the
+time limit of the wait (8.5) then bounds the waiting writer's section.
+The model doc/spin/lane-bw-bulk/ shows that, without that limit, the
+bulk op can wait forever.
+
 Real-time writers: a writer can wait on two bounded-wait mutexes,
 @writer_lock and the lane.  The bound holds only while their users get
 a CPU.  A SCHED_FIFO or SCHED_RR writer can keep another writer off
@@ -813,11 +822,23 @@ Models which check this:
   - doc/spin/bulk-lane/: every wait of a bulk op ends.  It models
     @bulk_lock, @writer_lock and the lane as FIFO, and has no want
     set.
+  - doc/spin/lane-bw-bulk/: the bounded-wait lane with the want set,
+    together with bulk ops, rank recount steps and writer promotions.
+    The bulk ops are a rekey and graft-like ops.  The model has the
+    gate, its grace period, @bulk_lock, @writer_lock and the
+    grace-period waits inside a bulk op (6.3).  The deadlock, safety
+    and progress properties hold, and the waits of a bulk op end.  The
+    red controls fail.
   - doc/litmus/FT-lane-active*: a writer can miss @active for a while.
 
-No model covers the bounded-wait lane together with bulk ops or rank
-episodes.  doc/spin/lane-bw/ has further limits (its
-RUN-REPORT-2026-12-11.txt gives the runs):
+doc/spin/lane-bw-bulk/ was run at up to 2 bulk ops, 3 writers and
+2 words, but not with all three at once.  Its RUN-REPORT-2026-12-12.txt
+gives the runs.  It only covers FINE tries.  It has no compaction and
+no reader promotion.  Like doc/spin/lane-bw/, it has no proxy refusals
+and counts the bound in grants, not in time.
+
+doc/spin/lane-bw/ has further limits (its RUN-REPORT-2026-12-11.txt
+gives the runs):
 
   - With 3 writers, only the progress check of a writer without a
     compaction covers 2 words.  The other runs of 3 writers on 2

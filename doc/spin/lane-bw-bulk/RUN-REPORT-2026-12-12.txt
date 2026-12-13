@@ -1,0 +1,336 @@
+RUN-REPORT.txt -- the small and mid tiers of batch.sh for lane-bw-bulk.pml
+Run 2026-12-12 by the runner.  Model md5 54e648cb3e540e5dc3842145e84a2063.
+Every out/<row>/lane-bw-bulk.pml has that md5.  The model follows
+userspace-rcu cce6a070 (HEAD of the tree at the time of the run).
+
+WHAT RAN
+  Only spin 6.5.2, gcc and pan ran, on the model.  Nothing in the
+  userspace-rcu tree was built or run.  The model and its knobs were not
+  changed.
+  batch.sh was run twice, with FILTER set to the exact row names:
+    - small tier: the 169 rows with MEMLIM <= 8000 MB, 24 at a time
+      (at most 24 x 10 GB = 240 GB of cgroup caps).  Before: 673 GB
+      available.
+    - mid tier: the 33 rows with MEMLIM = 30000 MB, 10 at a time
+      (at most 320 GB of caps).  Before: 667 GB available.
+  Each pan ran in its own systemd scope (run.sh), MemoryMax = MEMLIM +
+  2 GB, no swap, ulimit -c 0.  No pinning (batch.sh does not pin).
+
+NOT RUN: the big tier (MEMLIM 60000 MB), 22 rows:
+  h-{safe,p_bulk,p_wop,p_wlive,p_strand}-b2w3-nw2[-k], h-p_step-b2w3-nw2-k,
+  h-{safe,p_bulk,p_wop,p_wlive,p_strand}-b1w4[-k],     h-p_step-b1w4-k.
+  So nothing is claimed for 2 bulk ops + 3 writers + 2 words, nor for 4
+  writers.  Cost guess for that tier [guess]: the mid tier's -k liveness
+  rows took up to 13.8 GB and 1260 s; one size up is likely to exceed
+  them several times over, and some rows may hit the 60 GB limit or the
+  7200 s timeout (BIGT).
+
+RESULTS
+  tier   rows  expected  unexpected  complete (HOLD rows)  max mem    max pan time  sum pan time
+  small  169   169       0           122/122               5191 MB    64 s          2036 s
+                                                           (h-safe-v-a3) (h-p_wop-v-a3)
+  mid     33    33       0            33/33               13813 MB   1260 s        9904 s
+                                                           (h-p_wop-b1w3-nw2-k) (h-p_wop-b2w3-k)
+  Batch wall time: 166 s (small), 1458 s (mid).
+  "complete" = errors: 0, and no "Search not completed", "max search depth
+  too small", "out of memory" or "Interrupted" in pan.log.  So every HOLD
+  is a proof at its sizes [model].  The safety rows of the small tier are
+  breadth-first; the safety rows of the mid tier (3 writers) are
+  depth-first (-m20000000) and complete.  The liveness rows use pan -a -f
+  (weak fairness), NFAIR=3.
+
+CLAIMS, at the sizes run [model]
+  1. No invalid end state, and P_MUTEX, P_SEAM, P_ORDER, P_BULKEXCL,
+     P_WANT_SELF hold: every h-safe-* row of the two tiers (b1w2, b2w2,
+     b1w2-nw2, b2w2-nw2, b1w3, b2w3, b1w3-nw2, each with and without the
+     rank actors -k; the bfs 3-writer rows; the eleven variants
+     h-safe-v-* at 2 bulk ops, 2 writers, 2 words, rank actors; wops2,
+     wops2-loop, nobulk).  Also n-safe-b1w2 and n-safe-b2w2-nw2-k
+     (NO_TIMEOUT changes no safety result).
+  2. p_bulk, 3. p_wlive / p_wop / p_step, 4. p_strand hold in every h-*
+     row of the same sizes and variants.  p_wlive also with no bulk op
+     (h-p_wlive-nobulk, 3 writers, 2 words).
+  The NO_TIMEOUT rows n-p_{bulk,wop,wlive}-b1w2 fail as expected.  So
+  the liveness results depend on the time limit of the refused wait
+  (ft_lane_refused_wait) [model].
+  c-seamkeep-dl-{b1w2,b2w3,b1w2-nw2-k} hold (no deadlock with
+  RED_SEAM_KEEPS_WLOCK when no thread is a reader while it waits):
+  r-seamkeep-online-dl needs ONLINE (QSBR) to deadlock [model].
+
+UNEXPECTED ROWS: none.
+
+RED CONTROLS: all 44 r-* rows FAIL [model].  One trail per family was
+replayed (trail.sh) and read against the model.  Each fails for the bug
+its knob plants:
+  r-nocas-b1w2        P_MUTEX at depth 24: P2 takes word 0, P1 takes it
+                      too (the take ignores the holder).
+  r-nogategp-b1w2     P_BULKEXCL (bodyof==0) at depth 34: P2 keeps its
+                      FINE section, the gate's GP "waits for sections 0",
+                      bulk P0 gets @writer_lock and enters its body, and P2
+                      takes word 0 inside it.
+  r-dfs-nogategp-b2w3-nw2  assert(0) at lane-bw-bulk.pml:745, the
+                      P_BULKEXCL arm of a refused take of the bulk body:
+                      bulk P1 in its body, word 0 held by writer P3.
+                      Same bug, depth-first (89052 steps, not read in full).
+  r-seamkeep-pseam-b1w2  P_SEAM at depth 38: the seam starts its GP while
+                      P0 still holds @writer_lock.
+  r-seamkeep-online-dl-b1w2  invalid end state at depth 47: writers P1
+                      and P2 wait on @writer_lock while online (rd=6); the
+                      seam's GP waits for sections 6 with @writer_lock
+                      kept.  The print "unlock writer_lock" is only a label:
+                      under the red knob the unlock is compiled out.
+  r-flip-porder-b1w2  P_ORDER at :597 (wl_enqueue) at depth 80: P1 holds
+                      the lane, the gate rises, P1 enqueues on @writer_lock
+                      from inside the lane (breaks R1).
+  r-flip-dl-b1w2      invalid end state at depth 176: P1 in the lane waits
+                      on @writer_lock; P2 holds @writer_lock and waits on
+                      the lane; P0 waits on @writer_lock.
+  r-dfs-flip-dl-b2w3-nw2  invalid end state, depth-first (93238 steps);
+                      only the tail was read.
+  r-flip-p_strand-b1w2  acceptance cycle with no step in it: the end state
+                      is the same lane / @writer_lock deadlock (lane held by
+                      P2, which waits on @writer_lock; @writer_lock held by
+                      P1 = writer 1, which waits on the lane).
+  r-lnnb-p_wop-b1w2   cycle: P2 holds @writer_lock and gets the lane "PAST
+                      the oldest waiter" in every round; writer 1 waits on
+                      the lane for ever (no bound).  r-lnnb-p_step-b1w2-nw2-k:
+                      the same loop, P1 against the recount step.
+  r-wlnb-p_bulk-b1w2  cycle: P2 gets @writer_lock past the oldest waiter in
+                      every round; bulk P0 waits on @writer_lock for ever.
+  r-noact-p_wlive-b1w2  cycle: writer 1 (P1) is in the lane with retry 2,
+                      refused on word 0; P2 holds @writer_lock and retakes
+                      word 0 each op without queueing on the lane (it
+                      ignores lane.active / lane.global).
+  r-noseq-dl-b2w2     invalid end state at depth 106: bulk P1 enters the
+                      gate as non-owner with snap=1 and waits for
+                      gate_seq_done; owner P0 runs its GP, its body and its
+                      gate exit, but seq_done is compiled out (the
+                      "ft_bulk_gate_seq_done" print is only a label).  P1
+                      waits for ever.
+  NO_TIMEOUT, read too:
+  n-p_wop-b1w2        writer 1 (P1) is in ft_lane_refused_wait on word 0
+                      with no time limit.  P2 retakes word 0 in each op.
+                      The wait can pass only when the word is clear.  Weak
+                      fairness does not force that step, since the step
+                      is not enabled all the time.  The replay shows no
+                      START OF CYCLE mark ("acceptance cycle at depth 331"
+                      = trail end); the reading is from the final state.
+  n-p_bulk-b1w2       P2 in the refused wait keeps its bridging section;
+                      the gate GP of P0 waits for it (gpw=4); P1 loops on
+                      word 0 under @writer_lock.
+  The other rows of each family (b2w3 and b1w2-nw2-k sizes) fail with the
+  same assertion or the same kind of cycle.  They were not replayed.
+
+ALL ROWS (summary.sh)
+name                           mode         exp  res  verdict    complete     states   mem_MB   pan_s  wall  trail | flags
+h-safe-b1w2                    safety       HOLD HOLD OK         yes           63089  134.152    0.03     0  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP
+h-safe-b1w2-k                  safety       HOLD HOLD OK         yes         1583462  285.324    0.98     1  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE
+h-p_bulk-b1w2                  ltl:p_bulk   HOLD HOLD OK         yes           14272  236.081    0.04     0  - | -DBULK_LOOP -DBULK_OP
+h-p_bulk-b1w2-k                ltl:p_bulk   HOLD HOLD OK         yes          294356  263.523    1.32     1  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE
+h-p_wop-b1w2                   ltl:p_wop    HOLD HOLD OK         yes           15435  236.179    0.05     0  - | -DBULK_LOOP -DBULK_OP
+h-p_wop-b1w2-k                 ltl:p_wop    HOLD HOLD OK         yes          330512  265.476    1.86     2  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE
+h-p_wlive-b1w2                 ltl:p_wlive  HOLD HOLD OK         yes           10440  235.886    0.02     0  - | -DBULK_LOOP -DBULK_OP
+h-p_wlive-b1w2-k               ltl:p_wlive  HOLD HOLD OK         yes          215086  259.323     0.7     1  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE
+h-p_strand-b1w2                ltl:p_strand HOLD HOLD OK         yes           11021  235.886    0.03     0  - | -DBULK_LOOP -DBULK_OP
+h-p_strand-b1w2-k              ltl:p_strand HOLD HOLD OK         yes          250387  261.179    0.86     1  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE
+h-p_step-b1w2-k                ltl:p_step   HOLD HOLD OK         yes          328989  265.378    1.52     1  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE
+h-safe-b2w2                    safety       HOLD HOLD OK         yes          445164  170.676    0.25     0  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNBULK=2
+h-safe-b2w2-k                  safety       HOLD HOLD OK         yes         9111186 1046.555    8.31     8  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2
+h-p_bulk-b2w2                  ltl:p_bulk   HOLD HOLD OK         yes           91727  242.624    0.37     0  - | -DBULK_LOOP -DBULK_OP -DNBULK=2
+h-p_bulk-b2w2-k                ltl:p_bulk   HOLD HOLD OK         yes         1575651  385.593    8.78     9  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2
+h-p_wop-b2w2                   ltl:p_wop    HOLD HOLD OK         yes           95903  242.917    0.41     0  - | -DBULK_LOOP -DBULK_OP -DNBULK=2
+h-p_wop-b2w2-k                 ltl:p_wop    HOLD HOLD OK         yes         1715931  393.112      12    12  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2
+h-p_wlive-b2w2                 ltl:p_wlive  HOLD HOLD OK         yes           63184  241.159    0.16     0  - | -DBULK_LOOP -DBULK_OP -DNBULK=2
+h-p_wlive-b2w2-k               ltl:p_wlive  HOLD HOLD OK         yes         1103104  360.398    4.28     4  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2
+h-p_strand-b2w2                ltl:p_strand HOLD HOLD OK         yes           69446  241.452    0.18     0  - | -DBULK_LOOP -DBULK_OP -DNBULK=2
+h-p_strand-b2w2-k              ltl:p_strand HOLD HOLD OK         yes         1369791  374.655    6.24     6  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2
+h-p_step-b2w2-k                ltl:p_step   HOLD HOLD OK         yes         1706648  392.624    9.78    10  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2
+h-safe-b1w2-nw2                safety       HOLD HOLD OK         yes          182361  145.578    0.09     0  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNW=2
+h-safe-b1w2-nw2-k              safety       HOLD HOLD OK         yes         4627129  583.957    3.38     3  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2
+h-p_bulk-b1w2-nw2              ltl:p_bulk   HOLD HOLD OK         yes           37968  238.034    0.11     0  - | -DBULK_LOOP -DBULK_OP -DNW=2
+h-p_bulk-b1w2-nw2-k            ltl:p_bulk   HOLD HOLD OK         yes          821510  314.402    3.81     4  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2
+h-p_wop-b1w2-nw2               ltl:p_wop    HOLD HOLD OK         yes           41628  238.230    0.15     0  - | -DBULK_LOOP -DBULK_OP -DNW=2
+h-p_wop-b1w2-nw2-k             ltl:p_wop    HOLD HOLD OK         yes          924731  319.968    5.47     6  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2
+h-p_wlive-b1w2-nw2             ltl:p_wlive  HOLD HOLD OK         yes           29368  237.644    0.07     0  - | -DBULK_LOOP -DBULK_OP -DNW=2
+h-p_wlive-b1w2-nw2-k           ltl:p_wlive  HOLD HOLD OK         yes          642032  304.831    2.55     3  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2
+h-p_strand-b1w2-nw2            ltl:p_strand HOLD HOLD OK         yes           30624  237.741    0.08     0  - | -DBULK_LOOP -DBULK_OP -DNW=2
+h-p_strand-b1w2-nw2-k          ltl:p_strand HOLD HOLD OK         yes          704216  308.152    2.59     3  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2
+h-p_step-b1w2-nw2-k            ltl:p_step   HOLD HOLD OK         yes          921079  319.773    4.47     5  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2
+h-safe-b2w2-nw2                safety       HOLD HOLD OK         yes         1164342  241.379     0.7     1  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNW=2
+h-safe-b2w2-nw2-k              safety       HOLD HOLD OK         yes        25479148 2706.418    28.2    29  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2
+h-p_bulk-b2w2-nw2              ltl:p_bulk   HOLD HOLD OK         yes          218449  254.538     0.9     1  - | -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNW=2
+h-p_bulk-b2w2-nw2-k            ltl:p_bulk   HOLD HOLD OK         yes         4150314  649.460    23.9    24  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2
+h-p_wop-b2w2-nw2               ltl:p_wop    HOLD HOLD OK         yes          233327  255.319    1.07     1  - | -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNW=2
+h-p_wop-b2w2-nw2-k             ltl:p_wop    HOLD HOLD OK         yes         4576748  672.312    34.4    35  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2
+h-p_wlive-b2w2-nw2             ltl:p_wlive  HOLD HOLD OK         yes          162867  251.511    0.52     0  - | -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNW=2
+h-p_wlive-b2w2-nw2-k           ltl:p_wlive  HOLD HOLD OK         yes         3153499  596.237    15.2    16  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2
+h-p_strand-b2w2-nw2            ltl:p_strand HOLD HOLD OK         yes          178318  252.390    0.55     0  - | -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNW=2
+h-p_strand-b2w2-nw2-k          ltl:p_strand HOLD HOLD OK         yes         3719469  626.511    18.4    18  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2
+h-p_step-b2w2-nw2-k            ltl:p_step   HOLD HOLD OK         yes         4554338  671.042    27.7    27  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2
+h-bfs-b1w3                     safety       HOLD HOLD OK         yes         7595977  819.406    6.15     6  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNWR=3
+h-bfs-b2w3                     safety       HOLD HOLD OK         yes        38050451 4223.691    47.4    48  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNWR=3
+h-bfs-b1w3-nw2                 safety       HOLD HOLD OK         yes        40749304 4487.949    48.1    49  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNWR=3 -DNW=2
+h-safe-v-seam2                 safety       HOLD HOLD OK         yes        25825315 2731.027    28.5    29  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=2
+h-p_bulk-v-seam2               ltl:p_bulk   HOLD HOLD OK         yes         4238898  654.538    24.6    25  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=2
+h-p_wop-v-seam2                ltl:p_wop    HOLD HOLD OK         yes         4658620  676.902    34.9    35  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=2
+h-p_wlive-v-seam2              ltl:p_wlive  HOLD HOLD OK         yes         3197791  598.874    15.3    16  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=2
+h-p_strand-v-seam2             ltl:p_strand HOLD HOLD OK         yes         3763761  629.148    18.4    19  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=2
+h-p_step-v-seam2               ltl:p_step   HOLD HOLD OK         yes         4636687  675.730    28.8    29  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=2
+h-safe-v-seam0                 safety       HOLD HOLD OK         yes        25132981 2682.688    27.8    28  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=0
+h-p_bulk-v-seam0               ltl:p_bulk   HOLD HOLD OK         yes         4061730  643.796    23.2    23  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=0
+h-p_wop-v-seam0                ltl:p_wop    HOLD HOLD OK         yes         4494876  666.941    33.7    34  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=0
+h-p_wlive-v-seam0              ltl:p_wlive  HOLD HOLD OK         yes         3109207  592.917    15.1    15  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=0
+h-p_strand-v-seam0             ltl:p_strand HOLD HOLD OK         yes         3675177  623.191    18.1    18  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=0
+h-p_step-v-seam0               ltl:p_step   HOLD HOLD OK         yes         4471989  665.769    27.1    27  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNSEAM=0
+h-safe-v-online                safety       HOLD HOLD OK         yes        28463751 2976.828    32.1    32  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE
+h-p_bulk-v-online              ltl:p_bulk   HOLD HOLD OK         yes         5101913  738.327    29.9    30  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE
+h-p_wop-v-online               ltl:p_wop    HOLD HOLD OK         yes         5563667  762.937    39.9    40  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE
+h-p_wlive-v-online             ltl:p_wlive  HOLD HOLD OK         yes         3777670  667.527    17.6    18  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE
+h-p_strand-v-online            ltl:p_strand HOLD HOLD OK         yes         4445502  703.269    21.9    22  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE
+h-p_step-v-online              ltl:p_step   HOLD HOLD OK         yes         5541648  761.765    32.6    33  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE
+h-safe-v-online-seam2          safety       HOLD HOLD OK         yes        29061380 3021.848    33.6    34  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE -DNSEAM=2
+h-p_bulk-v-online-seam2        ltl:p_bulk   HOLD HOLD OK         yes         5282389  748.093    31.1    31  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE -DNSEAM=2
+h-p_wop-v-online-seam2         ltl:p_wop    HOLD HOLD OK         yes         5734828  772.312    40.9    41  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE -DNSEAM=2
+h-p_wlive-v-online-seam2       ltl:p_wlive  HOLD HOLD OK         yes         3867908  672.507    17.4    17  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE -DNSEAM=2
+h-p_strand-v-online-seam2      ltl:p_strand HOLD HOLD OK         yes         4535740  708.249    21.6    22  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE -DNSEAM=2
+h-p_step-v-online-seam2        ltl:p_step   HOLD HOLD OK         yes         5713271  771.140    33.4    33  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DONLINE -DNSEAM=2
+h-safe-v-nocoh                 safety       HOLD HOLD OK         yes        18203212 1956.516    18.3    19  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNO_COHERENT
+h-p_bulk-v-nocoh               ltl:p_bulk   HOLD HOLD OK         yes         2768734  506.882    15.5    15  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNO_COHERENT
+h-p_wop-v-nocoh                ltl:p_wop    HOLD HOLD OK         yes         3211322  530.515      23    23  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNO_COHERENT
+h-p_wlive-v-nocoh              ltl:p_wlive  HOLD HOLD OK         yes         2219681  477.585    10.2    10  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNO_COHERENT
+h-p_strand-v-nocoh             ltl:p_strand HOLD HOLD OK         yes         2602678  497.995    11.8    12  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNO_COHERENT
+h-p_step-v-nocoh               ltl:p_step   HOLD HOLD OK         yes         3197891  529.831    19.2    19  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNO_COHERENT
+h-safe-v-allcoh                safety       HOLD HOLD OK         yes        19840696 2160.129    20.7    21  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DALL_COHERENT
+h-p_bulk-v-allcoh              ltl:p_bulk   HOLD HOLD OK         yes         2768734  506.882    15.8    15  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DALL_COHERENT
+h-p_wop-v-allcoh               ltl:p_wop    HOLD HOLD OK         yes         3211322  530.515    23.4    23  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DALL_COHERENT
+h-p_wlive-v-allcoh             ltl:p_wlive  HOLD HOLD OK         yes         2219681  477.585    10.2    11  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DALL_COHERENT
+h-p_strand-v-allcoh            ltl:p_strand HOLD HOLD OK         yes         2602678  497.995    12.1    12  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DALL_COHERENT
+h-p_step-v-allcoh              ltl:p_step   HOLD HOLD OK         yes         3197891  529.831    19.8    20  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DALL_COHERENT
+h-safe-v-a3                    safety       HOLD HOLD OK         yes        45782913 5191.465      57    57  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLANE_AT=3 -DWANT_M=3
+h-p_bulk-v-a3                  ltl:p_bulk   HOLD HOLD OK         yes         7275047  959.616    42.8    43  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLANE_AT=3 -DWANT_M=3
+h-p_wop-v-a3                   ltl:p_wop    HOLD HOLD OK         yes         8058880 1001.413    64.1    64  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLANE_AT=3 -DWANT_M=3
+h-p_wlive-v-a3                 ltl:p_wlive  HOLD HOLD OK         yes         5519935  865.769    27.7    27  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLANE_AT=3 -DWANT_M=3
+h-p_strand-v-a3                ltl:p_strand HOLD HOLD OK         yes         6597862  923.386    33.9    34  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLANE_AT=3 -DWANT_M=3
+h-p_step-v-a3                  ltl:p_step   HOLD HOLD OK         yes         8019052  999.265    49.4    50  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLANE_AT=3 -DWANT_M=3
+h-safe-v-k0                    safety       HOLD HOLD OK         yes        11593374 1289.328      11    11  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_K0
+h-p_bulk-v-k0                  ltl:p_bulk   HOLD HOLD OK         yes         1898421  423.093      11    11  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_K0
+h-p_wop-v-k0                   ltl:p_wop    HOLD HOLD OK         yes         2073540  432.468    15.5    15  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_K0
+h-p_wlive-v-k0                 ltl:p_wlive  HOLD HOLD OK         yes         1274657  389.792    4.46     4  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_K0
+h-p_strand-v-k0                ltl:p_strand HOLD HOLD OK         yes         1657791  410.300    7.84     8  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_K0
+h-p_step-v-k0                  ltl:p_step   HOLD HOLD OK         yes         2063052  431.882    12.5    12  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_K0
+h-safe-v-fifo                  safety       HOLD HOLD OK         yes        18572379 1976.828      19    19  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=0 -DWL_B=0
+h-p_bulk-v-fifo                ltl:p_bulk   HOLD HOLD OK         yes         2880772  516.941    17.1    17  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=0 -DWL_B=0
+h-p_wop-v-fifo                 ltl:p_wop    HOLD HOLD OK         yes         3174333  532.566    24.1    24  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=0 -DWL_B=0
+h-p_wlive-v-fifo               ltl:p_wlive  HOLD HOLD OK         yes         2183839  479.636    10.7    10  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=0 -DWL_B=0
+h-p_strand-v-fifo              ltl:p_strand HOLD HOLD OK         yes         2563216  499.948    12.8    13  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=0 -DWL_B=0
+h-p_step-v-fifo                ltl:p_step   HOLD HOLD OK         yes         3153148  531.491    18.6    18  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=0 -DWL_B=0
+h-safe-v-b2                    safety       HOLD HOLD OK         yes        32042761 3401.926    38.8    39  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=2 -DWL_B=2
+h-p_bulk-v-b2                  ltl:p_bulk   HOLD HOLD OK         yes         5387220  779.050    30.7    31  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=2 -DWL_B=2
+h-p_wop-v-b2                   ltl:p_wop    HOLD HOLD OK         yes         5942113  808.737    44.2    44  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=2 -DWL_B=2
+h-p_wlive-v-b2                 ltl:p_wlive  HOLD HOLD OK         yes         4090560  709.812    19.7    20  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=2 -DWL_B=2
+h-p_strand-v-b2                ltl:p_strand HOLD HOLD OK         yes         4836162  749.655    23.6    23  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=2 -DWL_B=2
+h-p_step-v-b2                  ltl:p_step   HOLD HOLD OK         yes         5918504  807.468      37    37  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DLN_B=2 -DWL_B=2
+h-safe-v-m1                    safety       HOLD HOLD OK         yes        17124562 1841.965    17.7    18  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_M=1
+h-p_bulk-v-m1                  ltl:p_bulk   HOLD HOLD OK         yes         2779930  508.347    15.9    16  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_M=1
+h-p_wop-v-m1                   ltl:p_wop    HOLD HOLD OK         yes         3053553  522.898    22.7    23  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_M=1
+h-p_wlive-v-m1                 ltl:p_wlive  HOLD HOLD OK         yes         1963890  464.694    8.09     8  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_M=1
+h-p_strand-v-m1                ltl:p_strand HOLD HOLD OK         yes         2440277  490.183    11.7    11  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_M=1
+h-p_step-v-m1                  ltl:p_step   HOLD HOLD OK         yes         3039138  522.214    18.6    19  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DWANT_M=1
+h-safe-wops2                   safety       HOLD HOLD OK         yes         3071241  392.160    1.98     2  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_OP -DNBULK=2 -DWOPS=2 -DNW=2
+h-safe-wops2-loop              safety       HOLD HOLD OK         yes         2643504  361.301    1.66     2  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNBULK=2 -DWOPS=2 -DNW=2
+h-safe-nobulk                  safety       HOLD HOLD OK         yes         2818701  373.703    1.62     2  - | -DP_MUTEX -DP_ORDER -DP_WANT_SELF -DNBULK=0 -DNWR=3 -DNW=2
+h-p_wlive-nobulk               ltl:p_wlive  HOLD HOLD OK         yes          409581  267.624    1.29     1  - | -DNBULK=0 -DNWR=3 -DNW=2
+n-safe-b1w2                    safety       HOLD HOLD OK         yes           48481  132.688    0.02     0  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNO_TIMEOUT
+n-safe-b2w2-nw2-k              safety       HOLD HOLD OK         yes        21149950 2257.785    22.6    22  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNW=2 -DNO_TIMEOUT
+n-p_bulk-b1w2                  ltl:p_bulk   FAIL FAIL OK         n/a            2848  235.202    0.01     0  n-p_bulk-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DNO_TIMEOUT | acceptance cycle (at depth 2044)
+n-p_wop-b1w2                   ltl:p_wop    FAIL FAIL OK         n/a             628  235.007       0     0  n-p_wop-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DNO_TIMEOUT | acceptance cycle (at depth 698)
+n-p_wlive-b1w2                 ltl:p_wlive  FAIL FAIL OK         n/a            1482  235.105       0     0  n-p_wlive-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DNO_TIMEOUT | acceptance cycle (at depth 2015)
+r-nocas-b1w2                   safety       FAIL FAIL OK         n/a            1130  128.293       0     0  r-nocas-b1w2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_NOCAS | assertion violated (nheld[w]<=1) (at depth 24)
+r-seamkeep-pseam-b1w2          safety       FAIL FAIL OK         n/a            3552  128.488       0     0  r-seamkeep-pseam-b1w2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK | assertion violated ((( !(((rd>>id)&1))&& !((wholder==(id+1))))&& !(inlane[id]))&&(nown[id]==0)) (at depth 38)
+r-seamkeep-online-dl-b1w2      safety       FAIL FAIL OK         n/a            5545  128.684       0     1  r-seamkeep-online-dl-b1w2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_ORDER -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK -DONLINE | invalid end state (at depth 47)
+c-seamkeep-dl-b1w2             safety       HOLD HOLD OK         yes           62057  134.055    0.03     0  - | -DP_MUTEX -DP_ORDER -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK
+r-nogategp-b1w2                safety       FAIL FAIL OK         n/a            3950  128.586       0     0  r-nogategp-b1w2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_NO_GATE_GP | assertion violated (bodyof==0) (at depth 34)
+r-flip-porder-b1w2             safety       FAIL FAIL OK         n/a           20354  129.953    0.01     0  r-flip-porder-b1w2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE | assertion violated ((nown[id]==0)&& !(inlane[id])) (at depth 80)
+r-flip-dl-b1w2                 safety       FAIL FAIL OK         n/a           91449  136.398    0.04     0  r-flip-dl-b1w2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE | invalid end state (at depth 176)
+r-flip-p_strand-b1w2           ltl:p_strand FAIL FAIL OK         n/a            5266  235.398    0.02     0  r-flip-p_strand-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE | acceptance cycle (at depth 3850)
+r-lnnb-p_wlive-b1w2            ltl:p_wlive  FAIL FAIL OK         n/a            1744  235.105       0     0  r-lnnb-p_wlive-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND | acceptance cycle (at depth 2149)
+r-lnnb-p_wop-b1w2              ltl:p_wop    FAIL FAIL OK         n/a             772  235.105       0     0  r-lnnb-p_wop-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND | acceptance cycle (at depth 767)
+r-lnnb-p_strand-b1w2           ltl:p_strand FAIL FAIL OK         n/a            1744  235.105       0     0  r-lnnb-p_strand-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND | acceptance cycle (at depth 2149)
+r-wlnb-p_bulk-b1w2             ltl:p_bulk   FAIL FAIL OK         n/a             124  235.007       0     0  r-wlnb-p_bulk-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DWL_NOBOUND | acceptance cycle (at depth 677)
+r-wlnb-p_wop-b1w2              ltl:p_wop    FAIL FAIL OK         n/a            2114  235.202    0.01     0  r-wlnb-p_wop-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DWL_NOBOUND | acceptance cycle (at depth 375)
+r-noact-p_wlive-b1w2           ltl:p_wlive  FAIL FAIL OK         n/a            1760  235.105       0     0  r-noact-p_wlive-b1w2/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DNO_ACTIVE_CHECK | acceptance cycle (at depth 2131)
+r-nocas-b2w3                   safety       FAIL FAIL OK         n/a           22318  131.418    0.01     0  r-nocas-b2w3/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_NOCAS -DNBULK=2 -DNWR=3 | assertion violated (nheld[w]<=1) (at depth 26)
+r-seamkeep-pseam-b2w3          safety       FAIL FAIL OK         n/a          192781  150.754    0.12     1  r-seamkeep-pseam-b2w3/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK -DNBULK=2 -DNWR=3 | assertion violated ((( !(((rd>>id)&1))&& !((wholder==(id+1))))&& !(inlane[id]))&&(nown[id]==0)) (at depth 42)
+r-seamkeep-online-dl-b2w3      safety       FAIL FAIL OK         n/a          994884  226.242    0.69     0  r-seamkeep-online-dl-b2w3/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_ORDER -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK -DONLINE -DNBULK=2 -DNWR=3 | invalid end state (at depth 62)
+c-seamkeep-dl-b2w3             safety       HOLD HOLD OK         yes        37899541 4189.512      46    46  - | -DP_MUTEX -DP_ORDER -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK -DNBULK=2 -DNWR=3
+r-nogategp-b2w3                safety       FAIL FAIL OK         n/a          138008  145.480    0.08     1  r-nogategp-b2w3/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_NO_GATE_GP -DNBULK=2 -DNWR=3 | assertion violated (bodyof==0) (at depth 38)
+r-flip-porder-b2w3             safety       FAIL FAIL OK         n/a         2397021  353.098    1.77     2  r-flip-porder-b2w3/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE -DNBULK=2 -DNWR=3 | assertion violated ((nown[id]==0)&& !(inlane[id])) (at depth 81)
+r-flip-dl-b2w3                 safety       FAIL FAIL OK         n/a        22593000 2238.352    23.4    23  r-flip-dl-b2w3/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE -DNBULK=2 -DNWR=3 | invalid end state (at depth 166)
+r-flip-p_strand-b2w3           ltl:p_strand FAIL FAIL OK         n/a           63926  241.159    0.31     1  r-flip-p_strand-b2w3/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE -DNBULK=2 -DNWR=3 | acceptance cycle (at depth 104057)
+r-lnnb-p_wlive-b2w3            ltl:p_wlive  FAIL FAIL OK         n/a          720188  314.597    2.33     3  r-lnnb-p_wlive-b2w3/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND -DNBULK=2 -DNWR=3 | acceptance cycle (at depth 102985)
+r-lnnb-p_wop-b2w3              ltl:p_wop    FAIL FAIL OK         n/a          137194  253.562    0.71     1  r-lnnb-p_wop-b2w3/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND -DNBULK=2 -DNWR=3 | acceptance cycle (at depth 4628)
+r-lnnb-p_strand-b2w3           ltl:p_strand FAIL FAIL OK         n/a           63584  241.648    0.21     0  r-lnnb-p_strand-b2w3/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND -DNBULK=2 -DNWR=3 | acceptance cycle (at depth 97326)
+r-wlnb-p_bulk-b2w3             ltl:p_bulk   FAIL FAIL OK         n/a             851  235.105    0.01     0  r-wlnb-p_bulk-b2w3/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DWL_NOBOUND -DNBULK=2 -DNWR=3 | acceptance cycle (at depth 4534)
+r-wlnb-p_wop-b2w3              ltl:p_wop    FAIL FAIL OK         n/a         1296933  394.577    11.1    11  r-wlnb-p_wop-b2w3/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DWL_NOBOUND -DNBULK=2 -DNWR=3 | acceptance cycle (at depth 1517)
+r-noact-p_wlive-b2w3           ltl:p_wlive  FAIL FAIL OK         n/a          388296  278.269    1.23     1  r-noact-p_wlive-b2w3/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DNO_ACTIVE_CHECK -DNBULK=2 -DNWR=3 | acceptance cycle (at depth 94953)
+r-nocas-b1w2-nw2-k             safety       FAIL FAIL OK         n/a            7639  129.367       0     0  r-nocas-b1w2-nw2-k/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_NOCAS -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | assertion violated (nheld[w]<=1) (at depth 25)
+r-seamkeep-pseam-b1w2-nw2-k    safety       FAIL FAIL OK         n/a           53718  134.836    0.02     0  r-seamkeep-pseam-b1w2-nw2-k/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | assertion violated ((( !(((rd>>id)&1))&& !((wholder==(id+1))))&& !(inlane[id]))&&(nown[id]==0)) (at depth 40)
+r-seamkeep-online-dl-b1w2-nw2-k safety       FAIL FAIL OK         n/a          179178  148.312    0.09     0  r-seamkeep-online-dl-b1w2-nw2-k/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_ORDER -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK -DONLINE -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | invalid end state (at depth 53)
+c-seamkeep-dl-b1w2-nw2-k       safety       HOLD HOLD OK         yes         4651333  586.301    3.28     3  - | -DP_MUTEX -DP_ORDER -DBULK_LOOP -DBULK_OP -DRED_SEAM_KEEPS_WLOCK -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2
+r-nogategp-b1w2-nw2-k          safety       FAIL FAIL OK         n/a           38222  133.078    0.02     0  r-nogategp-b1w2-nw2-k/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_NO_GATE_GP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | assertion violated (bodyof==0) (at depth 35)
+r-flip-porder-b1w2-nw2-k       safety       FAIL FAIL OK         n/a           59434  135.324    0.03     0  r-flip-porder-b1w2-nw2-k/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | assertion violated ((nown[id]==0)&& !(inlane[id])) (at depth 40)
+r-flip-dl-b1w2-nw2-k           safety       FAIL FAIL OK         n/a          323389  162.570    0.17     0  r-flip-dl-b1w2-nw2-k/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | invalid end state (at depth 63)
+r-flip-p_strand-b1w2-nw2-k     ltl:p_strand FAIL FAIL OK         n/a            3483  235.593    0.02     0  r-flip-p_strand-b1w2-nw2-k/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DRED_FLIP_IN_LANE -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | acceptance cycle (at depth 15625)
+r-lnnb-p_wlive-b1w2-nw2-k      ltl:p_wlive  FAIL FAIL OK         n/a           44840  240.769    0.11     0  r-lnnb-p_wlive-b1w2-nw2-k/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | acceptance cycle (at depth 19409)
+r-lnnb-p_wop-b1w2-nw2-k        ltl:p_wop    FAIL FAIL OK         n/a            3964  235.691    0.03     0  r-lnnb-p_wop-b1w2-nw2-k/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | acceptance cycle (at depth 3345)
+r-lnnb-p_strand-b1w2-nw2-k     ltl:p_strand FAIL FAIL OK         n/a            4018  235.691    0.02     0  r-lnnb-p_strand-b1w2-nw2-k/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DLN_NOBOUND -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | acceptance cycle (at depth 3579)
+r-wlnb-p_bulk-b1w2-nw2-k       ltl:p_bulk   FAIL FAIL OK         n/a            1654  235.300    0.01     0  r-wlnb-p_bulk-b1w2-nw2-k/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DWL_NOBOUND -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | acceptance cycle (at depth 5343)
+r-wlnb-p_wop-b1w2-nw2-k        ltl:p_wop    FAIL FAIL OK         n/a          173492  257.859    1.53     1  r-wlnb-p_wop-b1w2-nw2-k/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DWL_NOBOUND -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | acceptance cycle (at depth 2195)
+r-noact-p_wlive-b1w2-nw2-k     ltl:p_wlive  FAIL FAIL OK         n/a           14036  237.058    0.09     0  r-noact-p_wlive-b1w2-nw2-k/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DNO_ACTIVE_CHECK -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 | acceptance cycle (at depth 15589)
+r-dfs-nogategp-b2w3-nw2        dfs          FAIL FAIL OK         n/a           75054  241.159    0.19     0  r-dfs-nogategp-b2w3-nw2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNWR=3 -DNW=2 -DRED_NO_GATE_GP | assertion violated 0 (at depth 89052)
+r-dfs-flip-dl-b2w3-nw2         dfs          FAIL FAIL OK         n/a           77830  241.257    0.19     0  r-dfs-flip-dl-b2w3-nw2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNWR=3 -DNW=2 -DRED_FLIP_IN_LANE | invalid end state (at depth 93238)
+r-lnnb-p_step-b1w2-nw2-k       ltl:p_step   FAIL FAIL OK         n/a           17864  237.448    0.08     0  r-lnnb-p_step-b1w2-nw2-k/short/lane-bw-bulk.pml.trail | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNW=2 -DLN_NOBOUND | acceptance cycle (at depth 1026)
+r-noseq-dl-b2w2                safety       FAIL FAIL OK         n/a          154837  142.355    0.09     0  r-noseq-dl-b2w2/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_OP -DNBULK=2 -DRED_NO_SEQ_DONE -DWOPS=1 | invalid end state (at depth 106)
+r-noseq-dl-b2w3                safety       FAIL FAIL OK         n/a         3648451  471.652    2.86     3  r-noseq-dl-b2w3/lane-bw-bulk.pml.trail | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_OP -DNBULK=2 -DNWR=3 -DRED_NO_SEQ_DONE -DWOPS=1 | invalid end state (at depth 130)
+h-safe-b1w3                    dfs          HOLD HOLD OK         yes          687961 1257.736    0.92     1  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNWR=3
+h-safe-b1w3-k                  dfs          HOLD HOLD OK         yes        11570167 2396.213    24.6    25  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3
+h-p_bulk-b1w3                  ltl:p_bulk   HOLD HOLD OK         yes         1205804 1298.069    5.69     6  - | -DBULK_LOOP -DBULK_OP -DNWR=3
+h-p_bulk-b1w3-k                ltl:p_bulk   HOLD HOLD OK         yes        20169778 3542.588     148   149  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3
+h-p_wop-b1w3                   ltl:p_wop    HOLD HOLD OK         yes         1372221 1306.955    8.24     9  - | -DBULK_LOOP -DBULK_OP -DNWR=3
+h-p_wop-b1w3-k                 ltl:p_wop    HOLD HOLD OK         yes        23117984 3700.010     240   240  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3
+h-p_wlive-b1w3                 ltl:p_wlive  HOLD HOLD OK         yes          952546 1284.494    3.76     4  - | -DBULK_LOOP -DBULK_OP -DNWR=3
+h-p_wlive-b1w3-k               ltl:p_wlive  HOLD HOLD OK         yes        15626650 3299.815    97.7    98  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3
+h-p_strand-b1w3                ltl:p_strand HOLD HOLD OK         yes         1043719 1289.377     3.8     4  - | -DBULK_LOOP -DBULK_OP -DNWR=3
+h-p_strand-b1w3-k              ltl:p_strand HOLD HOLD OK         yes        17886644 3420.615     107   107  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3
+h-p_step-b1w3-k                ltl:p_step   HOLD HOLD OK         yes        23079299 3697.959     193   194  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3
+h-safe-b2w3                    dfs          HOLD HOLD OK         yes         3154848 1510.861    5.43     6  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNWR=3
+h-safe-b2w3-k                  dfs          HOLD HOLD OK         yes        53369583 7654.893     162   163  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNWR=3
+h-p_bulk-b2w3                  ltl:p_bulk   HOLD HOLD OK         yes         5622507 1695.627    32.1    33  - | -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNWR=3
+h-p_bulk-b2w3-k                ltl:p_bulk   HOLD HOLD OK         yes        95094982 12753.186     793   793  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNWR=3
+h-p_wop-b2w3                   ltl:p_wop    HOLD HOLD OK         yes         6278467 1730.686    47.4    48  - | -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNWR=3
+h-p_wop-b2w3-k                 ltl:p_wop    HOLD HOLD OK         yes      1.0653386e+08 13364.026 1.26e+03  1260  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNWR=3
+h-p_wlive-b2w3                 ltl:p_wlive  HOLD HOLD OK         yes         4322064 1626.194    20.4    20  - | -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNWR=3
+h-p_wlive-b2w3-k               ltl:p_wlive  HOLD HOLD OK         yes        71600867 11498.108     505   505  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNWR=3
+h-p_strand-b2w3                ltl:p_strand HOLD HOLD OK         yes         5139606 1669.846    25.2    25  - | -DBULK_LOOP -DBULK_OP -DNBULK=2 -DNWR=3
+h-p_strand-b2w3-k              ltl:p_strand HOLD HOLD OK         yes        89708391 12465.295     680   681  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNWR=3
+h-p_step-b2w3-k                ltl:p_step   HOLD HOLD OK         yes      1.0634692e+08 13354.260 1.02e+03  1022  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNBULK=2 -DNWR=3
+h-safe-b1w3-nw2                dfs          HOLD HOLD OK         yes         3552337 1538.986    5.56     5  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DNWR=3 -DNW=2
+h-safe-b1w3-nw2-k              dfs          HOLD HOLD OK         yes        58573661 7740.830     170   171  - | -DP_MUTEX -DP_SEAM -DP_ORDER -DP_BULKEXCL -DP_WANT_SELF -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3 -DNW=2
+h-p_bulk-b1w3-nw2              ltl:p_bulk   HOLD HOLD OK         yes         6205538 1743.381    32.3    33  - | -DBULK_LOOP -DBULK_OP -DNWR=3 -DNW=2
+h-p_bulk-b1w3-nw2-k            ltl:p_bulk   HOLD HOLD OK         yes      1.0209899e+08 13014.123     771   773  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3 -DNW=2
+h-p_wop-b1w3-nw2               ltl:p_wop    HOLD HOLD OK         yes         7090909 1790.647    47.7    48  - | -DBULK_LOOP -DBULK_OP -DNWR=3 -DNW=2
+h-p_wop-b1w3-nw2-k             ltl:p_wop    HOLD HOLD OK         yes      1.1705739e+08 13813.342 1.25e+03  1255  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3 -DNW=2
+h-p_wlive-b1w3-nw2             ltl:p_wlive  HOLD HOLD OK         yes         5191376 1689.182    25.3    25  - | -DBULK_LOOP -DBULK_OP -DNWR=3 -DNW=2
+h-p_wlive-b1w3-nw2-k           ltl:p_wlive  HOLD HOLD OK         yes        84791309 12089.611     619   619  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3 -DNW=2
+h-p_strand-b1w3-nw2            ltl:p_strand HOLD HOLD OK         yes         5448642 1702.854    22.4    22  - | -DBULK_LOOP -DBULK_OP -DNWR=3 -DNW=2
+h-p_strand-b1w3-nw2-k          ltl:p_strand HOLD HOLD OK         yes        90458291 12392.248     567   568  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3 -DNW=2
+h-p_step-b1w3-nw2-k            ltl:p_step   HOLD HOLD OK         yes      1.1687449e+08 13803.381 1.01e+03  1014  - | -DBULK_LOOP -DBULK_OP -DW_PROMOTE -DNRC=1 -DRC_LOOP -DBULK_STALE -DNWR=3 -DNW=2
+
+CLEANUP CANDIDATES (nothing was deleted)
+  out/ is 284 MB.  45 directories of out/ are not rows of the current
+  batch.sh.  They are the modeller's validation runs, under older names:
+  k-*, s-*, v-*, and r-* without a size suffix
+  (r-flip-dl, r-nocas, r-seamkeep-dl, ...).
+  Batch rows with the same names as earlier runs (e.g. h-safe-b1w2,
+  c-seamkeep-dl-b1w2, r-nocas-b1w2) were overwritten by run.sh in this
+  batch.
