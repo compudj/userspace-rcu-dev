@@ -460,7 +460,11 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
  * this read section.  Otherwise descend twice, and accept only if both
  * passes return the same status and node, over the same nodes.  Two
  * sequential passes cannot both straddle one commit.  The second pass
- * fills @iter.
+ * fills @iter.  After a disagreement, stop retrying if the move window
+ * the loop started in has ended.  Then descend once, as
+ * ft_lookup_two_descents does.  Without this exit, point writers could
+ * keep the passes disagreeing after the move.  No lock holds them off
+ * here.
  */
 static
 void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -472,20 +476,36 @@ void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	struct ft_visit_witness w1, w2;
 	struct cds_ft_node *n1;
 	enum cds_ft_status s1, s2;
+	unsigned long window, cur;
 
+	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 	if (caa_likely(!ft_move_active(ft))) {
 		(void) pass(ft, iter, n, NULL);
 		return;
 	}
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_coherent_entry_hook != NULL))
+		ft_coherent_entry_hook(ft);
+#endif
+	window = ft_move_window(ft);
 	for (;;) {
 		ft_witness_init(&w1);
 		s1 = pass(ft, iter, n, &w1);
 		n1 = iter->node;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		if (caa_unlikely(ft_two_descents_hook != NULL))
+			ft_two_descents_hook(ft);
+#endif
 		ft_witness_init(&w2);
 		s2 = pass(ft, iter, n, &w2);
 		if (s1 == s2 && n1 == iter->node && ft_witness_equal(&w1, &w2))
 			return;
+		cur = ft_move_window(ft);
+		if (!cur || cur != window)
+			break;
 	}
+	/* The window ended: one pass is coherent (ft_lookup_two_descents). */
+	(void) pass(ft, iter, n, NULL);
 }
 
 /*
@@ -1290,8 +1310,10 @@ void ft_rank_skip_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	struct cds_ft_node *start_node, *n1;
 	struct ft_visit_witness w1, w2;
 	enum cds_ft_status s1, s2;
+	unsigned long window, cur;
 	size_t len;
 
+	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 	if (caa_likely(!ft_move_active(ft))) {
 		(void) pass(ft, iter, n, NULL);
 		return;
@@ -1300,17 +1322,32 @@ void ft_rank_skip_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	len = iter->key_len;
 	memcpy(start, iter_key(iter), len);
 	start_node = iter->node;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_coherent_entry_hook != NULL))
+		ft_coherent_entry_hook(ft);
+#endif
+	window = ft_move_window(ft);
 	for (;;) {
 		ft_iter_restart(iter, start, len, start_node);
 		ft_witness_init(&w1);
 		s1 = pass(ft, iter, n, &w1);
 		n1 = iter->node;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		if (caa_unlikely(ft_two_descents_hook != NULL))
+			ft_two_descents_hook(ft);
+#endif
 		ft_iter_restart(iter, start, len, start_node);
 		ft_witness_init(&w2);
 		s2 = pass(ft, iter, n, &w2);
 		if (s1 == s2 && n1 == iter->node && ft_witness_equal(&w1, &w2))
 			return;
+		cur = ft_move_window(ft);
+		if (!cur || cur != window)
+			break;
 	}
+	/* The window ended: one pass is coherent (ft_lookup_two_descents). */
+	ft_iter_restart(iter, start, len, start_node);
+	(void) pass(ft, iter, n, NULL);
 }
 
 /*

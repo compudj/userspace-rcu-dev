@@ -3048,9 +3048,14 @@ struct cds_ft_inode_flag *ft_skip_reanchor_impl(struct cds_ft *ft,
 			 *
 			 * Only a reader can see this.  A writer is excluded from
 			 * a rekey's commit by the FT-wide lock and the move
-			 * gate's grace period.  A reader can see it only during
-			 * a move, so it is on a two-pass path.  Return NULL: the
-			 * caller fails its pass, and the two-pass retries.
+			 * gate's grace period.  A reader can see it only when
+			 * a pass overlaps a rekey's flip, so only while it
+			 * compares two passes.  Its single pass after the move
+			 * window ended overlaps no flip.  The flips of the
+			 * ended window happen before its read of the window,
+			 * and a later window waits for its read-side section.
+			 * Return NULL: the caller fails its pass, and the
+			 * two-pass retries.
 			 */
 			return NULL;
 		}

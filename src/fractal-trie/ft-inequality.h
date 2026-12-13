@@ -2492,6 +2492,10 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	unsigned long window, cur;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_coherent_entry_hook != NULL))
+		ft_coherent_entry_hook(ft);
+#endif
 	window = ft_move_window(ft);
 	ft_ineq_iter_state_save(iter, &in);
 	/*

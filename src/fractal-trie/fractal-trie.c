@@ -504,6 +504,17 @@ void _cds_ft_debug_two_descents_set_hook(void (*fn)(struct cds_ft *))
 {
 	ft_two_descents_hook = fn;
 }
+
+/*
+ * TEST/DEBUG: set ft_coherent_entry_hook to @fn, or remove it with
+ * NULL.  Call it while no lookup runs.  This exists only in an
+ * rcu-debug build.
+ */
+void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *));
+void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *))
+{
+	ft_coherent_entry_hook = fn;
+}
 #endif
 
 /*

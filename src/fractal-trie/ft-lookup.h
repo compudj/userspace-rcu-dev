@@ -89,11 +89,19 @@ bool ft_rekey_fault_miss(void)
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * Test hook (_cds_ft_debug_two_descents_set_hook): called between the two
- * descents of each pair, in ft_lookup_two_descents and ft_ineq_two_pass.  A
- * test uses it to commit a change on the path there, so that the pair
- * disagrees.  NULL: no hook.
+ * descents of each pair, in ft_lookup_two_descents, ft_ineq_two_pass,
+ * ft_rank_two_pass and ft_rank_skip_two_pass.  A test uses it to commit a
+ * change on the path there, so that the pair disagrees.  NULL: no hook.
  */
 static void (*ft_two_descents_hook)(struct cds_ft *ft);
+
+/*
+ * Test hook (_cds_ft_debug_coherent_entry_set_hook): called at the start
+ * of the same four loops, before the loop reads the move window.  The
+ * caller has already seen a move in flight.  A test uses it to lower the
+ * gate there.  NULL: no hook.
+ */
+static void (*ft_coherent_entry_hook)(struct cds_ft *ft);
 #endif
 
 /*
@@ -132,6 +140,10 @@ enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
 	unsigned long window, cur;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_coherent_entry_hook != NULL))
+		ft_coherent_entry_hook(ft);
+#endif
 	window = ft_move_window(ft);
 	for (;;) {
 		ft_witness_init(&w1);

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 436 in every build, and 515
+ * NR_TESTS_DLM_FAULT groups counted above: 440 in every build, and 519
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (515 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (519 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (436 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (440 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -349,6 +349,8 @@ extern int _cds_ft_debug_bulk_active(struct cds_ft *ft);
 extern void _cds_ft_debug_point_scope_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
 extern void _cds_ft_debug_two_descents_set_hook(void (*fn)(struct cds_ft *))
+		__attribute__((weak));
+extern void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
@@ -32902,9 +32904,20 @@ static int test_redescend_scope_gate(void)
  *  3. The writer thread serves those requests.
  * The hook does nothing in the writer thread's own lookups.
  *
- * Two variants:
+ * Variants:
  *  - _ge looks the key up with cds_ft_lookup_ge, which runs the
  *    relational two-pass (ft_ineq_two_pass).
+ *  - _rank looks up rank 0 (TDE_KEY) with cds_ft_lookup_nth, on a trie
+ *    with rank statistics.  That runs the rank two-pass
+ *    (ft_rank_two_pass).
+ *  - _rank_skip uses the same trie, which also holds TDE_KEY - 1.  The
+ *    main thread positions the iterator there before it sets the hooks,
+ *    so that this lookup counts no pair.  It then skips one key forward
+ *    with cds_ft_iter_skip_forward (ft_rank_skip_two_pass).
+ *  - _entry and _entry_ge lower the gate earlier: after the lookup saw
+ *    it raised, and before the loop's first read of the move window
+ *    (_cds_ft_debug_coherent_entry_set_hook).  That read then finds the
+ *    gate lowered, so the loop must stop at its first disagreement.
  *  - _reraise has the gate thread raise the gate again, right after it
  *    lowered it.  That new window waits in its grace period for the main
  *    thread's section.  The lookup must still see that the window it
@@ -32912,8 +32925,8 @@ static int test_redescend_scope_gate(void)
  *    writer changes the path, and the new window waits for the lookup.
  *
  * The test fails if the lookup did not find the key.  It also fails if the
- * lookup ran no pair, or a pair after the one which lowered the gate.  The
- * hook exists only in an rcu-debug build.  Other builds skip the test.
+ * lookup ran no pair of descents, or more than one.  The hooks exist only
+ * in an rcu-debug build.  Other builds skip the test.
  */
 #define TDE_KEY		0x0001020304050600ULL
 #define TDE_NR_SIB	48
@@ -32937,6 +32950,35 @@ struct tde_ctx {
 static struct tde_ctx *tde_cur;
 static int tde_ge;		/* look up with cds_ft_lookup_ge */
 static int tde_reraise;		/* raise the gate again after lowering */
+static int tde_entry;		/* lower the gate at the loop's entry */
+static int tde_rank;		/* 1: lookup_nth, 2: skip_forward */
+
+/* Create a trie as create_fixed_ord_rekey_ft does, with rank statistics. */
+static struct cds_ft *create_rank_rekey_ft(size_t klen,
+		struct cds_ft_group **group_out)
+{
+	struct cds_ft_group_attr *gattr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&gattr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(gattr, klen) < 0)
+		abort();
+	if (cds_ft_group_attr_set_ordered_list(gattr, true) < 0)
+		abort();
+	if (cds_ft_group_attr_set_rekey(gattr, true) < 0)
+		abort();
+	if (cds_ft_group_attr_set_rank_stats(gattr, true) < 0)
+		abort();
+	if (cds_ft_group_create(gattr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(gattr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	*group_out = group;
+	return ft;
+}
 
 /* Called between two descents: lower the gate, and change the path. */
 static void tde_pair_hook(struct cds_ft *ft)
@@ -32949,7 +32991,7 @@ static void tde_pair_hook(struct cds_ft *ft)
 		return;		/* the writer's own lookups */
 	if (c->pairs++ >= TDE_FORCE)
 		return;
-	if (c->pairs == 1) {
+	if (c->pairs == 1 && !uatomic_read(&c->lower)) {
 		uatomic_set(&c->lower, 1);
 		while (!uatomic_read(&c->lowered))
 			caa_cpu_relax();
@@ -32959,6 +33001,21 @@ static void tde_pair_hook(struct cds_ft *ft)
 	}
 	r = uatomic_add_return(&c->req, 1);
 	while (uatomic_read(&c->done) != r)
+		caa_cpu_relax();
+}
+
+/* Called at the loop's entry: lower the gate. */
+static void tde_entry_hook(struct cds_ft *ft)
+{
+	struct tde_ctx *c = tde_cur;
+
+	(void) ft;
+	if (!pthread_equal(pthread_self(), c->reader))
+		return;		/* the writer's own lookups */
+	if (uatomic_read(&c->lower))
+		return;
+	uatomic_set(&c->lower, 1);
+	while (!uatomic_read(&c->lowered))
 		caa_cpu_relax();
 }
 
@@ -33049,7 +33106,8 @@ static int test_two_descents_gate_lowered(void)
 	uint8_t k[8];
 	int ret = 0;
 
-	if (!_cds_ft_debug_two_descents_set_hook) {
+	if (!_cds_ft_debug_two_descents_set_hook ||
+			!_cds_ft_debug_coherent_entry_set_hook) {
 		diag("two descents, gate lowered: no hook in this build; "
 			"skipped");
 		return 0;
@@ -33057,10 +33115,14 @@ static int test_two_descents_gate_lowered(void)
 	memset(&c, 0, sizeof(c));
 	c.reader = pthread_self();
 	c.reraise = tde_reraise;
-	c.ft = create_fixed_ord_rekey_ft(8, &group);
+	c.ft = tde_rank ? create_rank_rekey_ft(8, &group) :
+		create_fixed_ord_rekey_ft(8, &group);
 	target = node_alloc(TDE_KEY);
 	rcu_read_lock();
 	if (insert_u64(c.ft, TDE_KEY, target) != CDS_FT_STATUS_OK)
+		abort();
+	if (tde_rank == 2 && insert_u64(c.ft, TDE_KEY - 1,
+			node_alloc(TDE_KEY - 1)) != CDS_FT_STATUS_OK)
 		abort();
 	rcu_read_unlock();
 	if (cds_ft_iter_create(c.ft, &iter) < 0)
@@ -33074,14 +33136,32 @@ static int test_two_descents_gate_lowered(void)
 	while (!uatomic_read(&c.gate_up))
 		caa_cpu_relax();
 	rcu_thread_online();
-	_cds_ft_debug_two_descents_set_hook(tde_pair_hook);
-	cds_ft_u64_to_key(c.ft, TDE_KEY, k, CDS_FT_LEN_DEFAULT);
 	rcu_read_lock();
-	cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
-	s = tde_ge ? cds_ft_lookup_ge(c.ft, iter) : cds_ft_lookup(c.ft, iter);
+	if (tde_rank == 2) {
+		/* Position before the hooks are set: no pair is counted. */
+		cds_ft_u64_to_key(c.ft, TDE_KEY - 1, k, CDS_FT_LEN_DEFAULT);
+		cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+		if (cds_ft_lookup(c.ft, iter) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	_cds_ft_debug_two_descents_set_hook(tde_pair_hook);
+	if (tde_entry)
+		_cds_ft_debug_coherent_entry_set_hook(tde_entry_hook);
+	cds_ft_u64_to_key(c.ft, TDE_KEY, k, CDS_FT_LEN_DEFAULT);
+	if (tde_rank != 2)
+		cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+	if (tde_rank == 2)
+		s = cds_ft_iter_skip_forward(c.ft, iter, 1);
+	else if (tde_rank)
+		s = cds_ft_lookup_nth(c.ft, iter, 0);
+	else if (tde_ge)
+		s = cds_ft_lookup_ge(c.ft, iter);
+	else
+		s = cds_ft_lookup(c.ft, iter);
 	found = s == CDS_FT_STATUS_OK ? cds_ft_iter_node(iter) : NULL;
 	rcu_read_unlock();
 	_cds_ft_debug_two_descents_set_hook(NULL);
+	_cds_ft_debug_coherent_entry_set_hook(NULL);
 	rcu_thread_offline();
 	if (!uatomic_read(&c.lower)) {
 		/* No pair ran: lower the gate here. */
@@ -33092,9 +33172,11 @@ static int test_two_descents_gate_lowered(void)
 	pthread_join(w, NULL);
 	rcu_thread_online();
 	cds_ft_iter_destroy(iter);
-	diag("two descents, gate lowered%s: %lu pair(s) of descents, %d "
-		"forced by the writer", tde_ge ? " (ge)" :
-		tde_reraise ? " (reraise)" : "", c.pairs,
+	diag("two descents, gate lowered%s%s: %lu pair(s) of descents, %d "
+		"forced by the writer", tde_entry ? " (entry)" : "",
+		tde_ge ? " (ge)" : tde_reraise ? " (reraise)" :
+		tde_rank == 2 ? " (rank skip)" : tde_rank ? " (rank)" : "",
+		c.pairs,
 		uatomic_read(&c.done));
 	if (s != CDS_FT_STATUS_OK || found != &target->node) {
 		fprintf(stderr, "two descents, gate lowered: lookup: %s\n",
@@ -33124,6 +33206,48 @@ static int test_two_descents_gate_lowered_ge(void)
 	tde_ge = 1;
 	ret = test_two_descents_gate_lowered();
 	tde_ge = 0;
+	return ret;
+}
+
+static int test_two_descents_gate_lowered_rank(void)
+{
+	int ret;
+
+	tde_rank = 1;
+	ret = test_two_descents_gate_lowered();
+	tde_rank = 0;
+	return ret;
+}
+
+static int test_two_descents_gate_lowered_rank_skip(void)
+{
+	int ret;
+
+	tde_rank = 2;
+	ret = test_two_descents_gate_lowered();
+	tde_rank = 0;
+	return ret;
+}
+
+static int test_two_descents_gate_lowered_entry(void)
+{
+	int ret;
+
+	tde_entry = 1;
+	ret = test_two_descents_gate_lowered();
+	tde_entry = 0;
+	return ret;
+}
+
+static int test_two_descents_gate_lowered_entry_ge(void)
+{
+	int ret;
+
+	tde_entry = 1;
+	tde_ge = 1;
+	ret = test_two_descents_gate_lowered();
+	tde_ge = 0;
+	tde_entry = 0;
 	return ret;
 }
 
@@ -55835,6 +55959,10 @@ int main(int argc, char **argv)
 	RUN_TEST(test_two_descents_gate_lowered);
 	RUN_TEST(test_two_descents_gate_lowered_ge);
 	RUN_TEST(test_two_descents_gate_lowered_reraise);
+	RUN_TEST(test_two_descents_gate_lowered_rank);
+	RUN_TEST(test_two_descents_gate_lowered_rank_skip);
+	RUN_TEST(test_two_descents_gate_lowered_entry);
+	RUN_TEST(test_two_descents_gate_lowered_entry_ge);
 	RUN_TEST(test_iter_stale_after_rekey);
 	RUN_TEST(test_iter_stale_after_rekey_walk);
 	RUN_TEST(test_iter_stale_after_rekey_ext);

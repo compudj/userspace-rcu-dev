@@ -5640,7 +5640,8 @@ bool ft_move_active(const struct cds_ft *ft)
 
 /*
  * Return the current move window, for a reader on the coherent path
- * (ft_lookup_two_descents, ft_ineq_two_pass).  Return 0 once the gate is
+ * (ft_lookup_two_descents, ft_ineq_two_pass, ft_rank_two_pass and
+ * ft_rank_skip_two_pass).  Return 0 once the gate is
  * lowered, otherwise the window's number (@move_window).  The acquire
  * pairs with the releases in ft_bulk_gate_enter_gp and ft_bulk_gate_exit.
  * So a reader which finds 0, or a value other than the one it started
