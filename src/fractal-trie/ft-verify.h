@@ -480,6 +480,16 @@ int ft_verify_external_chain(const struct cds_ft *ft, FILE *out,
 			if (ft_verify_head_prefix_bit(out, owner_flag, node,
 					cell->parent, depth) < 0)
 				return -1;
+			/* With the list off, no op links a cell. */
+			if (!ft->cell_links &&
+			    (cell->lnode.next || cell->lnode.prev)) {
+				if (out)
+					fprintf(out, "ft_verify: depth %u: head %p cell %p has list links {next %p, prev %p} with the list off\n",
+						depth, node, (void *) cell,
+						(void *) cell->lnode.next,
+						(void *) cell->lnode.prev);
+				return -1;
+			}
 		} else if (prev == NULL) {
 			/* List off: a head's prev is the owner (flagged parent) directly. */
 			/* Same class as the cell branch above: name the proxy. */

@@ -1114,8 +1114,9 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	memset(ft, 0, sizeof(*ft));
 	urcu_posix_assert(!((uintptr_t) ft & FT_PARENT_TAG_MASK));
 	ft->group = ft_group;
-	/* Cache the group's ordered-list mode for the read-side cell gate. */
-	ft->ordered_list = ft_group->ordered_list_set;
+	/* Every trie has cells.  Only the list links follow the group's mode. */
+	ft->ordered_list = true;
+	ft->cell_links = ft_group->ordered_list_set;
 	/* Cache the group's order-statistics mode (per-node nr_keys upkeep). */
 	ft->rank_stats = ft_group->rank_stats_set;
 	ft->rank_uncounted_depth = ft_group->rank_uncounted_depth;

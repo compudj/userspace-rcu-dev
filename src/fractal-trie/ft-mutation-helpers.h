@@ -2548,7 +2548,7 @@ void ft_sh_stall_dump(struct cds_ft *ft, const char *who)
 
 	fprintf(stderr, "FT SLOT HIST STALL: %s (tid %ld) retried > 2 s on trie %p\n",
 		who, (long) syscall(SYS_gettid), (void *) ft);
-	if (ft->ordered_list) {
+	if (ft->cell_links) {
 		h = ft_txn_list_resolve_slot(&s->next,
 			rcu_dereference(s->next));
 		f = h && h != s ? ft_txn_list_resolve_slot(&h->next,
@@ -17750,7 +17750,7 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	unsigned int n = 0, i;
 	int ret;
 
-	if (!ft->ordered_list)
+	if (!ft->cell_links)
 		return 0;		/* no list, no cell words */
 #ifdef FT_RED_DROP_CELL_TAKE
 	/*
@@ -20777,7 +20777,9 @@ int ft_remove_one_commit(struct cds_ft *ft,
 	 */
 	edges[n].owner_held = (slot_owner != NULL);
 	n++;
-		if (run) {
+		if (!ft->cell_links) {
+			/* No list: no link to unsplice, and no cell lock to take. */
+		} else if (run) {
 			/*
 			 * ☞ STAGE 3: THE RUN'S FOUR CELL LOCKS.
 			 *
@@ -21361,7 +21363,9 @@ enum urcu_txn_status ft_remove_commit_rec(struct cds_ft *ft,
 		edges[n].ctx = rec->ctx;
 		n++;
 	}
-		if (run) {
+		if (!ft->cell_links) {
+			/* No list: no link to unsplice, and no cell lock to take. */
+		} else if (run) {
 			/*
 			 * ☞ STAGE 3: THE RUN'S FOUR CELL LOCKS.
 			 *

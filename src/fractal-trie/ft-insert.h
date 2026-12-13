@@ -550,7 +550,7 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 		(void) ft_rank_lock_count_chain(ft, ic->txn, count_ctx,
 			ic->count_from);
 
-	if (cell) {
+	if (cell && ft->cell_links) {
 		struct ft_ord_cell *pred, *pred2, *succ0;
 		struct urcu_txn_sw_list_node *pred_lnode;
 		/* The status of a failed splice: see splice_conflict. */

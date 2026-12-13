@@ -4570,7 +4570,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * coherence (doc: in-trie-move-seqcount.md). That would also let a
 	 * rekey validate the derivation itself.
 	 */
-	if (ft->ordered_list) {
+	if (ft->cell_links) {
 		struct ft_ord_cell *rfc, *rlc;
 
 		run_rfirst = ft_subtree_minmax_head(ft, s_top, false);
@@ -4824,7 +4824,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			s_top_meta->external_nodes)
 		fresh_key = (struct cds_ft_node *) ft_dereference_external(
 			s_top_meta->external_nodes);
-	if (fresh_key && ft->ordered_list) {
+	if (fresh_key && ft->cell_links) {
 		struct cds_ft_node *head = fresh_key;
 		void *prev = ft_dereference_prev_resolved(head);
 		void *fresh;
@@ -6941,7 +6941,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * so.
 			 */
 			2 +
-			(ft->ordered_list ? FT_ORD_CELL_RUN_DETACH_MAX_EDGES +
+			(ft->cell_links ? FT_ORD_CELL_RUN_DETACH_MAX_EDGES +
 				FT_ORD_CELL_RUN_RESPLICE_MAX_EDGES +
 				/* a fresh cell: its extra edge, head->prev */
 				FT_REKEY_FRESH_EXTRA_EDGES + 1 : 0) +
@@ -8809,7 +8809,7 @@ detach_bail:
 	 * catches nothing.  Under the MCAS engine, cell edges were always MW,
 	 * so such a peer aborted this commit clean.
 	 */
-	if (ft->ordered_list) {
+	if (ft->cell_links) {
 		/*
 		 * RULE C (ft_dlm_acquire_set_at): the cell takes below are the
 		 * op's class-1 take, so the glue's class-0 takes come first.

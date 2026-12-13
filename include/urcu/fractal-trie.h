@@ -3406,8 +3406,8 @@ enum cds_ft_status cds_ft_group_key_map(const struct cds_ft_group *group, uint8_
  * step.  So generic code should branch to cds_ft_for_each_rcu() when this
  * returns false.
  *
- * Note: cds_ft_node_get_key() is broader.  It also works on a list-off trie
- * that has an in-leaf key, since materializing ONE key needs no stepping.
+ * Note: cds_ft_node_get_key() does not need the list.  It works on a
+ * list-off trie too, since reading ONE key needs no stepping.
  */
 bool cds_ft_group_ordered_list(const struct cds_ft_group *group);
 
@@ -3688,17 +3688,16 @@ enum cds_ft_status cds_ft_group_attr_set_key_len_offset(
  *   structure.
  *
  * DISABLED is for a write-heavy group that rarely iterates in key order.
- * The group then uses less memory per key and mutates faster.  Ordered
- * iteration (cds_ft_next / cds_ft_prev / cds_ft_for_each_rcu), the
- * first/last, relational and rank lookups, and rekey still work.  They walk
- * the trie structure instead of the list, so a step costs more.  Two things
- * are refused:
- *   - cds_ft_cell_next_batch and cds_ft_cell_prev_batch return
- *     CDS_FT_STATUS_NOT_SUPPORTED, so cds_ft_for_each_batched_rcu and its
- *     reverse iterate nothing;
- *   - cds_ft_node_get_key returns CDS_FT_STATUS_NOT_FOUND unless the group
- *     stores the key in the leaf
- *     (cds_ft_group_attr_set_speculative_key_offset).
+ * The group then mutates faster.  An insert or a remove does not link or
+ * unlink the key in the list, so it does not lock the keys next to it.  A
+ * key uses as much memory as with the list on.  Ordered iteration
+ * (cds_ft_next / cds_ft_prev / cds_ft_for_each_rcu), the first/last,
+ * relational and rank lookups, and rekey still work.  They walk the trie
+ * structure instead of the list, so a step costs more.
+ * cds_ft_node_get_key works as with the list on.  One thing is refused:
+ * cds_ft_cell_next_batch and cds_ft_cell_prev_batch return
+ * CDS_FT_STATUS_NOT_SUPPORTED, so cds_ft_for_each_batched_rcu and its
+ * reverse iterate nothing.
  *
  * On by default, so passing true is normally redundant (it re-affirms the
  * default).  Returns CDS_FT_STATUS_OK on success,

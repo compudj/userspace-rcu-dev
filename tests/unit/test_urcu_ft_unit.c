@@ -5964,10 +5964,12 @@ out:
 
 /*
  * cds_ft_node_get_key and cds_ft_cell_get_key on a variable-length group that
- * declares the in-leaf key bytes but no in-leaf length.  The leaf alone does
- * not give the key, so the list-on trie rebuilds it from the trie structure
- * and the list-off trie answers NOT_FOUND.  Neither may read a length from
- * the leaf.
+ * declares the in-leaf key bytes but no in-leaf length.  Neither function may
+ * read a length from the leaf.  They rebuild the key from the trie structure,
+ * through the head's cell.  Every key has a cell, so cds_ft_node_get_key
+ * works with the list on or off.  cds_ft_cell_get_key takes a cell from
+ * cds_ft_cell_next_batch, which needs the list.  So it is checked with the
+ * list on only.
  */
 struct gk_leaf {
 	struct cds_ft_node node;
@@ -6001,7 +6003,6 @@ static int gk_nolen_run(bool list)
 		cds_ft_group_destroy(group);
 		return -1;
 	}
-	list = cds_ft_group_ordered_list(group);	/* off in a no-cell build */
 	rcu_read_lock();
 	for (i = 0; i < 3; i++) {
 		leaf[i] = (struct gk_leaf *) calloc(1, sizeof(*leaf[i]));
@@ -6022,9 +6023,8 @@ static int gk_nolen_run(bool list)
 		enum cds_ft_status s = cds_ft_node_get_key(ft, &leaf[i]->node,
 				k, sizeof(k), &kl);
 
-		if (!list ? s != CDS_FT_STATUS_NOT_FOUND :
-		    (s != CDS_FT_STATUS_OK || kl != strlen(keys[i]) ||
-		     memcmp(k, keys[i], kl))) {
+		if (s != CDS_FT_STATUS_OK || kl != strlen(keys[i]) ||
+		    memcmp(k, keys[i], kl)) {
 			fprintf(stderr, "node_get_key no-len (list %s) '%s': "
 				"%s len %zu\n", list ? "on" : "off", keys[i],
 				cds_ft_status_to_string(s), kl);
@@ -6086,12 +6086,9 @@ static int test_node_get_key_no_leaf_len(void)
 
 /*
  * cds_ft_node_get_key with the ordered LIST disabled at runtime
- * (cds_ft_group_attr_set_ordered_list(attr, false)).  With the list off the trie
- * allocates NO ordinal cells (runtime cell-optional), so this no-in-leaf-key
- * group has no node-alone key source: node_get_key returns NOT_FOUND -- treated
- * as N/A here, same as a non-cell build.  (A group WITH an in-leaf key would
- * still resolve via the leaf even with the list off.)  The iterator-free
- * stepper, which IS the ord-list walk, returns nothing.
+ * (cds_ft_group_attr_set_ordered_list(attr, false)).  Every key still has a
+ * cell, so cds_ft_node_get_key rebuilds each key through its head's cell.
+ * cds_ft_cell_next_batch needs the list, so it returns NOT_SUPPORTED.
  */
 static int test_node_get_key_no_list(void)
 {
@@ -6146,8 +6143,6 @@ static int test_node_get_key_no_list(void)
 		}
 		s = cds_ft_node_get_key(ft, found, k, sizeof k, &kl);
 		rcu_read_unlock();
-		if (s == CDS_FT_STATUS_NOT_FOUND)
-			break;	/* non-cell build: N/A for the rest */
 		if (s != CDS_FT_STATUS_OK || cds_ft_key_to_u64(ft, k, 4) != i) {
 			fprintf(stderr, "node no-list get_key: bad at %lu\n", i);
 			goto fail;

@@ -941,15 +941,12 @@ int ft_op_in_lane(void)
  * (The in-leaf chain is latency-bound because each step depends on a random
  * leaf load.)  Cells are kept reader-coherent via the flip-latch.
  *
- * Always compiled in (mandatory; there is no non-cell build).  Both the cell
- * and its ordered LIST are runtime-gated per group via
- * cds_ft_group_attr_set_ordered_list.  The setting is recorded as the trie's
- * immutable ft->ordered_list flag, which is read on the hot path.
- *   - An enabled group allocates a cell per distinct-key head and maintains
- *     the key-ordered list.  The head's parent is reached through the cell.
- *   - An unset group allocates NO cells: head->prev IS the flagged parent
- *     directly.  It skips all list maintenance.  So it pays neither the
- *     per-head cell nor the indirection.
+ * Always compiled in (mandatory; there is no non-cell build).  Every group
+ * allocates a cell per distinct key, and the head's parent is reached
+ * through the cell.  The ordered LIST of the cells is runtime-gated per
+ * group via cds_ft_group_attr_set_ordered_list.  The setting is recorded as
+ * the trie's immutable ft->cell_links flag.  A group with the list off skips
+ * all list maintenance: its cells have no links.
  */
 
 /*
@@ -3118,17 +3115,22 @@ struct cds_ft {
 #endif
 
 	/*
-	 * Mirror of group->ordered_list_set, cached on the trie.  The
-	 * read-side head-parent resolver (ft_resolve_head_prev, on the descent
-	 * / skip / backtrack hot paths) tests one local flag instead of
-	 * chasing ft->group->ordered_list_set.  It is immutable after
-	 * cds_ft_create, because the group's mode is fixed at attr time.  So a
-	 * concurrent reader's branch is race-free.  When false the trie
-	 * allocates NO ordinal cells: a head's prev IS its flagged parent
-	 * directly, exactly as in a non-cell build.  The per-key cell RSS and
-	 * its list maintenance are paid only when the list is enabled.
+	 * Always true.  Every key has a cell, and a head's prev points to it.
+	 * The cell holds the head's parent word.  Despite its name, this flag
+	 * no longer says whether the list is on: cell_links does.  The code
+	 * which reads a head's prev as its flagged parent is dead.  It is
+	 * removed together with this flag.
 	 */
 	bool ordered_list;
+
+	/*
+	 * Mirror of group->ordered_list_set.  True when the cells are linked
+	 * into the trie's ordered list.  When false, every cell keeps NULL
+	 * list links.  No op then splices, unsplices or locks a list word.
+	 * The group's mode is fixed at attr time.  So this flag never changes
+	 * after cds_ft_create, and a reader tests it without a race.
+	 */
+	bool cell_links;
 
 	/*
 	 * Mirror of group->rank_stats_set, cached on the trie.  The
@@ -5358,7 +5360,7 @@ void ft_seam_check_list(struct cds_ft *h, const void *site)
 {
 	struct urcu_txn_sw_list_node *s, *first, *last, *fp, *ln;
 
-	if (!h || !h->ordered_list)
+	if (!h || !h->cell_links)
 		return;
 	s = &h->ord_sentinel.node;
 	first = ft_list_unmark(ft_txn_list_next_rcu(s));

@@ -1179,7 +1179,7 @@ enum cds_ft_status ft_cell_batch_dir(struct cds_ft *ft,
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 	*next_cursor = NULL;
 	*count = 0;
-	if (caa_unlikely(!ft->ordered_list))
+	if (caa_unlikely(!ft->cell_links))
 		return CDS_FT_STATUS_NOT_SUPPORTED;
 	if (caa_unlikely(cap == 0))
 		return CDS_FT_STATUS_OK;
