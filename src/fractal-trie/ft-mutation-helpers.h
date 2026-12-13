@@ -20170,7 +20170,7 @@ int ft_ord_cell_find_pred_from_head(struct cds_ft *ft,
 	if (cds_ft_iter_set_key(it, key, key_len) != CDS_FT_STATUS_OK)
 		return -EAGAIN;	/* internal failure, NOT "new minimum" */
 	if (!from_root) {
-		it->node = cell->node;
+		it->node = ft_load_resolved(cell->node);
 		it->cache_valid = true;
 		it->ord_cell_node = NULL;
 		it->prefix_len = 0;

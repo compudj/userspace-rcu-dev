@@ -614,7 +614,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		int *bail)
 {
 	struct cds_ft_metadata *meta;
-	struct cds_ft_node *head = old->node;
+	struct cds_ft_node *head = ft_load_resolved(old->node);
 	struct ft_ord_cell *new_cell;
 	int sret;
 	/*

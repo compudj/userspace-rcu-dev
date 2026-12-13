@@ -644,6 +644,9 @@ struct cds_ft_node {
  * duplicate-chain successor read observes it only while a concurrent bulk
  * commit is in flight.  An example of such a commit is a merge appending a
  * src run at this chain's tail.
+ *
+ * cds_ft_cell_node() tests the same bit in a cell's node pointer.  A proxy
+ * there carries another library tag, which also has bit 0 set.
  */
 #define CDS_FT_NODE_TXN_PROXY_TAG	1UL
 
@@ -4805,18 +4808,45 @@ enum cds_ft_status cds_ft_cell_prev_batch(struct cds_ft *ft,
 size_t cds_ft_cell_node_offset(void);
 
 /*
+ * Library-internal back-end for the proxy path of cds_ft_cell_node().
+ * @cell's node pointer has bit 0 set (CDS_FT_NODE_TXN_PROXY_TAG): it
+ * holds the proxy of a commit in flight.  Load the pointer again and
+ * return the committed head.  Reach it only through cds_ft_cell_node().
+ */
+extern struct cds_ft_node *cds_ft_cell_node_resolve(
+		const struct cds_ft_cell *cell);
+
+static inline
+struct cds_ft_node *_cds_ft_cell_node_rcu(const struct cds_ft_cell *cell,
+		void *raw)
+{
+	if (caa_unlikely((uintptr_t) raw & CDS_FT_NODE_TXN_PROXY_TAG))
+		return cds_ft_cell_node_resolve(cell);
+	return (struct cds_ft_node *) raw;
+}
+
+/*
  * cds_ft_cell_node - Recover the head node from an opaque cell handle, given a
  * cached @node_offset from cds_ft_cell_node_offset().  A MACRO (not an inline) so
  * rcu_dereference resolves in the CALLER's translation unit, where the RCU
- * flavor is included.  The cell's node pointer can change under concurrent
- * mutation, so this is an rcu_dereference snapshot.  Under a continuously
- * held read lock the snapshot is valid, old or new, like the iterator's node
- * read.  @cell and @node_offset are each evaluated once.
+ * flavor is included.
+ *
+ * The cell's node pointer can change under concurrent mutation, so this is
+ * an rcu_dereference snapshot.  Under a continuously held read lock the
+ * snapshot is valid, old or new, like the iterator's node read.  If the
+ * pointer holds the proxy of a commit in flight, the macro calls
+ * cds_ft_cell_node_resolve() to get the committed head.  @cell and
+ * @node_offset are each evaluated once.
  */
 #define cds_ft_cell_node(cell, node_offset)				\
-	((struct cds_ft_node *) rcu_dereference(			\
-		*(struct cds_ft_node *const *)				\
-			((const char *) (cell) + (node_offset))))
+	__extension__ ({						\
+		const struct cds_ft_cell *__cds_ft_c = (cell);		\
+		_cds_ft_cell_node_rcu(__cds_ft_c,			\
+			(void *) rcu_dereference(			\
+				*(struct cds_ft_node *const *)		\
+				((const char *) __cds_ft_c +		\
+					(node_offset))));		\
+	})
 
 /*
  * cds_ft_cell_get_key - Materialize a key from an opaque cell handle (the lazy

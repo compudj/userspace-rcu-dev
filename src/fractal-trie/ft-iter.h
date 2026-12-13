@@ -693,7 +693,7 @@ enum cds_ft_status ft_ord_cell_iter_land(struct cds_ft *ft,
 		iter->status = CDS_FT_STATUS_NOT_FOUND;
 		return iter->status;
 	}
-	node = cell->node;
+	node = ft_load_resolved(cell->node);
 	iter->node = node;
 	iter->ord_cell = cell;
 	iter->ord_cell_node = node;
@@ -1242,6 +1242,27 @@ size_t cds_ft_cell_node_offset(void)
 }
 
 /*
+ * Public API back-end for the proxy path of cds_ft_cell_node() (declared in
+ * <urcu/fractal-trie.h>).  The caller found bit 0 set in the cell's node
+ * pointer: the word holds the proxy of a commit in flight.  Resolve it to
+ * the committed head.  Kept out of line, as cds_ft_node_next_resolve() is,
+ * so that the engine stays opaque to API users.
+ *
+ * A cell->node proxy carries FT_FLIP_PROXY_TAG, not the engine tag.  The
+ * inline test reads bit 0 only, so the assert below checks that the flip
+ * tag has it.
+ */
+urcu_static_assert(CDS_FT_NODE_TXN_PROXY_TAG & FT_FLIP_PROXY_TAG,
+		"cds_ft_cell_node() must see the proxy tag of a cell->node record",
+		ft_cell_node_proxy_tag_visible);
+struct cds_ft_node *cds_ft_cell_node_resolve(const struct cds_ft_cell *cell)
+{
+	struct ft_ord_cell *c = (struct ft_ord_cell *) cell;
+
+	return ft_load_resolved(c->node);
+}
+
+/*
  * Materialize a key from an opaque cell handle (the lazy companion to the cell
  * batch).  The sources are the same as for cds_ft_node_get_key: the in-leaf
  * key when configured, else the parent up-walk.  But the CELL drives them, so
@@ -1260,7 +1281,8 @@ enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 	if (!cell)
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	if (ft_leaf_key_readable(ft)) {
-		const struct cds_ft_node *node = rcu_dereference(cell->node);
+		const struct cds_ft_node *node =
+			ft_load_resolved(cell->node);
 
 		ordinals = (const uint8_t *) node + group->speculative_key_offset;
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
