@@ -869,8 +869,9 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	if (ft_leaf_key_readable(ft)) {
 		/*
-		 * In-leaf key: the head stores its ordinal key bytes (and, for a
-		 * variable-length group, its length) directly.  Read them in place.
+		 * In-leaf key: @node stores its ordinal key bytes (and, for a
+		 * variable-length group, its length) directly.  A member stores
+		 * its own copy too.  Read them in place.
 		 */
 		ordinals = (const uint8_t *) node + group->speculative_key_offset;
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
@@ -887,14 +888,26 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		 * A list-off trie allocates no cells: head->prev is the flagged
 		 * parent directly, which is NOT an up-walk source.
 		 *
+		 * @node may be a member of a duplicate chain, not its head.  The
+		 * caller may have it from a duplicate walk.  Or the caller found
+		 * a head, and cds_ft_rekey_merge then spliced it onto another
+		 * chain.  A member's prev is its predecessor node, not a cell.
+		 * Every member has its head's key, so hop to the head and read
+		 * the head's cell.  A never-inserted node has no prev, so it has
+		 * no key to read.
+		 *
 		 * The walk fills @scratch from the tail and returns the length.
 		 * The key starts at @scratch[max-len].
 		 */
 		if (ft->ordered_list) {
-			struct ft_ord_cell *cell = ft_ord_cell_ptr(
-				ft_dereference_prev_resolved((struct cds_ft_node *) node));
+			void *prev = ft_ext_head_prev(ft,
+				(struct cds_ft_node *) node, NULL, false);
+			struct ft_ord_cell *cell;
 			size_t max_len = group->max_key_len;
 
+			if (!prev)
+				return CDS_FT_STATUS_NOT_FOUND;
+			cell = ft_ord_cell_ptr(prev);
 			klen = ft_rebuild_key_upwalk(ft, cell, scratch, max_len);
 			ordinals = scratch + (max_len - klen);
 		} else {

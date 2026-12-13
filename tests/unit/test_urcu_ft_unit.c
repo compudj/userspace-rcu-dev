@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 443 in every build, and 522
+ * NR_TESTS_DLM_FAULT groups counted above: 445 in every build, and 524
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (522 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (524 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (443 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (445 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -5554,6 +5554,97 @@ static int test_node_get_key(void)
 fail:
 	drain_and_destroy(ft, group);
 	return -1;
+}
+
+/*
+ * Check that cds_ft_node_get_key gives key 42 for each of the three nodes
+ * of a duplicate chain, head included.  The group has no in-leaf key, so the
+ * key comes from the trie structure.  A member's prev is its predecessor
+ * node, not a cell, so the function must read the head's cell.  Keys 7 and
+ * 99 are inserted on each side of the chain, so reading a neighbour's cell
+ * would give a wrong key.
+ */
+static int test_node_get_key_dup_member(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_fixed_ft(4, &group);
+	static const uint64_t keys[] = { 7, 42, 42, 42, 99 };
+	struct cds_ft_node *head, *pos;
+	enum cds_ft_status s;
+	int i, members = 0;
+
+	for (i = 0; i < 5; i++) {
+		rcu_read_lock();
+		s = insert_u64(ft, keys[i], node_alloc(keys[i]));
+		rcu_read_unlock();
+		if (s != CDS_FT_STATUS_OK)
+			goto fail;
+	}
+
+	rcu_read_lock();
+	s = lookup_u64(ft, 42, &head);
+	if (s != CDS_FT_STATUS_OK || !head) {
+		rcu_read_unlock();
+		goto fail;
+	}
+	pos = head;
+	cds_ft_for_each_duplicate_rcu(pos) {
+		uint8_t k[4];
+		size_t klen = 0;
+
+		s = cds_ft_node_get_key(ft, pos, k, sizeof(k), &klen);
+		if (s == CDS_FT_STATUS_NOT_FOUND && pos == head) {
+			/* No ordered list and no in-leaf key: N/A -- pass. */
+			rcu_read_unlock();
+			return drain_and_destroy(ft, group);
+		}
+		if (s != CDS_FT_STATUS_OK || klen != 4 ||
+				cds_ft_key_to_u64(ft, k, 4) != 42) {
+			rcu_read_unlock();
+			fprintf(stderr, "node_get_key_dup_member: member %d: "
+				"status %s, len %zu\n", members,
+				cds_ft_status_to_string(s), klen);
+			goto fail;
+		}
+		members++;
+	}
+	rcu_read_unlock();
+	if (members != 3) {
+		fprintf(stderr, "node_get_key_dup_member: %d members, "
+			"expected 3\n", members);
+		goto fail;
+	}
+	return drain_and_destroy(ft, group);
+fail:
+	drain_and_destroy(ft, group);
+	return -1;
+}
+
+/*
+ * Check that cds_ft_node_get_key returns NOT_FOUND for a node which was
+ * never inserted.  The group has no in-leaf key, so the key must come from
+ * the node's cell.  The node has no prev, so it has no cell.
+ */
+static int test_node_get_key_not_inserted(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_fixed_ft(4, &group);
+	struct ft_test_node *n = node_alloc(5);
+	enum cds_ft_status s;
+	uint8_t k[4];
+	size_t klen = 0;
+
+	rcu_read_lock();
+	s = cds_ft_node_get_key(ft, &n->node, k, sizeof(k), &klen);
+	rcu_read_unlock();
+	node_free(n);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "node_get_key_not_inserted: status %s, "
+			"expected NOT_FOUND\n", cds_ft_status_to_string(s));
+		drain_and_destroy(ft, group);
+		return -1;
+	}
+	return drain_and_destroy(ft, group);
 }
 
 /*
@@ -55762,6 +55853,8 @@ int main(int argc, char **argv)
 	diag("Rank-based lookup tests");
 	RUN_TEST(test_lookup_nth_empty);
 	RUN_TEST(test_node_get_key);
+	RUN_TEST(test_node_get_key_dup_member);
+	RUN_TEST(test_node_get_key_not_inserted);
 	RUN_TEST(test_node_batch);
 	RUN_TEST(test_batched_break);
 	RUN_TEST(test_first_last_keylen_on_miss);

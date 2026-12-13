@@ -4699,16 +4699,24 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
 /*
  * cds_ft_node_get_key - Materialize a key from a bare external node pointer.
  * @ft: The Fractal Trie @node belongs to.
- * @node: An external head node (e.g. from a point lookup, or cds_ft_cell_node()).
+ * @node: An external node: the head of a duplicate chain (e.g. from a point
+ *        lookup, or cds_ft_cell_node()), or any other member of the chain
+ *        (e.g. from cds_ft_for_each_duplicate_rcu()).
  * @result_key: Output buffer for the key.
  * @result_key_max_len: Size of the @result_key buffer.
  * @result_key_len: Length of the key written (output).
  *
  * Reconstructs @node's key without an iterator object -- the same key
- * cds_ft_iter_get_key() would return.  The key comes from an in-leaf key when
+ * cds_ft_iter_get_key() would return.  Every member of a duplicate chain has
+ * the key of the chain's head.  The key comes from an in-leaf key when
  * the group declares a speculative key offset, and for a variable-length
  * group also a key length offset.  Otherwise it comes from the trie structure
  * (ordered-list groups only).
+ *
+ * When the key comes from the trie structure, a member's key is read through
+ * its head: the function walks the chain back to the head.  So its cost grows
+ * with the member's position in the chain.  To get the key of every member of
+ * a long chain, get the head's key once rather than each member's.
  *
  * RCU CONTRACT: @node is valid only while the RCU read-side lock that
  * produced it is held CONTINUOUSLY.  The same holds for the trie structure
@@ -4724,7 +4732,9 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if the buffer is too small.
  * Returns CDS_FT_STATUS_NOT_FOUND if the group has neither an in-leaf key
  * (with its length) nor an ordered list, so a key cannot be materialized from
- * a node alone.
+ * a node alone.  When the key comes from the trie structure, it also returns
+ * CDS_FT_STATUS_NOT_FOUND for a member more than 2^20 nodes after the head
+ * of its chain: the walk back to the head stops there.
  */
 enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		const struct cds_ft_node *node, uint8_t *result_key,

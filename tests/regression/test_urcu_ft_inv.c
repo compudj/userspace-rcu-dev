@@ -115,7 +115,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
 /* +1 inv_group_barrier_in_read_section */
-#define NR_TESTS	(170 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(171 + NR_TESTS_REKEY_DLM)	/* +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -29642,6 +29642,217 @@ static int inv_concurrent_same_key_replace_coarse(void)
 		"inv_concurrent_same_key_replace_coarse");
 }
 
+/*
+ * Check that a reader gets the key of a live duplicate member while a writer
+ * replaces the chain's head.
+ *
+ * Each key holds a chain H -> M1 -> M2.  The replacer lanes replace H with a
+ * fresh node, over and over.  Each key has one lane.  M1 and M2 stay members
+ * for the whole run.  The readers walk each chain from its head and call
+ * cds_ft_node_get_key on M1 and M2.  That call hops from the member to the
+ * head along prev, then reads the head's cell.  Both calls cross M1's prev,
+ * which each head replace stores.  Each call must return OK and the chain's
+ * key.
+ *
+ * The test needs the ordered list (the default): with the list off,
+ * cds_ft_node_get_key returns NOT_FOUND.  So it does not cover the list-off
+ * head replace.
+ *
+ * FINE writers (the default) only.  A COARSE twin would add nothing: the head
+ * replace stores M1's prev the same way under either writer mode.
+ */
+#define DMK_K		8
+#define DMK_READERS	4
+#define DMK_LANES	2
+#define DMK_ROUNDS	20000
+
+struct dmk_ctx {
+	struct cds_ft *ft;
+	struct ft_test_node *head[DMK_K];
+	unsigned long rounds;
+	int stop;
+	unsigned long checks, not_ok, wrong_key;
+};
+
+struct dmk_lane {
+	struct dmk_ctx *c;
+	unsigned int first;	/* keys first, first + DMK_LANES, ... */
+};
+
+static void *dmk_replacer(void *arg)
+{
+	struct dmk_lane *l = (struct dmk_lane *) arg;
+	struct dmk_ctx *c = l->c;
+	struct cds_ft_iter *iter;
+	unsigned long r;
+	unsigned int k;
+
+	rcu_register_thread();
+	rcu_thread_online();
+	if (cds_ft_iter_create(c->ft, &iter) != CDS_FT_STATUS_OK)
+		abort();
+	for (r = 0; r < c->rounds; r++) {
+		for (k = l->first; k < DMK_K; k += DMK_LANES) {
+			struct ft_test_node *old = c->head[k];
+			struct ft_test_node *nw = node_alloc((uint64_t) k);
+			uint8_t key[8];
+
+			cds_ft_u64_to_key(c->ft, (uint64_t) k, key,
+				CDS_FT_LEN_DEFAULT);
+			rcu_read_lock();
+			cds_ft_iter_set_key(iter, key, CDS_FT_LEN_DEFAULT);
+			if (cds_ft_lookup(c->ft, iter) == CDS_FT_STATUS_OK &&
+					cds_ft_replace(c->ft, iter, &old->node,
+						&nw->node) == CDS_FT_STATUS_OK) {
+				c->head[k] = nw;
+				nw = NULL;
+				node_free_rcu(old);
+			}
+			rcu_read_unlock();
+			if (nw)
+				node_free(nw);
+			rcu_quiescent_state();
+		}
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *dmk_reader(void *arg)
+{
+	struct dmk_ctx *c = (struct dmk_ctx *) arg;
+	unsigned long checks = 0, not_ok = 0, wrong_key = 0;
+	struct cds_ft_iter *iter;
+	unsigned int k = 0;
+
+	rcu_register_thread();
+	rcu_thread_online();
+	if (cds_ft_iter_create(c->ft, &iter) != CDS_FT_STATUS_OK)
+		abort();
+	while (!uatomic_load(&c->stop, CMM_RELAXED)) {
+		struct cds_ft_node *m;
+		uint8_t key[8], got[8];
+		size_t len;
+
+		k = (k + 1) % DMK_K;
+		cds_ft_u64_to_key(c->ft, (uint64_t) k, key, CDS_FT_LEN_DEFAULT);
+		rcu_read_lock();
+		cds_ft_iter_set_key(iter, key, CDS_FT_LEN_DEFAULT);
+		if (cds_ft_lookup(c->ft, iter) == CDS_FT_STATUS_OK &&
+				cds_ft_iter_node(iter)) {
+			for (m = cds_ft_node_next_rcu(cds_ft_iter_node(iter));
+					m; m = cds_ft_node_next_rcu(m)) {
+				enum cds_ft_status s;
+
+				len = 0;
+				s = cds_ft_node_get_key(c->ft, m, got,
+					sizeof(got), &len);
+				checks++;
+				if (s != CDS_FT_STATUS_OK)
+					not_ok++;
+				else if (len != 8 || memcmp(got, key, 8))
+					wrong_key++;
+			}
+		}
+		rcu_read_unlock();
+		rcu_quiescent_state();
+	}
+	uatomic_add(&c->checks, checks);
+	uatomic_add(&c->not_ok, not_ok);
+	uatomic_add(&c->wrong_key, wrong_key);
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int inv_dup_member_get_key_vs_head_replace(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct ft_test_node *members[DMK_K][2];
+	struct dmk_lane lane[DMK_LANES];
+	pthread_t rd[DMK_READERS], wr[DMK_LANES];
+	const char *e = getenv("FT_INV_DMK_ROUNDS");
+	struct dmk_ctx c;
+	unsigned int i, k;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.rounds = e ? strtoul(e, NULL, 10) : DMK_ROUNDS;
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 8) < 0)
+		abort();
+	inv_maybe_set_rank_stats(attr);
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &c.ft) < 0)
+		abort();
+	cds_ft_make_shared(c.ft);
+	for (k = 0; k < DMK_K; k++) {
+		uint8_t key[8];
+
+		cds_ft_u64_to_key(c.ft, (uint64_t) k, key, CDS_FT_LEN_DEFAULT);
+		c.head[k] = node_alloc((uint64_t) k);
+		members[k][0] = node_alloc((uint64_t) k);
+		members[k][1] = node_alloc((uint64_t) k);
+		rcu_read_lock();
+		if (cds_ft_insert(c.ft, key, CDS_FT_LEN_DEFAULT,
+				&c.head[k]->node) != CDS_FT_STATUS_OK ||
+		    cds_ft_insert(c.ft, key, CDS_FT_LEN_DEFAULT,
+				&members[k][0]->node) != CDS_FT_STATUS_OK ||
+		    cds_ft_insert(c.ft, key, CDS_FT_LEN_DEFAULT,
+				&members[k][1]->node) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	for (i = 0; i < DMK_READERS; i++)
+		pthread_create(&rd[i], NULL, dmk_reader, &c);
+	for (i = 0; i < DMK_LANES; i++) {
+		lane[i].c = &c;
+		lane[i].first = i;
+		pthread_create(&wr[i], NULL, dmk_replacer, &lane[i]);
+	}
+	rcu_thread_offline();
+	for (i = 0; i < DMK_LANES; i++)
+		pthread_join(wr[i], NULL);
+	uatomic_store(&c.stop, 1, CMM_RELAXED);
+	for (i = 0; i < DMK_READERS; i++)
+		pthread_join(rd[i], NULL);
+	rcu_thread_online();
+	if (c.not_ok || c.wrong_key || !c.checks) {
+		fprintf(stderr, "inv_dup_member_get_key_vs_head_replace: "
+			"%lu checks, %lu not OK, %lu wrong key\n",
+			c.checks, c.not_ok, c.wrong_key);
+		ret = -1;
+	}
+	rcu_read_lock();
+	if (cds_ft_verify(c.ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "inv_dup_member_get_key_vs_head_replace: "
+			"verify RED after the run\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	drain_trie_unowned(c.ft);
+	rcu_quiescent_state();
+	rcu_barrier();
+	cds_ft_destroy(c.ft);
+	cds_ft_group_destroy(group);
+	for (k = 0; k < DMK_K; k++) {
+		node_free_rcu(c.head[k]);
+		node_free_rcu(members[k][0]);
+		node_free_rcu(members[k][1]);
+	}
+	rcu_quiescent_state();
+	rcu_barrier();
+	fprintf(stderr, "# inv_dup_member_get_key_vs_head_replace: %lu rounds, "
+		"%lu checks, %lu not OK, %lu wrong key -> %s\n", c.rounds,
+		c.checks, c.not_ok, c.wrong_key, ret ? "RED" : "ok");
+	return ret;
+}
+
 static int inv_concurrent_same_key_inserts_coarse(void)
 {
 	/*
@@ -37541,6 +37752,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_concurrent_same_key_inserts_coarse);
 	RUN_TEST(inv_concurrent_same_key_replace_nolist);
 	RUN_TEST(inv_concurrent_same_key_replace_coarse);
+	RUN_TEST(inv_dup_member_get_key_vs_head_replace);
 	RUN_TEST(inv_concurrent_insert_unique_nolist);
 	RUN_TEST(inv_concurrent_insert_unique_coarse);
 	RUN_TEST(inv_concurrent_insert_unique_dense);

@@ -2593,9 +2593,18 @@ static void ft_parent_rcu_violation(struct cds_ft *ft,
  * count walk, the builders' ft_skip_to_compressed.  Counting their hops would
  * make a non-zero count prove nothing about readers.
  */
+/*
+ * ft_ext_head_prev: hop from @ext to its chain's head, and return the
+ * head's resolved prev.  The comments above explain the hop.  With the
+ * ordered list on, the result is the head's cell with FT_ORD_CELL_TAG set.
+ * Strip the tag with ft_ord_cell_ptr.  With the list off, it is the flagged
+ * parent.  Return NULL in the same cases as ft_ext_head_word.
+ * cds_ft_node_get_key uses this function because it needs the cell, not
+ * the cell's parent word.
+ */
 static inline
-struct cds_ft_inode_flag *ft_ext_head_word(const struct cds_ft *ft,
-		struct cds_ft_node *ext, struct cds_ft_node **head_ret, bool count)
+void *ft_ext_head_prev(const struct cds_ft *ft, struct cds_ft_node *ext,
+		struct cds_ft_node **head_ret, bool count)
 {
 	struct cds_ft_node *cur = ext;
 	void *prev = ft_dereference_prev_resolved(cur);
@@ -2613,10 +2622,20 @@ struct cds_ft_inode_flag *ft_ext_head_word(const struct cds_ft *ft,
 	if (hops && count)
 		uatomic_inc(&ft->group->nr_ext_member_hops);
 #else
+	(void) ft;
 	(void) count;
 #endif
 	if (head_ret)
 		*head_ret = cur;
+	return prev;
+}
+
+static inline
+struct cds_ft_inode_flag *ft_ext_head_word(const struct cds_ft *ft,
+		struct cds_ft_node *ext, struct cds_ft_node **head_ret, bool count)
+{
+	void *prev = ft_ext_head_prev(ft, ext, head_ret, count);
+
 	if (!prev)
 		return NULL;
 	if (ft->ordered_list)
