@@ -20519,17 +20519,14 @@ unsigned int ft_ord_cell_swap_edges(struct cds_ft *ft,
  *
  * @txn is optional (the pre-reserve-or-grow split).
  *
- * @txn non-NULL: the caller performs a LIVE back-pointer plain store BEFORE
- * this flip.  That store is the swapped-in head's prev (ft_promote_head) or
- * the chain successor's prev (cds_ft_replace).  It must stay SETTLED for a
- * concurrent reader and for the SKIP_X resolution: ft_resolve_head_prev reads
- * a head's prev RAW.  So it CANNOT ride the flip.  The caller instead
- * PRE-RESERVES @txn (>= FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES) in its fallible
- * prefix, before the live store.  The commit here then goes through the
- * OOM-infallible ft_ord_cell_flip_into.
+ * @txn non-NULL: in its fallible prefix, the caller PRE-RESERVES @txn for
+ * FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES edges plus its own.  It records its own
+ * edges in @txn first, so that they flip with the swap.  For example,
+ * cds_ft_replace records the chain successor's prev there.  The commit here
+ * then goes through the OOM-infallible ft_ord_cell_flip_into.
  *
- * @txn NULL: the fresh-head case.  No live store precedes the flip, so the
- * flip is the op's sole side-effect.  Self-allocate via ft_ord_cell_flip_try.
+ * @txn NULL: allocate the txn here, through ft_ord_cell_flip_try.  The
+ * commit can then fail with -ENOMEM.
  *
  * Returns:
  *   0        on success;

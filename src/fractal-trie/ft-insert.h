@@ -7723,6 +7723,33 @@ bool ft_replace_hold_covers(struct cds_ft *ft, const struct cds_ft_metadata *hm,
 }
 
 /*
+ * For a head replace, record the successor's prev store (@old_node to
+ * @new_node) in @txn, so that it flips with the publish.  The successor is
+ * @new_node->next: the caller sets that link first.  Do nothing when there is
+ * no successor.  The non-head replace records the same edge in
+ * ft_hlist_replace_prepare.  The caller must reserve one edge for it.
+ */
+static inline
+void ft_replace_record_succ_prev(const struct cds_ft *ft,
+		struct ft_flip_txn *txn, struct cds_ft_node *old_node,
+		struct cds_ft_node *new_node)
+{
+	struct ft_txn *t = ft_flip_txn_handle(txn);
+	struct cds_ft_node *succ = new_node->next;
+	int ret;
+
+	/* FT_CHAIN_OLD ignores @old_node: it loads the old value from @t. */
+	(void) old_node;
+	if (!succ)
+		return;
+	ret = ft_hlist_store_chain(ft, t, (void **) &succ->prev,
+		FT_CHAIN_OLD(t, &succ->prev, old_node, FT_HLIST_PREV_TAG),
+		new_node, FT_HLIST_PREV_TAG);
+	assert(!ret);			/* the caller reserved the edge */
+	(void) ret;
+}
+
+/*
  * Tell a content txn that the op holds {L}'s member.  The member is the holder
  * whose slots the head arms republish.
  *
@@ -8351,12 +8378,16 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 		} else if (old_cell) {
 			/*
 			 * Head, list on: fresh-cell swap fused with the publish.
-			 * The successor's prev is a LIVE settled store.  It
-			 * cannot ride the flip, because a skip resolution
-			 * reads a head's prev raw.  So make the flip
-			 * infallible: pre-reserve its txn BEFORE that store.
-			 * On OOM, abort with the successor untouched and the
-			 * replace retriable.
+			 * The successor's prev is recorded in the same txn, so
+			 * it flips with the publish.  A reader which hops from
+			 * a member to its head reads that prev
+			 * (ft_ext_head_prev, used by cds_ft_node_get_key).  A
+			 * plain store before the commit would show @new_node
+			 * to such a reader early, with @new_node->prev still
+			 * NULL.  After an abort, the reader could also reach
+			 * @new_cell, which the unwind frees without a grace
+			 * period.
+			 * On OOM, abort with the replace retriable.
 			 */
 			struct ft_ord_cell *new_cell =
 				ft_ord_cell_ptr(new_cell_flag);
@@ -8364,6 +8395,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				ft_flip_txn_create_bounded(ft,
 					FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES +
 					FT_HLIST_FREEZE_MAX_EDGES +
+					1 /* successor's prev */ +
 					1 /* §4.B parent guard */ +
 					1 /* §9.3 dual GP: release-lock XOR guard */);
 
@@ -8374,8 +8406,6 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				return ft_replace_exit(&hm, s);
 			}
 			ft_replace_cover_hold(txn, hm, &hh);
-			if (new_node->next)
-				new_node->next->prev = new_node;
 			/* @old_cell is live: read its byte as readers do. */
 			cds_ft_item_to_metadata(new_cell)->incoming_byte =
 				ft_meta_incoming_byte(
@@ -8456,6 +8486,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			ft_ch_audit(ft, txn, old_node);
 			ft_chain_store_check(ft, txn, old_node);
 			ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), old_node);
+			ft_replace_record_succ_prev(ft, txn, old_node, new_node);
 			ft_replace_fault_arm_abort(txn);
 			r = ft_ord_cell_swap_publish_multi(ft, old_cell, new_cell,
 				sedges, n_s, txn);
@@ -8472,19 +8503,14 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				 * op IS retry-enabled (cds_ft_replace's
 				 * need_retry loop).
 				 *
-				 * The successor's prev is the one LIVE store
-				 * this arm makes BEFORE the flip.  It cannot
-				 * ride the commit, because a skip resolution
-				 * reads a head's prev raw.  So it is also the
-				 * one thing the unwind must put back: point it
-				 * at @old_node again, which is what it held.
-				 * Then reset BOTH of @new_node's links.
-				 * Otherwise the next attempt fails entry
-				 * validation with INVALID_ARGUMENT_ERROR
-				 * instead of retrying.
+				 * The successor's prev was recorded in the
+				 * txn, so the abort discarded it.  No reader
+				 * can have reached @new_node or @new_cell, so
+				 * @new_cell is freed at once.  Reset BOTH of
+				 * @new_node's links.  Otherwise the next
+				 * attempt fails entry validation with
+				 * INVALID_ARGUMENT_ERROR instead of retrying.
 				 */
-				if (new_node->next)
-					new_node->next->prev = old_node;
 				new_node->next = NULL;
 				new_node->prev = NULL;
 				ft_ord_cell_free_unpublished(ft, new_cell);
@@ -8501,17 +8527,15 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 		} else {
 			/*
 			 * Head, list off: no cell; flip the structural + SKIP_X
-			 * dual.  The successor's prev back-edge is a LIVE settled
-			 * store.  (Uniform pre-reserve: no flip proxy on any
-			 * prev slot, matching the list-on head.)  So make the
-			 * flip infallible: PRE-RESERVE its bounded txn BEFORE
-			 * that store.  On OOM, abort with the successor
-			 * untouched and the replace retriable (@new_node
-			 * restored to its fresh state).
+			 * dual.  The successor's prev is recorded in the same
+			 * txn, as in the list-on arm above.  On OOM, abort with
+			 * the replace retriable (@new_node restored to its
+			 * fresh state).
 			 */
 			struct ft_flip_txn *txn =
 				ft_flip_txn_create_bounded(ft, FT_PUB_SEDGE_MAX_EDGES +
 					FT_HLIST_FREEZE_MAX_EDGES +
+					1 /* successor's prev */ +
 					1 /* §4.B parent guard */ +
 					1 /* §9.3 dual GP: release-lock XOR guard */);
 
@@ -8521,8 +8545,6 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				return ft_replace_exit(&hm, s);
 			}
 			ft_replace_cover_hold(txn, hm, &hh);
-			if (new_node->next)
-				new_node->next->prev = new_node;
 			new_node->prev = old_prev;	/* resolved, see @old_prev */
 			/*
 			 * VALIDATE (§4.B): guard the LIVE holder parent_nf --
@@ -8594,17 +8616,15 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			ft_ch_audit(ft, txn, old_node);
 			ft_chain_store_check(ft, txn, old_node);
 			ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), old_node);
+			ft_replace_record_succ_prev(ft, txn, old_node, new_node);
 			ft_replace_fault_arm_abort(txn);
 			if (caa_unlikely(ft_ord_cell_flip_into(ft, txn, sedges, n_s)
 					!= URCU_TXN_STATUS_OK)) {
 				/*
 				 * ABORT: nothing installed.  Same unwind as the list-on
-				 * head arm, minus the cell.  Restore the
-				 * successor's prev (the one live pre-flip
-				 * store) and reset both of @new_node's links.
+				 * head arm, minus the cell: reset both of
+				 * @new_node's links.
 				 */
-				if (new_node->next)
-					new_node->next->prev = old_node;
 				new_node->next = NULL;
 				new_node->prev = NULL;
 				FT_DBG_RETRY_SITE();
