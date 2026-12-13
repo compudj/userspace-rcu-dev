@@ -857,9 +857,44 @@ bounds them:
     bound is the wait of one thread: a pthread mutex sets no limit on
     how often other threads take it first.
 
-The progress of one more step was not examined.  When a bulk op is
-live, remove and replace first re-derive the cached position of the
-iterator (ft_iter_redescend_node()).
+On a trie with rekey, a lookup takes the coherent path while the move
+gate is raised (@move_active, 6.2).  It descends twice, and retries
+until the two passes agree.
+
+These loops end during a move:
+
+  - The coherent lookups: the point lookup (ft_lookup_two_descents()),
+    the relational one (ft_ineq_two_pass()) and the rank ones
+    (ft_rank_two_pass(), ft_rank_skip_two_pass()).  Once the gate is
+    lowered, or raised again for a new move, a lookup stops retrying
+    and runs one pass (test_two_descents_gate_lowered and its
+    variants).  That pass is coherent, because a later move waits for
+    the lookup's read-side section in its gate's grace period.  So the
+    retries end with the move, whatever the point writers do.
+  - The re-derive in remove, replace and remove_all.  They re-derive
+    the iterator's position when a bulk op ran since the caller
+    positioned it (ft_point_needs_rederive()).  When their writer
+    scope kept its read-side section (5.1), they use a single descent,
+    which ends.  A coherent lookup could retry there without end.  The
+    bulk op waits for that section in its gate's grace period, so the
+    gate stays raised.  Meanwhile, point writers which take
+    @writer_lock can keep changing the path (test_redescend_scope_gate).
+    When the scope holds @writer_lock instead, they use the coherent
+    lookup.  It ends: the scope keeps out every point writer which
+    starts after it.  The FINE point ops which read the gate clear
+    before it was raised still run (6.4), and they are finite.
+  - A rank walk with rank statistics off (cds_ft_lookup_nth(),
+    cds_ft_lookup_nth_last() and the skips).  It does not compare two
+    passes.  If a move is in flight when it starts, it holds
+    @writer_lock for the whole walk (ft_rank_walk_exclude_enter()), so
+    no rekey commits during it.
+
+One case has no bound: an always-coherent trie (EXTERNAL_SYNC with
+rekey).  Its gate takes no grace period, because the rekey runs under
+the application's writer exclusion (see @rekey_always_coherent).  So
+every lookup there takes the coherent path, with or without a move.
+It retries until two passes agree, for as long as the application's
+writer keeps changing its path.
 
 
 12. Stale statements elsewhere
