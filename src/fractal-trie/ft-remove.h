@@ -9888,11 +9888,10 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	/*
 	 * Invalidate the iterator path. The trie structure may have
 	 * changed due to node recompaction during detach, making the
-	 * cached path stale.
+	 * cached path stale.  Keep the key: a later op on @iter, such as
+	 * cds_ft_remove_all, looks it up again.
 	 */
-	iter->cache_valid = false;
-	iter_debug_path_clear(iter);
-	iter->path_len = 0;
+	ft_iter_drop_position_keep_key(iter);
 
 	switch (ret) {
 	case 0:
@@ -10556,15 +10555,29 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		    &holder_flag, &head_slot, &is_prefix))
 		chain_head = iter->node;
 	if (!chain_head) {
+		enum cds_ft_status s;
+		bool found;
+
+		/*
+		 * The lookup reads its key from the front of the buffer.
+		 * After an ordered-list walk, ft_iter_read_key leaves the
+		 * current key at the tail.  The front still holds the key
+		 * which the iterator had before the walk.  So move the
+		 * current key to the front first.  Otherwise the lookup
+		 * finds that older key, and remove_all removes the wrong
+		 * chain.
+		 */
+		ft_iter_drop_position_keep_key(iter);
+		iter_key = ft_iter_read_key(iter);
 		/*
 		 * A scope which kept its read-side section re-seeds with a
 		 * single descent, as ft_iter_redescend_node does, and for the
 		 * same reason: the coherent lookup could retry without end
 		 * there.
 		 */
-		enum cds_ft_status s = (*(scope_rcu ? ft->lookup_iter_plain_fn
+		s = (*(scope_rcu ? ft->lookup_iter_plain_fn
 				: ft->lookup_iter_fn))(ft, iter);
-		bool found = s == CDS_FT_STATUS_OK && iter->node;
+		found = s == CDS_FT_STATUS_OK && iter->node;
 
 		if (!found || !ft_locate_chain_head(ft, iter->node, iter_key,
 				key_len, &holder_flag, &head_slot, &is_prefix)) {

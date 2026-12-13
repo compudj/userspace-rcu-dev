@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 440 in every build, and 519
+ * NR_TESTS_DLM_FAULT groups counted above: 443 in every build, and 522
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (519 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (522 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (440 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (443 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -33561,6 +33561,154 @@ static int test_iter_stale_after_rekey_ext(void)
 }
 
 /*
+ * Test cds_ft_remove_all() on an iterator which cds_ft_next() moved
+ * along the ordered list.  The trie has variable-length keys and no key
+ * stored in its nodes.  When an op reads the current key, it is rebuilt
+ * from the parent nodes, at the tail of the iterator's buffer.  The
+ * front of the buffer keeps the key which was there before the walk.
+ * remove_all must act on the current key.  This holds also when its
+ * cached chain head is no longer valid, and it looks the key up again.
+ *
+ * Case "removed head": the test removes the head of the current key's
+ * duplicate chain through the same iterator.  So the cached position is
+ * gone.  remove_all must return the rest of the chain.
+ */
+static int test_remove_all_after_walk_removed_head(void)
+{
+	static const uint8_t k_a[] = "aa-first";
+	static const uint8_t k_b[] = "ab-second";
+	struct ft_test_node *a = node_alloc(1), *b1 = node_alloc(2),
+		*b2 = node_alloc(3);
+	struct cds_ft_node *head = NULL;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	enum cds_ft_status s;
+	struct cds_ft *ft;
+	int ret = 0;
+
+	ft = create_varlen_ft(&group);
+	rcu_read_lock();
+	if (cds_ft_insert(ft, k_a, sizeof(k_a), &a->node) !=
+				CDS_FT_STATUS_OK ||
+			cds_ft_insert(ft, k_b, sizeof(k_b), &b1->node) !=
+				CDS_FT_STATUS_OK ||
+			cds_ft_insert(ft, k_b, sizeof(k_b), &b2->node) !=
+				CDS_FT_STATUS_OK)
+		abort();
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	/* The front of the buffer holds k_a.  The walk moves to k_b. */
+	cds_ft_iter_set_key(iter, k_a, sizeof(k_a));
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_next(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &b1->node)
+		abort();
+	if (cds_ft_remove(ft, iter, &b1->node) != CDS_FT_STATUS_OK)
+		abort();
+	node_free_rcu(b1);
+	s = cds_ft_remove_all(ft, iter, &head);
+	if (s != CDS_FT_STATUS_OK || head != &b2->node) {
+		fprintf(stderr, "remove_all after walk, removed head: %s, "
+			"head %p (want %p)\n", cds_ft_status_to_string(s),
+			(void *) head, (void *) &b2->node);
+		ret = -1;
+	}
+	if (s == CDS_FT_STATUS_OK && head) {
+		struct cds_ft_node *tmp;
+
+		cds_ft_for_each_duplicate_safe_rcu(head, tmp)
+			node_free_rcu(to_test_node(head));
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Case "stale head": another iterator removes the current key after the
+ * walk.  The front of the buffer holds another key, which is present.
+ * remove_all must return NOT_FOUND and leave that other key in place.
+ * The two callers use keys which differ early, and keys which differ
+ * only in their last byte (sibling leaves).
+ */
+static int remove_all_after_walk_stale_head(const uint8_t *k_a,
+		size_t la, const uint8_t *k_b, size_t lb, const char *name)
+{
+	struct ft_test_node *a = node_alloc(1), *b = node_alloc(2);
+	struct cds_ft_node *head = NULL, *found;
+	struct cds_ft_iter *iter, *other;
+	struct cds_ft_group *group;
+	enum cds_ft_status s;
+	struct cds_ft *ft;
+	int ret = 0;
+
+	ft = create_varlen_ft(&group);
+	rcu_read_lock();
+	if (cds_ft_insert(ft, k_a, la, &a->node) != CDS_FT_STATUS_OK ||
+			cds_ft_insert(ft, k_b, lb, &b->node) !=
+				CDS_FT_STATUS_OK)
+		abort();
+	if (cds_ft_iter_create(ft, &iter) < 0 ||
+			cds_ft_iter_create(ft, &other) < 0)
+		abort();
+	cds_ft_iter_set_key(iter, k_a, la);
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_next(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &b->node)
+		abort();
+	cds_ft_iter_set_key(other, k_b, lb);
+	if (cds_ft_lookup(ft, other) != CDS_FT_STATUS_OK ||
+			cds_ft_remove(ft, other, &b->node) != CDS_FT_STATUS_OK)
+		abort();
+	node_free_rcu(b);
+	s = cds_ft_remove_all(ft, iter, &head);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "remove_all after walk, stale head (%s): %s, "
+			"head %p (key a is %p)\n", name,
+			cds_ft_status_to_string(s), (void *) head,
+			(void *) &a->node);
+		ret = -1;
+	}
+	if (s == CDS_FT_STATUS_OK && head) {
+		struct cds_ft_node *tmp;
+
+		cds_ft_for_each_duplicate_safe_rcu(head, tmp)
+			node_free_rcu(to_test_node(head));
+	} else if (cds_ft_eager_lookup_key(ft, k_a, la, 0, &found) !=
+			CDS_FT_STATUS_OK || found != &a->node) {
+		fprintf(stderr, "remove_all after walk, stale head (%s): "
+			"key a is gone\n", name);
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(other);
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_remove_all_after_walk_stale_head(void)
+{
+	static const uint8_t k_a[] = "ab-xxxx";
+	static const uint8_t k_b[] = "ac-yyyy";
+
+	return remove_all_after_walk_stale_head(k_a, sizeof(k_a) - 1, k_b,
+		sizeof(k_b) - 1, "early divergence");
+}
+
+static int test_remove_all_after_walk_stale_head_near(void)
+{
+	static const uint8_t k_a[] = "aaab";
+	static const uint8_t k_b[] = "aaac";
+
+	return remove_all_after_walk_stale_head(k_a, sizeof(k_a) - 1, k_b,
+		sizeof(k_b) - 1, "sibling leaves");
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -55966,6 +56114,9 @@ int main(int argc, char **argv)
 	RUN_TEST(test_iter_stale_after_rekey);
 	RUN_TEST(test_iter_stale_after_rekey_walk);
 	RUN_TEST(test_iter_stale_after_rekey_ext);
+	RUN_TEST(test_remove_all_after_walk_removed_head);
+	RUN_TEST(test_remove_all_after_walk_stale_head);
+	RUN_TEST(test_remove_all_after_walk_stale_head_near);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);
