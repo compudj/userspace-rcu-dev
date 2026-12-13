@@ -446,26 +446,11 @@ void ft_park_live_parent_edge(struct cds_ft *ft,
 #endif
 		return;
 	}
-	if (ft->ordered_list) {
-		/*
-		 * External head, ordered list ON: its parent lives in the cell
-		 * carried by node->prev.
-		 */
-		field = &ft_ord_cell_ptr(ft_dereference_prev_resolved(
-			(struct cds_ft_node *) child))->parent;	/* resolved: see ft_ord_cell_set_parent */
-	} else {
-		/*
-		 * External head, ordered list OFF: there is no cell.  The
-		 * parent is stored directly in node->prev (see ft_set_parent's
-		 * external branch, which rcu_assigns prev = parent).  Re-parent
-		 * that field.  This matches the immediate ft_set_parent the
-		 * non-parked path would have done.
-		 */
-		field = (struct cds_ft_inode_flag **)
-			&((struct cds_ft_node *) child)->prev;
-	}
+	/* External head: its parent lives in the cell carried by node->prev. */
+	field = &ft_ord_cell_ptr(ft_dereference_prev_resolved(
+		(struct cds_ft_node *) child))->parent;	/* resolved: see ft_ord_cell_set_parent */
 	/*
-	 * External head: @field is cell->parent or node->prev -- the back channel
+	 * External head: @field is cell->parent -- the back channel
 	 * ft_flip_txn_record_head_back_edge records always-MW, and its header
 	 * carries the why.  The metadata-bearing children took the
 	 * ft_reparent_record_meta arm above, which names its owner.
@@ -505,12 +490,12 @@ void ft_park_live_parent_edge(struct cds_ft *ft,
  * post-publish splice did.  Its from-head seed walks the parent chain, never
  * the recorded slot.
  *
- * Ordered list ON (@cell != NULL): park the <= 4 ordered-list neighbour edges
- * into the SAME txn, then commit once.  For every reader, the head becomes
+ * Ordered list ON: park the <= 4 ordered-list neighbour edges of @cell into
+ * the SAME txn, then commit once.  For every reader, the head becomes
  * reachable in the structural index AND spliced into the cell list atomically.
  *
- * Ordered list OFF (@cell == NULL): there is no cell to splice.  The txn
- * carries only the structural edges: the slot publish recorded at the publish
+ * Ordered list OFF: the cell is not spliced.  The txn carries only the
+ * structural edges: the slot publish recorded at the publish
  * site, plus any split-compressed live re-parent.  The single commit below
  * still makes that structural publish atomic and freeze-before-install.
  *
@@ -4417,9 +4402,9 @@ int _cds_ft_insert(struct cds_ft *ft,
 		return -EINVAL;
 
 	/*
-	 * Ordered-list trie: pre-wire @node's ordinal cell before any
-	 * structural mutation.  The only failure-prone allocation then
-	 * happens up front: a clean -ENOMEM, with nothing to roll back.
+	 * Pre-wire @node's ordinal cell before any structural mutation.  The
+	 * only failure-prone allocation then happens up front: a clean
+	 * -ENOMEM, with nothing to roll back.
 	 * node->prev already carries the cell.  So every fresh-head wiring
 	 * site downstream just records the flagged parent into the cell.
 	 *
@@ -4428,20 +4413,11 @@ int _cds_ft_insert(struct cds_ft *ft,
 	 *  - the insert fails.
 	 * A chained @node has its prev repointed at the predecessor.  That
 	 * loses the cell from node->prev, so the handle is kept here.
-	 *
-	 * List off: no cell, which saves the per-key cell.  @node behaves
-	 * like a non-cell build: the fresh-head sites wire its prev to the
-	 * flagged parent directly.  @precell stays NULL and the cell paths
-	 * below no-op.
 	 */
-	precell = NULL;
-	if (ft->ordered_list) {
-		cell = ft_ord_cell_alloc(ft, node, NULL);
-
-		if (!cell)
-			return -ENOMEM;
-		precell = ft_ord_cell_ptr(cell);
-	}
+	cell = ft_ord_cell_alloc(ft, node, NULL);
+	if (!cell)
+		return -ENOMEM;
+	precell = ft_ord_cell_ptr(cell);
 
 	key_depth = key_len + 1;
 
@@ -5128,73 +5104,39 @@ insert_done:
 	 * append published @node, so a peer may have rewritten node->prev
 	 * since, with a cell that is not @precell.
 	 * On failure, also restore node->prev to its zeroed state so the
-	 * application may retry.  Otherwise splice the kept cell into the
-	 * ordered list.
-	 *
-	 * List off: no cell was allocated.  @node->prev is the flagged
-	 * parent (fresh head) or the predecessor (dup).  So there is nothing
-	 * to free or splice.  A FAILED insert may still have wired
-	 * node->prev early.  The build paths set the raw parent before their
-	 * fallible publish (e.g. ft_try_compress_chain -> ft_set_parent, the
-	 * split branch builders).  The failure unwind frees that cluster.
-	 * So reset node->prev: the dangling pointer must not leak into a
-	 * retry.  Otherwise the zeroed-prev check at entry would reject the
-	 * node with -EINVAL forever.
+	 * application may retry.  Otherwise commit the publish.  With the
+	 * list on, that commit also splices the kept cell into the ordered
+	 * list.
 	 */
-	if (!ft->ordered_list) {
-		if (ret != 0) {
-			node->prev = NULL;
-			if (ic.txn)
-				ft_flip_txn_destroy(ic.txn);
-		} else if (ic.slot) {
-			/*
-			 * One-commit: the structural slot publish was recorded
-			 * into ic.txn (the key is invisible -- the slot reads
-			 * its old value).  No cell to splice (list off), so
-			 * commit the structural edges alone (@cell == NULL); a
-			 * reader flips from not-present to the new key
-			 * atomically.  The +1 count folds into that commit.
-			 */
-			cst = ft_insert_one_commit(ft, _key, _key_len, NULL, &ic);
-			assert(ic.count_folded || !ft->rank_stats);
-		} else if (ic.txn) {
-			/* Armed but nothing parked (duplicate append): no
-			 * structural publish to commit. */
+	if (ret != 0) {
+		node->prev = NULL;
+		ft_ord_cell_free_unpublished(ft, precell);
+		if (ic.txn)
 			ft_flip_txn_destroy(ic.txn);
-			ic.txn = NULL;
-		}
-	} else {
-		if (ret != 0) {
-			node->prev = NULL;
-			ft_ord_cell_free_unpublished(ft, precell);
-			if (ic.txn)
-				ft_flip_txn_destroy(ic.txn);
-		} else if (appended) {
-			ft_ord_cell_free_unpublished(ft, precell);
-			if (ic.txn)
-				ft_flip_txn_destroy(ic.txn);
-		} else if (ic.slot) {
-			/*
-			 * One-commit: the structural slot is parked as a flip
-			 * proxy (the key is still invisible).  Splice position
-			 * + cell links first.  Then ONE commit flips the
-			 * structural slot AND the ordered-list edges.  So a
-			 * reader never sees the head without its cell in the
-			 * list.  The +1 count (the key only now counts) folds
-			 * into that commit, from the shape's recorded base.
-			 */
-			cst = ft_insert_one_commit(ft, _key, _key_len, precell, &ic);
-			assert(ic.count_folded || !ft->rank_stats);
-		}
+	} else if (appended) {
+		ft_ord_cell_free_unpublished(ft, precell);
+		if (ic.txn)
+			ft_flip_txn_destroy(ic.txn);
+	} else if (ic.slot) {
 		/*
-		 * No final else.  After the one-commit conversion, every
-		 * published fresh head here parks a structural slot
-		 * (ic.slot).  So the old B-lite (ic.spliced) and
-		 * post-publish-splice fallbacks are unreachable.
-		 * ft_insert_one_commit above always splices the cell
-		 * atomically.
+		 * One-commit: the structural slot is parked as a flip proxy
+		 * (the key is still invisible).  With the list on, splice
+		 * position + cell links first.  Then ONE commit flips the
+		 * structural slot AND the ordered-list edges.  So a reader
+		 * never sees the head without its cell in the list.  The +1
+		 * count (the key only now counts) folds into that commit,
+		 * from the shape's recorded base.
 		 */
+		cst = ft_insert_one_commit(ft, _key, _key_len, precell, &ic);
+		assert(ic.count_folded || !ft->rank_stats);
 	}
+	/*
+	 * No final else.  After the one-commit conversion, every published
+	 * fresh head here parks a structural slot (ic.slot).  So the old
+	 * B-lite (ic.spliced) and post-publish-splice fallbacks are
+	 * unreachable.  ft_insert_one_commit above always publishes the cell
+	 * atomically.
+	 */
 	/*
 	 * Concurrent-writer commit conflict.  At commit time, a peer writer
 	 * won the forward slot's expected-value CAS (or froze a
@@ -5232,8 +5174,7 @@ insert_done:
 		 * attempt and surface the error instead.
 		 */
 		node->prev = NULL;
-		if (ft->ordered_list)
-			ft_ord_cell_free_unpublished(ft, precell);
+		ft_ord_cell_free_unpublished(ft, precell);
 		ret = -ENOMEM;
 	}
 	/*
@@ -5692,17 +5633,16 @@ int _cds_ft_insert_replace(struct cds_ft *ft,
 		return -EINVAL;
 
 	/*
-	 * Ordered-list trie: pre-wire @node's cell (see _cds_ft_insert).
-	 * The cell is kept when @node lands as the head of a new key.  It
-	 * is freed below in three cases:
+	 * Pre-wire @node's cell (see _cds_ft_insert).  The cell is kept
+	 * when @node lands as the head of a new key.  It is freed below in
+	 * three cases:
 	 *  - the insert fails;
 	 *  - the key_shorter path finds the key and leaves @node
 	 *    uninstalled;
 	 *  - @node takes over the displaced key's cell (a chain takeover).
-	 * List off: no cell.
 	 */
 	precell = NULL;
-	if (ft->ordered_list) {
+	{
 		cell = ft_ord_cell_alloc(ft, node, NULL);
 
 		if (!cell)
@@ -5895,814 +5835,426 @@ restart_replace_attempt:
 				 * it in ONE atomic flip.  external_nodes is a
 				 * plain pointer slot.  Readers resolve a
 				 * parked proxy via ft_dereference_external.
-				 * List off: a plain publish, no cell.
 				 */
-				if (ft->ordered_list) {
 #ifdef FT_DEBUG_IR_PLAN_CELL
-					struct ft_ord_cell *old_cell =
-						ft_ord_cell_ptr(external_nodes->prev);
+				struct ft_ord_cell *old_cell =
+					ft_ord_cell_ptr(external_nodes->prev);
 #else
-					struct ft_ord_cell *old_cell = NULL;
+				struct ft_ord_cell *old_cell = NULL;
 #endif
-					struct ft_ord_cell_edge sedge = {
-						.slot = (struct ft_ord_cell **)
-							&metadata->external_nodes,
-						.old_target = (struct ft_ord_cell *)
-							external_nodes,
-						.new_target = (struct ft_ord_cell *)
-							node,
-					};
-					unsigned int nr_disp = displaced ?
-						ft_hlist_chain_len(displaced) : 0;
-					struct ft_flip_txn *txn =
-						ft_flip_txn_create_bounded(ft,
-						FT_PUB_SEDGE_MAX_EDGES + 1 +
-						1 /* the key's cell->node */ +
-						nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
+				struct ft_ord_cell_edge sedge = {
+					.slot = (struct ft_ord_cell **)
+						&metadata->external_nodes,
+					.old_target = (struct ft_ord_cell *)
+						external_nodes,
+					.new_target = (struct ft_ord_cell *)
+						node,
+				};
+				unsigned int nr_disp = displaced ?
+					ft_hlist_chain_len(displaced) : 0;
+				struct ft_flip_txn *txn =
+					ft_flip_txn_create_bounded(ft,
+					FT_PUB_SEDGE_MAX_EDGES + 1 +
+					1 /* the key's cell->node */ +
+					nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
 
+				/*
+				 * The flip is the op's sole
+				 * side-effect: the new head is
+				 * fresh.  On OOM nothing is applied
+				 * and the old chain is intact.  The
+				 * replace aborts; it can be retried.
+				 *
+				 * Arm a pre-reserved txn.  The §4.B
+				 * VALIDATE guard on the LIVE holder
+				 * @d.nf then rides the flip.  A
+				 * concurrent remove that froze the
+				 * holder aborts this replace.
+				 * ft_head_publish_multi then commits
+				 * the external_nodes publish, with
+				 * the move of the key's cell to
+				 * @node.  The commit does not
+				 * allocate.
+				 */
+				if (!txn) {
+					ret = -ENOMEM;
+					goto insert_replace_done;
+				}
+				/*
+				 * ★ ACQUIRE THE NEAREST ANCHOR
+				 * LOCK.  Do not merely VALIDATE it.
+				 *
+				 * This op used to §4.B-guard the
+				 * holder at all four of its publish
+				 * sites.  It never took it.  Its
+				 * converted siblings ACQUIRE it:
+				 * - cds_ft_replace hoists the chain
+				 *   holder above its routing
+				 *   derivation (@9e62dc3b);
+				 * - the INTERIOR unlink of
+				 *   cds_ft_remove holds it too
+				 *   (ft_chain_head_holder +
+				 *   ft_acquire_member).
+				 *
+				 * ☠ A VALIDATOR AND A LOCKER ON ONE
+				 * WORD DO NOT EXCLUDE EACH OTHER.
+				 * A remove could relink the interior
+				 * of a chain under the holder's lock
+				 * while this op displaced the whole
+				 * chain.  Two symptoms came of that:
+				 * - a remove that spun forever on a
+				 *   stale back-edge;
+				 * - an append onto a chain that no
+				 *   longer existed.
+				 * Tombstoning the displaced chain is
+				 * the interop invariant that
+				 * ft-txn-hlist.h demands.  It makes
+				 * those states DETECTABLE.  Holding
+				 * this word prevents them.
+				 *
+				 * Acquire BEFORE the record,
+				 * never after.  The record asks
+				 * ft_flip_txn_owns who owns the word
+				 * it writes.  So the registry must
+				 * already name the holder.
+				 */
+				ft_lock_ctx_init(&actx, txn, &optxn);
+				ft_flip_txn_lock_or_guard_parent(ft,
+					txn, &actx, d.nf);
+				/*
+				 * ☞ A MISSED TAKE ENDS THE ATTEMPT
+				 * HERE, as in the leaf arms
+				 * (dbc41961).  Carrying on would
+				 * build the swap and the chain
+				 * freeze into a txn that the commit
+				 * is bound to discard.  The chain
+				 * records of the freeze are SW,
+				 * whoever holds the word.  So each
+				 * one is a stale plan against the
+				 * lock holder's own in-flight freeze
+				 * of the same chain.  The audit
+				 * reported it on
+				 * inv_prefix_shape_zoo: the peer's
+				 * record on the same slot SUCCEEDED.
+				 * Nothing is recorded on @txn yet.
+				 */
+				if (caa_unlikely(txn->acquire_miss)) {
+					(void) ft_flip_txn_commit(ft, txn);
+					ret = -EAGAIN;
+					goto insert_replace_done;
+				}
+				ft_replace_fault_arm_abort(txn);
+				/*
+				 * ☞ NAME THE HOLDER.  The holder
+				 * owns this edge:
+				 * - the edge writes the holder's own
+				 *   external_nodes;
+				 * - the holder is the word this arm
+				 *   just took;
+				 * - the displaced head is the edge's
+				 *   expected-old, and it is checked
+				 *   again under that lock below.
+				 * Under the MCAS engine, left
+				 * unnamed, the edge replay recorded
+				 * it as an ownerless dual, MW.  That
+				 * was the largest producer
+				 * of FT_DEBUG_MW_KEPT left on fine
+				 * tries (DUAL_UNNAMED, ~233k per
+				 * ft_inv MW run).  Named and held,
+				 * the per-record gate parks it.
+				 * -DFT_DEBUG_IR_PREFIX_UNNAMED
+				 * leaves it unnamed.
+				 */
+#ifndef FT_DEBUG_IR_PREFIX_UNNAMED
+				sedge.owner = metadata;
+				sedge.owner_held = ft_flip_txn_owns(txn, metadata);
+#endif
+				/*
+				 * On a peer-conflict ABORT the
+				 * commit installs NOTHING: the old
+				 * chain and its cell stay LIVE.
+				 * Dropping the status here used to
+				 * report the replace as OK and then
+				 * free @old_cell.  That cell was
+				 * live and still linked in the
+				 * ordered list.  So surface -EAGAIN.
+				 * The pre-commit test of the done
+				 * handler then re-attempts and
+				 * KEEPS @precell: nothing was
+				 * published, so it is still ours.
+				 * The head arms below do the same.
+				 */
+				/*
+				 * ☑ FREEZE THE DISPLACED HEAD **IN
+				 * THIS COMMIT**, while the holder is
+				 * held.  Do not sweep it afterwards.
+				 *
+				 * The doc of ft_hlist_freeze_prepare
+				 * gives the reason.  Folding the
+				 * mark into the head op's structural
+				 * flip-txn "makes the freeze and the
+				 * anchor edge commit atomically -- a
+				 * reader is never shown @node's head
+				 * anchor promoted away while @node
+				 * is still unmarked".
+				 * cds_ft_replace has always done
+				 * this for the one node it
+				 * displaces.  This op displaces a
+				 * whole chain and did neither.  It
+				 * marked the chain with a BARE CAS,
+				 * after the commit had already
+				 * released the holder.
+				 *
+				 * ☠ THAT SWEEP WAS THE UNHELD
+				 * PRODUCER.  cds_ft_node.next is
+				 * owned by the chain HOLDER (the
+				 * word-kind table,
+				 * fractal-trie-internal.h).  An
+				 * unheld bare CAS on an owned word
+				 * is the "ownership OBSERVED, never
+				 * TAKEN" case that the table
+				 * forbids.  The failure sequence:
+				 * - a del_prepare passes its entry
+				 *   validate;
+				 * - the bare CAS lands underneath it
+				 *   and turns the loaded next into
+				 *   MARK(NULL), the bare value 2;
+				 * - the backward edge records slot
+				 *   &((struct cds_ft_node *) 2)->prev;
+				 * - the commit faults.
+				 * Measured 8/8.  It is also what
+				 * stands between
+				 * cds_ft_node.next/.prev and the SW
+				 * park that their [debt] row is
+				 * destined for.
+				 *
+				 * ☑ THE WHOLE CHAIN, not the head
+				 * only.  This comment used to read
+				 * "the HEAD only: a chain is
+				 * unbounded and a txn is not".  That
+				 * premise is FALSE.
+				 * ft_flip_txn_create_bounded takes a
+				 * RUNTIME cap, so @nr_disp edges can
+				 * be reserved.  The leaf and prefix
+				 * arms of cds_ft_remove_all now
+				 * reserve theirs the same way.
+				 *
+				 * ☠ WHAT FREEZING THE HEAD ALONE
+				 * COST.  Every further member was
+				 * left LIVE and UNREACHABLE, with no
+				 * tombstone anywhere.  So its
+				 * removal had to be INFERRED.  The
+				 * "does my predecessor still point
+				 * at me?" test of cds_ft_remove
+				 * exists for exactly these nodes,
+				 * and names this op as the reason.
+				 * That inference is fallible.  It
+				 * read @node->prev and @pred->next
+				 * unheld.  It answered a TERMINAL
+				 * NOT_FOUND for a live node that a
+				 * peer was PROMOTING.  This leaked
+				 * the node and livelocked the next
+				 * insert of it (230,977,777 retries
+				 * in one call).  MEASURED exposure
+				 * before this change, on
+				 * inv_concurrent_insert_replace_nolist:
+				 * 233,577 displacements left 50,661
+				 * members unmarked (21.7%).
+				 *
+				 * The DERIVATION is @nr_disp, and
+				 * the walk is BOUND by it.  A
+				 * duplicate appended since then
+				 * tears the derived tail's NULL.
+				 * This ABORTS the commit, and the
+				 * retry derives again.  The
+				 * head-only freeze would have marked
+				 * the head and orphaned that fresh
+				 * duplicate behind it.
+				 */
+				if (displaced) {
+					ft_ch_audit(ft, txn, displaced);
+					ft_chain_store_check(ft, txn, displaced);
 					/*
-					 * The flip is the op's sole
-					 * side-effect: the new head is
-					 * fresh.  On OOM nothing is applied
-					 * and the old chain is intact.  The
-					 * replace aborts; it can be retried.
+					 * ★ VALIDATE THE PLAN UNDER
+					 * THE LOCK (Mathieu,
+					 * 2026-09-19).  @nr_disp
+					 * was counted at the top of
+					 * this block, BEFORE the
+					 * acquires above.  That
+					 * count had no exclusion.
+					 * Until now the derived
+					 * tail NULL of the freeze
+					 * stood in for it.
+					 * MEASURED at this arm's
+					 * derivation site: 13,683
+					 * tail disagreements per
+					 * ft_inv leg, the largest
+					 * of them.
 					 *
-					 * Arm a pre-reserved txn.  The §4.B
-					 * VALIDATE guard on the LIVE holder
-					 * @d.nf then rides the flip.  A
-					 * concurrent remove that froze the
-					 * holder aborts this replace.
-					 * ft_head_publish_multi then commits
-					 * the external_nodes publish, with
-					 * the move of the key's cell to
-					 * @node.  The commit does not
-					 * allocate.
+					 * The holder is held HERE.
+					 * So ask the word before
+					 * any record is filed: a
+					 * stale plan is refused
+					 * there.  Nothing checks
+					 * the record later, because
+					 * an SW record stores
+					 * blind.  So this check is
+					 * exact because every
+					 * writer of the chain takes
+					 * its holder.  See the
+					 * header of
+					 * ft_hlist_chain_plan_ok.
+					 *
+					 * ☠ Nothing is live-stored
+					 * yet on this arm:
+					 * - the txn is pre-reserved
+					 *   "BEFORE any live
+					 *   store";
+					 * - the sedges are records;
+					 * - the cell flip below is
+					 *   the first install, and
+					 *   its own failure path is
+					 *   this very bail.
+					 * The retry re-descends
+					 * against an untouched
+					 * structure.
 					 */
-					if (!txn) {
-						ret = -ENOMEM;
-						goto insert_replace_done;
-					}
+					FT_IRH_PROBE(ft, 0, d.nf, displaced, NULL);
+#ifndef FT_DEBUG_NO_DISPLACED_HEAD_RECHECK
 					/*
-					 * ★ ACQUIRE THE NEAREST ANCHOR
-					 * LOCK.  Do not merely VALIDATE it.
+					 * ☠ THE DISPLACED HEAD IS
+					 * A PLAN READ.  @displaced
+					 * was read with nothing
+					 * held.  The holder is held
+					 * now.  The swap below
+					 * records @displaced as the
+					 * expected-old of
+					 * external_nodes: a blind
+					 * SW store.
 					 *
-					 * This op used to §4.B-guard the
-					 * holder at all four of its publish
-					 * sites.  It never took it.  Its
-					 * converted siblings ACQUIRE it:
-					 * - cds_ft_replace hoists the chain
-					 *   holder above its routing
-					 *   derivation (@9e62dc3b);
-					 * - the INTERIOR unlink of
-					 *   cds_ft_remove holds it too
-					 *   (ft_chain_head_holder +
-					 *   ft_acquire_member).
+					 * This is what went wrong.
+					 * A same-key replace
+					 * committed in between.  It
+					 * installed its own head
+					 * and froze this chain.
+					 * The chain check below
+					 * ACCEPTS a frozen tail by
+					 * design.  So the swap
+					 * overwrote the peer's
+					 * head, and orphaned it
+					 * and its ordered cell.
+					 * MEASURED on
+					 * inv_prefix_shape_zoo with
+					 * four writers of
+					 * insert_replace: the
+					 * stale-old audit named the
+					 * second freeze of one
+					 * chain in 3 of 3 runs.
 					 *
-					 * ☠ A VALIDATOR AND A LOCKER ON ONE
-					 * WORD DO NOT EXCLUDE EACH OTHER.
-					 * A remove could relink the interior
-					 * of a chain under the holder's lock
-					 * while this op displaced the whole
-					 * chain.  Two symptoms came of that:
-					 * - a remove that spun forever on a
-					 *   stale back-edge;
-					 * - an append onto a chain that no
-					 *   longer existed.
-					 * Tombstoning the displaced chain is
-					 * the interop invariant that
-					 * ft-txn-hlist.h demands.  It makes
-					 * those states DETECTABLE.  Holding
-					 * this word prevents them.
-					 *
-					 * Acquire BEFORE the record,
-					 * never after.  The record asks
-					 * ft_flip_txn_owns who owns the word
-					 * it writes.  So the registry must
-					 * already name the holder.
+					 * So the holder must still
+					 * name @displaced, and
+					 * @displaced must be live.
 					 */
-					ft_lock_ctx_init(&actx, txn, &optxn);
-					ft_flip_txn_lock_or_guard_parent(ft,
-						txn, &actx, d.nf);
-					/*
-					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
-					 * HERE, as in the leaf arms
-					 * (dbc41961).  Carrying on would
-					 * build the swap and the chain
-					 * freeze into a txn that the commit
-					 * is bound to discard.  The chain
-					 * records of the freeze are SW,
-					 * whoever holds the word.  So each
-					 * one is a stale plan against the
-					 * lock holder's own in-flight freeze
-					 * of the same chain.  The audit
-					 * reported it on
-					 * inv_prefix_shape_zoo: the peer's
-					 * record on the same slot SUCCEEDED.
-					 * Nothing is recorded on @txn yet.
-					 */
-					if (caa_unlikely(txn->acquire_miss)) {
-						(void) ft_flip_txn_commit(ft, txn);
+					if (ft_dereference_external(
+							metadata->external_nodes) !=
+							displaced ||
+					    ft_node_is_removed(displaced)) {
+						FT_HLIST_PLAN_BAIL();
+						ft_flip_txn_destroy(txn);
 						ret = -EAGAIN;
 						goto insert_replace_done;
 					}
-					ft_replace_fault_arm_abort(txn);
-					/*
-					 * ☞ NAME THE HOLDER.  The holder
-					 * owns this edge:
-					 * - the edge writes the holder's own
-					 *   external_nodes;
-					 * - the holder is the word this arm
-					 *   just took;
-					 * - the displaced head is the edge's
-					 *   expected-old, and it is checked
-					 *   again under that lock below.
-					 * Under the MCAS engine, left
-					 * unnamed, the edge replay recorded
-					 * it as an ownerless dual, MW.  That
-					 * was the largest producer
-					 * of FT_DEBUG_MW_KEPT left on fine
-					 * tries (DUAL_UNNAMED, ~233k per
-					 * ft_inv MW run).  Named and held,
-					 * the per-record gate parks it.
-					 * -DFT_DEBUG_IR_PREFIX_UNNAMED
-					 * leaves it unnamed.
-					 */
-#ifndef FT_DEBUG_IR_PREFIX_UNNAMED
-					sedge.owner = metadata;
-					sedge.owner_held = ft_flip_txn_owns(txn, metadata);
-#endif
-					/*
-					 * On a peer-conflict ABORT the
-					 * commit installs NOTHING: the old
-					 * chain and its cell stay LIVE.
-					 * Dropping the status here used to
-					 * report the replace as OK and then
-					 * free @old_cell.  That cell was
-					 * live and still linked in the
-					 * ordered list.  So surface -EAGAIN.
-					 * The pre-commit test of the done
-					 * handler then re-attempts and
-					 * KEEPS @precell: nothing was
-					 * published, so it is still ours.
-					 * The head arms below do the same.
-					 */
-					/*
-					 * ☑ FREEZE THE DISPLACED HEAD **IN
-					 * THIS COMMIT**, while the holder is
-					 * held.  Do not sweep it afterwards.
-					 *
-					 * The doc of ft_hlist_freeze_prepare
-					 * gives the reason.  Folding the
-					 * mark into the head op's structural
-					 * flip-txn "makes the freeze and the
-					 * anchor edge commit atomically -- a
-					 * reader is never shown @node's head
-					 * anchor promoted away while @node
-					 * is still unmarked".
-					 * cds_ft_replace has always done
-					 * this for the one node it
-					 * displaces.  This op displaces a
-					 * whole chain and did neither.  It
-					 * marked the chain with a BARE CAS,
-					 * after the commit had already
-					 * released the holder.
-					 *
-					 * ☠ THAT SWEEP WAS THE UNHELD
-					 * PRODUCER.  cds_ft_node.next is
-					 * owned by the chain HOLDER (the
-					 * word-kind table,
-					 * fractal-trie-internal.h).  An
-					 * unheld bare CAS on an owned word
-					 * is the "ownership OBSERVED, never
-					 * TAKEN" case that the table
-					 * forbids.  The failure sequence:
-					 * - a del_prepare passes its entry
-					 *   validate;
-					 * - the bare CAS lands underneath it
-					 *   and turns the loaded next into
-					 *   MARK(NULL), the bare value 2;
-					 * - the backward edge records slot
-					 *   &((struct cds_ft_node *) 2)->prev;
-					 * - the commit faults.
-					 * Measured 8/8.  It is also what
-					 * stands between
-					 * cds_ft_node.next/.prev and the SW
-					 * park that their [debt] row is
-					 * destined for.
-					 *
-					 * ☑ THE WHOLE CHAIN, not the head
-					 * only.  This comment used to read
-					 * "the HEAD only: a chain is
-					 * unbounded and a txn is not".  That
-					 * premise is FALSE.
-					 * ft_flip_txn_create_bounded takes a
-					 * RUNTIME cap, so @nr_disp edges can
-					 * be reserved.  The leaf and prefix
-					 * arms of cds_ft_remove_all now
-					 * reserve theirs the same way.
-					 *
-					 * ☠ WHAT FREEZING THE HEAD ALONE
-					 * COST.  Every further member was
-					 * left LIVE and UNREACHABLE, with no
-					 * tombstone anywhere.  So its
-					 * removal had to be INFERRED.  The
-					 * "does my predecessor still point
-					 * at me?" test of cds_ft_remove
-					 * exists for exactly these nodes,
-					 * and names this op as the reason.
-					 * That inference is fallible.  It
-					 * read @node->prev and @pred->next
-					 * unheld.  It answered a TERMINAL
-					 * NOT_FOUND for a live node that a
-					 * peer was PROMOTING.  This leaked
-					 * the node and livelocked the next
-					 * insert of it (230,977,777 retries
-					 * in one call).  MEASURED exposure
-					 * before this change, on
-					 * inv_concurrent_insert_replace_nolist:
-					 * 233,577 displacements left 50,661
-					 * members unmarked (21.7%).
-					 *
-					 * The DERIVATION is @nr_disp, and
-					 * the walk is BOUND by it.  A
-					 * duplicate appended since then
-					 * tears the derived tail's NULL.
-					 * This ABORTS the commit, and the
-					 * retry derives again.  The
-					 * head-only freeze would have marked
-					 * the head and orphaned that fresh
-					 * duplicate behind it.
-					 */
-					if (displaced) {
-						ft_ch_audit(ft, txn, displaced);
-						ft_chain_store_check(ft, txn, displaced);
-						/*
-						 * ★ VALIDATE THE PLAN UNDER
-						 * THE LOCK (Mathieu,
-						 * 2026-09-19).  @nr_disp
-						 * was counted at the top of
-						 * this block, BEFORE the
-						 * acquires above.  That
-						 * count had no exclusion.
-						 * Until now the derived
-						 * tail NULL of the freeze
-						 * stood in for it.
-						 * MEASURED at this arm's
-						 * derivation site: 13,683
-						 * tail disagreements per
-						 * ft_inv leg, the largest
-						 * of them.
-						 *
-						 * The holder is held HERE.
-						 * So ask the word before
-						 * any record is filed: a
-						 * stale plan is refused
-						 * there.  Nothing checks
-						 * the record later, because
-						 * an SW record stores
-						 * blind.  So this check is
-						 * exact because every
-						 * writer of the chain takes
-						 * its holder.  See the
-						 * header of
-						 * ft_hlist_chain_plan_ok.
-						 *
-						 * ☠ Nothing is live-stored
-						 * yet on this arm:
-						 * - the txn is pre-reserved
-						 *   "BEFORE any live
-						 *   store";
-						 * - the sedges are records;
-						 * - the cell flip below is
-						 *   the first install, and
-						 *   its own failure path is
-						 *   this very bail.
-						 * The retry re-descends
-						 * against an untouched
-						 * structure.
-						 */
-						FT_IRH_PROBE(ft, 0, d.nf, displaced, NULL);
-#ifndef FT_DEBUG_NO_DISPLACED_HEAD_RECHECK
-						/*
-						 * ☠ THE DISPLACED HEAD IS
-						 * A PLAN READ.  @displaced
-						 * was read with nothing
-						 * held.  The holder is held
-						 * now.  The swap below
-						 * records @displaced as the
-						 * expected-old of
-						 * external_nodes: a blind
-						 * SW store.
-						 *
-						 * This is what went wrong.
-						 * A same-key replace
-						 * committed in between.  It
-						 * installed its own head
-						 * and froze this chain.
-						 * The chain check below
-						 * ACCEPTS a frozen tail by
-						 * design.  So the swap
-						 * overwrote the peer's
-						 * head, and orphaned it
-						 * and its ordered cell.
-						 * MEASURED on
-						 * inv_prefix_shape_zoo with
-						 * four writers of
-						 * insert_replace: the
-						 * stale-old audit named the
-						 * second freeze of one
-						 * chain in 3 of 3 runs.
-						 *
-						 * So the holder must still
-						 * name @displaced, and
-						 * @displaced must be live.
-						 */
-						if (ft_dereference_external(
-								metadata->external_nodes) !=
-								displaced ||
-						    ft_node_is_removed(displaced)) {
-							FT_HLIST_PLAN_BAIL();
-							ft_flip_txn_destroy(txn);
-							ret = -EAGAIN;
-							goto insert_replace_done;
-						}
 #endif
 #ifndef FT_DEBUG_IR_PLAN_CELL
-						/* Its cell, now that the holder is held. */
-						old_cell = ft_insert_replace_head_cell(
-							displaced);
-						if (!old_cell) {
-							ft_flip_txn_destroy(txn);
-							ret = -EAGAIN;
-							goto insert_replace_done;
-						}
-#endif
-						if (!ft_hlist_chain_plan_ok(ft,
-								ft_flip_txn_handle(txn),
-								displaced, nr_disp)) {
-							FT_HLIST_PLAN_BAIL();
-							/*
-							 * ☠ THE COMMIT IS
-							 * ALSO THE CLEANUP,
-							 * and this bail is
-							 * PRE-commit.  @txn
-							 * already carries:
-							 * - the holder's
-							 *   registered lock
-							 *   (the acquire
-							 *   above);
-							 * - the sedge
-							 *   records.
-							 * The -EAGAIN arm of
-							 * insert_replace_done
-							 * destroys @ic.txn,
-							 * a DIFFERENT
-							 * handle.  Leaving
-							 * without a terminal
-							 * here leaks
-							 * FT_STATE_LOCK on
-							 * the holder.  Every
-							 * peer is then
-							 * refused it
-							 * forever.
-							 *
-							 * MEASURED exactly
-							 * that.  The first
-							 * spelling of this
-							 * bail wedged
-							 * inv_concurrent_insert_replace_nolist
-							 * past 120 s against
-							 * a 4.7 s control.
-							 * The ledger printed
-							 * "FT REFUSED
-							 * (LOCK, unknown holder)" in a loop.
-							 *
-							 * ft_flip_txn_destroy
-							 * is the pre-commit
-							 * terminal that
-							 * drains the
-							 * registry.
-							 */
-							ft_flip_txn_destroy(txn);
-							ret = -EAGAIN;
-							goto insert_replace_done;
-						}
-						ft_hlist_freeze_chain_prepare_checked(ft,
-							ft_flip_txn_handle(txn),
-							displaced, nr_disp);
-					}
-#ifdef FT_DEBUG_STRUCT_ANCHOR
-					/* &metadata->external_nodes: the holder's own slot. */
-					ft_sa_lane_ask(txn, &actx, metadata, NULL);
-#endif
-					/*
-					 * @node takes over the displaced
-					 * key's cell: see
-					 * ft_ord_cell_rehead_record.
-					 * @node is not published yet, so a
-					 * plain store sets its prev.
-					 */
-					node->prev = ft_ord_cell_flag(old_cell);
-					ft_ord_cell_rehead_record(txn, old_cell,
-						displaced, node);
-					ret = ft_head_publish_multi(ft,
-						&sedge, 1, txn);
-					if (ret) {
-						/* Retry, except on -ENOMEM. */
-						if (ret != -ENOMEM)
-							ret = -EAGAIN;
-						goto insert_replace_done;
-					}
-					/* @precell was never published. */
-					ft_ord_cell_free_unpublished(ft, precell);
-					precell = NULL;
-					cell = NULL;
-				} else {
-					/*
-					 * List off replace: external_nodes
-					 * is the single reader-visible slot.
-					 * Readers resolve it via
-					 * ft_dereference_external.
-					 *
-					 * Publish external_nodes from the
-					 * old chain to @node on a guarded
-					 * STANDALONE txn.  The §4.B VALIDATE
-					 * guard on the LIVE holder @d.nf
-					 * then rides the flip.  Do NOT use
-					 * the park.  A replace changes no
-					 * key count, so it must NOT enter
-					 * the count-folding one-commit path.
-					 * The callers of
-					 * ft_insert_one_commit assert
-					 * count_folded when rank stats are
-					 * on.
-					 *
-					 * This mirrors the list-on chain
-					 * replace above, minus the cell.
-					 * Two edges: the forward
-					 * external_nodes store and the
-					 * guard.
-					 */
-					struct ft_ord_cell_edge sedge = {
-						.slot = (struct ft_ord_cell **)
-							&metadata->external_nodes,
-						.old_target = (struct ft_ord_cell *)
-							external_nodes,
-						.new_target = (struct ft_ord_cell *)
-							node,
-					};
-					unsigned int nr_disp = displaced ?
-						ft_hlist_chain_len(displaced) : 0;
-					struct ft_flip_txn *txn =
-						ft_flip_txn_create_bounded(ft, 2 +
-							nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
-
-					if (!txn) {
-						ret = -ENOMEM;
-						goto insert_replace_done;
-					}
-					/*
-					 * ★ ACQUIRE THE NEAREST ANCHOR
-					 * LOCK.  Do not merely VALIDATE it.
-					 *
-					 * This op used to §4.B-guard the
-					 * holder at all four of its publish
-					 * sites.  It never took it.  Its
-					 * converted siblings ACQUIRE it:
-					 * - cds_ft_replace hoists the chain
-					 *   holder above its routing
-					 *   derivation (@9e62dc3b);
-					 * - the INTERIOR unlink of
-					 *   cds_ft_remove holds it too
-					 *   (ft_chain_head_holder +
-					 *   ft_acquire_member).
-					 *
-					 * ☠ A VALIDATOR AND A LOCKER ON ONE
-					 * WORD DO NOT EXCLUDE EACH OTHER.
-					 * A remove could relink the interior
-					 * of a chain under the holder's lock
-					 * while this op displaced the whole
-					 * chain.  Two symptoms came of that:
-					 * - a remove that spun forever on a
-					 *   stale back-edge;
-					 * - an append onto a chain that no
-					 *   longer existed.
-					 * Tombstoning the displaced chain is
-					 * the interop invariant that
-					 * ft-txn-hlist.h demands.  It makes
-					 * those states DETECTABLE.  Holding
-					 * this word prevents them.
-					 *
-					 * Acquire BEFORE the record,
-					 * never after.  The record asks
-					 * ft_flip_txn_owns who owns the word
-					 * it writes.  So the registry must
-					 * already name the holder.
-					 */
-					ft_lock_ctx_init(&actx, txn, &optxn);
-					ft_flip_txn_lock_or_guard_parent(ft,
-						txn, &actx, d.nf);
-					/*
-					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
-					 * HERE, as in the leaf arms
-					 * (dbc41961).  Carrying on would
-					 * build the swap and the chain
-					 * freeze into a txn that the commit
-					 * is bound to discard.  The chain
-					 * records of the freeze are SW,
-					 * whoever holds the word.  So each
-					 * one is a stale plan against the
-					 * lock holder's own in-flight freeze
-					 * of the same chain.  The audit
-					 * reported it on
-					 * inv_prefix_shape_zoo: the peer's
-					 * record on the same slot SUCCEEDED.
-					 * Nothing is recorded on @txn yet.
-					 */
-					if (caa_unlikely(txn->acquire_miss)) {
-						(void) ft_flip_txn_commit(ft, txn);
+					/* Its cell, now that the holder is held. */
+					old_cell = ft_insert_replace_head_cell(
+						displaced);
+					if (!old_cell) {
+						ft_flip_txn_destroy(txn);
 						ret = -EAGAIN;
 						goto insert_replace_done;
 					}
-					ft_replace_fault_arm_abort(txn);
-					/*
-					 * ☞ NAME THE HOLDER.  The holder
-					 * owns this edge:
-					 * - the edge writes the holder's own
-					 *   external_nodes;
-					 * - the holder is the word this arm
-					 *   just took;
-					 * - the displaced head is the edge's
-					 *   expected-old, and it is checked
-					 *   again under that lock below.
-					 * Under the MCAS engine, left
-					 * unnamed, the edge replay recorded
-					 * it as an ownerless dual, MW.  That
-					 * was the largest producer
-					 * of FT_DEBUG_MW_KEPT left on fine
-					 * tries (DUAL_UNNAMED, ~233k per
-					 * ft_inv MW run).  Named and held,
-					 * the per-record gate parks it.
-					 * -DFT_DEBUG_IR_PREFIX_UNNAMED
-					 * leaves it unnamed.
-					 */
-#ifndef FT_DEBUG_IR_PREFIX_UNNAMED
-					sedge.owner = metadata;
-					sedge.owner_held = ft_flip_txn_owns(txn, metadata);
 #endif
-					/*
-					 * The flip installs nothing on
-					 * either failure, as in the head
-					 * arm:
-					 * - ABORT gives -EAGAIN: retry;
-					 * - MEMORY_ERROR gives -ENOMEM: do
-					 *   not retry.
-					 */
-					/*
-					 * ☑ FREEZE THE DISPLACED HEAD **IN
-					 * THIS COMMIT**, while the holder is
-					 * held.  Do not sweep it afterwards.
-					 *
-					 * The doc of ft_hlist_freeze_prepare
-					 * gives the reason.  Folding the
-					 * mark into the head op's structural
-					 * flip-txn "makes the freeze and the
-					 * anchor edge commit atomically -- a
-					 * reader is never shown @node's head
-					 * anchor promoted away while @node
-					 * is still unmarked".
-					 * cds_ft_replace has always done
-					 * this for the one node it
-					 * displaces.  This op displaces a
-					 * whole chain and did neither.  It
-					 * marked the chain with a BARE CAS,
-					 * after the commit had already
-					 * released the holder.
-					 *
-					 * ☠ THAT SWEEP WAS THE UNHELD
-					 * PRODUCER.  cds_ft_node.next is
-					 * owned by the chain HOLDER (the
-					 * word-kind table,
-					 * fractal-trie-internal.h).  An
-					 * unheld bare CAS on an owned word
-					 * is the "ownership OBSERVED, never
-					 * TAKEN" case that the table
-					 * forbids.  The failure sequence:
-					 * - a del_prepare passes its entry
-					 *   validate;
-					 * - the bare CAS lands underneath it
-					 *   and turns the loaded next into
-					 *   MARK(NULL), the bare value 2;
-					 * - the backward edge records slot
-					 *   &((struct cds_ft_node *) 2)->prev;
-					 * - the commit faults.
-					 * Measured 8/8.  It is also what
-					 * stands between
-					 * cds_ft_node.next/.prev and the SW
-					 * park that their [debt] row is
-					 * destined for.
-					 *
-					 * ☑ THE WHOLE CHAIN, not the head
-					 * only.  This comment used to read
-					 * "the HEAD only: a chain is
-					 * unbounded and a txn is not".  That
-					 * premise is FALSE.
-					 * ft_flip_txn_create_bounded takes a
-					 * RUNTIME cap, so @nr_disp edges can
-					 * be reserved.  The leaf and prefix
-					 * arms of cds_ft_remove_all now
-					 * reserve theirs the same way.
-					 *
-					 * ☠ WHAT FREEZING THE HEAD ALONE
-					 * COST.  Every further member was
-					 * left LIVE and UNREACHABLE, with no
-					 * tombstone anywhere.  So its
-					 * removal had to be INFERRED.  The
-					 * "does my predecessor still point
-					 * at me?" test of cds_ft_remove
-					 * exists for exactly these nodes,
-					 * and names this op as the reason.
-					 * That inference is fallible.  It
-					 * read @node->prev and @pred->next
-					 * unheld.  It answered a TERMINAL
-					 * NOT_FOUND for a live node that a
-					 * peer was PROMOTING.  This leaked
-					 * the node and livelocked the next
-					 * insert of it (230,977,777 retries
-					 * in one call).  MEASURED exposure
-					 * before this change, on
-					 * inv_concurrent_insert_replace_nolist:
-					 * 233,577 displacements left 50,661
-					 * members unmarked (21.7%).
-					 *
-					 * The DERIVATION is @nr_disp, and
-					 * the walk is BOUND by it.  A
-					 * duplicate appended since then
-					 * tears the derived tail's NULL.
-					 * This ABORTS the commit, and the
-					 * retry derives again.  The
-					 * head-only freeze would have marked
-					 * the head and orphaned that fresh
-					 * duplicate behind it.
-					 */
-					if (displaced) {
-						ft_ch_audit(ft, txn, displaced);
-						ft_chain_store_check(ft, txn, displaced);
-						/*
-						 * ★ VALIDATE THE PLAN UNDER
-						 * THE LOCK (Mathieu,
-						 * 2026-09-19).  @nr_disp
-						 * was counted at the top of
-						 * this block, BEFORE the
-						 * acquires above.  That
-						 * count had no exclusion.
-						 * Until now the derived
-						 * tail NULL of the freeze
-						 * stood in for it.
-						 * MEASURED at this arm's
-						 * derivation site: 13,683
-						 * tail disagreements per
-						 * ft_inv leg, the largest
-						 * of them.
-						 *
-						 * The holder is held HERE.
-						 * So ask the word before
-						 * any record is filed: a
-						 * stale plan is refused
-						 * there.  Nothing checks
-						 * the record later, because
-						 * an SW record stores
-						 * blind.  So this check is
-						 * exact because every
-						 * writer of the chain takes
-						 * its holder.  See the
-						 * header of
-						 * ft_hlist_chain_plan_ok.
-						 *
-						 * ☠ Nothing is live-stored
-						 * yet on this arm:
-						 * - the txn is pre-reserved
-						 *   "BEFORE any live
-						 *   store";
-						 * - the sedges are records;
-						 * - the cell flip below is
-						 *   the first install, and
-						 *   its own failure path is
-						 *   this very bail.
-						 * The retry re-descends
-						 * against an untouched
-						 * structure.
-						 */
-						FT_IRH_PROBE(ft, 1, d.nf, displaced, NULL);
-#ifndef FT_DEBUG_NO_DISPLACED_HEAD_RECHECK
-						/*
-						 * ☠ THE DISPLACED HEAD IS
-						 * A PLAN READ.  @displaced
-						 * was read with nothing
-						 * held.  The holder is held
-						 * now.  The swap below
-						 * records @displaced as the
-						 * expected-old of
-						 * external_nodes: a blind
-						 * SW store.
-						 *
-						 * This is what went wrong.
-						 * A same-key replace
-						 * committed in between.  It
-						 * installed its own head
-						 * and froze this chain.
-						 * The chain check below
-						 * ACCEPTS a frozen tail by
-						 * design.  So the swap
-						 * overwrote the peer's
-						 * head, and orphaned it
-						 * and its ordered cell.
-						 * MEASURED on
-						 * inv_prefix_shape_zoo with
-						 * four writers of
-						 * insert_replace: the
-						 * stale-old audit named the
-						 * second freeze of one
-						 * chain in 3 of 3 runs.
-						 *
-						 * So the holder must still
-						 * name @displaced, and
-						 * @displaced must be live.
-						 */
-						if (ft_dereference_external(
-								metadata->external_nodes) !=
-								displaced ||
-						    ft_node_is_removed(displaced)) {
-							FT_HLIST_PLAN_BAIL();
-							ft_flip_txn_destroy(txn);
-							ret = -EAGAIN;
-							goto insert_replace_done;
-						}
-#endif
-						if (!ft_hlist_chain_plan_ok(ft,
-								ft_flip_txn_handle(txn),
-								displaced, nr_disp)) {
-							FT_HLIST_PLAN_BAIL();
-							/*
-							 * ☠ THE COMMIT IS
-							 * ALSO THE CLEANUP,
-							 * and this bail is
-							 * PRE-commit.  @txn
-							 * already carries:
-							 * - the holder's
-							 *   registered lock
-							 *   (the acquire
-							 *   above);
-							 * - the sedge
-							 *   records.
-							 * The -EAGAIN arm of
-							 * insert_replace_done
-							 * destroys @ic.txn,
-							 * a DIFFERENT
-							 * handle.  Leaving
-							 * without a terminal
-							 * here leaks
-							 * FT_STATE_LOCK on
-							 * the holder.  Every
-							 * peer is then
-							 * refused it
-							 * forever.
-							 *
-							 * MEASURED exactly
-							 * that.  The first
-							 * spelling of this
-							 * bail wedged
-							 * inv_concurrent_insert_replace_nolist
-							 * past 120 s against
-							 * a 4.7 s control.
-							 * The ledger printed
-							 * "FT REFUSED
-							 * (LOCK, unknown holder)" in a loop.
-							 *
-							 * ft_flip_txn_destroy
-							 * is the pre-commit
-							 * terminal that
-							 * drains the
-							 * registry.
-							 */
-							ft_flip_txn_destroy(txn);
-							ret = -EAGAIN;
-							goto insert_replace_done;
-						}
-						ft_hlist_freeze_chain_prepare_checked(ft,
+					if (!ft_hlist_chain_plan_ok(ft,
 							ft_flip_txn_handle(txn),
-							displaced, nr_disp);
-					}
-#ifdef FT_DEBUG_STRUCT_ANCHOR
-					/* &metadata->external_nodes: the holder's own slot. */
-					ft_sa_lane_ask(txn, &actx, metadata, NULL);
-#endif
-					ret = ft_flip_status_to_errno(
-						ft_ord_cell_flip_into(ft, txn,
-							&sedge, 1));
-					if (ret)
+							displaced, nr_disp)) {
+						FT_HLIST_PLAN_BAIL();
+						/*
+						 * ☠ THE COMMIT IS
+						 * ALSO THE CLEANUP,
+						 * and this bail is
+						 * PRE-commit.  @txn
+						 * already carries:
+						 * - the holder's
+						 *   registered lock
+						 *   (the acquire
+						 *   above);
+						 * - the sedge
+						 *   records.
+						 * The -EAGAIN arm of
+						 * insert_replace_done
+						 * destroys @ic.txn,
+						 * a DIFFERENT
+						 * handle.  Leaving
+						 * without a terminal
+						 * here leaks
+						 * FT_STATE_LOCK on
+						 * the holder.  Every
+						 * peer is then
+						 * refused it
+						 * forever.
+						 *
+						 * MEASURED exactly
+						 * that.  The first
+						 * spelling of this
+						 * bail wedged
+						 * inv_concurrent_insert_replace_nolist
+						 * past 120 s against
+						 * a 4.7 s control.
+						 * The ledger printed
+						 * "FT REFUSED
+						 * (LOCK, unknown holder)" in a loop.
+						 *
+						 * ft_flip_txn_destroy
+						 * is the pre-commit
+						 * terminal that
+						 * drains the
+						 * registry.
+						 */
+						ft_flip_txn_destroy(txn);
+						ret = -EAGAIN;
 						goto insert_replace_done;
+					}
+					ft_hlist_freeze_chain_prepare_checked(ft,
+						ft_flip_txn_handle(txn),
+						displaced, nr_disp);
 				}
+#ifdef FT_DEBUG_STRUCT_ANCHOR
+				/* &metadata->external_nodes: the holder's own slot. */
+				ft_sa_lane_ask(txn, &actx, metadata, NULL);
+#endif
+				/*
+				 * @node takes over the displaced
+				 * key's cell: see
+				 * ft_ord_cell_rehead_record.
+				 * @node is not published yet, so a
+				 * plain store sets its prev.
+				 */
+				node->prev = ft_ord_cell_flag(old_cell);
+				ft_ord_cell_rehead_record(txn, old_cell,
+					displaced, node);
+				ret = ft_head_publish_multi(ft,
+					&sedge, 1, txn);
+				if (ret) {
+					/* Retry, except on -ENOMEM. */
+					if (ret != -ENOMEM)
+						ret = -EAGAIN;
+					goto insert_replace_done;
+				}
+				/* @precell was never published. */
+				ft_ord_cell_free_unpublished(ft, precell);
+				precell = NULL;
+				cell = NULL;
 			} else {
 				/* No external nodes yet. New key at this node. */
 				ft_external_head_set_parent(ft, node, d.nf, /*prefix=*/ true);
@@ -6779,737 +6331,392 @@ restart_replace_attempt:
 				unsigned int n_sedge;
 				bool gp_held;
 
-				if (ft->ordered_list) {
-					/*
-					 * Swap the structural slot(s) AND
-					 * move the key's cell to @node in
-					 * one flip.
-					 *
-					 * The forward edge stores into the
-					 * child slot of the LIVE holder
-					 * @d.up[0].nf.  The op holds
-					 * @d.up[0].nf (the take below).  Under
-					 * that lock it re-reads the leaf slot,
-					 * the head's prefix shape and the chain
-					 * length.  Nothing aborts at commit.
-					 * The grandparent slot of the SKIP dual
-					 * resolves off @d.up[0].nf.
-					 *
-					 * Under the MCAS engine, a §4.B
-					 * {live->live} VALIDATE on @d.up[0].nf
-					 * rode the same flip.  A peer that
-					 * relocated or froze @d.up[0].nf then
-					 * aborted this commit.
-					 *
-					 * Pre-reserve the txn (guard +
-					 * swap/publish edges) BEFORE any
-					 * live store, so that the flip is
-					 * OOM-infallible.  On create failure
-					 * nothing is applied.  The old
-					 * head's cell is NOT freed and the
-					 * replace aborts; it can be retried.
-					 */
+				/*
+				 * Swap the structural slot(s) AND
+				 * move the key's cell to @node in
+				 * one flip.
+				 *
+				 * The forward edge stores into the
+				 * child slot of the LIVE holder
+				 * @d.up[0].nf.  The op holds
+				 * @d.up[0].nf (the take below).  Under
+				 * that lock it re-reads the leaf slot,
+				 * the head's prefix shape and the chain
+				 * length.  Nothing aborts at commit.
+				 * The grandparent slot of the SKIP dual
+				 * resolves off @d.up[0].nf.
+				 *
+				 * Under the MCAS engine, a §4.B
+				 * {live->live} VALIDATE on @d.up[0].nf
+				 * rode the same flip.  A peer that
+				 * relocated or froze @d.up[0].nf then
+				 * aborted this commit.
+				 *
+				 * Pre-reserve the txn (guard +
+				 * swap/publish edges) BEFORE any
+				 * live store, so that the flip is
+				 * OOM-infallible.  On create failure
+				 * nothing is applied.  The old
+				 * head's cell is NOT freed and the
+				 * replace aborts; it can be retried.
+				 */
 #ifdef FT_DEBUG_IR_PLAN_CELL
-					struct ft_ord_cell *old_cell =
-						ft_ord_cell_ptr((*old_node_ret)->prev);
+				struct ft_ord_cell *old_cell =
+					ft_ord_cell_ptr((*old_node_ret)->prev);
 #else
-					struct ft_ord_cell *old_cell = NULL;
+				struct ft_ord_cell *old_cell = NULL;
 #endif
-					unsigned int nr_disp = displaced ?
-						ft_hlist_chain_len(displaced) : 0;
-					struct ft_flip_txn *txn =
-						ft_flip_txn_create_bounded(ft,
-							FT_PUB_SEDGE_MAX_EDGES +
-							1 /* the key's cell->node */ +
-							1 /* §4.B parent guard */ +
-							1 /* §9.3 dual GP: release-lock XOR guard */ +
-							nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
+				unsigned int nr_disp = displaced ?
+					ft_hlist_chain_len(displaced) : 0;
+				struct ft_flip_txn *txn =
+					ft_flip_txn_create_bounded(ft,
+						FT_PUB_SEDGE_MAX_EDGES +
+						1 /* the key's cell->node */ +
+						1 /* §4.B parent guard */ +
+						1 /* §9.3 dual GP: release-lock XOR guard */ +
+						nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
 
-					if (!txn) {
-						ret = -ENOMEM;
-						goto insert_replace_done;
-					}
-					/*
-					 * ★ ACQUIRE THE NEAREST ANCHOR
-					 * LOCK.  Do not merely VALIDATE it.
-					 *
-					 * This op used to §4.B-guard the
-					 * holder at all four of its publish
-					 * sites.  It never took it.  Its
-					 * converted siblings ACQUIRE it:
-					 * - cds_ft_replace hoists the chain
-					 *   holder above its routing
-					 *   derivation (@9e62dc3b);
-					 * - the INTERIOR unlink of
-					 *   cds_ft_remove holds it too
-					 *   (ft_chain_head_holder +
-					 *   ft_acquire_member).
-					 *
-					 * ☠ A VALIDATOR AND A LOCKER ON ONE
-					 * WORD DO NOT EXCLUDE EACH OTHER.
-					 * A remove could relink the interior
-					 * of a chain under the holder's lock
-					 * while this op displaced the whole
-					 * chain.  Two symptoms came of that:
-					 * - a remove that spun forever on a
-					 *   stale back-edge;
-					 * - an append onto a chain that no
-					 *   longer existed.
-					 * Tombstoning the displaced chain is
-					 * the interop invariant that
-					 * ft-txn-hlist.h demands.  It makes
-					 * those states DETECTABLE.  Holding
-					 * this word prevents them.
-					 *
-					 * Acquire BEFORE the record,
-					 * never after.  The record asks
-					 * ft_flip_txn_owns who owns the word
-					 * it writes.  So the registry must
-					 * already name the holder.
-					 */
-					ft_lock_ctx_init(&actx, txn, &optxn);
-					ft_flip_txn_lock_or_guard_parent(ft,
-						txn, &actx, d.up[0].nf);
-					/*
-					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
-					 * HERE.  The acquire latches
-					 * @acquire_miss and returns.
-					 * Carrying on would build the dual
-					 * GP acquire, the sedges and the
-					 * chain freeze into @txn.  But
-					 * ft_flip_txn_commit is bound to
-					 * DISCARD that txn: it tests the
-					 * miss first and installs nothing.
-					 * Measured: ~28k such attempts per
-					 * ft_inv leg on the list-off leaf
-					 * arm.  Every stale SW record the
-					 * audit saw there was among them.
-					 *
-					 * So run that discard NOW.  It is
-					 * the same call, with the same
-					 * aging, trace and destroy.  It
-					 * gives the same -EAGAIN that the
-					 * flip below would return, only
-					 * without the records.  Nothing has
-					 * been recorded or stored on @txn
-					 * yet: it was created just above.
-					 */
-					if (caa_unlikely(txn->acquire_miss)) {
-						(void) ft_flip_txn_commit(ft, txn);
-						ret = -EAGAIN;
-						goto insert_replace_done;
-					}
-					/*
-					 * §9.3's THIRD LOCK-SET MEMBER, as
-					 * cds_ft_replace takes it.  Under a
-					 * compressed @d.up[0].nf the SKIP_X
-					 * dual lives in the GRANDPARENT's body.
-					 * {P} does not cover that body.
-					 * -DFT_DEBUG_STRUCT_ANCHOR measured it:
-					 * 15,729 dual records per ft_inv leg
-					 * committed with GP not held.  A GP
-					 * recompact copies that slot and trusts
-					 * its own lock.
-					 *
-					 * The edges are derived after both
-					 * acquires, by
-					 * ft_insert_replace_leaf_sedges.
-					 * That NAMES this node as the owner
-					 * of the dual edge, and passes the
-					 * acquire's own answer as @gp_held.
-					 * The per-record gate then decides
-					 * the kind.
-					 */
-					gp_held = ft_lock_skip_dual_gp(ft, &actx, txn, d.up[0].nf,
-						txn->mtxn);
-					/* The pre-commit terminal, as the chain-plan bail below. */
-					if (!ft_insert_replace_leaf_plan_ok(ft, d.nfp,
-							d.nf, head_prefix)) {
-						ft_flip_txn_destroy(txn);
-						ret = -EAGAIN;
-						goto insert_replace_done;
-					}
-#ifndef FT_DEBUG_IR_PLAN_CELL
-					/* Its cell, now that the holder is held. */
-					old_cell = ft_insert_replace_head_cell(
-						*old_node_ret);
-					if (!old_cell) {
-						ft_flip_txn_destroy(txn);
-						ret = -EAGAIN;
-						goto insert_replace_done;
-					}
-#endif
-					n_sedge = ft_insert_replace_leaf_sedges(ft,
-						txn->mtxn, d.up[0].nf, d.nfp, d.nf, node, sedges,
-						gp_held);
-					ft_replace_fault_arm_abort(txn);
-					/*
-					 * On a peer-conflict ABORT the
-					 * commit installs nothing: the old
-					 * head and its cell stay live.  So
-					 * surface -EAGAIN.  The pre-commit
-					 * test of the done handler then
-					 * re-attempts, and @precell is KEPT
-					 * for the next attempt.  @old_cell
-					 * still names the old head.
-					 */
-					/*
-					 * ☑ FREEZE THE DISPLACED HEAD **IN
-					 * THIS COMMIT**, while the holder is
-					 * held.  Do not sweep it afterwards.
-					 *
-					 * The doc of ft_hlist_freeze_prepare
-					 * gives the reason.  Folding the
-					 * mark into the head op's structural
-					 * flip-txn "makes the freeze and the
-					 * anchor edge commit atomically -- a
-					 * reader is never shown @node's head
-					 * anchor promoted away while @node
-					 * is still unmarked".
-					 * cds_ft_replace has always done
-					 * this for the one node it
-					 * displaces.  This op displaces a
-					 * whole chain and did neither.  It
-					 * marked the chain with a BARE CAS,
-					 * after the commit had already
-					 * released the holder.
-					 *
-					 * ☠ THAT SWEEP WAS THE UNHELD
-					 * PRODUCER.  cds_ft_node.next is
-					 * owned by the chain HOLDER (the
-					 * word-kind table,
-					 * fractal-trie-internal.h).  An
-					 * unheld bare CAS on an owned word
-					 * is the "ownership OBSERVED, never
-					 * TAKEN" case that the table
-					 * forbids.  The failure sequence:
-					 * - a del_prepare passes its entry
-					 *   validate;
-					 * - the bare CAS lands underneath it
-					 *   and turns the loaded next into
-					 *   MARK(NULL), the bare value 2;
-					 * - the backward edge records slot
-					 *   &((struct cds_ft_node *) 2)->prev;
-					 * - the commit faults.
-					 * Measured 8/8.  It is also what
-					 * stands between
-					 * cds_ft_node.next/.prev and the SW
-					 * park that their [debt] row is
-					 * destined for.
-					 *
-					 * ☑ THE WHOLE CHAIN, not the head
-					 * only.  This comment used to read
-					 * "the HEAD only: a chain is
-					 * unbounded and a txn is not".  That
-					 * premise is FALSE.
-					 * ft_flip_txn_create_bounded takes a
-					 * RUNTIME cap, so @nr_disp edges can
-					 * be reserved.  The leaf and prefix
-					 * arms of cds_ft_remove_all now
-					 * reserve theirs the same way.
-					 *
-					 * ☠ WHAT FREEZING THE HEAD ALONE
-					 * COST.  Every further member was
-					 * left LIVE and UNREACHABLE, with no
-					 * tombstone anywhere.  So its
-					 * removal had to be INFERRED.  The
-					 * "does my predecessor still point
-					 * at me?" test of cds_ft_remove
-					 * exists for exactly these nodes,
-					 * and names this op as the reason.
-					 * That inference is fallible.  It
-					 * read @node->prev and @pred->next
-					 * unheld.  It answered a TERMINAL
-					 * NOT_FOUND for a live node that a
-					 * peer was PROMOTING.  This leaked
-					 * the node and livelocked the next
-					 * insert of it (230,977,777 retries
-					 * in one call).  MEASURED exposure
-					 * before this change, on
-					 * inv_concurrent_insert_replace_nolist:
-					 * 233,577 displacements left 50,661
-					 * members unmarked (21.7%).
-					 *
-					 * The DERIVATION is @nr_disp, and
-					 * the walk is BOUND by it.  A
-					 * duplicate appended since then
-					 * tears the derived tail's NULL.
-					 * This ABORTS the commit, and the
-					 * retry derives again.  The
-					 * head-only freeze would have marked
-					 * the head and orphaned that fresh
-					 * duplicate behind it.
-					 */
-					if (displaced) {
-						ft_ch_audit(ft, txn, displaced);
-						ft_chain_store_check(ft, txn, displaced);
-						/*
-						 * ★ VALIDATE THE PLAN UNDER
-						 * THE LOCK (Mathieu,
-						 * 2026-09-19).  @nr_disp
-						 * was counted at the top of
-						 * this block, BEFORE the
-						 * acquires above.  That
-						 * count had no exclusion.
-						 * Until now the derived
-						 * tail NULL of the freeze
-						 * stood in for it.
-						 * MEASURED at this arm's
-						 * derivation site: 13,683
-						 * tail disagreements per
-						 * ft_inv leg, the largest
-						 * of them.
-						 *
-						 * The holder is held HERE.
-						 * So ask the word before
-						 * any record is filed: a
-						 * stale plan is refused
-						 * there.  Nothing checks
-						 * the record later, because
-						 * an SW record stores
-						 * blind.  So this check is
-						 * exact because every
-						 * writer of the chain takes
-						 * its holder.  See the
-						 * header of
-						 * ft_hlist_chain_plan_ok.
-						 *
-						 * ☠ Nothing is live-stored
-						 * yet on this arm:
-						 * - the txn is pre-reserved
-						 *   "BEFORE any live
-						 *   store";
-						 * - the sedges are records;
-						 * - the cell flip below is
-						 *   the first install, and
-						 *   its own failure path is
-						 *   this very bail.
-						 * The retry re-descends
-						 * against an untouched
-						 * structure.
-						 */
-						FT_IRH_PROBE(ft, 2, d.up[0].nf, displaced, d.nfp);
-						if (!ft_hlist_chain_plan_ok(ft,
-								ft_flip_txn_handle(txn),
-								displaced, nr_disp)) {
-							FT_HLIST_PLAN_BAIL();
-							/*
-							 * ☠ THE COMMIT IS
-							 * ALSO THE CLEANUP,
-							 * and this bail is
-							 * PRE-commit.  @txn
-							 * already carries:
-							 * - the holder's
-							 *   registered lock
-							 *   (the acquire
-							 *   above);
-							 * - the sedge
-							 *   records.
-							 * The -EAGAIN arm of
-							 * insert_replace_done
-							 * destroys @ic.txn,
-							 * a DIFFERENT
-							 * handle.  Leaving
-							 * without a terminal
-							 * here leaks
-							 * FT_STATE_LOCK on
-							 * the holder.  Every
-							 * peer is then
-							 * refused it
-							 * forever.
-							 *
-							 * MEASURED exactly
-							 * that.  The first
-							 * spelling of this
-							 * bail wedged
-							 * inv_concurrent_insert_replace_nolist
-							 * past 120 s against
-							 * a 4.7 s control.
-							 * The ledger printed
-							 * "FT REFUSED
-							 * (LOCK, unknown holder)" in a loop.
-							 *
-							 * ft_flip_txn_destroy
-							 * is the pre-commit
-							 * terminal that
-							 * drains the
-							 * registry.
-							 */
-							ft_flip_txn_destroy(txn);
-							ret = -EAGAIN;
-							goto insert_replace_done;
-						}
-						ft_hlist_freeze_chain_prepare_checked(ft,
-							ft_flip_txn_handle(txn),
-							displaced, nr_disp);
-					}
-#ifdef FT_DEBUG_STRUCT_ANCHOR
-					FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.up[0].nf,
-						n_sedge);
-#endif
-					/*
-					 * As in the external_nodes arm
-					 * above.
-					 */
-					node->prev = ft_ord_cell_flag(old_cell);
-					ft_ord_cell_rehead_record(txn, old_cell,
-						*old_node_ret, node);
-					ret = ft_head_publish_multi(ft,
-						sedges, n_sedge, txn);
-					if (ret) {
-						/* Retry, except on -ENOMEM. */
-						if (ret != -ENOMEM)
-							ret = -EAGAIN;
-						goto insert_replace_done;
-					}
-					/* @precell was never published. */
-					ft_ord_cell_free_unpublished(ft, precell);
-					precell = NULL;
-					cell = NULL;
-				} else {
-					/*
-					 * List off: no cell.  The forward edge
-					 * stores into the child slot of the
-					 * LIVE holder @d.up[0].nf.  Guard it
-					 * §4.B.  Force the edge through a
-					 * PRE-RESERVED txn, even when it is
-					 * alone.  The guard can then ABORT on a
-					 * peer conflict.  A bare lone store
-					 * commits infallibly but cannot detect
-					 * one (the not-yet-MW lone-store
-					 * residue).
-					 *
-					 * Pre-reserve BEFORE any live store.
-					 * On create failure nothing is
-					 * applied.  The old head is NOT
-					 * freed and the replace aborts; it
-					 * can be retried.
-					 */
-					unsigned int nr_disp = displaced ?
-						ft_hlist_chain_len(displaced) : 0;
-					struct ft_flip_txn *txn =
-						ft_flip_txn_create_bounded(ft,
-							FT_PUB_SEDGE_MAX_EDGES +
-							1 /* §4.B parent guard */ +
-							1 /* §9.3 dual GP: release-lock XOR guard */ +
-							nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
-
-					if (!txn) {
-						ret = -ENOMEM;
-						goto insert_replace_done;
-					}
-					/*
-					 * ★ ACQUIRE THE NEAREST ANCHOR
-					 * LOCK.  Do not merely VALIDATE it.
-					 *
-					 * This op used to §4.B-guard the
-					 * holder at all four of its publish
-					 * sites.  It never took it.  Its
-					 * converted siblings ACQUIRE it:
-					 * - cds_ft_replace hoists the chain
-					 *   holder above its routing
-					 *   derivation (@9e62dc3b);
-					 * - the INTERIOR unlink of
-					 *   cds_ft_remove holds it too
-					 *   (ft_chain_head_holder +
-					 *   ft_acquire_member).
-					 *
-					 * ☠ A VALIDATOR AND A LOCKER ON ONE
-					 * WORD DO NOT EXCLUDE EACH OTHER.
-					 * A remove could relink the interior
-					 * of a chain under the holder's lock
-					 * while this op displaced the whole
-					 * chain.  Two symptoms came of that:
-					 * - a remove that spun forever on a
-					 *   stale back-edge;
-					 * - an append onto a chain that no
-					 *   longer existed.
-					 * Tombstoning the displaced chain is
-					 * the interop invariant that
-					 * ft-txn-hlist.h demands.  It makes
-					 * those states DETECTABLE.  Holding
-					 * this word prevents them.
-					 *
-					 * Acquire BEFORE the record,
-					 * never after.  The record asks
-					 * ft_flip_txn_owns who owns the word
-					 * it writes.  So the registry must
-					 * already name the holder.
-					 */
-					ft_lock_ctx_init(&actx, txn, &optxn);
-					ft_flip_txn_lock_or_guard_parent(ft,
-						txn, &actx, d.up[0].nf);
-					/*
-					 * ☞ A MISSED TAKE ENDS THE ATTEMPT
-					 * HERE.  The acquire latches
-					 * @acquire_miss and returns.
-					 * Carrying on would build the dual
-					 * GP acquire, the sedges and the
-					 * chain freeze into @txn.  But
-					 * ft_flip_txn_commit is bound to
-					 * DISCARD that txn: it tests the
-					 * miss first and installs nothing.
-					 * Measured: ~28k such attempts per
-					 * ft_inv leg on the list-off leaf
-					 * arm.  Every stale SW record the
-					 * audit saw there was among them.
-					 *
-					 * So run that discard NOW.  It is
-					 * the same call, with the same
-					 * aging, trace and destroy.  It
-					 * gives the same -EAGAIN that the
-					 * flip below would return, only
-					 * without the records.  Nothing has
-					 * been recorded or stored on @txn
-					 * yet: it was created just above.
-					 */
-					if (caa_unlikely(txn->acquire_miss)) {
-						(void) ft_flip_txn_commit(ft, txn);
-						ret = -EAGAIN;
-						goto insert_replace_done;
-					}
-					/*
-					 * §9.3's THIRD LOCK-SET MEMBER, as
-					 * cds_ft_replace takes it.  Under a
-					 * compressed @d.up[0].nf the SKIP_X
-					 * dual lives in the GRANDPARENT's body.
-					 * {P} does not cover that body.
-					 * -DFT_DEBUG_STRUCT_ANCHOR measured it:
-					 * 15,729 dual records per ft_inv leg
-					 * committed with GP not held.  A GP
-					 * recompact copies that slot and trusts
-					 * its own lock.
-					 *
-					 * The edges are derived after both
-					 * acquires, by
-					 * ft_insert_replace_leaf_sedges.
-					 * That NAMES this node as the owner
-					 * of the dual edge, and passes the
-					 * acquire's own answer as @gp_held.
-					 * The per-record gate then decides
-					 * the kind.
-					 */
-					gp_held = ft_lock_skip_dual_gp(ft, &actx, txn, d.up[0].nf,
-						txn->mtxn);
-					/* The pre-commit terminal, as the chain-plan bail below. */
-					if (!ft_insert_replace_leaf_plan_ok(ft, d.nfp,
-							d.nf, head_prefix)) {
-						ft_flip_txn_destroy(txn);
-						ret = -EAGAIN;
-						goto insert_replace_done;
-					}
-					n_sedge = ft_insert_replace_leaf_sedges(ft,
-						txn->mtxn, d.up[0].nf, d.nfp, d.nf, node, sedges,
-						gp_held);
-					ft_replace_fault_arm_abort(txn);
-					/* -EAGAIN on a peer-conflict ABORT (nothing
-					 * installed); the op's own retry loop re-descends. */
-					/*
-					 * ☑ FREEZE THE DISPLACED HEAD **IN
-					 * THIS COMMIT**, while the holder is
-					 * held.  Do not sweep it afterwards.
-					 *
-					 * The doc of ft_hlist_freeze_prepare
-					 * gives the reason.  Folding the
-					 * mark into the head op's structural
-					 * flip-txn "makes the freeze and the
-					 * anchor edge commit atomically -- a
-					 * reader is never shown @node's head
-					 * anchor promoted away while @node
-					 * is still unmarked".
-					 * cds_ft_replace has always done
-					 * this for the one node it
-					 * displaces.  This op displaces a
-					 * whole chain and did neither.  It
-					 * marked the chain with a BARE CAS,
-					 * after the commit had already
-					 * released the holder.
-					 *
-					 * ☠ THAT SWEEP WAS THE UNHELD
-					 * PRODUCER.  cds_ft_node.next is
-					 * owned by the chain HOLDER (the
-					 * word-kind table,
-					 * fractal-trie-internal.h).  An
-					 * unheld bare CAS on an owned word
-					 * is the "ownership OBSERVED, never
-					 * TAKEN" case that the table
-					 * forbids.  The failure sequence:
-					 * - a del_prepare passes its entry
-					 *   validate;
-					 * - the bare CAS lands underneath it
-					 *   and turns the loaded next into
-					 *   MARK(NULL), the bare value 2;
-					 * - the backward edge records slot
-					 *   &((struct cds_ft_node *) 2)->prev;
-					 * - the commit faults.
-					 * Measured 8/8.  It is also what
-					 * stands between
-					 * cds_ft_node.next/.prev and the SW
-					 * park that their [debt] row is
-					 * destined for.
-					 *
-					 * ☑ THE WHOLE CHAIN, not the head
-					 * only.  This comment used to read
-					 * "the HEAD only: a chain is
-					 * unbounded and a txn is not".  That
-					 * premise is FALSE.
-					 * ft_flip_txn_create_bounded takes a
-					 * RUNTIME cap, so @nr_disp edges can
-					 * be reserved.  The leaf and prefix
-					 * arms of cds_ft_remove_all now
-					 * reserve theirs the same way.
-					 *
-					 * ☠ WHAT FREEZING THE HEAD ALONE
-					 * COST.  Every further member was
-					 * left LIVE and UNREACHABLE, with no
-					 * tombstone anywhere.  So its
-					 * removal had to be INFERRED.  The
-					 * "does my predecessor still point
-					 * at me?" test of cds_ft_remove
-					 * exists for exactly these nodes,
-					 * and names this op as the reason.
-					 * That inference is fallible.  It
-					 * read @node->prev and @pred->next
-					 * unheld.  It answered a TERMINAL
-					 * NOT_FOUND for a live node that a
-					 * peer was PROMOTING.  This leaked
-					 * the node and livelocked the next
-					 * insert of it (230,977,777 retries
-					 * in one call).  MEASURED exposure
-					 * before this change, on
-					 * inv_concurrent_insert_replace_nolist:
-					 * 233,577 displacements left 50,661
-					 * members unmarked (21.7%).
-					 *
-					 * The DERIVATION is @nr_disp, and
-					 * the walk is BOUND by it.  A
-					 * duplicate appended since then
-					 * tears the derived tail's NULL.
-					 * This ABORTS the commit, and the
-					 * retry derives again.  The
-					 * head-only freeze would have marked
-					 * the head and orphaned that fresh
-					 * duplicate behind it.
-					 */
-					if (displaced) {
-						ft_ch_audit(ft, txn, displaced);
-						ft_chain_store_check(ft, txn, displaced);
-						/*
-						 * ★ VALIDATE THE PLAN UNDER
-						 * THE LOCK (Mathieu,
-						 * 2026-09-19).  @nr_disp
-						 * was counted at the top of
-						 * this block, BEFORE the
-						 * acquires above.  That
-						 * count had no exclusion.
-						 * Until now the derived
-						 * tail NULL of the freeze
-						 * stood in for it.
-						 * MEASURED at this arm's
-						 * derivation site: 13,683
-						 * tail disagreements per
-						 * ft_inv leg, the largest
-						 * of them.
-						 *
-						 * The holder is held HERE.
-						 * So ask the word before
-						 * any record is filed: a
-						 * stale plan is refused
-						 * there.  Nothing checks
-						 * the record later, because
-						 * an SW record stores
-						 * blind.  So this check is
-						 * exact because every
-						 * writer of the chain takes
-						 * its holder.  See the
-						 * header of
-						 * ft_hlist_chain_plan_ok.
-						 *
-						 * ☠ Nothing is live-stored
-						 * yet on this arm:
-						 * - the txn is pre-reserved
-						 *   "BEFORE any live
-						 *   store";
-						 * - the sedges are records;
-						 * - the cell flip below is
-						 *   the first install, and
-						 *   its own failure path is
-						 *   this very bail.
-						 * The retry re-descends
-						 * against an untouched
-						 * structure.
-						 */
-						FT_IRH_PROBE(ft, 3, d.up[0].nf, displaced, d.nfp);
-						if (!ft_hlist_chain_plan_ok(ft,
-								ft_flip_txn_handle(txn),
-								displaced, nr_disp)) {
-							FT_HLIST_PLAN_BAIL();
-							/*
-							 * ☠ THE COMMIT IS
-							 * ALSO THE CLEANUP,
-							 * and this bail is
-							 * PRE-commit.  @txn
-							 * already carries:
-							 * - the holder's
-							 *   registered lock
-							 *   (the acquire
-							 *   above);
-							 * - the sedge
-							 *   records.
-							 * The -EAGAIN arm of
-							 * insert_replace_done
-							 * destroys @ic.txn,
-							 * a DIFFERENT
-							 * handle.  Leaving
-							 * without a terminal
-							 * here leaks
-							 * FT_STATE_LOCK on
-							 * the holder.  Every
-							 * peer is then
-							 * refused it
-							 * forever.
-							 *
-							 * MEASURED exactly
-							 * that.  The first
-							 * spelling of this
-							 * bail wedged
-							 * inv_concurrent_insert_replace_nolist
-							 * past 120 s against
-							 * a 4.7 s control.
-							 * The ledger printed
-							 * "FT REFUSED
-							 * (LOCK, unknown holder)" in a loop.
-							 *
-							 * ft_flip_txn_destroy
-							 * is the pre-commit
-							 * terminal that
-							 * drains the
-							 * registry.
-							 */
-							ft_flip_txn_destroy(txn);
-							ret = -EAGAIN;
-							goto insert_replace_done;
-						}
-#if FT_DT_ARMED
-						ft_sws_doomed = txn->acquire_miss;
-#endif
-						ft_hlist_freeze_chain_prepare_checked(ft,
-							ft_flip_txn_handle(txn),
-							displaced, nr_disp);
-#if FT_DT_ARMED
-						ft_sws_doomed = 0;
-#endif
-					}
-#ifdef FT_DEBUG_STRUCT_ANCHOR
-					FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.up[0].nf,
-						n_sedge);
-#endif
-					if (ft_ord_cell_flip_into(ft, txn, sedges,
-							n_sedge) != 0) {
-						ret = -EAGAIN;
-						goto insert_replace_done;
-					}
+				if (!txn) {
+					ret = -ENOMEM;
+					goto insert_replace_done;
 				}
+				/*
+				 * ★ ACQUIRE THE NEAREST ANCHOR
+				 * LOCK.  Do not merely VALIDATE it.
+				 *
+				 * This op used to §4.B-guard the
+				 * holder at all four of its publish
+				 * sites.  It never took it.  Its
+				 * converted siblings ACQUIRE it:
+				 * - cds_ft_replace hoists the chain
+				 *   holder above its routing
+				 *   derivation (@9e62dc3b);
+				 * - the INTERIOR unlink of
+				 *   cds_ft_remove holds it too
+				 *   (ft_chain_head_holder +
+				 *   ft_acquire_member).
+				 *
+				 * ☠ A VALIDATOR AND A LOCKER ON ONE
+				 * WORD DO NOT EXCLUDE EACH OTHER.
+				 * A remove could relink the interior
+				 * of a chain under the holder's lock
+				 * while this op displaced the whole
+				 * chain.  Two symptoms came of that:
+				 * - a remove that spun forever on a
+				 *   stale back-edge;
+				 * - an append onto a chain that no
+				 *   longer existed.
+				 * Tombstoning the displaced chain is
+				 * the interop invariant that
+				 * ft-txn-hlist.h demands.  It makes
+				 * those states DETECTABLE.  Holding
+				 * this word prevents them.
+				 *
+				 * Acquire BEFORE the record,
+				 * never after.  The record asks
+				 * ft_flip_txn_owns who owns the word
+				 * it writes.  So the registry must
+				 * already name the holder.
+				 */
+				ft_lock_ctx_init(&actx, txn, &optxn);
+				ft_flip_txn_lock_or_guard_parent(ft,
+					txn, &actx, d.up[0].nf);
+				/*
+				 * ☞ A MISSED TAKE ENDS THE ATTEMPT
+				 * HERE.  The acquire latches
+				 * @acquire_miss and returns.
+				 * Carrying on would build the dual
+				 * GP acquire, the sedges and the
+				 * chain freeze into @txn.  But
+				 * ft_flip_txn_commit is bound to
+				 * DISCARD that txn: it tests the
+				 * miss first and installs nothing.
+				 * Measured: ~28k such attempts per
+				 * ft_inv leg on the list-off leaf
+				 * arm.  Every stale SW record the
+				 * audit saw there was among them.
+				 *
+				 * So run that discard NOW.  It is
+				 * the same call, with the same
+				 * aging, trace and destroy.  It
+				 * gives the same -EAGAIN that the
+				 * flip below would return, only
+				 * without the records.  Nothing has
+				 * been recorded or stored on @txn
+				 * yet: it was created just above.
+				 */
+				if (caa_unlikely(txn->acquire_miss)) {
+					(void) ft_flip_txn_commit(ft, txn);
+					ret = -EAGAIN;
+					goto insert_replace_done;
+				}
+				/*
+				 * §9.3's THIRD LOCK-SET MEMBER, as
+				 * cds_ft_replace takes it.  Under a
+				 * compressed @d.up[0].nf the SKIP_X
+				 * dual lives in the GRANDPARENT's body.
+				 * {P} does not cover that body.
+				 * -DFT_DEBUG_STRUCT_ANCHOR measured it:
+				 * 15,729 dual records per ft_inv leg
+				 * committed with GP not held.  A GP
+				 * recompact copies that slot and trusts
+				 * its own lock.
+				 *
+				 * The edges are derived after both
+				 * acquires, by
+				 * ft_insert_replace_leaf_sedges.
+				 * That NAMES this node as the owner
+				 * of the dual edge, and passes the
+				 * acquire's own answer as @gp_held.
+				 * The per-record gate then decides
+				 * the kind.
+				 */
+				gp_held = ft_lock_skip_dual_gp(ft, &actx, txn, d.up[0].nf,
+					txn->mtxn);
+				/* The pre-commit terminal, as the chain-plan bail below. */
+				if (!ft_insert_replace_leaf_plan_ok(ft, d.nfp,
+						d.nf, head_prefix)) {
+					ft_flip_txn_destroy(txn);
+					ret = -EAGAIN;
+					goto insert_replace_done;
+				}
+#ifndef FT_DEBUG_IR_PLAN_CELL
+				/* Its cell, now that the holder is held. */
+				old_cell = ft_insert_replace_head_cell(
+					*old_node_ret);
+				if (!old_cell) {
+					ft_flip_txn_destroy(txn);
+					ret = -EAGAIN;
+					goto insert_replace_done;
+				}
+#endif
+				n_sedge = ft_insert_replace_leaf_sedges(ft,
+					txn->mtxn, d.up[0].nf, d.nfp, d.nf, node, sedges,
+					gp_held);
+				ft_replace_fault_arm_abort(txn);
+				/*
+				 * On a peer-conflict ABORT the
+				 * commit installs nothing: the old
+				 * head and its cell stay live.  So
+				 * surface -EAGAIN.  The pre-commit
+				 * test of the done handler then
+				 * re-attempts, and @precell is KEPT
+				 * for the next attempt.  @old_cell
+				 * still names the old head.
+				 */
+				/*
+				 * ☑ FREEZE THE DISPLACED HEAD **IN
+				 * THIS COMMIT**, while the holder is
+				 * held.  Do not sweep it afterwards.
+				 *
+				 * The doc of ft_hlist_freeze_prepare
+				 * gives the reason.  Folding the
+				 * mark into the head op's structural
+				 * flip-txn "makes the freeze and the
+				 * anchor edge commit atomically -- a
+				 * reader is never shown @node's head
+				 * anchor promoted away while @node
+				 * is still unmarked".
+				 * cds_ft_replace has always done
+				 * this for the one node it
+				 * displaces.  This op displaces a
+				 * whole chain and did neither.  It
+				 * marked the chain with a BARE CAS,
+				 * after the commit had already
+				 * released the holder.
+				 *
+				 * ☠ THAT SWEEP WAS THE UNHELD
+				 * PRODUCER.  cds_ft_node.next is
+				 * owned by the chain HOLDER (the
+				 * word-kind table,
+				 * fractal-trie-internal.h).  An
+				 * unheld bare CAS on an owned word
+				 * is the "ownership OBSERVED, never
+				 * TAKEN" case that the table
+				 * forbids.  The failure sequence:
+				 * - a del_prepare passes its entry
+				 *   validate;
+				 * - the bare CAS lands underneath it
+				 *   and turns the loaded next into
+				 *   MARK(NULL), the bare value 2;
+				 * - the backward edge records slot
+				 *   &((struct cds_ft_node *) 2)->prev;
+				 * - the commit faults.
+				 * Measured 8/8.  It is also what
+				 * stands between
+				 * cds_ft_node.next/.prev and the SW
+				 * park that their [debt] row is
+				 * destined for.
+				 *
+				 * ☑ THE WHOLE CHAIN, not the head
+				 * only.  This comment used to read
+				 * "the HEAD only: a chain is
+				 * unbounded and a txn is not".  That
+				 * premise is FALSE.
+				 * ft_flip_txn_create_bounded takes a
+				 * RUNTIME cap, so @nr_disp edges can
+				 * be reserved.  The leaf and prefix
+				 * arms of cds_ft_remove_all now
+				 * reserve theirs the same way.
+				 *
+				 * ☠ WHAT FREEZING THE HEAD ALONE
+				 * COST.  Every further member was
+				 * left LIVE and UNREACHABLE, with no
+				 * tombstone anywhere.  So its
+				 * removal had to be INFERRED.  The
+				 * "does my predecessor still point
+				 * at me?" test of cds_ft_remove
+				 * exists for exactly these nodes,
+				 * and names this op as the reason.
+				 * That inference is fallible.  It
+				 * read @node->prev and @pred->next
+				 * unheld.  It answered a TERMINAL
+				 * NOT_FOUND for a live node that a
+				 * peer was PROMOTING.  This leaked
+				 * the node and livelocked the next
+				 * insert of it (230,977,777 retries
+				 * in one call).  MEASURED exposure
+				 * before this change, on
+				 * inv_concurrent_insert_replace_nolist:
+				 * 233,577 displacements left 50,661
+				 * members unmarked (21.7%).
+				 *
+				 * The DERIVATION is @nr_disp, and
+				 * the walk is BOUND by it.  A
+				 * duplicate appended since then
+				 * tears the derived tail's NULL.
+				 * This ABORTS the commit, and the
+				 * retry derives again.  The
+				 * head-only freeze would have marked
+				 * the head and orphaned that fresh
+				 * duplicate behind it.
+				 */
+				if (displaced) {
+					ft_ch_audit(ft, txn, displaced);
+					ft_chain_store_check(ft, txn, displaced);
+					/*
+					 * ★ VALIDATE THE PLAN UNDER
+					 * THE LOCK (Mathieu,
+					 * 2026-09-19).  @nr_disp
+					 * was counted at the top of
+					 * this block, BEFORE the
+					 * acquires above.  That
+					 * count had no exclusion.
+					 * Until now the derived
+					 * tail NULL of the freeze
+					 * stood in for it.
+					 * MEASURED at this arm's
+					 * derivation site: 13,683
+					 * tail disagreements per
+					 * ft_inv leg, the largest
+					 * of them.
+					 *
+					 * The holder is held HERE.
+					 * So ask the word before
+					 * any record is filed: a
+					 * stale plan is refused
+					 * there.  Nothing checks
+					 * the record later, because
+					 * an SW record stores
+					 * blind.  So this check is
+					 * exact because every
+					 * writer of the chain takes
+					 * its holder.  See the
+					 * header of
+					 * ft_hlist_chain_plan_ok.
+					 *
+					 * ☠ Nothing is live-stored
+					 * yet on this arm:
+					 * - the txn is pre-reserved
+					 *   "BEFORE any live
+					 *   store";
+					 * - the sedges are records;
+					 * - the cell flip below is
+					 *   the first install, and
+					 *   its own failure path is
+					 *   this very bail.
+					 * The retry re-descends
+					 * against an untouched
+					 * structure.
+					 */
+					FT_IRH_PROBE(ft, 2, d.up[0].nf, displaced, d.nfp);
+					if (!ft_hlist_chain_plan_ok(ft,
+							ft_flip_txn_handle(txn),
+							displaced, nr_disp)) {
+						FT_HLIST_PLAN_BAIL();
+						/*
+						 * ☠ THE COMMIT IS
+						 * ALSO THE CLEANUP,
+						 * and this bail is
+						 * PRE-commit.  @txn
+						 * already carries:
+						 * - the holder's
+						 *   registered lock
+						 *   (the acquire
+						 *   above);
+						 * - the sedge
+						 *   records.
+						 * The -EAGAIN arm of
+						 * insert_replace_done
+						 * destroys @ic.txn,
+						 * a DIFFERENT
+						 * handle.  Leaving
+						 * without a terminal
+						 * here leaks
+						 * FT_STATE_LOCK on
+						 * the holder.  Every
+						 * peer is then
+						 * refused it
+						 * forever.
+						 *
+						 * MEASURED exactly
+						 * that.  The first
+						 * spelling of this
+						 * bail wedged
+						 * inv_concurrent_insert_replace_nolist
+						 * past 120 s against
+						 * a 4.7 s control.
+						 * The ledger printed
+						 * "FT REFUSED
+						 * (LOCK, unknown holder)" in a loop.
+						 *
+						 * ft_flip_txn_destroy
+						 * is the pre-commit
+						 * terminal that
+						 * drains the
+						 * registry.
+						 */
+						ft_flip_txn_destroy(txn);
+						ret = -EAGAIN;
+						goto insert_replace_done;
+					}
+					ft_hlist_freeze_chain_prepare_checked(ft,
+						ft_flip_txn_handle(txn),
+						displaced, nr_disp);
+				}
+#ifdef FT_DEBUG_STRUCT_ANCHOR
+				FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.up[0].nf,
+					n_sedge);
+#endif
+				/*
+				 * As in the external_nodes arm
+				 * above.
+				 */
+				node->prev = ft_ord_cell_flag(old_cell);
+				ft_ord_cell_rehead_record(txn, old_cell,
+					*old_node_ret, node);
+				ret = ft_head_publish_multi(ft,
+					sedges, n_sedge, txn);
+				if (ret) {
+					/* Retry, except on -ENOMEM. */
+					if (ret != -ENOMEM)
+						ret = -EAGAIN;
+					goto insert_replace_done;
+				}
+				/* @precell was never published. */
+				ft_ord_cell_free_unpublished(ft, precell);
+				precell = NULL;
+				cell = NULL;
 			}
 			ret = 0;
 		}
@@ -7561,63 +6768,35 @@ insert_replace_done:
 	 * compressed node chained @node), the uninstalled key_shorter -EEXIST
 	 * path (prev NULLed above), or a failed insert leaves @precell orphaned
 	 * -- free it, and on failure restore node->prev to its zeroed state.
-	 * List off: there is no cell, so nothing to free or splice (the swap
-	 * sites above are gated too).  But a FAILED insert may have wired
-	 * node->prev early, in a build path whose cluster the unwind then
-	 * freed.  Reset it, so that the retry does not hit the zeroed-prev
-	 * entry check (see _cds_ft_insert).
 	 */
-	if (!ft->ordered_list) {
-		if (ret != 0) {
-			node->prev = NULL;
-			if (ic.txn)
-				ft_flip_txn_destroy(ic.txn);
-		} else if (ic.slot) {
-			/*
-			 * One-commit (list off): commit the recorded structural
-			 * publish alone (@cell == NULL); the +1 count folds into
-			 * that commit.  A pure replace does not park (ic.slot
-			 * unset) and falls through untouched.
-			 */
-			ft_replace_fault_arm_abort(ic.txn);
-			cst = ft_insert_one_commit(ft, _key, _key_len, NULL, &ic);
-			assert(ic.count_folded || !ft->rank_stats);
-		} else if (ic.txn) {
-			/* Armed but nothing parked (duplicate append): no
-			 * structural publish to commit. */
+	/*
+	 * A chain takeover freed @precell and set it NULL: @node
+	 * took the displaced key's cell.
+	 */
+	if (ret != 0) {
+		node->prev = NULL;
+		if (precell)
+			ft_ord_cell_free_unpublished(ft, precell);
+		if (ic.txn)
 			ft_flip_txn_destroy(ic.txn);
-			ic.txn = NULL;
-		}
-	} else {
+	} else if (ft_node_external((struct cds_ft_inode_flag *) node->prev)) {
+		/* Duplicate append / -EEXIST (prev NULL): cell orphaned. */
+		if (precell)
+			ft_ord_cell_free_unpublished(ft, precell);
+		if (ic.txn)
+			ft_flip_txn_destroy(ic.txn);
+	} else if (ic.slot) {
 		/*
-		 * A chain takeover freed @precell and set it NULL: @node
-		 * took the displaced key's cell.
+		 * Fresh head, parked one-commit: structural publish +
+		 * ordinal-cell splice flip atomically.  A replace
+		 * (*old_node_ret set) does not park.  It already
+		 * moved the replaced key's cell to @node at the
+		 * replace site.  So it falls through here
+		 * untouched.
 		 */
-		if (ret != 0) {
-			node->prev = NULL;
-			if (precell)
-				ft_ord_cell_free_unpublished(ft, precell);
-			if (ic.txn)
-				ft_flip_txn_destroy(ic.txn);
-		} else if (ft_node_external((struct cds_ft_inode_flag *) node->prev)) {
-			/* Duplicate append / -EEXIST (prev NULL): cell orphaned. */
-			if (precell)
-				ft_ord_cell_free_unpublished(ft, precell);
-			if (ic.txn)
-				ft_flip_txn_destroy(ic.txn);
-		} else if (ic.slot) {
-			/*
-			 * Fresh head, parked one-commit: structural publish +
-			 * ordinal-cell splice flip atomically.  A replace
-			 * (*old_node_ret set) does not park.  It already
-			 * moved the replaced key's cell to @node at the
-			 * replace site.  So it falls through here
-			 * untouched.
-			 */
-			ft_replace_fault_arm_abort(ic.txn);
-			cst = ft_insert_one_commit(ft, _key, _key_len, precell, &ic);
-			assert(ic.count_folded || !ft->rank_stats);
-		}
+		ft_replace_fault_arm_abort(ic.txn);
+		cst = ft_insert_one_commit(ft, _key, _key_len, precell, &ic);
+		assert(ic.count_folded || !ft->rank_stats);
 	}
 	/*
 	 * The one-commit's status is the op's whole outcome and MUST be checked on
@@ -7659,7 +6838,7 @@ insert_replace_done:
 		 * nothing while reporting OK would lose the insert.
 		 */
 		node->prev = NULL;
-		if (ft->ordered_list && precell)
+		if (precell)
 			ft_ord_cell_free_unpublished(ft, precell);
 		*old_node_ret = NULL;
 		ret = -ENOMEM;
@@ -8200,21 +7379,18 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	}
 
 	/*
-	 * Splice @new_node into @old_node's chain position.  There are three
+	 * Splice @new_node into @old_node's chain position.  There are two
 	 * cases:
 	 *
-	 *  - @old_node is a chain HEAD with the ordered list on.  @new_node
-	 *    takes over the key's cell: the cell's node pointer moves to
-	 *    @new_node in ONE flip.  The flip is FUSED with the structural
-	 *    forward publish and, for a compressed holder, the grandparent
-	 *    SKIP_X dual.  So no reader finds @new_node at one index and
-	 *    @old_node (about to be freed) at another, or through the key's
-	 *    cell.  Nor does it see a stale skip target into @old_node (the
-	 *    dangling-skip UAF).
+	 *  - @old_node is a chain HEAD.  @new_node takes over the key's cell:
+	 *    the cell's node pointer moves to @new_node in ONE flip.  The flip
+	 *    is FUSED with the structural forward publish and, for a
+	 *    compressed holder, the grandparent SKIP_X dual.  So no reader
+	 *    finds @new_node at one index and @old_node (about to be freed)
+	 *    at another, or through the key's cell.  Nor does it see a stale
+	 *    skip target into @old_node (the dangling-skip UAF).
 	 *  - @old_node is a non-head duplicate (no cell).  This is a single
 	 *    predecessor->next store.
-	 *  - @old_node is a list-off head.  A list-off head inherits the
-	 *    flagged parent and flips the structural + SKIP_X dual.
 	 *
 	 * Mirrors ft_promote_head.
 	 */
@@ -8226,8 +7402,8 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 		 *
 		 *   - the @is_head test;
 		 *   - the @old_cell derivation;
-		 *   - the list-off head's "new_node->prev = old_node->prev"
-		 *     inherit.
+		 *   - the list-off head arm's "new_node->prev =
+		 *     old_node->prev" inherit (since removed).
 		 *
 		 * They relied on the freeze premise refuted above.  Each was a
 		 * defect of its own under FINE:
@@ -8263,7 +7439,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			(struct cds_ft_inode_flag *) old_prev);
 		struct cds_ft_inode_flag *parent_nf = cn ?
 			ft_compressed_node_flag(cn) : holder_flag;
-		struct ft_ord_cell *old_cell = (ft->ordered_list && is_head) ?
+		struct ft_ord_cell *old_cell = is_head ?
 			ft_ord_cell_ptr(old_prev) : NULL;
 		struct ft_pub_rec rec = { .ctx = have_hctx ? &hctx : NULL,
 			.n = 0 };
@@ -8387,9 +7563,9 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 				return ft_replace_exit(&hm, s);
 			}
-		} else if (old_cell) {
+		} else {
 			/*
-			 * Head, list on: @new_node takes over @old_cell.  The
+			 * Head: @new_node takes over @old_cell.  The
 			 * cell belongs to the key, so its node pointer moves
 			 * from @old_node to @new_node in the commit that
 			 * publishes @new_node.  A reader thus never finds
@@ -8526,114 +7702,6 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				} else {
 					s = CDS_FT_STATUS_MEMORY_ERROR;
 				}
-				return ft_replace_exit(&hm, s);
-			}
-		} else {
-			/*
-			 * Head, list off: no cell; flip the structural + SKIP_X
-			 * dual.  The successor's prev is recorded in the same
-			 * txn, as in the list-on arm above.  On OOM, abort with
-			 * the replace retriable (@new_node restored to its
-			 * fresh state).
-			 */
-			struct ft_flip_txn *txn =
-				ft_flip_txn_create_bounded(ft, FT_PUB_SEDGE_MAX_EDGES +
-					FT_HLIST_FREEZE_MAX_EDGES +
-					1 /* successor's prev */ +
-					1 /* §4.B parent guard */ +
-					1 /* §9.3 dual GP: release-lock XOR guard */);
-
-			if (!txn) {
-				new_node->next = NULL;
-				s = CDS_FT_STATUS_MEMORY_ERROR;
-				return ft_replace_exit(&hm, s);
-			}
-			ft_replace_cover_hold(txn, hm, &hh);
-			new_node->prev = old_prev;	/* resolved, see @old_prev */
-			/*
-			 * VALIDATE (§4.B): guard the LIVE holder parent_nf --
-			 * UNLESS {L} ALREADY HOLDS THAT WORD.
-			 *
-			 * ☠ THE GUARD AND THE HOLD CANNOT COEXIST ON ONE WORD.
-			 * ft_flip_txn_guard_parent's expectation is clean-LIVE:
-			 * it masks FT_STATE_LOCK out of the value it validates.
-			 * Once this op has set that very bit, the guard names a
-			 * value the word has not carried since the mark landed.
-			 * The commit then aborts UNCONDITIONALLY.
-			 *
-			 * MEASURED the moment {L} was hoisted.  On
-			 * inv_concurrent_same_key_replace_nolist, 49966 of
-			 * 49974 aborts were attributed to the VALIDATE class
-			 * (100.0%).  Replace livelocked at this arm's ABORT
-			 * exit.  (-DFT_WINNER_DBG, since removed, named the
-			 * losing record's class.  The retry cap now exit()s
-			 * so its destructor dump survives.)
-			 *
-			 * The predicate is the one
-			 * ft_flip_txn_lock_or_guard_parent_at already applies
-			 * on its @held.shared path.  It is spelled against
-			 * @hm because {L} lives on the acquire txn rather
-			 * than this content txn.  The guard is owed only
-			 * where the hold does NOT cover this word.  Where the
-			 * hold covers the word, it subsumes the guard.  A
-			 * retire needs this word's lock, and the acquire
-			 * refused a TOMBSTONE.  So neither case the guard
-			 * exists for can arise: "retired during the window"
-			 * and "already retired".
-			 */
-			if (!ft_replace_hold_covers(ft, hm, parent_nf))
-				ft_flip_txn_guard_parent_ctx(ft, txn, parent_nf,
-					&hctx);
-			/*
-			 * §9.3's THIRD LOCK-SET MEMBER.  A COMPRESSED
-			 * @parent_nf makes this publish write TWO reader-visible
-			 * words:
-			 *  - the holder's own child slot;
-			 *  - the SKIP_X dual, which lives in the GRANDPARENT's
-			 *    body.
-			 * So §8.2 puts that second word under GP's lock, and
-			 * {L} alone does not cover it.  Acquire it from the
-			 * SAME derivation the record will name
-			 * (ft_lock_skip_dual_gp).  Only that form of the
-			 * answer is true at publish time rather than at plan
-			 * time.
-			 *
-			 * @hctx supplies {L} as an extra; see its declaration.
-			 * A non-compressed parent, a non-skip slot, a root dual
-			 * or a coarse trie all return false having planted
-			 * nothing.
-			 *
-			 * The kind stays MW here: a slot is SW xor MW GLOBALLY,
-			 * so every producer of this word flips in one commit or
-			 * none does.  This site's job is to stop being the one
-			 * that CANNOT answer.
-			 */
-			dual_gp_held = ft_lock_skip_dual_gp(ft,
-				have_hctx ? &hctx : NULL, txn, parent_nf,
-				txn->mtxn);
-			FT_REPL_DUAL_TALLY(parent_nf, dual_gp_held);
-			_ft_publish_to_parent(ft, parent_nf, pub_slot,
-				(struct cds_ft_inode_flag *) new_node,
-				(struct cds_ft_inode_flag *) old_node, &rec, dual_gp_held);
-			n_s = ft_pub_rec_sedges(&rec, sedges);
-			/* Fuse @old_node's freeze into the structural publish (doc §4.B). */
-			ft_ch_audit(ft, txn, old_node);
-			ft_chain_store_check(ft, txn, old_node);
-			ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), old_node);
-			ft_replace_record_succ_prev(ft, txn, old_node, new_node);
-			ft_replace_fault_arm_abort(txn);
-			if (caa_unlikely(ft_ord_cell_flip_into(ft, txn, sedges, n_s)
-					!= URCU_TXN_STATUS_OK)) {
-				/*
-				 * ABORT: nothing installed.  Same unwind as the list-on
-				 * head arm, minus the cell: reset both of
-				 * @new_node's links.
-				 */
-				new_node->next = NULL;
-				new_node->prev = NULL;
-				FT_DBG_RETRY_SITE();
-				*need_retry = true;
-				s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 				return ft_replace_exit(&hm, s);
 			}
 		}

@@ -405,9 +405,9 @@ int ft_verify_external_chain(const struct cds_ft *ft, FILE *out,
 					depth, node);
 			return -1;
 		}
-		if (prev == NULL && ft->ordered_list) {
+		if (prev == NULL) {
 			/*
-			 * Ordered-list head: prev is the head's cell (cell-tagged),
+			 * Head: prev is the head's cell (cell-tagged),
 			 * whose ->parent is the owner and ->node is this head.
 			 */
 			struct ft_ord_cell *cell = ft_ord_cell_ptr(node->prev);
@@ -490,25 +490,6 @@ int ft_verify_external_chain(const struct cds_ft *ft, FILE *out,
 						(void *) cell->lnode.prev);
 				return -1;
 			}
-		} else if (prev == NULL) {
-			/* List off: a head's prev is the owner (flagged parent) directly. */
-			/* Same class as the cell branch above: name the proxy. */
-			if (ft_verify_no_proxy_at_rest(out, "external head prev",
-					(struct cds_ft_inode_flag *) node->prev,
-					owner_flag, depth))
-				return -1;
-			if ((void *) ft_parent_prefix_strip(
-					(struct cds_ft_inode_flag *) node->prev) !=
-					(void *) owner_flag) {
-				if (out)
-					fprintf(out, "ft_verify: depth %u: head %p prev %p != owner %p\n",
-						depth, node, node->prev, (void *) owner_flag);
-				return -1;
-			}
-			if (ft_verify_head_prefix_bit(out, owner_flag, node,
-					(struct cds_ft_inode_flag *) node->prev,
-					depth) < 0)
-				return -1;
 		} else {
 			/*
 			 * Interior chain link.  Same reason as the two head

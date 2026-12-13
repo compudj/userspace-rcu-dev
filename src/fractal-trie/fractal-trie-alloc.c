@@ -212,7 +212,7 @@ struct cds_ft_alloc_arena {
 	char *name;
 	bool bitmap;
 	bool compressed;	/* Dedicated compressed-node arena (speculative groups). */
-	bool cell;		/* Dedicated ordinal-cell arena (ordered_list groups). */
+	bool cell;		/* Dedicated ordinal-cell arena (every group). */
 #ifdef FT_SLAB_CACHE
 	/*
 	 * One slab cache per possible CPU, indexed by CPU number, each

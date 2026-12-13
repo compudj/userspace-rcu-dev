@@ -1401,9 +1401,8 @@ bool ft_node_flip_proxy(struct cds_ft_inode_flag *node)
 
 /*
  * ft_head_parent_word: return the value to store into an external head's
- * back-edge word.  That word is cell->parent with the list on, and node->prev
- * with the list off.  With this value the head names @parent_nf and answers
- * the shape question itself (FT_PARENT_PREFIX_HEAD).
+ * back-edge word, cell->parent.  With this value the head names @parent_nf
+ * and answers the shape question itself (FT_PARENT_PREFIX_HEAD).
  *
  * @prefix: true iff the head is, or is becoming, @parent_nf's external_nodes.
  *
@@ -2086,7 +2085,7 @@ void ft_speculative_keycopy_unconditional(const struct cds_ft *ft,
  * The DOWNWARD child slots still point straight at the external node; the cell
  * is interposed only on the UPWARD walk (parent recovery) and ordered
  * traversal.  Every reader of a head's prev-as-parent resolves through
- * ft_resolve_head_prev (identity outside the feature).
+ * ft_resolve_head_prev.
  */
 #define FT_ORD_CELL_TAG		FT_INTERNAL_MASK
 
@@ -2097,13 +2096,12 @@ void ft_speculative_keycopy_unconditional(const struct cds_ft *ft,
  * "above" it), independent of the cell relocation.
  *
  *   - non-head duplicate: prev is the predecessor cds_ft_node (external).
- *   - head: prev is the flagged parent directly (non-cell build) or the
- *     cell whose ->parent holds the flagged parent (cell build).
+ *   - head: prev is the cell, whose ->parent holds the flagged parent.
  *   - never-inserted (prev NULL): returns NULL.
  *
  * Mutex-held callers (remove / replace / locate-chain-head) that previously
  * read node->prev as the holder route through this so the cell indirection
- * is transparent.  Identity in non-cell builds.
+ * is transparent.
  */
 #if defined(FT_ENABLE_TRACING) || defined(FT_DEBUG_RM_SITE)
 /*
@@ -2263,10 +2261,9 @@ struct cds_ft_inode_flag *ft_head_parent_word_slot(
  * ft_head_is_prefix: the head's OWN answer to the shape question.  Is it the
  * prefix head (external_nodes) of the parent its back-edge word names?
  *
- * The answer is read from that one word in both modes: cell->parent with the
- * list on, prev with the list off.  So it stays consistent with the pointer
- * it rides on.  A parked flip proxy is resolved first, because its bit 4 is
- * address.
+ * The answer is read from that one word, cell->parent.  So it stays
+ * consistent with the pointer it rides on.  A parked flip proxy is
+ * resolved first, because its bit 4 is address.
  *
  * Write-side use: a REPLACE installs a new head in the old one's place.  It
  * must inherit the shape, not re-derive it from a holder mid-op.
@@ -2279,8 +2276,7 @@ bool ft_head_is_prefix(const struct cds_ft *ft, struct cds_ft_node *head)
 	if (!head)
 		return false;
 	prev = ft_dereference_prev_resolved(head);
-	if (!ft->ordered_list)
-		return ft_parent_prefix_head((struct cds_ft_inode_flag *) prev);
+	(void) ft;
 	return ft_parent_prefix_head(ft_load_resolved(ft_ord_cell_ptr(
 			prev)->parent));
 }
@@ -2354,10 +2350,7 @@ bool ft_head_is_prefix(const struct cds_ft *ft, struct cds_ft_node *head)
 			(struct cds_ft_inode_flag *) (parent),		\
 			FT_EXCL_HIDDEN);				\
 		FT_FRESH_HEAD_CHECK((ft), (node));			\
-		if ((ft)->ordered_list)					\
-			ft_ord_cell_set_parent((node), _hpw);		\
-		else							\
-			(node)->prev = _hpw;				\
+		ft_ord_cell_set_parent((node), _hpw);			\
 	} while (0)
 
 /*
@@ -2371,14 +2364,11 @@ bool ft_head_is_prefix(const struct cds_ft *ft, struct cds_ft_node *head)
  * cluster reachable through node_flag's slot.  No-op when @external_nodes is
  * NULL (callers commonly guard on metadata->external_nodes).
  *
- * Ordered list on: @external_nodes is an existing head, so its prev already
- * carries its cell.  Record the new parent into cell->parent.  The head's
- * prev (the cell pointer) is unchanged.  All choke-point callers re-parent an
- * existing head, so the cell is guaranteed present.  A fresh head's parent is
- * wired by ft_set_parent via ft_node_set_nth instead.
- *
- * List off / non-cell: the head's prev IS the flagged parent, so re-parent it
- * directly.
+ * @external_nodes is an existing head, so its prev already carries its
+ * cell.  Record the new parent into cell->parent.  The head's prev (the cell
+ * pointer) is unchanged.  All choke-point callers re-parent an existing head,
+ * so the cell is guaranteed present.  A fresh head's parent is wired by
+ * ft_set_parent via ft_node_set_nth instead.
  *
  * The store is not recorded in a txn, so readers see it at once.  A
  * reader which reached the head through its current parent could then
@@ -2411,22 +2401,16 @@ void ft_publish_external_nodes_prev(struct cds_ft *ft,
 	 */
 	word = ft_head_parent_word(node_flag, /*prefix=*/ true);
 	/*
-	 * ☞ THE SECOND [debt] WORD CLASS.  This site writes BOTH spellings of
-	 * it: ft_ord_cell.parent (list on) and cds_ft_node.prev of a HEAD
-	 * (list off).  The owner is "the holder P" in the word-kind table: the
-	 * node this head hangs under.  ft_chain_head_holder derives exactly
-	 * that node, so the chain audit's predicate answers for it unchanged.
-	 * Both stores are RAW rcu_assign_pointer with no txn ("+ raw" in the
-	 * table), so nothing can abort them.  If the holder is not held
-	 * here, the write lands regardless.
+	 * ☞ THE SECOND [debt] WORD CLASS.  This site writes
+	 * ft_ord_cell.parent.  Its owner is "the holder P" in the word-kind
+	 * table: the node this head hangs under.  ft_chain_head_holder
+	 * derives exactly that node, so the chain audit's predicate answers
+	 * for it unchanged.  The store is a RAW rcu_assign_pointer with no
+	 * txn ("+ raw" in the table), so nothing can abort it.  If the
+	 * holder is not held here, the write lands regardless.
 	 */
 	ft_ch_audit_head(ft, external_nodes, node_flag);
-	if (ft->ordered_list) {
-		ft_ord_cell_set_parent(external_nodes, word);
-	} else {
-		FT_CHAIN_CANARY_RAW(&external_nodes->prev, 1);
-		rcu_assign_pointer(external_nodes->prev, word);
-	}
+	ft_ord_cell_set_parent(external_nodes, word);
 	FT_TP(set_parent, (const void *) external_nodes, (const void *) word);
 }
 
@@ -2595,10 +2579,9 @@ static void ft_parent_rcu_violation(struct cds_ft *ft,
  */
 /*
  * ft_ext_head_prev: hop from @ext to its chain's head, and return the
- * head's resolved prev.  The comments above explain the hop.  With the
- * ordered list on, the result is the head's cell with FT_ORD_CELL_TAG set.
- * Strip the tag with ft_ord_cell_ptr.  With the list off, it is the flagged
- * parent.  Return NULL in the same cases as ft_ext_head_word.
+ * head's resolved prev.  The comments above explain the hop.  The result is
+ * the head's cell with FT_ORD_CELL_TAG set.  Strip the tag with
+ * ft_ord_cell_ptr.  Return NULL in the same cases as ft_ext_head_word.
  * cds_ft_node_get_key uses this function because it needs the cell, not
  * the cell's parent word.
  */
@@ -2638,9 +2621,7 @@ struct cds_ft_inode_flag *ft_ext_head_word(const struct cds_ft *ft,
 
 	if (!prev)
 		return NULL;
-	if (ft->ordered_list)
-		return ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
-	return (struct cds_ft_inode_flag *) prev;
+	return ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
 }
 
 static inline
@@ -2870,8 +2851,8 @@ struct cds_ft_compressed_node *ft_skip_to_compressed(const struct cds_ft *ft,
 	if (ft_node_external(child))
 		/*
 		 * @child is an external.  ft_ext_head_word hops to its chain
-		 * head and resolves the head's flagged parent.  It branches on
-		 * the trie's ordered_list mode (cell-indirect vs prev-direct).
+		 * head and resolves the head's flagged parent, through its
+		 * cell.
 		 * A structural tag test is NOT usable here.  A skip pointer
 		 * with a STALE target can transiently make this head's parent
 		 * an internal node: a concurrent split/merge moved the encoded
@@ -2926,8 +2907,8 @@ struct cds_ft_compressed_node *ft_skip_to_compressed(const struct cds_ft *ft,
  * never consumed, and the descent resumed one level off.  A present key
  * answered NOT_FOUND.  A key ABSENT at every instant answered with a
  * NEIGHBOUR'S NODE.  The ordered list could patch it with a mark on the
- * retired cell.  List-off had no cell and no patch.  That is why the answer
- * had to move onto the head's own word.
+ * retired cell.  At that time, a list-off trie had no cell, so it had no
+ * patch.  That is why the answer had to move onto the head's own word.
  *
  * A skip slot never NAMES a prefix head at rest (it names the compressed node's
  * child, whose parent is that compressed node), so a non-zero answer here is
@@ -5514,13 +5495,10 @@ struct cds_ft_inode_flag *ft_publish_compressed(struct cds_ft *ft,
  * The two cross-trie sites stamp that value directly, as
  * okey_dst[dst_key_len - 1].
  *
- * There are two real exclusions:
- *   - @ft->ordered_list is off.  There is then no cell to hold the byte, and
- *     the walk uses the iterator's own descent buffer instead.
- *   - A PREFIX head.  Its key ends AT the parent, so it HAS no edge byte.
- *     ft_head_parent_word_slot reads the shape from @slot in the same way.
- *     The test is kept in one predicate here, so the two cannot disagree
- *     about which placement they are describing.
+ * There is one real exclusion: a PREFIX head.  Its key ends AT the parent,
+ * so it HAS no edge byte.  ft_head_parent_word_slot reads the shape from
+ * @slot in the same way.  The test is kept in one predicate here, so the two
+ * cannot disagree about which placement they are describing.
  *
  * ☞ BYTE BEFORE PARENT.  ft_set_parent's internal branch argues for this
  * order at its own stamp: a concurrent up-walk which follows the new
@@ -5573,7 +5551,7 @@ void ft_head_stamp_incoming_byte(const struct cds_ft *ft,
 	struct cds_ft_metadata *cmeta;
 	uint8_t byte, old;
 
-	if (!ft->ordered_list || !slot || !parent_nf)
+	if (!slot || !parent_nf)
 		return;
 	if (ft_node_flip_proxy(parent_nf))
 		return;
@@ -5663,7 +5641,7 @@ struct ft_ord_cell *ft_head_set_key_end_byte(const struct cds_ft *ft,
 	struct cds_ft_metadata *cmeta;
 	void *prev;
 
-	if (!ft->ordered_list || !head)
+	if (!head)
 		return NULL;
 	prev = ft_dereference_prev_resolved(head);
 	if (!prev || !((uintptr_t) prev & FT_ORD_CELL_TAG))
@@ -5769,13 +5747,12 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 #endif
 	if (ft_node_external(child_nf)) {
 		/*
-		 * Ordered list on: the head carries its cell in prev.  Record
-		 * the parent into cell->parent.  The cell is there in both
-		 * cases: a fresh head has it pre-wired at insert, and an
-		 * existing head being re-parented already has one.
-		 * List off / non-cell: the parent is the head's prev directly.
-		 * rcu_assign either way: ft_set_parent re-parents live heads on
-		 * the restructure path.
+		 * The head carries its cell in prev.  Record the parent into
+		 * cell->parent.  The cell is there in both cases: a fresh head
+		 * has it pre-wired at insert, and an existing head being
+		 * re-parented already has one.  The store is an
+		 * rcu_assign_pointer, because ft_set_parent re-parents live
+		 * heads on the restructure path.
 		 */
 		struct cds_ft_node *en = (struct cds_ft_node *) child_nf;
 		/*
@@ -5793,12 +5770,7 @@ void ft_set_parent_at(const char *fn, int line, struct cds_ft *ft,
 		ft_head_stamp_incoming_byte(ft, en, parent_nf, slot);
 		/* Same word class as the prefix-head store above. */
 		ft_ch_audit_head_at(fn, line, ft, en, parent_nf, excl);
-		if (ft->ordered_list) {
-			ft_ord_cell_set_parent(en, word);
-		} else {
-			FT_CHAIN_CANARY_RAW(&en->prev, 2);
-			rcu_assign_pointer(en->prev, word);
-		}
+		ft_ord_cell_set_parent(en, word);
 		return;
 	}
 	{

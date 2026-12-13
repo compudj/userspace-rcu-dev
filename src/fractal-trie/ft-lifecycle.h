@@ -1115,7 +1115,6 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	urcu_posix_assert(!((uintptr_t) ft & FT_PARENT_TAG_MASK));
 	ft->group = ft_group;
 	/* Every trie has cells.  Only the list links follow the group's mode. */
-	ft->ordered_list = true;
 	ft->cell_links = ft_group->ordered_list_set;
 	/* Cache the group's order-statistics mode (per-node nr_keys upkeep). */
 	ft->rank_stats = ft_group->rank_stats_set;

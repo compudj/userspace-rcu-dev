@@ -1026,9 +1026,7 @@ struct ft_ord_cell {
  *   - a key absent at every instant answered with a neighbour's node.
  *
  * So the head itself carries the bit, on the word it already loads:
- * cell->parent with the ordered list ON, node->prev with it OFF.  The
- * encoding is the SAME either way.  The reader therefore needs no
- * ordered_list dispatch and no second load.  The answer is
+ * cell->parent.  The reader therefore needs no second load.  The answer is
  * snapshot-consistent with the pointer by construction.
  *
  * ★ SET AT INSTALL, NOT AT REMOVAL.  The bit is written when the head is
@@ -3113,15 +3111,6 @@ struct cds_ft {
 	/* Debug builds: how far cds_ft_make_exclusive got (FT_EXCL_GOING_*). */
 	int excl_going;
 #endif
-
-	/*
-	 * Always true.  Every key has a cell, and a head's prev points to it.
-	 * The cell holds the head's parent word.  Despite its name, this flag
-	 * no longer says whether the list is on: cell_links does.  The code
-	 * which reads a head's prev as its flagged parent is dead.  It is
-	 * removed together with this flag.
-	 */
-	bool ordered_list;
 
 	/*
 	 * Mirror of group->ordered_list_set.  True when the cells are linked

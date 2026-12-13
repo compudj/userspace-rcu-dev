@@ -6986,14 +6986,13 @@ struct ft_ch_site {
 		 */
 		un_anc_held,
 		/*
-		 * ☞ AND WHICH CONFIG the gap is in.  A cell config has a lock
-		 * already.  The CELL of the head is an allocated item, so it
-		 * carries a cds_ft_metadata.  It therefore has a state word
-		 * with FT_STATE_LOCK.  There is one per external head, and
-		 * NOTHING takes it today.  That is the natural owner for a
-		 * chain.  List-off has no cell, so only the holder can close
-		 * the same gap there.  Split the verdict so the two are not
-		 * planned as one.
+		 * ☞ AND WHICH CONFIG the gap is in.  The CELL of the head is
+		 * an allocated item, so it carries a cds_ft_metadata.  It
+		 * therefore has a state word with FT_STATE_LOCK.  There is one
+		 * per external head, and NOTHING takes it today.  That is the
+		 * natural owner for a chain.  Every head now has a cell, so
+		 * that lock exists with the list on and off.  The split only
+		 * reports which list mode the gap was seen in.
 		 */
 		un_liston, un_listoff;
 	/*
@@ -7166,9 +7165,7 @@ static int ft_ch_head_reachable(const struct cds_ft *ft,
 	prev = ft_dereference_prev_resolved(en);
 	if (!prev)
 		return 0;
-	pw = ft->ordered_list ?
-		ft_load_resolved(ft_ord_cell_ptr(prev)->parent) :
-		(struct cds_ft_inode_flag *) prev;
+	pw = ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
 	ft_ch_head_why = 1;
 	if (!pw)
 		return 0;
@@ -7557,7 +7554,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 		}
 	}
 	s->unheld++;
-	if (ft->ordered_list)
+	if (ft->cell_links)
 		s->un_liston++;
 	else
 		s->un_listoff++;
@@ -15658,7 +15655,7 @@ struct ft_remove_pub {
 	struct cds_ft_metadata *state_meta;	/* non-NULL (delete) => fuse its nr_child-- */
 	/*
 	 * External promote: the promoted head's back-channel re-parent
-	 * (cell->parent list-on, node->prev list-off).  It is captured at arm
+	 * (cell->parent).  It is captured at arm
 	 * time and COMMITTED with the forward flip.  An eager arm-time store
 	 * survived a commit ABORT, and the remove retry loop makes ABORT
 	 * routine.  That left the still-second-in-chain head pointing at the
@@ -17564,7 +17561,7 @@ int ft_cell_lockset_take_edges(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	int ret;
 
 	/*
-	 * NOT gated on @ft->ordered_list: a list-off group has no cell edges,
+	 * NOT gated on @ft->cell_links: a list-off group has no cell edges,
 	 * but its ROOT still rides this take.
 	 */
 	if (!txn)
@@ -21275,18 +21272,15 @@ void ft_record_child_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		ft_reparent_record_meta(ft, txn, meta, new_parent, slot,
 			/*child_marked=*/ false, hold_ctx, /*check_child=*/ false);
 		return;
-	} else if (ft->ordered_list) {
+	} else {
 		/* Resolved: a parked demotion record may sit on prev (see
 		 * ft_ord_cell_set_parent). */
 		field = &ft_ord_cell_ptr(ft_dereference_prev_resolved(
 			(struct cds_ft_node *) child))->parent;
-	} else {
-		field = (struct cds_ft_inode_flag **)
-			&((struct cds_ft_node *) child)->prev;
 	}
 	/*
 	 * Back-edge expected-old = the child's current back-pointer
-	 * (cell->parent / prev).  A txn load, not a raw one.  This slot is
+	 * (cell->parent).  A txn load, not a raw one.  This slot is
 	 * recorded below, and this txn may already hold a pending value for
 	 * it.  See "LOADS INSIDE A TXN" in ft-txn-engine.h.
 	 */
@@ -22223,13 +22217,9 @@ bool ft_head_reachable(struct cds_ft *ft, struct cds_ft_node *en)
 
 	if (!prev)
 		return false;
-	if (ft->ordered_list) {
-		if (!((uintptr_t) prev & FT_ORD_CELL_TAG))
-			return false;
-		pw = ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
-	} else {
-		pw = (struct cds_ft_inode_flag *) prev;
-	}
+	if (!((uintptr_t) prev & FT_ORD_CELL_TAG))
+		return false;
+	pw = ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
 	if (!pw || ft_node_flip_proxy(pw))
 		return false;
 	if (ft_parent_is_root_position(pw)) {
@@ -22339,8 +22329,7 @@ void ft_set_parent_raw(struct cds_ft *ft, struct cds_ft_inode_flag *child,
 		 * cell->parent, not over its prev (which is the cell pointer).  The
 		 * read path resolves cell->parent THEN the flip-proxy, so a proxy
 		 * parked in cell->parent settles correctly; the later ft_set_parent
-		 * replaces it with the real parent.  List off / non-cell: the head's
-		 * prev IS the flagged parent, so store the proxy directly there.
+		 * replaces it with the real parent.
 		 */
 		/*
 		 * A park or a restore, never a shape decision: carry the head's
@@ -22358,18 +22347,11 @@ void ft_set_parent_raw(struct cds_ft *ft, struct cds_ft_inode_flag *child,
 		ft_ch_audit_head(ft, (struct cds_ft_node *) child,
 			ft_chain_head_holder((struct cds_ft *) ft,
 				(struct cds_ft_node *) child));
-		if (ft->ordered_list) {
-			struct ft_ord_cell *cell = ft_ord_cell_ptr(
-				((struct cds_ft_node *) child)->prev);
+		struct ft_ord_cell *cell = ft_ord_cell_ptr(
+			((struct cds_ft_node *) child)->prev);
 
-			ft_ord_cell_set_parent((struct cds_ft_node *) child,
-				ft_head_parent_word_carry(value, cell->parent));
-		} else {
-			struct cds_ft_node *en = (struct cds_ft_node *) child;
-
-			FT_CHAIN_CANARY_RAW(&en->prev, 3);
-			en->prev = ft_head_parent_word_carry(value, en->prev);
-		}
+		ft_ord_cell_set_parent((struct cds_ft_node *) child,
+			ft_head_parent_word_carry(value, cell->parent));
 		return;
 	}
 #ifdef FT_DEBUG_DEL_TOMB
@@ -24672,10 +24654,9 @@ int ft_bulk_node_reserve_fill(struct cds_ft *ft, struct cds_ft_alloc_reserve *r)
  * The words depend on the kind of the child, as in ft_set_parent:
  *   - an internal or compressed node: its parent word, its parent slot
  *     offset and its incoming byte (@meta);
- *   - an external head, ordered list on: the parent of its cell
+ *   - an external head: the parent of its cell
  *     (@cell), and the incoming byte of the cell (@meta) when the head
- *     owns one;
- *   - an external head, ordered list off: its prev pointer (@head).
+ *     owns one.
  */
 struct ft_parent_undo {
 	bool saved;
@@ -24686,8 +24667,6 @@ struct ft_parent_undo {
 	uint8_t incoming_byte;
 	struct ft_ord_cell *cell;
 	struct cds_ft_inode_flag *cell_parent;
-	struct cds_ft_node *head;
-	void *head_prev;
 };
 
 /*
@@ -27348,8 +27327,8 @@ void ft_glue_record_back_edge_slot(struct cds_ft *ft,
  * have parked.  A graft's displaced-child re-parent reaches here on a
  * published node (measured, from ft_merge_at_inner).  So every parent-word
  * edge goes through ft_flip_txn_record_parent_word's read-your-own-writes
- * load.  List off only (the converted phase): an external head's parent is
- * its prev directly.  Records cannot fail: the caller reserved @txn to the
+ * load.  An external head's parent is its cell's parent word.  Records
+ * cannot fail: the caller reserved @txn to the
  * bounded cluster size up front.
  *
  * HISTORY: THE OFFSET WAS A PLAIN STORE (lock-set inventory §10.2).  It
@@ -27430,11 +27409,9 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 
 		/*
 		 * Mirror ft_set_parent's external branch for the field
-		 * address + old value:
-		 *  - ordered list on: the head carries its cell in prev, and
-		 *    the parent transition is on cell->parent;
-		 *  - list off: en->prev IS the parent.
-		 * Either field flips via @txn.  The reader up-walk
+		 * address + old value: the head carries its cell in prev, and
+		 * the parent transition is on cell->parent.  The field flips
+		 * via @txn.  The reader up-walk
 		 * (ft_resolve_head_prev) then observes old XOR new together
 		 * with the forward publish.  Every graft back-edge is
 		 * src-origin (the payload, asserted by the caller).  So its
@@ -27442,21 +27419,13 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		 * parked proxy on this field is never observed at rest,
 		 * exactly as the structural back-edges.
 		 */
-		if (ft->ordered_list) {
-			struct ft_ord_cell *cell = ft_ord_cell_ptr(en->prev);
+		struct ft_ord_cell *cell = ft_ord_cell_ptr(en->prev);
 
-			ft_flip_txn_record_head_back_edge_owned(txn,
-				(void **) &cell->parent, cell->parent,
-				ft_head_parent_word_slot(parent_nf, slot),
-				ft_back_edge_owner(cell->parent)
-				FT_BE_SITE(FT_BE_PARENT_WORD, NULL));
-		} else {
-			ft_flip_txn_record_head_back_edge_owned(txn,
-				(void **) &en->prev, en->prev,
-				ft_head_parent_word_slot(parent_nf, slot),
-				ft_back_edge_owner(en->prev)
-				FT_BE_SITE(FT_BE_PARENT_WORD, NULL));
-		}
+		ft_flip_txn_record_head_back_edge_owned(txn,
+			(void **) &cell->parent, cell->parent,
+			ft_head_parent_word_slot(parent_nf, slot),
+			ft_back_edge_owner(cell->parent)
+			FT_BE_SITE(FT_BE_PARENT_WORD, NULL));
 		return;
 	}
 	{
@@ -27807,7 +27776,7 @@ void ft_reparent_record(struct cds_ft *ft, struct ft_flip_txn *txn,
 
 		/*
 		 * External head: no metadata / offset.  Only the parent edge
-		 * rides @txn (cell->parent list-on, en->prev list-off).  A
+		 * rides @txn (cell->parent).  A
 		 * reader resolves it via ft_resolve_head_prev.
 		 */
 		/*
@@ -27849,9 +27818,8 @@ void ft_reparent_record(struct cds_ft *ft, struct ft_flip_txn *txn,
 			 * in the head's own prev.  Both VALUES are parent
 			 * words, so ft_back_edge_owner reads either.
 			 */
-			void **field = ft->ordered_list ?
-				(void **) &ft_ord_cell_ptr(en->prev)->parent :
-				(void **) &en->prev;
+			void **field = (void **)
+				&ft_ord_cell_ptr(en->prev)->parent;
 			void *old_pw = ft_txn_load(txn->mtxn, field,
 				FT_FLIP_PROXY_TAG);
 
@@ -29449,11 +29417,6 @@ void ft_parent_undo_save(struct cds_ft *ft, struct cds_ft_inode_flag *child_nf,
 		struct cds_ft_node *en = (struct cds_ft_node *) child_nf;
 		void *prev;
 
-		if (!ft->ordered_list) {
-			u->head = en;
-			u->head_prev = uatomic_load(&en->prev, CMM_RELAXED);
-			return;
-		}
 		prev = ft_dereference_prev_resolved(en);
 		u->cell = ft_ord_cell_ptr(prev);
 		u->cell_parent = uatomic_load(&u->cell->parent, CMM_RELAXED);
@@ -29486,8 +29449,6 @@ bool ft_parent_undo_restore(struct ft_parent_undo *u)
 	if (!u->saved)
 		return false;
 	u->saved = false;
-	if (u->head)
-		uatomic_store(&u->head->prev, u->head_prev, CMM_RELAXED);
 	if (u->cell)
 		uatomic_store(&u->cell->parent, u->cell_parent, CMM_RELAXED);
 	if (u->meta)
@@ -30802,11 +30763,10 @@ void ft_glue_record_splices(struct cds_ft *ft, struct ft_glue *g,
 		 * them.  Capture the cell in the splice record.
 		 * ft_glue_free_collided_cells frees it after the interleave,
 		 * through the grace-period-deferred cell free.
-		 * List off: src_head->prev is the flagged parent, no cell.
 		 */
-		g->splices[i].src_cell = ft->ordered_list ?
-			ft_ord_cell_ptr(ft_dereference_prev_resolved(src_head)) :
-			NULL;	/* resolved: a peer's promote can park a proxy here */
+		/* Resolved: a peer's promote can park a proxy here. */
+		g->splices[i].src_cell = ft_ord_cell_ptr(
+			ft_dereference_prev_resolved(src_head));
 
 		while (ft_node_next(tail))
 			tail = ft_node_next(tail);

@@ -1187,9 +1187,7 @@ int ft_popcount_node_replace_ptr(struct cds_ft *ft, const struct cds_ft_type *ty
 		struct cds_ft_node *en = (struct cds_ft_node *)
 			ft_node_ptr(newptr);
 
-		pub->head_parent_field = ft->ordered_list ?
-			&ft_ord_cell_ptr(en->prev)->parent :
-			(struct cds_ft_inode_flag **) &en->prev;
+		pub->head_parent_field = &ft_ord_cell_ptr(en->prev)->parent;
 		pub->head_parent_old = *pub->head_parent_field;
 		/*
 		 * An external PROMOTE moves the head into
@@ -1304,9 +1302,7 @@ int ft_pigeon_node_replace_ptr(struct cds_ft *ft, const struct cds_ft_type *type
 		struct cds_ft_node *en = (struct cds_ft_node *)
 			ft_node_ptr(newptr);
 
-		pub->head_parent_field = ft->ordered_list ?
-			&ft_ord_cell_ptr(en->prev)->parent :
-			(struct cds_ft_inode_flag **) &en->prev;
+		pub->head_parent_field = &ft_ord_cell_ptr(en->prev)->parent;
 		pub->head_parent_old = *pub->head_parent_field;
 		/*
 		 * An external PROMOTE moves the head into
@@ -2348,12 +2344,8 @@ int ft_node_recompact(enum ft_recompact mode,
 				void **bc_slot;
 				struct cds_ft_inode_flag *bc_old;
 
-				if (ft->ordered_list)
-					bc_slot = (void **) &ft_ord_cell_ptr(
-						ext_snapshot->prev)->parent;
-				else
-					bc_slot = (void **)
-						&ext_snapshot->prev;
+				bc_slot = (void **) &ft_ord_cell_ptr(
+					ext_snapshot->prev)->parent;
 				bc_old = (struct cds_ft_inode_flag *)
 					rcu_dereference(*bc_slot);
 				if (caa_unlikely(ft_node_flip_proxy(bc_old))) {

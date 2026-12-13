@@ -42,9 +42,8 @@ struct ft_ord_cell *ft_ord_cell_ptr(const void *prev)
 
 /*
  * Reader-side load of a node's back-reference (prev).  Strip a parked
- * structural flip-proxy before the value is interpreted.  It is interpreted as:
- *  - a head cell (ordered-list on, via ft_ord_cell_ptr);
- *  - or a flagged parent (ordered-list off, via ft_resolve_head_prev).
+ * structural flip-proxy before the value is interpreted.  For a head, it is
+ * interpreted as the head's cell, via ft_ord_cell_ptr.
  * A head-cell promote / swap / prev-retarget can fold its prev store onto the
  * commit flip-txn.  Then this slot can transiently hold FT's type-7 proxy.  A
  * raw ft_ord_cell_ptr() would mask the tag and dereference the descriptor as
@@ -77,11 +76,10 @@ struct ft_ord_cell *ft_ord_cell_ptr(const void *prev)
  * ☞ WHICH HOLDER, WHEN THE RE-HOME IS INTO A FRESH ONE.  A recompact re-homes
  * the holder's heads from the old copy into a FRESH copy.  A head's back edge
  * then names the fresh copy from the decide on.  That back edge is
- * cell->parent with the list on, and the prev itself with the list off.  It
- * stays parked until the settle.  So the re-homer PUBLISHES the fresh copy
- * LOCKED, and releases it after the commit (ft_flip_txn_lock_born).  This rule
- * then holds for the fresh copy too: whoever acquires it finds every adopted
- * back edge already settled.
+ * cell->parent.  It stays parked until the settle.  So the re-homer
+ * PUBLISHES the fresh copy LOCKED, and releases it after the commit
+ * (ft_flip_txn_lock_born).  This rule then holds for the fresh copy too:
+ * whoever acquires it finds every adopted back edge already settled.
  */
 static inline_lookup
 void *ft_dereference_prev_resolved(struct cds_ft_node *node)
@@ -91,17 +89,14 @@ void *ft_dereference_prev_resolved(struct cds_ft_node *node)
 
 /*
  * Resolve a head's flagged parent from its (already-rcu_dereference'd) prev.
- *  - When the group runs an ordinal-cell list, prev is a cell.  The parent is
- *    rcu_dereference(cell->parent).
- *  - Otherwise prev IS the flagged parent (no cell interposed).
- * @ft selects the mode.  The runtime cell-optional gate is added later.  For
- * now the cell branch is unconditional in cell builds.  Valid only for a
- * head.  A non-head dup's prev is the preceding node (callers gate on
- * ft_node_external like before).
+ * A head's prev is its key's cell.  The parent is
+ * rcu_dereference(cell->parent).  Valid only for a head.  A non-head dup's
+ * prev is the preceding node (callers gate on ft_node_external like
+ * before).
  */
 /*
  * ft_head_parent_word_raw: return an external head's back-edge word, RAW.  It
- * holds two things, read from one load, in either list mode:
+ * holds two things, read from one load:
  *  - the parent it names;
  *  - the prefix-head bit that says which shape it has (FT_PARENT_PREFIX_HEAD).
  * A parked flip proxy is resolved (its bit 4 is address).  The prefix bit is
@@ -117,36 +112,32 @@ struct cds_ft_inode_flag *ft_head_parent_word_raw(const struct cds_ft *ft,
 {
 	void *prev = ft_dereference_prev_resolved(head);
 
-	if (!ft->ordered_list)
-		return (struct cds_ft_inode_flag *) prev;
+	(void) ft;
 	return ft_load_resolved(ft_ord_cell_ptr(prev)->parent);
 }
 
 static inline_lookup
 struct cds_ft_inode_flag *ft_resolve_head_prev(const struct cds_ft *ft, void *prev)
 {
-	if (ft->ordered_list)
-		/*
-		 * cell->parent can carry an in-flight flip-proxy.  A re-parent
-		 * can fold the cell->parent store INTO its structural commit,
-		 * so that the back-edge flips ATOMICALLY with the forward
-		 * publish (e.g. the detach external-promote).  It then
-		 * transiently installs a descriptor here.  Every up-walk parent
-		 * read passes through this single choke point, so resolve it
-		 * here.  A concurrent reader mid-commit then sees the
-		 * view-appropriate parent, not the raw descriptor.  This is the
-		 * identity when no commit is in flight (ft_resolve_flip_proxy
-		 * no-ops a plain pointer).
-		 *
-		 * A PREFIX head's parent word carries FT_PARENT_PREFIX_HEAD in
-		 * BOTH modes: cell->parent here, prev below.  The holder it
-		 * names is unchanged.  So strip the bit for every caller that
-		 * wants the node.  ft_rebuild_key_upwalk / ft_upwalk_edge_bytes
-		 * read the word itself: the bit is their answer.
-		 */
-		return ft_parent_prefix_strip(ft_load_resolved(ft_ord_cell_ptr(
-				prev)->parent));
-	return ft_parent_prefix_strip((struct cds_ft_inode_flag *) prev);
+	/*
+	 * cell->parent can carry an in-flight flip-proxy.  A re-parent can
+	 * fold the cell->parent store INTO its structural commit, so that the
+	 * back-edge flips ATOMICALLY with the forward publish (e.g. the
+	 * detach external-promote).  It then transiently installs a
+	 * descriptor here.  Every up-walk parent read passes through this
+	 * single choke point, so resolve it here.  A concurrent reader
+	 * mid-commit then sees the view-appropriate parent, not the raw
+	 * descriptor.  This is the identity when no commit is in flight
+	 * (ft_resolve_flip_proxy no-ops a plain pointer).
+	 *
+	 * A PREFIX head's parent word carries FT_PARENT_PREFIX_HEAD.  The
+	 * holder it names is unchanged.  So strip the bit for every caller
+	 * that wants the node.  ft_rebuild_key_upwalk / ft_upwalk_edge_bytes
+	 * read the word itself: the bit is their answer.
+	 */
+	(void) ft;
+	return ft_parent_prefix_strip(ft_load_resolved(ft_ord_cell_ptr(
+			prev)->parent));
 }
 
 /*
@@ -337,8 +328,8 @@ void ft_cell_parent_copy_fail(struct cds_ft_inode_flag *parent, const void *site
 /*
  * Allocate a head's cell and wire it to @node with parent @parent.  @parent
  * may be NULL (a root head), or set later via ft_ord_cell_set_parent.  The
- * ord_prev / ord_next list links start empty.  The ordered-list splice
- * (runtime-gated by ordered_list_set) populates them later.  Return the
+ * ord_prev / ord_next list links start empty.  With the list on, a later
+ * splice sets them.  With the list off, they stay empty.  Return the
  * cell-tagged pointer to store into node->prev.  Return NULL on allocation
  * failure (the caller fails the insert before mutating the trie).
  */

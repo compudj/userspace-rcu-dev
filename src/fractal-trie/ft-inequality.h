@@ -2352,12 +2352,13 @@ bool ft_ineq_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
 
 	*torn = false;
 	/*
-	 * Cell-sourced.  On a list-off trie a head's ->prev is its HOLDER, not
-	 * a cell, so there is nothing to walk from here.  Nothing is lost.  A
-	 * list-off continuation's search key is already a VALUE in iter_key:
-	 * the previous descent wrote it there.  That value is the carried key.
+	 * Cell-sourced: the up-walk starts at the head's cell.  A list-off
+	 * trie does not need it.  Its iter_key is never by reference (see
+	 * ft_iter_key_referenced).  So the previous descent already wrote
+	 * the search key there as a VALUE, and that value is the carried
+	 * key.
 	 */
-	if (!ft->ordered_list)
+	if (!ft->cell_links)
 		return false;
 	cell = ft_ord_cell_cursor(iter);
 	if (!cell)

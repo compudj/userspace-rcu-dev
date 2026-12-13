@@ -883,10 +883,7 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		 * up-walk from the head's cell.  cds_ft_iter_get_key uses the
 		 * same EAGER source.
 		 *
-		 * This requires the cell to exist, i.e. the ordered list
-		 * enabled.
-		 * A list-off trie allocates no cells: head->prev is the flagged
-		 * parent directly, which is NOT an up-walk source.
+		 * Every key has a cell, with the list on or off.
 		 *
 		 * @node may be a member of a duplicate chain, not its head.  The
 		 * caller may have it from a duplicate walk.  Or the caller found
@@ -899,24 +896,16 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		 * The walk fills @scratch from the tail and returns the length.
 		 * The key starts at @scratch[max-len].
 		 */
-		if (ft->ordered_list) {
-			void *prev = ft_ext_head_prev(ft,
-				(struct cds_ft_node *) node, NULL, false);
-			struct ft_ord_cell *cell;
-			size_t max_len = group->max_key_len;
+		void *prev = ft_ext_head_prev(ft, (struct cds_ft_node *) node,
+				NULL, false);
+		struct ft_ord_cell *cell;
+		size_t max_len = group->max_key_len;
 
-			if (!prev)
-				return CDS_FT_STATUS_NOT_FOUND;
-			cell = ft_ord_cell_ptr(prev);
-			klen = ft_rebuild_key_upwalk(ft, cell, scratch, max_len);
-			ordinals = scratch + (max_len - klen);
-		} else {
-			/*
-			 * List off: no cell, and no in-leaf key with its
-			 * length -> not materializable.
-			 */
+		if (!prev)
 			return CDS_FT_STATUS_NOT_FOUND;
-		}
+		cell = ft_ord_cell_ptr(prev);
+		klen = ft_rebuild_key_upwalk(ft, cell, scratch, max_len);
+		ordinals = scratch + (max_len - klen);
 	}
 	*result_key_len = klen;
 	if (klen > result_key_max_len)

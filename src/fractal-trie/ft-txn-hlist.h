@@ -267,9 +267,9 @@ unsigned int ft_canary_hash(const void *slot)
  * it cannot be parked.  Suppose the same SLOT is also written through the
  * record layer.  The day that layer parks SW, the raw store and the settle
  * race on one word.  Reading the call graph cannot answer this, because a
- * node's role changes.  The same cds_ft_node.prev is a HEAD's back edge
- * (written raw) at one moment.  At another moment it is a chain MEMBER's
- * prev (recorded).
+ * node's role changes.  The same cds_ft_node.prev is a HEAD's cell
+ * pointer at one moment.  At another moment it is a chain MEMBER's prev
+ * (recorded).
  *
  * The canary is keyed BY SLOT, so it can answer directly.  Tag each entry
  * with whether its last writer was raw, and count the transitions.  A
@@ -292,18 +292,10 @@ unsigned int ft_canary_hash(const void *slot)
  *                   tombstoning.  NOT hidden.  It is the only one that is not,
  *                   and it is proxy-aware (it spins out a parked FT_HLIST_TAG
  *                   rather than trampling it).
- *   1 PUB_EXT_PREV  ft_publish_external_nodes_prev, &head->prev list-off.
- *                   Audited 33,667/33,667 under the FT-wide writer lock.
- *   2 SET_PARENT    ft_set_parent's external arm.  Its callers' audit rows read
- *                   HIDDEN with LIVE=0 (ft_attach_node 1.5M, the splits, the
- *                   recompact), i.e. FRESH nodes no reader can reach.
- *   3 SET_PARENT_RAW  ft_set_parent_raw's external arm.  Each store there is
- *                   to a head never placed, so it has no holder yet.  The
- *                   audit files such a store as WLOCK when the op holds the
- *                   FT-wide lock, else as NOHOLDER.  ft_inv, 2026-12-08:
- *                   all 1,204,588 stores had no holder.  A debug build
- *                   checks that no reader reaches the head
- *                   (ft_child_reachable).
+ *   1-3             PUB_EXT_PREV, SET_PARENT, SET_PARENT_RAW: retired.  They
+ *                   stamped a list-off head's prev when it held the flagged
+ *                   parent.  Every head's prev now names its cell, so these
+ *                   stores are gone.  Their counters stay at 0.
  */
 #define FT_CANARY_RAW_NR	4
 extern unsigned long ft_canary_mix_raw_after_rec[FT_CANARY_RAW_NR],

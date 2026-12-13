@@ -30,10 +30,11 @@
  * @detach_node_flag_ptr: slot in parent pointing to the detached node.
  * @detach_parent_flag_ptr: slot in grandparent pointing to the parent.
  * @detach_depth: trie depth of the detached node.
- * @fuse_cell: the dead head's ord cell, when a key-disappearing remove has
- *   the ordered list on.  It is unspliced atomically with the structural
- *   unlink.  NULL otherwise (move/merge callers, or list off).
- * @pub: armed when the structural commit carries @fuse_cell's unsplice.
+ * @fuse_cell: the dead head's ord cell, when a remove makes the key
+ *   disappear.  With the list on, it is unspliced atomically with the
+ *   structural unlink.  NULL otherwise (move/merge callers).
+ * @pub: armed when the structural commit for @fuse_cell has run.  With
+ *   the list on, that commit also carries the cell's unsplice.
  *   The rest of this paragraph is about a call with @fuse_cell set.
  *   Other callers pass @pub with @run, or with neither.
  *
@@ -412,9 +413,8 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		}
 		/*
 		 * Fold the external head's back-edge into @txn.  The back-edge
-		 * is cell->parent (list on) or the head's prev (list off).  It
-		 * then commits atomically with cn->child below, and not as a
-		 * bare store racing ahead of the publish.
+		 * is cell->parent.  It then commits atomically with cn->child
+		 * below, and not as a bare store racing ahead of the publish.
 		 *
 		 * A skip pointer at cn's grandparent slot resolves through
 		 * cn->child = topmost_external_nodes, and ft_skip_to_compressed
@@ -423,35 +423,24 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		 * topmost's back-edge still names the old holder that is about
 		 * to be detached.
 		 *
-		 * Both slots resolve a flip-proxy on the read side:
-		 * cell->parent through ft_resolve_head_prev, and prev through
-		 * ft_dereference_prev_resolved.  So the folded descriptor is
-		 * safe for concurrent readers.  The caller (ft_detach_node)
+		 * The cell->parent slot resolves a flip-proxy on the read
+		 * side, through ft_resolve_head_prev.  So the folded
+		 * descriptor is safe for concurrent readers.  The caller (ft_detach_node)
 		 * reserved the +1 edge when topmost_external_nodes is set.
 		 */
 		{
 			struct cds_ft_inode_flag *cn_flag =
 				ft_compressed_node_flag(cn);
 
-			if (ft->ordered_list) {
-				struct ft_ord_cell *cell = ft_ord_cell_ptr(
-					topmost_external_nodes->prev);
+			struct ft_ord_cell *cell = ft_ord_cell_ptr(
+				topmost_external_nodes->prev);
 
-				ft_flip_txn_record_head_back_edge_owned(txn,
-					(void **) &cell->parent,
-					cell->parent, cn_flag,
-					ft_back_edge_owner_slot(&cell->parent,
-						cell->parent)
-					FT_BE_SITE(FT_BE_DETACH_CN_PARENT, ctx));
-			} else {
-				ft_flip_txn_record_head_back_edge_owned(txn,
-					(void **) &topmost_external_nodes->prev,
-					topmost_external_nodes->prev, cn_flag,
-					ft_back_edge_owner_slot(
-						&topmost_external_nodes->prev,
-						topmost_external_nodes->prev)
-					FT_BE_SITE(FT_BE_DETACH_CN_PARENT, ctx));
-			}
+			ft_flip_txn_record_head_back_edge_owned(txn,
+				(void **) &cell->parent,
+				cell->parent, cn_flag,
+				ft_back_edge_owner_slot(&cell->parent,
+					cell->parent)
+				FT_BE_SITE(FT_BE_DETACH_CN_PARENT, ctx));
 		}
 		/*
 		 * nr_keys fold (LEAF Increment 2).  The kept compressed node
@@ -7542,9 +7531,6 @@ end:
  * commit does not allocate.  If the reservation fails, the promote returns
  * -ENOMEM and publishes nothing.  The chain is intact and the removal can be
  * retried.
- *
- * List off (no cell): @next_node inherits the flagged parent in its prev, as
- * an edge folded into the same flip.  See the list-off branch.
  */
 static
 int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
@@ -7553,8 +7539,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		struct cds_ft_node *next_node,
 		struct cds_ft_metadata *held_holder, uintptr_t held_snap)
 {
-	struct ft_ord_cell *old_cell = ft->ordered_list ?
-		ft_ord_cell_ptr(node->prev) : NULL;
+	struct ft_ord_cell *old_cell = ft_ord_cell_ptr(node->prev);
 	struct ft_pub_rec rec = { .ctx = ctx, .n = 0 };
 	struct ft_ord_cell_edge sedges[2] = { 0 };
 	unsigned int n_s;
@@ -7571,431 +7556,253 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	bool dual_gp_held;
 
 	assert(next_node != NULL);
-	if (old_cell) {
-		/*
-		 * Ordered list on.  No list word changes, so no neighbour
-		 * cell lock is taken.  The holder owns @old_cell->node, as
-		 * it owns @old_cell->parent and the chain.  Pre-reserve the
-		 * flip-txn FIRST, before any reader-visible change.  On OOM,
-		 * abort here: nothing is published and the chain is
-		 * untouched.
-		 */
-		void *cell_flag = ft_ord_cell_flag(old_cell);
-		struct ft_flip_txn *txn;
+	/*
+	 * No list word changes, so no neighbour cell lock is taken.  The
+	 * holder owns @old_cell->node, as it owns @old_cell->parent and the
+	 * chain.  Pre-reserve the flip-txn FIRST, before any reader-visible
+	 * change.  On OOM, abort here: nothing is published and the chain is
+	 * untouched.
+	 */
+	void *cell_flag = ft_ord_cell_flag(old_cell);
+	struct ft_flip_txn *txn;
 
-		txn = ft_flip_txn_create_bounded(ft, FT_PUB_SEDGE_MAX_EDGES +
-			FT_HLIST_FREEZE_MAX_EDGES + 4);	/* +1 §4.B parent guard, +1 next_node->prev fold,
-							 * +1 old_cell->node,
-							 * +1 the SKIP_X dual GP's release-or-guard */
-		if (!txn) {
-			if (held_holder)
-				ft_meta_lock_release(held_holder);
-			return -ENOMEM;
-		}
-#ifdef FT_HLIST_CLAIM_PROMOTE
-		/*
-		 * §4 STEP B4's DRY RUN.  This is the a3c75659 tool aimed at
-		 * the EXTERNAL-HEAD lane.  It points B0's owner assert at this
-		 * txn.  Every record the txn plants without owning is then
-		 * named at an abort.  The build is otherwise byte-identical
-		 * to the unarmed one.
-		 *
-		 * ☞ CLAIMED AT CREATION, EARLIER THAN THE ARM WOULD BE.  So
-		 * read a miss FIRST as "this record is planted before its
-		 * owner is registered".  e9268e13 closed that ORDERING class
-		 * for this very lane by hoisting the holder's fence ABOVE the
-		 * back edge.
-		 *
-		 * ☠ And read a miss as "the registry cannot SEE this hold"
-		 * before "the op does not HOLD it" (ft_flip_txn_owns).
-		 *
-		 * ☠☠ THE PROMOTE KNOB IS SEPARATE FROM THE HEAD-CLEAR ONE.
-		 * BOTH promote arms carry a KNOWN EXCLUSION GAP and the head
-		 * clear provably does not.  One knob would mask the armable
-		 * lane behind the blocked ones.
-		 *
-		 * THE GAP was measured with --enable-rcu-debug.  The test is
-		 * ft_unit test_dup_chain_head_promotion (the 15th test).
-		 * _ft_publish_to_parent_meta emits TWO structural edges when
-		 * the holder is skip-encoded:
-		 *   - the forward @head_slot, owned by @parent_nf and
-		 *     REGISTERED by the fence above;
-		 *   - a SKIP_X DUAL into the GRANDPARENT's body, owned by a
-		 *     node this op never acquires.  In the repro it is the
-		 *     ROOT node's slot at item+8.
-		 * ft_ord_cell_flip_into gives both edges the dispatching
-		 * recorder, so an armed txn would SW-PARK a word the op does
-		 * not exclude.
-		 *
-		 * ☠ IT IS NOT SPECIFIC TO THIS ARM.  It is SLOT-SHAPED
-		 * ([[feedback_a_site_inventory_cannot_cover_a_dynamic_slot]]).
-		 * The LIST-OFF twin below carries it too.  Its whole-suite
-		 * dry run was CLEAN, yet a constructed public-API repro
-		 * aborts it.  A clean dry run is evidence about the SUITE,
-		 * not about the lane.
-		 * ☞ ft_unchain_node's head clear is the exception, by ROUTING
-		 * rather than by luck.  See the detector there.
-		 *
-		 * ☞ The fix is per EDGE, not per site.  ft_ord_cell_edge
-		 * already carries @owner and @root.  The missing third answer
-		 * is whether the OP HOLDS that owner.
-		 * ft_flip_txn_record_parent_word already takes the same shape
-		 * as @child_held.  Where the op does hold the owner
-		 * (ft_detach_node's republish holds the recompact's {P,GP}),
-		 * the dual is a real conversion.  So a blanket always-MW
-		 * would give that back.  There are two options: carry the
-		 * flag, or extend these ops' lock-set to the grandparent.
-		 * Which one is a DESIGN call, not this step's to assume.
-		 */
-		ft_flip_txn_claim_per_op_armable(ft, txn);
-#endif
-		/*
-		 * Back-pointer (next_node->prev: the promoted successor's
-		 * node->cell link) and @old_cell->node.  Both are FOLDED into
-		 * the promote commit as proxied edges.  They flip ATOMICALLY
-		 * with the forward head publish and @node's freeze.  Neither
-		 * is a pre-commit reader-visible store.  @node keeps naming
-		 * @old_cell, so a reader parked on @node still finds its key.
-		 *
-		 * A concurrent skip resolution strips the transient proxy at
-		 * the load (ft_dereference_prev_resolved) before
-		 * ft_resolve_head_prev interprets it, so the slot may carry
-		 * the proxy.  The forward publish's forward-before-parent
-		 * check reads the folded prev's intended value
-		 * (@cell_flag), not the not-yet-stored slot.  The
-		 * reservation above carries this edge.
-		 */
-		/*
-		 * THE HOLDER'S FENCE IS TAKEN BEFORE THE BACK EDGE, NOT AFTER
-		 * IT.
-		 *
-		 * @next_node->prev is a back-channel word of an EXTERNAL
-		 * head, and an external carries no state word of its own.  So
-		 * the word that excludes a peer here is the HOLDER's.  The
-		 * holder is the internal node whose @head_slot chains this
-		 * list.  Recording the edge first named no owner at all.  It
-		 * left the whole promote lane reading as an exclusion gap.
-		 * Taking the fence first makes the holder a REGISTERED lock
-		 * on this very txn.  ft_flip_txn_owns then answers with that.
-		 *
-		 * Safe to move: ft_flip_txn_hold_or_lock_parent returns void.
-		 * Its held arm records a RELEASE terminal and registers it.
-		 * Its unheld arm acquires-or-guards.  So no bail is
-		 * introduced, and every bail that releases @held_holder
-		 * explicitly is still ABOVE this point.
-		 *
-		 * VALIDATE (§4.B): it also guards the LIVE holder this
-		 * head-promote publishes into.
-		 */
-		ft_flip_txn_hold_or_lock_parent(ft, txn, ctx, parent_nf,
-			held_holder, held_snap);
-		/*
-		 * §9.3's THIRD MEMBER: this publish's SKIP_X dual lands in the
-		 * GRANDPARENT's body, so acquire GP.  The promote lane never
-		 * took it.  ☞ ft_lock_skip_dual_gp.
-		 *
-		 * A no-op unless a dual will actually be recorded.  @mtxn NULL
-		 * mirrors this producer's @rec, which carries none.
-		 *
-		 * Placed with the holder's fence, ABOVE the arm.  It is a
-		 * ft_flip_txn_lock_register, and the arm's contract is "after
-		 * the op's LAST register".
-		 */
-		dual_gp_held = ft_lock_skip_dual_gp(ft, ctx, txn, parent_nf,
-			txn ? txn->mtxn : NULL);
-		/*
-		 * ☠ A PRODUCER THAT CANNOT VOUCH MUST NOT REACH THE PUBLISH --
-		 * AND THE BAIL MUST DO THE COMMIT'S CLEANUP.
-		 *
-		 * On a MISS the arm used to build the publish with
-		 * @dual_gp_held false.  Under the MCAS engine, that was an MW
-		 * record on a slot which every other producer parked SW.  The
-		 * arm then CALLED the commit and relied on @acquire_miss to
-		 * make it fail.  This made the slot's kind depend on the
-		 * ordering inside a distant function.  And "the abort makes it
-		 * harmless" was not safe to say in any case.  An aborted MW txn
-		 * was not side-effect-free: its records were installed and then
-		 * settled back.
-		 *
-		 * ☠ A BARE `return -EAGAIN` HERE WEDGES THE TRIE.  The commit
-		 * is also this arm's CLEANUP: ft_flip_txn_commit's miss path
-		 * runs ft_flip_txn_destroy, hence
-		 * ft_flip_txn_lock_release_all.  Returning without it keeps
-		 * the op's OWN locks held.  The retry then misses against
-		 * them for ever.  ABLATION-MEASURED on
-		 * inv_concurrent_same_key_removes at per-node spacing: bare
-		 * bail = timeout at 100% CPU, control = 152/152 rc=0.  That
-		 * is why every other -EAGAIN in this function sits AFTER the
-		 * commit.
-		 *
-		 * So release exactly what the commit would.  @held_holder is
-		 * NOT released here.  ft_flip_txn_hold_or_lock_parent above
-		 * REGISTERED it on @txn, so the destroy drops it.  That is
-		 * why this file says every bail releasing it explicitly
-		 * stays ABOVE that call.
-		 */
-		if (txn->acquire_miss) {
-			ft_flip_txn_destroy(txn);
-			return -EAGAIN;
-		}
-		ft_flip_txn_record_reserved(txn,
-			ft_flag_to_metadata(ft, parent_nf),
-			(void **) &next_node->prev,
-			next_node->prev, cell_flag);
-		ft_ord_cell_rehead_record(txn, old_cell, node, next_node);
-		/*
-		 * PHASE B, STEP B4 -- THE ARM.  ft_flip_txn_hold_or_lock_parent
-		 * above is this arm's LAST ft_flip_txn_lock_register.  The two
-		 * records just above (@next_node->prev and the cell's node
-		 * pointer) come before the arm.  The publish below plants the
-		 * first record after it.
-		 *
-		 * ☞ WHAT UNBLOCKED IT is the per-edge @owner_held.  This op
-		 * holds the HOLDER (the forward @head_slot's owner) and NOT
-		 * the grandparent.  So the SKIP_X dual now records MW on its
-		 * own account instead of riding the txn's armed mode.  Before
-		 * that, arming here would have SW-parked a word the op never
-		 * acquired.  That was reproduced through the PUBLIC API, on a
-		 * build whose whole-suite dry run was clean.
-		 */
-		ft_flip_txn_arm_per_op(ft, txn);
-		_ft_publish_to_parent_meta(ft, parent_nf,
-			(struct cds_ft_inode_flag **) head_slot,
-			(struct cds_ft_inode_flag *) next_node,
-			(struct cds_ft_inode_flag *) node,
-			/*
-			 * ☑ THE HONEST ANSWER, AND IT IS NOW THE ONLY ONE LEFT
-			 * THAT CAN SAY NO.  @dual_gp_held is
-			 * REGISTERED-or-SHARED.  Both mean the op holds the
-			 * word.
-			 *
-			 * This comment used to add: "but every dual producer
-			 * passes false until the LAST one acquires, and then
-			 * they flip TOGETHER".  It named ft_node_recompact as
-			 * the holdout.  That is discharged:
-			 *   - ft_node_recompact's relocation site always HELD
-			 *     the word and merely could not be asked.  It
-			 *     answers from its own acquire now.
-			 *   - The glue publishes are excluded by the FT-wide
-			 *     lock.
-			 *
-			 * ☞ THESE TWO ARMS WERE the last producers that could
-			 * answer no: ft_promote_head's ordered-list-ON publish
-			 * (here) and its list-OFF twin below.  They did so
-			 * exactly when the acquire MISSED: their MW count
-			 * equalled FT DUAL-GP EXIT MISS to the record.  The
-			 * bail at the acquire above now takes that case.  So
-			 * this publish is reached only by an op that HOLDS the
-			 * word.
-			 *
-			 * MEASURED AFTER IT (-DFT_DEBUG_DUAL_SITE, ft_inv,
-			 * per-node AND exponential, a lock spacing since
-			 * removed): named_unheld = 0 for EVERY producer.  6304
-			 * misses per per-node leg took the bail instead of
-			 * entering the engine.  ⇒ Every record on this slot
-			 * class is made by an op that holds it.  That is
-			 * provable HERE, not from what a later commit does with
-			 * it.
-			 */
-			NULL, cell_flag, &rec, /*slot_owner_nf=*/ parent_nf,
-			/* see above */ dual_gp_held);
-		(void) dual_gp_held;
-		n_s = ft_pub_rec_sedges(&rec, sedges);
-		/*
-		 * Fuse @node's freeze (mark node->next, target preserved) into
-		 * the swap commit.  A reader then never sees @node's head
-		 * anchor promoted away while @node is still unmarked
-		 * (doc §4.B).  The reservation above carries the extra edge.
-		 */
-		ft_ch_audit(ft, txn, node);
-		ft_chain_store_check(ft, txn, node);
-		ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), node);
-		int sret = ft_head_publish_multi(ft, sedges, n_s,
-				txn);
-
-		/*
-		 * On failure nothing is installed.  -EAGAIN retries from a
-		 * fresh derivation.  -ENOMEM is not expected from a
-		 * pre-reserved commit; it fails as the allocation above.
-		 */
-		if (sret)
-			return sret == -ENOMEM ? -ENOMEM : -EAGAIN;
-	} else {
-		/*
-		 * List off: the head's prev IS the flagged parent.  The
-		 * promoted successor inherits it as a FOLDED edge riding the
-		 * swap commit.  It flips ATOMICALLY with the forward head
-		 * publish and @node's freeze.  It is never a pre-commit
-		 * reader-visible store.  It is never a hand-rolled restore on
-		 * a peer-won commit either: the remove-retry skeptic flagged
-		 * that as assuming one-remover-per-node.
-		 *
-		 * The prev readers resolve a parked proxy at the load
-		 * (ft_dereference_prev_resolved / ft_node_holder), as in the
-		 * cell arm above.  The forward publish's forward-before-parent
-		 * check reads the folded INTENDED value, not the
-		 * not-yet-stored slot.  A peer latch already parked on either
-		 * word aborts the attempt before anything is recorded.
-		 */
-		struct ft_flip_txn *txn =
-			ft_flip_txn_create_bounded(ft, FT_PUB_SEDGE_MAX_EDGES +
-				FT_HLIST_FREEZE_MAX_EDGES + 3);	/* +1 §4.B parent guard, +1 prev fold,
-								 * +1 the SKIP_X dual GP's release-or-guard */
-
-		void *prev_save;
-		void *inherit;
-
-		if (!txn) {
-			if (held_holder)
-				ft_meta_lock_release(held_holder);
-			return -ENOMEM;
-		}
-#ifdef FT_HLIST_CLAIM_PROMOTE
-		/*
-		 * §4 STEP B4's DRY RUN.  The SAME knob as the list-on arm
-		 * above, because this arm carries the SAME gap.  That is
-		 * PROVEN by construction, not inferred.  A 60-line public-API
-		 * program (list-off trie, four duplicates of one key, remove
-		 * the head) aborts at ft-mutation-helpers.h:3108.  It does so
-		 * on a build whose whole-suite dry run was CLEAN.  The suite
-		 * never builds a skip-encoded holder here.  That is a
-		 * COVERAGE ARTIFACT, not an invariant.
-		 */
-		ft_flip_txn_claim_per_op_armable(ft, txn);
-#endif
-		prev_save = rcu_dereference(next_node->prev);
-		inherit = rcu_dereference(node->prev);
-		if (caa_unlikely(ft_node_flip_proxy(
-					(struct cds_ft_inode_flag *) prev_save) ||
-				ft_node_flip_proxy(
-					(struct cds_ft_inode_flag *) inherit))) {
-			ft_flip_txn_destroy(txn);	/* PREPARE state: nothing recorded */
-			if (held_holder)
-				ft_meta_lock_release(held_holder);
-			return -EAGAIN;
-		}
-		/* The holder's fence FIRST -- see the cell arm above for why. */
-		ft_flip_txn_hold_or_lock_parent(ft, txn, ctx, parent_nf,
-			held_holder, held_snap);
-		/*
-		 * §9.3's THIRD MEMBER: this publish's SKIP_X dual lands in the
-		 * GRANDPARENT's body, so acquire GP.  The promote lane never
-		 * took it.  ☞ ft_lock_skip_dual_gp.
-		 *
-		 * A no-op unless a dual will actually be recorded.  @mtxn NULL
-		 * mirrors this producer's @rec, which carries none.
-		 *
-		 * Placed with the holder's fence, ABOVE the arm.  It is a
-		 * ft_flip_txn_lock_register, and the arm's contract is "after
-		 * the op's LAST register".
-		 */
-		dual_gp_held = ft_lock_skip_dual_gp(ft, ctx, txn, parent_nf,
-			txn ? txn->mtxn : NULL);
-		/*
-		 * ☠ A PRODUCER THAT CANNOT VOUCH MUST NOT REACH THE PUBLISH --
-		 * AND THE BAIL MUST DO THE COMMIT'S CLEANUP.
-		 *
-		 * On a MISS the arm used to build the publish with
-		 * @dual_gp_held false.  Under the MCAS engine, that was an MW
-		 * record on a slot which every other producer parked SW.  The
-		 * arm then CALLED the commit and relied on @acquire_miss to
-		 * make it fail.  This made the slot's kind depend on the
-		 * ordering inside a distant function.  And "the abort makes it
-		 * harmless" was not safe to say in any case.  An aborted MW txn
-		 * was not side-effect-free: its records were installed and then
-		 * settled back.
-		 *
-		 * ☠ A BARE `return -EAGAIN` HERE WEDGES THE TRIE.  The commit
-		 * is also this arm's CLEANUP: ft_flip_txn_commit's miss path
-		 * runs ft_flip_txn_destroy, hence
-		 * ft_flip_txn_lock_release_all.  Returning without it keeps
-		 * the op's OWN locks held.  The retry then misses against
-		 * them for ever.  ABLATION-MEASURED on
-		 * inv_concurrent_same_key_removes at per-node spacing: bare
-		 * bail = timeout at 100% CPU, control = 152/152 rc=0.  That
-		 * is why every other -EAGAIN in this function sits AFTER the
-		 * commit.
-		 *
-		 * So release exactly what the commit would.  @held_holder is
-		 * NOT released here.  ft_flip_txn_hold_or_lock_parent above
-		 * REGISTERED it on @txn, so the destroy drops it.  That is
-		 * why this file says every bail releasing it explicitly
-		 * stays ABOVE that call.
-		 */
-		if (txn->acquire_miss) {
-			ft_flip_txn_destroy(txn);
-			return -EAGAIN;
-		}
-		ft_flip_txn_record_reserved(txn,
-			ft_flag_to_metadata(ft, parent_nf),
-			(void **) &next_node->prev, prev_save, inherit);
-		/*
-		 * PHASE B, STEP B4 -- THE ARM.  See the list-on arm above.
-		 * The per-edge @owner_held makes it legal here too.  A
-		 * constructed repro exposed the absence of this arm.
-		 */
-		ft_flip_txn_arm_per_op(ft, txn);
-		_ft_publish_to_parent_meta(ft, parent_nf,
-			(struct cds_ft_inode_flag **) head_slot,
-			(struct cds_ft_inode_flag *) next_node,
-			(struct cds_ft_inode_flag *) node,
-			NULL, inherit /* folded prev: intended parent value */, &rec,
-			/*
-			 * ☑ THE HONEST ANSWER, AND IT IS NOW THE ONLY ONE LEFT
-			 * THAT CAN SAY NO.  @dual_gp_held is
-			 * REGISTERED-or-SHARED.  Both mean the op holds the
-			 * word.
-			 *
-			 * This comment used to add: "but every dual producer
-			 * passes false until the LAST one acquires, and then
-			 * they flip TOGETHER".  It named ft_node_recompact as
-			 * the holdout.  That is discharged:
-			 *   - ft_node_recompact's relocation site always HELD
-			 *     the word and merely could not be asked.  It
-			 *     answers from its own acquire now.
-			 *   - The glue publishes are excluded by the FT-wide
-			 *     lock.
-			 *
-			 * ☞ THESE TWO ARMS WERE the last producers that could
-			 * answer no: ft_promote_head's ordered-list-ON publish
-			 * (here) and its list-OFF twin below.  They did so
-			 * exactly when the acquire MISSED: their MW count
-			 * equalled FT DUAL-GP EXIT MISS to the record.  The
-			 * bail at the acquire above now takes that case.  So
-			 * this publish is reached only by an op that HOLDS the
-			 * word.
-			 *
-			 * MEASURED AFTER IT (-DFT_DEBUG_DUAL_SITE, ft_inv,
-			 * per-node AND exponential, a lock spacing since
-			 * removed): named_unheld = 0 for EVERY producer.  6304
-			 * misses per per-node leg took the bail instead of
-			 * entering the engine.  ⇒ Every record on this slot
-			 * class is made by an op that holds it.  That is
-			 * provable HERE, not from what a later commit does with
-			 * it.
-			 */
-			/*slot_owner_nf=*/ parent_nf, /* see above */ dual_gp_held);
-		(void) dual_gp_held;
-		n_s = ft_pub_rec_sedges(&rec, sedges);
-		/* Fuse @node's freeze into the structural publish (doc §4.B). */
-		ft_ch_audit(ft, txn, node);
-		ft_chain_store_check(ft, txn, node);
-		ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), node);
-		int cret = ft_flip_status_to_errno(
-			ft_ord_cell_flip_into(ft, txn, sedges, n_s));
-
-		if (cret) {
-			/*
-			 * NOTHING installed.  The folded prev edge was
-			 * discarded with the failed commit, and @next_node's
-			 * prev still names its predecessor @node.  Nothing to
-			 * undo.  -EAGAIN retries from a fresh derivation.
-			 * -ENOMEM (an acquire that could not allocate) does
-			 * not.
-			 */
-			return cret;
-		}
+	txn = ft_flip_txn_create_bounded(ft, FT_PUB_SEDGE_MAX_EDGES +
+		FT_HLIST_FREEZE_MAX_EDGES + 4);	/* +1 §4.B parent guard, +1 next_node->prev fold,
+						 * +1 old_cell->node,
+						 * +1 the SKIP_X dual GP's release-or-guard */
+	if (!txn) {
+		if (held_holder)
+			ft_meta_lock_release(held_holder);
+		return -ENOMEM;
 	}
+#ifdef FT_HLIST_CLAIM_PROMOTE
+	/*
+	 * §4 STEP B4's DRY RUN.  This is the a3c75659 tool aimed at
+	 * the EXTERNAL-HEAD lane.  It points B0's owner assert at this
+	 * txn.  Every record the txn plants without owning is then
+	 * named at an abort.  The build is otherwise byte-identical
+	 * to the unarmed one.
+	 *
+	 * ☞ CLAIMED AT CREATION, EARLIER THAN THE ARM WOULD BE.  So
+	 * read a miss FIRST as "this record is planted before its
+	 * owner is registered".  e9268e13 closed that ORDERING class
+	 * for this very lane by hoisting the holder's fence ABOVE the
+	 * back edge.
+	 *
+	 * ☠ And read a miss as "the registry cannot SEE this hold"
+	 * before "the op does not HOLD it" (ft_flip_txn_owns).
+	 *
+	 * ☠☠ THE PROMOTE KNOB IS SEPARATE FROM THE HEAD-CLEAR ONE.
+	 * BOTH promote arms carry a KNOWN EXCLUSION GAP and the head
+	 * clear provably does not.  One knob would mask the armable
+	 * lane behind the blocked ones.
+	 *
+	 * THE GAP was measured with --enable-rcu-debug.  The test is
+	 * ft_unit test_dup_chain_head_promotion (the 15th test).
+	 * _ft_publish_to_parent_meta emits TWO structural edges when
+	 * the holder is skip-encoded:
+	 *   - the forward @head_slot, owned by @parent_nf and
+	 *     REGISTERED by the fence above;
+	 *   - a SKIP_X DUAL into the GRANDPARENT's body, owned by a
+	 *     node this op never acquires.  In the repro it is the
+	 *     ROOT node's slot at item+8.
+	 * ft_ord_cell_flip_into gives both edges the dispatching
+	 * recorder, so an armed txn would SW-PARK a word the op does
+	 * not exclude.
+	 *
+	 * ☠ IT IS NOT SPECIFIC TO THIS ARM.  It is SLOT-SHAPED
+	 * ([[feedback_a_site_inventory_cannot_cover_a_dynamic_slot]]).
+	 * The LIST-OFF twin below carries it too.  Its whole-suite
+	 * dry run was CLEAN, yet a constructed public-API repro
+	 * aborts it.  A clean dry run is evidence about the SUITE,
+	 * not about the lane.
+	 * ☞ ft_unchain_node's head clear is the exception, by ROUTING
+	 * rather than by luck.  See the detector there.
+	 *
+	 * ☞ The fix is per EDGE, not per site.  ft_ord_cell_edge
+	 * already carries @owner and @root.  The missing third answer
+	 * is whether the OP HOLDS that owner.
+	 * ft_flip_txn_record_parent_word already takes the same shape
+	 * as @child_held.  Where the op does hold the owner
+	 * (ft_detach_node's republish holds the recompact's {P,GP}),
+	 * the dual is a real conversion.  So a blanket always-MW
+	 * would give that back.  There are two options: carry the
+	 * flag, or extend these ops' lock-set to the grandparent.
+	 * Which one is a DESIGN call, not this step's to assume.
+	 */
+	ft_flip_txn_claim_per_op_armable(ft, txn);
+#endif
+	/*
+	 * Back-pointer (next_node->prev: the promoted successor's
+	 * node->cell link) and @old_cell->node.  Both are FOLDED into
+	 * the promote commit as proxied edges.  They flip ATOMICALLY
+	 * with the forward head publish and @node's freeze.  Neither
+	 * is a pre-commit reader-visible store.  @node keeps naming
+	 * @old_cell, so a reader parked on @node still finds its key.
+	 *
+	 * A concurrent skip resolution strips the transient proxy at
+	 * the load (ft_dereference_prev_resolved) before
+	 * ft_resolve_head_prev interprets it, so the slot may carry
+	 * the proxy.  The forward publish's forward-before-parent
+	 * check reads the folded prev's intended value
+	 * (@cell_flag), not the not-yet-stored slot.  The
+	 * reservation above carries this edge.
+	 */
+	/*
+	 * THE HOLDER'S FENCE IS TAKEN BEFORE THE BACK EDGE, NOT AFTER
+	 * IT.
+	 *
+	 * @next_node->prev is a back-channel word of an EXTERNAL
+	 * head, and an external carries no state word of its own.  So
+	 * the word that excludes a peer here is the HOLDER's.  The
+	 * holder is the internal node whose @head_slot chains this
+	 * list.  Recording the edge first named no owner at all.  It
+	 * left the whole promote lane reading as an exclusion gap.
+	 * Taking the fence first makes the holder a REGISTERED lock
+	 * on this very txn.  ft_flip_txn_owns then answers with that.
+	 *
+	 * Safe to move: ft_flip_txn_hold_or_lock_parent returns void.
+	 * Its held arm records a RELEASE terminal and registers it.
+	 * Its unheld arm acquires-or-guards.  So no bail is
+	 * introduced, and every bail that releases @held_holder
+	 * explicitly is still ABOVE this point.
+	 *
+	 * VALIDATE (§4.B): it also guards the LIVE holder this
+	 * head-promote publishes into.
+	 */
+	ft_flip_txn_hold_or_lock_parent(ft, txn, ctx, parent_nf,
+		held_holder, held_snap);
+	/*
+	 * §9.3's THIRD MEMBER: this publish's SKIP_X dual lands in the
+	 * GRANDPARENT's body, so acquire GP.  The promote lane never
+	 * took it.  ☞ ft_lock_skip_dual_gp.
+	 *
+	 * A no-op unless a dual will actually be recorded.  @mtxn NULL
+	 * mirrors this producer's @rec, which carries none.
+	 *
+	 * Placed with the holder's fence, ABOVE the arm.  It is a
+	 * ft_flip_txn_lock_register, and the arm's contract is "after
+	 * the op's LAST register".
+	 */
+	dual_gp_held = ft_lock_skip_dual_gp(ft, ctx, txn, parent_nf,
+		txn ? txn->mtxn : NULL);
+	/*
+	 * ☠ A PRODUCER THAT CANNOT VOUCH MUST NOT REACH THE PUBLISH --
+	 * AND THE BAIL MUST DO THE COMMIT'S CLEANUP.
+	 *
+	 * On a MISS the arm used to build the publish with
+	 * @dual_gp_held false.  Under the MCAS engine, that was an MW
+	 * record on a slot which every other producer parked SW.  The
+	 * arm then CALLED the commit and relied on @acquire_miss to
+	 * make it fail.  This made the slot's kind depend on the
+	 * ordering inside a distant function.  And "the abort makes it
+	 * harmless" was not safe to say in any case.  An aborted MW txn
+	 * was not side-effect-free: its records were installed and then
+	 * settled back.
+	 *
+	 * ☠ A BARE `return -EAGAIN` HERE WEDGES THE TRIE.  The commit
+	 * is also this arm's CLEANUP: ft_flip_txn_commit's miss path
+	 * runs ft_flip_txn_destroy, hence
+	 * ft_flip_txn_lock_release_all.  Returning without it keeps
+	 * the op's OWN locks held.  The retry then misses against
+	 * them for ever.  ABLATION-MEASURED on
+	 * inv_concurrent_same_key_removes at per-node spacing: bare
+	 * bail = timeout at 100% CPU, control = 152/152 rc=0.  That
+	 * is why every other -EAGAIN in this function sits AFTER the
+	 * commit.
+	 *
+	 * So release exactly what the commit would.  @held_holder is
+	 * NOT released here.  ft_flip_txn_hold_or_lock_parent above
+	 * REGISTERED it on @txn, so the destroy drops it.  That is
+	 * why this file says every bail releasing it explicitly
+	 * stays ABOVE that call.
+	 */
+	if (txn->acquire_miss) {
+		ft_flip_txn_destroy(txn);
+		return -EAGAIN;
+	}
+	ft_flip_txn_record_reserved(txn,
+		ft_flag_to_metadata(ft, parent_nf),
+		(void **) &next_node->prev,
+		next_node->prev, cell_flag);
+	ft_ord_cell_rehead_record(txn, old_cell, node, next_node);
+	/*
+	 * PHASE B, STEP B4 -- THE ARM.  ft_flip_txn_hold_or_lock_parent
+	 * above is this arm's LAST ft_flip_txn_lock_register.  The two
+	 * records just above (@next_node->prev and the cell's node
+	 * pointer) come before the arm.  The publish below plants the
+	 * first record after it.
+	 *
+	 * ☞ WHAT UNBLOCKED IT is the per-edge @owner_held.  This op
+	 * holds the HOLDER (the forward @head_slot's owner) and NOT
+	 * the grandparent.  So the SKIP_X dual now records MW on its
+	 * own account instead of riding the txn's armed mode.  Before
+	 * that, arming here would have SW-parked a word the op never
+	 * acquired.  That was reproduced through the PUBLIC API, on a
+	 * build whose whole-suite dry run was clean.
+	 */
+	ft_flip_txn_arm_per_op(ft, txn);
+	_ft_publish_to_parent_meta(ft, parent_nf,
+		(struct cds_ft_inode_flag **) head_slot,
+		(struct cds_ft_inode_flag *) next_node,
+		(struct cds_ft_inode_flag *) node,
+		/*
+		 * ☑ THE HONEST ANSWER, AND IT IS NOW THE ONLY ONE LEFT
+		 * THAT CAN SAY NO.  @dual_gp_held is
+		 * REGISTERED-or-SHARED.  Both mean the op holds the
+		 * word.
+		 *
+		 * This comment used to add: "but every dual producer
+		 * passes false until the LAST one acquires, and then
+		 * they flip TOGETHER".  It named ft_node_recompact as
+		 * the holdout.  That is discharged:
+		 *   - ft_node_recompact's relocation site always HELD
+		 *     the word and merely could not be asked.  It
+		 *     answers from its own acquire now.
+		 *   - The glue publishes are excluded by the FT-wide
+		 *     lock.
+		 *
+		 * ☞ THESE TWO ARMS WERE the last producers that could
+		 * answer no: ft_promote_head's ordered-list-ON publish
+		 * (here) and its list-OFF twin below.  They did so
+		 * exactly when the acquire MISSED: their MW count
+		 * equalled FT DUAL-GP EXIT MISS to the record.  The
+		 * bail at the acquire above now takes that case.  So
+		 * this publish is reached only by an op that HOLDS the
+		 * word.
+		 *
+		 * MEASURED AFTER IT (-DFT_DEBUG_DUAL_SITE, ft_inv,
+		 * per-node AND exponential, a lock spacing since
+		 * removed): named_unheld = 0 for EVERY producer.  6304
+		 * misses per per-node leg took the bail instead of
+		 * entering the engine.  ⇒ Every record on this slot
+		 * class is made by an op that holds it.  That is
+		 * provable HERE, not from what a later commit does with
+		 * it.
+		 */
+		NULL, cell_flag, &rec, /*slot_owner_nf=*/ parent_nf,
+		/* see above */ dual_gp_held);
+	(void) dual_gp_held;
+	n_s = ft_pub_rec_sedges(&rec, sedges);
+	/*
+	 * Fuse @node's freeze (mark node->next, target preserved) into
+	 * the swap commit.  A reader then never sees @node's head
+	 * anchor promoted away while @node is still unmarked
+	 * (doc §4.B).  The reservation above carries the extra edge.
+	 */
+	ft_ch_audit(ft, txn, node);
+	ft_chain_store_check(ft, txn, node);
+	ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), node);
+	int sret = ft_head_publish_multi(ft, sedges, n_s,
+			txn);
+
+	/*
+	 * On failure nothing is installed.  -EAGAIN retries from a
+	 * fresh derivation.  -ENOMEM is not expected from a
+	 * pre-reserved commit; it fails as the allocation above.
+	 */
+	if (sret)
+		return sret == -ENOMEM ? -ENOMEM : -EAGAIN;
 	return 0;
 }
 
@@ -8410,9 +8217,8 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		return st > 0 ? -EAGAIN : 0;
 	} else if (next_node) {
 		/*
-		 * Head with a successor: prev is the cell flag (list on) or
-		 * the flagged parent (list off).  Promote @next_node in one
-		 * commit with the structural publish.  With the list on, the
+		 * Head with a successor: prev is the cell flag.  Promote
+		 * @next_node in one commit with the structural publish.  The
 		 * key's cell moves to @next_node in that commit.  @node's
 		 * freeze is in it too (doc §4.B).  On OOM the promotion
 		 * aborts before any reader-visible change: @node stays
@@ -9319,16 +9125,16 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 * freeze's derived expected-old both retry the op.
 	 */
 	struct cds_ft_node *succ_node = ft_hlist_next_rcu(node);
-	bool cell_was_head = ft->ordered_list &&
+	bool cell_was_head =
 		!ft_node_external((struct cds_ft_inode_flag *) node_prev);
 	struct ft_ord_cell *dead_cell = cell_was_head ?
 		ft_ord_cell_ptr(node_prev) : NULL;
 	struct cds_ft_node *cell_succ = cell_was_head ? succ_node : NULL;
 	/*
-	 * Key-disappearing detach (head with no successor) + ordered list on:
-	 * fuse the structural unlink with @dead_cell's unsplice in one flip.
-	 * Every successful path fuses it and arms @pub: see the @pub
-	 * doc of ft_detach_node.
+	 * Key-disappearing detach (head with no successor): fuse the
+	 * structural unlink with @dead_cell's unsplice (list on) in one
+	 * flip.  Every successful path arms @pub, with the list on or off:
+	 * see the @pub doc of ft_detach_node.
 	 */
 	bool fuse_remove = cell_was_head && !cell_succ;
 	struct ft_remove_pub pub = { .armed = false };
@@ -9566,9 +9372,9 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			if (!last_fused) {
 				/*
 				 * Non-fused: clear external_nodes -> NULL on
-				 * its own.  When the ordered list is on
-				 * (fuse_remove), commit that store together
-				 * with @dead_cell's unsplice in one flip.  A
+				 * its own.  With the list on, commit that
+				 * store together with @dead_cell's unsplice
+				 * in one flip.  A
 				 * reader then never sees the key gone from the
 				 * structural index but present in the ordered
 				 * list.  Readers resolve a parked proxy on
@@ -9582,11 +9388,12 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 * so its -1 is the holder->root walk: a
 				 * multi-edge R1.
 				 *
-				 * Whenever the count must ride (ordered_list ||
-				 * rank_stats), take a caller-reserved bounded
-				 * txn and record the walk from holder_flag.
-				 * Then let ft_remove_one_commit flip these
-				 * together (ft_ord_cell_flip_into, infallible):
+				 * This arm always takes a caller-reserved
+				 * bounded txn, so that the commit arms @pub
+				 * for the cell free below.  Record the count
+				 * walk from holder_flag in it.  Then let
+				 * ft_remove_one_commit flip these together
+				 * (ft_ord_cell_flip_into, infallible):
 				 *
 				 *  - the external_nodes -> NULL clear;
 				 *  - @dead_cell's unsplice (list on);
@@ -9603,92 +9410,80 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 * rollback.  The pre-reserved txn commits
 				 * infallibly.  The only abort is the arm, which
 				 * leaves the key in place.
-				 *
-				 * List off + rank stats off: the infallible
-				 * lone ft_unchain_node store, unchanged.
 				 */
-				if (ft->ordered_list || ft->rank_stats) {
-					struct ft_flip_txn *txn = ft_flip_txn_create_bounded(ft,
-						FT_REMOVE_COMMIT_REC_MAX_EDGES + 1 +
-						(ft_rank_walk_reserve(ft, key_len + 1)));
+				struct ft_flip_txn *txn = ft_flip_txn_create_bounded(ft,
+					FT_REMOVE_COMMIT_REC_MAX_EDGES + 1 +
+					(ft_rank_walk_reserve(ft, key_len + 1)));
 
-					if (!txn) {
-						FT_TP(remove_exit, (int) CDS_FT_STATUS_MEMORY_ERROR);
-						return CDS_FT_STATUS_MEMORY_ERROR;
-					}
-					/* VALIDATE (§4.B): lock (or guard-fallback) the
-					 * LIVE holder whose external_nodes this single-node
-					 * clear empties -- value-swap target (§10.5). */
-					ft_flip_txn_lock_or_guard_parent(ft, txn, &lctx,
-					holder_flag);
+				if (!txn) {
+					FT_TP(remove_exit, (int) CDS_FT_STATUS_MEMORY_ERROR);
+					return CDS_FT_STATUS_MEMORY_ERROR;
+				}
+				/* VALIDATE (§4.B): lock (or guard-fallback) the
+				 * LIVE holder whose external_nodes this single-node
+				 * clear empties -- value-swap target (§10.5). */
+				ft_flip_txn_lock_or_guard_parent(ft, txn, &lctx,
+				holder_flag);
 #ifndef FT_DEBUG_RM_PREFIX_MISS_CARRIES_ON
-					/*
-					 * A missed take ends the attempt here.
-					 * Carrying on recorded the count walk
-					 * and took @dead_cell's lock-set.  It
-					 * also built the unsplice and freeze
-					 * edges.  ft_flip_txn_commit can only
-					 * discard that txn.  The cost was 9
-					 * records per miss, 21-43k misses per
-					 * ft_inv leg.  Run that discard now.
-					 * It is the same call
-					 * ft_ord_cell_flip_into ends in, so
-					 * the aging, the errno and the exit
-					 * are the same.
-					 */
-					if (caa_unlikely(txn->acquire_miss)) {
-						ret = ft_flip_status_to_errno(
-							ft_flip_txn_commit(ft, txn));
-					} else
+				/*
+				 * A missed take ends the attempt here.
+				 * Carrying on recorded the count walk
+				 * and took @dead_cell's lock-set.  It
+				 * also built the unsplice and freeze
+				 * edges.  ft_flip_txn_commit can only
+				 * discard that txn.  The cost was 9
+				 * records per miss, 21-43k misses per
+				 * ft_inv leg.  Run that discard now.
+				 * It is the same call
+				 * ft_ord_cell_flip_into ends in, so
+				 * the aging, the errno and the exit
+				 * are the same.
+				 */
+				if (caa_unlikely(txn->acquire_miss)) {
+					ret = ft_flip_status_to_errno(
+						ft_flip_txn_commit(ft, txn));
+				} else
 #endif
 #if defined(FEATURE_FT_SKIP_COMPRESSED) && !defined(FT_DEBUG_PREFIX_CLEAR_RESIDUE)
-					/*
-					 * The collapse the plan did not see.
-					 * The fused arm above is chosen from an
-					 * unheld nr_child.  This plan saw a
-					 * second child, so a plain clear would
-					 * leave a legal keyless node with two.
-					 * A peer that removed that second child
-					 * before our take changes the answer.
-					 * Clearing the last external of a
-					 * 1-child node leaves a 1-child keyless
-					 * internal, which cds_ft_verify refuses
-					 * in skip mode.  The post-prune below
-					 * is a separate flip that loses under
-					 * contention.  That leaves the
-					 * residue.  Under the holder's lock
-					 * nr_child is exact.  Re-plan, and the
-					 * next attempt takes the fused
-					 * collapse.
-					 */
-					if (!fused_declined &&
-					    ft_group_skip_compressed(ft->group) &&
-					    ft_meta_nr_child_load(holder_meta) == 1 &&
-					    ft_meta_has_parent_node(
-							holder_meta)) {
-						ft_flip_txn_destroy(txn);
-						ret = -EAGAIN;
-					} else
+				/*
+				 * The collapse the plan did not see.
+				 * The fused arm above is chosen from an
+				 * unheld nr_child.  This plan saw a
+				 * second child, so a plain clear would
+				 * leave a legal keyless node with two.
+				 * A peer that removed that second child
+				 * before our take changes the answer.
+				 * Clearing the last external of a
+				 * 1-child node leaves a 1-child keyless
+				 * internal, which cds_ft_verify refuses
+				 * in skip mode.  The post-prune below
+				 * is a separate flip that loses under
+				 * contention.  That leaves the
+				 * residue.  Under the holder's lock
+				 * nr_child is exact.  Re-plan, and the
+				 * next attempt takes the fused
+				 * collapse.
+				 */
+				if (!fused_declined &&
+				    ft_group_skip_compressed(ft->group) &&
+				    ft_meta_nr_child_load(holder_meta) == 1 &&
+				    ft_meta_has_parent_node(
+						holder_meta)) {
+					ft_flip_txn_destroy(txn);
+					ret = -EAGAIN;
+				} else
 #endif
-					{
-						ft_flip_txn_record_count_parent_ctx(ft, txn, &lctx,
-							holder_flag, -1);
-						ret = ft_remove_one_commit(ft,
-							(struct cds_ft_inode_flag **) &holder_meta->external_nodes,
-							holder_meta,
-							(struct cds_ft_inode_flag *) node, NULL,
-							NULL, dead_cell, NULL, txn, node, false);
-					}
-					if (ret == 0 && fuse_remove)
-						pub.armed = true;
-				} else {
-					/* List off + rank stats off: unchanged; no count. */
-					ret = ft_unchain_node(ft, &lctx, holder_flag,
-						(struct cds_ft_node **) &holder_meta->external_nodes,
-						node, fused_declined ?
-							FT_UNCHAIN_CLEAR_KEEP :
-							FT_UNCHAIN_CLEAR);
+				{
+					ft_flip_txn_record_count_parent_ctx(ft, txn, &lctx,
+						holder_flag, -1);
+					ret = ft_remove_one_commit(ft,
+						(struct cds_ft_inode_flag **) &holder_meta->external_nodes,
+						holder_meta,
+						(struct cds_ft_inode_flag *) node, NULL,
+						NULL, dead_cell, NULL, txn, node, false);
 				}
+				if (ret == 0 && fuse_remove)
+					pub.armed = true;
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 				/*
 				 * Prune a 1-child holder left by this removal,
@@ -9797,12 +9592,13 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	 */
 	if (fuse_remove && ret == 0) {
 		/*
-		 * cell_was_head implies ordered_list.  Every success path
-		 * arms @pub (see the @pub doc of ft_detach_node), so the
-		 * structural commit carried the unsplice.  A failed removal
-		 * left the cell in the list.
+		 * Every success path arms @pub (see the @pub doc of
+		 * ft_detach_node).  With the list on, the structural commit
+		 * also carried the unsplice.  A failed removal left the cell
+		 * in place.
 		 *
-		 * An unarmed @pub means the cell is still linked.  Freeing
+		 * An unarmed @pub means the cell may still be reachable: in
+		 * the list (list on), or through the head's prev.  Freeing
 		 * it would be a use-after-free, so every build aborts.
 		 */
 		if (caa_unlikely(!pub.armed))
@@ -10351,125 +10147,85 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		 * lone 1-edge flip (an infallible release store) rather than a
 		 * bare store.
 		 */
-		if (ft->ordered_list || ft->rank_stats) {
-			/*
-			 * This prev is read under the root's lock, after the
-			 * re-check above.  So it is settled: every producer of
-			 * a parked head prev holds the chain holder.  It is
-			 * resolved anyway, as the plan-time read below must be.
-			 */
-			struct ft_ord_cell *dead = ft->ordered_list ?
-				ft_ord_cell_ptr(ft_dereference_prev_resolved(
-					external_nodes)) : NULL;
-			struct ft_flip_txn *txn = root_txn;
+		/*
+		 * This prev is read under the root's lock, after the
+		 * re-check above.  So it is settled: every producer of
+		 * a parked head prev holds the chain holder.  It is
+		 * resolved anyway, as the plan-time read below must be.
+		 */
+		struct ft_ord_cell *dead = ft_ord_cell_ptr(
+			ft_dereference_prev_resolved(external_nodes));
+		struct ft_flip_txn *txn = root_txn;
 
-			/*
-			 * R1 count fold: the NIL key lives at the root.  So its
-			 * -1 is a single edge on the root's own nr_keys (no
-			 * ancestors).  Reserve it plus the structural + cell
-			 * edges.  Record the count walk from the root.  Then
-			 * let ft_remove_one_commit flip them together.
-			 *
-			 * This is exact and atomic: the decrement goes live
-			 * WITH the detach, not before it.  So there is no
-			 * pre-decrement and no OOM rollback.  The pre-reserved
-			 * txn commits infallibly and the arm is the only abort.
-			 * The count record is a no-op when rank stats are off
-			 * (list-on path).
-			 */
-			ft_flip_txn_record_count_parent(ft, txn, ft->root, -1);
-			/*
-			 * ☑ AND THE CHAIN'S FREEZE RIDES THIS FLIP, like the
-			 * leaf and prefix arms, so its marks commit with the
-			 * clear.  It used to be a post-commit sweep, whose
-			 * marks did not always hold their word.
-			 */
-			ft_ch_audit(ft, txn, external_nodes);
-			ft_chain_store_check(ft, txn, external_nodes);
-			/*
-			 * The plan IS already validated under the lock here.
-			 * The root acquire above re-reads it and bails
-			 * retriably (doc §1 row 2).  That is the shape
-			 * prescribed for this class.
-			 */
-			ft_hlist_freeze_chain_prepare_checked(ft,
-				ft_flip_txn_handle(txn),
-				external_nodes, nr_frozen);
-			/*
-			 * Same rule as the prefix clear below.  The
-			 * pre-reserved txn cannot fail to ALLOCATE, but the
-			 * flip can still ABORT.  An aborted flip left the NIL
-			 * key in the trie.
-			 * Returning OK there hands the caller a chain it may
-			 * reclaim while the root still points at it.  It also
-			 * frees @dead while it is still spliced into the list.
-			 */
-			/*
-			 * On a failure NOTHING was installed.  The fused cell
-			 * and count edges were discarded with it.
-			 *   - -EAGAIN: a lock was not taken, or the plan went
-			 *     stale.  Reporting that as MEMORY_ERROR sent the
-			 *     caller freeing memory over a lock it merely lost.
-			 *     It is retriable: re-read external_nodes and
-			 *     re-attempt.
-			 *   - FT_COMMIT_ENOMEM: the txn is pre-reserved, but
-			 *     the cell-lock take or the commit can still fail
-			 *     to allocate.  Report MEMORY_ERROR.
-			 */
-			int cret = ft_remove_one_commit(ft,
-					(struct cds_ft_inode_flag **) &metadata->external_nodes,
-					metadata,
-					(struct cds_ft_inode_flag *) external_nodes, NULL,
-					NULL, dead, NULL, txn, NULL, false);
+		/*
+		 * R1 count fold: the NIL key lives at the root.  So its
+		 * -1 is a single edge on the root's own nr_keys (no
+		 * ancestors).  Reserve it plus the structural + cell
+		 * edges.  Record the count walk from the root.  Then
+		 * let ft_remove_one_commit flip them together.
+		 *
+		 * This is exact and atomic: the decrement goes live
+		 * WITH the detach, not before it.  So there is no
+		 * pre-decrement and no OOM rollback.  The pre-reserved
+		 * txn commits infallibly and the arm is the only abort.
+		 * The count record is a no-op when rank stats are off
+		 * (list-on path).
+		 */
+		ft_flip_txn_record_count_parent(ft, txn, ft->root, -1);
+		/*
+		 * ☑ AND THE CHAIN'S FREEZE RIDES THIS FLIP, like the
+		 * leaf and prefix arms, so its marks commit with the
+		 * clear.  It used to be a post-commit sweep, whose
+		 * marks did not always hold their word.
+		 */
+		ft_ch_audit(ft, txn, external_nodes);
+		ft_chain_store_check(ft, txn, external_nodes);
+		/*
+		 * The plan IS already validated under the lock here.
+		 * The root acquire above re-reads it and bails
+		 * retriably (doc §1 row 2).  That is the shape
+		 * prescribed for this class.
+		 */
+		ft_hlist_freeze_chain_prepare_checked(ft,
+			ft_flip_txn_handle(txn),
+			external_nodes, nr_frozen);
+		/*
+		 * Same rule as the prefix clear below.  The
+		 * pre-reserved txn cannot fail to ALLOCATE, but the
+		 * flip can still ABORT.  An aborted flip left the NIL
+		 * key in the trie.
+		 * Returning OK there hands the caller a chain it may
+		 * reclaim while the root still points at it.  It also
+		 * frees @dead while it is still spliced into the list.
+		 */
+		/*
+		 * On a failure NOTHING was installed.  The fused cell
+		 * and count edges were discarded with it.
+		 *   - -EAGAIN: a lock was not taken, or the plan went
+		 *     stale.  Reporting that as MEMORY_ERROR sent the
+		 *     caller freeing memory over a lock it merely lost.
+		 *     It is retriable: re-read external_nodes and
+		 *     re-attempt.
+		 *   - FT_COMMIT_ENOMEM: the txn is pre-reserved, but
+		 *     the cell-lock take or the commit can still fail
+		 *     to allocate.  Report MEMORY_ERROR.
+		 */
+		int cret = ft_remove_one_commit(ft,
+				(struct cds_ft_inode_flag **) &metadata->external_nodes,
+				metadata,
+				(struct cds_ft_inode_flag *) external_nodes, NULL,
+				NULL, dead, NULL, txn, NULL, false);
 
-			if (cret) {
-				*result_node = NULL;
-				if (cret == FT_COMMIT_ENOMEM)
-					return CDS_FT_STATUS_MEMORY_ERROR;
-				FT_DBG_RETRY_SITE();
-				*need_retry = true;
-				return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
-			}
-			if (dead)
-				ft_ord_cell_free(ft, dead);
-		} else {
-			/*
-			 * List off AND rank off.  This was a bare lone flip
-			 * with the tombstones swept afterwards.  The sweep did
-			 * not always hold its word (see above).  So take a
-			 * pre-reserved bounded txn here too, and commit the
-			 * clear WITH the chain's marks.  The prefix clear uses
-			 * the same shape for exactly this reason ("no bare lone
-			 * clear even with both flags off").
-			 */
-			struct ft_flip_txn *txn = root_txn;
-
-			ft_ch_audit(ft, txn, external_nodes);
-			ft_chain_store_check(ft, txn, external_nodes);
-			/*
-			 * The plan IS already validated under the lock here.
-			 * The root acquire above re-reads it and bails
-			 * retriably (doc §1 row 2).  That is the shape
-			 * prescribed for this class.
-			 */
-			ft_hlist_freeze_chain_prepare_checked(ft,
-				ft_flip_txn_handle(txn),
-				external_nodes, nr_frozen);
-			int cret = ft_remove_one_commit(ft,
-					(struct cds_ft_inode_flag **) &metadata->external_nodes,
-					metadata,
-					(struct cds_ft_inode_flag *) external_nodes, NULL,
-					NULL, NULL, NULL, txn, NULL, false);
-
-			if (cret) {
-				*result_node = NULL;
-				if (cret == FT_COMMIT_ENOMEM)
-					return CDS_FT_STATUS_MEMORY_ERROR;
-				FT_DBG_RETRY_SITE();
-				*need_retry = true;
-				return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
-			}
+		if (cret) {
+			*result_node = NULL;
+			if (cret == FT_COMMIT_ENOMEM)
+				return CDS_FT_STATUS_MEMORY_ERROR;
+			FT_DBG_RETRY_SITE();
+			*need_retry = true;
+			return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 		}
+		if (dead)
+			ft_ord_cell_free(ft, dead);
 		/* The mutation invalidates the cached position (general-path parity). */
 		iter->cache_valid = false;
 		iter_debug_path_clear(iter);
@@ -10590,12 +10346,11 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	 * naming a PREDECESSOR says @chain_head is no longer a head: re-plan.
 	 */
 #ifdef FT_DEBUG_RA_PLAN_CELL_RAW
-	struct ft_ord_cell *dead_cell = ft->ordered_list ?
-		ft_ord_cell_ptr(chain_head->prev) : NULL;
+	struct ft_ord_cell *dead_cell = ft_ord_cell_ptr(chain_head->prev);
 #else
 	struct ft_ord_cell *dead_cell = NULL;
 
-	if (ft->ordered_list) {
+	{
 		void *head_prev = ft_dereference_prev_resolved(chain_head);
 
 		if (ft_node_external((struct cds_ft_inode_flag *) head_prev)) {
@@ -10699,7 +10454,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 						holder_meta,
 						s_child, s_byte,
 						1 /* sole body child; the removed entry is external */,
-						ft->ordered_list ? dead_cell : NULL,
+						dead_cell,
 						NULL, NULL, 0, NULL, NULL, 0 /* no orphan chain */,
 						chain_head, nr_frozen,
 						-1, ft_rank_walk_reserve(ft, key_len + 1),
@@ -10722,8 +10477,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					 * reader sees the key gone with the
 					 * chain still live.
 					 */
-					if (ft->ordered_list)
-						pub.armed = true;
+					pub.armed = true;
 					ret = 0;
 					prefix_fused = true;
 				} else if (cret < 0) {
@@ -10929,8 +10683,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					 * cell spliced.  The tail's abort arm
 					 * then releases the unused reservation.
 					 */
-					if (ft->ordered_list)
-						pub.armed = true;
+					pub.armed = true;
 					assert(ft_meta_nr_child(holder_meta) > 0);
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 					/*
@@ -11004,7 +10757,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		ft_removeall_fault_scope_enter();
 		ret = ft_detach_node(ft, &lctx, head_slot,
 			ft_get_parent_slot(holder_meta, ft), key_len, true,
-			dead_cell, ft->ordered_list ? &pub : NULL, NULL, NULL,
+			dead_cell, &pub, NULL, NULL,
 			chain_head, nr_frozen,
 			-1 /* leaf key removed: detach owns the -1 */,
 			NULL, false, NULL, NULL,
@@ -11028,13 +10781,12 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 	 * through to a MEMORY_ERROR that no allocation produced.
 	 */
 
-	/* Ordered list on: the whole key left the trie.  Its head's cell is
-	 * unspliced and freed (deferred).  chain_head->prev still carries the
+	/* The whole key left the trie.  Its head's cell is unspliced (list
+	 * on) and freed (deferred).  chain_head->prev still carries the
 	 * cell: detach reshapes ancestors and head_slot, not the head's prev.
 	 * The structural commit already carried the unsplice
-	 * (pub.armed).  Then only the deferred free remains.  List off:
-	 * chain_head->prev is the flagged parent, no cell. */
-	if (ft->ordered_list && ret == 0) {
+	 * (pub.armed).  Then only the deferred free remains. */
+	if (ret == 0) {
 		/*
 		 * As in _cds_ft_remove_locked: every success path arms
 		 * @pub, and every build aborts if it is not armed.  A

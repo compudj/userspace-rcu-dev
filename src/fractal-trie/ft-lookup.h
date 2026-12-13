@@ -48,7 +48,7 @@
  *    check.  Two descents cover hit and miss uniformly: the PATH is the
  *    witness, not the result.
  *  - It needed the ORDERED-LIST CELL as its up-walk source.  That is why
- *    coherence was gated on ->ordered_list.  Nothing about an in-trie move
+ *    coherence was gated on the ordered list.  Nothing about an in-trie move
  *    needs the cell, so that requirement is now gone.  Coherence is available
  *    on every EAGER trie, list or no list.
  *  - It read the METADATA cache line, which the forward descent does not

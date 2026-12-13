@@ -348,14 +348,13 @@ struct cds_ft_metadata *ft_rekey_cow_skip_meta_ryw(struct cds_ft *ft,
 	if (!ft_node_external(child))
 		return ft_count_walk_survivor_meta(ft, ryw, skip);
 	en = (struct cds_ft_node *) child;
-	if (ft->ordered_list) {
+	{
 		void *prev = ft_dereference_prev_resolved(en);
 
 		if (!prev || !((uintptr_t) prev & FT_ORD_CELL_TAG))
 			return NULL;
 		field = (void **) &ft_ord_cell_ptr(prev)->parent;
-	} else
-		field = (void **) &en->prev;
+	}
 	/*
 	 * Use the record's pending value first.  Else load the word through
 	 * the txn, since it may enter the txn's write set below.
@@ -572,14 +571,13 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 			struct cds_ft_node *en = (struct cds_ft_node *) iter;
 			void **field = NULL;
 
-			if (ft->ordered_list) {
+			{
 				void *prev = ft_dereference_prev_resolved(en);
 
 				if (prev && ((uintptr_t) prev & FT_ORD_CELL_TAG))
 					field = (void **)
 						&ft_ord_cell_ptr(prev)->parent;
-			} else
-				field = (void **) &en->prev;
+			}
 			pr = field ? ft_txn_find(ryw, field) : NULL;
 			if (pr) {
 				ft_head_stamp_incoming_byte(ft, en, new_flag, slot);
