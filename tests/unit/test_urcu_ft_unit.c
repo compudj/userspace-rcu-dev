@@ -4490,9 +4490,38 @@ fail:
 }
 
 /*
+ * Return the head that the trie's first cell names, read through the
+ * public cell API.  A list-off trie has no cell list, so return the head
+ * that a lookup of the first key finds instead.  Return NULL on failure.
+ */
+static struct cds_ft_node *dup_promotion_cell_node(struct cds_ft *ft,
+		struct cds_ft_group *group)
+{
+	const struct cds_ft_cell *buf[1], *next;
+	size_t count = 0;
+
+	if (!cds_ft_group_ordered_list(group)) {
+		struct cds_ft_iter *it = NULL;
+		struct cds_ft_node *n;
+
+		if (cds_ft_iter_create(ft, &it) < 0)
+			return NULL;
+		cds_ft_lookup_first(ft, it);
+		n = cds_ft_iter_node(it);
+		cds_ft_iter_destroy(it);
+		return n;
+	}
+	if (cds_ft_cell_next_batch(ft, NULL, buf, 1, &count, &next) !=
+			CDS_FT_STATUS_OK || count != 1)
+		return NULL;
+	return cds_ft_cell_node(buf[0], cds_ft_cell_node_offset());
+}
+
+/*
  * Head-promotion in a duplicate chain: after removing the head, the new
- * head's prev must point to the parent (was the old head, a cds_ft_node).
- * This verifies the transfer-of-prev logic in ft_unchain_node.
+ * head inherits the old head's prev.  That is the key's cell with the
+ * ordered list on, or the flagged parent with it off.  This verifies the
+ * transfer-of-prev logic in ft_unchain_node.
  *
  * Also exercises successive head removals and a non-head removal, ensuring
  * prev remains consistent across the doubly-linked chain.
@@ -4567,24 +4596,20 @@ static int test_dup_chain_head_promotion(void)
 		goto fail_rcu;
 	}
 	/*
-	 * The promoted head's back-pointer.  With the ordered list ON, head
-	 * promotion publishes a FRESH cell for the new head (cell->node is
-	 * write-once -- the public cds_ft_cell_node reads a plain pointer, never a
-	 * retargeted live cell), so n[1]->prev is a NEW cell, not the old head's.
-	 * With the list OFF there is no cell: n[1]->prev is the flagged parent,
-	 * inherited unchanged.
+	 * The promoted head's back-pointer is inherited unchanged.  With the
+	 * ordered list ON, it names the key's cell: the cell belongs to the
+	 * key, and the promote moved its node pointer to n[1].  With the list
+	 * OFF it is the flagged parent.
 	 */
-	if (cds_ft_group_ordered_list(group)) {
-		if (!n[1]->node.prev || n[1]->node.prev == parent) {
-			fprintf(stderr,
-				"dup_chain_head_promotion: n[1] prev %p not a fresh cell (old head cell %p)\n",
-				n[1]->node.prev, parent);
-			goto fail_rcu;
-		}
-	} else if (n[1]->node.prev != parent) {
+	if (n[1]->node.prev != parent) {
 		fprintf(stderr,
-			"dup_chain_head_promotion: n[1] prev %p != parent %p\n",
+			"dup_chain_head_promotion: n[1] prev %p != old head prev %p\n",
 			n[1]->node.prev, parent);
+		goto fail_rcu;
+	}
+	if (dup_promotion_cell_node(ft, group) != &n[1]->node) {
+		fprintf(stderr,
+			"dup_chain_head_promotion: the key's cell does not name n[1]\n");
 		goto fail_rcu;
 	}
 	/* n[2] and n[3] are non-head; their prev should point back into the chain. */
@@ -4625,18 +4650,16 @@ static int test_dup_chain_head_promotion(void)
 			cds_ft_status_to_string(s));
 		goto fail_rcu;
 	}
-	/* Same write-once contract for the second promotion (n[3] -> head). */
-	if (cds_ft_group_ordered_list(group)) {
-		if (!n[3]->node.prev || n[3]->node.prev == parent) {
-			fprintf(stderr,
-				"dup_chain_head_promotion: n[3] prev after second promotion %p not a fresh cell (old head cell %p)\n",
-				n[3]->node.prev, parent);
-			goto fail_rcu;
-		}
-	} else if (n[3]->node.prev != parent) {
+	/* The same for the second promotion (n[3] -> head). */
+	if (n[3]->node.prev != parent) {
 		fprintf(stderr,
-			"dup_chain_head_promotion: n[3] prev after second promotion %p != parent %p\n",
+			"dup_chain_head_promotion: n[3] prev after second promotion %p != old head prev %p\n",
 			n[3]->node.prev, parent);
+		goto fail_rcu;
+	}
+	if (dup_promotion_cell_node(ft, group) != &n[3]->node) {
+		fprintf(stderr,
+			"dup_chain_head_promotion: the key's cell does not name n[3]\n");
 		goto fail_rcu;
 	}
 
@@ -7266,7 +7289,7 @@ static int test_rank_stats_prefix_exact(void)
  * stats on aborts every assert build).  cds_ft_verify (gated on rank stats) +
  * cds_ft_count_keys confirm the count stays 2 across the replace.  BOTH list
  * modes: list-off is the regressed standalone-commit path, list-on exercises the
- * guarded ft_ord_cell_swap_publish_multi.
+ * guarded ft_head_publish_multi.
  */
 static int rank_stats_prefix_replace_exact_run(bool ordered_list)
 {
@@ -47551,23 +47574,23 @@ static int test_remove_emptied_holder_traversal_oom(void)
 }
 
 /*
- * insert_replace OOM contract (cds_ft_insert_replace of a PREFIX-key head, list
- * on).  A prefix key whose head lives in an internal node's external_nodes chain
- * is replaced by swapping a fresh ordered-list cell into the list AND
- * republishing external_nodes in ONE flip (ft_ord_cell_swap_publish).  The new
- * head is fresh and no live slot is touched before the flip, so the flip is the
- * op's sole side-effect; its multi-edge txn allocates.  On any allocation failing
- * (the cell pre-alloc OR the flip txn) the op must ABORT before any reader-visible
- * change -- the OLD head stays (the key keeps its old value), the call returns
- * CDS_FT_STATUS_MEMORY_ERROR and is retriable -- rather than degrade to a bare
- * store.  Walk every allocation-fault point: the trie must verify and the live
- * head at the prefix key must match the outcome (old on MEMORY_ERROR, new on
- * DUPLICATE_FOUND).
+ * insert_replace OOM contract (cds_ft_insert_replace of a PREFIX-key head,
+ * list on).  A prefix key's head lives in an internal node's external_nodes
+ * chain.  Replacing it moves the key's cell to the new head AND republishes
+ * external_nodes in ONE flip (ft_head_publish_multi).  The new head is
+ * fresh and no live slot is touched before the flip, so the flip is the
+ * op's sole side-effect.  The op allocates twice: the cell pre-wired at
+ * entry, and the flip txn.  If either allocation fails, the op must ABORT
+ * before any reader-visible change.  The OLD head stays (the key keeps its
+ * old value), and the call returns CDS_FT_STATUS_MEMORY_ERROR and is
+ * retriable.  Walk every allocation-fault point: the trie must verify and
+ * the live head at the prefix key must match the outcome (old on
+ * MEMORY_ERROR, new on DUPLICATE_FOUND).
  *
- * Shape: keys "K", "KX", "M".  "K" is a prefix of "KX", so the "K" head sits in
- * the external_nodes chain of the internal node where "KX" diverges (the
- * ft_ord_cell_swap_publish replace path), and "M" gives a non-trivial ordered
- * list so the swap flips >= 2 edges (an allocating txn).
+ * Shape: keys "K", "KX", "M".  "K" is a prefix of "KX", so the "K" head
+ * sits in the external_nodes chain of the internal node where "KX"
+ * diverges (the external_nodes replace arm).  "M" gives the key's cell a
+ * neighbour in the ordered list, which the verify then walks.
  */
 static int run_insert_replace_prefix_oom(int nr_faults)
 {
@@ -48061,16 +48084,13 @@ static int test_remove_prefix_siblings_oom(void)
 
 /*
  * Replace OOM contract (cds_ft_replace of a duplicate-chain HEAD, list on).
- * Replacing the head of a key's chain while a successor remains swaps a FRESH
- * ordered-list cell in for the head's (cell->node is write-once) AND republishes
- * the head's structural slot in ONE flip.  The successor's prev is a LIVE
- * SETTLED store ordered before that flip (a skip resolution reads a head's prev
- * raw, so it cannot ride the flip), so the op PRE-RESERVES the flip-txn in its
- * prefix; on the fresh-cell alloc OR the txn pre-reservation failing it ABORTS
- * before any reader-visible change -- the head stays @old_node, cds_ft_replace
- * returns CDS_FT_STATUS_MEMORY_ERROR, retriable.  Walk every allocation-fault
- * point: the trie must verify, the chain keeps both duplicates, and the live
- * head matches the outcome (old on MEMORY_ERROR, new on OK).
+ * Replacing the head of a key's chain while a successor remains moves the
+ * key's cell to the new head AND republishes the head's structural slot in
+ * ONE flip.  The op makes no item allocation: the cell is kept, and the flip
+ * txn comes from the txn allocator, which the fault knob does not fail.  So
+ * at every fault point the replace must succeed, the trie must verify, the
+ * chain keeps both duplicates, and the live head is the new one.  The test
+ * fails if an item allocation ever comes back on this path.
  */
 static int run_replace_head_oom(int nr_faults)
 {
@@ -48171,10 +48191,14 @@ static int run_replace_head_oom(int nr_faults)
 		rcu_barrier();
 		cds_ft_group_destroy(group);
 	}
-	/* The abort path is the point of the test: it must actually be exercised. */
-	if (!saw_mem_err || !saw_ok) {
+	/*
+	 * The op makes no item allocation, so no fault point can fail it:
+	 * each one must give OK.  A MEMORY_ERROR here means an allocation
+	 * came back on this path.
+	 */
+	if (saw_mem_err || !saw_ok) {
 		fprintf(stderr,
-			"replace_head_oom: coverage gap (mem_err=%d ok=%d)\n",
+			"replace_head_oom: an item allocation failed the op (mem_err=%d ok=%d)\n",
 			saw_mem_err, saw_ok);
 		rc = -1;
 	}
@@ -48189,14 +48213,12 @@ static int test_replace_head_oom(void)
 /*
  * Head-promotion OOM contract (cds_ft_remove of a duplicate-chain HEAD, list
  * on).  Removing the head of a key's duplicate chain while a successor remains
- * needs a FRESH ordered-list cell (cell->node is write-once), allocated in
- * ft_promote_head.  On that allocation failing the op must ABORT before any
- * reader-visible change -- the chain stays intact (head present, the key keeps
- * both duplicates), cds_ft_remove returns CDS_FT_STATUS_MEMORY_ERROR, and the
- * removal can be retried -- rather than degrade to a bare in-place cell->node
- * retarget outside the descriptor protocol.  Walk every allocation-fault point:
- * at each the trie must verify and the surviving duplicate count must match the
- * outcome (2 on MEMORY_ERROR, 1 on OK).
+ * moves the key's cell to the successor, in a flip txn that ft_promote_head
+ * pre-reserves.  The op makes no item allocation: the cell is kept, and the
+ * txn comes from the txn allocator, which the fault knob does not fail.  So
+ * at every fault point the remove must succeed, the trie must verify, and
+ * one duplicate must remain.  The test fails if an item allocation ever comes
+ * back on this path.
  */
 static int run_remove_head_promote_oom(int nr_faults)
 {
@@ -48296,10 +48318,14 @@ static int run_remove_head_promote_oom(int nr_faults)
 		rcu_barrier();
 		cds_ft_group_destroy(group);
 	}
-	/* The abort path is the point of the test: it must actually be exercised. */
-	if (!saw_mem_err || !saw_ok) {
+	/*
+	 * The op makes no item allocation, so no fault point can fail it:
+	 * each one must give OK.  A MEMORY_ERROR here means an allocation
+	 * came back on this path.
+	 */
+	if (saw_mem_err || !saw_ok) {
 		fprintf(stderr,
-			"remove_head_promote_oom: coverage gap (mem_err=%d ok=%d)\n",
+			"remove_head_promote_oom: an item allocation failed the op (mem_err=%d ok=%d)\n",
 			saw_mem_err, saw_ok);
 		rc = -1;
 	}

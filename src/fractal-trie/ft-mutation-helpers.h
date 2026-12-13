@@ -20439,11 +20439,7 @@ int ft_ord_cell_swap(struct cds_ft *ft, struct ft_ord_cell *old_cell,
  * The cell keeps its list POSITION.  Only its identity moves, so @new_cell
  * inherits @old_cell's resolved predecessor/successor.
  *
- * This is split out of ft_ord_cell_swap_publish for a replace that touches a
- * SECOND reader-visible structural slot.  The two slots are a compressed
- * head's cn->child forward edge + the grandparent SKIP_X dual.  Such a
- * replace can then fuse both structural edges with the cell swap in one flip
- * (ft_ord_cell_swap_publish_multi).
+ * Compaction's cell relocation (ft_ord_cell_swap) builds its edges here.
  */
 static
 unsigned int ft_ord_cell_swap_edges(struct cds_ft *ft,
@@ -20492,133 +20488,77 @@ unsigned int ft_ord_cell_swap_edges(struct cds_ft *ft,
 	return n;
 }
 
-/*
- * Edges that ft_ord_cell_swap_publish_multi commits:
- *   <=2 structural: the forward publish + a compressed parent's SKIP_X dual;
- *   <=5 cell: two neighbour back-edges + the retired cell's deletion mark +
- *       the head/tail endpoint repairs.
- * A caller that must pre-reserve its flip-txn sizes it to this.
- */
-#define FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES	8	/* + the retired prefix head's detached-prefix mark */
-
-/*
- * Replace touching up to 2 reader-visible structural slots, fused with the
- * head cell's in-place swap in ONE flip.  It is the multi-structural-edge
- * analog of ft_ord_cell_swap_publish, and the swap-dual of
- * ft_remove_commit_rec.
- *
- * It is used by the ordered-list-on external-leaf replace reached through a
- * SKIP_X suffix.  There the new head must appear atomically at BOTH slots:
- *   - the exact-descent forward slot (cn->child);
- *   - the candidate-descent grandparent SKIP_X slot.
- * A reader never sees the two disagree.
- *
- * @sedges holds @n_sedge (1..2) structural edges.  @old_cell/@new_cell may
- * be NULL: then only the structural edges flip.  The list-off caller does the
- * same by flipping @sedges directly.
- *
- * @txn is optional (the pre-reserve-or-grow split).
- *
- * @txn non-NULL: in its fallible prefix, the caller PRE-RESERVES @txn for
- * FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES edges plus its own.  It records its own
- * edges in @txn first, so that they flip with the swap.  For example,
- * cds_ft_replace records the chain successor's prev there.  The commit here
- * then goes through the OOM-infallible ft_ord_cell_flip_into.
- *
- * @txn NULL: allocate the txn here, through ft_ord_cell_flip_try.  The
- * commit can then fail with -ENOMEM.
- *
- * Returns:
- *   0        on success;
- *   -ENOMEM  nothing applied;
- *   -EAGAIN  nothing applied: a concurrent-writer commit ABORT.  The caller
- *            unwinds its pre-flip side-effects and retries.
- */
-static
-int ft_ord_cell_swap_publish_multi(struct cds_ft *ft,
-		struct ft_ord_cell *old_cell, struct ft_ord_cell *new_cell,
-		const struct ft_ord_cell_edge *sedges, unsigned int n_sedge,
-		struct ft_flip_txn *txn)
-{
-	struct ft_ord_cell_edge edges[FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES] = { 0 };
-	unsigned int n = 0, i;
-
-	/*
-	 * ☞ THE SWAP'S CELL LOCKS, TAKEN ONCE FOR EVERY CALLER.
-	 *
-	 * ft_ord_cell_swap_edges below writes three words:
-	 *   &pred->lnode.next                   (owner pred)
-	 *   &succ->lnode.prev                   (owner succ)
-	 *   the mark on &old_cell->lnode.next   (owner old_cell)
-	 * Every producer that reaches this helper writes the same three
-	 * words, so the take belongs HERE.  The alternative repeats it at
-	 * four sites: the head promote, the two insert-replace arms and the
-	 * prefix-head swap.  Each site would have to remember it, and one
-	 * already forgot (ft-insert.h:6300, 521,562 unheld records).
-	 *
-	 * The take is the LAST one before the edges are built: this is the
-	 * class-1 rule.  It is only made with a @txn, because the lock is
-	 * taken by CAS outside the engine and released through the txn.
-	 */
-	if (txn && new_cell) {
-		struct ft_cell_plan plan = {
-			.cell = old_cell,
-			.pred = ft_ord_cell_resolve_ord(&old_cell->lnode.prev),
-			.succ = ft_ord_cell_resolve_ord(&old_cell->lnode.next),
-		};
-
-		int tret = ft_cell_lockset_take(ft, NULL, txn, &plan);
-
-		if (tret) {
-			/*
-			 * ☠ PRE-COMMIT, SO THE TERMINAL IS OURS.  The flip
-			 * below consumes @txn on every outcome.  All four
-			 * callers read a failure as that, and none holds
-			 * another handle on @txn.  So returning with @txn
-			 * open left the holder lock it registered set for
-			 * good.  That was the ft_inv 136 wedge:
-			 * ft_promote_head's head swap.  Destroy @txn as an
-			 * aborted flip would: release the registry, discard
-			 * the records.  A take which cannot allocate returns
-			 * -ENOMEM, as a commit which cannot allocate does.
-			 */
-			ft_flip_txn_destroy(txn);
-			return tret == -ENOMEM ? -ENOMEM : -EAGAIN;
-		}
-	}
-	for (i = 0; i < n_sedge; i++)
-		edges[n++] = sedges[i];
-	if (new_cell)
-		n = ft_ord_cell_swap_edges(ft, old_cell, new_cell, edges, n);
-	/*
-	 * ☞ NO MARK HERE ANY MORE.  A swapped-out PREFIX head used to have its
-	 * retired cell's parent word marked in this same flip.  The reason:
-	 * the holder's external_nodes now names the swapped-in head, so the
-	 * up-walk could no longer tell the dead head's shape.  But the head
-	 * carries that answer itself from the moment it was INSTALLED
-	 * (FT_PARENT_PREFIX_HEAD), and a retired cell is never written again.
-	 * So the word a parked reader finds is already right.
-	 *
-	 * MEASURED before removal, over ft_unit + ft_inv:
-	 *   - 269,807 reaches;
-	 *   - 87,409 genuine prefix-head candidates;
-	 *   - ALL 87,409 already carrying the bit;
-	 *   - the mark recorded 0 times.
-	 */
-	if (txn)
-		return ft_flip_status_to_errno(
-			ft_ord_cell_flip_into(ft, txn, edges, n));
-	return ft_ord_cell_flip_try(ft, edges, n);
-}
-
 /* A pure structural publish: forward parent slot + a compressed SKIP_X dual. */
 #define FT_PUB_SEDGE_MAX_EDGES	2
 
 /*
+ * Commit a change of head: @n_sedge (1..2) structural edges in @txn, with
+ * whatever the caller already recorded there.  The edges are the forward
+ * publish and, under a compressed parent, its SKIP_X dual.  A reader never
+ * sees the two disagree.  The caller first records the move of the key's
+ * cell in @txn (ft_ord_cell_rehead_record), so the cell moves in the same
+ * flip.
+ *
+ * The caller PRE-RESERVED @txn in its fallible prefix, so the commit goes
+ * through ft_ord_cell_flip_into, which does not allocate.  @txn is consumed
+ * on every outcome.
+ *
+ * Returns:
+ *   0        on success;
+ *   -EAGAIN  nothing applied: a concurrent-writer commit ABORT.  The caller
+ *            unwinds its pre-flip side-effects and retries.
+ *   -ENOMEM  nothing applied.  A pre-reserved commit does not allocate, so
+ *            this is not expected: the callers handle it defensively.
+ */
+static
+int ft_head_publish_multi(struct cds_ft *ft,
+		const struct ft_ord_cell_edge *sedges, unsigned int n_sedge,
+		struct ft_flip_txn *txn)
+{
+	struct ft_ord_cell_edge edges[FT_PUB_SEDGE_MAX_EDGES] = { 0 };
+	unsigned int i;
+
+	urcu_assert_debug(n_sedge <= FT_PUB_SEDGE_MAX_EDGES);
+	for (i = 0; i < n_sedge; i++)
+		edges[i] = sedges[i];
+	return ft_flip_status_to_errno(
+		ft_ord_cell_flip_into(ft, txn, edges, n_sedge));
+}
+
+/*
+ * Record in @txn the move of @cell's node pointer from @old_head to
+ * @new_head, the key's next head.
+ *
+ * A cell belongs to its key, not to one head.  So a change of head keeps the
+ * cell, and its node pointer changes in the commit that publishes @new_head.
+ * A reader then finds the same head through the key's slot and through the
+ * key's cell.  The caller must also point @new_head->prev at @cell.  It must
+ * have reserved one edge in @txn for this record.
+ *
+ * The holder of the key's chain owns @cell->node, as it owns @cell->parent.
+ * So the owner is derived from @cell->parent.
+ */
+static inline
+void ft_ord_cell_rehead_record(struct ft_flip_txn *txn,
+		struct ft_ord_cell *cell, struct cds_ft_node *old_head,
+		struct cds_ft_node *new_head)
+{
+	struct cds_ft_metadata *owner =
+		ft_back_edge_owner_slot(&cell->parent, cell->parent);
+
+	/*
+	 * The record checks that the op holds @owner (licence, owner
+	 * assert).
+	 */
+	urcu_assert_debug(owner != NULL);
+	ft_flip_txn_record_reserved(txn, owner, (void **) &cell->node,
+		old_head, new_head);
+}
+
+/*
  * Copy @rec's <=2 structural edges (the forward parent slot plus a compressed
  * parent's SKIP_X dual, populated by _ft_publish_to_parent) into @sedges for a
- * fused commit (ft_ord_cell_swap_publish_multi).  Returns the
- * edge count.
+ * fused commit (ft_head_publish_multi).  Returns the edge count.
  */
 static
 unsigned int ft_pub_rec_sedges(struct ft_pub_rec *rec,
@@ -20639,7 +20579,7 @@ unsigned int ft_pub_rec_sedges(struct ft_pub_rec *rec,
 }
 
 /*
- * Key-disappearing remove, fused (the dual of ft_ord_cell_swap_publish).
+ * Key-disappearing remove, fused (the dual of ft_head_publish_multi).
  * Commit two things ATOMICALLY, in ONE flip:
  *   - the key's single reader-visible structural unlink: @struct_slot
  *     transitions from @struct_old to @struct_new;
@@ -21139,8 +21079,7 @@ freeze_done:
 			}
 		}
 		/*
-		 * ☞ NO MARK HERE ANY MORE.  The reason is spelled out in
-		 * ft_ord_cell_swap_publish_multi.  A PREFIX head's
+		 * ☞ NO MARK HERE ANY MORE.  A PREFIX head's
 		 * key-disappearing clear leaves the holder's external_nodes
 		 * reading NULL.  But the dead head's own parent word still
 		 * says it WAS the prefix head (FT_PARENT_PREFIX_HEAD, set at
@@ -21687,9 +21626,10 @@ void ft_dbg_splice_pos_check(struct cds_ft *dst, const uint8_t *key,
 	ft_dbg_key_print("query    (ord)", qord, key_len);
 	if (pred) {
 		fprintf(stderr, "  pred cell %p node %p  descent head %p  "
-			"mapping %s\n", (void *) pred, (void *) pred->node,
+			"mapping %s\n", (void *) pred,
+			(void *) ft_load_resolved(pred->node),
 			(void *) pred_head,
-			(!pred_head || pred->node == pred_head)
+			(!pred_head || ft_load_resolved(pred->node) == pred_head)
 				? "CONSISTENT (cell->node == head)"
 				: "STALE (cell->node != head)");
 		if (pn)
@@ -21702,9 +21642,10 @@ void ft_dbg_splice_pos_check(struct cds_ft *dst, const uint8_t *key,
 	}
 	if (succ && succ != sentinel) {
 		fprintf(stderr, "  succ cell %p node %p  descent head %p  "
-			"mapping %s\n", (void *) succ, (void *) succ->node,
+			"mapping %s\n", (void *) succ,
+			(void *) ft_load_resolved(succ->node),
 			(void *) succ_head,
-			(!succ_head || succ->node == succ_head)
+			(!succ_head || ft_load_resolved(succ->node) == succ_head)
 				? "CONSISTENT (cell->node == head)"
 				: "STALE (cell->node != head)");
 		if (sn)
@@ -30682,12 +30623,10 @@ void ft_glue_record_splice(struct ft_glue *g,
  * the head.  The merge's own parent pointer is NOT the chain anchor for a
  * duplicate.  Using one is a SIGSEGV in cds_ft_item_to_metadata.  The holder
  * is then RE-DERIVED after the mark and compared, because holder identity is
- * not stable:
- * - ft_promote_head swaps a fresh cell in;
- * - a recompact rebuilds the parent.
- * Either would leave the lock on a node nobody uses.  A mismatch bails like
- * a miss.  (The mark itself already excludes the settled forms of both.  A
- * retired holder's word carries TOMBSTONE.  An in-flight peer's word carries
+ * not stable: a recompact rebuilds the parent.  That would leave the lock on
+ * a node nobody uses.  A mismatch bails like a miss.  (The mark itself
+ * already excludes the settled forms of that change.  A retired holder's
+ * word carries TOMBSTONE.  An in-flight peer's word carries
  * a parked proxy.  ft_dlm_lock_now refuses both.  The re-derive covers
  * the change that completed between our read of prev and our CAS.)
  *

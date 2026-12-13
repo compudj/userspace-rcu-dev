@@ -115,7 +115,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
 /* +1 inv_group_barrier_in_read_section */
-#define NR_TESTS	(171 + NR_TESTS_REKEY_DLM)	/* +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(172 + NR_TESTS_REKEY_DLM)	/* +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -11329,7 +11329,7 @@ static int inv_insert_replace_splice_window(void)
  * cds_ft_insert_replace at such a leaf drives the DUAL forward publish --
  * cn->child (read by the exact descent) AND the grandparent SKIP_X slot (read by
  * the candidate descent), both naming the leaf -- which is now fused with the
- * head cell swap into ONE flip (ft_ord_cell_swap_publish_multi; the 2-edge
+ * move of the key's cell into ONE flip (ft_head_publish_multi; the 2-edge
  * ft_ord_cell_flip when the ordered list is off).  A reader must never observe
  * cn->child and the skip target name different heads mid-replace, nor follow a
  * stale skip target into the freed old leaf.  The dense-key
@@ -29853,6 +29853,280 @@ static int inv_dup_member_get_key_vs_head_replace(void)
 	return ret;
 }
 
+/*
+ * A cell that the trie holds names its key's current head, also while the
+ * head changes.
+ *
+ * Each key's chain holds a head and two members.  Each key has one writer
+ * lane.  The lane changes the key's head over and over, by turns:
+ *  - a cds_ft_replace with a fresh node;
+ *  - a promote: remove the head, then append a fresh member, so that the
+ *    chain keeps three nodes.
+ * Before its lane makes a node the head, it stamps the node with the key's
+ * next generation.  So a later head has a higher stamp.
+ *
+ * Within one read-side section, each reader takes every cell from
+ * cds_ft_cell_next_batch.  For each key it reads the stamp of the cell's
+ * head.  Then it reads the stamp of the head that a lookup finds, and the
+ * stamp of the cell's head again.  The three stamps must not decrease: a
+ * key never names an older head after a newer one.  This failed when each
+ * head change swapped in a fresh cell.  The reader's cell then kept the
+ * old head, and the last stamp fell behind the lookup's.
+ *
+ * No compaction or rekey runs here.  They move a key to a fresh cell, and
+ * the old cell keeps naming its last head.
+ *
+ * The test needs the ordered list (the default): with the list off there
+ * is no cell list, and the test is skipped.  FINE writers (the default)
+ * only: a COARSE writer changes a head through the same commit, so a
+ * COARSE twin would add nothing.
+ */
+#define CNH_K		8
+#define CNH_READERS	4
+#define CNH_LANES	2
+#define CNH_ROUNDS	20000
+
+struct cnh_ctx {
+	struct cds_ft *ft;
+	struct ft_test_node *head[CNH_K];
+	struct ft_test_node *mem[CNH_K][2];
+	uint64_t gen[CNH_K];
+	unsigned long rounds;
+	int stop;
+	unsigned long checks, backwards, bad_batch, bad_lookup;
+	unsigned long replaces, promotes;
+};
+
+struct cnh_lane {
+	struct cnh_ctx *c;
+	unsigned int first;	/* keys first, first + CNH_LANES, ... */
+};
+
+static void *cnh_writer(void *arg)
+{
+	struct cnh_lane *l = (struct cnh_lane *) arg;
+	struct cnh_ctx *c = l->c;
+	unsigned long replaces = 0, promotes = 0;
+	struct cds_ft_iter *iter;
+	unsigned long r;
+	unsigned int k;
+
+	rcu_register_thread();
+	rcu_thread_online();
+	if (cds_ft_iter_create(c->ft, &iter) != CDS_FT_STATUS_OK)
+		abort();
+	for (r = 0; r < c->rounds; r++) {
+		for (k = l->first; k < CNH_K; k += CNH_LANES) {
+			struct ft_test_node *old = c->head[k];
+			struct ft_test_node *nw = node_alloc((uint64_t) k);
+			uint8_t key[8];
+
+			cds_ft_u64_to_key(c->ft, (uint64_t) k, key,
+				CDS_FT_LEN_DEFAULT);
+			rcu_read_lock();
+			cds_ft_iter_set_key(iter, key, CDS_FT_LEN_DEFAULT);
+			if (cds_ft_lookup(c->ft, iter) != CDS_FT_STATUS_OK)
+				abort();
+			if (r & 1) {
+				/*
+				 * Promote mem[0]: stamp it, then remove
+				 * the head.
+				 */
+				struct ft_test_node *m = c->mem[k][0];
+
+				uatomic_store(&m->value, ++c->gen[k],
+					CMM_RELEASE);
+				if (cds_ft_remove(c->ft, iter, &old->node) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				c->head[k] = m;
+				c->mem[k][0] = c->mem[k][1];
+				nw->value = 0;
+				if (cds_ft_insert(c->ft, key,
+						CDS_FT_LEN_DEFAULT,
+						&nw->node) != CDS_FT_STATUS_OK)
+					abort();
+				c->mem[k][1] = nw;
+				promotes++;
+			} else {
+				nw->value = ++c->gen[k];
+				if (cds_ft_replace(c->ft, iter, &old->node,
+						&nw->node) != CDS_FT_STATUS_OK)
+					abort();
+				c->head[k] = nw;
+				replaces++;
+			}
+			rcu_read_unlock();
+			node_free_rcu(old);
+			rcu_quiescent_state();
+		}
+	}
+	uatomic_add(&c->replaces, replaces);
+	uatomic_add(&c->promotes, promotes);
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static uint64_t cnh_stamp(const struct cds_ft_node *n)
+{
+	const struct ft_test_node *t =
+		caa_container_of(n, struct ft_test_node, node);
+
+	return uatomic_load(&t->value, CMM_ACQUIRE);
+}
+
+static void *cnh_reader(void *arg)
+{
+	struct cnh_ctx *c = (struct cnh_ctx *) arg;
+	unsigned long checks = 0, backwards = 0, bad_batch = 0, bad_lookup = 0;
+	size_t off = cds_ft_cell_node_offset();
+	struct cds_ft_iter *iter;
+
+	rcu_register_thread();
+	rcu_thread_online();
+	if (cds_ft_iter_create(c->ft, &iter) != CDS_FT_STATUS_OK)
+		abort();
+	while (!uatomic_load(&c->stop, CMM_RELAXED)) {
+		const struct cds_ft_cell *buf[CNH_K + 1], *next;
+		size_t count = 0;
+		unsigned int k;
+
+		rcu_read_lock();
+		if (cds_ft_cell_next_batch(c->ft, NULL, buf, CNH_K + 1,
+				&count, &next) != CDS_FT_STATUS_OK ||
+				count != CNH_K) {
+			bad_batch++;
+			goto next;
+		}
+		for (k = 0; k < CNH_K; k++) {
+			uint64_t a, b, d;
+			uint8_t key[8];
+
+			a = cnh_stamp(cds_ft_cell_node(buf[k], off));
+			cds_ft_u64_to_key(c->ft, (uint64_t) k, key,
+				CDS_FT_LEN_DEFAULT);
+			cds_ft_iter_set_key(iter, key, CDS_FT_LEN_DEFAULT);
+			if (cds_ft_lookup(c->ft, iter) != CDS_FT_STATUS_OK ||
+					!cds_ft_iter_node(iter)) {
+				bad_lookup++;
+				continue;
+			}
+			b = cnh_stamp(cds_ft_iter_node(iter));
+			d = cnh_stamp(cds_ft_cell_node(buf[k], off));
+			checks++;
+			if (a > b || b > d)
+				backwards++;
+		}
+next:
+		rcu_read_unlock();
+		rcu_quiescent_state();
+	}
+	uatomic_add(&c->checks, checks);
+	uatomic_add(&c->backwards, backwards);
+	uatomic_add(&c->bad_batch, bad_batch);
+	uatomic_add(&c->bad_lookup, bad_lookup);
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int inv_cell_node_vs_head_change(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cnh_lane lane[CNH_LANES];
+	pthread_t rd[CNH_READERS], wr[CNH_LANES];
+	const char *e = getenv("FT_INV_CNH_ROUNDS");
+	struct cnh_ctx c;
+	unsigned int i, k;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.rounds = e ? strtoul(e, NULL, 10) : CNH_ROUNDS;
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 8) < 0)
+		abort();
+	inv_maybe_set_rank_stats(attr);
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (!cds_ft_group_ordered_list(group)) {
+		/* No cell list to read: nothing to check. */
+		cds_ft_group_destroy(group);
+		fprintf(stderr, "# inv_cell_node_vs_head_change: list off, "
+			"skipped\n");
+		return 0;
+	}
+	if (cds_ft_create(group, NULL, &c.ft) < 0)
+		abort();
+	cds_ft_make_shared(c.ft);
+	for (k = 0; k < CNH_K; k++) {
+		uint8_t key[8];
+
+		cds_ft_u64_to_key(c.ft, (uint64_t) k, key, CDS_FT_LEN_DEFAULT);
+		c.gen[k] = 1;
+		c.head[k] = node_alloc((uint64_t) k);
+		c.head[k]->value = 1;
+		c.mem[k][0] = node_alloc((uint64_t) k);
+		c.mem[k][0]->value = 0;
+		c.mem[k][1] = node_alloc((uint64_t) k);
+		c.mem[k][1]->value = 0;
+		rcu_read_lock();
+		if (cds_ft_insert(c.ft, key, CDS_FT_LEN_DEFAULT,
+				&c.head[k]->node) != CDS_FT_STATUS_OK ||
+		    cds_ft_insert(c.ft, key, CDS_FT_LEN_DEFAULT,
+				&c.mem[k][0]->node) != CDS_FT_STATUS_OK ||
+		    cds_ft_insert(c.ft, key, CDS_FT_LEN_DEFAULT,
+				&c.mem[k][1]->node) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	for (i = 0; i < CNH_READERS; i++)
+		pthread_create(&rd[i], NULL, cnh_reader, &c);
+	for (i = 0; i < CNH_LANES; i++) {
+		lane[i].c = &c;
+		lane[i].first = i;
+		pthread_create(&wr[i], NULL, cnh_writer, &lane[i]);
+	}
+	rcu_thread_offline();
+	for (i = 0; i < CNH_LANES; i++)
+		pthread_join(wr[i], NULL);
+	uatomic_store(&c.stop, 1, CMM_RELAXED);
+	for (i = 0; i < CNH_READERS; i++)
+		pthread_join(rd[i], NULL);
+	rcu_thread_online();
+	if (c.backwards || c.bad_batch || c.bad_lookup || !c.checks ||
+			!c.replaces || !c.promotes)
+		ret = -1;
+	rcu_read_lock();
+	if (cds_ft_verify(c.ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "inv_cell_node_vs_head_change: "
+			"verify RED after the run\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	drain_trie_unowned(c.ft);
+	rcu_quiescent_state();
+	rcu_barrier();
+	cds_ft_destroy(c.ft);
+	cds_ft_group_destroy(group);
+	for (k = 0; k < CNH_K; k++) {
+		node_free_rcu(c.head[k]);
+		node_free_rcu(c.mem[k][0]);
+		node_free_rcu(c.mem[k][1]);
+	}
+	rcu_quiescent_state();
+	rcu_barrier();
+	fprintf(stderr, "# inv_cell_node_vs_head_change: %lu rounds, "
+		"%lu replaces, %lu promotes, %lu checks, %lu backwards, "
+		"%lu bad batches, %lu bad lookups -> %s\n", c.rounds,
+		c.replaces, c.promotes, c.checks, c.backwards, c.bad_batch,
+		c.bad_lookup, ret ? "RED" : "ok");
+	return ret;
+}
+
 static int inv_concurrent_same_key_inserts_coarse(void)
 {
 	/*
@@ -37753,6 +38027,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_concurrent_same_key_replace_nolist);
 	RUN_TEST(inv_concurrent_same_key_replace_coarse);
 	RUN_TEST(inv_dup_member_get_key_vs_head_replace);
+	RUN_TEST(inv_cell_node_vs_head_change);
 	RUN_TEST(inv_concurrent_insert_unique_nolist);
 	RUN_TEST(inv_concurrent_insert_unique_coarse);
 	RUN_TEST(inv_concurrent_insert_unique_dense);

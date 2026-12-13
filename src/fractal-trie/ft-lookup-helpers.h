@@ -284,8 +284,10 @@ bool ft_ord_empty(const struct cds_ft *ft)
  */
 
 /*
- * A FRESH CELL HANDED A PARKED PROXY AS ITS PARENT.  The copiers (a head
- * promote, a head replace) load the old cell's parent PLAIN under the chain
+ * A FRESH CELL HANDED A PARKED PROXY AS ITS PARENT.  No caller copies an old
+ * cell's parent here today: the insert and rekey callers pass NULL, and a
+ * change of head keeps the key's cell.  The check stays for a caller that
+ * would.  Such a copier loads the old cell's parent PLAIN under the chain
  * holder's lock.  That is sound only while no re-home into that holder is
  * still settling.  Publishing a fresh parent LOCKED guarantees this
  * (ft_flip_txn_lock_born).  Once copied, the proxy names a record of ANOTHER

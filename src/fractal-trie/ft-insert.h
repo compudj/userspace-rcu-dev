@@ -5691,11 +5691,16 @@ int _cds_ft_insert_replace(struct cds_ft *ft,
 	if (node->prev || ft_node_next(node))
 		return -EINVAL;
 
-	/* Ordered-list trie: pre-wire @node's cell (see _cds_ft_insert).  On
-	 * success a replace always lands @node as the sole head, so the cell is
-	 * kept.  The cell is freed below in two cases: the insert fails, or the
-	 * key_shorter path finds the key and leaves @node uninstalled.
-	 * List off: no cell. */
+	/*
+	 * Ordered-list trie: pre-wire @node's cell (see _cds_ft_insert).
+	 * The cell is kept when @node lands as the head of a new key.  It
+	 * is freed below in three cases:
+	 *  - the insert fails;
+	 *  - the key_shorter path finds the key and leaves @node
+	 *    uninstalled;
+	 *  - @node takes over the displaced key's cell (a chain takeover).
+	 * List off: no cell.
+	 */
 	precell = NULL;
 	if (ft->ordered_list) {
 		cell = ft_ord_cell_alloc(ft, node, NULL);
@@ -5886,11 +5891,10 @@ restart_replace_attempt:
 				node->next = NULL;
 				/*
 				 * Ordered list on: publish the new head into
-				 * external_nodes AND swap its cell in ONE
-				 * atomic flip.  external_nodes is a plain
-				 * pointer slot.  Readers resolve a parked
-				 * proxy via
-				 * ft_dereference_external.
+				 * external_nodes AND move the key's cell to
+				 * it in ONE atomic flip.  external_nodes is a
+				 * plain pointer slot.  Readers resolve a
+				 * parked proxy via ft_dereference_external.
 				 * List off: a plain publish, no cell.
 				 */
 				if (ft->ordered_list) {
@@ -5912,26 +5916,27 @@ restart_replace_attempt:
 						ft_hlist_chain_len(displaced) : 0;
 					struct ft_flip_txn *txn =
 						ft_flip_txn_create_bounded(ft,
-						FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES + 1 +
+						FT_PUB_SEDGE_MAX_EDGES + 1 +
+						1 /* the key's cell->node */ +
 						nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
 
 					/*
 					 * The flip is the op's sole
 					 * side-effect: the new head is
 					 * fresh.  On OOM nothing is applied
-					 * and the old chain is intact.  Do
-					 * NOT free its cell.  The replace
-					 * aborts; it can be retried.
+					 * and the old chain is intact.  The
+					 * replace aborts; it can be retried.
 					 *
 					 * Arm a pre-reserved txn.  The §4.B
 					 * VALIDATE guard on the LIVE holder
-					 * @d.nf then rides the swap flip.  A
+					 * @d.nf then rides the flip.  A
 					 * concurrent remove that froze the
 					 * holder aborts this replace.
-					 * ft_ord_cell_swap_publish_multi
-					 * then fuses the external_nodes
-					 * publish with the head cell's swap,
-					 * and commits it infallibly.
+					 * ft_head_publish_multi then commits
+					 * the external_nodes publish, with
+					 * the move of the key's cell to
+					 * @node.  The commit does not
+					 * allocate.
 					 */
 					if (!txn) {
 						ret = -ENOMEM;
@@ -6290,16 +6295,28 @@ restart_replace_attempt:
 					/* &metadata->external_nodes: the holder's own slot. */
 					ft_sa_lane_ask(txn, &actx, metadata, NULL);
 #endif
-					ret = ft_ord_cell_swap_publish_multi(ft,
-						old_cell, precell, &sedge, 1,
-						txn);
+					/*
+					 * @node takes over the displaced
+					 * key's cell: see
+					 * ft_ord_cell_rehead_record.
+					 * @node is not published yet, so a
+					 * plain store sets its prev.
+					 */
+					node->prev = ft_ord_cell_flag(old_cell);
+					ft_ord_cell_rehead_record(txn, old_cell,
+						displaced, node);
+					ret = ft_head_publish_multi(ft,
+						&sedge, 1, txn);
 					if (ret) {
 						/* Retry, except on -ENOMEM. */
 						if (ret != -ENOMEM)
 							ret = -EAGAIN;
 						goto insert_replace_done;
 					}
-					ft_ord_cell_free(ft, old_cell);
+					/* @precell was never published. */
+					ft_ord_cell_free_unpublished(ft, precell);
+					precell = NULL;
+					cell = NULL;
 				} else {
 					/*
 					 * List off replace: external_nodes
@@ -6755,8 +6772,8 @@ restart_replace_attempt:
 				 * (ft_remove_commit_rec).
 				 *
 				 * Both ordered-list states share this sedge
-				 * model.  The cell swap rides the same flip
-				 * when the list is on.
+				 * model.  With the list on, the move of the
+				 * key's cell rides the same flip.
 				 */
 				struct ft_ord_cell_edge sedges[2] = { 0 };
 				unsigned int n_sedge;
@@ -6765,7 +6782,8 @@ restart_replace_attempt:
 				if (ft->ordered_list) {
 					/*
 					 * Swap the structural slot(s) AND
-					 * the head's cell in one flip.
+					 * move the key's cell to @node in
+					 * one flip.
 					 *
 					 * The forward edge stores into the
 					 * child slot of the LIVE holder
@@ -6801,7 +6819,8 @@ restart_replace_attempt:
 						ft_hlist_chain_len(displaced) : 0;
 					struct ft_flip_txn *txn =
 						ft_flip_txn_create_bounded(ft,
-							FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES +
+							FT_PUB_SEDGE_MAX_EDGES +
+							1 /* the key's cell->node */ +
 							1 /* §4.B parent guard */ +
 							1 /* §9.3 dual GP: release-lock XOR guard */ +
 							nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
@@ -6931,9 +6950,8 @@ restart_replace_attempt:
 					 * surface -EAGAIN.  The pre-commit
 					 * test of the done handler then
 					 * re-attempts, and @precell is KEPT
-					 * for the next attempt.  Do NOT free
-					 * @old_cell: the swap did not
-					 * happen.
+					 * for the next attempt.  @old_cell
+					 * still names the old head.
 					 */
 					/*
 					 * ☑ FREEZE THE DISPLACED HEAD **IN
@@ -7129,16 +7147,25 @@ restart_replace_attempt:
 					FT_IR_SEDGE_LANE_ASK(ft, txn, &actx, d.up[0].nf,
 						n_sedge);
 #endif
-					ret = ft_ord_cell_swap_publish_multi(ft,
-						old_cell, precell, sedges,
-						n_sedge, txn);
+					/*
+					 * As in the external_nodes arm
+					 * above.
+					 */
+					node->prev = ft_ord_cell_flag(old_cell);
+					ft_ord_cell_rehead_record(txn, old_cell,
+						*old_node_ret, node);
+					ret = ft_head_publish_multi(ft,
+						sedges, n_sedge, txn);
 					if (ret) {
 						/* Retry, except on -ENOMEM. */
 						if (ret != -ENOMEM)
 							ret = -EAGAIN;
 						goto insert_replace_done;
 					}
-					ft_ord_cell_free(ft, old_cell);
+					/* @precell was never published. */
+					ft_ord_cell_free_unpublished(ft, precell);
+					precell = NULL;
+					cell = NULL;
 				} else {
 					/*
 					 * List off: no cell.  The forward edge
@@ -7562,14 +7589,20 @@ insert_replace_done:
 			ic.txn = NULL;
 		}
 	} else {
+		/*
+		 * A chain takeover freed @precell and set it NULL: @node
+		 * took the displaced key's cell.
+		 */
 		if (ret != 0) {
 			node->prev = NULL;
-			ft_ord_cell_free_unpublished(ft, precell);
+			if (precell)
+				ft_ord_cell_free_unpublished(ft, precell);
 			if (ic.txn)
 				ft_flip_txn_destroy(ic.txn);
 		} else if (ft_node_external((struct cds_ft_inode_flag *) node->prev)) {
 			/* Duplicate append / -EEXIST (prev NULL): cell orphaned. */
-			ft_ord_cell_free_unpublished(ft, precell);
+			if (precell)
+				ft_ord_cell_free_unpublished(ft, precell);
 			if (ic.txn)
 				ft_flip_txn_destroy(ic.txn);
 		} else if (ic.slot) {
@@ -7577,9 +7610,9 @@ insert_replace_done:
 			 * Fresh head, parked one-commit: structural publish +
 			 * ordinal-cell splice flip atomically.  A replace
 			 * (*old_node_ret set) does not park.  It already
-			 * swapped @precell into the replaced head's list
-			 * slot at the replace site.  So it falls through
-			 * here untouched.
+			 * moved the replaced key's cell to @node at the
+			 * replace site.  So it falls through here
+			 * untouched.
 			 */
 			ft_replace_fault_arm_abort(ic.txn);
 			cst = ft_insert_one_commit(ft, _key, _key_len, precell, &ic);
@@ -7626,7 +7659,7 @@ insert_replace_done:
 		 * nothing while reporting OK would lose the insert.
 		 */
 		node->prev = NULL;
-		if (ft->ordered_list)
+		if (ft->ordered_list && precell)
 			ft_ord_cell_free_unpublished(ft, precell);
 		*old_node_ret = NULL;
 		ret = -ENOMEM;
@@ -7783,7 +7816,6 @@ void ft_replace_cover_hold(struct ft_flip_txn *txn,
  * The hold is taken ONCE, above the routing derivation.  Every exit of this op
  * is past it:
  *  - three NOT_FOUNDs from the kind dispatch;
- *  - an OOM on the fresh cell;
  *  - each arm's MEMORY_ERROR and retriable ABORT.
  *
  * One missed release leaves a word that nobody will ever clear.  That is the
@@ -8171,15 +8203,14 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * Splice @new_node into @old_node's chain position.  There are three
 	 * cases:
 	 *
-	 *  - @old_node is a chain HEAD with the ordered list on.  Publish a
-	 *    FRESH cell for @new_node.  Its node field is set while the cell is
-	 *    hidden: cell->node stays WRITE-ONCE, the way the public
-	 *    cds_ft_cell_node reads it as a plain pointer.  Swap the fresh cell
-	 *    in for @old_node's cell in ONE flip.  The flip is FUSED with the
-	 *    structural forward publish and, for a compressed holder, the
-	 *    grandparent SKIP_X dual.  So a reader never sees @new_node at one
-	 *    index but @old_node (about to be freed) at another.  Nor does it
-	 *    see a stale skip target into @old_node (the dangling-skip UAF).
+	 *  - @old_node is a chain HEAD with the ordered list on.  @new_node
+	 *    takes over the key's cell: the cell's node pointer moves to
+	 *    @new_node in ONE flip.  The flip is FUSED with the structural
+	 *    forward publish and, for a compressed holder, the grandparent
+	 *    SKIP_X dual.  So no reader finds @new_node at one index and
+	 *    @old_node (about to be freed) at another, or through the key's
+	 *    cell.  Nor does it see a stale skip target into @old_node (the
+	 *    dangling-skip UAF).
 	 *  - @old_node is a non-head duplicate (no cell).  This is a single
 	 *    predecessor->next store.
 	 *  - @old_node is a list-off head.  A list-off head inherits the
@@ -8234,31 +8265,12 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			ft_compressed_node_flag(cn) : holder_flag;
 		struct ft_ord_cell *old_cell = (ft->ordered_list && is_head) ?
 			ft_ord_cell_ptr(old_prev) : NULL;
-		void *new_cell_flag = NULL;
 		struct ft_pub_rec rec = { .ctx = have_hctx ? &hctx : NULL,
 			.n = 0 };
 		struct ft_ord_cell_edge sedges[2] = { 0 };
 		unsigned int n_s;
 		int r;			/* head-arm commit outcome */
 
-		/*
-		 * Alloc the fresh cell BEFORE any mutation so OOM aborts cleanly
-		 * (@new_node still carries its zeroed links, @old_node is intact).
-		 */
-		if (old_cell) {
-			/* Resolved, not raw: see ft_promote_head's copy. */
-#ifndef FT_DEBUG_NO_CELL_PARENT_RESOLVE
-			new_cell_flag = ft_ord_cell_alloc(ft, new_node,
-				ft_load_resolved(old_cell->parent));
-#else
-			new_cell_flag = ft_ord_cell_alloc(ft, new_node,
-				old_cell->parent);
-#endif
-			if (!new_cell_flag) {
-				s = CDS_FT_STATUS_MEMORY_ERROR;
-				return ft_replace_exit(&hm, s);
-			}
-		}
 		/* @new_node's successor link is build-invisible (it is fresh). */
 		new_node->next = ft_node_next(old_node);
 		if (!is_head) {
@@ -8377,41 +8389,39 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			}
 		} else if (old_cell) {
 			/*
-			 * Head, list on: fresh-cell swap fused with the publish.
+			 * Head, list on: @new_node takes over @old_cell.  The
+			 * cell belongs to the key, so its node pointer moves
+			 * from @old_node to @new_node in the commit that
+			 * publishes @new_node.  A reader thus never finds
+			 * @new_node at the key's slot and @old_node through
+			 * the key's cell, or the reverse.
+			 *
 			 * The successor's prev is recorded in the same txn, so
 			 * it flips with the publish.  A reader which hops from
 			 * a member to its head reads that prev
 			 * (ft_ext_head_prev, used by cds_ft_node_get_key).  A
 			 * plain store before the commit would show @new_node
 			 * to such a reader early, with @new_node->prev still
-			 * NULL.  After an abort, the reader could also reach
-			 * @new_cell, which the unwind frees without a grace
-			 * period.
+			 * NULL.
 			 * On OOM, abort with the replace retriable.
 			 */
-			struct ft_ord_cell *new_cell =
-				ft_ord_cell_ptr(new_cell_flag);
 			struct ft_flip_txn *txn =
 				ft_flip_txn_create_bounded(ft,
-					FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES +
+					FT_PUB_SEDGE_MAX_EDGES +
 					FT_HLIST_FREEZE_MAX_EDGES +
 					1 /* successor's prev */ +
+					1 /* @old_cell->node */ +
 					1 /* §4.B parent guard */ +
 					1 /* §9.3 dual GP: release-lock XOR guard */);
 
 			if (!txn) {
 				new_node->next = NULL;
-				ft_ord_cell_free_unpublished(ft, new_cell);
 				s = CDS_FT_STATUS_MEMORY_ERROR;
 				return ft_replace_exit(&hm, s);
 			}
 			ft_replace_cover_hold(txn, hm, &hh);
-			/* @old_cell is live: read its byte as readers do. */
-			cds_ft_item_to_metadata(new_cell)->incoming_byte =
-				ft_meta_incoming_byte(
-					cds_ft_item_to_metadata(old_cell));
 			/* Fresh @new_node -> cell: build-invisible. */
-			new_node->prev = new_cell_flag;
+			new_node->prev = ft_ord_cell_flag(old_cell);
 			/*
 			 * VALIDATE (§4.B): guard the LIVE holder parent_nf --
 			 * UNLESS {L} ALREADY HOLDS THAT WORD.
@@ -8487,33 +8497,28 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			ft_chain_store_check(ft, txn, old_node);
 			ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), old_node);
 			ft_replace_record_succ_prev(ft, txn, old_node, new_node);
+			ft_ord_cell_rehead_record(txn, old_cell, old_node,
+				new_node);
 			ft_replace_fault_arm_abort(txn);
-			r = ft_ord_cell_swap_publish_multi(ft, old_cell, new_cell,
-				sedges, n_s, txn);
+			r = ft_head_publish_multi(ft, sedges, n_s, txn);
 			if (caa_unlikely(r)) {
 				/*
-				 * ABORT: nothing installed, @old_node and @old_cell
-				 * still LIVE.  Dropping this status freed
-				 * @old_cell, a cell still linked in the ordered
-				 * list, and reported the replace as OK.  The
-				 * non-head arm above already had this exact
-				 * fix.  The head arms did not.  Yet
-				 * ft_ord_cell_flip_into's contract says a
-				 * retry-enabled op MUST propagate ABORT.  This
-				 * op IS retry-enabled (cds_ft_replace's
-				 * need_retry loop).
+				 * ABORT: nothing installed, @old_node still
+				 * LIVE and @old_cell still naming it.  This op
+				 * is retry-enabled (cds_ft_replace's need_retry
+				 * loop), so it MUST propagate the ABORT
+				 * (ft_ord_cell_flip_into's contract).
 				 *
-				 * The successor's prev was recorded in the
-				 * txn, so the abort discarded it.  No reader
-				 * can have reached @new_node or @new_cell, so
-				 * @new_cell is freed at once.  Reset BOTH of
-				 * @new_node's links.  Otherwise the next
-				 * attempt fails entry validation with
-				 * INVALID_ARGUMENT_ERROR instead of retrying.
+				 * The successor's prev and @old_cell->node
+				 * were recorded in the txn, so the abort
+				 * discarded them.  No reader can have reached
+				 * @new_node.  Reset BOTH of its links.
+				 * Otherwise the next attempt fails entry
+				 * validation with INVALID_ARGUMENT_ERROR
+				 * instead of retrying.
 				 */
 				new_node->next = NULL;
 				new_node->prev = NULL;
-				ft_ord_cell_free_unpublished(ft, new_cell);
 				if (r == -EAGAIN) {
 					FT_DBG_RETRY_SITE();
 					*need_retry = true;
@@ -8523,7 +8528,6 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				}
 				return ft_replace_exit(&hm, s);
 			}
-			ft_ord_cell_free(ft, old_cell);
 		} else {
 			/*
 			 * Head, list off: no cell; flip the structural + SKIP_X

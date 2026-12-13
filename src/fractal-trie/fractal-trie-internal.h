@@ -953,9 +953,18 @@ int ft_op_in_lane(void)
  */
 
 /*
- * Library-owned ordinal cell: one per distinct-key duplicate-chain head.
- *   @ord_prev/@ord_next: key-ordered doubly-linked list of cells.
- *   @node:   the external head this cell indexes (cell -> leaf, for the key).
+ * Library-owned ordinal cell: one per distinct key.  The cell belongs to the
+ * key, not to one head.  A change of the key's head (a promote, a replace, a
+ * chain takeover) keeps the cell and moves @node.  A cell is retired when its
+ * key leaves the trie, or when compaction or a rekey moves the key to a fresh
+ * cell.  A retired cell keeps its last @node.
+ *   @lnode:  key-ordered doubly-linked list of cells.
+ *   @node:   the key's current head (cell -> leaf).  Owned by the holder of
+ *            the key's chain, as @parent is.  It changes only in the flip
+ *            txn that publishes the new head (ft_ord_cell_rehead_record).
+ *            So a reader can find it carrying FT_FLIP_PROXY_TAG: load it
+ *            with ft_load_resolved, or cds_ft_cell_node() outside the
+ *            library.
  *   @parent: the head's flagged parent internal node (relocated out of
  *            cds_ft_node.prev, which now points at this cell).
  * Reached from a head as ft_ord_cell_ptr(rcu_dereference(head->prev)).

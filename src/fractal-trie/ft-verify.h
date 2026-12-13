@@ -459,6 +459,12 @@ int ft_verify_external_chain(const struct cds_ft *ft, FILE *out,
 					"external head cell->parent",
 					cell->parent, owner_flag, depth))
 				return -1;
+			if (!ft_node_external((struct cds_ft_inode_flag *) node->prev) &&
+			    ft_verify_no_proxy_at_rest(out,
+					"external head cell->node",
+					(struct cds_ft_inode_flag *) cell->node,
+					owner_flag, depth))
+				return -1;
 			if (ft_node_external((struct cds_ft_inode_flag *) node->prev) ||
 			    (void *) ft_parent_prefix_strip(cell->parent) !=
 					(void *) owner_flag ||

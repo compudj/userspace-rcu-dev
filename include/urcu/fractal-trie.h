@@ -4831,10 +4831,21 @@ struct cds_ft_node *_cds_ft_cell_node_rcu(const struct cds_ft_cell *cell,
  * rcu_dereference resolves in the CALLER's translation unit, where the RCU
  * flavor is included.
  *
- * The cell's node pointer can change under concurrent mutation, so this is
- * an rcu_dereference snapshot.  Under a continuously held read lock the
- * snapshot is valid, old or new, like the iterator's node read.  If the
- * pointer holds the proxy of a commit in flight, the macro calls
+ * The cell belongs to its key, not to one head.  Three calls change the
+ * head of a key and keep its cell: cds_ft_replace(),
+ * cds_ft_insert_replace(), and cds_ft_remove() of a head that has
+ * duplicates.  The cell's node pointer moves to the new head in the commit
+ * that publishes that head.  So, within one read-side critical section, a
+ * cell read after a lookup of its key never names an older head than the
+ * lookup found.
+ *
+ * A cell stops following its key in two cases.  The key leaves the trie,
+ * or compaction or a rekey (cds_ft_rekey_graft(), cds_ft_rekey_merge())
+ * moves the key to a new cell.  The old cell stays readable until the
+ * read-side lock is released.  It keeps naming the head it had when the
+ * key left it.
+ *
+ * If the pointer holds the proxy of a commit in flight, the macro calls
  * cds_ft_cell_node_resolve() to get the committed head.  @cell and
  * @node_offset are each evaluated once.
  */

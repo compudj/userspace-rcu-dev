@@ -7522,35 +7522,29 @@ end:
  * trie.  @next_node (its next duplicate, non-NULL) takes its place at the
  * same key.
  *
- * Publish a FRESH cell for @next_node.  Set its node field while the cell is
- * still hidden.  This keeps cell->node WRITE-ONCE: the public
- * cds_ft_cell_node and the internal cell readers load it as a plain pointer,
- * never a flip proxy.  Swap the fresh cell in for @node's cell in ONE flip
- * (ft_ord_cell_swap_publish_multi), FUSED with:
+ * Ordered list on: @next_node takes over @node's cell, which belongs to the
+ * key.  ONE flip (ft_head_publish_multi) carries:
  *   - the structural forward publish (@next_node into *@head_slot);
- *   - for a compressed holder, the grandparent SKIP_X dual.
- * So a reader never observes the promoted head at one index but the old head
- * at another.  It never observes a torn cell->node-vs-external_nodes prefix
- * comparison either (ft_rebuild_key_upwalk).
+ *   - for a compressed holder, the grandparent SKIP_X dual;
+ *   - the cell's node pointer, @node to @next_node
+ *     (ft_ord_cell_rehead_record);
+ *   - @next_node's prev, which names the cell.
+ * So a reader never finds the promoted head at one index and the old head at
+ * another index or through the key's cell.  A reader that loads the cell's
+ * node pointer while the flip is in flight resolves the proxy
+ * (cds_ft_cell_node_resolve, ft_load_resolved).
  *
  * @parent_nf is the holder flag used by _ft_publish_to_parent to locate the
  * SKIP_X dual.  For a compressed holder it is the compressed node's PLAIN
  * flag.  Otherwise it is the internal holder flag (no dual).
  *
- * The list-on promotion is fully abortable.  The fresh-cell alloc AND the
- * flip-txn pre-reservation both fail cleanly on OOM.  They return -ENOMEM.
- * Nothing is published, and the chain is intact and retriable.
+ * The promotion is fully abortable.  Its flip-txn is pre-reserved, so the
+ * commit does not allocate.  If the reservation fails, the promote returns
+ * -ENOMEM and publishes nothing.  The chain is intact and the removal can be
+ * retried.
  *
- * @next_node's prev (its node->cell link) FOLDS into the swap commit as a
- * proxied edge, so it flips atomically with the forward publish.  A
- * concurrent skip resolution strips the transient proxy at the load
- * (ft_dereference_prev_resolved) before ft_resolve_head_prev interprets it.
- *
- * The flip is still pre-reserved so that the commit cannot OOM.  It is never
- * a bare in-place cell->node retarget under memory pressure.
- *
- * List off (no cell) inherits the flagged parent on the successor.  That is
- * still a SETTLED store there (read raw), see the list-off branch.
+ * List off (no cell): @next_node inherits the flagged parent in its prev, as
+ * an edge folded into the same flip.  See the list-off branch.
  */
 static
 int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
@@ -7579,61 +7573,21 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	assert(next_node != NULL);
 	if (old_cell) {
 		/*
-		 * Ordered list on: cell->node is write-once, so head promotion
-		 * publishes a FRESH cell and swaps it in.  Allocate the cell
-		 * AND pre-reserve the flip-txn FIRST, before any
-		 * reader-visible change.  On either OOM, abort here.  Nothing
-		 * is published and the chain is untouched, so the caller
-		 * returns CDS_FT_STATUS_MEMORY_ERROR (the promotion may be
-		 * retried).  No bare in-place cell->node retarget on OOM:
-		 * that would commit a reader-visible store outside the
-		 * descriptor protocol.
+		 * Ordered list on.  No list word changes, so no neighbour
+		 * cell lock is taken.  The holder owns @old_cell->node, as
+		 * it owns @old_cell->parent and the chain.  Pre-reserve the
+		 * flip-txn FIRST, before any reader-visible change.  On OOM,
+		 * abort here: nothing is published and the chain is
+		 * untouched.
 		 */
-		/*
-		 * ☠ RESOLVE THE PARENT BEFORE COPYING IT.  The holder's lock
-		 * is held, but a re-home INTO that holder can still be
-		 * settling.  The peer that published the holder fresh has
-		 * already released its born lock.  Its record on this very
-		 * cell's parent still parks a proxy, and its descriptor has
-		 * SUCCEEDED.  Copied raw, the proxy names a record of ANOTHER
-		 * slot that no settle rewrites.  The new cell's parent then
-		 * stays a proxy for ever.
-		 *
-		 * MEASURED: inv_prefix_dup_promote_vs_extension at
-		 * exponential spacing (a lock spacing since removed) hit the
-		 * rcu-debug "FT CELL PARENT COPY" abort in 2 of 4 full-suite
-		 * runs.  A probe at this line saw:
-		 *   - the holder live and held;
-		 *   - the head slot naming @node;
-		 *   - the record re-homing the head from the compressed node
-		 *     to that holder.
-		 *
-		 * The descriptor is decided and the holder is held, so the
-		 * resolved value is the parent.
-		 */
-#ifndef FT_DEBUG_NO_CELL_PARENT_RESOLVE
-		void *new_cell_flag = ft_ord_cell_alloc(ft, next_node,
-			ft_load_resolved(old_cell->parent));
-#else
-		void *new_cell_flag = ft_ord_cell_alloc(ft, next_node,
-			old_cell->parent);
-#endif
-		struct ft_ord_cell *new_cell;
+		void *cell_flag = ft_ord_cell_flag(old_cell);
 		struct ft_flip_txn *txn;
 
-		if (!new_cell_flag) {
-			if (held_holder)
-				ft_meta_lock_release(held_holder);
-			return -ENOMEM;
-		}
-		txn = ft_flip_txn_create_bounded(ft,
-			FT_ORD_CELL_SWAP_PUBLISH_MAX_EDGES +
-			FT_HLIST_FREEZE_MAX_EDGES + 3 +
-			FT_CELL_LOCKSET_MAX_RECORDS);	/* +1 §4.B parent guard, +1 next_node->prev fold,
+		txn = ft_flip_txn_create_bounded(ft, FT_PUB_SEDGE_MAX_EDGES +
+			FT_HLIST_FREEZE_MAX_EDGES + 4);	/* +1 §4.B parent guard, +1 next_node->prev fold,
+							 * +1 old_cell->node,
 							 * +1 the SKIP_X dual GP's release-or-guard */
 		if (!txn) {
-			ft_ord_cell_free_unpublished(ft,
-				ft_ord_cell_ptr(new_cell_flag));
 			if (held_holder)
 				ft_meta_lock_release(held_holder);
 			return -ENOMEM;
@@ -7695,24 +7649,20 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 */
 		ft_flip_txn_claim_per_op_armable(ft, txn);
 #endif
-		new_cell = ft_ord_cell_ptr(new_cell_flag);
-		/* @old_cell is live: read its byte as readers do. */
-		cds_ft_item_to_metadata(new_cell)->incoming_byte =
-			ft_meta_incoming_byte(
-				cds_ft_item_to_metadata(old_cell));
 		/*
 		 * Back-pointer (next_node->prev: the promoted successor's
-		 * node->cell link).  It is FOLDED into the swap commit as a
-		 * proxied edge.  It flips ATOMICALLY with the forward head
-		 * publish and @node's freeze.  It is never a pre-commit
-		 * reader-visible store.
+		 * node->cell link) and @old_cell->node.  Both are FOLDED into
+		 * the promote commit as proxied edges.  They flip ATOMICALLY
+		 * with the forward head publish and @node's freeze.  Neither
+		 * is a pre-commit reader-visible store.  @node keeps naming
+		 * @old_cell, so a reader parked on @node still finds its key.
 		 *
 		 * A concurrent skip resolution strips the transient proxy at
 		 * the load (ft_dereference_prev_resolved) before
 		 * ft_resolve_head_prev interprets it, so the slot may carry
 		 * the proxy.  The forward publish's forward-before-parent
 		 * check reads the folded prev's intended value
-		 * (new_cell_flag), not the not-yet-stored slot.  The
+		 * (@cell_flag), not the not-yet-stored slot.  The
 		 * reservation above carries this edge.
 		 */
 		/*
@@ -7786,17 +7736,19 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 */
 		if (txn->acquire_miss) {
 			ft_flip_txn_destroy(txn);
-			ft_ord_cell_free_unpublished(ft, new_cell);
 			return -EAGAIN;
 		}
 		ft_flip_txn_record_reserved(txn,
 			ft_flag_to_metadata(ft, parent_nf),
 			(void **) &next_node->prev,
-			next_node->prev, new_cell_flag);
+			next_node->prev, cell_flag);
+		ft_ord_cell_rehead_record(txn, old_cell, node, next_node);
 		/*
 		 * PHASE B, STEP B4 -- THE ARM.  ft_flip_txn_hold_or_lock_parent
-		 * above is this arm's LAST ft_flip_txn_lock_register, and the
-		 * publish below plants the first record after it.
+		 * above is this arm's LAST ft_flip_txn_lock_register.  The two
+		 * records just above (@next_node->prev and the cell's node
+		 * pointer) come before the arm.  The publish below plants the
+		 * first record after it.
 		 *
 		 * ☞ WHAT UNBLOCKED IT is the per-edge @owner_held.  This op
 		 * holds the HOLDER (the forward @head_slot's owner) and NOT
@@ -7845,7 +7797,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			 * provable HERE, not from what a later commit does with
 			 * it.
 			 */
-			NULL, new_cell_flag, &rec, /*slot_owner_nf=*/ parent_nf,
+			NULL, cell_flag, &rec, /*slot_owner_nf=*/ parent_nf,
 			/* see above */ dual_gp_held);
 		(void) dual_gp_held;
 		n_s = ft_pub_rec_sedges(&rec, sedges);
@@ -7855,32 +7807,19 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * anchor promoted away while @node is still unmarked
 		 * (doc §4.B).  The reservation above carries the extra edge.
 		 */
-		/*
-		 * The swap's three cell words are taken inside
-		 * ft_ord_cell_swap_publish_multi.  Every producer of this
-		 * shape reaches it.  See its header.
-		 */
 		ft_ch_audit(ft, txn, node);
 		ft_chain_store_check(ft, txn, node);
 		ft_hlist_freeze_prepare(ft, ft_flip_txn_handle(txn), node);
-		int sret = ft_ord_cell_swap_publish_multi(ft, old_cell,
-				new_cell, sedges, n_s, txn);
+		int sret = ft_head_publish_multi(ft, sedges, n_s,
+				txn);
 
-		if (sret) {
-			/*
-			 * NOTHING installed.  @old_cell is still the linked
-			 * head cell and must NOT be freed.  The fresh
-			 * @new_cell never published.  Reclaim only ours, then
-			 * act on the error:
-			 *  - -EAGAIN (a lock was not taken, or a peer won):
-			 *    retry from a fresh derivation;
-			 *  - -ENOMEM (the cell-lock take could not
-			 *    allocate): fail, as the allocations above do.
-			 */
-			ft_ord_cell_free_unpublished(ft, new_cell);
+		/*
+		 * On failure nothing is installed.  -EAGAIN retries from a
+		 * fresh derivation.  -ENOMEM is not expected from a
+		 * pre-reserved commit; it fails as the allocation above.
+		 */
+		if (sret)
 			return sret == -ENOMEM ? -ENOMEM : -EAGAIN;
-		}
-		ft_ord_cell_free(ft, old_cell);
 	} else {
 		/*
 		 * List off: the head's prev IS the flagged parent.  The
@@ -8472,10 +8411,10 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	} else if (next_node) {
 		/*
 		 * Head with a successor: prev is the cell flag (list on) or
-		 * the flagged parent (list off).  Promote @next_node via a
-		 * fresh cell swap fused with the structural publish.  @node's
-		 * freeze is fused into that same commit (doc §4.B).  A
-		 * list-on promotion allocates the fresh cell.  On OOM it
+		 * the flagged parent (list off).  Promote @next_node in one
+		 * commit with the structural publish.  With the list on, the
+		 * key's cell moves to @next_node in that commit.  @node's
+		 * freeze is in it too (doc §4.B).  On OOM the promotion
 		 * aborts before any reader-visible change: @node stays
 		 * chained, not tombstoned.  The caller maps the failure to
 		 * CDS_FT_STATUS_MEMORY_ERROR.
