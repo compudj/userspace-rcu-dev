@@ -3263,7 +3263,7 @@ struct cds_ft {
 	 *                          path and perform NO coherence check at all.
 	 *   @move_active != 0  =>  readers take the COHERENT path.
 	 *
-	 * A GRACE PERIOD makes the switch safe, not ordering tricks.  A mover
+	 * A GRACE PERIOD makes the raise safe, not ordering tricks.  A mover
 	 * sets @move_active, then waits a GP, and only THEN mutates the
 	 * structure.  So a reader cannot observe move-induced incoherence
 	 * while it believes it is in fast mode.  If it sampled 0, the mover's
@@ -5609,7 +5609,16 @@ bool ft_witness_equal(const struct ft_visit_witness *a,
  * the move gate: 0 means fast path with no coherence check.  See
  * struct cds_ft::move_active for two points:
  *   - why one sample per read section is sound;
- *   - why this is a plain load of a quiet word rather than a sequence counter.
+ *   - why one load of a quiet word is enough, rather than a sequence
+ *     counter.
+ *
+ * The gate is lowered with no grace period (ft_bulk_gate_exit).  So the
+ * load is an acquire, paired with the release which clears the word
+ * there.  A reader which finds the gate lowered then sees every flip of
+ * the moves which ended.  Without the acquire, a weakly ordered CPU could
+ * let the fast path's single descent read some nodes from before those
+ * flips and some from after them.  It could then miss a key which a move
+ * only relocated.  On x86 the acquire costs nothing.
  */
 static inline
 bool ft_move_active(const struct cds_ft *ft)
@@ -5626,7 +5635,7 @@ bool ft_move_active(const struct cds_ft *ft)
 	 */
 	if (ft->rekey_always_coherent)
 		return true;
-	return uatomic_load(&ft->move_active) != 0;
+	return uatomic_load(&ft->move_active, CMM_ACQUIRE) != 0;
 }
 
 /*
