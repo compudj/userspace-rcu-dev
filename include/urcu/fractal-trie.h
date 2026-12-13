@@ -177,7 +177,10 @@
  *       duration of the read, OR
  *     - the caller guarantees mutual exclusion against concurrent
  *       mutations on this trie (e.g. by holding a lock that
- *       serialises all mutations).
+ *       serialises all mutations).  Bulk operations are mutations
+ *       too: cds_ft_graft, cds_ft_graft_swap, cds_ft_detach,
+ *       cds_ft_merge, cds_ft_merge_at, cds_ft_rekey_graft and
+ *       cds_ft_rekey_merge.
  *
  *   Exclusive mode:
  *     - the caller guarantees mutual exclusion against any
