@@ -251,6 +251,12 @@
  * If the RCU read-side lock is dropped, the cached position may
  * reference memory reclaimed after a grace period.
  *
+ * On an exclusive trie (cds_ft_make_exclusive), an update frees the
+ * memory it retires at once, with no grace period.  So a cached position
+ * does not survive the caller's own updates, even under the read-side
+ * lock.  Before an update, call cds_ft_iter_bind_key() on each iterator
+ * which you reuse after it.
+ *
  * If you need to drop the RCU read-side lock between operations, call
  * cds_ft_iter_bind_key() WHILE STILL HOLDING the lock.
  * cds_ft_iter_bind_key() snapshots the iterator's current key into its
