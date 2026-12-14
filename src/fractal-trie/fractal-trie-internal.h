@@ -287,7 +287,7 @@ struct ft_lane {
 	 * reads them while @active is not zero.  Earners write them at the
 	 * episode rate.
 	 */
-	const struct cds_ft_metadata *want_node[FT_LANE_WANT_K]
+	const struct ft_meta_core *want_node[FT_LANE_WANT_K]
 		__attribute__((aligned(64)));
 	unsigned long want_ep[FT_LANE_WANT_K] __attribute__((aligned(64)));
 };
@@ -1319,7 +1319,7 @@ struct ft_pub_rec {
 	 * parks only where the trie excludes every writer, and calls abort()
 	 * otherwise.
 	 */
-	struct cds_ft_metadata *owner[3];
+	struct ft_meta_core *owner[3];
 	/*
 	 * Per-edge: does the OP HOLD @owner's DLM lock?  This is the third
 	 * answer of the parentage triple.  @owner cannot replace it.
@@ -2055,6 +2055,216 @@ struct ft_pub_rec {
 #define FT_RAF_STAMP_OWN(s, id)	\
 	(((s) & 0xfffcUL) == FT_RAF_MAGIC && ((s) >> 16) == (id))
 
+/*
+ * struct ft_meta_core: the metadata words which a trie node, an ordinal
+ * cell and the three locks of struct cds_ft all have.  They are the state
+ * word, the word after it and the debug fields.  The word after the state
+ * word packs alloc_index, incoming_byte, heat and kind.  struct
+ * cds_ft_metadata ends with the core: see @core there.
+ *
+ * A cell or a lock uses only these words.  Code which may get the
+ * metadata of a cell or of a lock takes a struct ft_meta_core *.  So it
+ * cannot read a node-only field.
+ *
+ * The notes below describe the fields of the core, in order.  They were
+ * written next to each field of struct cds_ft_metadata.  Where a note
+ * says "this word" or "above", read the field which the note names.
+ */
+/*
+ * Per-node state word (doc/design/mcas-multiwriter-readiness.md
+ * §4.2).  One uintptr_t so a single committed flip-latch edge can carry
+ * a node-state change:
+ *   bit 0   FT_STATE_PROXY     -- in-band flip marker (set only mid-flip;
+ *                                 lets the scalar ride the flip-latch).
+ *   bit 1   FT_STATE_TOMBSTONE -- one-way LIVE->DEAD deleted latch (§4.B).
+ *   bits 2-10  nr_child        -- live-child count (max 256, 9 bits).
+ *   bits 11-18 FREE -- they used to hold parent_slot_offset, which now
+ *                                 lives in its OWN word
+ *                                 (@parent_slot_offset of struct
+ *                                 cds_ft_metadata).  A word
+ *                                 cannot be owned by two locks.  The
+ *                                 offset is PARENT-owned, while this
+ *                                 word is node-owned.
+ *   bit 19     FT_STATE_LOCK  -- the reversible per-node writer lock.
+ * Access nr_child / parent_slot_offset ONLY via the ft_meta_nr_child* /
+ * ft_meta_parent_slot_offset* helpers.  They mask their own field and
+ * preserve the others.  Never read/write the word directly.
+ */
+/*
+ * ☞ THE SLOT REGISTER above is authoritative.  This word is the one
+ * with a PROTOCOL rather than a single kind.  ft-mutation-helpers.h's
+ * "THE STATE-WORD PROTOCOL" states it step by step:
+ *   - The LOCK TAKE is a plain CAS, outside any txn
+ *     (ft_dlm_lock_now).  It IS the arbitration point: an SW take
+ *     would hand two ops the same node.
+ *   - The tombstone, the lock release and a recorded nr_child delta
+ *     are SW on an armed txn.
+ * ☠ DO NOT SUBSTITUTE A GUARD FOR THE TAKE.  Under the MCAS engine, an
+ * MW {live->live} validate on this word was not arbitrated against a
+ * peer's SW park: the validator lost silently.  Under the single-writer
+ * engine a record cannot fail, so it validates nothing.  Ownership is
+ * taken, never observed.
+ * ☠ A state edge routed through an ft_ord_cell_edge MUST set
+ * .tag = FT_STATE_PROXY.  See note (2) in the register.
+ */
+
+/*
+ * Packed bitfield -- small fields in a single uint32_t.
+ *
+ * nr_child lives in @state above, not here.  parent_slot_offset does
+ * NOT live in @state: §8.3 gave it its OWN word (@parent_slot_offset),
+ * because a word cannot be owned by two locks.  The slot offset is
+ * PARENT-owned, while @state is node-owned.  Sharing them
+ * self-deadlocked the offset setter against its own node's LOCK bit.
+ * Access it via the ft_meta_parent_slot_offset* helpers.
+ *
+ * alloc_index:            near: FT_ALLOC_INDEX_BITS + 3 spare bits of
+ *                         headroom above the page_size >>
+ *                         FT_ALLOC_ORDER_MIN minimum; far: a separate
+ *                         uint32_t (see below).
+ */
+/*
+ * @alloc_index with FT_FAR_METADATA: a 2 MiB far macro-block holds
+ * far more than 256 items (e.g. ~18 700 order-5 nodes).  That overflows the FT_ALLOC_INDEX_BITS (8-bit)
+ * packed field.  Store alloc_index in the struct's TAIL WORD, which it
+ * shares with @incoming_byte.  This costs no additional word and leaves
+ * every field above it untouched.  24 bits (16 M) is ample for a 2 MiB
+ * block.  The top 8 bits carry incoming_byte (below), so the tail
+ * needs no separate byte.
+ */
+/*
+ * ☞ Register: THIS TAIL WORD IS NOT TRANSACTED.  @alloc_index is written
+ * once by the allocator.  @incoming_byte is the last byte of the item's
+ * key path.  It is CHANGED only on an item which no reader reaches,
+ * before it is published.  A placement of a live item finds the value
+ * already there and skips the store (ft_meta_incoming_byte_place).
+ * That is what makes an unlocked, untransacted byte legal.  Its only
+ * ordering is the release of the parent pointer that follows the
+ * store.  So a reader's up-walk must acquire @parent_word BEFORE
+ * reading the byte.
+ * ☞ @incoming_byte IS A BYTE OF ITS OWN, not a bitfield of this word.
+ * A bitfield store is a read-modify-write of the whole word, done
+ * while the up-walk reads the byte: a data race, which ThreadSanitizer
+ * reports.  As a member it is a separate memory location.  It is
+ * stored and loaded with relaxed atomic accesses wherever a reader
+ * can reach the item (ft_meta_incoming_byte{,_set}).  It still fills
+ * the last byte of the tail word, so the struct keeps its size.  A
+ * value that must be coherent with a structural flip belongs in
+ * @state.
+ */
+/*
+ * @alloc_index without FT_FAR_METADATA: it is packed into the tail
+ * word, sized with 3 spare bits of headroom above the
+ * FT_ALLOC_INDEX_BITS minimum needed to index a page-sized range.
+ */
+/*
+ * @incoming_byte: the branch byte on the parent->this edge, the last
+ * byte of the key path to this node.  An UPWARD key rebuild (ft_rebuild_key_upwalk) thus
+ * recovers each level's byte in O(1), with no in-leaf key copy and no
+ * parent-bitmap inversion.  This is the structural key source that
+ * lets the ordered-list walk materialize its result key WITHOUT a
+ * speculative_key_offset (e.g. an EAGER trie).
+ *   - under an internal parent: the byte which indexes the slot.
+ *   - under a compressed parent: the run's last key byte.  The up-walk
+ *     takes it from the run there.  But a split of the run moves this
+ *     node under an internal parent, where the up-walk reads it.
+ *   - external head: stored in the head's CELL metadata (the cell is the
+ *     head's metadata record), set to the key's last byte at insert.
+ * It is stored at every placement, and CHANGED only while no reader
+ * reaches the item, before it is published.
+ * Without FT_FAR_METADATA: shares the struct's tail word with @alloc_index, so it
+ * costs no additional word and leaves every field above it untouched.
+ */
+/*
+ * @heat_epoch and @heat: the 16-bit epoch of the last store of the
+ * heat of an uncounted node of a dynamic rank-stats trie, and that
+ * heat (design section 5.4, ft_rank_heat_at).  The heat is only a
+ * signal.  Any thread loads and stores it relaxed, without a lock.
+ * A lost update is fine.  In @nr_keys, each update would need a CAS
+ * to keep the state, the count and a parked proxy.  Each field is
+ * a plain field, not a bitfield, so each is a separate memory
+ * location.  On 64-bit, they fill the tail padding, so struct
+ * cds_ft_metadata keeps its 48 bytes.  On 32-bit, the struct grows by 4 bytes, to
+ * 28.  Both are 0 on a fresh node (zeroed allocation).
+ */
+/*
+ * E.2 exclusion-oracle stamp: which thread currently claims this
+ * NODE's exclusion, and from where.  The claim is made at the acquire
+ * primitives (ft_hold_trace_note).  It is yielded when the covering
+ * lock's release records (ft_hold_trace_drop).
+ *
+ * Two writers that both claim this node stamp HERE, and the second
+ * claim aborts with both owners named.
+ *
+ * The allocator's metadata memset zeroes the stamp.  The free-poison
+ * lands only after the GP that follows the release, so a yield always
+ * precedes it.
+ */
+/*
+ * The ANCHOR the owner's site DERIVED for this member: the word it
+ * actually locked.  The member-keyed stamp exists to catch two ops
+ * covering one node through DIFFERENT anchor derivations.  Only the
+ * anchors distinguish that class from a genuine two-system collision.
+ */
+/*
+ * @dbg_lock_gen (FT_DEBUG_LANE_HOLDS): bumped by ft_lh_note_take.  See
+ * THE LANE-HOLDS DETECTOR.
+ */
+/* @raf_freed (FT_RAF_PROBE): FT_RAF_STAMP() at the free, 0 once allocated. */
+
+#ifdef FT_FAR_METADATA
+# define FT_META_CORE_INDEX_	uint32_t alloc_index:24;
+#else
+# define FT_META_CORE_INDEX_	uint32_t alloc_index:(FT_ALLOC_INDEX_BITS + 3);
+#endif
+#ifdef FEATURE_FT_HOLD_TRACE
+# define FT_META_CORE_HOLD_TRACE_					\
+	unsigned long dbg_owner_tid;					\
+	const char *dbg_owner_fn;					\
+	int dbg_owner_line;						\
+	const struct ft_meta_core *dbg_owner_anchor;
+#else
+# define FT_META_CORE_HOLD_TRACE_
+#endif
+#ifdef FT_DEBUG_LANE_HOLDS
+# define FT_META_CORE_LANE_HOLDS_	unsigned long dbg_lock_gen;
+#else
+# define FT_META_CORE_LANE_HOLDS_
+#endif
+#ifdef FT_RAF_PROBE
+# define FT_META_CORE_RAF_	unsigned long raf_freed;
+#else
+# define FT_META_CORE_RAF_
+#endif
+#define FT_META_CORE_FIELDS_						\
+	uintptr_t state;						\
+	FT_META_CORE_INDEX_						\
+	uint8_t incoming_byte;						\
+	uint16_t heat_epoch;						\
+	uint8_t heat;							\
+	uint8_t kind;							\
+	FT_META_CORE_HOLD_TRACE_					\
+	FT_META_CORE_LANE_HOLDS_					\
+	FT_META_CORE_RAF_
+
+/*
+ * @kind says what a core belongs to: a trie node, an ordinal cell or a
+ * lock.  The locks are root_lock, ord_begin_lock and ord_end_lock of
+ * struct cds_ft.  Allocation clears the metadata, so a node reads
+ * FT_META_KIND_NODE with no store.  The cell allocator and cds_ft_create
+ * set the other two kinds.  On LP64, @kind fills the last free byte of
+ * the word after @state.
+ */
+#define FT_META_KIND_NODE	0
+#define FT_META_KIND_CELL	1
+#define FT_META_KIND_LOCK	2
+
+struct ft_meta_core;
+
+struct ft_meta_core {
+	FT_META_CORE_FIELDS_
+};
+
 struct cds_ft_metadata {
 	/* 8-byte aligned fields. */
 	/*
@@ -2155,165 +2365,61 @@ struct cds_ft_metadata {
 	unsigned long nr_keys;
 
 	/*
-	 * Per-node state word (doc/design/mcas-multiwriter-readiness.md
-	 * §4.2).  One uintptr_t so a single committed flip-latch edge can carry
-	 * a node-state change:
-	 *   bit 0   FT_STATE_PROXY     -- in-band flip marker (set only mid-flip;
-	 *                                 lets the scalar ride the flip-latch).
-	 *   bit 1   FT_STATE_TOMBSTONE -- one-way LIVE->DEAD deleted latch (§4.B).
-	 *   bits 2-10  nr_child        -- live-child count (max 256, 9 bits).
-	 *   bits 11-18 FREE -- they used to hold parent_slot_offset, which now
-	 *                                 lives in its OWN word
-	 *                                 (@parent_slot_offset above).  A word
-	 *                                 cannot be owned by two locks.  The
-	 *                                 offset is PARENT-owned, while this
-	 *                                 word is node-owned.
-	 *   bit 19     FT_STATE_LOCK  -- the reversible per-node writer lock.
-	 * Access nr_child / parent_slot_offset ONLY via the ft_meta_nr_child* /
-	 * ft_meta_parent_slot_offset* helpers.  They mask their own field and
-	 * preserve the others.  Never read/write the word directly.
+	 * The core: see struct ft_meta_core above.  @core and the anonymous
+	 * struct name the same bytes, so m->state and m->core.state agree.
 	 */
-	/*
-	 * ☞ THE SLOT REGISTER above is authoritative.  This word is the one
-	 * with a PROTOCOL rather than a single kind.  ft-mutation-helpers.h's
-	 * "THE STATE-WORD PROTOCOL" states it step by step:
-	 *   - The LOCK TAKE is a plain CAS, outside any txn
-	 *     (ft_dlm_lock_now).  It IS the arbitration point: an SW take
-	 *     would hand two ops the same node.
-	 *   - The tombstone, the lock release and a recorded nr_child delta
-	 *     are SW on an armed txn.
-	 * ☠ DO NOT SUBSTITUTE A GUARD FOR THE TAKE.  Under the MCAS engine, an
-	 * MW {live->live} validate on this word was not arbitrated against a
-	 * peer's SW park: the validator lost silently.  Under the single-writer
-	 * engine a record cannot fail, so it validates nothing.  Ownership is
-	 * taken, never observed.
-	 * ☠ A state edge routed through an ft_ord_cell_edge MUST set
-	 * .tag = FT_STATE_PROXY.  See note (2) in the register.
-	 */
-	uintptr_t state;
-
-	/*
-	 * Packed bitfield -- small fields in a single uint32_t.
-	 *
-	 * nr_child lives in @state above, not here.  parent_slot_offset does
-	 * NOT live in @state: §8.3 gave it its OWN word (@parent_slot_offset),
-	 * because a word cannot be owned by two locks.  The slot offset is
-	 * PARENT-owned, while @state is node-owned.  Sharing them
-	 * self-deadlocked the offset setter against its own node's LOCK bit.
-	 * Access it via the ft_meta_parent_slot_offset* helpers.
-	 *
-	 * alloc_index:            near: FT_ALLOC_INDEX_BITS + 3 spare bits of
-	 *                         headroom above the page_size >>
-	 *                         FT_ALLOC_ORDER_MIN minimum; far: a separate
-	 *                         uint32_t (see below).
-	 */
-#ifdef FT_FAR_METADATA
-	/*
-	 * A 2 MiB far macro-block holds far more than 256 items (e.g. ~18 700
-	 * order-5 nodes).  That overflows the FT_ALLOC_INDEX_BITS (8-bit)
-	 * packed field.  Store alloc_index in the struct's TAIL WORD, which it
-	 * shares with @incoming_byte.  This costs no additional word and leaves
-	 * every field above it untouched.  24 bits (16 M) is ample for a 2 MiB
-	 * block.  The top 8 bits carry incoming_byte (below), so the tail
-	 * needs no separate byte.
-	 */
-	/*
-	 * ☞ Register: THIS TAIL WORD IS NOT TRANSACTED.  @alloc_index is written
-	 * once by the allocator.  @incoming_byte is the last byte of the item's
-	 * key path.  It is CHANGED only on an item which no reader reaches,
-	 * before it is published.  A placement of a live item finds the value
-	 * already there and skips the store (ft_meta_incoming_byte_place).
-	 * That is what makes an unlocked, untransacted byte legal.  Its only
-	 * ordering is the release of the parent pointer that follows the
-	 * store.  So a reader's up-walk must acquire @parent_word BEFORE
-	 * reading the byte.
-	 * ☞ @incoming_byte IS A BYTE OF ITS OWN, not a bitfield of this word.
-	 * A bitfield store is a read-modify-write of the whole word, done
-	 * while the up-walk reads the byte: a data race, which ThreadSanitizer
-	 * reports.  As a member it is a separate memory location.  It is
-	 * stored and loaded with relaxed atomic accesses wherever a reader
-	 * can reach the item (ft_meta_incoming_byte{,_set}).  It still fills
-	 * the last byte of the tail word, so the struct keeps its size.  A
-	 * value that must be coherent with a structural flip belongs in
-	 * @state.
-	 */
-	uint32_t alloc_index:24;
-	uint8_t incoming_byte;
-#else
-	/*
-	 * Near metadata: alloc_index is packed into this word, sized with
-	 * 3 spare bits of headroom above the FT_ALLOC_INDEX_BITS minimum
-	 * needed to index a page-sized range.
-	 */
-	uint32_t alloc_index:(FT_ALLOC_INDEX_BITS + 3);
-	/*
-	 * Branch byte on the parent->this edge: the last byte of the key path
-	 * to this node.  An UPWARD key rebuild (ft_rebuild_key_upwalk) thus
-	 * recovers each level's byte in O(1), with no in-leaf key copy and no
-	 * parent-bitmap inversion.  This is the structural key source that
-	 * lets the ordered-list walk materialize its result key WITHOUT a
-	 * speculative_key_offset (e.g. an EAGER trie).
-	 *   - under an internal parent: the byte which indexes the slot.
-	 *   - under a compressed parent: the run's last key byte.  The up-walk
-	 *     takes it from the run there.  But a split of the run moves this
-	 *     node under an internal parent, where the up-walk reads it.
-	 *   - external head: stored in the head's CELL metadata (the cell is the
-	 *     head's metadata record), set to the key's last byte at insert.
-	 * It is stored at every placement, and CHANGED only while no reader
-	 * reaches the item, before it is published.
-	 * Near layout: shares the struct's tail word with @alloc_index, so it
-	 * costs no additional word and leaves every field above it untouched.
-	 */
-	uint8_t incoming_byte;
-#endif
-	/*
-	 * @heat_epoch and @heat: the 16-bit epoch of the last store of the
-	 * heat of an uncounted node of a dynamic rank-stats trie, and that
-	 * heat (design section 5.4, ft_rank_heat_at).  The heat is only a
-	 * signal.  Any thread loads and stores it relaxed, without a lock.
-	 * A lost update is fine.  In @nr_keys, each update would need a CAS
-	 * to keep the state, the count and a parked proxy.  Each field is
-	 * a plain field, not a bitfield, so each is a separate memory
-	 * location.  On 64-bit, they fill the tail padding, so the struct
-	 * keeps its 48 bytes.  On 32-bit, the struct grows by 4 bytes, to
-	 * 28.  Both are 0 on a fresh node (zeroed allocation).
-	 */
-	uint16_t heat_epoch;
-	uint8_t heat;
-#ifdef FEATURE_FT_HOLD_TRACE
-	/*
-	 * E.2 exclusion-oracle stamp: which thread currently claims this
-	 * NODE's exclusion, and from where.  The claim is made at the acquire
-	 * primitives (ft_hold_trace_note).  It is yielded when the covering
-	 * lock's release records (ft_hold_trace_drop).
-	 *
-	 * Two writers that both claim this node stamp HERE, and the second
-	 * claim aborts with both owners named.
-	 *
-	 * The allocator's metadata memset zeroes the stamp.  The free-poison
-	 * lands only after the GP that follows the release, so a yield always
-	 * precedes it.
-	 */
-	unsigned long dbg_owner_tid;
-	const char *dbg_owner_fn;
-	int dbg_owner_line;
-	/*
-	 * The ANCHOR the owner's site DERIVED for this member: the word it
-	 * actually locked.  The member-keyed stamp exists to catch two ops
-	 * covering one node through DIFFERENT anchor derivations.  Only the
-	 * anchors distinguish that class from a genuine two-system collision.
-	 */
-	const struct cds_ft_metadata *dbg_owner_anchor;
-#endif
-#ifdef FT_DEBUG_LANE_HOLDS
-	/* Bumped by ft_lh_note_take: see THE LANE-HOLDS DETECTOR. */
-	unsigned long dbg_lock_gen;
-#endif
-#ifdef FT_RAF_PROBE
-	/* FT_RAF_PROBE: FT_RAF_STAMP() at the free, 0 once allocated. */
-	unsigned long raf_freed;
-#endif
+	union {
+		struct ft_meta_core core;
+		struct {
+			FT_META_CORE_FIELDS_
+		};
+	};
 };
+
+urcu_static_assert(offsetof(struct cds_ft_metadata, core) ==
+		offsetof(struct cds_ft_metadata, state),
+		"the core starts at the state word",
+		ft_meta_core_starts_at_state);
+urcu_static_assert(offsetof(struct cds_ft_metadata, core) +
+		offsetof(struct ft_meta_core, incoming_byte) ==
+		offsetof(struct cds_ft_metadata, incoming_byte),
+		"m->incoming_byte and m->core.incoming_byte are the same byte",
+		ft_meta_core_same_word5);
+urcu_static_assert(sizeof(struct cds_ft_metadata) ==
+		offsetof(struct cds_ft_metadata, core) +
+		sizeof(struct ft_meta_core),
+		"the core is the tail of the metadata",
+		ft_meta_core_is_tail);
+#if CAA_BITS_PER_LONG == 64 && !defined(FEATURE_FT_HOLD_TRACE) && \
+		!defined(FT_DEBUG_LANE_HOLDS) && !defined(FT_RAF_PROBE)
+urcu_static_assert(sizeof(struct ft_meta_core) == 2 * sizeof(uintptr_t),
+		"on LP64, the core is two words: @kind fits after @heat",
+		ft_meta_core_two_words);
+#endif
+
+/*
+ * Return the node metadata of @core.  Return NULL when @core is NULL or
+ * belongs to a cell or a lock of struct cds_ft.  Only a node has the
+ * words before the core.
+ */
+static inline
+struct cds_ft_metadata *ft_core_node(struct ft_meta_core *core)
+{
+	if (!core || core->kind != FT_META_KIND_NODE)
+		return NULL;
+	return caa_container_of(core, struct cds_ft_metadata, core);
+}
+
+/*
+ * Return the core of node metadata @m, or NULL when @m is NULL.  Use it
+ * where @m may be NULL.  Where it cannot be, use &m->core.  The result
+ * keeps the const of @m.
+ */
+#define FT_META_CORE(m) ({						\
+	__typeof__(m) __ft_mc_m = (m);					\
+									\
+	__ft_mc_m ? &__ft_mc_m->core : NULL;				\
+})
 
 /*
  * nr_child accessors -- nr_child lives in @state bits 2+, with the proxy
@@ -2329,7 +2435,8 @@ unsigned int ft_state_nr_child(uintptr_t state)
 }
 
 /*
- * Load @meta's state word.  Other threads change it with atomic operations.
+ * Load the state word of @core.  Other threads change it with atomic
+ * operations.
  * A volatile load of it (CMM_LOAD_SHARED()) is a data race in the C11 model,
  * and ThreadSanitizer reports it.  So use an atomic load, and keep the
  * cmm_smp_rmc() of CMM_LOAD_SHARED().
@@ -2370,10 +2477,23 @@ void ft_raf_hit(unsigned long stamp, const char *file, int line);
 #endif
 
 static inline
-uintptr_t ft_meta_state_load(const struct cds_ft_metadata *meta)
+uintptr_t ft_core_state_load(const struct ft_meta_core *core)
 {
 	cmm_smp_rmc();
-	return uatomic_load(&meta->state, CMM_RELAXED);
+	return uatomic_load(&core->state, CMM_RELAXED);
+}
+#ifdef FT_RAF_PROBE
+#define ft_core_state_load(c) FT_RAF_READ(ft_core_state_load, c)
+#endif
+
+/*
+ * ft_core_state_load for a node.  The parentheses skip the RAF macro of
+ * ft_core_state_load: the caller's RAF macro already checked @meta.
+ */
+static inline
+uintptr_t ft_meta_state_load(const struct cds_ft_metadata *meta)
+{
+	return (ft_core_state_load)(&meta->core);
 }
 #ifdef FT_RAF_PROBE
 #define ft_meta_state_load(m) FT_RAF_READ(ft_meta_state_load, m)
@@ -2539,18 +2659,37 @@ static unsigned int ft_dt_ib_store_probe(const struct cds_ft_metadata *meta,
  * reaches (ft_meta_incoming_byte_place).
  */
 static inline
+uint8_t ft_core_incoming_byte(const struct ft_meta_core *core)
+{
+	return uatomic_load(&core->incoming_byte, CMM_RELAXED);
+}
+#ifdef FT_RAF_PROBE
+#define ft_core_incoming_byte(c) FT_RAF_READ_RD(ft_core_incoming_byte, c)
+#endif
+
+/*
+ * ft_core_incoming_byte for a node.  The parentheses skip the RAF macro of
+ * ft_core_incoming_byte: the caller's RAF macro already checked @meta.
+ */
+static inline
 uint8_t ft_meta_incoming_byte(const struct cds_ft_metadata *meta)
 {
-	return uatomic_load(&meta->incoming_byte, CMM_RELAXED);
+	return (ft_core_incoming_byte)(&meta->core);
 }
 #ifdef FT_RAF_PROBE
 #define ft_meta_incoming_byte(m) FT_RAF_READ_RD(ft_meta_incoming_byte, m)
 #endif
 
 static inline
+void ft_core_incoming_byte_set(struct ft_meta_core *core, uint8_t byte)
+{
+	uatomic_store(&core->incoming_byte, byte, CMM_RELAXED);
+}
+
+static inline
 void ft_meta_incoming_byte_set(struct cds_ft_metadata *meta, uint8_t byte)
 {
-	uatomic_store(&meta->incoming_byte, byte, CMM_RELAXED);
+	ft_core_incoming_byte_set(&meta->core, byte);
 }
 
 static inline
@@ -2579,6 +2718,12 @@ void ft_meta_parent_slot_offset_set(struct cds_ft_metadata *meta, unsigned int o
  * Read the one-way LIVE->DEAD tombstone (state bit 1, §4.B freeze-on-free).
  * True once the node has been marked dead at retire (before its unlink commit).
  */
+static inline
+bool ft_core_tombstone(const struct ft_meta_core *core)
+{
+	return (ft_core_state_load(core) & FT_STATE_TOMBSTONE) != 0;
+}
+
 static inline
 bool ft_meta_tombstone(const struct cds_ft_metadata *meta)
 {
@@ -3574,8 +3719,8 @@ struct cds_ft {
 	 * census's `sentinel` bucket).  "No node owns it" describes the
 	 * absence of an owner, not an impossibility.  So give them owners.
 	 *
-	 * Each is a full struct cds_ft_metadata and not a bare word, so that
-	 * every existing primitive works unchanged:
+	 * Each is a struct ft_meta_core and not a bare word.  So the lock
+	 * primitives handle it as they handle the lock of a node:
 	 * - ft_dlm_lock_now and ft_meta_lock_release CAS the same @state bit;
 	 * - ft_flip_txn_lock_register_held files the same anchor;
 	 * - ft_dlm_acquire_set sorts them by address alongside node anchors.
@@ -3589,9 +3734,9 @@ struct cds_ft {
 	 * nodes and never handed to a descent.  A lock-only ft_dlm_member
 	 * names them.
 	 */
-	struct cds_ft_metadata ord_begin_lock;	/* &ord_sentinel.node.next */
-	struct cds_ft_metadata ord_end_lock;	/* &ord_sentinel.node.prev */
-	struct cds_ft_metadata root_lock;	/* &root */
+	struct ft_meta_core ord_begin_lock;	/* &ord_sentinel.node.next */
+	struct ft_meta_core ord_end_lock;	/* &ord_sentinel.node.prev */
+	struct ft_meta_core root_lock;	/* &root */
 
 #ifdef FEATURE_FT_EXCL_VALIDATE
 	/*
@@ -4162,16 +4307,21 @@ static __thread unsigned long ft_wlock_depth;
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 # define FT_NLC_ARMED	1
 # define FT_NLC_RING	256
-static __thread const void *ft_nlc_ring[FT_NLC_RING];
+static __thread const struct ft_meta_core *ft_nlc_ring[FT_NLC_RING];
 static __thread unsigned int ft_nlc_n;
-# define FT_NLC_TAKE(m)							\
-	(ft_nlc_ring[ft_nlc_n++ % FT_NLC_RING] = (const void *) (m))
+/* Typed, so that a node's metadata cannot be noted for its core. */
+static inline
+void ft_nlc_take(const struct ft_meta_core *m)
+{
+	ft_nlc_ring[ft_nlc_n++ % FT_NLC_RING] = m;
+}
+# define FT_NLC_TAKE(m)		ft_nlc_take(m)
 static void ft_seam_held_check(const char *site);
 static void ft_lane_held_check(const char *site);
 
 /* Drop @m from this thread's ring: its lock ended without a release. */
 static inline
-void ft_nlc_forget(const void *m)
+void ft_nlc_forget(const struct ft_meta_core *m)
 {
 	unsigned int i;
 
@@ -5275,8 +5425,8 @@ static unsigned long ft_ba_seams_in_bulk __attribute__((unused));
  * a different gate than the table does (see the arm's own comment).
  */
 #if FT_DT_ARMED
-void ft_dt_note_freed(const struct cds_ft_metadata *m);
-void ft_dt_note_forgotten(const struct cds_ft_metadata *m);
+void ft_dt_note_freed(const struct ft_meta_core *m);
+void ft_dt_note_forgotten(const struct ft_meta_core *m);
 # define FT_DT_NOTE_FREED(m_)	ft_dt_note_freed(m_)
 # define FT_DT_NOTE_FORGOTTEN(m_)	ft_dt_note_forgotten(m_)
 #else
@@ -5302,8 +5452,8 @@ void ft_dt_note_forgotten(const struct cds_ft_metadata *m);
  * vanish because the ITEM WAS RECYCLED?  A reuse boundary answers precisely
  * that.
  */
-void ft_ll_mark_reuse(const struct cds_ft_metadata *m);
-void ft_ll_mark_freed(const struct cds_ft_metadata *m);
+void ft_ll_mark_reuse(const struct ft_meta_core *m);
+void ft_ll_mark_freed(const struct ft_meta_core *m);
 # define FT_LL_MARK_REUSE(m_)	ft_ll_mark_reuse(m_)
 # define FT_LL_MARK_FREED(m_)	ft_ll_mark_freed(m_)
 #else
@@ -7019,11 +7169,31 @@ struct cds_ft_metadata *cds_ft_alloc_compressed_item(struct cds_ft *ft, size_t i
 
 /*
  * Allocate one ordinal cell from the group's dedicated cell arena
- * (FT_ORD_CELL_ALLOC_ORDER, no bitmap).  Returns a metadata whose item is the
- * 32 B cell (cds_ft_metadata_to_item); freed via cds_ft_free_item.
+ * (FT_ORD_CELL_ALLOC_ORDER, no bitmap).  Return the 32 B cell itself, or
+ * NULL.  ft_cell_core returns its metadata core.  Free it with
+ * cds_ft_free_cell.
  */
 __attribute__((visibility("hidden")))
-struct cds_ft_metadata *cds_ft_alloc_cell_item(struct cds_ft *ft);
+void *cds_ft_alloc_cell_item(struct cds_ft *ft);
+
+/*
+ * Free a cell, given its core.  cds_ft_free_cell waits for a grace
+ * period.  cds_ft_free_cell_unpublished frees at once a cell that was
+ * never published.  Code that handles a cell holds only its core.  So
+ * it frees the cell through these, not through cds_ft_free_item.
+ */
+__attribute__((visibility("hidden")))
+void cds_ft_free_cell(struct cds_ft *ft, struct ft_meta_core *core);
+
+__attribute__((visibility("hidden")))
+void cds_ft_free_cell_unpublished(struct cds_ft *ft, struct ft_meta_core *core);
+
+/*
+ * The compactor's always-deferred free (cds_ft_free_item_deferred), for
+ * a cell.
+ */
+__attribute__((visibility("hidden")))
+void cds_ft_free_cell_deferred(struct cds_ft *ft, struct ft_meta_core *core);
 
 __attribute__((visibility("hidden")))
 void cds_ft_free_item(struct cds_ft *ft, struct cds_ft_metadata *metadata);
@@ -7200,6 +7370,13 @@ void ft_alloc_cache_bypass_end(struct cds_ft_group *g);
 /* True if @metadata's item lives in a range currently flagged recompact_private. */
 __attribute__((visibility("hidden")))
 bool cds_ft_metadata_in_recompact_private(struct cds_ft_metadata *metadata);
+
+/*
+ * The same question, asked of the item.  Code that handles a cell has
+ * no struct cds_ft_metadata to pass.
+ */
+__attribute__((visibility("hidden")))
+bool cds_ft_item_in_recompact_private(void *item);
 
 /* Always-deferred (call_rcu) free, even on exclusive tries: compactor use. */
 __attribute__((visibility("hidden")))

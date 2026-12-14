@@ -4677,7 +4677,7 @@ static unsigned int ft_dual_site_n;
 
 static
 void ft_dual_site_tally(const char *fn, int line, bool root,
-		struct cds_ft_metadata *owner, bool owner_held)
+		struct ft_meta_core *owner, bool owner_held)
 {
 	unsigned int i;
 
@@ -4845,7 +4845,7 @@ void ft_pub_rec_add_at(const char *fn, int line,
 		struct ft_pub_rec *rec, struct cds_ft_inode_flag **slot,
 		struct cds_ft_inode_flag *expected_old,
 		struct cds_ft_inode_flag *new_val, bool root,
-		struct cds_ft_metadata *owner, bool owner_held)
+		struct ft_meta_core *owner, bool owner_held)
 {
 	assert(rec->n < 3);
 #ifdef FT_DEBUG_DUAL_SITE
@@ -5278,8 +5278,8 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 						skip_slot == &ft->root,
 						skip_slot == &ft->root ||
 						!skip_owner_nf ? NULL :
-						ft_flag_to_metadata(ft,
-							skip_owner_nf),
+						&ft_flag_to_metadata(ft,
+							skip_owner_nf)->core,
 						ft_pub_slot_excluded(ft,
 							skip_slot,
 							dual_owner_held));
@@ -5327,7 +5327,7 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 		ft_pub_rec_add(rec, parent_slot, expected_old, new_child,
 			parent_slot == &ft->root,
 			parent_slot == &ft->root || !slot_owner_nf ? NULL :
-				ft_flag_to_metadata(ft, slot_owner_nf),
+				&ft_flag_to_metadata(ft, slot_owner_nf)->core,
 			ft_pub_slot_excluded(ft, parent_slot,
 				slot_owner_nf != NULL));
 	else if (*parent_slot != new_child)
@@ -5548,7 +5548,7 @@ void ft_head_stamp_incoming_byte(const struct cds_ft *ft,
 	void *prev;
 
 	struct cds_ft_compressed_node *cn = NULL;
-	struct cds_ft_metadata *cmeta;
+	struct ft_meta_core *cmeta;
 	uint8_t byte, old;
 
 	if (!slot || !parent_nf)
@@ -5607,8 +5607,8 @@ void ft_head_stamp_incoming_byte(const struct cds_ft *ft,
 	 * published.  In a debug build, abort when the byte changes on a
 	 * linked cell (ft_ib_cell_linked) of a trie which is not exclusive.
 	 */
-	cmeta = cds_ft_item_to_metadata(ft_ord_cell_ptr(prev));
-	old = ft_meta_incoming_byte(cmeta);
+	cmeta = ft_cell_core(ft_ord_cell_ptr(prev));
+	old = ft_core_incoming_byte(cmeta);
 	if (old == byte)
 		return;
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
@@ -5616,7 +5616,7 @@ void ft_head_stamp_incoming_byte(const struct cds_ft *ft,
 		ft_ib_changed_on_reachable(ft_ord_cell_ptr(prev), "CELL",
 			old, byte);
 #endif
-	ft_meta_incoming_byte_set(cmeta, byte);
+	ft_core_incoming_byte_set(cmeta, byte);
 }
 
 /*
@@ -5638,7 +5638,7 @@ static inline
 struct ft_ord_cell *ft_head_set_key_end_byte(const struct cds_ft *ft,
 		struct cds_ft_node *head, uint8_t byte, uint8_t *old)
 {
-	struct cds_ft_metadata *cmeta;
+	struct ft_meta_core *cmeta;
 	void *prev;
 
 	if (!head)
@@ -5646,10 +5646,10 @@ struct ft_ord_cell *ft_head_set_key_end_byte(const struct cds_ft *ft,
 	prev = ft_dereference_prev_resolved(head);
 	if (!prev || !((uintptr_t) prev & FT_ORD_CELL_TAG))
 		return NULL;
-	cmeta = cds_ft_item_to_metadata(ft_ord_cell_ptr(prev));
+	cmeta = ft_cell_core(ft_ord_cell_ptr(prev));
 	if (old)
-		*old = ft_meta_incoming_byte(cmeta);
-	ft_meta_incoming_byte_set(cmeta, byte);
+		*old = ft_core_incoming_byte(cmeta);
+	ft_core_incoming_byte_set(cmeta, byte);
 	return ft_ord_cell_ptr(prev);
 }
 
@@ -5944,7 +5944,7 @@ struct cds_ft_inode *alloc_cds_ft_node(struct cds_ft *ft,
 		return NULL;
 	}
 	/* A NEW INCARNATION of this address begins here (see FT_LL_REUSE). */
-	FT_LL_MARK_REUSE(metadata);
+	FT_LL_MARK_REUSE(&metadata->core);
 	p = cds_ft_metadata_to_item(metadata);
 	FT_TP(item_alloc, (const void *) p, 0, ft_type->order);
 #ifdef FT_DEBUG_DEL_TOMB
@@ -5977,7 +5977,7 @@ void free_cds_ft_node(struct cds_ft *ft, struct cds_ft_inode *node)
 {
 	struct cds_ft_metadata *metadata = cds_ft_item_to_metadata(node);
 
-	FT_LL_MARK_FREED(metadata);
+	FT_LL_MARK_FREED(&metadata->core);
 
 	FT_TP(item_free, (const void *) node, 0);
 	FT_TP(item_retire, (const void *) node, __builtin_return_address(0));

@@ -1170,12 +1170,15 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	urcu_txn_sw_list_init(&ft->ord_sentinel);
 	/*
 	 * The three ownerless words' lock anchors.  A zeroed @state is CLEAN,
-	 * which is what ft_dlm_lock_now expects to CAS from.  Nothing
-	 * else in cds_ft_metadata is read for a lock-only anchor.
+	 * which is what ft_dlm_lock_now expects to CAS from.  @kind marks a
+	 * lock, so ft_core_node returns NULL for it.
 	 */
 	memset(&ft->ord_begin_lock, 0, sizeof(ft->ord_begin_lock));
 	memset(&ft->ord_end_lock, 0, sizeof(ft->ord_end_lock));
 	memset(&ft->root_lock, 0, sizeof(ft->root_lock));
+	ft->ord_begin_lock.kind = FT_META_KIND_LOCK;
+	ft->ord_end_lock.kind = FT_META_KIND_LOCK;
+	ft->root_lock.kind = FT_META_KIND_LOCK;
 	/*
 	 * Effective per-trie speculative-key state.  It is true when both
 	 * hold:

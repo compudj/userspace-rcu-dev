@@ -186,6 +186,12 @@ void *ft_sw_resolve(void **slot, void *v, uintptr_t tag)
 		(void **) (uintptr_t) &(meta)->state,			\
 		(void *) ft_meta_state_load(meta), FT_STATE_PROXY))
 
+/* The same, for a core: a node's, a cell's or a lock's. */
+#define ft_core_state_read(core)					\
+	((uintptr_t) ft_sw_resolve(					\
+		(void **) (uintptr_t) &(core)->state,			\
+		(void *) ft_core_state_load(core), FT_STATE_PROXY))
+
 /*
  * Acquire-load @slot, parked under @tag, and resolve it within a resolve
  * section (urcu_txn_sw_resolve).

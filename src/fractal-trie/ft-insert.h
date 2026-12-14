@@ -220,7 +220,7 @@ struct ft_insert_commit {
 	 * P's acquire cannot dedupe: the acquire starts from an empty held
 	 * set, and per-node locking gives CN, P and CN's child three words.
 	 */
-	struct cds_ft_metadata *parent_locked_holder;
+	struct ft_meta_core *parent_locked_holder;
 	uintptr_t parent_locked_snap;
 	/*
 	 * The split's LIVE CHILD is CN's only child.  The split re-homes it
@@ -240,7 +240,7 @@ struct ft_insert_commit {
 	 * MW check on the child's state word.  It is now TAKEN.  One child,
 	 * not a fan.
 	 */
-	struct cds_ft_metadata *child_locked_holder;
+	struct ft_meta_core *child_locked_holder;
 	uintptr_t child_locked_snap;
 };
 
@@ -337,7 +337,7 @@ unsigned int ft_insert_created_registered(struct cds_ft *ft,
 		else
 			m = cds_ft_item_to_metadata(ft_node_ptr(f));
 		for (j = 0; j < ic->txn->nr_locks; j++) {
-			if (ic->txn->locks[j].meta == m) {
+			if (ic->txn->locks[j].meta == &m->core) {
 				n++;
 				break;
 			}
@@ -1532,7 +1532,7 @@ int ft_insert_park_external_nodes(struct cds_ft *ft,
 		return ic->txn->acquire_enomem ? -ENOMEM : -EAGAIN;
 	if (ft_dereference_external(metadata->external_nodes) != plan_old)
 		return -EAGAIN;
-	ft_flip_txn_record_reserved(ic->txn, /*owner=*/ metadata,
+	ft_flip_txn_record_reserved(ic->txn, /*owner=*/ FT_META_CORE(metadata),
 		(void **) &metadata->external_nodes,
 		(void *) plan_old, (void *) node);
 	ic->slot = (struct cds_ft_inode_flag **) &metadata->external_nodes;
@@ -3177,7 +3177,7 @@ int ft_attach_node(struct cds_ft *ft,
 				*slot_ptr = iter_node_flag;
 			} else {
 				ft_flip_txn_record_reserved(ic->txn,
-					/*owner=*/ metadata, (void **) slot_ptr,
+					/*owner=*/ FT_META_CORE(metadata), (void **) slot_ptr,
 					(void *) old_node_flag,
 					(void *) iter_node_flag);
 			}
@@ -3613,7 +3613,7 @@ check_error:
 
 static
 int ft_chain_node(struct cds_ft *ft, struct cds_ft_node *last_node,
-		struct cds_ft_node *node, struct cds_ft_metadata *holder)
+		struct cds_ft_node *node, struct ft_meta_core *holder)
 {
 	struct ft_flip_txn *t;
 	enum urcu_txn_status st;
@@ -4475,7 +4475,7 @@ restart_attempt:
 	if (precell)
 		precell->parent = NULL;
 	if (precell && key_len)
-		cds_ft_item_to_metadata(precell)->incoming_byte =
+		ft_cell_core(precell)->incoming_byte =
 			(uint8_t) key[key_len - 1];
 	iter_key = key;
 	nr_snapshot = 0;
@@ -4618,8 +4618,8 @@ restart_attempt:
 			ft_delay_writer();
 			if (external_nodes) {
 				struct cds_ft_node *iter_node, *last_node = NULL;
-				struct cds_ft_metadata *dup_hmeta = NULL;
-				struct cds_ft_metadata *dup_hmember = NULL;
+				struct ft_meta_core *dup_hmeta = NULL;
+				struct ft_meta_core *dup_hmember = NULL;
 				uintptr_t dup_hsnap = 0;
 
 				/*
@@ -4846,8 +4846,8 @@ restart_attempt:
 			struct cds_ft_node *iter_node, *last_node = NULL;
 			struct cds_ft_node *dup_head =
 				(struct cds_ft_node *) ft_node_ptr(d.nf);
-			struct cds_ft_metadata *dup_hmeta = NULL;
-			struct cds_ft_metadata *dup_hmember = NULL;
+			struct ft_meta_core *dup_hmeta = NULL;
+			struct ft_meta_core *dup_hmember = NULL;
 			uintptr_t dup_hsnap = 0;
 
 			/*
@@ -5356,7 +5356,7 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 	sedges[0].old_target = (struct ft_ord_cell *) nf;
 	sedges[0].new_target = (struct ft_ord_cell *) node;
 	/* @nfp is a slot in @pnf's body: {P}, taken just above this call. */
-	sedges[0].owner = ft_flag_to_metadata(ft, pnf);
+	sedges[0].owner = &ft_flag_to_metadata(ft, pnf)->core;
 	sedges[0].owner_held = sedges[0].owner != NULL;
 
 #ifdef FEATURE_FT_SKIP_COMPRESSED
@@ -5421,7 +5421,7 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 					cn->len);
 			/* edge 1: cn->child forward (exact descent) -- the word
 			 * lives in cn, which IS @pnf: {P}. */
-			sedges[1].owner = cn_meta;
+			sedges[1].owner = FT_META_CORE(cn_meta);
 			sedges[1].owner_held = true;
 			sedges[1].slot = (struct ft_ord_cell **) &cn->child;
 			sedges[1].old_target = (struct ft_ord_cell *)
@@ -5449,13 +5449,13 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 			ft_flag_to_metadata(ft, pnf);			\
 									\
 		if ((n_sedge) == 1) {					\
-			ft_sa_lane_ask(txn, actx, pm__, NULL);		\
+			ft_sa_lane_ask(txn, actx, FT_META_CORE(pm__), NULL);\
 		} else {						\
 			ft_sa_lane_ask(txn, actx,			\
 				ft_sa_owner_of_parent_word(ft,		\
 					rcu_dereference(pm__->parent_word)), \
 				NULL);					\
-			ft_sa_lane_ask(txn, actx, pm__, NULL);		\
+			ft_sa_lane_ask(txn, actx, FT_META_CORE(pm__), NULL);\
 		}							\
 	} while (0)
 #endif
@@ -5658,7 +5658,7 @@ int _cds_ft_insert_replace(struct cds_ft *ft,
 		 * position.
 		 */
 		if (key_len)
-			cds_ft_item_to_metadata(precell)->incoming_byte =
+			ft_cell_core(precell)->incoming_byte =
 				(uint8_t) key[key_len - 1];
 	}
 
@@ -5695,7 +5695,7 @@ restart_replace_attempt:
 	if (precell)
 		precell->parent = NULL;
 	if (precell && key_len)
-		cds_ft_item_to_metadata(precell)->incoming_byte =
+		ft_cell_core(precell)->incoming_byte =
 			(uint8_t) key[key_len - 1];
 
 	key_depth = key_len + 1;
@@ -5966,8 +5966,9 @@ restart_replace_attempt:
 				 * leaves it unnamed.
 				 */
 #ifndef FT_DEBUG_IR_PREFIX_UNNAMED
-				sedge.owner = metadata;
-				sedge.owner_held = ft_flip_txn_owns(txn, metadata);
+				sedge.owner = FT_META_CORE(metadata);
+				sedge.owner_held = ft_flip_txn_owns(txn,
+					FT_META_CORE(metadata));
 #endif
 				/*
 				 * On a peer-conflict ABORT the
@@ -6231,7 +6232,8 @@ restart_replace_attempt:
 				}
 #ifdef FT_DEBUG_STRUCT_ANCHOR
 				/* &metadata->external_nodes: the holder's own slot. */
-				ft_sa_lane_ask(txn, &actx, metadata, NULL);
+				ft_sa_lane_ask(txn, &actx,
+					FT_META_CORE(metadata), NULL);
 #endif
 				/*
 				 * @node takes over the displaced
@@ -6928,10 +6930,10 @@ enum cds_ft_status cds_ft_insert_replace(struct cds_ft *ft,
  * livelock this predicate first existed to stop.
  */
 static inline
-bool ft_replace_hold_covers(struct cds_ft *ft, const struct cds_ft_metadata *hm,
+bool ft_replace_hold_covers(struct cds_ft *ft, const struct ft_meta_core *hm,
 		struct cds_ft_inode_flag *parent_nf)
 {
-	return hm && ft_flag_to_metadata(ft, parent_nf) == hm;
+	return hm && &ft_flag_to_metadata(ft, parent_nf)->core == hm;
 }
 
 /*
@@ -6979,7 +6981,7 @@ void ft_replace_record_succ_prev(const struct cds_ft *ft,
  */
 static inline
 void ft_replace_cover_hold(struct ft_flip_txn *txn,
-		const struct cds_ft_metadata *hm, const struct ft_held_anchor *hh)
+		const struct ft_meta_core *hm, const struct ft_held_anchor *hh)
 {
 #ifndef FT_DEBUG_REPLACE_HOLD_UNCOVERED
 	if (txn && hm)
@@ -7006,7 +7008,7 @@ void ft_replace_cover_hold(struct ft_flip_txn *txn,
  * settled its links before the status plumbing runs.
  */
 static inline
-enum cds_ft_status ft_replace_exit(struct cds_ft_metadata **hm,
+enum cds_ft_status ft_replace_exit(struct ft_meta_core **hm,
 		enum cds_ft_status s)
 {
 	if (*hm) {
@@ -7057,7 +7059,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	struct cds_ft_inode_flag **pub_slot;
 	struct cds_ft_compressed_node *cn = NULL;
 	struct cds_ft_inode_flag *lock_nf = NULL;	/* the word {L} holds */
-	struct cds_ft_metadata *hm = NULL;		/* the hold, released once */
+	struct ft_meta_core *hm = NULL;		/* the hold, released once */
 	/*
 	 * {L}'s context and held anchor.  They are at FUNCTION scope because
 	 * the PUBLISH needs them.  §9.3's third lock-set member (the SKIP_X

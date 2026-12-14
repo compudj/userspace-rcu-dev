@@ -689,7 +689,7 @@ sweep:
 				 * the designed flow.  Taking a dead word
 				 * hard-refuses forever (the exp-MW storm).
 				 */
-				if (!(ft_meta_state_load(marks[i].lock) &
+				if (!(ft_core_state_load(marks[i].lock) &
 						FT_STATE_TOMBSTONE))
 					marks[i].shared = true;
 			}
@@ -1337,7 +1337,7 @@ void ft_open_txn_free_check(const struct cds_ft_metadata *metadata)
 
 	for (t = ft_open_txns; t; t = t->open_next) {
 		for (i = 0; i < t->nr_locks; i++) {
-			if (t->locks[i].meta != metadata)
+			if (t->locks[i].meta != &metadata->core)
 				continue;
 			fprintf(stderr, "FT UNPUBLISHED FREE OF A REGISTERED "
 				"LOCK: item %p is entry %u%s of open flip txn "

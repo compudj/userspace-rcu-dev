@@ -500,8 +500,10 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 				return 0;
 			}
 			/* 3. re-homed or fenced by an EARLIER step of this op. */
-			if (pr || ft_lock_ctx_holds(ctx, cm, &hs, &rat)) {
-				bool held_earlier = ft_lock_ctx_holds(ctx, cm,
+			if (pr || ft_lock_ctx_holds(ctx, FT_META_CORE(cm), &hs,
+				&rat)) {
+				bool held_earlier = ft_lock_ctx_holds(ctx,
+					FT_META_CORE(cm),
 					&hs, &rat);
 				void *old_pw, *new_pw;
 				bool sw;
@@ -530,7 +532,8 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 				new_pw = ft_parent_word(ft, new_flag);
 				sw = pr ? ft_txn_rec_sw(pr) : held_earlier;
 				if (sw)
-					ft_flip_txn_record_reserved(txn, cm,
+					ft_flip_txn_record_reserved(txn,
+						FT_META_CORE(cm),
 						(void **) &cm->parent_word, old_pw,
 						new_pw);
 				else {
@@ -554,7 +557,8 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 				if (!held_earlier &&
 						!ft_txn_recorded(txn->mtxn,
 							(void **) &cm->state) &&
-						!ft_flip_txn_releases_after(txn, cm)) {
+						!ft_flip_txn_releases_after(txn,
+							FT_META_CORE(cm))) {
 					FT_GUARD_STOP("rekey re-home guard",
 						&cm->state);
 				}
@@ -2279,7 +2283,7 @@ void ft_rekey_fold_sweep_orphan_marks(struct ft_held_anchor *held, int *nr_held,
 			 * SCRUB only RELEASED-LIVE: a TOMBSTONED word is a
 			 * CONSUMED fence and must keep answering holds().
 			 */
-			if (!(ft_meta_state_load(held[i].lock) &
+			if (!(ft_core_state_load(held[i].lock) &
 					FT_STATE_TOMBSTONE))
 				held[i].shared = true;
 		}
@@ -3539,7 +3543,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * @graft_c is the one it retires. @graft_p is the one it releases.
 	 */
 	struct cds_ft_inode_flag *graft_c = NULL, *graft_p = NULL, *cn_flag = NULL;
-	struct cds_ft_metadata *pp_meta = NULL;	/* GLUE publish-parent fence WE own */
+	struct ft_meta_core *pp_meta = NULL;	/* GLUE publish-parent fence WE own */
+	struct cds_ft_metadata *pp_node;	/* the node @pp_meta fences */
 	uintptr_t pp_snap = 0;
 	/* ...unless it DEDUPED onto a word an earlier step of this op took. */
 	bool pp_shared = false;
@@ -5223,15 +5228,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * lock.  Otherwise ft_glue_txn_commit_edges would degrade an
 		 * acquire miss to a §4.B guard.
 		 */
-		pp_meta = ft_flag_to_metadata(ft, d_dst.up[0].nf);
+		pp_node = ft_flag_to_metadata(ft, d_dst.up[0].nf);
 		{
 			struct ft_lock_ctx dctx;
 			struct ft_held_anchor pph;
 
 			/* The DST descent dates this one: it IS its parent slot. */
 			ft_lock_ctx_init(&dctx, txn, optxn);
-			if (!pp_meta || ft_acquire_member(ft, &dctx,
-					d_dst.up[0].nf, pp_meta, &pph)) {
+			if (!pp_node || ft_acquire_member(ft, &dctx,
+					d_dst.up[0].nf, pp_node, &pph)) {
 				pp_meta = NULL;
 				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
@@ -7111,7 +7116,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			ppctx.held.extra = marks;
 			ppctx.held.nr_extra = nr_marks;
-			pp_meta = ft_flag_to_metadata(ft, glue.publish_parent);
+			pp_node = ft_flag_to_metadata(ft, glue.publish_parent);
 
 			/*
 			 * The publish parent came from the glue, not from a
@@ -7119,7 +7124,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * node this descent never passed voids the attempt.
 			 */
 			if (ft_acquire_member(ft, &ppctx,
-						glue.publish_parent, pp_meta,
+						glue.publish_parent, pp_node,
 							&pph)) {
 				pp_meta = NULL;
 				ret = FT_REKEY_EAGAIN();
@@ -7232,7 +7237,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * release fail-safed it into an MW promotion
 				 * nothing audited.
 				 */
-				glue.caller_holder = cm;
+				glue.caller_holder = FT_META_CORE(cm);
 			}
 		}
 		/*
@@ -8627,13 +8632,13 @@ detach_bail:
 			uatomic_inc(&ft_yield_rs_bail);
 			if ((s_top_prime && !ft_node_external(s_top_prime) &&
 					ft_flip_txn_registers(txn,
-						ft_flag_to_metadata(ft,
-							s_top_prime))) ||
+						&ft_flag_to_metadata(ft,
+							s_top_prime)->core)) ||
 					(detach_rc.new_flag &&
 					ft_flip_txn_registers(txn,
-						cds_ft_item_to_metadata(
+						&cds_ft_item_to_metadata(
 							ft_node_ptr(
-							detach_rc.new_flag)))))
+							detach_rc.new_flag))->core)))
 				uatomic_inc(&ft_yield_rs_reg);
 #endif
 			pp_meta = NULL;	/* ft_glue_abort: single owner */
@@ -9244,7 +9249,7 @@ cells_done:
 	 * at @src_key has a fresh cell here.
 	 */
 	if (fresh_cell)		/* invisible: the live cell stays */
-		cds_ft_item_to_metadata(fresh_cell)->incoming_byte =
+		ft_cell_core(fresh_cell)->incoming_byte =
 			dst_ord[dst_len - 1];
 	/* 4. ONE commit of the whole stitch (consumes txn). */
 #ifdef FEATURE_FT_FAULT_INJECT
@@ -9352,7 +9357,7 @@ cells_done:
 
 			for (sc_i = 0; sc_i < nr_marks; sc_i++)
 				if (marks[sc_i].txn_owned &&
-					!(ft_meta_state_load(marks[sc_i].lock) &
+					!(ft_core_state_load(marks[sc_i].lock) &
 						FT_STATE_TOMBSTONE))
 					marks[sc_i].shared = true;
 		}
@@ -9656,7 +9661,7 @@ bail_build:
 #ifdef FEATURE_FT_FAULT_INJECT
 	if (s_top_prime && !ft_node_external(s_top_prime) &&
 			ft_flip_txn_registers(txn,
-				ft_flag_to_metadata(ft, s_top_prime)))
+				&ft_flag_to_metadata(ft, s_top_prime)->core))
 		uatomic_inc(&ft_yield_stp_reg);
 #endif
 	cds_ft_alloc_reserve_drain(ft, &reserve);
@@ -9763,7 +9768,7 @@ sweep:
 				 * A released entry left listed is the
 				 * record-less stale frame of finding A.
 				 */
-				if (!(ft_meta_state_load(marks[i].lock) &
+				if (!(ft_core_state_load(marks[i].lock) &
 						FT_STATE_TOMBSTONE))
 					marks[i].shared = true;
 			}

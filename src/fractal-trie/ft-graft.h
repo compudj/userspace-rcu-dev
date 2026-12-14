@@ -2637,7 +2637,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		fresh_root = alloc_cds_ft_node(dst_ft, &ft_types[0], &fresh_meta);
 		if (!fresh_root) {
 			if (!dst_root_shared)
-				ft_meta_lock_release(dst_rmeta);
+				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
 			return CDS_FT_STATUS_MEMORY_ERROR;
 		}
 		/* Fresh root for @dst_ft: name its owner while still invisible. */
@@ -2679,7 +2679,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 
 		if (!dual_txn) {
 			if (!dst_root_shared)
-				ft_meta_lock_release(dst_rmeta);
+				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
 			free_cds_ft_node_unpublished(dst_ft, fresh_root);
 			return CDS_FT_STATUS_MEMORY_ERROR;
 		}
@@ -2784,7 +2784,8 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 			 *  - an abort CAS-clears it back to LIVE.
 			 * So no bail path past this point owes a clear.
 			 */
-			ft_flip_txn_lock_register(dual_txn, dst_rmeta,
+			ft_flip_txn_lock_register(dual_txn,
+				FT_META_CORE(dst_rmeta),
 				dst_root_snap);
 			ft_flip_txn_record_tombstone_locked(dual_txn, dst_rmeta,
 				dst_root_snap);

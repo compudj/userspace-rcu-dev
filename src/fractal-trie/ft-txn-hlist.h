@@ -1089,9 +1089,9 @@ struct ft_flip_txn;
 extern __thread struct ft_flip_txn *ft_hlist_why_ftxn;
 __thread struct ft_flip_txn *ft_hlist_why_ftxn;
 static inline bool ft_flip_txn_owns(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *owner);
+		const struct ft_meta_core *owner);
 static inline struct ft_txn *ft_flip_txn_handle(struct ft_flip_txn *t);
-static bool ft_hold_trace_holds(const struct cds_ft_metadata *lock);
+static bool ft_hold_trace_holds(const struct ft_meta_core *lock);
 /*
  * ☞ COUNT THE BAIL, DO NOT JUST PREVENT THE EVENT.  ft_hlist_chain_plan_ok
  * turns a stale plan into a retry BEFORE the freeze records anything.  So
@@ -1281,8 +1281,8 @@ void ft_hlist_why_tail(struct cds_ft *ft, struct ft_txn *txn,
 			uatomic_inc(&e->ftxn_stale);
 			ftxn = NULL;
 		}
-		reg = ftxn && hm && ft_flip_txn_owns(ftxn, hm);
-		led = hm && ft_hold_trace_holds(hm);	/* false without the ledger */
+		reg = ftxn && hm && ft_flip_txn_owns(ftxn, FT_META_CORE(hm));
+		led = hm && ft_hold_trace_holds(FT_META_CORE(hm));	/* false without the ledger */
 		if (reg)
 			uatomic_inc(&e->reg_own);
 		if (led)

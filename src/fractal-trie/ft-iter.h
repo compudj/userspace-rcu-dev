@@ -163,11 +163,10 @@ static void ft_upwalk_parent_violation(const struct cds_ft *ft,
 		cell ? (void *) cell->node : NULL,
 		cell ? (void *) cell->parent : NULL);
 	if (cell) {
-		struct cds_ft_metadata *cm = cds_ft_item_to_metadata(cell);
+		struct ft_meta_core *cm = ft_cell_core(cell);
 
-		fprintf(stderr, "  cell meta=%p parent_word=%p state=0x%lx\n",
-			(void *) cm, (void *) cm->parent_word,
-			(unsigned long) ft_meta_state_load(cm));
+		fprintf(stderr, "  cell core=%p state=0x%lx\n",
+			(void *) cm, (unsigned long) ft_core_state_load(cm));
 	}
 	if (from) {
 		struct cds_ft_metadata *fm = ft_flag_to_metadata(ft, from);
@@ -359,11 +358,11 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 		 * alone.  Unobserved in practice (see the load's measurement).
 		 * The arm is kept, not removed: a stamped cell would land here.
 		 */
-		struct cds_ft_metadata *hmeta = cds_ft_item_to_metadata(cell);
+		struct ft_meta_core *hmeta = ft_cell_core(cell);
 
 		if (pos == 0)
 			return 0;
-		out[--pos] = ft_meta_incoming_byte(hmeta);
+		out[--pos] = ft_core_incoming_byte(hmeta);
 	} else if (!ft_node_compressed(ft_resolve_skip_compressed(ft, nf))) {
 		/*
 		 * Parent is an internal (slot-array) node.  Write the head's edge
@@ -413,12 +412,11 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 		 * ONCE.
 		 */
 		if (!is_prefix) {
-			struct cds_ft_metadata *hmeta =
-				cds_ft_item_to_metadata(cell);
+			struct ft_meta_core *hmeta = ft_cell_core(cell);
 
 			if (pos == 0)
 				return 0;
-			out[--pos] = ft_meta_incoming_byte(hmeta);
+			out[--pos] = ft_core_incoming_byte(hmeta);
 		}
 	}
 	/* else parent compressed: the head byte is covered by its key_bytes. */

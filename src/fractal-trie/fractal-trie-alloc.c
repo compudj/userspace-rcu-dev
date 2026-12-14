@@ -1463,6 +1463,11 @@ bool cds_ft_metadata_in_recompact_private(struct cds_ft_metadata *metadata)
 	return cds_ft_metadata_to_range(metadata)->recompact_private;
 }
 
+bool cds_ft_item_in_recompact_private(void *item)
+{
+	return cds_ft_item_to_range(item)->recompact_private;
+}
+
 /*
  * Clear the metadata and the bitmap of a slot which bump allocation hands
  * out.
@@ -3752,11 +3757,17 @@ struct cds_ft_metadata *cds_ft_alloc_compressed_item(struct cds_ft *ft,
  * are never mixed with the internal-node or compressed-node arenas.
  */
 __attribute__((visibility("hidden")))
-struct cds_ft_metadata *cds_ft_alloc_cell_item(struct cds_ft *ft)
+void *cds_ft_alloc_cell_item(struct cds_ft *ft)
 {
-	return cds_ft_alloc_item_from(ft, &ft->group->cell_arena,
+	struct cds_ft_metadata *m;
+
+	m = cds_ft_alloc_item_from(ft, &ft->group->cell_arena,
 		"cds_ft_alloc_cell", FT_ORD_CELL_ALLOC_ORDER, false,
 		CDS_FT_ALLOC_KIND_CELL);
+	if (!m)
+		return NULL;
+	m->core.kind = FT_META_KIND_CELL;
+	return cds_ft_metadata_to_item(m);
 }
 
 /*
@@ -3778,7 +3789,7 @@ struct cds_ft_metadata *cds_ft_alloc_cell_item(struct cds_ft *ft)
 static
 void ft_free_note(struct cds_ft_metadata *metadata __attribute__((unused)))
 {
-	FT_DT_NOTE_FREED(metadata);
+	FT_DT_NOTE_FREED(&metadata->core);
 
 #ifdef FT_ENABLE_TRACING
 	/*
@@ -4332,6 +4343,30 @@ void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
 #else
 	cds_ft_do_free_item(metadata);
 #endif
+}
+
+/*
+ * Free a cell, given its core.  A cell's metadata slot still has the
+ * layout of a full struct cds_ft_metadata.  So these three functions
+ * recover it and call the generic free paths.  Only they turn a cell's
+ * core back into a struct cds_ft_metadata.
+ */
+void cds_ft_free_cell(struct cds_ft *ft, struct ft_meta_core *core)
+{
+	cds_ft_free_item(ft,
+		caa_container_of(core, struct cds_ft_metadata, core));
+}
+
+void cds_ft_free_cell_unpublished(struct cds_ft *ft, struct ft_meta_core *core)
+{
+	cds_ft_free_item_unpublished(ft,
+		caa_container_of(core, struct cds_ft_metadata, core));
+}
+
+void cds_ft_free_cell_deferred(struct cds_ft *ft, struct ft_meta_core *core)
+{
+	cds_ft_free_item_deferred(ft,
+		caa_container_of(core, struct cds_ft_metadata, core));
 }
 
 /*

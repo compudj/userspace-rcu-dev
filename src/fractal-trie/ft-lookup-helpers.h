@@ -268,11 +268,20 @@ bool ft_ord_empty(const struct cds_ft *ft)
  * The cell is an item of the group's dedicated cell arena (a uniform 32 B
  * item region, FT_ORD_CELL_ALLOC_ORDER).  So cells pack contiguously for the
  * dense ord-walk, and cds_ft_compact can RELOCATE them.  The paired metadata
- * slot is unused except for its rcu_head.  cds_ft_free_item reuses that
- * rcu_head to defer the free past a grace period.  cds_ft_metadata_to_item /
- * _item_to_metadata map between the cell and its metadata via the range
- * header.
+ * slot holds the rcu_head and a struct cds_ft_metadata.  A cell uses only
+ * the core of it (struct ft_meta_core).  The cell lock is its state word.
+ * The up-walk reads its @incoming_byte.  So code that reaches a cell's
+ * metadata takes the core, through ft_cell_core().  cds_ft_free_cell reuses
+ * the rcu_head to defer the free past a grace period.  The range header maps
+ * between the cell and its metadata.
  */
+
+/* Return the metadata core of @cell.  A cell uses no other metadata word. */
+static inline
+struct ft_meta_core *ft_cell_core(const struct ft_ord_cell *cell)
+{
+	return &cds_ft_item_to_metadata((void *) cell)->core;
+}
 
 /*
  * A FRESH CELL HANDED A PARKED PROXY AS ITS PARENT.  No caller copies an old
@@ -337,17 +346,15 @@ static
 void *ft_ord_cell_alloc(struct cds_ft *ft, struct cds_ft_node *node,
 		struct cds_ft_inode_flag *parent)
 {
-	struct cds_ft_metadata *meta;
 	struct ft_ord_cell *cell;
 
 #ifdef FT_CELL_PARENT_COPY_CHECK
 	if (caa_unlikely(ft_node_flip_proxy(parent)))
 		ft_cell_parent_copy_fail(parent, __builtin_return_address(0));
 #endif
-	meta = cds_ft_alloc_cell_item(ft);
-	if (!meta)
+	cell = (struct ft_ord_cell *) cds_ft_alloc_cell_item(ft);
+	if (!cell)
 		return NULL;
-	cell = (struct ft_ord_cell *) cds_ft_metadata_to_item(meta);
 	cell->lnode.prev = NULL;
 	cell->lnode.next = NULL;
 	cell->node = node;
@@ -359,7 +366,7 @@ void *ft_ord_cell_alloc(struct cds_ft *ft, struct cds_ft_node *node,
 
 /*
  * Release a head's cell after its key leaves the trie.  Route through
- * cds_ft_free_item, which does three things:
+ * cds_ft_free_cell, which does three things:
  *  - in concurrent mode, it defers the free past a grace period.  So an
  *    in-flight reader parked on a head it up-walks (head->prev -> cell ->
  *    cell->parent) never dereferences freed memory;
@@ -371,7 +378,7 @@ void ft_ord_cell_free(struct cds_ft *ft, struct ft_ord_cell *cell)
 {
 	if (ft_debug_counters())
 		uatomic_inc(&ft->group->nr_cells_freed);
-	cds_ft_free_item(ft, cds_ft_item_to_metadata(cell));
+	cds_ft_free_cell(ft, ft_cell_core(cell));
 }
 
 /*
@@ -384,7 +391,7 @@ void ft_ord_cell_free_unpublished(struct cds_ft *ft, struct ft_ord_cell *cell)
 {
 	if (ft_debug_counters())
 		uatomic_inc(&ft->group->nr_cells_freed);
-	cds_ft_free_item_unpublished(ft, cds_ft_item_to_metadata(cell));
+	cds_ft_free_cell_unpublished(ft, ft_cell_core(cell));
 }
 
 /*

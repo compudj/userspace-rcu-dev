@@ -483,7 +483,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		 * could land on a peer's parked proxy.
 		 */
 		ft_flip_txn_record_reserved(t,
-			gp_nf ? ft_flag_to_metadata(ft, gp_nf) :
+			gp_nf ? &ft_flag_to_metadata(ft, gp_nf)->core :
 				FT_OWNER_UNPLUMBED,
 			(void **) gp_slot,
 			fine ? ft_txn_load(t->mtxn, (void **) gp_slot,
@@ -613,7 +613,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 			const struct ft_lock_ctx *ctx,
 		int *bail)
 {
-	struct cds_ft_metadata *meta;
+	struct ft_meta_core *meta;
 	struct cds_ft_node *head = ft_load_resolved(old->node);
 	struct ft_ord_cell *new_cell;
 	int sret;
@@ -682,8 +682,8 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 			return old;
 		}
 	}
-	meta = cds_ft_alloc_cell_item(ft);
-	if (!meta) {
+	new_cell = (struct ft_ord_cell *) cds_ft_alloc_cell_item(ft);
+	if (!new_cell) {
 		if (fine && !h.shared)
 			ft_meta_lock_release(h.lock);
 		*bail = -ENOMEM;
@@ -691,11 +691,11 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	}
 	if (ft_debug_counters())
 		uatomic_inc(&ft->group->nr_cells_allocated);
-	new_cell = (struct ft_ord_cell *) cds_ft_metadata_to_item(meta);
+	meta = ft_cell_core(new_cell);
 	new_cell->node = head;
 	new_cell->parent = old->parent;
 	/* Carry the head's edge byte across the relocation (up-walk key source). */
-	meta->incoming_byte = cds_ft_item_to_metadata(old)->incoming_byte;
+	meta->incoming_byte = ft_cell_core(old)->incoming_byte;
 	if (fine) {
 		/*
 		 * ONE commit under the holder: the list replace, the back edge
@@ -716,7 +716,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		if (!t) {
 			if (ft_debug_counters())
 				uatomic_inc(&ft->group->nr_cells_freed);
-			cds_ft_free_item_unpublished(ft, meta);
+			cds_ft_free_cell_unpublished(ft, meta);
 			if (!h.shared)
 				ft_meta_lock_release(h.lock);
 			*bail = -ENOMEM;
@@ -798,7 +798,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 			ft_flip_txn_destroy(t);	/* releases the registered lock */
 			if (ft_debug_counters())
 				uatomic_inc(&ft->group->nr_cells_freed);
-			cds_ft_free_item_unpublished(ft, meta);
+			cds_ft_free_cell_unpublished(ft, meta);
 			*bail = sret == -ENOMEM ? -ENOMEM : -EAGAIN;
 			return old;
 		}
@@ -822,7 +822,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 #ifndef FT_DEBUG_COMPACT_CELL_UNOWNED
 		ft_flip_txn_record_head_back_edge_owned(t, (void **) &head->prev,
 			prev_old, (void *) ft_ord_cell_flag(new_cell),
-			ft_flag_to_metadata(ft, holder_nf)
+			&ft_flag_to_metadata(ft, holder_nf)->core
 			FT_BE_SITE(FT_BE_COMPACT_CELL, ctx));
 #else
 		ft_flip_txn_record_head_back_edge(t, (void **) &head->prev,
@@ -833,7 +833,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		if (st != URCU_TXN_STATUS_OK) {
 			if (ft_debug_counters())
 				uatomic_inc(&ft->group->nr_cells_freed);
-			cds_ft_free_item_unpublished(ft, meta);
+			cds_ft_free_cell_unpublished(ft, meta);
 			*bail = st == URCU_TXN_STATUS_ABORT ? -EAGAIN : -ENOMEM;
 			return old;
 		}
@@ -854,7 +854,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		 */
 		if (ft_debug_counters())
 			uatomic_inc(&ft->group->nr_cells_freed);
-		cds_ft_free_item_unpublished(ft, meta);
+		cds_ft_free_cell_unpublished(ft, meta);
 		/* An aborted swap is a peer; a failed reservation is memory. */
 		*bail = sret == -EAGAIN ? -EAGAIN : -ENOMEM;
 		return old;
@@ -908,7 +908,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 relocated:
 	/* Always-deferred free: see ft_compact_relocate_at. */
 	/* cds_ft_free_item_deferred owns the balance (fractal-trie-alloc.c). */
-	cds_ft_free_item_deferred(ft, cds_ft_item_to_metadata(old));
+	cds_ft_free_cell_deferred(ft, ft_cell_core(old));
 	return new_cell;
 }
 
@@ -930,8 +930,7 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 	if (ft_node_flip_proxy(prev))
 		return;		/* a peer's commit in flight on the head: skip */
 	cell = ft_ord_cell_ptr(prev);
-	if (cds_ft_metadata_in_recompact_private(
-			cds_ft_item_to_metadata(cell)))
+	if (cds_ft_item_in_recompact_private(cell))
 		return;
 	ft_compact_relocate_cell(ft, cell, holder_nf, ctx, bail);
 	if (!*bail)
@@ -1125,11 +1124,11 @@ int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 			!ft_node_skip_compressed(nf) &&
 			!ft_node_flip_proxy(nf)) {
 		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
-		ret = ft_dlm_lock_now(m, &snap);
+		ret = ft_dlm_lock_now(FT_META_CORE(m), &snap);
 		if (!ret) {
 			uatomic_set(held, 1);
 			(void) usleep(us);
-			ft_meta_lock_release(m);
+			ft_meta_lock_release(FT_META_CORE(m));
 		}
 	}
 	flavor->read_unlock();
@@ -1162,13 +1161,13 @@ int _cds_ft_debug_seam_red(struct cds_ft *ft)
 			!ft_node_skip_compressed(nf) &&
 			!ft_node_flip_proxy(nf)) {
 		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
-		ret = ft_dlm_lock_now(m, &snap);
+		ret = ft_dlm_lock_now(FT_META_CORE(m), &snap);
 	}
 	flavor->read_unlock();
 	if (ret)
 		return ret;
 	ft_writer_lock_gp_wait(ft);
-	ft_meta_lock_release(m);
+	ft_meta_lock_release(FT_META_CORE(m));
 	return 0;
 }
 
@@ -1254,11 +1253,11 @@ int _cds_ft_debug_nr_child_red(struct cds_ft *ft, struct cds_ft *live)
 	m = ft_debug_plain_root(ft);
 	lm = ft_debug_plain_root(live);
 	if (m && lm && m != lm && !live->exclusive) {
-		ret = ft_dlm_lock_now(m, &snap);
+		ret = ft_dlm_lock_now(FT_META_CORE(m), &snap);
 		if (!ret) {
 			ft_meta_nr_child_inc(lm);
 			uatomic_add(&lm->state, -FT_STATE_NR_CHILD_ONE);
-			ft_meta_lock_release(m);
+			ft_meta_lock_release(FT_META_CORE(m));
 		}
 	}
 	flavor->read_unlock();
@@ -1291,14 +1290,15 @@ int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
 			!ft_node_skip_compressed(nf) &&
 			!ft_node_flip_proxy(nf)) {
 		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
-		ret = ft_dlm_lock_now(m, &snap);
+		ret = ft_dlm_lock_now(FT_META_CORE(m), &snap);
 		if (!ret) {
 			t = ft_flip_txn_create(ft);
 			if (!t) {
-				ft_meta_lock_release(m);
+				ft_meta_lock_release(FT_META_CORE(m));
 				ret = -ENOMEM;
 			} else {
-				ft_flip_txn_lock_register(t, m, snap);
+				ft_flip_txn_lock_register(t, FT_META_CORE(m),
+					snap);
 				ft_flip_txn_record_nr_child_inc(t, m);
 				ft_flip_txn_destroy(t);
 			}
@@ -1320,8 +1320,9 @@ static void *ft_excl_red_thread(void *arg)
 {
 	struct cds_ft_metadata *m = (struct cds_ft_metadata *) arg;
 
-	ft_hold_trace_note(m, m, false, __func__, __LINE__);
-	ft_hold_trace_drop_tolerant(m);
+	ft_hold_trace_note(FT_META_CORE(m), FT_META_CORE(m), false, __func__,
+		__LINE__);
+	ft_hold_trace_drop_tolerant(FT_META_CORE(m));
 	return NULL;
 }
 
@@ -1354,19 +1355,20 @@ int _cds_ft_debug_excl_red(struct cds_ft *ft)
 			!ft_node_skip_compressed(nf) &&
 			!ft_node_flip_proxy(nf)) {
 		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
-		ret = ft_dlm_lock_now(m, &snap);
+		ret = ft_dlm_lock_now(FT_META_CORE(m), &snap);
 	}
 	flavor->read_unlock();
 	if (ret)
 		return ret;
-	ft_hold_trace_note(m, m, false, __func__, __LINE__);
+	ft_hold_trace_note(FT_META_CORE(m), FT_META_CORE(m), false, __func__,
+		__LINE__);
 	ret = pthread_create(&tid, NULL, ft_excl_red_thread, m);
 	if (!ret)
 		(void) pthread_join(tid, NULL);
 	else
 		ret = -ret;
 	/* The release drops our entry and yields our stamp. */
-	ft_meta_lock_release(m);
+	ft_meta_lock_release(FT_META_CORE(m));
 	return ret;
 }
 #endif
@@ -1437,7 +1439,7 @@ int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
 			!ft_node_skip_compressed(nf) &&
 			!ft_node_flip_proxy(nf)) {
 		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
-		ret = ft_dlm_lock_now(m, &snap);
+		ret = ft_dlm_lock_now(FT_META_CORE(m), &snap);
 	}
 	if (ret)
 		goto out;
@@ -1448,12 +1450,12 @@ int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
 		t = NULL;
 	}
 	if (!t) {
-		ft_meta_lock_release(m);
+		ft_meta_lock_release(FT_META_CORE(m));
 		ret = -ENOMEM;
 		goto out;
 	}
-	ft_flip_txn_lock_register(t, m, snap);
-	ft_flip_txn_record_release_lock(t, m, snap);
+	ft_flip_txn_lock_register(t, FT_META_CORE(m), snap);
+	ft_flip_txn_record_release_lock(t, FT_META_CORE(m), snap);
 	for (nr = 0; nr < n; nr++) {
 		fresh[nr] = alloc_cds_ft_node(ft, &ft_types[0], &fm);
 		if (!fresh[nr])

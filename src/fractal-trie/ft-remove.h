@@ -843,7 +843,7 @@ void ft_detach_freeze_one(struct ft_flip_txn *txn,
 		 * outcomes.  That hand-off must REGISTER the word: this entry
 		 * makes ft_flip_txn_holds answer yes, and does not release.
 		 */
-		ft_flip_txn_cover_member(txn, m);
+		ft_flip_txn_cover_member(txn, FT_META_CORE(m));
 	}
 	ft_flip_txn_record_retire_anchored(txn, ctx, h, m);
 }
@@ -7236,7 +7236,7 @@ end:
 				 * the designed flow.  Taking a dead word
 				 * hard-refuses forever (the exp-MW storm).
 				 */
-				if (!(ft_meta_state_load(orphan_held[oi].lock) &
+				if (!(ft_core_state_load(orphan_held[oi].lock) &
 						FT_STATE_TOMBSTONE))
 					orphan_held[oi].shared = true;
 			}
@@ -7537,7 +7537,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		struct cds_ft_inode_flag *parent_nf,
 		struct cds_ft_node **head_slot, struct cds_ft_node *node,
 		struct cds_ft_node *next_node,
-		struct cds_ft_metadata *held_holder, uintptr_t held_snap)
+		struct ft_meta_core *held_holder, uintptr_t held_snap)
 {
 	struct ft_ord_cell *old_cell = ft_ord_cell_ptr(node->prev);
 	struct ft_pub_rec rec = { .ctx = ctx, .n = 0 };
@@ -7722,7 +7722,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		return -EAGAIN;
 	}
 	ft_flip_txn_record_reserved(txn,
-		ft_flag_to_metadata(ft, parent_nf),
+		&ft_flag_to_metadata(ft, parent_nf)->core,
 		(void **) &next_node->prev,
 		next_node->prev, cell_flag);
 	ft_ord_cell_rehead_record(txn, old_cell, node, next_node);
@@ -7887,9 +7887,9 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		struct cds_ft_node **head_slot, struct cds_ft_node *node,
 		enum ft_unchain_kind kind)
 {
-	struct cds_ft_metadata *hmeta = NULL;	/* MW LOCK_FINE holder lock */
+	struct ft_meta_core *hmeta = NULL;	/* MW LOCK_FINE holder lock */
 	uintptr_t hsnap = 0;
-	struct cds_ft_metadata *hmember = NULL;	/* the member the hold is for */
+	struct ft_meta_core *hmember = NULL;	/* the member the hold is for */
 	struct cds_ft_node *next_node;
 
 	/*
@@ -9478,7 +9478,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 						holder_flag, -1);
 					ret = ft_remove_one_commit(ft,
 						(struct cds_ft_inode_flag **) &holder_meta->external_nodes,
-						holder_meta,
+						FT_META_CORE(holder_meta),
 						(struct cds_ft_inode_flag *) node, NULL,
 						NULL, dead_cell, NULL, txn, node, false);
 				}
@@ -10212,7 +10212,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		 */
 		int cret = ft_remove_one_commit(ft,
 				(struct cds_ft_inode_flag **) &metadata->external_nodes,
-				metadata,
+				FT_META_CORE(metadata),
 				(struct cds_ft_inode_flag *) external_nodes, NULL,
 				NULL, dead, NULL, txn, NULL, false);
 
@@ -10673,7 +10673,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 */
 				ret = ft_remove_one_commit(ft,
 					(struct cds_ft_inode_flag **) &holder_meta->external_nodes,
-					holder_meta,
+					FT_META_CORE(holder_meta),
 					(struct cds_ft_inode_flag *) chain_head, NULL,
 					NULL, dead_cell, NULL, txn, NULL, false);
 				if (ret == 0) {

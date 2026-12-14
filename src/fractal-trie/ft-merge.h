@@ -2607,7 +2607,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 
 		struct ft_lock_ctx pctx;
 		struct ft_held_anchor ph;
-		bool took = ft_glue_splice_holder_take(&gd, pm, &psnap);
+		bool took = ft_glue_splice_holder_take(&gd, FT_META_CORE(pm),
+			&psnap);
 
 		ft_glue_lock_ctx(&gd, &pctx);
 		if (!took && ft_acquire_member(dst_ft, &pctx, pub_parent, pm,
@@ -2644,7 +2645,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			gd.publish_parent_holder = NULL;
 			gd.publish_parent_snap = 0;
 		} else {
-			gd.publish_parent_holder = took ? pm : ph.lock;
+			gd.publish_parent_holder = took ? &pm->core : ph.lock;
 			gd.publish_parent_snap = took ? psnap : ph.lock_snap;
 		}
 	}
@@ -2888,7 +2889,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 * above put in this txn's registry.
 		 */
 		ft_flip_txn_record_publish(txn, dst_ft,
-			pub_parent ? ft_flag_to_metadata(dst_ft, pub_parent) :
+			pub_parent ? &ft_flag_to_metadata(dst_ft,
+				pub_parent)->core :
 				NULL,
 			pub_slot, D_old, M_slot);
 	}
@@ -4509,7 +4511,7 @@ merge_spine_retry:
 		fresh_root = alloc_cds_ft_node(src_ft, &ft_types[0], &fresh_meta);
 		if (!fresh_root) {
 			if (!dst_root_shared)
-				ft_meta_lock_release(dst_rmeta);
+				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
 			status = CDS_FT_STATUS_MEMORY_ERROR;
 			goto out;
 		}
@@ -4536,7 +4538,7 @@ merge_spine_retry:
 			appear_txn = ft_flip_txn_create_bounded(dst_ft, 2);
 		if (!appear_txn) {
 			if (!dst_root_shared)
-				ft_meta_lock_release(dst_rmeta);
+				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
 			free_cds_ft_node_unpublished(src_ft, fresh_root);
 			status = CDS_FT_STATUS_MEMORY_ERROR;
 			goto out;
@@ -4546,7 +4548,7 @@ merge_spine_retry:
 		if (status < 0) {
 			/* NOT_FOUND impossible: @src_ft had content. */
 			if (!dst_root_shared)
-				ft_meta_lock_release(dst_rmeta);
+				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
 			if (appear_txn)
 				ft_flip_txn_destroy(appear_txn);
 			free_cds_ft_node_unpublished(src_ft, fresh_root);
@@ -4619,7 +4621,8 @@ merge_spine_retry:
 			 * relink_incoming = true).  @subtree's sentinel
 			 * resets to empty with a plain store.
 			 */
-			ft_flip_txn_lock_register(appear_txn, dst_rmeta,
+			ft_flip_txn_lock_register(appear_txn,
+				FT_META_CORE(dst_rmeta),
 				dst_root_snap);
 			ft_flip_txn_record_tombstone_locked(appear_txn,
 				dst_rmeta, dst_root_snap);
@@ -4646,7 +4649,8 @@ merge_spine_retry:
 			ft_flip_txn_record_root(appear_txn,
 				(void **) &dst_ft->root,
 				(void *) dst_root_fenced, (void *) subtree->root);
-			ft_flip_txn_lock_register(appear_txn, dst_rmeta,
+			ft_flip_txn_lock_register(appear_txn,
+				FT_META_CORE(dst_rmeta),
 				dst_root_snap);
 			ft_flip_txn_record_tombstone_locked(appear_txn,
 				dst_rmeta, dst_root_snap);
@@ -4854,8 +4858,8 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
 				src_key, src_key_len);
 		/* A refused merge leaves the key where it was: so does this. */
 		if (st__ != CDS_FT_STATUS_OK && end_cell)
-			ft_meta_incoming_byte_set(
-				cds_ft_item_to_metadata(end_cell), end_old);
+			ft_core_incoming_byte_set(ft_cell_core(end_cell),
+				end_old);
 		return st__;
 	}
 #else

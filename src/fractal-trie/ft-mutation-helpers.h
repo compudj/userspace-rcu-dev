@@ -263,7 +263,7 @@ void ft_descent_rename(struct ft_descent *d, const struct cds_ft_inode *old,
  * transition.
  */
 struct ft_held_anchor {
-	struct cds_ft_metadata *lock;
+	struct ft_meta_core *lock;
 	uintptr_t lock_snap;
 	uintptr_t node_snap;
 	/*
@@ -336,8 +336,8 @@ void ft_sa_red_dead_init(void)
  *    @node's own word, so it equals @lock_snap.
  */
 static inline
-void ft_held_anchor_set(struct ft_held_anchor *h, struct cds_ft_metadata *lock,
-		uintptr_t lock_snap, const struct cds_ft_metadata *node,
+void ft_held_anchor_set(struct ft_held_anchor *h, struct ft_meta_core *lock,
+		uintptr_t lock_snap, const struct ft_meta_core *node,
 		uintptr_t node_snap)
 {
 	h->lock = lock;
@@ -358,7 +358,7 @@ void ft_held_anchor_set(struct ft_held_anchor *h, struct cds_ft_metadata *lock,
  * ask it.
  */
 static inline
-struct cds_ft_metadata *ft_owner_of_parent_word(const struct cds_ft *ft,
+struct ft_meta_core *ft_owner_of_parent_word(const struct cds_ft *ft,
 		void *pw)
 {
 	struct cds_ft_inode_flag *raw = (struct cds_ft_inode_flag *) pw;
@@ -370,7 +370,7 @@ struct cds_ft_metadata *ft_owner_of_parent_word(const struct cds_ft *ft,
 	p = ft_parent_node(ft_parent_prefix_strip(raw));
 	if (!p || ft_node_flip_proxy(p) || ft_node_external(p))
 		return NULL;
-	return ft_flag_to_metadata((struct cds_ft *) ft, p);
+	return &ft_flag_to_metadata((struct cds_ft *) ft, p)->core;
 }
 
 static
@@ -592,15 +592,15 @@ extern unsigned long cds_ft_probe_promote_guarded;
  */
 struct ft_lock_ctx;
 static inline bool ft_lock_ctx_holds(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta, uintptr_t *snap,
+		const struct ft_meta_core *meta, uintptr_t *snap,
 		bool *ratified);
 /* The OWNERSHIP form (ft_held_set_covers): also matches a lock-set MEMBER. */
 static inline bool ft_lock_ctx_covers(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta);
+		const struct ft_meta_core *meta);
 
 static inline
 bool ft_owner_ctx_holds(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *owner)
+		const struct ft_meta_core *owner)
 {
 	if (!ctx || !owner)
 		return false;
@@ -970,7 +970,7 @@ enum ft_ll_kind {
  */
 #define FT_DT_SLOTS	16384
 static struct ft_dt_ent {
-	const void *word;
+	const struct ft_meta_core *word;
 	const void *pc;		/* who took the bit */
 	unsigned int tid;	/* ...and owns it; 0 once it is gone */
 	/*
@@ -1113,7 +1113,7 @@ static int ft_dt_in_selftest;
 # define ft_dt_in_selftest	0
 #endif
 
-static inline struct ft_dt_ent *ft_dt_slot(const void *w)
+static inline struct ft_dt_ent *ft_dt_slot(const struct ft_meta_core *w)
 {
 	return &ft_dt_tab[(((uintptr_t) w) >> 6) & (FT_DT_SLOTS - 1)];
 }
@@ -1148,7 +1148,8 @@ static inline void ft_dt_ent_unlock(struct ft_dt_ent *e)
  * it is ignored when the bit is being cleared.
  */
 /* A take: this thread now owns the bit. */
-static inline void ft_dt_note_take(const void *w, const void *pc)
+static inline void ft_dt_note_take(const struct ft_meta_core *w,
+		const void *pc)
 {
 	struct ft_dt_ent *e = ft_dt_slot(w);
 
@@ -1212,7 +1213,8 @@ static inline void ft_dt_hist_dump(const struct ft_dt_ent *e)
 }
 
 /* A plain release: whoever clears it should be the owner. */
-static inline void ft_dt_note_clear(const void *w, const void *pc, bool report,
+static inline void ft_dt_note_clear(const struct ft_meta_core *w,
+		const void *pc, bool report,
 		int engine)
 {
 	struct ft_dt_ent *e = ft_dt_slot(w);
@@ -1240,8 +1242,8 @@ static inline void ft_dt_note_clear(const void *w, const void *pc, bool report,
 	 */
 	bal = uatomic_add_return(&e->bal, -1);
 	ft_dt_hist(e, engine ? 'E' : 'R', pc, engine ? 0 :
-		(uintptr_t) ft_meta_state_load(
-			(const struct cds_ft_metadata *) w));
+		(uintptr_t) ft_core_state_load(
+			(const struct ft_meta_core *) w));
 	if (caa_unlikely(bal < 0))
 		ft_dt_site_note_tab(ft_dt_ufsites, &ft_dt_ufsite_overflow,
 			engine ? opc : pc, engine ? NULL : opc);
@@ -1349,7 +1351,7 @@ static unsigned int ft_nlc_held(const void **first, unsigned long *checks,
 	uatomic_inc(checks);
 	uatomic_add(scanned, n);
 	for (i = 0; i < n; i++) {
-		const struct cds_ft_metadata *m = ft_nlc_ring[i];
+		const struct ft_meta_core *m = ft_nlc_ring[i];
 		struct ft_dt_ent *e = ft_dt_slot(m);
 		unsigned int j;
 
@@ -1426,14 +1428,14 @@ static unsigned long ft_nr_child_calls, ft_nr_child_live,
 
 static void ft_nr_child_wait_check(const struct cds_ft_metadata *meta)
 {
-	struct ft_dt_ent *e = ft_dt_slot(meta);
+	struct ft_dt_ent *e = ft_dt_slot(&meta->core);
 	const void *first = NULL;
 	unsigned int held;
 	bool own;
 
 	uatomic_inc(&ft_nr_child_waits);
 	ft_dt_ent_lock(e);
-	own = uatomic_read(&e->word) == meta &&
+	own = uatomic_read(&e->word) == &meta->core &&
 		uatomic_read(&e->tid) == ft_ll_violation_tid();
 	ft_dt_ent_unlock(e);
 	held = own ? 1 : ft_nlc_held(&first, &ft_nr_child_scans,
@@ -1443,12 +1445,12 @@ static void ft_nr_child_wait_check(const struct cds_ft_metadata *meta)
 	if (own)
 		fprintf(stderr, "FT NR_CHILD: ft_meta_nr_child_inc waits on "
 			"word %p, which this thread holds; the waited word's "
-			"last events:\n", (const void *) meta);
+			"last events:\n", (const void *) &meta->core);
 	else
 		fprintf(stderr, "FT NR_CHILD: ft_meta_nr_child_inc waits on "
 			"word %p while this thread holds %u node lock(s) "
 			"(first: word %p); the waited word's last events:\n",
-			(const void *) meta, held, first);
+			(const void *) &meta->core, held, first);
 	ft_dt_hist_dump(e);
 	fflush(stderr);
 	abort();
@@ -1483,8 +1485,8 @@ static void ft_nr_child_live_check(const struct cds_ft_metadata *meta)
 	fprintf(stderr, "FT NR_CHILD: ft_meta_nr_child_inc on word %p, which "
 		"readers reach, while this thread holds %u node lock(s) "
 		"(first: word %p); the word's last events:\n",
-		(const void *) meta, held, first);
-	ft_dt_hist_dump(ft_dt_slot(meta));
+		(const void *) &meta->core, held, first);
+	ft_dt_hist_dump(ft_dt_slot(&meta->core));
 	fflush(stderr);
 	abort();
 }
@@ -1532,7 +1534,7 @@ static unsigned long ft_dt_commit_stores;
  * tracker first.  Its entry matches @m only when this thread took @m as
  * a lock word.  So such an @m fails before any read of the node.
  */
-static bool ft_dt_own_locked_clear(const struct cds_ft_metadata *m)
+static bool ft_dt_own_locked_clear(const struct ft_meta_core *m)
 {
 	struct ft_dt_ent *e = ft_dt_slot(m);
 	bool own;
@@ -1541,7 +1543,7 @@ static bool ft_dt_own_locked_clear(const struct cds_ft_metadata *m)
 	own = uatomic_read(&e->word) == m &&
 		uatomic_read(&e->tid) == ft_ll_violation_tid();
 	ft_dt_ent_unlock(e);
-	return own && ((uintptr_t) ft_meta_state_load(m) & FT_STATE_LOCK);
+	return own && ((uintptr_t) ft_core_state_load(m) & FT_STATE_LOCK);
 }
 
 /*
@@ -1550,7 +1552,7 @@ static bool ft_dt_own_locked_clear(const struct cds_ft_metadata *m)
  */
 static void ft_dt_will_write(const struct ft_rec_dbg *r)
 {
-	const struct cds_ft_metadata *m;
+	const struct ft_meta_core *m;
 	void *v = r->new_ptr;
 
 	uatomic_inc(&ft_dt_commit_stores);
@@ -1582,8 +1584,9 @@ static void ft_dt_will_write(const struct ft_rec_dbg *r)
 	if (!((uintptr_t) v & FT_STATE_LOCK) ||
 			(((uintptr_t) v & FT_STATE_TOMBSTONE) &&
 			 !((uintptr_t) r->old_ptr & FT_STATE_TOMBSTONE)))
-		ft_nlc_forget((const char *) (const void *) r->slot -
-			offsetof(struct cds_ft_metadata, state));
+		ft_nlc_forget((const struct ft_meta_core *) (const void *)
+			((const char *) (const void *) r->slot -
+			 offsetof(struct ft_meta_core, state)));
 #endif
 	if ((uintptr_t) v & FT_STATE_LOCK)
 		return;
@@ -1601,8 +1604,8 @@ static void ft_dt_will_write(const struct ft_rec_dbg *r)
 	 * A record built before its word's take is the one exception: the
 	 * live word decides there (ft_dt_own_locked_clear).
 	 */
-	m = (const struct cds_ft_metadata *) ((const char *) (const void *)
-		r->slot - offsetof(struct cds_ft_metadata, state));
+	m = (const struct ft_meta_core *) ((const char *) (const void *)
+		r->slot - offsetof(struct ft_meta_core, state));
 	if (!((uintptr_t) r->old_ptr & FT_STATE_LOCK)) {
 		/*
 		 * A record built before its word was taken does not expect
@@ -1767,9 +1770,9 @@ static void ft_sw_stale_check(const struct ft_rec_dbg *r)
 			((uintptr_t) cur & FT_STATE_LOCK)) {
 		/* ...over the RECORDING thread's own fence, checked: a
 		 * release-shaped record over a peer's fence is a steal. */
-		const struct cds_ft_metadata *m = (const struct cds_ft_metadata *)
+		const struct ft_meta_core *m = (const struct ft_meta_core *)
 			((const char *) (const void *) r->slot -
-			 offsetof(struct cds_ft_metadata, state));
+			 offsetof(struct ft_meta_core, state));
 		struct ft_dt_ent *e = ft_dt_slot(m);
 		unsigned int owner = 0;
 
@@ -1881,10 +1884,10 @@ static void ft_sw_commit_check(const struct ft_rec_dbg *r)
 			((uintptr_t) cur & ~(uintptr_t) FT_STATE_LOCK) ==
 				(uintptr_t) r->old_ptr &&
 			((uintptr_t) cur & FT_STATE_LOCK)) {
-		const struct cds_ft_metadata *m =
-			(const struct cds_ft_metadata *)
+		const struct ft_meta_core *m =
+			(const struct ft_meta_core *)
 			((const char *) (const void *) r->slot -
-			 offsetof(struct cds_ft_metadata, state));
+			 offsetof(struct ft_meta_core, state));
 		struct ft_dt_ent *e = ft_dt_slot(m);
 		unsigned int owner = 0;
 
@@ -1946,7 +1949,7 @@ static __attribute__((destructor)) void ft_sw_stale_report(void)
 
 static void ft_dt_rec_check(const struct ft_rec_dbg *r)
 {
-	const struct cds_ft_metadata *m;
+	const struct ft_meta_core *m;
 	struct ft_dt_ent *e;
 	unsigned int self, owner = 0;
 
@@ -1961,9 +1964,9 @@ static void ft_dt_rec_check(const struct ft_rec_dbg *r)
 	if (r->tag == FT_STATE_PROXY &&
 			!((uintptr_t) r->old_ptr & FT_STATE_LOCK) &&
 			!((uintptr_t) r->new_ptr & FT_STATE_LOCK)) {
-		m = (const struct cds_ft_metadata *) ((const char *)
+		m = (const struct ft_meta_core *) ((const char *)
 			(const void *) r->slot -
-			offsetof(struct cds_ft_metadata, state));
+			offsetof(struct ft_meta_core, state));
 		e = ft_dt_slot(m);
 		self = ft_ll_violation_tid();
 		ft_dt_ent_lock(e);
@@ -1971,7 +1974,7 @@ static void ft_dt_rec_check(const struct ft_rec_dbg *r)
 			owner = uatomic_read(&e->tid);
 		ft_dt_ent_unlock(e);
 		if (owner && owner != self &&
-				(ft_meta_state_load(m) & FT_STATE_LOCK) &&
+				(ft_core_state_load(m) & FT_STATE_LOCK) &&
 				uatomic_add_return(&ft_dt_rec_swblind, 1) <= 8) {
 			void *bt[20];
 			int nbt = backtrace(bt, 20);
@@ -1989,8 +1992,8 @@ static void ft_dt_rec_check(const struct ft_rec_dbg *r)
 			!((uintptr_t) r->old_ptr & FT_STATE_LOCK) ||
 			((uintptr_t) r->new_ptr & FT_STATE_LOCK))
 		return;		/* not a release of the fence */
-	m = (const struct cds_ft_metadata *) ((const char *) (const void *)
-		r->slot - offsetof(struct cds_ft_metadata, state));
+	m = (const struct ft_meta_core *) ((const char *) (const void *)
+		r->slot - offsetof(struct ft_meta_core, state));
 	e = ft_dt_slot(m);
 	self = ft_ll_violation_tid();
 	ft_dt_ent_lock(e);
@@ -2029,7 +2032,7 @@ static __attribute__((destructor)) void ft_dt_rec_report(void)
 		uatomic_read(&ft_dt_rec_swblind));
 }
 
-void ft_dt_note_freed(const struct cds_ft_metadata *m)
+void ft_dt_note_freed(const struct ft_meta_core *m)
 {
 	struct ft_dt_ent *e = ft_dt_slot(m);
 
@@ -2058,7 +2061,7 @@ void ft_dt_note_freed(const struct cds_ft_metadata *m)
  * They named a heap word and the main thread.  They were zero in every
  * per-test isolated run.
  */
-void ft_dt_note_forgotten(const struct cds_ft_metadata *m)
+void ft_dt_note_forgotten(const struct ft_meta_core *m)
 {
 	struct ft_dt_ent *e = ft_dt_slot(m);
 
@@ -2182,11 +2185,11 @@ static __attribute__((constructor)) void ft_dt_selftest(void)
  *  - a forged settle of a release record on a word a forged peer holds;
  *  - that peer's own release, which the settle already paid.
  */
-static struct cds_ft_metadata ft_dt_selftest_meta;
+static struct ft_meta_core ft_dt_selftest_meta;
 
 static __attribute__((constructor)) void ft_dt_selftest_engine(void)
 {
-	struct cds_ft_metadata *m = &ft_dt_selftest_meta;
+	struct ft_meta_core *m = &ft_dt_selftest_meta;
 	struct ft_dt_ent *e = ft_dt_slot(m);
 	struct ft_rec_dbg rec = { 0 };
 	unsigned long st0 = uatomic_read(&ft_dt_engine_steal);
@@ -2260,7 +2263,7 @@ static __attribute__((constructor)) void ft_dt_selftest_engine(void)
  */
 #define FT_LH_RING	256
 struct ft_lh_entry {
-	struct cds_ft_metadata *meta;
+	struct ft_meta_core *meta;
 	unsigned long gen;
 };
 static __thread struct ft_lh_entry ft_lh_ring[FT_LH_RING];
@@ -2269,7 +2272,7 @@ __attribute__((weak)) unsigned long ft_lh_checks, ft_lh_suspects,
 	ft_lh_reported;
 
 static inline
-void ft_lh_note_take(struct cds_ft_metadata *meta)
+void ft_lh_note_take(struct ft_meta_core *meta)
 {
 	struct ft_lh_entry *e = &ft_lh_ring[ft_lh_next++ % FT_LH_RING];
 
@@ -2336,7 +2339,7 @@ static void ft_lh_report(void)
  * Trace-only incarnation marks: the ring is absent, so these emit the same
  * FT_LL_REUSE / FT_LL_FREED kinds straight into the tracepoint stream.
  */
-void ft_ll_mark_reuse(const struct cds_ft_metadata *m)
+void ft_ll_mark_reuse(const struct ft_meta_core *m)
 {
 	FT_TP(lock_ev, 0, (int) FT_LL_REUSE, (const void *) m,
 		0UL, 0UL, (const void *) NULL,
@@ -2344,7 +2347,7 @@ void ft_ll_mark_reuse(const struct cds_ft_metadata *m)
 		ft_ll_violation_tid(), (uint64_t) 0);
 }
 
-void ft_ll_mark_freed(const struct cds_ft_metadata *m)
+void ft_ll_mark_freed(const struct ft_meta_core *m)
 {
 	FT_TP(lock_ev, 0, (int) FT_LL_FREED, (const void *) m,
 		0UL, 0UL, (const void *) NULL,
@@ -2449,8 +2452,8 @@ static void ft_sh_replay(const char *name, void *const *slot)
  */
 #ifdef FT_DEBUG_LOCK_LEAK
 /* Defined with the lock-leak ring, further down this file. */
-static void ft_ll_replay(const struct cds_ft_metadata *lock, const char *why);
-static uint32_t ft_ll_last_taker(const struct cds_ft_metadata *lock);
+static void ft_ll_replay(const struct ft_meta_core *lock, const char *why);
+static uint32_t ft_ll_last_taker(const struct ft_meta_core *lock);
 extern __thread uint32_t ft_ll_tid;
 #endif
 #ifdef FT_DEBUG_LOCK_LEAK
@@ -2497,10 +2500,10 @@ static void ft_sh_clobber(const struct ft_rec_dbg *r, void *prev)
 	 */
 	if ((uintptr_t) r->old_ptr < 0x100000000UL &&
 			(uintptr_t) prev < 0x100000000UL) {
-		const struct cds_ft_metadata *m =
-			(const struct cds_ft_metadata *)
+		const struct ft_meta_core *m =
+			(const struct ft_meta_core *)
 			((const char *) (const void *) r->slot -
-				offsetof(struct cds_ft_metadata, state));
+				offsetof(struct ft_meta_core, state));
 
 		if (loud)
 			ft_ll_replay(m, "park clobber");
@@ -2628,7 +2631,7 @@ void ft_sh_stall_dump(struct cds_ft *ft, const char *who)
 
 
 struct ft_ll_ev {
-	const struct cds_ft_metadata *lock;
+	const struct ft_meta_core *lock;
 	const void *txn;
 	const void *pc;
 	uintptr_t a, b;
@@ -2641,14 +2644,14 @@ struct ft_ll_ev {
 # define FT_LL_HIST	32
 struct ft_ll_slot {
 	unsigned long head;
-	const struct cds_ft_metadata *last_lock;	/* last word TAKEN here */
+	const struct ft_meta_core *last_lock;	/* last word TAKEN here */
 	struct ft_ll_ev ev[FT_LL_HIST];
 };
 static struct ft_ll_slot ft_ll_map[FT_LL_NSLOT];
 __thread uint32_t ft_ll_tid;
 
 /* A refused take's streak: same word, same state, since @t0. */
-static __thread const struct cds_ft_metadata *ft_ll_ref_lock;
+static __thread const struct ft_meta_core *ft_ll_ref_lock;
 static __thread uintptr_t ft_ll_ref_state;
 static __thread unsigned long ft_ll_ref_n;
 static __thread uint64_t ft_ll_ref_t0;
@@ -2671,13 +2674,13 @@ static inline uint64_t ft_ll_now_ns(void)
 	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
 
-static inline struct ft_ll_slot *ft_ll_slot_of(const struct cds_ft_metadata *lock)
+static inline struct ft_ll_slot *ft_ll_slot_of(const struct ft_meta_core *lock)
 {
 	return &ft_ll_map[((uintptr_t) lock >> 6) & (FT_LL_NSLOT - 1)];
 }
 
 static inline
-void ft_ll_log(int kind, const struct cds_ft_metadata *lock, const void *txn,
+void ft_ll_log(int kind, const struct ft_meta_core *lock, const void *txn,
 		uintptr_t a, uintptr_t b, const void *pc)
 {
 	struct ft_ll_slot *sl = ft_ll_slot_of(lock);
@@ -2701,7 +2704,7 @@ void ft_ll_log(int kind, const struct cds_ft_metadata *lock, const void *txn,
 }
 
 /* Has @lock ever been TAKEN?  Gates the record hook to lock words only. */
-static inline bool ft_ll_known(const struct cds_ft_metadata *lock)
+static inline bool ft_ll_known(const struct ft_meta_core *lock)
 {
 	return ft_ll_slot_of(lock)->last_lock == lock;
 }
@@ -2716,7 +2719,7 @@ static inline bool ft_ll_known(const struct cds_ft_metadata *lock)
  * after it.
  */
 static __attribute__((noinline))
-void ft_ll_refused(const struct cds_ft_metadata *lock, uintptr_t s,
+void ft_ll_refused(const struct ft_meta_core *lock, uintptr_t s,
 		const void *pc)
 {
 	uint64_t now;
@@ -2736,7 +2739,7 @@ void ft_ll_refused(const struct cds_ft_metadata *lock, uintptr_t s,
 	now = ft_ll_now_ns();
 	if (now - ft_ll_ref_t0 < FT_LL_STUCK_NS)
 		return;
-	if (ft_meta_state_load(lock) != s)
+	if (ft_core_state_load(lock) != s)
 		return;			/* moved after all: not stuck */
 	sl = ft_ll_slot_of(lock);
 	h = uatomic_read(&sl->head);
@@ -2809,7 +2812,7 @@ void ft_ll_refused(const struct cds_ft_metadata *lock, uintptr_t s,
 #include <dlfcn.h>
 
 static __attribute__((unused))
-void ft_ll_replay(const struct cds_ft_metadata *lock, const char *why)
+void ft_ll_replay(const struct ft_meta_core *lock, const char *why)
 {
 	static const char *const kn[] = { "?", "TAKE", "CLEAR", "CLEAR_IF",
 		"SKIP_IF", "REG", "REC", "?", "COMMIT", "DESTROY",
@@ -2821,7 +2824,7 @@ void ft_ll_replay(const struct cds_ft_metadata *lock, const char *why)
 	Dl_info di;
 
 	fprintf(stderr, "FT LOCK HIST (%s) word %p state %#lx now\n", why,
-		(const void *) lock, (unsigned long) ft_meta_state_load(lock));
+		(const void *) lock, (unsigned long) ft_core_state_load(lock));
 	for (; i < h; i++) {
 		const struct ft_ll_ev *e = &sl->ev[i % FT_LL_HIST];
 
@@ -2849,7 +2852,7 @@ void ft_ll_replay(const struct cds_ft_metadata *lock, const char *why)
  * the word, or when a clear follows the last TAKE.
  */
 static __attribute__((unused))
-uint32_t ft_ll_last_taker(const struct cds_ft_metadata *lock)
+uint32_t ft_ll_last_taker(const struct ft_meta_core *lock)
 {
 	struct ft_ll_slot *sl = ft_ll_slot_of(lock);
 	unsigned long h = uatomic_read(&sl->head);
@@ -2871,13 +2874,13 @@ uint32_t ft_ll_last_taker(const struct cds_ft_metadata *lock)
 
 static unsigned long ft_ll_marks_reuse, ft_ll_marks_freed;
 
-void ft_ll_mark_reuse(const struct cds_ft_metadata *m)
+void ft_ll_mark_reuse(const struct ft_meta_core *m)
 {
 	uatomic_inc(&ft_ll_marks_reuse);
 	ft_ll_log(FT_LL_REUSE, m, NULL, 0, 0, __builtin_return_address(0));
 }
 
-void ft_ll_mark_freed(const struct cds_ft_metadata *m)
+void ft_ll_mark_freed(const struct ft_meta_core *m)
 {
 	uatomic_inc(&ft_ll_marks_freed);
 	ft_ll_log(FT_LL_FREED, m, NULL, 0, 0, __builtin_return_address(0));
@@ -3095,7 +3098,7 @@ struct ft_flip_txn {
 	 * the FIRST acquire ratified.
 	 */
 	struct ft_flip_txn_lock {
-		struct cds_ft_metadata *meta;
+		struct ft_meta_core *meta;
 		uintptr_t snap;
 		/*
 		 * THE SILENCER of the entry that HANDED this word's release to
@@ -3175,7 +3178,7 @@ struct ft_flip_txn {
 #ifdef FT_DEBUG_LOCK_LEAK
 	/* Lock words this txn recorded a transition on (see ft_ll_log). */
 	unsigned int ll_nrec;
-	const struct cds_ft_metadata *ll_rec[FT_LL_TXN_REC];
+	const struct ft_meta_core *ll_rec[FT_LL_TXN_REC];
 #endif
 	/*
 	 * The inline floor @locks points at until a wide op outgrows it.  Last
@@ -3203,7 +3206,7 @@ struct ft_flip_txn {
 	 * whether to register, release or own a word from holds(): ask the
 	 * registry (ft_flip_txn_registers).
 	 */
-	struct cds_ft_metadata **covered;
+	struct ft_meta_core **covered;
 	unsigned int nr_covered;
 	/*
 	 * @covered grows like @locks: an inline floor, then the heap.  A
@@ -3218,7 +3221,7 @@ struct ft_flip_txn {
 	 * that every registration stays within it.
 	 */
 	unsigned int locks_bound;
-	struct cds_ft_metadata *covered_floor[FT_FLIP_TXN_FLOOR_LOCKS];
+	struct ft_meta_core *covered_floor[FT_FLIP_TXN_FLOOR_LOCKS];
 	/*
 	 * ☞ THE LOCKS RELEASED AFTER THE TXN (Mathieu 09-26: "split out the lock
 	 * release after the TXN").  The release of such a lock used to ride
@@ -3243,10 +3246,10 @@ struct ft_flip_txn {
 	 * it records.  A growth which fails latches the txn's out-of-memory
 	 * mark (ft_flip_txn_release_after_add).
 	 */
-	struct cds_ft_metadata **rel_after;	/* @rel_after_floor, or heap */
+	struct ft_meta_core **rel_after;	/* @rel_after_floor, or heap */
 	unsigned int nr_rel_after;
 	unsigned int cap_rel_after;
-	struct cds_ft_metadata *rel_after_floor[FT_FLIP_TXN_FLOOR_REL_AFTER];
+	struct ft_meta_core *rel_after_floor[FT_FLIP_TXN_FLOOR_REL_AFTER];
 	/*
 	 * Set when a per-node lock acquire MISSED (see
 	 * ft_flip_txn_lock_or_guard_parent).  The op then structurally writes a
@@ -3558,7 +3561,7 @@ struct ft_flip_txn {
 	 *    engine is a gap in the lock set itself.
 	 */
 	struct ft_sa_pend {
-		struct cds_ft_metadata *owner;
+		struct ft_meta_core *owner;
 		const struct ft_tk_site *site;
 		void *pc0, *pc1;
 		/* An unfinished lane's owner (ft_sa_lane_ask), and its verdict. */
@@ -3569,7 +3572,7 @@ struct ft_flip_txn {
 		 * The owner and its ancestors the op held AT THE RECORD (any
 		 * witness): the commit asks whether the owner's anchor is one.
 		 */
-		struct cds_ft_metadata *anc_rec[8];
+		struct ft_meta_core *anc_rec[8];
 		unsigned char nanc_rec;
 	} sa_pend[16];
 	unsigned int sa_npend;
@@ -3622,8 +3625,8 @@ static inline
 void ft_ll_rec(struct ft_flip_txn *t, void **slot, void *old_ptr,
 		void *new_ptr, const void *pc)
 {
-	const struct cds_ft_metadata *meta = caa_container_of(
-		(uintptr_t *) slot, struct cds_ft_metadata, state);
+	const struct ft_meta_core *meta = caa_container_of(
+		(uintptr_t *) slot, struct ft_meta_core, state);
 	unsigned int i;
 
 	if (!ft_ll_known(meta))
@@ -3645,7 +3648,7 @@ void ft_ll_terminal(struct ft_flip_txn *t, int kind, int status)
 
 	for (i = 0; i < t->nr_locks; i++)
 		ft_ll_log(kind, t->locks[i].meta, t, (uintptr_t) status,
-			ft_meta_state_load(t->locks[i].meta),
+			ft_core_state_load(t->locks[i].meta),
 			__builtin_return_address(0));
 	for (i = 0; i < t->ll_nrec; i++) {
 		for (j = 0; j < t->nr_locks; j++)
@@ -3654,7 +3657,7 @@ void ft_ll_terminal(struct ft_flip_txn *t, int kind, int status)
 		if (j < t->nr_locks)
 			continue;
 		ft_ll_log(kind, t->ll_rec[i], t, (uintptr_t) status,
-			ft_meta_state_load(t->ll_rec[i]),
+			ft_core_state_load(t->ll_rec[i]),
 			__builtin_return_address(0));
 	}
 }
@@ -3779,7 +3782,7 @@ __attribute__((weak)) unsigned long ft_op_lane_nr_begin, ft_op_lane_nr_want,
  * drive a wait.  ft_acq_stamps_take() hands it to the wait
  * (ft_lane_refused_wait).
  */
-static __thread const struct cds_ft_metadata *ft_acq_refused_word;
+static __thread const struct ft_meta_core *ft_acq_refused_word;
 
 /*
  * Two more stamps name a word which held a peer's parked proxy when it
@@ -3811,12 +3814,12 @@ static __thread const struct cds_ft_metadata *ft_acq_refused_word;
  * before it closes the attempt.  It then waits inside a section which it
  * opened before the close.
  */
-static __thread const struct cds_ft_metadata *ft_acq_proxy_state;
+static __thread const struct ft_meta_core *ft_acq_proxy_state;
 static __thread struct cds_ft_inode_flag * const *ft_acq_proxy_slot;
 
 /* Stamp a LOCK refusal on @meta. */
 static inline
-void ft_acq_note_refused_word(const struct cds_ft_metadata *meta)
+void ft_acq_note_refused_word(const struct ft_meta_core *meta)
 {
 	ft_acq_refused_word = meta;
 	ft_acq_proxy_state = NULL;
@@ -3825,7 +3828,7 @@ void ft_acq_note_refused_word(const struct cds_ft_metadata *meta)
 
 /* Stamp a refusal on @meta's state word, which holds a parked proxy. */
 static inline
-void ft_acq_note_proxy_state(const struct cds_ft_metadata *meta)
+void ft_acq_note_proxy_state(const struct ft_meta_core *meta)
 {
 	ft_acq_refused_word = NULL;
 	ft_acq_proxy_state = meta;
@@ -3852,8 +3855,8 @@ void ft_acq_stamps_clear(void)
 
 /* The stamps, taken by a consumer before it closes the attempt. */
 struct ft_acq_stamps {
-	const struct cds_ft_metadata *w;	/* LOCK refusal */
-	const struct cds_ft_metadata *pw;	/* state word with PROXY */
+	const struct ft_meta_core *w;	/* LOCK refusal */
+	const struct ft_meta_core *pw;	/* state word with PROXY */
 	struct cds_ft_inode_flag * const *slot;	/* slot with a flip proxy */
 };
 
@@ -3874,7 +3877,7 @@ void ft_acq_stamps_take(struct ft_acq_stamps *st)
  * changed in place (an nr_child update), clears every stamp.
  */
 static inline
-void ft_acq_note_state_refusal(const struct cds_ft_metadata *meta,
+void ft_acq_note_state_refusal(const struct ft_meta_core *meta,
 		uintptr_t s)
 {
 	if (s & FT_STATE_PROXY)
@@ -4094,7 +4097,7 @@ void ft_op_lane_turn_global(struct ft_op *op)
  * wait for a free entry.
  */
 static inline
-void ft_want_add(struct ft_op *op, const struct cds_ft_metadata *meta)
+void ft_want_add(struct ft_op *op, const struct ft_meta_core *meta)
 {
 	struct ft_lane *lane = op->lane;
 	unsigned int i;
@@ -4110,7 +4113,7 @@ void ft_want_add(struct ft_op *op, const struct cds_ft_metadata *meta)
 		if (uatomic_load(&lane->want_node[i], CMM_RELAXED))
 			continue;
 		if (uatomic_cmpxchg(&lane->want_node[i],
-				(const struct cds_ft_metadata *) NULL, meta))
+				(const struct ft_meta_core *) NULL, meta))
 			continue;
 		uatomic_store(&lane->want_ep[i], op->ep, CMM_RELAXED);
 		FT_OP_LANE_STAT(wadd);
@@ -4136,7 +4139,7 @@ void ft_lane_want_clear(struct ft_lane *lane, unsigned long ep)
 			continue;
 		uatomic_store(&lane->want_ep[i], 0, CMM_RELAXED);
 		uatomic_store(&lane->want_node[i],
-			(const struct cds_ft_metadata *) NULL, CMM_RELEASE);
+			(const struct ft_meta_core *) NULL, CMM_RELEASE);
 	}
 }
 
@@ -4147,7 +4150,7 @@ void ft_lane_want_clear(struct ft_lane *lane, unsigned long ep)
  * only: never read @meta.
  */
 static inline
-bool ft_want_refuses(const struct cds_ft_metadata *meta)
+bool ft_want_refuses(const struct ft_meta_core *meta)
 {
 	struct ft_lane *lane = ft_want_lane;
 	unsigned int i;
@@ -4657,14 +4660,14 @@ void ft_refused_wait_probe_report(void)
  * peer's proxy (@pw or @slot).  Exactly one of the three is non-NULL.
  */
 static inline
-bool ft_refusal_holds(const struct cds_ft_metadata *w,
-		const struct cds_ft_metadata *pw,
+bool ft_refusal_holds(const struct ft_meta_core *w,
+		const struct ft_meta_core *pw,
 		struct cds_ft_inode_flag * const *slot)
 {
 	if (w)
-		return ft_meta_state_load(w) & FT_STATE_LOCK;
+		return ft_core_state_load(w) & FT_STATE_LOCK;
 	if (pw)
-		return ft_meta_state_load(pw) & FT_STATE_PROXY;
+		return ft_core_state_load(pw) & FT_STATE_PROXY;
 	return ft_node_flip_proxy(rcu_dereference(*slot));
 }
 
@@ -4680,8 +4683,8 @@ static inline
 bool ft_lane_refused_wait(const struct rcu_flavor_struct *flavor,
 		const struct ft_acq_stamps *st)
 {
-	const struct cds_ft_metadata *w = st->w;
-	const struct cds_ft_metadata *pw = st->pw;
+	const struct ft_meta_core *w = st->w;
+	const struct ft_meta_core *pw = st->pw;
 	struct cds_ft_inode_flag * const *slot = st->slot;
 	struct urcu_wait_ladder wl = URCU_WAIT_LADDER_INIT;
 	bool waited = false;
@@ -5753,7 +5756,7 @@ static inline
 bool ft_flip_txn_rel_after_reserve(struct ft_flip_txn *t, unsigned int want)
 {
 	unsigned int cap = t->cap_rel_after;
-	struct cds_ft_metadata **p;
+	struct ft_meta_core **p;
 
 #ifdef FT_RED_REL_AFTER_NO_RESERVE
 	/*
@@ -5777,7 +5780,7 @@ bool ft_flip_txn_rel_after_reserve(struct ft_flip_txn *t, unsigned int want)
 #endif
 	while (cap < want)
 		cap *= 2;
-	p = (struct cds_ft_metadata **) malloc((size_t) cap * sizeof(*p));
+	p = (struct ft_meta_core **) malloc((size_t) cap * sizeof(*p));
 	if (!p)
 		return false;
 	memcpy(p, t->rel_after, (size_t) t->nr_rel_after * sizeof(*p));
@@ -6050,15 +6053,15 @@ static __thread const char *ft_glue_dbg_last_arm;
  * hold system vouched for the claimant, not merely that one did.
  */
 static __thread const char *ft_dlm_dbg_dedupe_lane = "?";
-static bool ft_hold_trace_holds(const struct cds_ft_metadata *lock);
+static bool ft_hold_trace_holds(const struct ft_meta_core *lock);
 struct ft_glue;
 static bool ft_glue_op_holds(const struct ft_glue *g,
-		const struct cds_ft_metadata *meta);	/* defined below */
+		const struct ft_meta_core *meta);	/* defined below */
 
 #define FT_HOLD_TRACE_MAX	1024
 struct ft_hold_trace_ent {
-	const struct cds_ft_metadata *lock;
-	struct cds_ft_metadata *member;	/* the NODE this hold excludes for */
+	const struct ft_meta_core *lock;
+	struct ft_meta_core *member;	/* the NODE this hold excludes for */
 	const char *fn;
 	int line;
 };
@@ -6307,8 +6310,8 @@ out:
  * oracle BESIDE ft_flip_txn_owns, never instead of it.
  */
 static inline
-void ft_owner_stamp_claim(struct cds_ft_metadata *member,
-		const struct cds_ft_metadata *anchor, bool shared,
+void ft_owner_stamp_claim(struct ft_meta_core *member,
+		const struct ft_meta_core *anchor, bool shared,
 		const char *fn, int line)
 {
 	unsigned long self = (unsigned long) pthread_self();
@@ -6319,8 +6322,8 @@ void ft_owner_stamp_claim(struct cds_ft_metadata *member,
 	uatomic_inc(&ft_e2_claims[shared ? 1 : 0]);
 	old = uatomic_xchg(&member->dbg_owner_tid, self);
 	if (old && old != self) {
-		const struct cds_ft_metadata *oa = member->dbg_owner_anchor;
-		uintptr_t oa_st = oa ? ft_meta_state_load(oa) : 0;
+		const struct ft_meta_core *oa = member->dbg_owner_anchor;
+		uintptr_t oa_st = oa ? ft_core_state_load(oa) : 0;
 		bool report = true;
 
 		uatomic_inc(&ft_e2_viol);
@@ -6358,7 +6361,7 @@ void ft_owner_stamp_claim(struct cds_ft_metadata *member,
 				shared ? ft_dlm_dbg_dedupe_lane : "n/a (took it)",
 				anchor != oa ? "ANCHORS DIFFER" : "anchors agree",
 				(unsigned long) oa_st,
-				(unsigned long) ft_meta_state_load(anchor));
+				(unsigned long) ft_core_state_load(anchor));
 		FT_TP(stamp_violation, (const void *) member,
 			(const void *) anchor, (const void *) oa, old,
 			(int) shared, (int) ft_hold_trace_holds(anchor),
@@ -6374,7 +6377,7 @@ void ft_owner_stamp_claim(struct cds_ft_metadata *member,
 }
 
 static inline
-void ft_owner_stamp_yield(struct cds_ft_metadata *member)
+void ft_owner_stamp_yield(struct ft_meta_core *member)
 {
 	unsigned long self = (unsigned long) pthread_self();
 	unsigned long old;
@@ -6430,7 +6433,7 @@ static void ft_hold_trace_leak_canary(void)
 	unsigned int ci;
 
 	for (ci = 0; ci < ft_hold_trace_n; ci++) {
-		if (ft_meta_state_load(ft_hold_trace[ci].lock) &
+		if (ft_core_state_load(ft_hold_trace[ci].lock) &
 				FT_STATE_LOCK)
 			continue;
 		fprintf(stderr, "FT HOLD LEDGER LEAK: word %p (taken at "
@@ -6503,7 +6506,7 @@ void ft_seam_check(const char *site)
 	for (ci = 0; ci < ft_hold_trace_n; ci++) {
 		const struct ft_hold_trace_ent *e = &ft_hold_trace[ci];
 
-		if (!(ft_meta_state_load(e->lock) & FT_STATE_LOCK))
+		if (!(ft_core_state_load(e->lock) & FT_STATE_LOCK))
 			continue;	/* consumed by a commit terminal */
 		if (!e->member ||
 				uatomic_load(&e->member->dbg_owner_tid,
@@ -6551,7 +6554,7 @@ void ft_seam_dump(void)
  * op-init canary still polices anything this backstop misses.
  */
 static inline
-void ft_hold_trace_drop_tolerant(const struct cds_ft_metadata *lock)
+void ft_hold_trace_drop_tolerant(const struct ft_meta_core *lock)
 {
 	unsigned long self = (unsigned long) pthread_self();
 	unsigned int i = ft_hold_trace_n;
@@ -6568,8 +6571,8 @@ void ft_hold_trace_drop_tolerant(const struct cds_ft_metadata *lock)
 }
 
 static inline
-void ft_hold_trace_note(const struct cds_ft_metadata *lock,
-		struct cds_ft_metadata *member, bool shared, const char *fn,
+void ft_hold_trace_note(const struct ft_meta_core *lock,
+		struct ft_meta_core *member, bool shared, const char *fn,
 		int line)
 {
 	if (ft_hold_trace_n >= FT_HOLD_TRACE_MAX) {
@@ -6603,7 +6606,7 @@ void ft_hold_trace_note(const struct cds_ft_metadata *lock,
  * can over-report.  Test-only either way.
  */
 static inline
-bool ft_hold_trace_holds(const struct cds_ft_metadata *lock)
+bool ft_hold_trace_holds(const struct ft_meta_core *lock)
 {
 	unsigned int i = ft_hold_trace_n;
 
@@ -6614,7 +6617,7 @@ bool ft_hold_trace_holds(const struct cds_ft_metadata *lock)
 }
 
 static inline
-void ft_hold_trace_drop(const struct cds_ft_metadata *lock)
+void ft_hold_trace_drop(const struct ft_meta_core *lock)
 {
 	unsigned int i = ft_hold_trace_n;
 
@@ -6683,17 +6686,17 @@ void ft_hold_trace_drop(const struct cds_ft_metadata *lock)
  * lock bit of its word aborts, and the abort names the take.
  */
 static inline
-void ft_hold_trace_refused(const struct cds_ft_metadata *lock, const char *fn,
+void ft_hold_trace_refused(const struct ft_meta_core *lock, const char *fn,
 		int line)
 {
 	unsigned int i = ft_hold_trace_n;
 
-	if (!(ft_meta_state_load(lock) & FT_STATE_LOCK)) {
+	if (!(ft_core_state_load(lock) & FT_STATE_LOCK)) {
 		if (ft_hold_trace_report_ok())
 			fprintf(stderr,
 				"FT REFUSED (not ours): %s:%d word %p state=%lx\n",
 				fn, line, (const void *) lock,
-				(unsigned long) ft_meta_state_load(lock));
+				(unsigned long) ft_core_state_load(lock));
 		return;
 	}
 	while (i--) {
@@ -6736,7 +6739,7 @@ void ft_hold_trace_refused(const struct cds_ft_metadata *lock, const char *fn,
 			"FT REFUSED (LOCK, unknown holder): %s:%d word %p state=%lx "
 			"(ledger %u deep)\n",
 			fn, line, (const void *) lock,
-			(unsigned long) ft_meta_state_load(lock),
+			(unsigned long) ft_core_state_load(lock),
 			ft_hold_trace_n);
 		for (i = ft_hold_trace_n; i-- > 0 && i + 8 >= ft_hold_trace_n;)
 			fprintf(stderr, "  held[%u] %p %s:%d\n", i,
@@ -6753,7 +6756,7 @@ void ft_hold_trace_refused(const struct cds_ft_metadata *lock, const char *fn,
  * That is the whole diagnosis.
  */
 static inline
-void ft_hold_trace_bad_release(const struct cds_ft_metadata *lock,
+void ft_hold_trace_bad_release(const struct ft_meta_core *lock,
 		uintptr_t s)
 {
 	unsigned int i = ft_hold_trace_n;
@@ -6775,14 +6778,14 @@ void ft_hold_trace_bad_release(const struct cds_ft_metadata *lock,
 }
 #else
 static inline
-void ft_hold_trace_drop_tolerant(const struct cds_ft_metadata *lock)
+void ft_hold_trace_drop_tolerant(const struct ft_meta_core *lock)
 {
 	(void) lock;
 }
 
 static inline
-void ft_hold_trace_note(const struct cds_ft_metadata *lock,
-		struct cds_ft_metadata *member, bool shared, const char *fn,
+void ft_hold_trace_note(const struct ft_meta_core *lock,
+		struct ft_meta_core *member, bool shared, const char *fn,
 		int line)
 {
 	(void) lock;
@@ -6790,7 +6793,7 @@ void ft_hold_trace_note(const struct cds_ft_metadata *lock,
 }
 
 static inline
-bool ft_hold_trace_holds(const struct cds_ft_metadata *lock)
+bool ft_hold_trace_holds(const struct ft_meta_core *lock)
 {
 	(void) lock;
 	return false;
@@ -6802,21 +6805,21 @@ static inline unsigned int ft_hold_trace_count(void)
 }
 
 static inline
-void ft_hold_trace_drop(const struct cds_ft_metadata *lock)
+void ft_hold_trace_drop(const struct ft_meta_core *lock)
 {
 	(void) lock;
 }
 
 
 static inline
-void ft_hold_trace_refused(const struct cds_ft_metadata *lock, const char *fn,
+void ft_hold_trace_refused(const struct ft_meta_core *lock, const char *fn,
 		int line)
 {
 	(void) lock; (void) fn; (void) line;
 }
 
 static inline
-void ft_hold_trace_bad_release(const struct cds_ft_metadata *lock, uintptr_t s)
+void ft_hold_trace_bad_release(const struct ft_meta_core *lock, uintptr_t s)
 {
 	(void) lock; (void) s;
 }
@@ -6867,7 +6870,7 @@ void ft_hold_trace_bad_release(const struct cds_ft_metadata *lock, uintptr_t s)
  * the over-report that the header of ft_hold_trace_holds warns about.
  */
 static inline bool ft_flip_txn_owns(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *owner);
+		const struct ft_meta_core *owner);
 /*
  * ☠ WITNESS 3.  WITHOUT IT THE THREE SOLE-ENTRY FREEZE SITES READ AS VIOLATIONS
  * BY CONSTRUCTION.  ft_flip_txn_owns is the NARROW witness: it consults the
@@ -6889,11 +6892,11 @@ static inline bool ft_flip_txn_owns(const struct ft_flip_txn *t,
  */
 struct ft_lock_ctx;
 static inline bool ft_lock_ctx_holds(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta, uintptr_t *snap,
+		const struct ft_meta_core *meta, uintptr_t *snap,
 		bool *ratified);
 /* 0 = txn registry, 1 = extras, 2 = glue, 3 = an outer frame. */
 static int ft_ch_ctx_source(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta);
+		const struct ft_meta_core *meta);
 /*
  * Return WHY a verdict is UNHELD:
  *   0  the ctx carries no extras at all;
@@ -6904,7 +6907,7 @@ static int ft_ch_ctx_source(const struct ft_lock_ctx *ctx,
  * Defined where ft_lock_ctx is complete.
  */
 static int ft_ch_unheld_cause(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta);
+		const struct ft_meta_core *meta);
 
 /*
  * ☠ RAISED FROM 48, AND THE OVERFLOW IS NOW LOUD.  ft_ch_site_of returns NULL
@@ -7014,7 +7017,7 @@ struct ft_ch_site {
 struct ft_flip_txn;
 static void ft_ch_sa_score(struct ft_ch_site *s, const struct cds_ft *ft,
 		const struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
-		struct cds_ft_metadata *owner);
+		struct ft_meta_core *owner);
 #endif
 
 extern struct ft_ch_site ft_ch_sites[FT_CH_SITE_MAX];
@@ -7354,9 +7357,10 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 			if (!wh)
 				return;
 			wm = ft_flag_to_metadata(ft, wh);
-			if ((t && ft_flip_txn_owns(t, wm)) ||
-					ft_hold_trace_holds(wm) ||
-					(ctx && ft_lock_ctx_holds(ctx, wm, &snap,
+			if ((t && ft_flip_txn_owns(t, FT_META_CORE(wm))) ||
+					ft_hold_trace_holds(FT_META_CORE(wm)) ||
+					(ctx && ft_lock_ctx_holds(ctx,
+						FT_META_CORE(wm), &snap,
 						&ratified)))
 				s->wlock_pernode++;
 			else
@@ -7423,7 +7427,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 				sao = ft_flag_to_metadata(ft, sh);
 		}
 		if (sao || !owner_flag)
-			ft_ch_sa_score(s, ft, t, ctx, sao);
+			ft_ch_sa_score(s, ft, t, ctx, FT_META_CORE(sao));
 	}
 #endif
 	/*
@@ -7487,9 +7491,10 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 			 * counters are labelled as what they measure.
 			 */
 			om = ft_flag_to_metadata(ft, owner_flag);
-			if ((t && ft_flip_txn_owns(t, om)) ||
-					ft_hold_trace_holds(om) ||
-					(ctx && ft_lock_ctx_holds(ctx, om,
+			if ((t && ft_flip_txn_owns(t, FT_META_CORE(om))) ||
+					ft_hold_trace_holds(FT_META_CORE(om)) ||
+					(ctx && ft_lock_ctx_holds(ctx,
+						FT_META_CORE(om),
 						&snap, &ratified)))
 				s->hw_locked_ok++;
 			else
@@ -7509,11 +7514,11 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 	}
 	hm = ft_flag_to_metadata(ft, h);
 	/* Registry first: it is the cheap witness and a shipped build has it. */
-	if (t && ft_flip_txn_owns(t, hm)) {
+	if (t && ft_flip_txn_owns(t, FT_META_CORE(hm))) {
 		s->held++;
 		return;
 	}
-	if (ft_hold_trace_holds(hm)) {
+	if (ft_hold_trace_holds(FT_META_CORE(hm))) {
 		s->led++;
 		return;
 	}
@@ -7535,7 +7540,8 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 		uintptr_t snap;
 		bool ratified;
 
-		if (ctx && ft_lock_ctx_holds(ctx, hm, &snap, &ratified)) {
+		if (ctx && ft_lock_ctx_holds(ctx, FT_META_CORE(hm), &snap,
+			&ratified)) {
 			s->ctxheld++;
 			/*
 			 * WHICH SOURCE ANSWERED.  "The op holds it" is useful
@@ -7544,7 +7550,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 			 * holds, but different owners clear them.  So a
 			 * later change has to know which.
 			 */
-			switch (ft_ch_ctx_source(ctx, hm)) {
+			switch (ft_ch_ctx_source(ctx, FT_META_CORE(hm))) {
 			case 0: s->ctx_txn++; break;
 			case 1: s->ctx_extra++; break;
 			case 2: s->ctx_glue++; break;
@@ -7558,7 +7564,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 		s->un_liston++;
 	else
 		s->un_listoff++;
-	switch (ft_ch_unheld_cause(ctx, hm)) {	/* see the struct */
+	switch (ft_ch_unheld_cause(ctx, FT_META_CORE(hm))) {	/* see the struct */
 	case 0: s->un_noextra++; break;
 	case 1: s->un_shared++; break;
 	default: s->un_absent++; break;
@@ -7580,9 +7586,10 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 
 			if (!am)
 				break;
-			if ((t && ft_flip_txn_owns(t, am)) ||
-					ft_hold_trace_holds(am) ||
-					(ctx && ft_lock_ctx_holds(ctx, am,
+			if ((t && ft_flip_txn_owns(t, FT_META_CORE(am))) ||
+					ft_hold_trace_holds(FT_META_CORE(am)) ||
+					(ctx && ft_lock_ctx_holds(ctx,
+						FT_META_CORE(am),
 						&asnap, &arat))) {
 				s->un_anc_held++;
 				break;
@@ -7718,9 +7725,10 @@ void ft_ch_audit_body_at(const char *fn, int line, const struct cds_ft *ft,
 			}
 		}
 		/* A bracket of witnesses: registry, ledger, wide ctx. */
-		if ((t && ft_flip_txn_owns(t, owner)) ||
-				ft_hold_trace_holds(owner) ||
-				(ctx && ft_lock_ctx_holds(ctx, owner, &snap,
+		if ((t && ft_flip_txn_owns(t, FT_META_CORE(owner))) ||
+				ft_hold_trace_holds(FT_META_CORE(owner)) ||
+				(ctx && ft_lock_ctx_holds(ctx,
+					FT_META_CORE(owner), &snap,
 					&ratified))) {
 			s->hw_locked_ok++;
 			return;
@@ -7806,7 +7814,7 @@ void ft_ch_audit_parent_at(const char *fn, int line, const struct cds_ft *ft,
 #ifdef FT_DEBUG_STRUCT_ANCHOR
 	if (excl != FT_EXCL_HIDDEN)
 		ft_ch_sa_score(s, ft, NULL, NULL,
-			ft_flag_to_metadata(ft, owner_flag));
+			&ft_flag_to_metadata(ft, owner_flag)->core);
 #endif
 	switch (excl) {
 	case FT_EXCL_HIDDEN:
@@ -7816,7 +7824,7 @@ void ft_ch_audit_parent_at(const char *fn, int line, const struct cds_ft *ft,
 		return;
 	case FT_EXCL_LOCKED:
 		om = ft_flag_to_metadata(ft, owner_flag);
-		if (ft_hold_trace_holds(om))
+		if (ft_hold_trace_holds(FT_META_CORE(om)))
 			s->hw_locked_ok++;
 		else
 			s->hw_locked_viol++;
@@ -7928,10 +7936,10 @@ static void ft_ch_audit_report(void)
 #ifdef FT_DEBUG_BORN_RELEASE
 #include <dlfcn.h>
 #define FT_BORN_RING	64
-static __thread const struct cds_ft_metadata *ft_born_ring[FT_BORN_RING];
+static __thread const struct ft_meta_core *ft_born_ring[FT_BORN_RING];
 static __thread unsigned int ft_born_ring_n;
 static unsigned long ft_born_rel_hits, ft_born_notes;
-static inline void ft_born_note(const struct cds_ft_metadata *m)
+static inline void ft_born_note(const struct ft_meta_core *m)
 {
 	uatomic_inc(&ft_born_notes);
 	ft_born_ring[ft_born_ring_n++ % FT_BORN_RING] = m;
@@ -7947,7 +7955,7 @@ static inline void ft_born_note(const struct cds_ft_metadata *m)
  * born locks.  Most were ordinary later releases of a word that had once been
  * born.
  */
-static inline void ft_born_forget(const struct cds_ft_metadata *m)
+static inline void ft_born_forget(const struct ft_meta_core *m)
 {
 	unsigned int i, n = ft_born_ring_n < FT_BORN_RING ?
 		ft_born_ring_n : FT_BORN_RING;
@@ -7962,7 +7970,7 @@ static inline void ft_born_forget(const struct cds_ft_metadata *m)
  * terminal, so it is not the defect this probe reports.
  */
 static __thread bool ft_born_rel_after;
-static inline bool ft_born_seen(const struct cds_ft_metadata *m)
+static inline bool ft_born_seen(const struct ft_meta_core *m)
 {
 	unsigned int i, n = ft_born_ring_n < FT_BORN_RING ?
 		ft_born_ring_n : FT_BORN_RING;
@@ -8047,7 +8055,7 @@ static __attribute__((destructor)) void ft_born_rel_report(void)
  * proxy POINTER.
  */
 static FT_LL_INLINE
-void ft_meta_lock_release(struct cds_ft_metadata *meta)
+void ft_meta_lock_release(struct ft_meta_core *meta)
 {
 	ft_hold_trace_drop(meta);
 	/*
@@ -8064,7 +8072,7 @@ void ft_meta_lock_release(struct cds_ft_metadata *meta)
 	 */
 	FT_DT_CLEAR(meta);
 	for (;;) {
-		uintptr_t s = ft_meta_state_load(meta);
+		uintptr_t s = ft_core_state_load(meta);
 
 		if (caa_unlikely(s & FT_STATE_PROXY)) {
 			caa_cpu_relax();
@@ -8284,7 +8292,7 @@ bool ft_flip_txn_locks_grow(struct ft_flip_txn *t, unsigned int want)
 static inline
 bool ft_flip_txn_covered_grow(struct ft_flip_txn *t, unsigned int want)
 {
-	struct cds_ft_metadata **p;
+	struct ft_meta_core **p;
 	unsigned int cap = t->cap_covered;
 
 	if (caa_likely(want <= cap))
@@ -8301,7 +8309,7 @@ bool ft_flip_txn_covered_grow(struct ft_flip_txn *t, unsigned int want)
 #endif
 	while (cap < want)
 		cap *= 2;
-	p = (struct cds_ft_metadata **) malloc((size_t) cap * sizeof(*p));
+	p = (struct ft_meta_core **) malloc((size_t) cap * sizeof(*p));
 	if (!p)
 		return false;
 	memcpy(p, t->covered, (size_t) t->nr_covered * sizeof(*p));
@@ -8371,7 +8379,7 @@ void ft_flip_txn_free(struct ft_flip_txn *t)
 
 static inline
 void ft_flip_txn_lock_register(struct ft_flip_txn *t,
-		struct cds_ft_metadata *meta, uintptr_t snap)
+		struct ft_meta_core *meta, uintptr_t snap)
 {
 	/*
 	 * ☠ FAIL-STOP, NOT AN ASSERT.  The old guard was compiled out under
@@ -8499,7 +8507,7 @@ urcu_static_assert(FT_MAX_DEPTH <= FT_FLIP_TXN_FLOOR_LOCKS,
  */
 static inline
 void ft_flip_txn_cover_member(struct ft_flip_txn *t,
-		struct cds_ft_metadata *member)
+		struct ft_meta_core *member)
 {
 	unsigned int i;
 
@@ -8528,7 +8536,7 @@ void ft_flip_txn_cover_member(struct ft_flip_txn *t,
 /* Is @meta's release staged after this txn (see @rel_after)? */
 static inline
 bool ft_flip_txn_releases_after(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *meta)
+		const struct ft_meta_core *meta)
 {
 	unsigned int i;
 
@@ -8579,7 +8587,7 @@ static void ft_rel_after_report(void)
  */
 static inline
 void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
-		struct cds_ft_metadata *meta)
+		struct ft_meta_core *meta)
 {
 	if (ft_flip_txn_releases_after(t, meta)) {
 		FT_REL_AFTER_COUNT(1);
@@ -8592,7 +8600,7 @@ void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
 	urcu_assert_debug(!t->reserved || t->nr_rel_after < t->resv);
 	if (caa_unlikely(t->nr_rel_after == t->cap_rel_after)) {
 		unsigned int cap = t->cap_rel_after * 2;
-		struct cds_ft_metadata **p;
+		struct ft_meta_core **p;
 		bool fault = false;
 
 		/*
@@ -8609,7 +8617,7 @@ void ft_flip_txn_release_after_add(struct ft_flip_txn *t,
 		if (cds_ft_fault_relafter_countdown >= 0)
 			cds_ft_fault_relafter_countdown--;
 #endif
-		p = fault ? NULL : (struct cds_ft_metadata **)
+		p = fault ? NULL : (struct ft_meta_core **)
 			malloc((size_t) cap * sizeof(*p));
 		if (!p) {
 			if (t->reserved) {
@@ -8666,7 +8674,7 @@ static unsigned long ft_orphan_shared_reg;
 # define FT_ORPHAN_SHARED_REG()	uatomic_inc(&ft_orphan_shared_reg)
 # define FT_ORPHAN_PREMISE_CHECK(lock_)					\
 	do {								\
-		uintptr_t s__ = ft_meta_state_load((lock_));	\
+		uintptr_t s__ = ft_core_state_load((lock_));	\
 									\
 		if ((s__ & FT_STATE_LOCK) &&				\
 				!(s__ & FT_STATE_TOMBSTONE))		\
@@ -8787,7 +8795,7 @@ void ft_flip_txn_lock_register_held(struct ft_flip_txn *t,
  */
 static inline
 const struct ft_txn_rec *ft_lock_terminal_pending(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *lock)
+		const struct ft_meta_core *lock)
 {
 	if (!t || !t->mtxn || !lock)
 		return NULL;
@@ -8804,7 +8812,7 @@ const struct ft_txn_rec *ft_lock_terminal_pending(const struct ft_flip_txn *t,
 	if (ft_txn_state(t->mtxn) != FT_TXN_UNDECIDED)
 		return NULL;
 	return ft_txn_find(t->mtxn, (void **) (void *)
-		&((struct cds_ft_metadata *) (uintptr_t) lock)->state);
+		&((struct ft_meta_core *) (uintptr_t) lock)->state);
 }
 
 /*
@@ -8837,7 +8845,7 @@ enum ft_lock_terminal_state {
 
 static inline
 enum ft_lock_terminal_state ft_lock_terminal_query(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *lock,
+		const struct ft_meta_core *lock,
 		const struct ft_txn_rec **rec)
 {
 	const struct ft_txn_rec *r;
@@ -8863,7 +8871,7 @@ enum ft_lock_terminal_state ft_lock_terminal_query(const struct ft_flip_txn *t,
 	if (st == FT_TXN_EMPTY)
 		return FT_LOCK_TERMINAL_NONE;
 	r = ft_txn_find(t->mtxn, (void **) (void *)
-		&((struct cds_ft_metadata *) (uintptr_t) lock)->state);
+		&((struct ft_meta_core *) (uintptr_t) lock)->state);
 	if (!r)
 		return FT_LOCK_TERMINAL_NONE;
 	if (rec)
@@ -8895,7 +8903,7 @@ enum ft_lock_terminal_state ft_lock_terminal_query(const struct ft_flip_txn *t,
  */
 static inline
 bool ft_lock_terminal_drops_lock(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *lock)
+		const struct ft_meta_core *lock)
 {
 	const struct ft_txn_rec *r = NULL;
 
@@ -8923,7 +8931,7 @@ bool ft_lock_terminal_drops_lock(const struct ft_flip_txn *t,
  */
 static inline
 unsigned int ft_flip_txn_lock_own_silenced(struct ft_flip_txn *t,
-		struct cds_ft_metadata *lock, uintptr_t snap, bool *silencer)
+		struct ft_meta_core *lock, uintptr_t snap, bool *silencer)
 {
 	ft_flip_txn_lock_register(t, lock, snap);
 	t->locks[t->nr_locks - 1].src_shared = silencer;
@@ -8965,7 +8973,7 @@ unsigned int ft_flip_txn_lock_own(struct ft_flip_txn *t,
  */
 static inline
 void ft_flip_txn_lock_mark_retiring(struct ft_flip_txn *t,
-		const struct cds_ft_metadata *lock)
+		const struct ft_meta_core *lock)
 {
 	unsigned int i;
 
@@ -9053,7 +9061,7 @@ static unsigned long ft_yield_ksf_reg;
  */
 static inline
 bool ft_flip_txn_registers(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *m)
+		const struct ft_meta_core *m)
 {
 	unsigned int i;
 
@@ -9072,7 +9080,7 @@ bool ft_flip_txn_registers(const struct ft_flip_txn *t,
  */
 static inline
 bool ft_flip_txn_holds(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *m)
+		const struct ft_meta_core *m)
 {
 	unsigned int i;
 
@@ -9124,7 +9132,7 @@ bool ft_flip_txn_holds(const struct ft_flip_txn *t,
  */
 static inline
 bool ft_flip_txn_owns(const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *owner)
+		const struct ft_meta_core *owner)
 {
 	if (!owner)
 		return false;
@@ -9197,7 +9205,7 @@ struct ft_glue;
  * CALLER acquired is held (dedupe still mandatory) but was never sampled here.
  */
 static bool ft_glue_held_snap(const struct ft_glue *g,
-		const struct cds_ft_metadata *meta, uintptr_t *snap,
+		const struct ft_meta_core *meta, uintptr_t *snap,
 		bool *ratified);
 
 struct ft_held_set {
@@ -9290,7 +9298,7 @@ struct ft_lock_ctx {
  */
 static inline
 bool ft_held_set_snap(const struct ft_held_set *h,
-		const struct cds_ft_metadata *meta, uintptr_t *snap,
+		const struct ft_meta_core *meta, uintptr_t *snap,
 		bool *ratified)
 {
 	unsigned int i;
@@ -9319,7 +9327,7 @@ bool ft_held_set_snap(const struct ft_held_set *h,
 			 * scrubs shows up wherever it lives.
 			 */
 			if (h->extra[i].txn_owned &&
-					!(ft_meta_state_load(meta) &
+					!(ft_core_state_load(meta) &
 						(FT_STATE_LOCK | FT_STATE_PROXY |
 						 FT_STATE_TOMBSTONE)) &&
 					ft_stale_report_ok())
@@ -9327,7 +9335,7 @@ bool ft_held_set_snap(const struct ft_held_set *h,
 					"entry answers for CLEAN word %p "
 					"(state %lx) -- unscrubbed hand-off\n",
 					(const void *) meta, (unsigned long)
-					ft_meta_state_load(meta));
+					ft_core_state_load(meta));
 #endif
 			*snap = h->extra[i].lock_snap;
 			return true;
@@ -9359,7 +9367,7 @@ bool ft_held_set_snap(const struct ft_held_set *h,
  */
 static inline
 bool ft_held_set_covers(const struct ft_held_set *h,
-		const struct cds_ft_metadata *meta)
+		const struct ft_meta_core *meta)
 {
 	unsigned int i;
 	uintptr_t snap;
@@ -9381,7 +9389,7 @@ bool ft_held_set_covers(const struct ft_held_set *h,
 
 static inline
 bool ft_lock_ctx_covers(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta)
+		const struct ft_meta_core *meta)
 {
 	return ctx && ft_held_set_covers(&ctx->held, meta);
 }
@@ -9393,7 +9401,7 @@ bool ft_lock_ctx_covers(const struct ft_lock_ctx *ctx,
  */
 static inline
 bool ft_lock_ctx_holds(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta, uintptr_t *snap,
+		const struct ft_meta_core *meta, uintptr_t *snap,
 		bool *ratified)
 {
 	*ratified = true;
@@ -9408,7 +9416,7 @@ bool ft_lock_ctx_holds(const struct ft_lock_ctx *ctx,
  */
 static
 int ft_ch_unheld_cause(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta)
+		const struct ft_meta_core *meta)
 {
 	unsigned int i, nx = ctx ? ctx->held.nr_extra : 0;
 
@@ -9421,7 +9429,7 @@ int ft_ch_unheld_cause(const struct ft_lock_ctx *ctx,
 }
 
 int ft_ch_ctx_source(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *meta)
+		const struct ft_meta_core *meta)
 {
 	const struct ft_held_set *h = &ctx->held;
 	unsigned int k;
@@ -9482,7 +9490,7 @@ int ft_ch_ctx_source(const struct ft_lock_ctx *ctx,
  */
 static inline
 bool ft_owner_retire_witnessed(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *owner, void **slot,
+		const struct ft_meta_core *owner, void **slot,
 		const void *new_ptr)
 {
 	uintptr_t snap;
@@ -9672,7 +9680,7 @@ struct ft_dlm_member {
 	 * Reusing NULL would make every lock-only member silently vanish from
 	 * the set it was added to.
 	 */
-	struct cds_ft_metadata *anchor;
+	struct ft_meta_core *anchor;
 	bool lock_only;
 	bool list_lock;		/* class 1 (Rule C, ft_dlm_acquire_set_at) */
 };
@@ -9934,8 +9942,9 @@ static unsigned int ft_sa_climb(const struct cds_ft *ft,
 static int ft_sa_red = -1;
 
 static bool ft_sa_struct_anchor(const struct cds_ft *ft,
-		struct cds_ft_metadata *node, struct cds_ft_metadata **anchor)
+		struct ft_meta_core *owner, struct ft_meta_core **anchor)
 {
+	struct cds_ft_metadata *node;
 	struct cds_ft_metadata *path[FT_SA_PATH_MAX];
 	struct cds_ft_inode_flag *pflag[FT_SA_PATH_MAX];
 	unsigned int start[FT_SA_PATH_MAX];
@@ -9947,13 +9956,17 @@ static bool ft_sa_struct_anchor(const struct cds_ft *ft,
 		ft_sa_red = e && !strcmp(e, "root");
 	}
 	if (!ft_sa_red) {
-		*anchor = node;
+		*anchor = owner;
 		return true;
 	}
+	/* Only a node has an ancestry to climb.  A cell or a lock gets no anchor. */
+	node = ft_core_node(owner);
+	if (!node)
+		return false;
 	n = ft_sa_climb(ft, node, path, pflag, start);
 	if (!n)
 		return false;
-	*anchor = path[n - 1];
+	*anchor = &path[n - 1]->core;
 	return true;
 }
 
@@ -10223,7 +10236,7 @@ void ft_sa_hoist_report(void)
 }
 
 static bool ft_sa_witness(const struct ft_flip_txn *t,
-		const struct ft_lock_ctx *ctx, struct cds_ft_metadata *m)
+		const struct ft_lock_ctx *ctx, struct ft_meta_core *m)
 {
 	return (t && ft_flip_txn_owns(t, m)) || ft_owner_ctx_holds(ctx, m) ||
 		ft_hold_trace_holds(m);
@@ -10244,7 +10257,7 @@ static unsigned long ft_sa_props_reports;
 static unsigned long ft_sa_lane_reports, ft_sa_lane_commit_reports;
 static enum ft_sa_rv ft_sa_rec_verdict(const struct cds_ft *ft,
 		const struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
-		struct cds_ft_metadata *owner, void **slot, void *new_ptr);
+		struct ft_meta_core *owner, void **slot, void *new_ptr);
 
 /*
  * Collect the owner and every ancestor of it that the op holds right now, by
@@ -10252,16 +10265,27 @@ static enum ft_sa_rv ft_sa_rec_verdict(const struct cds_ft *ft,
  * entries in @out, nearest first.  Return the count.
  */
 static unsigned int ft_sa_held_path(const struct ft_flip_txn *t,
-		const struct ft_lock_ctx *ctx, struct cds_ft_metadata *m,
-		struct cds_ft_metadata **out, unsigned int max)
+		const struct ft_lock_ctx *ctx, struct ft_meta_core *owner,
+		struct ft_meta_core **out, unsigned int max)
 {
+	struct cds_ft_metadata *m = ft_core_node(owner);
 	unsigned int n = 0, guard = 0;
+
+	/*
+	 * Only a node has a parent_word to climb.  A cell or a lock owner
+	 * gives a path of one: itself, when the op holds it.
+	 */
+	if (!m) {
+		if (owner && max && ft_sa_witness(t, ctx, owner))
+			out[n++] = owner;
+		return n;
+	}
 
 	while (m && guard++ < FT_SA_PATH_MAX) {
 		struct cds_ft_inode_flag *pw, *parent;
 
-		if (n < max && ft_sa_witness(t, ctx, m))
-			out[n++] = m;
+		if (n < max && ft_sa_witness(t, ctx, &m->core))
+			out[n++] = &m->core;
 		pw = ft_load_resolved(m->parent_word);
 		if (!pw || ft_parent_is_root_position(pw))
 			break;
@@ -10281,7 +10305,7 @@ static unsigned int ft_sa_held_path(const struct ft_flip_txn *t,
  * from a hot path.
  */
 static void ft_owner_assert_dump(const struct ft_flip_txn *t,
-		const struct ft_lock_ctx *ctx, struct cds_ft_metadata *owner,
+		const struct ft_lock_ctx *ctx, struct ft_meta_core *owner,
 		void **slot, void *pc0, void *pc1)
 {
 	static unsigned long n;
@@ -10334,14 +10358,14 @@ static void ft_sa_pend_bailed(const struct ft_flip_txn *t)
 __attribute__((noinline))
 static void ft_sa_lane_ask(struct ft_flip_txn *t,
 		const struct ft_lock_ctx *ctx,
-		struct cds_ft_metadata *owner, struct cds_ft_metadata *child)
+		struct ft_meta_core *owner, struct cds_ft_metadata *child)
 {
 	const struct cds_ft *ft = t ? t->sa_ft : NULL;
 	const struct ft_tk_site *site = t ? FT_TK_TXN_SITE(t) : NULL;
 	void *pc0 = __builtin_return_address(0);
 	void *pc1 = FT_SA_CALLER_PC();
 	enum ft_sa_rv v, o;
-	struct cds_ft_metadata *ca;
+	struct ft_meta_core *ca;
 
 	if (!ft || FT_TK_TXN_IS_TAKE(t))
 		return;
@@ -10359,7 +10383,7 @@ static void ft_sa_lane_ask(struct ft_flip_txn *t,
 	ft_sa_rec_count(site, pc0, pc1, o, false);
 	if (o != FT_SA_RV_O_UNCOVERED)
 		return;
-	if (child && ft_sa_struct_anchor(ft, child, &ca) &&
+	if (child && ft_sa_struct_anchor(ft, &child->core, &ca) &&
 			ft_sa_witness(t, ctx, ca)) {
 		ft_sa_rec_count(site, pc0, pc1, FT_SA_RV_O_CHILD_ONLY, false);
 		return;
@@ -10403,7 +10427,7 @@ static void ft_sa_lane_ask(struct ft_flip_txn *t,
  * root position, a parked word or an external.
  */
 static inline
-struct cds_ft_metadata *ft_sa_owner_of_parent_word(const struct cds_ft *ft,
+struct ft_meta_core *ft_sa_owner_of_parent_word(const struct cds_ft *ft,
 		void *pw)
 {
 	struct cds_ft_inode_flag *raw = (struct cds_ft_inode_flag *) pw;
@@ -10415,13 +10439,13 @@ struct cds_ft_metadata *ft_sa_owner_of_parent_word(const struct cds_ft *ft,
 	p = ft_parent_node(ft_parent_prefix_strip(raw));
 	if (!p || ft_node_flip_proxy(p) || ft_node_external(p))
 		return NULL;
-	return ft_flag_to_metadata(ft, p);
+	return &ft_flag_to_metadata(ft, p)->core;
 }
 
 __attribute__((noinline))
 static void ft_sa_anchor_props(const struct ft_flip_txn *t,
 		const struct ft_lock_ctx *ctx, struct cds_ft_metadata *node,
-		struct cds_ft_metadata *lock)
+		struct ft_meta_core *lock)
 {
 	const struct cds_ft *ft = t ? t->sa_ft : NULL;
 	const struct ft_tk_site *site = t ? FT_TK_TXN_SITE(t) : NULL;
@@ -10430,7 +10454,7 @@ static void ft_sa_anchor_props(const struct ft_flip_txn *t,
 	struct cds_ft_metadata *path[FT_SA_PATH_MAX];
 	struct cds_ft_inode_flag *pflag[FT_SA_PATH_MAX];
 	unsigned int start[FT_SA_PATH_MAX];
-	struct cds_ft_metadata *a, *pa = NULL;
+	struct ft_meta_core *a, *pa = NULL;
 	unsigned int n;
 	bool held, self, pdiff = false;
 	uintptr_t st;
@@ -10439,7 +10463,7 @@ static void ft_sa_anchor_props(const struct ft_flip_txn *t,
 		return;
 	ft_sa_rec_count(site, pc0, pc1, FT_SA_RV_P_ASKED, false);
 	n = ft_sa_climb(ft, node, path, pflag, start);
-	if (!n || !ft_sa_struct_anchor(ft, node, &a)) {
+	if (!n || !ft_sa_struct_anchor(ft, &node->core, &a)) {
 		ft_sa_rec_count(site, pc0, pc1, FT_SA_RV_P_UNDATED, false);
 		return;
 	}
@@ -10447,12 +10471,12 @@ static void ft_sa_anchor_props(const struct ft_flip_txn *t,
 	held = lock == a || ft_sa_witness(t, ctx, a);
 	ft_sa_rec_count(site, pc0, pc1, held ? FT_SA_RV_P_ANCHOR_HELD :
 		FT_SA_RV_P_ANCHOR_NOT_HELD, false);
-	self = a == node;
+	self = a == &node->core;
 	if (self)
 		ft_sa_rec_count(site, pc0, pc1, FT_SA_RV_P_SELF_ANCHORED,
 			false);
 	if (!self && n > 1) {
-		if (ft_sa_struct_anchor(ft, path[1], &pa)) {
+		if (ft_sa_struct_anchor(ft, &path[1]->core, &pa)) {
 			pdiff = pa != a;
 			ft_sa_rec_count(site, pc0, pc1, pdiff ?
 				FT_SA_RV_P_PARENT_DIFFERS :
@@ -10480,9 +10504,9 @@ static void ft_sa_anchor_props(const struct ft_flip_txn *t,
 
 static enum ft_sa_rv ft_sa_rec_verdict(const struct cds_ft *ft,
 		const struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
-		struct cds_ft_metadata *owner, void **slot, void *new_ptr)
+		struct ft_meta_core *owner, void **slot, void *new_ptr)
 {
-	struct cds_ft_metadata *anchor;
+	struct ft_meta_core *anchor;
 
 	if (!ft)
 		return FT_SA_RV_NOOWNER;
@@ -10511,9 +10535,9 @@ static enum ft_sa_rv ft_sa_rec_verdict(const struct cds_ft *ft,
 #ifdef FT_DEBUG_CHAIN_HOLD
 static void ft_ch_sa_score(struct ft_ch_site *s, const struct cds_ft *ft,
 		const struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
-		struct cds_ft_metadata *owner)
+		struct ft_meta_core *owner)
 {
-	struct cds_ft_metadata *anchor;
+	struct ft_meta_core *anchor;
 
 	s->sa_asked++;
 	if (!owner) {
@@ -10908,14 +10932,14 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 	unsigned int sa_i;
 
 	for (sa_i = 0; sa_i < t->sa_ntpend; sa_i++)
-		sa_tstate[sa_i] = ft_meta_state_read(t->sa_tpend[sa_i].owner);
+		sa_tstate[sa_i] = ft_core_state_read(t->sa_tpend[sa_i].owner);
 
 	enum ft_sa_rv sa_cv[CAA_ARRAY_SIZE(t->sa_pend)];
-	struct cds_ft_metadata *sa_anc[CAA_ARRAY_SIZE(t->sa_pend)];
+	struct ft_meta_core *sa_anc[CAA_ARRAY_SIZE(t->sa_pend)];
 	unsigned int sa_nhold = ft_hold_trace_count();
 
 	for (sa_i = 0; sa_i < t->sa_npend; sa_i++) {
-		struct cds_ft_metadata *sa_anchor;
+		struct ft_meta_core *sa_anchor;
 
 		if (t->sa_pend[sa_i].lane ||
 				t->sa_pend[sa_i].rv == FT_SA_RV_UNDATED) {
@@ -10993,7 +11017,7 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 				 * now one that was held at the record?  1 = no
 				 * hold arrived in between on the owner's path.
 				 */
-				struct cds_ft_metadata *hp[8];
+				struct ft_meta_core *hp[8];
 				unsigned int nh = ft_sa_held_path(t, NULL,
 					sp->owner, hp, CAA_ARRAY_SIZE(hp));
 				unsigned int hi, ai;
@@ -11042,7 +11066,7 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 				(void *) sp->owner, (int) sp->rv,
 				(int) sa_cv[sa_i], sp->nlocks, t->nr_locks,
 				sp->nhold, sa_nhold, anc, arec,
-				(unsigned long) ft_meta_state_read(sp->owner));
+				(unsigned long) ft_core_state_read(sp->owner));
 		}
 	}
 	if (st == URCU_TXN_STATUS_OK && t->sa_ntpend)
@@ -11276,7 +11300,7 @@ void ft_flip_txn_park_excluded(struct ft_flip_txn *t, void **slot,
 #endif
 static inline
 void ft_flip_txn_record_unheld_edge(struct ft_flip_txn *t,
-		const struct cds_ft *ft, const struct cds_ft_metadata *owner,
+		const struct cds_ft *ft, const struct ft_meta_core *owner,
 		void **slot, void *old_ptr, void *new_ptr, uintptr_t tag)
 {
 	if (t->acquire_miss)
@@ -11326,7 +11350,7 @@ void ft_flip_txn_record_unheld_edge(struct ft_flip_txn *t,
 static __attribute__((noinline, noreturn))
 void ft_flip_txn_unlicensed_abort(const char *what,
 		const struct ft_flip_txn *t,
-		const struct cds_ft_metadata *owner, void **slot,
+		const struct ft_meta_core *owner, void **slot,
 		void *old_ptr, void *new_ptr, const void *producer)
 {
 	const struct cds_ft *ft = t->ft;
@@ -11357,7 +11381,7 @@ void ft_flip_txn_unlicensed_abort(const char *what,
  */
 static inline
 bool ft_flip_txn_licensed(struct ft_flip_txn *t,
-		struct cds_ft_metadata *owner)
+		struct ft_meta_core *owner)
 {
 	return ft_flip_txn_excludes_all(t, t->ft) || ft_flip_txn_owns(t, owner);
 }
@@ -11392,7 +11416,7 @@ void ft_chain_store_check_at(const char *fn, int line, struct cds_ft *ft,
 	h = ft_chain_head_holder(ft, node);
 	if (h)
 		hm = ft_flag_to_metadata(ft, h);
-	if (caa_likely(hm && ft_flip_txn_owns(t, hm)))
+	if (caa_likely(hm && ft_flip_txn_owns(t, FT_META_CORE(hm))))
 		return;
 	fprintf(stderr, "FT CHAIN UNLICENSED at %s:%d: node %p holder %p "
 		"nr_locks %u nr_covered %u -- a duplicate-chain store whose "
@@ -11437,7 +11461,7 @@ __attribute__((noinline))
 #endif
 void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 		const struct ft_lock_ctx *dbg_ctx,
-		struct cds_ft_metadata *owner, void **slot,
+		struct ft_meta_core *owner, void **slot,
 		void *old_ptr, void *new_ptr, uintptr_t tag)
 {
 	int ret;
@@ -11600,7 +11624,7 @@ void __ft_flip_txn_record_tag_ctx(struct ft_flip_txn *t,
 
 static inline
 void ft_flip_txn_record_tag(struct ft_flip_txn *t,
-		struct cds_ft_metadata *owner, void **slot,
+		struct ft_meta_core *owner, void **slot,
 		void *old_ptr, void *new_ptr, uintptr_t tag)
 {
 	__ft_flip_txn_record_tag_ctx(t, /*dbg_ctx=*/ NULL, owner, slot,
@@ -12092,7 +12116,7 @@ bool ft_back_edge_word_is_proxy(const void *parent_word)
 }
 
 static inline __attribute__((unused))
-struct cds_ft_metadata *ft_back_edge_owner_of(struct cds_ft_inode_flag *pw)
+struct cds_ft_metadata *ft_back_edge_node_of(struct cds_ft_inode_flag *pw)
 {
 	struct cds_ft_inode_flag *nf;
 
@@ -12105,12 +12129,19 @@ struct cds_ft_metadata *ft_back_edge_owner_of(struct cds_ft_inode_flag *pw)
 		ft_node_ptr(nf));
 }
 
+/* The lock word of the node which @pw names: see ft_back_edge_node_of. */
+static inline __attribute__((unused))
+struct ft_meta_core *ft_back_edge_owner_of(struct cds_ft_inode_flag *pw)
+{
+	return FT_META_CORE(ft_back_edge_node_of(pw));
+}
+
 /*
  * Return the owner of back-edge word @parent_word, loaded from @slot.  A
  * parked proxy is resolved through @slot, within a resolve section.
  */
 static inline __attribute__((unused))
-struct cds_ft_metadata *ft_back_edge_owner_slot(void *slot, void *parent_word)
+struct ft_meta_core *ft_back_edge_owner_slot(void *slot, void *parent_word)
 {
 	return ft_back_edge_owner_of(ft_resolve_flip_proxy_slot(
 		(struct cds_ft_inode_flag **) slot,
@@ -12123,11 +12154,18 @@ struct cds_ft_metadata *ft_back_edge_owner_slot(void *slot, void *parent_word)
  * dereferencing it.
  */
 static inline __attribute__((unused))
-struct cds_ft_metadata *ft_back_edge_owner(void *parent_word)
+struct cds_ft_metadata *ft_back_edge_node(void *parent_word)
 {
 	if (ft_node_flip_proxy((struct cds_ft_inode_flag *) parent_word))
 		return NULL;
-	return ft_back_edge_owner_of((struct cds_ft_inode_flag *) parent_word);
+	return ft_back_edge_node_of((struct cds_ft_inode_flag *) parent_word);
+}
+
+/* The lock word of the node which @parent_word names, or NULL. */
+static inline __attribute__((unused))
+struct ft_meta_core *ft_back_edge_owner(void *parent_word)
+{
+	return FT_META_CORE(ft_back_edge_node(parent_word));
 }
 
 /*
@@ -12371,11 +12409,11 @@ static void ft_be_site_report(void)
 # define FT_BACK_EDGE_CLAIM(t, old_ptr, new_ptr)			\
 	do {								\
 		struct cds_ft_metadata *o_new =				\
-			ft_back_edge_owner(new_ptr);			\
+			ft_back_edge_node(new_ptr);			\
 		struct cds_ft_metadata *o_old =				\
-			ft_back_edge_owner(old_ptr);			\
-		bool h_new = ft_flip_txn_owns((t), o_new);		\
-		bool h_old = ft_flip_txn_owns((t), o_old);		\
+			ft_back_edge_node(old_ptr);			\
+		bool h_new = ft_flip_txn_owns((t), FT_META_CORE(o_new));\
+		bool h_old = ft_flip_txn_owns((t), FT_META_CORE(o_old));\
 									\
 		__atomic_fetch_add(&ft_be_total, 1, __ATOMIC_RELAXED);	\
 		__atomic_fetch_add(&ft_be_s_total[dbg_be_site], 1,	\
@@ -12420,11 +12458,11 @@ static void ft_be_site_report(void)
 		if (!dbg_be_ctx)					\
 			__atomic_fetch_add(&ft_be_s_ctx_null[dbg_be_site],\
 				1, __ATOMIC_RELAXED);			\
-		if (o_old && ft_owner_ctx_holds(dbg_be_ctx, o_old))	\
+		if (o_old && ft_owner_ctx_holds(dbg_be_ctx, FT_META_CORE(o_old))) \
 			__atomic_fetch_add(&ft_be_s_ctx_old[dbg_be_site],\
 				1, __ATOMIC_RELAXED);			\
 		if (!ft_hold_trace_count()				\
-				&& !ft_owner_ctx_holds(dbg_be_ctx, o_old)) {\
+				&& !ft_owner_ctx_holds(dbg_be_ctx, FT_META_CORE(o_old))) {\
 			__atomic_fetch_add(&ft_be_s_led_none[dbg_be_site],\
 				1, __ATOMIC_RELAXED);			\
 			/* ... and split it by the FT-wide lock. */	\
@@ -12500,11 +12538,11 @@ static void ft_be_site_report(void)
 		if (h_new)						\
 			__atomic_fetch_add(&ft_be_s_new[dbg_be_site], 1,\
 				__ATOMIC_RELAXED);			\
-		if (o_new && ft_hold_trace_holds(o_new))		\
+		if (o_new && ft_hold_trace_holds(FT_META_CORE(o_new)))	\
 			__atomic_fetch_add(&ft_be_s_led_new[dbg_be_site],\
 				1, __ATOMIC_RELAXED);			\
 		/* THE SECOND WITNESS -- see the ledger-column note above. */ \
-		if (o_old && ft_hold_trace_holds(o_old)) {		\
+		if (o_old && ft_hold_trace_holds(FT_META_CORE(o_old))) {\
 			__atomic_fetch_add(&ft_be_s_led_old[dbg_be_site],\
 				1, __ATOMIC_RELAXED);			\
 			if (!h_old)					\
@@ -12530,17 +12568,17 @@ static void ft_be_site_report(void)
 		 */							\
 		if (o_old) {						\
 			struct cds_ft_metadata *gp =			\
-				ft_back_edge_owner(o_old->parent_word);	\
+				ft_back_edge_node(o_old->parent_word);	\
 									\
 			if (!gp)					\
 				__atomic_fetch_add(			\
 					&ft_be_s_gp_none[dbg_be_site],	\
 					1, __ATOMIC_RELAXED);		\
-			else if (ft_flip_txn_owns((t), gp))		\
+			else if (ft_flip_txn_owns((t), FT_META_CORE(gp)))\
 				__atomic_fetch_add(			\
 					&ft_be_s_gp[dbg_be_site], 1,	\
 					__ATOMIC_RELAXED);		\
-			if (gp && ft_hold_trace_holds(gp))		\
+			if (gp && ft_hold_trace_holds(FT_META_CORE(gp)))\
 				__atomic_fetch_add(			\
 					&ft_be_s_led_gp[dbg_be_site], 1,\
 					__ATOMIC_RELAXED);		\
@@ -12603,7 +12641,7 @@ static void ft_be_site_report(void)
  */
 static inline
 void ft_flip_txn_record_head_back_edge_owned(struct ft_flip_txn *t, void **slot,
-		void *old_ptr, void *new_ptr, struct cds_ft_metadata *owner
+		void *old_ptr, void *new_ptr, struct ft_meta_core *owner
 		FT_BE_SITE_PARAM)
 {
 	FT_BACK_EDGE_CLAIM(t, old_ptr, new_ptr);
@@ -12919,7 +12957,7 @@ void ft_flip_txn_arm_structural(const struct cds_ft *ft, struct ft_flip_txn *t)
 
 static inline
 void ft_flip_txn_record_reserved(struct ft_flip_txn *t,
-		struct cds_ft_metadata *owner, void **slot,
+		struct ft_meta_core *owner, void **slot,
 		void *old_ptr, void *new_ptr)
 {
 	ft_flip_txn_record_tag(t, owner, slot, old_ptr, new_ptr,
@@ -12940,7 +12978,7 @@ void ft_flip_txn_record_reserved(struct ft_flip_txn *t,
  */
 static inline
 void ft_flip_txn_record_publish(struct ft_flip_txn *t, struct cds_ft *ft,
-		struct cds_ft_metadata *owner,
+		struct ft_meta_core *owner,
 		struct cds_ft_inode_flag **slot,
 		void *old_ptr, void *new_ptr)
 {
@@ -13081,7 +13119,7 @@ void ft_flip_txn_record_pub_rec(struct ft_flip_txn *t,
  */
 static inline
 void ft_flip_txn_rel_order_check(struct ft_flip_txn *t,
-		struct cds_ft_metadata *meta, uintptr_t o)
+		struct ft_meta_core *meta, uintptr_t o)
 {
 	uintptr_t pend;
 
@@ -13108,7 +13146,7 @@ void ft_flip_txn_rel_order_check(struct ft_flip_txn *t,
 static inline
 void ft_flip_txn_record_state_kind_ctx(struct ft_flip_txn *t,
 		const struct ft_lock_ctx *dbg_ctx,
-		struct cds_ft_metadata *meta, void *old_ptr, void *new_ptr,
+		struct ft_meta_core *meta, void *old_ptr, void *new_ptr,
 		int sw_ok)
 {
 	uintptr_t o = (uintptr_t) old_ptr, n = (uintptr_t) new_ptr;
@@ -13168,7 +13206,7 @@ void ft_flip_txn_record_state_kind_ctx(struct ft_flip_txn *t,
 
 static inline
 void ft_flip_txn_record_state_kind(struct ft_flip_txn *t,
-		struct cds_ft_metadata *meta, void *old_ptr, void *new_ptr,
+		struct ft_meta_core *meta, void *old_ptr, void *new_ptr,
 		int sw_ok)
 {
 	ft_flip_txn_record_state_kind_ctx(t, /*dbg_ctx=*/ NULL, meta,
@@ -13223,7 +13261,7 @@ void ft_flip_txn_record_state_kind(struct ft_flip_txn *t,
  * took.
  */
 static FT_LL_INLINE
-int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
+int ft_dlm_lock_now(struct ft_meta_core *meta, uintptr_t *snap)
 {
 	struct ft_op *earner = ft_want_earner;
 	uintptr_t s;
@@ -13242,7 +13280,7 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
 		FT_LANE_DBG_INC(FT_LD_WANT_REFUSED);
 		return -EAGAIN;
 	}
-	s = ft_meta_state_load(meta);
+	s = ft_core_state_load(meta);
 
 	if (caa_unlikely(s & (FT_STATE_PROXY | FT_SA_DEAD_REFUSE |
 			FT_STATE_LOCK))) {
@@ -13307,9 +13345,9 @@ int ft_dlm_lock_now(struct cds_ft_metadata *meta, uintptr_t *snap)
  */
 static inline
 bool ft_lock_set_order_by_anchor(const struct ft_dlm_member *set, int nr,
-		int *order, struct cds_ft_metadata **anchors)
+		int *order, struct ft_meta_core **anchors)
 {
-	struct cds_ft_metadata *key[FT_LOCK_ORDER_MAX];
+	struct ft_meta_core *key[FT_LOCK_ORDER_MAX];
 	int i, j;
 
 	if (nr > FT_LOCK_ORDER_MAX)
@@ -13327,7 +13365,7 @@ bool ft_lock_set_order_by_anchor(const struct ft_dlm_member *set, int nr,
 		 * needs nothing more.
 		 */
 		key[i] = set[i].lock_only ? set[i].anchor :
-			(set[i].nf ? set[i].node : NULL);
+			(set[i].nf ? FT_META_CORE(set[i].node) : NULL);
 		/*
 		 * The TAKE locks @anchors[i], the very word this sort
 		 * ordered.  So the takes run in ascending address order.
@@ -13338,7 +13376,7 @@ bool ft_lock_set_order_by_anchor(const struct ft_dlm_member *set, int nr,
 		order[i] = i;
 	}
 	for (i = 1; i < nr; i++) {
-		struct cds_ft_metadata *k = key[i];
+		struct ft_meta_core *k = key[i];
 		int o = order[i];
 
 		for (j = i; j > 0 && key[j - 1] > k; j--) {
@@ -13847,7 +13885,7 @@ bool ft_dlm_member_linked(const struct cds_ft *ft,
  */
 static inline
 bool ft_dlm_covering_release_recorded(const struct ft_lock_ctx *ctx,
-		struct cds_ft_metadata *lock)
+		struct ft_meta_core *lock)
 {
 	const struct ft_held_set *hs;
 
@@ -14116,7 +14154,7 @@ static void ft_ba_report(void)
 
 /* Defined below, after struct ft_glue. */
 static void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *lock, const char *fn, int line);
+		const struct ft_meta_core *lock, const char *fn, int line);
 
 static inline
 int ft_dlm_acquire_set_at(const char *fn, int line,
@@ -14124,11 +14162,11 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 		struct ft_dlm_member *set, int nr)
 {
 	int lock_order[FT_LOCK_ORDER_MAX];
-	struct cds_ft_metadata *lock_anchor[FT_LOCK_ORDER_MAX];
+	struct ft_meta_core *lock_anchor[FT_LOCK_ORDER_MAX];
 	struct ft_acq_guard guards[FT_ACQ_GUARD_MAX];
 	int nr_guards = 0;
 	int ii;
-	struct cds_ft_metadata *taken_embed[FT_FLIP_TXN_MAX_LOCKS];
+	struct ft_meta_core *taken_embed[FT_FLIP_TXN_MAX_LOCKS];
 	uintptr_t taken_snap_embed[FT_FLIP_TXN_MAX_LOCKS];
 	/*
 	 * EMBEDDED FOR THE COMMON SET, HEAP FOR THE WIDE ONE.  This is the
@@ -14140,7 +14178,7 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 	 * is gated on.  So the ordinary set stays exactly as cheap as before,
 	 * and only a genuinely wide one allocates.
 	 */
-	struct cds_ft_metadata **taken = taken_embed;
+	struct ft_meta_core **taken = taken_embed;
 	uintptr_t *taken_snap = taken_snap_embed;
 	void *taken_heap = NULL;
 	unsigned int nr_taken = 0;
@@ -14317,7 +14355,9 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 					ft_want_add(earner, lock_anchor[i]);
 	}
 	for (ii = 0; ii < nr; ii++) {
-		struct cds_ft_metadata *node, *lock;
+		struct cds_ft_metadata *node;
+		/* @member: @node's core, or the anchor of a lock-only member. */
+		struct ft_meta_core *member, *lock;
 		uintptr_t node_snap = 0, lock_snap, held_snap = 0;
 		i = lock_order[ii];
 		bool deduped = false, held_ratified = true;
@@ -14337,11 +14377,13 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 		 * holds.
 		 */
 		if (set[i].lock_only) {
-			node = set[i].anchor;
+			node = NULL;
+			member = set[i].anchor;
 			lock = set[i].anchor;
 			goto take;
 		}
 		node = set[i].node;
+		member = FT_META_CORE(node);
 #ifdef FT_ACQUIRE_LINK_GATE
 		/*
 		 * EXPERIMENT, OFF BY DEFAULT -- the predicate is not yet exact.
@@ -14438,7 +14480,7 @@ take:
 				deduped = true;
 				break;
 			}
-		} else if (caa_likely(ft_meta_state_load(lock) &
+		} else if (caa_likely(ft_core_state_load(lock) &
 				(FT_STATE_LOCK | FT_STATE_PROXY |
 					FT_STATE_TOMBSTONE))) {
 			/*
@@ -14647,7 +14689,7 @@ e2_closing:
 #endif
 		taken_snap[nr_taken] = lock_snap;
 		taken[nr_taken++] = lock;
-		ft_held_anchor_set(&set[i].held, lock, lock_snap, node,
+		ft_held_anchor_set(&set[i].held, lock, lock_snap, member,
 			node_snap);
 		set[i].held.node_held = node_held;
 #ifdef FEATURE_FT_HOLD_TRACE
@@ -14691,7 +14733,7 @@ e2_closing:
 		for (i = 0; i < nr; i++)
 			if (set[i].nf)
 				ft_flip_txn_cover_member(ctx->held.txn,
-					set[i].node);
+					FT_META_CORE(set[i].node));
 #ifdef FT_DEBUG_STRUCT_ANCHOR
 	/* Does any member the acquire just answered for read DEAD? */
 	for (i = 0; i < nr; i++) {
@@ -14726,7 +14768,7 @@ e2_closing:
 		 * a candidate REAL exclusion gap, not ledger hygiene.
 		 */
 		if (set[i].held.shared &&
-				!(ft_meta_state_load(set[i].held.lock) &
+				!(ft_core_state_load(set[i].held.lock) &
 					(FT_STATE_LOCK | FT_STATE_PROXY))) {
 			/*
 			 * PROXY counts as covered: a parked record owns the
@@ -14750,7 +14792,7 @@ e2_closing:
 			continue;
 		}
 #endif
-		ft_hold_trace_note(set[i].held.lock, set[i].node,
+		ft_hold_trace_note(set[i].held.lock, FT_META_CORE(set[i].node),
 			set[i].held.shared, fn, line);
 	}
 #ifdef FT_RED_SEAM
@@ -15101,7 +15143,7 @@ struct ft_ord_cell_edge {
 	 * for a per-op SW park.  A CELL edge legitimately has none: no cell
 	 * carries a node lock, which is why the ordered list is MW by design.
 	 */
-	struct cds_ft_metadata *owner;
+	struct ft_meta_core *owner;
 	/*
 	 * Does the OP HOLD @owner's DLM lock?  false -- the zero-initialized
 	 * default -- sends the edge to ft_flip_txn_record_unheld_edge whatever
@@ -15462,7 +15504,7 @@ static void ft_cow_report(void)
 #endif
 
 static inline
-struct cds_ft_metadata *ft_cell_word_lock(const struct cds_ft *ft,
+struct ft_meta_core *ft_cell_word_lock(const struct cds_ft *ft,
 		const struct ft_ord_cell_edge *e)
 {
 	const struct cds_ft *sft = e->sentinel_ft ? e->sentinel_ft : ft;
@@ -15491,13 +15533,13 @@ struct cds_ft_metadata *ft_cell_word_lock(const struct cds_ft *ft,
 	 */
 	if ((const void *) e->slot == (const void *) &sft->ord_sentinel.node.next)
 		return sft->exclusive ? NULL :
-			(struct cds_ft_metadata *) &sft->ord_begin_lock;
+			(struct ft_meta_core *) &sft->ord_begin_lock;
 	if ((const void *) e->slot == (const void *) &sft->ord_sentinel.node.prev)
 		return sft->exclusive ? NULL :
-			(struct cds_ft_metadata *) &sft->ord_end_lock;
+			(struct ft_meta_core *) &sft->ord_end_lock;
 	if (!e->owner_cell)
 		return NULL;		/* not a cell link at all */
-	return cds_ft_item_to_metadata((struct ft_ord_cell *) e->owner_cell);
+	return ft_cell_core((const struct ft_ord_cell *) e->owner_cell);
 }
 
 /*
@@ -15506,7 +15548,7 @@ struct cds_ft_metadata *ft_cell_word_lock(const struct cds_ft *ft,
  */
 static inline
 bool ft_cell_word_held(const struct ft_flip_txn *t,
-		const struct ft_ord_cell_edge *e, struct cds_ft_metadata *lock)
+		const struct ft_ord_cell_edge *e, struct ft_meta_core *lock)
 {
 	uintptr_t snap;
 	bool ratified;
@@ -15518,10 +15560,10 @@ bool ft_cell_word_held(const struct ft_flip_txn *t,
 }
 
 static inline
-struct cds_ft_metadata *ft_cell_edge_owner(const struct cds_ft *ft,
+struct ft_meta_core *ft_cell_edge_owner(const struct cds_ft *ft,
 		const struct ft_flip_txn *t, const struct ft_ord_cell_edge *e)
 {
-	struct cds_ft_metadata *lock = ft_cell_word_lock(ft, e);
+	struct ft_meta_core *lock = ft_cell_word_lock(ft, e);
 
 	if (!lock) {
 		FT_COW(nocell);
@@ -15649,7 +15691,7 @@ struct ft_remove_pub {
 	 * ☞ NOT the same as @state_meta, which is NULL for a promote.  The slot
 	 * lives in the same node either way; only the nr_child fold differs.
 	 */
-	struct cds_ft_metadata *slot_owner;
+	struct ft_meta_core *slot_owner;
 	struct cds_ft_inode_flag *old_val;
 	struct cds_ft_inode_flag *new_val;	/* NULL for delete; chain head for promote */
 	struct cds_ft_metadata *state_meta;	/* non-NULL (delete) => fuse its nr_child-- */
@@ -16356,7 +16398,7 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		 * Then report -EAGAIN.
 		 */
 		if (ft_load_resolved(dst_ft->root) != root) {
-			ft_meta_lock_release(rmeta);
+			ft_meta_lock_release(FT_META_CORE(rmeta));
 			continue;
 		}
 		/*
@@ -16364,7 +16406,7 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		 * froze -- not from a fresh read that could race the mark.
 		 */
 		if (ft_state_nr_child(snap) != 0 || rmeta->external_nodes) {
-			ft_meta_lock_release(rmeta);
+			ft_meta_lock_release(FT_META_CORE(rmeta));
 			return -EEXIST;
 		}
 		*root_out = root;
@@ -16730,7 +16772,7 @@ uintptr_t ft_flip_txn_record_tombstone(struct ft_flip_txn *t,
 			(void **) &meta->state);
 
 		if (r && ((uintptr_t) ft_txn_rec_new(r) & FT_STATE_TOMBSTONE)) {
-			ft_flip_txn_lock_mark_retiring(t, meta);
+			ft_flip_txn_lock_mark_retiring(t, FT_META_CORE(meta));
 			return old;
 		}
 	}
@@ -16771,8 +16813,8 @@ uintptr_t ft_flip_txn_record_tombstone(struct ft_flip_txn *t,
 	{
 		uintptr_t st = (uintptr_t) ft_meta_state_load(meta);
 		bool locked = !!(st & FT_STATE_LOCK);
-		bool ours = ft_flip_txn_owns(t, meta) ||
-			ft_hold_trace_holds(meta) ||
+		bool ours = ft_flip_txn_owns(t, FT_META_CORE(meta)) ||
+			ft_hold_trace_holds(FT_META_CORE(meta)) ||
 			meta->dbg_owner_tid == (unsigned long) pthread_self();
 		const struct cds_ft *rft = t->ft;
 
@@ -16790,7 +16832,7 @@ uintptr_t ft_flip_txn_record_tombstone(struct ft_flip_txn *t,
 			uatomic_inc(&ft_tk_ret_unlocked_fine);
 	}
 #endif
-	ft_flip_txn_record_state(t, meta,
+	ft_flip_txn_record_state(t, FT_META_CORE(meta),
 			(void *) old, (void *) (old | FT_STATE_TOMBSTONE));
 	/*
 	 * ☠ THE WORD ENDS DEAD, WHICHEVER SITE RECORDED THE EARLIER EDGE.  This
@@ -16803,7 +16845,7 @@ uintptr_t ft_flip_txn_record_tombstone(struct ft_flip_txn *t,
 	 * tombstone forever.  The mark is keyed by word, so it finds the slot
 	 * whichever site filed it.
 	 */
-	ft_flip_txn_lock_mark_retiring(t, meta);
+	ft_flip_txn_lock_mark_retiring(t, FT_META_CORE(meta));
 	/*
 	 * Return the RYW old.  A caller retiring a set of nodes (the glue
 	 * free-list) uses it to tell two cases apart:
@@ -16877,12 +16919,12 @@ void ft_flip_txn_record_nr_child_inc(struct ft_flip_txn *t,
 
 	assert(ft_state_nr_child(live) < FT_STATE_NR_CHILD_VALMASK);
 	/* SW only on a word this commit holds: @meta's lock is @meta. */
-	if (!ft_flip_txn_owns(t, meta)) {
-		ft_flip_txn_record_state_excluded(t, meta,
+	if (!ft_flip_txn_owns(t, FT_META_CORE(meta))) {
+		ft_flip_txn_record_state_excluded(t, FT_META_CORE(meta),
 			(void *) live, (void *) (live + FT_STATE_NR_CHILD_ONE));
 		return;
 	}
-	ft_flip_txn_record_state(t, meta,
+	ft_flip_txn_record_state(t, FT_META_CORE(meta),
 			(void *) live, (void *) (live + FT_STATE_NR_CHILD_ONE));
 }
 
@@ -16907,7 +16949,7 @@ void ft_flip_txn_record_tombstone_locked_ctx(struct ft_flip_txn *t,
 		const struct ft_lock_ctx *dbg_ctx,
 		struct cds_ft_metadata *meta, uintptr_t state_snapshot)
 {
-	ft_flip_txn_record_state_kind_ctx(t, dbg_ctx, meta,
+	ft_flip_txn_record_state_kind_ctx(t, dbg_ctx, FT_META_CORE(meta),
 			(void *) (state_snapshot | FT_STATE_LOCK),
 			(void *) (state_snapshot | FT_STATE_TOMBSTONE), 1);
 }
@@ -16972,7 +17014,7 @@ void ft_flip_txn_record_tombstone_locked(struct ft_flip_txn *t,
  */
 static inline
 void ft_flip_txn_record_release_lock(struct ft_flip_txn *t,
-		struct cds_ft_metadata *meta, uintptr_t state_snapshot)
+		struct ft_meta_core *meta, uintptr_t state_snapshot)
 {
 	/* The commit owns this release now; the op no longer owes one. */
 	ft_hold_trace_drop(meta);
@@ -17567,7 +17609,7 @@ int ft_cell_lockset_take_edges(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	if (!txn)
 		return 0;
 	for (i = 0; i < n_edges; i++) {
-		struct cds_ft_metadata *lock;
+		struct ft_meta_core *lock;
 
 		/*
 		 * ☞ THE ROOT RIDES THE SAME TAKE.  Most root records reach the
@@ -17881,7 +17923,7 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
  */
 static inline
 void ft_flip_txn_record_anchor_release_held(struct ft_flip_txn *t,
-		struct cds_ft_metadata *lock)
+		struct ft_meta_core *lock)
 {
 	uintptr_t pending = (uintptr_t) ft_txn_load(t->mtxn,
 			(void **) &lock->state, FT_STATE_PROXY);
@@ -17991,8 +18033,8 @@ void ft_flip_txn_lock_born(struct ft_flip_txn *t, struct cds_ft_metadata *meta)
 	return;
 #endif
 	uatomic_store(&meta->state, s | FT_STATE_LOCK);
-	FT_DT_TAKE(meta);
-	FT_NLC_TAKE(meta);
+	FT_DT_TAKE(&meta->core);
+	FT_NLC_TAKE(&meta->core);
 #ifdef FT_DEBUG_BORN_RELEASE
 	/*
 	 * A born lock's release is staged after the txn (@rel_after).
@@ -18005,11 +18047,11 @@ void ft_flip_txn_lock_born(struct ft_flip_txn *t, struct cds_ft_metadata *meta)
 	 * between.  So remember the word, and report every other strict
 	 * release of it, whatever the order.
 	 */
-	ft_born_note(meta);
+	ft_born_note(FT_META_CORE(meta));
 #endif
-	ft_flip_txn_lock_register(t, meta, s);
+	ft_flip_txn_lock_register(t, FT_META_CORE(meta), s);
 	t->locks[t->nr_locks - 1].born = true;
-	ft_flip_txn_record_anchor_release_held(t, meta);
+	ft_flip_txn_record_anchor_release_held(t, FT_META_CORE(meta));
 }
 
 /* One fresh node of a re-home's spine: its lock word, start depth and span. */
@@ -18082,7 +18124,7 @@ bool ft_flip_txn_record_anchor_release(struct ft_flip_txn *t,
 	 * @h->shared; asserting keeps that from being forgotten silently.
 	 */
 	assert(!h->shared);
-	if (caa_unlikely(h->lock != node)) {
+	if (caa_unlikely(h->lock != FT_META_CORE(node))) {
 		fprintf(stderr, "FT ANCHOR RELEASE: hold on %p, retire of %p "
 			"-- per-node locking puts the lock on the node\n",
 			(void *) h->lock, (const void *) node);
@@ -18120,8 +18162,8 @@ void ft_flip_txn_record_retire_anchored_arms(struct ft_flip_txn *t,
 	 * word.  So mark the slot's terminal as a RETIRE.  See
 	 * ft_flip_txn_record_tombstone for what an unmarked retire costs.
 	 */
-	ft_flip_txn_lock_mark_retiring(t, node);
-	if (caa_unlikely(h->lock != node && !h->node_held)) {
+	ft_flip_txn_lock_mark_retiring(t, FT_META_CORE(node));
+	if (caa_unlikely(h->lock != FT_META_CORE(node) && !h->node_held)) {
 		fprintf(stderr, "FT RETIRE UNHELD: node %p lock %p -- an "
 			"anchored retire of a word the op does not hold\n",
 			(void *) node, (void *) h->lock);
@@ -18159,7 +18201,7 @@ void ft_flip_txn_record_retire_anchored_arms(struct ft_flip_txn *t,
 		uintptr_t pending = (uintptr_t) ft_txn_load(t->mtxn,
 				(void **) &node->state, FT_STATE_PROXY);
 
-		ft_flip_txn_record_state_ctx(t, ctx, node,
+		ft_flip_txn_record_state_ctx(t, ctx, FT_META_CORE(node),
 			(void *) pending,
 			(void *) ((pending & ~(uintptr_t) FT_STATE_LOCK)
 				| FT_STATE_TOMBSTONE));
@@ -18191,7 +18233,7 @@ void ft_flip_txn_record_retire_anchored(struct ft_flip_txn *t,
 		const struct ft_held_anchor *h, struct cds_ft_metadata *node)
 {
 	ft_flip_txn_record_retire_anchored_arms(t, ctx, h, node);
-	ft_hold_trace_drop(node);
+	ft_hold_trace_drop(FT_META_CORE(node));
 }
 
 /*
@@ -18350,7 +18392,7 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 		 * owned ones are safe: same op, one discipline.
 		 */
 		uatomic_inc(&ft_guard_total);
-		if (!ft_flip_txn_owns(t, pm)) {
+		if (!ft_flip_txn_owns(t, FT_META_CORE(pm))) {
 			uatomic_inc(&ft_guard_unheld);
 			/*
 			 * Only a FINE, non-exclusive trie has a PEER that could
@@ -18373,7 +18415,8 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 				 */
 				if (!ctx) {
 					uatomic_inc(&ft_guard_no_ctx);
-				} else if (ft_lock_ctx_covers(ctx, pm)) {
+				} else if (ft_lock_ctx_covers(ctx,
+					FT_META_CORE(pm))) {
 					uatomic_inc(&ft_guard_ctx_covered);
 				} else {
 					uatomic_inc(&ft_guard_truly_unheld);
@@ -18401,7 +18444,7 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 #ifdef FT_DEBUG_GUARD_WHEN_EXCLUSIVE
 		excl_all = false;
 #endif
-		if (excl_all || ft_flip_txn_owns(t, pm)) {
+		if (excl_all || ft_flip_txn_owns(t, FT_META_CORE(pm))) {
 			/*
 			 * The REGISTRY is the skip's predicate.  It is order-
 			 * independent, and it covers the mark-release shape
@@ -18933,7 +18976,7 @@ bool ft_skip_dual_gp_held(struct cds_ft *ft,
 		return false;		/* root dual: no owning node */
 	{
 		bool held = ft_owner_ctx_holds(ctx,
-			ft_flag_to_metadata(ft, gp_nf));
+			&ft_flag_to_metadata(ft, gp_nf)->core);
 
 		FT_DUAL_ASK_TALLY(held);
 		return held;
@@ -19097,7 +19140,7 @@ void ft_flip_txn_hold_or_lock_parent_at(const char *fn, int line,
 		const struct cds_ft *ft,
 		struct ft_flip_txn *t, const struct ft_lock_ctx *ctx,
 		struct cds_ft_inode_flag *parent_nf,
-		struct cds_ft_metadata *held_holder, uintptr_t held_snap)
+		struct ft_meta_core *held_holder, uintptr_t held_snap)
 {
 	if (held_holder) {
 		/*
@@ -19111,7 +19154,8 @@ void ft_flip_txn_hold_or_lock_parent_at(const char *fn, int line,
 		 * it so that it stays one.
 		 */
 		assert(parent_nf);
-		assert(held_holder == ft_flag_to_metadata(ft, parent_nf));
+		assert(held_holder == &ft_flag_to_metadata(ft,
+			parent_nf)->core);
 		/*
 		 * ★ One word takes one terminal, and a retire outranks a
 		 * release.  ft_flip_txn_record_anchor_release states this
@@ -19762,7 +19806,7 @@ enum urcu_txn_status ft_ord_cell_flip_into(struct cds_ft *ft,
 
 	for (i = 0; i < n; i++) {
 		uintptr_t tag = ft_edge_tag(&edges[i]);
-		struct cds_ft_metadata *cell_owner;
+		struct ft_meta_core *cell_owner;
 
 		/*
 		 * PER-EDGE KIND, exactly as in the record-only sibling
@@ -19893,7 +19937,7 @@ void ft_flip_txn_guard_installed_child(struct cds_ft *ft, struct ft_flip_txn *t,
 			ft_compressed_node_ptr(nf)) :
 		cds_ft_item_to_metadata(ft_node_ptr(
 			ft_resolve_skip_compressed(ft, nf)));
-	if (ft_flip_txn_holds(t, meta)) {
+	if (ft_flip_txn_holds(t, FT_META_CORE(meta))) {
 		return;
 	}
 	/*
@@ -19919,7 +19963,7 @@ void ft_flip_txn_guard_installed_child(struct cds_ft *ft, struct ft_flip_txn *t,
 	{
 		if (ft_txn_recorded(t->mtxn, (void **) &meta->state))
 			return;
-		if (ft_flip_txn_releases_after(t, meta))
+		if (ft_flip_txn_releases_after(t, FT_META_CORE(meta)))
 			return;		/* the staged release's word: held */
 	}
 	FT_GUARD_STOP("installed-child guard", &meta->state);
@@ -19970,7 +20014,7 @@ void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
 					(void *) edges[i].old_target,
 					(void *) edges[i].new_target, tag);
 		} else {
-			struct cds_ft_metadata *cell_owner =
+			struct ft_meta_core *cell_owner =
 				ft_cell_edge_owner(ft, t, &edges[i]);
 
 			if (cell_owner)
@@ -20540,7 +20584,7 @@ void ft_ord_cell_rehead_record(struct ft_flip_txn *txn,
 		struct ft_ord_cell *cell, struct cds_ft_node *old_head,
 		struct cds_ft_node *new_head)
 {
-	struct cds_ft_metadata *owner =
+	struct ft_meta_core *owner =
 		ft_back_edge_owner_slot(&cell->parent, cell->parent);
 
 	/*
@@ -20687,7 +20731,7 @@ void ft_remove_take_refused(struct ft_flip_txn *txn, bool record_only)
 static
 int ft_remove_one_commit(struct cds_ft *ft,
 		struct cds_ft_inode_flag **struct_slot,
-		struct cds_ft_metadata *slot_owner,
+		struct ft_meta_core *slot_owner,
 		struct cds_ft_inode_flag *struct_old,
 		struct cds_ft_inode_flag *struct_new,
 		struct cds_ft_metadata *state_meta,
@@ -21052,8 +21096,9 @@ freeze_done:
 			 *   - 4 undatable.
 			 */
 			/* SW only on a word this commit holds. */
-			if (ft_flip_txn_owns(txn, state_meta)) {
-				ft_flip_txn_record_state(txn, state_meta,
+			if (ft_flip_txn_owns(txn, FT_META_CORE(state_meta))) {
+				ft_flip_txn_record_state(txn,
+					FT_META_CORE(state_meta),
 					(void *) live,
 					(void *) (live - FT_STATE_NR_CHILD_ONE));
 			} else {
@@ -22530,7 +22575,7 @@ bool ft_rank_demote_due(struct cds_ft *ft, struct ft_flip_txn *t,
 	 * not rely on that.
 	 */
 	if (!ft->rank_dynamic || ft_bulk_self_depth ||
-			!ft_flip_txn_owns(t, m))
+			!ft_flip_txn_owns(t, FT_META_CORE(m)))
 		return false;
 	if (!*carry) {
 		bool due = ft_rank_force_demote != 0;
@@ -23120,7 +23165,7 @@ bool ft_rank_take(struct cds_ft_metadata *m)
 {
 	uintptr_t snap;
 
-	return ft_dlm_lock_now(m, &snap) == 0;
+	return ft_dlm_lock_now(FT_META_CORE(m), &snap) == 0;
 }
 
 static inline
@@ -23252,8 +23297,8 @@ enum ft_rank_promote_ret ft_rank_promote_locked(struct cds_ft *ft,
 		uatomic_inc(&ft->rank_promotions);
 release:
 	for (i = 0; i < nr; i++)
-		ft_meta_lock_release(held[i]);
-	ft_meta_lock_release(m);
+		ft_meta_lock_release(FT_META_CORE(held[i]));
+	ft_meta_lock_release(FT_META_CORE(m));
 	return ret;
 }
 
@@ -23731,7 +23776,8 @@ bool ft_rank_own_counted(struct cds_ft *ft, struct ft_flip_txn *t,
 
 	if (t->acquire_miss)
 		return false;
-	if (ft_flip_txn_excludes_all(t, ft) || ft_flip_txn_owns(t, m))
+	if (ft_flip_txn_excludes_all(t, ft) || ft_flip_txn_owns(t,
+		FT_META_CORE(m)))
 		return true;
 	/*
 	 * A FINE count walk must carry the op's whole lock context.  Without
@@ -23747,9 +23793,9 @@ bool ft_rank_own_counted(struct cds_ft *ft, struct ft_flip_txn *t,
 		uintptr_t snap = 0;
 		bool ratified = false;
 
-		if (ft_lock_ctx_holds(ctx, m, &snap, &ratified)) {
+		if (ft_lock_ctx_holds(ctx, FT_META_CORE(m), &snap, &ratified)) {
 			FT_RANK_UNC_COUNT(covered);
-			ft_flip_txn_cover_member(t, m);
+			ft_flip_txn_cover_member(t, FT_META_CORE(m));
 			return true;
 		}
 	}
@@ -24355,7 +24401,7 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 				 * above needs this op's delta.
 				 */
 				ft_rank_heat_saturate(m);
-				ft_flip_txn_record_tag(t, m,
+				ft_flip_txn_record_tag(t, FT_META_CORE(m),
 					(void **) &m->nr_keys,
 					(void *) (base << 1),
 					(void *) ft_rank_word_make_uncounted(),
@@ -24409,7 +24455,8 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 		 */
 		if (locks && !ft_flip_txn_excludes_all(t, ft))
 			/* @t owns @m (ft_rank_own_counted). */
-			ft_flip_txn_record_tag(t, m, (void **) &m->nr_keys,
+			ft_flip_txn_record_tag(t, FT_META_CORE(m),
+				(void **) &m->nr_keys,
 				(void *) old_raw, (void *) new_raw,
 				FT_NR_KEYS_PROXY_TAG);
 		else
@@ -24653,13 +24700,16 @@ int ft_bulk_node_reserve_fill(struct cds_ft *ft, struct cds_ft_alloc_reserve *r)
  *
  * The words depend on the kind of the child, as in ft_set_parent:
  *   - an internal or compressed node: its parent word, its parent slot
- *     offset and its incoming byte (@meta);
+ *     offset (@meta) and its incoming byte (@core);
  *   - an external head: the parent of its cell
- *     (@cell), and the incoming byte of the cell (@meta) when the head
+ *     (@cell), and the incoming byte of the cell (@core) when the head
  *     owns one.
  */
 struct ft_parent_undo {
 	bool saved;
+	/* The core that holds @incoming_byte: a node's or a cell's. */
+	struct ft_meta_core *core;
+	/* The node of @parent_word and @pso.  NULL for an external head. */
 	struct cds_ft_metadata *meta;
 	struct cds_ft_inode_flag *parent_word;
 	uintptr_t pso;
@@ -24765,7 +24815,7 @@ struct ft_glue_deferred_edge {
 	 * Doubles as the dedupe key: two deferred entries on one word must be
 	 * acquired ONCE.
 	 */
-	struct cds_ft_metadata *lock_word;
+	struct ft_meta_core *lock_word;
 	/*
 	 * The words of @child as they were before ft_glue_apply_deferred
 	 * stored the edge.  Taken only for an edge it stores.  See
@@ -24836,7 +24886,7 @@ struct ft_glue_free_item {
 	 * @holder_shared: the op ALREADY held that word.  So this entry owes
 	 * no release: the acquire that first took the word recorded one.
 	 */
-	struct cds_ft_metadata *holder;
+	struct ft_meta_core *holder;
 	uintptr_t holder_snap;
 	bool holder_shared;
 	/*
@@ -24947,7 +24997,7 @@ struct ft_glue_splice {
 	 * So exactly the non-NULL entries are the fences
 	 * ft_glue_release_splice_holders still owns.
 	 */
-	struct cds_ft_metadata *holder;
+	struct ft_meta_core *holder;
 	uintptr_t holder_snap;
 };
 
@@ -25090,7 +25140,7 @@ struct ft_glue {
 	 * non-GLUE / root-splice publish).  The commit then takes the ordinary
 	 * acquire-or-guard, behaviour-identical to before.
 	 */
-	struct cds_ft_metadata *publish_parent_holder;
+	struct ft_meta_core *publish_parent_holder;
 	/*
 	 * @publish_parent_holder deduped onto a word the op ALREADY held (a
 	 * caller's out-of-registry marks chained in as @outer).  The fence is in
@@ -25147,7 +25197,7 @@ struct ft_glue {
 	 * owns both the release and the registry entry.  So this commit
 	 * records neither.
 	 */
-	struct cds_ft_metadata *publish_gp_holder;
+	struct ft_meta_core *publish_gp_holder;
 	bool publish_gp_shared;
 	uintptr_t publish_gp_snap;
 	/*
@@ -25240,7 +25290,7 @@ struct ft_glue {
 	 * makes them the same word, and the terminal is the single fused
 	 * {LOCK|s -> TOMBSTONE|s}.
 	 */
-	struct cds_ft_metadata *split_cn_holder;
+	struct ft_meta_core *split_cn_holder;
 	/*
 	 * @split_cn_holder deduped onto a word the op ALREADY held (its
 	 * caller's out-of-registry marks, chained in as @outer).  The fence is
@@ -25274,7 +25324,7 @@ struct ft_glue {
 	 * key leaves the child EXTERNAL, and an external has no state word to
 	 * mark.
 	 */
-	struct cds_ft_metadata *caller_holder;
+	struct ft_meta_core *caller_holder;
 	uintptr_t split_cn_snap;
 	/*
 	 * Enable the split-retire @cn fence (above) for THIS build.  Two
@@ -25680,7 +25730,7 @@ static bool ft_glue_holds_any(const struct ft_glue *g)
  */
 static __attribute__((noinline, cold))
 void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
-		const struct cds_ft_metadata *lock, const char *fn, int line)
+		const struct ft_meta_core *lock, const char *fn, int line)
 {
 	const struct ft_held_set *hs;
 	int i;
@@ -25907,7 +25957,7 @@ void ft_glue_own_count(unsigned int arm)
  */
 static inline
 void ft_glue_take_publish_parent(struct ft_glue *g,
-		struct cds_ft_metadata *holder, uintptr_t snap, bool shared)
+		struct ft_meta_core *holder, uintptr_t snap, bool shared)
 {
 	g->publish_parent_holder = holder;
 	g->publish_parent_snap = snap;
@@ -27155,7 +27205,7 @@ void ft_flip_txn_record_rehome_excluded(struct ft_flip_txn *t,
 }
 
 static inline
-struct cds_ft_metadata *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
+struct ft_meta_core *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
 		struct ft_flip_txn *txn, struct cds_ft_metadata *meta,
 		struct cds_ft_inode_flag *parent_nf, bool child_held)
 {
@@ -27194,7 +27244,7 @@ struct cds_ft_metadata *ft_flip_txn_record_parent_word(const struct cds_ft *ft,
 	 * tries that exclude every writer.  @child_held now only serves the
 	 * FT_RED_PARENT_WORD_SW red control.
 	 */
-	struct cds_ft_metadata *pow = ft_owner_of_parent_word(ft, old_pw);
+	struct ft_meta_core *pow = ft_owner_of_parent_word(ft, old_pw);
 
 	FT_SLOT3_COUNT(ft, txn, meta, parent_nf, old_pw);
 
@@ -27284,14 +27334,14 @@ void ft_glue_record_back_edge_slot(struct cds_ft *ft,
 	unsigned int off;
 	uintptr_t old_pso, new_pso;
 	uint8_t byte;
-	struct cds_ft_metadata *pow, *owner;
+	struct ft_meta_core *pow, *owner;
 
 	if (ft_flip_txn_can_commit(txn) &&
 			ft_placed_incoming_byte(parent_nf, slot, &byte))
 		ft_meta_incoming_byte_place(meta, FT_DT_IB_STORE(meta, byte));
 	pow = ft_flip_txn_record_parent_word(ft, txn, meta, parent_nf,
 		/*child_held=*/ true);
-	owner = (pow && ft_flip_txn_owns(txn, pow)) ? pow : meta;
+	owner = (pow && ft_flip_txn_owns(txn, pow)) ? pow : &meta->core;
 	if (!slot)
 		return;	/* Slot unknown: preserve the existing offset. */
 	off = parent_nf ? (unsigned int) ((char *) slot -
@@ -27504,7 +27554,8 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 		uintptr_t held_snap;
 		bool ratified;
 
-		held_earlier = ft_lock_ctx_holds(hold_ctx, meta, &held_snap,
+		held_earlier = ft_lock_ctx_holds(hold_ctx, FT_META_CORE(meta),
+			&held_snap,
 				&ratified);
 	}
 	bool record_pso = false;
@@ -27555,11 +27606,11 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 * may already hold a pending value for it.
 	 */
 #ifdef FT_DEBUG_STRUCT_ANCHOR
-	struct cds_ft_metadata *sa_pso_owner = ft_sa_owner_of_parent_word(ft,
+	struct ft_meta_core *sa_pso_owner = ft_sa_owner_of_parent_word(ft,
 		ft_txn_load(txn->mtxn, (void **) &meta->parent_word,
 			FT_FLIP_PROXY_TAG));
 #endif
-	struct cds_ft_metadata *pow = ft_flip_txn_record_parent_word(ft, txn,
+	struct ft_meta_core *pow = ft_flip_txn_record_parent_word(ft, txn,
 		meta, parent_nf, child_marked || held_earlier);
 	/*
 	 * The state edge is now a pure {live_state -> live_state} GUARD.  It
@@ -27647,8 +27698,8 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 			(void **) &meta->state, FT_STATE_PROXY) &
 			~(FT_STATE_TOMBSTONE | FT_STATE_LOCK);
 
-		ft_hold_trace_drop(meta);
-		ft_flip_txn_record_state(txn, meta,
+		ft_hold_trace_drop(FT_META_CORE(meta));
+		ft_flip_txn_record_state(txn, FT_META_CORE(meta),
 			(void *) live_state, (void *) live_state);
 	} else if (check_child
 			/*
@@ -27670,7 +27721,7 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
 			 * {0x8 -> 0x8}, lost to its own 0x80008.  The retry
 			 * loop allocated until killed.
 			 */
-			&& !ft_flip_txn_holds(txn, meta)
+			&& !ft_flip_txn_holds(txn, FT_META_CORE(meta))
 			/*
 			 * ...and under trie-wide exclusion, where there is
 			 * no peer at all.  Otherwise the validate stays.  It
@@ -28329,7 +28380,7 @@ struct cds_ft_metadata *ft_glue_reparent_park_meta(struct cds_ft *ft,
  * audited.
  */
 static inline
-void ft_glue_stale_check(unsigned int arm, const struct cds_ft_metadata *meta,
+void ft_glue_stale_check(unsigned int arm, const struct ft_meta_core *meta,
 		bool txn_owned)
 {
 #ifdef FEATURE_FT_HOLD_TRACE
@@ -28341,7 +28392,7 @@ void ft_glue_stale_check(unsigned int arm, const struct cds_ft_metadata *meta,
 	n = uatomic_add_return(&ft_glue_reach[arm], 1);
 	if (!(n % FT_GLUE_REACH_TICK))
 		ft_glue_reach_report();
-	st = ft_meta_state_load(meta);
+	st = ft_core_state_load(meta);
 	if (st & (FT_STATE_LOCK | FT_STATE_PROXY | FT_STATE_TOMBSTONE))
 		return;
 	if (!ft_stale_report_ok())
@@ -28356,7 +28407,7 @@ void ft_glue_stale_check(unsigned int arm, const struct cds_ft_metadata *meta,
 }
 static
 bool ft_glue_held_snap_one(const struct ft_glue *g,
-		const struct cds_ft_metadata *meta, uintptr_t *snap,
+		const struct ft_meta_core *meta, uintptr_t *snap,
 		bool *ratified)
 {
 	/*
@@ -28443,8 +28494,8 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 	for (i = 0; i < g->nr_free; i++) {
 		if (!g->free_list[i].fenced)
 			continue;
-		if (cds_ft_item_to_metadata((struct cds_ft_inode *)
-				g->free_list[i].node) == meta) {
+		if (&cds_ft_item_to_metadata((struct cds_ft_inode *)
+				g->free_list[i].node)->core == meta) {
 			/*
 			 * A CONSUMED fenced retire answers only while the
 			 * word still wears the TOMBSTONE.  Consumed means
@@ -28463,7 +28514,7 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 			 * covered acquire.)
 			 */
 			if (g->free_list[i].consumed &&
-					ft_meta_state_load(meta) !=
+					ft_core_state_load(meta) !=
 					((g->free_list[i].snap &
 						~FT_STATE_LOCK) |
 						FT_STATE_TOMBSTONE))
@@ -28471,7 +28522,7 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 			FT_GLUE_ARM("freelist_item");
 #ifdef FEATURE_FT_HOLD_TRACE
 			{
-				uintptr_t st__ = ft_meta_state_load(meta);
+				uintptr_t st__ = ft_core_state_load(meta);
 
 				if (!(st__ & (FT_STATE_LOCK | FT_STATE_PROXY |
 						FT_STATE_TOMBSTONE)) &&
@@ -28493,7 +28544,7 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 						(void *) g->free_list[i].holder,
 						g->free_list[i].holder ?
 						(unsigned long)
-						ft_meta_state_load(
+						ft_core_state_load(
 							g->free_list[i].holder)
 						: 0UL,
 						(unsigned long) uatomic_load(
@@ -28531,7 +28582,7 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
  */
 static
 bool ft_glue_held_snap(const struct ft_glue *g,
-		const struct cds_ft_metadata *meta, uintptr_t *snap,
+		const struct ft_meta_core *meta, uintptr_t *snap,
 		bool *ratified)
 {
 	uintptr_t psnap;
@@ -28553,7 +28604,7 @@ bool ft_glue_held_snap(const struct ft_glue *g,
 
 static
 bool ft_glue_op_holds(const struct ft_glue *g,
-		const struct cds_ft_metadata *meta)
+		const struct ft_meta_core *meta)
 {
 	uintptr_t snap;
 	bool ratified;
@@ -28718,7 +28769,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		return 0;
 	for (i = 0; i < g->nr_deferred; i++) {
 		struct cds_ft_metadata *cm;
-		struct cds_ft_metadata *anchor;
+		struct ft_meta_core *anchor;
 		struct ft_lock_ctx gctx;
 		struct ft_held_anchor h;
 		uintptr_t cm_snap;
@@ -28769,7 +28820,8 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 			 * lock does not make the child's park safe.
 			 */
 			ft_glue_lock_ctx(g, &gctx);
-			g->deferred[i].held_lock = ft_lock_ctx_holds(&gctx, cm,
+			g->deferred[i].held_lock = ft_lock_ctx_holds(&gctx,
+				FT_META_CORE(cm),
 				&cm_snap, &cm_rat);
 			continue;
 		}
@@ -28778,7 +28830,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		 * The dedupe below skips a child this op already holds.
 		 */
 		ft_glue_lock_ctx(g, &gctx);
-		anchor = cm;
+		anchor = &cm->core;
 		if (ft_glue_op_holds(g, anchor)) {
 			/*
 			 * Held via another lock set: do not re-mark, do not
@@ -28787,8 +28839,9 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 			 * (see the acquire below): holding an ancestor is
 			 * not holding the child.
 			 */
-			g->deferred[i].held_lock = anchor == cm ||
-				ft_lock_ctx_holds(&gctx, cm, &cm_snap, &cm_rat);
+			g->deferred[i].held_lock = anchor == &cm->core ||
+				ft_lock_ctx_holds(&gctx, FT_META_CORE(cm),
+					&cm_snap, &cm_rat);
 			g->deferred[i].lock_word = anchor;
 			continue;
 		}
@@ -28804,8 +28857,9 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 				dup = true;
 		if (dup) {
 			/* Same word, marked via the earlier entry: we hold it. */
-			g->deferred[i].held_lock = anchor == cm ||
-				ft_lock_ctx_holds(&gctx, cm, &cm_snap, &cm_rat);
+			g->deferred[i].held_lock = anchor == &cm->core ||
+				ft_lock_ctx_holds(&gctx, FT_META_CORE(cm),
+					&cm_snap, &cm_rat);
 			g->deferred[i].lock_word = anchor;
 			continue;
 		}
@@ -28845,7 +28899,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 			 * that.
 			 */
 			g->deferred[i].lock_word = h.lock;
-			g->deferred[i].held_lock = h.lock == cm || h.node_held;
+			g->deferred[i].held_lock = h.lock == &cm->core || h.node_held;
 			continue;
 		}
 		g->deferred[i].lock_word = h.lock;
@@ -28934,7 +28988,7 @@ void ft_glue_release_splice_holders(struct ft_glue *g)
  */
 static
 bool ft_glue_splice_holder_take(struct ft_glue *g,
-		const struct cds_ft_metadata *meta, uintptr_t *snap_ret)
+		const struct ft_meta_core *meta, uintptr_t *snap_ret)
 {
 	int i;
 
@@ -29422,8 +29476,8 @@ void ft_parent_undo_save(struct cds_ft *ft, struct cds_ft_inode_flag *child_nf,
 		u->cell_parent = uatomic_load(&u->cell->parent, CMM_RELAXED);
 		/* ft_head_stamp_incoming_byte writes only a tagged cell. */
 		if ((uintptr_t) prev & FT_ORD_CELL_TAG) {
-			u->meta = cds_ft_item_to_metadata(u->cell);
-			u->incoming_byte = ft_meta_incoming_byte(u->meta);
+			u->core = ft_cell_core(u->cell);
+			u->incoming_byte = ft_core_incoming_byte(u->core);
 		}
 		return;
 	}
@@ -29431,6 +29485,7 @@ void ft_parent_undo_save(struct cds_ft *ft, struct cds_ft_inode_flag *child_nf,
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 node:
 #endif
+	u->core = &meta->core;
 	u->meta = meta;
 	u->has_parent = true;
 	u->parent_word = uatomic_load(&meta->parent_word, CMM_RELAXED);
@@ -29451,8 +29506,8 @@ bool ft_parent_undo_restore(struct ft_parent_undo *u)
 	u->saved = false;
 	if (u->cell)
 		uatomic_store(&u->cell->parent, u->cell_parent, CMM_RELAXED);
-	if (u->meta)
-		ft_meta_incoming_byte_set(u->meta, u->incoming_byte);
+	if (u->core)
+		ft_core_incoming_byte_set(u->core, u->incoming_byte);
 	if (u->has_parent) {
 		uatomic_store(&u->meta->parent_slot_offset, u->pso,
 			CMM_RELAXED);
@@ -30670,7 +30725,7 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 		if (ft_glue_fence_holds_node(g, hm))
 			continue;
 		for (j = 0; j < i; j++) {
-			if (g->splices[j].holder == hm) {
+			if (g->splices[j].holder == &hm->core) {
 				held = true;
 				break;
 			}

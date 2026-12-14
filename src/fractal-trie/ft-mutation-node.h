@@ -1200,7 +1200,7 @@ int ft_popcount_node_replace_ptr(struct cds_ft *ft, const struct cds_ft_type *ty
 	}
 	pub->slot = node_flag_ptr;
 	/* @slot is a child slot of THIS node, promote or delete alike. */
-	pub->slot_owner = metadata;
+	pub->slot_owner = FT_META_CORE(metadata);
 	/*
 	 * ☠ THE EXPECTED-OLD IS THE PLAN'S VALUE, NEVER A RE-READ OF THE
 	 * SLOT.  @node_flag_expected is the child the caller's climb
@@ -1315,7 +1315,7 @@ int ft_pigeon_node_replace_ptr(struct cds_ft *ft, const struct cds_ft_type *type
 	}
 	pub->slot = node_flag_ptr;
 	/* @slot is a child slot of THIS node, promote or delete alike. */
-	pub->slot_owner = metadata;
+	pub->slot_owner = FT_META_CORE(metadata);
 	/* The plan's value as expected-old: see the popcount variant. */
 	FT_DT_INC(ft_dt_arm_reach);
 	if (*node_flag_ptr != node_flag_expected) {
@@ -3387,7 +3387,7 @@ skip_copy:
 						bool gp_held = gp_meta &&
 							(gp_meta == acq_gp_meta ||
 							ft_lock_ctx_holds(ctx,
-								gp_meta, &gp_snap,
+								FT_META_CORE(gp_meta), &gp_snap,
 								&gp_ratified));
 #ifdef FT_DEBUG_DUAL_SITE
 						/*
@@ -3453,7 +3453,7 @@ skip_copy:
 							for (rk = 0; rk < nr_rel;
 									rk++)
 								if (rel_held[rk].lock
-									== gp_meta) {
+									== FT_META_CORE(gp_meta)) {
 									m = true;
 									sh = rel_held[rk]
 										.shared;
@@ -3519,7 +3519,7 @@ skip_copy:
 						ft_pub_rec_add(rec, skip_slot,
 							*skip_slot, skip_new,
 							skip_slot == &ft->root,
-							gp_meta,
+							FT_META_CORE(gp_meta),
 							ft_pub_slot_excluded(ft,
 								skip_slot,
 								gp_held));
@@ -3902,7 +3902,7 @@ skip_copy:
 				uatomic_inc(&ft_reloc_hold_noset);
 			else if (hm && hm == acq_p_meta)
 				uatomic_inc(&ft_reloc_hold_match);
-			else if (hm && hm == c_held.lock)
+			else if (hm && &hm->core == c_held.lock)
 				uatomic_inc(&ft_reloc_hold_selfc);
 			else
 				uatomic_inc(&ft_reloc_hold_miss);
@@ -3910,7 +3910,8 @@ skip_copy:
 #endif
 		ft_pub_rec_add(rec, old_node_flag_ptr, *old_node_flag_ptr,
 			new_node_flag, old_node_flag_ptr == &ft->root,
-			holder_nf ? ft_flag_to_metadata(ft, holder_nf) : NULL,
+			holder_nf ? &ft_flag_to_metadata(ft,
+				holder_nf)->core : NULL,
 			ft_pub_slot_excluded(ft, old_node_flag_ptr,
 				holder_held));
 	}
@@ -4006,7 +4007,7 @@ skip_copy:
 	 * edges settle only after this commit's decide, so the fresh copy must
 	 * not be lockable before then.  Its lock word is its own, as C's was.
 	 */
-	if (fenced && new_node_flag && c_held.lock == metadata) {
+	if (fenced && new_node_flag && c_held.lock == FT_META_CORE(metadata)) {
 		ft_flip_txn_lock_born(retire_txn, new_metadata);
 		FT_BORN_COUNT(0);
 	}
