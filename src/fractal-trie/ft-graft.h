@@ -2951,7 +2951,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * the ordered list (below), and its old value.  A failed
 		 * store commit puts it back.
 		 */
-		struct cds_ft_metadata *stamp_meta = NULL;
+		struct ft_meta_core *stamp_meta = NULL;
 		uint8_t stamp_old = 0;
 		/*
 		 * Standalone run-splice fallback txn.  Every attach shape
@@ -3927,8 +3927,7 @@ retry_attach:
 			 * compressed: the up-walk ignores it there.
 			 */
 			if (nil_key_root) {
-				stamp_meta = cds_ft_item_to_metadata(
-					graft_run_first);
+				stamp_meta = ft_cell_core(graft_run_first);
 				stamp_old = stamp_meta->incoming_byte;
 				stamp_meta->incoming_byte = key[key_len - 1];
 			}
@@ -3944,8 +3943,7 @@ retry_attach:
 						src_rmeta->external_nodes),
 					key[key_len - 1], &stamp_old);
 
-				stamp_meta = sc ? cds_ft_item_to_metadata(sc) :
-					NULL;
+				stamp_meta = sc ? ft_cell_core(sc) : NULL;
 			}
 			graft_run.run_first = graft_run_first;
 			graft_run.run_last = graft_run_last;
@@ -4128,7 +4126,7 @@ retry_attach:
 			bool restored = ft_glue_revert(&glue);
 
 			if (stamp_meta) {
-				ft_meta_incoming_byte_set(stamp_meta,
+				ft_core_incoming_byte_set(stamp_meta,
 					stamp_old);
 				stamp_meta = NULL;
 				restored = true;
@@ -4973,7 +4971,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * at the top of the next attempt, or before it returns
 	 * MEMORY_ERROR.
 	 */
-	struct cds_ft_metadata *gs_stamp_meta = NULL;
+	struct ft_meta_core *gs_stamp_meta = NULL;
 	uint8_t gs_stamp_old = 0;
 
 	/*
@@ -4999,7 +4997,7 @@ retry_swap:
 	 * byte back before this attempt reads or stamps it again.
 	 */
 	if (gs_stamp_meta) {
-		ft_meta_incoming_byte_set(gs_stamp_meta, gs_stamp_old);
+		ft_core_incoming_byte_set(gs_stamp_meta, gs_stamp_old);
 		gs_stamp_meta = NULL;
 	}
 	if (gs_bracket) {
@@ -5158,7 +5156,7 @@ retry_swap:
 				ft_dereference_external(swap_rmeta->external_nodes),
 				key[key_len - 1], &gs_stamp_old);
 
-			gs_stamp_meta = sc ? cds_ft_item_to_metadata(sc) : NULL;
+			gs_stamp_meta = sc ? ft_cell_core(sc) : NULL;
 		}
 
 		/*
@@ -5779,7 +5777,7 @@ retry_swap:
 				bool restored = ft_glue_revert(&glue_insert);
 
 				if (gs_stamp_meta) {
-					ft_meta_incoming_byte_set(gs_stamp_meta,
+					ft_core_incoming_byte_set(gs_stamp_meta,
 						gs_stamp_old);
 					gs_stamp_meta = NULL;
 					restored = true;
@@ -6445,7 +6443,7 @@ retry_swap:
 		ft_txn_attempt_end(&optxn, gs_open);
 		gs_open = false;
 		if (gs_stamp_meta)
-			ft_meta_incoming_byte_set(gs_stamp_meta, gs_stamp_old);
+			ft_core_incoming_byte_set(gs_stamp_meta, gs_stamp_old);
 		if (glue_insert.txn)
 			ft_flip_txn_destroy(glue_insert.txn);
 		if (swap_retire_txn)

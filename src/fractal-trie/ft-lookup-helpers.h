@@ -266,21 +266,21 @@ bool ft_ord_empty(const struct cds_ft *ft)
  * Cell lifecycle (FT-allocator arena).
  *
  * The cell is an item of the group's dedicated cell arena (a uniform 32 B
- * item region, FT_ORD_CELL_ALLOC_ORDER).  So cells pack contiguously for the
- * dense ord-walk, and cds_ft_compact can RELOCATE them.  The paired metadata
- * slot holds the rcu_head and a struct cds_ft_metadata.  A cell uses only
- * the core of it (struct ft_meta_core).  The cell lock is its state word.
- * The up-walk reads its @incoming_byte.  So code that reaches a cell's
- * metadata takes the core, through ft_cell_core().  cds_ft_free_cell reuses
- * the rcu_head to defer the free past a grace period.  The range header maps
- * between the cell and its metadata.
+ * item region, FT_ORD_CELL_ALLOC_ORDER).  So cells pack contiguously for
+ * the dense ord-walk, and cds_ft_compact can RELOCATE them.  The paired
+ * metadata slot (struct ft_cell_meta_alloc) holds only the rcu_head and
+ * the metadata core (struct ft_meta_core).  So code that reaches a cell's
+ * metadata takes the core, through ft_cell_core().  The cell lock is its
+ * state word.  The up-walk reads its @incoming_byte.  cds_ft_free_cell
+ * reuses the rcu_head to defer the free past a grace period.  The range
+ * header maps between the cell and its metadata.
  */
 
 /* Return the metadata core of @cell.  A cell uses no other metadata word. */
 static inline
 struct ft_meta_core *ft_cell_core(const struct ft_ord_cell *cell)
 {
-	return &cds_ft_item_to_metadata((void *) cell)->core;
+	return cds_ft_cell_to_core((void *) cell);
 }
 
 /*

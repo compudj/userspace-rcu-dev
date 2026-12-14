@@ -26,7 +26,8 @@
  * Layout of allocation arena ranges for read-side items of size
  * item_len (power of 2):
  *
- *   nr_items = cds_ft_page_size / item_len.
+ *   nr_items = cds_ft_page_size / item_len, or fewer in the cell arena,
+ *   whose metadata then fits in the second page (see cds_ft_arena_create).
  *
  *   Offset                 Content
  *
@@ -34,6 +35,7 @@
  *   cds_ft_page_size:             struct cds_ft_alloc_range
  *   cds_ft_page_size + offsetof(struct cds_ft_alloc_range, metadata):
  *                          array of nr_items struct cds_ft_metadata_alloc
+ *                          (struct ft_cell_meta_alloc in the cell arena)
  *   2 * cds_ft_page_size - nr_items * sizeof(struct cds_ft_bitmap):
  *                          reverse array of nr_items struct cds_ft_bitmap (only for bitmap-bearing arenas)
  *
@@ -148,7 +150,8 @@ struct ft_slab_cache {
 };
 #endif
 
-static void ft_free_note(struct cds_ft_metadata *metadata);
+static void ft_free_note(struct ft_meta_core *core);
+static void ft_free_core_deferred(struct cds_ft *ft, struct ft_meta_core *core);
 
 static void ft_cache_flush_arena(struct cds_ft_alloc_arena *arena, bool wait);
 static void ft_cache_flush_group(struct cds_ft_group *g);
@@ -209,6 +212,13 @@ struct cds_ft_alloc_arena {
 	struct cds_ft_group *ft_group;
 	size_t item_len_order;
 	size_t max_nr_items_per_range;
+	/*
+	 * The stride of the metadata array, and the offset of the core in
+	 * a slot.  A node's slot is a struct cds_ft_metadata_alloc.  A
+	 * cell's slot is the smaller struct ft_cell_meta_alloc.
+	 */
+	size_t slot_size;
+	size_t core_offset;
 	char *name;
 	bool bitmap;
 	bool compressed;	/* Dedicated compressed-node arena (speculative groups). */
@@ -270,18 +280,132 @@ void *cds_ft_range_get_nth_item(struct cds_ft_alloc_range *range, size_t n)
 	return (((char *) range) - FT_RANGE_PAGE_UNIT) + (n << range->arena->item_len_order);
 }
 
+/*
+ * Slot geometry: find the core, the range and the item of a slot of
+ * either kind.  The arena gives the stride and the core offset (see
+ * struct ft_cell_meta_alloc).
+ */
+static inline
+struct cds_ft_metadata_alloc *ft_range_slot(
+		const struct cds_ft_alloc_arena *arena,
+		struct cds_ft_alloc_range *range, size_t index)
+{
+	return (struct cds_ft_metadata_alloc *) (void *)
+		((char *) range->metadata + index * arena->slot_size);
+}
+
+static inline
+struct ft_meta_core *ft_slot_core(const struct cds_ft_alloc_arena *arena,
+		struct cds_ft_metadata_alloc *slot)
+{
+	return (struct ft_meta_core *) (void *)
+		((char *) slot + arena->core_offset);
+}
+
+static inline
+struct cds_ft_alloc_range *ft_slot_range(
+		const struct cds_ft_alloc_arena *arena,
+		struct cds_ft_metadata_alloc *slot)
+{
+	size_t index = ft_slot_core(arena, slot)->alloc_index;
+	struct cds_ft_alloc_range *range;
+
+	range = (struct cds_ft_alloc_range *) (void *) ((char *) slot -
+			index * arena->slot_size -
+			offsetof(struct cds_ft_alloc_range, metadata));
+	assert(index < arena->max_nr_items_per_range);
+	urcu_assert_debug(range->arena == arena);
+	return range;
+}
+
+/*
+ * Return true if @core belongs to a cell.  A caller that has only a
+ * core reads @kind to know the slot layout and the stride of its range.
+ */
+static inline
+bool ft_core_is_cell(const struct ft_meta_core *core)
+{
+	urcu_assert_debug(core->kind == FT_META_KIND_NODE ||
+		core->kind == FT_META_KIND_CELL);
+	return core->kind == FT_META_KIND_CELL;
+}
+
+static inline
+struct cds_ft_metadata_alloc *ft_core_slot(struct ft_meta_core *core)
+{
+	if (ft_core_is_cell(core))
+		return (struct cds_ft_metadata_alloc *) (void *)
+			caa_container_of(core, struct ft_cell_meta_alloc, core);
+	return caa_container_of(
+		caa_container_of(core, struct cds_ft_metadata, core),
+		struct cds_ft_metadata_alloc, metadata);
+}
+
+static
+struct cds_ft_alloc_range *ft_core_range(struct ft_meta_core *core)
+{
+	size_t index = core->alloc_index;
+	size_t stride = ft_core_is_cell(core) ?
+		sizeof(struct ft_cell_meta_alloc) :
+		sizeof(struct cds_ft_metadata_alloc);
+	struct cds_ft_alloc_range *range;
+
+	range = (struct cds_ft_alloc_range *) (void *)
+		((char *) ft_core_slot(core) - index * stride -
+		 offsetof(struct cds_ft_alloc_range, metadata));
+	assert(index < range->arena->max_nr_items_per_range);
+	urcu_assert_debug(range->arena->cell == ft_core_is_cell(core));
+	return range;
+}
+
+static
+void *ft_core_item(struct ft_meta_core *core)
+{
+	return cds_ft_range_get_nth_item(ft_core_range(core),
+		core->alloc_index);
+}
+
+static
+void *ft_slot_item(const struct cds_ft_alloc_arena *arena,
+		struct cds_ft_metadata_alloc *slot)
+{
+	return cds_ft_range_get_nth_item(ft_slot_range(arena, slot),
+		ft_slot_core(arena, slot)->alloc_index);
+}
+
+/*
+ * Set the index of @slot to @index, and its kind from @arena.
+ * ft_core_range needs both to find the range from a core alone.  The
+ * kind gives the stride.
+ */
+static inline
+void ft_slot_set_index(const struct cds_ft_alloc_arena *arena,
+		struct cds_ft_metadata_alloc *slot, size_t index)
+{
+	struct ft_meta_core *core = ft_slot_core(arena, slot);
+
+	core->alloc_index = index;
+	core->kind = arena->cell ? FT_META_KIND_CELL : FT_META_KIND_NODE;
+}
+
+/*
+ * Clear the metadata of @slot, after its rcu_head.  Then set its index
+ * to @index and its kind from @arena.
+ */
+static
+void ft_clear_slot_metadata(const struct cds_ft_alloc_arena *arena,
+		struct cds_ft_metadata_alloc *slot, size_t index)
+{
+	size_t off = offsetof(struct cds_ft_metadata_alloc, metadata);
+
+	memset((char *) slot + off, 0, arena->slot_size - off);
+	ft_slot_set_index(arena, slot, index);
+}
+
 static
 struct cds_ft_alloc_range *cds_ft_metadata_to_range(struct cds_ft_metadata *metadata)
 {
-	struct cds_ft_metadata_alloc *metadata_alloc =
-		caa_container_of(metadata, struct cds_ft_metadata_alloc, metadata);
-	size_t index = metadata->alloc_index;
-	struct cds_ft_alloc_range *range;
-
-	range = (struct cds_ft_alloc_range *)((char *)(metadata_alloc - index) -
-			offsetof(struct cds_ft_alloc_range, metadata));
-	assert(index < range->arena->max_nr_items_per_range);
-	return range;
+	return ft_core_range(&metadata->core);
 }
 
 struct cds_ft_metadata *cds_ft_item_to_metadata(void *p)
@@ -307,6 +431,8 @@ struct cds_ft_metadata *cds_ft_item_to_metadata(void *p)
 	 */
 	assert(((uintptr_t) p & FT_PARENT_TAG_MASK) != FT_PARENT_TAG_MASK);
 	range = cds_ft_item_to_range(p);
+	/* A cell's slot has no struct cds_ft_metadata: see ft_cell_core. */
+	urcu_assert_debug(!range->arena->cell);
 	return cds_ft_item_to_metadata_fast(p, range->arena->item_len_order);
 }
 
@@ -318,22 +444,19 @@ size_t cds_ft_item_order(void *p)
 
 void *cds_ft_metadata_to_item(struct cds_ft_metadata *metadata)
 {
-	size_t index = metadata->alloc_index;
-	struct cds_ft_alloc_range *range = cds_ft_metadata_to_range(metadata);
-
-	return cds_ft_range_get_nth_item(range, index);
+	return ft_core_item(&metadata->core);
 }
 
 static
-size_t cds_ft_arena_range_alloc_size(size_t item_len_order, bool bitmap)
+size_t cds_ft_arena_range_alloc_size(const struct cds_ft_alloc_arena *arena)
 {
 	size_t pg = FT_RANGE_PAGE_UNIT;
 
-	if (bitmap)
+	if (arena->bitmap)
 		return 2 * pg;
 	else
 		return pg + sizeof(struct cds_ft_alloc_range) +
-			(pg >> item_len_order) * sizeof(struct cds_ft_metadata_alloc);
+			arena->max_nr_items_per_range * arena->slot_size;
 }
 
 /*
@@ -832,7 +955,7 @@ struct cds_ft_alloc_range *range_create_fresh(struct cds_ft_alloc_arena *arena)
 	 * So range == base + 2 MiB.  item->range is (item & ~MASK) + 2 MiB.
 	 * The metadata offset is the constant base + 2 MiB.
 	 */
-	size_t alloc_size = cds_ft_arena_range_alloc_size(arena->item_len_order, arena->bitmap);
+	size_t alloc_size = cds_ft_arena_range_alloc_size(arena);
 	size_t mapped = (alloc_size + cds_ft_get_page_size() - 1) & ~(cds_ft_get_page_size() - 1);
 	size_t raw_size = mapped + FT_FAR_MACRO_SIZE;
 	struct cds_ft_alloc_range *range;
@@ -866,7 +989,7 @@ struct cds_ft_alloc_range *range_create_fresh(struct cds_ft_alloc_arena *arena)
 static
 struct cds_ft_alloc_range *range_create_fresh(struct cds_ft_alloc_arena *arena)
 {
-	size_t alloc_size = cds_ft_arena_range_alloc_size(arena->item_len_order, arena->bitmap);
+	size_t alloc_size = cds_ft_arena_range_alloc_size(arena);
 	size_t alloc_size_aligned = (alloc_size + cds_ft_get_page_size() - 1) & ~(cds_ft_get_page_size() - 1);
 	struct cds_ft_alloc_superblock *sb;
 	struct cds_ft_alloc_range *range;
@@ -925,8 +1048,7 @@ void range_destroy(struct cds_ft_alloc_range *range)
 	cds_list_del(&range->node);
 #ifdef FT_FAR_METADATA
 	{
-		size_t alloc_size = cds_ft_arena_range_alloc_size(
-				range->arena->item_len_order, range->arena->bitmap);
+		size_t alloc_size = cds_ft_arena_range_alloc_size(range->arena);
 		size_t mapped = (alloc_size + cds_ft_get_page_size() - 1) & ~(cds_ft_get_page_size() - 1);
 
 		/* base == range - 2 MiB (items occupy the leading 2 MiB). */
@@ -954,8 +1076,7 @@ void range_destroy(struct cds_ft_alloc_range *range)
 static
 size_t ft_range_mapped_size(const struct cds_ft_alloc_arena *arena)
 {
-	size_t alloc_size = cds_ft_arena_range_alloc_size(arena->item_len_order,
-			arena->bitmap);
+	size_t alloc_size = cds_ft_arena_range_alloc_size(arena);
 
 	return (alloc_size + cds_ft_get_page_size() - 1) &
 		~(cds_ft_get_page_size() - 1);
@@ -1212,6 +1333,9 @@ static
 struct cds_ft_alloc_arena *cds_ft_arena_create(struct cds_ft_group *ft_group,
 		const char *arena_name, size_t item_len_order, bool bitmap)
 {
+	bool cell = arena_name && !strcmp(arena_name, "cds_ft_alloc_cell");
+	size_t slot_size = cell ? sizeof(struct ft_cell_meta_alloc) :
+		sizeof(struct cds_ft_metadata_alloc);
 	struct cds_ft_alloc_arena *arena;
 	size_t max_items_per_range;
 
@@ -1253,6 +1377,20 @@ struct cds_ft_alloc_arena *cds_ft_arena_create(struct cds_ft_group *ft_group,
 	}
 #else
 	max_items_per_range = cds_ft_get_page_size() >> item_len_order;
+	/*
+	 * A cell range holds only as many cells as fit with their metadata
+	 * in the page after the items, after the range header.  The range
+	 * then stays two pages.  On LP64 with FT_NEAR_METADATA and 4 KiB
+	 * pages, a release build fits 124 cells of 128.  All 128 would
+	 * spill the metadata 128 bytes into a third page.
+	 */
+	if (cell && !bitmap) {
+		size_t fit = (cds_ft_get_page_size() -
+			sizeof(struct cds_ft_alloc_range)) / slot_size;
+
+		if (fit && fit < max_items_per_range)
+			max_items_per_range = fit;
+	}
 	/* Ensure that range header, metadata array and bitmaps fit in a page. */
 	if (bitmap && (sizeof(struct cds_ft_alloc_range) +
 			max_items_per_range * (sizeof(struct cds_ft_metadata_alloc) +
@@ -1271,6 +1409,10 @@ struct cds_ft_alloc_arena *cds_ft_arena_create(struct cds_ft_group *ft_group,
 	arena->ft_group = ft_group;
 	arena->item_len_order = item_len_order;
 	arena->max_nr_items_per_range = max_items_per_range;
+	arena->slot_size = slot_size;
+	arena->core_offset = cell ? offsetof(struct ft_cell_meta_alloc, core) :
+		offsetof(struct cds_ft_metadata_alloc, metadata) +
+		offsetof(struct cds_ft_metadata, core);
 	arena->bitmap = bitmap;
 	/*
 	 * The dedicated compressed-node arena (speculative groups route
@@ -1280,7 +1422,7 @@ struct cds_ft_alloc_arena *cds_ft_arena_create(struct cds_ft_group *ft_group,
 	 */
 	arena->compressed = arena_name &&
 		!strcmp(arena_name, "cds_ft_alloc_compressed");
-	arena->cell = arena_name && !strcmp(arena_name, "cds_ft_alloc_cell");
+	arena->cell = cell;
 	CDS_INIT_LIST_HEAD(&arena->ranges);
 	CDS_INIT_LIST_HEAD(&arena->partial_ranges);
 	CDS_INIT_LIST_HEAD(&arena->free_ranges);
@@ -1498,10 +1640,9 @@ static
 void ft_clear_recycled_slot(struct cds_ft_alloc_arena *arena,
 		struct cds_ft_metadata_alloc *item, size_t item_index)
 {
-	memset(&item->metadata, 0, sizeof(item->metadata));
-	item->metadata.alloc_index = item_index;
+	ft_clear_slot_metadata(arena, item, item_index);
 	if (arena->bitmap) {
-		void *p = cds_ft_metadata_to_item(&item->metadata);
+		void *p = ft_slot_item(arena, item);
 
 		memset(cds_ft_item_to_bitmap(p, arena->item_len_order), 0,
 				sizeof(struct cds_ft_bitmap));
@@ -1513,7 +1654,7 @@ void ft_clear_recycled_slot(struct cds_ft_alloc_arena *arena,
 		 * Clear it, as the freelist-reuse path does.  Compiled out on
 		 * Linux, where the body re-faults zero.
 		 */
-		void *p = cds_ft_metadata_to_item(&item->metadata);
+		void *p = ft_slot_item(arena, item);
 
 		memset(p, 0, 1UL << arena->item_len_order);
 	}
@@ -1529,12 +1670,11 @@ static
 void ft_clear_reused_slot(struct cds_ft_alloc_arena *arena,
 		struct cds_ft_metadata_alloc *fl)
 {
-	size_t saved_alloc_index = fl->metadata.alloc_index;
-	void *p = cds_ft_metadata_to_item(&fl->metadata);
+	size_t saved_alloc_index = ft_slot_core(arena, fl)->alloc_index;
+	void *p = ft_slot_item(arena, fl);
 
 	memset(p, 0, 1U << arena->item_len_order);
-	memset(&fl->metadata, 0, sizeof(fl->metadata));
-	fl->metadata.alloc_index = saved_alloc_index;
+	ft_clear_slot_metadata(arena, fl, saved_alloc_index);
 	if (arena->bitmap) {
 		struct cds_ft_bitmap *bitmap =
 			cds_ft_item_to_bitmap(p, arena->item_len_order);
@@ -1606,8 +1746,8 @@ room_left:
 	/* First range in list has room left. */
 	item_index = range->next_unused++;
 	range->nr_live++;
-	item = &range->metadata[item_index];
-	item->metadata.alloc_index = item_index;
+	item = ft_range_slot(arena, range, item_index);
+	ft_slot_set_index(arena, item, item_index);
 	*bump = true;
 	return item;
 }
@@ -1948,7 +2088,7 @@ void ft_cache_return(struct cds_ft_alloc_arena *arena,
 	pthread_mutex_lock(&arena->lock);
 	for (i = 0; i < n; i++) {
 		struct cds_ft_alloc_range *range =
-			cds_ft_metadata_to_range(&slot[i]->metadata);
+			ft_slot_range(arena, slot[i]);
 
 		if (ft_arena_put_locked(arena, range, slot[i]))
 			cds_list_add(&range->node, reclaim);
@@ -1993,8 +2133,8 @@ void ft_cache_push_locked(struct cds_ft_alloc_arena *arena,
 		FT_CACHE_STAT(c, ret_slots, half);
 	}
 	/*
-	 * Write a free-list link over the parent word, as a free to the
-	 * arena does.  A stale reader of this slot is then caught (see
+	 * Write a free-list link over the parent word (the state word in a
+	 * cell's slot), as a free to the arena does.  A stale reader of this slot is then caught (see
 	 * PER-CPU SLAB CACHES).  The pop clears the link.
 	 */
 	metadata_alloc->free_list_next = c->nr ? c->slot[c->nr - 1] :
@@ -2147,9 +2287,10 @@ void ft_cache_recycle_batch(struct ft_slab_cache *c, struct ft_slab_batch *b)
  * Call it when @m leaves the batch, for the arena or for an allocation.
  */
 static
-void ft_cache_batch_slot_note(struct cds_ft_metadata_alloc *m)
+void ft_cache_batch_slot_note(struct cds_ft_alloc_arena *arena,
+		struct cds_ft_metadata_alloc *m)
 {
-	ft_free_note(&m->metadata);
+	ft_free_note(ft_slot_core(arena, m));
 	/*
 	 * ft_cache_defer read recompact_private false, and the
 	 * callback's release orders that read before this one.  The
@@ -2158,7 +2299,7 @@ void ft_cache_batch_slot_note(struct cds_ft_metadata_alloc *m)
 	 * live, so the flag is still false.
 	 */
 	urcu_assert_debug(!CMM_LOAD_SHARED(
-		cds_ft_metadata_to_range(&m->metadata)->recompact_private));
+		ft_slot_range(arena, m)->recompact_private));
 }
 
 /*
@@ -2173,12 +2314,12 @@ void ft_cache_reap_batch(struct cds_ft_alloc_arena *arena,
 	unsigned int i;
 
 	for (i = 0; i < b->nr; i++)
-		ft_cache_batch_slot_note(b->slot[i]);
+		ft_cache_batch_slot_note(arena, b->slot[i]);
 	if (b->nr) {
 		pthread_mutex_lock(&arena->lock);
 		for (i = 0; i < b->nr; i++) {
 			struct cds_ft_alloc_range *range =
-				cds_ft_metadata_to_range(&b->slot[i]->metadata);
+				ft_slot_range(arena, b->slot[i]);
 
 			if (ft_arena_free_locked(arena, range, b->slot[i]))
 				cds_list_add(&range->node, reclaim);
@@ -2282,7 +2423,8 @@ void ft_cache_promote(struct cds_ft_alloc_arena *arena,
  * records to reuse.  Call with @c->lock held.
  */
 static
-struct cds_ft_metadata_alloc *ft_cache_pop_ready(struct ft_slab_cache *c)
+struct cds_ft_metadata_alloc *ft_cache_pop_ready(
+		struct cds_ft_alloc_arena *arena, struct ft_slab_cache *c)
 {
 	struct cds_ft_metadata_alloc *m;
 	struct ft_slab_batch *b;
@@ -2291,7 +2433,7 @@ struct cds_ft_metadata_alloc *ft_cache_pop_ready(struct ft_slab_cache *c)
 		return NULL;
 	b = cds_list_entry(c->ready.next, struct ft_slab_batch, ready_node);
 	m = b->slot[--b->nr];
-	ft_cache_batch_slot_note(m);
+	ft_cache_batch_slot_note(arena, m);
 	FT_CACHE_STAT(c, take, 1);
 	if (!b->nr) {
 		cds_list_del(&b->ready_node);
@@ -2389,7 +2531,7 @@ struct cds_ft_metadata_alloc *ft_cache_alloc(struct cds_ft_alloc_arena *arena)
 	 * stack, and a slot freed without a grace period goes on its top.
 	 * That slot is the likeliest to be still in this CPU's L2.
 	 */
-	if (!c->nr && (item = ft_cache_pop_ready(c)))
+	if (!c->nr && (item = ft_cache_pop_ready(arena, c)))
 		goto found;
 	if (!c->nr) {
 		unsigned int want = arena->cache_max_slots / 2;
@@ -2761,7 +2903,7 @@ void ft_group_cache_shrink(struct cds_ft_group *ft_group)
 }
 
 static
-struct cds_ft_metadata *cds_ft_arena_alloc(struct cds_ft_alloc_arena *arena)
+struct ft_meta_core *cds_ft_arena_alloc(struct cds_ft_alloc_arena *arena)
 {
 	struct cds_ft_metadata_alloc *item;
 	struct cds_ft_alloc_range *range;
@@ -2815,7 +2957,7 @@ struct cds_ft_metadata *cds_ft_arena_alloc(struct cds_ft_alloc_arena *arena)
 			}
 			item_index = range->next_unused++;
 			range->nr_live++;
-			item = &range->metadata[item_index];
+			item = ft_range_slot(arena, range, item_index);
 			/*
 			 * Clear the bump slot: a recycled range's kept-mapped
 			 * metadata/bitmap may carry the previous life's contents.
@@ -2823,13 +2965,13 @@ struct cds_ft_metadata *cds_ft_arena_alloc(struct cds_ft_alloc_arena *arena)
 			 */
 			ft_clear_recycled_slot(arena, item, item_index);
 			pthread_mutex_unlock(&arena->lock);
-			return &item->metadata;
+			return ft_slot_core(arena, item);
 		}
 	}
 
 	item = ft_cache_alloc(arena);
 	if (item)
-		return &item->metadata;
+		return ft_slot_core(arena, item);
 
 	pthread_mutex_lock(&arena->lock);
 	item = ft_arena_take_locked(arena, &bump, !ft_cache_any(arena),
@@ -2859,10 +3001,11 @@ struct cds_ft_metadata *cds_ft_arena_alloc(struct cds_ft_alloc_arena *arena)
 	 * (ft_clear_recycled_slot).
 	 */
 	if (bump)
-		ft_clear_recycled_slot(arena, item, item->metadata.alloc_index);
+		ft_clear_recycled_slot(arena, item,
+			ft_slot_core(arena, item)->alloc_index);
 	else
 		ft_clear_reused_slot(arena, item);
-	return &item->metadata;
+	return ft_slot_core(arena, item);
 }
 
 #ifdef FEATURE_FT_FAULT_INJECT
@@ -3600,7 +3743,7 @@ bool cds_ft_alloc_reserve_covers(const struct cds_ft *ft)
 }
 
 static
-struct cds_ft_metadata *cds_ft_alloc_item_from_raw(struct cds_ft *ft,
+struct ft_meta_core *cds_ft_alloc_item_from_raw(struct cds_ft *ft,
 		struct cds_ft_alloc_arena **arena_p,
 		const char *arena_name,
 		size_t item_len_order, bool bitmap,
@@ -3626,11 +3769,11 @@ struct cds_ft_metadata *cds_ft_alloc_item_from_raw(struct cds_ft *ft,
 			unsigned int *cnt = &r->count[kind][item_len_order];
 
 			if (*cnt)
-				return r->items[kind][item_len_order][--(*cnt)];
+				return &r->items[kind][item_len_order][--(*cnt)]->core;
 #ifndef FEATURE_FT_COMPRESS
 			if (kind == CDS_FT_ALLOC_KIND_NODE && r->branch_count
 					&& item_len_order == r->branch_order)
-				return r->branch[--r->branch_count];
+				return &r->branch[--r->branch_count]->core;
 #endif
 			/*
 			 * The reserve is active but exhausted for this (kind,
@@ -3696,13 +3839,13 @@ struct cds_ft_metadata *cds_ft_alloc_item_from_raw(struct cds_ft *ft,
  * FT_RAF_PROBE).
  */
 static
-struct cds_ft_metadata *cds_ft_alloc_item_from(struct cds_ft *ft,
+struct ft_meta_core *cds_ft_alloc_item_from(struct cds_ft *ft,
 		struct cds_ft_alloc_arena **arena_p,
 		const char *arena_name,
 		size_t item_len_order, bool bitmap,
 		enum cds_ft_alloc_kind kind)
 {
-	struct cds_ft_metadata *m = cds_ft_alloc_item_from_raw(ft, arena_p,
+	struct ft_meta_core *m = cds_ft_alloc_item_from_raw(ft, arena_p,
 			arena_name, item_len_order, bitmap, kind);
 
 #ifdef FT_RAF_PROBE
@@ -3714,10 +3857,10 @@ struct cds_ft_metadata *cds_ft_alloc_item_from(struct cds_ft *ft,
 
 struct cds_ft_metadata *cds_ft_alloc_item(struct cds_ft *ft, size_t item_len_order, bool bitmap)
 {
-	return cds_ft_alloc_item_from(ft,
+	return ft_core_node(cds_ft_alloc_item_from(ft,
 		&ft->group->arena_order[item_len_order],
 		"cds_ft_alloc", item_len_order, bitmap,
-		CDS_FT_ALLOC_KIND_NODE);
+		CDS_FT_ALLOC_KIND_NODE));
 }
 
 /*
@@ -3742,11 +3885,11 @@ struct cds_ft_metadata *cds_ft_alloc_compressed_item(struct cds_ft *ft,
 		arena_p = &ft->group->compressed_arena_order[item_len_order];
 	else
 		arena_p = &ft->group->arena_order[item_len_order];
-	return cds_ft_alloc_item_from(ft, arena_p,
+	return ft_core_node(cds_ft_alloc_item_from(ft, arena_p,
 		ft->group->speculative ? "cds_ft_alloc_compressed" : "cds_ft_alloc",
 		item_len_order, false,
 		ft->group->speculative ? CDS_FT_ALLOC_KIND_COMPRESSED :
-			CDS_FT_ALLOC_KIND_NODE);
+			CDS_FT_ALLOC_KIND_NODE));
 }
 
 /*
@@ -3759,15 +3902,16 @@ struct cds_ft_metadata *cds_ft_alloc_compressed_item(struct cds_ft *ft,
 __attribute__((visibility("hidden")))
 void *cds_ft_alloc_cell_item(struct cds_ft *ft)
 {
-	struct cds_ft_metadata *m;
+	struct ft_meta_core *core;
 
-	m = cds_ft_alloc_item_from(ft, &ft->group->cell_arena,
+	core = cds_ft_alloc_item_from(ft, &ft->group->cell_arena,
 		"cds_ft_alloc_cell", FT_ORD_CELL_ALLOC_ORDER, false,
 		CDS_FT_ALLOC_KIND_CELL);
-	if (!m)
+	if (!core)
 		return NULL;
-	m->core.kind = FT_META_KIND_CELL;
-	return cds_ft_metadata_to_item(m);
+	/* Every allocation path sets the kind (ft_slot_set_index). */
+	urcu_assert_debug(core->kind == FT_META_KIND_CELL);
+	return ft_core_item(core);
 }
 
 /*
@@ -3787,9 +3931,9 @@ void *cds_ft_alloc_cell_item(struct cds_ft *ft)
  * the NEW item reads as a steal.
  */
 static
-void ft_free_note(struct cds_ft_metadata *metadata __attribute__((unused)))
+void ft_free_note(struct ft_meta_core *core __attribute__((unused)))
 {
-	FT_DT_NOTE_FREED(&metadata->core);
+	FT_DT_NOTE_FREED(core);
 
 #ifdef FT_ENABLE_TRACING
 	/*
@@ -3797,7 +3941,7 @@ void ft_free_note(struct cds_ft_metadata *metadata __attribute__((unused)))
 	 * item_alloc / item_free.  @via 0 means that no site set it: a
 	 * call_rcu callback, or the reap of a batch.
 	 */
-	FT_TP(item_reclaim, cds_ft_metadata_to_item(metadata),
+	FT_TP(item_reclaim, ft_core_item(core),
 		(unsigned int) (ft_dbg_free_via ? ft_dbg_free_via
 					: FT_DBG_VIA_RCU));
 #endif
@@ -3811,15 +3955,12 @@ void ft_free_note(struct cds_ft_metadata *metadata __attribute__((unused)))
  * cds_ft_free_item_deferred for why).
  */
 static
-void ft_do_free_item(struct cds_ft_metadata *metadata,
+void ft_do_free_item(struct ft_meta_core *core,
 		bool may_cache __attribute__((unused)))
 {
-	ft_free_note(metadata);
+	ft_free_note(core);
 
-	struct cds_ft_metadata_alloc *metadata_alloc;
-
-	metadata_alloc =
-		caa_container_of(metadata, struct cds_ft_metadata_alloc, metadata);
+	struct cds_ft_metadata_alloc *metadata_alloc = ft_core_slot(core);
 
 
 #ifdef FT_IMMEDIATE_FREE
@@ -3830,30 +3971,28 @@ void ft_do_free_item(struct cds_ft_metadata *metadata,
 	 * the safety constraints.
 	 */
 	{
-		struct cds_ft_alloc_range *range =
-			cds_ft_metadata_to_range(metadata);
+		struct cds_ft_alloc_range *range = ft_core_range(core);
 		struct cds_ft_alloc_arena *arena = range->arena;
 		size_t item_len = 1UL << arena->item_len_order;
-		void *item = cds_ft_metadata_to_item(metadata);
+		void *item = ft_core_item(core);
 
 #ifdef FT_RAF_PROBE
-		unsigned long raf = metadata->raf_freed;
+		unsigned long raf = core->raf_freed;
 #endif
 
 		/* Single-threaded testing mode: no arena->lock needed. */
 		assert(range->nr_live > 0);
 		range->nr_live--;
 		memset(item, 0xfe, item_len);
-		memset(metadata_alloc, 0xfe, sizeof(*metadata_alloc));
+		memset(metadata_alloc, 0xfe, arena->slot_size);
 #ifdef FT_RAF_PROBE
 		/* Keep the probe's stamp, so a read is still reported. */
-		metadata->raf_freed = raf;
+		core->raf_freed = raf;
 #endif
 	}
 #else
 	{
-		struct cds_ft_alloc_range *range =
-			cds_ft_metadata_to_range(metadata);
+		struct cds_ft_alloc_range *range = ft_core_range(core);
 		struct cds_ft_alloc_arena *arena = range->arena;
 		bool reclaim;
 
@@ -3869,9 +4008,9 @@ void ft_do_free_item(struct cds_ft_metadata *metadata,
 }
 
 static
-void cds_ft_do_free_item(struct cds_ft_metadata *metadata)
+void cds_ft_do_free_item(struct ft_meta_core *core)
 {
-	ft_do_free_item(metadata, true);
+	ft_do_free_item(core, true);
 }
 
 /*
@@ -3989,14 +4128,14 @@ void cds_ft_alloc_reserve_drain(struct cds_ft *ft,
 	for (k = 0; k < CDS_FT_ALLOC_RESERVE_NR_KIND; k++) {
 		for (o = 0; o <= FT_ALLOC_ORDER_MAX; o++) {
 			for (i = 0; i < r->count[k][o]; i++) {
-				cds_ft_do_free_item(r->items[k][o][i]);
+				cds_ft_do_free_item(&r->items[k][o][i]->core);
 			}
 			r->count[k][o] = 0;
 		}
 	}
 #ifndef FEATURE_FT_COMPRESS
 	for (i = 0; i < r->branch_count; i++)
-		cds_ft_do_free_item(r->branch[i]);
+		cds_ft_do_free_item(&r->branch[i]->core);
 	r->branch_count = 0;
 #endif
 }
@@ -4068,7 +4207,7 @@ void cds_ft_free_item_rcu(struct rcu_head *rcu_head)
 {
 	struct cds_ft_metadata_alloc *metadata_alloc =
 		caa_container_of(rcu_head, struct cds_ft_metadata_alloc, rcu_head);
-	cds_ft_do_free_item(&metadata_alloc->metadata);
+	cds_ft_do_free_item(&metadata_alloc->metadata.core);
 }
 
 /* The callback of cds_ft_free_item_deferred: it never fills a cache. */
@@ -4077,7 +4216,27 @@ void cds_ft_free_item_rcu_arena(struct rcu_head *rcu_head)
 {
 	struct cds_ft_metadata_alloc *metadata_alloc =
 		caa_container_of(rcu_head, struct cds_ft_metadata_alloc, rcu_head);
-	ft_do_free_item(&metadata_alloc->metadata, false);
+	ft_do_free_item(&metadata_alloc->metadata.core, false);
+}
+
+/*
+ * The same two callbacks for a cell.  A callback has only the rcu_head,
+ * and a cell's slot has another layout.
+ */
+static
+void ft_free_cell_rcu(struct rcu_head *rcu_head)
+{
+	struct ft_cell_meta_alloc *slot =
+		caa_container_of(rcu_head, struct ft_cell_meta_alloc, rcu_head);
+	cds_ft_do_free_item(&slot->core);
+}
+
+static
+void ft_free_cell_rcu_arena(struct rcu_head *rcu_head)
+{
+	struct ft_cell_meta_alloc *slot =
+		caa_container_of(rcu_head, struct ft_cell_meta_alloc, rcu_head);
+	ft_do_free_item(&slot->core, false);
 }
 #endif
 
@@ -4097,13 +4256,13 @@ void cds_ft_free_item_rcu_arena(struct rcu_head *rcu_head)
  * FT_IMMEDIATE_FREE testing mode poisons every slot in either
  * mode (see ft_do_free_item).
  */
-void cds_ft_free_item(struct cds_ft *ft, struct cds_ft_metadata *metadata)
+static
+void ft_free_core(struct cds_ft *ft, struct ft_meta_core *core)
 {
-	ft_rank_fo_forget(ft, metadata);
 #ifdef FT_IMMEDIATE_FREE
-	FT_RAF_MARK(metadata, FT_RAF_KIND_IMMEDIATE);
+	FT_RAF_MARK(core, FT_RAF_KIND_IMMEDIATE);
 #else
-	FT_RAF_MARK(metadata, ft->exclusive ? FT_RAF_KIND_IMMEDIATE :
+	FT_RAF_MARK(core, ft->exclusive ? FT_RAF_KIND_IMMEDIATE :
 		FT_RAF_KIND_DEFERRED);
 #endif
 #ifdef FT_IMMEDIATE_FREE
@@ -4129,30 +4288,36 @@ void cds_ft_free_item(struct cds_ft *ft, struct cds_ft_metadata *metadata)
 	 * paths do not access freed memory.
 	 */
 	(void) ft;
-	cds_ft_do_free_item(metadata);
+	cds_ft_do_free_item(core);
 #else
 	if (ft->exclusive) {
 #ifdef FT_ENABLE_TRACING
 		ft_dbg_free_via = FT_DBG_VIA_EXCLUSIVE;
-		cds_ft_do_free_item(metadata);
+		cds_ft_do_free_item(core);
 		ft_dbg_free_via = 0;
 #else
-		cds_ft_do_free_item(metadata);
+		cds_ft_do_free_item(core);
 #endif
 	} else {
 		struct cds_ft_metadata_alloc *metadata_alloc =
-			caa_container_of(metadata, struct cds_ft_metadata_alloc, metadata);
-		struct cds_ft_alloc_range *range =
-			cds_ft_metadata_to_range(metadata);
+			ft_core_slot(core);
+		struct cds_ft_alloc_range *range = ft_core_range(core);
 		struct cds_ft_alloc_arena *arena = range->arena;
 		const struct rcu_flavor_struct *flavor = arena->ft_group->flavor;
 
 		/* Usually one call_rcu per batch (BATCHED DEFERRED FREES). */
 		if (ft_cache_defer(arena, range, metadata_alloc))
 			return;
-		flavor->update_call_rcu(&metadata_alloc->rcu_head, cds_ft_free_item_rcu);
+		flavor->update_call_rcu(&metadata_alloc->rcu_head,
+			arena->cell ? ft_free_cell_rcu : cds_ft_free_item_rcu);
 	}
 #endif
+}
+
+void cds_ft_free_item(struct cds_ft *ft, struct cds_ft_metadata *metadata)
+{
+	ft_rank_fo_forget(ft, metadata);
+	ft_free_core(ft, &metadata->core);
 }
 
 #ifndef FT_IMMEDIATE_FREE
@@ -4281,11 +4446,13 @@ bool ft_alloc_reserve_refund(struct cds_ft *ft, struct cds_ft_metadata *metadata
  * mode or FT_IMMEDIATE_FREE configuration.  See declaration in
  * fractal-trie-internal.h for the safety contract.
  */
-void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
-		struct cds_ft_metadata *metadata)
+static
+void ft_free_core_unpublished(struct cds_ft *ft __attribute__((unused)),
+		struct ft_meta_core *core,
+		struct cds_ft_metadata *metadata __attribute__((unused)))
 {
 #if FT_OPEN_TXN_LIST
-	ft_open_txn_free_check(metadata);
+	ft_open_txn_free_check(core);
 #endif
 #ifdef FT_DEBUG_TOMBSTONE_AUDIT
 	/*
@@ -4317,15 +4484,15 @@ void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
 	 * the immediate path.  Nothing else can catch a site that picks it
 	 * for a node it has already published.
 	 */
-	assert(!ft_meta_tombstone(metadata));
+	assert(!ft_core_tombstone(core));
 #endif
 	/*
 	 * Stamp the item after the checks above.  The tombstone assert
-	 * reads it through ft_meta_tombstone(), a checked accessor.  A
+	 * reads it through ft_core_tombstone(), a checked accessor.  A
 	 * stamp placed first would make the read-after-free probe report
 	 * that read.
 	 */
-	FT_RAF_MARK(metadata, FT_RAF_KIND_UNPUBLISHED);
+	FT_RAF_MARK(core, FT_RAF_KIND_UNPUBLISHED);
 #ifndef FT_IMMEDIATE_FREE
 	/*
 	 * An attempt that drew this item from a reserve gets it back.  A
@@ -4333,40 +4500,46 @@ void cds_ft_free_item_unpublished(struct cds_ft *ft __attribute__((unused)),
 	 * it.  Excluded under FT_IMMEDIATE_FREE, whose whole point is that a
 	 * freed slot is poisoned and never reused.
 	 */
-	if (ft_alloc_reserve_refund(ft, metadata))
+	if (metadata && ft_alloc_reserve_refund(ft, metadata))
 		return;
 #endif
 #ifdef FT_ENABLE_TRACING
 	ft_dbg_free_via = FT_DBG_VIA_UNPUB;
-	cds_ft_do_free_item(metadata);
+	cds_ft_do_free_item(core);
 	ft_dbg_free_via = 0;
 #else
-	cds_ft_do_free_item(metadata);
+	cds_ft_do_free_item(core);
 #endif
 }
 
+void cds_ft_free_item_unpublished(struct cds_ft *ft,
+		struct cds_ft_metadata *metadata)
+{
+	ft_free_core_unpublished(ft, &metadata->core, metadata);
+}
+
 /*
- * Free a cell, given its core.  A cell's metadata slot still has the
- * layout of a full struct cds_ft_metadata.  So these three functions
- * recover it and call the generic free paths.  Only they turn a cell's
- * core back into a struct cds_ft_metadata.
+ * Free a cell, given its core.  A cell's slot holds only the rcu_head and
+ * the core (struct ft_cell_meta_alloc).  So these three functions call the
+ * free paths that take a core.  They skip the steps that need a node:
+ * ft_rank_fo_forget and the reserve refund.
  */
 void cds_ft_free_cell(struct cds_ft *ft, struct ft_meta_core *core)
 {
-	cds_ft_free_item(ft,
-		caa_container_of(core, struct cds_ft_metadata, core));
+	urcu_assert_debug(core->kind == FT_META_KIND_CELL);
+	ft_free_core(ft, core);
 }
 
 void cds_ft_free_cell_unpublished(struct cds_ft *ft, struct ft_meta_core *core)
 {
-	cds_ft_free_item_unpublished(ft,
-		caa_container_of(core, struct cds_ft_metadata, core));
+	urcu_assert_debug(core->kind == FT_META_KIND_CELL);
+	ft_free_core_unpublished(ft, core, NULL);
 }
 
 void cds_ft_free_cell_deferred(struct cds_ft *ft, struct ft_meta_core *core)
 {
-	cds_ft_free_item_deferred(ft,
-		caa_container_of(core, struct cds_ft_metadata, core));
+	urcu_assert_debug(core->kind == FT_META_KIND_CELL);
+	ft_free_core_deferred(ft, core);
 }
 
 /*
@@ -4408,7 +4581,7 @@ void cds_ft_free_cell_deferred(struct cds_ft *ft, struct ft_meta_core *core)
  * wrong.  ☞ The two callers that used to count themselves no longer do.
  */
 static
-void ft_free_item_account(struct cds_ft_metadata *metadata)
+void ft_free_item_account(struct ft_meta_core *core)
 {
 	struct cds_ft_alloc_range *range;
 	struct cds_ft_alloc_arena *arena;
@@ -4421,7 +4594,7 @@ void ft_free_item_account(struct cds_ft_metadata *metadata)
 	 */
 	if (!ft_debug_counters())
 		return;
-	range = cds_ft_metadata_to_range(metadata);
+	range = ft_core_range(core);
 	arena = range->arena;
 	group = arena->ft_group;
 	if (arena->cell) {
@@ -4435,27 +4608,33 @@ void ft_free_item_account(struct cds_ft_metadata *metadata)
 		uatomic_inc(&group->nr_internal_freed);
 }
 
-void cds_ft_free_item_deferred(struct cds_ft *ft,
-		struct cds_ft_metadata *metadata)
+static
+void ft_free_core_deferred(struct cds_ft *ft __attribute__((unused)),
+		struct ft_meta_core *core)
 {
-	ft_rank_fo_forget(ft, metadata);
-	ft_free_item_account(metadata);
-	FT_RAF_MARK(metadata, FT_RAF_KIND_GP);
+	ft_free_item_account(core);
+	FT_RAF_MARK(core, FT_RAF_KIND_GP);
 #ifdef FT_IMMEDIATE_FREE
-	cds_ft_do_free_item(metadata);
+	cds_ft_do_free_item(core);
 #else
 	{
-	struct cds_ft_metadata_alloc *metadata_alloc =
-		caa_container_of(metadata, struct cds_ft_metadata_alloc, metadata);
-	struct cds_ft_alloc_range *range =
-		cds_ft_metadata_to_range(metadata);
+	struct cds_ft_metadata_alloc *metadata_alloc = ft_core_slot(core);
+	struct cds_ft_alloc_range *range = ft_core_range(core);
 	struct cds_ft_alloc_arena *arena = range->arena;
 	const struct rcu_flavor_struct *flavor = arena->ft_group->flavor;
 
 	flavor->update_call_rcu(&metadata_alloc->rcu_head,
-		cds_ft_free_item_rcu_arena);
+		arena->cell ? ft_free_cell_rcu_arena :
+			cds_ft_free_item_rcu_arena);
 	}
 #endif
+}
+
+void cds_ft_free_item_deferred(struct cds_ft *ft,
+		struct cds_ft_metadata *metadata)
+{
+	ft_rank_fo_forget(ft, metadata);
+	ft_free_core_deferred(ft, &metadata->core);
 }
 
 /*

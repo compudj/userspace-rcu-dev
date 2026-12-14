@@ -1693,6 +1693,15 @@ void ft_snap_meta(FILE *out, const struct cds_ft_metadata *m, bool ib)
 		fprintf(out, " ib=%u", (unsigned int) m->incoming_byte);
 }
 
+/* A cell's slot has only the core: print its state, index and edge byte. */
+static
+void ft_snap_cell_meta(FILE *out, const struct ft_meta_core *core)
+{
+	fprintf(out, " state=%#lx ai=%u ib=%u", (unsigned long) core->state,
+		(unsigned int) core->alloc_index,
+		(unsigned int) core->incoming_byte);
+}
+
 /*
  * TEST/DEBUG (not public API).
  *
@@ -1791,7 +1800,7 @@ int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out)
 				!ft_ord_is_end(ft, c);
 				c = ft_ord_cell_resolve_ord(&c->lnode.next)) {
 			fprintf(out, "C %lu %p", n++, (void *) c);
-			ft_snap_meta(out, cds_ft_item_to_metadata(c), true);
+			ft_snap_cell_meta(out, ft_cell_core(c));
 			fprintf(out, " cell=");
 			ft_snap_hex(out, c, sizeof(*c));
 			fprintf(out, "\n");

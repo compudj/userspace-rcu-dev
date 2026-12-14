@@ -6999,6 +6999,43 @@ struct cds_ft_metadata_alloc {
 	};
 };
 
+/*
+ * The metadata slot of an ordinal cell.  A cell uses only the core of its
+ * metadata.  So its slot holds the rcu_head and the core: 32 bytes in an
+ * LP64 release build, where a node's slot takes 64.  The cell arena strides
+ * its metadata array by this size.
+ *
+ * The free-list link is at the same offset as in struct
+ * cds_ft_metadata_alloc.  So the allocator threads both kinds of slot
+ * through a struct cds_ft_metadata_alloc pointer, and reads only
+ * @rcu_head and @free_list_next through it.  In a cell's slot, the link
+ * covers the state word.  The allocator links the slot only once no
+ * reader can reach the cell.  That is after the grace period of its
+ * free, or at once for an exclusive trie or a cell never published.
+ */
+struct ft_cell_meta_alloc {
+	struct rcu_head rcu_head;
+	union {
+		struct cds_ft_metadata_alloc *free_list_next;
+		struct ft_meta_core core;
+	};
+};
+
+urcu_static_assert(offsetof(struct ft_cell_meta_alloc, free_list_next) ==
+		offsetof(struct cds_ft_metadata_alloc, free_list_next),
+		"both slot kinds keep the free-list link at one offset",
+		ft_cell_slot_link_offset);
+urcu_static_assert(offsetof(struct ft_cell_meta_alloc, core) ==
+		offsetof(struct cds_ft_metadata_alloc, metadata),
+		"both slot kinds start their metadata after the rcu_head",
+		ft_cell_slot_core_offset);
+#if CAA_BITS_PER_LONG == 64 && !defined(FEATURE_FT_HOLD_TRACE) && \
+		!defined(FT_DEBUG_LANE_HOLDS) && !defined(FT_RAF_PROBE)
+urcu_static_assert(sizeof(struct ft_cell_meta_alloc) == 32,
+		"on LP64, a cell's metadata slot is 32 bytes",
+		ft_cell_slot_32);
+#endif
+
 struct cds_ft_alloc_range {
 	/*
 	 * The first line is read on every item-to-metadata conversion, by
@@ -7053,7 +7090,10 @@ struct cds_ft_alloc_range {
 	 * Each entry starts on a line of its own, apart from its
 	 * neighbours, which other CPUs write.  This holds in a release
 	 * build, where struct cds_ft_metadata_alloc is 64 bytes.  Debug
-	 * fields make it larger, and entries then share lines.
+	 * fields make it larger, and entries then share lines.  The cell
+	 * arena strides this array by struct ft_cell_meta_alloc, 32 bytes on
+	 * LP64: two cells share a line.  Only writers touch these slots;
+	 * readers never do.
 	 */
 	struct cds_ft_metadata_alloc metadata[]
 		__attribute__((aligned(FT_ALLOC_LINE)));
@@ -7126,6 +7166,23 @@ struct cds_ft_metadata *cds_ft_item_to_metadata_fast(void *p, size_t item_len_or
 	size_t index = page_offset >> item_len_order;
 
 	return &range->metadata[index].metadata;
+}
+
+/*
+ * Return the metadata core of the ordinal cell @cell.  The cell arena
+ * strides its metadata array by struct ft_cell_meta_alloc, not by struct
+ * cds_ft_metadata_alloc: see cds_ft_item_to_metadata_fast for a node.
+ */
+static inline
+struct ft_meta_core *cds_ft_cell_to_core(void *cell)
+{
+	struct cds_ft_alloc_range *range = cds_ft_item_to_range(cell);
+	size_t index = ((unsigned long) cell & (FT_RANGE_PAGE_UNIT - 1)) >>
+		FT_ORD_CELL_ALLOC_ORDER;
+	struct ft_cell_meta_alloc *slot =
+		(struct ft_cell_meta_alloc *) (void *) range->metadata;
+
+	return &slot[index].core;
 }
 
 /*
@@ -7297,7 +7354,7 @@ void cds_ft_free_item_unpublished(struct cds_ft *ft, struct cds_ft_metadata *met
 	defined(FEATURE_FT_FAULT_INJECT)
 # define FT_OPEN_TXN_LIST	1
 __attribute__((visibility("hidden")))
-void ft_open_txn_free_check(const struct cds_ft_metadata *metadata);
+void ft_open_txn_free_check(const struct ft_meta_core *core);
 #else
 # define FT_OPEN_TXN_LIST	0
 #endif

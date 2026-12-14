@@ -3804,7 +3804,7 @@ retry_merge:
 		 * every leaf's edge byte (the subtree moves wholesale).
 		 */
 		if (ms_ord && ft_node_external(payload))
-			cds_ft_item_to_metadata(run_first)->incoming_byte =
+			ft_cell_core(run_first)->incoming_byte =
 				okey_dst[dst_key_len - 1];
 	}
 
