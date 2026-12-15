@@ -2206,12 +2206,11 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  * applies. After a single grace period, the caller can drain @swap_ft
  * locally without per-node grace periods.
  *
- * On success @swap_ft also inherits @dst_ft's access discipline. Its
- * exclusive/concurrent mode is set to match @dst_ft. So an exclusive
- * @swap_ft may end up concurrent again if @dst_ft is a live trie. This
- * changes the RCU rules the caller must follow on @swap_ft afterward,
- * including for the drain above. Re-establish the desired mode with
- * cds_ft_make_exclusive() / cds_ft_make_shared() if it matters.
+ * On success @swap_ft stays exclusive, whatever the mode of @dst_ft.
+ * When the swap returns, no reader of @dst_ft is left inside the
+ * content moved into @swap_ft (see the paragraph above).  Call
+ * cds_ft_make_shared() to give @swap_ft
+ * concurrent readers or writers.
  *
  * Source-exclusivity requirement.  @swap_ft is the consumed source of the
  * exchange.  Like the source of cds_ft_graft, it must be EXCLUSIVE under
@@ -2261,6 +2260,14 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
  *   end.  Then they queue on the FT-wide lock.  So cross-trie attaches on
  *   one destination SERIALIZE: they take turns and do not run
  *   concurrently.
+ *
+ *   A keyed swap of a non-empty @swap_ft into a trie without rank
+ *   state (see cds_ft_graft) first tries a keyed graft.  When nothing
+ *   is under @key, that graft does the whole swap.  The swap is then a
+ *   point update, as a keyed graft is.  It waits no grace period.  The
+ *   point writers of @dst_ft keep their per-node locks.  @swap_ft ends
+ *   empty.  When @key holds content, or @swap_ft is empty, the swap
+ *   takes the bulk path above.
  *
  *   The SOURCE must still be EXCLUSIVE.  This removes the need to exclude
  *   writers on it.

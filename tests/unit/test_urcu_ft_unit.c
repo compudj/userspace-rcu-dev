@@ -32279,18 +32279,18 @@ out_live:
 }
 
 /*
- * Root-level graft_swap: swap inherits dst's pre-swap exclusive
- * state; dst keeps its own discipline.  Exercises both combinations
- * (exclusive dst, concurrent swap) and vice versa.
+ * Root-level graft_swap: the swap trie ends exclusive, whatever the mode
+ * of dst, and dst keeps its own.  Case 1 swaps with an exclusive dst,
+ * case 2 with a concurrent one.
  */
-static int test_exclusive_graft_swap_inherit_root(void)
+static int test_exclusive_graft_swap_ends_exclusive_root(void)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *dst, *swp;
 	enum cds_ft_status s;
 	int ret = -1;
 
-	/* Case 1: dst exclusive, swp concurrent — swp becomes exclusive. */
+	/* Case 1: dst exclusive. */
 	dst = create_varlen_ft(&group);
 	cds_ft_make_exclusive(dst);
 	if (cds_ft_create(group, NULL, &swp) < 0)
@@ -32308,7 +32308,7 @@ static int test_exclusive_graft_swap_inherit_root(void)
 	if (s != CDS_FT_STATUS_OK)
 		goto out_case1;
 	if (!cds_ft_is_exclusive(dst) || !cds_ft_is_exclusive(swp)) {
-		fprintf(stderr, "graft_swap_inherit_root: case 1 bad state\n");
+		fprintf(stderr, "graft_swap_ends_exclusive_root: case 1 bad state\n");
 		goto out_case1;
 	}
 	drain_trie(dst);
@@ -32319,7 +32319,7 @@ out_case1_dst_only:
 	cds_ft_destroy(dst);
 	cds_ft_group_destroy(group);
 
-	/* Case 2: dst concurrent, swp exclusive — swp becomes concurrent. */
+	/* Case 2: dst concurrent. */
 	dst = create_varlen_ft(&group);
 	{
 		struct cds_ft_attr *attr;
@@ -32338,13 +32338,13 @@ out_case1_dst_only:
 		if (s < 0) { node_free(n); goto out_case2; }
 	}
 	cds_ft_make_exclusive(swp);	/* DLM: cross-trie src must be exclusive */
-	rcu_read_lock();
+	/* No read-side section: the swap waits a grace period. */
 	s = cds_ft_graft_swap(dst, NULL, 0, swp);
-	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK)
 		goto out_case2;
-	if (cds_ft_is_exclusive(dst) || cds_ft_is_exclusive(swp)) {
-		fprintf(stderr, "graft_swap_inherit_root: case 2 bad state\n");
+	if (cds_ft_is_exclusive(dst) || !cds_ft_is_exclusive(swp) ||
+	    !ft_test_has_key(swp, "y")) {
+		fprintf(stderr, "graft_swap_ends_exclusive_root: case 2 bad state\n");
 		goto out_case2;
 	}
 	ret = 0;
@@ -32369,10 +32369,11 @@ out_case1:
 }
 
 /*
- * Non-root graft_swap at a prefix: swap inherits dst's exclusive
- * state (the displaced subtree came from dst).
+ * Keyed graft_swap over content: the swap trie ends exclusive, whatever
+ * the mode of dst, and dst keeps its own.  @dst_excl picks the mode of
+ * dst.
  */
-static int test_exclusive_graft_swap_inherit_non_root(void)
+static int graft_swap_ends_exclusive_keyed(bool dst_excl)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *dst, *swp;
@@ -32380,9 +32381,13 @@ static int test_exclusive_graft_swap_inherit_non_root(void)
 	enum cds_ft_status s;
 	int ret = -1;
 
-	/* dst exclusive with content at "he*"; swp concurrent with content "*". */
+	/*
+	 * dst holds "helo" and swp holds "lx".  The swap at "he" exchanges
+	 * "lo" and "lx".
+	 */
 	dst = create_varlen_ft(&group);
-	cds_ft_make_exclusive(dst);
+	if (dst_excl)
+		cds_ft_make_exclusive(dst);
 	n = node_alloc(0);
 	s = cds_ft_insert(dst, (const uint8_t *)"helo", 4, &n->node);
 	if (s < 0) { node_free(n); goto out_dst; }
@@ -32394,15 +32399,20 @@ static int test_exclusive_graft_swap_inherit_non_root(void)
 	if (s < 0) { node_free(n); goto out_both; }
 
 	cds_ft_make_exclusive(swp);	/* DLM: cross-trie src must be exclusive */
-	rcu_read_lock();
+	/* No read-side section: the swap waits a grace period. */
 	s = cds_ft_graft_swap(dst, (const uint8_t *)"he", 2, swp);
-	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK)
 		goto out_both;
 
-	/* dst still exclusive; swp inherited dst's pre-swap exclusive = true. */
-	if (!cds_ft_is_exclusive(dst) || !cds_ft_is_exclusive(swp)) {
-		fprintf(stderr, "graft_swap_inherit_non_root: bad state\n");
+	/*
+	 * dst keeps its mode and holds "helx".  swp holds "lo" and stays
+	 * exclusive.
+	 */
+	if (cds_ft_is_exclusive(dst) != dst_excl ||
+	    !cds_ft_is_exclusive(swp) || !ft_test_has_key(swp, "lo") ||
+	    !ft_test_has_key(dst, "helx")) {
+		fprintf(stderr, "graft_swap_ends_exclusive_keyed (dst %s): "
+			"bad state\n", dst_excl ? "exclusive" : "concurrent");
 		goto out_both;
 	}
 	ret = 0;
@@ -32416,6 +32426,13 @@ out_dst:
 	cds_ft_destroy(dst);
 	cds_ft_group_destroy(group);
 	return ret;
+}
+
+static int test_exclusive_graft_swap_ends_exclusive_keyed(void)
+{
+	if (graft_swap_ends_exclusive_keyed(true))
+		return -1;
+	return graft_swap_ends_exclusive_keyed(false);
 }
 
 /* ------------------------------------------------------------------ */
@@ -50184,13 +50201,19 @@ out:
  *    graft splits too.
  *  - split_parent_moved: the insert relocates the parent of that
  *    compressed node.
+ *  - swap_fill_at_lock, swap_fill_moves_p: nosplit_fill_at_lock and
+ *    nosplit_fill_moves_p, through cds_ft_graft_swap.  Its keyed graft
+ *    refuses with POPULATED.  The swap must then take its bulk path: the
+ *    insert's key, without the @key prefix, moves to the source, and the
+ *    source's keys move to the destination.
  *
- * In the last four, the graft must retry and succeed.  In every case the
- * parked attempt must fail and retry.  A POPULATED graft must leave the
- * source as it was.  Each case checks every key of both tries, the key
- * counts and cds_ft_verify, with the ordered list on and off.  The ranks
- * are off: a trie with rank state takes the bulk gate, and the insert
- * would then wait for the graft.
+ * In the four cases from nosplit_p_moved to split_parent_moved, the graft
+ * must retry and succeed.  In every case the parked attempt must fail and
+ * retry.  A graft which returns POPULATED must leave the source as it
+ * was.  Each case checks every key of both tries, the key counts and
+ * cds_ft_verify, with the ordered list on and off.  The ranks are off: a
+ * trie with rank state takes the bulk gate, and the insert would then
+ * wait for the graft.
  */
 extern void (*cds_ft_fault_graft_window_hook)(struct cds_ft *ft, int stage);
 
@@ -50236,6 +50259,7 @@ static void gw_hook(struct cds_ft *ft, int stage)
 struct gw_op {
 	struct cds_ft *dst, *src;
 	const char *key;
+	bool swap;
 	enum cds_ft_status s;
 };
 
@@ -50246,8 +50270,12 @@ static void *gw_graft_thread(void *arg)
 	rcu_register_thread();
 	while (!uatomic_load(&gw_armed, CMM_ACQUIRE))
 		caa_cpu_relax();
-	op->s = cds_ft_graft(op->dst, (const uint8_t *) op->key,
-			strlen(op->key), op->src);
+	if (op->swap)
+		op->s = cds_ft_graft_swap(op->dst, (const uint8_t *) op->key,
+				strlen(op->key), op->src);
+	else
+		op->s = cds_ft_graft(op->dst, (const uint8_t *) op->key,
+				strlen(op->key), op->src);
 	rcu_unregister_thread();
 	return NULL;
 }
@@ -50260,6 +50288,7 @@ struct gw_case {
 	const char *const *pkeys;	/* inserted in the window */
 	int stage;			/* the window: see the hook */
 	enum cds_ft_status want;
+	bool swap;			/* cds_ft_graft_swap, not cds_ft_graft */
 };
 
 static struct cds_ft *gw_create(bool ordered_list,
@@ -50336,6 +50365,7 @@ static int gw_run(const struct gw_case *c, bool ordered_list)
 	op.dst = dst;
 	op.src = src;
 	op.key = c->key;
+	op.swap = c->swap;
 	op.s = CDS_FT_STATUS_OK;
 	gw_ft = dst;
 	uatomic_store(&gw_parked, 0, CMM_RELAXED);
@@ -50404,13 +50434,18 @@ static int gw_run(const struct gw_case *c, bool ordered_list)
 				"lost %s\n", c->name, list, c->dkeys[i]);
 			rc = -1;
 		}
-	for (i = 0; i < np; i++)
-		if (!ft_test_has_key(dst, c->pkeys[i])) {
-			fprintf(stderr, "graft_point_window: %s (%s): dst "
-				"lost the window's key %s\n", c->name, list,
-				c->pkeys[i]);
+	for (i = 0; i < np; i++) {
+		const char *moved = c->pkeys[i] + strlen(c->key);
+
+		if (c->swap ? ft_test_has_key(dst, c->pkeys[i]) ||
+				!ft_test_has_key(src, moved) :
+			      !ft_test_has_key(dst, c->pkeys[i])) {
+			fprintf(stderr, "graft_point_window: %s (%s): the "
+				"window's key %s is in the wrong trie\n",
+				c->name, list, c->pkeys[i]);
 			rc = -1;
 		}
+	}
 	for (i = 0; i < ns; i++) {
 		bool moved = c->want == CDS_FT_STATUS_OK;
 
@@ -50423,8 +50458,10 @@ static int gw_run(const struct gw_case *c, bool ordered_list)
 			rc = -1;
 		}
 	}
-	want_dst = nd + np + (c->want == CDS_FT_STATUS_OK ? ns : 0);
-	want_src = c->want == CDS_FT_STATUS_OK ? 0 : ns;
+	want_dst = nd + (c->swap ? 0 : np) +
+		(c->want == CDS_FT_STATUS_OK ? ns : 0);
+	want_src = (c->want == CDS_FT_STATUS_OK ? 0 : ns) +
+		(c->swap ? np : 0);
 	if (cds_ft_count_keys(dst) != want_dst ||
 	    cds_ft_count_keys(src) != want_src) {
 		fprintf(stderr, "graft_point_window: %s (%s): counts dst %lu "
@@ -50488,6 +50525,10 @@ static int test_graft_point_window(void)
 			CDS_FT_STATUS_OK },
 		{ "split_parent_moved", cn_d, cn_s, "abX", cn_pp, 1,
 			CDS_FT_STATUS_OK },
+		{ "swap_fill_at_lock", wide, nk_s, "k\x7f", w_fill, 2,
+			CDS_FT_STATUS_OK, true },
+		{ "swap_fill_moves_p", nk_d, nk_s, "kb", nk_fill, 0,
+			CDS_FT_STATUS_OK, true },
 	};
 	unsigned int j;
 
@@ -56709,8 +56750,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_exclusive_make_transitions);
 	RUN_TEST(test_exclusive_detach_always_exclusive);
 	RUN_TEST(test_exclusive_graft_from_exclusive);
-	RUN_TEST(test_exclusive_graft_swap_inherit_root);
-	RUN_TEST(test_exclusive_graft_swap_inherit_non_root);
+	RUN_TEST(test_exclusive_graft_swap_ends_exclusive_root);
+	RUN_TEST(test_exclusive_graft_swap_ends_exclusive_keyed);
 
 	/* 18. FEATURE_FT_EXCL_VALIDATE negative tests (SKIP if absent) */
 	diag("Exclusive-access validator tests");

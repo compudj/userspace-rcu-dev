@@ -3262,8 +3262,17 @@ retry_attach:
 		 * never raises the flag: only the level-move knob sets it,
 		 * just below.  A keyed graft without the gate can meet a
 		 * peer's re-shape here, and retries.
+		 *
+		 * The knob does not fire on an occupied NOSPLIT graft
+		 * point, which refuses with POPULATED below.  Each fire
+		 * takes one count.  A keyed cds_ft_graft_swap into an
+		 * occupied target calls this graft first.  A fire here
+		 * would take the count before the swap reaches its own
+		 * level-move exit.
 		 */
-		reanchor_knob = ft_graft_fault_reanchor();
+		reanchor_knob = !(prep == FT_GRAFT_PREP_NOSPLIT &&
+				  d.depth == key_len && d.nf) &&
+				ft_graft_fault_reanchor();
 		if (reanchor_knob)
 			d.skip_conflict = true;
 		if (caa_unlikely(d.skip_conflict)) {
@@ -4646,21 +4655,12 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * (cds_ft_make_exclusive).  @dst_ft may be a live concurrent trie.
 	 * The check applies under every writer sync.
 	 *
-	 * On success @swap_ft inherits @dst_ft's access discipline (see the
-	 * header).  So it may end up concurrent again.
+	 * On success @swap_ft stays exclusive (see the header).
 	 */
 	if (!swap_ft->exclusive) {
 		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_BUSY_ERROR);
 		return CDS_FT_STATUS_BUSY_ERROR;
 	}
-
-	/* G5.5: before the writer scopes -- the gate must not wait a GP under a lock. */
-	CDS_FT_SCOPED_BULK_GATE(dst_ft, FT_BULK_WRITER_ONLY);
-	ft_gate_gen_bump_source(swap_ft);
-
-	ft_crosstrie_lock_mode_guard(dst_ft, swap_ft);
-	CDS_FT_SCOPED_WRITER(dst_ft);
-	CDS_FT_SCOPED_WRITER(swap_ft);
 
 	/*
 	 * Root-level swap (key_len == 0) is valid for both
@@ -4676,6 +4676,41 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 			return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 		}
 	}
+
+	/*
+	 * A keyed swap into a trie without rank state first tries the keyed
+	 * graft, a point op without the bulk gate.  If nothing is under @key,
+	 * a swap leaves @swap_ft empty, as the graft does.  So the graft is
+	 * the whole swap.  The graft checks under its locks that nothing is
+	 * there.  Otherwise it refuses with POPULATED before it publishes
+	 * anything.  So the bulk path below starts from the state the caller
+	 * passed in.
+	 *
+	 * An empty @swap_ft takes the bulk path.  A graft of an empty source
+	 * returns at once without looking at @key, so it would not move the
+	 * content at @key into @swap_ft.  @swap_ft is exclusive, so this read
+	 * of its root is stable.
+	 */
+	if (key_len && !dst_ft->rank_state &&
+			(ft_meta_nr_child(ft_root_metadata(swap_ft)) ||
+			 ft_root_metadata(swap_ft)->external_nodes)) {
+		enum cds_ft_status s;
+
+		ft_gate_gen_bump_source(swap_ft);
+		s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft);
+		if (s != CDS_FT_STATUS_POPULATED_ERROR) {
+			FT_TP(graft_swap_exit, (int) s);
+			return s;
+		}
+	}
+
+	/* G5.5: before the writer scopes -- the gate must not wait a GP under a lock. */
+	CDS_FT_SCOPED_BULK_GATE(dst_ft, FT_BULK_WRITER_ONLY);
+	ft_gate_gen_bump_source(swap_ft);
+
+	ft_crosstrie_lock_mode_guard(dst_ft, swap_ft);
+	CDS_FT_SCOPED_WRITER(dst_ft);
+	CDS_FT_SCOPED_WRITER(swap_ft);
 
 	const struct cds_ft_key_map *km = &dst_ft->group->key_map;
 	uint8_t ordinal_buf[FT_MAX_KEY_LEN];
@@ -4856,12 +4891,12 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 			      CMM_RELAXED);
 
 		/*
-		 * swap_ft now holds what was dst_ft's content; inherit
-		 * dst_ft's prior access discipline.  dst_ft keeps its
-		 * own discipline.
+		 * swap_ft now holds what was dst_ft's content.  Keep it
+		 * exclusive, as it was on entry: the drain in (2) left no
+		 * reader inside that content.  dst_ft keeps its own discipline.
 		 */
 		ft_excl_going_set(swap_ft, FT_EXCL_GOING_NONE);
-		swap_ft->exclusive = dst_was_exclusive;
+		swap_ft->exclusive = true;
 
 		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_OK);
 		return CDS_FT_STATUS_OK;
@@ -6373,8 +6408,8 @@ retry_swap:
 		 * discipline from the WRONG side:
 		 * - cds_ft_free_item frees IMMEDIATELY on an exclusive trie (no
 		 *   grace period, straight onto the arena free list);
-		 * - @swap_ft is exclusive by contract right up to the inherit
-		 *   below.
+		 * - @swap_ft is exclusive by contract, before and after the
+		 *   swap.
 		 * The node was therefore recycled while dst readers, and a peer
 		 * writer's in-flight descent, still held it.  The arena handed
 		 * the same address back as the next allocation: a second trie's
@@ -6434,11 +6469,13 @@ retry_swap:
 				      CMM_RELAXED);
 		}
 		/*
-		 * swap_ft now holds content displaced from dst_ft; inherit dst_ft's
-		 * access discipline for that content.  dst_ft keeps its own.
+		 * swap_ft now holds content displaced from dst_ft.  Keep it
+		 * exclusive, as it was on entry: the dst drain above
+		 * (ft_writer_lock_gp_wait) left no reader inside that content.
+		 * dst_ft keeps its own discipline.
 		 */
 		ft_excl_going_set(swap_ft, FT_EXCL_GOING_NONE);
-		swap_ft->exclusive = dst_ft->exclusive;
+		swap_ft->exclusive = true;
 		/* Free any unused empty-swap prune reserve. */
 		if (gs_reserved)
 			cds_ft_alloc_reserve_drain(dst_ft, &gs_reserve);

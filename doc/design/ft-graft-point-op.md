@@ -176,12 +176,22 @@ does.
 
 ### D6. graft_swap
 
-`cds_ft_graft_swap` first descends without the gate.  When the descent
-finds nothing under the key, the swap runs the point graft.  The
-decision is the one of D2, under the lock.  If that graft refuses with
-POPULATED, the swap raises the gate and takes the bulk path.  Nothing
-was published, so the bulk path starts from the state the caller passed
-in.  The other swap cases raise the gate first, as today.
+A keyed `cds_ft_graft_swap` into a trie without rank state first runs
+the keyed graft, without the gate.  When nothing is under the key, a
+swap leaves the source empty, as a graft does.  So the graft is the
+whole swap.  The graft checks under its locks that nothing is there
+(D2).  Otherwise it refuses with POPULATED before it publishes
+anything.  The swap then raises the gate and takes the bulk path, from
+the state the caller passed in.  The root-level swap raises the gate
+first, as today.  So does a swap into a trie with rank state.
+A keyed swap with an empty source skips the graft and takes the bulk
+path.  A graft of an empty source returns at once, without looking
+under the key.  So it would leave the content under the key in place.
+
+On every path the source ends exclusive.  It was exclusive on entry.
+The graft path leaves it empty.  The bulk paths wait for the readers
+of the destination to leave the displaced content.  Only then do they
+move that content into the source.
 
 ### D7. What stays on the bulk path
 
@@ -190,8 +200,10 @@ in.  The other swap cases raise the gate first, as today.
   insert parks on the root with no lock
   (ft-mutation-helpers.h:16562-16577).  Today the gate keeps that insert
   out;
-- groups whose ranks are not counted (D4);
-- graft_swap into a target which is not empty (D6).
+- a trie with rank state: uncounted depth, dynamic mode or root split
+  (D4);
+- graft_swap at the root, into a trie with rank state, or into a target
+  which is not empty (D6).
 
 ### D8. The caller's contract
 
@@ -206,8 +218,8 @@ updated in the same series.
 Red tests, one per new check.  Each has a red control: the build with
 that check removed must fail the test.
 
-`test_graft_point_window` (ft_unit, fault-inject builds) covers cases
-1, 2 and 4.  A test hook parks the graft between an unlocked read and
+`test_graft_point_window` (ft_unit, fault-inject builds) covers all
+four cases.  A test hook parks the graft between an unlocked read and
 its lock, while a point insert changes the destination.  Every case
 runs with the ordered list on and off, and must retry at least once.
 
@@ -224,9 +236,11 @@ runs with the ordered list on and off, and must retry at least once.
    records a word which the graft does not hold.
    `ft_flip_txn_licensed()` refuses that record, and
    `ft_flip_txn_unlicensed_abort()` stops the process.
-3. graft_swap fallback (D6).  The target fills before the lock.
-   Expected: the bulk fallback, and the right final content in both
-   tries.
+3. graft_swap fallback (D6).  The target fills before the lock, as in
+   case 1.  Expected: the swap falls back to the bulk path.  The
+   insert's key ends in the source, and the original keys of the source
+   end in the destination.  Red control: a swap which returns the
+   graft's POPULATED, with no fallback, fails the test.
 4. List on (D3).  A POPULATED graft with the list on leaves the source
    as it was.  There is no red control: the swap-then-undo code is
    gone.

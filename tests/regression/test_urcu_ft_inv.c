@@ -115,7 +115,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
 /* +1 inv_group_barrier_in_read_section */
-#define NR_TESTS	(172 + NR_TESTS_REKEY_DLM)	/* +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(174 + NR_TESTS_REKEY_DLM)	/* +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -9456,7 +9456,11 @@ static void drain_trie_local(struct cds_ft *ft);	/* defined below */
  *     the take() path (retire + tombstone into the merge's pre-reserved
  *     pf_txn) -- exercises the ft-merge.h pf_cap reservation the create-path
  *     graft does not.
- * GRAFT / MERGE_SUBPOS yield dst keys {p,w,s}; the nil modes a single {p,w}.
+ *   MW_XT_ATTACH_GRAFT_SWAP  cds_ft_graft_swap of the same source as GRAFT
+ *     at {p,w}.  {p,w} is this writer's own and empty, so the swap's keyed
+ *     graft is the whole swap, and it runs as a point op.
+ * GRAFT / MERGE_SUBPOS / GRAFT_SWAP yield dst keys {p,w,s}; the nil modes a
+ * single {p,w}.
  * mw_xt_nsuffix / mw_xt_landed_key fold that per-mode shape difference so the
  * build / remove / verify loops stay shared.
  */
@@ -9464,6 +9468,7 @@ static void drain_trie_local(struct cds_ft *ft);	/* defined below */
 #define MW_XT_ATTACH_MERGE_SUBPOS	2
 #define MW_XT_ATTACH_GRAFT_NILKEY	3
 #define MW_XT_ATTACH_MERGE_NILKEY	4
+#define MW_XT_ATTACH_GRAFT_SWAP		5
 
 /*
  * POINT writers (mw_xt_point_writer), spawned ALONGSIDE the bulk writers above
@@ -9622,6 +9627,9 @@ static void *mw_xt_writer(void *arg)
 
 				attach_st = cds_ft_merge_at(x->ft, prefix, 2,
 					src, src_sub, 1);
+			} else if (x->attach_mode == MW_XT_ATTACH_GRAFT_SWAP) {
+				attach_st = cds_ft_graft_swap(x->ft, prefix, 2,
+					src);
 			} else {
 				attach_st = cds_ft_graft(x->ft, prefix, 2, src);
 			}
@@ -10242,6 +10250,31 @@ static int inv_concurrent_point_vs_bulk_overlap(void)
 		/*rank_on=*/ false,
 		/*nr_point=*/ MW_XT_NR_POINT, /*detach_teardown=*/ false,
 		/*overlap=*/ true);
+}
+
+/*
+ * As inv_concurrent_point_vs_bulk_graft and _ord, but each bulk writer
+ * attaches with cds_ft_graft_swap.  The trie has no rank state and each
+ * target is empty, so the swap runs its keyed graft as a point op: the
+ * point writers meet it outside any bulk window.  The rows check that
+ * the swap's point path loses no key, with the ordered list off and on.
+ */
+static int inv_concurrent_point_vs_graft_swap(void)
+{
+	return mw_xt_oracle("inv_concurrent_point_vs_graft_swap",
+		MW_XT_ATTACH_GRAFT_SWAP, /*list_on=*/ false,
+		/*rank_on=*/ false,
+		/*nr_point=*/ MW_XT_NR_POINT, /*detach_teardown=*/ false,
+		/*overlap=*/ false);
+}
+
+static int inv_concurrent_point_vs_graft_swap_ord(void)
+{
+	return mw_xt_oracle("inv_concurrent_point_vs_graft_swap_ord",
+		MW_XT_ATTACH_GRAFT_SWAP, /*list_on=*/ true,
+		/*rank_on=*/ false,
+		/*nr_point=*/ MW_XT_NR_POINT, /*detach_teardown=*/ false,
+		/*overlap=*/ false);
 }
 
 /*
@@ -37883,6 +37916,8 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_concurrent_point_vs_bulk_merge);
 	RUN_TEST(inv_concurrent_point_vs_bulk_ord);
 	RUN_TEST(inv_concurrent_point_vs_bulk_overlap);
+	RUN_TEST(inv_concurrent_point_vs_graft_swap);
+	RUN_TEST(inv_concurrent_point_vs_graft_swap_ord);
 	RUN_TEST(inv_concurrent_merge_colliding_chains);
 	RUN_TEST(inv_bind_resume_order);
 	RUN_TEST(inv_ordered_bulk_consistency);
