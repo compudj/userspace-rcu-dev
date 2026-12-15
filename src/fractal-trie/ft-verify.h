@@ -1325,37 +1325,27 @@ int ft_verify_node_recursive(const struct cds_ft *ft, FILE *out,
 		}
 #ifdef FEATURE_FT_COMPRESS
 		/*
-		 * Canonicalization (skip-compressed mode, non-root).  A
-		 * single-child internal node with no external_nodes attached
-		 * should have been replaced by a 1-byte compressed node.  In
-		 * skip mode the compressed publishes as a skip-encoded
-		 * pointer (zero read-side cost).  This is strictly cheaper
-		 * than the 1-child internal it replaces.
+		 * The canonical shape: a non-root internal node with one child
+		 * and no external_nodes must be a compressed node.  This holds
+		 * in every group where ft_group_canonical_compressed() is
+		 * true, whatever the pointer encoding.  One shape for every
+		 * encoding keeps the builders and this check independent of
+		 * the encoding.
 		 *
-		 * The external_nodes carve-out is mandatory.  Compressed
-		 * nodes cannot carry external_nodes.  So an internal that
-		 * hosts a NIL-key end-of-path and a single non-NIL branch
-		 * must remain internal.
+		 * Each condition has its reason:
+		 *   - a compressed node cannot hold external_nodes, so an
+		 *     internal node which holds them stays internal;
+		 *   - the descent reads ft->root directly.  The root has no
+		 *     parent slot, which a skip encoding would need, so the
+		 *     rule never applied there.
 		 *
-		 * The root is exempt.  The traversal entry reads ft->root
-		 * directly.  There is no parent slot to encode the slen into,
-		 * so the skip-encoded pointer's zero read-side cost has
-		 * nowhere to attach.  A 1-byte compressed at root costs the
-		 * same CL as a 1-child internal, so the canonicalization
-		 * policy is allowed to keep it internal.
-		 *
-		 * In non-skip mode, ft_build_ordinal_chain keeps a 1-byte
-		 * compressed floor at len >= 2.  So a 1-child internal at
-		 * the head of a length-1 chain is canonical and must not
-		 * trip this check.  The runtime gate handles the distinction.
-		 *
-		 * Dual of the existing "no two adjacent compresseds" check.
+		 * This is the dual of the "no two adjacent compresseds" check.
 		 */
 		if (ft_parent_node(expected_parent) != NULL &&
-		    ft_group_skip_compressed(ft->group) &&
+		    ft_group_canonical_compressed(ft->group) &&
 		    counted_children == 1 && !external_nodes) {
 			if (out)
-				fprintf(out, "ft_verify: depth %u: internal node %p has 1 child and no external_nodes (should be a 1-byte compressed in skip mode)\n",
+				fprintf(out, "ft_verify: depth %u: internal node %p has 1 child and no external_nodes (should be a compressed node)\n",
 					depth, node_flag);
 			return -1;
 		}

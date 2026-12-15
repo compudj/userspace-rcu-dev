@@ -15649,8 +15649,8 @@ static int test_rekey_merge_dst_bare_head(void)
  * flip retires.  Its REPLACE mode writes a DEL-recompacted copy of the resting
  * node -- correct while that copy is a legal shape.  It is not when the resting
  * node has EXACTLY TWO CHILDREN AND NO KEYS: dropping the moved arm leaves a
- * ONE-CHILD internal, which skip mode does not allow (cds_ft_verify: "1 child
- * and no external_nodes (should be a 1-byte compressed)").
+ * ONE-CHILD internal, which the canonical shape does not allow (cds_ft_verify:
+ * "1 child and no external_nodes (should be a compressed node)").
  *
  * ft_detach_node already refuses to publish such a node -- its shape-D gate
  * folds the chain-compress prune into the same commit -- and ft-graft.h's
