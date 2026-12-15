@@ -1704,13 +1704,13 @@ enum ft_rekey_fold_mode {
 	/*
 	 * The slot takes ONE FRESH RUN.  The resting node had exactly two
 	 * children and no keys of its own.  Dropping the moved arm would
-	 * leave a ONE-CHILD internal, which skip mode does not allow
-	 * (cds_ft_verify: "1 child and no external_nodes (should be a 1-byte
-	 * compressed)").  A copy of the node minus the arm is the WRONG
-	 * answer there: the survivor becomes a run and the resting node goes
-	 * away entirely.  This is its own mode and not a REPLACE sub-case,
-	 * because the abort ownership differs.  The value is a COMPRESSED
-	 * fresh node, and a LIVE node is absorbed into it.
+	 * leave a ONE-CHILD internal, which the canonical shape does not
+	 * allow (cds_ft_verify: "1 child and no external_nodes").  A copy
+	 * of the node minus the arm is the WRONG answer there: the survivor
+	 * becomes a run and the resting node goes away entirely.  This is
+	 * its own mode and not a REPLACE sub-case, because the abort
+	 * ownership differs.  The value is a COMPRESSED fresh node, and a
+	 * LIVE node is absorbed into it.
 	 */
 	FT_REKEY_FOLD_COLLAPSE,
 };
@@ -1813,10 +1813,10 @@ bool ft_rekey_move_folded(const struct ft_flip_txn *txn,
  * THE TWO-CHILD KEYLESS RESTING NODE: the shape whose REPLACE is not a replace.
  *
  * Take a node with exactly two children and no keys of its own.  Dropping
- * the moved arm from it leaves a ONE-CHILD internal, which skip mode does not
- * allow (cds_ft_verify: "1 child and no external_nodes (should be a 1-byte
- * compressed)").  ft_detach_node already refuses to publish such a node: its
- * shape-D gate folds the chain-compress prune into the same commit.  The
+ * the moved arm from it leaves a ONE-CHILD internal, which the canonical
+ * shape does not allow (cds_ft_verify: "1 child and no external_nodes").
+ * ft_detach_node already refuses to publish such a node: its shape-D gate
+ * folds the chain-compress prune into the same commit.  The
  * old-direction COLLAPSE of ft-graft.h does the same thing on this very
  * shape, one lane over, and says so.  The fold's REPLACE arm had no such
  * gate.  Its `nr_child >= 2` test is:
@@ -1825,9 +1825,10 @@ bool ft_rekey_move_folded(const struct ft_flip_txn *txn,
  *     verify exempts);
  *   - wrong for exactly this shape.
  *
- * ☞ ONLY ON A SKIP GROUP.  Without a skip group, a one-child internal is a
- * legal resting shape and the plain REPLACE is correct.  This must then stay
- * false, so that the REPLACE arm reads exactly as it did.
+ * ☞ ONLY WHERE THE GROUP KEEPS THE CANONICAL SHAPE
+ * (ft_group_canonical_compressed), whatever the pointer encoding.
+ * Without it, a one-child internal is a legal resting shape and the
+ * plain REPLACE is correct.  So this stays false there.
  *
  * ☞ AND IT ASKED NO BUILD QUESTION.  A SKIP_X dual arises only when the
  * PUBLISH PARENT is compressed.  ft_rekey_fold_shape_ok refuses that for both
@@ -1840,7 +1841,7 @@ static inline
 bool ft_rekey_collapse_shape(const struct cds_ft *ft,
 		const struct cds_ft_metadata *rm)
 {
-	return ft_group_skip_compressed(ft->group) &&
+	return ft_group_canonical_compressed(ft->group) &&
 		ft_meta_nr_child(rm) == 2 && !rm->external_nodes;
 }
 
@@ -5978,7 +5979,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 *     the drop as a DEL-recompacted copy.
 		 *   - Exactly two children and no keys: BP does not survive
 		 *     at all.  The copy would be a one-child internal, which
-		 *     is not a legal shape in skip mode.  So the split
+		 *     the canonical shape does not allow.  So the split
 		 *     COLLAPSES the old direction into one fused run and
 		 *     retires BP whole.
 		 * Both are armed by the same @nr_child >= 2.  The split reads
@@ -7037,7 +7038,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * -ENOMEM at the commit instead.
 			 *
 			 */
-			(ft_group_skip_compressed(ft->group) ?
+			(ft_group_canonical_compressed(ft->group) ?
 				3 + 1 /* §4.B parent guard */
 				+ 1 /* back-edge (parent, offset) pair */
 				+ (ft->rank_stats ? (unsigned int) d_src.depth + 1 : 0) : 0) +
