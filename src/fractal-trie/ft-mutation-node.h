@@ -1547,6 +1547,158 @@ void ft_dt_check_flag(const char *site, int expect_ct_minus_nonnull,
 }
 #endif
 
+/* Helpers of ft_reparent_prefetch_chains (rcpf: re-parent prefetch). */
+#define FT_RCPF_MAX	256
+
+/* Where the chain of one child stands: what p[i] points to. */
+enum ft_rcpf_kind {
+	FT_RCPF_DONE,		/* nothing left to prefetch */
+	FT_RCPF_HEAD,		/* a head: next its cell, which the sweep writes */
+	FT_RCPF_SKIP_HEAD,	/* a skip child head: next its cell */
+	FT_RCPF_SKIP_META,	/* a skip child's metadata: next the run */
+	FT_RCPF_SKIP_CELL,	/* a skip child head's cell: next the run */
+};
+
+static inline
+void ft_rcpf_meta(struct cds_ft_inode_flag *nf)
+{
+	if (ft_node_compressed(nf))
+		__builtin_prefetch(cds_ft_item_to_metadata(
+			(struct cds_ft_inode *) ft_compressed_node_ptr(nf)), 1);
+	else if (!ft_node_external(nf))
+		__builtin_prefetch(cds_ft_item_to_metadata(ft_node_ptr(nf)), 1);
+}
+
+/*
+ * Prefetch the metadata of the compressed run which a parent word names.
+ * Do nothing for a word of another shape.
+ */
+static inline
+void ft_rcpf_parent_word(void *w)
+{
+	struct cds_ft_inode_flag *pnf;
+
+	if (!w || ft_node_flip_proxy((struct cds_ft_inode_flag *) w))
+		return;
+	pnf = ft_parent_prefix_strip((struct cds_ft_inode_flag *) w);
+	if (pnf && ft_node_compressed(pnf))
+		ft_rcpf_meta(pnf);
+}
+
+/*
+ * Prefetch the cache lines which the re-parent sweep of ft_node_recompact()
+ * touches for the children of a copied node.  The sweep writes each child's
+ * parent word, incoming byte and slot offset.  They sit in the child's
+ * metadata, in a head's cell, or in the metadata of a skip child's
+ * compressed run.
+ *
+ * At 1M random keys, a profile puts most of the sweep's stalls on skip
+ * children.  The sweep reaches the run's metadata through a chain of cache
+ * lines.  Each arrow is a pointer loaded from the line on its left.  The
+ * last arrow of each chain loads the parent word which names the run:
+ *   - a skip child which is a head:
+ *       head -> its cell -> run's metadata
+ *   - an internal skip child:
+ *       its metadata -> run's metadata
+ * One child at a time, each link waits for the miss before it.
+ *
+ * So walk the chains one level at a time across all the children.  Prefetch
+ * every first link.  Then load those, and prefetch every second link.  Each
+ * level then waits for about one miss, not one per child.
+ *
+ * The loads here only choose what to prefetch.  They use no ordering,
+ * because the sweep loads the same words again with its own.  A word of an
+ * unexpected shape (a flip proxy, a pointer that is not a cell) ends its
+ * chain.  Each pointer loaded here is one which the sweep loads too.  So
+ * reading through it relies on nothing more than the sweep does.  The run
+ * at the end of a chain is only prefetched, and a prefetch does not fault.
+ */
+static inline
+void ft_reparent_prefetch_chains(const struct cds_ft_type *type,
+		struct cds_ft_inode *node, unsigned int nc)
+{
+	void *p[FT_RCPF_MAX];
+	uint8_t k[FT_RCPF_MAX];
+	unsigned int i;
+
+	if (nc > FT_RCPF_MAX)
+		nc = FT_RCPF_MAX;
+	/* Level 1: each child's own line. */
+	for (i = 0; i < nc; i++) {
+		struct cds_ft_inode_flag *c, *sc;
+		uint8_t v;
+
+		k[i] = FT_RCPF_DONE;
+		ft_popcount_node_get_ith_pos(type, node, i, &v, &c);
+		if (!c || ft_node_flip_proxy(c))
+			continue;
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+		if (ft_node_skip_compressed(c)) {
+			sc = ft_skip_child_ptr(c);
+			if (!sc || ft_node_flip_proxy(sc))
+				continue;
+			if (ft_node_external(sc)) {
+				p[i] = sc;
+				k[i] = FT_RCPF_SKIP_HEAD;
+				__builtin_prefetch(sc);
+			} else {
+				p[i] = cds_ft_item_to_metadata(ft_node_ptr(sc));
+				k[i] = FT_RCPF_SKIP_META;
+				__builtin_prefetch(p[i]);
+			}
+			continue;
+		}
+#else
+		(void) sc;
+#endif
+		if (ft_node_external(c)) {
+			p[i] = c;
+			k[i] = FT_RCPF_HEAD;
+			__builtin_prefetch(c);
+			continue;
+		}
+		ft_rcpf_meta(c);
+	}
+	/*
+	 * Level 2: load each first link.  Prefetch a head's cell, or the run
+	 * which an internal skip child's parent word names.
+	 */
+	for (i = 0; i < nc; i++) {
+		void *prev;
+
+		switch (k[i]) {
+		case FT_RCPF_HEAD:
+		case FT_RCPF_SKIP_HEAD:
+			prev = CMM_LOAD_SHARED(((struct cds_ft_node *) p[i])->prev);
+			if (((uintptr_t) prev & FT_ORD_CELL_TAG) != FT_ORD_CELL_TAG) {
+				k[i] = FT_RCPF_DONE;
+				break;
+			}
+			p[i] = ft_ord_cell_ptr(prev);
+			/* The sweep writes a head's cell, but only reads a skip's. */
+			if (k[i] == FT_RCPF_HEAD)
+				__builtin_prefetch(p[i], 1);
+			else
+				__builtin_prefetch(p[i]);
+			k[i] = k[i] == FT_RCPF_SKIP_HEAD ?
+				FT_RCPF_SKIP_CELL : FT_RCPF_DONE;
+			break;
+		case FT_RCPF_SKIP_META:
+			ft_rcpf_parent_word(CMM_LOAD_SHARED(
+				((struct cds_ft_metadata *) p[i])->parent_word));
+			k[i] = FT_RCPF_DONE;
+			break;
+		default:
+			break;
+		}
+	}
+	/* Level 3: prefetch the run which a skip child head's cell names. */
+	for (i = 0; i < nc; i++)
+		if (k[i] == FT_RCPF_SKIP_CELL)
+			ft_rcpf_parent_word(CMM_LOAD_SHARED(
+				((struct ft_ord_cell *) p[i])->parent));
+}
+
 /*
  * ft_node_recompact_add: recompact a node, adding a new child.
  * Return 0 on success or negative error value on error.
@@ -3577,6 +3729,7 @@ skip_copy:
 					new_node);
 			unsigned int i;
 
+			ft_reparent_prefetch_chains(new_type, new_node, nc);
 			for (i = 0; i < nc; i++) {
 				struct cds_ft_inode_flag *iter;
 				struct cds_ft_inode_flag **slot = NULL;
