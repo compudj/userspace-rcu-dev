@@ -7010,7 +7010,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * sticky -ENOMEM at the commit instead.
 			 */
 			FT_GLUE_FLOOR_FREE +
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 			/*
 			 * A FOLDED COLLAPSE.  Dropping S_top can leave BP with
 			 * a single child.  ft_chain_compress_fused then

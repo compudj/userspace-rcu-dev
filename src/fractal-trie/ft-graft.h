@@ -865,7 +865,7 @@ no_old_dir_replace:
 	 * split).  cn_child (live) is deferred into @glue.
 	 */
 	if (suffix_len >= 2
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 			|| (suffix_len == 1 && ft_group_canonical_compressed(ft->group))
 #endif
 	   ) {
@@ -1145,7 +1145,7 @@ old_dir_built:
 		ft_glue_track(glue, top_flag);
 		top_flag = ft_publish_compressed(ft, pfx, top_flag);
 	} else if (diverge_pos == 1) {
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 		if (ft_group_canonical_compressed(ft->group)) {
 			struct cds_ft_compressed_node *pfx;
 			struct cds_ft_metadata *pfx_meta;
@@ -1183,7 +1183,7 @@ old_dir_built:
 		top_flag = dest;
 		ft_glue_track(glue, dest);
 		}
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 	after_prefix:
 		(void) 0;
 #endif
@@ -5302,7 +5302,7 @@ retry_swap:
 				goto prep_oom;
 		}
 
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 		{
 			/*
 			 * EXACT + compressed parent + compressed canon.  The
@@ -5493,7 +5493,7 @@ retry_swap:
 #endif
 			}
 		}
-#endif /* FEATURE_FT_SKIP_COMPRESSED */
+#endif /* FEATURE_FT_COMPRESS */
 
 		if (!swap_empty && !have_insert) {
 			struct cds_ft_inode_flag *top_A;

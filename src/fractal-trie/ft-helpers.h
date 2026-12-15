@@ -3115,20 +3115,6 @@ bool ft_group_skip_compressed(const struct cds_ft_group *group)
 {
 	return group->flags & CDS_FT_FLAG_SKIP_COMPRESSED;
 }
-
-/*
- * Return true when @group keeps the canonical compressed shape.  In that
- * shape, a non-root internal node with one child and no external_nodes is
- * a compressed node, merged with any compressed neighbour.  The shape does
- * not depend on the pointer encoding, which ft_group_skip_compressed()
- * picks.  The code which builds the shape needs FEATURE_FT_SKIP_COMPRESSED.
- * So for now this is true in such a build, and false in the others.
- */
-static inline
-bool ft_group_canonical_compressed(const struct cds_ft_group *group __attribute__((unused)))
-{
-	return true;
-}
 #else
 static inline
 bool ft_node_skip_compressed(struct cds_ft_inode_flag *node __attribute__((unused)))
@@ -3171,13 +3157,25 @@ bool ft_group_skip_compressed(const struct cds_ft_group *group __attribute__((un
 	return false;
 }
 
+#endif /* FEATURE_FT_SKIP_COMPRESSED */
+
+/*
+ * Return true when @group keeps the canonical compressed shape.  In that
+ * shape, a non-root internal node with one child and no external_nodes is
+ * a compressed node, merged with any compressed neighbour.  The shape does
+ * not depend on the pointer encoding, which ft_group_skip_compressed()
+ * picks.  So this is true in every build with compressed nodes
+ * (FEATURE_FT_COMPRESS).
+ */
 static inline
 bool ft_group_canonical_compressed(const struct cds_ft_group *group __attribute__((unused)))
 {
+#ifdef FEATURE_FT_COMPRESS
+	return true;
+#else
 	return false;
+#endif
 }
-
-#endif /* FEATURE_FT_SKIP_COMPRESSED */
 
 /*
  * Assert the root-is-internal invariant on a reader's root load.  See the

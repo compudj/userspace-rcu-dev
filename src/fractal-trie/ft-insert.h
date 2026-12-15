@@ -2285,11 +2285,9 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 	 * Where the group keeps the canonical shape
 	 * (ft_group_canonical_compressed), suffix_len >= 1 must produce a
 	 * compressed node: cds_ft_verify rejects a 1-child internal here.
-	 * In a build without FEATURE_FT_SKIP_COMPRESSED, suffix_len == 1
-	 * still produces an internal node.
 	 */
 	if (suffix_len >= 2
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 			|| (suffix_len == 1 && ft_group_canonical_compressed(ft->group))
 #endif
 	   ) {
@@ -2441,7 +2439,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		top_flag = ft_publish_compressed(ft, pfx, top_flag);
 		created[nr_created++] = top_flag;
 	} else if (remaining == 1) {
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 		if (ft_group_canonical_compressed(ft->group)) {
 			/*
 			 * 1-byte prefix: emit a 1-byte compressed instead of a

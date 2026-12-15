@@ -505,7 +505,7 @@ struct cds_ft_inode_flag *ft_merge_materialize_suffix(struct ft_merge_ctx *c,
 
 	*ck_ret = child_keys;
 	if (suffix_len >= 2
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 			|| (suffix_len == 1 && ft_group_canonical_compressed(ft->group))
 #endif
 	   ) {
@@ -588,13 +588,13 @@ struct cds_ft_inode_flag *ft_merge_build_run(struct ft_merge_ctx *c,
 	if (child == FT_MERGE_OOM)
 		return child;
 
-#ifndef FEATURE_FT_SKIP_COMPRESSED
+#ifndef FEATURE_FT_COMPRESS
 	if (p == 1) {
 		/*
-		 * Non-skip-compressed: a 1-byte run is a 1-child internal node,
-		 * not a len-1 compressed node.  This matches the canonical form
-		 * of insert and split.  It has the same node+edge budget as the
-		 * compressed run.
+		 * Without FEATURE_FT_COMPRESS, a 1-byte run is a 1-child
+		 * internal node, not a len-1 compressed node.  This matches
+		 * the canonical form of insert and split.  It has the same
+		 * node+edge budget as the compressed run.
 		 */
 		struct cds_ft_inode_flag *dest = NULL, **slot;
 		int ret;

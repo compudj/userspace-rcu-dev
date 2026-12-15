@@ -1051,9 +1051,9 @@ bool ft_chain_compress_plan_stale(struct cds_ft_inode_flag *iter_node_flag,
  * when it returns.  The nodes are handed back for the caller to reclaim after
  * its own commit lands.
  *
- * ☠ This is defined outside the FEATURE_FT_SKIP_COMPRESSED block that holds
- * the collapse itself.  struct ft_detach_recompact_out embeds it by value, and
- * that struct exists in every build.  A build with skip-compression off has
+ * ☠ This is defined outside the FEATURE_FT_COMPRESS block that holds the
+ * collapse itself.  struct ft_detach_recompact_out embeds it by value, and
+ * that struct exists in every build.  A build without compressed nodes has
  * no collapse to run, but it still needs the type to be complete.
  */
 struct ft_chain_compress_reclaim {
@@ -1077,7 +1077,7 @@ struct ft_chain_compress_reclaim {
 	struct cds_ft_compressed_node *absorbed;	/* freed: compare only */
 };
 
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 /*
  * ft_chain_compress_fused: the fused-merge primitive behind the
  * chain-compress canonicalization.
@@ -5114,7 +5114,7 @@ int ft_detach_node(struct cds_ft *ft,
 			 * Deferred to the free walk in the !ret block below.
 			 */
 		}
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 		/*
 		 * Shape-D fusion.  It applies to a pure delete (no external
 		 * promote) that leaves the surviving boundary a non-root
@@ -5124,7 +5124,7 @@ int ft_detach_node(struct cds_ft *ft,
 		 * in ONE flip.  The flip carries:
 		 * - the forward;
 		 * - the surviving-child re-parent;
-		 * - a SKIP_X dual;
+		 * - a SKIP_X dual, in skip mode only;
 		 * - the dead cell's unsplice.
 		 * This bypasses ft_node_replace_ptr entirely, so no
 		 * intermediate 1-child node is ever published.
@@ -5829,7 +5829,7 @@ int ft_detach_node(struct cds_ft *ft,
 					ret = -EAGAIN;
 					goto end;
 				}
-#if defined(FEATURE_FT_SKIP_COMPRESSED) && !defined(FT_DEBUG_INPLACE_DELETE_RESIDUE)
+#if defined(FEATURE_FT_COMPRESS) && !defined(FT_DEBUG_INPLACE_DELETE_RESIDUE)
 				/*
 				 * THE IN-PLACE TWIN OF THE RECOMPACTION
 				 * RE-PLAN below.  This hoist only runs for a
@@ -5883,7 +5883,7 @@ int ft_detach_node(struct cds_ft *ft,
 					commit_txn, replace_hint,
 				&lctx);
 		}
-#if defined(FEATURE_FT_SKIP_COMPRESSED) && !defined(FT_DEBUG_RECOMPACT_RESIDUE)
+#if defined(FEATURE_FT_COMPRESS) && !defined(FT_DEBUG_RECOMPACT_RESIDUE)
 		/*
 		 * A COPY THAT SHOULD HAVE BEEN A COLLAPSE.  The shape-D test
 		 * above is a PLAN read.  It saw @iter_node_flag keep its
@@ -7715,7 +7715,7 @@ static inline
 bool ft_unchain_clear_leaves_residue(struct cds_ft *ft,
 		enum ft_unchain_kind kind, struct cds_ft_inode_flag *holder)
 {
-#if defined(FEATURE_FT_SKIP_COMPRESSED) && !defined(FT_DEBUG_PREFIX_CLEAR_RESIDUE)
+#if defined(FEATURE_FT_COMPRESS) && !defined(FT_DEBUG_PREFIX_CLEAR_RESIDUE)
 	struct cds_ft_metadata *hm;
 
 	if (kind != FT_UNCHAIN_CLEAR || !holder ||
@@ -9113,11 +9113,11 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			 * -- prefix-with-siblings).
 			 */
 			bool last_fused = false, fused_declined = false;
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 			/*
 			 * Fuse the chain-compress prune into the key-removal
 			 * commit.  The holder may be left a non-root 1-child
-			 * no-external internal.  Its SKIP_COMPRESSED canonical
+			 * no-external internal.  Its canonical
 			 * form is then a merged compressed node.  So build that
 			 * node and let it replace the holder.  This subsumes
 			 * the external_nodes -> NULL clear and carries
@@ -9295,7 +9295,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 						ft_flip_txn_commit(ft, txn));
 				} else
 #endif
-#if defined(FEATURE_FT_SKIP_COMPRESSED) && !defined(FT_DEBUG_PREFIX_CLEAR_RESIDUE)
+#if defined(FEATURE_FT_COMPRESS) && !defined(FT_DEBUG_PREFIX_CLEAR_RESIDUE)
 				/*
 				 * The collapse the plan did not see.
 				 * The fused arm above is chosen from an
@@ -10218,7 +10218,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			 * (ft_hlist_chain_plan_ok), and a stale one retries.
 			 */
 			unsigned int nr_frozen = ft_hlist_chain_len(chain_head);
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 			/*
 			 * Fuse the chain-compress prune INTO the key-removal
 			 * commit (see cds_ft_remove).  This applies when the
@@ -10379,7 +10379,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					*need_retry = true;
 					return CDS_FT_STATUS_OK;
 				}
-#if defined(FEATURE_FT_SKIP_COMPRESSED) && !defined(FT_DEBUG_RA_CLEAR_RESIDUE)
+#if defined(FEATURE_FT_COMPRESS) && !defined(FT_DEBUG_RA_CLEAR_RESIDUE)
 				/*
 				 * THE PLAIN CLEAR MUST NOT STRAND ITS HOLDER.
 				 * The remove twin of this check is in

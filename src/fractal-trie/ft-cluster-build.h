@@ -290,7 +290,7 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 		struct cds_ft_inode_flag *child,
 		struct ft_glue *glue)
 {
-#ifdef FEATURE_FT_SKIP_COMPRESSED
+#ifdef FEATURE_FT_COMPRESS
 	struct cds_ft_inode *node;
 	unsigned int type_index;
 	const struct cds_ft_type *type;
@@ -514,10 +514,12 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 	int j;
 
 	/*
-	 * Length-1 compressed nodes are canonical under
-	 * FEATURE_FT_SKIP_COMPRESSED.  The publish wraps cn into a
-	 * SKIP_X-tagged slot pointer.  That pointer dispatches for free
-	 * relative to the 1-child internal node it replaces.
+	 * Length-1 compressed nodes are canonical in every
+	 * FEATURE_FT_COMPRESS build (ft_group_canonical_compressed).  One
+	 * shape for every encoding keeps the builders and cds_ft_verify
+	 * independent of the encoding.  In skip mode, the publish wraps cn
+	 * into a SKIP_X-tagged slot pointer.  That pointer dispatches for
+	 * free relative to the 1-child internal node it replaces.
 	 */
 	if (path_len < 1)
 		return NULL;
