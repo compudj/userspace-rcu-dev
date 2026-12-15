@@ -186,7 +186,7 @@ does at once.
   A store in place needs room in the node.  The in-place insert tier
   (FEATURE_FT_INSERT_IN_PLACE) already does that, on every trie.
 - The legacy exclusive-only tier becomes a special case of the plain
-  path.  It can be removed once the plain path covers its site (Q4).
+  path.  It will be removed once the plain path covers its site (Q4).
 - The hold ledger, the tombstone audit and the other debug checks
   which read records see none on the plain path.  Each must skip it,
   with a comment at the check which says why.
@@ -235,5 +235,6 @@ does at once.
 - Q3. Compaction and a mode switch.  Settled on 2026-12-15: compaction
   may run on an exclusive trie, and the caller ensures exclusive
   access.  No check is added.
-- Q4. Remove the legacy exclusive-only in-place tier once the plain
-  path covers its site, or keep it?
+- Q4. Remove the legacy exclusive-only in-place tier, or keep it?
+  Settled on 2026-12-15: remove it once the plain path covers
+  `ft_node_set_nth`, the one site which uses it.
