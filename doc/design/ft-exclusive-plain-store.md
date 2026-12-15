@@ -238,3 +238,114 @@ does at once.
 - Q4. Remove the legacy exclusive-only in-place tier, or keep it?
   Settled on 2026-12-15: remove it once the plain path covers
   `ft_node_set_nth`, the one site which uses it.
+- Q5. After a remove on an exclusive trie, may the chain
+  canonicalization leave a node with one child when it declines or
+  cannot allocate, as it does today (§9.1)?  Or must it not fail
+  there?
+
+## 9. Audit of the point ops (2026-12-15)
+
+Three read-only audits checked insert, remove and replace at
+d80e5b58.  They asked two questions.  Which failure exits come after
+the op's first record (D2)?  Which reads of a recorded slot expect its
+old value (§6, the first risk)?  The reports are kept outside the
+tree, in ft-mythos/excl-audit/.
+
+### 9.1 Failure exits after the first record
+
+The fault knobs and debug probes are left out of this table (§9.3).
+
+| op | exits gone on an exclusive trie | exits left |
+|---|---|---|
+| insert | all 12 | none |
+| replace | all 7 | none |
+| remove | all but 3 | 3, below |
+
+Each exit which goes is one of these:
+- a lock take which misses or cannot allocate;
+- a re-check against a peer;
+- a splice conflict;
+- a commit failure.
+
+None of them can happen when the lock takes return at once, no other
+writer runs, and the commit cannot fail.  The audits rate four insert
+exits and one replace exit as likely gone, not certain.  One of them
+is the predecessor search of §9.2, which can fail with an internal
+error whose cause was not found.
+
+The three exits left in remove:
+- The chain merge (`ft_chain_compress_fused`, ft-remove.h) records
+  lock releases.  Then it can still decline (a merged run over 255
+  bytes) or fail to allocate.  On the plain path no lock is taken, so
+  a release record stores nothing, and must not set the mark of §3
+  item 5.  These two exits then come before the first store.
+- The chain canonicalization (`ft_canonicalize_chain_compress`) runs
+  after the remove's commit, as a separate op with its own txn.  Its
+  failure is ignored today and leaves a node with one child.  On an
+  exclusive trie it can still decline or fail to allocate.  Proposed,
+  not decided: it is an op of its own, with its own mark, set from its
+  own first store.  Whether its exits come before that store was not
+  checked.  Whether the one-child node may stay on an exclusive trie
+  is Q5.
+
+So D2 holds for the three ops without moving an allocation, once
+§9.2 and §9.3 are done and Q5 is settled.
+
+### 9.2 Reads of a recorded slot
+
+D5 holds for other readers.  But the op itself reads what it has
+stored, so the order of its stores can matter to its own reads.  The
+audits found one such read in insert, and one which was not checked in
+replace.  The other reads find the same value on both paths, or go
+through read-your-own-writes.
+- For a split of a compressed node, the predecessor search of
+  `ft_insert_one_commit` (ft-insert.h) descends from the root.  Its
+  comment says why: "The old compressed node is intact".  On the plain
+  path, the forward edge to the new cluster is in memory before the
+  search.  The back edge of the old node's live child is stored only
+  after it.  When the search backtracks, it climbs back edges.  So it
+  could go down through the new cluster, then climb back into the old
+  compressed node.  The audit did not find such a climb, and did not
+  rule it out.  Proposed, not decided: the plain path stores that back
+  edge before the search.
+- For a prefix key, insert_replace parks the new head at an internal
+  node, then runs the same search.  The search may meet that head
+  before its cell is in the list.  The replace audit did not check
+  what the search then returns.  The insert audit rates the same shape
+  likely safe.
+
+### 9.3 What the plain path must do
+
+- The lock take returns at once, but still fills the lock snapshot of
+  the held word.  The release and retire records build their values
+  from it.
+- The take returns before its allocating step and before the cell
+  take fault knob.  Both come after the op's records, and both can
+  fail.
+- A guard returns at once when the op has no descriptor.  It also
+  returns at once when `ft_flip_txn_excludes_all` is true, as it is on
+  an exclusive trie (`ft_txn_content_sw_ok`).  Otherwise it aborts.
+  The plain path keeps one of the two true.
+- The fault knobs and debug probes which fail an op after its records
+  still fire on an exclusive trie today.  Each must do nothing there
+  (§7).  The reports list them.
+
+### 9.4 For the ops which come later
+
+The survivor redirect of the count walk (ft-mutation-helpers.h)
+assumes that back edges still hold their old values.  In remove, no
+count walk crosses a slot which the op recorded earlier, so the
+redirect is never taken.  Insert and replace were not checked for it.
+Move, rekey and graft were not audited.  Check each before it takes
+the plain path.
+
+### 9.5 Not covered
+
+These parts were read by grep only:
+- the re-parent sweep of recompaction;
+- the lock-take internals;
+- part of the remove body;
+- several record helpers.
+
+Out of scope: `remove_all` and item 6 of §3 (a free after the last
+read).  Each report lists its own gaps.
