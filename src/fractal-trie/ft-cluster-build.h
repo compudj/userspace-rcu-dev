@@ -443,9 +443,15 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 		 */
 		ft_glue_track(glue, cflag);
 		ft_glue_defer_edge(ft, glue, cn->child, cflag, &cn->child);
-		ft_glue_defer_free(glue, node, false);
-		if (single_cn)
-			ft_glue_defer_free(glue, single_cn, true);
+		if (glue->src_ft) {
+			ft_glue_defer_free_src(glue, node, false);
+			if (single_cn)
+				ft_glue_defer_free_src(glue, single_cn, true);
+		} else {
+			ft_glue_defer_free(glue, node, false);
+			if (single_cn)
+				ft_glue_defer_free(glue, single_cn, true);
+		}
 		/*
 		 * Return the PLAIN flag, NOT the skip form.  @cn->child's
 		 * back-pointer is deferred, so a skip pointer would not yet

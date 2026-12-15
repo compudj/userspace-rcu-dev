@@ -2156,8 +2156,17 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 				st->glue->deferred_count_base = count_base;
 				st->glue->deferred_count_delta = count_delta;
 			} else {
-				ft_flip_txn_record_count_parent(ft, st->glue->txn,
-					count_base, count_delta);
+				/*
+				 * Carry the glue's lock context: the walk then
+				 * sees the locks this op holds outside the txn
+				 * as held, and does not refuse them.
+				 */
+				struct ft_lock_ctx wctx;
+
+				ft_glue_lock_ctx(st->glue, &wctx);
+				ft_flip_txn_record_count_parent_ctx(ft,
+					st->glue->txn, &wctx, count_base,
+					count_delta);
 			}
 		}
 		if (st->glue->record_only) {
@@ -3031,6 +3040,7 @@ retry_attach:
 		 */
 		ft_glue_init(&glue);
 		glue.op = &optxn;
+		glue.src_ft = src_ft;
 		/*
 		 * Enable the split-retire @cn fence for this graft: ft_graft_keylen's
 		 * retry_attach loop handles a fence-miss (FT_GRAFT_PREP_RETRY) as a
@@ -3074,8 +3084,15 @@ retry_attach:
 					FT_ROOT_LIST_SWAP_MAX_EDGES : 1)
 				/* +1 fused nil-key wrapper tombstone */
 				+ (nil_key_root ? 1 : 0)
-				/* + count walk: the +src_count nr_keys ancestor edges (BULK fold) */
-				+ (dst_ft->rank_stats ? (int) key_len + 1 : 0)
+				/*
+				 * + count walk: the +src_count nr_keys ancestor
+				 * edges, and a lock release each when the walk
+				 * locks.
+				 */
+				+ ft_rank_walk_reserve(dst_ft,
+					(unsigned int) key_len + 1)
+				/* a SKIP_X dual into &ft->root: its lock's release */
+				+ FT_ROOT_LOCK_MAX_RECORDS
 				/* the split-retire terminal's second word, if any */
 				+ ft_glue_split_cn_reserve(dst_ft)
 				/* the re-state records (design section 7.4) */
@@ -3527,9 +3544,12 @@ retry_attach:
 		 *    (st.pnf == d.up[0].nf).  @st is valid once
 		 *    @nosplit_prepared.
 		 *
-		 * The in-place NOSPLIT store needs no fence here.  Its
+		 * The in-place NOSPLIT store fences {p} itself.  Its
 		 * ft_node_set_nth_rec recompacts and node-locks {p} inside
-		 * prepare, and holds it through commit.
+		 * prepare, and holds it through commit.  When the store
+		 * relocates {p}, it publishes the copy into {p}'s parent.
+		 * The same lock set holds that parent, so it needs no fence
+		 * here either.
 		 *
 		 * Gated on lock_fine, so the FT-wide-lock build is
 		 * byte-identical (the mutex already serialises retires).
@@ -3626,6 +3646,117 @@ retry_attach:
 					glue.publish_parent_holder = fh.lock;
 					glue.publish_parent_snap = fh.lock_snap;
 				}
+				/*
+				 * A compressed publish parent also writes the
+				 * SKIP_X dual into ITS parent, the grandparent.
+				 * Hold the lock of that word too, as the rekey
+				 * does (ft-rekey.h, "THE PUBLISH AND THE LOCK
+				 * MUST NAME ONE SLOT").  That lock is the
+				 * grandparent's node lock, or @root_lock when
+				 * the dual's slot is &ft->root (the descent has
+				 * no grandparent).  A root dual is recorded
+				 * through ft_flip_txn_record_root, which asks
+				 * @root_lock itself, so @publish_gp_dual_held
+				 * stays unset for it.
+				 *
+				 * The publish finds the dual's slot through the
+				 * parent's back-pointer.  The parent is held,
+				 * so the back-pointer is stable.  If it does not
+				 * name the slot of the descent, the lock below
+				 * would cover another word: retry.  The root
+				 * lock goes into @glue.txn: a miss fails the
+				 * commit, and the attempt retries.
+				 */
+				if (ft_node_compressed(fence_parent)) {
+					struct cds_ft_inode_flag *gp = NULL;
+					struct cds_ft_inode_flag **dual = NULL;
+					unsigned int k;
+					bool gp_ok = false;
+
+					for (k = 0; k + 1 < FT_DESCENT_WINDOW;
+							k++) {
+						if (d.up[k].nf == fence_parent) {
+							gp = d.up[k + 1].nf;
+							dual = d.up[k].slot;
+							break;
+						}
+					}
+					if (dual && ft_get_parent_slot(
+							ft_flag_to_metadata(dst_ft,
+								fence_parent),
+							dst_ft) == dual) {
+						struct ft_lock_ctx gctx2;
+						struct ft_held_anchor gph;
+
+						ft_glue_lock_ctx(&glue, &gctx2);
+						if (!ft_node_skip_compressed(
+								ft_load_resolved(*dual))) {
+							gp_ok = true;	/* no dual */
+						} else if (!gp) {
+							gp_ok = dual == (struct
+								cds_ft_inode_flag **)
+								&dst_ft->root;
+							if (gp_ok)
+								(void) ft_flip_txn_lock_root(
+									glue.txn, &gctx2,
+									(void **) dual,
+									ft_load_resolved(
+									*dual));
+						} else if (!ft_acquire_member(dst_ft,
+								&gctx2, gp,
+								ft_flag_to_metadata(
+								dst_ft, gp),
+								&gph)) {
+							gp_ok = true;
+							glue.publish_gp_dual_held =
+								true;
+							if (!gph.shared) {
+								glue.publish_gp_holder =
+									gph.lock;
+								glue.publish_gp_snap =
+									gph.lock_snap;
+								glue.publish_gp_scrubbed =
+									false;
+							}
+						}
+					}
+					if (!gp_ok) {
+						FT_GRAFT_RETRY_CHECK(dst_ft,
+							"GRAFT",
+							FT_GRAFT_RETRY_FENCE_PARENT,
+							lock_knob, gr_seam);
+						if (glue.txn)
+							ft_flip_txn_destroy(glue.txn);
+						if (run_splice_txn) {
+							ft_flip_txn_destroy(
+								run_splice_txn);
+							run_splice_txn = NULL;
+						}
+						ft_glue_abort(dst_ft, &glue);
+						if (nosplit_prepared &&
+								st.old_recompacted_node)
+							free_cds_ft_node_unpublished(
+								dst_ft,
+								ft_node_ptr(st.dest));
+						if (!already_swapped)
+							free_cds_ft_node_unpublished(
+								src_ft, fresh_node);
+						ft_txn_attempt_bail(&optxn, ra_txn);
+						goto retry_attach;
+					}
+				}
+				/*
+				 * In the relocating in-place store, the slot of
+				 * {p} in its parent still holds {p}.  The
+				 * reserve holds {p}'s lock, so no peer replaces
+				 * {p}.  A peer which replaced the parent retired
+				 * it, and the acquire above would have refused
+				 * it.
+				 */
+				urcu_assert_debug(prep == FT_GRAFT_PREP_GLUE ||
+					st.displaced_shape ||
+					ft_load_resolved(*st.pnfp) ==
+						d.up[0].nf);
 			}
 		}
 
@@ -3708,8 +3839,8 @@ retry_attach:
 				 * moved LIVE.  No tombstone.
 				 */
 				if (nil_key_root)
-					ft_flip_txn_record_tombstone(glue.txn,
-						cds_ft_item_to_metadata(
+					ft_flip_txn_record_tombstone_src(glue.txn,
+						src_ft, cds_ft_item_to_metadata(
 							ft_node_ptr(old_src_root)));
 			} else {
 				graft_run_first = ft_ord_first(src_ft);
@@ -3729,8 +3860,8 @@ retry_attach:
 				 * list-off arm above.
 				 */
 				if (nil_key_root)
-					ft_flip_txn_record_tombstone(glue.txn,
-						cds_ft_item_to_metadata(
+					ft_flip_txn_record_tombstone_src(glue.txn,
+						src_ft, cds_ft_item_to_metadata(
 							ft_node_ptr(old_src_root)));
 				ft_root_list_swap_record(src_ft, glue.txn,
 					&src_ft->root,

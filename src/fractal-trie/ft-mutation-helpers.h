@@ -12024,6 +12024,31 @@ void ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 }
 
 /*
+ * Record a word of @ft, a trie other than @t's, under no lock.  @ft must
+ * be exclusive: no reader and no other writer reaches its words.  That
+ * licenses the record, whether or not @t's trie excludes writers.  A graft
+ * records its source's sentinel edges and tombstones this way, into the
+ * destination's attach txn.
+ */
+static inline
+void ft_flip_txn_record_foreign_excl(struct ft_flip_txn *t,
+		const struct cds_ft *ft, void **slot, void *old_ptr,
+		void *new_ptr, uintptr_t tag)
+{
+	int ret;
+
+	if (!ft || ft == t->ft || !ft->exclusive) {
+		ft_flip_txn_unlicensed_abort("FOREIGN", t, NULL, slot, old_ptr,
+			new_ptr, __builtin_return_address(0));
+	}
+	FT_TK_COUNT_REC(t, FT_TK_SW);
+	FT_LL_REC(t, slot, old_ptr, new_ptr);
+	ret = ft_txn_record(t->mtxn, slot, old_ptr, new_ptr, tag) ? 0 : -ENOMEM;
+	assert(!ret);
+	(void) ret;	/* reserved up front -> never fails */
+}
+
+/*
  * The cell and root parks are MANDATORY: a cell edge or &ft->root whose word's
  * lock the op holds is recorded SW, always.  The flip's own check stays on with
  * them: a partial conversion is the defect, so an unheld cell or root record
@@ -17012,6 +17037,25 @@ void ft_meta_tombstone_set_flip(struct cds_ft_metadata *meta)
 }
 
 /*
+ * Retire @meta, a node of @src, an exclusive trie other than @t's.  @t
+ * holds no lock on it: the exclusivity of @src licenses the record
+ * (ft_flip_txn_record_foreign_excl).  Return the old state word, read
+ * through @t as in ft_flip_txn_record_tombstone.
+ */
+static inline
+uintptr_t ft_flip_txn_record_tombstone_src(struct ft_flip_txn *t,
+		const struct cds_ft *src, struct cds_ft_metadata *meta)
+{
+	uintptr_t old = (uintptr_t) ft_txn_load(t->mtxn,
+		(void **) &meta->state, FT_STATE_PROXY);
+
+	ft_flip_txn_record_foreign_excl(t, src, (void **) &meta->state,
+		(void *) old, (void *) (old | FT_STATE_TOMBSTONE),
+		FT_STATE_PROXY);
+	return old;
+}
+
+/*
  * Record a node's one-way LIVE->DEAD tombstone (state bit 1, §4.B) as an edge
  * in the op's flip-txn @t.  The freeze mark then commits ATOMICALLY with the
  * very flip that structurally unlinks the node.  This is the "atomic detach".
@@ -20320,6 +20364,11 @@ void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
 
 			if (cell_owner)
 				ft_flip_txn_record_tag(t, cell_owner,
+					(void **) edges[i].slot,
+					(void *) edges[i].old_target,
+					(void *) edges[i].new_target, tag);
+			else if (ft && ft != t->ft && ft->exclusive)
+				ft_flip_txn_record_foreign_excl(t, ft,
 					(void **) edges[i].slot,
 					(void *) edges[i].old_target,
 					(void *) edges[i].new_target, tag);
@@ -25178,6 +25227,12 @@ struct ft_glue_free_item {
 	 * converted, non-lock_fine): behaviour unchanged.
 	 */
 	bool fenced;
+	/*
+	 * The node belongs to the glue's exclusive source trie (@src_ft of
+	 * struct ft_glue), not to the trie of the txn.  Its retire is
+	 * licensed by that exclusivity, and takes no lock.
+	 */
+	bool src;
 	uintptr_t snap;
 	/*
 	 * The word the acquire actually LOCKED, with its own clean snapshot.
@@ -25379,6 +25434,11 @@ struct ft_glue_fidx {
 
 struct ft_glue {
 	/*
+	 * The exclusive source trie of a graft, or NULL.  The build retires
+	 * some of its nodes into this glue's commit (ft_glue_defer_free_src).
+	 */
+	const struct cds_ft *src_ft;
+	/*
 	 * The enclosing op's persistent txn handle, so the lock contexts this
 	 * glue builds can age it on a refused acquire (ft_dlm_acquire_set).
 	 * NULL where the op has none.
@@ -25576,6 +25636,15 @@ struct ft_glue {
 	 * every one of those records.
 	 */
 	bool publish_gp_txn_owned;
+	/*
+	 * The op holds the lock of the SKIP_X dual's word in the grandparent.
+	 * It checked, under the publish parent's lock, that the parent's
+	 * back-pointer names the slot which the descent saw.  So
+	 * ft_glue_txn_commit_edges records the dual as held.  The graft sets
+	 * this when it takes that lock outside a bulk window.  A shared
+	 * acquire counts too: the op already held the lock.
+	 */
+	bool publish_gp_dual_held;
 	/*
 	 * THE TERMINAL SCRUB'S SILENCER (finding B).  ft_flip_txn_scrub_owned
 	 * sets it at the txn's terminal.  There the release this fence handed
@@ -26136,6 +26205,7 @@ static
 void ft_glue_init(struct ft_glue *g)
 {
 	g->op = NULL;			/* the op sets it beside g->txn */
+	g->src_ft = NULL;		/* a graft sets it: see @src_ft */
 	g->src_key = NULL;		/* the rekey fold sets it: see @src_key */
 	g->src_len = 0;
 	g->payload_live = false;	/* the rekey fold sets it: see @payload_live */
@@ -26178,6 +26248,7 @@ void ft_glue_init(struct ft_glue *g)
 	g->publish_gp_snap = 0;
 	g->publish_gp_txn_owned = false;
 	g->publish_gp_scrubbed = false;
+	g->publish_gp_dual_held = false;
 	g->freeze_terminal_done = false;
 	g->split_cn_holder = NULL;
 	g->split_cn_shared = false;
@@ -28829,12 +28900,26 @@ void ft_glue_defer_free(struct ft_glue *g,
 	g->free_list[g->nr_free].retired = true;
 	g->free_list[g->nr_free].consumed = false;
 	g->free_list[g->nr_free].fenced = false;
+	g->free_list[g->nr_free].src = false;
 	g->free_list[g->nr_free].holder = NULL;
 	g->free_list[g->nr_free].holder_snap = 0;
 	g->free_list[g->nr_free].holder_shared = false;
 	g->free_list[g->nr_free].holder_txn_owned = false;
 	g->free_list[g->nr_free].snap = 0;
 	g->nr_free++;
+}
+
+/*
+ * As ft_glue_defer_free, for a node of the glue's exclusive source trie
+ * (@g->src_ft).  No reader or other writer reaches it, so its retire takes
+ * no lock (ft_flip_txn_record_tombstone_src).
+ */
+static
+void ft_glue_defer_free_src(struct ft_glue *g, void *node, bool compressed)
+{
+	urcu_assert_debug(g->src_ft && g->src_ft->exclusive);
+	ft_glue_defer_free(g, node, compressed);
+	g->free_list[g->nr_free - 1].src = true;
 }
 
 /*
@@ -28865,6 +28950,7 @@ void ft_glue_defer_free_fenced(struct ft_glue *g,
 	g->free_list[g->nr_free].retired = true;
 	g->free_list[g->nr_free].consumed = false;
 	g->free_list[g->nr_free].fenced = true;
+	g->free_list[g->nr_free].src = false;
 	g->free_list[g->nr_free].snap = h->node_snap;
 	g->free_list[g->nr_free].holder = h->lock;
 	g->free_list[g->nr_free].holder_snap = h->lock_snap;
@@ -29849,6 +29935,7 @@ void ft_glue_abort(struct cds_ft *ft, struct ft_glue *g)
 		g->publish_gp_txn_owned = false;
 		g->publish_gp_scrubbed = false;
 	}
+	g->publish_gp_dual_held = false;
 	for (i = 0; i < g->nr_built; i++) {
 		struct cds_ft_inode_flag *nf = g->built[i];
 
@@ -30084,7 +30171,10 @@ void ft_glue_tombstone_free_list(struct ft_glue *g)
 		 * reservation.
 		 */
 		if (g->fuse_free_list) {
-			uintptr_t old = ft_flip_txn_record_tombstone(g->txn, meta);
+			uintptr_t old = g->free_list[i].src ?
+				ft_flip_txn_record_tombstone_src(g->txn,
+					g->src_ft, meta) :
+				ft_flip_txn_record_tombstone(g->txn, meta);
 			/*
 			 * A peer already retired this node (RYW old already has
 			 * TOMBSTONE).  Our tombstone edge is then a consistent
@@ -30765,15 +30855,17 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 			g->publish_slot == g->txn->pending_pub_slot)
 		goto publish_done;
 	/*
-	 * @dual_owner_held false.  This function makes no statement of its
-	 * own exclusion over the SKIP_X dual's grandparent, and a shared
-	 * helper is not a shared argument (fd88fa8e).  The dual parks only if
-	 * the trie is coarse or this thread is the bulk op
+	 * @dual_owner_held comes from the caller (@publish_gp_dual_held), and
+	 * is false by default.  This function makes no claim of its own over
+	 * the SKIP_X dual's grandparent: a shared helper is not a shared
+	 * argument (fd88fa8e).  Without the caller's claim, the dual parks only
+	 * if the trie is coarse or this thread is the bulk op
 	 * (ft_pub_slot_excluded).  Otherwise ft_flip_txn_record_unheld_edge
 	 * dooms the attempt.
 	 */
 	_ft_publish_to_parent(ft, g->publish_parent, g->publish_slot, g->top,
-		ft_glue_publish_expected_old(g), &rec, false);
+		ft_glue_publish_expected_old(g), &rec, g->publish_gp_dual_held);
+	g->publish_gp_dual_held = false;
 	/*
 	 * ANNOUNCE THE DUAL, if this publish produced one.  @rec's first edge is
 	 * the publish itself; a COMPRESSED publish parent adds the SKIP_X dual
@@ -31041,8 +31133,17 @@ publish_done:
 			 */
 			count_base = ft_parent_node(sm->parent_word);
 		}
-		ft_flip_txn_record_count_parent(ft, g->txn, count_base,
-			g->count_delta);
+		{
+			/*
+			 * The glue's lock context: the walk sees the locks
+			 * this op holds outside the txn as held.
+			 */
+			struct ft_lock_ctx wctx;
+
+			ft_glue_lock_ctx(g, &wctx);
+			ft_flip_txn_record_count_parent_ctx(ft, g->txn, &wctx,
+				count_base, g->count_delta);
+		}
 	}
 
 	/*
