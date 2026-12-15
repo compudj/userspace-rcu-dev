@@ -240,8 +240,12 @@ does at once.
   `ft_node_set_nth`, the one site which uses it.
 - Q5. After a remove on an exclusive trie, may the chain
   canonicalization leave a node with one child when it declines or
-  cannot allocate, as it does today (§9.1)?  Or must it not fail
-  there?
+  cannot allocate (§9.1)?  Settled on 2026-12-15, for every trie: the
+  canonical shape is the same in both pointer encodings, so no removal
+  leaves that node.  Each removal folds the collapse into its own
+  commit, in skip-off groups too, and the separate canonicalization is
+  removed (commits 1e2ff51b to f0f29be7).  Builds without the skip
+  feature still keep the old shape.  That work is pending.
 
 ## 9. Audit of the point ops (2026-12-15)
 
@@ -259,7 +263,7 @@ The fault knobs and debug probes are left out of this table (§9.3).
 |---|---|---|
 | insert | all 12 | none |
 | replace | all 7 | none |
-| remove | all but 3 | 3, below |
+| remove | all but 2 | 2, below |
 
 Each exit which goes is one of these:
 - a lock take which misses or cannot allocate;
@@ -273,23 +277,19 @@ exits and one replace exit as likely gone, not certain.  One of them
 is the predecessor search of §9.2, which can fail with an internal
 error whose cause was not found.
 
-The three exits left in remove:
+The two exits left in remove:
 - The chain merge (`ft_chain_compress_fused`, ft-remove.h) records
   lock releases.  Then it can still decline (a merged run over 255
   bytes) or fail to allocate.  On the plain path no lock is taken, so
   a release record stores nothing, and must not set the mark of §3
   item 5.  These two exits then come before the first store.
-- The chain canonicalization (`ft_canonicalize_chain_compress`) runs
-  after the remove's commit, as a separate op with its own txn.  Its
-  failure is ignored today and leaves a node with one child.  On an
-  exclusive trie it can still decline or fail to allocate.  Proposed,
-  not decided: it is an op of its own, with its own mark, set from its
-  own first store.  Whether its exits come before that store was not
-  checked.  Whether the one-child node may stay on an exclusive trie
-  is Q5.
+
+A third exit was the chain canonicalization
+(`ft_canonicalize_chain_compress`), which ran after the remove's commit,
+as a separate op.  It is removed (Q5).
 
 So D2 holds for the three ops without moving an allocation, once
-§9.2 and §9.3 are done and Q5 is settled.
+§9.2 and §9.3 are done.
 
 ### 9.2 Reads of a recorded slot
 
