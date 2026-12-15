@@ -16803,6 +16803,51 @@ void ft_root_list_swap_publish(struct cds_ft *ft, struct ft_flip_txn *txn,
 }
 
 /*
+ * Record a root swap with its ordered-list sentinel edges into @txn, which
+ * the caller commits.  This is ft_root_list_swap_publish without the
+ * commit: the swap then flips atomically with the rest of @txn.  A graft
+ * uses it to retire its source root in the same commit which publishes
+ * the source content into the destination.
+ *
+ * @ft is the trie whose root is swapped.  @txn may belong to another trie
+ * of the group.  The words are locked in @txn, as for the publish.
+ *
+ * The take cannot fail.  The callers pass an exclusive trie, and no other
+ * op locks the words of an exclusive trie.
+ */
+static
+void ft_root_list_swap_record(struct cds_ft *ft, struct ft_flip_txn *txn,
+		struct cds_ft_inode_flag **struct_slot,
+		struct cds_ft_inode_flag *struct_old,
+		struct cds_ft_inode_flag *struct_new,
+		struct ft_ord_cell *head_old, struct ft_ord_cell *head_new,
+		struct ft_ord_cell *tail_old, struct ft_ord_cell *tail_new)
+{
+	struct ft_ord_cell_edge edges[FT_ROOT_LIST_SWAP_MAX_EDGES] = { 0 };
+	unsigned int n = 0;
+
+	assert(struct_slot == &ft->root);
+	assert(ft->exclusive);
+	ft_root_assert_publishable(struct_new);
+	edges[n].slot = (struct ft_ord_cell **) struct_slot;
+	edges[n].owner_cell = NULL;	/* not a cell link */
+	edges[n].old_target = (struct ft_ord_cell *) struct_old;
+	edges[n].new_target = (struct ft_ord_cell *) struct_new;
+	edges[n].root = true;		/* see ft_flip_txn_record_root */
+	n++;
+	n = ft_ord_sentinel_edges(ft, head_old, head_new, tail_old, tail_new,
+			NULL, false, edges, n);
+	if (ft_cell_lockset_take_edges(ft, NULL, txn, edges, n)) {
+		fprintf(stderr, "FT ROOT LIST SWAP RECORD: lock take failed on "
+			"an exclusive trie (ft %p)\n", (void *) ft);
+		fflush(stderr);
+		abort();
+	}
+	ft_cell_edges_prove_unfailable("ROOT LIST SWAP RECORD", txn, edges, n);
+	ft_ord_cell_record_into_ft(ft, txn, edges, n);
+}
+
+/*
  * Publish a lone structural root edge as a single-edge flip descriptor.  A
  * lone edge commits as one release store: no proxy, no group flip, no grace
  * period.  It is byte-identical to a bare rcu_assign_pointer.
