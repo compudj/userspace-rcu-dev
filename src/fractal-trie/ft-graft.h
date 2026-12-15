@@ -1445,6 +1445,17 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 				CDS_FT_STATUS_BUSY_ERROR :
 				CDS_FT_STATUS_MEMORY_ERROR;
 
+		/*
+		 * The descent found the slot empty with nothing held.  The
+		 * reserve recompacted {p} under {p}'s lock, which it holds
+		 * until the commit.  A peer which filled the slot in between
+		 * made the recompaction refuse (its "Fenced ADD" check).  In
+		 * a COARSE trie, the FT-wide lock keeps that peer out.  So
+		 * the slot is still empty here.
+		 */
+		urcu_assert_debug(!ft_node_get_nth(ft, d->up[0].nf, NULL,
+				key[key_len - 1], FT_PF_NONE));
+
 		st->attached = graft_payload;
 		st->attached_depth = (unsigned int) key_len;
 		st->dest = dest;
@@ -2277,6 +2288,16 @@ enum ft_graft_prep {
 				 * nodes. */
 };
 
+#ifdef FEATURE_FT_FAULT_INJECT
+# define FT_GRAFT_WINDOW_HOOK(ft_, stage_)				\
+	do {								\
+		if (cds_ft_fault_graft_window_hook)			\
+			cds_ft_fault_graft_window_hook((ft_), (stage_));	\
+	} while (0)
+#else
+# define FT_GRAFT_WINDOW_HOOK(ft_, stage_)	do { } while (0)
+#endif
+
 /*
  * Build-invisible prep for cds_ft_graft.  Descend dst to the graft point
  * for @key.  The NOSPLIT and POPULATED outcomes are read-only on dst.
@@ -2320,7 +2341,10 @@ enum ft_graft_prep ft_graft_build(struct cds_ft *ft,
 				continue;
 			}
 			if (j < cmp) {
-				int bret = ft_split_compressed_graft_build(ft,
+				int bret;
+
+				FT_GRAFT_WINDOW_HOOK(ft, 1);
+				bret = ft_split_compressed_graft_build(ft,
 					d, key, key_len, j, payload, src_count,
 					glue, outer);
 
@@ -2338,6 +2362,7 @@ enum ft_graft_prep ft_graft_build(struct cds_ft *ft,
 		}
 		ft_descent_step(ft, d, *(ik++));
 	}
+	FT_GRAFT_WINDOW_HOOK(ft, 0);
 	return FT_GRAFT_PREP_NOSPLIT;
 }
 

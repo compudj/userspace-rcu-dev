@@ -5464,6 +5464,11 @@ void ft_ll_mark_freed(const struct ft_meta_core *m);
 #ifdef FEATURE_FT_FAULT_INJECT
 /* Test-only seam hook: see ft_writer_lock_gp_wait.  NULL when unused. */
 extern void (*cds_ft_fault_seam_hook)(struct cds_ft *ft);
+/*
+ * Test-only graft window hook: see fractal-trie-alloc.c.  NULL when
+ * unused.
+ */
+extern void (*cds_ft_fault_graft_window_hook)(struct cds_ft *ft, int stage);
 #endif
 
 #ifdef FT_DEBUG_SEAM

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 446 in every build, and 525
+ * NR_TESTS_DLM_FAULT groups counted above: 446 in every build, and 526
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,7 +121,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (525 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (526 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
 #define NR_TESTS (446 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
@@ -50167,6 +50167,365 @@ out:
 }
 
 /*
+ * A keyed graft runs as a point operation: no bulk gate keeps point
+ * writers out between its unlocked reads and its locks.  Each case below
+ * parks the graft in one such window (cds_ft_fault_graft_window_hook),
+ * while a point insert changes the destination, then lets it go on:
+ *
+ *  - nosplit_fill_at_lock: the insert fills the empty graft point in
+ *    place, just before the NOSPLIT reserve takes its locks.  The
+ *    reserve must refuse, and the graft must then refuse with POPULATED.
+ *  - nosplit_fill_moves_p: the insert fills the graft point and
+ *    relocates {p}, its parent.  The graft must refuse with POPULATED.
+ *  - nosplit_p_moved: the insert relocates {p}.
+ *  - nosplit_pp_moved: the insert relocates the parent of {p}, into
+ *    which the graft publishes its copy of {p}.
+ *  - split_cn_split: the insert splits the compressed node which the
+ *    graft splits too.
+ *  - split_parent_moved: the insert relocates the parent of that
+ *    compressed node.
+ *
+ * In the last four, the graft must retry and succeed.  In every case the
+ * parked attempt must fail and retry.  A POPULATED graft must leave the
+ * source as it was.  Each case checks every key of both tries, the key
+ * counts and cds_ft_verify, with the ordered list on and off.  The ranks
+ * are off: a trie with rank state takes the bulk gate, and the insert
+ * would then wait for the graft.
+ */
+extern void (*cds_ft_fault_graft_window_hook)(struct cds_ft *ft, int stage);
+
+static struct cds_ft *gw_ft;
+static int gw_armed, gw_stage, gw_parked, gw_release, gw_timeout;
+static pthread_t gw_tid;
+
+static uint64_t gw_now_ns(void)
+{
+	struct timespec ts;
+
+	(void) clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+/*
+ * The graft is inside its read-side section here.  So spin online: going
+ * offline inside a read-side section is not allowed.  The point insert
+ * which runs meanwhile waits for no grace period, so this spin does not
+ * block it.
+ */
+static void gw_hook(struct cds_ft *ft, int stage)
+{
+	uint64_t t0;
+	unsigned long spins;
+
+	if (ft != gw_ft || !uatomic_load(&gw_armed, CMM_ACQUIRE) ||
+	    stage != uatomic_load(&gw_stage, CMM_RELAXED) ||
+	    !pthread_equal(pthread_self(), gw_tid))
+		return;
+	uatomic_store(&gw_armed, 0, CMM_RELAXED);
+	uatomic_store(&gw_parked, 1, CMM_RELEASE);
+	t0 = gw_now_ns();
+	for (spins = 0; !uatomic_load(&gw_release, CMM_ACQUIRE); spins++) {
+		if (!(spins & 1023) && gw_now_ns() - t0 > 10000000000ULL) {
+			uatomic_store(&gw_timeout, 1, CMM_RELAXED);
+			break;
+		}
+		caa_cpu_relax();
+	}
+}
+
+struct gw_op {
+	struct cds_ft *dst, *src;
+	const char *key;
+	enum cds_ft_status s;
+};
+
+static void *gw_graft_thread(void *arg)
+{
+	struct gw_op *op = (struct gw_op *) arg;
+
+	rcu_register_thread();
+	while (!uatomic_load(&gw_armed, CMM_ACQUIRE))
+		caa_cpu_relax();
+	op->s = cds_ft_graft(op->dst, (const uint8_t *) op->key,
+			strlen(op->key), op->src);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+struct gw_case {
+	const char *name;
+	const char *const *dkeys;	/* NULL-terminated */
+	const char *const *skeys;
+	const char *key;		/* graft point */
+	const char *const *pkeys;	/* inserted in the window */
+	int stage;			/* the window: see the hook */
+	enum cds_ft_status want;
+};
+
+static struct cds_ft *gw_create(bool ordered_list,
+		struct cds_ft_group **group_out)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_writer_sync(attr,
+			CDS_FT_WRITER_LOCK_FINE) < 0)
+		abort();
+	if (cds_ft_group_attr_set_ordered_list(attr, ordered_list) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	*group_out = group;
+	return ft;
+}
+
+static unsigned int gw_nr(const char *const *k)
+{
+	unsigned int n = 0;
+
+	while (k[n])
+		n++;
+	return n;
+}
+
+static int gw_insert_all(struct cds_ft *ft, const char *const *k,
+		uint64_t base)
+{
+	unsigned int i;
+	int rc = 0;
+
+	rcu_read_lock();
+	for (i = 0; k[i]; i++)
+		if (cds_ft_insert(ft, (const uint8_t *) k[i], strlen(k[i]),
+				&node_alloc(base + i)->node) !=
+				CDS_FT_STATUS_OK)
+			rc = -1;
+	rcu_read_unlock();
+	return rc;
+}
+
+static int gw_run(const struct gw_case *c, bool ordered_list)
+{
+	const char *list = ordered_list ? "list on" : "list off";
+	struct cds_ft_group *group;
+	struct cds_ft *dst, *src;
+	struct gw_op op;
+	pthread_t th;
+	unsigned int i, waited, nd = gw_nr(c->dkeys), ns = gw_nr(c->skeys),
+		np = gw_nr(c->pkeys);
+	unsigned long want_dst, want_src;
+	char buf[64];
+	unsigned long retries = 0;
+	int rc = 0;
+
+	for (i = 0; i < CAA_ARRAY_SIZE(cds_ft_cov_graft_retry); i++)
+		retries -= uatomic_read(&cds_ft_cov_graft_retry[i]);
+	dst = gw_create(ordered_list, &group);
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	if (gw_insert_all(dst, c->dkeys, 0) || gw_insert_all(src, c->skeys, 100))
+		abort();
+	cds_ft_make_exclusive(src);
+
+	op.dst = dst;
+	op.src = src;
+	op.key = c->key;
+	op.s = CDS_FT_STATUS_OK;
+	gw_ft = dst;
+	uatomic_store(&gw_parked, 0, CMM_RELAXED);
+	uatomic_store(&gw_release, 0, CMM_RELAXED);
+	uatomic_store(&gw_timeout, 0, CMM_RELAXED);
+	uatomic_store(&gw_stage, c->stage, CMM_RELAXED);
+	cds_ft_fault_graft_window_hook = gw_hook;
+
+	rcu_thread_offline();
+	if (pthread_create(&th, NULL, gw_graft_thread, &op))
+		abort();
+	gw_tid = th;
+	/* The graft thread waits for gw_armed, so the hook sees gw_tid set. */
+	uatomic_store(&gw_armed, 1, CMM_RELEASE);
+	for (waited = 0; !uatomic_load(&gw_parked, CMM_ACQUIRE) &&
+			waited < 10000; waited++)
+		(void) usleep(1000);
+	rcu_thread_online();
+	if (!uatomic_load(&gw_parked, CMM_ACQUIRE)) {
+		fprintf(stderr, "graft_point_window: %s (%s): the graft never "
+			"reached its window\n", c->name, list);
+		rc = -1;
+	} else {
+		if (gw_insert_all(dst, c->pkeys, 200)) {
+			fprintf(stderr, "graft_point_window: %s (%s): the "
+				"insert in the window failed\n", c->name, list);
+			rc = -1;
+		}
+	}
+	uatomic_store(&gw_armed, 0, CMM_RELAXED);
+	uatomic_store(&gw_release, 1, CMM_RELEASE);
+	rcu_thread_offline();
+	pthread_join(th, NULL);
+	rcu_thread_online();
+	cds_ft_fault_graft_window_hook = NULL;
+	for (i = 0; i < CAA_ARRAY_SIZE(cds_ft_cov_graft_retry); i++)
+		retries += uatomic_read(&cds_ft_cov_graft_retry[i]);
+	diag("graft_point_window: %s (%s): %s, %lu retries", c->name, list,
+		cds_ft_status_to_string(op.s), retries);
+	/*
+	 * Each case changes what the graft read before it locked.  So the
+	 * attempt which parked must fail, and the graft must retry.
+	 */
+	if (!retries) {
+		fprintf(stderr, "graft_point_window: %s (%s): the change in the "
+			"window made no retry\n", c->name, list);
+		rc = -1;
+	}
+	if (uatomic_load(&gw_timeout, CMM_RELAXED)) {
+		fprintf(stderr, "graft_point_window: %s (%s): the window was "
+			"never released\n", c->name, list);
+		rc = -1;
+	}
+	if (op.s != c->want) {
+		fprintf(stderr, "graft_point_window: %s (%s): graft returned "
+			"%s, want %s\n", c->name, list,
+			cds_ft_status_to_string(op.s),
+			cds_ft_status_to_string(c->want));
+		rc = -1;
+	}
+
+	rcu_read_lock();
+	for (i = 0; i < nd; i++)
+		if (!ft_test_has_key(dst, c->dkeys[i])) {
+			fprintf(stderr, "graft_point_window: %s (%s): dst "
+				"lost %s\n", c->name, list, c->dkeys[i]);
+			rc = -1;
+		}
+	for (i = 0; i < np; i++)
+		if (!ft_test_has_key(dst, c->pkeys[i])) {
+			fprintf(stderr, "graft_point_window: %s (%s): dst "
+				"lost the window's key %s\n", c->name, list,
+				c->pkeys[i]);
+			rc = -1;
+		}
+	for (i = 0; i < ns; i++) {
+		bool moved = c->want == CDS_FT_STATUS_OK;
+
+		(void) snprintf(buf, sizeof(buf), "%s%s", c->key, c->skeys[i]);
+		if (ft_test_has_key(dst, buf) != moved ||
+		    ft_test_has_key(src, c->skeys[i]) == moved) {
+			fprintf(stderr, "graft_point_window: %s (%s): key %s "
+				"is in the wrong trie\n", c->name, list,
+				c->skeys[i]);
+			rc = -1;
+		}
+	}
+	want_dst = nd + np + (c->want == CDS_FT_STATUS_OK ? ns : 0);
+	want_src = c->want == CDS_FT_STATUS_OK ? 0 : ns;
+	if (cds_ft_count_keys(dst) != want_dst ||
+	    cds_ft_count_keys(src) != want_src) {
+		fprintf(stderr, "graft_point_window: %s (%s): counts dst %lu "
+			"src %lu, want %lu %lu\n", c->name, list,
+			cds_ft_count_keys(dst), cds_ft_count_keys(src),
+			want_dst, want_src);
+		rc = -1;
+	}
+	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "graft_point_window: %s (%s): verify failed\n",
+			c->name, list);
+		rc = -1;
+	}
+	rcu_read_unlock();
+
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	if (drain_and_destroy(dst, group) < 0)
+		rc = -1;
+	return rc;
+}
+
+static int test_graft_point_window(void)
+{
+	/* {k} holds four children: one more relocates it. */
+	static const char *const nk_d[] =
+		{ "aq", "kcq", "keq", "kgq", "kiq", NULL };
+	static const char *const nk_s[] = { "Ma", "Mb", NULL };
+	static const char *const nk_fill[] = { "kbz", NULL };
+	static const char *const nk_p[] = { "kdq", NULL };
+	/* Five more children relocate the root, the parent of {k}. */
+	static const char *const nk_pp[] =
+		{ "bq", "cq", "dq", "eq", "fq", NULL };
+	/* "a" leads to the compressed node "bcdef", split by "abX". */
+	static const char *const cn_d[] =
+		{ "abcdef1", "abcdef2", "zz", NULL };
+	static const char *const cn_s[] = { "Ma", NULL };
+	static const char *const cn_split[] = { "abcY", NULL };
+	/* Five more children relocate the root, the parent of "bcdef". */
+	static const char *const cn_pp[] =
+		{ "bq", "cq", "dq", "eq", "fq", NULL };
+	/*
+	 * {k} holds 40 children: one more lands in place.  The graft point
+	 * "k\x7f" is past them.
+	 */
+	static char wide_buf[40][4];
+	static const char *wide[42];
+	static const char *const w_fill[] = { "k\x7fz", NULL };
+	static const struct gw_case cases[] = {
+		{ "nosplit_fill_at_lock", wide, nk_s, "k\x7f", w_fill, 2,
+			CDS_FT_STATUS_POPULATED_ERROR },
+		{ "nosplit_fill_moves_p", nk_d, nk_s, "kb", nk_fill, 0,
+			CDS_FT_STATUS_POPULATED_ERROR },
+		{ "nosplit_p_moved", nk_d, nk_s, "kb", nk_p, 0,
+			CDS_FT_STATUS_OK },
+		{ "nosplit_pp_moved", nk_d, nk_s, "kb", nk_pp, 0,
+			CDS_FT_STATUS_OK },
+		{ "split_cn_split", cn_d, cn_s, "abX", cn_split, 1,
+			CDS_FT_STATUS_OK },
+		{ "split_parent_moved", cn_d, cn_s, "abX", cn_pp, 1,
+			CDS_FT_STATUS_OK },
+	};
+	unsigned int j;
+
+	wide[0] = "aq";
+	for (j = 0; j < 40; j++) {
+		wide_buf[j][0] = 'k';
+		wide_buf[j][1] = (char) (0x10 + j);
+		wide_buf[j][2] = 'q';
+		wide_buf[j][3] = 0;
+		wide[j + 1] = wide_buf[j];
+	}
+	wide[41] = NULL;
+	unsigned long r0[CAA_ARRAY_SIZE(cds_ft_cov_graft_retry)], r1;
+	unsigned int i, e;
+	int rc = 0;
+
+	for (e = 0; e < CAA_ARRAY_SIZE(cds_ft_cov_graft_retry); e++)
+		r0[e] = uatomic_read(&cds_ft_cov_graft_retry[e]);
+	for (i = 0; i < CAA_ARRAY_SIZE(cases); i++) {
+		/* With compression compiled out, there is no node to split. */
+		if (cases[i].stage == 1 && !_cds_ft_debug_compress_enabled()) {
+			diag("graft_point_window: %s: skipped, compression "
+				"compiled out", cases[i].name);
+			continue;
+		}
+		if (gw_run(&cases[i], false))
+			rc = -1;
+		if (gw_run(&cases[i], true))
+			rc = -1;
+	}
+	for (e = 0; e < CAA_ARRAY_SIZE(cds_ft_cov_graft_retry); e++) {
+		r1 = uatomic_read(&cds_ft_cov_graft_retry[e]);
+		diag("graft_point_window: retry exit %u: %lu", e, r1 - r0[e]);
+	}
+	return rc;
+}
+
+/*
  * The NOSPLIT prepare's own unwind after a memory failure.  The tries
  * are those of test_graft_nosplit_prepare_oom.  The prepare recompacts
  * the attach node "k".  The recompact takes its locks, then widens
@@ -56498,6 +56857,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_contended_exits);
 	RUN_TEST(test_graft_retry_exits);
 	RUN_TEST(test_graft_nosplit_prepare_oom);
+	RUN_TEST(test_graft_point_window);
 	RUN_TEST(test_graft_nosplit_prepare_inner_oom);
 	RUN_TEST(test_graft_retire_txn_oom);
 	RUN_TEST(test_merge_oom_rerooted_glue_ext);

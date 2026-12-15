@@ -3265,6 +3265,20 @@ unsigned long cds_ft_cov_rekey_single_canon;
 void (*cds_ft_fault_seam_hook)(struct cds_ft *ft);
 
 /*
+ * Test-only graft window hook.  A keyed graft takes no bulk gate, so a point
+ * writer may change the trie between the graft's unlocked reads and its
+ * locks.  The hook is called in those windows, with @stage:
+ *  - 0: the descent found a NOSPLIT graft point, and nothing is locked;
+ *  - 1: the descent found the compressed node to split, and nothing is
+ *    locked;
+ *  - 2: a recompaction of any op is about to take its lock set.  For the
+ *    NOSPLIT reserve of a graft, the descent found the graft point empty,
+ *    and nothing is locked yet.  A test filters on the thread.
+ * A test parks the op there, inside its read-side section.
+ */
+void (*cds_ft_fault_graft_window_hook)(struct cds_ft *ft, int stage);
+
+/*
  * Test-only refused-acquire injection for cds_ft_remove_all.
  *
  * WHY THIS EXISTS.  remove_all's contention arm reports

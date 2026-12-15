@@ -2117,6 +2117,11 @@ int ft_node_recompact(enum ft_recompact mode,
 		 * lock.  So the delay belongs HERE, immediately before it.
 		 */
 		ft_delay_seam(FT_DELAY_SITE_RECOMPACT);
+#ifdef FEATURE_FT_FAULT_INJECT
+		/* Test-only: the same window, for a test which parks here. */
+		if (cds_ft_fault_graft_window_hook)
+			cds_ft_fault_graft_window_hook(ft, 2);
+#endif
 		dret = ft_dlm_acquire_set(ft, ctx, set, 3);
 		if (dret)
 			return dret == -ENOMEM ? -ENOMEM : -EAGAIN;
