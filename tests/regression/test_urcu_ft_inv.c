@@ -13892,7 +13892,25 @@ struct empty_dst_ctx {
 	unsigned long done;		/* each attacher increments when finished */
 	int stop;
 	enum cds_ft_status st_a, st_b;
+	/*
+	 * How long thread A's last attach took, in ns.  The root attach
+	 * waits a grace period in the bulk gate.  The keyed attach is a
+	 * point op and waits for none.  Started together, B landed first in
+	 * every round.  So no round of the graft mode had both attaches
+	 * succeed.  B therefore starts after a random delay in [0, 2 * that
+	 * duration].  Some rounds then put A first, and the others overlap
+	 * the two attaches.
+	 */
+	uint64_t a_ns;
 };
+
+static uint64_t empty_dst_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
 
 /*
  * Round rendezvous, SPIN-and-quiesce rather than a pthread_barrier.
@@ -13933,6 +13951,8 @@ static void *empty_dst_root_attacher(void *arg)
 		seen = empty_dst_wait_round(c, seen);
 		if (!seen)
 			break;
+		uint64_t t0 = empty_dst_now_ns();
+
 		if (c->mode == EMPTY_DST_MODE_GRAFT)
 			c->st_a = cds_ft_graft(c->dst,
 				(const uint8_t *) "", 0, c->src_a);
@@ -13940,6 +13960,8 @@ static void *empty_dst_root_attacher(void *arg)
 			c->st_a = cds_ft_merge_at(c->dst,
 				(const uint8_t *) "", 0, c->src_a,
 				(const uint8_t *) "", 0);
+		uatomic_store(&c->a_ns, empty_dst_now_ns() - t0,
+			CMM_RELAXED);
 		uatomic_add(&c->done, 1);
 		rcu_quiescent_state();
 	}
@@ -13953,12 +13975,23 @@ static void *empty_dst_keyed_attacher(void *arg)
 	struct empty_dst_ctx *c = (struct empty_dst_ctx *) arg;
 	const uint8_t bkey[1] = { EMPTY_DST_B_PREFIX };
 	unsigned long seen = 0;
+	unsigned int seed = 0x42;
 
 	rcu_register_thread();
 	for (;;) {
+		uint64_t span, delay, t0;
+
 		seen = empty_dst_wait_round(c, seen);
 		if (!seen)
 			break;
+		/* See @a_ns.  Spin with a quiescent state: this is QSBR. */
+		span = 2 * uatomic_load(&c->a_ns, CMM_RELAXED) + 1;
+		delay = (uint64_t) rand_r(&seed) % span;
+		t0 = empty_dst_now_ns();
+		while (empty_dst_now_ns() - t0 < delay) {
+			caa_cpu_relax();
+			rcu_quiescent_state();
+		}
 		c->st_b = cds_ft_graft(c->dst, bkey, 1, c->src_b);
 		uatomic_add(&c->done, 1);
 		rcu_quiescent_state();
@@ -14074,6 +14107,7 @@ static int empty_dst_oracle(const char *tname, enum empty_dst_mode mode,
 	ctx.stop = 0;
 	ctx.seq = 0;
 	ctx.done = 0;
+	ctx.a_ns = 0;
 	/*
 	 * The three tries are created ONCE and recycled: each round drains them
 	 * back to the round-0 state (dst empty, both sources refilled) instead of

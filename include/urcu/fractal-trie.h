@@ -1614,7 +1614,7 @@ enum cds_ft_status cds_ft_prev(struct cds_ft *ft,
  * So the caller must have held the read-side lock continuously since
  * obtaining that node (see each function).
  *
- * Bulk operations (graft, graft_swap, detach, merge, rekey) wait for
+ * Bulk operations (graft, graft_swap, detach, merge, rekey) can wait for
  * grace periods.  They must NOT be called inside a read-side critical
  * section.
  */
@@ -1994,12 +1994,13 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *   // writer locking the source must be exclusive, so make it
  *   // exclusive once population is complete:
  *   cds_ft_make_exclusive(staging);
- *   // No writer mutex needed under CDS_FT_WRITER_LOCK_FINE (the
- *   // default) -- but not because grafts run in parallel: the library
- *   // SERIALIZES them itself on the FT-wide writer lock, and flips the
- *   // point ops onto that same lock for the duration (see the bulk
- *   // paragraph on cds_ft_graft).  Under CDS_FT_WRITER_LOCK_COARSE the
- *   // library serializes every writer the same way, bulk or not.
+ *   // No writer mutex is needed under CDS_FT_WRITER_LOCK_FINE (the
+ *   // default).  A keyed graft into a trie without rank state runs
+ *   // beside the point ops, as a point update.  The root graft and a
+ *   // graft into a trie with rank state are bulk ops.  The library
+ *   // serializes them on the FT-wide writer lock (see cds_ft_graft).
+ *   // Under CDS_FT_WRITER_LOCK_COARSE the library serializes every
+ *   // writer, bulk or not.
  *   cds_ft_graft(live_trie, prefix, prefix_len, staging);
  *   // staging is now empty but still valid; it can be reused
  *   // for the next batch or destroyed with cds_ft_destroy().
@@ -2107,8 +2108,23 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *
  *   CDS_FT_WRITER_LOCK_FINE (the default): the DESTINATION may be a live
  *   trie carrying concurrent writers.  NO caller-side mutex is needed,
- *   against bulk peers OR against the point-update operations.  The library
- *   handles both with ONE mechanism: the FT-WIDE WRITER LOCK.
+ *   against bulk peers OR against the point-update operations.
+ *
+ *   A KEYED graft (@key_len > 0) into a trie WITHOUT RANK STATE is a point
+ *   update.  It takes per-node locks at the graft point, as cds_ft_insert
+ *   does.  It runs beside the other point updates and the other keyed
+ *   grafts, and waits no grace period.  Under contention it retries.  A
+ *   graft which keeps losing waits its turn in the same queue as a point
+ *   insert.  A trie has rank state when its group keeps rank statistics
+ *   and sets cds_ft_group_attr_set_rank_uncounted_depth,
+ *   cds_ft_group_attr_set_rank_dynamic or
+ *   cds_ft_group_attr_set_rank_root_split.  The rule against a read-side
+ *   section above still holds: the same call waits a grace period for a
+ *   root graft or a trie with rank state.
+ *
+ *   The ROOT graft (@key_len 0), and any graft into a trie with rank
+ *   state, is a BULK op.  The library orders it against the point-update
+ *   operations with the FT-WIDE WRITER LOCK, as follows.
  *
  *   A bulk op first publishes the BULK-IN-PROGRESS state and waits a grace
  *   period, which drains the point mutations already in flight.  Each
@@ -2121,17 +2137,18 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *   locking for the duration (the `ft->lock_fine && !ft_bulk_active(ft)`
  *   test in ft_writer_lock_scope_enter).  Bulk peers first queue on the
  *   destination's @bulk_lock, which a bulk op holds from its start to its
- *   end.  Then they queue on the FT-wide lock.  So cross-trie attaches on
- *   one destination SERIALIZE: they take turns and do not run
- *   concurrently.
+ *   end.  Then they queue on the FT-wide lock.  So bulk cross-trie
+ *   attaches on one destination SERIALIZE: they take turns and do not run
+ *   concurrently.  A keyed graft which starts while a bulk op runs takes
+ *   the FT-wide lock too, as any point update does.
  *
  *   The SOURCE must still be EXCLUSIVE.  This removes the need to exclude
  *   writers on it.
  *
  *   A ROOT-LEVEL attach into an EMPTY destination (key_len 0 /
  *   dst_key_len 0) takes its turn like the other bulk peers.  If a peer
- *   which went first populated the destination, this call does one of
- *   two things:
+ *   which went first populated the destination (a bulk peer, a keyed
+ *   graft or a point insert), this call does one of two things:
  *   - cds_ft_graft reports POPULATED_ERROR;
  *   - cds_ft_merge_at falls through to the ordinary merge into a populated
  *     destination.

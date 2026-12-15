@@ -6557,7 +6557,8 @@ struct ft_bulk_gate_scope {
 static inline
 void ft_bulk_gate_scope_end(struct ft_bulk_gate_scope *s)
 {
-	ft_bulk_gate_exit(s->ft, s->kind);
+	if (s->ft)
+		ft_bulk_gate_exit(s->ft, s->kind);
 }
 
 /*
@@ -6578,6 +6579,17 @@ void ft_bulk_gate_scope_end(struct ft_bulk_gate_scope *s)
 		__attribute__((cleanup(ft_bulk_gate_scope_end))) =	\
 		{ (ft_), (kind_) };					\
 	ft_bulk_gate_enter((ft_), (kind_))
+
+/*
+ * As CDS_FT_SCOPED_BULK_GATE, when @cond_ holds.  Otherwise raise no gate,
+ * and leave nothing to undo at scope exit.
+ */
+#define CDS_FT_SCOPED_BULK_GATE_IF(cond_, ft_, kind_)			\
+	struct ft_bulk_gate_scope ft_bulk_gate_scope__			\
+		__attribute__((cleanup(ft_bulk_gate_scope_end))) =	\
+		{ (cond_) ? (ft_) : NULL, (kind_) };			\
+	if (ft_bulk_gate_scope__.ft)					\
+		ft_bulk_gate_enter((ft_), (kind_))
 
 struct ft_excl_reader_scope {
 	struct cds_ft *ft;

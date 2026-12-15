@@ -74,6 +74,14 @@ void ft_bulk_retry_check(const struct cds_ft *dst_ft, const char *op,
 	 */
 	knob_armed = false;
 #endif
+	/*
+	 * No peer writer runs only inside this thread's bulk window.  A keyed
+	 * graft into a trie without rank state runs outside one, as a point
+	 * op.  Its point peers can cause any of these exits.  It then retries
+	 * as a point insert does: @optxn ages it into the lane.
+	 */
+	if (!ft_bulk_window_owner(dst_ft))
+		return;
 	if (ft_bulk_failure_allowed(knob_armed))
 		return;
 	fprintf(stderr, "[Fatal] FT %s CONTENTION WITH NO PEER WRITER: "
@@ -86,15 +94,18 @@ void ft_bulk_retry_check(const struct cds_ft *dst_ft, const char *op,
 
 /*
  * The retry exits of cds_ft_graft (retry_attach) and cds_ft_graft_swap
- * (retry_swap), after an attempt which moved nothing.  Both ops run
- * under the bulk gate, and hold the FT-wide lock of dst through the
- * whole loop.  No seam (ft_writer_lock_gp_wait, which lets point writers
- * in) comes between two attempts, and the source is exclusive.  So no
- * peer can cause these exits, except in the builds which
- * ft_bulk_failure_allowed lists.  Each exit goes through
- * ft_bulk_retry_check.  A FEATURE_FT_FAULT_INJECT build counts each exit
- * in cds_ft_cov_graft_retry[], so that a test can check that it reached
- * it.
+ * (retry_swap), after an attempt which moved nothing.  Each exit goes
+ * through ft_bulk_retry_check:
+ *  - Under the bulk gate, the op holds the FT-wide lock of dst through the
+ *    whole loop.  No seam (ft_writer_lock_gp_wait, which lets point
+ *    writers in) comes between two attempts, and the source is exclusive.
+ *    So no peer can cause these exits, except in the builds which
+ *    ft_bulk_failure_allowed lists.
+ *  - A keyed graft into a trie without rank state takes no gate.  It
+ *    runs as a point op.  Its point peers can cause these exits, and it
+ *    retries.
+ * A FEATURE_FT_FAULT_INJECT build counts each exit in
+ * cds_ft_cov_graft_retry[], so that a test can check that it reached it.
  */
 enum ft_graft_retry_exit {
 	FT_GRAFT_RETRY_SPLIT_FENCE,	/* the fence of the split node */
@@ -121,8 +132,8 @@ urcu_static_assert(sizeof(cds_ft_cov_graft_retry) ==
 
 /*
  * Count the retry exit @_exit of @_op ("GRAFT" or "GRAFT SWAP") on
- * @_dst.  Stop the process unless ft_bulk_failure_allowed(@_knob_armed)
- * excuses it.
+ * @_dst.  Inside this thread's bulk window, stop the process unless
+ * ft_bulk_failure_allowed(@_knob_armed) excuses it.
  *
  * @_seam is FT_SEAM_SNAP() taken before the first attempt.  A debug build
  * asserts that no seam came since: a seam would let point writers in,
@@ -1405,16 +1416,23 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 		 * need not read "out of memory" to mean "re-descend".
 		 *
 		 * Who can cause it depends on the caller:
-		 * - cds_ft_graft, cds_ft_merge_at and cds_ft_graft_swap: no
-		 *   peer.  No other op of @ft holds, takes or flips a word
-		 *   while they run (see WHY THE BULK ROOT TAKES NEED NO
-		 *   LANE).  Only the lock fault knob refuses the reserve, in
-		 *   a COARSE trie (see ft_fault_lock_armed()).  They retry
-		 *   this BUSY (retry_attach, retry_merge), so their caller
-		 *   never sees it.  cds_ft_graft asserts in debug builds
-		 *   that the knob was armed.  cds_ft_merge_at stops the
-		 *   process when the knob was not armed
-		 *   (ft_merge_contended_check).
+		 * - A keyed graft without the bulk gate: its point peers.
+		 *   One that changed {p} since the descent makes the
+		 *   reserve's lock set refuse.  One that filled the graft
+		 *   point makes the recompaction refuse its plan (the
+		 *   "Fenced ADD" check of ft_node_recompact).  The graft
+		 *   retries this BUSY (retry_attach), and its next descent
+		 *   sees the peer's change.
+		 * - cds_ft_graft under the gate, cds_ft_merge_at and
+		 *   cds_ft_graft_swap: no peer.  No other op of @ft holds,
+		 *   takes or flips a word while they run (see WHY THE BULK
+		 *   ROOT TAKES NEED NO LANE).  Only the lock fault knob
+		 *   refuses the reserve, in a COARSE trie (see
+		 *   ft_fault_lock_armed()).  They retry this BUSY
+		 *   (retry_attach, retry_merge), so their caller never
+		 *   sees it.  ft_bulk_retry_check stops the process when
+		 *   the knob was not armed, and so does
+		 *   ft_merge_contended_check for cds_ft_merge_at.
 		 * - The same-trie rekey: no peer either.  Its move gate
 		 *   sends every point op to the FT-wide lock.  So a refusal
 		 *   with no fault knob armed stops the process
@@ -2819,9 +2837,10 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * drop):
 		 *  - PREPARE is the fallible recompact of the graft-point
 		 *    node.  It runs BEFORE the swap.  A refusal there is
-		 *    then a clean re-descend, with src untouched.  No peer
-		 *    runs during a graft, so only a fault knob refuses it
-		 *    (ft_bulk_retry_check).
+		 *    then a clean re-descend, with src untouched.  Under the
+		 *    bulk gate no peer runs, so only a fault knob refuses it
+		 *    (ft_bulk_retry_check).  A keyed graft without the gate
+		 *    retries a peer's refusal.
 		 *  - COMMIT is unfailable and runs after the swap.  @st
 		 *    carries the PREPARE result to it.
 		 */
@@ -2830,8 +2849,10 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		/*
 		 * Attach commit status (§11 drop abort-safety).
 		 * The attach commit returns ABORT on an acquire miss
-		 * (ft_flip_txn_commit).  No peer runs during a graft, so
-		 * only a fault knob causes one (ft_bulk_retry_check).
+		 * (ft_flip_txn_commit).  Under the bulk gate no peer runs,
+		 * so only a fault knob causes one (ft_bulk_retry_check).  A
+		 * keyed graft without the gate retries a peer's miss, as a
+		 * point insert does.
 		 *
 		 * Both commit arms set it.  It gates the OLD-node reclaim on
 		 * a real retire.  On abort the store is attempted again.
@@ -3162,8 +3183,9 @@ retry_attach:
 			 * is byte-for-byte unchanged.  src is pristine: its
 			 * retire rides the attach commit.
 			 *
-			 * No peer runs during a graft, so only the lock knob
-			 * can refuse the fence.
+			 * Under the bulk gate no peer runs, so only the lock
+			 * knob can refuse the fence.  A keyed graft without the
+			 * gate retries a peer's refusal, as a point insert does.
 			 */
 			FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
 				FT_GRAFT_RETRY_SPLIT_FENCE, lock_knob, gr_seam);
@@ -3209,11 +3231,12 @@ retry_attach:
 		 * byte-for-byte clean.  Drop the invisible build, the
 		 * reserved txn and the fresh root, then re-descend.
 		 *
-		 * No peer runs during a graft, outside the builds which
+		 * Under the bulk gate no peer runs, outside the builds which
 		 * ft_bulk_failure_allowed lists.  At rest a skip slot's
-		 * length matches its compressed node.  So the descent
+		 * length matches its compressed node.  So there the descent
 		 * never raises the flag: only the level-move knob sets it,
-		 * just below.
+		 * just below.  A keyed graft without the gate can meet a
+		 * peer's re-shape here, and retries.
 		 */
 		reanchor_knob = ft_graft_fault_reanchor();
 		if (reanchor_knob)
@@ -3350,14 +3373,17 @@ retry_attach:
 		 * Staleness guard: a NOSPLIT graft point is an INTERNAL slot
 		 * owner.  ft_node_set_nth_rec cannot target a compressed
 		 * node, so a compressed d.up[0].nf re-descends.  Only a
-		 * concurrent chain-compress or relocation can produce it,
-		 * and no peer runs during a graft: see the guard below.
+		 * concurrent chain-compress or relocation can produce it.
+		 * Under the bulk gate no peer runs: see the guard below.  A
+		 * keyed graft without the gate can meet a peer here.
 		 *
 		 * The recompact's lock acquire refuses a tombstoned, proxied
 		 * or locked {p} (ft_dlm_acquire_set -> ft_dlm_lock_now ->
-		 * -EAGAIN).  The prepare then reports BUSY.  No peer causes
-		 * that here.  Only a fault knob does: see the assert on the
-		 * prepare's status below.
+		 * -EAGAIN).  The prepare then reports BUSY.  Under the bulk
+		 * gate no peer causes that, only a fault knob does: see the
+		 * retry check on the prepare's status below.  A keyed graft
+		 * without the gate retries a peer's lock, as a point insert
+		 * does.
 		 */
 		if (prep == FT_GRAFT_PREP_NOSPLIT) {
 			enum cds_ft_status pstatus = CDS_FT_STATUS_OK;
@@ -3382,15 +3408,17 @@ retry_attach:
 			 * non-displaced diverge.  A compressed d.up[0].nf there
 			 * means the descent raced a concurrent chain-compress
 			 * / relocation.  ft_node_set_nth_rec cannot target a
-			 * compressed node, so re-descend.  No peer runs during
-			 * a graft, and at rest the descent never stops there:
+			 * compressed node, so re-descend.  Under the bulk gate
+			 * no peer runs, and at rest the descent never stops there:
 			 * past a compressed node it either ends on its child
 			 * (POPULATED above) or goes on.  This holds because a
 			 * reachable compressed node always has a child (a
 			 * remove prunes an emptied one in the same commit).
-			 * So only cds_ft_fault_graft_nosplit_stale reaches
-			 * this retry.  Without the knob, ft_bulk_retry_check
-			 * stops the process.
+			 * So there only cds_ft_fault_graft_nosplit_stale
+			 * reaches this retry.  Without the knob,
+			 * ft_bulk_retry_check stops the process.  A keyed graft
+			 * without the gate can meet a peer's re-shape, and
+			 * retries.
 			 *
 			 * The displaced shape above is EXEMPT.  Guarding it
 			 * spun forever in single-writer.  No peer is there to
@@ -3425,9 +3453,11 @@ retry_attach:
 			}
 			if (stale || pstatus != CDS_FT_STATUS_OK) {
 				/*
-				 * No peer can make the prepare report BUSY:
-				 * see ft_store_at_graft_point_prepare.  Only a
-				 * fault knob can: the lock knob, in a COARSE
+				 * Under the bulk gate no peer can make the
+				 * prepare report BUSY: see
+				 * ft_store_at_graft_point_prepare.  A peer of a
+				 * keyed graft without the gate can.  Under the
+				 * gate only a fault knob can: the lock knob, in a COARSE
 				 * trie, when the reserve recompacts the attach
 				 * node (test_graft_point_lock_fault).
 				 */
@@ -3535,8 +3565,9 @@ retry_attach:
 		 * No peer can then retire it through the commit.  The commit
 		 * records the held {LOCK|s -> s} release via
 		 * @publish_parent_holder, so the commit is truly unfailable.
-		 * No peer runs during a graft now, so the fence stays as a
-		 * check, and only the lock knob refuses it.
+		 * Under the bulk gate no peer runs, so the fence stays as a
+		 * check, and only the lock knob refuses it.  A keyed graft
+		 * without the gate can meet a peer here, and retries.
 		 *
 		 * A miss (already retired / proxied / peer-locked) is a
 		 * clean re-descend with src pristine.  A refused
@@ -3613,8 +3644,10 @@ retry_attach:
 					 * fence held by the GLUE build (if any), so no fence
 					 * leaks (the commit never registered it).
 					 *
-					 * No peer runs during a graft, so only
-					 * the lock knob can refuse the fence.
+					 * Under the bulk gate no peer runs, so
+					 * only the lock knob can refuse the
+					 * fence.  A keyed graft without the gate
+					 * retries a peer's refusal.
 					 */
 					FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
 						FT_GRAFT_RETRY_FENCE_PARENT,
@@ -4040,9 +4073,10 @@ retry_attach:
 
 		/*
 		 * Attach commit ABORT (§11 drop).  The attach commit
-		 * ABORTs when a lock take of its set is refused.  No peer
-		 * runs during a graft, so only a fault knob refuses one
-		 * (ft_bulk_retry_check below).
+		 * ABORTs when a lock take of its set is refused.  Under the
+		 * bulk gate no peer runs, so only a fault knob refuses one
+		 * (ft_bulk_retry_check below).  A keyed graft without the
+		 * gate retries a peer's refusal.
 		 *
 		 * State after the abort:
 		 *  - the rolled-back flip left dst byte-for-byte unchanged;
@@ -4257,10 +4291,23 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 	}
 
 	/*
+	 * A keyed graft into a trie without rank state is a point op.  It
+	 * takes the locks a point insert takes at the graft point, and
+	 * retries as one (doc/design/ft-graft-point-op.md).  Two kinds of
+	 * graft still take the bulk gate:
+	 *  - the root graft (@key_len 0).  It replaces the whole root, and
+	 *    its emptiness check does not cover the root's key chain, which
+	 *    a point insert changes without the root's lock;
+	 *  - a graft into a trie with rank state.  It re-states the moved
+	 *    nodes with records that no lock licenses outside the gate.
+	 * @rank_state is set when the trie is created, so the choice holds
+	 * for the whole call.
+	 *
 	 * G5.5: the gate waits a grace period, so no read section may be held
-	 * here.
+	 * here.  The point form keeps the same contract (D8 of the note).
 	 */
-	CDS_FT_SCOPED_BULK_GATE(dst_ft, FT_BULK_WRITER_ONLY);
+	CDS_FT_SCOPED_BULK_GATE_IF(key_len == 0 || dst_ft->rank_state,
+		dst_ft, FT_BULK_WRITER_ONLY);
 	ft_gate_gen_bump_source(src_ft);
 
 	/*
