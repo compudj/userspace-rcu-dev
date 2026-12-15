@@ -5269,7 +5269,7 @@ int ft_detach_node(struct cds_ft *ft,
 			 * No assert stands between that and a published
 			 * trie.
 			 */
-			shape_d_plan = ft_group_skip_compressed(ft->group) &&
+			shape_d_plan = ft_group_canonical_compressed(ft->group) &&
 			    !topmost_external_nodes &&
 			    ft_meta_nr_child_load(bmeta) == 2 &&
 			    !ft_dereference_external(bmeta->external_nodes) &&
@@ -5962,7 +5962,7 @@ int ft_detach_node(struct cds_ft *ft,
 				 * cannot send it round forever.
 				 */
 				if (!shape_d_plan &&
-				    ft_group_skip_compressed(ft->group)) {
+				    ft_group_canonical_compressed(ft->group)) {
 					struct cds_ft_metadata *bm =
 						metadata_stack[nr_branch - 1];
 
@@ -5999,7 +5999,7 @@ int ft_detach_node(struct cds_ft *ft,
 		 * the recompaction's lock changes the answer.  The copy the
 		 * recompaction just built from the LOCKED state has one
 		 * child and no key.  That is the 1-child keyless internal
-		 * which cds_ft_verify refuses in skip mode.  Measured: 143 such
+		 * which the canonical shape does not allow.  Measured: 143 such
 		 * copies in 24
 		 * owned-key runs, every one planned with nr_child 2 and a
 		 * key.
@@ -6018,7 +6018,7 @@ int ft_detach_node(struct cds_ft *ft,
 		 */
 		if (!ret && !boundary_fused && !shape_d_plan && !record_only &&
 		    old_recompacted_node && !topmost_external_nodes &&
-		    ft_group_skip_compressed(ft->group) &&
+		    ft_group_canonical_compressed(ft->group) &&
 		    !ft_node_external(iter_node_flag) &&
 		    !ft_node_compressed(iter_node_flag) &&
 		    !ft_node_skip_compressed(iter_node_flag)) {
@@ -7853,7 +7853,7 @@ enum ft_unchain_kind {
  * nr_child, its parent).  A peer may have removed the holder's second child,
  * or may have been re-parenting the holder while the plan read.  Clearing the
  * holder's last external then leaves a 1-child keyless internal.
- * cds_ft_verify refuses that in skip mode.  Seen at exponential spacing (a
+ * The canonical shape does not allow that.  Seen at exponential spacing (a
  * lock spacing since removed), owned-key row.  LTTng: five fused attempts
  * were refused on a peer's lock, the sixth took this arm.
  *
@@ -7868,7 +7868,7 @@ bool ft_unchain_clear_leaves_residue(struct cds_ft *ft,
 	struct cds_ft_metadata *hm;
 
 	if (kind != FT_UNCHAIN_CLEAR || !holder ||
-	    !ft_group_skip_compressed(ft->group) ||
+	    !ft_group_canonical_compressed(ft->group) ||
 	    ft_node_external(holder) || ft_node_compressed(holder) ||
 	    ft_node_skip_compressed(holder))
 		return false;
@@ -9279,7 +9279,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 			 * removed is not a body child.  It is stable across the
 			 * removal.
 			 */
-			if (ft_group_skip_compressed(ft->group) &&
+			if (ft_group_canonical_compressed(ft->group) &&
 			    ft_meta_nr_child(holder_meta) == 1 &&
 			    ft_meta_has_parent_node(holder_meta)) {
 				uint8_t s_byte = 0;
@@ -10411,7 +10411,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			 * whole removal: key not removed, count rolled back,
 			 * retriable MEMORY_ERROR with a NULL out-param.
 			 */
-			if (ft_group_skip_compressed(ft->group) &&
+			if (ft_group_canonical_compressed(ft->group) &&
 			    ft_meta_nr_child(holder_meta) == 1 &&
 			    ft_meta_has_parent_node(holder_meta)) {
 				uint8_t s_byte = 0;
@@ -10583,7 +10583,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 * decline again.
 				 */
 				if (!fused_declined &&
-				    ft_group_skip_compressed(ft->group) &&
+				    ft_group_canonical_compressed(ft->group) &&
 				    ft_meta_nr_child_load(holder_meta) == 1 &&
 				    ft_meta_has_parent_node(holder_meta)) {
 					ft_flip_txn_destroy(txn);
