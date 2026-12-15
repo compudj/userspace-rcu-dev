@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 446 in every build, and 526
+ * NR_TESTS_DLM_FAULT groups counted above: 447 in every build, and 527
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (526 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (527 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (446 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (447 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -39703,6 +39703,147 @@ static int test_overlong_collapse(void)
 	return ret;
 }
 
+/* Like create_varlen_ft, but in an eager group: no skip encoding. */
+static struct cds_ft *create_varlen_eager_ft(struct cds_ft_group **group_out)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_lookup_optimization(attr,
+			CDS_FT_LOOKUP_OPTIMIZE_EAGER) != CDS_FT_STATUS_OK)
+		abort();
+	if (cds_ft_group_attr_set_rekey(attr, true) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	*group_out = group;
+	return ft;
+}
+
+/*
+ * Insert P+a+c*run and P+a+b, move P+a+b by a rekey, then verify the trie
+ * and the keys.  P is @plen bytes of 'p': with @plen > 0, a compressed run
+ * sits above the junction too.  c*run is @run bytes of 'c'.
+ *
+ * @kind 0: graft P+a+b to the new key "z".
+ * @kind 1: merge P+a+b onto the long key.
+ * @kind 2: graft P+a+b to P+a+c*(run/2)+d, which branches off the middle
+ *          of the run.
+ */
+static int rovl_case(struct cds_ft *ft, const char *tag, int kind,
+		unsigned int plen, unsigned int run)
+{
+	uint8_t kl[FT_TEST_OVL_MAX], ks[FT_TEST_OVL_MAX], kd[FT_TEST_OVL_MAX];
+	size_t ll = plen + 1 + run, sl = plen + 2, dl;
+	struct ft_test_node *nl = node_alloc(0), *ns = node_alloc(1);
+	enum cds_ft_status s;
+	int ret = 0;
+
+	memset(kl, 'p', plen);
+	kl[plen] = 'a';
+	memset(kl + plen + 1, 'c', run);
+	memcpy(ks, kl, plen + 1);
+	ks[plen + 1] = 'b';
+	switch (kind) {
+	case 0:
+		kd[0] = 'z';
+		dl = 1;
+		break;
+	case 1:
+		memcpy(kd, kl, ll);
+		dl = ll;
+		break;
+	default:
+		dl = plen + 1 + run / 2;
+		memcpy(kd, kl, dl);
+		kd[dl++] = 'd';
+		break;
+	}
+	rcu_read_lock();
+	if (cds_ft_insert(ft, kl, ll, &nl->node) != CDS_FT_STATUS_OK ||
+	    cds_ft_insert(ft, ks, sl, &ns->node) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (kind == 1)
+		s = cds_ft_rekey_merge(ft, kd, dl, ks, sl);
+	else
+		s = cds_ft_rekey_graft(ft, kd, dl, ks, sl);
+	rcu_read_lock();
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		diag("rekey_overlong %s kind %d plen %u run %u: status %d, bad trie",
+			tag, kind, plen, run, (int) s);
+		cds_ft_show(ft, stderr, CDS_FT_SHOW_PRETTY);
+		ret = -1;
+	} else if (s == CDS_FT_STATUS_OK) {
+		struct cds_ft_node *out = NULL;
+
+		/* The long key stays.  The moved node is found at kd only. */
+		if (ovl_find(ft, ks, sl, NULL) ||
+		    cds_ft_eager_lookup_key(ft, kl, ll, 0, &out) !=
+				CDS_FT_STATUS_OK || !out ||
+		    cds_ft_eager_lookup_key(ft, kd, dl, 0, &out) !=
+				CDS_FT_STATUS_OK || !out) {
+			diag("rekey_overlong %s kind %d plen %u run %u: keys wrong after the move",
+				tag, kind, plen, run);
+			ret = -1;
+		}
+	} else {
+		diag("rekey_overlong %s kind %d plen %u run %u: status %d",
+			tag, kind, plen, run, (int) s);
+		ret = -1;
+	}
+	rcu_read_unlock();
+	return ret;
+}
+
+/*
+ * A rekey can leave a junction with one child, which then collapses into
+ * the run below it.  A skip pointer encodes at most FT_SKIP_LEN_MAX bytes
+ * (127 on x86-64), but that bound only picks the encoding.  A longer run
+ * is one compressed node with a plain flag, up to 255 bytes.  So the
+ * collapse must succeed past 127 bytes, and leave a trie that verifies.
+ * It runs in two groups.  A default group uses skip encoding where the
+ * arch has it.  An eager group never does.
+ */
+static int test_rekey_overlong_fold(void)
+{
+	static const unsigned int runs[] = { 125, 126, 127, 128, 200, 250 };
+	static const unsigned int plens[] = { 0, 100 };
+	int ret = 0, variant;
+
+	for (variant = 0; variant < 2; variant++) {
+		static const char *const tags[] = { "eager", "default" };
+		unsigned int r, p;
+		int kind;
+
+		for (kind = 0; kind < 3; kind++)
+		for (p = 0; p < 2; p++)
+		for (r = 0; r < 6; r++) {
+			struct cds_ft_group *group;
+			struct cds_ft *ft;
+
+			if (plens[p] + 1 + runs[r] > FT_TEST_OVL_MAX)
+				continue;
+			if (kind == 1 && !cds_ft_merge_enabled())
+				continue;
+			ft = variant ? create_varlen_ft(&group) :
+				create_varlen_eager_ft(&group);
+			if (rovl_case(ft, tags[variant], kind, plens[p],
+					runs[r]))
+				ret = -1;
+			if (drain_and_destroy(ft, group) < 0)
+				ret = -1;
+		}
+	}
+	return ret;
+}
+
 /*
  * The BULK fuses cap a fused run at what one compressed node can spell, not at
  * a skip pointer's run: cds_ft_graft's cluster build (a single-child node's
@@ -56951,6 +57092,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_walk_past_empty_internal);
 	RUN_TEST(test_overlong_collapse);
 	RUN_TEST(test_overlong_bulk_fuse);
+	RUN_TEST(test_rekey_overlong_fold);
 	RUN_TEST(test_moved_keys_overflow_exact);
 	RUN_TEST(test_rekey_merge_collide_absorbed_run);
 	RUN_TEST(test_rekey_shape_corpus);

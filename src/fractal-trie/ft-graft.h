@@ -667,9 +667,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		 * UNARMED instead.  The caller's own shape gate then answers
 		 * terminally, exactly as it did before this arm existed.
 		 */
-		if (plen > sizeof(buf) ||
-				(ft_group_skip_compressed(ft->group) &&
-					plen_total > FT_SKIP_LEN_MAX))
+		if (plen > sizeof(buf) || plen_total > FT_CN_LEN_MAX)
 			goto no_old_dir_replace;
 		if (suffix_len)
 			memcpy(buf, &cn->key_bytes[diverge_pos + 1], suffix_len);

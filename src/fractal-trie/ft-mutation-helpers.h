@@ -25995,7 +25995,7 @@ struct ft_glue {
 	 * caller, unchanged.
 	 *
 	 * ☞ SOUND ONLY BECAUSE THE FENCE IS ALWAYS CONSUMED HERE.  The rekey
-	 * COLLAPSE arm is armed only when `1 + surv_len <= FT_SKIP_LEN_MAX`
+	 * COLLAPSE arm is armed only when `1 + surv_len <= FT_CN_LEN_MAX`
 	 * (ft-rekey.h).  The absorb tests the same bound.  So an armed fold
 	 * always absorbs, and the caller never leaves a fence that no
 	 * free-list entry owns.  A future caller that cannot promise that must

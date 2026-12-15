@@ -6601,7 +6601,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					else if (ft_node_compressed(surv))
 						scn = ft_compressed_node_ptr(surv);
 					if (1U + (scn ? (unsigned int) scn->len : 0U) >
-							FT_SKIP_LEN_MAX) {
+							FT_CN_LEN_MAX) {
 						dslot = NULL;	/* unarmed */
 					} else {
 						fold_surv = surv;
@@ -7463,7 +7463,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * past every clean bail, so it cannot take this itself
 			 * (see @absorb_node).  It is ALWAYS consumed, because
 			 * this arm is armed only under the same `1 + surv_len
-			 * <= FT_SKIP_LEN_MAX` bound the absorb tests.
+			 * <= FT_CN_LEN_MAX` bound the absorb tests.
 			 */
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 			if (ft_node_skip_compressed(fold_surv))
@@ -7559,7 +7559,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * would be unmutable for the life of the trie.
 			 *
 			 * UNREACHABLE BY THE ARMING.  This arm is armed only
-			 * under the same `1 + surv_len <= FT_SKIP_LEN_MAX`
+			 * under the same `1 + surv_len <= FT_CN_LEN_MAX`
 			 * bound the absorb tests, so a (skip-)compressed
 			 * survivor is always absorbed.  That is exactly why it
 			 * is written as a RELEASE AND RETRY rather than an

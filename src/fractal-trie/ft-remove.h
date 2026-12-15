@@ -1349,9 +1349,9 @@ void ft_chain_compress_check_adjacent(struct cds_ft_inode_flag *pp,
  * This one is the only legal product.
  *
  * The ONE thing still refused is a run that cannot be SPELLED.  An absorbing
- * merge whose @merged_len is past FT_SKIP_LEN_MAX returns -EDOM
- * (FT_REKEY_UNCOVERED), a terminal refusal with no fallback.  That is a
- * property of the trie, not of this writer.
+ * merge whose @merged_len is over UINT8_MAX, the most a compressed node can
+ * hold, returns -EDOM (FT_REKEY_UNCOVERED).  It is a terminal refusal with
+ * no fallback.  That is a property of the trie, not of this writer.
  */
 static
 int ft_chain_compress_fused(struct cds_ft *ft,
@@ -1838,73 +1838,38 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	merged_len = parent_len + 1 + child_len;
 
 	if (merged_len > FT_SKIP_LEN_MAX) {
-		/*
-		 * ☠ AN OVER-LONG ABSORPTION HAS NO FALLBACK TO FALL BACK TO.
-		 * `return 1` means "merge does not apply, caller falls back".
-		 * The caller's fallback is ft_node_replace_ptr.  The
-		 * @pending_child contract above calls exactly that product
-		 * ILLEGAL for this shape.  It publishes a one-child internal
-		 * that skip mode does not allow to persist.  And the run it
-		 * should have absorbed is still compressed beneath it.
-		 *
-		 * MEASURED on a release build with a 126-byte run.  The
-		 * bound is exact: merged_len 127 is clean, 128 is red.  The
-		 * op returns SUCCESS, and cds_ft_verify answers `compressed
-		 * node ... node lock set at rest (leaked lock)`.
-		 *
-		 * The leaked lock is a PRE-EXISTING defect of that fallback.
-		 * The same shape with the dst placed elsewhere is red at the
-		 * parent commit too.  But REACHING it from here is new.
-		 * Before the absorption existed, this shape took the shape-D
-		 * gate's terminal refusal, before any side-effect.  A
-		 * pre-existing root cause is not a non-regression.  For the
-		 * caller, a clean FT_REKEY_UNCOVERED became SUCCESS on a
-		 * corrupt trie.
-		 *
-		 * So the absorption refuses TERMINALLY instead.  That is what a
-		 * run that cannot be spelled deserves: it is a property of the
-		 * trie, not of this writer.  Only the absorbing shape takes this
-		 * exit.
-		 *
-		 * ☠ AND THE DEEP FOLD TAKES THE SAME EXIT, for the same reason.
-		 * It was left on the fallback because its live-top case was
-		 * unreachable.  The through-a-run merge arm made it reachable:
-		 * {ab, a+128*'c'}, dst the long key, src "ab".  The src
-		 * junction collapses into the dst run, and the merged run
-		 * cannot be spelled.  The fallback then published the
-		 * one-child internal.  The caller's subsumption reported a
-		 * fold that never happened.
-		 * MEASURED: verify RED at 128 bytes, clean at 127.  With this
-		 * line, the op is refused clean.
-		 */
-		if (pending_cn || deep_fold)
-			return -EDOM;
 #ifndef FT_DEBUG_OVERLONG_COLLAPSE_FALLBACK
 		/*
-		 * ☑ AN ORDINARY OVER-LONG MERGE IS SPELLED, NOT REFUSED.  Its
-		 * fallback was never a legal product.  ft_node_replace_ptr
-		 * leaves the boundary a one-child keyless internal.
-		 * cds_ft_verify refuses that in skip mode, even single-threaded
-		 * on the default build: {ab, a+128*'c'}, remove "ab" (127 bytes
-		 * is clean).
+		 * ☑ AN OVER-LONG MERGE IS BUILT, NOT REFUSED.  A skip pointer
+		 * encodes at most FT_SKIP_LEN_MAX bytes, but that bound only
+		 * picks the encoding.  cds_ft_insert builds a longer run as ONE
+		 * compressed node, published through a PLAIN compressed flag.
+		 * ft_publish_compressed picks the encoding by length, and
+		 * verify accepts it.  So this merge builds the same node, and
+		 * the publish below takes the plain flag.  The pending and deep
+		 * folds do the same.
 		 *
-		 * But a run longer than a skip pointer can encode is not
-		 * unspellable.  cds_ft_insert builds exactly that shape for a
-		 * long unique suffix: ONE compressed node, published through a
-		 * PLAIN compressed flag.  ft_publish_compressed picks the
-		 * encoding by length, and verify accepts it.  So build the same
-		 * node here, and let the publish below take the plain flag.
-		 * The only bound left is the node's own 8-bit length.  A key
-		 * of FT_MAX_KEY_LEN bytes below a non-root boundary cannot
-		 * reach it.
+		 * The only bound left is the node's own 8-bit length.  Below
+		 * the root, a key of FT_MAX_KEY_LEN bytes cannot reach it (see
+		 * the static bounds after struct cds_ft_compressed_node).  So
+		 * the check below is only a guard.  Past the bound, the pending
+		 * and deep folds refuse (-EDOM), and an ordinary merge declines
+		 * (return 1).
 		 */
 		if (merged_len > UINT8_MAX) {
+			if (pending_cn || deep_fold)
+				return -EDOM;
 			if (!record_only)
 				ft_flip_txn_destroy(txn);
 			return 1;
 		}
 #else
-		/* Merge does not apply: caller falls back (fences cleared). */
+		/*
+		 * Red control: decline every run past FT_SKIP_LEN_MAX
+		 * (fences cleared).
+		 */
+		if (pending_cn || deep_fold)
+			return -EDOM;
 		if (!record_only)
 			ft_flip_txn_destroy(txn);
 		return 1;
@@ -5284,9 +5249,10 @@ int ft_detach_node(struct cds_ft *ft,
 					 *   adjacent compressed nodes;
 					 * - the replace_ptr fallback
 					 *   publishes a one-child internal.
-					 * An over-long run is still
-					 * refused, by the merge's own
-					 * FT_SKIP_LEN_MAX arm.
+					 * A run longer than a compressed
+					 * node can hold (UINT8_MAX bytes)
+					 * is still refused, by the merge's
+					 * own over-long arm.
 					 *
 					 * ☠ ...BUT ONLY WHERE THE RUN HAS
 					 * AN OWNER TO LEAVE.  The absorption
