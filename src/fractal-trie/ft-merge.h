@@ -2154,7 +2154,9 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 
 	/*
 	 * Take or create the flip-txn.  It needs:
-	 * - one latch per dst-origin re-parent edge;
+	 * - up to two latches per dst-origin re-parent edge: the child's
+	 *   parent word and, for a child with metadata, its slot offset
+	 *   (ft_glue_record_back_edge_slot);
 	 * - one for the merge-point forward slot;
 	 * - @ms_cap for the ordered-list interleave's boundary edges;
 	 * - one per collided duplicate-chain splice (the src run tail-append,
@@ -2215,7 +2217,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 			txn = NULL;
 		}
 		if (txn && !ft_flip_txn_reserve(txn,
-				nr_dst + 1 + ms_cap + gd.cap_free
+				2 * nr_dst + 1 + ms_cap + gd.cap_free
 					+ 2 * gd.nr_splices /* forward link + the head's prev */
 					+ 1 /* §4.B parent guard */
 					/* + count walk: the (merged_keys - cnt_dst) nr_keys ancestor

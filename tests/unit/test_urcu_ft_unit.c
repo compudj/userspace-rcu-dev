@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 445 in every build, and 524
+ * NR_TESTS_DLM_FAULT groups counted above: 446 in every build, and 525
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (524 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (525 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (445 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (446 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -13354,6 +13354,149 @@ static int test_merge_rerooted_glue_ordered_exclusive_dst(void)
 	for (shape = 0; shape < 3; shape++)
 		ret |= merge_rerooted_glue_ordered(shape, true);
 	return ret;
+}
+
+/*
+ * Merge the keys under prefix "zone" of a large source into a destination
+ * which already holds keys under that prefix.  The keys of the two tries
+ * interleave, so the merge splices many edges, and each back edge records
+ * its parent word and its slot offset in one transaction.  After the merge,
+ * the destination must hold every key, each with the node it was inserted
+ * with.  The source must be empty.  The test runs once with the ordered
+ * list off and once with it on.
+ *
+ * FT_TEST_MERGE_N sets the keys per trie (at most MERGE_LARGE_N).
+ * FT_TEST_MERGE_LIST=0 or 1 runs only that leg.
+ */
+#define MERGE_LARGE_N	20000
+
+static void merge_large_key(uint8_t *k, uint64_t i)
+{
+	/*
+	 * Spread i over 64 bits, so that the keys of the two tries interleave.
+	 * A multiply by an odd constant is a bijection, so the keys stay unique.
+	 */
+	uint64_t v = i * 0x9E3779B97F4A7C15ULL;
+	unsigned int b;
+
+	memcpy(k, "zone", 4);
+	for (b = 0; b < 8; b++)
+		k[4 + b] = (uint8_t) (v >> (56 - 8 * b));
+}
+
+static int merge_large_populated_dst(bool list)
+{
+	const char *leg = list ? "list on" : "list off";
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *dst = NULL, *src = NULL;
+	struct cds_ft_iter *iter = NULL;
+	struct ft_test_node **n;
+	enum cds_ft_status s;
+	uint8_t k[12];
+	uint64_t i, nkeys = 0;
+	int ret = -1;
+
+	n = (struct ft_test_node **) calloc(2 * MERGE_LARGE_N, sizeof(*n));
+	if (getenv("FT_TEST_MERGE_N"))
+		nkeys = strtoull(getenv("FT_TEST_MERGE_N"), NULL, 0);
+	if (!nkeys || nkeys > MERGE_LARGE_N)
+		nkeys = MERGE_LARGE_N;
+	if (getenv("FT_TEST_MERGE_LIST") &&
+	    atoi(getenv("FT_TEST_MERGE_LIST")) != (int) list) {
+		free(n);
+		return 0;
+	}
+	if (!n)
+		abort();
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
+	cds_ft_group_attr_set_ordered_list(attr, list);
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &dst) < 0 ||
+	    cds_ft_create(group, NULL, &src) < 0 ||
+	    cds_ft_iter_create(dst, &iter) < 0)
+		abort();
+
+	/* Keys 0 .. N-1 go to the destination, N .. 2N-1 to the source. */
+	for (i = 0; i < 2 * nkeys; i++) {
+		n[i] = node_alloc(i);
+		merge_large_key(k, i);
+		rcu_read_lock();
+		s = cds_ft_insert(i < nkeys ? dst : src, k, sizeof(k),
+			&n[i]->node);
+		rcu_read_unlock();
+		if (s < 0) {
+			fprintf(stderr, "merge_large_populated_dst (%s): "
+				"insert %" PRIu64 ": %s\n", leg, i,
+				cds_ft_status_to_string(s));
+			goto out;
+		}
+	}
+	cds_ft_make_exclusive(src);	/* cross-trie src must be exclusive */
+	s = cds_ft_merge(dst, (const uint8_t *) "zone", 4, src);
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_large_populated_dst (%s): merge: %s\n",
+			leg, cds_ft_status_to_string(s));
+		goto out;
+	}
+
+	rcu_read_lock();
+	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+	    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_large_populated_dst (%s): verify "
+			"failed\n", leg);
+		rcu_read_unlock();
+		goto out;
+	}
+	if (cds_ft_count_keys(dst) != 2 * nkeys ||
+	    cds_ft_count_keys(src) != 0) {
+		fprintf(stderr, "merge_large_populated_dst (%s): counts dst "
+			"%lu src %lu, want %" PRIu64 " and 0\n", leg,
+			cds_ft_count_keys(dst), cds_ft_count_keys(src),
+			2 * nkeys);
+		rcu_read_unlock();
+		goto out;
+	}
+	for (i = 0; i < 2 * nkeys; i++) {
+		merge_large_key(k, i);
+		cds_ft_iter_set_key(iter, k, sizeof(k));
+		cds_ft_lookup(dst, iter);
+		if (cds_ft_iter_node(iter) != &n[i]->node) {
+			fprintf(stderr, "merge_large_populated_dst (%s): key "
+				"%" PRIu64 " not found on its node\n", leg, i);
+			rcu_read_unlock();
+			goto out;
+		}
+	}
+	rcu_read_unlock();
+	ret = 0;
+out:
+	if (iter)
+		cds_ft_iter_destroy(iter);
+	drain_trie(dst);
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	cds_ft_destroy(dst);
+	cds_ft_group_destroy(group);
+	free(n);
+	return ret;
+}
+
+static int test_merge_large_populated_dst(void)
+{
+	if (!cds_ft_merge_enabled()) {
+		diag("test_merge_large_populated_dst: skipped, merge "
+			"compiled out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	if (merge_large_populated_dst(false))
+		return -1;
+	return merge_large_populated_dst(true);
 }
 
 /*
@@ -55988,6 +56131,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_rerooted_glue_ordered_key_shorter);
 	RUN_TEST(test_merge_rerooted_glue_ordered_exclusive_dst);
 	RUN_TEST(test_merge_at_empty_dst_root_listoff);
+	RUN_TEST(test_merge_large_populated_dst);
 	RUN_TEST(test_merge_src_prefix_promote);
 	RUN_TEST(test_merge_subpos_branch_reserve);
 	RUN_TEST(test_merge_rerooted_nosplit_ordered_atnode);
