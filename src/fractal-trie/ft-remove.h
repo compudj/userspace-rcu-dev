@@ -713,53 +713,6 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 	}
 }
 
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-/*
- * ft_canonicalize_chain_compress: collapse a non-root 1-child internal
- * node with no external_nodes into a single compressed node.  Merge it
- * with an adjacent compressed parent/child through the 4-case
- * chain-merge:
- *
- *  - parent non-compressed, child non-compressed:
- *      [iter_internal] -> [new_cn(1 byte)]; child preserved.
- *  - parent non-compressed, child compressed:
- *      [iter_internal, child_cn] -> [new_cn(1 + child_cn.len bytes)];
- *      new_cn.child = child_cn.child.
- *  - parent compressed, child non-compressed:
- *      [parent_cn, iter_internal] -> [new_cn(parent_cn.len + 1 bytes)];
- *      new_cn.child = surviving_child.
- *  - parent compressed, child compressed:
- *      [parent_cn, iter_internal, child_cn] ->
- *      [new_cn(parent_cn.len + 1 + child_cn.len bytes)];
- *      new_cn.child = child_cn.child.
- *
- * This preserves the "no two adjacent compresseds" invariant: the new
- * node absorbs adjacent compressed neighbours.  The merged length must
- * fit in the node's 8-bit len.  A run below the root never exceeds it
- * (see the static bounds after struct cds_ft_compressed_node).
- *
- * If the merge fails, the 1-child internal stays.  The merge fails on an
- * allocation failure, or with -EAGAIN when its lock-set acquire loses to
- * another writer.  In a group with skip-compressed on, cds_ft_verify
- * rejects that node.  So each removal in such a group re-checks the
- * holder under its lock.  If the removal would leave a 1-child internal,
- * it re-plans and folds the collapse into its own commit.  The re-plans
- * are in ft_unchain_clear_leaves_residue, ft_detach_node,
- * _cds_ft_remove_locked and _cds_ft_remove_all_locked.  In testing, no
- * group with skip-compressed on has reached this function.
- *
- * Preconditions (caller asserts):
- *   - iter_meta nr_child == 1
- *   - @iter_meta->external_nodes == NULL
- *   - @iter_meta->parent != NULL  (non-root)
- *
- * @iter_node_flag: the 1-child internal being collapsed.
- * @iter_meta:      its metadata.
- * @slot_ptr:       parent slot pointing to @iter_node_flag.  Used only
- *                  when the parent is non-compressed; compressed parents
- *                  resolve their own slot via parent_slot_offset.
- */
-#endif	/* FEATURE_FT_SKIP_COMPRESSED */
 /*
  * Freeze-on-free (doc §4.B) for the ft_detach_node branch-2 orphan chain: mark
  * every collected orphan, and the trailing skip-target, dead.
@@ -1129,6 +1082,36 @@ struct ft_chain_compress_reclaim {
  * ft_chain_compress_fused: the fused-merge primitive behind the
  * chain-compress canonicalization.
  *
+ * A removal can leave a non-root internal node with one child and no
+ * external_nodes.  The canonical shape does not allow that node.  This
+ * function replaces it by one compressed node, merged with an adjacent
+ * compressed parent or child.  Four cases:
+ *
+ *  - parent non-compressed, child non-compressed:
+ *      [iter_internal] -> [new_cn(1 byte)]; child preserved.
+ *  - parent non-compressed, child compressed:
+ *      [iter_internal, child_cn] -> [new_cn(1 + child_cn.len bytes)];
+ *      new_cn.child = child_cn.child.
+ *  - parent compressed, child non-compressed:
+ *      [parent_cn, iter_internal] -> [new_cn(parent_cn.len + 1 bytes)];
+ *      new_cn.child = surviving_child.
+ *  - parent compressed, child compressed:
+ *      [parent_cn, iter_internal, child_cn] ->
+ *      [new_cn(parent_cn.len + 1 + child_cn.len bytes)];
+ *      new_cn.child = child_cn.child.
+ *
+ * This keeps the "no two adjacent compresseds" invariant: the new node
+ * absorbs its compressed neighbours.  The merged length must fit in the
+ * node's 8-bit len.  A run below the root never exceeds it (see the
+ * static bounds after struct cds_ft_compressed_node).
+ *
+ * A removal may plan without the merge, then find under its lock that it
+ * would leave such a node.  It then re-plans, and the next attempt takes
+ * the merge.  The re-plans are in ft_unchain_clear_leaves_residue,
+ * ft_detach_node, _cds_ft_remove_locked and _cds_ft_remove_all_locked.
+ * If the merge fails (-ENOMEM, -EAGAIN), nothing is published: the
+ * removal fails or retries as a whole.
+ *
  * Build the merged compressed @new_cn INVISIBLY (rcu-mutation build phase)
  * from the surviving child the caller supplies.  Then commit the whole
  * transition in ONE flip:
@@ -1161,7 +1144,7 @@ struct ft_chain_compress_reclaim {
  *   the SAME unlink strands (ft_detach_node's branch-2 prune).  Each node's
  *   freeze-on-free tombstone is recorded INTO the merge flip, so it freezes
  *   atomically with the collapse.  The txn reservation grows to cover them.
- *   The standalone canonicalize and chain-leaf callers pass NULL/0/NULL:
+ *   The chain-leaf callers pass NULL/0/NULL:
  *   their flip retires no extra chain.
  *
  * Return:
@@ -2047,7 +2030,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 * (R3 fold).  When this merge retires a key, that is top - 1: the
 	 * collapsed top node's count minus the disappearing key.  A
 	 * @count_delta of 0 copies the count verbatim, as before.  That is a
-	 * count-neutral canonicalize, or a leaf-detach whose -1 the caller
+	 * count-neutral move detach, or a leaf-detach whose -1 the caller
 	 * still pre-decrements.  No-op when !rank_stats.
 	 *
 	 * ONE OWNER EACH under the @pending_child fold:
@@ -2705,58 +2688,6 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	return 0;
 }
 
-/*
- * Run the post-removal chain-compress prune as a standalone second flip.
- * Compute the surviving child from the (already-committed) 1-child boundary
- * and fuse no ordered-cell edge.
- *
- * The fused-merge primitive above is the preferred path: the prune rides
- * the removal's own flip.  This wrapper runs after a removal that did not
- * take that path and left a 1-child internal.  With skip-compressed on, no
- * removal is expected to commit such a node (see the comment on the 4-case
- * merge, after ft_detach_node_replace_compressed_parent).  An allocation
- * failure or a lost race (-EAGAIN) is skipped silently: the prune is
- * best-effort once the removal has already published.
- */
-static
-void ft_canonicalize_chain_compress(struct cds_ft *ft,
-		struct cds_ft_inode_flag *iter_node_flag,
-		const struct ft_lock_ctx *ctx,
-		struct cds_ft_metadata *iter_meta)
-{
-	uint8_t surviving_byte = 0;
-	struct cds_ft_inode_flag *surviving_child;
-
-	surviving_child = ft_node_get_minmax(ft, iter_node_flag,
-		&surviving_byte, FT_LEFTMOST,
-		false /* writer; no validation */);
-	if (!surviving_child)
-		return;
-	/*
-	 * INTENT: this is a pure canonicalize.  It removes nothing.  The
-	 * caller's gate (ft-remove.h, the post-detach fold) has already
-	 * asserted the boundary carries NO external head.  So that is what
-	 * the callee must still find under the mark, and there is no body
-	 * child to detach.
-	 */
-	{
-		const struct ft_chain_compress_intent intent = {
-			.detach_child = NULL,
-			.expect_ext = NULL,
-			.detach_byte = 0,
-		};
-
-		(void) ft_chain_compress_fused(ft, iter_node_flag, ctx,
-			iter_meta,
-			surviving_child, surviving_byte,
-			1 /* already-committed 1-child boundary */, NULL, NULL,
-			NULL, 0, NULL, NULL, 0 /* no orphan chain */,
-			NULL, 0 /* no freeze_leaf */,
-			0 /* count-neutral canonicalize */, 0,
-			NULL, false, NULL /* no pending publish */,
-			&intent, NULL);
-	}
-}
 #endif
 
 /*
@@ -2953,13 +2884,12 @@ int ft_detach_node(struct cds_ft *ft,
 	bool prev_external_nodes_found = false;
 	/*
 	 * Set when the pure-delete leaves the surviving boundary a non-root
-	 * 1-child no-external internal whose SKIP_X canonical form is a merged
+	 * 1-child no-external internal whose canonical form is a merged
 	 * compressed node.  The chain-compress prune is then FUSED into the
 	 * key-removal commit: build the merged node, replace the boundary in
-	 * ONE flip.  This bypasses ft_node_replace_ptr and the standalone
-	 * post-detach canonicalize.  There is no intermediate
-	 * recompacted/in-place node and no transient non-canonical state.
-	 * See ft_chain_compress_fused.
+	 * ONE flip.  This bypasses ft_node_replace_ptr.  There is no
+	 * intermediate recompacted/in-place node and no transient
+	 * non-canonical state.  See ft_chain_compress_fused.
 	 */
 	bool boundary_fused = false;
 	/*
@@ -5232,8 +5162,7 @@ int ft_detach_node(struct cds_ft *ft,
 		 * - a SKIP_X dual;
 		 * - the dead cell's unsplice.
 		 * This bypasses ft_node_replace_ptr entirely, so no
-		 * intermediate 1-child node is ever published.  It also
-		 * bypasses the standalone post-detach canonicalize below.
+		 * intermediate 1-child node is ever published.
 		 *
 		 * The boundary has exactly 2 live children here, and it
 		 * drops to 1.  The surviving child is the one NOT being
@@ -6976,50 +6905,6 @@ int ft_detach_node(struct cds_ft *ft,
 		 */
 		assert(count_folded || !count_delta || !ft->rank_stats);
 
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-		/*
-		 * Post-detach canonicalization.  The surviving ancestor may
-		 * now be a non-root internal with exactly 1 live child and
-		 * no external_nodes attached.  If so, fold it via the
-		 * chain-compress 4-case merge (canonical form under
-		 * SKIP_COMPRESSED).
-		 */
-		/*
-		 * ☠ NEVER ON THE FOLD (@record_only).  This is a STANDALONE
-		 * SECOND FLIP.  Under the fold the caller's one-decide txn
-		 * has NOT COMMITTED yet.  Canonicalizing here publishes over
-		 * a plan the caller still holds.  Measured:
-		 * ft_skip_reanchor's assert(0), the up-walk landing on a
-		 * mid-plan parent chain.
-		 *
-		 * This canonicalization has nothing to do on the fold.  The
-		 * fold leaves no 1-child internal:
-		 * - a merged run longer than FT_SKIP_LEN_MAX is written with
-		 *   a plain compressed flag;
-		 * - the pending and deep-fold shapes refuse such a run
-		 *   (-EDOM);
-		 * - the pending-publish sibling shape is either FUSED with
-		 *   the @pending_child substitution or refused whole.
-		 * Only a run over 255 bytes would fall back to the
-		 * recompaction above, and the static bounds after struct
-		 * cds_ft_compressed_node rule that out.
-		 */
-		if (!record_only &&
-		    ft_meta_nr_child(iter_meta) == 1 &&
-		    !rcu_dereference(iter_meta->external_nodes) &&
-		    ft_parent_node(
-			    rcu_dereference(iter_meta->parent_word)) != NULL) {
-			/*
-			 * Post-commit: the structural commit consumed its own
-			 * registry, so only the orphan marks this op still owns
-			 * are held.
-			 */
-			lctx.held.txn = NULL;
-			lctx.held.nr_extra = (unsigned int) nr_orphan_locked;
-			ft_canonicalize_chain_compress(ft, iter_node_flag,
-				&lctx, iter_meta);
-		}
-#endif
 	}
 	/*
 	 * Deferred branch-2 orphan free (see @orphan_free).  It runs AFTER the
@@ -9455,17 +9340,14 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				 * before our take changes the answer.
 				 * Clearing the last external of a
 				 * 1-child node leaves a 1-child keyless
-				 * internal, which cds_ft_verify refuses
-				 * in skip mode.  The post-prune below
-				 * is a separate flip that loses under
-				 * contention.  That leaves the
-				 * residue.  Under the holder's lock
-				 * nr_child is exact.  Re-plan, and the
-				 * next attempt takes the fused
+				 * internal, which the canonical shape
+				 * does not allow.  Under the holder's
+				 * lock nr_child is exact.  Re-plan, and
+				 * the next attempt takes the fused
 				 * collapse.
 				 */
 				if (!fused_declined &&
-				    ft_group_skip_compressed(ft->group) &&
+				    ft_group_canonical_compressed(ft->group) &&
 				    ft_meta_nr_child_load(holder_meta) == 1 &&
 				    ft_meta_has_parent_node(
 						holder_meta)) {
@@ -9484,34 +9366,6 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				}
 				if (ret == 0 && fuse_remove)
 					pub.armed = true;
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-				/*
-				 * Prune a 1-child holder left by this removal,
-				 * best-effort, with the standalone second flip.
-				 * Only on a successful unlink.  No known case
-				 * reaches it.  The merge above declines only
-				 * for a run over 255 bytes, which the static
-				 * bounds rule out.  A peer whose removal would
-				 * leave the holder with one child re-checks
-				 * under its lock.  It folds the collapse into
-				 * its own commit.  If the prune cannot merge,
-				 * the 1-child internal stays.
-				 *
-				 * Load the head atomically, and resolve it: a
-				 * peer's commit may store this word at the same
-				 * time (ThreadSanitizer reported it).  It is a
-				 * hint: the collapse re-checks under its lock.
-				 */
-				if (ret == 0 && ft_group_skip_compressed(ft->group) &&
-				    !ft_dereference_external(
-					holder_meta->external_nodes) &&
-				    ft_meta_nr_child_load(holder_meta) == 1 &&
-				    ft_meta_has_parent_node(holder_meta)) {
-					ft_canonicalize_chain_compress(
-						ft, holder_flag, &lctx,
-						holder_meta);
-				}
-#endif
 			}
 		} else {
 			/* Duplicates remain: head promotion (fresh-cell swap). */
@@ -10383,9 +10237,9 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		 * children.  It never leaves a childless (dead-end) internal.
 		 * A trie WITHOUT the optional ordinal cell list would break
 		 * on such a node.  Its ordered traversal descends the
-		 * structure, and a dead-end branch has no entry to find.  The
-		 * only follow-up is canonicalizing a now-single-child holder
-		 * under skip builds.
+		 * structure, and a dead-end branch has no entry to find.  A
+		 * holder left with a single child is merged by the fused
+		 * collapse below.
 		 */
 		{
 			bool prefix_fused = false, fused_declined = false;
@@ -10571,9 +10425,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				 * peer that removed a child before the lock
 				 * above changes the answer.  The clear would
 				 * then leave a 1-child keyless internal,
-				 * which skip mode refuses.  The post-prune
-				 * below is a separate commit.  It can lose
-				 * to a peer and leave that node.
+				 * which the canonical shape does not
+				 * allow.
 				 *
 				 * The holder is held and nothing is recorded
 				 * yet: re-plan.  The retry reads one child
@@ -10685,31 +10538,6 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					 */
 					pub.armed = true;
 					assert(ft_meta_nr_child(holder_meta) > 0);
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-					/*
-					 * Prune a 1-child holder left by this
-					 * removal, best-effort, with the
-					 * standalone second flip.  No known
-					 * case reaches it.  The merge above
-					 * declines only for a run over 255
-					 * bytes, which the static bounds rule
-					 * out.  A peer whose removal would
-					 * leave the holder with one child
-					 * re-checks under its lock.  It folds
-					 * the collapse into its own commit.
-					 * If the prune cannot merge, the
-					 * 1-child internal stays.
-					 */
-					if (ft_group_skip_compressed(ft->group) &&
-					    ft_meta_nr_child_load(
-							holder_meta) == 1 &&
-					    ft_meta_has_parent_node(
-							holder_meta)) {
-						ft_canonicalize_chain_compress(
-						ft, holder_flag, &lctx,
-						holder_meta);
-					}
-#endif
 				}
 			}
 		}

@@ -1205,8 +1205,6 @@ LTTNG_UST_TRACEPOINT_EVENT(cds_ft, recompact_head_snap,
  *
  * Caller discriminators:
  * - plan_nr_child 2 => the shape-D detach fold;
- * - otherwise, dead_cell/freeze_leaf both NULL =>
- *   ft_canonicalize_chain_compress;
  * - otherwise, freeze_leaf set => the leaf-removal collapse;
  * - otherwise, dead_cell alone => the prefix chain-head collapse.
  */
