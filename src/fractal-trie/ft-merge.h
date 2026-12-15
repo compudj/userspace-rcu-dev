@@ -476,11 +476,12 @@ void ft_merge_advance(struct cds_ft_compressed_node *cn, unsigned int next_off,
  * cn->key_bytes[off+1 .. len) down to cn's (live) child.  The parent branch's
  * slot consumes the byte cn->key_bytes[off], so this builds the part below it:
  *
- *   suffix_len == 0:                  the bare live child (no fresh node; the
- *                                     parent frame's Pass 2 wires it).
- *   suffix_len == 1 (non-skip):       a 1-child internal node.
- *   suffix_len >= 2, or == 1 (skip):  a fresh compressed node, returned in its
- *                                     skip-published form.
+ *   - suffix_len == 0: the bare live child (no fresh node; the parent
+ *     frame's Pass 2 wires it).
+ *   - suffix_len == 1, without the canonical shape: a 1-child internal
+ *     node.
+ *   - suffix_len >= 2, or == 1 with the canonical shape: a fresh
+ *     compressed node, returned in its published form.
  *
  * This mirrors the old-direction suffix of ft_split_compressed_graft_build.
  * The back-pointer of cn's (live) child is deferred into @c->gd with
@@ -505,7 +506,7 @@ struct cds_ft_inode_flag *ft_merge_materialize_suffix(struct ft_merge_ctx *c,
 	*ck_ret = child_keys;
 	if (suffix_len >= 2
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-			|| (suffix_len == 1 && ft_group_skip_compressed(ft->group))
+			|| (suffix_len == 1 && ft_group_canonical_compressed(ft->group))
 #endif
 	   ) {
 		struct cds_ft_compressed_node *sfx;
@@ -534,7 +535,7 @@ struct cds_ft_inode_flag *ft_merge_materialize_suffix(struct ft_merge_ctx *c,
 		 */
 		return plain;
 	} else if (suffix_len == 1) {
-		/* 1-child internal suffix (non-skip-compressed). */
+		/* 1-child internal suffix (no canonical shape). */
 		struct cds_ft_inode_flag *dest = NULL;
 
 		ret = ft_node_set_nth(ft, &dest, cn->key_bytes[off + 1],
@@ -2098,7 +2099,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * internal merge top.  When S and D contribute exactly one shared byte
 	 * (a churned "ab"-prefix shape), ft_merge_build returns M as a 1-child
 	 * internal with no external_nodes.  That is forbidden at a non-root
-	 * position under skip mode (chain-compress invariant).  cds_ft_verify
+	 * position in the canonical shape.  cds_ft_verify
 	 * catches it at the merge depth.  Collapse it to a 1-byte compressed
 	 * via the glue.  Only the TOP M can hit this.  Its lone child can lead
 	 * to a live dst head, when both sides hold the same single key.  The

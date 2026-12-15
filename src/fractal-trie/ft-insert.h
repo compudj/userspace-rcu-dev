@@ -2282,16 +2282,15 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 	/*
 	 * Build suffix -> old child.
 	 *
-	 * Under SKIP_COMPRESSED, suffix_len >= 1 must produce a
-	 * compressed (skip-encoded) node.  A 1-child internal at this
-	 * level would violate the chain-compress invariant, and verify
-	 * rejects it.  Under non-SC mode, suffix_len == 1 historically
-	 * produced an internal node.  That is still acceptable: the
-	 * invariant only applies in skip mode.
+	 * Where the group keeps the canonical shape
+	 * (ft_group_canonical_compressed), suffix_len >= 1 must produce a
+	 * compressed node: cds_ft_verify rejects a 1-child internal here.
+	 * In a build without FEATURE_FT_SKIP_COMPRESSED, suffix_len == 1
+	 * still produces an internal node.
 	 */
 	if (suffix_len >= 2
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-			|| (suffix_len == 1 && ft_group_skip_compressed(ft->group))
+			|| (suffix_len == 1 && ft_group_canonical_compressed(ft->group))
 #endif
 	   ) {
 		struct cds_ft_compressed_node *sfx;
@@ -2328,9 +2327,9 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		struct cds_ft_inode_flag *dest = NULL;
 
 		/*
-		 * 1-child internal suffix (non-SC).  The live cn->child is its
-		 * only child, so this node is a cluster-leaf.  Defer
-		 * cn->child's back-pointer.
+		 * 1-child internal suffix (no canonical shape).  The live
+		 * cn->child is its only child, so this node is a cluster-leaf.
+		 * Defer cn->child's back-pointer.
 		 */
 		ret = ft_node_set_nth(ft, &dest,
 			cn->key_bytes[remaining + 1],
@@ -2443,11 +2442,10 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		created[nr_created++] = top_flag;
 	} else if (remaining == 1) {
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-		if (ft_group_skip_compressed(ft->group)) {
+		if (ft_group_canonical_compressed(ft->group)) {
 			/*
 			 * 1-byte prefix: emit a 1-byte compressed instead of a
-			 * 1-child internal (canonical form under
-			 * SKIP_COMPRESSED).
+			 * 1-child internal (the canonical shape).
 			 */
 			struct cds_ft_compressed_node *pfx;
 			struct cds_ft_metadata *pfx_meta;

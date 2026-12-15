@@ -84,12 +84,12 @@ struct cds_ft_inode_flag *ft_build_branch(struct cds_ft *ft,
 
 	/*
 	 * Try compression over [compress_start, end).  Floor is len 1.
-	 * Under FEATURE_FT_SKIP_COMPRESSED a 1-byte compressed publishes
-	 * as a SKIP_X-tagged slot pointer (free dispatch).  It is the
-	 * canonical replacement for what would otherwise be a non-root
-	 * 1-child internal node.  In glue mode ft_try_compress_chain
-	 * defers the live leaf's back-pointer (and absorbs a compressed
-	 * canonicalization-wrapper @leaf into this compressed).
+	 * A 1-byte compressed is the canonical replacement for what would
+	 * otherwise be a non-root 1-child internal node.  In skip mode it
+	 * publishes as a SKIP_X-tagged slot pointer (free dispatch).  In
+	 * glue mode ft_try_compress_chain defers the live leaf's
+	 * back-pointer (and absorbs a compressed canonicalization-wrapper
+	 * @leaf into this compressed).
 	 */
 	if (end >= compress_start + 1) {
 		struct cds_ft_inode_flag *compressed;
@@ -243,11 +243,11 @@ void ft_free_branch_unpublished(struct cds_ft *ft,
 /*
  * ft_compress_single_child_if_needed: convert a 1-child internal node
  * (no external_nodes) to a compressed/skip-encoded node when the trie
- * group has skip-compressed enabled.  Used at graft sites where a
- * moved root is being placed at a non-root position.  The moved root
- * was an internal at trie-root position.  Under skip mode, a non-root
- * 1-child internal without external_nodes must be a compressed
- * (chain-compress invariant).
+ * group keeps the canonical shape (ft_group_canonical_compressed).
+ * Used at graft sites where a moved root is being placed at a non-root
+ * position.  The moved root was an internal at trie-root position.  A
+ * non-root 1-child internal without external_nodes must be a compressed
+ * node (the canonical shape).
  *
  * Two cases on the single child:
  *  - non-compressed:    build a 1-byte cn(byte) -> single_child.
@@ -255,17 +255,17 @@ void ft_free_branch_unpublished(struct cds_ft *ft,
  *    skip-encoded):     chain-merge -- build a cn(byte ++
  *                       single_cn.key_bytes) -> single_cn.child,
  *                       free the absorbed cn.  Bounded by
- *                       FT_SKIP_LEN_MAX; on overflow leave @child
+ *                       FT_CN_LEN_MAX; on overflow leave @child
  *                       unchanged.
  *
  * Returns the converted compressed/skip-encoded flag on success.
  * Returns @child unchanged when conversion isn't applicable (and the
  * unchanged @child is itself canonical at the target position):
- *   - skip-compressed mode is disabled,
+ *   - the group does not keep the canonical shape,
  *   - @child is not an internal node,
  *   - @child has more than one child,
  *   - @child has external_nodes attached,
- *   - chain-merge length would overflow FT_SKIP_LEN_MAX.
+ *   - chain-merge length would overflow FT_CN_LEN_MAX.
  * Returns (void *)(long)-ENOMEM on allocation failure.  Conversion WAS
  * required (a non-root 1-child internal) but could not be done.  So the
  * caller must NOT publish @child non-canonically: it must fail the
@@ -304,7 +304,7 @@ struct cds_ft_inode_flag *ft_compress_single_child_if_needed(struct cds_ft *ft,
 	struct cds_ft_inode_flag *cflag;
 	unsigned int cn_len;
 
-	if (!ft_group_skip_compressed(ft->group))
+	if (!ft_group_canonical_compressed(ft->group))
 		return child;
 	if (!ft_node_internal(child))
 		return child;

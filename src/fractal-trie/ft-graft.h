@@ -618,11 +618,10 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		/*
 		 * COLLAPSE, not replace.  BP has exactly two children and no keys
 		 * of its own.  Dropping the moved arm would leave a ONE-CHILD
-		 * internal.  That is not a legal shape in skip mode
-		 * (ft_verify: "1 child and no external_nodes (should be a 1-byte
-		 * compressed)").  So copying BP minus the arm is the wrong
-		 * answer here.  The old direction is ONE RUN and BP goes away
-		 * entirely:
+		 * internal.  The canonical shape does not allow it
+		 * (ft_verify: "1 child and no external_nodes").  So copying BP
+		 * minus the arm is the wrong answer here.  The old direction is
+		 * ONE RUN and BP goes away entirely:
 		 *
 		 *   [cn suffix] ++ [surviving ordinal] (++ [absorbed run]) -> subtree
 		 *
@@ -869,7 +868,7 @@ no_old_dir_replace:
 	 */
 	if (suffix_len >= 2
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-			|| (suffix_len == 1 && ft_group_skip_compressed(ft->group))
+			|| (suffix_len == 1 && ft_group_canonical_compressed(ft->group))
 #endif
 	   ) {
 		struct cds_ft_compressed_node *sfx;
@@ -914,7 +913,9 @@ no_old_dir_replace:
 	} else if (suffix_len == 1) {
 		struct cds_ft_inode_flag *dest = NULL;
 
-		/* 1-child internal suffix (non-SC): cluster-leaf. */
+		/*
+		 * 1-child internal suffix (no canonical shape): cluster-leaf.
+		 */
 		ret = ft_node_set_nth(ft, &dest,
 				cn->key_bytes[diverge_pos + 1],
 				cn_child, NULL, NULL, true);
@@ -1147,7 +1148,7 @@ old_dir_built:
 		top_flag = ft_publish_compressed(ft, pfx, top_flag);
 	} else if (diverge_pos == 1) {
 #ifdef FEATURE_FT_SKIP_COMPRESSED
-		if (ft_group_skip_compressed(ft->group)) {
+		if (ft_group_canonical_compressed(ft->group)) {
 			struct cds_ft_compressed_node *pfx;
 			struct cds_ft_metadata *pfx_meta;
 
@@ -1311,9 +1312,9 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 	gctx.held.outer = outer;
 
 	/*
-	 * Skip-mode chain-compress invariant: under SPECULATIVE-mode tries,
-	 * non-root 1-child internals without external_nodes must be a
-	 * compressed.  graft_payload may be the source trie's old root (a
+	 * The canonical shape: under SPECULATIVE-mode tries, non-root
+	 * 1-child internals without external_nodes must be a compressed.
+	 * graft_payload may be the source trie's old root (a
 	 * 1-child internal is permitted at root, forbidden at the non-root
 	 * position we are placing it in).  Canonicalize per branch -- deferred
 	 * past the POPULATED_ERROR check so that on failure the caller can

@@ -3115,6 +3115,20 @@ bool ft_group_skip_compressed(const struct cds_ft_group *group)
 {
 	return group->flags & CDS_FT_FLAG_SKIP_COMPRESSED;
 }
+
+/*
+ * Return true when @group keeps the canonical compressed shape.  In that
+ * shape, a non-root internal node with one child and no external_nodes is
+ * a compressed node, merged with any compressed neighbour.  The shape does
+ * not depend on the pointer encoding, which ft_group_skip_compressed()
+ * picks.  The code which builds the shape needs FEATURE_FT_SKIP_COMPRESSED.
+ * So for now this is true in such a build, and false in the others.
+ */
+static inline
+bool ft_group_canonical_compressed(const struct cds_ft_group *group __attribute__((unused)))
+{
+	return true;
+}
 #else
 static inline
 bool ft_node_skip_compressed(struct cds_ft_inode_flag *node __attribute__((unused)))
@@ -3153,6 +3167,12 @@ struct cds_ft_compressed_node *ft_skip_to_compressed(const struct cds_ft *ft,
 
 static inline
 bool ft_group_skip_compressed(const struct cds_ft_group *group __attribute__((unused)))
+{
+	return false;
+}
+
+static inline
+bool ft_group_canonical_compressed(const struct cds_ft_group *group __attribute__((unused)))
 {
 	return false;
 }
