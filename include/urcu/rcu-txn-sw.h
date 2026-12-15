@@ -245,8 +245,9 @@ void urcu_txn_sw_group_commit(struct urcu_txn_sw_group *group)
  * It returns enum urcu_txn_status: OK on commit, or MEMORY_ERROR if a
  * reserve()/record() (or the lazy group block) allocation failed -- never ABORT
  * (a single updater has no contention).  An embedder checks only commit()'s
- * status: the stack handle needs no destroy, and there is no create()==NULL
- * checkpoint.  Fresh nodes are the embedder's; the txn never tracks them.
+ * status: the stack handle needs no destroy (commit() or discard() frees what
+ * it allocated), and there is no create()==NULL checkpoint.  Fresh nodes are
+ * the embedder's; the txn never tracks them.
  *
  * OOM is sticky: a reserve()/record() that cannot allocate latches the handle
  * into URCU_TXN_SW_OOM and a later commit() reports MEMORY_ERROR (and frees
@@ -316,7 +317,11 @@ urcu_static_assert(!(offsetof(struct urcu_txn_sw_block, latches) % 16),
 		urcu_txn_sw_block_latches_aligned);
 
 /*
- * Transaction handle: a small on-stack object with no allocation of its own.
+ * Transaction handle: a small on-stack object.  Unless it uses caller
+ * storage (urcu_txn_sw_init_inline()), its first record() allocates the
+ * record array.  A lookup in a large write set also allocates the RYW index
+ * (see URCU_TXN_SW_HASH_MIN).  commit() or discard() frees both, so every
+ * handle must end in one of the two.
  * The record array @latches grows in PREPARE -- safe because no proxy is
  * installed yet (no slot points into it) -- and is frozen once commit() parks
  * proxies.  @block is the lazily-allocated persistent group block (NULL until
@@ -341,6 +346,9 @@ struct urcu_txn_sw_txn {
 	bool disjoint;				/* write set declared slot-disjoint: skip the RYW find */
 	bool bloom_live;			/* @ryw_bloom is armed (see urcu_txn_sw__find_ryw) */
 	uint64_t ryw_bloom[URCU_TXN_BLOOM_WORDS];  /* RYW certain-miss filter */
+	/* RYW hash index, or NULL (see URCU_TXN_SW_HASH_MIN) */
+	uint32_t *ryw_idx;
+	unsigned int ryw_idx_mask;		/* @ryw_idx has ryw_idx_mask + 1 entries */
 #ifdef URCU_TXN_SW_EXCL_VALIDATE
 	pthread_t excl_owner;			/*
 						 * pthread_self() of the thread
@@ -547,6 +555,8 @@ void urcu_txn_sw_init(struct urcu_txn_sw_txn *t)
 	t->latches_inline = false;
 	t->disjoint = false;
 	t->bloom_live = false;		/* armed lazily; ryw_bloom needs no zeroing until then */
+	t->ryw_idx = NULL;
+	t->ryw_idx_mask = 0;
 	urcu_txn_sw__excl_claim(t);
 }
 
@@ -577,6 +587,8 @@ void urcu_txn_sw_init_inline(struct urcu_txn_sw_txn *t,
 	t->latches_inline = true;
 	t->disjoint = false;
 	t->bloom_live = false;		/* armed lazily; ryw_bloom needs no zeroing until then */
+	t->ryw_idx = NULL;
+	t->ryw_idx_mask = 0;
 	urcu_txn_sw__excl_claim(t);
 }
 
@@ -762,11 +774,23 @@ bool urcu_txn_sw_append_is_infallible(const struct urcu_txn_sw_txn *t)
 	return t->state == URCU_TXN_SW_PREPARE && t->nr < t->cap;
 }
 
+/* Free the RYW hash index, if any (see URCU_TXN_SW_HASH_MIN). */
+static inline
+void urcu_txn_sw__ryw_idx_free(struct urcu_txn_sw_txn *t)
+{
+	if (caa_likely(!t->ryw_idx))
+		return;
+	free(t->ryw_idx);
+	t->ryw_idx = NULL;
+	t->ryw_idx_mask = 0;
+}
+
 /* Free the record array of a handle that never parked proxies (no grace
  * period).  Caller-owned (inline) storage is never freed by the engine. */
 static inline
 void urcu_txn_sw__free_records(struct urcu_txn_sw_txn *t)
 {
+	urcu_txn_sw__ryw_idx_free(t);
 	if (!t->latches_inline)
 		urcu_txn_sw__block_free(t->block);	/* one free; inline storage is caller-owned */
 	t->block = NULL;
@@ -794,6 +818,7 @@ void urcu_txn_sw_discard(struct urcu_txn_sw_txn *t)
 		t->cap = 0;
 	t->nr = 0;
 	t->bloom_live = false;
+	urcu_txn_sw__ryw_idx_free(t);
 	if (t->state == URCU_TXN_SW_INSTALLED)
 		t->state = URCU_TXN_SW_PREPARE;
 }
@@ -964,15 +989,116 @@ void urcu_txn_sw__bloom_arm(struct urcu_txn_sw_txn *t)
 }
 
 /*
- * urcu_txn_sw__find() with the certain-miss filter in front: a clear bit means
- * the slot is DEFINITELY not recorded, so the scan is skipped; all k bits set
- * falls through to the authoritative find, which resolves the false positive.
- * The filter can only ever save the scan, never change the answer.
+ * URCU_TXN_SW_HASH_MIN: the record count from which the RYW lookup uses a
+ * hash index of the write set, in place of the filter and the scan.
+ *
+ * The filter has a fixed size (URCU_TXN_BLOOM_BITS).  As the write set
+ * grows, most of its bits get set, and most lookups scan all the records.
+ * A write set of n records then costs O(n^2) to build.  A bulk operation,
+ * such as a fractal trie merge, records tens of thousands of edges in one
+ * transaction.
+ *
+ * The first lookup at this count builds the index.  Each record after it
+ * adds its entry.  The table uses open addressing with linear probing.  An
+ * entry holds a record index + 1, and 0 means empty.  The table stays at
+ * most half full: it is rebuilt at twice the size before it passes half.
+ * The index stores the position of each record, keyed by its slot.  It
+ * stays right while records are only appended, or changed in place with the
+ * same slot.  A change which removes a record, reorders the records or
+ * changes the slot of one must free or rebuild the index.  If the allocation
+ * fails, the lookup falls back to the filter and the scan: the index only
+ * saves time.
+ */
+#ifndef URCU_TXN_SW_HASH_MIN
+# define URCU_TXN_SW_HASH_MIN	128
+#endif
+
+static inline
+unsigned int urcu_txn_sw__ryw_hash(const struct urcu_txn_sw_txn *t, void **slot)
+{
+	uint64_t h = (uint64_t) (uintptr_t) slot * 0x9E3779B97F4A7C15ULL;
+
+	return (unsigned int) (h >> 32) & t->ryw_idx_mask;
+}
+
+static inline
+void urcu_txn_sw__ryw_idx_put(struct urcu_txn_sw_txn *t, unsigned int i)
+{
+	unsigned int h = urcu_txn_sw__ryw_hash(t, t->latches[i].slot);
+
+	while (t->ryw_idx[h])
+		h = (h + 1) & t->ryw_idx_mask;
+	t->ryw_idx[h] = i + 1;
+}
+
+/*
+ * (Re)build the index for the current records, with room for twice their
+ * number.  On allocation failure the old index (if any) is dropped and the
+ * lookup goes back to the filter and the scan.
+ */
+static inline
+void urcu_txn_sw__ryw_idx_build(struct urcu_txn_sw_txn *t)
+{
+	unsigned int size = 2 * URCU_TXN_SW_HASH_MIN, i;
+
+	while (size < 2 * (t->nr + 1))
+		size *= 2;
+	urcu_txn_sw__ryw_idx_free(t);
+	t->ryw_idx = (uint32_t *) calloc(size, sizeof(*t->ryw_idx));
+	if (!t->ryw_idx)
+		return;
+	t->ryw_idx_mask = size - 1;
+	for (i = 0; i < t->nr; i++)
+		urcu_txn_sw__ryw_idx_put(t, i);
+}
+
+/*
+ * Index record @i, which was just appended.  If it would fill more than
+ * half of the table, rebuild the table at twice the size instead.
+ */
+static inline
+void urcu_txn_sw__ryw_idx_add(struct urcu_txn_sw_txn *t, unsigned int i)
+{
+	if (2 * (i + 1) > t->ryw_idx_mask + 1) {
+		urcu_txn_sw__ryw_idx_build(t);	/* indexes 0..nr-1, @i included */
+		return;
+	}
+	urcu_txn_sw__ryw_idx_put(t, i);
+}
+
+static inline
+struct urcu_txn_sw_latch *urcu_txn_sw__ryw_idx_find(
+		const struct urcu_txn_sw_txn *t, void **slot)
+{
+	unsigned int h = urcu_txn_sw__ryw_hash(t, slot), e;
+
+	while ((e = t->ryw_idx[h]) != 0) {
+		if (t->latches[e - 1].slot == slot)
+			return &t->latches[e - 1];
+		h = (h + 1) & t->ryw_idx_mask;
+	}
+	return NULL;
+}
+
+/*
+ * urcu_txn_sw__find() with a faster path in front.  From
+ * URCU_TXN_SW_HASH_MIN records, the hash index answers.  Below that, the
+ * certain-miss filter answers first.  A clear bit means the slot is
+ * DEFINITELY not recorded, so the scan is skipped.  When all k bits are set,
+ * the authoritative find runs and resolves the false positive.  The index
+ * and the filter only save the scan.  They never change the answer.
  */
 static inline
 struct urcu_txn_sw_latch *urcu_txn_sw__find_ryw(struct urcu_txn_sw_txn *t,
 		void **slot)
 {
+	if (t->ryw_idx)
+		return urcu_txn_sw__ryw_idx_find(t, slot);
+	if (caa_unlikely(t->nr >= URCU_TXN_SW_HASH_MIN) && t->latches) {
+		urcu_txn_sw__ryw_idx_build(t);
+		if (t->ryw_idx)
+			return urcu_txn_sw__ryw_idx_find(t, slot);
+	}
 #ifndef URCU_TXN_SW_RYW_NO_BLOOM
 	if (caa_unlikely(!t->bloom_live)) {
 		/*
@@ -1001,6 +1127,7 @@ static inline
 const struct urcu_txn_sw_latch *urcu_txn_sw_find(struct urcu_txn_sw_txn *t,
 		void **slot)
 {
+	urcu_txn_sw__excl_owner(t, "find()");
 	if (!t->latches)
 		return NULL;
 	return urcu_txn_sw__find_ryw(t, slot);
@@ -1076,6 +1203,9 @@ bool urcu_txn_sw_record(struct urcu_txn_sw_txn *t, void **slot,
 	urcu_txn_sw_latch_set(l, slot, old_ptr, new_ptr, tag);
 	if (t->bloom_live)		/* armed: keep it current (disjoint never arms) */
 		urcu_txn__ryw_bloom_set(t->ryw_bloom, slot);
+	/* Built: keep it current.  A lookup builds it, even on a disjoint set. */
+	if (t->ryw_idx)
+		urcu_txn_sw__ryw_idx_add(t, t->nr - 1);
 	return true;
 }
 
@@ -1391,6 +1521,7 @@ enum urcu_txn_status urcu_txn_sw_commit_flavor(struct urcu_txn_sw_txn *t,
 		uatomic_store(l->slot, l->proxy.ptr[1], CMM_RELEASE);
 	}
 	urcu_txn_sw_retire(blk, call_rcu_fn);	/* a reader may hold a proxy */
+	urcu_txn_sw__ryw_idx_free(t);
 	t->block = NULL;		/* handle consumed */
 	t->latches = NULL;
 	return URCU_TXN_STATUS_OK;

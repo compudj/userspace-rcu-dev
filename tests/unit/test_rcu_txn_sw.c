@@ -31,7 +31,7 @@
 
 #include "tap.h"
 
-#define NR_TESTS 42
+#define NR_TESTS 47
 
 /* Per-record tag: bit 0 of the proxy pointer (latches are 16B-aligned). */
 #define TEST_TAG	1UL
@@ -259,6 +259,59 @@ int main(void)
 			if (slots[i] != (void *) ((((unsigned long) (i + 1)) << 8) | 0x10))
 				all_new = false;
 		ok(all_new, "all realloc-grown slots settled to new");
+	}
+
+	/*
+	 * 4b. Large write sets.  From URCU_TXN_SW_HASH_MIN records, the
+	 * read-your-own-writes lookup uses a hash index.  It must answer what a
+	 * scan answers: the first record of a slot, and NULL for a slot never
+	 * recorded.  Look each slot up right after recording it, so that the
+	 * index is built, then grown and rebuilt as the write set grows.  Add a
+	 * second record of one slot, then discard and reuse the handle.
+	 */
+	{
+		enum { NR_BIG = 4 * URCU_TXN_SW_HASH_MIN + 5, NR_REUSE = 3 * URCU_TXN_SW_HASH_MIN };
+		static void *big[NR_BIG];
+		void *absent = NULL;
+		struct urcu_txn_sw_txn _t, *t = &_t;
+		bool first = true, settled = true;
+		unsigned int i;
+
+		urcu_txn_sw_init(t);
+		for (i = 0; i < NR_BIG; i++) {
+			big[i] = (void *) (((unsigned long) (i + 1)) << 8);
+			urcu_txn_sw_record(t, &big[i], big[i],
+				(void *) ((((unsigned long) (i + 1)) << 8) | 0x10), TEST_TAG);
+			if (urcu_txn_sw_find(t, &big[i]) != &t->latches[i])
+				first = false;
+		}
+		/* A second record of slot 5: the lookup must still find the first. */
+		urcu_txn_sw_record(t, &big[5], big[5], (void *) 0x5550, TEST_TAG);
+		for (i = 0; i < NR_BIG; i++)
+			if (urcu_txn_sw_find(t, &big[i]) != &t->latches[i])
+				first = false;
+		ok(first, "large write set: each slot finds its first record");
+		ok(urcu_txn_sw_find(t, &absent) == NULL,
+			"large write set: a slot never recorded is not found");
+		urcu_txn_sw_discard(t);
+
+		/* The discarded handle starts again from no record. */
+		for (i = 0; i < NR_REUSE; i++)
+			urcu_txn_sw_record(t, &big[i], big[i],
+				(void *) ((((unsigned long) (i + 1)) << 8) | 0x20), TEST_TAG);
+		first = true;
+		for (i = 0; i < NR_BIG; i++)
+			if (urcu_txn_sw_find(t, &big[i]) !=
+					(i < NR_REUSE ? &t->latches[i] : NULL))
+				first = false;
+		ok(first, "reused large write set: found exactly the new records");
+		ok(urcu_txn_sw_commit(t) == URCU_TXN_STATUS_OK,
+			"reused large write set commits");
+		for (i = 0; i < NR_BIG; i++)
+			if (big[i] != (void *) ((((unsigned long) (i + 1)) << 8) |
+					(i < NR_REUSE ? 0x20 : 0)))
+				settled = false;
+		ok(settled, "reused large write set: recorded slots settled, others kept");
 	}
 
 	/*
