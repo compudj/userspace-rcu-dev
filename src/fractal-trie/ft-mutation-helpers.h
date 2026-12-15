@@ -3041,6 +3041,37 @@ static __attribute__((destructor)) void ft_miss_report(void)
 # define FT_RANK_RESTATE_RECORD	0
 #endif
 
+/*
+ * A hash index of the words in one of a txn's arrays: @locks, @covered or
+ * @rel_after.
+ *
+ * A bulk op holds one entry per node it touches, and it looks a word up
+ * once per edge it records.  Without the index, each lookup scans the
+ * array, so a large merge would cost O(n^2).  The index is built once the
+ * array reaches FT_TXN_HIDX_MIN entries.
+ *
+ * @tab uses open addressing with linear probing, and stays at most half
+ * full.  Each entry holds the first array index of a word plus one, so that
+ * 0 can mean empty.  A word can appear more than once in @locks, so @next
+ * chains the entries of one word in array order (-1 ends it).
+ *
+ * The arrays only grow, until a release empties one and resets its index
+ * (ft_txn_hidx_reset).  So a lookup syncs the index first: it adds the
+ * entries appended since the last lookup.  The index is a cache and holds
+ * no txn state, so a lookup through a const txn may sync it.
+ */
+struct ft_txn_hidx {
+	int *tab;
+	int *next;		/* next entry with the same word, or -1 */
+	unsigned int mask;	/* @tab has mask + 1 entries */
+	unsigned int nr;	/* array entries 0 .. nr - 1 are in @tab */
+	unsigned int cap;	/* entries @next has room for */
+};
+
+#ifndef FT_TXN_HIDX_MIN
+# define FT_TXN_HIDX_MIN	64
+#endif
+
 struct ft_flip_txn {
 	struct ft_txn *mtxn;	/* the concurrent commit engine handle:
 					 * &own (standalone txn), or the op's
@@ -3585,7 +3616,196 @@ struct ft_flip_txn {
 	unsigned char sa_tpend_v[32];
 	unsigned int sa_ntpend;
 #endif
+	/*
+	 * Hash indices of @locks (by meta), @covered and @rel_after, indexed
+	 * by enum ft_txn_hidx_which.  ft_flip_txn_hidx() allocates all three
+	 * when a lookup first finds an array of FT_TXN_HIDX_MIN entries or
+	 * more.  A point op's arrays stay shorter, so @hidx stays NULL and the
+	 * op only sets and tests this pointer.
+	 */
+	struct ft_txn_hidx *hidx;
 };
+
+enum ft_txn_hidx_which {
+	FT_TXN_HIDX_LOCKS,
+	FT_TXN_HIDX_COVERED,
+	FT_TXN_HIDX_REL_AFTER,
+	FT_TXN_NR_HIDX,
+};
+
+static inline
+void ft_txn_hidx_reset(struct ft_txn_hidx *ix)
+{
+	if (caa_likely(!ix->tab && !ix->next))
+		return;		/* never built: nothing to free or clear */
+	free(ix->tab);
+	free(ix->next);
+	memset(ix, 0, sizeof(*ix));
+}
+
+/*
+ * Return the word which entry @i holds, in an array which starts at @base
+ * with entries @stride bytes apart.
+ */
+static inline
+const void *ft_txn_hidx_key(const void *base, size_t stride, unsigned int i)
+{
+	return *(const void *const *) ((const char *) base + i * stride);
+}
+
+static inline
+unsigned int ft_txn_hidx_hash(const struct ft_txn_hidx *ix, const void *key)
+{
+	uint64_t h = (uint64_t) (uintptr_t) key * 0x9E3779B97F4A7C15ULL;
+
+	return (unsigned int) (h >> 32) & ix->mask;
+}
+
+static inline
+void ft_txn_hidx_put(struct ft_txn_hidx *ix, const void *base, size_t stride,
+		unsigned int j)
+{
+	const void *k = ft_txn_hidx_key(base, stride, j);
+	unsigned int h = ft_txn_hidx_hash(ix, k);
+	int e;
+
+	ix->next[j] = -1;
+	while ((e = ix->tab[h]) != 0) {
+		if (ft_txn_hidx_key(base, stride, (unsigned int) e - 1) == k) {
+			int t = e - 1;
+
+			while (ix->next[t] >= 0)
+				t = ix->next[t];
+			ix->next[t] = (int) j;
+			return;
+		}
+		h = (h + 1) & ix->mask;
+	}
+	ix->tab[h] = (int) j + 1;
+}
+
+/*
+ * Return the first of entries 0 .. @nr - 1 which holds @key, or -1 if none.
+ * The array starts at @base, with entries @stride bytes apart.  Return -2
+ * when the array is too short to index or an allocation fails: the caller
+ * then scans.  Find the next entries of @key with @ix->next.
+ */
+static __attribute__((noinline))
+int ft_txn_hidx_first_slow(struct ft_txn_hidx *ix, const void *base,
+		size_t stride, unsigned int nr, const void *key)
+{
+	unsigned int h;
+	int e;
+
+	if (!ix->tab && nr < FT_TXN_HIDX_MIN)
+		return -2;
+	if (ix->nr > nr)		/* emptied and refilled: start over */
+		ft_txn_hidx_reset(ix);
+	if (nr > ix->cap) {
+		unsigned int cap = ix->cap ? ix->cap : FT_TXN_HIDX_MIN;
+		int *n;
+
+		while (cap < nr)
+			cap *= 2;
+		n = (int *) realloc(ix->next, (size_t) cap * sizeof(*n));
+		if (!n) {
+			ft_txn_hidx_reset(ix);
+			return -2;
+		}
+		ix->next = n;
+		ix->cap = cap;
+	}
+	if (!ix->tab || 2 * nr > ix->mask + 1) {
+		unsigned int size = 2 * FT_TXN_HIDX_MIN, j;
+
+		while (size < 2 * nr)
+			size *= 2;
+		free(ix->tab);
+		ix->tab = (int *) calloc(size, sizeof(*ix->tab));
+		if (!ix->tab) {
+			ft_txn_hidx_reset(ix);
+			return -2;
+		}
+		ix->mask = size - 1;
+		for (j = 0; j < ix->nr; j++)
+			ft_txn_hidx_put(ix, base, stride, j);
+	}
+	for (; ix->nr < nr; ix->nr++)
+		ft_txn_hidx_put(ix, base, stride, ix->nr);
+	h = ft_txn_hidx_hash(ix, key);
+	while ((e = ix->tab[h]) != 0) {
+		if (ft_txn_hidx_key(base, stride, (unsigned int) e - 1) == key)
+			return e - 1;
+		h = (h + 1) & ix->mask;
+	}
+	return -1;
+}
+
+/*
+ * Same as ft_txn_hidx_first_slow(), but @ix may be NULL.  A point op's
+ * arrays stay short, so the checks which send its caller to a scan are
+ * inline.
+ */
+static inline
+int ft_txn_hidx_first(struct ft_txn_hidx *ix, const void *base, size_t stride,
+		unsigned int nr, const void *key)
+{
+	if (caa_likely(!ix || (!ix->tab && nr < FT_TXN_HIDX_MIN)))
+		return -2;
+	return ft_txn_hidx_first_slow(ix, base, stride, nr, key);
+}
+
+/*
+ * Return 1 if @key is in the array, 0 if not, or -1 if there is no index.
+ * On -1 the caller scans.
+ */
+static inline
+int ft_txn_hidx_has(struct ft_txn_hidx *ix, const void *base, size_t stride,
+		unsigned int nr, const void *key)
+{
+	int i = ft_txn_hidx_first(ix, base, stride, nr, key);
+
+	return i == -2 ? -1 : i >= 0;
+}
+
+/*
+ * Return @t's index of the array @which, which has @nr entries.  The
+ * first call with @nr of at least FT_TXN_HIDX_MIN allocates all three
+ * indices.  Before that call, or if its allocation fails, return NULL:
+ * ft_txn_hidx_first() then returns -2 and the caller scans.  The indices
+ * are a cache and hold no txn state, so a lookup through a const txn may
+ * build them.
+ */
+static inline
+struct ft_txn_hidx *ft_flip_txn_hidx(const struct ft_flip_txn *t,
+		enum ft_txn_hidx_which which, unsigned int nr)
+{
+	struct ft_flip_txn *w = (struct ft_flip_txn *) t;
+
+	if (caa_likely(!t->hidx)) {
+		if (caa_likely(nr < FT_TXN_HIDX_MIN))
+			return NULL;
+		w->hidx = (struct ft_txn_hidx *) calloc(FT_TXN_NR_HIDX,
+			sizeof(*w->hidx));
+		if (!w->hidx)
+			return NULL;
+	}
+	return &w->hidx[which];
+}
+
+/* Free @t's indices, if any. */
+static inline
+void ft_flip_txn_hidx_free(struct ft_flip_txn *t)
+{
+	unsigned int i;
+
+	if (caa_likely(!t->hidx))
+		return;
+	for (i = 0; i < FT_TXN_NR_HIDX; i++)
+		ft_txn_hidx_reset(&t->hidx[i]);
+	free(t->hidx);
+	t->hidx = NULL;
+}
 
 /*
  * RULE C's WITNESS: how many of this thread's live flip txns hold class-1
@@ -5066,6 +5286,7 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->nr_covered = 0;
 	t->covered = t->covered_floor;
 	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
+	t->hidx = NULL;
 	t->locks_bound = 0;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
@@ -5595,6 +5816,7 @@ struct ft_flip_txn *ft_flip_txn_create_on_at(FT_TK_SITE_PARAM
 	t->nr_covered = 0;
 	t->covered = t->covered_floor;
 	t->cap_covered = FT_FLIP_TXN_FLOOR_LOCKS;
+	t->hidx = NULL;
 	t->locks_bound = 0;
 	t->nr_rel_after = 0;
 	t->rel_after = t->rel_after_floor;
@@ -8371,6 +8593,7 @@ void ft_flip_txn_free(struct ft_flip_txn *t)
 		free(t->locks);
 	if (t->covered != t->covered_floor)
 		free(t->covered);
+	ft_flip_txn_hidx_free(t);
 	if (t->rel_after != t->rel_after_floor)
 		free(t->rel_after);
 	free(t->rank_restate_set);
@@ -8540,8 +8763,15 @@ bool ft_flip_txn_releases_after(const struct ft_flip_txn *t,
 {
 	unsigned int i;
 
+	int r;
+
 	if (!t || !meta)
 		return false;
+	r = ft_txn_hidx_has(ft_flip_txn_hidx(t, FT_TXN_HIDX_REL_AFTER,
+		t->nr_rel_after), t->rel_after, sizeof(t->rel_after[0]),
+		t->nr_rel_after, meta);
+	if (r >= 0)
+		return r > 0;
 	for (i = 0; i < t->nr_rel_after; i++)
 		if (t->rel_after[i] == meta)
 			return true;
@@ -8975,8 +9205,18 @@ static inline
 void ft_flip_txn_lock_mark_retiring(struct ft_flip_txn *t,
 		const struct ft_meta_core *lock)
 {
+	struct ft_txn_hidx *ix = ft_flip_txn_hidx(t, FT_TXN_HIDX_LOCKS,
+		t->nr_locks);
 	unsigned int i;
+	int j;
 
+	j = ft_txn_hidx_first(ix, &t->locks[0].meta, sizeof(t->locks[0]),
+		t->nr_locks, lock);
+	if (j != -2) {
+		for (; j >= 0; j = ix->next[j])
+			t->locks[j].tombstone_terminal = true;
+		return;
+	}
 	for (i = 0; i < t->nr_locks; i++)
 		if (t->locks[i].meta == lock)
 			t->locks[i].tombstone_terminal = true;
@@ -9083,13 +9323,25 @@ bool ft_flip_txn_holds(const struct ft_flip_txn *t,
 		const struct ft_meta_core *m)
 {
 	unsigned int i;
+	int r;
 
 	/* Members whose word deduped onto another member's (see @covered). */
-	for (i = 0; i < t->nr_covered; i++)
-		if (t->covered[i] == m)
-			return true;
+	r = ft_txn_hidx_has(ft_flip_txn_hidx(t, FT_TXN_HIDX_COVERED,
+		t->nr_covered), t->covered, sizeof(t->covered[0]),
+		t->nr_covered, m);
+	if (r > 0)
+		return true;
+	if (r < 0)
+		for (i = 0; i < t->nr_covered; i++)
+			if (t->covered[i] == m)
+				return true;
 
 	/* A word this op took: per-node, the word is the node's own. */
+	r = ft_txn_hidx_has(ft_flip_txn_hidx(t, FT_TXN_HIDX_LOCKS,
+		t->nr_locks), &t->locks[0].meta, sizeof(t->locks[0]),
+		t->nr_locks, m);
+	if (r >= 0)
+		return r > 0;
 	for (i = 0; i < t->nr_locks; i++)
 		if (t->locks[i].meta == m)
 			return true;
@@ -9779,6 +10031,8 @@ void ft_flip_txn_lock_release_all(struct ft_flip_txn *t)
 		ft_meta_lock_release(t->locks[i].meta);
 	}
 	t->nr_locks = 0;
+	if (t->hidx)
+		ft_txn_hidx_reset(&t->hidx[FT_TXN_HIDX_LOCKS]);
 }
 
 #ifdef FT_DEBUG_STRUCT_ANCHOR
@@ -9815,6 +10069,8 @@ void ft_flip_txn_destroy(struct ft_flip_txn *t)
 	} else {
 		FT_ORPHAN_CONSUMED();
 		t->nr_locks = 0;
+		if (t->hidx)
+			ft_txn_hidx_reset(&t->hidx[FT_TXN_HIDX_LOCKS]);
 	}
 	/*
 	 * Leave a BOUND persistent handle clean for the op's next attempt.  A
@@ -25023,6 +25279,59 @@ struct ft_glue_splice {
 #define FT_GLUE_FLOOR_FREE	8
 #define FT_GLUE_FLOOR_SPLICE	8
 
+/*
+ * A hash index of one of the glue's arrays, @built or @deferred.  It is
+ * built once the array reaches FT_GLUE_IDX_MIN entries.
+ *
+ * A merge or a graft looks up these arrays once per edge it builds.
+ * Without the index, each lookup scans the array, so a large op would cost
+ * O(n^2).
+ *
+ * @tab uses open addressing with linear probing, and stays at most half
+ * full.  It holds array indices + 1, and 0 means empty.  When a key
+ * repeats, the table keeps its first index, as a forward scan would.  Each
+ * lookup first adds the entries appended since the last one.  The index is
+ * a cache and holds no glue state, so a lookup through a const glue may
+ * sync it.
+ *
+ * A removal works differently in each array:
+ * - @deferred: a removal moves every later entry down by one
+ *   (ft_glue_drop_edge).  So it marks the index stale, and the next lookup
+ *   rebuilds it.  The removal already scans and moves the array, so the
+ *   rebuild costs the same order, and removals are rare.
+ * - @built: a removal moves the last entry into the hole (ft_glue_untrack).
+ *   The index follows that move in place.  A merge removes many built
+ *   nodes, and a rebuild per removal would cost O(n^2) again.
+ */
+struct ft_glue_idx {
+	int *tab;
+	unsigned int mask;	/* @tab has mask + 1 entries */
+	int nr;			/* array entries 0 .. nr - 1 are in @tab */
+	bool stale;
+};
+
+#ifndef FT_GLUE_IDX_MIN
+# define FT_GLUE_IDX_MIN	64
+#endif
+
+/*
+ * A hash index of @free_list, keyed by the metadata core of each entry's
+ * node.  Several entries may name one node.  So @tab holds the first entry
+ * of each key, and @next chains the others in array order (-1 ends it).  A
+ * lookup then visits them in the order of a forward scan.  @free_list only
+ * grows from ft_glue_init to ft_glue_fini, so a lookup syncs the index as for
+ * struct ft_glue_idx.  The index holds the position of an entry, not its
+ * flags, so a flag may change in place.
+ */
+struct ft_glue_fidx {
+	const void **key;	/* key of entry i */
+	int *next;		/* next entry with the same key, or -1 */
+	int *tab;		/* first entry + 1 of a key; 0 = empty */
+	unsigned int mask;
+	int nr;			/* entries 0 .. nr - 1 are indexed */
+	int cap;		/* entries @key and @next have room for */
+};
+
 struct ft_glue {
 	/*
 	 * The enclosing op's persistent txn handle, so the lock contexts this
@@ -25672,6 +25981,10 @@ struct ft_glue {
 	struct ft_glue_free_item free_floor[FT_GLUE_FLOOR_FREE];
 	struct cds_ft_inode_flag *built_floor[FT_GLUE_FLOOR_BUILT];
 	struct ft_glue_splice splices_floor[FT_GLUE_FLOOR_SPLICE];
+	/* Hash indices of @built (by node) and @deferred (by child). */
+	struct ft_glue_idx built_idx;
+	struct ft_glue_idx deferred_idx;
+	struct ft_glue_fidx free_idx;
 };
 
 /*
@@ -25842,6 +26155,9 @@ void ft_glue_init(struct ft_glue *g)
 	g->absorb_miss = false;
 	g->record_only = false;
 	g->count_delta = 0;
+	memset(&g->built_idx, 0, sizeof(g->built_idx));
+	memset(&g->deferred_idx, 0, sizeof(g->deferred_idx));
+	memset(&g->free_idx, 0, sizeof(g->free_idx));
 }
 
 #ifdef FEATURE_FT_HOLD_TRACE
@@ -26024,6 +26340,14 @@ void ft_glue_fini(struct ft_glue *g)
 		g->splices = g->splices_floor;
 		g->cap_splices = FT_GLUE_FLOOR_SPLICE;
 	}
+	free(g->built_idx.tab);
+	memset(&g->built_idx, 0, sizeof(g->built_idx));
+	free(g->deferred_idx.tab);
+	memset(&g->deferred_idx, 0, sizeof(g->deferred_idx));
+	free(g->free_idx.key);
+	free(g->free_idx.next);
+	free(g->free_idx.tab);
+	memset(&g->free_idx, 0, sizeof(g->free_idx));
 }
 
 /*
@@ -26093,6 +26417,296 @@ int ft_glue_reserve(struct ft_glue *g,
 }
 #endif /* FEATURE_FT_MERGE */
 
+static inline
+unsigned int ft_glue_fidx_hash(const struct ft_glue_fidx *fx, const void *key)
+{
+	uint64_t h = (uint64_t) (uintptr_t) key * 0x9E3779B97F4A7C15ULL;
+
+	return (unsigned int) (h >> 32) & fx->mask;
+}
+
+static inline
+void ft_glue_fidx_put(struct ft_glue_fidx *fx, int j)
+{
+	unsigned int h = ft_glue_fidx_hash(fx, fx->key[j]);
+	int e;
+
+	fx->next[j] = -1;
+	while ((e = fx->tab[h]) != 0) {
+		if (fx->key[e - 1] == fx->key[j]) {
+			int t = e - 1;
+
+			while (fx->next[t] >= 0)
+				t = fx->next[t];
+			fx->next[t] = j;
+			return;
+		}
+		h = (h + 1) & fx->mask;
+	}
+	fx->tab[h] = j + 1;
+}
+
+static inline
+void ft_glue_fidx_drop(struct ft_glue_fidx *fx)
+{
+	free(fx->key);
+	free(fx->next);
+	free(fx->tab);
+	memset(fx, 0, sizeof(*fx));
+}
+
+/*
+ * Bring the free-list index up to @g->nr_free entries.  Return false when
+ * the list is too short to index or an allocation fails: scan instead.
+ */
+static inline
+bool ft_glue_fidx_sync(const struct ft_glue *g)
+{
+	struct ft_glue_fidx *fx = (struct ft_glue_fidx *) &g->free_idx;
+	int nr = g->nr_free;
+
+	if (!fx->tab && nr < FT_GLUE_IDX_MIN)
+		return false;
+	if (nr > fx->cap) {
+		int cap = fx->cap ? fx->cap : FT_GLUE_IDX_MIN;
+		const void **k;
+		int *n;
+
+		while (cap < nr)
+			cap *= 2;
+		k = (const void **) realloc(fx->key, (size_t) cap * sizeof(*k));
+		if (!k) {
+			ft_glue_fidx_drop(fx);
+			return false;
+		}
+		fx->key = k;
+		n = (int *) realloc(fx->next, (size_t) cap * sizeof(*n));
+		if (!n) {
+			ft_glue_fidx_drop(fx);
+			return false;
+		}
+		fx->next = n;
+		fx->cap = cap;
+	}
+	if (!fx->tab || 2 * (unsigned int) nr > fx->mask + 1) {
+		unsigned int size = 2 * FT_GLUE_IDX_MIN;
+		int j;
+
+		while (size < 2 * (unsigned int) nr)
+			size *= 2;
+		free(fx->tab);
+		fx->tab = (int *) calloc(size, sizeof(*fx->tab));
+		if (!fx->tab) {
+			ft_glue_fidx_drop(fx);
+			return false;
+		}
+		fx->mask = size - 1;
+		for (j = 0; j < fx->nr; j++)
+			ft_glue_fidx_put(fx, j);
+	}
+	for (; fx->nr < nr; fx->nr++) {
+		fx->key[fx->nr] = &cds_ft_item_to_metadata((struct cds_ft_inode *)
+			g->free_list[fx->nr].node)->core;
+		ft_glue_fidx_put(fx, fx->nr);
+	}
+	return true;
+}
+
+/*
+ * Return the first free-list entry whose node has metadata core @core, or
+ * -1 if none.  Return -2 when there is no index: the caller then scans from
+ * entry 0.  Find the next entries with ft_glue_fidx_next.
+ */
+static inline
+int ft_glue_fidx_first(const struct ft_glue *g, const void *core)
+{
+	const struct ft_glue_fidx *fx = &g->free_idx;
+	unsigned int h;
+	int e;
+
+	if (!ft_glue_fidx_sync(g))
+		return -2;
+	h = ft_glue_fidx_hash(fx, core);
+	while ((e = fx->tab[h]) != 0) {
+		if (fx->key[e - 1] == core)
+			return e - 1;
+		h = (h + 1) & fx->mask;
+	}
+	return -1;
+}
+
+/* Return the entry after @i with the same key when @indexed, else @i + 1. */
+static inline
+int ft_glue_fidx_next(const struct ft_glue *g, bool indexed, int i)
+{
+	return indexed ? g->free_idx.next[i] : i + 1;
+}
+
+/* Return the key of @built[i] in the index: the node it names. */
+static inline
+const void *ft_glue_built_key(const struct ft_glue *g, int i)
+{
+	struct cds_ft_inode_flag *nf = g->built[i];
+
+	if (ft_node_compressed(nf))
+		return ft_compressed_node_ptr(nf);
+	return ft_node_ptr(nf);
+}
+
+/* Return the key of @deferred[i] in the index: its child. */
+static inline
+const void *ft_glue_deferred_key(const struct ft_glue *g, int i)
+{
+	return g->deferred[i].child;
+}
+
+typedef const void *(*ft_glue_idx_key_fn)(const struct ft_glue *g, int i);
+
+static inline
+unsigned int ft_glue_idx_hash(const struct ft_glue_idx *ix, const void *key)
+{
+	uint64_t h = (uint64_t) (uintptr_t) key * 0x9E3779B97F4A7C15ULL;
+
+	return (unsigned int) (h >> 32) & ix->mask;
+}
+
+/* Add array entry @i, unless an earlier entry has the same key. */
+static inline
+void ft_glue_idx_put(const struct ft_glue *g, struct ft_glue_idx *ix,
+		ft_glue_idx_key_fn key, int i)
+{
+	const void *k = key(g, i);
+	unsigned int h = ft_glue_idx_hash(ix, k);
+	int e;
+
+	while ((e = ix->tab[h]) != 0) {
+		if (key(g, e - 1) == k)
+			return;		/* first index wins */
+		h = (h + 1) & ix->mask;
+	}
+	ix->tab[h] = i + 1;
+}
+
+/*
+ * Bring @ix up to the array's @nr entries.  Return false when the array is
+ * too small to index, or when the table cannot be allocated: the caller then
+ * scans the array.
+ */
+static inline
+bool ft_glue_idx_sync(const struct ft_glue *g, struct ft_glue_idx *ix,
+		ft_glue_idx_key_fn key, int nr)
+{
+	if (!ix->tab && nr < FT_GLUE_IDX_MIN)
+		return false;
+	if (!ix->tab || ix->stale || 2 * (unsigned int) nr > ix->mask + 1) {
+		unsigned int size = 2 * FT_GLUE_IDX_MIN;
+
+		while (size < 2 * (unsigned int) nr)
+			size *= 2;
+		free(ix->tab);
+		ix->tab = (int *) calloc(size, sizeof(*ix->tab));
+		if (!ix->tab) {
+			memset(ix, 0, sizeof(*ix));
+			return false;
+		}
+		ix->mask = size - 1;
+		ix->nr = 0;
+		ix->stale = false;
+	}
+	for (; ix->nr < nr; ix->nr++)
+		ft_glue_idx_put(g, ix, key, ix->nr);
+	return true;
+}
+
+/*
+ * Return the first index of the array (of @nr entries) whose key is @k, or
+ * -1 if none.  Return -2 when @ix cannot answer (see ft_glue_idx_sync): the
+ * caller then scans.
+ */
+static inline
+int ft_glue_idx_find(const struct ft_glue *g, struct ft_glue_idx *ix,
+		ft_glue_idx_key_fn key, int nr, const void *k)
+{
+	unsigned int h;
+	int e;
+
+	if (!ft_glue_idx_sync(g, ix, key, nr))
+		return -2;
+	h = ft_glue_idx_hash(ix, k);
+	while ((e = ix->tab[h]) != 0) {
+		if (key(g, e - 1) == k)
+			return e - 1;
+		h = (h + 1) & ix->mask;
+	}
+	return -1;
+}
+
+/* Return the table slot which holds array index @i (keyed @k), or -1. */
+static inline
+int ft_glue_idx_slot(const struct ft_glue_idx *ix, const void *k, int i)
+{
+	unsigned int h = ft_glue_idx_hash(ix, k);
+	int e;
+
+	while ((e = ix->tab[h]) != 0) {
+		if (e == i + 1)
+			return (int) h;
+		h = (h + 1) & ix->mask;
+	}
+	return -1;
+}
+
+/*
+ * The array (of @nr entries) is about to move its last entry into index @i
+ * and drop one entry.  Make the index follow, before the array changes.
+ * Keys must be unique in the array (true of @built: a node is built once).
+ */
+static inline
+void ft_glue_idx_swap_remove(const struct ft_glue *g, struct ft_glue_idx *ix,
+		ft_glue_idx_key_fn key, int nr, int i)
+{
+	int h, j, last = nr - 1;
+
+	if (!ix->tab || ix->stale)
+		return;
+	if (ix->nr != nr) {
+		ix->stale = true;	/* not synced: rebuild at the next lookup */
+		return;
+	}
+	h = ft_glue_idx_slot(ix, key(g, i), i);
+	if (h < 0) {
+		ix->stale = true;
+		return;
+	}
+	/* Backward-shift deletion of slot @h (linear probing). */
+	ix->tab[h] = 0;
+	j = h;
+	for (;;) {
+		unsigned int k;
+
+		j = (int) (((unsigned int) j + 1) & ix->mask);
+		if (!ix->tab[j])
+			break;
+		k = ft_glue_idx_hash(ix, key(g, ix->tab[j] - 1));
+		/* Move @j back to @h unless its home lies in (h, j]. */
+		if ((j > h) ? (k <= (unsigned int) h || k > (unsigned int) j) :
+				(k <= (unsigned int) h && k > (unsigned int) j)) {
+			ix->tab[h] = ix->tab[j];
+			ix->tab[j] = 0;
+			h = j;
+		}
+	}
+	if (last != i) {
+		h = ft_glue_idx_slot(ix, key(g, last), last);
+		if (h < 0) {
+			ix->stale = true;
+			return;
+		}
+		ix->tab[h] = i + 1;
+	}
+	ix->nr = last;
+}
+
 /* Record a fresh glue node so the abort path can free it. */
 static
 void ft_glue_track(struct ft_glue *g,
@@ -26123,6 +26737,16 @@ void ft_glue_untrack(struct cds_ft *ft, struct ft_glue *g, void *node_ptr)
 	int i;
 
 	(void) ft;
+	i = ft_glue_idx_find(g, &g->built_idx, ft_glue_built_key, g->nr_built,
+		node_ptr);
+	if (i == -1)
+		return;
+	if (i >= 0) {
+		ft_glue_idx_swap_remove(g, &g->built_idx, ft_glue_built_key,
+			g->nr_built, i);
+		g->built[i] = g->built[--g->nr_built];
+		return;
+	}
 	for (i = 0; i < g->nr_built; i++) {
 		struct cds_ft_inode_flag *nf = g->built[i];
 		void *p;
@@ -26132,6 +26756,8 @@ void ft_glue_untrack(struct cds_ft *ft, struct ft_glue *g, void *node_ptr)
 		else
 			p = ft_node_ptr(nf);
 		if (p == node_ptr) {
+			ft_glue_idx_swap_remove(g, &g->built_idx,
+				ft_glue_built_key, g->nr_built, i);
 			g->built[i] = g->built[--g->nr_built];
 			return;
 		}
@@ -26253,7 +26879,13 @@ const struct ft_glue_deferred_edge *ft_glue_skip_child_edge(
 	if (g->record_only || !ft_node_skip_compressed(skip))
 		return NULL;
 	c = ft_skip_child_ptr(skip);
-	for (i = 0; i < g->nr_deferred; i++) {
+	i = ft_glue_idx_find(g, (struct ft_glue_idx *) &g->deferred_idx,
+		ft_glue_deferred_key, g->nr_deferred, c);
+	if (i == -1)
+		return NULL;
+	if (i == -2)
+		i = 0;		/* no index: scan from the start */
+	for (; i < g->nr_deferred; i++) {
 		const struct ft_glue_deferred_edge *e = &g->deferred[i];
 
 		if (e->child != c)
@@ -26310,6 +26942,10 @@ bool ft_glue_is_fresh(struct cds_ft *ft, struct ft_glue *g,
 		return false;	/* externals are never glue-tracked */
 	else
 		cp = ft_node_ptr(child);
+	i = ft_glue_idx_find(g, &g->built_idx, ft_glue_built_key, g->nr_built,
+		cp);
+	if (i != -2)
+		return i >= 0;
 	for (i = 0; i < g->nr_built; i++) {
 		struct cds_ft_inode_flag *nf = g->built[i];
 		void *bp;
@@ -27925,7 +28561,13 @@ void ft_glue_defer_edge_origin(struct cds_ft *ft, struct ft_glue *g,
 			return;
 		}
 	}
-	for (i = 0; i < g->nr_deferred; i++) {
+	i = ft_glue_idx_find(g, &g->deferred_idx, ft_glue_deferred_key,
+		g->nr_deferred, child);
+	if (i == -1)
+		i = g->nr_deferred;	/* not queued: skip the scan */
+	else if (i == -2)
+		i = 0;			/* no index: scan from the start */
+	for (; i < g->nr_deferred; i++) {
 		if (g->deferred[i].child == child) {
 			/*
 			 * Reachability is a property of @child, not of its new
@@ -28003,6 +28645,7 @@ bool ft_glue_drop_edge(struct ft_glue *g, struct cds_ft_inode_flag *child)
 				(size_t) (g->nr_deferred - i - 1) *
 				sizeof(g->deferred[0]));
 			g->nr_deferred--;
+			g->deferred_idx.stale = true;
 			return true;
 		}
 	}
@@ -28431,6 +29074,7 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 	 * That is the caller-held reading: dedupe mandatory, no value.
 	 */
 	bool shared_hit = false;
+	bool fidx;
 	int i;
 
 	/*
@@ -28491,7 +29135,11 @@ bool ft_glue_held_snap_one(const struct ft_glue *g,
 		*ratified = false;
 		return true;
 	}
-	for (i = 0; i < g->nr_free; i++) {
+	i = ft_glue_fidx_first(g, meta);
+	fidx = i != -2;
+	if (!fidx)
+		i = 0;
+	for (; i >= 0 && i < g->nr_free; i = ft_glue_fidx_next(g, fidx, i)) {
 		if (!g->free_list[i].fenced)
 			continue;
 		if (&cds_ft_item_to_metadata((struct cds_ft_inode *)

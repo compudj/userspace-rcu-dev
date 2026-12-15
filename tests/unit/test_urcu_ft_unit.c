@@ -13359,9 +13359,10 @@ static int test_merge_rerooted_glue_ordered_exclusive_dst(void)
 /*
  * Merge the keys under prefix "zone" of a large source into a destination
  * which already holds keys under that prefix.  The keys of the two tries
- * interleave, so the merge splices many edges, and each back edge records
- * its parent word and its slot offset in one transaction.  After the merge,
- * the destination must hold every key, each with the node it was inserted
+ * interleave, so the merge splices many edges.  The source is large enough
+ * that the arrays of the merge pass FT_GLUE_IDX_MIN and FT_TXN_HIDX_MIN.
+ * So its lookups go through the hash indices.  After the merge, the
+ * destination must hold every key, each with the node it was inserted
  * with.  The source must be empty.  The test runs once with the ordered
  * list off and once with it on.
  *
