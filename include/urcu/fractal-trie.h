@@ -4362,12 +4362,14 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * Do not call it while a cds_ft_recompute_stats() call runs on the trie:
  * that call keeps reading the trie after this one returns.
  *
- * Do not call it while a compaction pass of the trie is open
- * (cds_ft_compact_begin without its cds_ft_compact_end, or a
- * cds_ft_compact call).  The pass's steps would then run beside writers
- * which no longer take node locks.  End the pass first.  Likewise, do not
- * start a bulk operation which takes the trie as an exclusive source while
- * a pass is open.  A debug build asserts the first rule here.
+ * A compaction pass of the trie (cds_ft_compact_begin to
+ * cds_ft_compact_end) may stay open across this call.  On an exclusive
+ * trie, a compaction step takes no node locks.  So a step is an update
+ * like any other: no other thread may use the trie while it runs.  This
+ * holds for the steps of a cds_ft_compact call too.
+ *
+ * Do not use the trie as the source of a bulk operation while a pass is
+ * open.
  *
  * No-op if the trie is already exclusive.
  */

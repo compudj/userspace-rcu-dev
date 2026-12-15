@@ -580,8 +580,6 @@ void cds_ft_make_exclusive(struct cds_ft *ft)
 {
 	ft_assert_no_read_section(ft, "cds_ft_make_exclusive");
 	CDS_FT_SCOPED_WRITER(ft);
-	/* No compaction pass may be open: see the header. */
-	urcu_assert_debug(!uatomic_load(&ft->active_compact));
 	if (ft->exclusive)
 		return;
 	/* The debug detector: see FT_EXCL_GOING_DRAINED. */
