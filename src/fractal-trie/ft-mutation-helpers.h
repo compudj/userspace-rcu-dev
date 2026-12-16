@@ -215,36 +215,6 @@ void ft_descent_anchor_validate(const struct ft_descent *d __attribute__((unused
 #endif
 
 /*
- * ft_descent_rename: make @d describe the tree this op's own commit left.
- *
- * @d was taken BEFORE that commit.  The commit replaced @old by its
- * recompacted copy @new_flag at the same position: same parent slot, same
- * byte span.  Every path node that names @old is made to name @new_flag.  A
- * post-commit second flip then plans against the live copy.  It does not plan
- * against the retired one, whose TOMBSTONE its acquire would refuse.  See
- * ft_detach_node's post-detach canonicalize.
- */
-static inline
-void ft_descent_rename(struct ft_descent *d, const struct cds_ft_inode *old,
-		struct cds_ft_inode_flag *new_flag)
-{
-	unsigned int k;
-
-#define FT_DESCENT_RENAME(f)						\
-	do {								\
-		if ((f) && !ft_node_external(f) &&			\
-		    !ft_node_skip_compressed(f) &&			\
-		    (const struct cds_ft_inode *) ft_node_ptr(f) == old)	\
-			(f) = new_flag;					\
-	} while (0)
-	FT_DESCENT_RENAME(d->nf);
-	FT_DESCENT_RENAME(d->nf_raw);
-	for (k = 0; k < FT_DESCENT_WINDOW; k++)
-		FT_DESCENT_RENAME(d->up[k].nf);
-#undef FT_DESCENT_RENAME
-}
-
-/*
  * A HELD lock-set member.
  *
  * @lock is the word the acquire actually CAS'd.  @lock_snap is its clean
