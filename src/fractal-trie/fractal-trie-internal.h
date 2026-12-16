@@ -846,9 +846,8 @@ int ft_op_in_lane(void)
  * never removes a bitmap bit.  So no existing rank moves.
  *
  * The bulk ops (graft / merge / rekey reserves and detaches) never edit in
- * place, on any trie (ft-helpers.h).  The build-path wrapper stays on the
- * exclusive-only tier (ft_in_place_insert_excl_ok) until it is converted to
- * lock-before-write.
+ * place, on any trie (ft-helpers.h).  The build-path wrapper
+ * (ft_node_set_nth) stores in place only in a plain op.
  *
  * Without the insert tier, every new-occupancy insert reports -ERANGE
  * instead.  A new-occupancy insert is any insert that is not an in-place

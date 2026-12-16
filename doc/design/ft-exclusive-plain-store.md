@@ -14,7 +14,8 @@ places:
   frees (ft-compact.h);
 - the legacy exclusive-only in-place tier
   (`ft_in_place_insert_excl_ok`, ft-helpers.h) lets the build-path
-  `ft_node_set_nth` store into a live node without a lock;
+  `ft_node_set_nth` store into a live node without a lock.  Removed on
+  2026-12-16 (Q4);
 - compaction takes no node lock (`fine = ft->lock_fine &&
   !ft->exclusive`, ft-compact.h).
 
@@ -186,7 +187,7 @@ does at once.
   A store in place needs room in the node.  The in-place insert tier
   (FEATURE_FT_INSERT_IN_PLACE) already does that, on every trie.
 - The legacy exclusive-only tier becomes a special case of the plain
-  path.  It will be removed once the plain path covers its site (Q4).
+  path.  It is removed now that the plain path covers its site (Q4).
 - The hold ledger, the tombstone audit and the other debug checks
   which read records see none on the plain path.  Each must skip it,
   with a comment at the check which says why.
@@ -237,7 +238,11 @@ does at once.
   access.  No check is added.
 - Q4. Remove the legacy exclusive-only in-place tier, or keep it?
   Settled on 2026-12-15: remove it once the plain path covers
-  `ft_node_set_nth`, the one site which uses it.
+  `ft_node_set_nth`, the one site which uses it.  Done on 2026-12-16:
+  `ft_node_set_nth` stores in place only in a plain op.  An op which is
+  not plain recompacts the node on an exclusive trie, as on a shared
+  one.  In ft_unit and ft_inv no such op stored in place through it
+  before the change: 0 calls, against 556,409 in plain ops.
 - Q5. After a remove on an exclusive trie, may the chain
   canonicalization leave a node with one child when it declines or
   cannot allocate (§9.1)?  Settled on 2026-12-15, for every trie: the

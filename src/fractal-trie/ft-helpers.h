@@ -271,15 +271,10 @@ void static_array_size_check(void)
  *   bulk op (below).  The caller's vouch is what a site passes down as
  *   @in_place.
  *
- * ft_in_place_insert_excl_ok(ft) is the legacy EXCLUSIVE-ONLY tier.
- *
- *   It serves the one site that has NOT been converted to
- *   lock-before-write: the build-path wrapper ft_node_set_nth.  Inside a
- *   bulk op it answers no, like the point-op predicates (below).
- *
+ * The build-path wrapper ft_node_set_nth takes no lock.  It asks the
+ *   insert tier only in a plain op, which runs on an exclusive trie:
  *   cds_ft_attr_set_exclusive declares "single-writer, no concurrent
- *   readers".  That is what makes an unlocked in-place store sound there
- *   (mcas-multiwriter-readiness.md §5.2).
+ *   readers", so an unlocked in-place store is sound there.
  *
  * WHY THE POINT-OP TIER IS SOUND AGAINST READERS: an in-place mutation NEVER
  * REMOVES A BITMAP BIT, so no existing entry's rank moves.
@@ -311,8 +306,7 @@ void static_array_size_check(void)
 /*
  * A BULK OP RUNS WITHOUT THE IN-PLACE TIERS, on any trie.  Inside the bulk
  * gate (@ft_bulk_self_depth non-zero on this thread), both point-tier
- * predicates below answer no, and so does the exclusive-tier one built on
- * them.
+ * predicates below answer no.
  *
  * A bulk op edits only the few nodes where a subtree is cut out or attached.
  * So an in-place store saves it a node copy or two at most.  And the rekey
@@ -366,12 +360,6 @@ bool ft_in_place_delete_ok(const struct cds_ft *ft)
 #else
 	return false;
 #endif
-}
-
-static inline
-bool ft_in_place_insert_excl_ok(const struct cds_ft *ft)
-{
-	return ft_in_place_insert_ok(ft) && ft->exclusive;
 }
 
 static inline

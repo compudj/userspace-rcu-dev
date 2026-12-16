@@ -5764,7 +5764,8 @@ int ft_detach_node(struct cds_ft *ft,
 			 * Scope: the point removes on a SHARED trie.  The
 			 * other cases are out:
 			 * - an exclusive trie has no peer to exclude;
-			 * - the bulk callers pass the exclusive-only tier;
+			 * - the bulk callers run with the in-place tiers off
+			 *   (ft-helpers.h);
 			 * - the FOLD's @shared_txn belongs to its caller.
 			 * A promote keeps its own acquire below.
 			 *

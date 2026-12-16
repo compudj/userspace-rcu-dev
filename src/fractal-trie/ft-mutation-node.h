@@ -4403,10 +4403,10 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
  * directly with its commit rec.  A recompact-relocation's compressed-parent
  * SKIP_X dual then flips atomically with the forward publish.
  *
- * No lock is derived here, so this wrapper stands on the EXCLUSIVE-only
- * in-place tier (ft_in_place_insert_excl_ok).  On a shared trie a new
- * occupancy always recompacts, exactly as before the point-op tier was
- * widened.  Inside a bulk op it always recompacts (ft-helpers.h).
+ * No lock is derived here.  So this wrapper stores a new child in place
+ * only in a plain op (@plain), which runs on an exclusive trie and needs
+ * no lock.  Every other op recompacts the node for a new child, on any
+ * trie.  Inside a bulk op it always recompacts (ft-helpers.h).
  */
 static
 int ft_node_set_nth(struct cds_ft *ft,
@@ -4423,7 +4423,7 @@ int ft_node_set_nth(struct cds_ft *ft,
 	return ft_node_set_nth_rec(ft, node_flag, n, child_node_flag,
 			old_node_ret, metadata, cluster_leaf, NULL,
 			NULL, NULL, NULL,
-			ft_in_place_insert_excl_ok(ft) ?
+			plain && ft_in_place_insert_ok(ft) ?
 				FT_IN_PLACE_HELD : FT_IN_PLACE_NO, NULL, plain);
 }
 
