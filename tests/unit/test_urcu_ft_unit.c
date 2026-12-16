@@ -15682,18 +15682,10 @@ static int rekey_fold_collapse_two_child(int rank, int ordered_list)
 		return 0;
 	}
 	/*
-	 * SKIP mode is the whole point, and it is a DIFFERENT question from
-	 * path compression: without skip a one-child internal is a legal
-	 * resting shape, the plain REPLACE is correct, and the collapse must
-	 * not arm.  Asking _cds_ft_debug_compress_enabled here would let this
-	 * FAIL on -DNO_FEATURE_FT_SKIP_COMPRESSED, which keeps runs and spells
-	 * every slot plainly -- measured, that is exactly what it did.
+	 * The collapse runs in every build with compressed nodes.  The
+	 * canonical shape does not depend on the skip encoding
+	 * (ft_group_canonical_compressed).
 	 */
-	if (!_cds_ft_debug_skip_compressed_enabled()) {
-		diag("rekey_fold_collapse_two_child: skipped, skip-compressed "
-			"encoding compiled out (-DNO_FEATURE_FT_SKIP_COMPRESSED)");
-		return 0;
-	}
 	if (!_cds_ft_debug_compress_enabled()) {
 		diag("rekey_fold_collapse_two_child: skipped, path compression "
 			"compiled out (-DNO_FEATURE_FT_COMPRESS)");
@@ -15723,17 +15715,6 @@ static int rekey_fold_collapse_two_child(int rank, int ordered_list)
 			cds_ft_group_destroy(group);
 			return -1;
 		}
-	}
-	if (!_cds_ft_debug_ft_skip_compressed(ft)) {
-		/*
-		 * The build has skip mode, but this group runs without it.
-		 * Then a one-child internal is legal and the collapse must
-		 * not arm.
-		 */
-		diag("rekey_fold_collapse_two_child: skipped, the group runs "
-			"without skip-compressed encoding");
-		ret = 0;
-		goto out_destroy;
 	}
 	rcu_read_lock();
 	cds_ft_insert(ft, (const uint8_t *) "bbbc", 4, &node_alloc(1)->node);
@@ -15786,7 +15767,6 @@ static int rekey_fold_collapse_two_child(int rank, int ordered_list)
 out:
 	rcu_read_unlock();
 	drain_trie(ft);
-out_destroy:
 	rcu_barrier();
 	cds_ft_destroy(ft);
 	cds_ft_group_destroy(group);
@@ -16651,13 +16631,12 @@ static int test_rekey_fold_writes_value(void)
  * SHAPE D IS THE ONE THE FIRST SKEPTIC PASS FOUND, and it runs with RANK
  * STATS ON.  The grandparent X is BELOW the root and the drop leaves it with
  * ONE child -- the compressed publish parent -- so the detach's chain-compress
- * collapse FUSES X and that run into one new run (skip mode only).  The
+ * collapse FUSES X and that run into one new run.  The
  * deferred +count walk then reaches that one survivor from TWO chain levels
  * (the publish parent's and X's) and, until ft_flip_txn_record_count_parent
  * learned to bake once per survivor body, charged it twice: OK, keys right,
  * `depth 1: compressed node nr_keys mismatch: stored 4, computed 3`.  Only
- * the rank lane sees it, and only with skip pointers; the same call is clean
- * on the other builds, which is what keeps OK required everywhere here too.
+ * the rank lane sees it.  OK is required everywhere here too.
  *
  * SHAPE E is D one level down, so the fuse also absorbs X's COMPRESSED PARENT
  * (the run "q" above it) into the same new run.  The fuse then publishes into
@@ -39577,10 +39556,10 @@ out:
  * compressed node cds_ft_insert builds for the same keys, published through a
  * plain compressed flag.  The fused collapse used to decline such a merge and
  * fall back to ft_node_replace_ptr, which left the junction a one-child
- * keyless internal skip mode forbids: {ab, a+128*'c'}, remove "ab", and
- * cds_ft_verify refused the trie (127 bytes: clean).  Every remove flavour
- * that ends in the collapse, on each side of the bound, then the re-insert
- * that splits the long run again.
+ * keyless internal the canonical shape forbids: {ab, a+128*'c'}, remove
+ * "ab", and cds_ft_verify refused the trie (127 bytes: clean).  Every remove
+ * flavour that ends in the collapse, on each side of the bound, then the
+ * re-insert that splits the long run again.
  */
 static int ovl_find(struct cds_ft *ft, const uint8_t *k, size_t len,
 		struct cds_ft_node *want)
@@ -41828,16 +41807,12 @@ static int test_rekey_failed_commit_unchanged(void)
 	unsigned long route_all[3] = { 0 }, fold_all[5] = { 0 };
 	unsigned long so0 = uatomic_read(&cds_ft_cov_rekey_store_enomem);
 	bool comp = _cds_ft_debug_compress_enabled();
-	bool skip = _cds_ft_debug_skip_compressed_enabled();
 	int fine, list, u, ret = 0;
 
 	if (!comp)
 		diag("rekey failed commit: the glue route and the "
 			"COLLAPSE fold not required: compression "
 			"compiled out");
-	else if (!skip)
-		diag("rekey failed commit: the COLLAPSE fold not "
-			"required: skip-compressed encoding compiled out");
 	memset(&rfc, 0, sizeof(rfc));
 	for (fine = 0; fine < 2 && !ret; fine++)
 	for (list = 0; list < 2 && !ret; list++)
@@ -41937,14 +41912,12 @@ static int test_rekey_failed_commit_unchanged(void)
 			cds_ft_group_destroy(group);
 			/*
 			 * The glue route needs a key which diverges inside
-			 * a compressed node, so it needs compression.  The
-			 * COLLAPSE fold needs a skip group
-			 * (ft_rekey_collapse_shape), so it needs
-			 * skip-compressed encoding.
+			 * a compressed node, so it needs compression.  So
+			 * does the COLLAPSE fold (ft_rekey_collapse_shape).
 			 */
 			if (!ret && (!r[0] || (!r[1] && comp) || !r[2] ||
 					!f[1] || !f[2] || !f[3] ||
-					(!f[4] && skip))) {
+					(!f[4] && comp))) {
 				fprintf(stderr, "rekey failed commit: a route "
 					"or a fold mode got no failed "
 					"commit\n");
@@ -45410,17 +45383,14 @@ static int test_detach_cell_take_enomem(void)
 }
 
 /*
- * Return true if @route is compiled into this build.  The routes need
- * these features:
- *  - shape D: the skip-compressed encoding;
- *  - compressed parent: path compression.
- * The in-place route needs none: shape 4's promote takes it in any build.
+ * Return true if @route is compiled into this build.  Shape D and the
+ * compressed-parent route need path compression.  The in-place route
+ * needs none: shape 4's promote takes it in any build.
  */
 static bool dlf_route_built(int route)
 {
 	switch (route) {
 	case DLF_SHAPE_D:
-		return _cds_ft_debug_skip_compressed_enabled();
 	case DLF_CPARENT:
 		return _cds_ft_debug_compress_enabled();
 	default:
@@ -47994,7 +47964,7 @@ static int test_insert_replace_prefix_oom(void)
 }
 
 /*
- * Fused-remove canonicalize OOM contract (skip-compressed).  Removing a prefix
+ * Fused-remove canonicalize OOM contract (compressed nodes).  Removing a prefix
  * key whose internal holder is left a non-root 1-child no-external node folds
  * the chain-compress prune INTO the key-removal commit: the merged compressed
  * node REPLACES the holder in ONE flip (ft_chain_compress_fused), subsuming the
@@ -48002,10 +47972,10 @@ static int test_insert_replace_prefix_oom(void)
  * merge allocates new_cn BEFORE any reader-visible store, so an allocation
  * failure there ABORTS the whole removal (the prefix key stays, the count is
  * rolled back, MEMORY_ERROR is retriable) rather than leave a removed-but-non-
- * canonical trie (a 1-child internal -- which cds_ft_verify rejects in skip
- * mode).  Walk every fault point: the trie must verify, and the prefix key is
- * present iff the removal OOM'd; the sibling extension and the filler key
- * always survive.
+ * canonical trie (a 1-child internal, which cds_ft_verify rejects).  Walk
+ * every fault point: the trie must verify, and the prefix key is present
+ * iff the removal OOM'd; the sibling extension and the filler key always
+ * survive.
  *
  * Shape: keys "K" (prefix), "KXY" (the sole extension, so the "K" holder is
  * left external_nodes={K} + exactly one child -> canonicalize fires), "M" (a
@@ -48018,15 +47988,13 @@ static int run_remove_prefix_canonicalize_oom(int nr_faults)
 
 	/*
 	 * The fault points this test walks are in the chain-compress
-	 * collapse.  The collapse runs only in skip mode, where a
-	 * one-child keyless internal is illegal.  Without skip mode that
-	 * node is canonical.  Nothing collapses, no fault fires, and the
-	 * coverage check below fails.
+	 * collapse.  Only a build with compressed nodes collapses a
+	 * one-child keyless internal.  In other builds no fault fires,
+	 * and the coverage check below would fail.
 	 */
-	if (!_cds_ft_debug_skip_compressed_enabled()) {
-		diag("remove_prefix_canon_oom: skipped, skip-compressed "
-			"encoding compiled out "
-			"(-DNO_FEATURE_FT_SKIP_COMPRESSED)");
+	if (!_cds_ft_debug_compress_enabled()) {
+		diag("remove_prefix_canon_oom: skipped, path compression "
+			"compiled out (-DNO_FEATURE_FT_COMPRESS)");
 		return 0;
 	}
 	for (n = 0; n < nr_faults; n++) {
@@ -48151,15 +48119,13 @@ static int run_remove_leaf_canonicalize_oom(int nr_faults)
 
 	/*
 	 * The fault points this test walks are in the chain-compress
-	 * collapse.  The collapse runs only in skip mode, where a
-	 * one-child keyless internal is illegal.  Without skip mode that
-	 * node is canonical.  Nothing collapses, no fault fires, and the
-	 * coverage check below fails.
+	 * collapse.  Only a build with compressed nodes collapses a
+	 * one-child keyless internal.  In other builds no fault fires,
+	 * and the coverage check below would fail.
 	 */
-	if (!_cds_ft_debug_skip_compressed_enabled()) {
-		diag("remove_leaf_canon_oom: skipped, skip-compressed "
-			"encoding compiled out "
-			"(-DNO_FEATURE_FT_SKIP_COMPRESSED)");
+	if (!_cds_ft_debug_compress_enabled()) {
+		diag("remove_leaf_canon_oom: skipped, path compression "
+			"compiled out (-DNO_FEATURE_FT_COMPRESS)");
 		return 0;
 	}
 	for (n = 0; n < nr_faults; n++) {
@@ -49973,8 +49939,7 @@ static int test_merge_contended_exits(void)
  *      fuses into it, forced by cds_ft_fault_graft_swap_fuse.  In dst
  *      {PKa, PKb, R}, the parent of the point "PK" is a compressed run.
  *      The swap content {mn, mo, mp} is a compressed run too, so the
- *      swap fuses the two.  This needs compressed and skip-compressed
- *      nodes;
+ *      swap fuses the two.  This needs compressed nodes;
  *   7: the insert commit of a graft_swap aborts, forced by the attach
  *      commit knob;
  *   8: the NOSPLIT store of a graft finds the parent of the graft point
@@ -50184,10 +50149,9 @@ static int test_graft_retry_exits(void)
 		if (only && (unsigned int) atoi(only) != e)
 			continue;
 		if (leg->knob == GRE_FUSE &&
-		    (!_cds_ft_debug_skip_compressed_enabled() ||
-		     !_cds_ft_debug_compress_enabled())) {
+		    !_cds_ft_debug_compress_enabled()) {
 			diag("graft_retry_exits: %s skipped, no "
-				"skip-compressed nodes in this build",
+				"compressed nodes in this build",
 				leg->name);
 			continue;
 		}
@@ -53884,10 +53848,10 @@ static int test_rank_bulk_rekey_runs(void)
  * read.  Both shapes come from the rekey shape corpus:
  *   - "abc" into "aba": "abcac" becomes "abaac", next to "abaa";
  *   - "cbacc" into "cc": "cbaccc" becomes "ccc", next to "cccbc".
- * When the build has compression and skip-compressed nodes, the arm
- * counter (_cds_ft_debug_rank_restate_absorbed_top) must count both
- * shapes in every form.  After each op, cds_ft_verify runs, and the rank
- * queries are checked against a walk.
+ * When the build has compressed nodes, the arm counter
+ * (_cds_ft_debug_rank_restate_absorbed_top) must count both shapes in
+ * every form.  After each op, cds_ft_verify runs, and the rank queries
+ * are checked against a walk.
  */
 static int test_rank_bulk_rekey_absorbed_top(void)
 {
@@ -53901,8 +53865,7 @@ static int test_rank_bulk_rekey_absorbed_top(void)
 		{ 1, false }, { 2, false }, { 3, false }, { 0, true },
 		{ 1, true },
 	};
-	bool armed = _cds_ft_debug_compress_enabled() &&
-		_cds_ft_debug_skip_compressed_enabled();
+	bool armed = _cds_ft_debug_compress_enabled();
 	unsigned long arm = _cds_ft_debug_rank_restate_absorbed_top();
 	unsigned int f;
 	int ret = 0;

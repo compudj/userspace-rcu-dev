@@ -750,13 +750,10 @@ int _cds_ft_debug_compress_enabled(void)
  * Is the SKIP-COMPRESSED encoding compiled in?
  *
  * This is distinct from path compression: a build can keep compressed runs
- * and still spell every slot plainly.
- *
- * The legality of some shapes DEPENDS on skip mode.  For example, a one-child
- * keyless internal is canonical without it and illegal with it.  A test of
- * such a shape must ask this, not _cds_ft_debug_compress_enabled.  That one
- * answers a different question.  It would let such a test skip silently on
- * the wrong build.
+ * and still spell every slot plainly.  The canonical shape does not depend
+ * on this encoding (ft_group_canonical_compressed).  A test of that shape
+ * asks _cds_ft_debug_compress_enabled.  Ask this one only to test the
+ * pointer encoding itself.
  *
  * Test-only.  Ask the LIBRARY; do not reproduce this as a #ifdef in the test.
  * The test object and the library can be compiled with different flags.
