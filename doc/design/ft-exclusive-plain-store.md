@@ -244,8 +244,8 @@ does at once.
   canonical shape is the same in both pointer encodings, so no removal
   leaves that node.  Each removal folds the collapse into its own
   commit, in skip-off groups too, and the separate canonicalization is
-  removed (commits 1e2ff51b to f0f29be7).  Builds without the skip
-  feature still keep the old shape.  That work is pending.
+  removed (commits 1e2ff51b to f0f29be7).  Since 63f7d8e0, builds
+  without skip encoding build the canonical shape too.
 
 ## 9. Audit of the point ops (2026-12-15)
 
@@ -306,8 +306,10 @@ through read-your-own-writes.
   after it.  When the search backtracks, it climbs back edges.  So it
   could go down through the new cluster, then climb back into the old
   compressed node.  The audit did not find such a climb, and did not
-  rule it out.  Proposed, not decided: the plain path stores that back
-  edge before the search.
+  rule it out.  Decided (Mathieu, 2026-12-15): the plain path stores
+  that back edge before the search.  A climb from the live child then
+  reaches the new cluster, not the old compressed node.  No other
+  reader exists to see the earlier store (D5).
 - For a prefix key, insert_replace parks the new head at an internal
   node, then runs the same search.  The search may meet that head
   before its cell is in the list.  The replace audit did not check
