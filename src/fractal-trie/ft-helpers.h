@@ -1299,9 +1299,10 @@ void ft_nr_keys_store(const struct cds_ft *ft, struct cds_ft_metadata *m,
  * (ft_flip_txn_excludes_all).
  */
 static inline
-bool ft_rank_walk_locks(const struct cds_ft *ft)
+bool ft_rank_walk_locks(const struct cds_ft *ft, bool plain)
 {
-	return ft->rank_stats && (ft_lock_fine(ft) || ft_rank_uncounted_on(ft));
+	return ft->rank_stats &&
+		(ft_lock_fine(ft, plain) || ft_rank_uncounted_on(ft));
 }
 
 /*
@@ -1310,11 +1311,12 @@ bool ft_rank_walk_locks(const struct cds_ft *ft)
  * locks (ft_rank_walk_locks).  0 without rank stats.
  */
 static inline
-unsigned int ft_rank_walk_reserve(const struct cds_ft *ft, unsigned int nodes)
+unsigned int ft_rank_walk_reserve(const struct cds_ft *ft, unsigned int nodes,
+		bool plain)
 {
 	if (!ft->rank_stats)
 		return 0;
-	return ft_rank_walk_locks(ft) ? 2 * nodes : nodes;
+	return ft_rank_walk_locks(ft, plain) ? 2 * nodes : nodes;
 }
 
 /*
@@ -4793,9 +4795,9 @@ static void ft_pub_excl_report(void)
 
 static inline
 bool ft_pub_slot_excluded(const struct cds_ft *ft,
-		struct cds_ft_inode_flag **slot, bool owner_held)
+		struct cds_ft_inode_flag **slot, bool owner_held, bool plain)
 {
-	if (!ft_lock_fine(ft)) {
+	if (!ft_lock_fine(ft, plain)) {
 #ifdef FT_DEBUG_DUAL_SITE
 		uatomic_inc(&ft_pub_excl_coarse);
 #endif
@@ -5062,7 +5064,7 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 		void *folded_child_prev,
 		struct ft_pub_rec *rec,
 		struct cds_ft_inode_flag *slot_owner_nf,
-		bool dual_owner_held)
+		bool dual_owner_held, bool plain)
 {
 	/*
 	 * @slot_owner_nf: the node @parent_slot LIVES IN, i.e. the word that owns
@@ -5300,7 +5302,8 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 							skip_owner_nf)->core,
 						ft_pub_slot_excluded(ft,
 							skip_slot,
-							dual_owner_held));
+							dual_owner_held,
+								plain));
 				else if (*skip_slot != skip_new)
 					rcu_assign_pointer(*skip_slot, skip_new);
 			}
@@ -5347,7 +5350,7 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 			parent_slot == &ft->root || !slot_owner_nf ? NULL :
 				&ft_flag_to_metadata(ft, slot_owner_nf)->core,
 			ft_pub_slot_excluded(ft, parent_slot,
-				slot_owner_nf != NULL));
+				slot_owner_nf != NULL, plain));
 	else if (*parent_slot != new_child)
 		/*
 		 * Direct (rec == NULL) publish.  It has only two callers:
@@ -5376,26 +5379,26 @@ void _ft_publish_to_parent_at(const char *pub_fn, int pub_line,
 		struct cds_ft_inode_flag *new_child,
 		struct cds_ft_inode_flag *expected_old,
 		struct ft_pub_rec *rec,
-		bool dual_owner_held)
+		bool dual_owner_held, bool plain)
 {
 	_ft_publish_to_parent_meta_at(pub_fn, pub_line, ft, parent_nf,
 		parent_slot, new_child, expected_old, NULL, NULL, rec,
-		/*slot_owner_nf=*/ parent_nf, dual_owner_held);
+		/*slot_owner_nf=*/ parent_nf, dual_owner_held, plain);
 }
 
 #define _ft_publish_to_parent(ft, parent_nf, parent_slot, new_child,	\
-		expected_old, rec, dual_owner_held)			\
+		expected_old, rec, dual_owner_held, plain)		\
 	_ft_publish_to_parent_at(__func__, __LINE__, (ft), (parent_nf),	\
 		(parent_slot), (new_child), (expected_old), (rec),	\
-		(dual_owner_held))
+		(dual_owner_held), (plain))
 
 #define _ft_publish_to_parent_meta(ft, parent_nf, parent_slot, new_child, \
 		expected_old, new_child_meta, folded_child_prev, rec,	\
-		slot_owner_nf, dual_owner_held)				\
+		slot_owner_nf, dual_owner_held, plain)			\
 	_ft_publish_to_parent_meta_at(__func__, __LINE__, (ft),		\
 		(parent_nf), (parent_slot), (new_child), (expected_old),	\
 		(new_child_meta), (folded_child_prev), (rec),		\
-		(slot_owner_nf), (dual_owner_held))
+		(slot_owner_nf), (dual_owner_held), (plain))
 
 /*
  * Direct publish (original behaviour): perform the stores immediately.
@@ -5408,8 +5411,9 @@ void ft_publish_to_parent(struct cds_ft *ft,
 		struct cds_ft_inode_flag **parent_slot,
 		struct cds_ft_inode_flag *new_child)
 {
+	/* No record, so no exclusion check: @plain is not read. */
 	_ft_publish_to_parent(ft, parent_nf, parent_slot, new_child,
-		*parent_slot, NULL, false);
+		*parent_slot, NULL, false, false);
 }
 
 /*

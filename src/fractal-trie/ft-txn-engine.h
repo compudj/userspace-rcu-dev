@@ -296,8 +296,8 @@ struct ft_txn {
 	 * an exclusive trie has no reader and no other writer, so it needs
 	 * no publication.  With @plain set, a record is one store into the
 	 * slot, and the handle keeps no record set.  The commit then has
-	 * nothing to publish.  ft_flip_txn_create_at() sets @plain when the
-	 * thread runs a plain op on the trie (ft_op_plain_begin()).
+	 * nothing to publish.  ft_flip_txn_create_at() sets @plain from its
+	 * argument, which the caller takes from its op (struct ft_op, @plain).
 	 *
 	 * @stored is set by the first store and cleared by the commit.  A
 	 * store is in memory at once, so an op which fails after it leaves
@@ -550,27 +550,25 @@ bool ft_txn_reserve_fault(struct ft_txn *h)
  *   - stores and commits;
  *   - takes that wrote no lock (ft_dlm_lock_plain), and releases that
  *     had none to clear;
- *   - CAS takes and LOCK-clearing releases made while a plain op runs,
- *     which should both stay 0;
+ *   - LOCK-clearing releases made by a plain op, which should stay 0;
  *   - plain txns dropped without a commit: the failure exits taken.  Each
  *     came before the txn's first store, or the process stopped.
  * The destructor prints them at exit.
  */
 static unsigned long ft_plain_nr_store, ft_plain_nr_commit, ft_plain_nr_take,
-	ft_plain_nr_norel, ft_plain_nr_cas, ft_plain_nr_casrel,
+	ft_plain_nr_norel, ft_plain_nr_casrel,
 	ft_plain_nr_bail;
 
 static __attribute__((destructor))
 void ft_plain_report(void)
 {
 	fprintf(stderr, "FT PLAIN: %lu stores, %lu commits, %lu lockless "
-		"takes, %lu empty releases, %lu CAS takes, %lu CAS releases, "
+		"takes, %lu empty releases, %lu CAS releases, "
 		"%lu failure exits\n",
 		uatomic_load(&ft_plain_nr_store),
 		uatomic_load(&ft_plain_nr_commit),
 		uatomic_load(&ft_plain_nr_take),
 		uatomic_load(&ft_plain_nr_norel),
-		uatomic_load(&ft_plain_nr_cas),
 		uatomic_load(&ft_plain_nr_casrel),
 		uatomic_load(&ft_plain_nr_bail));
 }

@@ -3936,18 +3936,17 @@ void ft_txn_op_init(struct cds_ft *ft, struct ft_op *op)
 	 * path itself.  That is safe: its records read their old values
 	 * from memory, which already holds the outer op's stores.
 	 */
-	op->plain_prev = ft_plain_scope;
-	ft_plain_scope = NULL;
+	op->plain = false;
 }
 
 /*
- * Put the rest of @op on the plain path if @ft is exclusive.  From now
- * on, the flip txns which @op creates on @ft store their records
- * directly (struct ft_txn, @plain).  Call it once, after
- * ft_txn_op_init(), in an op adapted to the plain path.  The ops are
- * adapted one at a time (D1 of doc/design/ft-exclusive-plain-store.md).
- * An op which does not call it records through the engine on every
- * trie.  End the op with ft_op_end(), which restores the scope.
+ * Put the rest of @op on the plain path if @ft is exclusive: set
+ * @op->plain.  The op passes it on to the helpers it calls.  The flip
+ * txns they create then store their records directly (struct ft_txn,
+ * @plain).  Call it once, after ft_txn_op_init(), in an op adapted to
+ * the plain path.  The ops are adapted one at a time (D1 of
+ * doc/design/ft-exclusive-plain-store.md).  An op which does not call
+ * it records through the engine on every trie.
  *
  * The trie cannot change mode during the op: an exclusive trie has one
  * writer, the one which would call cds_ft_make_shared().
@@ -3955,9 +3954,7 @@ void ft_txn_op_init(struct cds_ft *ft, struct ft_op *op)
 static inline
 void ft_op_plain_begin(const struct cds_ft *ft, struct ft_op *op)
 {
-	(void) op;
-	if (ft->exclusive)
-		ft_plain_scope = ft;
+	op->plain = ft->exclusive;
 }
 
 /*
@@ -4644,7 +4641,6 @@ void ft_op_end(struct ft_op *op)
 	ft_op_attempt_close(op);
 	ft_op_episode_end(op);
 	ft_acq_want_refused = 0;	/* the op is over: no attempt follows */
-	ft_plain_scope = op->plain_prev;
 }
 
 /*
@@ -5181,7 +5177,7 @@ bool ft_txn_content_sw_ok(const struct cds_ft *ft)
 {
 	if (!ft)
 		return false;		/* the acquire lane names no trie */
-	return !ft_lock_fine(ft) || ft->exclusive;
+	return !ft_lock_fine_shared(ft);
 }
 
 /*
@@ -5211,7 +5207,7 @@ bool ft_txn_content_sw_ok(const struct cds_ft *ft)
 static inline
 bool ft_txn_bulk_window(const struct cds_ft *ft)
 {
-	return ft && ft_lock_fine(ft) && !ft->exclusive && ft_bulk_window_owner(ft);
+	return ft && ft_lock_fine_shared(ft) && ft_bulk_window_owner(ft);
 }
 
 /*
@@ -5261,7 +5257,8 @@ void ft_open_txn_unlink(struct ft_flip_txn *t)
 #endif
 
 static inline
-struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
+struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft,
+		bool plain)
 {
 	struct ft_flip_txn *t = (struct ft_flip_txn *) malloc(sizeof(*t));
 
@@ -5278,7 +5275,8 @@ struct ft_flip_txn *ft_flip_txn_create_at(FT_TK_SITE_PARAM struct cds_ft *ft)
 	t->mtxn = &t->own;
 	t->op = NULL;
 	ft_txn_init(t->mtxn);	/* the caller brackets the RCU read side */
-	t->own.plain = ft_op_plain(ft);
+	urcu_assert_debug(!plain || ft->exclusive);
+	t->own.plain = plain;
 	t->reserved = false;		/* unbounded: @mtxn grows as edges record */
 	t->resv = 0;
 	t->list_locked = false;
@@ -5749,7 +5747,7 @@ bool ft_recompact_fault_refuse_acquire(enum ft_recompact mode)
 
 static inline
 struct ft_flip_txn *ft_flip_txn_create_bounded_at(FT_TK_SITE_PARAM
-		struct cds_ft *ft, unsigned int cap)
+		struct cds_ft *ft, unsigned int cap, bool plain)
 {
 	struct ft_flip_txn *t;
 
@@ -5778,7 +5776,7 @@ struct ft_flip_txn *ft_flip_txn_create_bounded_at(FT_TK_SITE_PARAM
 	 * the reservation.  Boundedness is then set after creation.
 	 * ft_flip_txn_create_on_at needs no bounded twin.
 	 */
-	t = ft_flip_txn_create_at(FT_TK_SITE_FWD ft);
+	t = ft_flip_txn_create_at(FT_TK_SITE_FWD ft, plain);
 	if (!t)
 		return NULL;
 	if (!ft_flip_txn_reserve(t, cap)) {
@@ -5927,7 +5925,7 @@ static inline
 struct ft_flip_txn *ft_flip_txn_acquire_bounded_at(FT_TK_SITE_PARAM
 		unsigned int cap)
 {
-	return ft_flip_txn_create_bounded_at(FT_TK_SITE_FWD NULL, cap);
+	return ft_flip_txn_create_bounded_at(FT_TK_SITE_FWD NULL, cap, false);
 }
 
 /*
@@ -5942,18 +5940,19 @@ struct ft_flip_txn *ft_flip_txn_acquire_bounded_at(FT_TK_SITE_PARAM
  * latencies must not perturb the paths it compares.
  */
 #ifdef FT_DEBUG_TXN_KIND
-# define ft_flip_txn_create(ft)						\
-	ft_flip_txn_create_at(FT_TK_SITE_HERE("create"), (ft))
-# define ft_flip_txn_create_bounded(ft, cap)				\
-	ft_flip_txn_create_bounded_at(FT_TK_SITE_HERE("bounded"), (ft), (cap))
+# define ft_flip_txn_create(ft, plain)					\
+	ft_flip_txn_create_at(FT_TK_SITE_HERE("create"), (ft), (plain))
+# define ft_flip_txn_create_bounded(ft, cap, plain)			\
+	ft_flip_txn_create_bounded_at(FT_TK_SITE_HERE("bounded"), (ft), (cap), \
+			(plain))
 # define ft_flip_txn_create_on(ft, op)					\
 	ft_flip_txn_create_on_at(FT_TK_SITE_HERE("on"), (ft), (op))
 # define ft_flip_txn_acquire_bounded(cap)				\
 	ft_flip_txn_acquire_bounded_at(FT_TK_SITE_HERE("acquire"), (cap))
 #else
-# define ft_flip_txn_create(ft)		ft_flip_txn_create_at(ft)
-# define ft_flip_txn_create_bounded(ft, cap)				\
-	ft_flip_txn_create_bounded_at((ft), (cap))
+# define ft_flip_txn_create(ft, plain)	ft_flip_txn_create_at((ft), (plain))
+# define ft_flip_txn_create_bounded(ft, cap, plain)			\
+	ft_flip_txn_create_bounded_at((ft), (cap), (plain))
 # define ft_flip_txn_create_on(ft, op)					\
 	ft_flip_txn_create_on_at((ft), (op))
 # define ft_flip_txn_acquire_bounded(cap)				\
@@ -7596,7 +7595,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 			 * column.  So the guard belongs here as it does
 			 * above.
 			 */
-			if (!ft_lock_fine(ft))
+			if (!ft_lock_fine(ft, ft_flip_txn_plain(t)))
 				return;
 			wh = ft_chain_head_holder((struct cds_ft *) ft,
 					(struct cds_ft_node *) item);
@@ -7623,7 +7622,7 @@ void ft_ch_audit_owner_at(const char *fn, int line, const struct cds_ft *ft,
 	 * excludes here at all?) and not the one this audit answers.  Bucketed,
 	 * never scored, so the FINE verdict below stays clean.
 	 */
-	if (!ft_lock_fine(ft)) {
+	if (!ft_lock_fine(ft, ft_flip_txn_plain(t))) {
 		s->coarse_mode++;
 		return;
 	}
@@ -7942,7 +7941,7 @@ void ft_ch_audit_body_at(const char *fn, int line, const struct cds_ft *ft,
 		s->wlock++;
 		return;
 	}
-	if (!ft_lock_fine(ft)) {
+	if (!ft_lock_fine(ft, ft_flip_txn_plain(t))) {
 		s->coarse_mode++;
 		return;
 	}
@@ -8324,17 +8323,6 @@ void ft_meta_lock_release(struct ft_meta_core *meta)
 	for (;;) {
 		uintptr_t s = ft_core_state_load(meta);
 
-		/*
-		 * A plain op's take wrote no LOCK bit (ft_dlm_lock_plain), so
-		 * its release has nothing to clear.
-		 */
-		if (ft_plain_scope && !(s & FT_STATE_LOCK)) {
-			FT_PLAIN_INC(ft_plain_nr_norel);
-			return;
-		}
-		if (ft_plain_scope)
-			FT_PLAIN_INC(ft_plain_nr_casrel);
-
 		if (caa_unlikely(s & FT_STATE_PROXY)) {
 			caa_cpu_relax();
 			continue;
@@ -8429,6 +8417,26 @@ void ft_meta_lock_release(struct ft_meta_core *meta)
 			return;
 		}
 	}
+}
+
+/*
+ * Release @meta for an op, which is on the plain path if @plain is set.
+ * A plain take writes no LOCK bit (ft_dlm_lock_plain()), so such a word
+ * is left as it is.  A LOCK bit found there is cleared as for any op,
+ * and counted in ft_plain_nr_casrel.
+ */
+static FT_LL_INLINE
+void ft_meta_lock_release_op(struct ft_meta_core *meta, bool plain)
+{
+	if (plain && !(ft_core_state_load(meta) & FT_STATE_LOCK)) {
+		ft_hold_trace_drop(meta);
+		FT_DT_CLEAR(meta);
+		FT_PLAIN_INC(ft_plain_nr_norel);
+		return;
+	}
+	if (plain)
+		FT_PLAIN_INC(ft_plain_nr_casrel);
+	ft_meta_lock_release(meta);
 }
 
 /*
@@ -9567,6 +9575,13 @@ struct ft_lock_ctx {
 	struct ft_op *op;
 };
 
+/* Is the op of @ctx on the plain path?  A NULL @ctx is not. */
+static inline
+bool ft_lock_ctx_plain(const struct ft_lock_ctx *ctx)
+{
+	return ctx && ft_op_is_plain(ctx->op);
+}
+
 /*
  * Does the op hold @meta, and with WHAT snapshot?
  *
@@ -9980,13 +9995,13 @@ struct ft_dlm_member {
 static inline
 int ft_dlm_acquire_set_at(const char *fn, int line,
 		const struct cds_ft *ft, const struct ft_lock_ctx *ctx,
-		struct ft_dlm_member *set, int nr);
+		struct ft_dlm_member *set, int nr, bool plain);
 
 static inline
 int ft_acquire_member_at(const char *fn, int line,
 		const struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		struct cds_ft_inode_flag *nf, struct cds_ft_metadata *node,
-		struct ft_held_anchor *held)
+		struct ft_held_anchor *held, bool plain)
 {
 	struct ft_dlm_member m = { .nf = nf, .node = node,
 		.guard_child = NULL, .guard_pf = NULL };
@@ -10007,16 +10022,16 @@ int ft_acquire_member_at(const char *fn, int line,
 		cds_ft_fault_lock_countdown--;
 	}
 #endif
-	ret = ft_dlm_acquire_set_at(fn, line, ft, ctx, &m, 1);
+	ret = ft_dlm_acquire_set_at(fn, line, ft, ctx, &m, 1, plain);
 	if (ret)
 		return ret;		/* nothing acquired */
 	*held = m.held;
 	return 0;
 }
 
-#define ft_acquire_member(ft, ctx, nf, node, held)			\
+#define ft_acquire_member(ft, ctx, nf, node, held, plain)		\
 	ft_acquire_member_at(__func__, __LINE__, (ft), (ctx), (nf),	\
-		(node), (held))
+		(node), (held), (plain))
 
 /*
  * Drop every RELEASE-terminal lock the op holds, leaving the nodes LIVE.  This
@@ -10034,13 +10049,14 @@ int ft_acquire_member_at(const char *fn, int line,
  * of the word.
  */
 static inline
-void ft_unlock_held(const struct ft_held_anchor *set, unsigned int n)
+void ft_unlock_held(const struct ft_held_anchor *set, unsigned int n,
+		bool plain)
 {
 	unsigned int i;
 
 	for (i = 0; i < n; i++)
 		if (!set[i].shared && !set[i].txn_owned)
-			ft_meta_lock_release(set[i].lock);
+			ft_meta_lock_release_op(set[i].lock, plain);
 }
 
 static inline
@@ -10067,7 +10083,7 @@ void ft_flip_txn_lock_release_all(struct ft_flip_txn *t)
 		 * over three ft_inv legs, and the steal counts did not move.
 		 * The words this loop releases are distinct.
 		 */
-		ft_meta_lock_release(t->locks[i].meta);
+		ft_meta_lock_release_op(t->locks[i].meta, ft_flip_txn_plain(t));
 	}
 	t->nr_locks = 0;
 	if (t->hidx)
@@ -10756,7 +10772,7 @@ static void ft_sa_anchor_props(const struct ft_flip_txn *t,
 	bool held, self, pdiff = false;
 	uintptr_t st;
 
-	if (!ft || !ft_lock_fine(ft) || ft->exclusive || !node)
+	if (!ft || !ft_lock_fine_shared(ft) || !node)
 		return;
 	ft_sa_rec_count(site, pc0, pc1, FT_SA_RV_P_ASKED, false);
 	n = ft_sa_climb(ft, node, path, pflag, start);
@@ -10809,7 +10825,7 @@ static enum ft_sa_rv ft_sa_rec_verdict(const struct cds_ft *ft,
 		return FT_SA_RV_NOOWNER;
 	if (ft_wlock_held == (struct cds_ft *) ft)
 		return FT_SA_RV_WLOCK;
-	if (!ft_lock_fine(ft) || ft->exclusive)
+	if (!ft_lock_fine_shared(ft))
 		return FT_SA_RV_COARSE;
 	if (t->acquire_miss)
 		return FT_SA_RV_MISS;
@@ -11458,7 +11474,8 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 		ft_born_rel_after = true;
 #endif
 		for (bs_i = 0; bs_i < t->nr_rel_after; bs_i++)
-			ft_meta_lock_release(t->rel_after[bs_i]);
+			ft_meta_lock_release_op(t->rel_after[bs_i],
+				ft_flip_txn_plain(t));
 #ifdef FT_DEBUG_BORN_RELEASE
 		ft_born_rel_after = false;
 #endif
@@ -12299,7 +12316,7 @@ void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 				slot, old_ptr, new_ptr, FT_FLIP_PROXY_TAG);
 			return;
 		}
-		if (!ft_lock_fine(owner_ft) || owner_ft->exclusive) {
+		if (!ft_lock_fine_shared(owner_ft)) {
 			FT_COW_ROOT_EXEMPT();	/* one lock for the whole trie */
 			/*
 			 * ☞ AND SO IT PARKS.  This root's TRIE excludes every
@@ -13106,7 +13123,7 @@ void ft_flip_txn_claim_per_op_armable(const struct cds_ft *ft,
 {
 	if (ft_txn_content_sw_ok(ft))
 		return;		/* the constructor armed it trie-wide */
-	if (!ft || !ft_lock_fine(ft))
+	if (!ft || !ft_lock_fine(ft, ft_flip_txn_plain(t)))
 		return;
 	/* A bulk window: see ft_flip_txn_arm_per_op_at. */
 	if (t->trie_wide_excl && !t->txn_armed)
@@ -13219,7 +13236,7 @@ void ft_flip_txn_arm_per_op_at(const struct cds_ft *ft, struct ft_flip_txn *t,
 		FT_ARM_REACH_HIT(rs, triewide);
 		return;
 	}
-	if (!ft || !ft_lock_fine(ft)) {
+	if (!ft || !ft_lock_fine(ft, ft_flip_txn_plain(t))) {
 		FT_ARM_REACH_HIT(rs, nofine);
 		return;
 	}
@@ -13272,7 +13289,7 @@ static inline
 void ft_flip_txn_arm_structural(const struct cds_ft *ft, struct ft_flip_txn *t)
 {
 	ft_flip_txn_arm_per_op(ft, t);
-	if (!t->txn_armed && ft && ft_lock_fine(ft) &&
+	if (!t->txn_armed && ft && ft_lock_fine(ft, ft_flip_txn_plain(t)) &&
 			!ft_txn_content_sw_ok(ft))
 		ft_flip_txn_set_armed(t, true);
 }
@@ -13569,7 +13586,7 @@ void ft_flip_txn_record_state_kind(struct ft_flip_txn *t,
 	(FT_STATE_PROXY | FT_SA_DEAD_REFUSE | FT_STATE_LOCK)
 
 /*
- * Take @meta for a plain op (ft_plain_scope): refuse it as
+ * Take @meta for a plain op (struct ft_op, @plain): refuse it as
  * ft_dlm_lock_now() would, but write no LOCK bit.  Return 0, or -EAGAIN
  * for a refused word.
  */
@@ -13616,9 +13633,6 @@ int ft_dlm_lock_now(struct ft_meta_core *meta, uintptr_t *snap)
 {
 	struct ft_op *earner = ft_want_earner;
 	uintptr_t s;
-
-	if (ft_plain_scope)
-		FT_PLAIN_INC(ft_plain_nr_cas);
 
 	/*
 	 * The want set (struct ft_lane).  The earner adds the word before it
@@ -14512,7 +14526,7 @@ static void ft_glue_assert_not_own_holder(const struct ft_lock_ctx *ctx,
 static inline
 int ft_dlm_acquire_set_at(const char *fn, int line,
 		const struct cds_ft *ft, const struct ft_lock_ctx *ctx,
-		struct ft_dlm_member *set, int nr)
+		struct ft_dlm_member *set, int nr, bool plain)
 {
 	int lock_order[FT_LOCK_ORDER_MAX];
 	struct ft_meta_core *lock_anchor[FT_LOCK_ORDER_MAX];
@@ -14538,17 +14552,17 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 	int i, nr_present = 0;
 
 	/*
-	 * A plain op on an exclusive trie (ft_plain_scope) takes no lock: it
-	 * has no other writer to exclude.  ft_dlm_lock_plain() refuses a word
+	 * A plain op on an exclusive trie (@plain) takes no lock: it has no
+	 * other writer to exclude.  ft_dlm_lock_plain() refuses a word
 	 * as a take would, and the member gets the same hold, but no LOCK bit
 	 * is written.  So the LOCK bit in memory does not say what the op
 	 * holds:
 	 *   - a member the op already holds is found in the held set alone;
-	 *   - ft_meta_lock_release() does nothing for a word without a LOCK
-	 *     bit.
+	 *   - ft_meta_lock_release_op() leaves a word without a LOCK bit
+	 *     as it is.
 	 */
-	const bool plain = ft_op_plain(ft);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	urcu_assert_debug(!plain || ft->exclusive);
 	/* RULE C (see the ordering comment below): no class 0 after class 1. */
 	if (caa_unlikely(ft_list_locked_txns))
 		for (i = 0; i < nr; i++)
@@ -15083,7 +15097,7 @@ e2_closing:
 		uatomic_add(&ft_e2_rollback, nr_taken);
 #endif
 		while (nr_taken)
-			ft_meta_lock_release(taken[--nr_taken]);
+			ft_meta_lock_release_op(taken[--nr_taken], plain);
 		free(taken_heap);
 		return -EAGAIN;
 	}
@@ -15235,8 +15249,9 @@ eagain:
 	return -EAGAIN;			/* nothing acquired (all-or-none) */
 }
 
-#define ft_dlm_acquire_set(ft, ctx, set, nr)				\
-	ft_dlm_acquire_set_at(__func__, __LINE__, (ft), (ctx), (set), (nr))
+#define ft_dlm_acquire_set(ft, ctx, set, nr, plain)			\
+	ft_dlm_acquire_set_at(__func__, __LINE__, (ft), (ctx), (set), (nr), \
+			(plain))
 
 
 
@@ -16635,7 +16650,7 @@ bool ft_root_take_excludes_peers(const struct cds_ft *ft)
 {
 	if (ft->exclusive)
 		return true;
-	if (ft_lock_fine(ft))
+	if (ft_lock_fine_shared(ft))
 		return ft_bulk_window_owner(ft);
 	return ft->external_sync || ft_wlock_held == ft;
 }
@@ -16750,7 +16765,8 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		struct ft_lock_ctx fctx;
 
 		ft_lock_ctx_init(&fctx, NULL, op);
-		if (ft_acquire_member(dst_ft, &fctx, root, rmeta, &held))
+		if (ft_acquire_member(dst_ft, &fctx, root, rmeta, &held,
+			ft_op_is_plain(op)))
 			return -EAGAIN;
 		snap = held.lock_snap;
 		/*
@@ -17264,7 +17280,7 @@ uintptr_t ft_flip_txn_record_tombstone(struct ft_flip_txn *t,
 			uatomic_inc(&ft_tk_ret_held_other);
 		else if (rft && rft->exclusive)
 			uatomic_inc(&ft_tk_ret_unlocked_excl);
-		else if (rft && !ft_lock_fine(rft))
+		else if (rft && !ft_lock_fine(rft, ft_flip_txn_plain(t)))
 			uatomic_inc(&ft_tk_ret_unlocked_coarse);
 		else if (rft && ft_wlock_held == rft)
 			uatomic_inc(&ft_tk_ret_unlocked_wlock);
@@ -17864,7 +17880,7 @@ int ft_root_lock_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	urcu_assert_debug(ft_root_take_excludes_peers(ft));
 	set[0].anchor = &ft->root_lock;
 	set[0].lock_only = true;
-	ret = ft_dlm_acquire_set(ft, ctx, set, 1);
+	ret = ft_dlm_acquire_set(ft, ctx, set, 1, ft_flip_txn_plain(txn));
 	if (ret)
 		return ret;
 	if (set[0].held.shared)
@@ -17957,7 +17973,8 @@ int ft_flip_txn_lock_root(struct ft_flip_txn *t,
 
 		set[0].anchor = &rft->root_lock;
 		set[0].lock_only = true;
-		if (ft_dlm_acquire_set(rft, &lctx, set, 1)) {
+		if (ft_dlm_acquire_set(rft, &lctx, set, 1,
+			ft_flip_txn_plain(t))) {
 			FT_COW_RTAKE(MISS);
 			t->acquire_miss = true;
 			FT_MISS_NOTE(t, __func__, __LINE__);
@@ -18109,7 +18126,7 @@ have_lock:
 	}
 	if (!n)
 		return 0;
-	ret = ft_dlm_acquire_set(ft, ctx, set, n);
+	ret = ft_dlm_acquire_set(ft, ctx, set, n, ft_flip_txn_plain(txn));
 	if (ret)
 		return ret;		/* all-or-none: @txn untouched */
 	ft_flip_txn_mark_list_locked(txn);
@@ -18268,7 +18285,7 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 * in a plain op: the take comes after the op's first stores, and a
 	 * plain take does not allocate.
 	 */
-	if (!ft_op_plain(ft) && cds_ft_fault_cell_take_countdown >= 0) {
+	if (!ft_flip_txn_plain(txn) && cds_ft_fault_cell_take_countdown >= 0) {
 		if (cds_ft_fault_cell_take_countdown == 0) {
 			cds_ft_fault_cell_take_countdown = -1;
 			return -ENOMEM;
@@ -18276,7 +18293,7 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		cds_ft_fault_cell_take_countdown--;
 	}
 #endif
-	ret = ft_dlm_acquire_set(ft, ctx, set, n);
+	ret = ft_dlm_acquire_set(ft, ctx, set, n, ft_flip_txn_plain(txn));
 	if (ret)
 		return ret;		/* all-or-none: @txn untouched */
 	ft_flip_txn_mark_list_locked(txn);
@@ -18310,7 +18327,8 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			if (!(uatomic_add_return(&red_n, 1) & 255)) {
 				unsigned long spin = 200000;
 
-				ft_meta_lock_release(set[i].held.lock);
+				ft_meta_lock_release_op(set[i].held.lock,
+					ft_flip_txn_plain(txn));
 				/* widen the gap so a peer takes the word */
 				while (spin--)
 					caa_cpu_relax();
@@ -18849,7 +18867,7 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 			 * proxy sits on it.  Everywhere else one writer owns the
 			 * whole trie, so the guard is merely redundant.
 			 */
-			if (ft_lock_fine(ft) && !ft->exclusive) {
+			if (ft_lock_fine_shared(ft)) {
 				uatomic_inc(&ft_guard_unheld_fine);
 				/*
 				 * ☞ AND IS IT REALLY UNHELD?  The txn registry
@@ -18923,7 +18941,7 @@ void ft_flip_txn_guard_parent_ctx(const struct cds_ft *ft, struct ft_flip_txn *t
 	}
 #ifdef FT_DEBUG_GUARD_AUDIT
 	uatomic_inc(&ft_guard_installed);
-	if (ft_lock_fine(ft) && !ft->exclusive) {
+	if (ft_lock_fine_shared(ft)) {
 		/* Tally ONLY the class that matters: what still validates. */
 		uatomic_inc(&ft_guard_installed_fine);
 		ft_guard_note_site(__builtin_return_address(0));
@@ -19065,7 +19083,7 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 #ifdef FT_DEBUG_GUARD_AUDIT
 	bool ga_was_miss = t && t->acquire_miss;
 #endif
-	if (ft_lock_fine(ft) && t && parent_nf) {
+	if (ft_lock_fine(ft, ft_flip_txn_plain(t)) && t && parent_nf) {
 		/*
 		 * @t is the registry this record joins.  @ctx contributes the
 		 * anchor source and every lock the op already holds, in its
@@ -19097,7 +19115,8 @@ void ft_flip_txn_lock_or_guard_parent_ex(const char *fn, int line,
 		struct ft_held_anchor held;
 
 		int aret = ft_acquire_member(ft, &lctx, parent_nf,
-				ft_flag_to_metadata(ft, parent_nf), &held);
+				ft_flag_to_metadata(ft, parent_nf), &held,
+					ft_flip_txn_plain(t));
 
 		if (caa_likely(!aret)) {
 			/*
@@ -19528,7 +19547,7 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 	 * §9.3's third lock-set member.  A trie with no lock set owes no
 	 * member.
 	 */
-	if (!ft_lock_fine(ft))
+	if (!ft_lock_fine(ft, ft_flip_txn_plain(txn)))
 		return false;
 #ifdef FT_DEBUG_DUAL_DROP
 	{
@@ -20522,7 +20541,7 @@ void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
  */
 static
 int ft_ord_cell_flip_try(struct cds_ft *ft, struct ft_ord_cell_edge *edges,
-		unsigned int n)
+		unsigned int n, bool plain)
 {
 	struct ft_flip_txn *t;
 
@@ -20533,7 +20552,7 @@ int ft_ord_cell_flip_try(struct cds_ft *ft, struct ft_ord_cell_edge *edges,
 		ft_ord_cell_flip_one(&edges[0]);
 		return 0;
 	}
-	t = ft_flip_txn_create_bounded(ft, n);
+	t = ft_flip_txn_create_bounded(ft, n, plain);
 	if (caa_unlikely(!t))
 		return -ENOMEM;
 	return ft_flip_status_to_errno(ft_ord_cell_flip_into(ft, t, edges, n));
@@ -20887,10 +20906,11 @@ static unsigned int ft_ord_cell_swap_edges(struct cds_ft *ft,
 		struct ft_ord_cell_edge *edges, unsigned int n);
 static
 int ft_ord_cell_swap(struct cds_ft *ft, struct ft_ord_cell *old_cell,
-		struct ft_ord_cell *new_cell)
+		struct ft_ord_cell *new_cell, bool plain)
 {
 	struct ft_flip_txn *t =
-		ft_flip_txn_create_bounded(ft, FT_ORD_CELL_SWAP_REC_MAX_EDGES);
+		ft_flip_txn_create_bounded(ft, FT_ORD_CELL_SWAP_REC_MAX_EDGES,
+				plain);
 
 	if (caa_unlikely(!t))
 		return -ENOMEM;
@@ -21631,7 +21651,8 @@ freeze_done:
 					 * -EAGAIN or FT_COMMIT_ENOMEM */
 	} else {
 		assert(!record_only);	/* record-only requires a caller-supplied txn */
-		int cret = ft_ord_cell_flip_try(ft, edges, n);
+		int cret = ft_ord_cell_flip_try(ft, edges, n,
+				ft_flip_txn_plain(txn));
 
 		if (cret)
 			return cret;	/* nothing installed: caller aborts/retries (no dec) */
@@ -23899,7 +23920,7 @@ int ft_rank_promote(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
 	if (!force && ft_rank_heat_at(m, w, ft_rank_epoch_now()) >=
 			FT_RANK_PROMOTE_T)
 		return FT_RANK_PROMOTE_NONE;
-	if (!ft_lock_fine(ft) || ft->exclusive)
+	if (!ft_lock_fine_shared(ft))
 		return ft_rank_promote_excl(ft, nf);
 	/* A first look without locks: are the children all counted? */
 	(void) ft_rank_children_sum(ft, nf, &ok);
@@ -24185,7 +24206,7 @@ void ft_rank_txn_follow_on(struct cds_ft *ft, struct cds_ft_inode_flag *cand)
 		return;
 	if (!ft_wscope_depth)
 		return;
-	if (ft_lock_fine(ft) && !ft->exclusive && !ft_wscope_rcu_held)
+	if (ft_lock_fine_shared(ft) && !ft_wscope_rcu_held)
 		return;
 	ft_rank_fo_ft = ft;
 	ft_rank_fo_nf = cand;
@@ -24205,7 +24226,7 @@ void ft_rank_scope_follow_on(struct cds_ft *ft, bool rcu)
 	if (!nf || ft_rank_fo_ft != ft || ft_op_lane_depth ||
 			ft_list_locked_txns)
 		return;
-	if (ft_lock_fine(ft) && !ft->exclusive && !rcu)
+	if (ft_lock_fine_shared(ft) && !rcu)
 		return;
 	(void) ft_rank_promote(ft, nf, false);
 }
@@ -24310,7 +24331,7 @@ bool ft_rank_lock_count_chain(struct cds_ft *ft, struct ft_flip_txn *t,
 	struct cds_ft_inode_flag *cur = stable_base;
 	struct cds_ft_metadata *below = NULL;
 
-	if (!ft_rank_walk_locks(ft) || !cur)
+	if (!ft_rank_walk_locks(ft, ft_flip_txn_plain(t)) || !cur)
 		return true;
 	while (cur) {
 		struct cds_ft_metadata *m =
@@ -24525,7 +24546,7 @@ void ft_flip_txn_record_count_parent_ctx(struct cds_ft *ft,
 	 * it (ft_rank_walk_locks), and stops below the first uncounted
 	 * node.  @below is the node the climb came from.
 	 */
-	bool locks = ft_rank_walk_locks(ft);
+	bool locks = ft_rank_walk_locks(ft, ft_flip_txn_plain(t));
 	struct cds_ft_metadata *below = NULL;
 	/*
 	 * Set when a due node has a counted parent.  The climb then demotes
@@ -28043,7 +28064,7 @@ static void ft_slot3_report(void)
 		ft_slot3_count_txn((txn), __func__, __LINE__,		\
 			ft_flip_txn_owns((txn), (meta)),			\
 			(_op && ft_flip_txn_owns((txn), _op)) ||		\
-				!ft_lock_fine(ft) || (ft)->exclusive ||	\
+				!ft_lock_fine_shared(ft) ||	\
 				ft_wlock_held == (ft),			\
 			_np && ft_flip_txn_owns((txn), _np));		\
 	} while (0)
@@ -29668,7 +29689,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 	 * unlink, where an abort is no longer available.  A detection that
 	 * could refuse would hand them one.
 	 */
-	bool detect_only = !ft_lock_fine(ft) || ft->exclusive;
+	bool detect_only = !ft_lock_fine_shared(ft);
 	int i, j;
 
 	if (!g->txn || !g->txn->txn_armed)
@@ -29789,7 +29810,7 @@ int ft_glue_acquire_reparent_marks(struct cds_ft *ft, struct ft_glue *g)
 		}
 #endif
 		if (ft_acquire_member(ft, &gctx, g->deferred[i].child, cm,
-				&h))
+				&h, false))
 			return -EAGAIN;
 		if (h.shared) {
 			/*
@@ -30705,7 +30726,7 @@ enum urcu_txn_status ft_glue_lock_anchors(struct cds_ft *ft, struct ft_glue *g)
 		 * DETECT-ONLY pass, which cannot refuse.  So admitting them
 		 * here adds no bail to a caller that has none.
 		 */
-		if (ft_lock_fine(ft) && !ft->exclusive)
+		if (ft_lock_fine_shared(ft))
 			assert(g->record_only);
 		if (ft_glue_acquire_reparent_marks(ft, g)) {
 			g->txn->glue_anchors = 2;
@@ -30991,7 +31012,8 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 	 * dooms the attempt.
 	 */
 	_ft_publish_to_parent(ft, g->publish_parent, g->publish_slot, g->top,
-		ft_glue_publish_expected_old(g), &rec, g->publish_gp_dual_held);
+		ft_glue_publish_expected_old(g), &rec, g->publish_gp_dual_held,
+			false);
 	g->publish_gp_dual_held = false;
 	/*
 	 * ANNOUNCE THE DUAL, if this publish produced one.  @rec's first edge is
@@ -31617,11 +31639,12 @@ void ft_glue_record_splice(struct ft_glue *g,
  * same build-to-publish staleness for every dst-origin edge it records.
  */
 static
-int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
+int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g,
+		bool plain)
 {
 	int i, j;
 
-	if (!ft_lock_fine(ft))
+	if (!ft_lock_fine(ft, plain))
 		return 0;
 	for (i = 0; i < g->nr_splices; i++) {
 		struct cds_ft_node *dst_head = g->splices[i].dst_head;
@@ -31669,7 +31692,7 @@ int ft_glue_acquire_splice_holders(struct cds_ft *ft, struct ft_glue *g)
 			cds_ft_fault_lock_countdown--;
 		}
 #endif
-		if (ft_acquire_member(ft, &sctx, hf, hm, &sh))
+		if (ft_acquire_member(ft, &sctx, hf, hm, &sh, plain))
 			goto miss;
 		/*
 		 * DEDUPED ONTO A MARK THIS OP ALREADY HOLDS.  @shared is the

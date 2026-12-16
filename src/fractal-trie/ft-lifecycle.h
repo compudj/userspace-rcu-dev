@@ -1801,7 +1801,7 @@ enum ft_rank_promote_ret ft_rank_rc_promote(
 		ft_test_rc_miss--;
 		return FT_RANK_PROMOTE_MISS;
 	}
-	if (!ft_lock_fine(ft) || ft->exclusive)
+	if (!ft_lock_fine_shared(ft))
 		return ft_rank_promote_excl(ft, nf);
 	deadline = ft_rank_ns() + FT_RANK_PROMOTE_NS;
 	if (deadline > st->deadline)
@@ -1997,7 +1997,7 @@ enum cds_ft_rank_recount_status cds_ft_rank_recount_step(
 	{
 		/* The writer lock or the caller excludes COARSE writers. */
 		CDS_FT_SCOPED_WRITER(ft);
-		bool lane = ft_lock_fine(ft) && !ft->exclusive;
+		bool lane = ft_lock_fine_shared(ft);
 		uint64_t t0 = 0;
 
 		if (!ft->exclusive)
@@ -2142,7 +2142,7 @@ enum cds_ft_status cds_ft_recompute_stats(struct cds_ft *ft)
 	 */
 	if (!ft || ft_in_read_section(ft->group->flavor))
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
-	if (ft_lock_fine(ft) && !ft->exclusive && !ft->external_sync)
+	if (ft_lock_fine_shared(ft) && !ft->external_sync)
 		return ft_recompute_stats_fine(ft);
 	{
 		/* The writer lock or the caller excludes the other writers. */

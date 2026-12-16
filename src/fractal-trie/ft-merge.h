@@ -539,7 +539,7 @@ struct cds_ft_inode_flag *ft_merge_materialize_suffix(struct ft_merge_ctx *c,
 		struct cds_ft_inode_flag *dest = NULL;
 
 		ret = ft_node_set_nth(ft, &dest, cn->key_bytes[off + 1],
-				cn->child, NULL, NULL, true);
+				cn->child, NULL, NULL, true, false);
 		if (ret)
 			return FT_MERGE_OOM;
 		ft_nr_keys_store(ft, cds_ft_item_to_metadata(ft_node_ptr(dest)),
@@ -600,7 +600,7 @@ struct cds_ft_inode_flag *ft_merge_build_run(struct ft_merge_ctx *c,
 		int ret;
 
 		ret = ft_node_set_nth(ft, &dest, cn_s->key_bytes[off_s], child,
-				NULL, NULL, true);
+				NULL, NULL, true, false);
 		if (ret)
 			return FT_MERGE_OOM;
 		ft_nr_keys_store(ft, cds_ft_item_to_metadata(ft_node_ptr(dest)), ck,
@@ -697,7 +697,7 @@ int ft_merge_lock_overlap(const struct cds_ft *ft,
 	 * fenced retire this fence pays for is recorded against the word the
 	 * acquire LOCKED, with the acquire's own shared flag.
 	 */
-	return ft_acquire_member(ft, ctx, nf, m, held);
+	return ft_acquire_member(ft, ctx, nf, m, held, false);
 }
 
 /*
@@ -1019,7 +1019,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 			}
 		}
 		ret = ft_node_set_nth(ft, &M, (uint8_t) b, child, &old, Mmeta,
-				/*cluster_leaf*/ true);
+				/*cluster_leaf*/ true, false);
 		if (ret)
 			return FT_MERGE_OOM;
 		if (old) {
@@ -1782,7 +1782,7 @@ struct cds_ft_inode_flag *ft_merge_wrap_prefix(struct ft_merge_ctx *c,
 		/* Ask first: ft_build_branch may free a fresh @canon. */
 		live_m = !ft_glue_is_fresh(ft, c->gd, canon);
 		top = ft_build_branch(ft, key, d_depth, key_len, canon, mk,
-				/*has_external_nodes=*/ false, c->gd);
+				/*has_external_nodes=*/ false, c->gd, false);
 		if (!top)
 			return FT_MERGE_OOM;
 		/*
@@ -2047,7 +2047,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * Then a peer growing a node this merge is copying cannot be silently
 	 * retired with it.
 	 */
-	ctx.fence_overlap = ft_lock_fine(dst_ft);
+	ctx.fence_overlap = ft_lock_fine(dst_ft, false);
 	ctx.fence_src = false;		/* cross-trie: the source is exclusive */
 	M = ft_merge_build(&ctx, S, off_src, D, off_dst, 0,
 			&merged_keys);
@@ -2177,7 +2177,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		for (j = 0; j < gd.nr_deferred; j++)
 			if (gd.deferred[j].dst_origin)
 				nr_dst++;
-		txn = ft_flip_txn_create(dst_ft);
+		txn = ft_flip_txn_create(dst_ft, false);
 		/*
 		 * SIZE THE LOCK REGISTRY FROM THE PLAN, here where
 		 * -ENOMEM still propagates.  The fenced overlap retires
@@ -2510,7 +2510,8 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 */
 	if (ms_ord && root_src) {
 		src_side_txn = ft_flip_txn_create_bounded(src_ft,
-			FT_ROOT_LIST_SWAP_MAX_EDGES + (unsigned int) gs.cap_free);
+			FT_ROOT_LIST_SWAP_MAX_EDGES + (unsigned int) gs.cap_free,
+			false);
 		if (!src_side_txn) {
 			free(ms_src_pool);
 			free(ms_src_caps);
@@ -2525,7 +2526,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	} else if (root_src && gs.nr_free) {
 		/* List-off root with retires: 1 root edge + gs.cap_free tombstones. */
 		src_side_txn = ft_flip_txn_create_bounded(src_ft,
-			1u + (unsigned int) gs.cap_free);
+			1u + (unsigned int) gs.cap_free, false);
 		if (!src_side_txn) {
 			free(ms_src_pool);
 			free(ms_src_caps);
@@ -2564,7 +2565,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * of disjoint key sets is collision-free, so the batch-staging workload
 	 * pays nothing.
 	 */
-	if (ft_glue_acquire_splice_holders(dst_ft, &gd)) {
+	if (ft_glue_acquire_splice_holders(dst_ft, &gd, false)) {
 		free(ms_src_pool);
 		free(ms_src_caps);
 		free(ms_edges);
@@ -2604,7 +2605,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * A miss here bails exactly like the splice acquire above: both tries
 	 * pristine, contention reported, caller re-descends.
 	 */
-	if (ft_lock_fine(dst_ft) && pub_parent) {
+	if (ft_lock_fine(dst_ft, false) && pub_parent) {
 		struct cds_ft_metadata *pm = ft_flag_to_metadata(dst_ft, pub_parent);
 		uintptr_t psnap = 0;
 
@@ -2615,7 +2616,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 
 		ft_glue_lock_ctx(&gd, &pctx);
 		if (!took && ft_acquire_member(dst_ft, &pctx, pub_parent, pm,
-			&ph)) {
+			&ph, false)) {
 			free(ms_src_pool);
 			free(ms_src_caps);
 			free(ms_edges);
@@ -3399,7 +3400,7 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * writer lock across this whole loop.  So no peer can make its commit
 	 * abort, and there is nothing for an escalation turn to win.
 	 */
-	const bool rm_bracket = ft_lock_fine(dst_ft);
+	const bool rm_bracket = ft_lock_fine(dst_ft, false);
 	struct ft_op optxn;
 	bool rm_open = false;
 	/*
@@ -3450,7 +3451,7 @@ retry_merge:
 	 * edges.  All of this comes out of this txn.  Create it BEFORE the
 	 * build.  It is destroyed on a POPULATED point (nothing to commit).
 	 */
-	glue.txn = ft_flip_txn_create(dst_ft);
+	glue.txn = ft_flip_txn_create(dst_ft, false);
 	if (!glue.txn || !ft_flip_txn_reserve(glue.txn,
 			/* +1: fused recompact-relocate tombstone (§4.B);
 			 * + FLOOR_FREE: fused free-list tombstones;
@@ -3738,7 +3739,7 @@ retry_merge:
 			 * still-invisible build (both tries pristine).
 			 */
 			run_splice_txn = ft_flip_txn_create_bounded(dst_ft,
-				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES);
+				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES, false);
 			if (!run_splice_txn) {
 				cds_ft_alloc_reserve_drain(dst_ft, &reserve);
 				ft_flip_txn_destroy(glue.txn);
@@ -4266,7 +4267,8 @@ merge_spine_retry:
 	 * the attempt: before the spine-copy return, on the fall-through to
 	 * the detach/graft paths, and before each retry.
 	 */
-	if (ft_lock_fine(dst_ft)) {		/* src exclusive: gated above */
+	/* Merge is not on the plain path.  src is exclusive: gated above. */
+	if (ft_lock_fine(dst_ft, false)) {
 		ft_op_begin(&optxn);
 		md_open = true;
 	}
@@ -4536,9 +4538,10 @@ merge_spine_retry:
 		 */
 		if (dst_ft->group->ordered_list_set)
 			appear_txn = ft_flip_txn_create_bounded(dst_ft,
-				FT_ROOT_LIST_SWAP_MAX_EDGES + 1);
+				FT_ROOT_LIST_SWAP_MAX_EDGES + 1, false);
 		else
-			appear_txn = ft_flip_txn_create_bounded(dst_ft, 2);
+			appear_txn = ft_flip_txn_create_bounded(dst_ft, 2,
+				false);
 		if (!appear_txn) {
 			if (!dst_root_shared)
 				ft_meta_lock_release(FT_META_CORE(dst_rmeta));

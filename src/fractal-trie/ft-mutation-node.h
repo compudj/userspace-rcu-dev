@@ -1798,7 +1798,7 @@ int ft_node_recompact(enum ft_recompact mode,
 		struct ft_pub_rec *rec,
 		struct ft_flip_txn *retire_txn,
 		const struct ft_parent_hint *inh_hint,
-		const struct ft_lock_ctx *ctx)
+		const struct ft_lock_ctx *ctx, bool plain)
 {
 	unsigned int new_type_index;
 	/* Children the copy loop will place: see ft_node_nonnull_child_count. */
@@ -1958,7 +1958,8 @@ int ft_node_recompact(enum ft_recompact mode,
 	 * Only the LOCK_FINE retire arm hoists.  The universal F2 lock
 	 * (non-lock_fine / flag-off) keeps its single mark.
 	 */
-	if (ft_lock_fine(ft) && retire_txn && !cluster_leaf && metadata && old_node) {
+	if (ft_lock_fine(ft, plain) && retire_txn && !cluster_leaf &&
+		metadata && old_node) {
 		struct cds_ft_inode_flag *pf_p = NULL, *pf_gp = NULL;
 		struct cds_ft_inode_flag **p_slot;
 		struct cds_ft_metadata *p_meta = NULL, *gp_meta = NULL;
@@ -2122,7 +2123,7 @@ int ft_node_recompact(enum ft_recompact mode,
 		if (cds_ft_fault_graft_window_hook)
 			cds_ft_fault_graft_window_hook(ft, 2);
 #endif
-		dret = ft_dlm_acquire_set(ft, ctx, set, 3);
+		dret = ft_dlm_acquire_set(ft, ctx, set, 3, plain);
 		if (dret)
 			return dret == -ENOMEM ? -ENOMEM : -EAGAIN;
 
@@ -2157,9 +2158,10 @@ int ft_node_recompact(enum ft_recompact mode,
 			 */
 			rel_held[nr_rel++] = set[1].held;
 			if (rcu_dereference(ft->root) != set[0].nf) {
-				ft_unlock_held(rel_held, nr_rel);
+				ft_unlock_held(rel_held, nr_rel, plain);
 				if (!c_held.shared)
-					ft_meta_lock_release(c_held.lock);
+					ft_meta_lock_release_op(c_held.lock,
+						plain);
 				return -EAGAIN;
 			}
 		}
@@ -2180,15 +2182,15 @@ int ft_node_recompact(enum ft_recompact mode,
 				 rcu_dereference(*old_node_flag_ptr) !=
 					set[0].nf ||
 				 ft_node_ptr(set[0].nf) != old_node)) {
-			ft_unlock_held(rel_held, nr_rel);
+			ft_unlock_held(rel_held, nr_rel, plain);
 			if (!c_held.shared)
-				ft_meta_lock_release(c_held.lock);
+				ft_meta_lock_release_op(c_held.lock, plain);
 			return -EAGAIN;
 		}
 	} else
 	if (retire_txn && !cluster_leaf && metadata && old_node) {
 		ret = ft_acquire_member(ft, ctx, *old_node_flag_ptr, metadata,
-			&c_held);
+			&c_held, plain);
 		if (ret)
 			return ret;
 		fenced = true;
@@ -2361,7 +2363,7 @@ int ft_node_recompact(enum ft_recompact mode,
 		if (retire_txn && !cluster_leaf && metadata &&
 				!ft_flip_txn_reserve_extra(retire_txn,
 					3 * (ft_meta_nr_child_load(metadata) + 1)
-					+ 1 + (ft_lock_fine(ft) ? 2 : 0)
+					+ 1 + (ft_lock_fine(ft, plain) ? 2 : 0)
 					+ 1 /* the fresh copy's born-lock release */)) {
 			/* Release the WHOLE lock set, not just C.  The up-front
 			 * acquire took P (and GP) into @rel_held.  This bail is
@@ -2370,16 +2372,16 @@ int ft_node_recompact(enum ft_recompact mode,
 			 * LOCK for good.  That is structurally invisible (the
 			 * trie is byte-for-byte intact) and fatal to every
 			 * later op that needs them. */
-			ft_unlock_held(rel_held, nr_rel);
+			ft_unlock_held(rel_held, nr_rel, plain);
 			if (fenced && !c_held.shared)
-				ft_meta_lock_release(c_held.lock);
+				ft_meta_lock_release_op(c_held.lock, plain);
 			return -ENOMEM;
 		}
 		new_node = alloc_cds_ft_node(ft, new_type, &new_metadata);
 		if (!new_node) {
-			ft_unlock_held(rel_held, nr_rel);
+			ft_unlock_held(rel_held, nr_rel, plain);
 			if (fenced && !c_held.shared)
-				ft_meta_lock_release(c_held.lock);
+				ft_meta_lock_release_op(c_held.lock, plain);
 			return -ENOMEM;
 		}
 
@@ -2472,9 +2474,10 @@ int ft_node_recompact(enum ft_recompact mode,
 				 * yet -- bail and retry after it settles.
 				 */
 				free_cds_ft_node_unpublished(ft, new_node);
-				ft_unlock_held(rel_held, nr_rel);
+				ft_unlock_held(rel_held, nr_rel, plain);
 				if (fenced && !c_held.shared)
-					ft_meta_lock_release(c_held.lock);
+					ft_meta_lock_release_op(c_held.lock,
+						plain);
 				return -EAGAIN;
 			}
 			ft_metadata_set_external_nodes(new_node_flag,
@@ -2507,9 +2510,9 @@ int ft_node_recompact(enum ft_recompact mode,
 					rcu_dereference(*bc_slot);
 				if (caa_unlikely(ft_node_flip_proxy(bc_old))) {
 					free_cds_ft_node_unpublished(ft, new_node);
-					ft_unlock_held(rel_held, nr_rel);
+					ft_unlock_held(rel_held, nr_rel, plain);
 					if (fenced && !c_held.shared)
-						ft_meta_lock_release(c_held.lock);
+						ft_meta_lock_release_op(c_held.lock, plain);
 					return -EAGAIN;
 				}
 				/*
@@ -3597,7 +3600,8 @@ skip_copy:
 						} else if (!nr_rel) {
 							uatomic_inc(
 								&ft_rc_rel_none);
-							if (!ft_lock_fine(ft))
+							if (!ft_lock_fine(ft,
+								plain))
 								uatomic_inc(
 								&ft_rc_nolockfine);
 							else if (!fenced)
@@ -3679,7 +3683,8 @@ skip_copy:
 							FT_META_CORE(gp_meta),
 							ft_pub_slot_excluded(ft,
 								skip_slot,
-								gp_held));
+								gp_held,
+									plain));
 					} else {
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 						/*
@@ -4071,7 +4076,7 @@ skip_copy:
 			holder_nf ? &ft_flag_to_metadata(ft,
 				holder_nf)->core : NULL,
 			ft_pub_slot_excluded(ft, old_node_flag_ptr,
-				holder_held));
+				holder_held, plain));
 	}
 	else
 		*old_node_flag_ptr = new_node_flag;
@@ -4229,9 +4234,9 @@ abandon_fresh:
 		retire_txn->pending_pub_folded = false;
 	}
 	free_cds_ft_node_unpublished(ft, new_node);
-	ft_unlock_held(rel_held, nr_rel);
+	ft_unlock_held(rel_held, nr_rel, plain);
 	if (fenced && !c_held.shared)
-		ft_meta_lock_release(c_held.lock);
+		ft_meta_lock_release_op(c_held.lock, plain);
 	return ret;
 }
 
@@ -4293,7 +4298,7 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 		const struct ft_parent_hint *inh_hint,
 		const struct ft_lock_ctx *ctx,
 		enum ft_in_place in_place,
-		bool *deferred_count)
+		bool *deferred_count, bool plain)
 {
 	int ret;
 	unsigned int type_index;
@@ -4373,14 +4378,14 @@ int ft_node_set_nth_rec(struct cds_ft *ft,
 		ret = ft_node_recompact(FT_RECOMPACT_ADD_NEXT, ft, type_index, type, node,
 					metadata, node_flag, n, child_node_flag, NULL,
 					NULL, old_node_ret, false, cluster_leaf,
-					rec, retire_txn, inh_hint, ctx);
+					rec, retire_txn, inh_hint, ctx, plain);
 		break;
 	case -ERANGE:
 		/* Node needs to be recompacted. */
 		ret = ft_node_recompact(FT_RECOMPACT_ADD_SAME, ft, type_index, type, node,
 					metadata, node_flag, n, child_node_flag, NULL,
 					NULL, old_node_ret, false, cluster_leaf,
-					rec, retire_txn, inh_hint, ctx);
+					rec, retire_txn, inh_hint, ctx, plain);
 		break;
 	}
 	if (ret == 0)
@@ -4409,7 +4414,7 @@ int ft_node_set_nth(struct cds_ft *ft,
 		struct cds_ft_inode_flag *child_node_flag,
 		struct cds_ft_inode **old_node_ret,
 		struct cds_ft_metadata *metadata,
-		bool cluster_leaf)
+		bool cluster_leaf, bool plain)
 {
 	/*
 	 * No @retire_txn, so no lock-set is derived and no anchor is needed:
@@ -4419,7 +4424,7 @@ int ft_node_set_nth(struct cds_ft *ft,
 			old_node_ret, metadata, cluster_leaf, NULL,
 			NULL, NULL, NULL,
 			ft_in_place_insert_excl_ok(ft) ?
-				FT_IN_PLACE_HELD : FT_IN_PLACE_NO, NULL);
+				FT_IN_PLACE_HELD : FT_IN_PLACE_NO, NULL, plain);
 }
 
 /*
@@ -4436,14 +4441,14 @@ int ft_node_set_nth_fresh(struct cds_ft *ft,
 		struct cds_ft_inode_flag *child_node_flag,
 		struct cds_ft_inode **old_node_ret,
 		struct cds_ft_metadata *metadata,
-		bool cluster_leaf)
+		bool cluster_leaf, bool plain)
 {
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	urcu_assert_debug(!ft_meta_reachable(ft, metadata));
 #endif
 	return ft_node_set_nth_rec(ft, node_flag, n, child_node_flag,
 			old_node_ret, metadata, cluster_leaf, NULL,
-			NULL, NULL, NULL, FT_IN_PLACE_FRESH, NULL);
+			NULL, NULL, NULL, FT_IN_PLACE_FRESH, NULL, plain);
 }
 
 /*
@@ -4473,7 +4478,7 @@ int ft_node_replace_ptr(struct cds_ft *ft,
 		struct ft_remove_pub *pub,
 		struct ft_flip_txn *retire_txn,
 		const struct ft_parent_hint *held_hint,
-		const struct ft_lock_ctx *ctx)
+		const struct ft_lock_ctx *ctx, bool plain)
 {
 	int ret;
 	unsigned int type_index;
@@ -4541,7 +4546,7 @@ int ft_node_replace_ptr(struct cds_ft *ft,
 				metadata, parent_node_flag_ptr, n, NULL,
 				node_flag_ptr, node_flag_expected,
 				old_node_ret, is_root,
-				false, NULL, retire_txn, held_hint, ctx);
+				false, NULL, retire_txn, held_hint, ctx, plain);
 	}
 	if (ret == 0)
 		FT_TP(tree_edge_set, (const void *) ft,

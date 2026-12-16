@@ -382,7 +382,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 	 * is a clean re-descend.  An OOM AFTER the mark leaves @cn marked.
 	 * The caller (ft_graft_keylen) then clears it.
 	 */
-	if (ft_lock_fine(ft) && glue->txn && glue->fence_split_cn) {
+	if (ft_lock_fine(ft, false) && glue->txn && glue->fence_split_cn) {
 		struct ft_lock_ctx sctx;
 		struct ft_held_anchor sh;
 
@@ -399,7 +399,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		 * re-descends, rebuilds the identical shape and refuses again.
 		 */
 		sctx.held.outer = outer;
-		if (ft_acquire_member(ft, &sctx, d->nf, cn_meta, &sh))
+		if (ft_acquire_member(ft, &sctx, d->nf, cn_meta, &sh, false))
 			return -EAGAIN;	/* peer owns @cn; nothing built */
 		/*
 		 * A SHARED hit is the dedupe WORKING, not a refusal.  The op
@@ -444,7 +444,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		if (canon == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 			return -ENOMEM;
 		top = ft_build_branch(ft, key, d->depth, (unsigned int) key_len,
-			canon, moved_keys, false, glue);
+			canon, moved_keys, false, glue, false);
 		if (!top)
 			return -ENOMEM;
 		ft_glue_set_publish(ft, glue, d->up[0].nf, d->nfp, top);
@@ -683,7 +683,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 			ft_rank_count_at(ft, cn_child) :
 			ft_nr_keys_get(bpm)) - src_count;
 		old_suffix_flag = ft_build_branch(ft, buf, 0, plen, surv,
-			old_child_nr_keys, false, glue);
+			old_child_nr_keys, false, glue, false);
 		if (!old_suffix_flag)
 			return -ENOMEM;
 		/*
@@ -748,7 +748,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 				false /*is_root: a child of @cn*/, &rpub,
 					glue->txn,
 				NULL /*held_hint: no publish to guard*/,
-				&rctx);
+				&rctx, false);
 		if (ret)
 			return ret == -ENOMEM ? -ENOMEM : -EAGAIN;
 		/*
@@ -916,7 +916,7 @@ no_old_dir_replace:
 		 */
 		ret = ft_node_set_nth(ft, &dest,
 				cn->key_bytes[diverge_pos + 1],
-				cn_child, NULL, NULL, true);
+				cn_child, NULL, NULL, true, false);
 		if (ret)
 			return -ENOMEM;
 		ft_nr_keys_store(ft, cds_ft_item_to_metadata(ft_node_ptr(dest)),
@@ -948,7 +948,7 @@ old_dir_built:
 		new_dir = payload_canon;
 	} else {
 		new_dir = ft_build_branch(ft, key, new_depth, key_len,
-			payload_canon, src_count, false, glue);
+			payload_canon, src_count, false, glue, false);
 		if (!new_dir)
 			return -ENOMEM;
 	}
@@ -961,7 +961,7 @@ old_dir_built:
 	 */
 	branch_flag = NULL;
 	ret = ft_node_set_nth(ft, &branch_flag, old_ordinal, old_suffix_flag,
-			NULL, NULL, true);
+			NULL, NULL, true, false);
 	if (ret)
 		return -ENOMEM;
 	ft_glue_track(glue, branch_flag);
@@ -991,7 +991,7 @@ old_dir_built:
 	ret = ft_node_set_nth(ft, &branch_flag, new_ordinal, new_dir,
 			&old_branch,
 			cds_ft_item_to_metadata(ft_node_ptr(branch_flag)),
-				true);
+				true, false);
 	if (ret)
 		return -ENOMEM;
 	if (old_branch) {
@@ -1174,7 +1174,7 @@ old_dir_built:
 		struct cds_ft_metadata *pfx_meta;
 
 		ret = ft_node_set_nth(ft, &dest, cn->key_bytes[0],
-				branch_flag, NULL, NULL, false);
+				branch_flag, NULL, NULL, false, false);
 		if (ret)
 			return -ENOMEM;
 		pfx_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
@@ -1408,7 +1408,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			 * move's reader-coherence witness needs the dst attach
 			 * parent to RELOCATE.
 			 */
-			FT_IN_PLACE_NO, &st->count_deferred);
+			FT_IN_PLACE_NO, &st->count_deferred, false);
 		/*
 		 * -EAGAIN is a transient conflict, not an allocation
 		 * failure.  Report it as BUSY.  A caller which retries then
@@ -1476,7 +1476,8 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			return CDS_FT_STATUS_MEMORY_ERROR;
 
 		branch = ft_build_branch(ft, key, i, key_len, graft_payload,
-				graft_external_count, displaced != NULL, glue);
+				graft_external_count, displaced != NULL, glue,
+					false);
 		if (!branch)
 			return CDS_FT_STATUS_MEMORY_ERROR;
 
@@ -1544,7 +1545,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 					.parent_guard = glue->record_only },
 				&gctx,
 				/* Bulk reserve: see the depth == key_len arm. */
-				FT_IN_PLACE_NO, &st->count_deferred);
+				FT_IN_PLACE_NO, &st->count_deferred, false);
 			/* Transient conflict, not OOM: see the
 			 * depth == key_len arm above. */
 			if (ret)
@@ -1759,7 +1760,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 * legitimate.  A caller reaching this arm without it
 			 * has no clean bail.
 			 */
-			bool armed = ft_lock_fine(ft) && !ft->exclusive;
+			bool armed = ft_lock_fine_shared(ft);
 
 			if ((!armed || st->glue->record_only) &&
 					ft_glue_acquire_reparent_marks(ft,
@@ -1878,7 +1879,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 * (rule at ft_flip_txn_record_release_lock).
 			 * Non-lock_fine keeps the guard.
 			 */
-			if (!ft_lock_fine(ft))
+			if (!ft_lock_fine(ft, false))
 				ft_flip_txn_guard_parent(ft, st->glue->txn,
 					pub_parent);
 			/*
@@ -1919,7 +1920,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 				pub_slot, st->dest,
 				ft_load_resolved(*pub_slot),
 				NULL, NULL, &st->reserve_rec,
-				/*slot_owner_nf=*/ pub_parent, false);
+				/*slot_owner_nf=*/ pub_parent, false, false);
 			ft_flip_txn_record_pub_rec(st->glue->txn,
 				&st->reserve_rec);
 			/*
@@ -2145,7 +2146,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * it under lock_fine.  It keeps the standalone tombstone only
 		 * for the non-fenced (non-lock_fine) recompact.
 		 */
-		if (st->old_recompacted_node && !ft_lock_fine(ft))
+		if (st->old_recompacted_node && !ft_lock_fine(ft, false))
 			ft_flip_txn_record_tombstone(st->glue->txn,
 				cds_ft_item_to_metadata(st->old_recompacted_node));
 		if (count_delta) {
@@ -2691,7 +2692,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * foreign one.
 		 */
 		struct ft_flip_txn *dual_txn = ft_flip_txn_create_bounded(dst_ft,
-			FT_ROOT_LIST_SWAP_DUAL_MAX_EDGES + 1);
+			FT_ROOT_LIST_SWAP_DUAL_MAX_EDGES + 1, false);
 
 		if (!dual_txn) {
 			if (!dst_root_shared)
@@ -3024,7 +3025,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * binds the escalation lane at all.  So it IS the GP-free
 		 * contract.
 		 */
-		const bool ra_txn = ft_lock_fine(dst_ft);
+		const bool ra_txn = ft_lock_fine(dst_ft, false);
 		unsigned long ra_depth __attribute__((unused)) = 0;
 		/*
 		 * Which fault knobs excuse a retry of this attempt
@@ -3124,7 +3125,7 @@ retry_attach:
 		 * it.  Post-unlink, the commit replays g->deferred through
 		 * it, and the store reserves its slot proxy through it.
 		 */
-		glue.txn = ft_flip_txn_create(dst_ft);
+		glue.txn = ft_flip_txn_create(dst_ft, false);
 		if (!glue.txn || !ft_flip_txn_reserve(glue.txn,
 				/* + FLOOR_FREE: fused free-list tombstones (§4.B) */
 				FT_GLUE_FLOOR_DEFERRED + 7 + 1 /* +1 §4.B parent guard */ + FT_GLUE_FLOOR_FREE
@@ -3142,7 +3143,7 @@ retry_attach:
 				 * locks.
 				 */
 				+ ft_rank_walk_reserve(dst_ft,
-					(unsigned int) key_len + 1)
+					(unsigned int) key_len + 1, false)
 				/* a SKIP_X dual into &ft->root: its lock's release */
 				+ FT_ROOT_LOCK_MAX_RECORDS
 				/* the split-retire terminal's second word, if any */
@@ -3308,7 +3309,7 @@ retry_attach:
 		 */
 		if (!already_swapped && dst_ft->group->ordered_list_set) {
 			run_splice_txn = ft_flip_txn_create_bounded(dst_ft,
-				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES);
+				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES, false);
 			if (!run_splice_txn) {
 #ifdef FEATURE_FT_FAULT_INJECT
 				if (prep == FT_GRAFT_PREP_GLUE)
@@ -3628,7 +3629,7 @@ retry_attach:
 		{
 			struct cds_ft_inode_flag *fence_parent = NULL;
 
-			if (ft_lock_fine(dst_ft)) {
+			if (ft_lock_fine(dst_ft, false)) {
 				if (prep == FT_GRAFT_PREP_GLUE)
 					fence_parent = glue.publish_parent;
 				else if (nosplit_prepared && st.displaced_shape)
@@ -3669,7 +3670,7 @@ retry_attach:
 				ft_glue_lock_ctx(&glue, &fctx);
 				if (ft_acquire_member(dst_ft, &fctx,
 							fence_parent, pp_meta,
-								&fh)) {
+								&fh, false)) {
 					/*
 					 * A miss (@publish_parent already retired / proxied /
 					 * peer-locked) is a clean re-descend, src pristine.
@@ -3779,7 +3780,7 @@ retry_attach:
 								&gctx2, gp,
 								ft_flag_to_metadata(
 								dst_ft, gp),
-								&gph)) {
+								&gph, false)) {
 							gp_ok = true;
 							glue.publish_gp_dual_held =
 								true;
@@ -4826,7 +4827,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		 * holds &dst_ft->root's lock for it (a live dst).
 		 */
 		appear_txn = ft_flip_txn_create_bounded(dst_ft,
-			FT_ROOT_LIST_SWAP_MAX_EDGES);
+			FT_ROOT_LIST_SWAP_MAX_EDGES, false);
 		if (!appear_txn) {
 			FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_MEMORY_ERROR);
 			return CDS_FT_STATUS_MEMORY_ERROR;
@@ -5018,7 +5019,8 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * A re-evaluated condition is a second chance to disagree with the
 	 * entry.
 	 */
-	const bool gs_bracket = ft_lock_fine(dst_ft) && swap_ft->exclusive;
+	const bool gs_bracket = ft_lock_fine(dst_ft, false) &&
+		swap_ft->exclusive;
 	struct ft_op optxn;
 	bool gs_open = false;
 	/* The refusals of the empty-swap detach in this op. */
@@ -5508,7 +5510,8 @@ retry_swap:
 				 * compressed), so no grandparent fuse.
 				 */
 				top_A = ft_build_branch(dst_ft, key, d.depth, key_len,
-						canon, swap_count, false, &glue_insert);
+						canon, swap_count, false,
+							&glue_insert, false);
 				if (!top_A)
 					goto prep_oom;
 				ft_glue_defer_free(&glue_insert, ks_cn, true);
@@ -5568,12 +5571,12 @@ retry_swap:
 				ks_cn->key_bytes[prefix_len],
 				&ks_cn->key_bytes[prefix_len + 1],
 				ks_cn->len - prefix_len - 1,
-				ks_cn->child, old_count);
+				ks_cn->child, old_count, false);
 			if (top_B == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 				goto prep_oom;
 		} else if (!old_child_external && old_child) {
 			top_B = ft_make_root_internal_glue(swap_ft, &glue_extract,
-					old_child, 0);
+					old_child, 0, false);
 			if (top_B == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 				goto prep_oom;
 		}
@@ -5612,7 +5615,7 @@ retry_swap:
 		 * branch.  None is reader-visible.
 		 */
 		if (have_insert) {
-			glue_insert.txn = ft_flip_txn_create(dst_ft);
+			glue_insert.txn = ft_flip_txn_create(dst_ft, false);
 			if (!glue_insert.txn || !ft_flip_txn_reserve(glue_insert.txn,
 					/* +1: fused recompact-relocate tombstone (§4.B);
 					 * + FLOOR_FREE: fused free-list tombstones */
@@ -5644,7 +5647,7 @@ retry_swap:
 			 */
 			if (gs_ord) {
 				swap_retire_txn = ft_flip_txn_create_bounded(swap_ft,
-					FT_ROOT_LIST_SWAP_MAX_EDGES);
+					FT_ROOT_LIST_SWAP_MAX_EDGES, false);
 				if (!swap_retire_txn)
 					goto prep_oom;
 			}
@@ -5688,14 +5691,15 @@ retry_swap:
 		 */
 		if (gs_ord || top_B) {
 			extract_txn = ft_flip_txn_create_bounded(swap_ft, gs_ord ?
-				FT_ROOT_LIST_SWAP_MAX_EDGES + 2 : 3);
+				FT_ROOT_LIST_SWAP_MAX_EDGES + 2 : 3, false);
 			if (!extract_txn)
 				goto prep_oom;
 			glue_extract.txn = extract_txn;
 			glue_extract.fuse_free_list = true;
 			if (gs_ord) {
 				run_replace_txn = ft_flip_txn_create_bounded(dst_ft,
-					FT_ORD_CELL_RUN_REPLACE_MAX_EDGES);
+					FT_ORD_CELL_RUN_REPLACE_MAX_EDGES,
+						false);
 				if (!run_replace_txn)
 					goto prep_oom;
 			}

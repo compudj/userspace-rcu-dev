@@ -244,6 +244,13 @@ struct ft_insert_commit {
 	uintptr_t child_locked_snap;
 };
 
+/* Is the op of @ic on the plain path?  A NULL @ic is not. */
+static inline
+bool ft_insert_commit_plain(const struct ft_insert_commit *ic)
+{
+	return ic && ft_op_is_plain(ic->op);
+}
+
 /* Append a fresh spine node (top first) for ft_flip_txn_lock_born_spine. */
 static inline
 void ft_ic_born_add(struct ft_insert_commit *ic, struct cds_ft_metadata *meta,
@@ -519,7 +526,7 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 	struct ft_lock_ctx cctx;
 	const struct ft_lock_ctx *count_ctx = ic->ctx;
 
-	if (!count_ctx && ft_rank_walk_locks(ft)) {
+	if (!count_ctx && ft_rank_walk_locks(ft, ft_insert_commit_plain(ic))) {
 		ft_lock_ctx_init(&cctx, ic->txn, ic->op);
 		count_ctx = &cctx;
 	}
@@ -531,7 +538,8 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 	 * The walk at the end then finds every counted node held.  A refused
 	 * take leaves @acquire_miss set, and the commit discards the attempt.
 	 */
-	if (ic->count_folded && ft_rank_walk_locks(ft))
+	if (ic->count_folded && ft_rank_walk_locks(ft,
+		ft_insert_commit_plain(ic)))
 		(void) ft_rank_lock_count_chain(ft, ic->txn, count_ctx,
 			ic->count_from);
 
@@ -744,7 +752,7 @@ spliced:;
 	 * runs after the park, so the park's records keep the kinds they
 	 * had.  It runs before any guard on those words.
 	 */
-	if (ic->live_child && ft_lock_fine(ft) && !ft->exclusive)
+	if (ic->live_child && ft_lock_fine_shared(ft))
 		ft_flip_txn_lock_born_spine(ft, ic->txn, ic->born,
 			ic->nr_born);
 
@@ -1236,7 +1244,7 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 		ft_flip_txn_lock_root(ic->txn, ctx, (void **) slot,
 			expected_old);
 	_ft_publish_to_parent(ft, parent_nf, slot, new_top, expected_old, &rec,
-		dual_gp_held);
+		dual_gp_held, ft_insert_commit_plain(ic));
 	ft_flip_txn_record_pub_rec(ic->txn, &rec);
 	ic->slot = slot;	/* sentinel: one-commit forward recorded */
 	ic->publish_to_parent = true;
@@ -1337,7 +1345,8 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	 * the op carries only this txn's records here.
 	 */
 	ft_lock_ctx_init(&lctx, NULL, ic ? ic->op : NULL);
-	dret = ft_dlm_acquire_set(ft, &lctx, set, 3);
+	dret = ft_dlm_acquire_set(ft, &lctx, set, 3,
+			ft_insert_commit_plain(ic));
 	if (dret)
 		return dret == -ENOMEM ? -ENOMEM : -EAGAIN;
 	/*
@@ -1351,7 +1360,8 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	if (ft_load_resolved(cn->child) != child_plan) {
 		for (i = 0; i < 3; i++)
 			if (set[i].nf && !set[i].held.shared)
-				ft_meta_lock_release(set[i].held.lock);
+				ft_meta_lock_release_op(set[i].held.lock,
+					ft_insert_commit_plain(ic));
 		return -EAGAIN;
 	}
 
@@ -1379,12 +1389,14 @@ static inline
 void ft_insert_dlm_release_parent(struct ft_insert_commit *ic)
 {
 	if (ic->parent_locked_holder) {
-		ft_meta_lock_release(ic->parent_locked_holder);
+		ft_meta_lock_release_op(ic->parent_locked_holder,
+			ft_insert_commit_plain(ic));
 		ic->parent_locked_holder = NULL;
 	}
 	/* The live child's lock, taken in the same set (see the field). */
 	if (ic->child_locked_holder) {
-		ft_meta_lock_release(ic->child_locked_holder);
+		ft_meta_lock_release_op(ic->child_locked_holder,
+			ft_insert_commit_plain(ic));
 		ic->child_locked_holder = NULL;
 	}
 }
@@ -1460,10 +1472,11 @@ int ft_insert_commit_arm(struct cds_ft *ft, struct ft_insert_commit *ic,
 	 * The op still carries @ic->op for enrolment.  It must not commit
 	 * through it.
 	 */
-	if (ft_rank_walk_locks(ft))
+	if (ft_rank_walk_locks(ft, ft_insert_commit_plain(ic)))
 		count_edges *= 2;
 	ic->txn = ft_flip_txn_create_bounded(ft, 15 + count_edges
-			+ FT_ROOT_LOCK_MAX_RECORDS + 2);
+			+ FT_ROOT_LOCK_MAX_RECORDS + 2,
+				ft_insert_commit_plain(ic));
 	if (!ic->txn)
 		return -ENOMEM;
 	return 0;
@@ -1675,7 +1688,7 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	 * inside publish_or_park.  Non-DLM / non-lock_fine keeps the single
 	 * CN lock-acquire (byte-identical).
 	 */
-	if (ft_lock_fine(ft)) {
+	if (ft_lock_fine(ft, ft_insert_commit_plain(ic))) {
 		fret = ft_insert_dlm_acquire_split(ft, compressed_flag,
 			cn_meta, &held, ic);
 	} else {
@@ -1684,7 +1697,7 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 		ft_lock_ctx_init(&lctx, ic ? ic->txn : NULL,
 			ic ? ic->op : NULL);
 		fret = ft_acquire_member(ft, &lctx, compressed_flag, cn_meta,
-			&held);
+			&held, ft_insert_commit_plain(ic));
 	}
 
 	if (fret)
@@ -1865,7 +1878,8 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 			old_first ? new_branch_flag : old_suffix_flag;
 
 		ret = ft_node_set_nth(ft, &dest, first_ordinal, first_flag,
-			NULL, NULL, branch_cluster_leaf);
+			NULL, NULL, branch_cluster_leaf,
+				ft_insert_commit_plain(ic));
 		if (ret) goto error;
 		created[nr_created++] = dest;
 		branch_flag = dest;
@@ -1880,7 +1894,8 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 			branch_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
 			ret = ft_node_set_nth_fresh(ft, &dest, second_ordinal,
 					second_flag, &old_recompacted,
-					branch_meta, branch_cluster_leaf);
+					branch_meta, branch_cluster_leaf,
+						ft_insert_commit_plain(ic));
 			if (ret) goto error;
 			urcu_assert_debug(!old_recompacted);
 			if (old_recompacted) {
@@ -2060,7 +2075,7 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	 */
 	if (ft_resolve_parent_slot(cn_meta, ft, &cur_parent) != parent_slot) {
 		ft_free_unpublished_split_cluster(ft, created, nr_created);
-		ft_meta_lock_release(held.lock);
+		ft_meta_lock_release_op(held.lock, ft_insert_commit_plain(ic));
 		ft_insert_dlm_release_parent(ic);	/* release P held up front */
 		return -EAGAIN;
 	}
@@ -2183,7 +2198,7 @@ error:
 	 * (publish_or_park is not reached here), so release it too.
 	 */
 	ft_free_unpublished_split_cluster(ft, created, nr_created);
-	ft_meta_lock_release(held.lock);
+	ft_meta_lock_release_op(held.lock, ft_insert_commit_plain(ic));
 	ft_insert_dlm_release_parent(ic);
 	return -ENOMEM;
 }
@@ -2239,7 +2254,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		 * returns.  Optional (NULL).
 		 */
 		struct cds_ft_inode_flag **created_ret,
-		int *nr_created_ret)
+		int *nr_created_ret, bool plain)
 {
 	struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(compressed_flag);
 	struct cds_ft_metadata *cn_meta =
@@ -2349,7 +2364,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 		 */
 		ret = ft_node_set_nth(ft, &dest,
 			cn->key_bytes[remaining + 1],
-			old_child_flag, NULL, NULL, true);
+			old_child_flag, NULL, NULL, true, plain);
 		if (ret) goto error;
 		{
 			struct cds_ft_metadata *m =
@@ -2378,7 +2393,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 
 		ret = ft_node_set_nth(ft, &dest,
 			jct_ordinal,
-			suffix_flag, NULL, NULL, jct_cluster_leaf);
+			suffix_flag, NULL, NULL, jct_cluster_leaf, plain);
 		if (ret) goto error;
 		jct_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
 		sp_jct_meta = jct_meta;
@@ -2491,7 +2506,7 @@ int ft_split_compressed_key_shorter(struct cds_ft *ft,
 			struct cds_ft_metadata *pfx_meta;
 
 			ret = ft_node_set_nth(ft, &dest, cn->key_bytes[0],
-				jct_flag, NULL, NULL, false);
+				jct_flag, NULL, NULL, false, plain);
 			if (ret) goto error;
 			pfx_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
 			sp_pfx_meta = pfx_meta;
@@ -2693,7 +2708,8 @@ int ft_attach_node(struct cds_ft *ft,
 		unsigned int compress_level = external_nodes ? level + 1 : level;
 
 		compressed = ft_try_compress_chain(ft, key, key_len,
-			compress_level, iter_node_flag, NULL, NULL);
+			compress_level, iter_node_flag, NULL, NULL,
+				ft_insert_commit_plain(ic));
 		if (compressed == (void *) (long) -ENOMEM) {
 			ret = -ENOMEM;
 			goto check_error;
@@ -2741,7 +2757,8 @@ int ft_attach_node(struct cds_ft *ft,
 					i, (unsigned int) key_value);
 			iter_dest_node_flag = NULL;
 			ret = ft_node_set_nth(ft, &iter_dest_node_flag,
-				key_value, iter_node_flag, NULL, NULL, false);
+				key_value, iter_node_flag, NULL, NULL, false,
+					ft_insert_commit_plain(ic));
 			if (ret) {
 				dbg_printf("branch creation error %d\n", ret);
 				goto check_error;
@@ -2937,7 +2954,8 @@ int ft_attach_node(struct cds_ft *ft,
 				 * ft_node_recompact.  Inert unless asked for.
 				 */
 				ft_delay_seam(FT_DELAY_SITE_INSERT);
-				if (ft_lock_fine(ft)) {
+				if (ft_lock_fine(ft,
+					ft_insert_commit_plain(ic))) {
 					enum ft_lock_or_guard_exit ex;
 
 					ft_flip_txn_lock_or_guard_parent_ex(
@@ -2952,7 +2970,8 @@ int ft_attach_node(struct cds_ft *ft,
 				} else {
 					in_place = FT_IN_PLACE_HELD;	/* the FT-wide lock */
 				}
-			} else if (old_node_flag && ft_lock_fine(ft)) {
+			} else if (old_node_flag && ft_lock_fine(ft,
+				ft_insert_commit_plain(ic))) {
 				/*
 				 * THE OCCUPIED SLOT TAKES THE SAME LOCK
 				 * (doc/design/ft-lockset-inventory.md §1, row 3).
@@ -3038,7 +3057,8 @@ int ft_attach_node(struct cds_ft *ft,
 				ret = ft_node_set_nth_rec(ft, &iter_dest_node_flag,
 					key_value, NULL, &old_recompacted_node,
 					metadata, false, &rec, ic->txn,
-					NULL, &rctx, in_place, &count_deferred);
+					NULL, &rctx, in_place, &count_deferred,
+						ft_insert_commit_plain(ic));
 				if (ret) {
 					dbg_printf("branch publish error %d\n", ret);
 					goto check_error;
@@ -3155,7 +3175,8 @@ int ft_attach_node(struct cds_ft *ft,
 			 * The ordering rule is spelled out at
 			 * ft_flip_txn_record_release_lock.
 			 */
-			if (iter_dest_node_flag == attach_node_flag && !ft_lock_fine(ft))
+			if (iter_dest_node_flag == attach_node_flag &&
+				!ft_lock_fine(ft, ft_insert_commit_plain(ic)))
 				ft_flip_txn_guard_parent(ft, ic->txn,
 					iter_dest_node_flag);
 			if (count_deferred)
@@ -3320,7 +3341,7 @@ int ft_attach_node(struct cds_ft *ft,
 			 * just be a vacuous record that re-validates the value
 			 * the release already pins.
 			 */
-			if (!ft_lock_fine(ft))
+			if (!ft_lock_fine(ft, ft_insert_commit_plain(ic)))
 				ft_flip_txn_guard_parent(ft, ic->txn,
 					ft_parent_node(idest_meta->parent_word));
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT
@@ -3336,7 +3357,8 @@ int ft_attach_node(struct cds_ft *ft,
 #endif
 			_ft_publish_to_parent(ft, attach_node_flag,
 				attach_node_flag_ptr, iter_dest_node_flag,
-				attach_node_flag, &rec, false);
+				attach_node_flag, &rec, false,
+					ft_insert_commit_plain(ic));
 			ft_flip_txn_record_pub_rec(ic->txn, &rec);
 			ic->free_old_node = old_recompacted_node;
 			old_recompacted_node = NULL;
@@ -3627,7 +3649,8 @@ check_error:
 
 static
 int ft_chain_node(struct cds_ft *ft, struct cds_ft_node *last_node,
-		struct cds_ft_node *node, struct ft_meta_core *holder)
+		struct cds_ft_node *node, struct ft_meta_core *holder,
+			bool plain)
 {
 	struct ft_flip_txn *t;
 	enum urcu_txn_status st;
@@ -3662,7 +3685,8 @@ int ft_chain_node(struct cds_ft *ft, struct cds_ft_node *last_node,
 	 * ABORT was folded into 0: a silently LOST duplicate under
 	 * contention.
 	 */
-	t = ft_flip_txn_create_bounded(ft, FT_HLIST_INSERT_AFTER_MAX_EDGES);
+	t = ft_flip_txn_create_bounded(ft, FT_HLIST_INSERT_AFTER_MAX_EDGES,
+		plain);
 	if (!t)
 		return -ENOMEM;
 	/* The caller holds the chain's holder: say so to this txn. */
@@ -3760,21 +3784,22 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 	struct cds_ft_inode_flag *old_child_flag;
 
 #ifndef FT_DEBUG_PAST_CHILD_NO_PREHOLD
-	if (ft_lock_fine(ft)) {
+	if (ft_lock_fine(ft, ft_insert_commit_plain(ic))) {
 		struct ft_lock_ctx actx;
 		struct ft_held_anchor held;
 
 		ft_lock_ctx_init(&actx, NULL, ic->op);
 		if (ft_acquire_member(ft, &actx, d->nf,
 				cds_ft_item_to_metadata((struct cds_ft_inode *) cn),
-				&held)) {
+				&held, ft_insert_commit_plain(ic))) {
 			ret = -EAGAIN;
 			goto arm_unwind;	/* nothing acquired */
 		}
 		old_child_flag = ft_cn_child_dereference_acquire_prefetch(cn);
 		if (!old_child_flag || ft_node_skip_compressed(old_child_flag) ||
 				!ft_node_external(old_child_flag)) {
-			ft_meta_lock_release(held.lock);
+			ft_meta_lock_release_op(held.lock,
+				ft_insert_commit_plain(ic));
 			ret = -EAGAIN;
 			goto arm_unwind;	/* stale plan: re-descend */
 		}
@@ -3808,13 +3833,14 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 
 		inner = ft_build_branch(ft, key,
 			br_start + 1, key_len,
-			(struct cds_ft_inode_flag *) node, 1, false, NULL);
+			(struct cds_ft_inode_flag *) node, 1, false, NULL,
+				ft_insert_commit_plain(ic));
 		if (!inner) {
 			ret = -ENOMEM;
 			goto arm_unwind;
 		}
 		ret = ft_node_set_nth(ft, &dest, key[br_start],
-			inner, NULL, NULL, false);
+			inner, NULL, NULL, false, ft_insert_commit_plain(ic));
 		if (ret) {
 			/*
 			 * Free the built branch (it was leaked before): the
@@ -4035,7 +4061,7 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	 * diverge builder.  Non-DLM / non-lock_fine keeps the single CN
 	 * lock-acquire (byte-identical).
 	 */
-	if (ft_lock_fine(ft)) {
+	if (ft_lock_fine(ft, ft_insert_commit_plain(ic))) {
 		sret = ft_insert_dlm_acquire_split(ft, d->nf,
 				cn_meta, &held, ic);
 	} else {
@@ -4044,7 +4070,7 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 		ft_lock_ctx_init(&lctx, ic ? ic->txn : NULL,
 			ic ? ic->op : NULL);
 		sret = ft_acquire_member(ft, &lctx, d->nf, cn_meta,
-			&held);
+			&held, ft_insert_commit_plain(ic));
 	}
 	if (sret)
 		return sret;	/* -EAGAIN: peer owns the cn/P; nothing built */
@@ -4063,9 +4089,9 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 		d->nf, d->nfp, remaining, &top_flag, &jct_flag, d->depth,
 		&live_child, &live_parent, &live_slot,
 		ic->born, &ic->nr_born,
-		split_created, &split_nr_created);
+		split_created, &split_nr_created, ft_insert_commit_plain(ic));
 	if (sret) {
-		ft_meta_lock_release(held.lock);
+		ft_meta_lock_release_op(held.lock, ft_insert_commit_plain(ic));
 		ft_insert_dlm_release_parent(ic);	/* release P held up front */
 		return sret;
 	}
@@ -4116,7 +4142,7 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 		node->next = NULL;
 		ft_free_unpublished_split_cluster(ft, split_created,
 			split_nr_created);
-		ft_meta_lock_release(held.lock);
+		ft_meta_lock_release_op(held.lock, ft_insert_commit_plain(ic));
 		ft_insert_dlm_release_parent(ic);	/* release P held up front */
 		return sret;
 	}
@@ -4652,7 +4678,7 @@ restart_attempt:
 				 * unreachable in soak (fault injection drives
 				 * the bail).
 				 */
-				if (ft_lock_fine(ft)) {
+				if (ft_lock_fine(ft, optxn.plain)) {
 #ifdef FEATURE_FT_FAULT_INJECT
 					if (cds_ft_fault_lock_countdown >= 0) {
 						if (cds_ft_fault_lock_countdown == 0) {
@@ -4671,7 +4697,7 @@ restart_attempt:
 							ic.txn, ic.op);
 						if (ft_acquire_member(ft, &hctx,
 								d.nf, metadata,
-									&hh)) {
+									&hh, optxn.plain)) {
 							FT_DBG_UNIQUE_ACQFAIL(
 								unique_node_ret,
 								metadata,
@@ -4736,8 +4762,8 @@ restart_attempt:
 							unique_node_ret);
 						if (caa_unlikely(stale__)) {
 							if (dup_hmeta)
-								ft_meta_lock_release(
-									dup_hmeta);
+								ft_meta_lock_release_op(
+									dup_hmeta, optxn.plain);
 							ret = -EAGAIN;
 							goto insert_done;
 						}
@@ -4791,7 +4817,7 @@ restart_attempt:
 					*unique_node_ret = external_nodes;
 					ret = -EEXIST;
 					if (dup_hmeta)
-						ft_meta_lock_release(dup_hmeta);
+						ft_meta_lock_release_op(dup_hmeta, optxn.plain);
 					goto insert_done;
 				}
 				/* Find last duplicate */
@@ -4804,9 +4830,10 @@ restart_attempt:
 
 				/* Adding duplicate at existing key: no key count change. */
 				ret = ft_chain_node(ft, last_node, node,
-					dup_hmember);
+					dup_hmember, optxn.plain);
 				if (dup_hmeta)
-					ft_meta_lock_release(dup_hmeta);
+					ft_meta_lock_release_op(dup_hmeta,
+						optxn.plain);
 				if (ret)
 					goto insert_done;
 				appended = true;
@@ -4921,7 +4948,7 @@ restart_attempt:
 			 * and hands the result to ft_acquire_member as a
 			 * lock word.
 			 */
-			if (ft_lock_fine(ft)) {
+			if (ft_lock_fine(ft, optxn.plain)) {
 				struct cds_ft_inode_flag *holder_flag =
 					ft_chain_head_holder(ft, dup_head);
 
@@ -4956,7 +4983,7 @@ restart_attempt:
 						if (ft_acquire_member(ft,
 								&hctx,
 								holder_flag,
-								hm, &hh)) {
+								hm, &hh, optxn.plain)) {
 							FT_DBG_UNIQUE_ACQFAIL(
 								unique_node_ret, hm,
 								dup_head);
@@ -5008,8 +5035,8 @@ restart_attempt:
 							unique_node_ret);
 						if (caa_unlikely(stale__)) {
 							if (dup_hmeta)
-								ft_meta_lock_release(
-									dup_hmeta);
+								ft_meta_lock_release_op(
+									dup_hmeta, optxn.plain);
 							ret = -EAGAIN;
 							goto insert_done;
 						}
@@ -5033,7 +5060,8 @@ restart_attempt:
 				*unique_node_ret = dup_head;
 				ret = -EEXIST;
 				if (dup_hmeta)
-					ft_meta_lock_release(dup_hmeta);
+					ft_meta_lock_release_op(dup_hmeta,
+						optxn.plain);
 				goto insert_done;
 			}
 			/* Find last duplicate */
@@ -5046,9 +5074,9 @@ restart_attempt:
 
 			/* Adding duplicate at existing key: no key count change. */
 			ret = ft_chain_node(ft, last_node, node,
-					dup_hmember);
+					dup_hmember, optxn.plain);
 			if (dup_hmeta)
-				ft_meta_lock_release(dup_hmeta);
+				ft_meta_lock_release_op(dup_hmeta, optxn.plain);
 			if (ret)
 				goto insert_done;
 			appended = true;
@@ -5872,7 +5900,8 @@ restart_replace_attempt:
 					ft_flip_txn_create_bounded(ft,
 					FT_PUB_SEDGE_MAX_EDGES + 1 +
 					1 /* the key's cell->node */ +
-					nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
+					nr_disp * FT_HLIST_FREEZE_MAX_EDGES,
+						optxn.plain);
 
 				/*
 				 * The flip is the op's sole
@@ -6392,7 +6421,8 @@ restart_replace_attempt:
 						1 /* the key's cell->node */ +
 						1 /* §4.B parent guard */ +
 						1 /* §9.3 dual GP: release-lock XOR guard */ +
-						nr_disp * FT_HLIST_FREEZE_MAX_EDGES);
+						nr_disp * FT_HLIST_FREEZE_MAX_EDGES,
+						optxn.plain);
 
 				if (!txn) {
 					ret = -ENOMEM;
@@ -7025,10 +7055,10 @@ void ft_replace_cover_hold(struct ft_flip_txn *txn,
  */
 static inline
 enum cds_ft_status ft_replace_exit(struct ft_meta_core **hm,
-		enum cds_ft_status s)
+		enum cds_ft_status s, bool plain)
 {
 	if (*hm) {
-		ft_meta_lock_release(*hm);
+		ft_meta_lock_release_op(*hm, plain);
 		*hm = NULL;
 	}
 	FT_TP(replace_exit, (int) s);
@@ -7110,12 +7140,12 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			|| !ft_node_ptr_storable(ft, new_node)
 			|| !valid_key_len(ft, key_len)) {
 		s = CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
-		return ft_replace_exit(&hm, s);
+		return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 	}
 	/* Expect zeroed next and prev pointers on new_node. */
 	if (ft_node_next(new_node) || new_node->prev) {
 		s = CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
-		return ft_replace_exit(&hm, s);
+		return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 	}
 
 	iter_key = ft_iter_read_key(iter);
@@ -7156,13 +7186,13 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	if (ft_node_is_removed(old_node)) {
 		/* Already unlinked from the trie. */
 		s = CDS_FT_STATUS_NOT_FOUND;
-		return ft_replace_exit(&hm, s);
+		return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 	}
 	holder_flag = ft_node_holder(ft, old_node);
 	if (!holder_flag) {
 		/* Never inserted (a freshly-initialized node). */
 		s = CDS_FT_STATUS_NOT_FOUND;
-		return ft_replace_exit(&hm, s);
+		return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 	}
 
 	/*
@@ -7223,7 +7253,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * bulk-vs-point is already arbitrated (see the
 	 * enum cds_ft_writer_sync TODO).
 	 */
-	if (ft_lock_fine(ft)) {
+	if (ft_lock_fine(ft, ft_op_is_plain(op))) {
 
 		/*
 		 * The PLAN's only job is to name a word to lock.  Walk prev to
@@ -7245,7 +7275,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			FT_DBG_RETRY_SITE();
 			*need_retry = true;
 			s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
-			return ft_replace_exit(&hm, s);
+			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 		}
 		ft_lock_ctx_init(&hctx, NULL, op);
 		/*
@@ -7260,12 +7290,12 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 		 */
 		if (ft_acquire_member(ft, &hctx, lock_nf,
 					ft_flag_to_metadata(ft, lock_nf),
-						&hh) ||
+						&hh, ft_op_is_plain(op)) ||
 				hh.shared) {
 			FT_DBG_RETRY_SITE();
 			*need_retry = true;
 			s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
-			return ft_replace_exit(&hm, s);
+			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 		}
 		hm = hh.lock;
 		FT_DBG_HELD_AT(hm);
@@ -7320,7 +7350,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 		/* @old_node's OWN tombstone, now that a peer cannot set it. */
 		if (caa_unlikely(ft_node_is_removed(old_node))) {
 			s = CDS_FT_STATUS_NOT_FOUND;
-			return ft_replace_exit(&hm, s);
+			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 		}
 		/*
 		 * ★ THE ONE CHECK THE HOLD ITSELF CANNOT MAKE: that the word
@@ -7345,7 +7375,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			FT_DBG_RETRY_SITE();
 			*need_retry = true;
 			s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
-			return ft_replace_exit(&hm, s);
+			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 		}
 		/*
 		 * FROM HERE THE DERIVATION IS A FACT, not a plan.  @hm freezes
@@ -7359,7 +7389,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			FT_DBG_RETRY_SITE();
 			*need_retry = true;
 			s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
-			return ft_replace_exit(&hm, s);
+			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 		}
 	}
 
@@ -7375,7 +7405,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			ft_compressed_node_ptr(holder_flag);
 		if ((struct cds_ft_node *) ft_node_ptr(cn->child) != old_node) {
 			s = CDS_FT_STATUS_NOT_FOUND;
-			return ft_replace_exit(&hm, s);
+			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 		}
 		pub_slot = &cn->child;
 	} else if (ft_node_external_nodes(holder_flag) ==
@@ -7392,7 +7422,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 		if (!child ||
 		    (struct cds_ft_node *) ft_node_ptr(child) != old_node) {
 			s = CDS_FT_STATUS_NOT_FOUND;
-			return ft_replace_exit(&hm, s);
+			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 		}
 	}
 
@@ -7501,12 +7531,14 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			 * word, so the plain clear after the commit composes.
 			 */
 			txn = ft_flip_txn_create_bounded(ft,
-					FT_HLIST_REPLACE_MAX_EDGES);
+					FT_HLIST_REPLACE_MAX_EDGES,
+						ft_op_is_plain(op));
 			FT_DBG_HELD_AT(hm);
 			if (!txn) {
 				new_node->next = NULL;
 				s = CDS_FT_STATUS_MEMORY_ERROR;
-				return ft_replace_exit(&hm, s);
+				return ft_replace_exit(&hm, s,
+					ft_op_is_plain(op));
 			}
 			ft_replace_cover_hold(txn, hm, &hh);
 			ft_ch_audit(ft, txn, old_node);
@@ -7545,7 +7577,8 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 					FT_ORPHAN_CONSUMED();
 					FT_ORPHAN_PREMISE_CHECK(hm);
 				} else {
-					ft_meta_lock_release(hm);
+					ft_meta_lock_release_op(hm,
+						ft_op_is_plain(op));
 				}
 				hm = NULL;
 			}
@@ -7553,7 +7586,8 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			if (cst < 0) {
 				new_node->next = NULL;
 				s = CDS_FT_STATUS_MEMORY_ERROR;
-				return ft_replace_exit(&hm, s);
+				return ft_replace_exit(&hm, s,
+					ft_op_is_plain(op));
 			}
 			if (cst > 0) {
 				/*
@@ -7579,7 +7613,8 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				FT_DBG_RETRY_SITE();
 				*need_retry = true;
 				s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
-				return ft_replace_exit(&hm, s);
+				return ft_replace_exit(&hm, s,
+					ft_op_is_plain(op));
 			}
 		} else {
 			/*
@@ -7606,12 +7641,14 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 					1 /* successor's prev */ +
 					1 /* @old_cell->node */ +
 					1 /* §4.B parent guard */ +
-					1 /* §9.3 dual GP: release-lock XOR guard */);
+					1 /* §9.3 dual GP: release-lock XOR guard */,
+					ft_op_is_plain(op));
 
 			if (!txn) {
 				new_node->next = NULL;
 				s = CDS_FT_STATUS_MEMORY_ERROR;
-				return ft_replace_exit(&hm, s);
+				return ft_replace_exit(&hm, s,
+					ft_op_is_plain(op));
 			}
 			ft_replace_cover_hold(txn, hm, &hh);
 			/* Fresh @new_node -> cell: build-invisible. */
@@ -7680,7 +7717,8 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			FT_REPL_DUAL_TALLY(parent_nf, dual_gp_held);
 			_ft_publish_to_parent(ft, parent_nf, pub_slot,
 				(struct cds_ft_inode_flag *) new_node,
-				(struct cds_ft_inode_flag *) old_node, &rec, dual_gp_held);
+				(struct cds_ft_inode_flag *) old_node, &rec,
+					dual_gp_held, ft_op_is_plain(op));
 			n_s = ft_pub_rec_sedges(&rec, sedges);
 			/*
 			 * Fuse @old_node's freeze (mark old_node->next, target
@@ -7720,7 +7758,8 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 				} else {
 					s = CDS_FT_STATUS_MEMORY_ERROR;
 				}
-				return ft_replace_exit(&hm, s);
+				return ft_replace_exit(&hm, s,
+					ft_op_is_plain(op));
 			}
 		}
 	}
@@ -7738,7 +7777,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 */
 	iter_auto_invalidate_cache(iter);
 	s = CDS_FT_STATUS_OK;
-	return ft_replace_exit(&hm, s);
+	return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 }
 
 /*

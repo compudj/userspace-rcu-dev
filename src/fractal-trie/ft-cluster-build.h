@@ -33,7 +33,7 @@ static struct cds_ft_inode_flag *ft_build_branch(struct cds_ft *ft,
 		struct cds_ft_inode_flag *leaf,
 		unsigned long subtree_external_count,
 		bool has_external_nodes,
-		struct ft_glue *glue);
+		struct ft_glue *glue, bool plain);
 static void ft_free_branch_unpublished(struct cds_ft *ft,
 		struct cds_ft_inode_flag *top, struct cds_ft_inode_flag *leaf);
 static struct cds_ft_inode_flag *ft_compress_single_child_if_needed(
@@ -43,7 +43,7 @@ static struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len, unsigned int level,
 		struct cds_ft_inode_flag *child,
 		struct cds_ft_node *external_nodes,
-		struct ft_glue *glue);
+		struct ft_glue *glue, bool plain);
 
 /*
  * Build a branch for key[start .. end-1] with @leaf at the bottom.
@@ -67,7 +67,7 @@ struct cds_ft_inode_flag *ft_build_branch(struct cds_ft *ft,
 		struct cds_ft_inode_flag *leaf,
 		unsigned long subtree_external_count,
 		bool has_external_nodes,
-		struct ft_glue *glue)
+		struct ft_glue *glue, bool plain)
 {
 	/*
 	 * When the caller will attach external_nodes to the top,
@@ -95,7 +95,7 @@ struct cds_ft_inode_flag *ft_build_branch(struct cds_ft *ft,
 		struct cds_ft_inode_flag *compressed;
 
 		compressed = ft_try_compress_chain(ft, key, end,
-			compress_start, leaf, NULL, glue);
+			compress_start, leaf, NULL, glue, plain);
 		if (compressed == (void *) (long) -ENOMEM)
 			return NULL;
 		if (compressed) {
@@ -141,7 +141,7 @@ struct cds_ft_inode_flag *ft_build_branch(struct cds_ft *ft,
 		int ret;
 
 		ret = ft_node_set_nth(ft, &dest, key[i], cur,
-			NULL, NULL, leaf_edge);
+			NULL, NULL, leaf_edge, plain);
 		if (ret) {
 			if (glue)
 				return NULL;	/* abort frees tracked nodes */
@@ -501,7 +501,7 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len, unsigned int level,
 		struct cds_ft_inode_flag *child,
 		struct cds_ft_node *external_nodes __attribute__((unused)),
-		struct ft_glue *glue)
+		struct ft_glue *glue, bool plain)
 {
 	uint8_t path_len = (uint8_t)(key_len - level);
 	struct cds_ft_compressed_node *cn;
@@ -605,7 +605,7 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 					ft_compressed_node_flag(child_cn),
 					cds_ft_item_to_metadata(
 						(struct cds_ft_inode *) child_cn),
-					&absorb_held)) {
+					&absorb_held, plain)) {
 				glue->absorb_miss = true;
 				return (struct cds_ft_inode_flag *) (long) -ENOMEM;
 			}
@@ -636,7 +636,7 @@ struct cds_ft_inode_flag *ft_try_compress_chain(struct cds_ft *ft,
 		 * consumed it, and no peer can have taken it while we hold it.
 		 */
 		if (absorb_fenced && !absorb_held.shared && absorb_held.lock)
-			ft_meta_lock_release(absorb_held.lock);
+			ft_meta_lock_release_op(absorb_held.lock, plain);
 		return (struct cds_ft_inode_flag *) (long) -ENOMEM;
 	}
 	if (child_cn)
@@ -760,7 +760,7 @@ struct cds_ft_inode_flag *ft_try_compress_chain(
 		unsigned int level __attribute__((unused)),
 		struct cds_ft_inode_flag *child __attribute__((unused)),
 		struct cds_ft_node *external_nodes __attribute__((unused)),
-		struct ft_glue *glue __attribute__((unused)))
+		struct ft_glue *glue __attribute__((unused)), bool plain)
 {
 	return NULL;
 }
@@ -797,7 +797,8 @@ static
 struct cds_ft_inode_flag *ft_build_extracted_root_glue(struct cds_ft *ft,
 		struct ft_glue *glue,
 		uint8_t first_byte, const uint8_t *rest, unsigned int rest_len,
-		struct cds_ft_inode_flag *child, unsigned long subtree_count)
+		struct cds_ft_inode_flag *child, unsigned long subtree_count,
+			bool plain)
 {
 	struct cds_ft_inode_flag *slot_value;
 	struct cds_ft_inode_flag *skip_value = NULL;
@@ -856,7 +857,8 @@ struct cds_ft_inode_flag *ft_build_extracted_root_glue(struct cds_ft *ft,
 	 * the old body back and frees it.
 	 */
 	ret = ft_node_set_nth(ft, &dest, first_byte, slot_value,
-			NULL, root_meta, true /* cluster_leaf: build node */);
+			NULL, root_meta, true /* cluster_leaf: build node */,
+			plain);
 	if (ret)
 		return (struct cds_ft_inode_flag *) (long) -ENOMEM;
 	ft_glue_track(glue, dest);
@@ -915,7 +917,7 @@ struct cds_ft_inode_flag *ft_build_extracted_root_glue(struct cds_ft *ft,
 static
 struct cds_ft_inode_flag *ft_make_root_internal_glue(struct cds_ft *ft,
 		struct ft_glue *glue, struct cds_ft_inode_flag *old_child,
-		unsigned int cut)
+		unsigned int cut, bool plain)
 {
 	struct cds_ft_compressed_node *cn;
 	struct cds_ft_metadata *cn_meta;
@@ -933,7 +935,7 @@ struct cds_ft_inode_flag *ft_make_root_internal_glue(struct cds_ft *ft,
 			cn->key_bytes[cut], &cn->key_bytes[cut + 1],
 			cn->len - cut - 1, cn->child,
 			ft_rank_uncounted_on(ft) ? ft_rank_count_at(ft, old_child) :
-				ft_nr_keys_get(cn_meta));
+				ft_nr_keys_get(cn_meta), plain);
 	if (root == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 		return root;
 	/* Reclaim the peeled-away compressed node after the commit. */

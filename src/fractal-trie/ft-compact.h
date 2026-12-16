@@ -116,7 +116,7 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 				ft_node_skip_compressed(parent))) ?
 			FT_RELOCATE_COMMIT_MAX_EDGES + 1 : 2;
 
-		txn = ft_flip_txn_create_bounded(ft, cap);
+		txn = ft_flip_txn_create_bounded(ft, cap, false);
 		if (!txn) {
 			*bail = -ENOMEM;
 			return;		/* OOM: best-effort, leave in place */
@@ -125,7 +125,7 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 	ret = ft_node_recompact(FT_RECOMPACT_RELOCATE, ft, type_index,
 			&ft_types[type_index], node, meta, holder,
 			0, NULL, NULL, NULL, &old_ret, holder == &ft->root,
-				false, &rec, txn, NULL, ctx);
+				false, &rec, txn, NULL, ctx, false);
 	if (ret != 0) {
 		/*
 		 * The recompact failed.  The cause is one of:
@@ -313,7 +313,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 	 * A COARSE or EXCLUSIVE trie keeps the unlocked shape below.  No
 	 * per-node peer exists there.
 	 */
-	bool fine = ft_lock_fine(ft) && !ft->exclusive;
+	bool fine = ft_lock_fine_shared(ft);
 	struct ft_dlm_member set[2];
 	uint8_t len;
 
@@ -344,7 +344,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 				.nf = gp_nf,
 				.node = ft_flag_to_metadata(ft, gp_nf) };
 		}
-		dret = ft_dlm_acquire_set(ft, ctx, set, 2);
+		dret = ft_dlm_acquire_set(ft, ctx, set, 2, false);
 		if (dret) {
 			*bail = dret == -ENOMEM ? -ENOMEM : -EAGAIN;
 			return cn;
@@ -438,7 +438,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		 * grandparent's release.
 		 */
 		struct ft_flip_txn *t = ft_flip_txn_create_bounded(ft,
-			fine ? 6 : 3);
+			fine ? 6 : 3, false);
 
 		if (!t) {
 			free_compressed_node_unpublished(ft, cn2);
@@ -504,7 +504,8 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		 * tombstone flip together, and the lock's release is the
 		 * commit's.
 		 */
-		struct ft_flip_txn *t = ft_flip_txn_create_bounded(ft, 6);
+		struct ft_flip_txn *t = ft_flip_txn_create_bounded(ft, 6,
+			false);
 
 		if (!t) {
 			free_compressed_node_unpublished(ft, cn2);
@@ -633,7 +634,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	 * The list edges themselves stay the [DESIGN] MW lane.  A COARSE or
 	 * EXCLUSIVE trie keeps the unlocked two-store shape below.
 	 */
-	bool fine = ft_lock_fine(ft) && !ft->exclusive;
+	bool fine = ft_lock_fine_shared(ft);
 	struct ft_held_anchor h = { 0 };
 	void *prev_old = NULL;
 
@@ -645,7 +646,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 			return old;
 		}
 		aret = ft_acquire_member(ft, ctx, holder_nf,
-			ft_flag_to_metadata(ft, holder_nf), &h);
+			ft_flag_to_metadata(ft, holder_nf), &h, false);
 		if (aret) {
 			*bail = aret == -ENOMEM ? -ENOMEM : -EAGAIN;
 			return old;
@@ -710,7 +711,8 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		 */
 		struct ft_flip_txn *t = ft_flip_txn_create_bounded(ft,
 			FT_ORD_CELL_SWAP_REC_MAX_EDGES +
-			1 /* @head->prev */ + 1 /* the holder's release */);
+			1 /* @head->prev */ + 1 /* the holder's release */,
+			false);
 		enum urcu_txn_status st;
 
 		if (!t) {
@@ -840,7 +842,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		goto relocated;
 	}
 	/* ord_prev / ord_next are set from @old's neighbours by the swap. */
-	sret = ft_ord_cell_swap(ft, old, new_cell);
+	sret = ft_ord_cell_swap(ft, old, new_cell, false);
 	if (sret != 0) {
 		/*
 		 * The swap installed nothing, so @old stays fully in the
@@ -1203,7 +1205,7 @@ int _cds_ft_debug_seam_red_born(struct cds_ft *ft)
 	node = alloc_cds_ft_node(ft, &ft_types[0], &m);
 	if (!node)
 		return -ENOMEM;
-	t = ft_flip_txn_create(ft);
+	t = ft_flip_txn_create(ft, false);
 	if (!t) {
 		free_cds_ft_node_unpublished(ft, node);
 		return -ENOMEM;
@@ -1292,7 +1294,7 @@ int _cds_ft_debug_rel_order_red(struct cds_ft *ft)
 		m = cds_ft_item_to_metadata(ft_node_ptr(nf));
 		ret = ft_dlm_lock_now(FT_META_CORE(m), &snap);
 		if (!ret) {
-			t = ft_flip_txn_create(ft);
+			t = ft_flip_txn_create(ft, false);
 			if (!t) {
 				ft_meta_lock_release(FT_META_CORE(m));
 				ret = -ENOMEM;
@@ -1443,7 +1445,7 @@ int _cds_ft_debug_rel_after_grow(struct cds_ft *ft, unsigned int n,
 	}
 	if (ret)
 		goto out;
-	t = ft_flip_txn_create(ft);
+	t = ft_flip_txn_create(ft, false);
 	if (t && reserve == 1 && (!ft_flip_txn_reserve(t, n + 1) ||
 			!ft_flip_txn_reserve_lockset(t, n + 1))) {
 		ft_flip_txn_destroy(t);

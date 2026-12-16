@@ -180,7 +180,7 @@ int ft_rekey_cow_lock_child(const struct cds_ft *ft,
 		struct cds_ft_metadata *cm,
 		struct ft_held_anchor *held)
 {
-	return ft_acquire_member(ft, ctx, child, cm, held);
+	return ft_acquire_member(ft, ctx, child, cm, held, false);
 }
 
 /* Defined below; ft_rekey_cow_stop hands it the marks it takes. */
@@ -702,7 +702,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 
 	/* 1. Acquire @stop's retire lock -- the fence BEFORE any body read. */
 	if (ft_acquire_member(ft, ctx, stop_flag, stop_meta,
-			&stop_held))
+			&stop_held, false))
 		return -EAGAIN;
 	marks[nm++] = stop_held;
 	*nr_marks = nm;
@@ -2096,8 +2096,10 @@ int ft_rekey_fold_freeze_orphans(struct cds_ft *ft,
 		 * exactly these two points.
 		 */
 		ctx->held.nr_extra = (unsigned int) *nr_held;
-		if (ft_lock_fine(ft) && ft_detach_orphan_planlock(ft, ctx, n,
-				m, true /*require_single_child*/, held, nr_held))
+		if (ft_lock_fine(ft, ft_flip_txn_plain(txn)) &&
+			ft_detach_orphan_planlock(ft, ctx, n,
+				m, true /*require_single_child*/, held, nr_held,
+				false))
 			goto refuse;
 		rc->orphans[rc->nr_orphans++] = n;
 		if (n == top)
@@ -2178,9 +2180,10 @@ chain_done:
 				promote_val)
 			goto refuse;
 		ctx->held.nr_extra = (unsigned int) *nr_held;
-		if (ft_lock_fine(ft) && ft_detach_orphan_planlock(ft, ctx,
+		if (ft_lock_fine(ft, ft_flip_txn_plain(txn)) &&
+			ft_detach_orphan_planlock(ft, ctx,
 				promoted, pm, true /*require_single_child*/,
-				held, nr_held))
+				held, nr_held, false))
 			goto refuse;
 		rc->orphans[rc->nr_orphans++] = promoted;
 	}
@@ -2210,7 +2213,8 @@ chain_done:
 	ctx->held.nr_extra = (unsigned int) *nr_held;
 	ft_detach_freeze_orphans(ft, txn, ctx, rc->orphans, rc->nr_orphans,
 			NULL /*trailing skip-target: plain chain*/,
-			ft_lock_fine(ft) ? held : NULL, NULL);
+			ft_lock_fine(ft, ft_flip_txn_plain(txn)) ? held : NULL,
+				NULL);
 	return 0;
 refuse:
 	/* STRICT: a refusal commits nothing, so every mark left is ours. */
@@ -3191,7 +3195,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		return -EAGAIN;
 	ft_lock_ctx_init(&gctx, txn, optxn);
 	gctx.held.glue = glue;
-	if (ft_acquire_member(ft, &gctx, cow_pnf, gp_meta, &gph))
+	if (ft_acquire_member(ft, &gctx, cow_pnf, gp_meta, &gph, false))
 		return -EAGAIN;
 	ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap, gph.shared);
 
@@ -3362,7 +3366,8 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
 			return -EAGAIN;
 		ft_lock_ctx_init(&gctx, txn, optxn);
 		gctx.held.glue = glue;
-		if (ft_acquire_member(ft, &gctx, after->cow_pnf, gp_meta, &gph))
+		if (ft_acquire_member(ft, &gctx, after->cow_pnf, gp_meta, &gph,
+			false))
 			return -EAGAIN;
 		ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap,
 			gph.shared);
@@ -5237,7 +5242,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			/* The DST descent dates this one: it IS its parent slot. */
 			ft_lock_ctx_init(&dctx, txn, optxn);
 			if (!pp_node || ft_acquire_member(ft, &dctx,
-					d_dst.up[0].nf, pp_node, &pph)) {
+					d_dst.up[0].nf, pp_node, &pph, false)) {
 				pp_meta = NULL;
 				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
@@ -5323,7 +5328,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				gctx.held.glue = &glue;
 				if (!gp_meta || ft_acquire_member(ft, &gctx,
 						d_dst.up[1].nf, gp_meta,
-						&gph)) {
+						&gph, false)) {
 					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
@@ -5449,7 +5454,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * is still ahead. So a missed fence is a clean re-descend, and
 		 * the fence is affordable.
 		 */
-		mctx.fence_overlap = ft_lock_fine(ft);
+		mctx.fence_overlap = ft_lock_fine(ft, false);
 		/*
 		 * ★ And the SRC spine too, which the cross-trie merge does not
 		 * need. cds_ft_merge_at owns its source exclusively. This
@@ -5461,7 +5466,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * silent key loss. ft_merge_lock_overlap's header states the
 		 * mechanism for the dst side; it is the same mechanism.
 		 */
-		mctx.fence_src = ft_lock_fine(ft);
+		mctx.fence_src = ft_lock_fine(ft, false);
 		mctx.overlap_contended = false;
 		/*
 		 * Where relative depth 0 IS on each side, so both spines' fences
@@ -5910,7 +5915,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * This is a no-op on a collision-free merge, which is every
 		 * disjoint union.
 		 */
-		if (ft_glue_acquire_splice_holders(ft, &glue)) {
+		if (ft_glue_acquire_splice_holders(ft, &glue, false)) {
 			ret = FT_REKEY_EAGAIN();
 			goto bail_build;
 		}
@@ -7126,7 +7131,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			if (ft_acquire_member(ft, &ppctx,
 						glue.publish_parent, pp_node,
-							&pph)) {
+							&pph, false)) {
 				pp_meta = NULL;
 				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
@@ -7199,7 +7204,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				dctx.held.nr_extra = nr_marks;
 				dctx.held.glue = &glue;
 				if (ft_acquire_member(ft, &dctx, cn->child, cm,
-					&marks[nr_marks])) {
+					&marks[nr_marks], false)) {
 					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
@@ -7437,7 +7442,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			if (ft_acquire_member(ft, &cctx, climb_rest,
 					cds_ft_item_to_metadata(
 						ft_node_ptr(climb_rest)),
-							&cr_held)) {
+							&cr_held, false)) {
 				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
@@ -7477,7 +7482,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 						cds_ft_item_to_metadata(
 							(struct cds_ft_inode *)
 								surv_cn),
-						&glue.absorb_held)) {
+						&glue.absorb_held, false)) {
 					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
@@ -7520,7 +7525,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				ft_nr_keys_get(cds_ft_item_to_metadata(
 					ft_node_ptr(climb_rest)))) - cnt;
 			coll = ft_build_branch(ft, buf, 0, 1, fold_surv,
-				surv_keys, false, &glue);
+				surv_keys, false, &glue, false);
 			/*
 			 * The survivor run takes the place of the resting node
 			 * on the source path, and the re-state walk does not
@@ -7710,7 +7715,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					false /*is_root: a child of @graft_c*/,
 						&rpub, txn,
 					NULL /*held_hint: no publish to guard*/,
-					&rctx);
+					&rctx, false);
 			if (ret || fresh == climb_rest) {
 				/*
 				 * A recompaction that did not relocate leaves

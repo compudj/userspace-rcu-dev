@@ -445,7 +445,7 @@ int ft_hlist_store_chain_at(const char *fn, int line, const struct cds_ft *ft,
 	 * is no peer CAS for an SW park to race.  That arm predates the flip
 	 * and is unchanged by it.
 	 */
-	if (ft && !ft_lock_fine(ft)) {
+	if (ft && !ft_lock_fine(ft, ft_txn_plain(txn))) {
 		FT_HLIST_COARSE_TALLY(1);
 		return ft_hlist_store_sw_at(fn, line, ft, txn, slot,
 			old_ptr, new_ptr, tag);
@@ -1300,7 +1300,7 @@ void ft_hlist_why_tail(struct cds_ft *ft, struct ft_txn *txn,
 		if (!reg) {
 			if (ft->exclusive)
 				uatomic_inc(&e->unreg_excl);
-			else if (!ft_lock_fine(ft))
+			else if (!ft_lock_fine(ft, ft_txn_plain(txn)))
 				uatomic_inc(&e->unreg_coarse);
 			else if (ft_wlock_held == ft)
 				uatomic_inc(&e->unreg_wlock);

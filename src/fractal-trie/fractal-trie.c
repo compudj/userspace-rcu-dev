@@ -380,7 +380,6 @@ __thread unsigned long ft_bulk_self_depth;
 __thread unsigned long ft_bulk_debug_gate_depth;
 /* Escalation lane depth for THIS thread: see ft_op_in_lane. */
 __thread unsigned int ft_op_lane_depth;
-__thread const struct cds_ft *ft_plain_scope;
 
 #ifdef FT_DEBUG_FORCE_ACQ_HEAP
 unsigned long ft_acq_heap_taken;
@@ -602,7 +601,7 @@ int _cds_ft_debug_cow_replace_root(struct cds_ft *ft)
 	if (old_root_meta->external_nodes)
 		return -EINVAL;			/* sub-step-2 scope */
 
-	txn = ft_flip_txn_create(ft);
+	txn = ft_flip_txn_create(ft, false);
 	if (!txn)
 		return -ENOMEM;
 	/* PHASE B, STEP B6: the one door, at creation (see the rekey writer). */
