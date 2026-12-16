@@ -1958,7 +1958,7 @@ int ft_node_recompact(enum ft_recompact mode,
 	 * Only the LOCK_FINE retire arm hoists.  The universal F2 lock
 	 * (non-lock_fine / flag-off) keeps its single mark.
 	 */
-	if (ft->lock_fine && retire_txn && !cluster_leaf && metadata && old_node) {
+	if (ft_lock_fine(ft) && retire_txn && !cluster_leaf && metadata && old_node) {
 		struct cds_ft_inode_flag *pf_p = NULL, *pf_gp = NULL;
 		struct cds_ft_inode_flag **p_slot;
 		struct cds_ft_metadata *p_meta = NULL, *gp_meta = NULL;
@@ -2361,7 +2361,7 @@ int ft_node_recompact(enum ft_recompact mode,
 		if (retire_txn && !cluster_leaf && metadata &&
 				!ft_flip_txn_reserve_extra(retire_txn,
 					3 * (ft_meta_nr_child_load(metadata) + 1)
-					+ 1 + (ft->lock_fine ? 2 : 0)
+					+ 1 + (ft_lock_fine(ft) ? 2 : 0)
 					+ 1 /* the fresh copy's born-lock release */)) {
 			/* Release the WHOLE lock set, not just C.  The up-front
 			 * acquire took P (and GP) into @rel_held.  This bail is
@@ -3597,7 +3597,7 @@ skip_copy:
 						} else if (!nr_rel) {
 							uatomic_inc(
 								&ft_rc_rel_none);
-							if (!ft->lock_fine)
+							if (!ft_lock_fine(ft))
 								uatomic_inc(
 								&ft_rc_nolockfine);
 							else if (!fenced)

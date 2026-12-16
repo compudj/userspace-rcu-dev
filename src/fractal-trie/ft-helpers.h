@@ -1301,7 +1301,7 @@ void ft_nr_keys_store(const struct cds_ft *ft, struct cds_ft_metadata *m,
 static inline
 bool ft_rank_walk_locks(const struct cds_ft *ft)
 {
-	return ft->rank_stats && (ft->lock_fine || ft_rank_uncounted_on(ft));
+	return ft->rank_stats && (ft_lock_fine(ft) || ft_rank_uncounted_on(ft));
 }
 
 /*
@@ -4795,7 +4795,7 @@ static inline
 bool ft_pub_slot_excluded(const struct cds_ft *ft,
 		struct cds_ft_inode_flag **slot, bool owner_held)
 {
-	if (!ft->lock_fine) {
+	if (!ft_lock_fine(ft)) {
 #ifdef FT_DEBUG_DUAL_SITE
 		uatomic_inc(&ft_pub_excl_coarse);
 #endif

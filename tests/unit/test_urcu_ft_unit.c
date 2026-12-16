@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 447 in every build, and 527
+ * NR_TESTS_DLM_FAULT groups counted above: 449 in every build, and 529
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (527 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (529 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (447 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (449 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -40685,6 +40685,315 @@ static int rekey_cut_rank_balance_one(int list, int merge)
 	return ret;
 }
 
+/*
+ * THE PLAIN-PATH TWIN (doc/design/ft-exclusive-plain-store.md §7).  On an
+ * exclusive trie, the point ops store their changes directly, without
+ * the txn engine.  This test runs the same op sequence on an exclusive
+ * trie and on a shared trie of the same group, which uses the engine.
+ * It checks that:
+ *   - each op returns the same status on both tries;
+ *   - every 64 ops, both tries pass cds_ft_verify.  They hold the same
+ *     keys and entry counts, and the same duplicate chains in the same
+ *     order.
+ *
+ * The keys are short strings over "abc".  They share prefixes, so the
+ * sequence splits and merges compressed nodes, and makes prefix keys
+ * and duplicate chains.  Each node carries the index of the op which
+ * made it (@value), so that the chains can be compared.  The test runs
+ * in eight modes: writer sync FINE or COARSE, ordered list on or off,
+ * rank stats on or off.
+ */
+#define PLAIN_TWIN_OPS		20000
+#ifndef PLAIN_TWIN_CHECK
+# define PLAIN_TWIN_CHECK	64
+#endif
+
+static void plain_twin_key(unsigned int *seed, char *k)
+{
+	unsigned int len = 1 + (unsigned int) rand_r(seed) % 10, i;
+
+	for (i = 0; i < len; i++)
+		k[i] = (char) ('a' + rand_r(seed) % 3);
+	k[len] = '\0';
+}
+
+/*
+ * Hash @ft's keys, in order, with each key's chain of @value ids.  Also
+ * count the nodes.  Caller holds the read side.
+ */
+static uint64_t plain_twin_hash(struct cds_ft *ft, struct cds_ft_iter *iter,
+		unsigned long *nr_nodes)
+{
+	uint64_t h = 1469598103934665603ULL;
+	enum cds_ft_status s;
+	unsigned long nr = 0;
+
+	for (s = cds_ft_lookup_first(ft, iter); s == CDS_FT_STATUS_OK;
+			s = cds_ft_next(ft, iter)) {
+		uint8_t key[16];
+		size_t key_len = 0, i;
+		struct cds_ft_node *pos = cds_ft_iter_node(iter);
+
+		if (cds_ft_iter_get_key(iter, key, sizeof(key), &key_len) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		for (i = 0; i < key_len; i++)
+			h = (h ^ key[i]) * 1099511628211ULL;
+		h = (h ^ 0x100) * 1099511628211ULL;
+		cds_ft_for_each_duplicate_rcu(pos) {
+			h = (h ^ to_test_node(pos)->value) * 1099511628211ULL;
+			nr++;
+		}
+	}
+	*nr_nodes = nr;
+	return h;
+}
+
+/*
+ * Run op @kind on one twin: 0 insert, 1 insert_replace, 2 remove, 3
+ * replace.  A new node gets @id as its value.  Return the status.
+ * Caller holds the read side.
+ */
+static enum cds_ft_status plain_twin_op(struct cds_ft *ft,
+		struct cds_ft_iter *iter, unsigned int kind, const char *k,
+		uint64_t id)
+{
+	size_t len = strlen(k);
+	struct ft_test_node *n;
+	struct cds_ft_node *old, *tmp;
+	enum cds_ft_status s;
+
+	switch (kind) {
+	case 0:		/* insert, a duplicate when the key is there */
+		n = node_alloc(0);
+		n->value = id;
+		s = cds_ft_insert(ft, (const uint8_t *) k, len, &n->node);
+		if (s != CDS_FT_STATUS_OK)
+			node_free(n);
+		return s;
+	case 1:		/* insert_replace: the new node replaces the chain */
+		n = node_alloc(0);
+		n->value = id;
+		old = NULL;
+		s = cds_ft_insert_replace(ft, (const uint8_t *) k, len,
+			&n->node, &old);
+		/* DUPLICATE_FOUND is a success: @old is the chain replaced. */
+		if (s != CDS_FT_STATUS_OK &&
+				s != CDS_FT_STATUS_DUPLICATE_FOUND) {
+			node_free(n);
+			return s;
+		}
+		cds_ft_for_each_duplicate_safe_rcu(old, tmp)
+			node_free_rcu(to_test_node(old));
+		return s;
+	case 2:		/* remove the head of the chain */
+	case 3:		/* replace the head of the chain */
+		cds_ft_iter_set_key(iter, (const uint8_t *) k, len);
+		s = cds_ft_lookup(ft, iter);
+		if (s != CDS_FT_STATUS_OK)
+			return s;
+		old = cds_ft_iter_node(iter);
+		if (kind == 2) {
+			s = cds_ft_remove(ft, iter, old);
+			if (s == CDS_FT_STATUS_OK)
+				node_free_rcu(to_test_node(old));
+			return s;
+		}
+		n = node_alloc(0);
+		n->value = id;
+		s = cds_ft_replace(ft, iter, old, &n->node);
+		if (s == CDS_FT_STATUS_OK)
+			node_free_rcu(to_test_node(old));
+		else
+			node_free(n);
+		return s;
+	}
+	abort();
+}
+
+static int test_plain_twin(void)
+{
+	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3 };
+	unsigned long plain_ops = 0;
+	int mode, ret = 0;
+
+	for (mode = 0; mode < 8 && !ret; mode++) {
+		int list = mode & 1, rank = !!(mode & 2), fine = !(mode & 4);
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *g;
+		struct cds_ft *tw[2];	/* [0] exclusive, [1] shared */
+		struct cds_ft_iter *it[2];
+		unsigned int seed = 1234u + (unsigned int) mode, op;
+		bool shared_now = false;
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+		    cds_ft_group_attr_set_rank_stats(attr, rank) < 0 ||
+		    cds_ft_group_attr_set_writer_sync(attr, fine ?
+				CDS_FT_WRITER_LOCK_FINE :
+				CDS_FT_WRITER_LOCK_COARSE) < 0 ||
+		    cds_ft_group_create(attr, &g) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(g, NULL, &tw[0]) < 0 ||
+				cds_ft_create(g, NULL, &tw[1]) < 0 ||
+				cds_ft_iter_create(tw[0], &it[0]) < 0 ||
+				cds_ft_iter_create(tw[1], &it[1]) < 0)
+			abort();
+		cds_ft_make_exclusive(tw[0]);
+		for (op = 1; op <= PLAIN_TWIN_OPS && !ret; op++) {
+			unsigned int kind = kinds[(unsigned int) rand_r(&seed) %
+				CAA_ARRAY_SIZE(kinds)];
+			enum cds_ft_status s0, s1;
+			char k[12];
+
+			plain_twin_key(&seed, k);
+			rcu_read_lock();
+			s0 = plain_twin_op(tw[0], it[0], kind, k, op);
+			s1 = plain_twin_op(tw[1], it[1], kind, k, op);
+			if (s0 != s1) {
+				diag("plain_twin: mode %d op %u kind %u key %s: "
+					"exclusive %s, shared %s", mode, op, kind,
+					k, cds_ft_status_to_string(s0),
+					cds_ft_status_to_string(s1));
+				ret = -1;
+			}
+			if (!ret && (op % PLAIN_TWIN_CHECK == 0 ||
+					op == PLAIN_TWIN_OPS)) {
+				unsigned long n0, n1;
+				uint64_t h0, h1;
+
+				/* Verify first: a broken trie can loop a walk. */
+				if (cds_ft_verify(tw[0], stderr) !=
+						CDS_FT_STATUS_OK ||
+						cds_ft_verify(tw[1], stderr) !=
+						CDS_FT_STATUS_OK) {
+					diag("plain_twin: mode %d op %u kind %u "
+						"key %s: verify failed", mode, op,
+						kind, k);
+					ret = -1;
+					rcu_read_unlock();
+					break;
+				}
+				h0 = plain_twin_hash(tw[0], it[0], &n0);
+				h1 = plain_twin_hash(tw[1], it[1], &n1);
+				if (h0 != h1 || n0 != n1 ||
+						cds_ft_count_entries(tw[0]) != n0 ||
+						cds_ft_count_entries(tw[1]) != n1) {
+					diag("plain_twin: mode %d op %u: exclusive "
+						"%lu nodes, shared %lu, hashes %s",
+						mode, op, n0, n1, h0 == h1 ?
+							"equal" : "differ");
+					ret = -1;
+				}
+			}
+			if (!shared_now && (s0 == CDS_FT_STATUS_OK ||
+					s0 == CDS_FT_STATUS_DUPLICATE_FOUND))
+				plain_ops++;
+			cds_ft_iter_bind_key(it[0]);
+			cds_ft_iter_bind_key(it[1]);
+			rcu_read_unlock();
+			/*
+			 * Every 2048 ops, run 256 ops with the twin shared.
+			 * Those ops take the trie's locks and go through the
+			 * engine, on a shape which the plain ops built.
+			 */
+			if (op % 2048 == 0) {
+				cds_ft_make_shared(tw[0]);
+				shared_now = true;
+			} else if (op % 2048 == 256 && shared_now) {
+				cds_ft_make_exclusive(tw[0]);
+				shared_now = false;
+			}
+			rcu_quiescent_state();
+		}
+		cds_ft_iter_destroy(it[0]);
+		cds_ft_iter_destroy(it[1]);
+		if (ret)
+			break;		/* leak: a red trie may not drain */
+		if (!shared_now)
+			cds_ft_make_shared(tw[0]);
+		if (drain_trie(tw[0]) || drain_trie(tw[1])) {
+			diag("plain_twin: mode %d: drain failed", mode);
+			ret = -1;
+			break;
+		}
+		rcu_barrier();
+		cds_ft_destroy(tw[0]);
+		cds_ft_destroy(tw[1]);
+		cds_ft_group_destroy(g);
+	}
+	diag("plain_twin: %lu ops succeeded on the exclusive twins", plain_ops);
+	return ret;
+}
+
+/*
+ * D2 of doc/design/ft-exclusive-plain-store.md: an op on an exclusive trie
+ * which fails after its first plain store leaves the trie half changed.
+ * It must stop the process, in every build.  The fault knob fails the
+ * next plain commit which follows a store, as an allocation failure
+ * would.  The child must die by SIGABRT with the message of
+ * ft_txn_plain_late_failure().  A child which exits instead means the
+ * op survived its late failure, or never took the plain path.
+ */
+#ifdef FEATURE_FT_FAULT_INJECT
+extern long cds_ft_fault_plain_late_countdown;
+
+static int plain_late_pipe[2];
+
+static void plain_late_failure_child(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_varlen_ft(&group);
+	unsigned int i;
+	char k[16];
+
+	if (dup2(plain_late_pipe[1], STDERR_FILENO) < 0)
+		_exit(44);
+	close(plain_late_pipe[0]);
+	cds_ft_make_exclusive(ft);
+	rcu_read_lock();
+	for (i = 0; i < 64; i++) {
+		snprintf(k, sizeof(k), "key%u", i);
+		if (plain_twin_op(ft, NULL, 0, k, i) != CDS_FT_STATUS_OK)
+			_exit(43);
+	}
+	cds_ft_fault_plain_late_countdown = 0;
+	(void) plain_twin_op(ft, NULL, 0, "key1000", 1000);
+	rcu_read_unlock();
+	_exit(42);	/* the op survived its late failure */
+}
+#endif
+
+static int test_plain_late_failure_aborts(void)
+{
+#ifndef FEATURE_FT_FAULT_INJECT
+	diag("plain_late_failure: skipped, needs FEATURE_FT_FAULT_INJECT");
+	return 0;
+#else
+	char buf[1024];
+	size_t len = 0;
+	ssize_t n;
+	int ret;
+
+	if (pipe(plain_late_pipe))
+		return -1;
+	ret = excl_neg_expect_sigabrt(plain_late_failure_child);
+	close(plain_late_pipe[1]);
+	while (len < sizeof(buf) - 1 && (n = read(plain_late_pipe[0],
+			buf + len, sizeof(buf) - 1 - len)) > 0)
+		len += (size_t) n;
+	close(plain_late_pipe[0]);
+	buf[len] = '\0';
+	if (!ret && !strstr(buf, "failed after its first store")) {
+		diag("plain_late_failure: SIGABRT without the late-failure "
+			"message; child stderr: %s", buf);
+		ret = -1;
+	}
+	return ret;
+#endif
+}
+
 static int test_rekey_cut_rank_balance(void)
 {
 	int list, merge;
@@ -57064,6 +57373,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_walk_past_deep_empty_internal);
 	RUN_TEST(test_verify_disjoint_cross_trie);
 	RUN_TEST(test_remove_unsplice_shapes);
+	RUN_TEST(test_plain_twin);
+	RUN_TEST(test_plain_late_failure_aborts);
 
 	rcu_barrier();
 	rcu_unregister_thread();

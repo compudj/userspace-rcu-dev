@@ -313,7 +313,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 	 * A COARSE or EXCLUSIVE trie keeps the unlocked shape below.  No
 	 * per-node peer exists there.
 	 */
-	bool fine = ft->lock_fine && !ft->exclusive;
+	bool fine = ft_lock_fine(ft) && !ft->exclusive;
 	struct ft_dlm_member set[2];
 	uint8_t len;
 
@@ -633,7 +633,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	 * The list edges themselves stay the [DESIGN] MW lane.  A COARSE or
 	 * EXCLUSIVE trie keeps the unlocked two-store shape below.
 	 */
-	bool fine = ft->lock_fine && !ft->exclusive;
+	bool fine = ft_lock_fine(ft) && !ft->exclusive;
 	struct ft_held_anchor h = { 0 };
 	void *prev_old = NULL;
 

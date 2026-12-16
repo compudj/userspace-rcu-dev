@@ -320,6 +320,8 @@ struct ft_op {
 	unsigned long ep;		/* our episode's want-set token, or 0 */
 	unsigned int ep_lost;		/* attempts lost in the episode */
 	int park_quiescent;		/* park OFFLINE (ft_op_set_park_quiescent) */
+	/* ft_plain_scope at the op's start */
+	const struct cds_ft *plain_prev;
 };
 
 /*
@@ -328,6 +330,15 @@ struct ft_op {
  * ft_writer_lock_gp_wait).
  */
 extern __thread unsigned int ft_op_lane_depth;
+
+/*
+ * The exclusive trie on which this thread runs a plain op, or NULL.  A
+ * plain op stores its changes directly, without the txn engine
+ * (doc/design/ft-exclusive-plain-store.md).  ft_op_plain_begin() sets
+ * the scope, every ft_txn_op_init() clears it, and ft_op_end() restores
+ * it.
+ */
+extern __thread const struct cds_ft *ft_plain_scope;
 
 static inline
 int ft_op_in_lane(void)
@@ -3657,9 +3668,9 @@ struct cds_ft {
 	 */
 	struct cds_fair_mutex bulk_lock;
 	/*
-	 * Hot-path gate: writer_sync == CDS_FT_WRITER_LOCK_FINE.  The
-	 * fine-grained (per-node lock-set) conversions read THIS:
-	 * COARSE deliberately derives no lock-set (§10.5 -- one FT-wide lock, no
+	 * Hot-path gate: writer_sync == CDS_FT_WRITER_LOCK_FINE.  Read it
+	 * through ft_lock_fine(), which is false in a plain op.  COARSE
+	 * deliberately derives no lock-set (§10.5 -- one FT-wide lock, no
 	 * per-node locks), so a per-node acquire there would be pure cost.
 	 *
 	 * A FINE trie's writer scope skips the FT-wide writer lock
@@ -3783,6 +3794,30 @@ struct cds_ft {
 } __attribute__((aligned(16)));	/* >= FT_PARENT_TRIE_ALIGN: a trie pointer
 				 * is stored in the TRANSACTED parent slot and
 				 * must clear FT's whole in-band tag. */
+
+/*
+ * Is this thread's op on @ft on the plain path?  The scope is only set
+ * on an exclusive trie, and the trie cannot change mode during an op.
+ */
+static inline
+bool ft_op_plain(const struct cds_ft *ft)
+{
+	urcu_assert_debug(!ft || ft != ft_plain_scope || ft->exclusive);
+	return ft && ft == ft_plain_scope;
+}
+
+/*
+ * Does this thread's op on @ft take per-node locks (FINE)?
+ *
+ * A plain op on an exclusive trie takes none: it has no other writer to
+ * exclude, so it follows the COARSE discipline.  Every other op follows
+ * the trie's own discipline (@lock_fine).
+ */
+static inline
+bool ft_lock_fine(const struct cds_ft *ft)
+{
+	return ft->lock_fine && !ft_op_plain(ft);
+}
 
 /*
  * Root ownership: a root's metadata->parent names its OWNING TRIE.
@@ -3924,9 +3959,9 @@ extern unsigned long ft_probe_rspin[6];
  * grace period on these three paths is gated on a source being LIVE.  The
  * conditions below exclude a live source:
  *
- *   [0] retry_merge   dst_ft->lock_fine && src_ft->exclusive
- *   [1] retry_attach  dst_ft->lock_fine && src_ft->exclusive
- *   [2] retry_swap    dst_ft->lock_fine && swap_ft->exclusive
+ *   [0] retry_merge   ft_lock_fine(dst_ft) && src_ft->exclusive
+ *   [1] retry_attach  ft_lock_fine(dst_ft) && src_ft->exclusive
+ *   [2] retry_swap    ft_lock_fine(dst_ft) && swap_ft->exclusive
  *
  * A loop whose retries all land OUTSIDE its condition cannot be fixed this
  * way.  That is a measurement, not an argument.
@@ -4448,7 +4483,7 @@ unsigned long ft_excl_owner_release(struct cds_ft *ft)
 {
 	unsigned long depth;
 
-	if (ft->lock_fine && !ft->exclusive)
+	if (ft_lock_fine(ft) && !ft->exclusive)
 		return 0;			/* counted, not owned */
 	depth = ft->excl_writer_depth;
 	ft->excl_writer_depth = 0;
@@ -4824,7 +4859,7 @@ bool ft_writer_lock_scope_enter(struct cds_ft *ft)
 #ifdef FT_DEBUG_BULK_ELEV
 	if (ft_bulk_gate_depth)
 		uatomic_inc(&ft_bulk_scope_under_gate);
-	if (ft->lock_fine && caa_unlikely(ft_bulk_active(ft)))
+	if (ft_lock_fine(ft) && caa_unlikely(ft_bulk_active(ft)))
 		uatomic_inc(ft_bulk_gate_depth ? &ft_bulk_elev_self
 			: &ft_bulk_elev_peer);
 #endif
@@ -4863,7 +4898,7 @@ bool ft_writer_lock_scope_enter(struct cds_ft *ft)
 	 *   - ft_writer_lock_gp_wait drops the FT-wide lock across every later
 	 *     one.
 	 */
-	if (ft->lock_fine) {
+	if (ft_lock_fine(ft)) {
 #ifndef FT_DEBUG_NO_SCOPE_READ_SECTION
 #ifdef URCU_FRACTAL_TRIE_DEBUG_LOCKING
 		if (!ft_wscope_rcu_held)
@@ -5880,7 +5915,7 @@ bool ft_bulk_state_has_consumer(const struct cds_ft *ft)
 	(void) ft;
 	return true;
 #else
-	return ft->lock_fine && !ft->exclusive
+	return ft_lock_fine(ft) && !ft->exclusive
 		&& !ft->external_sync;
 #endif
 }
@@ -6659,7 +6694,7 @@ bool ft_excl_writer_enter(struct cds_ft *ft)
 		ft_excl_self_ft = ft;
 		ft_excl_self_depth = 1;
 	}
-	if (ft->lock_fine && !ft->exclusive) {
+	if (ft_lock_fine(ft) && !ft->exclusive) {
 		/*
 		 * CONCURRENT + FINE is the ONLY combination where
 		 * writer/writer overlap conforms to the contract.  A FINE
@@ -6714,7 +6749,7 @@ bool ft_excl_writer_enter(struct cds_ft *ft)
 static inline
 void ft_excl_writer_exit(struct cds_ft *ft)
 {
-	if (ft->lock_fine && !ft->exclusive) {
+	if (ft_lock_fine(ft) && !ft->exclusive) {
 		uatomic_sub(&ft->excl_nr_writers, 1);
 	} else if (--ft->excl_writer_depth == 0) {
 		uatomic_store(&ft->excl_owner, 0, CMM_RELEASE);
@@ -6750,7 +6785,7 @@ struct ft_excl_reader_scope ft_excl_reader_enter(struct cds_ft *ft)
 		ft_excl_abort("cds_ft=%p: reader 0x%lx entering with writer 0x%lx active (%s mode)\n",
 			(void *) ft, (unsigned long) pthread_self(), owner,
 			ft->exclusive ? "exclusive" : "concurrent without RCU read-side lock");
-	if (ft->lock_fine && !ft->exclusive) {
+	if (ft_lock_fine(ft) && !ft->exclusive) {
 		unsigned long mine = ft_excl_self_writers(ft);
 		unsigned long nw = uatomic_load(&ft->excl_nr_writers, CMM_ACQUIRE);
 

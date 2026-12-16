@@ -291,15 +291,62 @@ struct ft_txn {
 	struct urcu_txn_sw_txn e;	/* the engine's handle */
 	unsigned int nload;		/* loads by the current attempt */
 	unsigned int cost;		/* highest cost of an ended attempt */
+	/*
+	 * THE PLAIN PATH (doc/design/ft-exclusive-plain-store.md).  An op on
+	 * an exclusive trie has no reader and no other writer, so it needs
+	 * no publication.  With @plain set, a record is one store into the
+	 * slot, and the handle keeps no record set.  The commit then has
+	 * nothing to publish.  ft_flip_txn_create_at() sets @plain when the
+	 * thread runs a plain op on the trie (ft_op_plain_begin()).
+	 *
+	 * @stored is set by the first store and cleared by the commit.  A
+	 * store is in memory at once, so an op which fails after it leaves
+	 * the trie half changed.  So a handle dropped while @stored is set
+	 * stops the process (ft_txn_discard).
+	 */
+	bool plain;
+	bool stored;
 };
 
-/* Initialize @h, with no attempt and no cost yet. */
+/* Initialize @h, with no attempt and no cost yet.  @h is not plain. */
 FT_TXN_INLINE
 void ft_txn_init(struct ft_txn *h)
 {
 	urcu_txn_sw_init(&h->e);
 	h->nload = 0;
 	h->cost = 0;
+	h->plain = false;
+	h->stored = false;
+}
+
+/* Is @h on the plain path?  @h may be NULL. */
+FT_TXN_INLINE
+bool ft_txn_plain(const struct ft_txn *h)
+{
+	return h && h->plain;
+}
+
+/*
+ * Stop the process, in every build: a plain handle was dropped after
+ * it stored.  The op failed after its first store, and the trie is half
+ * changed.  Every failure exit of an op is audited to come before its
+ * first store (D2 of doc/design/ft-exclusive-plain-store.md).  So this
+ * is a bug in the op.
+ */
+static __attribute__((noreturn, noinline, cold, unused))
+void ft_txn_plain_late_failure(void)
+{
+	fprintf(stderr, "FT: an op on an exclusive trie failed after its "
+		"first store: the trie is half changed\n");
+	abort();
+}
+
+/* Stop if @h is dropped after a plain store (see above). */
+static inline
+void ft_txn_plain_drop_check(const struct ft_txn *h)
+{
+	if (caa_unlikely(h->stored))
+		ft_txn_plain_late_failure();
 }
 
 /*
@@ -310,6 +357,7 @@ void ft_txn_init(struct ft_txn *h)
 FT_TXN_INLINE
 void ft_txn_attempt_begin(struct ft_txn *h)
 {
+	ft_txn_plain_drop_check(h);
 	urcu_txn_sw_discard(&h->e);
 	urcu_txn_sw_init(&h->e);
 	h->nload = 0;
@@ -426,8 +474,10 @@ enum ft_txn_state ft_txn_state(const struct ft_txn *h)
 FT_TXN_INLINE
 void ft_txn_discard(struct ft_txn *h)
 {
-	if (h)
-		urcu_txn_sw_discard(&h->e);
+	if (!h)
+		return;
+	ft_txn_plain_drop_check(h);
+	urcu_txn_sw_discard(&h->e);
 }
 
 /*
@@ -437,6 +487,8 @@ void ft_txn_discard(struct ft_txn *h)
 FT_TXN_INLINE
 bool ft_txn_reserve(struct ft_txn *h, unsigned int cap)
 {
+	if (h->plain)
+		return true;	/* no record set to size */
 	return urcu_txn_sw_reserve(&h->e, cap);
 }
 
@@ -462,6 +514,14 @@ bool ft_txn_oom(const struct ft_txn *h)
 
 #ifdef FEATURE_FT_FAULT_INJECT
 /*
+ * Test-only: the (N+1)-th plain commit which follows a store latches the
+ * out-of-memory mark first, as an allocation failure after the store
+ * would.  The op is then half done, and must stop (D2 of
+ * doc/design/ft-exclusive-plain-store.md).
+ */
+extern long cds_ft_fault_plain_late_countdown;
+
+/*
  * Test-only: fail a reserve of @h as an allocation failure does.  Latch the
  * engine's sticky out-of-memory mark, which a failed urcu_txn_sw_reserve
  * sets.  The commit then reports MEMORY_ERROR.  Return false.
@@ -483,6 +543,42 @@ bool ft_txn_reserve_fault(struct ft_txn *h)
  * records or commits.  The allocator's unit sees the rest of this file.
  */
 #ifdef _FT_TXN_REC_DBG_H
+#ifdef FT_DEBUG_PLAIN
+/*
+ * -DFT_DEBUG_PLAIN: count what the plain path did, so that a green run
+ * shows it ran:
+ *   - stores and commits;
+ *   - takes that wrote no lock (ft_dlm_lock_plain), and releases that
+ *     had none to clear;
+ *   - CAS takes and LOCK-clearing releases made while a plain op runs,
+ *     which should both stay 0;
+ *   - plain txns dropped without a commit: the failure exits taken.  Each
+ *     came before the txn's first store, or the process stopped.
+ * The destructor prints them at exit.
+ */
+static unsigned long ft_plain_nr_store, ft_plain_nr_commit, ft_plain_nr_take,
+	ft_plain_nr_norel, ft_plain_nr_cas, ft_plain_nr_casrel,
+	ft_plain_nr_bail;
+
+static __attribute__((destructor))
+void ft_plain_report(void)
+{
+	fprintf(stderr, "FT PLAIN: %lu stores, %lu commits, %lu lockless "
+		"takes, %lu empty releases, %lu CAS takes, %lu CAS releases, "
+		"%lu failure exits\n",
+		uatomic_load(&ft_plain_nr_store),
+		uatomic_load(&ft_plain_nr_commit),
+		uatomic_load(&ft_plain_nr_take),
+		uatomic_load(&ft_plain_nr_norel),
+		uatomic_load(&ft_plain_nr_cas),
+		uatomic_load(&ft_plain_nr_casrel),
+		uatomic_load(&ft_plain_nr_bail));
+}
+# define FT_PLAIN_INC(c)	uatomic_inc(&(c))
+#else
+# define FT_PLAIN_INC(c)	do { } while (0)
+#endif
+
 /* Fill the debug instruments' view @v of record @r of @h. */
 FT_TXN_INLINE
 void ft_txn_rec_dbg_view(const struct ft_txn *h, const struct ft_txn_rec *r,
@@ -505,8 +601,40 @@ FT_TXN_INLINE
 bool ft_txn_record(struct ft_txn *h, void **slot, void *old_ptr,
 		void *new_ptr, uintptr_t tag)
 {
-	bool merged = FT_REC_DBG && ft_txn_recorded(h, slot);
+	bool merged;
 
+	if (h->plain) {
+		/*
+		 * The plain path: the new value goes into the slot now.  An
+		 * exclusive trie has no other reader to see it early.  A
+		 * later record on the same slot stores over it, as a merge
+		 * would.  There is no record for the debug instruments of
+		 * ft-txn-rec-dbg.h to watch.
+		 *
+		 * An out-of-memory mark drops the records which follow it,
+		 * as the engine does, so the commit reports the failure.
+		 */
+		if (ft_txn_oom(h))
+			return false;
+#ifdef FT_RED_PLAIN_DROP_STORE
+		/*
+		 * RED CONTROL, never shipped: drop one plain store in 1000.
+		 * test_plain_twin must then fail or hang.  A broken trie can
+		 * loop a walk before the next verify.
+		 */
+		{
+			static unsigned long n;
+
+			if (++n % 1000 == 0)
+				return true;
+		}
+#endif
+		CMM_STORE_SHARED(*slot, new_ptr);
+		h->stored = true;
+		FT_PLAIN_INC(ft_plain_nr_store);
+		return true;
+	}
+	merged = FT_REC_DBG && ft_txn_recorded(h, slot);
 	if (!urcu_txn_sw_record_chain(&h->e, slot, old_ptr, new_ptr, tag))
 		return false;
 	if (FT_REC_DBG) {
@@ -527,6 +655,27 @@ FT_TXN_INLINE
 enum urcu_txn_status ft_txn_commit(struct ft_txn *h,
 		void (*reclaim)(struct rcu_head *, void (*)(struct rcu_head *)))
 {
+	if (h->plain) {
+		/*
+		 * The stores are already in memory.  An out-of-memory mark
+		 * latched before the first store fails the op cleanly.  One
+		 * latched after it leaves the trie half changed, so the
+		 * process stops (ft_txn_plain_drop_check()).
+		 */
+#ifdef FEATURE_FT_FAULT_INJECT
+		if (h->stored && cds_ft_fault_plain_late_countdown >= 0 &&
+				cds_ft_fault_plain_late_countdown-- == 0)
+			ft_txn_oom_latch(h);
+#endif
+		if (ft_txn_oom(h)) {
+			ft_txn_plain_drop_check(h);
+			urcu_txn_sw_init(&h->e);
+			return URCU_TXN_STATUS_MEMORY_ERROR;
+		}
+		h->stored = false;
+		FT_PLAIN_INC(ft_plain_nr_commit);
+		return URCU_TXN_STATUS_OK;
+	}
 	/*
 	 * An out-of-memory txn writes none of its records: its commit
 	 * reports MEMORY_ERROR.  So skip the instruments, which note each

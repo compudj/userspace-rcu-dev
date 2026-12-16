@@ -327,7 +327,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 		 * is recorded.  This function then destroys @txn (unless
 		 * @record_only) and the caller re-descends.
 		 */
-		if (ft->lock_fine) {
+		if (ft_lock_fine(ft)) {
 			struct ft_held_anchor cn_held;
 
 			if (ft_acquire_member(ft, ctx,
@@ -396,7 +396,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			 * Nothing is recorded or stored yet on this path.
 			 * The unwind is the same as the acquire's bail above.
 			 */
-			if (ft->lock_fine && !record_only &&
+			if (ft_lock_fine(ft) && !record_only &&
 					!ft_hlist_chain_plan_ok(ft,
 						ft_flip_txn_handle(txn),
 						freeze_leaf, freeze_len)) {
@@ -475,7 +475,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			/* VALIDATE (§4.B): guard the LIVE kept compressed node cn.
 			 * DLM: cn's RELEASE was acquired + recorded up front under
 			 * lock_fine, so skip the incremental lock here. */
-			if (!ft->lock_fine)
+			if (!ft_lock_fine(ft))
 				ft_flip_txn_lock_or_guard_parent(ft, txn, ctx,
 					ft_compressed_node_flag(cn));
 			/*
@@ -579,7 +579,7 @@ int ft_detach_node_replace_compressed_parent(struct cds_ft *ft,
 			/* VALIDATE (§4.B): guard the LIVE kept compressed node cn.
 			 * DLM: cn's RELEASE was acquired + recorded up front under
 			 * lock_fine, so skip the incremental lock here. */
-			if (!ft->lock_fine)
+			if (!ft_lock_fine(ft))
 				ft_flip_txn_lock_or_guard_parent(ft, txn, ctx,
 					ft_compressed_node_flag(cn));
 			/*
@@ -1578,7 +1578,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 * a peer already re-published the surviving child and tombstoned the
 	 * old copy that this plan captured.
 	 */
-	if (ft->lock_fine) {
+	if (ft_lock_fine(ft)) {
 		/*
 		 * Acquire the WHOLE chain-compress lock-set, all or none:
 		 * {B, parent_CN, child_CN, publish_parent}.  It replaces
@@ -2430,7 +2430,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 			 * rekey's bulk writer, whose FT-wide lock keeps every
 			 * point writer out of the commit.
 			 */
-			if (!record_only && ft->lock_fine && !ft->exclusive) {
+			if (!record_only && ft_lock_fine(ft) && !ft->exclusive) {
 				struct ft_born_spine_node sp = {
 					.meta = new_cn_meta,
 					.start = 0,
@@ -2446,7 +2446,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * target (§10.5).  DLM: under lock_fine the whole lock-set
 		 * (incl. publish_parent's RELEASE) was acquired up front.  So
 		 * skip the incremental lock here. */
-		if (!ft->lock_fine && !pub_home_private)
+		if (!ft_lock_fine(ft) && !pub_home_private)
 			ft_flip_txn_lock_or_guard_parent(ft, txn, ctx,
 				publish_parent);
 		_ft_publish_to_parent_meta(ft, publish_parent, publish_slot,
@@ -4131,7 +4131,7 @@ int ft_detach_node(struct cds_ft *ft,
 				 * A dirty mark (peer proxy, concurrent copier, real
 				 * retire) bails to the caller's re-descend.
 				 */
-				if (ft->lock_fine) {
+				if (ft_lock_fine(ft)) {
 					lctx.held.nr_extra =
 						(unsigned int) nr_orphan_locked;
 					flctx.held.txn = lctx.held.txn;
@@ -4275,7 +4275,7 @@ int ft_detach_node(struct cds_ft *ft,
 					    nr_child > 1)
 #endif
 				    ) {
-					if (ft->lock_fine && !owalk.shared)
+					if (ft_lock_fine(ft) && !owalk.shared)
 						ft_meta_lock_release(owalk.lock);
 #ifdef FT_ENABLE_TRACING
 					uatomic_inc(&ft_dbg_orphan_walk_stale);
@@ -4285,7 +4285,7 @@ int ft_detach_node(struct cds_ft *ft,
 				}
 				phase2_first = false;
 				to_free[nr_to_free++] = walk_nf;
-				if (ft->lock_fine)
+				if (ft_lock_fine(ft))
 					orphan_held[nr_orphan_locked++] = owalk;
 				walk_nf = next;
 			}
@@ -4338,7 +4338,7 @@ int ft_detach_node(struct cds_ft *ft,
 					 nr_to_free < nr_elevated)) {
 				trailing_skip_cn =
 					ft_skip_to_compressed(ft, walk_nf);
-				if (ft->lock_fine) {
+				if (ft_lock_fine(ft)) {
 					struct cds_ft_metadata *tm =
 						cds_ft_item_to_metadata(
 							(struct cds_ft_inode *)
@@ -4455,7 +4455,7 @@ int ft_detach_node(struct cds_ft *ft,
 						  ft_compressed_node_ptr(
 							ft_skip_child_ptr(to_free[fi]))
 						: ft_node_ptr(to_free[fi]));
-				if (ft->lock_fine)
+				if (ft_lock_fine(ft))
 					ft_detach_freeze_one(orphan_txn, &lctx,
 						&orphan_held[fi], m);
 				else
@@ -4464,7 +4464,7 @@ int ft_detach_node(struct cds_ft *ft,
 			if (trailing_skip_cn) {
 				struct cds_ft_metadata *m = cds_ft_item_to_metadata(
 					(struct cds_ft_inode *) trailing_skip_cn);
-				if (ft->lock_fine)
+				if (ft_lock_fine(ft))
 					ft_detach_freeze_one(orphan_txn, &lctx,
 						orphan_trailing_held, m);
 				else
@@ -4777,7 +4777,7 @@ int ft_detach_node(struct cds_ft *ft,
 					wlctx.held.txn = lctx.held.txn;
 					wlctx.held.nr_extra =
 						(unsigned int) nr_orphan_locked;
-					if (ft->lock_fine && ft_detach_orphan_planlock(
+					if (ft_lock_fine(ft) && ft_detach_orphan_planlock(
 							ft, &wlctx,
 							ft_compressed_node_flag(cn),
 							cds_ft_item_to_metadata(
@@ -4807,7 +4807,7 @@ int ft_detach_node(struct cds_ft *ft,
 #endif
 				wlctx.held.txn = lctx.held.txn;
 				wlctx.held.nr_extra = (unsigned int) nr_orphan_locked;
-				if (ft->lock_fine && ft_detach_orphan_planlock(ft,
+				if (ft_lock_fine(ft) && ft_detach_orphan_planlock(ft,
 						&wlctx, walk_nf, ometa,
 						require_sc, orphan_held,
 						&nr_orphan_locked)) {
@@ -5002,7 +5002,7 @@ int ft_detach_node(struct cds_ft *ft,
 					 * the exact word the "retire it"
 					 * verdict rests on.
 					 */
-					if (ft->lock_fine) {
+					if (ft_lock_fine(ft)) {
 						wlctx.held.txn = lctx.held.txn;
 						wlctx.held.nr_extra = (unsigned int)
 							nr_orphan_locked;
@@ -5044,7 +5044,7 @@ int ft_detach_node(struct cds_ft *ft,
 					    || (ometa == topmost_src_meta &&
 						ext_nodes != topmost_external_nodes)
 					    ) {
-						if (ft->lock_fine && !owalk.shared)
+						if (ft_lock_fine(ft) && !owalk.shared)
 							ft_meta_lock_release(
 								owalk.lock);
 #ifdef FT_ENABLE_TRACING
@@ -5055,7 +5055,7 @@ int ft_detach_node(struct cds_ft *ft,
 					}
 					phase2_first = false;
 					to_free[nr_to_free++] = walk_nf;
-					if (ft->lock_fine)
+					if (ft_lock_fine(ft))
 						orphan_held[nr_orphan_locked++] =
 							owalk;
 					walk_nf = next;
@@ -5071,7 +5071,7 @@ int ft_detach_node(struct cds_ft *ft,
 				 */
 				if (walk_nf && ft_node_skip_compressed(walk_nf)) {
 					trailing_skip_cn_flag = walk_nf;
-					if (ft->lock_fine) {
+					if (ft_lock_fine(ft)) {
 						struct cds_ft_metadata *tm =
 							cds_ft_item_to_metadata(
 								(struct cds_ft_inode *)
@@ -5419,7 +5419,7 @@ int ft_detach_node(struct cds_ft *ft,
 						fuse_cell, run,
 						to_free, nr_to_free,
 						trailing_skip_cn_flag,
-						ft->lock_fine ? orphan_held : NULL,
+						ft_lock_fine(ft) ? orphan_held : NULL,
 						orphan_trailing_held,
 						freeze_leaf, freeze_len,
 						count_delta,
@@ -5758,7 +5758,7 @@ int ft_detach_node(struct cds_ft *ft,
 			 * every writer of these words holds its lock.  It
 			 * does not flip one producer at a time.
 			 */
-			if (ft->lock_fine && !ft->exclusive && in_place &&
+			if (ft_lock_fine(ft) && !ft->exclusive && in_place &&
 					!record_only && commit_txn &&
 					!topmost_external_nodes) {
 				enum ft_lock_or_guard_exit hex;
@@ -5966,7 +5966,7 @@ int ft_detach_node(struct cds_ft *ft,
 					(pub && commit_txn) ? commit_txn : NULL,
 					&lctx,
 					to_free, nr_to_free, trailing_skip_cn_flag,
-					ft->lock_fine ? orphan_held : NULL,
+					ft_lock_fine(ft) ? orphan_held : NULL,
 					orphan_trailing_held);
 			/*
 			 * @retire_glue is a caller-supplied external retire
@@ -6015,7 +6015,7 @@ int ft_detach_node(struct cds_ft *ft,
 				 * ft_ch_head_reachable must read it reachable.
 				 * Otherwise its HIDDEN zeros are blind.
 				 */
-				if (ft->lock_fine && !ft->exclusive &&
+				if (ft_lock_fine(ft) && !ft->exclusive &&
 						ft_wlock_held != ft)
 					ft_ch_head_ctl_count(ft_ch_head_reachable(ft,
 						freeze_leaf));
@@ -6534,7 +6534,7 @@ int ft_detach_node(struct cds_ft *ft,
 			 * no-op.  See the ordering rule at
 			 * ft_flip_txn_record_release_lock.)
 			 */
-			if (!(ft->lock_fine && old_recompacted_node))
+			if (!(ft_lock_fine(ft) && old_recompacted_node))
 				ft_flip_txn_guard_parent_ctx(ft, commit_txn,
 					ft_parent_node(iter_meta->parent_word),
 					op_ctx);
@@ -6715,7 +6715,7 @@ int ft_detach_node(struct cds_ft *ft,
 			 * strictly stronger.  See the ordering rule at
 			 * ft_flip_txn_record_release_lock.
 			 */
-			if (!ft->lock_fine)
+			if (!ft_lock_fine(ft))
 				ft_flip_txn_lock_or_guard_parent(ft, commit_txn,
 					&lctx,
 					ft_parent_node(iter_meta->parent_word));
@@ -7770,7 +7770,7 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 * misses in soak.  FEATURE_FT_FAULT_INJECT drives the -EAGAIN bail
 	 * (shared cds_ft_fault_lock_countdown).
 	 */
-	if (ft->lock_fine) {
+	if (ft_lock_fine(ft)) {
 		struct cds_ft_inode_flag *lock_nf = parent_nf ? parent_nf :
 			ft_chain_head_holder(ft, node);
 
@@ -8528,7 +8528,7 @@ bool ft_rm_miss_unconfirmed(struct cds_ft *ft, const struct ft_lock_ctx *lctx,
 	struct cds_ft_inode_flag *cur, **slot = NULL, *fresh;
 	bool retry;
 
-	if (!ft->lock_fine ||
+	if (!ft_lock_fine(ft) ||
 			ft_node_is_removed((struct cds_ft_node *) node))
 		return false;
 	/*
@@ -9606,6 +9606,7 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 
 	ft_op_retry_init(&op_retry, FT_OP_REMOVE, NULL, 0);
 	ft_txn_op_init(ft, &optxn);
+	ft_op_plain_begin(ft, &optxn);
 	for (;;) {
 		need_retry = false;
 		ft_op_retry_tick(ft, &op_retry, 0);
@@ -9917,7 +9918,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			*result_node = NULL;
 			return CDS_FT_STATUS_MEMORY_ERROR;
 		}
-		if (ft->lock_fine && !ft->exclusive) {
+		if (ft_lock_fine(ft) && !ft->exclusive) {
 			struct ft_lock_ctx rctx;
 			enum ft_lock_or_guard_exit rex;
 

@@ -382,7 +382,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 	 * is a clean re-descend.  An OOM AFTER the mark leaves @cn marked.
 	 * The caller (ft_graft_keylen) then clears it.
 	 */
-	if (ft->lock_fine && glue->txn && glue->fence_split_cn) {
+	if (ft_lock_fine(ft) && glue->txn && glue->fence_split_cn) {
 		struct ft_lock_ctx sctx;
 		struct ft_held_anchor sh;
 
@@ -1759,7 +1759,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 * legitimate.  A caller reaching this arm without it
 			 * has no clean bail.
 			 */
-			bool armed = ft->lock_fine && !ft->exclusive;
+			bool armed = ft_lock_fine(ft) && !ft->exclusive;
 
 			if ((!armed || st->glue->record_only) &&
 					ft_glue_acquire_reparent_marks(ft,
@@ -1878,7 +1878,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 * (rule at ft_flip_txn_record_release_lock).
 			 * Non-lock_fine keeps the guard.
 			 */
-			if (!ft->lock_fine)
+			if (!ft_lock_fine(ft))
 				ft_flip_txn_guard_parent(ft, st->glue->txn,
 					pub_parent);
 			/*
@@ -2145,7 +2145,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * it under lock_fine.  It keeps the standalone tombstone only
 		 * for the non-fenced (non-lock_fine) recompact.
 		 */
-		if (st->old_recompacted_node && !ft->lock_fine)
+		if (st->old_recompacted_node && !ft_lock_fine(ft))
 			ft_flip_txn_record_tombstone(st->glue->txn,
 				cds_ft_item_to_metadata(st->old_recompacted_node));
 		if (count_delta) {
@@ -3020,11 +3020,11 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 *    that holds the GP open.
 		 *
 		 * The source is exclusive, so this body drains nothing: it
-		 * reaches no grace period.  And dst_ft->lock_fine is what
+		 * reaches no grace period.  And ft_lock_fine(dst_ft) is what
 		 * binds the escalation lane at all.  So it IS the GP-free
 		 * contract.
 		 */
-		const bool ra_txn = dst_ft->lock_fine;
+		const bool ra_txn = ft_lock_fine(dst_ft);
 		unsigned long ra_depth __attribute__((unused)) = 0;
 		/*
 		 * Which fault knobs excuse a retry of this attempt
@@ -3628,7 +3628,7 @@ retry_attach:
 		{
 			struct cds_ft_inode_flag *fence_parent = NULL;
 
-			if (dst_ft->lock_fine) {
+			if (ft_lock_fine(dst_ft)) {
 				if (prep == FT_GRAFT_PREP_GLUE)
 					fence_parent = glue.publish_parent;
 				else if (nosplit_prepared && st.displaced_shape)
@@ -5018,7 +5018,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * A re-evaluated condition is a second chance to disagree with the
 	 * entry.
 	 */
-	const bool gs_bracket = dst_ft->lock_fine && swap_ft->exclusive;
+	const bool gs_bracket = ft_lock_fine(dst_ft) && swap_ft->exclusive;
 	struct ft_op optxn;
 	bool gs_open = false;
 	/* The refusals of the empty-swap detach in this op. */

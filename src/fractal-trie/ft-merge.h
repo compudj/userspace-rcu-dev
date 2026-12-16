@@ -2047,7 +2047,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * Then a peer growing a node this merge is copying cannot be silently
 	 * retired with it.
 	 */
-	ctx.fence_overlap = dst_ft->lock_fine;
+	ctx.fence_overlap = ft_lock_fine(dst_ft);
 	ctx.fence_src = false;		/* cross-trie: the source is exclusive */
 	M = ft_merge_build(&ctx, S, off_src, D, off_dst, 0,
 			&merged_keys);
@@ -2604,7 +2604,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * A miss here bails exactly like the splice acquire above: both tries
 	 * pristine, contention reported, caller re-descends.
 	 */
-	if (dst_ft->lock_fine && pub_parent) {
+	if (ft_lock_fine(dst_ft) && pub_parent) {
 		struct cds_ft_metadata *pm = ft_flag_to_metadata(dst_ft, pub_parent);
 		uintptr_t psnap = 0;
 
@@ -3393,13 +3393,13 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * set here credible, not merely convenient.  ft_graft_keylen no
 	 * longer calls ft_writer_lock_gp_wait.
 	 *
-	 * @dst_ft->lock_fine is the contract the class uses, and the source is
-	 * always exclusive at this label.  The coarse arm is left unbracketed
-	 * on purpose.  There ft_merge_at_inner holds the FT-wide writer lock
-	 * across this whole loop.  So no peer can make its commit abort, and
-	 * there is nothing for an escalation turn to win.
+	 * ft_lock_fine(dst_ft) is the contract the class uses, and the source
+	 * is always exclusive at this label.  The coarse arm is left
+	 * unbracketed on purpose.  There ft_merge_at_inner holds the FT-wide
+	 * writer lock across this whole loop.  So no peer can make its commit
+	 * abort, and there is nothing for an escalation turn to win.
 	 */
-	const bool rm_bracket = dst_ft->lock_fine;
+	const bool rm_bracket = ft_lock_fine(dst_ft);
 	struct ft_op optxn;
 	bool rm_open = false;
 	/*
@@ -4266,7 +4266,7 @@ merge_spine_retry:
 	 * the attempt: before the spine-copy return, on the fall-through to
 	 * the detach/graft paths, and before each retry.
 	 */
-	if (dst_ft->lock_fine) {		/* src exclusive: gated above */
+	if (ft_lock_fine(dst_ft)) {		/* src exclusive: gated above */
 		ft_op_begin(&optxn);
 		md_open = true;
 	}

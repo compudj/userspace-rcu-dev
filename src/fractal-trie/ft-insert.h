@@ -535,6 +535,24 @@ enum urcu_txn_status ft_insert_one_commit(struct cds_ft *ft, const uint8_t *key,
 		(void) ft_rank_lock_count_chain(ft, ic->txn, count_ctx,
 			ic->count_from);
 
+	/*
+	 * THE PLAIN PATH stores the deferred live re-parent edge (below)
+	 * BEFORE the predecessor search.  Its records are in memory at
+	 * once, so the forward edge into the fresh cluster is already
+	 * there when the search runs.  If the live child still named the
+	 * old compressed node, a backtrack could climb from the fresh
+	 * cluster back into the old node, and the search would loop.
+	 * With the back edge stored first, the climb reaches the fresh
+	 * cluster.  No other thread sees the order of the stores on an
+	 * exclusive trie (doc/design/ft-exclusive-plain-store.md §9.2).
+	 */
+	const bool live_edge_early = ic->live_child &&
+		ft_flip_txn_plain(ic->txn);
+
+	if (live_edge_early)
+		ft_park_live_parent_edge(ft, ic->live_child,
+			ic->live_parent, ic->live_slot, ic->txn,
+			ic->ctx FT_BE_SRC_ARG(ic));
 	if (cell && ft->cell_links) {
 		struct ft_ord_cell *pred, *pred2, *succ0;
 		struct urcu_txn_sw_list_node *pred_lnode;
@@ -714,7 +732,7 @@ spliced:;
 	 * reachability and the ordered-list splice are then a single atomic
 	 * publication for every reader.
 	 */
-	if (ic->live_child)
+	if (ic->live_child && !live_edge_early)
 		ft_park_live_parent_edge(ft, ic->live_child,
 			ic->live_parent, ic->live_slot, ic->txn,
 			ic->ctx FT_BE_SRC_ARG(ic));
@@ -726,7 +744,7 @@ spliced:;
 	 * runs after the park, so the park's records keep the kinds they
 	 * had.  It runs before any guard on those words.
 	 */
-	if (ic->live_child && ft->lock_fine && !ft->exclusive)
+	if (ic->live_child && ft_lock_fine(ft) && !ft->exclusive)
 		ft_flip_txn_lock_born_spine(ft, ic->txn, ic->born,
 			ic->nr_born);
 
@@ -1657,7 +1675,7 @@ int ft_split_compressed_insert(struct cds_ft *ft,
 	 * inside publish_or_park.  Non-DLM / non-lock_fine keeps the single
 	 * CN lock-acquire (byte-identical).
 	 */
-	if (ft->lock_fine) {
+	if (ft_lock_fine(ft)) {
 		fret = ft_insert_dlm_acquire_split(ft, compressed_flag,
 			cn_meta, &held, ic);
 	} else {
@@ -2919,7 +2937,7 @@ int ft_attach_node(struct cds_ft *ft,
 				 * ft_node_recompact.  Inert unless asked for.
 				 */
 				ft_delay_seam(FT_DELAY_SITE_INSERT);
-				if (ft->lock_fine) {
+				if (ft_lock_fine(ft)) {
 					enum ft_lock_or_guard_exit ex;
 
 					ft_flip_txn_lock_or_guard_parent_ex(
@@ -2934,7 +2952,7 @@ int ft_attach_node(struct cds_ft *ft,
 				} else {
 					in_place = FT_IN_PLACE_HELD;	/* the FT-wide lock */
 				}
-			} else if (old_node_flag && ft->lock_fine) {
+			} else if (old_node_flag && ft_lock_fine(ft)) {
 				/*
 				 * THE OCCUPIED SLOT TAKES THE SAME LOCK
 				 * (doc/design/ft-lockset-inventory.md §1, row 3).
@@ -3137,7 +3155,7 @@ int ft_attach_node(struct cds_ft *ft,
 			 * The ordering rule is spelled out at
 			 * ft_flip_txn_record_release_lock.
 			 */
-			if (iter_dest_node_flag == attach_node_flag && !ft->lock_fine)
+			if (iter_dest_node_flag == attach_node_flag && !ft_lock_fine(ft))
 				ft_flip_txn_guard_parent(ft, ic->txn,
 					iter_dest_node_flag);
 			if (count_deferred)
@@ -3302,7 +3320,7 @@ int ft_attach_node(struct cds_ft *ft,
 			 * just be a vacuous record that re-validates the value
 			 * the release already pins.
 			 */
-			if (!ft->lock_fine)
+			if (!ft_lock_fine(ft))
 				ft_flip_txn_guard_parent(ft, ic->txn,
 					ft_parent_node(idest_meta->parent_word));
 #ifdef FEATURE_FT_PROBE_EMPTY_INSERT
@@ -3742,7 +3760,7 @@ int ft_insert_compressed_past_child(struct cds_ft *ft,
 	struct cds_ft_inode_flag *old_child_flag;
 
 #ifndef FT_DEBUG_PAST_CHILD_NO_PREHOLD
-	if (ft->lock_fine) {
+	if (ft_lock_fine(ft)) {
 		struct ft_lock_ctx actx;
 		struct ft_held_anchor held;
 
@@ -4017,7 +4035,7 @@ int ft_insert_compressed_key_shorter(struct cds_ft *ft,
 	 * diverge builder.  Non-DLM / non-lock_fine keeps the single CN
 	 * lock-acquire (byte-identical).
 	 */
-	if (ft->lock_fine) {
+	if (ft_lock_fine(ft)) {
 		sret = ft_insert_dlm_acquire_split(ft, d->nf,
 				cn_meta, &held, ic);
 	} else {
@@ -4432,6 +4450,7 @@ int _cds_ft_insert(struct cds_ft *ft,
 	 * identical to the pre-bracket path.
 	 */
 	ft_txn_op_init(ft, &optxn);
+	ft_op_plain_begin(ft, &optxn);
 
 restart_attempt:
 	appended = false;
@@ -4633,7 +4652,7 @@ restart_attempt:
 				 * unreachable in soak (fault injection drives
 				 * the bail).
 				 */
-				if (ft->lock_fine) {
+				if (ft_lock_fine(ft)) {
 #ifdef FEATURE_FT_FAULT_INJECT
 					if (cds_ft_fault_lock_countdown >= 0) {
 						if (cds_ft_fault_lock_countdown == 0) {
@@ -4902,7 +4921,7 @@ restart_attempt:
 			 * and hands the result to ft_acquire_member as a
 			 * lock word.
 			 */
-			if (ft->lock_fine) {
+			if (ft_lock_fine(ft)) {
 				struct cds_ft_inode_flag *holder_flag =
 					ft_chain_head_holder(ft, dup_head);
 
@@ -5666,6 +5685,7 @@ int _cds_ft_insert_replace(struct cds_ft *ft,
 	 * attempt splices the cell, so a bailed attempt leaves it ours.
 	 */
 	ft_txn_op_init(ft, &optxn);
+	ft_op_plain_begin(ft, &optxn);
 
 restart_replace_attempt:
 	ft_op_retry_tick(ft, &op_retry, ret);
@@ -7203,7 +7223,7 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 	 * bulk-vs-point is already arbitrated (see the
 	 * enum cds_ft_writer_sync TODO).
 	 */
-	if (ft->lock_fine) {
+	if (ft_lock_fine(ft)) {
 
 		/*
 		 * The PLAN's only job is to name a word to lock.  Walk prev to
@@ -7758,6 +7778,7 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
 		return s;
 	ft_op_retry_init(&retry, FT_OP_REPLACE, NULL, 0);
 	ft_txn_op_init(ft, &optxn);
+	ft_op_plain_begin(ft, &optxn);
 	for (;;) {
 		need_retry = false;
 		ft_op_retry_tick(ft, &retry, 0);

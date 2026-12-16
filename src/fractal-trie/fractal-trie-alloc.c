@@ -3103,6 +3103,9 @@ long cds_ft_fault_commit_countdown = -1;
  */
 int cds_ft_fault_commit_oom;
 
+/* Test-only: see ft-txn-engine.h. */
+long cds_ft_fault_plain_late_countdown = -1;
+
 /*
  * Test-only fault injection for ft_flip_txn_reserve, which sizes or
  * grows the record reservation of a flip-txn.  Same arm-to-N semantics

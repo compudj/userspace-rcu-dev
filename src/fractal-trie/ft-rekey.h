@@ -2096,7 +2096,7 @@ int ft_rekey_fold_freeze_orphans(struct cds_ft *ft,
 		 * exactly these two points.
 		 */
 		ctx->held.nr_extra = (unsigned int) *nr_held;
-		if (ft->lock_fine && ft_detach_orphan_planlock(ft, ctx, n,
+		if (ft_lock_fine(ft) && ft_detach_orphan_planlock(ft, ctx, n,
 				m, true /*require_single_child*/, held, nr_held))
 			goto refuse;
 		rc->orphans[rc->nr_orphans++] = n;
@@ -2178,7 +2178,7 @@ chain_done:
 				promote_val)
 			goto refuse;
 		ctx->held.nr_extra = (unsigned int) *nr_held;
-		if (ft->lock_fine && ft_detach_orphan_planlock(ft, ctx,
+		if (ft_lock_fine(ft) && ft_detach_orphan_planlock(ft, ctx,
 				promoted, pm, true /*require_single_child*/,
 				held, nr_held))
 			goto refuse;
@@ -2210,7 +2210,7 @@ chain_done:
 	ctx->held.nr_extra = (unsigned int) *nr_held;
 	ft_detach_freeze_orphans(ft, txn, ctx, rc->orphans, rc->nr_orphans,
 			NULL /*trailing skip-target: plain chain*/,
-			ft->lock_fine ? held : NULL, NULL);
+			ft_lock_fine(ft) ? held : NULL, NULL);
 	return 0;
 refuse:
 	/* STRICT: a refusal commits nothing, so every mark left is ours. */
@@ -5449,7 +5449,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * is still ahead. So a missed fence is a clean re-descend, and
 		 * the fence is affordable.
 		 */
-		mctx.fence_overlap = ft->lock_fine;
+		mctx.fence_overlap = ft_lock_fine(ft);
 		/*
 		 * ★ And the SRC spine too, which the cross-trie merge does not
 		 * need. cds_ft_merge_at owns its source exclusively. This
@@ -5461,7 +5461,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * silent key loss. ft_merge_lock_overlap's header states the
 		 * mechanism for the dst side; it is the same mechanism.
 		 */
-		mctx.fence_src = ft->lock_fine;
+		mctx.fence_src = ft_lock_fine(ft);
 		mctx.overlap_contended = false;
 		/*
 		 * Where relative depth 0 IS on each side, so both spines' fences

@@ -380,6 +380,7 @@ __thread unsigned long ft_bulk_self_depth;
 __thread unsigned long ft_bulk_debug_gate_depth;
 /* Escalation lane depth for THIS thread: see ft_op_in_lane. */
 __thread unsigned int ft_op_lane_depth;
+__thread const struct cds_ft *ft_plain_scope;
 
 #ifdef FT_DEBUG_FORCE_ACQ_HEAP
 unsigned long ft_acq_heap_taken;
