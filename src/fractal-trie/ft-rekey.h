@@ -797,9 +797,13 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	ft_lock_ctx_init(&cctx, txn, ctx ? ctx->op : NULL);
 	cctx.held.extra = marks;
 
-	/* <=2 edges/child (parent + pso) + 1 retire; caller reserves its publish. */
-	if (!ft_flip_txn_reserve_extra(txn, compressed ? 2 + 1 :
-			2 * ft_meta_nr_child_load(stop_meta) + 1)) {
+	/*
+	 * At most 3 records per child: its parent pointer, its pso and its
+	 * state word.  Then 1 for the head of a key which ends at @stop, and 2
+	 * to retire @stop.  The caller reserves its publish.
+	 */
+	if (!ft_flip_txn_reserve_extra(txn, 3 * (compressed ? 1 :
+			ft_meta_nr_child_load(stop_meta)) + 3)) {
 		ret = -ENOMEM;
 		goto out;
 	}
