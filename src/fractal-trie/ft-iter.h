@@ -669,14 +669,13 @@ void ft_iter_materialize_key(struct cds_ft_iter *iter)
 }
 
 /*
- * Bring the current key to the front of iter_key, for a lookup which
- * searches for the iterator's current key (cds_ft_lookup, _partial and
- * _longest_match).  Those read the front of the buffer.  Two things leave
- * the key elsewhere:
- *  - A step of the ordered list (ft_ord_cell_iter_land) writes neither the
- *    key nor, on a variable-length group, the length.  The key comes from
- *    the node it landed on.
- *  - Reading the key with an up-walk leaves it at the end of the buffer
+ * Bring the current key to the front of iter_key.  The lookups by the current
+ * key (cds_ft_lookup, _partial and _longest_match) read it there.  The
+ * scoped lookups read the prefix there too.  Two things leave the key
+ * elsewhere.
+ *  - A step of the ordered list (ft_ord_cell_iter_land) leaves the key, and on
+ *    a variable-length group its length, in the node it landed on.
+ *  - An up-walk which reads the key leaves it at the end of the buffer
  *    (@key_off).
  *
  * Copy from the node only while the cached position is valid.  After
@@ -997,7 +996,14 @@ enum cds_ft_status cds_ft_iter_get_prefix(struct cds_ft_iter *iter,
 	*result_key_len = iter->prefix_len;
 	if (iter->prefix_len > result_key_max_len)
 		return CDS_FT_STATUS_OVERFLOW_ERROR;
-	ft_ordinals_to_key(result_key, iter_key(iter), iter->prefix_len,
+	/*
+	 * The prefix is at the front of the buffer, or at @key_off after an
+	 * up-walk.  After a step of the ordered list, the current key is still
+	 * in the node.  The buffer then holds an older key of the scope, which
+	 * has the same prefix.
+	 */
+	ft_ordinals_to_key(result_key, iter_key(iter) + iter->key_off,
+			iter->prefix_len,
 			&iter->ft->group->key_map);
 	return CDS_FT_STATUS_OK;
 }
@@ -1065,6 +1071,8 @@ enum cds_ft_status cds_ft_iter_set_key(struct cds_ft_iter *iter, const uint8_t *
  */
 enum cds_ft_status cds_ft_iter_set_prefix_len(struct cds_ft_iter *iter, size_t prefix_len)
 {
+	/* The scoped lookups read the prefix at the front of the buffer. */
+	ft_iter_current_key_to_front(iter);
 	if (prefix_len > ft_iter_resolve_key_len(iter)) {
 		FT_TP(iter_set_prefix_len, (const void *) iter->ft,
 			(const void *) iter, (int) prefix_len);

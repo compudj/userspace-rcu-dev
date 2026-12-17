@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 454 in every build, and 534
+ * NR_TESTS_DLM_FAULT groups counted above: 455 in every build, and 535
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (534 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (535 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (454 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (455 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34282,6 +34282,99 @@ static int test_lookup_after_walk_move_gate(void)
 }
 
 /*
+ * Scope an iterator to a prefix of the key which a walk put it on.  The
+ * prefix, the first key and the last key of the scope must come from the
+ * current key.  They must not come from the front of the buffer, which still
+ * holds the key last set.  The configurations are those of law_create.
+ */
+static int sak_expect(struct cds_ft_iter *iter, enum cds_ft_status s,
+		const struct ft_test_node *want, int config, const char *what)
+{
+	if (s == CDS_FT_STATUS_OK && cds_ft_iter_node(iter) == &want->node)
+		return 0;
+	fprintf(stderr, "prefix after walk, config %d, %s: %s, node %p "
+		"(want %p)\n", config, what, cds_ft_status_to_string(s),
+		(void *) cds_ft_iter_node(iter), (void *) &want->node);
+	return -1;
+}
+
+static int test_set_prefix_after_walk(void)
+{
+	static const uint8_t keys[4][9] = {
+		"aa-11111", "bb-22222", "bb-33333", "cc-44444",
+	};
+	int config, ret = 0;
+	unsigned int i, get_key;
+
+	for (config = 0; config < LAW_NR_CONFIGS; config++) {
+		struct ft_test_node *n[4];
+		struct cds_ft_group *group;
+		struct cds_ft_iter *iter;
+		struct cds_ft *ft = law_create(config, &group);
+
+		rcu_read_lock();
+		for (i = 0; i < 4; i++) {
+			n[i] = node_alloc(0);
+			memcpy(&n[i]->key, keys[i], 8);
+			if (cds_ft_insert(ft, keys[i], 8, &n[i]->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		}
+		if (cds_ft_iter_create(ft, &iter) < 0)
+			abort();
+		for (get_key = 0; get_key < 2; get_key++) {
+			uint8_t out[16];
+			size_t len = 0;
+
+			cds_ft_iter_set_prefix_len(iter, 0);
+			cds_ft_iter_set_key(iter, keys[3], 8);
+			if (cds_ft_lookup_first(ft, iter) != CDS_FT_STATUS_OK ||
+					cds_ft_next(ft, iter) !=
+						CDS_FT_STATUS_OK)
+				abort();
+			if (cds_ft_iter_set_prefix_len(iter, 2) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			for (i = 0; i < 2; i++) {
+				/* Reading the key moves it in the buffer. */
+				if (get_key && cds_ft_iter_get_key(iter, out,
+						sizeof(out), &len) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				if (cds_ft_iter_get_prefix(iter, out,
+						sizeof(out), &len) !=
+						CDS_FT_STATUS_OK || len != 2 ||
+						memcmp(out, "bb", 2)) {
+					fprintf(stderr, "prefix after walk, "
+						"config %d: wrong prefix\n",
+						config);
+					ret = -1;
+				}
+				if (sak_expect(iter, i ?
+						cds_ft_lookup_last(ft, iter) :
+						cds_ft_lookup_first(ft, iter),
+						n[i ? 2 : 1], config,
+						i ? "last" : "first"))
+					ret = -1;
+			}
+			if (sak_expect(iter, cds_ft_prev(ft, iter), n[1],
+					config, "prev"))
+				ret = -1;
+			if (cds_ft_prev(ft, iter) != CDS_FT_STATUS_NOT_FOUND) {
+				fprintf(stderr, "prefix after walk, config "
+					"%d: a step left the scope\n", config);
+				ret = -1;
+			}
+		}
+		rcu_read_unlock();
+		cds_ft_iter_destroy(iter);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -58340,6 +58433,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_remove_all_after_walk_stale_head_near);
 	RUN_TEST(test_lookup_after_walk);
 	RUN_TEST(test_lookup_after_walk_move_gate);
+	RUN_TEST(test_set_prefix_after_walk);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);

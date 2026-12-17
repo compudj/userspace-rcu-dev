@@ -2686,6 +2686,8 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 	 *   - or the LEFTMOST minmax descent finds the smallest
 	 *     descendant.
 	 */
+	if (iter->prefix_len)
+		ft_iter_current_key_to_front(iter);
 	iter->key_len = iter->prefix_len;
 	/* Scoped endpoint: a real relational traversal, so it takes the
 	 * two-pass under a move exactly like le/ge/lt/gt.  (The unscoped O(1)
@@ -2729,6 +2731,8 @@ enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
 	 * path within the prefix subtree. LE backtracking (bounded
 	 * at prefix_len) then finds the greatest actual key.
 	 */
+	if (iter->prefix_len)
+		ft_iter_current_key_to_front(iter);
 	iter->key_len = ft->group->max_key_len;
 	/* See cds_ft_lookup_first: the scoped endpoint takes the two-pass. */
 	if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
