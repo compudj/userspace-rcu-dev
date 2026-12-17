@@ -5465,6 +5465,9 @@ static inline
 void ft_fault_glue_commit(struct ft_flip_txn *t __attribute__((unused)))
 {
 #ifdef FEATURE_FT_FAULT_INJECT
+	/* Inert on a plain txn, as ft_fault_remove_commit() is. */
+	if (ft_flip_txn_plain(t))
+		return;
 	if (cds_ft_fault_glue_commit_countdown < 0 || !t)
 		return;
 	if (cds_ft_fault_glue_commit_countdown == 0) {
@@ -8429,8 +8432,11 @@ static FT_LL_INLINE
 void ft_meta_lock_release_op(struct ft_meta_core *meta, bool plain)
 {
 	if (plain && !(ft_core_state_load(meta) & FT_STATE_LOCK)) {
+		/*
+		 * No FT_DT_CLEAR: ft_dlm_lock_plain() does no FT_DT_TAKE, so the
+		 * take/release balance has no take to clear.
+		 */
 		ft_hold_trace_drop(meta);
-		FT_DT_CLEAR(meta);
 		FT_PLAIN_INC(ft_plain_nr_norel);
 		return;
 	}
@@ -16779,7 +16785,8 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		 * Then report -EAGAIN.
 		 */
 		if (ft_load_resolved(dst_ft->root) != root) {
-			ft_meta_lock_release(FT_META_CORE(rmeta));
+			ft_meta_lock_release_op(FT_META_CORE(rmeta),
+				ft_op_is_plain(op));
 			continue;
 		}
 		/*
@@ -16787,7 +16794,8 @@ int ft_root_attach_fence_empty(struct cds_ft *dst_ft,
 		 * froze -- not from a fresh read that could race the mark.
 		 */
 		if (ft_state_nr_child(snap) != 0 || rmeta->external_nodes) {
-			ft_meta_lock_release(FT_META_CORE(rmeta));
+			ft_meta_lock_release_op(FT_META_CORE(rmeta),
+				ft_op_is_plain(op));
 			return -EEXIST;
 		}
 		*root_out = root;
@@ -26248,6 +26256,17 @@ struct ft_glue {
 	struct ft_glue_idx deferred_idx;
 	struct ft_glue_fidx free_idx;
 };
+
+/*
+ * Return true if the op which builds through @g is on the plain path.
+ * The graft helpers, which merge and the rekey also call, read the mode
+ * here.  A NULL @g, or a glue with no op, is not on the plain path.
+ */
+static inline
+bool ft_glue_plain(const struct ft_glue *g)
+{
+	return g && ft_op_is_plain(g->op);
+}
 
 /*
  * Return true if @g holds any lock word.  Check the sources which

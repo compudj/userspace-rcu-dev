@@ -4433,7 +4433,8 @@ merge_spine_retry:
 		 * body directly.
 		 */
 		/* No read section: see cds_ft_graft. */
-		status = ft_graft_keylen(dst_ft, dst_key, dst_key_len, src_ft);
+		status = ft_graft_keylen(dst_ft, dst_key, dst_key_len, src_ft,
+			false);
 		FT_TP(merge_exit, (int) status);
 		return status;
 	}

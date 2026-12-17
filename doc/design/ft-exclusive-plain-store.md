@@ -124,8 +124,12 @@ come the bulk ops, one at a time, then compaction.
 Two ops need more than the record layer:
 - The rekey's folds assume that every edit is a record in its
   descriptor.  On the plain path, an edit is already in memory when the
-  fold reads it.  What a fold would then read wrongly is not known yet.
-  Check each fold before the rekey is adapted.
+  fold reads it.  The audit of 2026-12-16 (§9.4) found one wrong read,
+  in `cds_ft_rekey_merge`.  When the op copies the node where the
+  merged node is published, the copy takes the slot from memory.  It
+  keeps the old node there, so the merged node would be lost.  A later
+  check catches this and refuses, which on the plain path stops the
+  process.  `cds_ft_rekey_graft` has no such read.
 - Compaction defers its frees even on an exclusive trie today, because
   its walk keeps reading nodes it has just unpublished (ft-compact.h).
   On the plain path, it frees such a node once the walk has left it,
@@ -343,8 +347,41 @@ The survivor redirect of the count walk (ft-mutation-helpers.h)
 assumes that back edges still hold their old values.  In remove, no
 count walk crosses a slot which the op recorded earlier, so the
 redirect is never taken.  Insert and replace were not checked for it.
-Move, rekey and graft were not audited.  Check each before it takes
-the plain path.
+Graft and the rekey were audited on 2026-12-16 (below).  The other ops
+were not.  Check each before it takes the plain path.
+
+Graft (`cds_ft_graft`) was audited on 2026-12-16, at b68613a0.  Since
+this change it takes the plain path when the destination is exclusive.
+The report is ft-mythos/excl-audit/graft.md.
+- Graft writes the source trie through the destination's transaction.
+  The source is always exclusive, so the destination alone decides
+  whether the op is plain.
+- Every failure exit after the first record is a lock take which
+  misses or cannot allocate, or a commit failure.  On the plain path
+  the lock takes return at once and the commit cannot fail.  So no such
+  exit is taken.  The audit rates five of the eight exits as likely
+  gone, not certain.
+- Every allocation already comes before the first record.
+- The audit found no read of a recorded slot which expects its old
+  value.  It rates the count walk as likely never redirected: no slot
+  which graft stores early is the parent slot of a node the walk climbs.
+- The root graft and a graft into a trie with rank state still raise
+  the bulk gate.  On an exclusive destination the gate waits for no
+  grace period (`ft_bulk_state_has_consumer()` is false), but it still
+  takes the gate mutex.  Dropping the gate is left to the bulk ops.
+- `cds_ft_graft_swap` and `cds_ft_merge` call the same body, but stay
+  on the engine.  They are bulk ops, which are audited and adapted
+  later (D1).
+
+The rekey (`cds_ft_rekey_graft` and `cds_ft_rekey_merge`) was audited
+the same day.  It is not ready for the plain path.  The reports are
+rekey-graft.md and rekey-merge.md, in the same directory.  These exits
+come after its first store, and on the plain path each would stop the
+process:
+- refusals of a shape which the op could test before its first store;
+- allocations which could move into the reserve;
+- in `cds_ft_rekey_merge`, a fold check which always fails on the
+  plain path (D1).
 
 ### 9.5 Not covered
 

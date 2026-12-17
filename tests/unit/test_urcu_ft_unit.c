@@ -40687,11 +40687,10 @@ static int rekey_cut_rank_balance_one(int list, int merge)
 
 /*
  * THE PLAIN-PATH TWIN (doc/design/ft-exclusive-plain-store.md §7).  On an
- * exclusive trie, the point ops store their changes directly, without
- * the txn engine.  This test runs the same op sequence on an exclusive
- * trie and on a shared trie of the same group, which uses the engine.
- * The sequence also grafts small source tries into both.  It checks
- * that:
+ * exclusive trie, the point ops and cds_ft_graft store their changes
+ * directly, without the txn engine.  This test runs the same op
+ * sequence on an exclusive trie and on a shared trie of the same group,
+ * which uses the engine.  It checks that:
  *   - each op returns the same status on both tries;
  *   - every 64 ops, both tries pass cds_ft_verify.  They hold the same
  *     keys and entry counts, and the same duplicate chains in the same

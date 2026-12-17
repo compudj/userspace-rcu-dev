@@ -382,7 +382,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 	 * is a clean re-descend.  An OOM AFTER the mark leaves @cn marked.
 	 * The caller (ft_graft_keylen) then clears it.
 	 */
-	if (ft_lock_fine(ft, false) && glue->txn && glue->fence_split_cn) {
+	if (ft_lock_fine(ft, ft_glue_plain(glue)) && glue->txn && glue->fence_split_cn) {
 		struct ft_lock_ctx sctx;
 		struct ft_held_anchor sh;
 
@@ -399,7 +399,8 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		 * re-descends, rebuilds the identical shape and refuses again.
 		 */
 		sctx.held.outer = outer;
-		if (ft_acquire_member(ft, &sctx, d->nf, cn_meta, &sh, false))
+		if (ft_acquire_member(ft, &sctx, d->nf, cn_meta, &sh,
+				ft_glue_plain(glue)))
 			return -EAGAIN;	/* peer owns @cn; nothing built */
 		/*
 		 * A SHARED hit is the dedupe WORKING, not a refusal.  The op
@@ -444,7 +445,8 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 		if (canon == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 			return -ENOMEM;
 		top = ft_build_branch(ft, key, d->depth, (unsigned int) key_len,
-			canon, moved_keys, false, glue, false);
+			canon, moved_keys, false, glue,
+			ft_glue_plain(glue));
 		if (!top)
 			return -ENOMEM;
 		ft_glue_set_publish(ft, glue, d->up[0].nf, d->nfp, top);
@@ -683,7 +685,8 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 			ft_rank_count_at(ft, cn_child) :
 			ft_nr_keys_get(bpm)) - src_count;
 		old_suffix_flag = ft_build_branch(ft, buf, 0, plen, surv,
-			old_child_nr_keys, false, glue, false);
+			old_child_nr_keys, false, glue,
+			ft_glue_plain(glue));
 		if (!old_suffix_flag)
 			return -ENOMEM;
 		/*
@@ -748,7 +751,7 @@ int ft_split_compressed_graft_build(struct cds_ft *ft,
 				false /*is_root: a child of @cn*/, &rpub,
 					glue->txn,
 				NULL /*held_hint: no publish to guard*/,
-				&rctx, false);
+				&rctx, ft_glue_plain(glue));
 		if (ret)
 			return ret == -ENOMEM ? -ENOMEM : -EAGAIN;
 		/*
@@ -916,7 +919,7 @@ no_old_dir_replace:
 		 */
 		ret = ft_node_set_nth(ft, &dest,
 				cn->key_bytes[diverge_pos + 1],
-				cn_child, NULL, NULL, true, false);
+				cn_child, NULL, NULL, true, ft_glue_plain(glue));
 		if (ret)
 			return -ENOMEM;
 		ft_nr_keys_store(ft, cds_ft_item_to_metadata(ft_node_ptr(dest)),
@@ -948,7 +951,8 @@ old_dir_built:
 		new_dir = payload_canon;
 	} else {
 		new_dir = ft_build_branch(ft, key, new_depth, key_len,
-			payload_canon, src_count, false, glue, false);
+			payload_canon, src_count, false, glue,
+			ft_glue_plain(glue));
 		if (!new_dir)
 			return -ENOMEM;
 	}
@@ -961,7 +965,7 @@ old_dir_built:
 	 */
 	branch_flag = NULL;
 	ret = ft_node_set_nth(ft, &branch_flag, old_ordinal, old_suffix_flag,
-			NULL, NULL, true, false);
+			NULL, NULL, true, ft_glue_plain(glue));
 	if (ret)
 		return -ENOMEM;
 	ft_glue_track(glue, branch_flag);
@@ -991,7 +995,7 @@ old_dir_built:
 	ret = ft_node_set_nth(ft, &branch_flag, new_ordinal, new_dir,
 			&old_branch,
 			cds_ft_item_to_metadata(ft_node_ptr(branch_flag)),
-				true, false);
+				true, ft_glue_plain(glue));
 	if (ret)
 		return -ENOMEM;
 	if (old_branch) {
@@ -1174,7 +1178,7 @@ old_dir_built:
 		struct cds_ft_metadata *pfx_meta;
 
 		ret = ft_node_set_nth(ft, &dest, cn->key_bytes[0],
-				branch_flag, NULL, NULL, false, false);
+				branch_flag, NULL, NULL, false, ft_glue_plain(glue));
 		if (ret)
 			return -ENOMEM;
 		pfx_meta = cds_ft_item_to_metadata(ft_node_ptr(dest));
@@ -1231,6 +1235,12 @@ old_dir_built:
  *
  * So an OOM in prepare leaves both the payload and the destination pristine.
  * The caller then runs ft_glue_abort.
+ *
+ * On the plain path (doc/design/ft-exclusive-plain-store.md), the records
+ * of prepare's recompaction store at once.  No exit of the op comes after
+ * them: the steps after prepare fail only on a refused lock take or a
+ * failed commit, and neither happens on the plain path (§9.4 of that
+ * note).  So nothing needs a rollback there either (D2 of that note).
  *
  * commit applies the deferred edges, swings the forward publish and reclaims
  * the replaced source root (if canonicalized).  It cannot fail.
@@ -1408,7 +1418,8 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			 * move's reader-coherence witness needs the dst attach
 			 * parent to RELOCATE.
 			 */
-			FT_IN_PLACE_NO, &st->count_deferred, false);
+			FT_IN_PLACE_NO, &st->count_deferred,
+				ft_glue_plain(st->glue));
 		/*
 		 * -EAGAIN is a transient conflict, not an allocation
 		 * failure.  Report it as BUSY.  A caller which retries then
@@ -1477,7 +1488,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 
 		branch = ft_build_branch(ft, key, i, key_len, graft_payload,
 				graft_external_count, displaced != NULL, glue,
-					false);
+					ft_glue_plain(glue));
 		if (!branch)
 			return CDS_FT_STATUS_MEMORY_ERROR;
 
@@ -1545,7 +1556,8 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 					.parent_guard = glue->record_only },
 				&gctx,
 				/* Bulk reserve: see the depth == key_len arm. */
-				FT_IN_PLACE_NO, &st->count_deferred, false);
+				FT_IN_PLACE_NO, &st->count_deferred,
+				ft_glue_plain(st->glue));
 			/* Transient conflict, not OOM: see the
 			 * depth == key_len arm above. */
 			if (ret)
@@ -1879,7 +1891,7 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 			 * (rule at ft_flip_txn_record_release_lock).
 			 * Non-lock_fine keeps the guard.
 			 */
-			if (!ft_lock_fine(ft, false))
+			if (!ft_lock_fine(ft, ft_glue_plain(st->glue)))
 				ft_flip_txn_guard_parent(ft, st->glue->txn,
 					pub_parent);
 			/*
@@ -1920,7 +1932,8 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 				pub_slot, st->dest,
 				ft_load_resolved(*pub_slot),
 				NULL, NULL, &st->reserve_rec,
-				/*slot_owner_nf=*/ pub_parent, false, false);
+				/*slot_owner_nf=*/ pub_parent, false,
+				ft_glue_plain(st->glue));
 			ft_flip_txn_record_pub_rec(st->glue->txn,
 				&st->reserve_rec);
 			/*
@@ -2162,7 +2175,8 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * it under lock_fine.  It keeps the standalone tombstone only
 		 * for the non-fenced (non-lock_fine) recompact.
 		 */
-		if (st->old_recompacted_node && !ft_lock_fine(ft, false))
+		if (st->old_recompacted_node &&
+				!ft_lock_fine(ft, ft_glue_plain(st->glue)))
 			ft_flip_txn_record_tombstone(st->glue->txn,
 				cds_ft_item_to_metadata(st->old_recompacted_node));
 		if (count_delta) {
@@ -2532,7 +2546,7 @@ bool ft_moved_keys_overflow(struct cds_ft *src_ft, const uint8_t *src_key,
 static
 enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		const uint8_t *_key, size_t key_len,
-		struct cds_ft *src_ft)
+		struct cds_ft *src_ft, bool plain_ok)
 {
 	/*
 	 * FUNCTION SCOPE on purpose.  The key_len == 0 root-attach path below
@@ -2642,6 +2656,8 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * and be freed with the old root.
 		 */
 		ft_txn_op_init(dst_ft, &optxn);
+		if (plain_ok)
+			ft_op_plain_begin(dst_ft, &optxn);
 		fault_armed = ft_fault_lock_armed();
 		fence_ret = ft_root_attach_fence_empty(dst_ft, &dst_root_fenced,
 			&dst_rmeta, &dst_root_snap, &dst_root_shared,
@@ -2670,7 +2686,8 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		fresh_root = alloc_cds_ft_node(dst_ft, &ft_types[0], &fresh_meta);
 		if (!fresh_root) {
 			if (!dst_root_shared)
-				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
+				ft_meta_lock_release_op(
+					FT_META_CORE(dst_rmeta), ft_op_is_plain(&optxn));
 			return CDS_FT_STATUS_MEMORY_ERROR;
 		}
 		/* Fresh root for @dst_ft: name its owner while still invisible. */
@@ -2708,11 +2725,12 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * foreign one.
 		 */
 		struct ft_flip_txn *dual_txn = ft_flip_txn_create_bounded(dst_ft,
-			FT_ROOT_LIST_SWAP_DUAL_MAX_EDGES + 1, false);
+			FT_ROOT_LIST_SWAP_DUAL_MAX_EDGES + 1, ft_op_is_plain(&optxn));
 
 		if (!dual_txn) {
 			if (!dst_root_shared)
-				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
+				ft_meta_lock_release_op(
+					FT_META_CORE(dst_rmeta), ft_op_is_plain(&optxn));
 			free_cds_ft_node_unpublished(dst_ft, fresh_root);
 			return CDS_FT_STATUS_MEMORY_ERROR;
 		}
@@ -3064,6 +3082,8 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 			FT_SEAM_SNAP();
 
 		ft_txn_op_init(dst_ft, &optxn);
+		if (plain_ok)
+			ft_op_plain_begin(dst_ft, &optxn);
 
 retry_attach:
 		lock_knob = ft_fault_lock_armed();
@@ -3141,7 +3161,7 @@ retry_attach:
 		 * it.  Post-unlink, the commit replays g->deferred through
 		 * it, and the store reserves its slot proxy through it.
 		 */
-		glue.txn = ft_flip_txn_create(dst_ft, false);
+		glue.txn = ft_flip_txn_create(dst_ft, ft_op_is_plain(&optxn));
 		if (!glue.txn || !ft_flip_txn_reserve(glue.txn,
 				/* + FLOOR_FREE: fused free-list tombstones (§4.B) */
 				FT_GLUE_FLOOR_DEFERRED + 7 + 1 /* +1 §4.B parent guard */ + FT_GLUE_FLOOR_FREE
@@ -3159,7 +3179,8 @@ retry_attach:
 				 * locks.
 				 */
 				+ ft_rank_walk_reserve(dst_ft,
-					(unsigned int) key_len + 1, false)
+					(unsigned int) key_len + 1,
+					ft_op_is_plain(&optxn))
 				/* a SKIP_X dual into &ft->root: its lock's release */
 				+ FT_ROOT_LOCK_MAX_RECORDS
 				/* the split-retire terminal's second word, if any */
@@ -3325,7 +3346,7 @@ retry_attach:
 		 */
 		if (!already_swapped && dst_ft->group->ordered_list_set) {
 			run_splice_txn = ft_flip_txn_create_bounded(dst_ft,
-				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES, false);
+				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES, ft_op_is_plain(&optxn));
 			if (!run_splice_txn) {
 #ifdef FEATURE_FT_FAULT_INJECT
 				if (prep == FT_GRAFT_PREP_GLUE)
@@ -3645,7 +3666,7 @@ retry_attach:
 		{
 			struct cds_ft_inode_flag *fence_parent = NULL;
 
-			if (ft_lock_fine(dst_ft, false)) {
+			if (ft_lock_fine(dst_ft, ft_op_is_plain(&optxn))) {
 				if (prep == FT_GRAFT_PREP_GLUE)
 					fence_parent = glue.publish_parent;
 				else if (nosplit_prepared && st.displaced_shape)
@@ -3686,7 +3707,7 @@ retry_attach:
 				ft_glue_lock_ctx(&glue, &fctx);
 				if (ft_acquire_member(dst_ft, &fctx,
 							fence_parent, pp_meta,
-								&fh, false)) {
+								&fh, ft_op_is_plain(&optxn))) {
 					/*
 					 * A miss (@publish_parent already retired / proxied /
 					 * peer-locked) is a clean re-descend, src pristine.
@@ -3796,7 +3817,7 @@ retry_attach:
 								&gctx2, gp,
 								ft_flag_to_metadata(
 								dst_ft, gp),
-								&gph, false)) {
+								&gph, ft_op_is_plain(&optxn))) {
 							gp_ok = true;
 							glue.publish_gp_dual_held =
 								true;
@@ -3861,7 +3882,10 @@ retry_attach:
 		 * @old_src_root and, with the ordered list, src's run of
 		 * cells, then retire the root in favour of @fresh_node.
 		 * Nothing is stored before the commit, so a failed commit
-		 * leaves src as it was, and the retry reads src again.
+		 * leaves src as it was, and the retry reads src again.  On
+		 * the plain path the records store at once, but the commit
+		 * cannot fail there (D2 of
+		 * doc/design/ft-exclusive-plain-store.md).
 		 */
 		if (!already_swapped) {
 			old_src_root = src_ft->root;
@@ -4369,7 +4393,7 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 	 *   read section (ft_op_begin), from descent to commit.
 	 * The src is exclusive, so its frees are synchronous.
 	 */
-	status = ft_graft_keylen(dst_ft, _key, key_len, src_ft);
+	status = ft_graft_keylen(dst_ft, _key, key_len, src_ft, true);
 	FT_TP(graft_exit, (int) status);
 	return status;
 }
@@ -4713,7 +4737,8 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		enum cds_ft_status s;
 
 		ft_gate_gen_bump_source(swap_ft);
-		s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft);
+		s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft,
+				false);
 		if (s != CDS_FT_STATUS_POPULATED_ERROR) {
 			FT_TP(graft_swap_exit, (int) s);
 			return s;
@@ -5193,7 +5218,8 @@ retry_swap:
 
 			ft_txn_attempt_end(&optxn, gs_open);
 			gs_open = false;
-			s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft);
+			s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft,
+				false);
 			FT_TP(graft_swap_exit, (int) s);
 			return s;
 		}
