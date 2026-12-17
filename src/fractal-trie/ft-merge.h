@@ -190,6 +190,9 @@ void ft_merge_unlink_errno_abort(const struct cds_ft *src_ft, int ret)
  * @detached_count is the subtree's unique-key count, from ft_merge_descend.
  * It is propagated out of the ancestors.
  *
+ * @op is the caller's op, or NULL.  A plain @op puts the unlink on the plain
+ * path.
+ *
  * The caller must call this as the LAST fallible commit step.  Return 0
  * on success.  The caller then drains @src_ft and runs the failure-free
  * commit tail.  On failure, @src_ft is left pristine.  The caller aborts
@@ -216,7 +219,8 @@ static
 int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 		const uint8_t *_src_key, size_t src_key_len,
 		unsigned long detached_count, struct ft_detach_run *run,
-		struct ft_glue *retire_glue FT_UNLINK_REFUSALS_PARAM)
+		struct ft_glue *retire_glue, struct ft_op *op
+		FT_UNLINK_REFUSALS_PARAM)
 {
 	/*
 	 * @src_key is ALREADY ORDINAL: cds_ft_merge_at converts it once at its
@@ -305,8 +309,7 @@ int ft_merge_unlink_src_subtree(struct cds_ft *src_ft,
 
 		struct ft_lock_ctx lctx;
 
-		ft_lock_ctx_init(&lctx, NULL,
-			retire_glue ? retire_glue->op : NULL);
+		ft_lock_ctx_init(&lctx, NULL, op);
 #ifdef FEATURE_FT_FAULT_INJECT
 		if (CMM_LOAD_SHARED(cds_ft_fault_unlink_refusals) > 0) {
 			CMM_STORE_SHARED(cds_ft_fault_unlink_refusals,
@@ -1987,6 +1990,12 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	/* The nodes the merge adopts: see ft_rs_adopt_collect(). */
 	struct ft_rank_restate rs_adopt = { .ft = dst_ft, .adopt = &gd };
 
+	/*
+	 * The source is always exclusive.  On an exclusive dst, both sides are
+	 * on the plain path (doc/design/ft-exclusive-plain-store.md).
+	 */
+	const bool plain = ft_op_is_plain(op);
+
 	*contended = false;
 
 	/*
@@ -2050,7 +2059,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * Then a peer growing a node this merge is copying cannot be silently
 	 * retired with it.
 	 */
-	ctx.fence_overlap = ft_lock_fine(dst_ft, false);
+	ctx.fence_overlap = ft_lock_fine(dst_ft, plain);
 	ctx.fence_src = false;		/* cross-trie: the source is exclusive */
 	M = ft_merge_build(&ctx, S, off_src, D, off_dst, 0,
 			&merged_keys);
@@ -2180,7 +2189,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		for (j = 0; j < gd.nr_deferred; j++)
 			if (gd.deferred[j].dst_origin)
 				nr_dst++;
-		txn = ft_flip_txn_create(dst_ft, false);
+		txn = ft_flip_txn_create(dst_ft, plain);
 		/*
 		 * SIZE THE LOCK REGISTRY FROM THE PLAN, here where
 		 * -ENOMEM still propagates.  The fenced overlap retires
@@ -2514,7 +2523,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	if (ms_ord && root_src) {
 		src_side_txn = ft_flip_txn_create_bounded(src_ft,
 			FT_ROOT_LIST_SWAP_MAX_EDGES + (unsigned int) gs.cap_free,
-			false);
+			plain);
 		if (!src_side_txn) {
 			free(ms_src_pool);
 			free(ms_src_caps);
@@ -2529,7 +2538,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	} else if (root_src && gs.nr_free) {
 		/* List-off root with retires: 1 root edge + gs.cap_free tombstones. */
 		src_side_txn = ft_flip_txn_create_bounded(src_ft,
-			1u + (unsigned int) gs.cap_free, false);
+			1u + (unsigned int) gs.cap_free, plain);
 		if (!src_side_txn) {
 			free(ms_src_pool);
 			free(ms_src_caps);
@@ -2568,7 +2577,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * of disjoint key sets is collision-free, so the batch-staging workload
 	 * pays nothing.
 	 */
-	if (ft_glue_acquire_splice_holders(dst_ft, &gd, false)) {
+	if (ft_glue_acquire_splice_holders(dst_ft, &gd, plain)) {
 		free(ms_src_pool);
 		free(ms_src_caps);
 		free(ms_edges);
@@ -2608,7 +2617,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * A miss here bails exactly like the splice acquire above: both tries
 	 * pristine, contention reported, caller re-descends.
 	 */
-	if (ft_lock_fine(dst_ft, false) && pub_parent) {
+	if (ft_lock_fine(dst_ft, plain) && pub_parent) {
 		struct cds_ft_metadata *pm = ft_flag_to_metadata(dst_ft, pub_parent);
 		uintptr_t psnap = 0;
 
@@ -2619,7 +2628,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 
 		ft_glue_lock_ctx(&gd, &pctx);
 		if (!took && ft_acquire_member(dst_ft, &pctx, pub_parent, pm,
-			&ph, false)) {
+			&ph, plain)) {
 			free(ms_src_pool);
 			free(ms_src_caps);
 			free(ms_edges);
@@ -2761,7 +2770,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		FT_TP(root_publish, (const void *) src_ft, (const void *) src_ft->root);
 	} else if ((uret = ft_merge_unlink_src_subtree(src_ft, src_key,
 				src_key_len, cnt_src, ms_ord ? &sdrun : NULL,
-				&gs
+				&gs, op
 				FT_UNLINK_REFUSALS_ARG(unlink_refusals))) < 0) {
 		/*
 		 * The last fallible step failed.  @src_ft is left pristine:
@@ -3281,6 +3290,62 @@ void ft_merge_store_unprepare(struct cds_ft *dst_ft, enum ft_graft_prep prep,
 }
 
 /*
+ * Prepare the NOSPLIT attach of ft_merge_graft_subpos_inplace().  Build the
+ * store into @gst, with nodes from @reserve.  The caller runs it before the
+ * source unlink on the engine, and after the unlink on the plain path.
+ *
+ * Drain @reserve in every case.  Leave @payload as it is: its new parent
+ * pointers go through @glue, and the commit applies them.  On failure, dst
+ * is as it was.  Set *@stale and return BUSY when the attach node was not
+ * usable.
+ */
+static
+enum cds_ft_status ft_merge_nosplit_prepare(struct cds_ft *dst_ft,
+		const uint8_t *okey_dst, size_t dst_key_len,
+		struct ft_descent *d, struct cds_ft_inode_flag *payload,
+		unsigned long cnt_src, struct ft_glue *glue,
+		struct cds_ft_alloc_reserve *reserve,
+		struct ft_graft_store_state *gst, bool *stale)
+{
+	enum cds_ft_status pst;
+	/*
+	 * The prepare reserves a slot in the attach node.  It
+	 * decodes the node type from the flag which the descent
+	 * captured.  That decode is only valid for a plain internal
+	 * node.  The displaced shape is exempt: d->nf is an external
+	 * leaf, and the store uses the child slot of the attach node
+	 * (see cds_ft_graft).  With no peer writer, this check never
+	 * fires.  A reachable compressed node always has a child, so
+	 * the descent does not stop on it.  Check it in every build
+	 * anyway: if that invariant breaks, a release build would
+	 * decode a wrong node type.  ft_merge_contended_check stops
+	 * the process, unless the test knob took this exit or the
+	 * build lets point ops run beside the merge.  When it
+	 * returns, return BUSY: the caller retries.
+	 */
+	bool stale_knob = ft_merge_fault_nosplit_stale();
+	*stale = stale_knob ||
+		((ft_node_compressed(d->up[0].nf) ||
+			ft_node_skip_compressed(d->up[0].nf)) &&
+		!(d->nf && ft_node_external(d->nf)));
+
+	if (caa_unlikely(*stale)) {
+		FT_MERGE_CONTENDED_AT(FT_MERGE_CONT_NOSPLIT_STALE);
+		ft_merge_contended_check(dst_ft, stale_knob);
+		cds_ft_alloc_reserve_drain(dst_ft, reserve);
+		pst = CDS_FT_STATUS_BUSY_ERROR;
+	} else {
+		cds_ft_alloc_reserve_activate(dst_ft, reserve);
+		pst = ft_store_at_graft_point_prepare(dst_ft, okey_dst,
+				dst_key_len, d, payload, cnt_src,
+				glue, /*outer*/ NULL, gst);
+		cds_ft_alloc_reserve_deactivate(dst_ft);
+		cds_ft_alloc_reserve_drain(dst_ft, reserve);
+	}
+	return pst;
+}
+
+/*
  * Graft a SUB-position source subtree into a dst position that is ABSENT at
  * @dst_key (the diverged-dst case).  The graft is build-invisible and does
  * NOT re-root the payload.  It is the leak-free reorder for cds_ft_merge_at's
@@ -3292,8 +3357,9 @@ void ft_merge_store_unprepare(struct cds_ft *dst_ft, enum ft_graft_prep prep,
  *   not detached into a fresh root;
  * - ft_merge_unlink_src_subtree is the single last fallible step.  It
  *   self-undoes on OOM, preserving @payload.
- * The dst attach is built invisibly BEFORE that unlink and published
- * failure-free AFTER the drain.  So nothing can strand the moved externals
+ * On the engine, the dst attach is built invisibly BEFORE that unlink and
+ * published failure-free AFTER it.  On the plain path, see the NOSPLIT point
+ * below.  So nothing can strand the moved externals
  * on an allocation failure.  There is no rollback, hence no leak (contrast
  * the legacy detach-then-graft fallback).
  *
@@ -3302,8 +3368,9 @@ void ft_merge_store_unprepare(struct cds_ft *dst_ft, enum ft_graft_prep prep,
  *   ft_graft_build assembles the whole split cluster invisibly, with no
  *   reserve;
  * - a NOSPLIT point: an empty slot at @dst_key, or a built branch /
- *   displaced external.  ft_store_at_graft_point_prepare builds it before
- *   the unlink, from a pre-filled reserve, and
+ *   displaced external.  ft_store_at_graft_point_prepare builds it from a
+ *   reserve filled before the unlink.  It runs before the unlink on the
+ *   engine, and after it on the plain path (ft_merge_nosplit_prepare).
  *   ft_store_at_graft_point_commit publishes it after the unlink.
  * Every allocation of the attach happens before the unlink.  So after the
  * unlink, the attach commit cannot fail (see
@@ -3382,18 +3449,19 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * refusal in this one (ft_merge_contended_check).
 	 */
 	bool lock_knob;
-	/* The NOSPLIT store, prepared before the unlink. */
+	/* The NOSPLIT store (ft_merge_nosplit_prepare). */
 	struct ft_graft_store_state gst = { .glue = NULL };
 
 	/*
 	 * Classify the dst graft point with a build-invisible prep.  A GLUE
-	 * diverge builds the whole split cluster into @glue (referencing @payload
-	 * by deferred edge), published failure-free after the drain.  A NOSPLIT
-	 * point is built by ft_store_at_graft_point_prepare before the unlink,
-	 * drawing from a pre-filled reserve.  Its commit after the unlink
-	 * allocates nothing.  Either way the source unlink is the single
-	 * last fallible step, so an OOM leaves both tries pristine -- no
-	 * rollback, no leak.
+	 * diverge builds the whole split cluster into @glue (referencing
+	 * @payload by deferred edge), published failure-free after the drain.
+	 * A NOSPLIT point is built by ft_store_at_graft_point_prepare, from a
+	 * reserve filled before the unlink.  It runs before the unlink on the
+	 * engine, and after it on the plain path (ft_merge_nosplit_prepare).
+	 * Its commit after the unlink allocates nothing.  On the engine, the
+	 * source unlink is the single last fallible step, so an OOM leaves both
+	 * tries pristine -- no rollback, no leak.
 	 */
 	unsigned long rm_depth __attribute__((unused)) = 0;
 	/*
@@ -3434,9 +3502,11 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * writer lock across this whole loop.  So no peer can make its commit
 	 * abort, and there is nothing for an escalation turn to win.
 	 */
-	const bool rm_bracket = ft_lock_fine(dst_ft, false);
+	bool rm_bracket, plain;
 	struct ft_op optxn;
 	bool rm_open = false;
+	enum cds_ft_status pst;	/* ft_merge_nosplit_prepare */
+	bool stale = false;
 	/*
 	 * The records the re-state walk can take on the moved source nodes
 	 * (ft_rank_restate_bound), as in ft_graft_keylen.  The source is
@@ -3459,6 +3529,9 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	 * must read 0 then (struct ft_lane).
 	 */
 	ft_txn_op_init(dst_ft, &optxn);
+	ft_op_plain_begin(dst_ft, &optxn);
+	plain = ft_op_is_plain(&optxn);
+	rm_bracket = ft_lock_fine(dst_ft, plain);
 retry_merge:
 	lock_knob = ft_fault_lock_armed();
 	if (rm_bracket) {
@@ -3485,7 +3558,7 @@ retry_merge:
 	 * edges.  All of this comes out of this txn.  Create it BEFORE the
 	 * build.  It is destroyed on a POPULATED point (nothing to commit).
 	 */
-	glue.txn = ft_flip_txn_create(dst_ft, false);
+	glue.txn = ft_flip_txn_create(dst_ft, plain);
 	if (!glue.txn || !ft_flip_txn_reserve(glue.txn,
 			/* +1: fused recompact-relocate tombstone (§4.B);
 			 * + FLOOR_FREE: fused free-list tombstones;
@@ -3616,92 +3689,23 @@ retry_merge:
 	}
 
 	/*
-	 * NOSPLIT: build the store before the unlink, as cds_ft_graft does
-	 * before its source root swap.  The prepare can fail: its recompact
-	 * widens @glue.txn (ft_flip_txn_reserve_extra), and the lock take of
-	 * the attach node can be refused.  It does not change @payload.  The
-	 * new parent pointers of @payload go through @glue, and the commit
-	 * applies them.  So a failure here leaves both tries as they were.
-	 * The commit after the unlink then allocates nothing.  The rank
-	 * re-state walk runs after the unlink: it stores the heat of source
-	 * nodes with plain stores, and its records are reserved.
+	 * NOSPLIT, on the engine: build the store before the unlink, as
+	 * cds_ft_graft does before its source root swap.  The prepare can
+	 * fail: its recompact widens @glue.txn (ft_flip_txn_reserve_extra),
+	 * and the lock take of the attach node can be refused.  A failure here
+	 * leaves both tries as they were.  The commit after the unlink then
+	 * allocates nothing.  The rank re-state walk runs after the unlink: it
+	 * stores the heat of source nodes with plain stores, and its records
+	 * are reserved.
+	 *
+	 * On the plain path, the prepare stores into dst at once, so it cannot
+	 * come before the unlink, which can fail.  It runs after it, below.
 	 */
-	if (prep == FT_GRAFT_PREP_NOSPLIT) {
-		enum cds_ft_status pst;
-		/*
-		 * The prepare reserves a slot in the attach node.  It
-		 * decodes the node type from the flag which the descent
-		 * captured.  That decode is only valid for a plain internal
-		 * node.  The displaced shape is exempt: d.nf is an external
-		 * leaf, and the store uses the child slot of the attach node
-		 * (see cds_ft_graft).  With no peer writer, this check never
-		 * fires.  A reachable compressed node always has a child, so
-		 * the descent does not stop on it.  Check it in every build
-		 * anyway: if that invariant breaks, a release build would
-		 * decode a wrong node type.  ft_merge_contended_check stops
-		 * the process, unless the test knob took this exit or the
-		 * build lets point ops run beside the merge.  When it
-		 * returns, retry as for a BUSY prepare.
-		 */
-		bool stale_knob = ft_merge_fault_nosplit_stale();
-		bool stale = stale_knob ||
-			((ft_node_compressed(d.up[0].nf) ||
-				ft_node_skip_compressed(d.up[0].nf)) &&
-			!(d.nf && ft_node_external(d.nf)));
-
-		if (caa_unlikely(stale)) {
-			FT_MERGE_CONTENDED_AT(FT_MERGE_CONT_NOSPLIT_STALE);
-			ft_merge_contended_check(dst_ft, stale_knob);
-			cds_ft_alloc_reserve_drain(dst_ft, &reserve);
-			pst = CDS_FT_STATUS_BUSY_ERROR;
-		} else {
-			cds_ft_alloc_reserve_activate(dst_ft, &reserve);
-			pst = ft_store_at_graft_point_prepare(dst_ft, okey_dst,
-					dst_key_len, &d, payload, cnt_src,
-					&glue, /*outer*/ NULL, &gst);
-			cds_ft_alloc_reserve_deactivate(dst_ft);
-			cds_ft_alloc_reserve_drain(dst_ft, &reserve);
-		}
-		if (pst != CDS_FT_STATUS_OK) {
-			/*
-			 * Nothing is committed and @glue.txn is still alive.
-			 * Destroy it, then free the invisible build.  Then:
-			 * - BUSY: the lock of the attach node was refused,
-			 *   or the attach node was stale (checked above).
-			 *   Only the lock fault knob refuses the lock (see
-			 *   ft_store_at_graft_point_prepare).  With no knob,
-			 *   the retry would meet the same lock, so check a
-			 *   refused lock first.  Then retry both;
-			 * - after the unlink, retry on any failure: @payload
-			 *   is already out of the source;
-			 * - before the unlink, return MEMORY_ERROR: both tries
-			 *   are as they were.  POPULATED was caught above,
-			 *   before the unlink.
-			 */
-			if (pst == CDS_FT_STATUS_BUSY_ERROR && !stale) {
-				FT_MERGE_CONTENDED_AT(
-					FT_MERGE_CONT_ATTACH_LOCK);
-				ft_merge_contended_check(dst_ft, lock_knob);
-			}
-			if (glue.txn)
-				ft_flip_txn_destroy(glue.txn);
-			ft_glue_abort(dst_ft, &glue);
-			if (pst == CDS_FT_STATUS_POPULATED_ERROR) {
-				/* Never after the unlink: see above. */
-				assert(!already_unlinked);
-				ft_txn_attempt_end(&optxn, rm_open);
-				rm_open = false;
-				return pst;
-			}
-			if (already_unlinked || pst == CDS_FT_STATUS_BUSY_ERROR) {
-				ft_txn_attempt_bail(&optxn, rm_open);
-				rm_open = false;
-				goto retry_merge;
-			}
-			ft_txn_attempt_end(&optxn, rm_open);
-			rm_open = false;
-			return pst;
-		}
+	if (!plain && prep == FT_GRAFT_PREP_NOSPLIT) {
+		pst = ft_merge_nosplit_prepare(dst_ft, okey_dst, dst_key_len,
+			&d, payload, cnt_src, &glue, &reserve, &gst, &stale);
+		if (pst != CDS_FT_STATUS_OK)
+			goto prepare_failed;
 	}
 
 	/*
@@ -3755,7 +3759,7 @@ retry_merge:
 			 * still-invisible build (both tries pristine).
 			 */
 			run_splice_txn = ft_flip_txn_create_bounded(dst_ft,
-				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES, false);
+				FT_ORD_CELL_RUN_SPLICE_MAX_EDGES, plain);
 			if (!run_splice_txn) {
 				cds_ft_alloc_reserve_drain(dst_ft, &reserve);
 				ft_flip_txn_destroy(glue.txn);
@@ -3778,7 +3782,7 @@ retry_merge:
 		 */
 		int uret = ft_merge_unlink_src_subtree(src_ft, okey_src,
 				src_key_len, cnt_src, srunp,
-				/*retire_glue=*/ NULL
+				/*retire_glue=*/ NULL, plain ? &optxn : NULL
 				FT_UNLINK_REFUSALS_ARG(unlink_refusals));
 
 		if (uret < 0) {
@@ -3826,6 +3830,19 @@ retry_merge:
 		if (ms_ord && ft_node_external(payload))
 			ft_cell_core(run_first)->incoming_byte =
 				okey_dst[dst_key_len - 1];
+	}
+
+	/*
+	 * NOSPLIT, on the plain path: see above.  The prepare draws its nodes
+	 * from @reserve, and it stores nothing before its last step which can
+	 * fail.  So a failure leaves dst as it was, and the retry attaches the
+	 * owned @payload.
+	 */
+	if (plain && prep == FT_GRAFT_PREP_NOSPLIT) {
+		pst = ft_merge_nosplit_prepare(dst_ft, okey_dst, dst_key_len,
+			&d, payload, cnt_src, &glue, &reserve, &gst, &stale);
+		if (pst != CDS_FT_STATUS_OK)
+			goto prepare_failed;
 	}
 
 	if (prep == FT_GRAFT_PREP_GLUE) {
@@ -3996,6 +4013,45 @@ retry_merge:
 	ft_txn_attempt_end(&optxn, rm_open);
 	rm_open = false;
 	return CDS_FT_STATUS_OK;
+
+prepare_failed:
+	/*
+	 * Nothing is committed and @glue.txn is still alive.  Destroy it,
+	 * then free the invisible build.  Then:
+	 * - BUSY: the lock of the attach node was refused, or the attach
+	 *   node was stale (see ft_merge_nosplit_prepare).  Only the lock
+	 *   fault knob refuses the lock (see ft_store_at_graft_point_prepare).
+	 *   With no knob, the retry would meet the same lock, so check a
+	 *   refused lock first.  Then retry both;
+	 * - after the unlink, retry on any failure: @payload is already out
+	 *   of the source;
+	 * - before the unlink (on the engine only), return MEMORY_ERROR: both
+	 *   tries are as they were.  POPULATED was caught above, before the
+	 *   unlink.
+	 */
+	if (pst == CDS_FT_STATUS_BUSY_ERROR && !stale) {
+		FT_MERGE_CONTENDED_AT(
+			FT_MERGE_CONT_ATTACH_LOCK);
+		ft_merge_contended_check(dst_ft, lock_knob);
+	}
+	if (glue.txn)
+		ft_flip_txn_destroy(glue.txn);
+	ft_glue_abort(dst_ft, &glue);
+	if (pst == CDS_FT_STATUS_POPULATED_ERROR) {
+		/* Never after the unlink: see above. */
+		assert(!already_unlinked);
+		ft_txn_attempt_end(&optxn, rm_open);
+		rm_open = false;
+		return pst;
+	}
+	if (already_unlinked || pst == CDS_FT_STATUS_BUSY_ERROR) {
+		ft_txn_attempt_bail(&optxn, rm_open);
+		rm_open = false;
+		goto retry_merge;
+	}
+	ft_txn_attempt_end(&optxn, rm_open);
+	rm_open = false;
+	return pst;
 }
 
 static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
@@ -4268,6 +4324,7 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 
 	MRG_SPIN_PROBE(0);
 	ft_txn_op_init(dst_ft, &optxn);
+	ft_op_plain_begin(dst_ft, &optxn);
 
 	/*
 	 * Re-entered after a contended exit of the spine copy (@md_contended): a
@@ -4302,8 +4359,7 @@ merge_spine_retry:
 	 * the attempt: before the spine-copy return, on the fall-through to
 	 * the detach/graft paths, and before each retry.
 	 */
-	/* Merge is not on the plain path.  src is exclusive: gated above. */
-	if (ft_lock_fine(dst_ft, false)) {
+	if (ft_lock_fine(dst_ft, ft_op_is_plain(&optxn))) {
 		ft_op_begin(&optxn);
 		md_open = true;
 	}
@@ -4551,7 +4607,8 @@ merge_spine_retry:
 		fresh_root = alloc_cds_ft_node(src_ft, &ft_types[0], &fresh_meta);
 		if (!fresh_root) {
 			if (!dst_root_shared)
-				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
+				ft_meta_lock_release_op(FT_META_CORE(dst_rmeta),
+					ft_op_is_plain(&optxn));
 			status = CDS_FT_STATUS_MEMORY_ERROR;
 			goto out;
 		}
@@ -4573,13 +4630,15 @@ merge_spine_retry:
 		 */
 		if (dst_ft->group->ordered_list_set)
 			appear_txn = ft_flip_txn_create_bounded(dst_ft,
-				FT_ROOT_LIST_SWAP_MAX_EDGES + 1, false);
+				FT_ROOT_LIST_SWAP_MAX_EDGES + 1,
+				ft_op_is_plain(&optxn));
 		else
 			appear_txn = ft_flip_txn_create_bounded(dst_ft, 2,
-				false);
+				ft_op_is_plain(&optxn));
 		if (!appear_txn) {
 			if (!dst_root_shared)
-				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
+				ft_meta_lock_release_op(FT_META_CORE(dst_rmeta),
+					ft_op_is_plain(&optxn));
 			free_cds_ft_node_unpublished(src_ft, fresh_root);
 			status = CDS_FT_STATUS_MEMORY_ERROR;
 			goto out;
@@ -4589,7 +4648,8 @@ merge_spine_retry:
 		if (status < 0) {
 			/* NOT_FOUND impossible: @src_ft had content. */
 			if (!dst_root_shared)
-				ft_meta_lock_release(FT_META_CORE(dst_rmeta));
+				ft_meta_lock_release_op(FT_META_CORE(dst_rmeta),
+					ft_op_is_plain(&optxn));
 			if (appear_txn)
 				ft_flip_txn_destroy(appear_txn);
 			free_cds_ft_node_unpublished(src_ft, fresh_root);
