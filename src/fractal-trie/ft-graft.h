@@ -2546,7 +2546,7 @@ bool ft_moved_keys_overflow(struct cds_ft *src_ft, const uint8_t *src_key,
 static
 enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		const uint8_t *_key, size_t key_len,
-		struct cds_ft *src_ft, bool plain_ok)
+		struct cds_ft *src_ft)
 {
 	/*
 	 * FUNCTION SCOPE on purpose.  The key_len == 0 root-attach path below
@@ -2656,8 +2656,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 * and be freed with the old root.
 		 */
 		ft_txn_op_init(dst_ft, &optxn);
-		if (plain_ok)
-			ft_op_plain_begin(dst_ft, &optxn);
+		ft_op_plain_begin(dst_ft, &optxn);
 		fault_armed = ft_fault_lock_armed();
 		fence_ret = ft_root_attach_fence_empty(dst_ft, &dst_root_fenced,
 			&dst_rmeta, &dst_root_snap, &dst_root_shared,
@@ -3082,8 +3081,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 			FT_SEAM_SNAP();
 
 		ft_txn_op_init(dst_ft, &optxn);
-		if (plain_ok)
-			ft_op_plain_begin(dst_ft, &optxn);
+		ft_op_plain_begin(dst_ft, &optxn);
 
 retry_attach:
 		lock_knob = ft_fault_lock_armed();
@@ -4393,7 +4391,7 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 	 *   read section (ft_op_begin), from descent to commit.
 	 * The src is exclusive, so its frees are synchronous.
 	 */
-	status = ft_graft_keylen(dst_ft, _key, key_len, src_ft, true);
+	status = ft_graft_keylen(dst_ft, _key, key_len, src_ft);
 	FT_TP(graft_exit, (int) status);
 	return status;
 }
@@ -4737,8 +4735,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		enum cds_ft_status s;
 
 		ft_gate_gen_bump_source(swap_ft);
-		s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft,
-				false);
+		s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft);
 		if (s != CDS_FT_STATUS_POPULATED_ERROR) {
 			FT_TP(graft_swap_exit, (int) s);
 			return s;
@@ -4868,7 +4865,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		 * holds &dst_ft->root's lock for it (a live dst).
 		 */
 		appear_txn = ft_flip_txn_create_bounded(dst_ft,
-			FT_ROOT_LIST_SWAP_MAX_EDGES, false);
+			FT_ROOT_LIST_SWAP_MAX_EDGES, dst_ft->exclusive);
 		if (!appear_txn) {
 			FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_MEMORY_ERROR);
 			return CDS_FT_STATUS_MEMORY_ERROR;
@@ -5048,22 +5045,21 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	 * edges are above the dst drain, and the bracket is closed before it.
 	 * See the two close sites.
 	 *
-	 * @optxn is NEVER bound into a commit: they all use standalone
-	 * ft_flip_txn_create_bounded.  So @optxn.txn never holds a record set,
-	 * and the ft_txn_discard() that closes the bracket has nothing to drop.
+	 * @optxn is NEVER bound into a commit.  Each commit under the bracket
+	 * uses its own standalone flip txn (ft_flip_txn_create or
+	 * ft_flip_txn_create_bounded), which takes only the plain flag from
+	 * @optxn.  So @optxn.txn never holds a record set, and the
+	 * ft_txn_discard() that closes the bracket has nothing to drop.
 	 * An earlier attempt at this pattern was reverted for a double free.
 	 * Under the MCAS engine, urcu_txn_end() reached urcu_txn_destroy() on
-	 * a bound descriptor.  Keeping @optxn unbound designs it out.  The
-	 * invariant is the grep "optxn appears only in init/begin/end/bail".
+	 * a bound descriptor.  Keeping @optxn unbound designs it out.
 	 *
 	 * @gs_open is a VARIABLE, not a re-test of @gs_bracket at each exit.
 	 * A re-evaluated condition is a second chance to disagree with the
 	 * entry.
 	 */
-	const bool gs_bracket = ft_lock_fine(dst_ft, false) &&
-		swap_ft->exclusive;
 	struct ft_op optxn;
-	bool gs_open = false;
+	bool gs_bracket, gs_open = false;
 	/* The refusals of the empty-swap detach in this op. */
 	unsigned int gs_refusals = 0;
 	/*
@@ -5091,6 +5087,10 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 	const unsigned long gs_seam __attribute__((unused)) = FT_SEAM_SNAP();
 
 	ft_txn_op_init(dst_ft, &optxn);
+	/* @swap_ft is exclusive (checked at entry), so @dst_ft decides. */
+	ft_op_plain_begin(dst_ft, &optxn);
+	gs_bracket = ft_lock_fine(dst_ft, ft_op_is_plain(&optxn)) &&
+		swap_ft->exclusive;
 retry_swap:
 	gs_any_knob = ft_bulk_fault_armed();
 	/*
@@ -5107,7 +5107,7 @@ retry_swap:
 	}
 	/*
 	 * ASK @gs_bracket, not the expression it was built from.  The bracket
-	 * below keys on the const bool so that the condition is evaluated ONCE
+	 * below keys on the variable so that the condition is evaluated ONCE
 	 * (see @gs_open's comment above).  A probe that re-derives it is a
 	 * second chance to disagree with the arm it claims to be measuring.
 	 */
@@ -5218,8 +5218,7 @@ retry_swap:
 
 			ft_txn_attempt_end(&optxn, gs_open);
 			gs_open = false;
-			s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft,
-				false);
+			s = ft_graft_keylen(dst_ft, _key, key_len, swap_ft);
 			FT_TP(graft_swap_exit, (int) s);
 			return s;
 		}
@@ -5553,7 +5552,8 @@ retry_swap:
 				 */
 				top_A = ft_build_branch(dst_ft, key, d.depth, key_len,
 						canon, swap_count, false,
-							&glue_insert, false);
+							&glue_insert,
+							ft_op_is_plain(&optxn));
 				if (!top_A)
 					goto prep_oom;
 				ft_glue_defer_free(&glue_insert, ks_cn, true);
@@ -5613,7 +5613,8 @@ retry_swap:
 				ks_cn->key_bytes[prefix_len],
 				&ks_cn->key_bytes[prefix_len + 1],
 				ks_cn->len - prefix_len - 1,
-				ks_cn->child, old_count, false);
+				ks_cn->child, old_count,
+				ft_op_is_plain(&optxn));
 			if (top_B == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 				goto prep_oom;
 			/*
@@ -5627,7 +5628,7 @@ retry_swap:
 				ft_glue_defer_free(&glue_extract, ks_cn, true);
 		} else if (!old_child_external && old_child) {
 			top_B = ft_make_root_internal_glue(swap_ft, &glue_extract,
-					old_child, 0, false);
+					old_child, 0, ft_op_is_plain(&optxn));
 			if (top_B == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 				goto prep_oom;
 		}
@@ -5666,7 +5667,8 @@ retry_swap:
 		 * branch.  None is reader-visible.
 		 */
 		if (have_insert) {
-			glue_insert.txn = ft_flip_txn_create(dst_ft, false);
+			glue_insert.txn = ft_flip_txn_create(dst_ft,
+					ft_op_is_plain(&optxn));
 			if (!glue_insert.txn || !ft_flip_txn_reserve(glue_insert.txn,
 					/* +1: fused recompact-relocate tombstone (§4.B);
 					 * + FLOOR_FREE: fused free-list tombstones */
@@ -5698,7 +5700,8 @@ retry_swap:
 			 */
 			if (gs_ord) {
 				swap_retire_txn = ft_flip_txn_create_bounded(swap_ft,
-					FT_ROOT_LIST_SWAP_MAX_EDGES, false);
+					FT_ROOT_LIST_SWAP_MAX_EDGES,
+					ft_op_is_plain(&optxn));
 				if (!swap_retire_txn)
 					goto prep_oom;
 			}
@@ -5743,7 +5746,8 @@ retry_swap:
 		 */
 		if (gs_ord || top_B) {
 			extract_txn = ft_flip_txn_create_bounded(swap_ft, gs_ord ?
-				FT_ROOT_LIST_SWAP_MAX_EDGES + 2 : 3, false);
+				FT_ROOT_LIST_SWAP_MAX_EDGES + 2 : 3,
+				ft_op_is_plain(&optxn));
 			if (!extract_txn)
 				goto prep_oom;
 			glue_extract.txn = extract_txn;
@@ -5751,7 +5755,7 @@ retry_swap:
 			if (gs_ord) {
 				run_replace_txn = ft_flip_txn_create_bounded(dst_ft,
 					FT_ORD_CELL_RUN_REPLACE_MAX_EDGES,
-						false);
+					ft_op_is_plain(&optxn));
 				if (!run_replace_txn)
 					goto prep_oom;
 			}
