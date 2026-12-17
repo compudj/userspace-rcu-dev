@@ -719,11 +719,34 @@ void ft_txn_learn_cost(struct ft_txn *h)
  * slot's committed value.  ft_txn_load_committed() skips the pending value.
  *
  * A txn loads only words the op holds, so no other commit can have a
- * proxy parked there.  The engine's load asserts that under DEBUG_RCU.
+ * proxy parked there.  The engine's load asserts that under DEBUG_RCU,
+ * and so does the plain path of ft_txn_load_pending().
  * -DFT_DEBUG_FOREIGN_PARKED counts, per call site and tag, the loads that
  * found one anyway.  ft_txn_load_committed() reads through ft_txn_read(),
  * which resolves a proxy instead.
  */
+
+/*
+ * Return what ft_txn_load() returns, without counting the load in
+ * @h->nload.
+ */
+FT_TXN_INLINE
+void *ft_txn_load_pending(struct ft_txn *h, void **slot, uintptr_t tag)
+{
+	/*
+	 * A plain txn has no record: each pending value is in its slot
+	 * already.  So skip the engine's search for a record.
+	 */
+	if (h->plain) {
+		void *v = uatomic_load(slot, CMM_RELAXED);
+
+		urcu_assert_debug(!h->e.latches);
+		urcu_assert_debug(!ft_txn_is_proxy(v, tag));
+		return v;
+	}
+	return urcu_txn_sw_load(&h->e, slot, tag);
+}
+
 #ifdef FT_DEBUG_FOREIGN_PARKED
 # include <stdio.h>
 
@@ -803,7 +826,7 @@ void *ft_txn_load_at(struct ft_txn *h, void **slot, uintptr_t tag,
 	ft_fp_note(h, slot, tag, file, line);
 	h->nload++;
 	return committed ? ft_txn_read(slot, tag) :
-		urcu_txn_sw_load(&h->e, slot, tag);
+		ft_txn_load_pending(h, slot, tag);
 }
 # define ft_txn_load(h, slot, tag)					\
 	ft_txn_load_at((h), (slot), (tag), false, __FILE__, __LINE__)
@@ -814,7 +837,7 @@ FT_TXN_INLINE
 void *ft_txn_load(struct ft_txn *h, void **slot, uintptr_t tag)
 {
 	h->nload++;
-	return urcu_txn_sw_load(&h->e, slot, tag);
+	return ft_txn_load_pending(h, slot, tag);
 }
 
 FT_TXN_INLINE
