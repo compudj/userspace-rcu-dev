@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 450 in every build, and 530
+ * NR_TESTS_DLM_FAULT groups counted above: 451 in every build, and 531
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (530 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (531 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (450 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (451 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -40936,10 +40936,13 @@ static void plain_twin_rekey_dst(unsigned int *seed, const char *src,
  * as it was, so this function drains it before destroying it.  The
  * caller must not be in a read-side critical section: the graft may
  * wait for a grace period.
+ *
+ * @knob is NULL, or a fault countdown to set to *@n for the graft alone.
+ * *@n then receives the countdown's value after the graft.
  */
 static enum cds_ft_status plain_twin_graft(struct cds_ft_group *g,
 		struct cds_ft *ft, const char *k, unsigned int seed,
-		uint64_t id)
+		uint64_t id, long *knob, long *n)
 {
 	unsigned int nr = 1 + (unsigned int) rand_r(&seed) % 3, i;
 	struct cds_ft *src;
@@ -40948,27 +40951,61 @@ static enum cds_ft_status plain_twin_graft(struct cds_ft_group *g,
 	if (cds_ft_create(g, NULL, &src) < 0)
 		abort();
 	for (i = 0; i < nr; i++) {
-		struct ft_test_node *n = node_alloc(0);
+		struct ft_test_node *node = node_alloc(0);
 		struct cds_ft_node *res;
 		char sk[4];
 		unsigned int len = 1 + (unsigned int) rand_r(&seed) % 3, j;
 
 		for (j = 0; j < len; j++)
 			sk[j] = (char) ('a' + rand_r(&seed) % 3);
-		n->value = id * 4 + i;
+		node->value = id * 4 + i;
 		rcu_read_lock();
 		s = cds_ft_insert_unique(src, (const uint8_t *) sk, len,
-			&n->node, &res);
+			&node->node, &res);
 		rcu_read_unlock();
 		if (s != CDS_FT_STATUS_OK)
-			node_free(n);
+			node_free(node);
 	}
 	cds_ft_make_exclusive(src);
+	if (knob)
+		uatomic_set(knob, *n);
 	s = cds_ft_graft(ft, (const uint8_t *) k, strlen(k), src);
+	if (knob) {
+		*n = uatomic_read(knob);
+		uatomic_set(knob, -1);
+	}
 	if (s != CDS_FT_STATUS_OK && drain_trie(src) < 0)
 		abort();
 	cds_ft_destroy(src);
 	return s;
+}
+
+/*
+ * Prepare a rekey merge of @k onto @d, and write @d.  Both keys get the same
+ * tail of zero to two bytes.  Each key with its tail is inserted into both
+ * twins, so the merge moves a key onto a key which is already there.  With a
+ * tail, the keys under @k and under @d often hang off a run each.  The merge
+ * then turns the two runs into one chain of duplicates.  @d must hold 16
+ * bytes.
+ */
+static void plain_twin_merge_pair(unsigned int *seed, struct cds_ft *tw[2],
+		struct cds_ft_iter *it[2], const char *k, char *d, uint64_t id)
+{
+	unsigned int t = (unsigned int) rand_r(seed) % 3, i, w;
+	char tail[3], kt[16], dt[16];
+
+	plain_twin_key(seed, d);
+	for (i = 0; i < t; i++)
+		tail[i] = (char) ('a' + rand_r(seed) % 3);
+	tail[t] = '\0';
+	snprintf(kt, sizeof(kt), "%s%s", k, tail);
+	snprintf(dt, sizeof(dt), "%s%s", d, tail);
+	rcu_read_lock();
+	for (w = 0; w < 2; w++) {
+		(void) plain_twin_op(tw[w], it[w], 0, kt, id);
+		(void) plain_twin_op(tw[w], it[w], 0, dt, id);
+	}
+	rcu_read_unlock();
 }
 
 static int test_plain_twin(void)
@@ -41015,8 +41052,10 @@ static int test_plain_twin(void)
 				/* One graft in eight is at the root. */
 				if (gseed % 8 == 0)
 					k[0] = '\0';
-				s0 = plain_twin_graft(g, tw[0], k, gseed, op);
-				s1 = plain_twin_graft(g, tw[1], k, gseed, op);
+				s0 = plain_twin_graft(g, tw[0], k, gseed, op,
+					NULL, NULL);
+				s1 = plain_twin_graft(g, tw[1], k, gseed, op,
+					NULL, NULL);
 				if (!shared_now && s0 == CDS_FT_STATUS_OK)
 					plain_grafts++;
 			} else if (kind == 5) {
@@ -41176,6 +41215,206 @@ static int test_plain_late_failure_aborts(void)
 			"message; child stderr: %s", buf);
 		ret = -1;
 	}
+	return ret;
+#endif
+}
+
+#ifdef FEATURE_FT_FAULT_INJECT
+extern long cds_ft_fault_alloc_countdown;
+extern long cds_ft_fault_adopt_countdown;
+
+enum plain_oom_op {
+	PLAIN_OOM_REKEY_GRAFT,
+	PLAIN_OOM_REKEY_MERGE,
+	PLAIN_OOM_GRAFT,	/* of a fresh trie: @src is not used */
+	PLAIN_OOM_NR_OPS,
+};
+
+/*
+ * Run @op from @src onto @dst on the exclusive trie @ft, again and again.
+ * Each run fails one allocation later, through the countdown @knob: the
+ * arena's or the adopted-node list's.  The first run fails allocation 0.
+ * Stop after a run which succeeds, or whose countdown did not fire.  Each
+ * run must leave @ft valid, and a run which fails must leave it as it was.
+ * Add the number of runs which report MEMORY_ERROR to @nr_enomem.  Return
+ * -1 if a run breaks this, else 0.
+ */
+static int plain_bulk_oom_one(struct cds_ft_group *g, struct cds_ft *ft,
+		struct cds_ft_iter *iter, enum plain_oom_op op,
+		const char *dst, const char *src, long *knob,
+		unsigned long *nr_enomem)
+{
+	static const char * const names[] = { "rekey graft", "rekey merge",
+		"graft" };
+	unsigned long n0, n1;
+	uint64_t h0, h1;
+	long n;
+
+	rcu_read_lock();
+	h0 = plain_twin_hash(ft, iter, &n0);
+	rcu_read_unlock();
+	for (n = 0; ; n++) {
+		enum cds_ft_status s;
+		bool fired, bad;
+		long left = n;
+
+		if (op == PLAIN_OOM_GRAFT) {
+			s = plain_twin_graft(g, ft, dst, 99, 0, knob, &left);
+		} else {
+			uatomic_set(knob, n);
+			s = (op == PLAIN_OOM_REKEY_MERGE ? cds_ft_rekey_merge :
+				cds_ft_rekey_graft)(ft, (const uint8_t *) dst,
+				strlen(dst), (const uint8_t *) src, strlen(src));
+			left = uatomic_read(knob);
+			uatomic_set(knob, -1);
+		}
+		fired = left < 0;
+		rcu_read_lock();
+		bad = cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK;
+		if (!bad && s != CDS_FT_STATUS_OK) {
+			h1 = plain_twin_hash(ft, iter, &n1);
+			bad = h0 != h1 || n0 != n1;
+		}
+		cds_ft_iter_bind_key(iter);
+		rcu_read_unlock();
+		if (bad) {
+			diag("plain_bulk_oom: %s \"%s\" onto \"%s\", "
+				"allocation %ld failed: %s, and the trie is "
+				"not as it was", names[op], src, dst, n,
+				cds_ft_status_to_string(s));
+			return -1;
+		}
+		if (s == CDS_FT_STATUS_MEMORY_ERROR)
+			(*nr_enomem)++;
+		if (!fired || s == CDS_FT_STATUS_OK)
+			return 0;
+	}
+}
+#endif
+
+/*
+ * Allocation failures in the grafts and the rekeys on an exclusive trie.
+ * Every allocation which can fail must come before the first plain store:
+ * a failure after it stops the process (D2 of
+ * doc/design/ft-exclusive-plain-store.md).  So this test fails each node
+ * allocation of many ops in turn, and the list of adopted nodes of a rekey
+ * merge.  It checks that an op which fails leaves the trie unchanged.
+ *
+ * It starts with one fixed shape.  The rekey graft moves "abca" to "aac".
+ * "aac" splits the run "bc" below "a".  The node below that run keeps two
+ * children once "abca" leaves.  So the split builds a copy of that node
+ * without "abca", and retires the old node.  That retire is the op's first
+ * store, and the split still has nodes to allocate.  The other shapes are
+ * random, as in test_plain_twin.
+ */
+static int test_plain_bulk_oom(void)
+{
+#ifndef FEATURE_FT_FAULT_INJECT
+	diag("plain_bulk_oom: skipped, needs FEATURE_FT_FAULT_INJECT");
+	return 0;
+#else
+	static const char * const keys[] = { "abcaa", "abcab", "abcb", "abcc",
+		"ba" };
+	/* One count per op, then one for the adopted-node list. */
+	unsigned long nr_enomem[PLAIN_OOM_NR_OPS + 1] = { 0 };
+	int mode, ret = 0;
+
+	for (mode = 0; mode < 6 && !ret; mode++) {
+		int list = mode & 1, rank = mode >= 2, unc = mode >= 4;
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *g;
+		struct cds_ft *tw[2];
+		struct cds_ft_iter *it[2];
+		unsigned int seed = 4321u + (unsigned int) mode, op, i;
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+		    cds_ft_group_attr_set_rank_stats(attr, rank) < 0 ||
+		    (unc && cds_ft_group_attr_set_rank_uncounted_depth(attr,
+				2) < 0) ||
+		    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+		    cds_ft_group_create(attr, &g) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		/* plain_twin_merge_pair() wants a pair: the second is spare. */
+		for (i = 0; i < 2; i++) {
+			if (cds_ft_create(g, NULL, &tw[i]) < 0 ||
+					cds_ft_iter_create(tw[i], &it[i]) < 0)
+				abort();
+			cds_ft_make_exclusive(tw[i]);
+		}
+		rcu_read_lock();
+		for (i = 0; i < CAA_ARRAY_SIZE(keys); i++)
+			(void) plain_twin_op(tw[0], it[0], 0, keys[i], i);
+		rcu_read_unlock();
+		ret = plain_bulk_oom_one(g, tw[0], it[0], PLAIN_OOM_REKEY_GRAFT,
+			"aac", "abca", &cds_ft_fault_alloc_countdown,
+			&nr_enomem[PLAIN_OOM_REKEY_GRAFT]);
+		for (op = 0; op < 1200 && !ret; op++) {
+			unsigned int kind = (unsigned int) rand_r(&seed) % 12;
+			enum plain_oom_op todo;
+			char k[12], d[16];
+
+			plain_twin_key(&seed, k);
+			if (kind < 10) {
+				rcu_read_lock();
+				(void) plain_twin_op(tw[0], it[0],
+					kind < 7 ? 0 : 2, k, op);
+				cds_ft_iter_bind_key(it[0]);
+				rcu_read_unlock();
+				continue;
+			}
+			if (kind == 10) {
+				plain_twin_rekey_dst(&seed, k, d);
+				todo = (enum plain_oom_op) (rand_r(&seed) %
+					PLAIN_OOM_NR_OPS);
+			} else {
+				plain_twin_merge_pair(&seed, tw, it, k, d, op);
+				todo = PLAIN_OOM_REKEY_MERGE;
+			}
+			if (todo == PLAIN_OOM_REKEY_MERGE &&
+					!cds_ft_merge_enabled())
+				continue;
+			/*
+			 * One time in four, fail the adopted-node list first.
+			 * It is one allocation, so the second run succeeds and
+			 * moves the keys.  The sweep below then finds no
+			 * source.  Of the modes here, only those with an
+			 * uncounted depth make this list.
+			 */
+			if (unc && todo == PLAIN_OOM_REKEY_MERGE &&
+					rand_r(&seed) % 4 == 0)
+				ret = plain_bulk_oom_one(g, tw[0], it[0], todo,
+					d, k, &cds_ft_fault_adopt_countdown,
+					&nr_enomem[PLAIN_OOM_NR_OPS]);
+			if (!ret)
+				ret = plain_bulk_oom_one(g, tw[0], it[0], todo,
+					d, k, &cds_ft_fault_alloc_countdown,
+					&nr_enomem[todo]);
+			rcu_quiescent_state();
+		}
+		cds_ft_iter_destroy(it[0]);
+		cds_ft_iter_destroy(it[1]);
+		if (ret)
+			break;		/* leak: a red trie may not drain */
+		for (i = 0; i < 2; i++) {
+			cds_ft_make_shared(tw[i]);
+			if (drain_trie(tw[i]))
+				ret = -1;
+		}
+		rcu_barrier();
+		cds_ft_destroy(tw[0]);
+		cds_ft_destroy(tw[1]);
+		cds_ft_group_destroy(g);
+	}
+	diag("plain_bulk_oom: MEMORY_ERROR from %lu rekey grafts, %lu rekey "
+		"merges, %lu grafts, %lu adopted-node lists", nr_enomem[0],
+		nr_enomem[1], nr_enomem[2], nr_enomem[3]);
+	/* Without these failures, the test has checked nothing. */
+	if (!ret && (!nr_enomem[0] || !nr_enomem[2] ||
+			(cds_ft_merge_enabled() &&
+				(!nr_enomem[1] || !nr_enomem[3]))))
+		ret = -1;
 	return ret;
 #endif
 }
@@ -57562,6 +57801,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_remove_unsplice_shapes);
 	RUN_TEST(test_plain_twin);
 	RUN_TEST(test_plain_late_failure_aborts);
+	RUN_TEST(test_plain_bulk_oom);
 
 	rcu_barrier();
 	rcu_unregister_thread();

@@ -29226,7 +29226,8 @@ void ft_glue_clear_fenced(struct ft_glue *g, bool committed)
 					g->free_list[i].holder);
 			} else {
 				FT_ORPHAN_RELEASED();
-				ft_meta_lock_release(g->free_list[i].holder);
+				ft_meta_lock_release_op(g->free_list[i].holder,
+					ft_glue_plain(g));
 			}
 		}
 		g->free_list[i].fenced = false;
@@ -29253,7 +29254,8 @@ void ft_glue_clear_fenced(struct ft_glue *g, bool committed)
 		 * The op knows.  It does not need to ask the word.
 		 */
 		if (!g->absorb_held.shared && g->absorb_held.lock)
-			ft_meta_lock_release(g->absorb_held.lock);
+			ft_meta_lock_release_op(g->absorb_held.lock,
+				ft_glue_plain(g));
 		g->absorb_node = NULL;
 	}
 }
@@ -29930,7 +29932,8 @@ void ft_glue_release_splice_holders(struct ft_glue *g)
 	for (i = 0; i < g->nr_splices; i++) {
 		if (!g->splices[i].holder)
 			continue;
-		ft_meta_lock_release(g->splices[i].holder);
+		ft_meta_lock_release_op(g->splices[i].holder,
+			ft_glue_plain(g));
 		g->splices[i].holder = NULL;
 		g->splices[i].holder_snap = 0;
 	}
@@ -30053,7 +30056,8 @@ void ft_glue_abort(struct cds_ft *ft, struct ft_glue *g)
 		 * op still writes under (one owner per fence).
 		 */
 		if (!g->split_cn_shared)
-			ft_meta_lock_release(g->split_cn_holder);
+			ft_meta_lock_release_op(g->split_cn_holder,
+				ft_glue_plain(g));
 		g->split_cn_holder = NULL;
 		g->split_cn_shared = false;
 		g->split_cn_snap = 0;
@@ -30092,7 +30096,8 @@ void ft_glue_abort(struct cds_ft *ft, struct ft_glue *g)
 		 * does on retry_attach, so the guard above covers them.
 		 */
 		if (!g->publish_parent_shared && !g->publish_parent_txn_owned)
-			ft_meta_lock_release(g->publish_parent_holder);
+			ft_meta_lock_release_op(g->publish_parent_holder,
+				ft_glue_plain(g));
 		g->publish_parent_holder = NULL;
 		g->publish_parent_shared = false;
 		g->publish_parent_snap = 0;
@@ -30118,7 +30123,8 @@ void ft_glue_abort(struct cds_ft *ft, struct ft_glue *g)
 		 * does on retry_attach, so the guard above covers them.
 		 */
 		if (!g->publish_gp_shared && !g->publish_gp_txn_owned)
-			ft_meta_lock_release(g->publish_gp_holder);
+			ft_meta_lock_release_op(g->publish_gp_holder,
+				ft_glue_plain(g));
 		g->publish_gp_holder = NULL;
 		g->publish_gp_shared = false;
 		g->publish_gp_snap = 0;

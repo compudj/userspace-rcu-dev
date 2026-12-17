@@ -397,7 +397,16 @@ merge arm's build may fail after its first record.
   until the detach ends.
 - No allocation can fail after the first store.  On a plain txn the
   record reserve always succeeds, because there is no record set to
-  size.  The other allocations after the store are on the merge arm.
+  size.  The GLUE arm's split build draws from the node reserve too.
+  It can retire a node of the source, which is a store, and then
+  allocate more nodes.  The audit missed this, and 50f96b25 allocated
+  them from the arena.
+- `test_plain_bulk_oom` runs `cds_ft_graft` and the two rekeys on an
+  exclusive trie.  It fails each node allocation of an op in turn.  For
+  a rekey merge, it also fails the list of adopted nodes.  A run which
+  fails must leave the trie unchanged.  The other allocations, such as
+  the edges of the ordered list, have no fault knob.  Without the
+  reserve in the split build, the test stops on the D2 check.
 - postsore-map.md, in the same directory, rates each other exit after
   the first store.  It rates most of them as likely unreachable, not
   certain.  It could not settle three -EDOM exits of the detach on the

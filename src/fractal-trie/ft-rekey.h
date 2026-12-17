@@ -2353,7 +2353,8 @@ refuse:
 	/* STRICT: a refusal commits nothing, so every mark left is ours. */
 	for (i = *nr_held - 1; i >= 0; i--)
 		if (!held[i].shared && !held[i].txn_owned)
-			ft_meta_lock_release(held[i].lock);
+			ft_meta_lock_release_op(held[i].lock,
+				ft_flip_txn_plain(txn));
 	*nr_held = 0;
 	ctx->held.nr_extra = 0;
 	rc->nr_orphans = 0;
@@ -2386,7 +2387,7 @@ refuse:
  */
 static inline
 void ft_rekey_fold_sweep_orphan_marks(struct ft_held_anchor *held, int *nr_held,
-		bool committed)
+		bool plain, bool committed)
 {
 	int i;
 
@@ -2416,7 +2417,7 @@ void ft_rekey_fold_sweep_orphan_marks(struct ft_held_anchor *held, int *nr_held,
 				FT_ORPHAN_PREMISE_CHECK(held[i].lock);
 				continue;
 			}
-			ft_meta_lock_release(held[i].lock);
+			ft_meta_lock_release_op(held[i].lock, plain);
 			/*
 			 * SCRUB only RELEASED-LIVE: a TOMBSTONED word is a
 			 * CONSUMED fence and must keep answering holds().
@@ -6290,8 +6291,21 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				}
 			}
 		}
+		/*
+		 * On the plain path, the build can make the op's first store.
+		 * The split may replace the old direction's child by a copy
+		 * without the moved arm (@glue.old_dir_replace).  It then
+		 * retires the old child, and allocates more nodes after that.
+		 * They must not fail there (D2 of
+		 * doc/design/ft-exclusive-plain-store.md), so the build draws
+		 * from the node reserve.
+		 */
+		if (ft_flip_txn_plain(txn))
+			cds_ft_alloc_reserve_activate(ft, &reserve);
 		prep = ft_graft_build(ft, dst_ord, dst_len, s_top_prime, cnt,
 			&d_dst, &glue, &bctx.held);
+		if (ft_flip_txn_plain(txn))
+			cds_ft_alloc_reserve_deactivate(ft);
 		if (prep == FT_GRAFT_PREP_GLUE) {
 			/*
 			 * The split's top takes the place of the run @d_dst.nf,
@@ -7773,8 +7787,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				/* STRICT: a release-and-retry, nothing committed. */
 				if (!glue.absorb_held.shared &&
 						glue.absorb_held.lock)
-					ft_meta_lock_release(
-						glue.absorb_held.lock);
+					ft_meta_lock_release_op(
+						glue.absorb_held.lock,
+						ft_op_is_plain(optxn));
 				glue.absorb_node = NULL;
 				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
@@ -9666,7 +9681,7 @@ cells_done:
 		 * ON those nodes, so they are released FIRST: see the helper.
 		 */
 		ft_rekey_fold_sweep_orphan_marks(fold_held, &nr_fold_held,
-			/*committed=*/ true);
+			ft_op_is_plain(optxn), /*committed=*/ true);
 		ft_rekey_detach_free_orphans(ft, &detach_rc);
 		/*
 		 * REPLACE's retired body.  It is not an orphan: the resting
@@ -9988,12 +10003,13 @@ sweep:
 	 * peer's fence off it.
 	 */
 	ft_rekey_fold_sweep_orphan_marks(fold_held, &nr_fold_held,
-		/*committed=*/ false);
+		ft_op_is_plain(optxn), /*committed=*/ false);
 	if (!marks_consumed)
 		for (i = 0; i < nr_marks; i++)
 			if (!marks[i].shared && !marks[i].txn_owned) {
 				/* STRICT: @marks_consumed excludes the commit. */
-				ft_meta_lock_release(marks[i].lock);
+				ft_meta_lock_release_op(marks[i].lock,
+					ft_op_is_plain(optxn));
 				/*
 				 * SCRUB: the frame chain answers holds() from
 				 * this array (ft_held_set_snap skips shared).
