@@ -10019,8 +10019,9 @@ int ft_acquire_member_at(const char *fn, int line,
 	 * (see cds_ft_fault_lock_countdown).  Drives the caller's unwind --
 	 * unlock the members already held, discard the build-invisible copy,
 	 * re-descend -- which the FT-wide lock otherwise makes unreachable.
+	 * A plain take cannot miss, so the knob skips it.
 	 */
-	if (cds_ft_fault_lock_countdown >= 0) {
+	if (cds_ft_fault_lock_countdown >= 0 && !plain) {
 		if (cds_ft_fault_lock_countdown == 0) {
 			cds_ft_fault_lock_countdown = -1;
 			return -EAGAIN;
@@ -25316,6 +25317,12 @@ struct ft_glue_deferred_edge {
 	 */
 	bool held_lock;
 	/*
+	 * Set when ft_glue_apply_deferred() skipped this live edge because
+	 * @hold_live of the glue is set.  ft_glue_apply_held_live() records
+	 * the edge later and clears this flag.
+	 */
+	bool held_back;
+	/*
 	 * The word the acquire actually CAS'd for this child: its own
 	 * metadata.  The release sweep must lift the word this op TOOK.
 	 * Doubles as the dedupe key: two deferred entries on one word must be
@@ -26218,6 +26225,20 @@ struct ft_glue {
 	 */
 	bool payload_live;
 	/*
+	 * Set on the plain path of the rekey graft
+	 * (doc/design/ft-exclusive-plain-store.md), before the graft store's
+	 * commit.  ft_glue_apply_deferred() then leaves the @live edges
+	 * queued.  The rekey records them with ft_glue_apply_held_live()
+	 * after the source detach.
+	 *
+	 * A live edge re-parents a child which the source path still links.
+	 * The detach finds the source's skip words through that child's
+	 * parent field, so it must read the old parent.  On the engine, a
+	 * record lands only at the op's last commit, after the detach.  On
+	 * the plain path, a record is a store at once.
+	 */
+	bool hold_live;
+	/*
 	 * THE FOLD'S +count WALK, HELD BACK UNTIL AFTER THE DETACH.
 	 *
 	 * ft_flip_txn_record_count_parent follows the survivor of a relocation
@@ -26376,6 +26397,7 @@ void ft_glue_init(struct ft_glue *g)
 	g->src_key = NULL;		/* the rekey fold sets it: see @src_key */
 	g->src_len = 0;
 	g->payload_live = false;	/* the rekey fold sets it: see @payload_live */
+	g->hold_live = false;		/* the plain rekey fold sets it */
 	g->deferred = g->deferred_floor;
 	g->nr_deferred = 0;
 	g->cap_deferred = FT_GLUE_FLOOR_DEFERRED;
@@ -28897,6 +28919,7 @@ void ft_glue_defer_edge_origin(struct cds_ft *ft, struct ft_glue *g,
 	 * grow), so an unset field is garbage.
 	 */
 	g->deferred[g->nr_deferred].held_lock = false;
+	g->deferred[g->nr_deferred].held_back = false;
 	g->deferred[g->nr_deferred].lock_word = NULL;
 	g->deferred[g->nr_deferred].undo.saved = false;
 	g->nr_deferred++;
@@ -30560,6 +30583,11 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 		 * parent-first check reads a back-pointer this commit has only
 		 * recorded.
 		 */
+		if (g->deferred[i].live && g->hold_live) {
+			/* See @hold_live. */
+			g->deferred[i].held_back = true;
+			continue;
+		}
 		if (g->deferred[i].live) {
 			/*
 			 * A live edge has nowhere to land but the commit.  Only
@@ -30657,6 +30685,29 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 		ft_set_parent(ft, g->deferred[i].child, g->deferred[i].parent,
 			g->deferred[i].slot);
 	}
+}
+
+/*
+ * Record the live edges of @g which ft_glue_apply_deferred() held back
+ * (see @hold_live), in queue order, and clear @hold_live.  Each goes
+ * through the same ft_reparent_record() call as a live edge there.  Call
+ * it after the source detach, which must read the old parent fields.
+ */
+static
+void ft_glue_apply_held_live(struct cds_ft *ft, struct ft_glue *g)
+{
+	int i;
+
+	for (i = 0; i < g->nr_deferred; i++) {
+		if (!g->deferred[i].held_back)
+			continue;
+		g->deferred[i].held_back = false;
+		ft_reparent_record(ft, g->txn, g->deferred[i].child,
+			g->deferred[i].parent, g->deferred[i].slot,
+			g->deferred[i].held_lock, /*hold_ctx=*/ NULL,
+			/*check_child=*/ true);
+	}
+	g->hold_live = false;
 }
 
 /*

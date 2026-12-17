@@ -1,6 +1,7 @@
 # Plain-store updates on an exclusive trie
 
-Status: design note, for review.  No code yet.  Base: c4dd84e1.
+Status: design note, for review.  Base: c4dd84e1.  Implemented for the
+point ops, `cds_ft_graft` and `cds_ft_rekey_graft` (§9.4).
 Rule settled by Mathieu on 2026-12-15 (§3).
 
 ## 1. The problem
@@ -129,7 +130,8 @@ Two ops need more than the record layer:
   merged node is published, the copy takes the slot from memory.  It
   keeps the old node there, so the merged node would be lost.  A later
   check catches this and refuses, which on the plain path stops the
-  process.  `cds_ft_rekey_graft` has no such read.
+  process.  The audit found no such read in `cds_ft_rekey_graft`.  The
+  twin test later found one in its source detach (§9.4).
 - Compaction defers its frees even on an exclusive trie today, because
   its walk keeps reading nodes it has just unpublished (ft-compact.h).
   On the plain path, it frees such a node once the walk has left it,
@@ -374,14 +376,48 @@ The report is ft-mythos/excl-audit/graft.md.
   later (D1).
 
 The rekey (`cds_ft_rekey_graft` and `cds_ft_rekey_merge`) was audited
-the same day.  It is not ready for the plain path.  The reports are
-rekey-graft.md and rekey-merge.md, in the same directory.  These exits
-come after its first store, and on the plain path each would stop the
-process:
+the same day.  The reports are rekey-graft.md and rekey-merge.md, in
+the same directory.  At the audit, these exits came after its first
+store, and on the plain path each would stop the process:
 - refusals of a shape which the op could test before its first store;
 - allocations which could move into the reserve;
 - in `cds_ft_rekey_merge`, a fold check which always fails on the
   plain path (D1).
+
+`cds_ft_rekey_graft` has taken the plain path on an exclusive trie
+since 2026-12-17.  It has three arms.  When the destination holds keys,
+the merge arm merges the moved keys into them.  Otherwise the source
+subtree is grafted at the destination: in place (the NOSPLIT arm), or
+under a fresh cluster when the destination splits a compressed run (the
+GLUE arm).  The merge arm stays on the engine, and so does
+`cds_ft_rekey_merge`.  Their folds read edits as records (D1), and the
+merge arm's build may fail after its first record.
+- The shape refusals now come before the first store.  The fold and the
+  source detach draw their nodes from the reserve, which stays filled
+  until the detach ends.
+- No allocation can fail after the first store.  On a plain txn the
+  record reserve always succeeds, because there is no record set to
+  size.  The other allocations after the store are on the merge arm.
+- postsore-map.md, in the same directory, rates each other exit after
+  the first store.  It rates most of them as likely unreachable, not
+  certain.  It could not settle three -EDOM exits of the detach on the
+  GLUE arm.  edomfuzz.c drove 1.6 million rekey grafts on shared tries,
+  and none returned -EDOM.  If one fires on the plain path, the D2
+  check stops the process.
+- The twin test found one wrong read, which the audit missed.  The
+  source detach must read the old parent of a child.  It finds the
+  source's skip words through that child's parent field.  But the graft
+  store re-parents this child before the detach.  On the engine, that
+  edge is a record, which lands only at the op's last commit.  On the
+  plain path, it was a store at once.  So the detach read the new
+  parent, and refused after the first store.  Now the plain path holds
+  these edges back until the detach is done (`hold_live` of struct
+  ft_glue).
+- The twin test runs rekey grafts on the exclusive twin and the shared
+  one, and compares the two tries after every 64 ops.  They match:
+  5854 rekey grafts succeeded on the exclusive twin, over 8 group
+  modes.  Its red control (FT_RED_PLAIN_REKEY_LIVE_NOW) stores the
+  edges at once again.  The test then stops on the D2 check.
 
 ### 9.5 Not covered
 

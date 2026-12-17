@@ -40730,7 +40730,7 @@ static uint64_t plain_twin_hash(struct cds_ft *ft, struct cds_ft_iter *iter,
 
 	for (s = cds_ft_lookup_first(ft, iter); s == CDS_FT_STATUS_OK;
 			s = cds_ft_next(ft, iter)) {
-		uint8_t key[16];
+		uint8_t key[1024];	/* a rekey can lengthen the keys it moves */
 		size_t key_len = 0, i;
 		struct cds_ft_node *pos = cds_ft_iter_node(iter);
 
@@ -40812,6 +40812,27 @@ static enum cds_ft_status plain_twin_op(struct cds_ft *ft,
 }
 
 /*
+ * Write into @dst the destination key of a rekey graft of @src (op kind
+ * 5).  It keeps a prefix of @src, then differs in one byte, then has a
+ * tail of up to two bytes.  So it often diverges inside a compressed run
+ * above @src, which makes the rekey split that run.  @src must not be
+ * empty, and @dst must hold strlen(@src) + 3 bytes.
+ */
+static void plain_twin_rekey_dst(unsigned int *seed, const char *src,
+		char *dst)
+{
+	size_t len = strlen(src), j, t, i;
+
+	j = (size_t) rand_r(seed) % len;
+	memcpy(dst, src, j);
+	dst[j] = (char) (src[j] == 'a' ? 'b' : 'a');
+	t = (size_t) rand_r(seed) % 3;
+	for (i = 0; i < t; i++)
+		dst[j + 1 + i] = (char) ('a' + rand_r(seed) % 3);
+	dst[j + 1 + t] = '\0';
+}
+
+/*
  * Graft a fresh source trie of @g into @ft at @k (op kind 4), and
  * return the status.  The source holds one to three keys, which land
  * under @k.  A key drawn twice is inserted once.  The keys come from
@@ -40857,8 +40878,8 @@ static enum cds_ft_status plain_twin_graft(struct cds_ft_group *g,
 
 static int test_plain_twin(void)
 {
-	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3, 4 };
-	unsigned long plain_ops = 0, plain_grafts = 0;
+	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3, 4, 5 };
+	unsigned long plain_ops = 0, plain_grafts = 0, plain_rekeys = 0;
 	int mode, ret = 0;
 
 	for (mode = 0; mode < 8 && !ret; mode++) {
@@ -40873,6 +40894,7 @@ static int test_plain_twin(void)
 		if (cds_ft_group_attr_create(&attr) < 0 ||
 		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
 		    cds_ft_group_attr_set_rank_stats(attr, rank) < 0 ||
+		    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
 		    cds_ft_group_attr_set_writer_sync(attr, fine ?
 				CDS_FT_WRITER_LOCK_FINE :
 				CDS_FT_WRITER_LOCK_COARSE) < 0 ||
@@ -40902,9 +40924,19 @@ static int test_plain_twin(void)
 				s1 = plain_twin_graft(g, tw[1], k, gseed, op);
 				if (!shared_now && s0 == CDS_FT_STATUS_OK)
 					plain_grafts++;
+			} else if (kind == 5) {
+				char d[16];
+
+				plain_twin_rekey_dst(&seed, k, d);
+				s0 = cds_ft_rekey_graft(tw[0], (const uint8_t *) d,
+					strlen(d), (const uint8_t *) k, strlen(k));
+				s1 = cds_ft_rekey_graft(tw[1], (const uint8_t *) d,
+					strlen(d), (const uint8_t *) k, strlen(k));
+				if (!shared_now && s0 == CDS_FT_STATUS_OK)
+					plain_rekeys++;
 			}
 			rcu_read_lock();
-			if (kind != 4) {
+			if (kind < 4) {
 				s0 = plain_twin_op(tw[0], it[0], kind, k, op);
 				s1 = plain_twin_op(tw[1], it[1], kind, k, op);
 			}
@@ -40981,7 +41013,8 @@ static int test_plain_twin(void)
 		cds_ft_group_destroy(g);
 	}
 	diag("plain_twin: %lu ops succeeded on the exclusive twins, %lu of "
-		"them grafts", plain_ops, plain_grafts);
+		"them grafts, %lu rekey grafts", plain_ops, plain_grafts,
+		plain_rekeys);
 	return ret;
 }
 

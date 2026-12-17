@@ -186,7 +186,8 @@ int ft_rekey_cow_lock_child(const struct cds_ft *ft,
 		struct cds_ft_metadata *cm,
 		struct ft_held_anchor *held)
 {
-	return ft_acquire_member(ft, ctx, child, cm, held, false);
+	return ft_acquire_member(ft, ctx, child, cm, held,
+		ft_lock_ctx_plain(ctx));
 }
 
 /* Defined below; ft_rekey_cow_stop hands it the marks it takes. */
@@ -735,7 +736,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 
 	/* 1. Acquire @stop's retire lock -- the fence BEFORE any body read. */
 	if (ft_acquire_member(ft, ctx, stop_flag, stop_meta,
-			&stop_held, false))
+			&stop_held, ft_lock_ctx_plain(ctx)))
 		return -EAGAIN;
 	marks[nm++] = stop_held;
 	*nr_marks = nm;
@@ -4886,7 +4887,20 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * domain. With it, every attempt started fresh. No attempt ever
 	 * qualified for a turn. Each one simply spun.
 	 */
-	txn = ft_flip_txn_create_on(ft, optxn);
+	/*
+	 * One exception: on an exclusive trie, the rekey graft takes the
+	 * plain path (doc/design/ft-exclusive-plain-store.md), with a
+	 * standalone txn.  A writer with no peer needs no retry aging and no
+	 * lane.  Its records are stores at once.  The rekey merge stays on
+	 * the engine.  Its folds assume that every edit is still a record in
+	 * the descriptor (D1).
+	 */
+	if (merge_dst)
+		optxn->plain = false;
+	else
+		ft_op_plain_begin(ft, optxn);
+	txn = ft_op_is_plain(optxn) ? ft_flip_txn_create(ft, true) :
+		ft_flip_txn_create_on(ft, optxn);
 	if (!txn)
 		return -ENOMEM;
 
@@ -5379,7 +5393,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			/* The DST descent dates this one: it IS its parent slot. */
 			ft_lock_ctx_init(&dctx, txn, optxn);
 			if (!pp_node || ft_acquire_member(ft, &dctx,
-					d_dst.up[0].nf, pp_node, &pph, false)) {
+					d_dst.up[0].nf, pp_node, &pph,
+					ft_lock_ctx_plain(&dctx))) {
 				pp_meta = NULL;
 				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
@@ -5465,7 +5480,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				gctx.held.glue = &glue;
 				if (!gp_meta || ft_acquire_member(ft, &gctx,
 						d_dst.up[1].nf, gp_meta,
-						&gph, false)) {
+						&gph, ft_lock_ctx_plain(&gctx))) {
 					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
@@ -7288,7 +7303,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 */
 			if (ft_acquire_member(ft, &ppctx,
 						glue.publish_parent, pp_node,
-							&pph, false)) {
+							&pph,
+						ft_lock_ctx_plain(&ppctx))) {
 				pp_meta = NULL;
 				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
@@ -7361,7 +7377,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				dctx.held.nr_extra = nr_marks;
 				dctx.held.glue = &glue;
 				if (ft_acquire_member(ft, &dctx, cn->child, cm,
-					&marks[nr_marks], false)) {
+					&marks[nr_marks],
+					ft_lock_ctx_plain(&dctx))) {
 					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
@@ -7612,7 +7629,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			if (ft_acquire_member(ft, &cctx, climb_rest,
 					cds_ft_item_to_metadata(
 						ft_node_ptr(climb_rest)),
-							&cr_held, false)) {
+							&cr_held,
+					ft_lock_ctx_plain(&cctx))) {
 				ret = FT_REKEY_EAGAIN();
 				goto bail_build;
 			}
@@ -7652,7 +7670,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 						cds_ft_item_to_metadata(
 							(struct cds_ft_inode *)
 								surv_cn),
-						&glue.absorb_held, false)) {
+						&glue.absorb_held,
+						ft_lock_ctx_plain(&cctx))) {
 					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
@@ -7998,9 +8017,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * so that ft_rekey_check_refusal stops the process.  The
 		 * rekey retries instead when a fault knob was armed at the
 		 * start of the call (cds_ft_fault_rekey_nosplit_stale), or
-		 * when the build lets peers in.
+		 * when the build lets peers in.  A plain txn ignores the knob.
 		 */
-		if (caa_unlikely(ft_rekey_fault_nosplit_stale() ||
+		if (caa_unlikely((!ft_flip_txn_plain(txn) &&
+					ft_rekey_fault_nosplit_stale()) ||
 				((ft_node_compressed(d_dst.up[0].nf) ||
 				ft_node_skip_compressed(d_dst.up[0].nf)) &&
 				!(d_dst.nf && ft_node_external(d_dst.nf))))) {
@@ -8095,6 +8115,18 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					ft_glue_is_fresh(ft, &glue,
 						gst_st.attached));
 		}
+#ifndef FT_RED_PLAIN_REKEY_LIVE_NOW
+		/*
+		 * See @hold_live of struct ft_glue.
+		 *
+		 * RED CONTROL (never shipped): with the define, the live edges
+		 * are stored at the store's commit.  The source detach then
+		 * reads their new parent fields.  test_plain_twin must then
+		 * stop the process at the D2 check of
+		 * doc/design/ft-exclusive-plain-store.md.
+		 */
+		glue.hold_live = ft_flip_txn_plain(txn);
+#endif
 		if (gst == CDS_FT_STATUS_OK && dst_fresh)
 			/*
 			 * NET count.  The drop may be folded into this same
@@ -8652,6 +8684,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		ret = FT_REKEY_UNCOVERED;
 	}
 detach_bail:
+	/* After the detach: see @hold_live of struct ft_glue. */
+	if (!ret && glue.hold_live)
+		ft_glue_apply_held_live(ft, &glue);
 	if (cds_ft_alloc_reserve_covers(ft))
 		cds_ft_alloc_reserve_deactivate(ft);
 	cds_ft_alloc_reserve_drain(ft, &reserve);
@@ -9453,9 +9488,10 @@ cells_done:
 	 * Every route of the rekey reaches this commit: the graft at a
 	 * NOSPLIT or a GLUE graft point, the merge, and each fold mode of
 	 * the source detach.  So the knob serves them all
-	 * (test_rekey_failed_commit_unchanged).
+	 * (test_rekey_failed_commit_unchanged).  It skips a plain txn, whose
+	 * commit cannot fail.
 	 */
-	if (cds_ft_fault_commit_countdown >= 0) {
+	if (cds_ft_fault_commit_countdown >= 0 && !ft_flip_txn_plain(txn)) {
 		if (cds_ft_fault_commit_countdown == 0) {
 			cds_ft_fault_commit_countdown = -1;
 			if (cds_ft_fault_commit_oom) {
