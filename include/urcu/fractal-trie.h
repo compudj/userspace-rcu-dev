@@ -2119,8 +2119,9 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
  *   and sets cds_ft_group_attr_set_rank_uncounted_depth,
  *   cds_ft_group_attr_set_rank_dynamic or
  *   cds_ft_group_attr_set_rank_root_split.  The rule against a read-side
- *   section above still holds: the same call waits a grace period for a
- *   root graft or a trie with rank state.
+ *   section above still holds: on a destination which is not exclusive,
+ *   the same call waits a grace period for a root graft or a trie with
+ *   rank state.
  *
  *   The ROOT graft (@key_len 0), and any graft into a trie with rank
  *   state, is a BULK op.  The library orders it against the point-update
@@ -2631,9 +2632,10 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
  *
  * Update concurrency: this is a bulk op, like cds_ft_graft.  Under
  * CDS_FT_WRITER_LOCK_FINE or _COARSE the caller needs no mutex of its own.
- * The op waits for a grace period, so do not call it from inside a
- * read-side section.  While it runs, point ops on @ft queue on the
- * trie-wide writer lock, and readers take the slower coherent lookup path.
+ * Do not call it from inside a read-side section: the op waits for a grace
+ * period, unless @ft is exclusive.  While it runs, point ops on @ft queue on
+ * the trie-wide writer lock, and readers take the slower coherent lookup
+ * path.
  * Under CDS_FT_WRITER_EXTERNAL_SYNC the caller's writer exclusion must be
  * held.
  *

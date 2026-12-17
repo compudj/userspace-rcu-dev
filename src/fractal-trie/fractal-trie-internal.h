@@ -3480,9 +3480,11 @@ struct cds_ft {
 	unsigned long bulk_state;
 	unsigned long bulk_gate_nr;	/* ALL bulk holders, rekey included */
 	/*
-	 * Bumped under @move_gate_lock at each enter and each exit of the
-	 * bulk gate, whatever the writer mode.  A graft or a merge which
-	 * takes nodes from this trie bumps it too (ft_gate_gen_bump_source).
+	 * Bumped at each enter and each exit of the bulk gate, whatever the
+	 * writer mode.  The gate bumps it under @move_gate_lock, except on
+	 * an exclusive trie, which has one writer.  A graft or a merge which
+	 * takes nodes from this trie bumps it too, without the lock
+	 * (ft_gate_gen_bump_source).
 	 * Never 0 (it starts at 1).  An iterator records it when it is
 	 * positioned (ft_iter_note_gate).  A point op which finds another
 	 * value re-derives its position (ft_point_needs_rederive).
@@ -5897,9 +5899,10 @@ bool ft_bulk_active(const struct cds_ft *ft)
  * period.  On a coarse or external-sync trie that is a full synchronize_rcu
  * per bulk window, paid to fence a word nothing reads.
  *
- * A rekey (FT_BULK_COHERENT) is unaffected.  It owns its GP for @move_active,
- * which is a READER word and is needed in every mode.  Readers stay concurrent
- * under EXTERNAL_SYNC, which excludes writers and nothing else.
+ * A rekey (FT_BULK_COHERENT) is unaffected.  It owns its GP for
+ * @move_active, which is a READER word and is needed in every mode but
+ * exclusive.  Readers stay concurrent under EXTERNAL_SYNC, which excludes
+ * writers and nothing else.
  *
  * ☠ THE STORE ITSELF STAYS UNCONDITIONAL, and deliberately.  It is one relaxed
  * word.  A trie can leave @exclusive / @external_sync mid-window
@@ -6087,7 +6090,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 {
 	const struct rcu_flavor_struct *flavor = ft->group->flavor;
 	uint64_t my_seq;
-	bool own_gp = false;
+	bool own_gp = false, lock = !ft->exclusive;
 
 #ifdef FT_DEBUG_BULK_ELEV
 	ft_bulk_gate_depth++;		/* see @ft_bulk_elev_self */
@@ -6125,7 +6128,15 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 			abort();
 		}
 	}
-	pthread_mutex_lock(&ft->move_gate_lock);
+	/*
+	 * An exclusive trie has no reader to move to the coherent path, and no
+	 * other writer.  So the gate takes no mutex there, and waits for no
+	 * grace period.  It still counts this op, stores its words and bumps
+	 * @gate_gen: an iterator positioned before the op must find that its
+	 * position is stale.
+	 */
+	if (lock)
+		pthread_mutex_lock(&ft->move_gate_lock);
 #ifdef FT_DEBUG_BULK_WINDOW
 	/*
 	 * The window measured is the WRITER word's (@bulk_gate_nr > 0), because
@@ -6166,7 +6177,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * ft_bulk_state_has_consumer.  Note this decides the FENCE
 		 * alone -- the store below is unconditional.
 		 */
-		if (ft_bulk_state_has_consumer(ft)) {
+		if (lock && ft_bulk_state_has_consumer(ft)) {
 			own_gp = true;
 			FT_BG_TALLY(ft_bg_gp_owned);
 		} else
@@ -6179,7 +6190,8 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		uatomic_store(&ft->move_active, ft->move_window, CMM_RELEASE);
 		/*
 		 * A READER word, so every mode that has a reader to TRANSITION
-		 * needs the fence.  An ALWAYS-COHERENT trie has none.  Its
+		 * needs the fence.  An exclusive trie has no concurrent
+		 * reader.  An ALWAYS-COHERENT trie has none to transition.  Its
 		 * readers were on the two-pass path before this store and will
 		 * be after it; ft_move_active does not even load the word.  The
 		 * grace period would be waiting for a mode change that is not
@@ -6194,7 +6206,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * It is one word, stored with a release, and it keeps the two
 		 * paths reading alike.
 		 */
-		if (!ft->rekey_always_coherent) {
+		if (!ft->rekey_always_coherent && !ft->exclusive) {
 			own_gp = true;
 			FT_BG_TALLY(ft_bg_gp_coherent);
 		} else
@@ -6285,7 +6297,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		ft_bulk_self_depth++;
 		return;
 	}
-	if (ft_bulk_gate_gp_pending(ft)) {
+	if (lock && ft_bulk_gate_gp_pending(ft)) {
 		/*
 		 * PIGGYBACK, and go QUIESCENT while doing it.  Under a
 		 * quiescent-state flavor (QSBR) a registered thread counts as
@@ -6346,7 +6358,8 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 	 * (done never passes started), so every word published before us
 	 * is covered.
 	 */
-	pthread_mutex_unlock(&ft->move_gate_lock);
+	if (lock)
+		pthread_mutex_unlock(&ft->move_gate_lock);
 	FT_BA_GATE_NOTE();
 		ft_bulk_self_depth++;
 }
@@ -6447,6 +6460,7 @@ void ft_bulk_gate_enter(struct cds_ft *ft, enum ft_bulk_kind kind)
  * swap trie of a graft_swap.  Each is exclusive for the whole call: the
  * entry refuses a shared one with CDS_FT_STATUS_BUSY_ERROR.  So no point
  * op runs on it during the call, and the bump may come anywhere in it.
+ * For the same reason, the bump needs no lock and no ordering.
  * An iterator positioned on that trie before the call then re-derives
  * (ft_point_needs_rederive).  A shared source would also need a bump
  * after its flip, as ft_bulk_gate_exit does.
@@ -6454,9 +6468,7 @@ void ft_bulk_gate_enter(struct cds_ft *ft, enum ft_bulk_kind kind)
 static inline
 void ft_gate_gen_bump_source(struct cds_ft *ft)
 {
-	pthread_mutex_lock(&ft->move_gate_lock);
-	uatomic_store(&ft->gate_gen, ft->gate_gen + 1, CMM_RELEASE);
-	pthread_mutex_unlock(&ft->move_gate_lock);
+	uatomic_store(&ft->gate_gen, ft->gate_gen + 1, CMM_RELAXED);
 }
 
 /*
@@ -6519,13 +6531,17 @@ static __attribute__((destructor)) void ft_txn_open_report(void)
 static inline
 void ft_bulk_gate_exit(struct cds_ft *ft, enum ft_bulk_kind kind)
 {
+	/* An exclusive trie needs no mutex here: see ft_bulk_gate_enter_gp. */
+	bool lock = !ft->exclusive;
+
 	/* Reverse of the acquire order: @bulk_lock is INSIDE the gate. */
 	ft_bulk_lock_exit(ft);
 	ft_bulk_self_depth--;
 #ifdef FT_DEBUG_BULK_ELEV
 	ft_bulk_gate_depth--;		/* see @ft_bulk_elev_self */
 #endif
-	pthread_mutex_lock(&ft->move_gate_lock);
+	if (lock)
+		pthread_mutex_lock(&ft->move_gate_lock);
 	/*
 	 * Each word clears on ITS OWN refcount reaching zero.  No grace period
 	 * on the way out.  A peer that still sees a word set merely runs the
@@ -6585,7 +6601,8 @@ void ft_bulk_gate_exit(struct cds_ft *ft, enum ft_bulk_kind kind)
 		}
 #endif
 	}
-	pthread_mutex_unlock(&ft->move_gate_lock);
+	if (lock)
+		pthread_mutex_unlock(&ft->move_gate_lock);
 }
 
 static inline

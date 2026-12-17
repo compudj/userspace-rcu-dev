@@ -371,8 +371,7 @@ The report is ft-mythos/excl-audit/graft.md.
   which graft stores early is the parent slot of a node the walk climbs.
 - The root graft and a graft into a trie with rank state still raise
   the bulk gate.  On an exclusive destination the gate waits for no
-  grace period (`ft_bulk_state_has_consumer()` is false), but it still
-  takes the gate mutex.  Dropping the gate is left to the bulk ops.
+  grace period and takes no mutex (see the end of this section).
 - `cds_ft_graft_swap` and `cds_ft_merge` call the same body, but stay
   on the engine.  They are bulk ops, which are audited and adapted
   later (D1).
@@ -453,9 +452,10 @@ the publish slot, or the source detach when there is no such copy:
 
   A search agrees.  It ran every rekey merge on every set of two to four
   keys, of up to 3 bytes over three letters, and of up to 5 bytes over
-  two letters.  It also ran random sets of up to 60 keys.  That is 947
-  million rekeys on an exclusive trie, in 6 group modes, and neither
-  check fired.  If one does, the D2 check stops the process.
+  two letters.  It also ran random sets of up to 60 keys.  That is 2.8
+  billion rekeys on an exclusive trie, in 6 group modes and 3 builds
+  (default, no compression, no skip-compression), and neither check
+  fired.  If one does, the D2 check stops the process.
 - A temporary probe reported each allocation between the first store and
   the commit, over the twin test.  Two are left.  One is the hash index
   of the glue's fences (ft_glue_fidx_sync).  When it cannot grow, the
@@ -474,8 +474,17 @@ the publish slot, or the source detach when there is no such copy:
   the edges of the ordered list, have no fault knob.  Without the
   reserve in the split build, the test stops on the D2 check.
 
-A rekey still waits for a grace period at its move gate, also on an
-exclusive trie.  That is a cost only, and is left for later.
+On an exclusive trie, the bulk gate now takes no mutex and waits for no
+grace period.  The op still stores the gate's words and bumps its
+generation.  So an iterator positioned before the op finds that its
+position is stale.  A rekey also frees the old top of the source at once
+now.  Before, it used the compactor's free, which defers even on an
+exclusive trie.
+
+`test_plain_no_wait` checks this for the point ops, `cds_ft_graft` and
+the two rekeys.  Its group uses a copy of the RCU flavor which counts each
+grace period, barrier, poll and deferred free.  None of these ops makes
+any.
 
 ### 9.5 Not covered
 

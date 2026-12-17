@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 451 in every build, and 531
+ * NR_TESTS_DLM_FAULT groups counted above: 452 in every build, and 532
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (531 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (532 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (451 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (452 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -41441,6 +41441,181 @@ static int test_plain_bulk_oom(void)
 #endif
 }
 
+/*
+ * Counts of the calls which the library makes through the flavor of
+ * test_plain_no_wait: the waits for readers, then the deferred frees.
+ */
+enum plain_wait {
+	PLAIN_WAIT_SYNC,	/* synchronize_rcu */
+	PLAIN_WAIT_BARRIER,	/* rcu_barrier */
+	PLAIN_WAIT_POLL,	/* start_poll_synchronize_rcu */
+	PLAIN_WAIT_CALL_RCU,	/* call_rcu */
+	PLAIN_WAIT_NR,
+};
+static unsigned long plain_wait_count[PLAIN_WAIT_NR];
+
+static void plain_count_sync(void)
+{
+	uatomic_inc(&plain_wait_count[PLAIN_WAIT_SYNC]);
+	rcu_flavor.update_synchronize_rcu();
+}
+
+static void plain_count_barrier(void)
+{
+	uatomic_inc(&plain_wait_count[PLAIN_WAIT_BARRIER]);
+	rcu_flavor.barrier();
+}
+
+static struct urcu_gp_poll_state plain_count_poll(void)
+{
+	uatomic_inc(&plain_wait_count[PLAIN_WAIT_POLL]);
+	return rcu_flavor.update_start_poll_synchronize_rcu();
+}
+
+static void plain_count_call_rcu(struct rcu_head *head,
+		void (*func)(struct rcu_head *head))
+{
+	uatomic_inc(&plain_wait_count[PLAIN_WAIT_CALL_RCU]);
+	rcu_flavor.update_call_rcu(head, func);
+}
+
+/*
+ * An op on an exclusive trie waits for no reader, and defers no free.  The
+ * trie's group uses a copy of the RCU flavor which counts these calls.  Run
+ * the ops of test_plain_twin, and check after each one that the counts did
+ * not move.
+ *
+ * At the end of each mode, the test makes the trie shared again and runs
+ * one rekey on it.  That rekey must wait.  This shows that the counts see
+ * the library's calls.
+ */
+static int test_plain_no_wait(void)
+{
+	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3, 4, 5, 6, 7 };
+	struct rcu_flavor_struct flavor = rcu_flavor;
+	unsigned long nr_ok[8] = { 0 };
+	int mode, ret = 0;
+
+	flavor.update_synchronize_rcu = plain_count_sync;
+	flavor.barrier = plain_count_barrier;
+	flavor.update_start_poll_synchronize_rcu = plain_count_poll;
+	flavor.update_call_rcu = plain_count_call_rcu;
+	for (mode = 0; mode < 12 && !ret; mode++) {
+		int list = mode & 1, fine = !(mode & 2), rank = mode >= 4;
+		int unc = mode >= 8;
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *g;
+		struct cds_ft *tw[2];
+		struct cds_ft_iter *it[2];
+		unsigned int seed = 99u + (unsigned int) mode, op, i;
+		unsigned long before[PLAIN_WAIT_NR];
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+		    cds_ft_group_attr_set_rank_stats(attr, rank) < 0 ||
+		    (unc && cds_ft_group_attr_set_rank_uncounted_depth(attr,
+				2) < 0) ||
+		    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+		    cds_ft_group_attr_set_writer_sync(attr, fine ?
+				CDS_FT_WRITER_LOCK_FINE :
+				CDS_FT_WRITER_LOCK_COARSE) < 0 ||
+		    cds_ft_group_create_flavor(attr, &g, &flavor) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		/* plain_twin_merge_pair() wants a pair: the second is spare. */
+		for (i = 0; i < 2; i++) {
+			if (cds_ft_create(g, NULL, &tw[i]) < 0 ||
+					cds_ft_iter_create(tw[i], &it[i]) < 0)
+				abort();
+			cds_ft_make_exclusive(tw[i]);
+		}
+		for (op = 1; op <= 4000 && !ret; op++) {
+			unsigned int kind = kinds[(unsigned int) rand_r(&seed) %
+				CAA_ARRAY_SIZE(kinds)];
+			struct cds_ft *src = NULL;
+			enum cds_ft_status s;
+			char k[12], d[16];
+
+			plain_twin_key(&seed, k);
+			if (kind == 5 || kind == 6) {
+				plain_twin_rekey_dst(&seed, k, d);
+			} else if (kind == 7) {
+				plain_twin_merge_pair(&seed, tw, it, k, d, op);
+			} else if (kind == 4) {
+				/* Graft two keys.  One graft in eight is at the root. */
+				if (cds_ft_create(g, NULL, &src) < 0)
+					abort();
+				cds_ft_make_exclusive(src);
+				rcu_read_lock();
+				(void) plain_twin_op(src, NULL, 0, "ab", op);
+				(void) plain_twin_op(src, NULL, 0, "cab", op);
+				rcu_read_unlock();
+				if (op % 8 == 0)
+					k[0] = '\0';
+			}
+			memcpy(before, plain_wait_count, sizeof(before));
+			if (kind < 4) {
+				rcu_read_lock();
+				s = plain_twin_op(tw[0], it[0], kind, k, op);
+				cds_ft_iter_bind_key(it[0]);
+				rcu_read_unlock();
+			} else if (kind == 4) {
+				s = cds_ft_graft(tw[0], (const uint8_t *) k,
+					strlen(k), src);
+			} else if (kind == 5) {
+				s = cds_ft_rekey_graft(tw[0],
+					(const uint8_t *) d, strlen(d),
+					(const uint8_t *) k, strlen(k));
+			} else {
+				s = cds_ft_rekey_merge(tw[0],
+					(const uint8_t *) d, strlen(d),
+					(const uint8_t *) k, strlen(k));
+			}
+			if (s == CDS_FT_STATUS_OK)
+				nr_ok[kind]++;
+			for (i = 0; i < PLAIN_WAIT_NR; i++) {
+				if (plain_wait_count[i] == before[i])
+					continue;
+				diag("plain_no_wait: mode %d op %u kind %u: "
+					"%lu calls of type %u", mode, op, kind,
+					plain_wait_count[i] - before[i], i);
+				ret = -1;
+			}
+			if (src) {
+				if (s != CDS_FT_STATUS_OK && drain_trie(src))
+					ret = -1;
+				cds_ft_destroy(src);
+			}
+			rcu_quiescent_state();
+		}
+		cds_ft_make_shared(tw[0]);
+		cds_ft_make_shared(tw[1]);
+		before[PLAIN_WAIT_SYNC] = plain_wait_count[PLAIN_WAIT_SYNC];
+		(void) cds_ft_rekey_graft(tw[0], (const uint8_t *) "b", 1,
+			(const uint8_t *) "a", 1);
+		if (plain_wait_count[PLAIN_WAIT_SYNC] ==
+				before[PLAIN_WAIT_SYNC]) {
+			diag("plain_no_wait: mode %d: the rekey of a shared "
+				"trie did not wait", mode);
+			ret = -1;
+		}
+		for (i = 0; i < 2; i++) {
+			cds_ft_iter_destroy(it[i]);
+			if (drain_trie(tw[i]))
+				ret = -1;
+		}
+		rcu_barrier();
+		cds_ft_destroy(tw[0]);
+		cds_ft_destroy(tw[1]);
+		cds_ft_group_destroy(g);
+	}
+	diag("plain_no_wait: ops which succeeded: %lu inserts, %lu removes, "
+		"%lu replaces, %lu grafts, %lu rekey grafts, %lu rekey merges",
+		nr_ok[0] + nr_ok[1], nr_ok[2], nr_ok[3], nr_ok[4], nr_ok[5],
+		nr_ok[6] + nr_ok[7]);
+	return ret;
+}
+
 static int test_rekey_cut_rank_balance(void)
 {
 	int list, merge;
@@ -57824,6 +57999,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_plain_twin);
 	RUN_TEST(test_plain_late_failure_aborts);
 	RUN_TEST(test_plain_bulk_oom);
+	RUN_TEST(test_plain_no_wait);
 
 	rcu_barrier();
 	rcu_unregister_thread();

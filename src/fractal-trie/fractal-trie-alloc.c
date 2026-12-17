@@ -4574,8 +4574,8 @@ void cds_ft_free_cell_deferred(struct cds_ft *ft, struct ft_meta_core *core)
  * can run after cds_ft_compact_end, when frees use the caches again.  A
  * cached slot would keep its range resident.  A program which calls
  * rcu_barrier() after cds_ft_compact would then not get that memory
- * back.  The other callers (the old root, the rekey's old S_top) are
- * rare, so their arena lock costs little.
+ * back.  The other caller, the test hook _cds_ft_debug_cow_replace_root,
+ * is rare, so its arena lock costs little.
  */
 /*
  * ☠ THE LEAK BALANCE IS THIS FUNCTION'S JOB, NOT ITS CALLERS'.
@@ -4584,7 +4584,7 @@ void cds_ft_free_cell_deferred(struct cds_ft *ft, struct ft_meta_core *core)
  * free_compressed_node bump the balance around cds_ft_free_item.  This
  * entry has no wrapper.  So for a long time each caller was expected to
  * bump the balance by hand.  Three of the five did not:
- *  - the rekey's old S_top;
+ *  - the rekey's old S_top (the rekey has since left this function);
  *  - the old root;
  *  - one compaction site.
  *

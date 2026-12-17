@@ -9897,8 +9897,10 @@ cells_done:
 		if (glue.old_dir_replace.old_body)
 			free_cds_ft_node(ft, glue.old_dir_replace.old_body);
 		/*
-		 * Old S_top after the grace period -- but ONLY when nothing else
-		 * already owns its reclaim.  TWO other owners exist:
+		 * Free the old S_top like any retired node: at once on an
+		 * exclusive trie, after a grace period otherwise.  But do it
+		 * ONLY when nothing else already owns its reclaim.  TWO other
+		 * owners exist:
 		 *
 		 *  - the MERGE retires S_top through @src_glue's free list, so
 		 *    ft_glue_free_old above already owns it;
@@ -9908,13 +9910,13 @@ cells_done:
 		 *    arms the drop.  So the build put it on the GLUE free
 		 *    list, which is again ft_glue_free_old's.
 		 *
-		 * Freeing it here as well call_rcu's ONE rcu_head TWICE.  The
+		 * On a shared trie, freeing it here as well would call_rcu its
+		 * ONE rcu_head TWICE.  The
 		 * second enqueue self-links the wfcq node.  After that the
 		 * call_rcu worker spins at 100% CPU and every later rcu
-		 * barrier hangs.  This is INVISIBLE to the suite, to ASAN
-		 * (arena-allocated) and to the DEBUG_COUNTERS balance
-		 * (cds_ft_free_item_deferred bumps no counter).  The damage
-		 * lands in the callback queue long after the op returns.
+		 * barrier hangs.  This is INVISIBLE to the suite and to ASAN
+		 * (arena-allocated).  The damage lands in the callback queue
+		 * long after the op returns.
 		 * Measured: one cut rekey, 3 s idle, then urcu_qsbr_barrier()
 		 * never returns.
 		 */
@@ -9945,8 +9947,16 @@ cells_done:
 				ft_glue_frees_node(&glue,
 					cds_ft_metadata_to_item(s_top_meta));
 
-			if (!glue_frees)
-				cds_ft_free_item_deferred(ft, s_top_meta);
+			if (!glue_frees) {
+				struct cds_ft_inode *old =
+					cds_ft_metadata_to_item(s_top_meta);
+
+				if (s_top_compressed)
+					free_compressed_node(ft,
+						(struct cds_ft_compressed_node *) old);
+				else
+					free_cds_ft_node(ft, old);
+			}
 		}
 		if (fresh_cell) {
 			assert(fresh_cell->parent);
