@@ -2096,12 +2096,16 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 			s = cds_ft_lookup_gt(ft, st->iter);
 		resume_inclusive = false;	/* only the first lookup re-attempts */
 		st->started = true;
+		/*
+		 * A leaf with a bad stored key length has no key to descend
+		 * by (cds_ft_group_attr_set_key_len_offset).  Leave its path
+		 * where it is, and step to the next key on the ordered list.
+		 */
+		while (s == CDS_FT_STATUS_OK && cds_ft_iter_get_key(st->iter,
+				key, sizeof(key), &key_len) ==
+				CDS_FT_STATUS_INVALID_ARGUMENT_ERROR)
+			s = cds_ft_next(ft, st->iter);
 		if (s != CDS_FT_STATUS_OK) {	/* NOT_FOUND or error: finished */
-			st->done = true;
-			break;
-		}
-		if (cds_ft_iter_get_key(st->iter, key, sizeof(key),
-				&key_len) != CDS_FT_STATUS_OK) {
 			st->done = true;
 			break;
 		}

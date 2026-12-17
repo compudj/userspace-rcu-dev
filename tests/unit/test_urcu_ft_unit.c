@@ -34472,6 +34472,7 @@ static int test_bad_stored_key_len(void)
 		struct cds_ft_group *group;
 		struct cds_ft_iter *iter;
 		struct cds_ft *ft;
+		const struct cds_ft_cell *before[3], *after[3], *cur;
 		struct cds_ft_iter *copy;
 		uint8_t out[16];
 		size_t len;
@@ -34579,6 +34580,29 @@ static int test_bad_stored_key_len(void)
 				"remove"))
 			ret = -1;
 #undef BKL_POSITION
+		/*
+		 * Compaction cannot move the path of the bad leaf (key 1).  It
+		 * must step past it: the cells of keys 0 and 2 both move.
+		 */
+		if (cds_ft_cell_next_batch(ft, NULL, before, 3, &len, &cur) !=
+				CDS_FT_STATUS_OK || len != 3)
+			abort();
+		rcu_read_unlock();
+		if (cds_ft_compact(ft) != CDS_FT_COMPACT_DONE) {
+			fprintf(stderr, "bad stored key length, map %d: "
+				"compaction is not done\n", map);
+			ret = -1;
+		}
+		rcu_read_lock();
+		if (cds_ft_cell_next_batch(ft, NULL, after, 3, &len, &cur) !=
+				CDS_FT_STATUS_OK || len != 3)
+			abort();
+		if (before[0] == after[0] || before[2] == after[2]) {
+			fprintf(stderr, "bad stored key length, map %d: "
+				"compaction left the cell of key %d\n", map,
+				before[0] == after[0] ? 0 : 2);
+			ret = -1;
+		}
 		/* The iterator still works.  Remove each node by its key. */
 		for (i = 0; i < 3; i++) {
 			cds_ft_iter_set_key(iter, keys[i], 8);
