@@ -1077,7 +1077,8 @@ enum cds_ft_status cds_ft_lookup_longest_match_key(struct cds_ft *ft,
  *
  * These functions use a cds_ft_iter to hold input key, output key,
  * result node, status, and cached position. Set the input key
- * with cds_ft_iter_set_key() before calling.
+ * with cds_ft_iter_set_key() before calling, or keep the current key
+ * which an earlier operation left (see below).
  *
  * The @ft argument must be the trie the iterator was created for
  * (cds_ft_iter_create). The descent uses @ft while the key handling
@@ -1103,9 +1104,34 @@ enum cds_ft_status cds_ft_lookup_longest_match_key(struct cds_ft *ft,
  */
 
 /*
+ * The current key of an iterator is the key cds_ft_iter_get_key() returns.
+ * The lookups by key and the walk change it as follows.
+ *
+ * - cds_ft_iter_set_key() sets it.
+ * - An operation which finds a node sets it to the key of that node.
+ * - cds_ft_lookup_partial() and cds_ft_lookup_longest_match() cut it to the
+ *   part which matched.  If they match nothing, set a key before the next
+ *   lookup.
+ * - A cds_ft_lookup() which finds nothing leaves it unchanged.  So does a
+ *   cds_ft_next() or cds_ft_prev() which goes past the last or the first
+ *   key.
+ * - After cds_ft_lookup_first() or cds_ft_lookup_last() found nothing, do
+ *   not rely on it: set a key.
+ *
+ * cds_ft_lookup(), cds_ft_lookup_partial() and cds_ft_lookup_longest_match()
+ * search for the current key.  So they can follow a walk with no
+ * cds_ft_iter_set_key() in between.
+ *
+ * After a walk, the library may still read the current key from the node the
+ * walk is on.  So the key is part of the cached position.  Call
+ * cds_ft_iter_bind_key() before you drop the RCU read-side lock, as for any
+ * operation which reuses the position.
+ */
+
+/*
  * cds_ft_lookup - Look up a node by key (iterator-based).
  * @ft: The Fractal Trie.
- * @iter: Iterator with key set via cds_ft_iter_set_key().
+ * @iter: Iterator.  The lookup is for its current key.
  *        On return, the iterator holds the result node, status,
  *        and cached position.
  *
@@ -1121,7 +1147,7 @@ enum cds_ft_status cds_ft_lookup(struct cds_ft *ft,
  * cds_ft_lookup_partial - Look up by key, find closest partial match
  *                         (iterator-based).
  * @ft: The Fractal Trie.
- * @iter: Iterator with key set via cds_ft_iter_set_key().
+ * @iter: Iterator.  The lookup is for its current key.
  *        On return, the iterator holds the result node, status,
  *        and cached position. The iterator's key length is set to
  *        the matching sub-key length, and the result node is the
@@ -1139,7 +1165,7 @@ enum cds_ft_status cds_ft_lookup_partial(struct cds_ft *ft,
  * cds_ft_lookup_longest_match - Find how far the key matches the trie
  *                               (iterator-based).
  * @ft: The Fractal Trie.
- * @iter: Iterator with key set via cds_ft_iter_set_key().
+ * @iter: Iterator.  The lookup is for its current key.
  *        On return, the iterator's key length is set to the longest
  *        matching sub-key length. This is the deepest position in
  *        the trie that matches a prefix of the input key, including

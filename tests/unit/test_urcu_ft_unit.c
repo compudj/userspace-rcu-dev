@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 452 in every build, and 532
+ * NR_TESTS_DLM_FAULT groups counted above: 454 in every build, and 534
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (532 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (534 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (452 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (454 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34053,6 +34053,235 @@ static int test_remove_all_after_walk_stale_head_near(void)
 }
 
 /*
+ * An exact, partial or longest-match lookup through an iterator which a
+ * walk positioned, with no cds_ft_iter_set_key() in between.  It must look
+ * up the iterator's current key: the key cds_ft_iter_get_key() returns.
+ *
+ * A walk of the ordered list does not write the key to the front of the
+ * iterator's buffer.  The front still holds the last key which was set.
+ *
+ * The trie holds three keys.  The buffer is set to the last one, and the
+ * walk stops on the second one.  The group configurations differ in where
+ * the current key is after the walk:
+ *  - 0: variable length.  The key and its length come from the structure.
+ *  - 1: fixed length, equal to the maximum.
+ *  - 2: fixed length, one byte below the maximum.  Reading the key writes
+ *       it to the end of the buffer, over part of the front.
+ *  - 3: fixed length, key read from the leaf.
+ *  - 4: no ordered list.  The walk descends, and writes the front.
+ */
+#define LAW_NR_CONFIGS	5
+
+static struct cds_ft *law_create(int config, struct cds_ft_group **group_out)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (config != 0 && cds_ft_group_attr_set_key_len(attr, 8) < 0)
+		abort();
+	if (config == 2 && cds_ft_group_attr_set_max_key_len(attr, 9) < 0)
+		abort();
+	if (config == 3 && cds_ft_group_attr_set_speculative_key_offset(attr,
+			offsetof(struct ft_test_node, key)) < 0)
+		abort();
+	if (cds_ft_group_attr_set_ordered_list(attr, config != 4) < 0)
+		abort();
+	if (cds_ft_group_create(attr, group_out) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(*group_out, NULL, &ft) < 0)
+		abort();
+	return ft;
+}
+
+typedef enum cds_ft_status (*law_lookup_fn)(struct cds_ft *ft,
+		struct cds_ft_iter *iter);
+
+static int law_check(struct cds_ft *ft, struct cds_ft_iter *iter,
+		law_lookup_fn fn, const struct ft_test_node *want,
+		const uint8_t *want_key, int config, const char *name)
+{
+	enum cds_ft_status s = fn(ft, iter);
+	uint8_t out[16];
+	size_t len = 0;
+
+	if (s != CDS_FT_STATUS_OK || cds_ft_iter_node(iter) != &want->node) {
+		fprintf(stderr, "lookup after walk, config %d, %s: %s, node %p "
+			"(want %p)\n", config, name,
+			cds_ft_status_to_string(s),
+			(void *) cds_ft_iter_node(iter), (void *) &want->node);
+		return -1;
+	}
+	if (cds_ft_iter_get_key(iter, out, sizeof(out), &len) !=
+			CDS_FT_STATUS_OK || len != 8 ||
+			memcmp(out, want_key, 8)) {
+		fprintf(stderr, "lookup after walk, config %d, %s: wrong key "
+			"after the lookup (length %zu)\n", config, name, len);
+		return -1;
+	}
+	return 0;
+}
+
+static int test_lookup_after_walk(void)
+{
+	static const uint8_t keys[3][9] = {
+		"aa-11111", "bb-22222", "cc-33333",
+	};
+	static const struct {
+		law_lookup_fn fn;
+		const char *name;
+	} ops[] = {
+		{ cds_ft_lookup, "lookup" },
+		{ cds_ft_lookup_partial, "lookup_partial" },
+		{ cds_ft_lookup_longest_match, "lookup_longest_match" },
+	};
+	int config, ret = 0;
+	unsigned int i, j, get_key;
+
+	for (config = 0; config < LAW_NR_CONFIGS; config++) {
+		struct ft_test_node *n[3];
+		struct cds_ft_group *group;
+		struct cds_ft_iter *iter;
+		struct cds_ft *ft = law_create(config, &group);
+
+		rcu_read_lock();
+		for (i = 0; i < 3; i++) {
+			n[i] = node_alloc(0);
+			memcpy(&n[i]->key, keys[i], 8);
+			if (cds_ft_insert(ft, keys[i], 8, &n[i]->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		}
+		if (cds_ft_iter_create(ft, &iter) < 0)
+			abort();
+		for (i = 0; i < CAA_ARRAY_SIZE(ops); i++) {
+			for (get_key = 0; get_key < 2; get_key++) {
+				uint8_t out[16];
+				size_t len;
+
+				cds_ft_iter_set_key(iter, keys[2], 8);
+				if (cds_ft_lookup_first(ft, iter) !=
+							CDS_FT_STATUS_OK ||
+						cds_ft_next(ft, iter) !=
+							CDS_FT_STATUS_OK ||
+						cds_ft_iter_node(iter) !=
+							&n[1]->node)
+					abort();
+				if (get_key && cds_ft_iter_get_key(iter, out,
+						sizeof(out), &len) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				if (law_check(ft, iter, ops[i].fn, n[1],
+						keys[1], config, ops[i].name))
+					ret = -1;
+				/* Again: the key is now in the buffer. */
+				if (law_check(ft, iter, ops[i].fn, n[1],
+						keys[1], config, ops[i].name))
+					ret = -1;
+				/* A walk continues from the looked up key. */
+				if (cds_ft_next(ft, iter) != CDS_FT_STATUS_OK ||
+						cds_ft_iter_node(iter) !=
+							&n[2]->node) {
+					fprintf(stderr, "lookup after walk, "
+						"config %d, %s: wrong next\n",
+						config, ops[i].name);
+					ret = -1;
+				}
+			}
+			/* Off either end, the last key stays current. */
+			for (j = 0; j < 2; j++) {
+				const unsigned int last = j ? 0 : 2;
+
+				cds_ft_iter_set_key(iter, keys[1], 8);
+				if ((j ? cds_ft_lookup_first(ft, iter) :
+						cds_ft_lookup_last(ft, iter)) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				if ((j ? cds_ft_prev(ft, iter) :
+						cds_ft_next(ft, iter)) !=
+						CDS_FT_STATUS_NOT_FOUND)
+					abort();
+				if (law_check(ft, iter, ops[i].fn, n[last],
+						keys[last], config, j ?
+						"off the start" : "off the end"))
+					ret = -1;
+			}
+		}
+		rcu_read_unlock();
+		cds_ft_iter_destroy(iter);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * The same lookup on a variable-length trie, where a rekey raises its gate
+ * between the walk and the lookup.  The lookup then takes the coherent
+ * path, which copies the search key to the stack first.  The walk leaves the
+ * length unresolved (SIZE_MAX), so the lookup must resolve it before the copy.
+ *
+ *  1. The main thread walks to the first key, in a read-side section.
+ *  2. The gate thread raises the gate, and waits for that section.
+ *  3. The main thread sees the gate raised, and looks the key up.
+ */
+static int test_lookup_after_walk_move_gate(void)
+{
+	struct ft_test_node *n1 = node_alloc(1), *n2 = node_alloc(2);
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	enum cds_ft_status s;
+	struct ris_ctx c;
+	pthread_t gate;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.ft = create_varlen_ft(&group);
+	rcu_read_lock();
+	/* ris_gate_thread moves the subtree at ris_src. */
+	if (cds_ft_insert(c.ft, (const uint8_t *) "\0\1\2\3\4\5\6x", 8,
+				&n1->node) != CDS_FT_STATUS_OK ||
+			cds_ft_insert(c.ft, (const uint8_t *) "zz", 2,
+				&n2->node) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_iter_create(c.ft, &iter) < 0)
+		abort();
+	if (pthread_create(&gate, NULL, ris_gate_thread, &c))
+		abort();
+	rcu_read_lock();
+	if (cds_ft_lookup_first(c.ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &n1->node)
+		abort();
+	uatomic_set(&c.go, 1);
+	while (!_cds_ft_debug_bulk_active(c.ft))
+		caa_cpu_relax();
+	s = cds_ft_lookup(c.ft, iter);
+	if (s != CDS_FT_STATUS_OK || cds_ft_iter_node(iter) != &n1->node) {
+		fprintf(stderr, "lookup after walk, move gate: %s, node %p "
+			"(want %p)\n", cds_ft_status_to_string(s),
+			(void *) cds_ft_iter_node(iter), (void *) &n1->node);
+		ret = -1;
+	}
+	rcu_read_unlock();
+	rcu_thread_offline();
+	uatomic_set(&c.positioned, 1);
+	pthread_join(gate, NULL);
+	rcu_thread_online();
+	if (c.rekey != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "lookup after walk, move gate: rekey: %s\n",
+			cds_ft_status_to_string(c.rekey));
+		ret = -1;
+	}
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -58109,6 +58338,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_remove_all_after_walk_removed_head);
 	RUN_TEST(test_remove_all_after_walk_stale_head);
 	RUN_TEST(test_remove_all_after_walk_stale_head_near);
+	RUN_TEST(test_lookup_after_walk);
+	RUN_TEST(test_lookup_after_walk_move_gate);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);

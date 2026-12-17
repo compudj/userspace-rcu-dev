@@ -333,7 +333,13 @@ enum cds_ft_status ft_lookup_iter_precise_coherent_sc(struct cds_ft *ft,
 	enum cds_ft_status status;
 	size_t klen = iter->key_len;
 
-	if (caa_likely(!ft_move_active(ft)))
+	/*
+	 * The coherent path copies the key to a stack buffer of the maximum
+	 * length.  Send a length which does not fit to the plain descent,
+	 * which refuses it.
+	 */
+	if (caa_likely(!ft_move_active(ft)) ||
+			caa_unlikely(!valid_key_len(ft, klen)))
 		return ft_lookup_iter_precise_sc(ft, iter);
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP_ITER_KEY(lookup_enter, iter);
@@ -352,7 +358,13 @@ enum cds_ft_status ft_lookup_iter_precise_coherent_nosc(struct cds_ft *ft,
 	enum cds_ft_status status;
 	size_t klen = iter->key_len;
 
-	if (caa_likely(!ft_move_active(ft)))
+	/*
+	 * The coherent path copies the key to a stack buffer of the maximum
+	 * length.  Send a length which does not fit to the plain descent,
+	 * which refuses it.
+	 */
+	if (caa_likely(!ft_move_active(ft)) ||
+			caa_unlikely(!valid_key_len(ft, klen)))
 		return ft_lookup_iter_precise_nosc(ft, iter);
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP_ITER_KEY(lookup_enter, iter);
@@ -369,6 +381,8 @@ enum cds_ft_status cds_ft_lookup(struct cds_ft *ft,
 {
 	ft_iter_assert_bound(ft, iter);
 	ft_iter_note_gate(ft, iter);
+	if (!ft_iter_current_key_at_front(iter))
+		return ft_lookup_from_moved_key(ft, iter, ft->lookup_iter_fn);
 	return (*ft->lookup_iter_fn)(ft, iter);
 }
 
@@ -509,6 +523,8 @@ enum cds_ft_status cds_ft_lookup_partial(struct cds_ft *ft,
 {
 	ft_iter_assert_bound(ft, iter);
 	ft_iter_note_gate(ft, iter);
+	if (!ft_iter_current_key_at_front(iter))
+		return ft_lookup_from_moved_key(ft, iter, ft->lookup_partial_iter_fn);
 	return (*ft->lookup_partial_iter_fn)(ft, iter);
 }
 
@@ -686,5 +702,7 @@ enum cds_ft_status cds_ft_lookup_longest_match(struct cds_ft *ft,
 {
 	ft_iter_assert_bound(ft, iter);
 	ft_iter_note_gate(ft, iter);
+	if (!ft_iter_current_key_at_front(iter))
+		return ft_lookup_from_moved_key(ft, iter, ft->lookup_longest_match_iter_fn);
 	return (*ft->lookup_longest_match_iter_fn)(ft, iter);
 }

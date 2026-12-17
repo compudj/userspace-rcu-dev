@@ -668,6 +668,74 @@ void ft_iter_materialize_key(struct cds_ft_iter *iter)
 	}
 }
 
+/*
+ * Bring the current key to the front of iter_key, for a lookup which
+ * searches for the iterator's current key (cds_ft_lookup, _partial and
+ * _longest_match).  Those read the front of the buffer.  Two things leave
+ * the key elsewhere:
+ *  - A step of the ordered list (ft_ord_cell_iter_land) writes neither the
+ *    key nor, on a variable-length group, the length.  The key comes from
+ *    the node it landed on.
+ *  - Reading the key with an up-walk leaves it at the end of the buffer
+ *    (@key_off).
+ *
+ * Copy from the node only while the cached position is valid.  After
+ * cds_ft_iter_bind_key(), or on an UNCACHED iterator, the buffer already
+ * holds the key.  The node may then be freed, because the caller may have
+ * left its read-side section.
+ *
+ * Forget the cell, since the buffer now holds the key.
+ *
+ * This is the cold part.  Call it through ft_iter_current_key_to_front(),
+ * or through ft_lookup_from_moved_key() on a lookup path: they keep the
+ * test for a key already at the front inline.
+ */
+static __attribute__((noinline, cold))
+void ft_iter_current_key_to_front_slow(struct cds_ft_iter *iter)
+{
+	if (iter->cache_valid && iter->node &&
+			iter->ord_cell_node == iter->node) {
+		ft_iter_materialize_key(iter);
+	} else if (iter->key_off) {
+		memmove(iter_key(iter), iter_key(iter) + iter->key_off,
+			iter->key_len);
+		iter->key_off = 0;
+	}
+	iter->ord_cell = NULL;
+	iter->ord_cell_node = NULL;
+	urcu_assert_debug(iter->key_len != FT_ITER_KEY_LEN_LAZY);
+}
+
+/* Return true if the current key of @iter is at the front of iter_key. */
+static inline_lookup
+bool ft_iter_current_key_at_front(const struct cds_ft_iter *iter)
+{
+	return caa_likely(!iter->ord_cell_node && !iter->key_off);
+}
+
+static inline_lookup
+void ft_iter_current_key_to_front(struct cds_ft_iter *iter)
+{
+	if (!ft_iter_current_key_at_front(iter))
+		ft_iter_current_key_to_front_slow(iter);
+}
+
+/*
+ * Bring the current key of @iter to the front of iter_key, then look it up
+ * with @fn.  The lookups by the current key call this when the key is
+ * elsewhere.
+ *
+ * This is out of line so that cds_ft_lookup(), cds_ft_lookup_partial() and
+ * cds_ft_lookup_longest_match() stay a test and a tail call.  A call in
+ * their body would make them set up a stack frame on each lookup.
+ */
+static __attribute__((noinline, cold))
+enum cds_ft_status ft_lookup_from_moved_key(struct cds_ft *ft,
+		struct cds_ft_iter *iter, cds_ft_lookup_iter_fn fn)
+{
+	ft_iter_current_key_to_front_slow(iter);
+	return fn(ft, iter);
+}
 
 /*
  * Land an ordinal-cell walk result on @iter: materialize the head's key from
@@ -687,6 +755,17 @@ enum cds_ft_status ft_ord_cell_iter_land(struct cds_ft *ft,
 		iter->ord_cell = NULL;
 		iter->ord_cell_node = NULL;
 		iter->cache_valid = false;
+		/*
+		 * An unresolved length means that the key is still in the node
+		 * of the old position, which this landing forgets.  Make the
+		 * current key empty.  Only cds_ft_lookup_first and _last get
+		 * here with such a length, on an empty list: a step saves its
+		 * key before it lands.
+		 */
+		if (iter->key_len == FT_ITER_KEY_LEN_LAZY) {
+			iter->key_len = 0;
+			iter->key_off = 0;
+		}
 		iter_debug_path_update(iter);
 		iter->status = CDS_FT_STATUS_NOT_FOUND;
 		return iter->status;

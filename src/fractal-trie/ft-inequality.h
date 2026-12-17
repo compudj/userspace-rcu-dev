@@ -2114,9 +2114,16 @@ enum cds_ft_status cds_ft_lookup_inequality_impl(struct cds_ft *ft,
 		}
 
 		/* Sentinel topology: off-the-end resolves to the sentinel pseudo-cell;
-		 * map it to NULL so iter_land reports NOT_FOUND (end of list). */
-		if (ft_ord_is_end(ft, nxt))
+		 * map it to NULL so iter_land reports NOT_FOUND (end of list).
+		 *
+		 * The key the walk was on stays the current key, as after a
+		 * descent which finds nothing.  Copy it to the buffer now:
+		 * iter_land then forgets the node which holds it.
+		 */
+		if (ft_ord_is_end(ft, nxt)) {
 			nxt = NULL;
+			ft_iter_materialize_key(iter);
+		}
 		ft_ord_cell_iter_land(ft, iter, nxt);
 #ifndef FT_NO_ORD_PREFETCH
 		/* One-hop NTA prefetch of the cell the next call will land on. */
