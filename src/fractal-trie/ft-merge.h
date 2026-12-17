@@ -733,6 +733,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 	unsigned long total_keys = 0;
 	bool tracked = false;
 	unsigned int b, s_fb = 0, d_fb = 0;
+	struct ft_byte_set bytes = { 0 };
 	struct ft_held_anchor d_ov_held = { 0 };	/* this frame's dst overlap fence */
 	bool d_ov_fenced = false;
 	struct ft_held_anchor s_ov_held = { 0 };	/* and the src side's, when @fence_src */
@@ -907,11 +908,19 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 	 * byte, reference the child (internal side) or materialize it
 	 * (compressed side).
 	 */
-	if (S_comp)
+	if (S_comp) {
 		s_fb = cn_s->key_bytes[off_s];
-	if (D_comp)
+		bytes.w[s_fb / 64] |= 1ULL << (s_fb % 64);
+	} else if (!S_ext) {
+		ft_node_add_child_bytes(S, &bytes);
+	}
+	if (D_comp) {
 		d_fb = cn_d->key_bytes[off_d];
-	for (b = 0; b < FT_ENTRY_PER_NODE; b++) {
+		bytes.w[d_fb / 64] |= 1ULL << (d_fb % 64);
+	} else if (!D_ext) {
+		ft_node_add_child_bytes(D, &bytes);
+	}
+	while (ft_byte_set_pop(&bytes, &b)) {
 		struct cds_ft_inode_flag *sc = NULL, *dc = NULL, *child;
 		struct cds_ft_inode *old = NULL;
 		bool sc_present, dc_present;
@@ -1112,7 +1121,8 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 	 * or materialized) stores its parent immediately, through defer_edge's
 	 * is_fresh fast path.  A referenced live child truly defers to commit.
 	 */
-	for (b = 0; b < FT_ENTRY_PER_NODE; b++) {
+	ft_node_add_child_bytes(M, &bytes);
+	while (ft_byte_set_pop(&bytes, &b)) {
 		struct cds_ft_inode_flag **slot;
 		struct cds_ft_inode_flag *child =
 			ft_node_get_nth_skip(M, &slot, (uint8_t) b, FT_PF_NONE);
@@ -1200,6 +1210,7 @@ void ft_merge_count(struct cds_ft *ft, struct cds_ft_inode_flag *S, unsigned int
 	bool S_ext, D_ext, S_comp, D_comp;
 	struct cds_ft_node *S_leaf, *D_leaf;
 	unsigned int b, s_fb = 0, d_fb = 0;
+	struct ft_byte_set bytes = { 0 };
 
 	S = ft_resolve_skip_compressed(ft, S);
 	D = ft_resolve_skip_compressed(ft, D);
@@ -1253,11 +1264,19 @@ void ft_merge_count(struct cds_ft *ft, struct cds_ft_inode_flag *S, unsigned int
 		return;
 	}
 	cnt->nb++;		/* fresh branch M */
-	if (S_comp)
+	if (S_comp) {
 		s_fb = cn_s->key_bytes[off_s];
-	if (D_comp)
+		bytes.w[s_fb / 64] |= 1ULL << (s_fb % 64);
+	} else if (!S_ext) {
+		ft_node_add_child_bytes(S, &bytes);
+	}
+	if (D_comp) {
 		d_fb = cn_d->key_bytes[off_d];
-	for (b = 0; b < FT_ENTRY_PER_NODE; b++) {
+		bytes.w[d_fb / 64] |= 1ULL << (d_fb % 64);
+	} else if (!D_ext) {
+		ft_node_add_child_bytes(D, &bytes);
+	}
+	while (ft_byte_set_pop(&bytes, &b)) {
 		struct cds_ft_inode_flag *sc = NULL, *dc = NULL;
 		bool sc_present, dc_present;
 

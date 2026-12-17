@@ -879,6 +879,46 @@ int ft_popcount_2l_dir_byte(uint64_t root, uint64_t subs_lo, uint64_t subs_hi,
 }
 
 /*
+ * Load the bitmaps of a 2-level popcount node, in the form which
+ * ft_popcount_2l_dir_byte() takes.  Return @lo_bits, the number of low
+ * bits of a byte which index its sub-bitmap group.
+ */
+static inline_lookup
+unsigned int ft_popcount_2l_load_bitmaps(const struct cds_ft_type *type,
+		struct cds_ft_inode *node,
+		uint64_t *root, uint64_t *subs_lo, uint64_t *subs_hi)
+{
+	unsigned int max_lc = type->max_child;
+
+	*subs_hi = 0;
+	if (max_lc == 6) {			/* scan_32_8: 5+3 */
+		*root = ft_pc_bm32(node, 0);
+		*subs_lo = ft_pc_bm64(node, 8);
+		return 3;
+	} else if (max_lc == 3) {		/* scan_16_16_max_3: 4+4 packed */
+		uint64_t bms = ft_pc_bm64(node, 0);
+
+		*root = (uint16_t) bms;
+		*subs_lo = bms >> 16;
+		return 4;
+#if (CAA_BITS_PER_LONG < 64)
+	} else if (max_lc == 5) {		/* scan_16_16_max_5: 5 x u16, 80-bit concat */
+		const uint16_t *s = (const uint16_t *) &node->data[2];
+
+		*root = ft_pc_bm16(node, 0);
+		*subs_lo = (uint64_t) s[0] | ((uint64_t) s[1] << 16)
+			| ((uint64_t) s[2] << 32) | ((uint64_t) s[3] << 48);
+		*subs_hi = s[4];		/* top group -> bits 64..79 */
+		return 4;
+#endif
+	} else {				/* scan_64_4: 6+2 (max 12/14/16) */
+		*root = ft_pc_bm64(node, 0);
+		*subs_lo = ft_pc_bm64(node, 8);
+		return 2;
+	}
+}
+
+/*
  * Find the leftmost (FT_LEFT: largest v < n) or rightmost (FT_RIGHT:
  * smallest v > n) populated entry.
  *
@@ -901,36 +941,13 @@ struct cds_ft_inode_flag *ft_popcount_2l_node_get_direction(
 		enum ft_direction dir)
 {
 	unsigned int max_lc = type->max_child;
-	uint64_t root, subs_lo, subs_hi = 0;
+	uint64_t root, subs_lo, subs_hi;
 	unsigned int lo_bits, nr_groups;
 
 	assert(dir == FT_LEFT || dir == FT_RIGHT);
 
-	if (max_lc == 6) {			/* scan_32_8: 5+3 */
-		root = ft_pc_bm32(node, 0);
-		subs_lo = ft_pc_bm64(node, 8);
-		lo_bits = 3;
-	} else if (max_lc == 3) {		/* scan_16_16_max_3: 4+4 packed */
-		uint64_t bms = ft_pc_bm64(node, 0);
-
-		root = (uint16_t) bms;
-		subs_lo = bms >> 16;
-		lo_bits = 4;
-#if (CAA_BITS_PER_LONG < 64)
-	} else if (max_lc == 5) {		/* scan_16_16_max_5: 5 x u16, 80-bit concat */
-		const uint16_t *s = (const uint16_t *) &node->data[2];
-
-		root = ft_pc_bm16(node, 0);
-		subs_lo = (uint64_t) s[0] | ((uint64_t) s[1] << 16)
-			| ((uint64_t) s[2] << 32) | ((uint64_t) s[3] << 48);
-		subs_hi = s[4];		/* top group -> bits 64..79 */
-		lo_bits = 4;
-#endif
-	} else {				/* scan_64_4: 6+2 (max 12/14/16) */
-		root = ft_pc_bm64(node, 0);
-		subs_lo = ft_pc_bm64(node, 8);
-		lo_bits = 2;
-	}
+	lo_bits = ft_popcount_2l_load_bitmaps(type, node, &root, &subs_lo,
+			&subs_hi);
 	nr_groups = (unsigned int) __builtin_popcountll(root);
 	cmm_smp_rmb();	/* read bitmaps before pointers */
 	for (;;) {
@@ -2116,6 +2133,85 @@ bool ft_node_find_child(struct cds_ft *ft, struct cds_ft_inode_flag *parent_nf,
 	default:
 		assert(0);
 		return false;
+	}
+}
+
+/* A set of key bytes: bit @b of the 256 bits is set when byte @b is in it. */
+struct ft_byte_set {
+	uint64_t w[FT_ENTRY_PER_NODE / 64];
+};
+
+/*
+ * Remove the smallest byte of @set and return it in @b.  Return false when
+ * @set is empty.
+ */
+static inline
+bool ft_byte_set_pop(struct ft_byte_set *set, unsigned int *b)
+{
+	unsigned int i;
+
+	for (i = 0; i < CAA_ARRAY_SIZE(set->w); i++) {
+		if (!set->w[i])
+			continue;
+		*b = i * 64 + (unsigned int) __builtin_ctzll(set->w[i]);
+		set->w[i] &= set->w[i] - 1;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Add to @set each byte at which the internal node @node_flag may have a
+ * child.  The caller then visits those bytes, not all 256.  It must exclude
+ * the other writers of the node.
+ *
+ * The set may hold extra bytes.  A soft-deleted child keeps its bit in a
+ * popcount bitmap, with a NULL pointer.  So the caller still loads each
+ * child with ft_node_get_nth_skip(), and skips a NULL one.
+ *
+ * Read a pigeon node through its slots, as ft_node_get_nth_skip() does.
+ */
+static
+void ft_node_add_child_bytes(struct cds_ft_inode_flag *node_flag,
+		struct ft_byte_set *set)
+{
+	struct cds_ft_inode *node = ft_node_ptr(node_flag);
+	unsigned int type_index = ft_node_type(node_flag);
+	const struct cds_ft_type *type;
+	unsigned int i;
+
+	/* Not a node: no child.  See ft_node_dispatch_untyped(). */
+	if (caa_unlikely(type_index >= NODE_INDEX_NULL))
+		return;
+	type = &ft_types[type_index];
+	if (ft_type_is_pigeon(type->type_class)) {
+		for (i = 0; i < FT_ENTRY_PER_NODE; i++)
+			if (ft_pigeon_node_get_ith_pos(type, node, (uint8_t) i))
+				set->w[i / 64] |= 1ULL << (i % 64);
+	} else if (type->popcount_1l) {
+		for (i = 0; i < CAA_ARRAY_SIZE(set->w); i++)
+			set->w[i] |= ft_pc_bm64(node, i * 8);
+	} else {
+		uint64_t root, subs[2];
+		unsigned int lo_bits = ft_popcount_2l_load_bitmaps(type, node,
+				&root, &subs[0], &subs[1]);
+		unsigned int bit = 0;
+
+		/*
+		 * Each set bit of @root stands for a range of 1 << lo_bits
+		 * bytes.  @subs holds one group of 1 << lo_bits bits per set
+		 * bit of @root, in the same order.  A group says which bytes
+		 * of its range are present.  No group straddles two words of
+		 * @subs or of @set.
+		 */
+		for (; root; root &= root - 1, bit += 1U << lo_bits) {
+			unsigned int byte = (unsigned int)
+				__builtin_ctzll(root) << lo_bits;
+			uint64_t group = (subs[bit / 64] >> (bit % 64)) &
+				((1ULL << (1U << lo_bits)) - 1);
+
+			set->w[byte / 64] |= group << (byte % 64);
+		}
 	}
 }
 
