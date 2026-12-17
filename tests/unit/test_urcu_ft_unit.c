@@ -40690,7 +40690,8 @@ static int rekey_cut_rank_balance_one(int list, int merge)
  * exclusive trie, the point ops store their changes directly, without
  * the txn engine.  This test runs the same op sequence on an exclusive
  * trie and on a shared trie of the same group, which uses the engine.
- * It checks that:
+ * The sequence also grafts small source tries into both.  It checks
+ * that:
  *   - each op returns the same status on both tries;
  *   - every 64 ops, both tries pass cds_ft_verify.  They hold the same
  *     keys and entry counts, and the same duplicate chains in the same
@@ -40698,10 +40699,10 @@ static int rekey_cut_rank_balance_one(int list, int merge)
  *
  * The keys are short strings over "abc".  They share prefixes, so the
  * sequence splits and merges compressed nodes, and makes prefix keys
- * and duplicate chains.  Each node carries the index of the op which
- * made it (@value), so that the chains can be compared.  The test runs
- * in eight modes: writer sync FINE or COARSE, ordered list on or off,
- * rank stats on or off.
+ * and duplicate chains.  Each node carries a value made from the index
+ * of the op which made it (@value), so that the chains can be compared.
+ * The test runs in eight modes: writer sync FINE or COARSE, ordered list
+ * on or off, rank stats on or off.
  */
 #define PLAIN_TWIN_OPS		20000
 #ifndef PLAIN_TWIN_CHECK
@@ -40811,10 +40812,54 @@ static enum cds_ft_status plain_twin_op(struct cds_ft *ft,
 	abort();
 }
 
+/*
+ * Graft a fresh source trie of @g into @ft at @k (op kind 4), and
+ * return the status.  The source holds one to three keys, which land
+ * under @k.  A key drawn twice is inserted once.  The keys come from
+ * @seed, so both twins graft the same source.  An empty @k grafts at
+ * the root, which needs an empty @ft.  A failed graft leaves the source
+ * as it was, so this function drains it before destroying it.  The
+ * caller must not be in a read-side critical section: the graft may
+ * wait for a grace period.
+ */
+static enum cds_ft_status plain_twin_graft(struct cds_ft_group *g,
+		struct cds_ft *ft, const char *k, unsigned int seed,
+		uint64_t id)
+{
+	unsigned int nr = 1 + (unsigned int) rand_r(&seed) % 3, i;
+	struct cds_ft *src;
+	enum cds_ft_status s;
+
+	if (cds_ft_create(g, NULL, &src) < 0)
+		abort();
+	for (i = 0; i < nr; i++) {
+		struct ft_test_node *n = node_alloc(0);
+		struct cds_ft_node *res;
+		char sk[4];
+		unsigned int len = 1 + (unsigned int) rand_r(&seed) % 3, j;
+
+		for (j = 0; j < len; j++)
+			sk[j] = (char) ('a' + rand_r(&seed) % 3);
+		n->value = id * 4 + i;
+		rcu_read_lock();
+		s = cds_ft_insert_unique(src, (const uint8_t *) sk, len,
+			&n->node, &res);
+		rcu_read_unlock();
+		if (s != CDS_FT_STATUS_OK)
+			node_free(n);
+	}
+	cds_ft_make_exclusive(src);
+	s = cds_ft_graft(ft, (const uint8_t *) k, strlen(k), src);
+	if (s != CDS_FT_STATUS_OK && drain_trie(src) < 0)
+		abort();
+	cds_ft_destroy(src);
+	return s;
+}
+
 static int test_plain_twin(void)
 {
-	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3 };
-	unsigned long plain_ops = 0;
+	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3, 4 };
+	unsigned long plain_ops = 0, plain_grafts = 0;
 	int mode, ret = 0;
 
 	for (mode = 0; mode < 8 && !ret; mode++) {
@@ -40848,9 +40893,22 @@ static int test_plain_twin(void)
 			char k[12];
 
 			plain_twin_key(&seed, k);
+			if (kind == 4) {
+				unsigned int gseed = (unsigned int) rand_r(&seed);
+
+				/* One graft in eight is at the root. */
+				if (gseed % 8 == 0)
+					k[0] = '\0';
+				s0 = plain_twin_graft(g, tw[0], k, gseed, op);
+				s1 = plain_twin_graft(g, tw[1], k, gseed, op);
+				if (!shared_now && s0 == CDS_FT_STATUS_OK)
+					plain_grafts++;
+			}
 			rcu_read_lock();
-			s0 = plain_twin_op(tw[0], it[0], kind, k, op);
-			s1 = plain_twin_op(tw[1], it[1], kind, k, op);
+			if (kind != 4) {
+				s0 = plain_twin_op(tw[0], it[0], kind, k, op);
+				s1 = plain_twin_op(tw[1], it[1], kind, k, op);
+			}
 			if (s0 != s1) {
 				diag("plain_twin: mode %d op %u kind %u key %s: "
 					"exclusive %s, shared %s", mode, op, kind,
@@ -40923,7 +40981,8 @@ static int test_plain_twin(void)
 		cds_ft_destroy(tw[1]);
 		cds_ft_group_destroy(g);
 	}
-	diag("plain_twin: %lu ops succeeded on the exclusive twins", plain_ops);
+	diag("plain_twin: %lu ops succeeded on the exclusive twins, %lu of "
+		"them grafts", plain_ops, plain_grafts);
 	return ret;
 }
 

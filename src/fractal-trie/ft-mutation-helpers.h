@@ -30672,12 +30672,59 @@ bool ft_glue_revert(struct ft_glue *g)
 }
 
 /*
+ * Return the node where the count walk of @g's commit starts
+ * (ft_glue_txn_commit_edges): the publish parent, or NULL for a root
+ * splice.  The publish may ride a relocation of that parent in the same
+ * commit (@pending_pub_slot).  Then the walk starts at the stable parent
+ * of the surviving copy, and @survivor_ret returns that copy.  The
+ * commit adds the delta to it.  Otherwise @survivor_ret returns NULL.
+ * This only reads, so ft_glue_lock_anchors() and the commit can both
+ * call it.  The relocation is recorded before either call, so both get
+ * the same base.
+ */
+static
+struct cds_ft_inode_flag *ft_glue_count_base(struct ft_glue *g,
+		struct cds_ft_metadata **survivor_ret)
+{
+	struct cds_ft_metadata *sm;
+
+	*survivor_ret = NULL;
+	if (!(g->txn && g->txn->pending_pub_folded &&
+			g->txn->pending_pub_node &&
+			g->publish_slot == g->txn->pending_pub_slot
+#ifdef FT_RED_NO_PUB_FOLD_COUNT_REBASE
+			&& 0	/* red control: the walk must divert on its own */
+#endif
+	   ))
+		return g->publish_parent;
+	/*
+	 * ☠ DECODE COMPRESSED-AWARE, though nothing produces a compressed
+	 * node here TODAY.  @pending_pub_node is set only by
+	 * ft_node_recompact, whose fresh body is always a plain
+	 * ft_node_flag() -- so ft_node_ptr() happens to be right, and is
+	 * right for no reason the next producer will inherit.  The obvious
+	 * next one is the shape-D fused collapse, whose whole product is a
+	 * merged COMPRESSED node; wiring it to this fold with a plain-only
+	 * decode would read metadata off the wrong address, silently, on
+	 * the very path that fold exists to make safe.  Same idiom the
+	 * source side already uses for S_top.
+	 */
+	sm = ft_node_compressed(g->txn->pending_pub_node) ?
+		cds_ft_item_to_metadata((struct cds_ft_inode *)
+			ft_compressed_node_ptr(g->txn->pending_pub_node)) :
+		cds_ft_item_to_metadata(ft_node_ptr(g->txn->pending_pub_node));
+	*survivor_ret = sm;
+	return ft_parent_node(sm->parent_word);
+}
+
+/*
  * THE GLUE'S CLASS-0 TAKES, ahead of its class-1 (cell) take.  Rule C
  * (ft_dlm_acquire_set_at) puts the list locks LAST.  A glue commit takes
  * both kinds:
  *   - its cell set;
  *   - here, the reparent marks on the children its records SW-park into,
- *     plus its publish parent (or the root).
+ *     plus its publish parent (or the root);
+ *   - here too, the counted chain of its count walk.
  * So a caller that takes the glue's cells calls this FIRST.
  * ft_glue_txn_commit_edges calls it too.  The answer is kept in @g->txn
  * (@glue_anchors), so the takes run once per txn.  ABORT only from the
@@ -30791,6 +30838,22 @@ enum urcu_txn_status ft_glue_lock_anchors(struct cds_ft *ft, struct ft_glue *g)
 		g->publish_parent_snap = 0;
 		g->publish_parent_txn_owned = false;
 		g->publish_parent_scrubbed = false;
+	}
+	/*
+	 * Lock the counted chain of the commit's count walk, from its base
+	 * (ft_glue_count_base).  Insert does the same before its class-1 take
+	 * (ft_rank_lock_count_chain).  The walk then finds every counted node
+	 * held, so it takes no class-0 word after the cells (Rule C).  A
+	 * refused take sets @acquire_miss, and the commit discards the attempt.
+	 */
+	if (g->txn && g->count_delta &&
+			ft_rank_walk_locks(ft, ft_flip_txn_plain(g->txn))) {
+		struct cds_ft_metadata *survivor;
+		struct ft_lock_ctx cctx;
+
+		ft_glue_lock_ctx(g, &cctx);
+		(void) ft_rank_lock_count_chain(ft, g->txn, &cctx,
+			ft_glue_count_base(g, &survivor));
 	}
 	if (g->txn)
 		g->txn->glue_anchors = 1;
@@ -31153,7 +31216,9 @@ publish_done:
 	 * root.
 	 */
 	if (g->count_delta) {
-		struct cds_ft_inode_flag *count_base = g->publish_parent;
+		struct cds_ft_metadata *sm;
+		struct cds_ft_inode_flag *count_base =
+			ft_glue_count_base(g, &sm);
 
 		/*
 		 * ☠ THE PUBLISH PARENT MAY ALREADY BE SUPERSEDED, and then it
@@ -31187,8 +31252,7 @@ publish_done:
 		 * store on a node this commit has not published yet, the same
 		 * thing the store lane does for its own relocation
 		 * (the NOSPLIT store's reserve arm) -- and start the walk
-		 * at the STABLE PARENT both copies share, taking it from the
-		 * retired copy, whose back-edge is the one still wired.
+		 * at the STABLE PARENT of the survivor (ft_glue_count_base).
 		 *
 		 * ★ NOW A SPECIAL CASE, kept as the measured committed form.
 		 * ft_flip_txn_record_count_parent itself follows the survivor
@@ -31203,34 +31267,7 @@ publish_done:
 		 * The red-control exists so the gate can re-verify that
 		 * equivalence, not to be shipped.
 		 */
-		if (g->txn && g->txn->pending_pub_folded &&
-				g->txn->pending_pub_node &&
-				g->publish_slot == g->txn->pending_pub_slot
-#ifdef FT_RED_NO_PUB_FOLD_COUNT_REBASE
-				&& 0	/* red control: the walk must divert on its own */
-#endif
-		   ) {
-			/*
-			 * ☠ DECODE COMPRESSED-AWARE, though nothing produces a
-			 * compressed node here TODAY.  @pending_pub_node is set
-			 * only by ft_node_recompact, whose fresh body is always
-			 * a plain ft_node_flag() -- so ft_node_ptr() happens to
-			 * be right, and is right for no reason the next producer
-			 * will inherit.  The obvious next one is the shape-D
-			 * fused collapse, whose whole product is a merged
-			 * COMPRESSED node; wiring it to this fold with a
-			 * plain-only decode would read metadata off the wrong
-			 * address, silently, on the very path that fold exists
-			 * to make safe.  Same idiom the source side already uses
-			 * for S_top.
-			 */
-			struct cds_ft_metadata *sm =
-				ft_node_compressed(g->txn->pending_pub_node) ?
-				cds_ft_item_to_metadata((struct cds_ft_inode *)
-					ft_compressed_node_ptr(
-						g->txn->pending_pub_node)) :
-				cds_ft_item_to_metadata(
-					ft_node_ptr(g->txn->pending_pub_node));
+		if (sm) {
 			/*
 			 * The re-state walk of a same-trie move may have
 			 * stored the final count of @sm already: its top
@@ -31246,10 +31283,11 @@ publish_done:
 					CMM_RELAXED);
 			}
 			/*
-			 * ☠ START THE WALK ABOVE THE NODE JUST CREDITED, and
-			 * take that parent from the SURVIVOR (@sm), never from
-			 * the retired @publish_parent.  The direct store above
-			 * has already accounted for @pending_pub_node itself.
+			 * ☠ THE WALK STARTS ABOVE THE NODE JUST CREDITED.
+			 * ft_glue_count_base() takes that parent from the
+			 * SURVIVOR (@sm), never from the retired
+			 * @publish_parent.  The direct store above has already
+			 * accounted for @pending_pub_node itself.
 			 * The walk exists only to charge its ANCESTORS, so it
 			 * must begin at the survivor's own stable parent.
 			 *
@@ -31280,7 +31318,6 @@ publish_done:
 			 * (Dropping that derivation is what retired the local
 			 * @om metadata decode this arm used to keep.)
 			 */
-			count_base = ft_parent_node(sm->parent_word);
 		}
 		{
 			/*

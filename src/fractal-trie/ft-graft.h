@@ -2084,6 +2084,22 @@ enum urcu_txn_status ft_store_at_graft_point_commit(struct cds_ft *ft,
 		 * plain store").
 		 */
 		*slot = st->slot_value;
+		/*
+		 * Lock the counted chain of the count walk below before the
+		 * class-1 take of the run (Rule C), as ft_glue_lock_anchors()
+		 * does for a glue commit.  A fold (@record_only) leaves its
+		 * walk to the rekey driver, which runs it before its own cell
+		 * takes.  So the fold locks nothing here.
+		 */
+		if (count_delta && !st->glue->record_only &&
+				ft_rank_walk_locks(ft,
+					ft_flip_txn_plain(st->glue->txn))) {
+			struct ft_lock_ctx cctx;
+
+			ft_glue_lock_ctx(st->glue, &cctx);
+			(void) ft_rank_lock_count_chain(ft, st->glue->txn,
+				&cctx, count_base);
+		}
 		if (run) {
 			/*
 			 * ☞ THE RUN SPLICE'S FOUR CELL LOCKS.
