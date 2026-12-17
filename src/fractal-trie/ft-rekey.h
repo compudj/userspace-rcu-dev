@@ -5157,8 +5157,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	glue.fence_split_cn = true;
 	memset(&reserve, 0, sizeof(reserve));
 	/*
-	 * The node reserve exists for the graft arm. Its recompaction
-	 * allocates under a no-fail contract and so activates the reserve.
+	 * The node reserve exists for the graft arm. Its fold and its
+	 * recompaction allocate under a no-fail contract and so activate
+	 * the reserve.
 	 * The merge arm never activates it. ft_merge_build allocates its
 	 * cluster from the arena and is allowed to fail. That is the whole
 	 * reason the fold can still bail there. So filling the reserve would
@@ -7418,6 +7419,16 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		cds_ft_alloc_reserve_drain(ft, &reserve);	/* GLUE builds its own cluster */
 	} else {
 		/*
+		 * Draw every node of this arm from the reserve: the fold's
+		 * COLLAPSE run and REPLACE copy below, then the store's
+		 * recompaction.  They come after the first record.  On the
+		 * plain path a record is a store at once, and a failure
+		 * after it stops the process (D2 of
+		 * doc/design/ft-exclusive-plain-store.md).  The reserve is
+		 * switched off after the store's commit, or at bail_build.
+		 */
+		cds_ft_alloc_reserve_activate(ft, &reserve);
+		/*
 		 * Drive prepare and commit as two calls.  The reserve
 		 * recompaction's relocated old dst-parent copy
 		 * (@gst_st.old_recompacted_node) is then visible here.  The
@@ -7994,7 +8005,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			ret = FT_REKEY_EAGAIN();
 			goto bail_build;
 		}
-		cds_ft_alloc_reserve_activate(ft, &reserve);
 		{
 			/*
 			 * The op's outstanding marks are ft_rekey_cow_stop's
@@ -9824,6 +9834,8 @@ bail_build:
 				&ft_flag_to_metadata(ft, s_top_prime)->core))
 		uatomic_inc(&ft_yield_stp_reg);
 #endif
+	if (cds_ft_alloc_reserve_covers(ft))	/* left on by the NOSPLIT arm */
+		cds_ft_alloc_reserve_deactivate(ft);
 	cds_ft_alloc_reserve_drain(ft, &reserve);
 	/*
 	 * The publish-parent fence has EXACTLY ONE owner on this path:
