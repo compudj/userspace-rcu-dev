@@ -5767,6 +5767,33 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			ks_fenced = true;
 		}
 		/*
+		 * The same on the source side.  A source key which ends inside
+		 * a run enters that run at @src_cut > 0, so the build neither
+		 * fences it nor files its retire.  Do both here.  The detach
+		 * unlinks the run in this commit, so it must be tombstoned in
+		 * this commit too.
+		 */
+		if (src_cut) {
+			struct cds_ft_compressed_node *cut_cn =
+				ft_compressed_node_ptr(s_top);
+
+			if (mctx.fence_src) {
+				struct ft_held_anchor cut_held = { 0 };
+				struct ft_lock_ctx sctx;
+
+				ft_glue_lock_ctx(&src_glue, &sctx);
+				if (ft_merge_lock_overlap(ft, &sctx, s_top,
+						cut_cn, &cut_held)) {
+					ret = FT_REKEY_EAGAIN();
+					goto bail_build;
+				}
+				ft_glue_defer_free_fenced(&src_glue, cut_cn,
+					true, &cut_held);
+			} else {
+				ft_glue_defer_free(&src_glue, cut_cn, true);
+			}
+		}
+		/*
 		 * ☠ @src_cut, NOT 0, IS THE SOURCE-SIDE OFFSET.  @off_s is
 		 * where the src key ends inside S_top. For a run the src key
 		 * ends inside (@src_cut > 0), the two are different depths. 0
@@ -9905,32 +9932,6 @@ cells_done:
 		 *    drops the post-commit RECLAIM.
 		 */
 		/*
-		 * ☠ ...AND THE MERGE ONLY OWNS S_top WHEN IT STARTS AT THE RUN'S
-		 * HEAD.  The @merge_dst term above rests on "the MERGE retires
-		 * S_top through @src_glue's free list".  ft_merge_build defers
-		 * it on exactly one condition, `S_comp && off_s == 0`, on both
-		 * its fenced and unfenced arms.  A CUT SOURCE enters the merge
-		 * with @off_s = @src_cut, which is non-zero BY DEFINITION.  So
-		 * the src glue never takes the node, and the term hands it to
-		 * an owner that declined it.  The third candidate,
-		 * @glue.old_dir_dropped, is 0 on this path.  Nobody frees it.
-		 *
-		 * MEASURED with the drain oracle over the 3000-shape corpus on a
-		 * -DDEBUG_COUNTERS build.  98 of 98 `merge_dst && src_cut`
-		 * seeds leak exactly one compressed node.  0 of the 275 cut
-		 * seeds that are NOT merges do: those take this free.  It is
-		 * 100 per cent penetrant, and invisible to every other oracle.
-		 * The keys are right and cds_ft_verify is clean on all of
-		 * them.
-		 *
-		 * A cut is the one case where the merge's premise and this term
-		 * disagree, so it is the one case added back.  No double free
-		 * is possible, for the same reason.  The src glue's free list
-		 * never received the node (@off_s > 0), so this is its only
-		 * owner.  And this site is on the COMMITTED branch alone,
-		 * which is what the rcu_head warning above is about.
-		 */
-		/*
 		 * ☠ ...AND THE DROP HANDS THE FREE TO THE GLUE ONLY WHILE ITS
 		 * ENTRY STAYS @retired.  ft_rekey_cow_stop above already
 		 * recorded S_top's retire.  Under FINE locking the split fences
@@ -9939,7 +9940,7 @@ cells_done:
 		 * peer's and clears @retired.  So ask the glue, and free S_top
 		 * here when the glue will not.
 		 */
-		if ((!merge_dst || src_cut) && !s_top_external) {
+		if (!merge_dst && !s_top_external) {
 			bool glue_frees = src_cut && glue.old_dir_dropped &&
 				ft_glue_frees_node(&glue,
 					cds_ft_metadata_to_item(s_top_meta));
