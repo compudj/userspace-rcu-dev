@@ -169,6 +169,12 @@
  *    the copy: ft_rekey_graft_simple_attempt for S_top (FT_REKEY_UNCOVERED),
  *    and ft_rekey_cow_frame_ok for the merge arm's COWs.  Asserted, not
  *    handled.
+ *
+ * @defer splits the copy from its records.  With @defer, this function
+ * takes every mark and builds the copy, but makes none of the records of
+ * (b).  The caller makes them later with ft_rekey_cow_stop_record().
+ * @defer needs !@ryw, because ft_rekey_cow_mark_child() has no @ryw
+ * dispatch.
  */
 /*
  * Lock one child of the COW'd stop node -- the §7.2 fan-out.  Each child is
@@ -618,11 +624,37 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 	return 0;
 }
 
+/*
+ * Mark child @iter of the copy, and register the mark with @txn.  This is
+ * the lock half of step 4 of ft_rekey_cow_reparent_child(), for @defer.
+ * ft_rekey_cow_stop_record() makes the re-parent record later.  A child
+ * without a state word, such as an external head, takes no mark.  Return
+ * -EAGAIN if the mark is not taken, else 0.
+ */
+static
+int ft_rekey_cow_mark_child(struct cds_ft *ft, struct ft_lock_ctx *cctx,
+		struct ft_flip_txn *txn, struct cds_ft_inode_flag *iter,
+		struct ft_held_anchor *marks, unsigned int *nm,
+		unsigned int *nr_marks)
+{
+	struct cds_ft_metadata *cm = ft_child_state_meta(ft, iter);
+
+	if (!cm)
+		return 0;
+	cctx->held.nr_extra = *nm;
+	if (ft_rekey_cow_lock_child(ft, cctx, iter, cm, &marks[*nm]))
+		return -EAGAIN;
+	(*nm)++;
+	*nr_marks = *nm;
+	ft_rekey_marks_to_txn(txn, marks, *nm);
+	return 0;
+}
+
 static
 int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		struct ft_flip_txn *txn,
 		struct cds_ft_inode_flag *stop_flag,
-		unsigned int cut, bool ryw,
+		unsigned int cut, bool ryw, bool defer,
 		const struct ft_rekey_cow_fresh *fresh,
 		struct cds_ft_inode_flag **stop_prime_ret,
 		struct ft_held_anchor *marks,
@@ -673,6 +705,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 
 	*stop_prime_ret = NULL;
 	*nr_marks = 0;
+	assert(!defer || !ryw);
 	/*
 	 * This body parks every record, on an armed txn (asserted below).
 	 * The EXCLUSION behind the parks depends on the mode:
@@ -798,6 +831,10 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			*nr_marks = nm;
 			/* register BEFORE the records this mark licenses. */
 			ft_rekey_marks_to_txn(txn, marks, nm);
+		}
+		if (defer) {
+			*stop_prime_ret = new_flag;
+			return 0;
 		}
 		ft_reparent_record(ft, txn, child, new_flag, &new_cn->child,
 			/*child_marked=*/ cm != NULL,
@@ -931,13 +968,16 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 */
 	if (stop_meta->external_nodes) {
 		new_meta->external_nodes = stop_meta->external_nodes;
-		ft_reparent_record(ft, txn,
-			(struct cds_ft_inode_flag *) ft_dereference_external(
-				new_meta->external_nodes),
-			new_flag,
-			(struct cds_ft_inode_flag **) &new_meta->external_nodes,
-			/*child_marked=*/ false, /*hold_ctx=*/ NULL,
-			/*check_child=*/ true);
+		if (!defer)
+			ft_reparent_record(ft, txn,
+				(struct cds_ft_inode_flag *)
+					ft_dereference_external(
+						new_meta->external_nodes),
+				new_flag,
+				(struct cds_ft_inode_flag **)
+					&new_meta->external_nodes,
+				/*child_marked=*/ false, /*hold_ctx=*/ NULL,
+				/*check_child=*/ true);
 	}
 
 	/*
@@ -958,7 +998,9 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 				continue;
 			ft_node_get_nth_skip(new_flag, &slot, v, FT_PF_NONE);
 			ft_node_get_nth_skip(stop_flag, &src_slot, v, FT_PF_NONE);
-			ret = ft_rekey_cow_reparent_child(ft, ctx, &cctx, txn,
+			ret = defer ? ft_rekey_cow_mark_child(ft, &cctx, txn,
+				iter, marks, &nm, nr_marks) :
+				ft_rekey_cow_reparent_child(ft, ctx, &cctx, txn,
 				ft_rekey_cow_ryw(txn, ryw),
 				iter, new_flag, slot, src_slot, fresh,
 				marks, &nm, nr_marks);
@@ -975,7 +1017,9 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 			ft_node_get_nth_skip(new_flag, &slot, (uint8_t) i, FT_PF_NONE);
 			ft_node_get_nth_skip(stop_flag, &src_slot, (uint8_t) i,
 					FT_PF_NONE);
-			ret = ft_rekey_cow_reparent_child(ft, ctx, &cctx, txn,
+			ret = defer ? ft_rekey_cow_mark_child(ft, &cctx, txn,
+				iter, marks, &nm, nr_marks) :
+				ft_rekey_cow_reparent_child(ft, ctx, &cctx, txn,
 				ft_rekey_cow_ryw(txn, ryw),
 				iter, new_flag, slot, src_slot, fresh,
 				marks, &nm, nr_marks);
@@ -988,9 +1032,13 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 * 5. Retire @stop (SW fenced tombstone {LOCK|snap -> TOMBSTONE|snap}).
 	 *    Not registered -- the caller's sweep owns clearing (marks[0]).
 	 */
-	if (!stop_held.shared)
-		ft_flip_txn_record_anchor_release(txn, &stop_held, stop_meta);
-	ft_flip_txn_record_retire_anchored(txn, ctx, &stop_held, stop_meta);
+	if (!defer) {
+		if (!stop_held.shared)
+			ft_flip_txn_record_anchor_release(txn, &stop_held,
+				stop_meta);
+		ft_flip_txn_record_retire_anchored(txn, ctx, &stop_held,
+			stop_meta);
+	}
 
 	*stop_prime_ret = new_flag;
 	return 0;
@@ -1004,6 +1052,90 @@ abandon:
 		free_cds_ft_node_unpublished(ft, new_node);
 out:
 	return ret;	/* marks[0..*nr_marks) swept by the caller */
+}
+
+/*
+ * Make the records which ft_rekey_cow_stop() left out with @defer.  They
+ * come in the order it uses without @defer:
+ *  - the back edge of the co-located external chain, if any;
+ *  - the re-parent of each child of @new_flag;
+ *  - the release and the retire of @stop_flag.
+ *
+ * The split lets the caller run its shape checks before these records.
+ * On the plain path a record is a store at once, and a failure after the
+ * first store stops the process (D2 of
+ * doc/design/ft-exclusive-plain-store.md).
+ *
+ * This cannot fail: ft_rekey_cow_stop() already took and registered
+ * every mark.  @marks[0] is its fence on @stop_flag.  @ctx is the
+ * caller's held set, as given to ft_rekey_cow_stop().
+ */
+static
+void ft_rekey_cow_stop_record(struct cds_ft *ft,
+		const struct ft_lock_ctx *ctx, struct ft_flip_txn *txn,
+		struct cds_ft_inode_flag *stop_flag,
+		struct cds_ft_inode_flag *new_flag,
+		struct ft_held_anchor *marks)
+{
+	struct ft_held_anchor *stop_held = &marks[0];
+	struct cds_ft_metadata *stop_meta;
+	unsigned int i;
+
+	if (ft_node_compressed(stop_flag)) {
+		struct cds_ft_compressed_node *new_cn =
+			ft_compressed_node_ptr(new_flag);
+		struct cds_ft_inode_flag *child = new_cn->child;
+
+		stop_meta = cds_ft_item_to_metadata(
+			ft_compressed_node_ptr(stop_flag));
+		ft_reparent_record(ft, txn, child, new_flag, &new_cn->child,
+			/*child_marked=*/ ft_child_state_meta(ft, child) != NULL,
+			/*hold_ctx=*/ NULL, /*check_child=*/ true);
+	} else {
+		unsigned int ti = ft_node_type(stop_flag);
+		const struct cds_ft_type *type = &ft_types[ti];
+		struct cds_ft_inode *new_node = ft_node_ptr(new_flag);
+		struct cds_ft_metadata *new_meta =
+			cds_ft_item_to_metadata(new_node);
+
+		stop_meta = cds_ft_item_to_metadata(ft_node_ptr(stop_flag));
+		if (new_meta->external_nodes)
+			ft_reparent_record(ft, txn,
+				(struct cds_ft_inode_flag *)
+					ft_dereference_external(
+						new_meta->external_nodes),
+				new_flag,
+				(struct cds_ft_inode_flag **)
+					&new_meta->external_nodes,
+				/*child_marked=*/ false, /*hold_ctx=*/ NULL,
+				/*check_child=*/ true);
+		for (i = 0; i < FT_ENTRY_PER_NODE; i++) {
+			struct cds_ft_inode_flag *iter, **slot = NULL;
+			uint8_t v;
+
+			if (type->type_class == FT_POPCOUNT) {
+				if (i >= ft_popcount_node_get_nr_child(type,
+						new_node))
+					break;
+				ft_popcount_node_get_ith_pos(type, new_node, i,
+					&v, &iter);
+			} else {
+				v = (uint8_t) i;
+				iter = ft_pigeon_node_get_ith_pos(type,
+					new_node, i);
+			}
+			if (!iter)
+				continue;
+			ft_node_get_nth_skip(new_flag, &slot, v, FT_PF_NONE);
+			ft_reparent_record(ft, txn, iter, new_flag, slot,
+				/*child_marked=*/
+					ft_child_state_meta(ft, iter) != NULL,
+				/*hold_ctx=*/ NULL, /*check_child=*/ true);
+		}
+	}
+	if (!stop_held->shared)
+		ft_flip_txn_record_anchor_release(txn, stop_held, stop_meta);
+	ft_flip_txn_record_retire_anchored(txn, ctx, stop_held, stop_meta);
 }
 
 /* ------------- moved from fractal-trie.c ------------- */
@@ -3216,7 +3348,8 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		txn->pending_pub_plain = NULL;
 	}
 	ret = ft_rekey_cow_stop(ft, &cctx, txn, cow_nf,
-			/*cut=*/ 0, /*ryw=*/ fold_top, NULL, &pp_prime, marks,
+			/*cut=*/ 0, /*ryw=*/ fold_top, /*defer=*/ false, NULL,
+			&pp_prime, marks,
 			nr_marks);
 	if (ret)
 		return ret;
@@ -3375,7 +3508,7 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
 	ft_lock_ctx_init(&cctx, txn, optxn);
 	cctx.held.glue = glue;
 	ret = ft_rekey_cow_stop(ft, &cctx, txn, after->cow_nf, /*cut=*/ 0,
-			/*ryw=*/ true, &fresh,
+			/*ryw=*/ true, /*defer=*/ false, &fresh,
 			&pp_prime, marks, nr_marks);
 	if (ret)
 		return ret;
@@ -3508,6 +3641,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 {
 	uint8_t src_ord[FT_MAX_KEY_LEN], dst_ord[FT_MAX_KEY_LEN];
 	struct cds_ft_inode_flag *s_top, *s_top_prime = NULL, *attached_nf = NULL;
+	bool cow_deferred = false;	/* records of the copy of S_top still to make */
 	struct cds_ft_node *run_rfirst = NULL, *run_rlast = NULL;
 	struct ft_ord_cell *run_dpred = NULL, *run_dsucc = NULL;
 	struct cds_ft_metadata *s_top_meta, *bp_meta;
@@ -4904,8 +5038,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * needs a second handle, not a binding.
 		 */
 		ret = ft_rekey_cow_stop(ft, &lctx_src, txn, s_top,
-			src_cut, /*ryw=*/ false, NULL,
+			src_cut, /*ryw=*/ false, /*defer=*/ true, NULL,
 				&s_top_prime, marks, &nr_marks);
+		cow_deferred = !ret;
 		if (ret) {
 			ft_flip_txn_destroy(txn);	/* pre-commit bail: destroy caller-owned */
 			goto sweep;
@@ -7071,6 +7206,25 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			0)) {
 		ret = -ENOMEM;
 		goto bail_build;
+	}
+	/*
+	 * Make the records of the S_top copy here: after the shape checks
+	 * above, and before the commit.  ft_rekey_cow_stop_record() says why
+	 * they wait for the checks.  They must also come before the glue's
+	 * edges, which the commit applies.  In a group with the canonical
+	 * shape, the graft folds a one-child copy into a compressed node.  The
+	 * glue then re-parents the same child onto that node, and the last
+	 * store wins.  The fold frees the copy only at the commit, so the copy
+	 * can still be read here.
+	 */
+	if (cow_deferred) {
+		struct ft_lock_ctx rctx;
+
+		assert(s_top_prime && s_top_prime != s_top);
+		ft_lock_ctx_init(&rctx, txn, optxn);
+		ft_rekey_cow_stop_record(ft, &rctx, txn, s_top, s_top_prime,
+			marks);
+		cow_deferred = false;
 	}
 	if (merge_dst) {
 		/*
