@@ -80,6 +80,22 @@ bool ft_iter_key_referenced(const struct cds_ft_iter *iter)
 }
 
 /*
+ * Return the bytes of @iter's key for a trace event.  Read them in the leaf
+ * for an in-leaf key, else in iter_key at iter->key_off.  Do not build the
+ * key as ft_iter_read_key() does: an event must not change the iterator.
+ * On an ordered walk of a fixed-length group without an in-leaf key, the
+ * buffer may then hold an older key.
+ */
+static inline __attribute__((unused))
+const uint8_t *ft_tp_iter_key_bytes(const struct cds_ft_iter *iter)
+{
+	if (ft_iter_key_referenced(iter))
+		return (const uint8_t *) iter->node +
+			iter->ft->group->speculative_key_offset;
+	return iter_key(iter) + iter->key_off;
+}
+
+/*
  * Resolve the current head's cell for a cell-walk step:
  *  - When the cached cursor still refers to iter->node, use it.  This does
  *    not touch the leaf.

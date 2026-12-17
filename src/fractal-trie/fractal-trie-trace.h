@@ -254,7 +254,7 @@ void ft_trace_capture(void)
  */
 #define FT_TP_ITER_KEY(name, iter)					\
 	FT_TP(name, (const void *) (iter)->ft, (const void *) (iter),	\
-		iter_key(iter), FT_TP_ITER_KEY_LEN(iter))
+		ft_tp_iter_key_bytes(iter), FT_TP_ITER_KEY_LEN(iter))
 /*
  * The length of @iter's key, for an event that carries the key.  Give 0 for
  * a length above the group's maximum: the event would copy that many bytes,
