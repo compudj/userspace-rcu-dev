@@ -591,6 +591,7 @@ void cds_ft_make_exclusive(struct cds_ft *ft)
 		ft_test_make_exclusive_hook(ft, ft_test_make_exclusive_arg);
 #endif
 	ft->exclusive = true;
+	ft_forget_key_len_walk(ft);
 }
 
 void cds_ft_make_shared(struct cds_ft *ft)

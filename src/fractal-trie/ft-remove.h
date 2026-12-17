@@ -9769,6 +9769,8 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 #endif
 	}
 #endif
+	if (s == CDS_FT_STATUS_OK)
+		ft_forget_key_len_walk(ft);
 	return s;
 }
 
@@ -10754,6 +10756,8 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 		ft_txn_attempt_bail(&optxn, true);
 	}
 	ft_op_end(&optxn);
+	if (s == CDS_FT_STATUS_OK)
+		ft_forget_key_len_walk(ft);
 	return s;
 }
 

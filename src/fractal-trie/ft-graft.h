@@ -2464,7 +2464,8 @@ int ft_moved_keys_max_len(struct cds_ft *src_ft, const uint8_t *src_key,
  *
  *    The repair runs only once per staleness.  A hint still at the value
  *    of the last walk (max_used_key_len_walked) is exact, and its refusal
- *    is true.
+ *    is true.  An op which can make the hint too high on an exclusive trie
+ *    clears that value (ft_forget_key_len_walk).
  *
  *  - @src_key names a SUBTREE: a same-trie rekey or a keyed merge_at.
  *    Even an exact hint bounds the whole trie.  One long key elsewhere
@@ -2645,7 +2646,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		bool fault_armed;
 
 		/* Before the commit: see ft_raise_max_used_key_len. */
-		ft_raise_max_used_key_len(dst_ft, src_max);
+		ft_raise_key_len_estimate(dst_ft, src_max);
 		/*
 		 * A root-level graft needs an empty destination.  Decide
 		 * that UNDER the old root's node lock.  The swap below then
@@ -3098,7 +3099,7 @@ retry_attach:
 		 * Before any commit, as a point insert does: see
 		 * ft_raise_max_used_key_len.
 		 */
-		ft_raise_max_used_key_len(dst_ft, key_len + src_max);
+		ft_raise_key_len_estimate(dst_ft, key_len + src_max);
 		/*
 		 * Preallocate a fresh empty root for the source trie before
 		 * the point of no return.  A memory shortage then fails
@@ -4311,6 +4312,7 @@ retry_attach:
 
 done:
 	uatomic_store(&src_ft->max_used_key_len, 0, CMM_RELAXED);
+	ft_forget_key_len_walk(src_ft);
 
 	return CDS_FT_STATUS_OK;
 }
@@ -4927,6 +4929,8 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 				      swap_max, CMM_RELAXED);
 		uatomic_store(&swap_ft->max_used_key_len, dm,
 			      CMM_RELAXED);
+		ft_forget_key_len_walk(dst_ft);
+		ft_forget_key_len_walk(swap_ft);
 
 		/*
 		 * swap_ft now holds what was dst_ft's content.  Keep it
@@ -6527,6 +6531,8 @@ retry_swap:
 			uatomic_store(&swap_ft->max_used_key_len,
 				      dm > key_len ? dm - key_len : 0,
 				      CMM_RELAXED);
+			ft_forget_key_len_walk(dst_ft);
+			ft_forget_key_len_walk(swap_ft);
 		}
 		/*
 		 * swap_ft now holds content displaced from dst_ft.  Keep it

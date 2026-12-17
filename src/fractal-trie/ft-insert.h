@@ -4392,6 +4392,36 @@ void ft_raise_max_used_key_len(struct cds_ft *ft, size_t key_len)
 	}
 }
 
+/*
+ * The length recorded by the last walk of @ft no longer shows that
+ * max_used_key_len is exact.  Forget it, so that the next refused graft of @ft
+ * walks it again (ft_moved_keys_overflow).  Two kinds of change need this:
+ *  - Keys left @ft.  If its longest key was one of them, max_used_key_len is
+ *    now too high.
+ *  - A bulk op moved keys into @ft.  It raises max_used_key_len by an
+ *    estimate, which can be too high and equal to the recorded length.
+ *
+ * Only an exclusive trie can be the source of a graft, so do this only on an
+ * exclusive trie.  A remove on a shared trie then writes no shared cache line
+ * for this.  cds_ft_make_exclusive() also calls this, for the changes made
+ * while the trie was shared.
+ */
+static inline
+void ft_forget_key_len_walk(struct cds_ft *ft)
+{
+	if (ft->exclusive)
+		uatomic_store(&ft->max_used_key_len_walked,
+			FT_KEY_LEN_NOT_WALKED, CMM_RELAXED);
+}
+
+/* Raise max_used_key_len to @key_len, which can be above the longest key. */
+static inline
+void ft_raise_key_len_estimate(struct cds_ft *ft, size_t key_len)
+{
+	ft_raise_max_used_key_len(ft, key_len);
+	ft_forget_key_len_walk(ft);
+}
+
 static
 int _cds_ft_insert(struct cds_ft *ft,
 		const uint8_t *_key, size_t _key_len,

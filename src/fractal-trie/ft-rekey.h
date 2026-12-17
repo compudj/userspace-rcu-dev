@@ -10424,9 +10424,10 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 	 *  - 0.005 ms/call unrepaired, 232.6 ms/call repaired;
 	 *  - four concurrent point inserters fell from 16,841/s to 562/s
 	 *    waiting behind it.
-	 * @max_used_key_len_walked is the discriminator.  A hint still at the
-	 * value the last walk produced cannot have been inflated since.  So
-	 * the refusal is TRUE and there is nothing to repair.
+	 * @max_used_key_len_walked is the discriminator.  For a hint still at
+	 * the value the last walk produced, do not walk the trie again.  Only
+	 * a remove on a shared trie can have left such a hint too high.  The
+	 * check of the moved keys below covers that case.
 	 *
 	 * Placement: OUTSIDE the retry loop, and OUTSIDE the txn and the
 	 * per-attempt read pin.  The hint does not change under us, so
@@ -10963,9 +10964,15 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
 		const uint8_t *src_key, size_t src_key_len)
 {
+	enum cds_ft_status s;
+
 	FT_BW_OP(FT_BW_REKEY_GRAFT);
-	return ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
+	s = ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
 			FT_REKEY_GRAFT);
+	/* The longest key may now be shorter. */
+	if (s == CDS_FT_STATUS_OK)
+		ft_forget_key_len_walk(ft);
+	return s;
 }
 
 /*
@@ -10979,9 +10986,15 @@ enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 		const uint8_t *src_key, size_t src_key_len)
 {
 #ifdef FEATURE_FT_MERGE
+	enum cds_ft_status s;
+
 	FT_BW_OP(FT_BW_REKEY_MERGE);
-	return ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
+	s = ft_rekey_dispatch(ft, dst_key, dst_key_len, src_key, src_key_len,
 			FT_REKEY_MERGE);
+	/* The longest key may now be shorter. */
+	if (s == CDS_FT_STATUS_OK)
+		ft_forget_key_len_walk(ft);
+	return s;
 #else
 	(void) ft; (void) dst_key; (void) dst_key_len;
 	(void) src_key; (void) src_key_len;

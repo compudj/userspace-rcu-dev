@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 458 in every build, and 538
+ * NR_TESTS_DLM_FAULT groups counted above: 459 in every build, and 539
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (538 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (539 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (458 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (459 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -40753,6 +40753,78 @@ static int test_moved_keys_overflow_exact(void)
 	return ret;
 }
 
+/*
+ * A graft under a 100-byte key is refused: the 250-byte key of its source
+ * would exceed the maximum.  The refusal walks the source, and records the
+ * length of its longest key.  Then that key leaves the source, by a remove,
+ * a detach, a merge_at or a merge.  The next graft must walk again, and
+ * succeed.
+ *
+ * In the last case, the source is emptied by a graft.  It then gets a short
+ * key by a merge, whose estimate of the key length equals the recorded length.
+ */
+static int test_graft_after_longest_key_left(void)
+{
+	uint8_t lk[250], dk[100];
+	int ret = 0, how;
+
+	memset(lk, 'q', sizeof(lk));
+	memset(dk, 'd', sizeof(dk));
+	for (how = 0; how < 5; how++) {
+		static const char *const name[] = {
+			"remove", "detach", "merge_at", "merge", "estimate",
+		};
+		struct cds_ft_group *group;
+		struct cds_ft *dst = create_varlen_ft(&group), *src, *out;
+		enum cds_ft_status st = CDS_FT_STATUS_OK;
+
+		if (cds_ft_create(group, NULL, &src) < 0 ||
+				cds_ft_create(group, NULL, &out) < 0)
+			abort();
+		cds_ft_make_exclusive(src);
+		mko_insert(src, lk, sizeof(lk));
+		mko_insert(src, (const uint8_t *) "abc", 3);
+		if (cds_ft_graft(dst, dk, sizeof(dk), src) !=
+				CDS_FT_STATUS_OVERFLOW_ERROR) {
+			diag("graft_after_longest_key_left: not refused");
+			ret = -1;
+		}
+		if (how == 0) {
+			mko_remove(src, lk, sizeof(lk));
+		} else if (how == 1) {
+			cds_ft_destroy(out);
+			st = cds_ft_detach(src, lk, 1, &out);
+		} else if (how == 2 && cds_ft_merge_enabled()) {
+			st = cds_ft_merge_at(out, lk, 1, src, lk, 1);
+		} else if (how == 3 && cds_ft_merge_enabled()) {
+			mko_insert(out, (const uint8_t *) "qq", 2);
+			st = cds_ft_merge(out, NULL, 0, src);
+		} else if (how == 4 && cds_ft_merge_enabled()) {
+			st = cds_ft_graft(out, NULL, 0, src);
+			if (st != CDS_FT_STATUS_OK)
+				abort();
+			mko_remove(out, lk, sizeof(lk));
+			mko_insert(src, (const uint8_t *) "zz", 2);
+			cds_ft_make_exclusive(out);
+			st = cds_ft_merge(src, NULL, 0, out);
+		} else {
+			mko_remove(src, lk, sizeof(lk));
+		}
+		if (st != CDS_FT_STATUS_OK)
+			abort();
+		st = cds_ft_graft(dst, dk, sizeof(dk), src);
+		if (mko_check(name[how], st, CDS_FT_STATUS_OK, dst, src))
+			ret = -1;
+		if (drain_trie(src) || drain_trie(out))
+			ret = -1;
+		cds_ft_destroy(src);
+		cds_ft_destroy(out);
+		if (drain_and_destroy(dst, group) < 0)
+			ret = -1;
+	}
+	return ret;
+}
+
 static struct cds_ft_group *ft_corpus_group(int list, int rank, int rekey);
 
 /*
@@ -58907,6 +58979,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_overlong_bulk_fuse);
 	RUN_TEST(test_rekey_overlong_fold);
 	RUN_TEST(test_moved_keys_overflow_exact);
+	RUN_TEST(test_graft_after_longest_key_left);
 	RUN_TEST(test_rekey_merge_packs_hole);
 	RUN_TEST(test_rekey_merge_collide_absorbed_run);
 	RUN_TEST(test_rekey_shape_corpus);

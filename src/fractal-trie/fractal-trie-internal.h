@@ -3147,6 +3147,9 @@ struct cds_ft_compact_state;
 #define FT_WALK_FLOOR_CLOSED	((size_t) 0)
 #define FT_WALK_FLOOR_OPEN	((size_t) 1)
 
+/* @max_used_key_len_walked: no walk gave the current hint. */
+#define FT_KEY_LEN_NOT_WALKED	((size_t) -1)
+
 /*
  * A single Fractal Trie instance: one ordered map from byte keys to
  * application-owned nodes.  It is rooted at @root and belongs to a
@@ -3211,9 +3214,8 @@ struct cds_ft {
 	 * The value that @max_used_key_len held immediately after the last
 	 * EXACT walk (ft_recompute_max_used_key_len).  With it a repair can
 	 * tell an INFLATED hint from a merely LARGE one.  Equal means "already
-	 * walked at this value": nothing has raised the hint since.  A walk
-	 * would then recompute the same number, so the refusal it feeds is
-	 * TRUE, not an artifact.
+	 * walked at this value": nothing has raised the hint since, and, on an
+	 * exclusive trie, no key has left and no bulk op has brought keys.
 	 *
 	 * ☠ WITHOUT IT THE REPAIR IS AN O(n) STALL PER CALL.  The
 	 * unequal-length gate of the same-trie rekey is also true whenever the
@@ -3226,11 +3228,17 @@ struct cds_ft {
 	 * - concurrent point inserters fell from 16,841/s to 562/s behind
 	 *   the lock.
 	 *
-	 * It is written only where that same walk writes @max_used_key_len,
-	 * hint first.  A peer raise that lands between the two stores leaves
-	 * them UNEQUAL.  That costs one extra walk and never skips a needed
-	 * one.  Both are relaxed.  The pair is a heuristic about the hint, not
-	 * a lock.
+	 * The walk writes it, after it writes @max_used_key_len.  A peer raise
+	 * that lands between the two stores leaves them UNEQUAL.  That costs
+	 * one extra walk and never skips a needed one.  Both are relaxed.  The
+	 * pair is a heuristic about the hint, not a lock.
+	 *
+	 * ft_forget_key_len_walk() sets it to FT_KEY_LEN_NOT_WALKED.  The hint
+	 * can be above the longest key after a remove, or after a bulk op,
+	 * which raises it by an estimate.  So these ops forget the walk of an
+	 * exclusive trie, and so does cds_ft_make_exclusive().  A shared trie
+	 * keeps the value.  The same-trie rekey then asks the keys it moves, so
+	 * it still refuses only a true overflow.
 	 */
 	size_t max_used_key_len_walked;
 	/*

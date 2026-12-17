@@ -223,6 +223,7 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 		uatomic_store(&detached->max_used_key_len,
 			      uatomic_load(&ft->max_used_key_len, CMM_RELAXED),
 			      CMM_RELAXED);
+		ft_forget_key_len_walk(ft);
 
 		/*
 		 * Give source a fresh empty root.  A root detach moves the
@@ -840,6 +841,7 @@ retry:
 			uatomic_store(&detached->max_used_key_len,
 				      fm > key_len ? fm - key_len : 0,
 				      CMM_RELAXED);
+			ft_forget_key_len_walk(ft);
 		}
 
 		/*

@@ -4028,6 +4028,8 @@ retry_merge:
 	dm = uatomic_load(&dst_ft->max_used_key_len, CMM_RELAXED);
 	if (nm > dm)
 		uatomic_store(&dst_ft->max_used_key_len, nm, CMM_RELAXED);
+	ft_forget_key_len_walk(dst_ft);
+	ft_forget_key_len_walk(src_ft);
 
 	ft_txn_attempt_end(&optxn, rm_open);
 	rm_open = false;
@@ -4500,6 +4502,8 @@ merge_spine_retry:
 			if (nm > dm)
 				uatomic_store(&dst_ft->max_used_key_len, nm,
 					CMM_RELAXED);
+			ft_forget_key_len_walk(dst_ft);
+			ft_forget_key_len_walk(src_ft);
 		}
 		if (md_open) {
 			ft_op_end(&optxn);
@@ -4788,6 +4792,7 @@ merge_spine_retry:
 		sm = uatomic_load(&subtree->max_used_key_len, CMM_RELAXED);
 		if (sm > uatomic_load(&dst_ft->max_used_key_len, CMM_RELAXED))
 			uatomic_store(&dst_ft->max_used_key_len, sm, CMM_RELAXED);
+		ft_forget_key_len_walk(dst_ft);
 
 		cds_ft_destroy(subtree);
 		FT_TP(merge_exit, (int) CDS_FT_STATUS_OK);
