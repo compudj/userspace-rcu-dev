@@ -54,6 +54,7 @@
 #include <urcu/list.h>
 #include <urcu/uatomic.h>
 #include "fractal-trie-internal.h"
+#include "urcu-getenv.h"
 
 #ifdef FT_DEBUG_REMOVE_RETRY_CAP
 __thread uint64_t ft_dbg_arena_ns;
@@ -590,7 +591,7 @@ int ft_interleave_env_forces_skip(void)
 	v = uatomic_load(&cached, CMM_RELAXED);
 	if (v != -1)
 		return v;
-	env = getenv("CDS_FT_NUMA_INTERLEAVE");
+	env = urcu_secure_getenv("CDS_FT_NUMA_INTERLEAVE");
 	v = (env && env[0] == '0') ? 1 : 0;
 	uatomic_store(&cached, v, CMM_RELAXED);
 	return v;

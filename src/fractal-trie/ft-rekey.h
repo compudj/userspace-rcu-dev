@@ -4364,6 +4364,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * the other N-1 at full speed. So the number of wide windows per
 	 * unit time actually rises.
 	 */
+#ifdef FT_DELAY_INJECT
 	{
 		static long one_in = -1;
 
@@ -4381,6 +4382,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				ft_delay_writer();
 		}
 	}
+#endif
 	/*
 	 * PROXY-SAFE count read. The raw ft_meta_nr_child() would decode a
 	 * peer's parked FT_STATE_PROXY as a garbage child count. It would

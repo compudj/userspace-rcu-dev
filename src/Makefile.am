@@ -9,7 +9,7 @@ AM_CPPFLAGS += -I$(top_srcdir)/src
 AM_LDFLAGS=-version-info $(URCU_LIBRARY_VERSION) $(LT_NO_UNDEFINED)
 
 dist_noinst_HEADERS = urcu-die.h urcu-wait.h compat-getcpu.h \
-	urcu-utils.h compat-smp.h bitmap.h
+	urcu-utils.h urcu-getenv.h compat-smp.h bitmap.h
 
 COMPAT = compat_futex.c
 

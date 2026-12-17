@@ -34,7 +34,8 @@
  *
  * Superblocks are left demand-paged (no MADV_HUGEPAGE: a partial superblock then
  * stays resident only for touched pages).  URCU_TXN_NO_CACHE (environment,
- * checked at init) disables the slab (the engine falls back to malloc).
+ * checked by the constructor in src/urcu-txn.c) disables the engines' slabs
+ * (they fall back to malloc).
  * URCU_TXN_CACHE_STATS dumps reuse/footprint; the engines' slab INSTANCES are
  * defined once in liburcu-common (src/urcu-txn.c) where init -- hence stats
  * registration -- runs, so define it for the whole build (library and embedder
@@ -42,7 +43,7 @@
  */
 
 #include <stddef.h>			/* offsetof, size_t */
-#include <stdlib.h>			/* calloc, getenv */
+#include <stdlib.h>			/* calloc */
 #include <stdint.h>			/* uintptr_t */
 #include <sched.h>			/* sched_getcpu */
 #include <unistd.h>			/* sysconf */
@@ -182,9 +183,11 @@ int urcu_slab_enabled(const struct urcu_slab *s)
 
 /*
  * Initialize @s with @nclass ascending byte size-classes (the array must stay
- * live -- pass a static const).  URCU_TXN_NO_CACHE, an invalid class table, or
- * OOM leaves it disabled (the engine falls back to malloc).  Call once, from
- * the engine's constructor, before any alloc.
+ * live -- pass a static const).  An invalid class table or OOM leaves it
+ * disabled (the engine falls back to malloc).  Call it at most once,
+ * from the engine's constructor, before any alloc.  A zero-filled slab, such
+ * as a static one, is disabled.  So a constructor may skip this call to keep
+ * the slab disabled.
  *
  * The class table must satisfy: sizes ASCENDING, each a multiple of 16, and
  * each one small enough to fit a superblock past its header.  All three are
@@ -204,8 +207,6 @@ void urcu_slab_init(struct urcu_slab *s, const size_t *class_size, int nclass,
 	s->nclass = nclass;
 	s->name = name;
 	s->st_reuse = s->st_carve = s->st_sbs = 0;
-	if (getenv("URCU_TXN_NO_CACHE"))
-		return;
 	/*
 	 * Validate the table BEFORE enabling anything.  Each precondition below
 	 * is silently catastrophic if violated and costs one check, once; a bad

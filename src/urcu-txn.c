@@ -43,6 +43,7 @@
 #include <urcu/rcu-txn-mcas.h>	/* engine layer only (flavor-free) */
 #include <urcu/rcu-txn-cache.h>
 #include "compat-smp.h"
+#include "urcu-getenv.h"
 
 struct urcu_slab urcu_txn_sw_slab;
 struct urcu_slab urcu_txn_slab;
@@ -56,6 +57,9 @@ void urcu_txn_slab_ctor(void)
 {
 	int i;
 
+	/* URCU_TXN_NO_CACHE: leave the slabs disabled. */
+	if (urcu_secure_getenv("URCU_TXN_NO_CACHE"))
+		return;
 	for (i = 0; i < URCU_TXN_SW_SLAB_NCLASS; i++)
 		urcu_txn_sw_slab_bytes[i] =
 				urcu_txn_sw_blocksize(urcu_txn_sw_slab_rc[i]);
@@ -209,7 +213,7 @@ int urcu_txn_cache_get(void)
 	}
 	if (!urcu_txn_cache_env_read) {
 		urcu_txn_cache_env_read = true;
-		env = getenv("URCU_TXN_CACHE_LIMIT");
+		env = urcu_secure_getenv("URCU_TXN_CACHE_LIMIT");
 		if (env)
 			urcu_txn_cache_set_limit(strtoul(env, NULL, 0));
 	}

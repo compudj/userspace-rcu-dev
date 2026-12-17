@@ -183,12 +183,14 @@ AC_CHECK_FUNCS([ \
 	getcpuid \
 	gettid \
 	gettimeofday \
+	issetugid \
 	memeset \
 	memset \
 	munmap \
 	rand_r \
 	sched_getcpu \
 	sched_setaffinity \
+	secure_getenv \
 	strerror \
 	strtoul \
 	sysconf \
