@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 459 in every build, and 539
+ * NR_TESTS_DLM_FAULT groups counted above: 462 in every build, and 542
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (539 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (542 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (459 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (462 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -40849,6 +40849,288 @@ static int test_graft_after_longest_key_left(void)
 	return ret;
 }
 
+/*
+ * Step with cds_ft_next() after removing the current key of a walk, with
+ * in-leaf keys.  The trie holds A, B and C.  The test looks C up, walks from
+ * A to B, removes B and steps again.  The step must land on C.  At that point
+ * the front of the iterator's buffer still holds C from the first lookup.  B,
+ * the current key, was only in the removed leaf.
+ */
+static int test_keycopy_walk_remove_next(void)
+{
+	static const uint8_t keys[3][9] = {
+		"aa-11111", "bb-22222", "cc-33333",
+	};
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct bkl_node n[3];
+	struct cds_ft *ft;
+	enum cds_ft_status s;
+	int ret = 0, i;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 8) < 0 ||
+			cds_ft_group_attr_set_speculative_key_offset(attr,
+				offsetof(struct bkl_node, key)) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, true) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0 ||
+			cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < 3; i++) {
+		cds_ft_node_init(&n[i].node);
+		n[i].klen = 8;
+		memcpy(n[i].key, keys[i], 8);
+		if (cds_ft_insert(ft, keys[i], 8, &n[i].node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	cds_ft_iter_set_key(iter, keys[2], 8);
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_lookup_first(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_next(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &n[1].node ||
+			cds_ft_remove(ft, iter, &n[1].node) != CDS_FT_STATUS_OK)
+		abort();
+	s = cds_ft_next(ft, iter);
+	if (s != CDS_FT_STATUS_OK || cds_ft_iter_node(iter) != &n[2].node) {
+		fprintf(stderr, "keycopy_walk_remove_next: next after the "
+			"remove: %s, node %s\n", cds_ft_status_to_string(s),
+			cds_ft_iter_node(iter) == &n[0].node ? "A" :
+			cds_ft_iter_node(iter) ? "other" : "none");
+		ret = -1;
+	}
+	for (i = 0; i < 3; i += 2) {
+		cds_ft_iter_set_key(iter, keys[i], 8);
+		if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+				cds_ft_remove(ft, iter, &n[i].node) !=
+					CDS_FT_STATUS_OK)
+			ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Return a key of exactly @len bytes, from malloc().  With @miss, flip bits
+ * in its last byte.
+ */
+static uint8_t *ekb_key(size_t len, int miss)
+{
+	uint8_t *k = (uint8_t *) malloc(len);
+	size_t i;
+
+	if (!k)
+		abort();
+	for (i = 0; i < len; i++)
+		k[i] = (uint8_t) (i * 7 + len);
+	if (miss)
+		k[len - 1] ^= 0x55;
+	return k;
+}
+
+/*
+ * Look up keys held in buffers of their exact size, so that AddressSanitizer
+ * reports a read past the end of a key.  Each length is inserted, then looked
+ * up by cds_ft_eager_lookup_key(), cds_ft_lookup_candidate_key(),
+ * cds_ft_lookup_partial_key() and cds_ft_lookup_longest_match_key().  Each
+ * lookup runs with the inserted key and with a key which differs in its last
+ * byte.  The lengths are around the 8, 16 and 32 byte steps of the key
+ * compare, around 64, and near the maximum.  The test runs with the identity
+ * key map, and with a reversed map when the build supports key maps.
+ * Without AddressSanitizer, it only checks the results.
+ */
+static int test_exact_size_key_buffers(void)
+{
+	static const size_t lens[] = {
+		1, 7, 15, 16, 17, 20, 31, 32, 33, 63, 64, 65, 200, 224, 225,
+		250, 255, 256,
+	};
+	uint8_t k2o[CDS_FT_KEY_MAP_SIZE], o2k[CDS_FT_KEY_MAP_SIZE];
+	unsigned int i;
+	int map, ret = 0;
+
+	for (i = 0; i < CDS_FT_KEY_MAP_SIZE; i++)
+		k2o[i] = o2k[i] = (uint8_t) (255 - i);
+	for (map = 0; map < 2; map++) {
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct cds_ft *ft;
+
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		if (map && cds_ft_group_attr_set_key_map(attr, k2o, o2k) ==
+				CDS_FT_STATUS_NOT_SUPPORTED) {
+			cds_ft_group_attr_destroy(attr);
+			break;
+		}
+		if (cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &ft) < 0)
+			abort();
+		rcu_read_lock();
+		for (i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+			uint8_t *k = ekb_key(lens[i], 0);
+
+			if (cds_ft_insert(ft, k, lens[i],
+					&node_alloc(lens[i])->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			free(k);
+		}
+		for (i = 0; i < 2 * sizeof(lens) / sizeof(lens[0]); i++) {
+			size_t len = lens[i / 2], mlen = 0;
+			int miss = i & 1;
+			uint8_t *k = ekb_key(len, miss);
+			struct cds_ft_node *node = NULL;
+			enum cds_ft_status s, want = miss ?
+				CDS_FT_STATUS_NOT_FOUND : CDS_FT_STATUS_OK;
+
+			s = cds_ft_eager_lookup_key(ft, k, len, 0, &node);
+			if (s != want || (!miss && (!node ||
+					to_test_node(node)->key != len))) {
+				fprintf(stderr, "exact_size_key_buffers: map "
+					"%d, length %zu, miss %d: lookup: %s\n",
+					map, len, miss,
+					cds_ft_status_to_string(s));
+				ret = -1;
+			}
+			s = cds_ft_lookup_candidate_key(ft, k, len, 0, &node);
+			if (!miss && (s != CDS_FT_STATUS_OK || !node ||
+					to_test_node(node)->key != len)) {
+				fprintf(stderr, "exact_size_key_buffers: map "
+					"%d, length %zu: candidate: %s\n",
+					map, len, cds_ft_status_to_string(s));
+				ret = -1;
+			}
+			s = cds_ft_lookup_partial_key(ft, k, len, &mlen, &node);
+			if (!miss && (s != CDS_FT_STATUS_OK || mlen != len)) {
+				fprintf(stderr, "exact_size_key_buffers: map "
+					"%d, length %zu: partial: %s, %zu\n",
+					map, len, cds_ft_status_to_string(s),
+					mlen);
+				ret = -1;
+			}
+			s = cds_ft_lookup_longest_match_key(ft, k, len, &mlen,
+				&node);
+			if (!miss && (s != CDS_FT_STATUS_OK || mlen != len)) {
+				fprintf(stderr, "exact_size_key_buffers: map "
+					"%d, length %zu: longest: %s, %zu\n",
+					map, len, cds_ft_status_to_string(s),
+					mlen);
+				ret = -1;
+			}
+			free(k);
+		}
+		rcu_read_unlock();
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
+/* Report @s unless it is the status an invalid key length must get. */
+static int ikl_check(enum cds_ft_status s, size_t len, const char *what)
+{
+	if (s == CDS_FT_STATUS_INVALID_ARGUMENT_ERROR)
+		return 0;
+	fprintf(stderr, "invalid_key_len: %s, length %zu: %s\n", what, len,
+		cds_ft_status_to_string(s));
+	return -1;
+}
+
+/*
+ * Pass a key length which no key can have to each function which takes a
+ * key: one above the maximum, and three huge ones.  Each must return
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR before it computes an address from
+ * the length.  Only UndefinedBehaviorSanitizer (pointer-overflow) sees an
+ * address computed too early.
+ */
+static int test_invalid_key_len_each_entry(void)
+{
+	static const size_t lens[] = {
+		257, SIZE_MAX / 2, SIZE_MAX - 1, SIZE_MAX,
+	};
+	static const uint8_t key[8] = "abcdefg", k2[2] = "z";
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_varlen_ft(&group), *src, *out = NULL;
+	struct cds_ft_iter *iter;
+	struct ft_test_node *spare = node_alloc(0);
+	unsigned int i;
+	int ret = 0;
+
+	if (cds_ft_create(group, NULL, &src) < 0 ||
+			cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	mko_insert(ft, key, 7);
+	mko_insert(src, k2, 1);
+	cds_ft_make_exclusive(src);
+	for (i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+		struct cds_ft_node *node = NULL;
+		size_t len = lens[i], mlen = 0;
+
+		rcu_read_lock();
+		ret |= ikl_check(cds_ft_eager_lookup_key(ft, key, len, 0,
+			&node), len, "eager_lookup_key");
+		ret |= ikl_check(cds_ft_lookup_candidate_key(ft, key, len, 0,
+			&node), len, "lookup_candidate_key");
+		ret |= ikl_check(cds_ft_speculative_lookup_key(ft, key, len,
+			0, 0, &node), len, "speculative_lookup_key");
+		ret |= ikl_check(cds_ft_lookup_partial_key(ft, key, len,
+			&mlen, &node), len, "lookup_partial_key");
+		ret |= ikl_check(cds_ft_lookup_longest_match_key(ft, key, len,
+			&mlen, &node), len, "lookup_longest_match_key");
+		ret |= ikl_check(cds_ft_iter_set_key(iter, key, len), len,
+			"iter_set_key");
+		ret |= ikl_check(cds_ft_insert(ft, key, len, &spare->node),
+			len, "insert");
+		ret |= ikl_check(cds_ft_insert_unique(ft, key, len,
+			&spare->node, &node), len, "insert_unique");
+		ret |= ikl_check(cds_ft_insert_replace(ft, key, len,
+			&spare->node, &node), len, "insert_replace");
+		rcu_read_unlock();
+		ret |= ikl_check(cds_ft_graft(ft, key, len, src), len, "graft");
+		ret |= ikl_check(cds_ft_graft_swap(ft, key, len, src), len,
+			"graft_swap");
+		ret |= ikl_check(cds_ft_detach(ft, key, len, &out), len,
+			"detach");
+		ret |= ikl_check(cds_ft_rekey_graft(ft, key, len, key, 7), len,
+			"rekey_graft, destination");
+		ret |= ikl_check(cds_ft_rekey_graft(ft, k2, 1, key, len), len,
+			"rekey_graft, source");
+		if (!cds_ft_merge_enabled())
+			continue;
+		ret |= ikl_check(cds_ft_merge(ft, key, len, src), len, "merge");
+		ret |= ikl_check(cds_ft_merge_at(ft, key, len, src, k2, 1),
+			len, "merge_at, destination");
+		ret |= ikl_check(cds_ft_merge_at(ft, key, 7, src, k2, len),
+			len, "merge_at, source");
+		ret |= ikl_check(cds_ft_rekey_merge(ft, key, len, key, 7), len,
+			"rekey_merge, destination");
+		ret |= ikl_check(cds_ft_rekey_merge(ft, k2, 1, key, len), len,
+			"rekey_merge, source");
+	}
+	cds_ft_iter_destroy(iter);
+	free(spare);
+	__atomic_add_fetch(&nodes_freed, 1, __ATOMIC_RELAXED);
+	if (drain_trie(src))
+		ret = -1;
+	cds_ft_destroy(src);
+	if (drain_and_destroy(ft, group) < 0)
+		ret = -1;
+	return ret ? -1 : 0;
+}
+
 static struct cds_ft_group *ft_corpus_group(int list, int rank, int rekey);
 
 /*
@@ -59004,6 +59286,9 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_overlong_fold);
 	RUN_TEST(test_moved_keys_overflow_exact);
 	RUN_TEST(test_graft_after_longest_key_left);
+	RUN_TEST(test_keycopy_walk_remove_next);
+	RUN_TEST(test_exact_size_key_buffers);
+	RUN_TEST(test_invalid_key_len_each_entry);
 	RUN_TEST(test_rekey_merge_packs_hole);
 	RUN_TEST(test_rekey_merge_collide_absorbed_run);
 	RUN_TEST(test_rekey_shape_corpus);
