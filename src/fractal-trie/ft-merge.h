@@ -1984,6 +1984,9 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	unsigned int ms_cap = 0;	/* interleave edge cap, set once merged_keys is known */
 	unsigned int ms_n = 0;		/* interleave edges collected (staged pre-commit) */
 	int uret;			/* ft_merge_unlink_src_subtree */
+	/* The nodes the merge adopts: see ft_rs_adopt_collect(). */
+	struct ft_rank_restate rs_adopt = { .ft = dst_ft, .adopt = &gd };
+
 	*contended = false;
 
 	/*
@@ -2654,6 +2657,37 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		}
 	}
 
+	/*
+	 * List the dst nodes which the merge adopts, for the re-state walk
+	 * below.  The walk keeps their state and does not go below them.
+	 * The list is an allocation, so make it here, where a failure leaves
+	 * both tries as they were.  The build has queued every edge in @gd
+	 * by now.
+	 */
+	if (dst_ft->rank_state && ft_rs_adopt_collect(&rs_adopt) < 0) {
+		free(ms_src_pool);
+		free(ms_src_caps);
+		free(ms_edges);
+		ft_flip_txn_destroy(txn);
+		if (src_side_txn)
+			ft_flip_txn_destroy(src_side_txn);
+		if (fresh_root)
+			free_cds_ft_node_unpublished(src_ft, fresh_root);
+		ft_glue_abort(dst_ft, &gd);
+		ft_glue_abort(src_ft, &gs);
+		return CDS_FT_STATUS_MEMORY_ERROR;
+	}
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	/*
+	 * No edge which takes a plain store in step 2 may have a child that
+	 * readers still reach (dst-origin edges ride the flip, step 3).
+	 * Check it before the unlink, which frees the parents of the src
+	 * children.  The check reads the current parent of each child.
+	 */
+	urcu_assert_debug(!ft_glue_hides_reachable_child(dst_ft, &gd));
+#endif
+
 	if (root_src) {
 		/*
 		 * A root src moves the WHOLE source, so its run is the whole
@@ -2740,6 +2774,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 * the splice holder and publish parent acquires above do: the
 		 * caller re-descends.  -ENOMEM is an allocation failure.
 		 */
+		free(rs_adopt.adopted);
 		free(ms_src_pool);
 		free(ms_src_caps);
 		free(ms_edges);
@@ -2792,19 +2827,36 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	assert(src_ft->exclusive);
 
 	/*
+	 * Ordered list: collect the edges which interleave the src run into
+	 * the dst list.  Step 3b records them.  The collect is a two-pointer
+	 * merge of the dst run and the src run.  Its place follows from what
+	 * it reads and writes:
+	 *    - it spells the key of each dst cell by an up-walk over D.  So
+	 *      it runs before the merge edits D, from step 2 on;
+	 *    - it reads the key suffixes of the src run, captured before the
+	 *      unlink;
+	 *    - it stores the links of the surviving src cells itself.  So it
+	 *      runs after the unlink, the last step which can fail.  No
+	 *      reader reaches these cells yet.
+	 *
+	 * The splice fold (step 3c) comes later, and reads the cell of each
+	 * demoted src head from the head's prev.  The collect does not change
+	 * that word.
+	 */
+	if (ms_ord)
+		ms_n = ft_merge_ord_interleave_collect(dst_ft, dst_key_len,
+			ms_cursor, ms_succ, ms_prev, /*tail_link=*/ ms_succ,
+			/*head_linked=*/ true, ms_src_caps, ms_nsrc,
+			ms_src_pool, ms_edges, /*record_all=*/ false,
+			/*ncollide=*/ NULL, /*collided=*/ NULL);
+
+	/*
 	 * 2. Re-parent the SRC-origin referenced subtrees directly.  The src
 	 *    trie is exclusive (asserted above), so no reader sees them.  The
 	 *    cluster is not yet forward-published either, so this is
 	 *    invisible.  dst-origin edges are NOT applied here -- they go
 	 *    through the flip.
 	 */
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-	/*
-	 * No edge which takes the plain store below may have a child that
-	 * readers still reach (dst-origin edges ride the flip, step 3).
-	 */
-	urcu_assert_debug(!ft_glue_hides_reachable_child(dst_ft, &gd));
-#endif
 	ft_glue_apply_deferred(dst_ft, &gd);
 
 	/*
@@ -2900,36 +2952,15 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	}
 
 	/*
-	 * 3b. Ordered list: collect the interleave and record its cell edges into
-	 *    the SAME txn, STILL IN PREPARE -- no install before the collect.
-	 *    The merged order is reconstructed by a two-pointer merge of the
-	 *    two LIVE cell runs:
-	 *    - the dst region, up-walked over the intact D;
-	 *    - the src run's suffixes, captured pre-unlink.
-	 *    So the collect does NOT need the about-to-be-published merged
-	 *    structure.  The last append-after-install is gone, and every edge
-	 *    is recorded before install.
+	 * 3b. Ordered list: record the edges of the interleave, collected
+	 *    before step 2, into the SAME txn, STILL IN PREPARE.
 	 *
 	 *    Structure + ordered list thus commit in ONE flip: commit
 	 *    auto-installs every recorded proxy, then flips.  A reader never
 	 *    sees the merged structural minimum ahead of the ordered-list
-	 *    front.  The collect pre-sets the surviving cells' own links
-	 *    invisibly (not yet ord-reachable) and returns only the visible
-	 *    boundary edges.
-	 *
-	 *    The collect runs before the splice fold (step 3c), but collisions
-	 *    are invariant.  A collided src head is a floating duplicate, only
-	 *    in the splice record.  It is never a distinct reachable head.  So
-	 *    the merge enumerates the same heads either way.  And 3c reads each
-	 *    demoted head's cell from its still-intact src-run prev, which this
-	 *    collect leaves untouched.
+	 *    front.
 	 */
 	if (ms_ord) {
-		ms_n = ft_merge_ord_interleave_collect(dst_ft, dst_key_len,
-			ms_cursor, ms_succ, ms_prev, /*tail_link=*/ ms_succ,
-			/*head_linked=*/ true, ms_src_caps, ms_nsrc,
-			ms_src_pool, ms_edges, /*record_all=*/ false,
-			/*ncollide=*/ NULL, /*collided=*/ NULL);
 		/*
 		 * ☑ ROUTED THROUGH THE TAG-DISPATCHING RECORDER, which is what
 		 * the comment that stood here asked for and what the sibling
@@ -2998,7 +3029,7 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 	 * of them (THE ORDER WITH THE COUNT FOLDS).  The top takes the place
 	 * of the run which the wrap replaces (@rs_wrap), or else of @D.  The
 	 * adopted destination children keep their depth and their state: the
-	 * walk does not go below them (@rs.adopt, the dst_origin edges of
+	 * walk does not go below them (@rs_adopt, the dst_origin edges of
 	 * @gd).
 	 */
 	if (dst_ft->rank_state) {
@@ -3013,7 +3044,10 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 				(struct cds_ft_inode *) rs_wrap);
 		else if (rd && !ft_node_external(rd))
 			rs.replaced = ft_flag_to_metadata(dst_ft, rd);
-		rs.adopt = &gd;
+		/* The walk frees the list. */
+		rs.adopted = rs_adopt.adopted;
+		rs.nr_adopted = rs_adopt.nr_adopted;
+		rs.adopt_done = true;
 		(void) ft_rank_restate_walk(&rs, pub, rs_n, pub_parent);
 		urcu_assert_debug(rs.nr_records <= rs_bound);
 	}
@@ -3571,24 +3605,6 @@ retry_merge:
 	 * exclusive-src contract.  So the prepare's own POPULATED check
 	 * (below) stays a dead assert there too.
 	 */
-	/*
-	 * Re-state the moved and fresh nodes of a GLUE split, as
-	 * ft_graft_keylen does.  The records ride the commit below.  A
-	 * NOSPLIT attach runs its walk after the unlink, below.
-	 */
-	if (prep == FT_GRAFT_PREP_GLUE && dst_ft->rank_state) {
-		struct ft_rank_restate rs = {
-			.ft = dst_ft, .t = glue.txn, .glue = &glue,
-		};
-
-		rs.replaced = ft_flag_to_metadata(dst_ft, d.nf);
-		rs.stay = ft_compressed_node_ptr(d.nf)->child;
-		if (ft_rank_flag_leaf(rs.stay))
-			rs.stay = NULL;
-		(void) ft_rank_restate_walk(&rs, glue.top,
-			(unsigned int) d.depth, glue.publish_parent);
-		urcu_assert_debug(rs.nr_records <= rs_bound);
-	}
 	if (!already_unlinked && prep == FT_GRAFT_PREP_NOSPLIT
 			&& d.depth == dst_key_len && d.nf) {
 		cds_ft_alloc_reserve_drain(dst_ft, &reserve);
@@ -3830,6 +3846,25 @@ retry_merge:
 		 */
 		enum urcu_txn_status cst;
 
+		/*
+		 * Re-state the moved and fresh nodes, as ft_graft_keylen does.
+		 * The records ride the commit.  The walk stores the heat of
+		 * source nodes with plain stores, so it runs after the
+		 * unlink, which can fail.
+		 */
+		if (dst_ft->rank_state) {
+			struct ft_rank_restate rs = {
+				.ft = dst_ft, .t = glue.txn, .glue = &glue,
+			};
+
+			rs.replaced = ft_flag_to_metadata(dst_ft, d.nf);
+			rs.stay = ft_compressed_node_ptr(d.nf)->child;
+			if (ft_rank_flag_leaf(rs.stay))
+				rs.stay = NULL;
+			(void) ft_rank_restate_walk(&rs, glue.top,
+				(unsigned int) d.depth, glue.publish_parent);
+			urcu_assert_debug(rs.nr_records <= rs_bound);
+		}
 		glue.count_delta = (long) cnt_src;
 		cst = ft_glue_txn_commit(dst_ft, &glue, run_arg);
 		if (cst != URCU_TXN_STATUS_OK) {

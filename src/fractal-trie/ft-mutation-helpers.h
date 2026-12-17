@@ -27606,11 +27606,10 @@ int ft_rs_ptr_cmp(const void *a, const void *b)
  * finds them in log time.  They are the children of the dst_origin
  * deferred edges of @rs->adopt.  Return 0, or -ENOMEM.
  *
- * The rekey calls it before the walk, while the op can still bail, and
- * fails the op on -ENOMEM.  Otherwise the walk calls it.  On out of
- * memory it then collects none, and the walk goes below the adopted
- * nodes, as if they had moved.  Whether that is correct for the
- * cross-trie merge is not settled: see the rekey's call.
+ * A rekey and a cross-trie merge call it before the walk, while the op
+ * can still bail, and fail the op on -ENOMEM.  The walk calls it again and
+ * finds no work: @rs->adopt_done is set by then, and the other ops set no
+ * @rs->adopt.
  */
 static
 int ft_rs_adopt_collect(struct ft_rank_restate *rs)
