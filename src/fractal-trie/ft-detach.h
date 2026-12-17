@@ -89,6 +89,7 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 
 	CDS_FT_SCOPED_WRITER(ft);
 	ft_txn_op_init(ft, &optxn);
+	ft_op_plain_begin(ft, &optxn);
 
 	const struct cds_ft_key_map *km = &ft->group->key_map;
 	uint8_t ordinal_buf[FT_MAX_KEY_LEN];
@@ -161,7 +162,8 @@ enum cds_ft_status ft_detach_keylen(struct cds_ft *ft,
 
 		if (ft->group->ordered_list_set) {
 			root_txn = ft_flip_txn_create_bounded(ft,
-				FT_ROOT_LIST_SWAP_MAX_EDGES, false);
+				FT_ROOT_LIST_SWAP_MAX_EDGES,
+				ft_op_is_plain(&optxn));
 			if (!root_txn) {
 				cds_ft_destroy(detached);
 				return CDS_FT_STATUS_MEMORY_ERROR;
@@ -458,7 +460,8 @@ retry:
 			 */
 			if (!ft_node_external(child)) {
 				new_root = ft_make_root_internal_glue(detached,
-						&glue, child, cut, false);
+						&glue, child, cut,
+						ft_op_is_plain(&optxn));
 				if (new_root ==
 				    (struct cds_ft_inode_flag *) (long) -ENOMEM) {
 					ft_glue_abort(detached, &glue);

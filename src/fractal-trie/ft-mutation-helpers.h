@@ -14625,7 +14625,7 @@ int ft_dlm_acquire_set_at(const char *fn, int line,
 			}
 	}
 #endif
-	if (ft_removeall_fault_refuse_acquire())
+	if (!plain && ft_removeall_fault_refuse_acquire())
 		return -EAGAIN;		/* test-only; nothing acquired */
 	/*
 	 * ☠ A RUNTIME REFUSAL, NOT AN ASSERT.  The old assert is compiled out

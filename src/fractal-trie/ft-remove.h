@@ -10741,6 +10741,7 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 	}
 	ft_op_retry_init(&op_retry, FT_OP_REMOVE_ALL, NULL, 0);
 	ft_txn_op_init(ft, &optxn);
+	ft_op_plain_begin(ft, &optxn);
 	for (;;) {
 		need_retry = false;
 		ft_op_retry_tick(ft, &op_retry, 0);

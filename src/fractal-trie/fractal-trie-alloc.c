@@ -3292,9 +3292,10 @@ void (*cds_ft_fault_graft_window_hook)(struct cds_ft *ft, int stage);
  * arm that the fine-grained conversion needs has no other way to run.
  *
  * The injection is scoped to the dynamic extent of remove_all's own detach
- * (ft_removeall_fault_scope_enter/exit), not to a mode.  The reason: 99.95%
- * of its commits go through ft_detach_node, which builds its txn
- * internally.  Measured commits:
+ * (ft_removeall_fault_scope_enter/exit), not to a mode.  The plain path of
+ * an exclusive trie takes no lock, so the knob has no effect there.  The
+ * reason for the scope: 99.95% of its commits go through ft_detach_node,
+ * which builds its txn internally.  Measured commits:
  *
  *   - detach: 697,344 of 697,675;
  *   - holder-commit: 101;
