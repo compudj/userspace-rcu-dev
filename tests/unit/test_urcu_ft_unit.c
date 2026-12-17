@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 457 in every build, and 537
+ * NR_TESTS_DLM_FAULT groups counted above: 458 in every build, and 538
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (537 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (538 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (457 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (458 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -40753,6 +40753,74 @@ static int test_moved_keys_overflow_exact(void)
 	return ret;
 }
 
+static struct cds_ft_group *ft_corpus_group(int list, int rank, int rekey);
+
+/*
+ * cds_ft_rekey_merge onto an occupied key, below a node which an in-place
+ * remove left with a hole.  The rekey copies that node and packs its children,
+ * so a child can move to another slot.  The rekey must record the new slot of
+ * the child.  cds_ft_verify checks it.  The keys are those which a fuzzer
+ * found.
+ */
+static int test_rekey_merge_packs_hole(void)
+{
+	static const uint8_t keys[5][6] = {
+		"\x7f\x00\x00\xff\xff", "\x01\xff\xff\xff\x00",
+		"\x01\xff\xff\xff\x01", "\x01\xff\xff\xff\x02",
+		"\xff\x01\xff\x01\xff",
+	};
+	int mode, ret = 0;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_rekey_merge_packs_hole: skipped, merge compiled out "
+			"(-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (mode = 0; mode < 8; mode++) {
+		struct cds_ft_group *group = ft_corpus_group(mode & 1,
+			!!(mode & 2), 1);
+		enum cds_ft_status st;
+		struct cds_ft *ft;
+		unsigned int i, n;
+
+		if (cds_ft_create(group, NULL, &ft) < 0)
+			abort();
+		if (mode & 4)
+			cds_ft_make_exclusive(ft);
+		for (i = 0; i < 4; i++)
+			mko_insert(ft, keys[i], 5);
+		mko_remove(ft, keys[0], 5);
+		mko_insert(ft, keys[4], 5);
+		st = cds_ft_rekey_merge(ft, keys[4], 5, keys[2], 5);
+		if (mko_check("rekey_merge_packs_hole", st, CDS_FT_STATUS_OK,
+				ft, NULL))
+			ret = -1;
+		rcu_read_lock();
+		for (i = 1; i < 5; i++) {
+			struct cds_ft_node *h = NULL;
+
+			n = 0;
+			if (cds_ft_eager_lookup_key(ft, keys[i], 5, 0, &h) ==
+					CDS_FT_STATUS_OK)
+				cds_ft_for_each_duplicate_rcu(h)
+					n++;
+			if (n != (i == 4 ? 2U : i == 2 ? 0U : 1U)) {
+				diag("rekey_merge_packs_hole: mode %d, key %u "
+					"has %u nodes", mode, i, n);
+				ret = -1;
+			}
+		}
+		rcu_read_unlock();
+		if (ret) {
+			/* Leak it: a broken trie may not drain. */
+			return ret;
+		}
+		if (drain_and_destroy(ft, group) < 0)
+			ret = -1;
+	}
+	return ret;
+}
+
 /*
  * A COLLIDING rekey_merge whose src junction COLLAPSES INTO THE DST RUN.  The
  * moved key lands on a key already at dst, so ft_merge_build_run builds a fresh
@@ -58839,6 +58907,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_overlong_bulk_fuse);
 	RUN_TEST(test_rekey_overlong_fold);
 	RUN_TEST(test_moved_keys_overflow_exact);
+	RUN_TEST(test_rekey_merge_packs_hole);
 	RUN_TEST(test_rekey_merge_collide_absorbed_run);
 	RUN_TEST(test_rekey_shape_corpus);
 	RUN_TEST(test_merge_shape_corpus);

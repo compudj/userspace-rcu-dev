@@ -438,6 +438,28 @@ unsigned long ft_rekey_cow_nr_keys(const struct cds_ft_metadata *m,
 }
 
 /*
+ * Record the offset of @slot in @new_flag, the new parent of @cm's node, if
+ * it differs from the one @cm has.  The caller holds @cm's state word, and
+ * has recorded its new parent word.  Both commit in the same transaction,
+ * under the same owner.  @slot is not NULL.
+ */
+static inline
+void ft_rekey_cow_record_slot(struct ft_flip_txn *txn,
+		struct cds_ft_metadata *cm, struct cds_ft_inode_flag *new_flag,
+		struct cds_ft_inode_flag **slot)
+{
+	uintptr_t old_pso = (uintptr_t) ft_txn_load(txn->mtxn,
+		(void **) &cm->parent_slot_offset, FT_STATE_PROXY);
+	uintptr_t new_pso = FT_PSO_ENCODE((unsigned int) ((char *) slot -
+		(char *) ft_node_ptr(new_flag)) / sizeof(void *));
+
+	if (old_pso != new_pso)
+		ft_flip_txn_record_tag(txn, FT_META_CORE(cm),
+			(void **) &cm->parent_slot_offset,
+			(void *) old_pso, (void *) new_pso, FT_STATE_PROXY);
+}
+
+/*
  * Re-parent ONE child of the COW'd node onto the copy.  This is the sweep
  * body of ft_rekey_cow_stop's bitmap arms.  The @ryw dispatch above runs in
  * front of the ordinary mark-and-record path.
@@ -534,21 +556,26 @@ int ft_rekey_cow_reparent_child(struct cds_ft *ft,
 				 * kind.  These are
 				 * ft_flip_txn_record_parent_word's two arms,
 				 * with the expected old taken from the
-				 * descriptor.  The slot offset is
-				 * unchanged (the copy is verbatim) and so is
-				 * the incoming byte.  Neither is recorded.
+				 * descriptor.  The incoming byte is unchanged.
+				 *
+				 * The slot offset can change.  The copy packs
+				 * the children.  The source can have a hole,
+				 * or a child out of order, after an in-place
+				 * insert or delete.
 				 */
 				old_pw = pr ? ft_txn_rec_new(pr) : ft_txn_load(txn->mtxn,
 					(void **) &cm->parent_word,
 					FT_FLIP_PROXY_TAG);
 				new_pw = ft_parent_word(ft, new_flag);
 				sw = pr ? ft_txn_rec_sw(pr) : held_earlier;
-				if (sw)
+				if (sw) {
 					ft_flip_txn_record_reserved(txn,
 						FT_META_CORE(cm),
 						(void **) &cm->parent_word, old_pw,
 						new_pw);
-				else {
+					ft_rekey_cow_record_slot(txn, cm,
+						new_flag, slot);
+				} else {
 					/* Needs an earlier MW @pr: see FT_GUARD_STOP. */
 					FT_GUARD_STOP("rekey re-home parent word",
 						&cm->parent_word);
@@ -883,7 +910,8 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	/*
 	 * 3. Copy children @stop -> @stop', each source slot RESOLVED (frozen
 	 *    under @stop's fence) so a peer's parked flip proxy is never embedded.
-	 *    Verbatim positions -> identity-preserving; interior stays shared.
+	 *    The children keep their bytes, but the copy packs them: a child can
+	 *    move to another slot.  The interior stays shared.
 	 */
 #define COW_IS_INIT(bv) ({						\
 	bool __i = false;						\
@@ -988,9 +1016,9 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 
 	/*
 	 * 4. MARK each metadata-bearing child + record its SW re-parent onto
-	 *    @stop'.  Iterate the FRESH node's children (post-copy).  The mark must
-	 *    precede ft_reparent_record so its pso edge's new_state (LOCK masked
-	 *    out) releases the mark at the commit flip.
+	 *    @stop'.  Iterate the FRESH node's children (post-copy), since a child
+	 *    can have a new slot there.  The mark must precede
+	 *    ft_reparent_record, whose state edge releases it at the commit flip.
 	 */
 	if (type->type_class == FT_POPCOUNT) {
 		uint8_t nc = ft_popcount_node_get_nr_child(type, new_node);
