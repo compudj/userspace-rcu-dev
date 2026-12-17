@@ -3900,6 +3900,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 */
 	bool s_top_external = false;
 	bool s_top_demoted = false;	/* the merge chains @fresh_key */
+	struct cds_ft_inode *s_top_old = NULL;	/* old S_top to free, or NULL */
 	struct cds_ft_node *fresh_key = NULL;	/* the key at @src_key */
 	/*
 	 * The src key ends inside a run, @src_cut bytes into it.  Then S_top
@@ -9813,6 +9814,26 @@ cells_done:
 		 * the same order (ft_merge_spine_copy, step 5).
 		 */
 		ft_glue_release_splice_holders(&glue);
+		/*
+		 * Decide now, before the glue frees its list, whether this
+		 * function frees the old S_top after the commit.  The free
+		 * below lists who owns S_top.  Once the glue has freed S_top,
+		 * its metadata can no longer be read.
+		 *
+		 * A cut source whose old direction was dropped has its run on
+		 * the glue's free list.  The glue frees it ONLY WHILE ITS ENTRY
+		 * STAYS @retired.  ft_rekey_cow_stop above already recorded
+		 * S_top's retire.  Under FINE locking the split fences S_top,
+		 * and the glue's tombstone pass skips it.  Without that fence
+		 * (COARSE), the pass reads this txn's own tombstone as a peer's
+		 * and clears @retired.  So ask the glue.
+		 */
+		if (!merge_dst && !s_top_external) {
+			s_top_old = cds_ft_metadata_to_item(s_top_meta);
+			if (src_cut && glue.old_dir_dropped &&
+					ft_glue_frees_node(&glue, s_top_old))
+				s_top_old = NULL;
+		}
 		ft_glue_free_old(ft, &glue);		/* graft old copies */
 		/*
 		 * The merged cluster's SRC side.  Its free list holds S_top
@@ -9941,30 +9962,13 @@ cells_done:
 		 *    ft_rekey_cow_stop drops the RECORDED retire, and this
 		 *    drops the post-commit RECLAIM.
 		 */
-		/*
-		 * ☠ ...AND THE DROP HANDS THE FREE TO THE GLUE ONLY WHILE ITS
-		 * ENTRY STAYS @retired.  ft_rekey_cow_stop above already
-		 * recorded S_top's retire.  Under FINE locking the split fences
-		 * S_top, and the glue's tombstone pass skips it.  Without that
-		 * fence (COARSE), the pass reads this txn's own tombstone as a
-		 * peer's and clears @retired.  So ask the glue, and free S_top
-		 * here when the glue will not.
-		 */
-		if (!merge_dst && !s_top_external) {
-			bool glue_frees = src_cut && glue.old_dir_dropped &&
-				ft_glue_frees_node(&glue,
-					cds_ft_metadata_to_item(s_top_meta));
-
-			if (!glue_frees) {
-				struct cds_ft_inode *old =
-					cds_ft_metadata_to_item(s_top_meta);
-
-				if (s_top_compressed)
-					free_compressed_node(ft,
-						(struct cds_ft_compressed_node *) old);
-				else
-					free_cds_ft_node(ft, old);
-			}
+		if (s_top_old) {
+			if (s_top_compressed)
+				free_compressed_node(ft,
+					(struct cds_ft_compressed_node *)
+						s_top_old);
+			else
+				free_cds_ft_node(ft, s_top_old);
 		}
 		if (fresh_cell) {
 			assert(fresh_cell->parent);
