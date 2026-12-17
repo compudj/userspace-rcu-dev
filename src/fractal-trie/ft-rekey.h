@@ -9869,6 +9869,14 @@ cells_done:
 			for (ci = 0; ci < nr_collided; ci++)
 				ft_ord_cell_free(ft, collided_cells[ci]);
 		}
+#ifdef FEATURE_FT_MERGE
+		/*
+		 * With the ordered list off, no interleave ran to collect these
+		 * cells.  The splices name them: see ft_glue_record_splices().
+		 */
+		if (!ft->group->ordered_list_set)
+			ft_glue_free_collided_cells(ft, &glue);
+#endif
 		/*
 		 * Likewise an ELEVATING detach's orphan chain -- and the CLIMB
 		 * FOLD's, which this op collected itself.  ☠ Its plan-locks live

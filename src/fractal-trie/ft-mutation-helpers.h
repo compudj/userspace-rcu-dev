@@ -31865,16 +31865,16 @@ void ft_glue_record_splices(struct cds_ft *ft, struct ft_glue *g,
 		struct cds_ft_node *src_head = g->splices[i].src_head;
 		struct cds_ft_node *tail = dst_head;
 		/*
-		 * Ordered list on: @src_head was a head in src (prev is its
-		 * cell).  It becomes a non-head duplicate of @dst_head, so its
-		 * cell leaves the trie.  The cell is NOT unreachable yet.  On
-		 * the merge spine path this runs after the structural flip.
-		 * The surviving src heads' cells are already reachable in dst.
-		 * They still carry the old src-run ord_prev/ord_next, including
-		 * links to THIS cell, until the post-publish interleave rewires
-		 * them.  Capture the cell in the splice record.
-		 * ft_glue_free_collided_cells frees it after the interleave,
-		 * through the grace-period-deferred cell free.
+		 * @src_head was a head in src, so its prev is its cell, with
+		 * the ordered list on or off.  The splice makes it a non-head
+		 * duplicate of @dst_head, so its cell leaves the trie.  Until
+		 * the commit, readers still reach the cell through
+		 * @src_head's prev.  With the list on, they also reach it
+		 * through the old src-run links of the surviving src cells.
+		 * The commit rewires both.  Capture the cell in the splice
+		 * record.  After the commit, ft_glue_free_collided_cells()
+		 * frees it through the grace-period-deferred cell free.  A
+		 * rekey with the list on frees it from its interleave instead.
 		 */
 		/* Resolved: a peer's promote can park a proxy here. */
 		g->splices[i].src_cell = ft_ord_cell_ptr(
@@ -32074,11 +32074,12 @@ void ft_glue_record_splices(struct cds_ft *ft, struct ft_glue *g,
 }
 
 /*
- * Free the collided (demoted) src heads' cells.  Call AFTER the ordered-list
- * interleave.  Only then has every surviving cell's stale src-run link been
- * rewired away from these cells, which makes them unreachable to NEW
- * readers.  The grace-period defer inside ft_ord_cell_free then covers
- * readers already holding a stale link or parked on a demoted head.
+ * Free the collided (demoted) src heads' cells.  Call it after the commit
+ * which records the splices and, with the ordered list on, the interleave.
+ * That commit routes every link away from these cells: the demoted head's
+ * prev, and the stale src-run links of the surviving cells.  So new readers
+ * no longer reach them.  The grace-period defer inside ft_ord_cell_free then
+ * covers readers already holding a stale link or parked on a demoted head.
  */
 static
 void ft_glue_free_collided_cells(struct cds_ft *ft,
