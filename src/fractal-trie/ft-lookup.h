@@ -486,12 +486,19 @@ enum cds_ft_status ft_lookup_partial_iter_sc(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	struct cds_ft_node *partial_node = NULL;
+	enum cds_ft_status status;
 	size_t partial_len = 0;
 
 	CDS_FT_SCOPED_READER(ft);
-	do_cds_ft_lookup_nodc_sc(ft, iter_key(iter), iter->key_len,
+	status = do_cds_ft_lookup_nodc_sc(ft, iter_key(iter), iter->key_len,
 			FT_KEY_READABLE_PAD, NULL, iter,
 			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node);
+	if (caa_unlikely(status < 0)) {
+		/* The descent refused the key. */
+		iter->node = NULL;
+		iter->status = status;
+		return status;
+	}
 	iter->node = partial_node;
 	iter->key_len = partial_len;
 	iter->path_len = partial_len + 1;
@@ -504,12 +511,19 @@ enum cds_ft_status ft_lookup_partial_iter_nosc(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
 	struct cds_ft_node *partial_node = NULL;
+	enum cds_ft_status status;
 	size_t partial_len = 0;
 
 	CDS_FT_SCOPED_READER(ft);
-	do_cds_ft_lookup_nodc_nosc(ft, iter_key(iter), iter->key_len,
+	status = do_cds_ft_lookup_nodc_nosc(ft, iter_key(iter), iter->key_len,
 			FT_KEY_READABLE_PAD, NULL, iter,
 			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node);
+	if (caa_unlikely(status < 0)) {
+		/* The descent refused the key. */
+		iter->node = NULL;
+		iter->status = status;
+		return status;
+	}
 	iter->node = partial_node;
 	iter->key_len = partial_len;
 	iter->path_len = partial_len + 1;

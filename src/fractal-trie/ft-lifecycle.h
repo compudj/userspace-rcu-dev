@@ -1526,6 +1526,9 @@ enum cds_ft_status ft_recompute_max_used_key_len(struct cds_ft *ft)
 	cds_ft_for_each_rcu(ft, iter) {
 		size_t klen = ft_iter_resolve_key_len(iter);
 
+		/* A bad stored length does not say how long the key is. */
+		if (caa_unlikely(klen == FT_KEY_LEN_INVALID))
+			klen = ft->group->max_key_len;
 		if (klen > max_len)
 			max_len = klen;
 		if (!(++nr_keys % FT_WALK_KEYS_PER_SECTION))
@@ -1602,6 +1605,9 @@ enum cds_ft_status ft_recompute_stats_fine(struct cds_ft *ft)
 	cds_ft_for_each_rcu(ft, iter) {
 		size_t klen = ft_iter_resolve_key_len(iter);
 
+		/* A bad stored length does not say how long the key is. */
+		if (caa_unlikely(klen == FT_KEY_LEN_INVALID))
+			klen = ft->group->max_key_len;
 		if (klen > max_len)
 			max_len = klen;
 		if (!(++nr_keys % FT_WALK_KEYS_PER_SECTION)) {

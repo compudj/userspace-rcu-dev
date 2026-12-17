@@ -3716,6 +3716,12 @@ enum cds_ft_status cds_ft_group_attr_set_speculative_key_offset(
  * fixed key_len).  The caller must store the length as a size_t at @offset
  * before insertion and not change it while the node is in the trie.
  *
+ * The library refuses a stored length above the group's maximum key length.
+ * An operation which needs the key of that node then returns
+ * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.  To remove that node, look it up
+ * by its key with cds_ft_iter_set_key() and cds_ft_lookup().  Then pass it
+ * to cds_ft_remove().  The library does not detect any other wrong length.
+ *
  * Returns CDS_FT_STATUS_OK on success,
  * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a NULL @attr.
  */
@@ -4595,6 +4601,9 @@ enum cds_ft_iter_cache_mode cds_ft_iter_get_cache_mode(
  *
  * Returns CDS_FT_STATUS_OK on success.
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if the buffer is too small.
+ * Returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR, and sets *@result_key_len
+ * to 0, if the key length which the application stored in the leaf is
+ * above the group's maximum (cds_ft_group_attr_set_key_len_offset()).
  */
 enum cds_ft_status cds_ft_iter_get_key(struct cds_ft_iter *iter,
 		uint8_t *result_key, size_t result_key_max_len, size_t *result_key_len);
@@ -4789,7 +4798,9 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
  * (cds_ft_cell_get_key()) instead.
  *
  * Returns CDS_FT_STATUS_OK on success.
- * Returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR if @node is NULL.
+ * Returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR if @node is NULL, or if its
+ * stored key length is above the group's maximum
+ * (cds_ft_group_attr_set_key_len_offset()).
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if the buffer is too small.
  * Returns CDS_FT_STATUS_NOT_FOUND if the group has neither an in-leaf key
  * (with its length) nor an ordered list, so a key cannot be materialized from
@@ -4922,8 +4933,11 @@ struct cds_ft_node *_cds_ft_cell_node_rcu(const struct cds_ft_cell *cell,
  * companion to the cell batch).  Same key sources as cds_ft_node_get_key.
  * Same RCU contract as cds_ft_cell_next_batch().
  *
- * Returns CDS_FT_STATUS_OK, CDS_FT_STATUS_INVALID_ARGUMENT_ERROR if @cell is
- * NULL, or CDS_FT_STATUS_OVERFLOW_ERROR if @result_key is too small.
+ * Returns CDS_FT_STATUS_OK.
+ * Returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR if @cell is NULL, or if the
+ * stored key length of its node is above the group's maximum
+ * (cds_ft_group_attr_set_key_len_offset()).
+ * Returns CDS_FT_STATUS_OVERFLOW_ERROR if @result_key is too small.
  */
 enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 		const struct cds_ft_cell *cell, uint8_t *result_key,

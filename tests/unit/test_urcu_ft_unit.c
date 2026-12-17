@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 456 in every build, and 536
+ * NR_TESTS_DLM_FAULT groups counted above: 457 in every build, and 537
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (536 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (537 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (456 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (457 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34430,6 +34430,177 @@ static int test_set_key_shorter_than_prefix(void)
 }
 
 /*
+ * A leaf whose stored key length (cds_ft_group_attr_set_key_len_offset) is
+ * above the group's maximum.  The application must not store one, and the
+ * library must not copy by it.  Each reader of the length must return
+ * INVALID_ARGUMENT, and a walk which reads no key must go on.  The node can
+ * still be removed by its key.
+ *
+ * The test stores the bad length after the insert.  It runs with two key
+ * maps.  With the identity map, the key is read in place.  With a reversed
+ * map, a step of the walk copies the key.
+ */
+struct bkl_node {
+	struct cds_ft_node node;
+	size_t klen;
+	uint8_t key[8];
+};
+
+static int bkl_check(enum cds_ft_status s, int map, const char *what)
+{
+	if (s == CDS_FT_STATUS_INVALID_ARGUMENT_ERROR)
+		return 0;
+	fprintf(stderr, "bad stored key length, map %d, %s: %s\n", map, what,
+		cds_ft_status_to_string(s));
+	return -1;
+}
+
+static int test_bad_stored_key_len(void)
+{
+	static const uint8_t keys[3][9] = {
+		"aa-11111", "bb-22222", "cc-33333",
+	};
+	uint8_t k2o[CDS_FT_KEY_MAP_SIZE], o2k[CDS_FT_KEY_MAP_SIZE];
+	unsigned int i;
+	int map, ret = 0;
+
+	for (i = 0; i < CDS_FT_KEY_MAP_SIZE; i++)
+		k2o[i] = o2k[i] = (uint8_t) (255 - i);
+	for (map = 0; map < 2; map++) {
+		struct bkl_node n[3], *bad = &n[1];
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct cds_ft_iter *iter;
+		struct cds_ft *ft;
+		struct cds_ft_iter *copy;
+		uint8_t out[16];
+		size_t len;
+
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		if (map && cds_ft_group_attr_set_key_map(attr, k2o, o2k) ==
+				CDS_FT_STATUS_NOT_SUPPORTED) {
+			cds_ft_group_attr_destroy(attr);
+			break;
+		}
+		if (cds_ft_group_attr_set_speculative_key_offset(attr,
+				offsetof(struct bkl_node, key)) < 0 ||
+				cds_ft_group_attr_set_key_len_offset(attr,
+					offsetof(struct bkl_node, klen)) < 0 ||
+				cds_ft_group_attr_set_max_key_len(attr, 32) < 0 ||
+				cds_ft_group_attr_set_rank_stats(attr, true) < 0)
+			abort();
+		if (cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &ft) < 0 ||
+				cds_ft_iter_create(ft, &iter) < 0 ||
+				cds_ft_iter_create(ft, &copy) < 0)
+			abort();
+		rcu_read_lock();
+		for (i = 0; i < 3; i++) {
+			cds_ft_node_init(&n[i].node);
+			n[i].klen = 8;
+			memcpy(n[i].key, keys[i], 8);
+			if (cds_ft_insert(ft, keys[i], 8, &n[i].node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		}
+		bad->klen = 1UL << 40;
+
+		/* A walk which reads no key visits the three nodes. */
+		i = 0;
+		cds_ft_for_each_rcu(ft, iter)
+			i++;
+		if (i != 3) {
+			fprintf(stderr, "bad stored key length, map %d: the "
+				"walk saw %u keys\n", map, i);
+			ret = -1;
+		}
+		len = 1;
+		if (bkl_check(cds_ft_node_get_key(ft, &bad->node, out,
+				sizeof(out), &len), map, "node_get_key"))
+			ret = -1;
+#define BKL_POSITION()							\
+	do {								\
+		if (cds_ft_lookup_first(ft, iter) != CDS_FT_STATUS_OK ||	\
+				cds_ft_next(ft, iter) != CDS_FT_STATUS_OK ||	\
+				cds_ft_iter_node(iter) != &bad->node)	\
+			abort();					\
+	} while (0)
+		BKL_POSITION();
+		if (bkl_check(cds_ft_iter_get_key(iter, out, sizeof(out),
+				&len), map, "iter_get_key"))
+			ret = -1;
+		if (bkl_check(cds_ft_iter_set_prefix_len(iter, 2), map,
+				"set_prefix_len"))
+			ret = -1;
+		BKL_POSITION();
+		if (bkl_check(cds_ft_lookup(ft, iter), map, "lookup"))
+			ret = -1;
+		/* The iterator now holds no key.  Copy it in that state. */
+		cds_ft_iter_copy(copy, iter);
+		if (bkl_check(cds_ft_iter_get_key(copy, out, sizeof(out),
+				&len), map, "get_key of a copy"))
+			ret = -1;
+		BKL_POSITION();
+		cds_ft_iter_copy(copy, iter);
+		if (bkl_check(cds_ft_iter_get_key(copy, out, sizeof(out),
+				&len), map, "get_key of a copy of a position"))
+			ret = -1;
+		BKL_POSITION();
+		if (bkl_check(cds_ft_lookup_partial(ft, iter), map,
+				"lookup_partial"))
+			ret = -1;
+		BKL_POSITION();
+		if (bkl_check(cds_ft_lookup_longest_match(ft, iter), map,
+				"lookup_longest_match"))
+			ret = -1;
+		BKL_POSITION();
+		if (bkl_check(cds_ft_lookup_gt(ft, iter) == CDS_FT_STATUS_OK ?
+				CDS_FT_STATUS_INVALID_ARGUMENT_ERROR :
+				cds_ft_iter_status(iter), map, "lookup_gt"))
+			ret = -1;
+		BKL_POSITION();
+		if (bkl_check(cds_ft_iter_skip_forward(ft, iter, 1), map,
+				"skip_forward"))
+			ret = -1;
+		BKL_POSITION();
+		if (bkl_check(cds_ft_iter_skip_reverse(ft, iter, 1), map,
+				"skip_reverse"))
+			ret = -1;
+		/* Bind copies the key: there is none to copy. */
+		BKL_POSITION();
+		cds_ft_iter_bind_key(iter);
+		if (bkl_check(cds_ft_next(ft, iter), map, "next after bind"))
+			ret = -1;
+		BKL_POSITION();
+		if (bkl_check(cds_ft_remove(ft, iter, &bad->node), map,
+				"remove"))
+			ret = -1;
+#undef BKL_POSITION
+		/* The iterator still works.  Remove each node by its key. */
+		for (i = 0; i < 3; i++) {
+			cds_ft_iter_set_key(iter, keys[i], 8);
+			if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+					cds_ft_remove(ft, iter, &n[i].node) !=
+						CDS_FT_STATUS_OK) {
+				fprintf(stderr, "bad stored key length, map "
+					"%d: cannot remove key %u\n", map, i);
+				ret = -1;
+			}
+		}
+		rcu_read_unlock();
+		cds_ft_iter_destroy(copy);
+		cds_ft_iter_destroy(iter);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+		/* drain_and_destroy waited for the readers of @n. */
+	}
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -58490,6 +58661,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_lookup_after_walk_move_gate);
 	RUN_TEST(test_set_prefix_after_walk);
 	RUN_TEST(test_set_key_shorter_than_prefix);
+	RUN_TEST(test_bad_stored_key_len);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);

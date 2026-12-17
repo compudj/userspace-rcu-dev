@@ -27,6 +27,33 @@
 #define FT_ITER_KEY_LEN_LAZY	((size_t) -1)
 
 /*
+ * The key length which the library uses for a leaf whose stored length is
+ * above the group's maximum.  Such a leaf breaks the contract of
+ * cds_ft_group_attr_set_key_len_offset().  A copy by the stored length would
+ * overrun the buffer, so the library never copies by it.  valid_key_len()
+ * refuses this value.  So an operation which needs the key returns
+ * INVALID_ARGUMENT, until the iterator moves.
+ */
+#define FT_KEY_LEN_INVALID	((size_t) -2)
+
+/*
+ * Return the key length stored in the leaf of @node, at the group's
+ * key_len_offset.  Return FT_KEY_LEN_INVALID if it is above the group's
+ * maximum.
+ */
+static inline_lookup
+size_t ft_leaf_stored_key_len(const struct cds_ft_group *group,
+		const struct cds_ft_node *node)
+{
+	size_t len = *(const size_t *) ((const char *) node +
+			group->key_len_offset);
+
+	if (caa_unlikely(len > group->max_key_len))
+		return FT_KEY_LEN_INVALID;
+	return len;
+}
+
+/*
  * Lazy-ref accessor model (scoped to the ordinal-cell ordered list).
  *
  * This applies to a cell group with a leaf-key offset and an identity key
@@ -627,8 +654,8 @@ size_t ft_iter_resolve_key_len(struct cds_ft_iter *iter)
 			ft_iter_upwalk_into_buf(iter);
 			return iter->key_len;
 		}
-		iter->key_len = *(const size_t *) ((const char *) iter->node +
-			iter->ft->group->key_len_offset);
+		iter->key_len = ft_leaf_stored_key_len(iter->ft->group,
+			iter->node);
 		iter->path_len = iter->key_len + 1;
 	}
 	return iter->key_len;
@@ -663,7 +690,8 @@ void ft_iter_materialize_key(struct cds_ft_iter *iter)
 	 * tail or a leaf reference.
 	 */
 	if (cur != iter_key(iter)) {
-		memmove(iter_key(iter), cur, klen);
+		if (caa_likely(klen != FT_KEY_LEN_INVALID))
+			memmove(iter_key(iter), cur, klen);
 		iter->key_off = 0;
 	}
 }
@@ -695,7 +723,9 @@ void ft_iter_current_key_to_front_slow(struct cds_ft_iter *iter)
 	if (iter->cache_valid && iter->node &&
 			iter->ord_cell_node == iter->node) {
 		ft_iter_materialize_key(iter);
-	} else if (iter->key_off) {
+	} else if (iter->key_off &&
+			iter->key_len <= iter->ft->group->max_key_len -
+				iter->key_off) {
 		memmove(iter_key(iter), iter_key(iter) + iter->key_off,
 			iter->key_len);
 		iter->key_off = 0;
@@ -815,10 +845,10 @@ enum cds_ft_status ft_ord_cell_iter_land(struct cds_ft *ft,
 	} else {
 		rlen = (ft->group->key_len != CDS_FT_LEN_VARIABLE) ?
 			ft->group->key_len :
-			*(const size_t *) ((const char *) node +
-				ft->group->key_len_offset);
-		ft_speculative_keycopy_unconditional(ft, node, iter_key(iter),
-			(ssize_t) rlen);
+			ft_leaf_stored_key_len(ft->group, node);
+		if (caa_likely(rlen != FT_KEY_LEN_INVALID))
+			ft_speculative_keycopy_unconditional(ft, node,
+				iter_key(iter), (ssize_t) rlen);
 		iter->key_len = rlen;
 		iter->path_len = rlen + 1;
 	}
@@ -902,6 +932,10 @@ enum cds_ft_status cds_ft_iter_get_key(struct cds_ft_iter *iter,
 {
 	size_t klen = ft_iter_resolve_key_len(iter);
 
+	if (caa_unlikely(klen == FT_KEY_LEN_INVALID)) {
+		*result_key_len = 0;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
 	*result_key_len = klen;
 	if (klen > result_key_max_len)
 		return CDS_FT_STATUS_OVERFLOW_ERROR;
@@ -951,8 +985,7 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		 */
 		ordinals = (const uint8_t *) node + group->speculative_key_offset;
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
-			*(const size_t *) ((const char *) node +
-				group->key_len_offset);
+			ft_leaf_stored_key_len(group, node);
 	} else {
 		/*
 		 * No in-leaf key: rebuild the ordinal key by the structural parent
@@ -982,6 +1015,10 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		cell = ft_ord_cell_ptr(prev);
 		klen = ft_rebuild_key_upwalk(ft, cell, scratch, max_len);
 		ordinals = scratch + (max_len - klen);
+	}
+	if (caa_unlikely(klen == FT_KEY_LEN_INVALID)) {
+		*result_key_len = 0;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	*result_key_len = klen;
 	if (klen > result_key_max_len)
@@ -1076,7 +1113,8 @@ enum cds_ft_status cds_ft_iter_set_prefix_len(struct cds_ft_iter *iter, size_t p
 {
 	/* The scoped lookups read the prefix at the front of the buffer. */
 	ft_iter_current_key_to_front(iter);
-	if (prefix_len > ft_iter_resolve_key_len(iter)) {
+	if (prefix_len > ft_iter_resolve_key_len(iter) ||
+			iter->key_len == FT_KEY_LEN_INVALID) {
 		FT_TP(iter_set_prefix_len, (const void *) iter->ft,
 			(const void *) iter, (int) prefix_len);
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
@@ -1184,7 +1222,7 @@ void cds_ft_iter_copy(struct cds_ft_iter *dst, const struct cds_ft_iter *src)
 #endif
 	/*
 	 * Copy the key buffer only when the source key is a VALUE there.  It is
-	 * NOT one in two cases:
+	 * NOT one in three cases:
 	 *  - The key is a live leaf reference (identity cell position with an
 	 *    in-leaf key).  iter_key(src) is stale.  @dst shares src->node and
 	 *    cache_valid, so it reads the key from the same leaf.
@@ -1192,12 +1230,16 @@ void cds_ft_iter_copy(struct cds_ft_iter *dst, const struct cds_ft_iter *src)
 	 *    position, no in-leaf key).  Nothing was materialized yet.  @dst
 	 *    shares the position and re-derives the key and the length from
 	 *    the up-walk on demand.  Copying would be a SIZE_MAX memcpy.
+	 *  - The length is FT_KEY_LEN_INVALID.  There is no key to copy.
+	 * The last two are longer than the buffer, so one comparison finds
+	 * them both.
 	 * Copy at key_off.  A key materialized by the up-walk lives at the
 	 * buffer TAIL.  It is mirrored to the same offset in @dst (key_off is
 	 * copied above).
 	 */
 	if (!ft_iter_key_referenced(src) &&
-			src->key_len != FT_ITER_KEY_LEN_LAZY)
+			src->key_len <= src->ft->group->max_key_len -
+				src->key_off)
 		memcpy(iter_key(dst) + src->key_off,
 			iter_key(src) + src->key_off, src->key_len);
 }
@@ -1363,13 +1405,16 @@ enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 
 		ordinals = (const uint8_t *) node + group->speculative_key_offset;
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
-			*(const size_t *) ((const char *) node +
-				group->key_len_offset);
+			ft_leaf_stored_key_len(group, node);
 	} else {
 		size_t max_len = group->max_key_len;
 
 		klen = ft_rebuild_key_upwalk(ft, cell, scratch, max_len);
 		ordinals = scratch + (max_len - klen);
+	}
+	if (caa_unlikely(klen == FT_KEY_LEN_INVALID)) {
+		*result_key_len = 0;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	*result_key_len = klen;
 	if (klen > result_key_max_len)

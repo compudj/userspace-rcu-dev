@@ -1314,6 +1314,14 @@ void ft_rank_skip_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	size_t len;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
+	/* The passes and the copy below use this length on fixed arrays. */
+	if (caa_unlikely(!valid_key_len(ft, ft_iter_resolve_key_len(iter)))) {
+		iter->node = NULL;
+		iter->cache_valid = false;
+		iter_debug_path_update(iter);
+		iter->status = CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+		return;
+	}
 	if (caa_likely(!ft_move_active(ft))) {
 		(void) pass(ft, iter, n, NULL);
 		return;
