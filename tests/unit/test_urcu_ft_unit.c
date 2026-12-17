@@ -39359,7 +39359,15 @@ static int test_compact_contended_bail(void)
 }
 #endif	/* FEATURE_FT_FAULT_INJECT */
 
-static int test_compact_exclusive(void)
+/*
+ * Compact an exclusive trie, @batch relocations per step.  A step frees
+ * each old copy at once, so it must not read a cell after it moves it.
+ * With the ordered list on (@ord) and fixed-length keys, the step reads
+ * its last key back from the cell of its iterator when it ends.  That
+ * cell has just moved.  With a @batch of 1, every key is the last of a
+ * step.
+ */
+static int compact_exclusive_run(bool ord, size_t batch)
 {
 	const unsigned int N = 2000;
 	struct cds_ft_group *group;
@@ -39369,7 +39377,7 @@ static int test_compact_exclusive(void)
 	int ret = 0;
 	enum cds_ft_compact_status more;
 
-	ft = create_fixed_ft(8, &group);
+	ft = ord ? create_fixed_ord_ft(8, &group) : create_fixed_ft(8, &group);
 	for (i = 0; i < N; i++) {
 		struct ft_test_node *n = node_alloc(i);
 
@@ -39387,7 +39395,7 @@ static int test_compact_exclusive(void)
 		goto out_concurrent;
 	}
 	do {
-		more = cds_ft_compact_step(st, 64);
+		more = cds_ft_compact_step(st, batch);
 	} while (more == CDS_FT_COMPACT_MORE);
 	cds_ft_compact_end(st);
 
@@ -39430,6 +39438,14 @@ out:
 	cds_ft_destroy(ft);
 	cds_ft_group_destroy(group);
 	return ret;
+}
+
+static int test_compact_exclusive(void)
+{
+	return compact_exclusive_run(false, 64) ||
+		compact_exclusive_run(false, 1) ||
+		compact_exclusive_run(true, 64) ||
+		compact_exclusive_run(true, 1) ? -1 : 0;
 }
 
 /*
@@ -40846,8 +40862,8 @@ static uint64_t plain_twin_hash(struct cds_ft *ft, struct cds_ft_iter *iter,
 
 /*
  * Run op @kind on one twin: 0 insert, 1 insert_replace, 2 remove, 3
- * replace.  A new node gets @id as its value.  Return the status.
- * Caller holds the read side.
+ * replace, 8 remove_all.  A new node gets @id as its value.  Return the
+ * status.  Caller holds the read side.
  */
 static enum cds_ft_status plain_twin_op(struct cds_ft *ft,
 		struct cds_ft_iter *iter, unsigned int kind, const char *k,
@@ -40902,6 +40918,16 @@ static enum cds_ft_status plain_twin_op(struct cds_ft *ft,
 		else
 			node_free(n);
 		return s;
+	case 8:		/* remove the whole chain */
+		cds_ft_iter_set_key(iter, (const uint8_t *) k, len);
+		s = cds_ft_lookup(ft, iter);
+		if (s != CDS_FT_STATUS_OK)
+			return s;
+		s = cds_ft_remove_all(ft, iter, &old);
+		if (s == CDS_FT_STATUS_OK)
+			cds_ft_for_each_duplicate_safe_rcu(old, tmp)
+				node_free_rcu(to_test_node(old));
+		return s;
 	}
 	abort();
 }
@@ -40928,37 +40954,27 @@ static void plain_twin_rekey_dst(unsigned int *seed, const char *src,
 }
 
 /*
- * Graft a fresh source trie of @g into @ft at @k (op kind 4), and
- * return the status.  The source holds one to three keys, which land
- * under @k.  A key drawn twice is inserted once.  The keys come from
- * @seed, so both twins graft the same source.  An empty @k grafts at
- * the root, which needs an empty @ft.  A failed graft leaves the source
- * as it was, so this function drains it before destroying it.  The
- * caller must not be in a read-side critical section: the graft may
- * wait for a grace period.
- *
- * @knob is NULL, or a fault countdown to set to *@n for the graft alone.
- * *@n then receives the countdown's value after the graft.
+ * Return a new exclusive trie of @g.  It holds up to @nr keys of one to
+ * three bytes, drawn from @seed.  A key drawn twice is inserted once.
  */
-static enum cds_ft_status plain_twin_graft(struct cds_ft_group *g,
-		struct cds_ft *ft, const char *k, unsigned int seed,
-		uint64_t id, long *knob, long *n)
+static struct cds_ft *plain_twin_source(struct cds_ft_group *g,
+		unsigned int *seed, unsigned int nr, uint64_t id)
 {
-	unsigned int nr = 1 + (unsigned int) rand_r(&seed) % 3, i;
 	struct cds_ft *src;
-	enum cds_ft_status s;
+	unsigned int i;
 
 	if (cds_ft_create(g, NULL, &src) < 0)
 		abort();
 	for (i = 0; i < nr; i++) {
 		struct ft_test_node *node = node_alloc(0);
+		unsigned int len = 1 + (unsigned int) rand_r(seed) % 3, j;
 		struct cds_ft_node *res;
+		enum cds_ft_status s;
 		char sk[4];
-		unsigned int len = 1 + (unsigned int) rand_r(&seed) % 3, j;
 
 		for (j = 0; j < len; j++)
-			sk[j] = (char) ('a' + rand_r(&seed) % 3);
-		node->value = id * 4 + i;
+			sk[j] = (char) ('a' + rand_r(seed) % 3);
+		node->value = id * 8 + i;
 		rcu_read_lock();
 		s = cds_ft_insert_unique(src, (const uint8_t *) sk, len,
 			&node->node, &res);
@@ -40967,6 +40983,29 @@ static enum cds_ft_status plain_twin_graft(struct cds_ft_group *g,
 			node_free(node);
 	}
 	cds_ft_make_exclusive(src);
+	return src;
+}
+
+/*
+ * Graft a fresh source trie of @g into @ft at @k (op kind 4), and
+ * return the status.  The source holds one to three keys, which land
+ * under @k.  They come from @seed, so both twins graft the same source.
+ * An empty @k grafts at the root, which needs an empty @ft.  A failed
+ * graft leaves the source as it was, so this function drains it before
+ * destroying it.  The caller must not be in a read-side critical
+ * section: the graft may wait for a grace period.
+ *
+ * @knob is NULL, or a fault countdown to set to *@n for the graft alone.
+ * *@n then receives the countdown's value after the graft.
+ */
+static enum cds_ft_status plain_twin_graft(struct cds_ft_group *g,
+		struct cds_ft *ft, const char *k, unsigned int seed,
+		uint64_t id, long *knob, long *n)
+{
+	unsigned int nr = 1 + (unsigned int) rand_r(&seed) % 3;
+	struct cds_ft *src = plain_twin_source(g, &seed, nr, id);
+	enum cds_ft_status s;
+
 	if (knob)
 		uatomic_set(knob, *n);
 	s = cds_ft_graft(ft, (const uint8_t *) k, strlen(k), src);
@@ -40978,6 +41017,186 @@ static enum cds_ft_status plain_twin_graft(struct cds_ft_group *g,
 		abort();
 	cds_ft_destroy(src);
 	return s;
+}
+
+/*
+ * Counts of the calls which the library makes through the flavor of
+ * test_plain_no_wait: the waits for readers, then the deferred frees.
+ */
+enum plain_wait {
+	PLAIN_WAIT_SYNC,	/* synchronize_rcu */
+	PLAIN_WAIT_BARRIER,	/* rcu_barrier */
+	PLAIN_WAIT_POLL,	/* start_poll_synchronize_rcu */
+	PLAIN_WAIT_CALL_RCU,	/* call_rcu */
+	PLAIN_WAIT_NR,
+};
+static unsigned long plain_wait_count[PLAIN_WAIT_NR];
+
+static void plain_count_sync(void)
+{
+	uatomic_inc(&plain_wait_count[PLAIN_WAIT_SYNC]);
+	rcu_flavor.update_synchronize_rcu();
+}
+
+static void plain_count_barrier(void)
+{
+	uatomic_inc(&plain_wait_count[PLAIN_WAIT_BARRIER]);
+	rcu_flavor.barrier();
+}
+
+static struct urcu_gp_poll_state plain_count_poll(void)
+{
+	uatomic_inc(&plain_wait_count[PLAIN_WAIT_POLL]);
+	return rcu_flavor.update_start_poll_synchronize_rcu();
+}
+
+static void plain_count_call_rcu(struct rcu_head *head,
+		void (*func)(struct rcu_head *head))
+{
+	uatomic_inc(&plain_wait_count[PLAIN_WAIT_CALL_RCU]);
+	rcu_flavor.update_call_rcu(head, func);
+}
+
+/*
+ * Return a hash of the exclusive trie @ft, and store its number of
+ * entries in *@nr.  A broken trie stops the test.
+ */
+static uint64_t plain_twin_hash_other(struct cds_ft *ft, unsigned long *nr)
+{
+	struct cds_ft_iter *iter;
+	uint64_t h;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+		abort();
+	h = plain_twin_hash(ft, iter, nr);
+	if (cds_ft_count_entries(ft) != *nr)
+		abort();
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	return h;
+}
+
+static unsigned long plain_wait_in_op[PLAIN_WAIT_NR];
+
+/*
+ * Run an op with a second trie at @k of @ft, and return its status:
+ *   - kind 9: cds_ft_detach.  Half of the time, the detached trie is
+ *     grafted back at @k;
+ *   - kind 10: cds_ft_graft_swap, with a trie of zero to three keys;
+ *   - kind 11: cds_ft_merge_at, from a trie of one to six keys.  The
+ *     source key has zero to two bytes.
+ * The second trie comes from @seed, as in plain_twin_graft().  *@other
+ * receives the hash of the second trie after the op, or 0 if there is
+ * none.  An op which fails must leave that trie as it was.
+ *
+ * plain_wait_in_op[] receives the counts of plain_wait_count[] for the op
+ * alone.  @knob and @n are those of plain_twin_graft().  The caller must
+ * not be in a read-side critical section.
+ */
+static enum cds_ft_status plain_twin_cross(struct cds_ft_group *g,
+		struct cds_ft *ft, unsigned int kind, const char *k,
+		unsigned int seed, uint64_t id, long *knob, long *n,
+		uint64_t *other)
+{
+	const uint8_t *key = (const uint8_t *) k;
+	unsigned long nr0 = 0, nr1, before[PLAIN_WAIT_NR];
+	bool back = kind == 9 && (rand_r(&seed) & 1);
+	struct cds_ft *o = NULL;
+	size_t len = strlen(k), sk_len = 0;
+	enum cds_ft_status s;
+	uint64_t h0 = 0;
+	unsigned int i;
+	uint8_t sk[2];
+
+	*other = 0;
+	if (kind == 10) {
+		o = plain_twin_source(g, &seed,
+			(unsigned int) rand_r(&seed) % 4, id);
+	} else if (kind == 11) {
+		sk_len = (size_t) rand_r(&seed) % 3;
+		for (i = 0; i < sk_len; i++)
+			sk[i] = (uint8_t) ('a' + rand_r(&seed) % 3);
+		o = plain_twin_source(g, &seed,
+			1 + (unsigned int) rand_r(&seed) % 6, id);
+	}
+	if (o)
+		h0 = plain_twin_hash_other(o, &nr0);
+	memcpy(before, plain_wait_count, sizeof(before));
+	if (knob)
+		uatomic_set(knob, *n);
+	if (kind == 9)
+		s = cds_ft_detach(ft, key, len, &o);
+	else if (kind == 10)
+		s = cds_ft_graft_swap(ft, key, len, o);
+	else
+		s = cds_ft_merge_at(ft, key, len, o, sk, sk_len);
+	if (knob) {
+		*n = uatomic_read(knob);
+		uatomic_set(knob, -1);
+	}
+	for (i = 0; i < PLAIN_WAIT_NR; i++)
+		plain_wait_in_op[i] = plain_wait_count[i] - before[i];
+	if (!o)
+		return s;
+	*other = plain_twin_hash_other(o, &nr1);
+	if (s != CDS_FT_STATUS_OK && (*other != h0 || nr0 != nr1)) {
+		diag("plain_twin_cross: kind %u key \"%s\" failed (%s) and "
+			"changed its second trie", kind, k,
+			cds_ft_status_to_string(s));
+		abort();
+	}
+	if (back && cds_ft_graft(ft, key, len, o) != CDS_FT_STATUS_OK)
+		abort();
+	if (drain_trie(o) < 0)
+		abort();
+	cds_ft_destroy(o);
+	return s;
+}
+
+/*
+ * Check that the group of the emptied tries @tw holds @live0 live items,
+ * as when the tries were new.  The items are nodes, compressed nodes and
+ * cells.  More items means that an op of test @name leaked in mode @mode.
+ * Return 0, or print both counts and return -1.
+ */
+static int plain_twin_leak_check(struct cds_ft *tw[2], unsigned long live0,
+		const char *name, int mode)
+{
+	unsigned long live1 = _cds_ft_debug_live_items(tw[0]);
+
+	if (live1 == live0)
+		return 0;
+	diag("%s: mode %d: %lu live items when the tries were new, %lu now "
+		"that they are empty", name, mode, live0, live1);
+	return -1;
+}
+
+/*
+ * Run one compaction step of @batch relocations on @ft (op kind 12).  *@st
+ * is the open pass of the trie: NULL starts a new one, and the step which
+ * ends the pass sets it to NULL.  The caller must not be in a read-side
+ * critical section.
+ */
+static enum cds_ft_status plain_twin_compact(struct cds_ft *ft,
+		struct cds_ft_compact_state **st, size_t batch)
+{
+	enum cds_ft_compact_status cs;
+
+	if (!*st && cds_ft_compact_begin(ft, st) != CDS_FT_STATUS_OK)
+		abort();
+	cs = cds_ft_compact_step(*st, batch);
+	if (cs == CDS_FT_COMPACT_OOM)
+		return CDS_FT_STATUS_MEMORY_ERROR;
+	if (cs == CDS_FT_COMPACT_DONE) {
+		cds_ft_compact_end(*st);
+		*st = NULL;
+	} else if (cs != CDS_FT_COMPACT_MORE) {
+		abort();
+	}
+	return CDS_FT_STATUS_OK;
 }
 
 /*
@@ -41010,23 +41229,25 @@ static void plain_twin_merge_pair(unsigned int *seed, struct cds_ft *tw[2],
 
 static int test_plain_twin(void)
 {
-	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3, 4, 5, 6, 7 };
+	static const unsigned int kinds[] = { 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 3,
+		4, 5, 6, 7, 8, 9, 10, 11, 12, 12 };
 	unsigned long plain_ops = 0, plain_grafts = 0, plain_rekeys = 0;
-	unsigned long plain_merges = 0;
+	unsigned long plain_merges = 0, plain_other[5] = { 0 };
 	int mode, ret = 0;
 
 	for (mode = 0; mode < 12 && !ret; mode++) {
-		int list = mode & 1, fine, rank, unc = mode >= 8;
-
 		/* Modes 8 to 11 are FINE and COARSE, list on and off. */
-		rank = unc || (mode & 2);
-		fine = unc ? !(mode & 2) : !(mode & 4);
+		int list = mode & 1, unc = mode >= 8;
+		int rank = unc || (mode & 2);
+		int fine = unc ? !(mode & 2) : !(mode & 4);
 		struct cds_ft_group_attr *attr;
 		struct cds_ft_group *g;
 		struct cds_ft *tw[2];	/* [0] exclusive, [1] shared */
 		struct cds_ft_iter *it[2];
 		unsigned int seed = 1234u + (unsigned int) mode, op;
 		bool shared_now = false;
+		unsigned long live0;
+		struct cds_ft_compact_state *cst[2] = { NULL, NULL };
 
 		if (cds_ft_group_attr_create(&attr) < 0 ||
 		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
@@ -41045,6 +41266,7 @@ static int test_plain_twin(void)
 				cds_ft_iter_create(tw[0], &it[0]) < 0 ||
 				cds_ft_iter_create(tw[1], &it[1]) < 0)
 			abort();
+		live0 = _cds_ft_debug_live_items(tw[0]);
 		cds_ft_make_exclusive(tw[0]);
 		for (op = 1; op <= PLAIN_TWIN_OPS && !ret; op++) {
 			unsigned int kind = kinds[(unsigned int) rand_r(&seed) %
@@ -41090,11 +41312,40 @@ static int test_plain_twin(void)
 					strlen(d), (const uint8_t *) k, strlen(k));
 				if (!shared_now && s0 == CDS_FT_STATUS_OK)
 					plain_merges++;
+			} else if (kind == 12) {
+				size_t batch = 1 + (size_t) rand_r(&seed) % 8;
+
+				s0 = plain_twin_compact(tw[0], &cst[0], batch);
+				s1 = plain_twin_compact(tw[1], &cst[1], batch);
+				if (!shared_now)
+					plain_other[4]++;
+			} else if (kind >= 9) {
+				unsigned int cseed = (unsigned int) rand_r(&seed);
+				uint64_t o0, o1;
+
+				/* One such op in 32 runs at the root. */
+				if (cseed % 32 == 0)
+					k[0] = '\0';
+				s0 = plain_twin_cross(g, tw[0], kind, k, cseed,
+					op, NULL, NULL, &o0);
+				s1 = plain_twin_cross(g, tw[1], kind, k, cseed,
+					op, NULL, NULL, &o1);
+				if (o0 != o1) {
+					diag("plain_twin: mode %d op %u kind %u "
+						"key %s: the second tries "
+						"differ", mode, op, kind, k);
+					ret = -1;
+				}
+				if (!shared_now && s0 == CDS_FT_STATUS_OK)
+					plain_other[kind - 8]++;
 			}
 			rcu_read_lock();
-			if (kind < 4) {
+			if (kind < 4 || kind == 8) {
 				s0 = plain_twin_op(tw[0], it[0], kind, k, op);
 				s1 = plain_twin_op(tw[1], it[1], kind, k, op);
+				if (kind == 8 && !shared_now &&
+						s0 == CDS_FT_STATUS_OK)
+					plain_other[0]++;
 			}
 			if (s0 != s1) {
 				diag("plain_twin: mode %d op %u kind %u key %s: "
@@ -41152,6 +41403,9 @@ static int test_plain_twin(void)
 			}
 			rcu_quiescent_state();
 		}
+		for (op = 0; op < 2; op++)
+			if (cst[op])
+				cds_ft_compact_end(cst[op]);
 		cds_ft_iter_destroy(it[0]);
 		cds_ft_iter_destroy(it[1]);
 		if (ret)
@@ -41164,6 +41418,8 @@ static int test_plain_twin(void)
 			break;
 		}
 		rcu_barrier();
+		if (!ret)
+			ret = plain_twin_leak_check(tw, live0, "plain_twin", mode);
 		cds_ft_destroy(tw[0]);
 		cds_ft_destroy(tw[1]);
 		cds_ft_group_destroy(g);
@@ -41171,6 +41427,9 @@ static int test_plain_twin(void)
 	diag("plain_twin: %lu ops succeeded on the exclusive twins, %lu of "
 		"them grafts, %lu rekey grafts, %lu rekey merges", plain_ops,
 		plain_grafts, plain_rekeys, plain_merges);
+	diag("plain_twin: and %lu remove_all, %lu detaches, %lu swaps, %lu "
+		"merges, %lu compaction steps", plain_other[0], plain_other[1],
+		plain_other[2], plain_other[3], plain_other[4]);
 	return ret;
 }
 
@@ -41248,7 +41507,12 @@ extern long cds_ft_fault_adopt_countdown;
 enum plain_oom_op {
 	PLAIN_OOM_REKEY_GRAFT,
 	PLAIN_OOM_REKEY_MERGE,
-	PLAIN_OOM_GRAFT,	/* of a fresh trie: @src is not used */
+	/* These do not use @src. */
+	PLAIN_OOM_GRAFT,
+	PLAIN_OOM_DETACH,
+	PLAIN_OOM_SWAP,
+	PLAIN_OOM_MERGE,
+	PLAIN_OOM_COMPACT,	/* of the whole trie */
 	PLAIN_OOM_NR_OPS,
 };
 
@@ -41259,15 +41523,15 @@ enum plain_oom_op {
  * Stop after a run which succeeds, or whose countdown did not fire.  Each
  * run must leave @ft valid, and a run which fails must leave it as it was.
  * Add the number of runs which report MEMORY_ERROR to @nr_enomem.  Return
- * -1 if a run breaks this, else 0.
+ * -1 if a run breaks this, else 0.  @seed is for plain_twin_cross().
  */
 static int plain_bulk_oom_one(struct cds_ft_group *g, struct cds_ft *ft,
 		struct cds_ft_iter *iter, enum plain_oom_op op,
-		const char *dst, const char *src, long *knob,
-		unsigned long *nr_enomem)
+		const char *dst, const char *src, unsigned int seed,
+		long *knob, unsigned long *nr_enomem)
 {
 	static const char * const names[] = { "rekey graft", "rekey merge",
-		"graft" };
+		"graft", "detach", "swap", "merge", "compaction" };
 	unsigned long n0, n1;
 	uint64_t h0, h1;
 	long n;
@@ -41280,7 +41544,26 @@ static int plain_bulk_oom_one(struct cds_ft_group *g, struct cds_ft *ft,
 		bool fired, bad;
 		long left = n;
 
-		if (op == PLAIN_OOM_GRAFT) {
+		if (op == PLAIN_OOM_COMPACT) {
+			struct cds_ft_compact_state *cst = NULL;
+
+			uatomic_set(knob, n);
+			s = plain_twin_compact(ft, &cst, 1U << 20);
+			left = uatomic_read(knob);
+			uatomic_set(knob, -1);
+			/* The next step goes on from the key which failed. */
+			if (cst && plain_twin_compact(ft, &cst, 1U << 20) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			if (cst)
+				abort();
+		} else if (op >= PLAIN_OOM_DETACH) {
+			uint64_t other;
+
+			s = plain_twin_cross(g, ft,
+				9 + (unsigned int) (op - PLAIN_OOM_DETACH), dst,
+				seed, 0, knob, &left, &other);
+		} else if (op == PLAIN_OOM_GRAFT) {
 			s = plain_twin_graft(g, ft, dst, 99, 0, knob, &left);
 		} else {
 			uatomic_set(knob, n);
@@ -41348,6 +41631,7 @@ static int test_plain_bulk_oom(void)
 		struct cds_ft *tw[2];
 		struct cds_ft_iter *it[2];
 		unsigned int seed = 4321u + (unsigned int) mode, op, i;
+		unsigned long live0;
 
 		if (cds_ft_group_attr_create(&attr) < 0 ||
 		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
@@ -41365,12 +41649,13 @@ static int test_plain_bulk_oom(void)
 				abort();
 			cds_ft_make_exclusive(tw[i]);
 		}
+		live0 = _cds_ft_debug_live_items(tw[0]);
 		rcu_read_lock();
 		for (i = 0; i < CAA_ARRAY_SIZE(keys); i++)
 			(void) plain_twin_op(tw[0], it[0], 0, keys[i], i);
 		rcu_read_unlock();
 		ret = plain_bulk_oom_one(g, tw[0], it[0], PLAIN_OOM_REKEY_GRAFT,
-			"aac", "abca", &cds_ft_fault_alloc_countdown,
+			"aac", "abca", 0, &cds_ft_fault_alloc_countdown,
 			&nr_enomem[PLAIN_OOM_REKEY_GRAFT]);
 		for (op = 0; op < 1200 && !ret; op++) {
 			unsigned int kind = (unsigned int) rand_r(&seed) % 12;
@@ -41394,7 +41679,8 @@ static int test_plain_bulk_oom(void)
 				plain_twin_merge_pair(&seed, tw, it, k, d, op);
 				todo = PLAIN_OOM_REKEY_MERGE;
 			}
-			if (todo == PLAIN_OOM_REKEY_MERGE &&
+			if ((todo == PLAIN_OOM_REKEY_MERGE ||
+					todo == PLAIN_OOM_MERGE) &&
 					!cds_ft_merge_enabled())
 				continue;
 			/*
@@ -41407,11 +41693,12 @@ static int test_plain_bulk_oom(void)
 			if (unc && todo == PLAIN_OOM_REKEY_MERGE &&
 					rand_r(&seed) % 4 == 0)
 				ret = plain_bulk_oom_one(g, tw[0], it[0], todo,
-					d, k, &cds_ft_fault_adopt_countdown,
+					d, k, 0, &cds_ft_fault_adopt_countdown,
 					&nr_enomem[PLAIN_OOM_NR_OPS]);
 			if (!ret)
 				ret = plain_bulk_oom_one(g, tw[0], it[0], todo,
-					d, k, &cds_ft_fault_alloc_countdown,
+					d, k, (unsigned int) rand_r(&seed),
+					&cds_ft_fault_alloc_countdown,
 					&nr_enomem[todo]);
 			rcu_quiescent_state();
 		}
@@ -41425,58 +41712,32 @@ static int test_plain_bulk_oom(void)
 				ret = -1;
 		}
 		rcu_barrier();
+		if (!ret)
+			ret = plain_twin_leak_check(tw, live0, "plain_bulk_oom", mode);
 		cds_ft_destroy(tw[0]);
 		cds_ft_destroy(tw[1]);
 		cds_ft_group_destroy(g);
 	}
 	diag("plain_bulk_oom: MEMORY_ERROR from %lu rekey grafts, %lu rekey "
-		"merges, %lu grafts, %lu adopted-node lists", nr_enomem[0],
-		nr_enomem[1], nr_enomem[2], nr_enomem[3]);
+		"merges, %lu grafts, %lu detaches, %lu swaps, %lu merges, %lu "
+		"compactions, %lu adopted-node lists", nr_enomem[PLAIN_OOM_REKEY_GRAFT],
+		nr_enomem[PLAIN_OOM_REKEY_MERGE], nr_enomem[PLAIN_OOM_GRAFT],
+		nr_enomem[PLAIN_OOM_DETACH], nr_enomem[PLAIN_OOM_SWAP],
+		nr_enomem[PLAIN_OOM_MERGE], nr_enomem[PLAIN_OOM_COMPACT],
+		nr_enomem[PLAIN_OOM_NR_OPS]);
 	/* Without these failures, the test has checked nothing. */
-	if (!ret && (!nr_enomem[0] || !nr_enomem[2] ||
+	if (!ret && (!nr_enomem[PLAIN_OOM_REKEY_GRAFT] ||
+			!nr_enomem[PLAIN_OOM_GRAFT] ||
+			!nr_enomem[PLAIN_OOM_DETACH] ||
+			!nr_enomem[PLAIN_OOM_SWAP] ||
+			!nr_enomem[PLAIN_OOM_COMPACT] ||
 			(cds_ft_merge_enabled() &&
-				(!nr_enomem[1] || !nr_enomem[3]))))
+				(!nr_enomem[PLAIN_OOM_REKEY_MERGE] ||
+				 !nr_enomem[PLAIN_OOM_MERGE] ||
+				 !nr_enomem[PLAIN_OOM_NR_OPS]))))
 		ret = -1;
 	return ret;
 #endif
-}
-
-/*
- * Counts of the calls which the library makes through the flavor of
- * test_plain_no_wait: the waits for readers, then the deferred frees.
- */
-enum plain_wait {
-	PLAIN_WAIT_SYNC,	/* synchronize_rcu */
-	PLAIN_WAIT_BARRIER,	/* rcu_barrier */
-	PLAIN_WAIT_POLL,	/* start_poll_synchronize_rcu */
-	PLAIN_WAIT_CALL_RCU,	/* call_rcu */
-	PLAIN_WAIT_NR,
-};
-static unsigned long plain_wait_count[PLAIN_WAIT_NR];
-
-static void plain_count_sync(void)
-{
-	uatomic_inc(&plain_wait_count[PLAIN_WAIT_SYNC]);
-	rcu_flavor.update_synchronize_rcu();
-}
-
-static void plain_count_barrier(void)
-{
-	uatomic_inc(&plain_wait_count[PLAIN_WAIT_BARRIER]);
-	rcu_flavor.barrier();
-}
-
-static struct urcu_gp_poll_state plain_count_poll(void)
-{
-	uatomic_inc(&plain_wait_count[PLAIN_WAIT_POLL]);
-	return rcu_flavor.update_start_poll_synchronize_rcu();
-}
-
-static void plain_count_call_rcu(struct rcu_head *head,
-		void (*func)(struct rcu_head *head))
-{
-	uatomic_inc(&plain_wait_count[PLAIN_WAIT_CALL_RCU]);
-	rcu_flavor.update_call_rcu(head, func);
 }
 
 /*
@@ -41491,9 +41752,10 @@ static void plain_count_call_rcu(struct rcu_head *head,
  */
 static int test_plain_no_wait(void)
 {
-	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3, 4, 5, 6, 7 };
+	static const unsigned int kinds[] = { 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 3,
+		4, 5, 6, 7, 8, 9, 10, 11, 12, 12 };
 	struct rcu_flavor_struct flavor = rcu_flavor;
-	unsigned long nr_ok[8] = { 0 };
+	unsigned long nr_ok[13] = { 0 };
 	int mode, ret = 0;
 
 	flavor.update_synchronize_rcu = plain_count_sync;
@@ -41509,6 +41771,8 @@ static int test_plain_no_wait(void)
 		struct cds_ft_iter *it[2];
 		unsigned int seed = 99u + (unsigned int) mode, op, i;
 		unsigned long before[PLAIN_WAIT_NR];
+		unsigned long live0;
+		struct cds_ft_compact_state *cst = NULL;
 
 		if (cds_ft_group_attr_create(&attr) < 0 ||
 		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
@@ -41529,6 +41793,7 @@ static int test_plain_no_wait(void)
 				abort();
 			cds_ft_make_exclusive(tw[i]);
 		}
+		live0 = _cds_ft_debug_live_items(tw[0]);
 		for (op = 1; op <= 4000 && !ret; op++) {
 			unsigned int kind = kinds[(unsigned int) rand_r(&seed) %
 				CAA_ARRAY_SIZE(kinds)];
@@ -41554,7 +41819,32 @@ static int test_plain_no_wait(void)
 					k[0] = '\0';
 			}
 			memcpy(before, plain_wait_count, sizeof(before));
-			if (kind < 4) {
+			if (kind == 12) {
+				size_t batch = 1 + (size_t) rand_r(&seed) % 8;
+
+				/*
+				 * The begin flushes the slab caches of the
+				 * group, and hands their batches to call_rcu.
+				 * They can hold frees which a shared trie of
+				 * the group deferred, here the inserts into a
+				 * source trie.  So count the step only.
+				 */
+				if (!cst && cds_ft_compact_begin(tw[0], &cst) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				memcpy(before, plain_wait_count, sizeof(before));
+				s = plain_twin_compact(tw[0], &cst, batch);
+			} else if (kind >= 9) {
+				uint64_t other;
+
+				s = plain_twin_cross(g, tw[0], kind, k,
+					(unsigned int) rand_r(&seed), op, NULL,
+					NULL, &other);
+				/* Count the op alone, not its second trie. */
+				for (i = 0; i < PLAIN_WAIT_NR; i++)
+					before[i] = plain_wait_count[i] -
+						plain_wait_in_op[i];
+			} else if (kind < 4 || kind == 8) {
 				rcu_read_lock();
 				s = plain_twin_op(tw[0], it[0], kind, k, op);
 				cds_ft_iter_bind_key(it[0]);
@@ -41588,6 +41878,8 @@ static int test_plain_no_wait(void)
 			}
 			rcu_quiescent_state();
 		}
+		if (cst)
+			cds_ft_compact_end(cst);
 		cds_ft_make_shared(tw[0]);
 		cds_ft_make_shared(tw[1]);
 		before[PLAIN_WAIT_SYNC] = plain_wait_count[PLAIN_WAIT_SYNC];
@@ -41605,6 +41897,8 @@ static int test_plain_no_wait(void)
 				ret = -1;
 		}
 		rcu_barrier();
+		if (!ret)
+			ret = plain_twin_leak_check(tw, live0, "plain_no_wait", mode);
 		cds_ft_destroy(tw[0]);
 		cds_ft_destroy(tw[1]);
 		cds_ft_group_destroy(g);
@@ -41613,6 +41907,9 @@ static int test_plain_no_wait(void)
 		"%lu replaces, %lu grafts, %lu rekey grafts, %lu rekey merges",
 		nr_ok[0] + nr_ok[1], nr_ok[2], nr_ok[3], nr_ok[4], nr_ok[5],
 		nr_ok[6] + nr_ok[7]);
+	diag("plain_no_wait: and %lu remove_all, %lu detaches, %lu swaps, %lu "
+		"merges, %lu compaction steps", nr_ok[8], nr_ok[9], nr_ok[10],
+		nr_ok[11], nr_ok[12]);
 	return ret;
 }
 

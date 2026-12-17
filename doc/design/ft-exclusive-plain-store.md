@@ -1,7 +1,7 @@
 # Plain-store updates on an exclusive trie
 
-Status: design note, for review.  Base: c4dd84e1.  Implemented for the
-point ops, `cds_ft_graft` and the two rekeys (§9.4).
+Status: design note, for review.  Base: c4dd84e1.  Implemented for
+every mutation op (§9.4).
 Rule settled by Mathieu on 2026-12-15 (§3).
 
 ## 1. The problem
@@ -11,14 +11,15 @@ An exclusive trie has one writer and no readers
 places:
 - the writer scope skips the FT-wide writer lock;
 - a freed node goes back to the allocator at once, with no grace
-  period.  Compaction is the exception: its steps still defer their
-  frees (ft-compact.h);
+  period.  Compaction was the exception: until 2026-12-17, its steps
+  deferred their frees;
 - the legacy exclusive-only in-place tier
   (`ft_in_place_insert_excl_ok`, ft-helpers.h) lets the build-path
   `ft_node_set_nth` store into a live node without a lock.  Removed on
   2026-12-16 (Q4);
-- compaction takes no node lock (`fine = ft->lock_fine &&
-  !ft->exclusive`, ft-compact.h).
+- compaction takes no node lock.  Until 2026-12-17, it took them when
+  it moved an internal node, but not a compressed node or a cell
+  (`ft_lock_fine_shared()`, ft-compact.h).
 
 A point update (insert, remove, replace) on an exclusive trie still
 pays for the protections that only a shared trie needs:
@@ -76,7 +77,9 @@ means each of:
 - every other wait for readers: a grace period or an rcu_barrier
   inside the op;
 - deferred frees: a node which the op retires is freed without a
-  grace period.  Most frees already are; compaction's are not yet (D1);
+  grace period.  A compaction pass still flushes the slab caches of the
+  group.  That hands the frees which shared tries had deferred to
+  call_rcu, and does not wait;
 - the escalation lane, and the retry loops which only another writer
   can trigger.
 
@@ -92,7 +95,7 @@ changes, for every op on an exclusive trie:
 3. **No descriptor.**  The op allocates none, so none is retired, and
    no cache steal waits for a grace period.
 4. **No node locks.**  On an exclusive trie, the lock-set takes return
-   at once.  Compaction already skips its node locks there.
+   at once.
 5. **No failure after the first store.**  On an exclusive trie, every
    failure exit of an op comes before its first store.  The op's
    context records that it has stored.  A failure exit which finds that
@@ -134,10 +137,12 @@ Two ops need more than the record layer:
   would be lost.  The copy now looks at the announcement on a plain txn
   too.  The audit found no such read in `cds_ft_rekey_graft`.  The twin
   test later found one in its source detach (§9.4).
-- Compaction defers its frees even on an exclusive trie today, because
-  its walk keeps reading nodes it has just unpublished (ft-compact.h).
-  On the plain path, it frees such a node once the walk has left it,
-  not after a grace period.
+- Compaction used to defer its frees even on an exclusive trie.  Its
+  comments gave the reason: the walk keeps reading nodes it has just
+  unpublished.  The audit of 2026-12-17 found that true in one case
+  only, the cell which the pass's iterator has cached.  The step now
+  drops that cached cell after each key.  So on the plain path each old
+  copy is freed at once (§9.4).
 
 ### D2. Audit, then assert (Mathieu, 2026-12-15)
 
@@ -351,8 +356,9 @@ The survivor redirect of the count walk (ft-mutation-helpers.h)
 assumes that back edges still hold their old values.  In remove, no
 count walk crosses a slot which the op recorded earlier, so the
 redirect is never taken.  Insert and replace were not checked for it.
-Graft and the rekey were audited on 2026-12-16 (below).  The other ops
-were not.  Check each before it takes the plain path.
+Graft and the rekey were audited on 2026-12-16, and the other ops on
+2026-12-17.  The audits of 2026-12-17 found that none of those ops takes
+the redirect.  For the merge and the swap this is likely, not certain.
 
 Graft (`cds_ft_graft`) was audited on 2026-12-16, at b68613a0.  Since
 this change it takes the plain path when the destination is exclusive.
@@ -372,9 +378,9 @@ The report is ft-mythos/excl-audit/graft.md.
 - The root graft and a graft into a trie with rank state still raise
   the bulk gate.  On an exclusive destination the gate waits for no
   grace period and takes no mutex (see the end of this section).
-- `cds_ft_graft_swap` and `cds_ft_merge` call the same body, but stay
-  on the engine.  They are bulk ops, which are audited and adapted
-  later (D1).
+- `cds_ft_merge` calls the same body when the destination point is
+  empty and it takes the whole source.  So this audit covers that case
+  of the merge.
 
 The rekey (`cds_ft_rekey_graft` and `cds_ft_rekey_merge`) was audited
 the same day.  The reports are rekey-graft.md and rekey-merge.md, in
@@ -478,13 +484,65 @@ On an exclusive trie, the bulk gate now takes no mutex and waits for no
 grace period.  The op still stores the gate's words and bumps its
 generation.  So an iterator positioned before the op finds that its
 position is stale.  A rekey also frees the old top of the source at once
-now.  Before, it used the compactor's free, which defers even on an
-exclusive trie.
+now.  Before, it used the compactor's free, which then deferred even on
+an exclusive trie.
 
-`test_plain_no_wait` checks this for the point ops, `cds_ft_graft` and
-the two rekeys.  Its group uses a copy of the RCU flavor which counts each
-grace period, barrier, poll and deferred free.  None of these ops makes
-any.
+`test_plain_no_wait` checks this for every mutation op.  Its group uses a
+copy of the RCU flavor which counts each grace period, barrier, poll and
+deferred free.  No op on an exclusive trie makes any.  The test does not
+count `cds_ft_compact_begin`.  It flushes the slab caches of the group,
+and so hands their batches to call_rcu.  These batches can hold frees
+which a shared trie of the group deferred.
+
+The remaining ops were audited on 2026-12-17, at 18a4bcd3, and have taken
+the plain path since: `cds_ft_remove_all`, `cds_ft_detach`,
+`cds_ft_graft_swap`, `cds_ft_merge`, `cds_ft_merge_at` and compaction.  The
+reports are remove-all-detach.md, graft-swap.md, merge.md and compact.md,
+in the same directory.
+- `remove_all`, the detach and `graft_swap` needed no change of order.
+- A merge commits twice: the source side, then the destination.  Its
+  source is always exclusive, but the op is plain only when the
+  destination is exclusive too.
+- When the destination holds keys under the merge point, the merge made
+  one allocation after the source side: the list of the nodes it adopts.
+  On failure, it went on without the list.  It now makes the list before
+  the source side, on every trie, and reports the failure.
+- When the destination point is empty and the source key is not, the
+  merge builds its attach before it unlinks the source, because the
+  unlink can fail.  On the plain path that build stores into the
+  destination.  So it runs after the unlink there.  If it fails, the op
+  already owns the moved keys, and it builds the attach again.
+- Compaction commits once per object it moves.  A step which runs out of
+  memory leaves a valid trie, and the next step goes on from the same
+  key, as on a shared trie.
+
+The tests of the point ops, the graft and the rekeys now cover these
+ops too:
+- `test_plain_twin` runs every op on the exclusive twin and the shared
+  one.  It also compares the second trie which a detach, a swap or a
+  merge leaves;
+- `test_plain_bulk_oom` fails each node allocation of each bulk op and of
+  a compaction pass;
+- these two tests and `test_plain_no_wait` count the live nodes and
+  cells of the group before the first op, and after both tries are
+  emptied.
+
+That count found two leaks, on shared tries as well:
+- `cds_ft_graft_swap` with an empty trie, when the key ended inside a
+  compressed run: the run was never freed;
+- `cds_ft_rekey_merge` with the ordered list off, when a moved key was
+  already in the destination: the cell of the moved key was never freed.
+
+A build which overwrites each freed node (FT_IMMEDIATE_FREE) found two
+reads of a freed node.  One is in a debug check of the merge.  The other
+is in the rekey: it read the metadata of the old top of the source to
+decide who frees it, after the glue could have freed it.  Both reads now
+come before the first free.
+
+The allocation probe was run again, over all the ops.  Between the first
+store of an op and its end, it found no new allocation whose failure
+matters.  One such allocation is in a free: it can create a slab cache.
+When it cannot, it gives the slot to the arena, and the op goes on.
 
 ### 9.5 Not covered
 
@@ -494,5 +552,4 @@ These parts were read by grep only:
 - part of the remove body;
 - several record helpers.
 
-Out of scope: `remove_all` and item 6 of §3 (a free after the last
-read).  Each report lists its own gaps.
+Each report lists its own gaps.
