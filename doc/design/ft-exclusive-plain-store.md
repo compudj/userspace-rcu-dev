@@ -1,7 +1,7 @@
 # Plain-store updates on an exclusive trie
 
 Status: design note, for review.  Base: c4dd84e1.  Implemented for the
-point ops, `cds_ft_graft` and `cds_ft_rekey_graft` (§9.4).
+point ops, `cds_ft_graft` and the two rekeys (§9.4).
 Rule settled by Mathieu on 2026-12-15 (§3).
 
 ## 1. The problem
@@ -126,12 +126,14 @@ Two ops need more than the record layer:
 - The rekey's folds assume that every edit is a record in its
   descriptor.  On the plain path, an edit is already in memory when the
   fold reads it.  The audit of 2026-12-16 (§9.4) found one wrong read,
-  in `cds_ft_rekey_merge`.  When the op copies the node where the
-  merged node is published, the copy takes the slot from memory.  It
-  keeps the old node there, so the merged node would be lost.  A later
-  check catches this and refuses, which on the plain path stops the
-  process.  The audit found no such read in `cds_ft_rekey_graft`.  The
-  twin test later found one in its source detach (§9.4).
+  in `cds_ft_rekey_merge`.  The op publishes the merged node in a slot,
+  and copies the node which holds that slot.  The publish is announced
+  in the txn, and stored only at the end.  The copy looked at the
+  announcement only when the txn had a record set, which a plain txn
+  never has.  So it would have kept the old node, and the merged node
+  would be lost.  The copy now looks at the announcement on a plain txn
+  too.  The audit found no such read in `cds_ft_rekey_graft`.  The twin
+  test later found one in its source detach (§9.4).
 - Compaction defers its frees even on an exclusive trie today, because
   its walk keeps reading nodes it has just unpublished (ft-compact.h).
   On the plain path, it frees such a node once the walk has left it,
@@ -384,14 +386,15 @@ store, and on the plain path each would stop the process:
 - in `cds_ft_rekey_merge`, a fold check which always fails on the
   plain path (D1).
 
-`cds_ft_rekey_graft` has taken the plain path on an exclusive trie
-since 2026-12-17.  It has three arms.  When the destination holds keys,
-the merge arm merges the moved keys into them.  Otherwise the source
-subtree is grafted at the destination: in place (the NOSPLIT arm), or
-under a fresh cluster when the destination splits a compressed run (the
-GLUE arm).  The merge arm stays on the engine, and so does
-`cds_ft_rekey_merge`.  Their folds read edits as records (D1), and the
-merge arm's build may fail after its first record.
+Both rekeys have taken the plain path on an exclusive trie since
+2026-12-17.  They share one body, which has three arms.  When the
+destination holds keys, `cds_ft_rekey_merge` merges the moved keys into
+them (the merge arm), and `cds_ft_rekey_graft` refuses.  Otherwise the
+source subtree is grafted at the destination: in place (the NOSPLIT
+arm), or under a fresh cluster when the destination splits a compressed
+run (the GLUE arm).
+
+For the two graft arms:
 - The shape refusals now come before the first store.  The fold and the
   source detach draw their nodes from the reserve, which stays filled
   until the detach ends.
@@ -401,12 +404,6 @@ merge arm's build may fail after its first record.
   It can retire a node of the source, which is a store, and then
   allocate more nodes.  The audit missed this, and 50f96b25 allocated
   them from the arena.
-- `test_plain_bulk_oom` runs `cds_ft_graft` and the two rekeys on an
-  exclusive trie.  It fails each node allocation of an op in turn.  For
-  a rekey merge, it also fails the list of adopted nodes.  A run which
-  fails must leave the trie unchanged.  The other allocations, such as
-  the edges of the ordered list, have no fault knob.  Without the
-  reserve in the split build, the test stops on the D2 check.
 - postsore-map.md, in the same directory, rates each other exit after
   the first store.  It rates most of them as likely unreachable, not
   certain.  It could not settle three -EDOM exits of the detach on the
@@ -424,9 +421,61 @@ merge arm's build may fail after its first record.
   ft_glue).
 - The twin test runs rekey grafts on the exclusive twin and the shared
   one, and compares the two tries after every 64 ops.  They match:
-  5854 rekey grafts succeeded on the exclusive twin, over 8 group
-  modes.  Its red control (FT_RED_PLAIN_REKEY_LIVE_NOW) stores the
+  5854 rekey grafts succeeded on the exclusive twin, over the
+  first 8 group modes.  Its red control (FT_RED_PLAIN_REKEY_LIVE_NOW) stores the
   edges at once again.  The test then stops on the D2 check.
+
+For the merge arm, the first store is the copy of the node which holds
+the publish slot, or the source detach when there is no such copy:
+- The merge build and its wrap come before the first store, so they may
+  still fail.
+- On the plain path, these steps now run right after the build:
+  - the edges of the ordered list are computed, when the moved keys
+    interleave with the destination's.  This allocates, and it spells
+    keys by walking up from the cells, so it must see the trie as it
+    was before the move;
+  - the list of the nodes which the merge adopts is made, for the rank
+    walk.
+- The copy and the source detach draw their nodes from the reserve.
+- One shape refusal (-ENOTSUP) still comes after the first store.  No
+  merge can reach it.  It needs the source key below the destination
+  node, and the op refuses two keys where one is a prefix of the other.
+- Two checks in `ft_rekey_graft_simple_attempt` still come after the
+  detach.  They refuse when the detach did not make the copy which a
+  lookup relies on.  Neither can fire:
+  - the detach is told never to edit in place.  So a source junction
+    which keeps a child is copied, or collapsed into a run, and one left
+    childless is reported as an orphan.  The detach always reports
+    something, which is what the first check asks;
+  - the second check is for a junction which also holds the
+    destination's child.  It keeps that child, so it is always copied or
+    collapsed, and that copy takes the announced publish.
+
+  A search agrees.  It ran every rekey merge on every set of two to four
+  keys, of up to 3 bytes over three letters, and of up to 5 bytes over
+  two letters.  It also ran random sets of up to 60 keys.  That is 947
+  million rekeys on an exclusive trie, in 6 group modes, and neither
+  check fired.  If one does, the D2 check stops the process.
+- A temporary probe reported each allocation between the first store and
+  the commit, over the twin test.  Two are left.  One is the hash index
+  of the glue's fences (ft_glue_fidx_sync).  When it cannot grow, the
+  lookup scans the list instead, so the op does not fail.  The other is
+  a list in the rank walk (ft_rank_restate_note).  Only debug builds make
+  it, and they stop the process when it cannot grow.
+- The twin test now also runs rekey merges, and it has four more group
+  modes, with an uncounted depth of 2.  35950 rekey merges succeeded on
+  the exclusive twin, and the two tries match.  The red control was a
+  hand edit: the copy looks at the announced publish only when the txn
+  has a record set, as before.  The test then stops on the D2 check.
+- `test_plain_bulk_oom` runs `cds_ft_graft` and the two rekeys on an
+  exclusive trie.  It fails each node allocation of an op in turn.  For
+  a rekey merge, it also fails the list of adopted nodes.  A run which
+  fails must leave the trie unchanged.  The other allocations, such as
+  the edges of the ordered list, have no fault knob.  Without the
+  reserve in the split build, the test stops on the D2 check.
+
+A rekey still waits for a grace period at its move gate, also on an
+exclusive trie.  That is a cost only, and is left for later.
 
 ### 9.5 Not covered
 

@@ -286,13 +286,18 @@ bool ft_rekey_cow_fresh_has(const struct ft_rekey_cow_fresh *fresh,
  *
  * The copy now looks records up through the txn HANDLE (ft_txn_find), which
  * reads the array at each lookup.  Returns NULL when the copy must not see
- * this commit (@ryw off), or when the txn holds no record set (none yet, or
- * out of memory).
+ * this commit (@ryw off).  On the engine, also returns NULL when the txn
+ * holds no record set (none yet, or out of memory).
+ *
+ * A plain txn has no record set, and still gets the handle.  Its edits are
+ * in memory already, and a lookup which finds no record falls back to
+ * memory.  Only the announced publish (@txn->pending_pub_slot) is not stored
+ * yet.  ft_rekey_cow_slot_value() needs the handle to see it.
  */
 static inline
 struct ft_txn *ft_rekey_cow_ryw(const struct ft_flip_txn *txn, bool ryw)
 {
-	if (!ryw || !ft_txn_live(txn->mtxn))
+	if (!ryw || (!ft_flip_txn_plain(txn) && !ft_txn_live(txn->mtxn)))
 		return NULL;
 	return txn->mtxn;
 }
@@ -3329,7 +3334,8 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		return -EAGAIN;
 	ft_lock_ctx_init(&gctx, txn, optxn);
 	gctx.held.glue = glue;
-	if (ft_acquire_member(ft, &gctx, cow_pnf, gp_meta, &gph, false))
+	if (ft_acquire_member(ft, &gctx, cow_pnf, gp_meta, &gph,
+			ft_lock_ctx_plain(&gctx)))
 		return -EAGAIN;
 	ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap, gph.shared);
 
@@ -3339,9 +3345,10 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * Fold a GLUE-BUILT top into the copy, in place of the child it
 	 * replaces.  The copy loop reads the attach slot from the announced
 	 * publish.  The sweep wires the top's parent with a plain store
-	 * (ft_rekey_cow_glue_fresh_meta).  Both need @ryw on and a live
-	 * record set, which cow_stop's own reserve creates.  The detach has
-	 * not run yet, so every other slot is copied as it stands.
+	 * (ft_rekey_cow_glue_fresh_meta).  Both need @ryw on.  On
+	 * the engine they also need a live record set, which cow_stop's own
+	 * reserve creates.  The detach has not run yet, so every other slot is
+	 * copied as it stands.
 	 */
 	fold_top = merged_pub != d_dst->nf;
 	if (fold_top) {
@@ -3375,8 +3382,8 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * kind, so that refusal is gone.
 	 */
 	ft_glue_track(glue, pp_prime);
-	/* Without a record set the copy was verbatim, so refuse it. */
-	if (fold_top && !ft_txn_live(txn->mtxn))
+	/* A copy which cannot see this txn's edits is verbatim: refuse it. */
+	if (fold_top && !ft_rekey_cow_ryw(txn, true))
 		return FT_REKEY_UNCOVERED;
 	/*
 	 * The COPY is what the grandparent's slot must hold.  @merged_pub is
@@ -3502,7 +3509,7 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
 		ft_lock_ctx_init(&gctx, txn, optxn);
 		gctx.held.glue = glue;
 		if (ft_acquire_member(ft, &gctx, after->cow_pnf, gp_meta, &gph,
-			false))
+			ft_lock_ctx_plain(&gctx)))
 			return -EAGAIN;
 		ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap,
 			gph.shared);
@@ -3634,6 +3641,95 @@ unsigned int ft_rekey_fresh_cell_substitute(struct cds_ft *ft,
 	out++;
 	return out;
 }
+
+/*
+ * What a merge on the plain path allocates before its first store, for the
+ * steps which run after it.  On that path, a failure after the first store
+ * stops the process (D2 of
+ * doc/design/ft-exclusive-plain-store.md).  On the engine these steps do
+ * their own allocations: a failure there is still a clean bail.
+ *
+ * ft_rekey_merge_plan_free() frees what no step has taken.
+ */
+struct ft_rekey_merge_plan {
+	/* The ordered-cell edges of an interleave, and its dropped cells. */
+	struct ft_ord_cell_edge *edges;
+	unsigned int nr_edges;
+	struct ft_ord_cell **collided;
+	unsigned long nr_collided;
+	/* The nodes the merge adopts: see ft_rs_adopt_collect(). */
+	void **adopted;
+	int nr_adopted;
+};
+
+static
+void ft_rekey_merge_plan_free(struct ft_rekey_merge_plan *plan)
+{
+	free(plan->edges);
+	free(plan->collided);
+	free(plan->adopted);
+	memset(plan, 0, sizeof(*plan));
+}
+
+/*
+ * Return true if the merge moves @head onto the duplicate chain of the
+ * destination key.  Such a head owns no cell any more.  Call it after
+ * ft_merge_build(), which queues the splice in @glue.
+ */
+static
+bool ft_rekey_head_demoted(const struct ft_glue *glue,
+		const struct cds_ft_node *head)
+{
+	int i;
+
+	for (i = 0; i < glue->nr_splices; i++)
+		if (glue->splices[i].src_head == head)
+			return true;
+	return false;
+}
+
+#ifdef FEATURE_FT_MERGE
+/*
+ * Call ft_rekey_ord_interleave(), and return what it returns.  On success,
+ * also put @fresh_cell in place of @fresh_old in the edge set.  @fresh_cell
+ * is NULL when the move has no fresh cell.  On failure the caller has
+ * nothing to free.
+ */
+static
+int ft_rekey_ord_interleave_fresh(struct cds_ft *ft,
+		struct cds_ft_inode_flag *D, size_t dst_len, size_t src_len,
+		struct cds_ft_node *run_rfirst, struct cds_ft_node *run_rlast,
+		unsigned long merged_keys,
+		struct ft_ord_cell *fresh_old, struct ft_ord_cell *fresh_cell,
+		struct ft_ord_cell_edge **edges_ret, unsigned int *n_ret,
+		struct ft_ord_cell ***collided_ret, unsigned long *ncollide_ret)
+{
+	struct ft_ord_cell_edge *grown;
+	int ret;
+
+	ret = ft_rekey_ord_interleave(ft, D, dst_len, src_len, run_rfirst,
+			run_rlast, merged_keys, edges_ret, n_ret, collided_ret,
+			ncollide_ret);
+	if (ret || !fresh_cell)
+		return ret;
+	grown = realloc(*edges_ret, (*n_ret + FT_REKEY_FRESH_EXTRA_EDGES) *
+			sizeof(*grown));
+	if (!grown) {
+		free(*edges_ret);
+		*edges_ret = NULL;
+		*n_ret = 0;
+		free(*collided_ret);
+		*collided_ret = NULL;
+		*ncollide_ret = 0;
+		return -ENOMEM;
+	}
+	*edges_ret = grown;
+	assert(ft_ord_cell_ptr(rcu_dereference(run_rfirst->prev)) == fresh_old);
+	*n_ret = ft_rekey_fresh_cell_substitute(ft, fresh_old, fresh_cell,
+			grown, *n_ret);
+	return 0;
+}
+#endif /* FEATURE_FT_MERGE */
 
 static
 int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
@@ -3773,6 +3869,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * belongs to this frame either way. It is released at @sweep.
 	 */
 	struct ft_ord_cell **collided_cells = NULL;
+	struct ft_rekey_merge_plan merge_plan = { 0 };
 	unsigned long nr_collided = 0;
 	unsigned long merged_keys = 0;
 	/*
@@ -4889,17 +4986,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * qualified for a turn. Each one simply spun.
 	 */
 	/*
-	 * One exception: on an exclusive trie, the rekey graft takes the
-	 * plain path (doc/design/ft-exclusive-plain-store.md), with a
-	 * standalone txn.  A writer with no peer needs no retry aging and no
-	 * lane.  Its records are stores at once.  The rekey merge stays on
-	 * the engine.  Its folds assume that every edit is still a record in
-	 * the descriptor (D1).
+	 * One exception: on an exclusive trie, the rekey takes the plain path
+	 * (doc/design/ft-exclusive-plain-store.md), with a standalone txn.  A
+	 * writer with no peer needs no retry aging and no lane.  Its records
+	 * are stores at once.
 	 */
-	if (merge_dst)
-		optxn->plain = false;
-	else
-		ft_op_plain_begin(ft, optxn);
+	ft_op_plain_begin(ft, optxn);
 	txn = ft_op_is_plain(optxn) ? ft_flip_txn_create(ft, true) :
 		ft_flip_txn_create_on(ft, optxn);
 	if (!txn)
@@ -5175,13 +5267,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * The node reserve serves the graft arms.  Their fold, their
 	 * recompaction and their detach allocate after the first record.
 	 * They must not fail there, so they draw from the reserve.
-	 * The merge arm fills none.  ft_merge_build allocates its cluster
-	 * from the arena and is allowed to fail, and so is its detach.  The
-	 * merge arm is not ready for the plain path for other reasons too
-	 * (§9.4 of doc/design/ft-exclusive-plain-store.md), so its detach is
-	 * left to that work.
+	 * A merge on the plain path fills it too.  Its first store is the copy
+	 * of the publish parent, or the detach.  The detach allocates after
+	 * that store, and so does a copy which runs after the detach.
+	 * On the engine a merge fills none: those allocations may fail.
+	 * ft_merge_build() never draws from it.  It allocates from the arena,
+	 * before the first store, and is allowed to fail.
 	 */
-	if (!merge_dst && ft_bulk_node_reserve_fill(ft, &reserve)) {
+	if ((!merge_dst || ft_flip_txn_plain(txn)) &&
+			ft_bulk_node_reserve_fill(ft, &reserve)) {
 		/*
 		 * The fill does not give back what it took before the failed
 		 * allocation: drain it here.  S_top' (the COW above) is ours
@@ -5613,7 +5707,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * is still ahead. So a missed fence is a clean re-descend, and
 		 * the fence is affordable.
 		 */
-		mctx.fence_overlap = ft_lock_fine(ft, false);
+		mctx.fence_overlap = ft_lock_fine(ft, ft_flip_txn_plain(txn));
 		/*
 		 * ★ And the SRC spine too, which the cross-trie merge does not
 		 * need. cds_ft_merge_at owns its source exclusively. This
@@ -5625,7 +5719,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * silent key loss. ft_merge_lock_overlap's header states the
 		 * mechanism for the dst side; it is the same mechanism.
 		 */
-		mctx.fence_src = ft_lock_fine(ft, false);
+		mctx.fence_src = ft_lock_fine(ft, ft_flip_txn_plain(txn));
 		mctx.overlap_contended = false;
 		/*
 		 * Where relative depth 0 IS on each side, so both spines' fences
@@ -5762,6 +5856,46 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					merged_pub);
 		}
 		/*
+		 * The plain path makes its first store below: the copy of the
+		 * publish parent, or the detach.  A failure after it stops the
+		 * process (D2 of doc/design/ft-exclusive-plain-store.md).  So
+		 * two steps which run later, and can fail, allocate here:
+		 *   - the ordered-cell edges of an interleave.  An up-walk
+		 *     from each cell spells its key, so it must see the trie
+		 *     as it was before the move;
+		 *   - the list of the adopted nodes.  It reads the edges which
+		 *     the build and the wrap above have queued.
+		 * Then the node reserve goes on, for the copy and the detach.
+		 * detach_bail or bail_build switches it off.
+		 */
+		if (ft_flip_txn_plain(txn)) {
+			if (run_interleaves) {
+				ret = ft_rekey_ord_interleave_fresh(ft, probe_D,
+					dst_len, src_len, run_rfirst, run_rlast,
+					merged_keys, fresh_old,
+					ft_rekey_head_demoted(&glue, fresh_key) ?
+						NULL : fresh_cell,
+					&merge_plan.edges, &merge_plan.nr_edges,
+					&merge_plan.collided,
+					&merge_plan.nr_collided);
+				if (ret)
+					goto bail_build;
+			}
+			if (ft->rank_state) {
+				struct ft_rank_restate ars = {
+					.ft = ft, .adopt = &glue,
+				};
+
+				if (ft_rs_adopt_collect(&ars) < 0) {
+					ret = -ENOMEM;
+					goto bail_build;
+				}
+				merge_plan.adopted = ars.adopted;
+				merge_plan.nr_adopted = ars.nr_adopted;
+			}
+			cds_ft_alloc_reserve_activate(ft, &reserve);
+		}
+		/*
 		 * ☠ THE DST-FRESHNESS OBLIGATION. IT IS A GATE, NOT AN ASSERT.
 		 * The two-descent witness of the rekey-coherent reader
 		 * (ft_lookup_two_descents) rests on every move publishing a
@@ -5885,8 +6019,19 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * aimed at the node this commit retires is the
 				 * stale top edge the same-path class met. The
 				 * copy's own sweep re-homes the top.
+				 *
+				 * Give the glue room for that copy now: on the
+				 * plain path, the copy must not fail after the
+				 * detach.
 				 */
 				FT_REKEY_DST_FRESH_REACH(3);
+				if (ft_glue_reserve(&glue, glue.nr_built + 1,
+						glue.nr_deferred + 1,
+						glue.cap_free,
+						glue.cap_splices)) {
+					ret = -ENOMEM;
+					goto bail_build;
+				}
 				txn->pending_pub_slot = d_dst.nfp;
 				txn->pending_pub_val = merged_pub;
 				txn->pending_pub_plain = NULL;
@@ -6074,7 +6219,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * This is a no-op on a collision-free merge, which is every
 		 * disjoint union.
 		 */
-		if (ft_glue_acquire_splice_holders(ft, &glue, false)) {
+		if (ft_glue_acquire_splice_holders(ft, &glue,
+				ft_flip_txn_plain(txn))) {
 			ret = FT_REKEY_EAGAIN();
 			goto bail_build;
 		}
@@ -7081,6 +7227,17 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * chain-compress collapse had fused it into a run built around the
 	 * pending forward value.
 	 */
+	/*
+	 * A merge on the plain path gets here after its first store, so a
+	 * refusal would stop the process (D2 of
+	 * doc/design/ft-exclusive-plain-store.md).  No merge is refused here:
+	 *   - the merge's own descent never steps below a skip word, so
+	 *     @graft_p is not one;
+	 *   - @prep is NOSPLIT on a merge;
+	 *   - @graft_c is D, and every key below D starts with the dst key.
+	 *     The src key does not (the disjoint-keys check at the top).  So
+	 *     D is not above BP, and no climb from BP reaches D.
+	 */
 	if (ft_node_skip_compressed(graft_p) ||
 			(d_src.up[0].nf == graft_c &&
 				prep != FT_GRAFT_PREP_NOSPLIT &&
@@ -7270,11 +7427,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 *   - its publish is set;
 		 *   - its publish parent was fenced with the descent (both
 		 *     above).
-		 * The merge arm fills no node reserve (see the fill), so
-		 * there is none to activate here, and the drain finds it
-		 * empty.
+		 *
+		 * The node reserve is already on for a plain txn, and empty
+		 * on the engine (see the fill).
 		 */
-		cds_ft_alloc_reserve_drain(ft, &reserve);
 	} else if (prep == FT_GRAFT_PREP_GLUE) {
 		/*
 		 * FENCE the publish parent OURSELVES, and fail the move on a
@@ -8341,9 +8497,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	/*
 	 * The detach copies BP, and its collapse may build a run.  Both come
 	 * after the first record.  On the plain path a failure there stops the
-	 * process, so they draw from the reserve.  The merge arm fills no
-	 * reserve (see the fill).  detach_bail switches the reserve off and
-	 * drains it.
+	 * process, so they draw from the reserve.  A merge on the plain path
+	 * has switched it on already, and one on the engine has none (see the
+	 * fill).  detach_bail switches the reserve off and drains it.
 	 */
 	if (!merge_dst)
 		cds_ft_alloc_reserve_activate(ft, &reserve);
@@ -8608,9 +8764,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * reason about it, because it re-parents on what the
 			 * descriptor says the detach did.  Refuse cleanly:
 			 * the trie is byte-identical, and the unwind is the
-			 * post-detach refusal's.  Believed unreachable now:
-			 * every detach outcome reports one of the four.  Kept
-			 * as a guard, not an assert.
+			 * post-detach refusal's.  It cannot happen: every
+			 * detach outcome reports one of the four.  The detach
+			 * is called with in_place false, so a junction which
+			 * keeps a child is copied or collapsed.  A junction
+			 * left childless is reported as an orphan.  Kept as a
+			 * guard: on the plain path it stops the process (D2 of
+			 * doc/design/ft-exclusive-plain-store.md).
 			 *
 			 * ☑ THE PROMOTE ARM WAS REFUSED HERE TOO.  That arm
 			 * is a keyed junction left childless.  Its head is
@@ -8701,6 +8861,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			txn->pending_pub_node = survivor;
 		}
 	}
+	/*
+	 * A guard: it cannot happen.  The frame is the source junction, and it
+	 * keeps the destination's child.  So the detach copies it or collapses
+	 * it, and the copy folds the publish, or the block above reports it.
+	 * On the plain path this refusal stops the process.
+	 */
 	if (!ret && witness_by_detach && !txn->pending_pub_folded) {
 		ret = FT_REKEY_UNCOVERED;
 	}
@@ -8852,6 +9018,13 @@ detach_bail:
 		rs.stay = rs_stay;
 		if (merge_dst)
 			rs.adopt = &glue;
+		if (merge_dst && ft_flip_txn_plain(txn)) {
+			/* Freed below. */
+			rs.adopted = merge_plan.adopted;
+			rs.nr_adopted = merge_plan.nr_adopted;
+			rs.adopt_done = true;
+			merge_plan.adopted = NULL;
+		}
 		/*
 		 * Collect the adopted nodes now, while nothing is published
 		 * and the op can still bail.  Without them, the walk treats
@@ -9013,9 +9186,7 @@ detach_bail:
 	 * records the head's new prev, its chain predecessor.  So the head
 	 * needs no fresh cell.  No reader has seen the fresh cell: free it.
 	 */
-	for (int si = 0; si < glue.nr_splices; si++)
-		if (glue.splices[si].src_head == fresh_key)
-			s_top_demoted = true;
+	s_top_demoted = ft_rekey_head_demoted(&glue, fresh_key);
 	if (fresh_cell && s_top_demoted) {
 		assert(!fresh_cell->parent);
 		txn->fresh_head = NULL;
@@ -9158,25 +9329,21 @@ detach_bail:
 			unsigned int in = 0;
 			int iret;
 
-			iret = ft_rekey_ord_interleave(ft, probe_D, dst_len,
-					src_len, run_rfirst, run_rlast,
-					merged_keys, &iedges, &in,
-					&collided_cells, &nr_collided);
-			if (!iret && fresh_cell) {
-				struct ft_ord_cell_edge *grown = realloc(iedges,
-					(in + FT_REKEY_FRESH_EXTRA_EDGES) *
-						sizeof(*iedges));
-
-				if (!grown) {
-					free(iedges);
-					iedges = NULL;
-					iret = -ENOMEM;
-				} else {
-					iedges = grown;
-					assert(rfc == fresh_old);
-					in = ft_rekey_fresh_cell_substitute(ft,
-						rfc, fresh_cell, iedges, in);
-				}
+			if (ft_flip_txn_plain(txn)) {
+				/* Built before the first store. */
+				iedges = merge_plan.edges;
+				in = merge_plan.nr_edges;
+				collided_cells = merge_plan.collided;
+				nr_collided = merge_plan.nr_collided;
+				merge_plan.edges = NULL;
+				merge_plan.collided = NULL;
+				iret = 0;
+			} else {
+				iret = ft_rekey_ord_interleave_fresh(ft, probe_D,
+					dst_len, src_len, run_rfirst, run_rlast,
+					merged_keys, fresh_old, fresh_cell,
+					&iedges, &in, &collided_cells,
+					&nr_collided);
 			}
 
 			if (!iret && !ft_flip_txn_reserve_extra(txn, in)) {
@@ -9974,6 +10141,7 @@ sweep:
 	 */
 	free(collided_cells);
 	collided_cells = NULL;
+	ft_rekey_merge_plan_free(&merge_plan);
 	/*
 	 * Release every mark the commit did NOT consume.
 	 *

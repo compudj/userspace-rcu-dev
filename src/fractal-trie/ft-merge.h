@@ -697,7 +697,7 @@ int ft_merge_lock_overlap(const struct cds_ft *ft,
 	 * fenced retire this fence pays for is recorded against the word the
 	 * acquire LOCKED, with the acquire's own shared flag.
 	 */
-	return ft_acquire_member(ft, ctx, nf, m, held, false);
+	return ft_acquire_member(ft, ctx, nf, m, held, ft_lock_ctx_plain(ctx));
 }
 
 /*

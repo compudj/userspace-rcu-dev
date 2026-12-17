@@ -40795,8 +40795,8 @@ static int rekey_cut_rank_balance_one(int list, int merge)
  * sequence splits and merges compressed nodes, and makes prefix keys
  * and duplicate chains.  Each node carries a value made from the index
  * of the op which made it (@value), so that the chains can be compared.
- * The test runs in eight modes: writer sync FINE or COARSE, ordered list
- * on or off, rank stats on or off.
+ * The test runs in twelve modes: writer sync FINE or COARSE, ordered list
+ * on or off, and rank stats off, on, or on with an uncounted depth of 2.
  */
 #define PLAIN_TWIN_OPS		20000
 #ifndef PLAIN_TWIN_CHECK
@@ -41010,12 +41010,17 @@ static void plain_twin_merge_pair(unsigned int *seed, struct cds_ft *tw[2],
 
 static int test_plain_twin(void)
 {
-	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3, 4, 5 };
+	static const unsigned int kinds[] = { 0, 0, 0, 1, 2, 2, 3, 4, 5, 6, 7 };
 	unsigned long plain_ops = 0, plain_grafts = 0, plain_rekeys = 0;
+	unsigned long plain_merges = 0;
 	int mode, ret = 0;
 
-	for (mode = 0; mode < 8 && !ret; mode++) {
-		int list = mode & 1, rank = !!(mode & 2), fine = !(mode & 4);
+	for (mode = 0; mode < 12 && !ret; mode++) {
+		int list = mode & 1, fine, rank, unc = mode >= 8;
+
+		/* Modes 8 to 11 are FINE and COARSE, list on and off. */
+		rank = unc || (mode & 2);
+		fine = unc ? !(mode & 2) : !(mode & 4);
 		struct cds_ft_group_attr *attr;
 		struct cds_ft_group *g;
 		struct cds_ft *tw[2];	/* [0] exclusive, [1] shared */
@@ -41026,6 +41031,8 @@ static int test_plain_twin(void)
 		if (cds_ft_group_attr_create(&attr) < 0 ||
 		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
 		    cds_ft_group_attr_set_rank_stats(attr, rank) < 0 ||
+		    (unc && cds_ft_group_attr_set_rank_uncounted_depth(attr,
+				2) < 0) ||
 		    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
 		    cds_ft_group_attr_set_writer_sync(attr, fine ?
 				CDS_FT_WRITER_LOCK_FINE :
@@ -41068,6 +41075,21 @@ static int test_plain_twin(void)
 					strlen(d), (const uint8_t *) k, strlen(k));
 				if (!shared_now && s0 == CDS_FT_STATUS_OK)
 					plain_rekeys++;
+			} else if (kind == 6 || kind == 7) {
+				char d[16];
+
+				if (kind == 6) {
+					plain_twin_rekey_dst(&seed, k, d);
+				} else {
+					plain_twin_merge_pair(&seed, tw, it, k, d,
+						op);
+				}
+				s0 = cds_ft_rekey_merge(tw[0], (const uint8_t *) d,
+					strlen(d), (const uint8_t *) k, strlen(k));
+				s1 = cds_ft_rekey_merge(tw[1], (const uint8_t *) d,
+					strlen(d), (const uint8_t *) k, strlen(k));
+				if (!shared_now && s0 == CDS_FT_STATUS_OK)
+					plain_merges++;
 			}
 			rcu_read_lock();
 			if (kind < 4) {
@@ -41147,8 +41169,8 @@ static int test_plain_twin(void)
 		cds_ft_group_destroy(g);
 	}
 	diag("plain_twin: %lu ops succeeded on the exclusive twins, %lu of "
-		"them grafts, %lu rekey grafts", plain_ops, plain_grafts,
-		plain_rekeys);
+		"them grafts, %lu rekey grafts, %lu rekey merges", plain_ops,
+		plain_grafts, plain_rekeys, plain_merges);
 	return ret;
 }
 
