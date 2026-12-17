@@ -220,6 +220,12 @@
  * latency bounded when keys are hostile, the caller must ensure:
  *   - a bound on the number of keys, or on the memory of the tries.  The
  *     library has no quota of its own.
+ *   - a bound on the number of nodes under one key.  An insert of a
+ *     duplicate walks the whole chain of that key.  It holds the lock of
+ *     the node which holds the chain while it walks.  So N inserts of one
+ *     key cost O(N^2), and the other writers which need that lock wait.
+ *     If a peer chooses the keys, use cds_ft_insert_unique() or count the
+ *     duplicates.
  *   - quiescent states at a steady rate under QSBR, or short read-side
  *     critical sections under the other flavors.  Retired memory is
  *     freed only after a grace period.
@@ -375,6 +381,14 @@ struct cds_ft_group;
 struct cds_ft_cell;	/* opaque ordered-list cell handle (cell batch API) */
 
 /* Fractal Trie lookup and mutation constants. */
+/*
+ * As a key length argument, CDS_FT_LEN_DEFAULT means the group's fixed key
+ * length.  Its value is SIZE_MAX.  So a fixed-length group accepts a length
+ * of SIZE_MAX, and reads its fixed number of bytes from @key.  A
+ * variable-length group refuses it.  Check a length which comes from an
+ * untrusted source, such as the network, before the call: on a fixed-length
+ * group, the library reads that many bytes even if @key is shorter.
+ */
 #define CDS_FT_LEN_DEFAULT		SIZE_MAX
 
 /* Fractal Trie attribute constants. */
