@@ -465,6 +465,15 @@ int ft_cmp_avx2(const uint8_t *a, const uint8_t *b,
 }
 #endif /* __AVX2__ && !FT_NO_SIMD_CMP */
 
+/* Is this an AddressSanitizer build?  See ft_key_cmp_ordinals(). */
+#if defined(__SANITIZE_ADDRESS__)
+# define FT_SANITIZE_ADDRESS
+#elif defined(__clang__) && defined(__has_feature)
+# if __has_feature(address_sanitizer)
+#  define FT_SANITIZE_ADDRESS
+# endif
+#endif
+
 /*
  * ft_key_cmp_ordinals: compare @len bytes in ordinal space.
  *
@@ -521,6 +530,15 @@ int ft_key_cmp_ordinals(const uint8_t *a, const uint8_t *b,
 	 * reason, skip ft_cmp_short_avx2() below: it always loads 32 bytes.
 	 */
 	readable_bytes = len;
+#elif defined(FT_SANITIZE_ADDRESS)
+	/*
+	 * AddressSanitizer reports the same extra bytes when they are past the
+	 * end of the key's allocation.  Loading them is safe: they are in the
+	 * caller's pad, or in the same page.  Still load only @len bytes, and
+	 * skip ft_cmp_short_avx2() below, so that each report is a real
+	 * overrun.
+	 */
+	readable_bytes = len;
 #endif
 	if (caa_likely(len <= 32)) {
 		/*
@@ -555,7 +573,7 @@ int ft_key_cmp_ordinals(const uint8_t *a, const uint8_t *b,
 			return ft_cmp_word(a, b, len, signed_cmp, mismatch_pos);
 		/* 16 <= len <= 32 without 32-B contract: safe fallback. */
 # if defined(__AVX2__) && !defined(FT_NO_SIMD_CMP) && \
-	!defined(CMM_SANITIZE_THREAD)
+	!defined(CMM_SANITIZE_THREAD) && !defined(FT_SANITIZE_ADDRESS)
 		return ft_cmp_short_avx2(a, b, len, signed_cmp, mismatch_pos);
 # elif defined(__SSE2__) && !defined(FT_NO_SIMD_CMP)
 		return ft_cmp_sse2(a, b, len, signed_cmp, mismatch_pos);
