@@ -1030,6 +1030,9 @@ void ft_iter_set_key_ordinals(struct cds_ft_iter *iter, const uint8_t *ordinals,
 	iter->path_len = 0;
 	iter->key_len = key_len;
 	iter->key_off = 0;	/* search key sits at the front of iter_key */
+	/* A shorter key has no such prefix: it is in no scope. */
+	if (iter->prefix_len > key_len)
+		iter->prefix_len = 0;
 	/*
 	 * Drop the cached cell with the position, as cds_ft_iter_bind_key
 	 * does.  cds_ft_iter_set_key is how an iterator is carried across a

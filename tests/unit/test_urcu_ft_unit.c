@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 455 in every build, and 535
+ * NR_TESTS_DLM_FAULT groups counted above: 456 in every build, and 536
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (535 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (536 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (455 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (456 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34375,6 +34375,61 @@ static int test_set_prefix_after_walk(void)
 }
 
 /*
+ * Set a key shorter than the iterator's prefix.  It has no such prefix, so
+ * cds_ft_iter_set_key() must clear the scope.  Otherwise a lookup answers from
+ * a scope the key is not in.
+ */
+static int test_set_key_shorter_than_prefix(void)
+{
+	struct ft_test_node *a = node_alloc(1), *b = node_alloc(2);
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft = create_varlen_ft(&group);
+	uint8_t out[16];
+	size_t len = 1;
+	int ret = 0;
+
+	rcu_read_lock();
+	if (cds_ft_insert(ft, (const uint8_t *) "aa", 2, &a->node) !=
+				CDS_FT_STATUS_OK ||
+			cds_ft_insert(ft, (const uint8_t *) "bbbb", 4,
+				&b->node) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	cds_ft_iter_set_key(iter, (const uint8_t *) "bbbb", 4);
+	if (cds_ft_iter_set_prefix_len(iter, 3) != CDS_FT_STATUS_OK)
+		abort();
+	/* A key as long as the prefix keeps the scope. */
+	cds_ft_iter_set_key(iter, (const uint8_t *) "bbb", 3);
+	if (cds_ft_iter_get_prefix(iter, out, sizeof(out), &len) !=
+			CDS_FT_STATUS_OK || len != 3) {
+		fprintf(stderr, "short key: the scope is gone (length %zu)\n",
+			len);
+		ret = -1;
+	}
+	cds_ft_iter_set_key(iter, (const uint8_t *) "b", 1);
+	if (cds_ft_iter_get_prefix(iter, out, sizeof(out), &len) !=
+			CDS_FT_STATUS_OK || len != 0) {
+		fprintf(stderr, "short key: the scope stays (length %zu)\n",
+			len);
+		ret = -1;
+	}
+	if (cds_ft_lookup_le(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &a->node) {
+		fprintf(stderr, "short key: lookup_le: %s, node %p "
+			"(want %p)\n",
+			cds_ft_status_to_string(cds_ft_iter_status(iter)),
+			(void *) cds_ft_iter_node(iter), (void *) &a->node);
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -58434,6 +58489,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_lookup_after_walk);
 	RUN_TEST(test_lookup_after_walk_move_gate);
 	RUN_TEST(test_set_prefix_after_walk);
+	RUN_TEST(test_set_key_shorter_than_prefix);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);

@@ -4623,6 +4623,10 @@ enum cds_ft_status cds_ft_iter_get_prefix(struct cds_ft_iter *iter,
  * required mechanism to safely reuse an iterator after the RCU
  * read-side lock was dropped since the last operation.
  *
+ * The prefix length (cds_ft_iter_set_prefix_len()) stays, and the scope
+ * is then that prefix of the new key.  A key shorter than the prefix
+ * length sets the prefix length to 0: the iterator is no longer scoped.
+ *
  * Returns CDS_FT_STATUS_OK on success, or a negative cds_ft_status
  * on error.
  */
