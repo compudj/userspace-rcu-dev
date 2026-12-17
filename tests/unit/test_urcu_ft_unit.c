@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 449 in every build, and 529
+ * NR_TESTS_DLM_FAULT groups counted above: 450 in every build, and 530
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (529 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (530 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (449 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (450 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -15164,6 +15164,101 @@ static int test_rekey_merge_cut_source(void)
 	for (r = 0; r < 2; r++)
 		for (l = 0; l < 2; l++)
 			if (rekey_merge_cut_source(r, l))
+				return -1;
+	return 0;
+}
+
+/*
+ * The pre-pass which sizes the merge's glue must start where the build
+ * starts.  The source key here ends one byte into a run, so
+ * ft_merge_build() starts at that byte (@src_cut).  ft_merge_count()
+ * started at the run's first byte instead.  It then sized the glue for
+ * a merge of the wrong subtree, and the build overflowed the deferred
+ * edge array.  A debug build stops on an assertion; a release build
+ * writes past the end of the array.
+ *
+ * Under "cc", the run "cd" leads to ten keys.  The source "ccc" cuts
+ * that run after its first byte.  The destination "a" holds "ab" and
+ * ten keys under "ad".  So the build merges two nodes of ten children
+ * each under 'd', while the pre-pass compared byte 'c' with "a"'s
+ * children and found nothing to merge there.
+ */
+static int rekey_merge_cut_count(int rank, int ordered_list)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	enum cds_ft_status s;
+	char k[6];
+	int ret = -1, i;
+
+	if (!cds_ft_merge_enabled() || !_cds_ft_debug_compress_enabled()) {
+		diag("rekey_merge_cut_count: skipped, merge or path "
+			"compression compiled out");
+		return 0;
+	}
+	if (rank) {
+		ft = create_varlen_rankstats_list_ft(ordered_list, &group);
+	} else {
+		struct cds_ft_group_attr *attr;
+
+		if (cds_ft_group_attr_create(&attr) < 0)
+			return -1;
+		if (cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, ordered_list) < 0 ||
+		    cds_ft_group_create(attr, &group) < 0) {
+			cds_ft_group_attr_destroy(attr);
+			return -1;
+		}
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &ft) < 0) {
+			cds_ft_group_destroy(group);
+			return -1;
+		}
+	}
+	rcu_read_lock();
+	cds_ft_insert(ft, (const uint8_t *) "cbq", 3, &node_alloc(1)->node);
+	cds_ft_insert(ft, (const uint8_t *) "bba", 3, &node_alloc(2)->node);
+	cds_ft_insert(ft, (const uint8_t *) "ab", 2, &node_alloc(3)->node);
+	for (i = 0; i < 10; i++) {
+		/* Source keys "cccda".."cccdj"; destination "adf".."ado". */
+		snprintf(k, sizeof(k), "cccd%c", 'a' + i);
+		cds_ft_insert(ft, (const uint8_t *) k, 5,
+			&node_alloc(10 + i)->node);
+		snprintf(k, sizeof(k), "ad%c", 'f' + i);
+		cds_ft_insert(ft, (const uint8_t *) k, 3,
+			&node_alloc(20 + i)->node);
+	}
+
+	s = ft_rekey(ft, "a", "ccc");
+	/* "ada".."ado" are 15 keys, plus "cbq", "bba" and "ab". */
+	if (s != CDS_FT_STATUS_OK ||
+	    !ft_test_has_key(ft, "ada") || !ft_test_has_key(ft, "adj") ||
+	    !ft_test_has_key(ft, "ado") || ft_test_has_key(ft, "cccda") ||
+	    !ft_test_has_key(ft, "cbq") || !ft_test_has_key(ft, "ab") ||
+	    cds_ft_count_keys(ft) != 18 ||
+	    cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "merge_cut_count(rank=%d list=%d): %s "
+			"count %lu\n", rank, ordered_list,
+			cds_ft_status_to_string(s), cds_ft_count_keys(ft));
+		goto out;
+	}
+	ret = 0;
+out:
+	rcu_read_unlock();
+	drain_trie(ft);
+	rcu_barrier();
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	return ret;
+}
+
+static int test_rekey_merge_cut_count(void)
+{
+	int r, l;
+
+	for (r = 0; r < 2; r++)
+		for (l = 0; l < 2; l++)
+			if (rekey_merge_cut_count(r, l))
 				return -1;
 	return 0;
 }
@@ -57060,6 +57155,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_split_old_dir_promote);
 	RUN_TEST(test_rekey_merge_colocated_chain);
 	RUN_TEST(test_rekey_merge_cut_source);
+	RUN_TEST(test_rekey_merge_cut_count);
 	RUN_TEST(test_rekey_merge_dst_run_start);
 	RUN_TEST(test_rekey_merge_dst_bare_head);
 	RUN_TEST(test_rekey_bare_head_upwalk_key);

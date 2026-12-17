@@ -5563,7 +5563,13 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 */
 		glue.peer = &src_glue;
 		src_glue.peer = &glue;
-		ft_merge_count(ft, s_top, 0, d_dst.nf, dst_off_d, &mcnt);
+		/*
+		 * From the same offsets as ft_merge_build() below: @src_cut
+		 * on the source side.  From offset 0, the pre-pass sized a
+		 * merge of the whole run, and the build could then overflow
+		 * the glue.
+		 */
+		ft_merge_count(ft, s_top, src_cut, d_dst.nf, dst_off_d, &mcnt);
 		if (ft_glue_reserve(&glue, mcnt.nb + 8, mcnt.nd + 8,
 					mcnt.nf_dst + 8, mcnt.ns + 8) ||
 		    ft_glue_reserve(&src_glue, 0, 0, mcnt.nf_src + 8, 0)) {
