@@ -84,6 +84,7 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 	struct cds_ft_inode_flag *parent =
 		ft_parent_node(ft_load_resolved(meta->parent_word));
 	struct ft_pub_rec rec = { .ctx = ctx, .n = 0 };
+	const bool plain = ft_lock_ctx_plain(ctx);
 	struct ft_flip_txn *txn = NULL;
 	int ret;
 
@@ -116,7 +117,7 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 				ft_node_skip_compressed(parent))) ?
 			FT_RELOCATE_COMMIT_MAX_EDGES + 1 : 2;
 
-		txn = ft_flip_txn_create_bounded(ft, cap, false);
+		txn = ft_flip_txn_create_bounded(ft, cap, plain);
 		if (!txn) {
 			*bail = -ENOMEM;
 			return;		/* OOM: best-effort, leave in place */
@@ -125,7 +126,7 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 	ret = ft_node_recompact(FT_RECOMPACT_RELOCATE, ft, type_index,
 			&ft_types[type_index], node, meta, holder,
 			0, NULL, NULL, NULL, &old_ret, holder == &ft->root,
-				false, &rec, txn, NULL, ctx, false);
+				false, &rec, txn, NULL, ctx, plain);
 	if (ret != 0) {
 		/*
 		 * The recompact failed.  The cause is one of:
@@ -191,17 +192,22 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 		}
 	}
 	/*
-	 * The old node was just unpublished; concurrent readers may still
-	 * hold it, so free it after a grace period.  Its range's nr_live
-	 * decrements in the callback, so a fully-drained range self-reclaims.
+	 * Free the old node, which was just unpublished.  On a shared trie,
+	 * readers may still hold it, so free it after a grace period.  Its
+	 * range's nr_live decrements in the callback, so a fully-drained
+	 * range self-reclaims.
 	 *
-	 * The free is ALWAYS deferred, even on an exclusive trie.  The step's
-	 * walk keeps navigating relative to nodes it has just unpublished.
-	 * The exclusive-mode synchronous free would thread the freelist link
-	 * through the freed slot immediately.
+	 * On an exclusive trie, there is no reader: free it at once.  The
+	 * walk does not read it again: the descent loads the next node from
+	 * *@holder, which names the copy.
 	 */
-	if (old_ret)
-		cds_ft_free_item_deferred(ft, cds_ft_item_to_metadata(old_ret));
+	if (old_ret) {
+		if (plain)
+			free_cds_ft_node(ft, old_ret);
+		else
+			cds_ft_free_item_deferred(ft,
+				cds_ft_item_to_metadata(old_ret));
+	}
 }
 
 /*
@@ -291,6 +297,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 	struct cds_ft_metadata *cn2_meta;
 	struct cds_ft_compressed_node *cn2;
 	struct cds_ft_inode_flag *cn2_flag;
+	const bool plain = ft_lock_ctx_plain(ctx);
 	enum urcu_txn_status cst;
 	/*
 	 * THE RELOCATION'S LOCK SET (doc/design/ft-lockset-inventory.md §1,
@@ -438,7 +445,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		 * grandparent's release.
 		 */
 		struct ft_flip_txn *t = ft_flip_txn_create_bounded(ft,
-			fine ? 6 : 3, false);
+			fine ? 6 : 3, plain);
 
 		if (!t) {
 			free_compressed_node_unpublished(ft, cn2);
@@ -535,7 +542,7 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 	}
 	/*
 	 * Freeze the retired compressed node dead (§4.B freeze-on-free) before it
-	 * is handed to call_rcu.
+	 * is freed.
 	 *
 	 * Its structural unlink is one of:
 	 * - the bare child back-reference redirect above (skip case,
@@ -549,9 +556,9 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 	 *
 	 * The mark is placed AFTER the unlink, so that a live, reader-reachable
 	 * node is never marked dead.  @cn is already detached: it is
-	 * unreachable via its child's back-pointer / grandparent slot.  It
-	 * merely awaits its grace period.  This is exactly the transient that
-	 * ft_skip_reanchor already tolerates.
+	 * unreachable via its child's back-pointer / grandparent slot.  On a
+	 * shared trie, it merely awaits its grace period.  This is exactly the
+	 * transient that ft_skip_reanchor already tolerates.
 	 *
 	 * The mark just adds the advisory tombstone bit.  A future concurrent
 	 * writer's freeze-guard CAS will consult it.
@@ -560,14 +567,21 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
 		ft_meta_tombstone_set_flip(cn_meta);
 #ifdef FT_DEBUG_TOMBSTONE_AUDIT
 	/*
-	 * Freeze-on-free guard (doc §4.B).  The compactor's always-deferred
-	 * free bypasses free_compressed_node's assert.  So enforce it here, at
+	 * Freeze-on-free guard (doc §4.B).  The compactor's deferred free
+	 * bypasses free_compressed_node's assert.  So enforce it here, at
 	 * the retire site.  Every relocated-away compressed node must be
-	 * tombstoned before it is handed to call_rcu.
+	 * tombstoned before it is freed.
 	 */
 	assert(ft_meta_tombstone(cn_meta));
 #endif
-	/* Always-deferred free: see ft_compact_relocate_at. */
+	/*
+	 * Free it as ft_compact_relocate_at does.  The caller goes on from
+	 * @cn2.
+	 */
+	if (plain) {
+		free_compressed_node(ft, cn);
+		return cn2;
+	}
 	FT_TP(compressed_free, (const void *) ft_compressed_node_flag(cn));
 	/* cds_ft_free_item_deferred owns the balance (fractal-trie-alloc.c). */
 	cds_ft_free_item_deferred(ft, cn_meta);
@@ -617,6 +631,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	struct ft_meta_core *meta;
 	struct cds_ft_node *head = ft_load_resolved(old->node);
 	struct ft_ord_cell *new_cell;
+	const bool plain = ft_lock_ctx_plain(ctx);
 	int sret;
 	/*
 	 * THE CELL'S LOCK (doc/design/ft-lockset-inventory.md §1, row 4).  The
@@ -842,7 +857,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		goto relocated;
 	}
 	/* ord_prev / ord_next are set from @old's neighbours by the swap. */
-	sret = ft_ord_cell_swap(ft, old, new_cell, false);
+	sret = ft_ord_cell_swap(ft, old, new_cell, plain);
 	if (sret != 0) {
 		/*
 		 * The swap installed nothing, so @old stays fully in the
@@ -908,9 +923,14 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		ft_ord_cell_flip_one(&edge);
 	}
 relocated:
-	/* Always-deferred free: see ft_compact_relocate_at. */
-	/* cds_ft_free_item_deferred owns the balance (fractal-trie-alloc.c). */
-	cds_ft_free_cell_deferred(ft, ft_cell_core(old));
+	/*
+	 * Free it as ft_compact_relocate_at does.  The step drops the cell
+	 * which its iterator has cached: see ft_compact_step().
+	 */
+	if (plain)
+		ft_ord_cell_free(ft, old);
+	else	/* counts the free itself: see ft_free_item_account() */
+		cds_ft_free_cell_deferred(ft, ft_cell_core(old));
 	return new_cell;
 }
 
@@ -1822,9 +1842,9 @@ restart:
  *
  * The navigation iterator is left in its default CACHED mode.  Within a
  * step's read-lock window it advances incrementally on its cached path.
- * This works because the relocated-away nodes it navigates stay alive until
- * the read-unlock, and relocation preserves key order.  The iterator retains
- * the cursor key itself.
+ * This works because relocation preserves key order, and because the step
+ * drops the iterator's cached cell after each key, since the walk may have
+ * moved it.  The iterator retains the cursor key itself.
  *
  * Between steps the path is invalidated, so the iterator's key is the only
  * resume token.  The private-range context persists and is merged at end.
@@ -1975,6 +1995,7 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	struct ft_op optxn;
 
 	ft_txn_op_init(ft, &optxn);
+	ft_op_plain_begin(ft, &optxn);
 	if (st->done)
 		return CDS_FT_COMPACT_DONE;
 	if (!st->cache_swept) {
@@ -2088,6 +2109,13 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 		ft_compact_descend(ft, key, key_len,
 				ft->group->ordered_list_set ? st->iter->node : NULL,
 				&relocated, &st->bail, &waits, &optxn);
+		/*
+		 * The walk may have moved the cell which the iterator has
+		 * cached, and freed the old one.  Drop it.  The next lookup, or
+		 * cds_ft_iter_bind_key() below, reads the cell from the head's
+		 * prev.
+		 */
+		st->iter->ord_cell_node = NULL;
 		if (st->bail == -EAGAIN) {
 			struct ft_acq_stamps lost;
 

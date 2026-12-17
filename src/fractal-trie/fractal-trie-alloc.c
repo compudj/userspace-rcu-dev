@@ -4561,12 +4561,9 @@ void cds_ft_free_cell_deferred(struct cds_ft *ft, struct ft_meta_core *core)
 }
 
 /*
- * Always-deferred free for the compactor: routes through call_rcu even on
- * an EXCLUSIVE trie.  The compactor must never free synchronously:
- *  - the compaction step keeps navigating relative to nodes it has just
- *    unpublished;
- *  - the exclusive-mode synchronous free threads the freelist link
- *    through the freed slot immediately.
+ * Always-deferred free, for the compactor on a SHARED trie: routes through
+ * call_rcu.  On an exclusive trie, the compactor frees each old copy at
+ * once, through cds_ft_free_item and cds_ft_free_cell.
  *
  * (FT_IMMEDIATE_FREE testing mode keeps its poison-now behavior, like
  * cds_ft_free_item.)

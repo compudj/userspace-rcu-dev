@@ -3721,9 +3721,9 @@ skip_copy:
 	 *
 	 * Children were copied value-for-value from the old node.
 	 * Their parent pointers and skip_slot (for skip pointer
-	 * children) still reference the old node, which will be
-	 * freed after a grace period.  ft_set_parent updates both
-	 * parent and skip_slot in one call.
+	 * children) still reference the old node, which is freed
+	 * after a grace period, or at once on an exclusive trie.
+	 * ft_set_parent updates both parent and skip_slot in one call.
 	 *
 	 * Skip this entirely for a cluster-leaf node.  It sits at the
 	 * lower boundary of an as-yet-unpublished cluster, and its

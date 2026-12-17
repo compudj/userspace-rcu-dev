@@ -231,9 +231,9 @@
  *     avoids this: see cds_ft_group_attr_set_rank_uncounted_depth and
  *     cds_ft_group_attr_set_rank_dynamic.
  *   - no call to cds_ft_compact inside a read-side critical section, and
- *     no RCU-protected reference held across it.  Each relocation frees
- *     memory only after a grace period.  Under QSBR, the call reports
- *     quiescent states for the calling thread.
+ *     no RCU-protected reference held across it.  On a shared trie, each
+ *     relocation frees memory only after a grace period.  Under QSBR, the
+ *     call reports quiescent states for the calling thread.
  *
  * Iterator Lifecycle and RCU Locking:
  *
@@ -784,10 +784,11 @@ struct cds_ft_external_arena_attr;
  *     thread is using at that moment.  Their partial batches then wait
  *     for their grace period without waiting to fill;
  *   - cds_ft_compact empties all the caches of the group when it begins.
- *     The old copies of the nodes it moved are freed after a grace period,
- *     to the arena and never to a cache.  To wait for those frees, call
- *     the rcu_barrier() of the group's RCU flavor after cds_ft_compact or
- *     cds_ft_compact_end.  Nodes which writers free during or after the
+ *     The old copies of the nodes it moved go to the arena, never to a
+ *     cache.  On an exclusive trie, they are freed at once.  On a shared
+ *     trie, they are freed after a grace period.  To wait for those frees,
+ *     call the rcu_barrier() of the group's RCU flavor after cds_ft_compact
+ *     or cds_ft_compact_end.  Nodes which writers free during or after the
  *     pass can still go to a cache.  So can nodes freed before the pass,
  *     when their batch was still waiting for its grace period;
  *   - cds_ft_group_cache_shrink empties all the caches and batches of
@@ -5222,21 +5223,22 @@ enum cds_ft_compact_status {
  * trie's point writers take the lane too, one at a time.  So the call
  * completes beside steady writers.
  *
- * Memory reclaim is deferred: call_rcu callbacks free the old copies,
+ * On an exclusive trie, the old copies are freed at once.  On a shared
+ * trie, memory reclaim is deferred: call_rcu callbacks free the old copies,
  * after a grace period.  So resident memory does not drop when this
  * returns.  A caller that needs to observe the lower RSS (e.g. before
  * measuring) must call the rcu_barrier() of the group's RCU flavor after
  * this returns.
  *
- * Grace periods must be able to complete DURING the call as well: each
- * relocation retires memory after one, and a pass which holds them all up
- * keeps every retired item until it returns.  So do not call this inside a
- * read-side critical section, and do not hold an RCU-protected reference
- * across it.  Under a quiescent-state flavor (QSBR) the calling thread
- * reports quiescent states between the steps of the pass.  A call from
- * inside a read-side critical section is refused, under every flavor but
- * QSBR.  QSBR cannot tell a read-side section from an online thread: there
- * the caller must make sure it holds no reference.
+ * Grace periods must be able to complete DURING the call as well.  On a
+ * shared trie, each relocation retires memory after one, and a pass which
+ * holds them all up keeps every retired item until it returns.  So do not
+ * call this inside a read-side critical section, and do not hold an
+ * RCU-protected reference across it.  Under a quiescent-state flavor
+ * (QSBR) the calling thread reports quiescent states between the steps of
+ * the pass.  A call from inside a read-side critical section is refused,
+ * under every flavor but QSBR.  QSBR cannot tell a read-side section from
+ * an online thread: there the caller must make sure it holds no reference.
  *
  * To defragment a whole group, call this on each trie the group contains.
  */

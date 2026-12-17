@@ -7509,7 +7509,7 @@ bool cds_ft_metadata_in_recompact_private(struct cds_ft_metadata *metadata);
 __attribute__((visibility("hidden")))
 bool cds_ft_item_in_recompact_private(void *item);
 
-/* Always-deferred (call_rcu) free, even on exclusive tries: compactor use. */
+/* Always-deferred (call_rcu) free: compactor use, on a shared trie. */
 __attribute__((visibility("hidden")))
 void cds_ft_free_item_deferred(struct cds_ft *ft,
 		struct cds_ft_metadata *metadata);
