@@ -5157,13 +5157,14 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	glue.fence_split_cn = true;
 	memset(&reserve, 0, sizeof(reserve));
 	/*
-	 * The node reserve exists for the graft arm. Its fold and its
-	 * recompaction allocate under a no-fail contract and so activate
-	 * the reserve.
-	 * The merge arm never activates it. ft_merge_build allocates its
-	 * cluster from the arena and is allowed to fail. That is the whole
-	 * reason the fold can still bail there. So filling the reserve would
-	 * allocate a batch per move only to drain it untouched.
+	 * The node reserve serves the graft arms.  Their fold, their
+	 * recompaction and their detach allocate after the first record.
+	 * They must not fail there, so they draw from the reserve.
+	 * The merge arm fills none.  ft_merge_build allocates its cluster
+	 * from the arena and is allowed to fail, and so is its detach.  The
+	 * merge arm is not ready for the plain path for other reasons too
+	 * (§9.4 of doc/design/ft-exclusive-plain-store.md), so its detach is
+	 * left to that work.
 	 */
 	if (!merge_dst && ft_bulk_node_reserve_fill(ft, &reserve)) {
 		/*
@@ -7234,8 +7235,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 *   - its publish is set;
 		 *   - its publish parent was fenced with the descent (both
 		 *     above).
-		 * The single reserve is already drained by ft_merge_build's own
-		 * allocations, so there is no graft reserve to activate here.
+		 * The merge arm fills no node reserve (see the fill), so
+		 * there is none to activate here, and the drain finds it
+		 * empty.
 		 */
 		cds_ft_alloc_reserve_drain(ft, &reserve);
 	} else if (prep == FT_GRAFT_PREP_GLUE) {
@@ -7416,7 +7418,10 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 */
 		glue.count_delta = (glue.old_dir_dropped ||
 			glue.old_dir_replace.done) ? 0 : (long) cnt;
-		cds_ft_alloc_reserve_drain(ft, &reserve);	/* GLUE builds its own cluster */
+		/*
+		 * GLUE builds its own cluster.  The reserve stays filled
+		 * for the detach.
+		 */
 	} else {
 		/*
 		 * Draw every node of this arm from the reserve: the fold's
@@ -8103,8 +8108,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					NULL /*run*/, &gst_st,
 					ft_rekey_move_folded(txn, fold_mode,
 						fold_top_slot) ? 0 : (long) cnt);
+		/* Not drained: the detach draws from it again. */
 		cds_ft_alloc_reserve_deactivate(ft);
-		cds_ft_alloc_reserve_drain(ft, &reserve);
 		if (gst != CDS_FT_STATUS_OK || gcst != URCU_TXN_STATUS_OK ||
 				caa_unlikely(!dst_fresh)) {
 			/*
@@ -8199,6 +8204,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			} else {
 				ret = FT_REKEY_EIO();
 			}
+			cds_ft_alloc_reserve_drain(ft, &reserve);
 			goto sweep;
 		}
 	}
@@ -8279,6 +8285,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * old direction.  It must not be judged by a stale @ret.
 	 */
 	ret = 0;
+	/*
+	 * The detach copies BP, and its collapse may build a run.  Both come
+	 * after the first record.  On the plain path a failure there stops the
+	 * process, so they draw from the reserve.  The merge arm fills no
+	 * reserve (see the fill).  detach_bail switches the reserve off and
+	 * drains it.
+	 */
+	if (!merge_dst)
+		cds_ft_alloc_reserve_activate(ft, &reserve);
 	if (!ft_rekey_move_folded(txn, fold_mode, fold_top_slot) &&
 			!glue.old_dir_dropped && !glue.old_dir_replace.done) {
 		ft_lock_ctx_init(&lctx_src, txn, optxn);
@@ -8637,6 +8652,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		ret = FT_REKEY_UNCOVERED;
 	}
 detach_bail:
+	if (cds_ft_alloc_reserve_covers(ft))
+		cds_ft_alloc_reserve_deactivate(ft);
+	cds_ft_alloc_reserve_drain(ft, &reserve);
 	if (ret) {
 		/*
 		 * Pre-commit bail.  Reclaim EVERY unpublished fresh copy built
