@@ -5616,6 +5616,15 @@ retry_swap:
 				ks_cn->child, old_count, false);
 			if (top_B == (struct cds_ft_inode_flag *) (long) -ENOMEM)
 				goto prep_oom;
+			/*
+			 * The insert side retires @ks_cn, and an empty swap
+			 * has none.  The detach does not retire @ks_cn
+			 * either.  So retire it here, as
+			 * ft_make_root_internal_glue() retires the run it
+			 * peels on the exact arm.
+			 */
+			if (swap_empty)
+				ft_glue_defer_free(&glue_extract, ks_cn, true);
 		} else if (!old_child_external && old_child) {
 			top_B = ft_make_root_internal_glue(swap_ft, &glue_extract,
 					old_child, 0, false);
@@ -5718,15 +5727,16 @@ retry_swap:
 		 * One shared goto keeps this block's abort footprint unchanged.
 		 *
 		 * Fuse the extract-side glue free-list retire into extract_txn.
-		 * ft_make_root_internal_glue defers at most one node: the
-		 * peeled compressed old_child.  That node freezes dead
-		 * atomically with the root install that unlinks it (atomic
-		 * detach, §4.B).  It
-		 * does not take a standalone flip in ft_glue_apply_deferred
-		 * below.  The +1 headroom in each arm covers it.
+		 * The extract side defers at most one node: the compressed
+		 * old_child which ft_make_root_internal_glue peels (EXACT), or
+		 * @ks_cn (KEY_SHORTER with an empty swap).  That node freezes
+		 * dead atomically with the root install that unlinks it
+		 * (atomic detach, §4.B).  It does not take a standalone flip
+		 * in ft_glue_apply_deferred below.  The +1 headroom in each
+		 * arm covers it.
 		 *
-		 * A non-empty free_list means a compressed old_child.  Hence
-		 * top_B is non-NULL, and extract_txn is this reserved txn.  It
+		 * A non-empty free_list means one of these two nodes.  Both
+		 * arms set top_B, so extract_txn is this reserved txn.  It
 		 * is never the !gs_ord && !top_B NULL case.  In that case the
 		 * free_list is empty and ft_glue_tombstone_free_list's loop is
 		 * skipped (no NULL-txn deref).
@@ -6443,11 +6453,12 @@ retry_swap:
 		 * Reclaim the old (replaced) live nodes after the publishes.
 		 *
 		 * ★ BOTH free lists hold DST nodes, so BOTH reclaim through
-		 * @dst_ft.  @glue_extract's list is the compressed @old_child
-		 * that ft_make_root_internal_glue PEELED to materialize swap's
-		 * new root.  That node lived in the DESTINATION and was
-		 * reader-visible there.  Only the destination's grace period
-		 * drains its readers.
+		 * @dst_ft.  @glue_extract's list holds the compressed
+		 * @old_child that ft_make_root_internal_glue PEELED to
+		 * materialize swap's new root, or @ks_cn on an empty
+		 * KEY_SHORTER swap.  Either node lived in the DESTINATION and
+		 * was reader-visible there.  Only the destination's grace
+		 * period drains its readers.
 		 *
 		 * Reclaiming it through @swap_ft instead took the trie's access
 		 * discipline from the WRONG side:
