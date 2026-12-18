@@ -2556,6 +2556,8 @@ enum cds_ft_status cds_ft_merge(struct cds_ft *dst_ft,
  *   fixed-length group accepts only keys of its fixed length.  The moved
  *   keys keep that length only when the source and destination prefixes
  *   are equally long;
+ * - the group has fixed-length keys and @dst_key_len is longer than that
+ *   fixed length.  No key can start with such a prefix;
  * - @src_ft == @dst_ft.  A same-trie move must use cds_ft_rekey_graft /
  *   cds_ft_rekey_merge.
  *

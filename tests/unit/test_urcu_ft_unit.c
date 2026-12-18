@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 467 in every build, and 547
+ * NR_TESTS_DLM_FAULT groups counted above: 468 in every build, and 548
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (547 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (548 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (467 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (468 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34986,6 +34986,50 @@ static int test_stored_key_len_move_limit(void)
 }
 
 /*
+ * cds_ft_merge_at on a fixed-length group, with prefixes longer than the
+ * fixed key length.  No key can start with such a prefix.  The merge must
+ * refuse it with INVALID_ARGUMENT and leave both tries unchanged.
+ */
+static int test_merge_at_fixed_prefix_too_long(void)
+{
+	struct ft_test_node *a = node_alloc(1);
+	struct cds_ft_group *group;
+	struct cds_ft *dst = create_fixed_ft(4, &group), *src;
+	enum cds_ft_status s;
+	int ret = 0;
+
+	if (cds_ft_create(group, NULL, &src) < 0)
+		abort();
+	rcu_read_lock();
+	if (cds_ft_insert(src, (const uint8_t *) "abcd", 4, &a->node) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	cds_ft_make_exclusive(src);	/* a move needs an exclusive source */
+	rcu_read_lock();
+	s = cds_ft_merge_at(dst, (const uint8_t *) "wxyzv", 5, src,
+			(const uint8_t *) "abcde", 5);
+	rcu_read_unlock();
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "fixed prefix too long: merge_at: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (cds_ft_count_keys(src) != 1 || cds_ft_count_keys(dst) != 0) {
+		fprintf(stderr, "fixed prefix too long: %lu keys in the "
+			"source, %lu in the destination\n",
+			cds_ft_count_keys(src), cds_ft_count_keys(dst));
+		ret = -1;
+	}
+	drain_trie(src);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	if (drain_and_destroy(dst, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A remove or a replace through an iterator which is not on the node's
  * key returns NOT_FOUND, and the node stays.  The op takes the node's
  * holder from the node, and the slot from the iterator's last key byte.
@@ -59666,6 +59710,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_stored_key_len_move_limit);
 	RUN_TEST(test_remove_iter_off_node_key);
 	RUN_TEST(test_get_key_retired_cell);
+	RUN_TEST(test_merge_at_fixed_prefix_too_long);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);

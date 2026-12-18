@@ -4128,6 +4128,17 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	/*
+	 * On a fixed-length group, a prefix longer than the key length
+	 * matches no key.  Refuse it, as the point operations refuse a key
+	 * of the wrong length.  The check above made both prefixes equally
+	 * long, so this one covers @src_key_len too.
+	 */
+	if (dst_ft->group->key_len != CDS_FT_LEN_VARIABLE
+			&& dst_key_len > dst_ft->group->key_len) {
+		FT_TP(merge_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
+	/*
 	 * merge_at is CROSS-TRIE only.  A same-trie move (src_ft == dst_ft) is a
 	 * REKEY -- expressed by cds_ft_rekey_graft / cds_ft_rekey_merge, which reach
 	 * this worker with @rekey set.  A same-trie cds_ft_merge_at (@rekey ==
