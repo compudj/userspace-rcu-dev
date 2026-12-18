@@ -2369,8 +2369,10 @@ bool ft_ineq_cell_hop_applies(const struct cds_ft *ft,
  * CONFIRM the position a traversal just returned, so the next continuation step
  * has a baseline.  Free and drift-free.  An EAGER traversal already wrote the
  * answer's key into iter_key as it walked it.  So the key the answer was FOUND
- * UNDER is right there.  No up-walk is needed.  Therefore there is no chance
- * of carrying a key the leaf only acquired after the answer.
+ * UNDER is right there.  No up-walk is needed.  The pass ends in
+ * iter_auto_invalidate_cache, which keeps that key: it spells a key again
+ * only for a cell landing (ft_iter_key_from_upwalk).  So the carried key
+ * is never one which the leaf only got after the answer.
  */
 static
 void ft_ineq_carry_traversed_key(struct cds_ft_iter *iter)

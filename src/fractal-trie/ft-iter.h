@@ -614,6 +614,37 @@ size_t ft_iter_upwalk_into_buf(struct cds_ft_iter *iter)
 	return n;
 }
 
+/*
+ * Return true when ft_iter_read_key() spells @iter's key with an up-walk.
+ * It does so when the key is in the structure only.  That is a cell
+ * position of an ordered-list group, with no key in the leaf and none in
+ * iter_key:
+ *  - A fixed-length group: @ord_cell_node equals iter->node.  Only a cell
+ *    landing (ft_ord_cell_iter_land) sets it so, and it leaves the key out
+ *    of iter_key.  A descent writes the key of its result into iter_key.
+ *  - A variable-length group: the length is LAZY.  It stays LAZY until a
+ *    walk fills iter_key.
+ * Otherwise iter_key already holds the key.  A new walk could then spell
+ * a later key, from a move which committed after that key was read.
+ *
+ * During a move, the fixed-length test matches only a landing of the
+ * current op.  So a descent to the node of an earlier landing does not
+ * look like a landing.  This holds because each op ends in
+ * iter_auto_invalidate_cache, which clears @ord_cell_node during a move.
+ */
+static inline_lookup
+bool ft_iter_key_from_upwalk(const struct cds_ft_iter *iter)
+{
+	const struct cds_ft_group *group = iter->ft->group;
+
+	return group->ordered_list_set &&
+		!iter->ft->speculative_key_offset_active &&
+		iter->cache_valid && iter->node &&
+		(group->key_len != CDS_FT_LEN_VARIABLE ?
+		 iter->ord_cell_node == iter->node :
+		 iter->key_len == FT_ITER_KEY_LEN_LAZY);
+}
+
 static inline_lookup
 const uint8_t *ft_iter_read_key(const struct cds_ft_iter *iter)
 {
@@ -634,22 +665,19 @@ const uint8_t *ft_iter_read_key(const struct cds_ft_iter *iter)
 	 * what iter_key holds for ANY key map (consumers remap via
 	 * ft_ordinals_to_key), so there is no identity requirement.
 	 *
-	 *  - FIXED-length: walk into the buffer.  The length is
-	 *    group->key_len.
+	 *  - FIXED-length: walk into the buffer, after a cell landing only
+	 *    (ft_iter_key_from_upwalk).  The length is group->key_len.
 	 *  - VARIABLE-length: derive the length from the SAME walk.
 	 *    ft_iter_upwalk_into_buf caches it.  The LAZY sentinel coordinates
 	 *    this with ft_iter_resolve_key_len, so one walk serves both.
 	 */
-	if (group->ordered_list_set && !iter->ft->speculative_key_offset_active &&
-			iter->cache_valid && iter->node) {
+	if (ft_iter_key_from_upwalk(iter)) {
 		if (group->key_len == CDS_FT_LEN_VARIABLE) {
 			/*
 			 * The up-walk fills the key at the buffer TAIL and records
 			 * iter->key_off.  See above for the LAZY sentinel.
 			 */
-			if (iter->key_len == FT_ITER_KEY_LEN_LAZY)
-				ft_iter_upwalk_into_buf(
-					(struct cds_ft_iter *) iter);
+			ft_iter_upwalk_into_buf((struct cds_ft_iter *) iter);
 			return iter_key(iter) + iter->key_off;
 		} else {
 			struct ft_ord_cell *cell = ft_ord_cell_cursor(iter);
@@ -814,26 +842,6 @@ bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)
 	iter->key_len = n;
 	iter->path_len = n + 1;
 	return true;
-}
-
-/*
- * Return true when ft_iter_read_key() spells @iter's key with an up-walk.
- * It does for a cell position of an ordered-list group with no key in the
- * leaf.  For a fixed-length group it always does.  For a variable-length
- * group it does only while the length is LAZY.  Otherwise iter_key already
- * holds the key.  A new walk could then spell a later key, from a move which
- * committed after that key was read.
- */
-static inline_lookup
-bool ft_iter_key_from_upwalk(const struct cds_ft_iter *iter)
-{
-	const struct cds_ft_group *group = iter->ft->group;
-
-	return group->ordered_list_set &&
-		!iter->ft->speculative_key_offset_active &&
-		iter->cache_valid && iter->node &&
-		(group->key_len != CDS_FT_LEN_VARIABLE ||
-		 iter->key_len == FT_ITER_KEY_LEN_LAZY);
 }
 
 /*
