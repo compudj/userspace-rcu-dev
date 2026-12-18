@@ -226,6 +226,15 @@
  *     key cost O(N^2), and the other writers which need that lock wait.
  *     If a peer chooses the keys, use cds_ft_insert_unique() or count the
  *     duplicates.
+ *   - a bound on the size of one operation.  One transaction holds fewer
+ *     than 2^30 records.  cds_ft_remove_all() makes at least one record
+ *     per node of the chain, so it supports fewer than 2^30 nodes under
+ *     one key.  A merge supports fewer than 2^31 keys.  Past either
+ *     limit, the behaviour is undefined.
+ *   - memory for writers.  Most operations which fail to allocate return
+ *     CDS_FT_STATUS_MEMORY_ERROR and change nothing.  A few steps come
+ *     after the point where the operation can still be undone.  There, a
+ *     failed allocation calls abort().
  *   - quiescent states at a steady rate under QSBR, or short read-side
  *     critical sections under the other flavors.  Retired memory is
  *     freed only after a grace period.
@@ -2481,6 +2490,9 @@ enum cds_ft_status cds_ft_detach(struct cds_ft *ft,
  * from a pre-filled reserve, and the single publish slot is pre-allocated.
  * So the source unlink is the last fallible step.  Any allocation shortfall
  * rolls the whole operation back cleanly: the merge never leaks.
+ * Past the source unlink, the merge makes no allocation, so it cannot
+ * fail.  A failed commit there would lose the moved keys, so it aborts the
+ * process.
  *
  * Update concurrency depends on the group's writer sync
  * (cds_ft_group_attr_set_writer_sync):
