@@ -269,6 +269,17 @@ static void ft_upwalk_parent_violation(const struct cds_ft *ft,
 	} while (0)
 #endif
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook (_cds_ft_debug_upwalk_step_set_hook): called in every key
+ * up-walk at each node above the head, before the walk reads the node's
+ * parent word.  @node is the node's flag pointer.  A test uses it to
+ * commit moves in the middle of one up-walk.  Those moves can up-walk
+ * too, and call the hook again.  NULL: no hook.
+ */
+static void (*ft_upwalk_step_hook)(struct cds_ft *ft, const void *node);
+#endif
+
 /*
  * Rebuild the ORDINAL key for a cell head @cell by walking UP the parent
  * chain.  Each level's branch byte is recovered structurally:
@@ -344,6 +355,11 @@ size_t ft_rebuild_key_upwalk_ext(const struct cds_ft *ft,
 	 * read from @cell, not through this pointer.  Its writer stores the
 	 * byte before it publishes the parent (ft_set_parent_at), so only an
 	 * acquire here orders the byte read after this load.
+	 *
+	 * The acquires also order the two walks of ft_iter_upwalk_key_twice.
+	 * Each parent-word load of the second walk comes after every
+	 * parent-word load of the first.  Do not relax them: the two walks
+	 * could then overlap, and their agreement would prove nothing.
 	 */
 	nf = ft_parent_node(ft_load_acquire_resolved(cell->parent));
 	/*
@@ -472,6 +488,10 @@ size_t ft_rebuild_key_upwalk_ext(const struct cds_ft *ft,
 
 		/* Same invariant, re-checked per level: see the load above. */
 		ft_upwalk_check_parent(ft, cell, from, nf, level, histp);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		if (caa_unlikely(ft_upwalk_step_hook != NULL))
+			ft_upwalk_step_hook((struct cds_ft *) ft, nf);
+#endif
 		rnf = ft_resolve_skip_compressed(ft, nf);
 		meta = ft_flag_to_metadata(ft, nf);
 #ifdef FT_DEBUG_PARENT_VIOLATION
@@ -534,7 +554,11 @@ size_t ft_rebuild_key_upwalk_ext(const struct cds_ft *ft,
 		 * contributes none.
 		 */
 		{
-			/* ACQUIRE: see the head's parent load above. */
+			/*
+			 * ACQUIRE: see the head's parent load above.  It
+			 * orders the incoming byte, and the two walks of
+			 * ft_iter_upwalk_key_twice.
+			 */
 			struct cds_ft_inode_flag *parent =
 				ft_parent_node(ft_load_acquire_resolved(
 						meta->parent_word));
@@ -692,10 +716,135 @@ size_t ft_iter_resolve_key_len(struct cds_ft_iter *iter)
 }
 
 /*
+ * Derive the CURRENT position's key from the structure, twice.  Accept it only
+ * if both walks agree: this is the repetition argument of the rekey-coherent
+ * relational lookups (ft-inequality.h), applied to the up-walk.  The acquires
+ * of ft_rebuild_key_upwalk_ext order the second walk after the first.  On
+ * success @out[0 .. *@out_len) holds the key, moved to the front.  @torn
+ * separates "the walks disagreed" (re-derive) from "no key to derive here".
+ */
+static inline_lookup
+bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
+		uint8_t *out, size_t *out_len, bool *torn)
+{
+	size_t max_len = ft->group->max_key_len;
+	uint8_t first_pass[FT_MAX_KEY_LEN];
+	struct ft_ord_cell *cell;
+	size_t n1, n2;
+
+	*torn = false;
+	/*
+	 * Cell-sourced: the up-walk starts at the head's cell.  A list-off
+	 * trie does not need it.  Its iter_key is never by reference (see
+	 * ft_iter_key_referenced).  So the previous descent already wrote
+	 * the search key there as a VALUE, and that value is the carried
+	 * key.
+	 */
+	if (!ft->cell_links)
+		return false;
+	cell = ft_ord_cell_cursor(iter);
+	if (!cell)
+		return false;
+	n1 = ft_rebuild_key_upwalk(ft, cell, first_pass, max_len);
+	if (!n1)
+		return false;
+	cell = ft_ord_cell_cursor(iter);
+	n2 = ft_rebuild_key_upwalk(ft, cell, out, max_len);
+	if (n1 != n2 || memcmp(first_pass + (max_len - n1),
+			out + (max_len - n2), n1) != 0) {
+		*torn = true;
+		return false;
+	}
+	memmove(out, out + (max_len - n2), n2);
+	*out_len = n2;
+	return true;
+}
+
+/*
+ * Spell the key of @iter's cell position into the front of iter_key while a
+ * move can be in flight.  One up-walk reads one parent word per level, and
+ * moves can commit between those reads.  The walk can then join bytes from
+ * before a move to bytes from after another one: a key the position never
+ * had.  Both passes of a two-pass step such as ft_rank_skip_two_pass start
+ * from that key.  They would agree on a wrong answer.  So spell the key
+ * with two up-walks, and accept it only when they agree
+ * (ft_iter_upwalk_key_twice).
+ *
+ * Retry while the move window stays the same.  An always-coherent trie keeps
+ * one window, so it retries until the walks agree.  Once the window ends,
+ * one walk is coherent (ft_move_window).
+ *
+ * Return false when there is no cell position to spell, or when the key
+ * does not have the length of a fixed-length group.  The caller then takes
+ * the one-walk path.
+ */
+static __attribute__((noinline, cold))
+bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)
+{
+	size_t max_len = ft->group->max_key_len;
+	unsigned long window, cur;
+	struct ft_ord_cell *cell;
+	bool torn;
+	size_t n;
+
+	window = ft_move_window(ft);
+	for (;;) {
+		if (ft_iter_upwalk_key_twice(ft, iter, iter_key(iter), &n,
+				&torn))
+			break;
+		if (!torn)
+			return false;
+		cur = ft_move_window(ft);
+		if (!cur || cur != window) {
+			cell = ft_ord_cell_cursor(iter);
+			n = ft_rebuild_key_upwalk(ft, cell, iter_key(iter),
+					max_len);
+			if (!n)
+				return false;
+			memmove(iter_key(iter), iter_key(iter) + (max_len - n),
+				n);
+			break;
+		}
+	}
+	/* A fixed-length group: see ft_ineq_pin_search_key. */
+	if (ft->group->key_len != CDS_FT_LEN_VARIABLE &&
+			n != ft->group->key_len)
+		return false;
+	iter->key_off = 0;
+	iter->key_len = n;
+	iter->path_len = n + 1;
+	return true;
+}
+
+/*
+ * Return true when ft_iter_read_key() spells @iter's key with an up-walk.
+ * It does for a cell position of an ordered-list group with no key in the
+ * leaf.  For a fixed-length group it always does.  For a variable-length
+ * group it does only while the length is LAZY.  Otherwise iter_key already
+ * holds the key.  A new walk could then spell a later key, from a move which
+ * committed after that key was read.
+ */
+static inline_lookup
+bool ft_iter_key_from_upwalk(const struct cds_ft_iter *iter)
+{
+	const struct cds_ft_group *group = iter->ft->group;
+
+	return group->ordered_list_set &&
+		!iter->ft->speculative_key_offset_active &&
+		iter->cache_valid && iter->node &&
+		(group->key_len != CDS_FT_LEN_VARIABLE ||
+		 iter->key_len == FT_ITER_KEY_LEN_LAZY);
+}
+
+/*
  * Copy a live leaf-referenced key into iter_key so it survives the position
  * being detached (UNCACHED auto-invalidate, bind, any cache_valid clear).
  * This is a no-op self-copy when the key is already a value there.  Bytes
  * are ordinal (ft_iter_key_referenced requires an identity map).
+ *
+ * On a trie with rekey, while a move can be in flight, the key of a cell
+ * position comes from an up-walk.  Spell it with two up-walks which must
+ * agree (ft_iter_spell_key_coherent).
  *
  * Resolve the length first.  A deferred-length position then materializes
  * both the key and the length before its node is dropped.
@@ -703,8 +852,16 @@ size_t ft_iter_resolve_key_len(struct cds_ft_iter *iter)
 static inline_lookup
 void ft_iter_materialize_key(struct cds_ft_iter *iter)
 {
-	size_t klen = ft_iter_resolve_key_len(iter);
-	const uint8_t *cur = ft_iter_read_key(iter);
+	size_t klen;
+	const uint8_t *cur;
+
+	if (caa_unlikely(iter->ft->rekey_coherence) &&
+			ft_iter_key_from_upwalk(iter) &&
+			ft_move_active(iter->ft) &&
+			ft_iter_spell_key_coherent(iter->ft, iter))
+		return;
+	klen = ft_iter_resolve_key_len(iter);
+	cur = ft_iter_read_key(iter);
 
 	/*
 	 * Pin the current key at the FRONT of iter_key (key_off = 0).

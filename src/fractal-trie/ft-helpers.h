@@ -690,10 +690,10 @@ void iter_debug_path_clear(struct cds_ft_iter *iter __attribute__((unused)))
 #endif
 
 /*
- * Snapshot the iterator's current result key into the iterator's own buffer.
- * Do so only when that key is a live reference into the matched leaf (a
- * lazy-ref ordinal-cell group).  A later re-descent then reads a stable key
- * and not the soon-to-be-reclaimed leaf.
+ * Snapshot the iterator's current result key into the iterator's own buffer,
+ * so that a later re-descent reads a stable key.  That key may be a live
+ * reference into the matched leaf (a lazy-ref ordinal-cell group), or an
+ * up-walk may spell it.  See the definition in ft-iter.h.
  *
  * This is a no-op for groups whose key is already a value in iter_key(iter).
  * Either the descent filled it, or the group is not an ordered-list group.

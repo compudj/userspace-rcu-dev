@@ -1301,6 +1301,8 @@ unsigned long ft_wit_nr_keys_load(struct cds_ft *ft,
  * They start from @iter's key and overwrite @iter with the result.  So
  * during a move, put the start key at the front of the buffer while the
  * position still spells it, and restore it before each pass.
+ * ft_iter_materialize_key spells it with two up-walks which must agree
+ * (ft_iter_spell_key_coherent).
  */
 static
 void ft_rank_skip_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -1314,9 +1316,19 @@ void ft_rank_skip_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	struct ft_visit_witness w1, w2;
 	enum cds_ft_status s1, s2;
 	unsigned long window, cur;
+	bool moving;
 	size_t len;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
+	/*
+	 * Spell the start key with two up-walks before the length check.  On a
+	 * variable-length group, the check resolves the length with one
+	 * up-walk.  ft_iter_materialize_key would then keep the key of that
+	 * single walk.
+	 */
+	moving = ft_move_active(ft);
+	if (moving)
+		ft_iter_materialize_key(iter);
 	/* The passes and the copy below use this length on fixed arrays. */
 	if (caa_unlikely(!valid_key_len(ft, ft_iter_resolve_key_len(iter)))) {
 		iter->node = NULL;
@@ -1325,11 +1337,10 @@ void ft_rank_skip_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		iter->status = CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 		return;
 	}
-	if (caa_likely(!ft_move_active(ft))) {
+	if (caa_likely(!moving)) {
 		(void) pass(ft, iter, n, NULL);
 		return;
 	}
-	ft_iter_materialize_key(iter);
 	len = iter->key_len;
 	memcpy(start, iter_key(iter), len);
 	start_node = iter->node;

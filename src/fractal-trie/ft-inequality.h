@@ -2253,9 +2253,7 @@ FT_INEQ_SPEC(ft_ineq_gt_eager,   FT_LOOKUP_GT, false)
  *    read barrier orders them (see struct ft_visit_witness).
  *
  * The exact-key proof gets this antisymmetry from descend-then-up-walk.  Here
- * it comes from pass1-before-pass2.  This is the same primitive the rekey
- * WRITER already uses to derive its splice position
- * (ft_ord_cell_find_splice_pos_coherent).
+ * it comes from pass1-before-pass2.
  *
  * Comparing the visited ADDRESSES rather than just the result is what makes it
  * work.  A torn pass can land on a stable node, so results alone agree.  But a
@@ -2368,49 +2366,6 @@ bool ft_ineq_cell_hop_applies(const struct cds_ft *ft,
 }
 
 /*
- * Derive the CURRENT position's key from the structure, twice.  Accept it only
- * if both walks agree: this is the repetition argument applied to the up-walk.
- * On success @out[0 .. *@out_len) holds the key, moved to the front.  @torn
- * separates "the walks disagreed" (re-derive) from "no key to derive here".
- */
-static
-bool ft_ineq_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
-		uint8_t *out, size_t *out_len, bool *torn)
-{
-	size_t max_len = ft->group->max_key_len;
-	uint8_t first_pass[FT_MAX_KEY_LEN];
-	struct ft_ord_cell *cell;
-	size_t n1, n2;
-
-	*torn = false;
-	/*
-	 * Cell-sourced: the up-walk starts at the head's cell.  A list-off
-	 * trie does not need it.  Its iter_key is never by reference (see
-	 * ft_iter_key_referenced).  So the previous descent already wrote
-	 * the search key there as a VALUE, and that value is the carried
-	 * key.
-	 */
-	if (!ft->cell_links)
-		return false;
-	cell = ft_ord_cell_cursor(iter);
-	if (!cell)
-		return false;
-	n1 = ft_rebuild_key_upwalk(ft, cell, first_pass, max_len);
-	if (!n1)
-		return false;
-	cell = ft_ord_cell_cursor(iter);
-	n2 = ft_rebuild_key_upwalk(ft, cell, out, max_len);
-	if (n1 != n2 || memcmp(first_pass + (max_len - n1),
-			out + (max_len - n2), n1) != 0) {
-		*torn = true;
-		return false;
-	}
-	memmove(out, out + (max_len - n2), n2);
-	*out_len = n2;
-	return true;
-}
-
-/*
  * CONFIRM the position a traversal just returned, so the next continuation step
  * has a baseline.  Free and drift-free.  An EAGER traversal already wrote the
  * answer's key into iter_key as it walked it.  So the key the answer was FOUND
@@ -2460,7 +2415,7 @@ bool ft_ineq_pin_search_key(struct cds_ft *ft, struct cds_ft_iter *iter,
 	(void) mode;
 	if (limit != FT_LOOKUP_LIMIT_NONE || !iter->cache_valid || !iter->node)
 		return true;		/* key is a value in iter_key already */
-	if (!ft_ineq_upwalk_key_twice(ft, iter, iter_key(iter), &n, &torn))
+	if (!ft_iter_upwalk_key_twice(ft, iter, iter_key(iter), &n, &torn))
 		return !torn;		/* torn -> re-derive; else nothing to pin */
 	/*
 	 * Defensive, for a FIXED-length group.  The descent validates the

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 492 in every build, and 572
+ * NR_TESTS_DLM_FAULT groups counted above: 493 in every build, and 573
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (572 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (573 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (492 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (493 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -35276,6 +35276,229 @@ static int test_rekey_torn_descent_longest_match(void)
 	return rtd_test(fams, 2);
 }
 
+/*
+ * Check the key which an iterator reports when two rekeys commit in the
+ * middle of one key up-walk.  Check also the skip which starts from it.
+ *
+ * On an ordered-list trie with rekey, the leaf holds no key.  The key of a
+ * cell position comes from an up-walk along the parent words
+ * (ft_rebuild_key_upwalk_ext).  The walk reads one parent word per level,
+ * so moves can commit between two of its reads.
+ *
+ * The test uses 8-byte keys, written in hex.  The bytes not shown are 0.
+ * It builds this path of internal nodes, each named by its prefix:
+ *
+ *   Q2 (10 01) -> Y (10 01 02) -> P_src (10 01 02 03) -> T (10 01 02 03 04)
+ *
+ * T holds the leaves C_1 to C_4, with keys (10 01 02 03 04 i).  Each of
+ * P_src, Y and Q2 gets a second child, so that it stays an internal node.
+ *
+ * The test raises the move gate, as a rekey does.  Then it calls
+ * cds_ft_lookup_first, which lands on C_1 and spells its key.  A hook in
+ * the up-walk (_cds_ft_debug_upwalk_step_set_hook) stops the walk at T,
+ * before it reads the parent word of T.  There the hook makes two moves:
+ *  1. It moves T to (10 01 02 03 09).  C_1 now hangs under the copy of T.
+ *     The walk goes on through the old T.
+ *  2. It moves the parent of the first node of the old path which is
+ *     still live.  That parent is Y if move 1 kept P_src in place, or Q2
+ *     if move 1 copied P_src.  The moved node gets the byte 05.  The
+ *     first live node now hangs under its copy.
+ * The walk then joins the new prefix of move 2 to the old bytes below it.
+ * C_1 never held that key.  A skip by one from it lands on a key which is
+ * not the successor of C_1, before the moves or after them.
+ *
+ * The test fails in three cases:
+ *  - the reported key is neither the key of C_1 before the moves nor its
+ *    key after them;
+ *  - the skip does not land on C_2, at its key before or after the moves;
+ *  - the hook did not run.
+ * The hook exists only in an rcu-debug build.  Other builds skip the test.
+ */
+extern void _cds_ft_debug_upwalk_step_set_hook(
+		void (*fn)(struct cds_ft *, const void *)) __attribute__((weak));
+
+static struct cds_ft *rtu_ft;
+static const void *rtu_target;
+static const void *rtu_psrc;
+static int rtu_fired;
+static int rtu_case;	/* 1: P_src kept in place, 2: P_src copied */
+
+static uint64_t rtu_key(unsigned int b0, unsigned int b1, unsigned int b2,
+		unsigned int b3, unsigned int b4, unsigned int b5)
+{
+	return ((uint64_t) b0 << 56) | ((uint64_t) b1 << 48) |
+		((uint64_t) b2 << 40) | ((uint64_t) b3 << 32) |
+		((uint64_t) b4 << 24) | ((uint64_t) b5 << 16);
+}
+
+static void rtu_hook(struct cds_ft *ft, const void *node)
+{
+	uint8_t t_src[5] = { 0x10, 0x01, 0x02, 0x03, 0x04 };
+	uint8_t t_dst[5] = { 0x10, 0x01, 0x02, 0x03, 0x09 };
+	uint8_t psrc[4] = { 0x10, 0x01, 0x02, 0x03 };
+	uint8_t y_src[3] = { 0x10, 0x01, 0x02 };
+	uint8_t y_dst[3] = { 0x10, 0x01, 0x05 };
+	uint8_t q_src[2] = { 0x10, 0x01 };
+	uint8_t q_dst[2] = { 0x10, 0x05 };
+
+	if (ft != rtu_ft || node != rtu_target || rtu_fired)
+		return;
+	rtu_fired = 1;
+	if (_cds_ft_debug_rekey_graft_simple(ft, t_src, 5, t_dst, 5) != 0) {
+		rtu_fired = -1;
+		return;
+	}
+	if (_cds_ft_debug_child_at(ft, psrc, 4) == rtu_psrc) {
+		rtu_case = 1;
+		if (_cds_ft_debug_rekey_graft_simple(ft, y_src, 3, y_dst,
+				3) != 0)
+			rtu_fired = -2;
+	} else {
+		rtu_case = 2;
+		if (_cds_ft_debug_rekey_graft_simple(ft, q_src, 2, q_dst,
+				2) != 0)
+			rtu_fired = -3;
+	}
+}
+
+static uint64_t rtu_iter_key(struct cds_ft *ft, struct cds_ft_iter *iter)
+{
+	uint8_t out[8];
+	size_t len = 0;
+	uint64_t v = 0;
+	unsigned int i;
+
+	(void) ft;
+	if (cds_ft_iter_get_key(iter, out, sizeof(out), &len) < 0 ||
+			len != 8)
+		return UINT64_MAX;
+	for (i = 0; i < 8; i++)
+		v = (v << 8) | out[i];
+	return v;
+}
+
+static int test_rekey_torn_upwalk_skip(void)
+{
+	static const unsigned int sib[][6] = {
+		{ 0x10, 0x01, 0x02, 0x03, 0x08, 0 },	/* second child of P_src */
+		{ 0x10, 0x01, 0x02, 0x08, 0, 0 },	/* second child of Y */
+		{ 0x10, 0x01, 0x08, 0, 0, 0 },		/* second child of Q2 */
+		{ 0x10, 0x08, 0, 0, 0, 0 },
+		{ 0x20, 0, 0, 0, 0, 0 },
+		{ 0x30, 0, 0, 0, 0, 0 },
+	};
+	uint8_t t_src[5] = { 0x10, 0x01, 0x02, 0x03, 0x04 };
+	uint8_t psrc[4] = { 0x10, 0x01, 0x02, 0x03 };
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct ft_test_node *c[5];
+	uint64_t c1_before, c1_after, c2_before, c2_after, k1, k2;
+	struct cds_ft_node *n1, *n2;
+	enum cds_ft_status s1, s2;
+	struct cds_ft *ft;
+	unsigned int i;
+	int ret = 0;
+
+	if (!_cds_ft_debug_upwalk_step_set_hook) {
+		diag("rekey torn up-walk: no hook in this build; skipped");
+		return 0;
+	}
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 8) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, true) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+
+	rcu_read_lock();
+	for (i = 1; i <= 4; i++) {
+		uint64_t k = rtu_key(0x10, 0x01, 0x02, 0x03, 0x04, i);
+
+		c[i] = node_alloc(k);
+		if (insert_u64(ft, k, c[i]) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	for (i = 0; i < sizeof(sib) / sizeof(sib[0]); i++) {
+		uint64_t k = rtu_key(sib[i][0], sib[i][1], sib[i][2],
+				sib[i][3], sib[i][4], sib[i][5]);
+
+		if (insert_u64(ft, k, node_alloc(k)) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	rtu_target = _cds_ft_debug_child_at(ft, t_src, 5);
+	rtu_psrc = _cds_ft_debug_child_at(ft, psrc, 4);
+	rcu_read_unlock();
+	c1_before = rtu_key(0x10, 0x01, 0x02, 0x03, 0x04, 1);
+	c2_before = rtu_key(0x10, 0x01, 0x02, 0x03, 0x04, 2);
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	_cds_ft_debug_move_gate_enter(ft);
+	rtu_ft = ft;
+	rtu_fired = 0;
+	rtu_case = 0;
+	_cds_ft_debug_upwalk_step_set_hook(rtu_hook);
+	rcu_read_lock();
+	s1 = cds_ft_lookup_first(ft, iter);
+	n1 = cds_ft_iter_node(iter);
+	k1 = rtu_iter_key(ft, iter);
+	s2 = cds_ft_iter_skip_forward(ft, iter, 1);
+	n2 = cds_ft_iter_node(iter);
+	k2 = rtu_iter_key(ft, iter);
+	rcu_read_unlock();
+	_cds_ft_debug_upwalk_step_set_hook(NULL);
+	rtu_ft = NULL;
+	_cds_ft_debug_move_gate_exit(ft);
+	cds_ft_iter_destroy(iter);
+
+	if (rtu_case == 1) {
+		c1_after = rtu_key(0x10, 0x01, 0x05, 0x03, 0x09, 1);
+		c2_after = rtu_key(0x10, 0x01, 0x05, 0x03, 0x09, 2);
+	} else {
+		c1_after = rtu_key(0x10, 0x05, 0x02, 0x03, 0x09, 1);
+		c2_after = rtu_key(0x10, 0x05, 0x02, 0x03, 0x09, 2);
+	}
+	if (rtu_fired != 1) {
+		fprintf(stderr, "rekey torn up-walk: hook state %d\n",
+			rtu_fired);
+		ret = -1;
+		goto end;
+	}
+	if (s1 != CDS_FT_STATUS_OK || n1 != &c[1]->node ||
+			(k1 != c1_before && k1 != c1_after)) {
+		fprintf(stderr, "rekey torn up-walk (case %d): lookup_first "
+			"%s, node %s, key 0x%016" PRIx64 "; C_1 before "
+			"0x%016" PRIx64 ", after 0x%016" PRIx64 "\n",
+			rtu_case, cds_ft_status_to_string(s1),
+			n1 == &c[1]->node ? "C_1" : "not C_1", k1,
+			c1_before, c1_after);
+		ret = -1;
+	}
+	if (s2 != CDS_FT_STATUS_OK || !((n2 == &c[2]->node &&
+			(k2 == c2_before || k2 == c2_after)))) {
+		fprintf(stderr, "rekey torn up-walk (case %d): skip by 1 "
+			"%s, node key 0x%016" PRIx64 ", key 0x%016" PRIx64
+			"; C_2 before 0x%016" PRIx64 ", after 0x%016"
+			PRIx64 "\n", rtu_case, cds_ft_status_to_string(s2),
+			n2 ? to_test_node(n2)->key : 0, k2, c2_before,
+			c2_after);
+		ret = -1;
+	}
+end:
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
 static int test_two_descents_gate_lowered_reraise(void)
 {
 	int ret;
@@ -61630,6 +61853,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_torn_descent_partial);
 	RUN_TEST(test_rekey_torn_descent_longest_match);
 	RUN_TEST(test_rekey_torn_descent_candidate);
+	RUN_TEST(test_rekey_torn_upwalk_skip);
 	RUN_TEST(test_iter_stale_after_rekey);
 	RUN_TEST(test_iter_stale_after_rekey_walk);
 	RUN_TEST(test_iter_stale_after_rekey_ext);

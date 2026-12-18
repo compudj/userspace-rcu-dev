@@ -535,6 +535,20 @@ void _cds_ft_debug_descent_step_set_hook(
 {
 	ft_descent_step_hook = fn;
 }
+
+/*
+ * TEST/DEBUG: set ft_upwalk_step_hook to @fn, or remove it with NULL.
+ * The hook is process-wide.  Every key up-walk of every trie reads it with
+ * a plain load, in readers and in writers.  So call this while no other
+ * thread uses any trie.  This exists only in an rcu-debug build.
+ */
+void _cds_ft_debug_upwalk_step_set_hook(
+		void (*fn)(struct cds_ft *, const void *));
+void _cds_ft_debug_upwalk_step_set_hook(
+		void (*fn)(struct cds_ft *, const void *))
+{
+	ft_upwalk_step_hook = fn;
+}
 #endif
 
 /*

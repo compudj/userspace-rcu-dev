@@ -22378,10 +22378,13 @@ void ft_ord_cell_find_splice_pos(struct cds_ft *dst, const uint8_t *key,
  * pair that is genuinely ADJACENT in the list but sits at the WRONG key
  * position.  Every downstream edge then validates that pair.
  *
- * Why two passes are ENOUGH.  A single traversal can witness such a torn
- * view only by STRADDLING the move's commit.  Two SEQUENTIAL traversals
- * cannot both straddle the same commit, because the second starts after the
- * first ended.  So agreement proves that neither did.
+ * Why the two passes agree.  No writer runs beside this call.  The rekey
+ * which calls it holds the move gate, @bulk_lock and the FT-wide mutex for
+ * its whole retry loop.  While the gate is up, every point op takes the
+ * FT-wide mutex, on a FINE trie too.  An exclusive or external_sync trie
+ * has one writer by contract.  So nothing commits during the two passes.
+ * They disagree only on a bug, or in a build which lets point ops in (see
+ * FT_REKEY_EAGAIN in ft-rekey.h).
  *
  * Why the WITNESS, and not just the returned pair.  A torn pass can land on
  * a pair that is stable across both passes: the result is a real, unmoving
@@ -22391,10 +22394,9 @@ void ft_ord_cell_find_splice_pos(struct cds_ft *dst, const uint8_t *key,
  * value does not defeat the check.
  *
  * Return true with *@pred_out / *@succ_out set.  Return false when the two
- * passes disagreed: a move is restructuring this neighbourhood.  The caller
- * must then bail and re-derive.  No bounded amount of re-trying here makes
- * an incoherent derivation coherent.  The caller must hold one RCU read lock
- * across the call, like any traversal.
+ * passes disagreed.  The rekey then aborts, except in the cases which
+ * FT_REKEY_EAGAIN lists.  The caller must hold one RCU read lock across
+ * the call, like any traversal.
  */
 static
 bool ft_ord_cell_find_splice_pos_coherent(struct cds_ft *dst, const uint8_t *key,
