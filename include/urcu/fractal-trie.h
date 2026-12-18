@@ -3697,10 +3697,11 @@ enum cds_ft_status cds_ft_group_attr_set_lookup_optimization(
  * integer keys that is the big-endian form emitted by the
  * cds_ft_u64_to_key() API family, not the host-order integer.
  *
- * The library applies the group's key map to these bytes when copying
- * them into the iterator's result key.  So a non-identity cds_ft_key_map
- * is supported: the stored key is remapped to ordinal order on copy.  An
- * identity map is a plain copy.
+ * The iterator holds its key in ordinal order.  So the library applies the
+ * group's key map when it copies these bytes into the iterator, and a
+ * non-identity cds_ft_key_map is supported.  cds_ft_iter_get_key,
+ * cds_ft_node_get_key and cds_ft_cell_get_key return the application's
+ * bytes.
  *
  * Their byte order must therefore match what the trie was built with.
  * This differs from the candidate / speculative point lookups.  There,

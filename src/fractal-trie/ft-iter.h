@@ -1154,7 +1154,7 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		size_t result_key_max_len, size_t *result_key_len)
 {
 	const struct cds_ft_group *group = ft->group;
-	const uint8_t *ordinals;
+	const uint8_t *ordinals = NULL, *leaf_key = NULL;
 	size_t klen;
 	uint8_t scratch[FT_MAX_KEY_LEN];
 
@@ -1162,11 +1162,13 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	if (ft_leaf_key_readable(ft)) {
 		/*
-		 * In-leaf key: @node stores its ordinal key bytes (and, for a
-		 * variable-length group, its length) directly.  A member stores
-		 * its own copy too.  Read them in place.
+		 * In-leaf key: @node stores its key bytes, and for a
+		 * variable-length group its length.  A member of a duplicate
+		 * chain stores its own copy too.  The bytes are the
+		 * application's key, not ordinals.  So copy them with no key
+		 * map.
 		 */
-		ordinals = (const uint8_t *) node + group->speculative_key_offset;
+		leaf_key = (const uint8_t *) node + group->speculative_key_offset;
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
 			ft_leaf_stored_key_len(group, node);
 	} else {
@@ -1202,7 +1204,10 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 	*result_key_len = klen;
 	if (klen > result_key_max_len)
 		return CDS_FT_STATUS_OVERFLOW_ERROR;
-	ft_ordinals_to_key(result_key, ordinals, klen, &group->key_map);
+	if (leaf_key)
+		memcpy(result_key, leaf_key, klen);
+	else
+		ft_ordinals_to_key(result_key, ordinals, klen, &group->key_map);
 	return CDS_FT_STATUS_OK;
 }
 
@@ -1642,7 +1647,7 @@ enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 {
 	const struct cds_ft_group *group = ft->group;
 	struct ft_ord_cell *cell = (struct ft_ord_cell *) cell_opaque;
-	const uint8_t *ordinals;
+	const uint8_t *ordinals = NULL, *leaf_key = NULL;
 	size_t klen;
 	uint8_t scratch[FT_MAX_KEY_LEN];
 
@@ -1652,7 +1657,8 @@ enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 		const struct cds_ft_node *node =
 			ft_load_resolved(cell->node);
 
-		ordinals = (const uint8_t *) node + group->speculative_key_offset;
+		/* The application's bytes: see cds_ft_node_get_key. */
+		leaf_key = (const uint8_t *) node + group->speculative_key_offset;
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
 			ft_leaf_stored_key_len(group, node);
 	} else {
@@ -1672,7 +1678,10 @@ enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 	*result_key_len = klen;
 	if (klen > result_key_max_len)
 		return CDS_FT_STATUS_OVERFLOW_ERROR;
-	ft_ordinals_to_key(result_key, ordinals, klen, &group->key_map);
+	if (leaf_key)
+		memcpy(result_key, leaf_key, klen);
+	else
+		ft_ordinals_to_key(result_key, ordinals, klen, &group->key_map);
 	return CDS_FT_STATUS_OK;
 }
 

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 472 in every build, and 552
+ * NR_TESTS_DLM_FAULT groups counted above: 473 in every build, and 553
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (552 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (553 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (472 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (473 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -3882,6 +3882,132 @@ static int test_nil_only_trie_walks(void)
 			return -1;
 	}
 	return 0;
+}
+
+struct lkm_node {
+	struct cds_ft_node node;
+	size_t klen;
+	uint8_t key[8];
+};
+
+/*
+ * Read keys back from nodes which store their key, with the identity key
+ * map and with a reversed one.  cds_ft_node_get_key and cds_ft_cell_get_key
+ * must return the key which was inserted, as cds_ft_iter_get_key does.
+ * The test runs on a fixed-length group and on a variable-length group
+ * which also stores the key length.
+ */
+static int test_leaf_key_map_get_key(void)
+{
+	static const uint8_t keys[3][9] = {
+		"aa-11111", "bb-22222", "cc-33333",
+	};
+	uint8_t k2o[CDS_FT_KEY_MAP_SIZE], o2k[CDS_FT_KEY_MAP_SIZE];
+	unsigned int i;
+	int map, fixed, ret = 0;
+
+	for (i = 0; i < CDS_FT_KEY_MAP_SIZE; i++)
+		k2o[i] = o2k[i] = (uint8_t) (255 - i);
+	for (map = 0; map < 2; map++) {
+		for (fixed = 0; fixed < 2; fixed++) {
+			const struct cds_ft_cell *cells[4], *cur;
+			struct cds_ft_group_attr *attr;
+			struct cds_ft_group *group;
+			struct cds_ft_node *head;
+			struct cds_ft_iter *iter;
+			struct lkm_node n[3];
+			struct cds_ft *ft;
+			uint8_t out[16];
+			size_t len, cnt;
+
+			if (cds_ft_group_attr_create(&attr) < 0)
+				abort();
+			if (map && cds_ft_group_attr_set_key_map(attr, k2o,
+					o2k) == CDS_FT_STATUS_NOT_SUPPORTED) {
+				cds_ft_group_attr_destroy(attr);
+				return ret;
+			}
+			if (cds_ft_group_attr_set_speculative_key_offset(attr,
+					offsetof(struct lkm_node, key)) < 0)
+				abort();
+			if (fixed ? cds_ft_group_attr_set_key_len(attr, 8) < 0 :
+					cds_ft_group_attr_set_key_len_offset(attr,
+					offsetof(struct lkm_node, klen)) < 0 ||
+					cds_ft_group_attr_set_max_key_len(attr,
+					32) < 0)
+				abort();
+			if (cds_ft_group_create(attr, &group) < 0)
+				abort();
+			cds_ft_group_attr_destroy(attr);
+			if (cds_ft_create(group, NULL, &ft) < 0 ||
+					cds_ft_iter_create(ft, &iter) < 0)
+				abort();
+			rcu_read_lock();
+			for (i = 0; i < 3; i++) {
+				cds_ft_node_init(&n[i].node);
+				n[i].klen = 8;
+				memcpy(n[i].key, keys[i], 8);
+				if (cds_ft_insert(ft, keys[i], 8, &n[i].node) !=
+						CDS_FT_STATUS_OK)
+					abort();
+			}
+			for (i = 0; i < 3; i++) {
+				if (cds_ft_node_get_key(ft, &n[i].node, out,
+						sizeof(out), &len) !=
+						CDS_FT_STATUS_OK || len != 8 ||
+						memcmp(out, keys[i], 8)) {
+					fprintf(stderr, "leaf key map %d, fixed "
+						"%d: node_get_key of key %u\n",
+						map, fixed, i);
+					ret = -1;
+				}
+			}
+			/*
+			 * The cell batch and the walk go in ordinal order, which
+			 * the reversed map reverses.
+			 */
+			if (cds_ft_cell_next_batch(ft, NULL, cells, 4, &cnt,
+					&cur) != CDS_FT_STATUS_OK || cnt != 3)
+				abort();
+			for (i = 0; i < 3; i++) {
+				if (cds_ft_cell_get_key(ft, cells[i], out,
+						sizeof(out), &len) !=
+						CDS_FT_STATUS_OK || len != 8 ||
+						memcmp(out, keys[map ? 2 - i : i],
+							8)) {
+					fprintf(stderr, "leaf key map %d, fixed "
+						"%d: cell_get_key of key %u\n",
+						map, fixed, i);
+					ret = -1;
+				}
+			}
+			i = 0;
+			cds_ft_for_each_rcu(ft, iter) {
+				if (i >= 3 || cds_ft_iter_get_key(iter, out,
+						sizeof(out), &len) !=
+						CDS_FT_STATUS_OK || len != 8 ||
+						memcmp(out, keys[map ? 2 - i : i],
+							8)) {
+					fprintf(stderr, "leaf key map %d, fixed "
+						"%d: iter_get_key of key %u\n",
+						map, fixed, i);
+					ret = -1;
+				}
+				i++;
+			}
+			while (cds_ft_lookup_first(ft, iter) ==
+					CDS_FT_STATUS_OK)
+				if (cds_ft_remove_all(ft, iter, &head) !=
+						CDS_FT_STATUS_OK)
+					abort();
+			rcu_read_unlock();
+			synchronize_rcu();
+			cds_ft_iter_destroy(iter);
+			cds_ft_destroy(ft);
+			cds_ft_group_destroy(group);
+		}
+	}
+	return ret;
 }
 
 /*
@@ -59609,6 +59735,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_lifecycle_fixed_key_lengths);
 	RUN_TEST(test_lifecycle_nil_only_trie);
 	RUN_TEST(test_nil_only_trie_walks);
+	RUN_TEST(test_leaf_key_map_get_key);
 	RUN_TEST(test_lifecycle_max_key_len);
 	RUN_TEST(test_lifecycle_key_map);
 	RUN_TEST(test_status_to_string);
