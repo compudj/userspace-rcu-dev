@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 475 in every build, and 555
+ * NR_TESTS_DLM_FAULT groups counted above: 476 in every build, and 556
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (555 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (556 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (475 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (476 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -4186,6 +4186,65 @@ static int test_leaf_key_before_node(void)
 		cds_ft_iter_destroy(iter);
 		cds_ft_destroy(ft);
 		cds_ft_group_destroy(group);
+	}
+	return ret;
+}
+
+/*
+ * Replace, then remove, through an iterator which names no key of the
+ * fixed length.  The iterator is never positioned, or it is set to a
+ * 3-byte prefix.  The test accepts NOT_FOUND, success, or
+ * INVALID_ARGUMENT_ERROR.  A build with -fsanitize=pointer-overflow checks
+ * that no key end is computed from the invalid length.
+ */
+static int test_unpositioned_iter_remove_fixed(void)
+{
+	int pos, ret = 0;
+
+	for (pos = 0; pos < 2; pos++) {
+		struct ft_test_node *n = node_alloc(1), *m = node_alloc(2);
+		struct ft_test_node *in, *out1 = NULL, *out2 = NULL;
+		struct cds_ft_group *group;
+		struct cds_ft *ft = create_fixed_ft(8, &group);
+		struct cds_ft_iter *iter;
+		enum cds_ft_status rs, ds;
+
+		if (cds_ft_insert(ft, (const uint8_t *) "aaaaaaaa", 8,
+				&n->node) != CDS_FT_STATUS_OK ||
+				cds_ft_iter_create(ft, &iter) < 0)
+			abort();
+		if (pos)
+			cds_ft_iter_set_key(iter, (const uint8_t *) "aaa", 3);
+		rcu_read_lock();
+		rs = cds_ft_replace(ft, iter, &n->node, &m->node);
+		in = rs == CDS_FT_STATUS_OK ? m : n;
+		if (rs == CDS_FT_STATUS_OK)
+			out1 = n;
+		ds = cds_ft_remove(ft, iter, &in->node);
+		if (ds == CDS_FT_STATUS_OK)
+			out2 = in;
+		rcu_read_unlock();
+		if ((rs != CDS_FT_STATUS_OK && rs != CDS_FT_STATUS_NOT_FOUND &&
+				rs != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) ||
+				(ds != CDS_FT_STATUS_OK &&
+				 ds != CDS_FT_STATUS_NOT_FOUND &&
+				 ds != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR)) {
+			fprintf(stderr, "unpositioned iterator, positioned %d: "
+				"replace %s, remove %s\n", pos,
+				cds_ft_status_to_string(rs),
+				cds_ft_status_to_string(ds));
+			ret = -1;
+		}
+		/* Free the nodes which left the trie.  Drain frees the rest. */
+		if (out1)
+			node_free_rcu(out1);
+		if (out2)
+			node_free_rcu(out2);
+		if (rs != CDS_FT_STATUS_OK)
+			node_free_rcu(m);	/* never inserted */
+		cds_ft_iter_destroy(iter);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
 	}
 	return ret;
 }
@@ -59917,6 +59976,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_nil_only_trie_walks);
 	RUN_TEST(test_leaf_key_map_get_key);
 	RUN_TEST(test_leaf_key_before_node);
+	RUN_TEST(test_unpositioned_iter_remove_fixed);
 	RUN_TEST(test_lifecycle_max_key_len);
 	RUN_TEST(test_lifecycle_key_map);
 	RUN_TEST(test_status_to_string);

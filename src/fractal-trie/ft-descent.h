@@ -214,7 +214,12 @@ enum cds_ft_status do_cds_ft_lookup_inner(struct cds_ft *ft,
 	 */
 	const uint8_t *orig_key =
 		(tracking != FT_PREFIX_TRACK_NONE && !key) ? ft_nil_key : key;
-	const uint8_t *key_end = orig_key + key_len;
+	/*
+	 * Set below, once @key_len is checked.  An invalid length can be
+	 * SIZE_MAX, and adding it to @key would overflow.  The NIL key (a
+	 * NULL @key) gets NULL.
+	 */
+	const uint8_t *key_end;
 	/*
 	 * Caller-promised input over-read horizon: @_key_readable_pad
 	 * bytes past @key + @key_len are safely loadable without faulting.
@@ -223,7 +228,7 @@ enum cds_ft_status do_cds_ft_lookup_inner(struct cds_ft *ft,
 	 * each level.
 	 */
 	size_t key_readable_pad = _key_readable_pad;
-	const uint8_t *key_safe_end = key_end + key_readable_pad;
+	const uint8_t *key_safe_end;
 	struct cds_ft_inode_flag *node_flag;
 	struct cds_ft_node *found = NULL;
 	enum cds_ft_status status;
@@ -273,6 +278,12 @@ enum cds_ft_status do_cds_ft_lookup_inner(struct cds_ft *ft,
 	if (caa_unlikely(!valid_key_len(ft, key_len))) {
 		status = CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 		goto end;
+	}
+	if (orig_key) {
+		key_end = orig_key + key_len;
+		key_safe_end = key_end + key_readable_pad;
+	} else {
+		key_end = key_safe_end = NULL;	/* the NIL key, @key_len 0 */
 	}
 
 	/*
