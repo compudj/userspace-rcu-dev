@@ -1463,7 +1463,8 @@ enum cds_ft_status cds_ft_prev(struct cds_ft *ft,
  * @cap cells and iterates it INLINE.  So the ordered cell-list walk pays
  * the call boundary once per batch instead of once per cell.  There is NO
  * iterator object in scope, so none of the stale-position hazards of an
- * iterator apply.
+ * iterator apply.  But a scan can skip keys while a move runs: see
+ * cds_ft_cell_next_batch().
  *
  * From @cell, recover:
  *
@@ -3859,6 +3860,10 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *    - the range lookups (cds_ft_lookup_le, _ge, _lt, _gt);
  *    - with rank stats, the rank queries.
  *    A trie that will never rekey should not carry this path.
+ *    The batch scans do not take this path: cds_ft_cell_next_batch,
+ *    cds_ft_cell_prev_batch, cds_ft_for_each_batched_rcu and
+ *    cds_ft_for_each_reverse_batched_rcu.  A batch scan can skip keys
+ *    while a move runs: see cds_ft_cell_next_batch.
  *
  *  - Under CDS_FT_WRITER_EXTERNAL_SYNC the move gate's grace period would be
  *    taken while YOUR writer exclusion is held.  The library can neither
@@ -4935,6 +4940,16 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
  * read-side lock that produced @cursor is held CONTINUOUSLY.  A cell handle
  * (and any node/key derived from it) must not outlive its critical section.
  * For a resumable scan that spans grace periods, use the iterator.
+ *
+ * MOVES: the walk does not check for a move (cds_ft_rekey_graft,
+ * cds_ft_rekey_merge).  A move rewrites in place the links of the cells
+ * it moves.  Moves exist only on a group which allows rekey
+ * (cds_ft_group_attr_set_rekey).  There, a walk during a move can see
+ * some cells as they were before the move and others as they are after
+ * it.  So it can skip a run of keys, also keys which the move does not
+ * change.  When a scan must not miss a key during a move, use the
+ * iterator.  While a move is in flight, cds_ft_next and cds_ft_prev find
+ * the next key as the range lookups do, with two descents.
  *
  * Returns CDS_FT_STATUS_OK (batch in @buf/@count, possibly 0 at the end), or
  * CDS_FT_STATUS_NOT_SUPPORTED on a list-off trie.
