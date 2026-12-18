@@ -2249,8 +2249,8 @@ FT_INEQ_SPEC(ft_ineq_gt_eager,   FT_LOOKUP_GT, false)
  * This is sound for two reasons:
  *
  *  - a single traversal can witness a torn view only by straddling a commit;
- *  - two SEQUENTIAL traversals cannot both straddle the same commit (the
- *    second starts after the first ended).
+ *  - two SEQUENTIAL traversals cannot both straddle the same commit.  A
+ *    read barrier orders them (see struct ft_visit_witness).
  *
  * The exact-key proof gets this antisymmetry from descend-then-up-walk.  Here
  * it comes from pass1-before-pass2.  This is the same primitive the rekey
@@ -2579,6 +2579,11 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 			if (caa_unlikely(ft_two_descents_hook != NULL))
 				ft_two_descents_hook(ft);
 #endif
+			/*
+			 * Order pass 1 before pass 2: see struct
+			 * ft_visit_witness.
+			 */
+			cmm_smp_rmb();
 			ft_witness_init(&w2);
 			st2 = cds_ft_lookup_inequality_impl_shared(ft, iter,
 					mode, limit, false, false, &w2);

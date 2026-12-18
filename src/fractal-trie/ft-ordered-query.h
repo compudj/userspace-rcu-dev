@@ -459,7 +459,8 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
  * waits a grace period before it changes anything, so nothing moves under
  * this read section.  Otherwise descend twice, and accept only if both
  * passes return the same status and node, over the same nodes.  Two
- * sequential passes cannot both straddle one commit.  The second pass
+ * sequential passes cannot both straddle one commit.  A read barrier
+ * orders them (see struct ft_visit_witness).  The second pass
  * fills @iter.  After a disagreement, stop retrying if the move window
  * the loop started in has ended.  Then descend once, as
  * ft_lookup_two_descents does.  Without this exit, point writers could
@@ -496,6 +497,8 @@ void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		if (caa_unlikely(ft_two_descents_hook != NULL))
 			ft_two_descents_hook(ft);
 #endif
+		/* Order pass 1 before pass 2: see struct ft_visit_witness. */
+		cmm_smp_rmb();
 		ft_witness_init(&w2);
 		s2 = pass(ft, iter, n, &w2);
 		if (s1 == s2 && n1 == iter->node && ft_witness_equal(&w1, &w2))
@@ -1344,6 +1347,8 @@ void ft_rank_skip_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		if (caa_unlikely(ft_two_descents_hook != NULL))
 			ft_two_descents_hook(ft);
 #endif
+		/* Order pass 1 before pass 2: see struct ft_visit_witness. */
+		cmm_smp_rmb();
 		ft_iter_restart(iter, start, len, start_node);
 		ft_witness_init(&w2);
 		s2 = pass(ft, iter, n, &w2);

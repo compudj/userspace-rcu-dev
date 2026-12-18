@@ -31,6 +31,32 @@ Each test writes the bad outcome in its `exists` clause. "Never" means
 that herd7 finds no execution with that outcome. The `Result:` line of
 each header is the expected verdict.
 
+## FT-twodesc: the two descents of a rekey-coherent lookup
+
+On a trie which opted in to rekey, a lookup descends twice while a move
+is in flight. It accepts the result only if both descents agree. A move
+copies the top T of the moved subtree to T'. The nodes below T, such as
+C_1, keep their address under T'. An insert through T' can then publish
+a new head N in place in C_1. A descent which reads T, then N, is torn:
+that view never existed. The bad outcome of every test: both descents
+read this torn view, so they agree on it.
+
+N is published after the move unlinks T. A read barrier between the
+descents orders every load of the first before every load of the
+second. So once the first descent reads N, the second cannot read T.
+Without the barrier, the load of N is only an rcu_dereference. It
+orders the loads which depend on its value, and the second descent's
+loads do not. The same barrier sits in ft_lookup_two_descents,
+ft_ineq_two_pass, ft_rank_two_pass and ft_rank_skip_two_pass.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-twodesc+ext | nothing: the code as it is | Never |
+| FT-twodesc+ext+normb | no read barrier between the descents | Sometimes |
+| FT-twodesc+ext+normb+acq | no barrier, but an acquire load of external_nodes | Never |
+| FT-twodesc+inplace+normb | no barrier; the insert sets a bitmap bit, read with an acquire | Never |
+| FT-twodesc+inplace+normb+relaxed | as above, with relaxed bitmap loads | Sometimes |
+
 ## FT-floor+gp: the window of cds_ft_recompute_stats
 
 `cds_ft_recompute_stats` can lower `max_used_key_len` while FINE point

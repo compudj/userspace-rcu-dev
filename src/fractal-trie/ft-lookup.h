@@ -36,7 +36,8 @@
  *
  *  - a single descent can witness a view torn across a move only by
  *    STRADDLING its commit;
- *  - two SEQUENTIAL descents cannot both straddle the same commit.
+ *  - two SEQUENTIAL descents cannot both straddle the same commit.  A read
+ *    barrier orders them (see struct ft_visit_witness).
  *
  * The earlier up-walk construction got this antisymmetry from
  * descend-vs-up-walk.  Here it comes from pass1-before-pass2.  This is the
@@ -166,6 +167,8 @@ enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
 		if (caa_unlikely(ft_two_descents_hook != NULL))
 			ft_two_descents_hook(ft);
 #endif
+		/* Order pass 1 before pass 2: see struct ft_visit_witness. */
+		cmm_smp_rmb();
 		ft_witness_init(&w2);
 		st2 = do_cds_ft_lookup_wit(ft, key, key_len,
 				key_readable_pad, &n2, iter, tracking, &l2,

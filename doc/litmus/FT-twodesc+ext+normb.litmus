@@ -1,0 +1,52 @@
+C FT-twodesc+ext+normb
+
+(*
+ * Result: Sometimes
+ *
+ * Error injection into FT-twodesc+ext: no read barrier between the two
+ * descents.  The rest is the same.
+ *
+ * Mapping: uatomic CMM_ACQUIRE -> smp_load_acquire, rcu_dereference ->
+ * rcu_dereference, uatomic CMM_RELEASE / rcu_assign_pointer ->
+ * smp_store_release.  xs: source-path slot (1 = old top T linked, 0 =
+ * unlinked by the move).  dd: destination slot (1 = copy T' linked).
+ * ext: C_1 metadata->external_nodes (0 = none, 1 = new head N).
+ * cbm: C_1 bitmap word for byte q.  The move's atomic flip is modelled
+ * as a store of xs then a release store of dd.  The insert's lock
+ * hand-off and its descent to C_1 are modelled as one acquire of dd.
+ *)
+
+{
+	xs=1;
+}
+
+P0(int *xs, int *dd) /* mover: cds_ft_rekey_graft commit */
+{
+	WRITE_ONCE(*xs, 0);		/* unlink T at the source */
+	smp_store_release(dd, 1);	/* link T' at the destination (same flip) */
+}
+
+P1(int *dd, int *ext, int *cbm) /* insert of a key ending at C_1, at dest */
+{
+	int r0;
+
+	r0 = smp_load_acquire(dd);	/* lock hand-off + descent through T' */
+	if (r0 == 1)
+		smp_store_release(ext, 1);	/* settle of the external_nodes publish */
+}
+
+P2(int *xs, int *ext, int *cbm) /* reader: ft_lookup_two_descents */
+{
+	int r1; int r2; int r3; int r4; int r5;
+
+	rcu_read_lock();
+	r1 = smp_load_acquire(xs);	/* D1: ft_popcount_*_scan slot load: T */
+	r2 = rcu_dereference(*ext);	/* D1: external_nodes load at C_1 (do_cds_ft_lookup_inner) */
+	r3 = smp_load_acquire(cbm);	/* D1: C_1 bitmap for q (ft_pc_bm64_acquire) */
+	
+	r4 = smp_load_acquire(xs);	/* D2: slot load on the source path */
+	r5 = rcu_dereference(*ext);	/* D2: external_nodes load at C_1 */
+	rcu_read_unlock();
+}
+
+exists (2:r1=1 /\ 2:r2=1 /\ 2:r4=1 /\ 2:r5=1)

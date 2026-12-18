@@ -5753,8 +5753,12 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
  * The witness is how a second traversal detects that the first one was torn.
  * Each pass accumulates the ADDRESSES of the nodes it visits, and the two
  * passes are compared.  Two SEQUENTIAL passes cannot both straddle the same
- * commit, because the second starts after the first ended.  So agreement means
- * neither was torn.
+ * commit, if every load of the first is ordered before every load of the
+ * second.  Program order does not give that.  Some loads of a pass are only
+ * rcu_dereference, and an rcu_dereference orders only the loads which depend
+ * on its value.  The loads of the second pass do not.  So a read barrier
+ * (cmm_smp_rmb) sits between the two passes, in each two-pass loop.  Then
+ * agreement means neither pass was torn (doc/litmus, FT-twodesc).
  *
  * The witness compares IDENTITY, not value:
  *   - a move COWs its stitch points, so a moved subtree's junction and top

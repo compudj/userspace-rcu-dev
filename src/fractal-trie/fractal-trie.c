@@ -524,8 +524,9 @@ void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *))
 
 /*
  * TEST/DEBUG: set ft_descent_step_hook to @fn, or remove it with NULL.
- * Call it while no lookup runs.  This exists only in an rcu-debug
- * build.
+ * Call it while no other thread runs a lookup: every descent of a debug
+ * build reads the hook with a plain load.  This exists only in an
+ * rcu-debug build.
  */
 void _cds_ft_debug_descent_step_set_hook(
 		void (*fn)(struct cds_ft *, const void *));
