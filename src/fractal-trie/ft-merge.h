@@ -4617,6 +4617,10 @@ merge_spine_retry:
 		 * This holds for each of its sources: the rank count,
 		 * nr_keys or a walk.  And when removes have emptied dst,
 		 * the fence finds it empty too.  So this arm is a defence.
+		 * Debug builds assert that it is not reached, except in
+		 * the builds which let point ops run beside a bulk op
+		 * (ft_bulk_failure_allowed).  A point op can then add a
+		 * key to dst.
 		 *
 		 * It reports BUSY.  Nothing has moved, and the fence has
 		 * already released its lock.  A merge into a populated dst
@@ -4634,6 +4638,8 @@ merge_spine_retry:
 			&dst_rmeta, &dst_root_snap, &dst_root_shared,
 			&optxn);
 		if (fence_ret == -EEXIST) {
+			/* The lock fault knob makes the fence return -EAGAIN. */
+			urcu_assert_debug(ft_bulk_failure_allowed(false));
 			status = CDS_FT_STATUS_BUSY_ERROR;
 			goto out;
 		}
@@ -4690,9 +4696,12 @@ merge_spine_retry:
 		if (status != CDS_FT_STATUS_OK) {
 			/*
 			 * NOT_FOUND exits here too: it leaves @subtree NULL.
-			 * It is not expected, because the top of this
-			 * function returns early when @src_key has no content.
+			 * It is not expected.  The top of this function
+			 * returns early when @src_key has no content.  The
+			 * source is exclusive, so no writer changes it
+			 * meanwhile.
 			 */
+			urcu_assert_debug(status != CDS_FT_STATUS_NOT_FOUND);
 			if (!dst_root_shared)
 				ft_meta_lock_release_op(FT_META_CORE(dst_rmeta),
 					ft_op_is_plain(&optxn));
