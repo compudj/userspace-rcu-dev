@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 468 in every build, and 548
+ * NR_TESTS_DLM_FAULT groups counted above: 469 in every build, and 549
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (548 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (549 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (468 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (469 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -35222,6 +35222,73 @@ unlock:
 }
 
 /*
+ * Pass a node at an address 4 modulo 8 to cds_ft_insert(),
+ * cds_ft_insert_replace(), cds_ft_replace() and cds_ft_remove().  Each
+ * must return INVALID_ARGUMENT and leave the trie as it was.  The
+ * library keeps tags in the three low bits of a node pointer, so it
+ * would otherwise use the node 4 bytes below.  The test never reads
+ * through the misaligned pointer.
+ */
+static int test_node_misaligned(void)
+{
+	uint64_t buf[4] = { 0 };
+	struct cds_ft_node *bad =
+		(struct cds_ft_node *) ((char *) buf + 4);
+	struct ft_test_node *a = node_alloc(1);
+	struct cds_ft_node *old = NULL;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft = create_varlen_ft(&group);
+	enum cds_ft_status s;
+	int ret = 0;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	s = cds_ft_insert(ft, (const uint8_t *) "ab", 2, bad);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "misaligned node: insert: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (cds_ft_insert(ft, (const uint8_t *) "ab", 2, &a->node) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	s = cds_ft_insert_replace(ft, (const uint8_t *) "ab", 2, bad, &old);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "misaligned node: insert_replace: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	cds_ft_iter_set_key(iter, (const uint8_t *) "ab", 2);
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK)
+		abort();
+	s = cds_ft_replace(ft, iter, &a->node, bad);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "misaligned node: replace: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	s = cds_ft_remove(ft, iter, bad);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "misaligned node: remove: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &a->node ||
+			cds_ft_count_keys(ft) != 1) {
+		fprintf(stderr, "misaligned node: the trie changed\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -59711,6 +59778,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_remove_iter_off_node_key);
 	RUN_TEST(test_get_key_retired_cell);
 	RUN_TEST(test_merge_at_fixed_prefix_too_long);
+	RUN_TEST(test_node_misaligned);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);

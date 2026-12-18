@@ -599,7 +599,12 @@ enum cds_ft_iter_cache_mode {
  * call_rcu() or synchronize_rcu()) and then re-initialize the node.
  * Only then may the node be re-inserted.
  *
- * This structure is required to be naturally aligned.
+ * This structure must be aligned on 8 bytes, on 32-bit architectures
+ * too: the library keeps tags in the three low bits of a node pointer.
+ * A 32-bit compiler aligns it on 4 bytes only.  There, give the member
+ * an 8-byte alignment, for example with __attribute__((aligned(8))).
+ * An insert, a replace or a remove of a node whose address is not a
+ * multiple of 8 returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR.
  */
 /*
  * ☞ BOTH WORDS ARE TRANSACTED SLOTS.  src/fractal-trie/fractal-trie-internal.h
@@ -651,8 +656,8 @@ struct cds_ft_node {
  * A mid-commit "next" carries the proxy on bit 0.  The accessor below
  * resolves it once the chain rides the engine.
  *
- * cds_ft_node is naturally (pointer) aligned, so both low bits are always
- * free.
+ * The insert and replace entries refuse a node which is not aligned on
+ * 8 bytes.  So bits 0 and 1 of a pointer to a node are always free.
  *
  * Applications must therefore not read cds_ft_node.next directly.  Walk
  * duplicate chains via cds_ft_node_next_rcu() (which masks the bit), or

@@ -5870,10 +5870,15 @@ void ft_fill_compressed_path(struct cds_ft_compressed_node *cn,
 		ordinal_key[base + j] = cn->key_bytes[j];
 }
 
+/*
+ * Return true if @node is not NULL and is aligned on 8 bytes.  The
+ * library keeps tags in the three low bits of a node pointer, and
+ * ft_node_ptr() clears them.
+ */
 static
 bool valid_external_node(struct cds_ft_node *node)
 {
-	return node != NULL && ft_node_external((struct cds_ft_inode_flag *) node);
+	return node != NULL && !((uintptr_t) node & 7UL);
 }
 
 /*
