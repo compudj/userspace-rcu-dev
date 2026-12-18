@@ -793,14 +793,15 @@ enum cds_ft_status do_cds_ft_lookup_nodc_nosc(struct cds_ft *ft,
 }
 
 /*
- * WITNESS-CARRYING precise descent, for the rekey-coherent point lookups
- * ONLY: exact, partial and longest match.  It is one out-of-line copy with
- * a RUNTIME @tracking and skip_compressed.  The coherent specializations
- * share it, rather than each inlining a second descent.  The hot paths keep
- * the force-inlined, compile-time-specialized wrappers above.
+ * WITNESS-CARRYING descent, for the rekey-coherent point lookups ONLY:
+ * exact, partial, longest-match and candidate.  It is one out-of-line copy
+ * with a RUNTIME @tracking, @descend_cand and @skip_compressed.  The
+ * coherent specializations share it, rather than each inlining a second
+ * descent.  The hot paths keep the force-inlined, compile-time-specialized
+ * wrappers above.
  */
 static
-enum cds_ft_status do_cds_ft_lookup_precise_wit(struct cds_ft *ft,
+enum cds_ft_status do_cds_ft_lookup_wit(struct cds_ft *ft,
 		const uint8_t *key, size_t _key_len, size_t _key_readable_pad,
 		struct cds_ft_node **result_node,
 		struct cds_ft_iter *iter,
@@ -808,12 +809,13 @@ enum cds_ft_status do_cds_ft_lookup_precise_wit(struct cds_ft *ft,
 		size_t *tracking_match_len,
 		struct cds_ft_node **tracking_match_node,
 		struct ft_visit_witness *wit,
+		bool descend_cand,
 		bool skip_compressed)
 {
 	return do_cds_ft_lookup_inner(ft, key, _key_len, _key_readable_pad,
 			result_node, iter,
 			tracking, tracking_match_len, tracking_match_node,
-			wit, false, skip_compressed);
+			wit, descend_cand, skip_compressed);
 }
 
 /*

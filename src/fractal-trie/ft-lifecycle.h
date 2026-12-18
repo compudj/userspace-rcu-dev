@@ -369,10 +369,10 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *
  * 1. A move can start at any time.  So a trie that can host an in-trie MOVE
  *    has to carry the COHERENT lookup specializations.  With them, every
- *    exact, partial and longest-match lookup can descend twice.  A
- *    trie that will never rekey pays for a capability it never uses.  This
- *    flag is what lets ft_install_lookup_ops select the plain variants
- *    instead.
+ *    exact, partial, longest-match and candidate lookup can descend
+ *    twice.  A trie that will never rekey pays for a capability it never
+ *    uses.  This flag is what lets ft_install_lookup_ops select the plain
+ *    variants instead.
  *
  * 2. Under CDS_FT_WRITER_EXTERNAL_SYNC the move gate's grace period is taken
  *    while the APPLICATION holds its own writer exclusion.  The library can
@@ -1069,7 +1069,9 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 		ft->lookup_key_fn = ft->rekey_coherence ?
 			ft_lookup_key_coherent_nonidentity :
 			ft_lookup_key_nonidentity;
-		ft->lookup_candidate_key_fn = ft_lookup_candidate_key_nonidentity;
+		ft->lookup_candidate_key_fn = ft->rekey_coherence ?
+			ft_lookup_candidate_key_coherent_nonidentity :
+			ft_lookup_candidate_key_nonidentity;
 		ft->lookup_partial_key_fn = ft->rekey_coherence ?
 			ft_lookup_partial_key_coherent_nonidentity :
 			ft_lookup_partial_key_nonidentity;
@@ -1090,8 +1092,13 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 	else
 		ft->lookup_key_fn = sc
 			? ft_lookup_precise_sc : ft_lookup_precise_nosc;
-	ft->lookup_candidate_key_fn = sc
-		? ft_lookup_cand_sc : ft_lookup_cand_nosc;
+	if (ft->rekey_coherence)
+		ft->lookup_candidate_key_fn = sc
+			? ft_lookup_cand_coherent_sc
+			: ft_lookup_cand_coherent_nosc;
+	else
+		ft->lookup_candidate_key_fn = sc
+			? ft_lookup_cand_sc : ft_lookup_cand_nosc;
 	if (ft->rekey_coherence) {
 		ft->lookup_partial_key_fn = sc
 			? ft_lookup_partial_key_coherent_sc

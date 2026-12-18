@@ -3382,8 +3382,8 @@ struct cds_ft {
 	 * REKEY (in-trie move) coherence, opt-in per-trie (see the header
 	 * comment of ft-lookup.h).
 	 *
-	 * When true, the exact, partial and longest-match lookups on this
-	 * trie descend twice while a move is in flight
+	 * When true, the exact, partial, longest-match and candidate lookups
+	 * on this trie descend twice while a move is in flight
 	 * (ft_lookup_two_descents).  So do the range lookups and, with rank
 	 * stats, the rank queries.  A disagreement means that a concurrent
 	 * rekey restructured the descent's path, so the reader descends

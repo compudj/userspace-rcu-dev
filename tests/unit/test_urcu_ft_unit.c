@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 491 in every build, and 571
+ * NR_TESTS_DLM_FAULT groups counted above: 492 in every build, and 572
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (571 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (572 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (491 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (492 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34908,10 +34908,10 @@ static int test_two_descents_gate_lowered_entry_ge(void)
 }
 
 /*
- * Check that the exact, partial and longest-match lookups stay correct
- * when a rekey and an insert commit in the middle of one descent.  The
- * lookup must return the result from before the move, or the one from
- * after it.
+ * Check that the exact, partial, longest-match and candidate lookups
+ * stay correct when a rekey and an insert commit in the middle of one
+ * descent.  The lookup must return the result from before the move, or
+ * the one from after it.
  *
  * The shape is the one of test_rekey_graft_simple, with internal nodes
  * under S_top.  S_top at {SX, SY} holds the keys (SX, SY, i, j), so each
@@ -34929,6 +34929,11 @@ static int test_two_descents_gate_lowered_entry_ge(void)
  * new node under a key it never had.  A one-descent lookup returns that
  * node.  On the coherent path the second descent disagrees, so the
  * lookup does not return it.  Q is absent before the move and after it.
+ *
+ * The candidate lookup is checked the same way, on its status and node.
+ * cds_ft_speculative_lookup_key gets a row too.  In this shape it returns
+ * NOT_FOUND even after one torn descent, because its key compare rejects
+ * the new node.  So its row cannot fail here.
  *
  * The test fails if the lookup returns neither the result before the
  * move nor the result after it.  It also fails if the hook did not run,
@@ -34952,11 +34957,14 @@ enum rtd_family {
 	RTD_PARTIAL_ITER,
 	RTD_LONGEST_KEY,
 	RTD_LONGEST_ITER,
+	RTD_CANDIDATE_KEY,
+	RTD_SPECULATIVE_KEY,
 };
 
 static const char *const rtd_family_name[] = {
 	"exact key", "exact iter", "partial key", "partial iter",
-	"longest match key", "longest match iter",
+	"longest match key", "longest match iter", "candidate key",
+	"speculative key",
 };
 
 struct rtd_res {
@@ -35075,6 +35083,14 @@ static void rtd_lookup(struct cds_ft *ft, enum rtd_family fam, uint64_t q,
 	case RTD_LONGEST_ITER:
 		r->st = cds_ft_lookup_longest_match(ft, iter);
 		break;
+	case RTD_CANDIDATE_KEY:
+		r->st = cds_ft_lookup_candidate_key(ft, k, 4, 0, &r->node);
+		break;
+	case RTD_SPECULATIVE_KEY:
+		r->st = cds_ft_speculative_lookup_key(ft, k, 4, 0,
+				offsetof(struct ft_test_node, value) -
+				offsetof(struct ft_test_node, node), &r->node);
+		break;
 	}
 	if (iter) {
 		r->node = cds_ft_iter_node(iter);
@@ -35085,6 +35101,18 @@ static void rtd_lookup(struct cds_ft *ft, enum rtd_family fam, uint64_t q,
 	rcu_read_unlock();
 	if (iter)
 		cds_ft_iter_destroy(iter);
+}
+
+/*
+ * Allocate a node for @key.  Store its key bytes in the value field,
+ * where cds_ft_speculative_lookup_key reads them.
+ */
+static struct ft_test_node *rtd_node_alloc(struct cds_ft *ft, uint64_t key)
+{
+	struct ft_test_node *n = node_alloc(key);
+
+	cds_ft_u64_to_key(ft, key, (uint8_t *) &n->value, CDS_FT_LEN_DEFAULT);
+	return n;
 }
 
 static int rtd_eq(const struct rtd_res *a, const struct rtd_res *b)
@@ -35130,17 +35158,20 @@ static int rtd_run(int mode, enum rtd_family fam)
 	for (i = 1; i <= RTD_NSUB; i++)
 		for (j = 1; j <= RTD_NLEAF; j++)
 			if (insert_u64(ft, rtd_key(RTD_SX, RTD_SY, i, j),
-					node_alloc(rtd_key(RTD_SX, RTD_SY, i,
+					rtd_node_alloc(ft, rtd_key(RTD_SX,
+						RTD_SY, i,
 						j))) != CDS_FT_STATUS_OK)
 				abort();
 	for (i = 0; i < RTD_NSIB; i++)
 		if (insert_u64(ft, rtd_key(RTD_SX, i + 5, 0, 0),
-				node_alloc(rtd_key(RTD_SX, i + 5, 0, 0))) !=
+				rtd_node_alloc(ft, rtd_key(RTD_SX, i + 5, 0,
+					0))) !=
 				CDS_FT_STATUS_OK)
 			abort();
 	for (i = 1; i <= 2; i++)
 		if (insert_u64(ft, rtd_key(RTD_DX, i, 0, 0),
-				node_alloc(rtd_key(RTD_DX, i, 0, 0))) !=
+				rtd_node_alloc(ft, rtd_key(RTD_DX, i, 0,
+					0))) !=
 				CDS_FT_STATUS_OK)
 			abort();
 	rtd_target = _cds_ft_debug_child_at(ft, src, 2);
@@ -35152,7 +35183,7 @@ static int rtd_run(int mode, enum rtd_family fam)
 	rtd_gate_held = 1;
 	rtd_ft = ft;
 	rtd_fired = 0;
-	rtd_new = node_alloc(rtd_key(RTD_DX, RTD_DZ, 1, rtd_qbyte));
+	rtd_new = rtd_node_alloc(ft, rtd_key(RTD_DX, RTD_DZ, 1, rtd_qbyte));
 	_cds_ft_debug_descent_step_set_hook(rtd_hook);
 	rtd_lookup(ft, fam, q, &torn);
 	_cds_ft_debug_descent_step_set_hook(NULL);
@@ -35222,6 +35253,15 @@ static int test_rekey_torn_descent_partial(void)
 {
 	static const enum rtd_family fams[] = {
 		RTD_PARTIAL_KEY, RTD_PARTIAL_ITER,
+	};
+
+	return rtd_test(fams, 2);
+}
+
+static int test_rekey_torn_descent_candidate(void)
+{
+	static const enum rtd_family fams[] = {
+		RTD_CANDIDATE_KEY, RTD_SPECULATIVE_KEY,
 	};
 
 	return rtd_test(fams, 2);
@@ -61589,6 +61629,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_torn_descent_exact);
 	RUN_TEST(test_rekey_torn_descent_partial);
 	RUN_TEST(test_rekey_torn_descent_longest_match);
+	RUN_TEST(test_rekey_torn_descent_candidate);
 	RUN_TEST(test_iter_stale_after_rekey);
 	RUN_TEST(test_iter_stale_after_rekey_walk);
 	RUN_TEST(test_iter_stale_after_rekey_ext);

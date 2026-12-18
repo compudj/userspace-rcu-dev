@@ -943,6 +943,9 @@ void cds_ft_external_arena_destroy(struct cds_ft_external_arena *arena);
  * this with the validating compare.  It is the recommended entry point
  * for callers that want an exact match.
  *
+ * On a trie which opted in to rekey, this lookup may descend twice.
+ * See cds_ft_group_attr_set_rekey.
+ *
  * Returns CDS_FT_STATUS_OK on success (candidate found),
  * CDS_FT_STATUS_NOT_FOUND if no candidate, or a negative cds_ft_status
  * on error.
@@ -976,6 +979,9 @@ enum cds_ft_status cds_ft_lookup_candidate_key(struct cds_ft *ft,
  * @key against the candidate's stored key bytes (at @key_offset).
  * cds_ft_eager_lookup_key returns the same result with library-side
  * validation instead.
+ *
+ * On a trie which opted in to rekey, this lookup may descend twice.
+ * See cds_ft_group_attr_set_rekey.
  *
  * Returns CDS_FT_STATUS_OK on success (match found),
  * CDS_FT_STATUS_NOT_FOUND if no match, or a negative cds_ft_status
@@ -3848,10 +3854,10 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *      cds_ft_lookup_partial);
  *    - the longest-match lookups (cds_ft_lookup_longest_match_key,
  *      cds_ft_lookup_longest_match);
+ *    - the candidate lookups (cds_ft_lookup_candidate_key, and through it
+ *      cds_ft_speculative_lookup_key);
  *    - the range lookups (cds_ft_lookup_le, _ge, _lt, _gt);
  *    - with rank stats, the rank queries.
- *    The candidate lookups (cds_ft_lookup_candidate_key,
- *    cds_ft_speculative_lookup_key) keep one descent.
  *    A trie that will never rekey should not carry this path.
  *
  *  - Under CDS_FT_WRITER_EXTERNAL_SYNC the move gate's grace period would be
