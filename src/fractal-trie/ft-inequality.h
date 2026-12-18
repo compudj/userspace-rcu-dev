@@ -2060,9 +2060,10 @@ found_minmax:
 	}
 end:
 	FT_TP(ineq_result, (int) mode,
-		input_key, key_len,
+		input_key,
+		input_key && key_len <= ft->group->max_key_len ? key_len : 0,
 		iter->node ? iter_key(iter) : NULL,
-		iter->node ? iter->key_len : 0,
+		iter->node ? FT_TP_ITER_KEY_LEN(iter) : 0,
 		(int) iter->status);
 	iter_auto_invalidate_cache(iter);
 	return iter->status;
