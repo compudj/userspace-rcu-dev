@@ -2668,7 +2668,9 @@ static unsigned int ft_dt_ib_store_probe(const struct cds_ft_metadata *meta,
  * while a placement stores it, so both are relaxed atomic accesses.  Its only
  * ordering is the release of the parent word which follows the store.  A
  * store which changes the byte is legal only on an item which no reader
- * reaches (ft_meta_incoming_byte_place).
+ * reaches (ft_meta_incoming_byte_place).  The bulk gate check of
+ * cds_ft_node_get_key and cds_ft_cell_get_key relies on that release.  It
+ * assumes that a release orders every store which a walk can read.
  */
 static inline
 uint8_t ft_core_incoming_byte(const struct ft_meta_core *core)

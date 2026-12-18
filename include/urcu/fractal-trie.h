@@ -4825,6 +4825,15 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
  * a node alone.  When the key comes from the trie structure, it also returns
  * CDS_FT_STATUS_NOT_FOUND for a member more than 2^20 nodes after the head
  * of its chain: the walk back to the head stops there.
+ * Returns CDS_FT_STATUS_NOT_FOUND for a node removed from @ft, when the key
+ * comes from the trie structure.
+ * Returns CDS_FT_STATUS_BUSY_ERROR when the key comes from the trie
+ * structure and bulk operations on @ft (graft, graft_swap, detach, merge,
+ * rekey) kept running while it read the key.  Such an operation can move
+ * the key during the read.  It can also wait for a grace period, so a call
+ * again in the same read-side critical section can return BUSY again.
+ * Leave the read-side critical section, look the node up again, then call
+ * again.
  */
 enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		const struct cds_ft_node *node, uint8_t *result_key,
@@ -4956,6 +4965,10 @@ struct cds_ft_node *_cds_ft_cell_node_rcu(const struct cds_ft_cell *cell,
  * stored key length of its node is above the group's maximum
  * (cds_ft_group_attr_set_key_len_offset()).
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if @result_key is too small.
+ * Returns CDS_FT_STATUS_NOT_FOUND when the key comes from the trie
+ * structure and @cell no longer holds a key: its key was removed, or a
+ * rekey or a compaction moved it to another cell.
+ * Returns CDS_FT_STATUS_BUSY_ERROR as cds_ft_node_get_key() does.
  */
 enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 		const struct cds_ft_cell *cell, uint8_t *result_key,

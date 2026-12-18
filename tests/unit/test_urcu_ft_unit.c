@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 465 in every build, and 545
+ * NR_TESTS_DLM_FAULT groups counted above: 466 in every build, and 546
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (545 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (546 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (465 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (466 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34984,6 +34984,108 @@ static int test_remove_iter_off_node_key(void)
 }
 
 /*
+ * cds_ft_cell_get_key and cds_ft_node_get_key after keys left their cells,
+ * all in one read-side critical section.  On an external-sync trie a rekey
+ * waits for no grace period.  So the test can run two rekeys while it
+ * holds the old cell of "abx":
+ * - "abx" to "zzz", which retires the cell of "abx";
+ * - "a" to "q", which re-parents the junction "ab".  The old cell still
+ *   names "ab" as its parent.
+ * A walk from the old cell would spell "qbx", a key no node ever had.  The
+ * test checks four results:
+ * - the old cell of "abx": NOT_FOUND;
+ * - the node of "abx": OK, with the key "zzz";
+ * - the node of "r", removed: NOT_FOUND;
+ * - the cell of "r": NOT_FOUND.
+ * A bulk op must not run in a read-side critical section, in general.
+ */
+static int test_get_key_retired_cell(void)
+{
+	static const char *const keys[3] = { "abx", "aby", "abz" };
+	struct ft_test_node *n[3], *r = node_alloc(9);
+	struct cds_ft_group_attr *gattr;
+	struct cds_ft_group *group;
+	const struct cds_ft_cell *buf[4], *cur;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft;
+	enum cds_ft_status s;
+	uint8_t k[256];
+	size_t n_cells = 0, kl = 0;
+	int i, ret = 0;
+
+	if (cds_ft_group_attr_create(&gattr) < 0 ||
+	    cds_ft_group_attr_set_writer_sync(gattr,
+			CDS_FT_WRITER_EXTERNAL_SYNC) < 0 ||
+	    cds_ft_group_attr_set_lookup_optimization(gattr,
+			CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0 ||
+	    cds_ft_group_attr_set_rekey(gattr, true) < 0 ||
+	    cds_ft_group_create(gattr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(gattr);
+	if (cds_ft_create(group, NULL, &ft) < 0 ||
+	    cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < 3; i++) {
+		n[i] = node_alloc(i);
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i], 3,
+				&n[i]->node) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	if (cds_ft_insert(ft, (const uint8_t *) "r", 1, &r->node) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	if (cds_ft_cell_next_batch(ft, NULL, buf, 4, &n_cells, &cur) !=
+			CDS_FT_STATUS_OK || n_cells != 4)
+		abort();
+	/* buf[0] is the cell of "abx". */
+	if (cds_ft_rekey_graft(ft, (const uint8_t *) "zzz", 3,
+			(const uint8_t *) "abx", 3) != CDS_FT_STATUS_OK ||
+	    cds_ft_rekey_graft(ft, (const uint8_t *) "q", 1,
+			(const uint8_t *) "a", 1) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "retired cell: a rekey failed\n");
+		ret = -1;
+		goto unlock;
+	}
+	s = cds_ft_cell_get_key(ft, buf[0], k, sizeof(k), &kl);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "retired cell: cell_get_key: %s \"%.*s\"\n",
+			cds_ft_status_to_string(s), (int) kl, k);
+		ret = -1;
+	}
+	s = cds_ft_node_get_key(ft, &n[0]->node, k, sizeof(k), &kl);
+	if (s != CDS_FT_STATUS_OK || kl != 3 || memcmp(k, "zzz", 3)) {
+		fprintf(stderr, "moved node: node_get_key: %s \"%.*s\"\n",
+			cds_ft_status_to_string(s), (int) kl, k);
+		ret = -1;
+	}
+	cds_ft_iter_set_key(iter, (const uint8_t *) "r", 1);
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+	    cds_ft_remove(ft, iter, &r->node) != CDS_FT_STATUS_OK)
+		abort();
+	s = cds_ft_node_get_key(ft, &r->node, k, sizeof(k), &kl);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "removed node: node_get_key: %s \"%.*s\"\n",
+			cds_ft_status_to_string(s), (int) kl, k);
+		ret = -1;
+	}
+	s = cds_ft_cell_get_key(ft, buf[3], k, sizeof(k), &kl);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "removed key: cell_get_key: %s \"%.*s\"\n",
+			cds_ft_status_to_string(s), (int) kl, k);
+		ret = -1;
+	}
+unlock:
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	synchronize_rcu();	/* @r was removed: wait for readers */
+	node_free(r);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -59470,6 +59572,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_short_stored_key_len_move);
 	RUN_TEST(test_stored_key_len_move_limit);
 	RUN_TEST(test_remove_iter_off_node_key);
+	RUN_TEST(test_get_key_retired_cell);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);

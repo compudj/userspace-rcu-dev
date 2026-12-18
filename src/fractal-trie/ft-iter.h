@@ -288,8 +288,9 @@ static void ft_upwalk_parent_violation(const struct cds_ft *ft,
  * while the RCU lock that produced @cell is held continuously.
  */
 static inline_lookup
-size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
-		uint8_t *out, size_t max_len)
+size_t ft_rebuild_key_upwalk_ext(const struct cds_ft *ft,
+		struct ft_ord_cell *cell, uint8_t *out, size_t max_len,
+		bool *underflow)
 {
 	struct cds_ft_inode_flag *nf;
 	struct cds_ft_inode_flag *from = NULL;	/* whose parent_word gave @nf */
@@ -383,9 +384,10 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 	 * with no in-leaf length work.
 	 *
 	 * A compressed span lands as one contiguous forward memcpy: its
-	 * key_bytes are already in key order.  On underflow past out[0], fail
-	 * (return 0).  The key STARTS at out[max_len - returned]; the caller
-	 * keeps that offset.
+	 * key_bytes are already in key order.  On underflow past out[0], fail:
+	 * return 0, and set @*underflow when it is given.  An empty key also
+	 * returns 0, but leaves @*underflow alone.  The key STARTS at
+	 * out[max_len - returned]; the caller keeps that offset.
 	 *
 	 * Head's last byte:
 	 *  - The head hangs off an internal node: it sits in a slot.  The slot
@@ -404,7 +406,7 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 		struct ft_meta_core *hmeta = ft_cell_core(cell);
 
 		if (pos == 0)
-			return 0;
+			goto underflow;
 		out[--pos] = ft_core_incoming_byte(hmeta);
 	} else if (!ft_node_compressed(ft_resolve_skip_compressed(ft, nf))) {
 		/*
@@ -458,7 +460,7 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 			struct ft_meta_core *hmeta = ft_cell_core(cell);
 
 			if (pos == 0)
-				return 0;
+				goto underflow;
 			out[--pos] = ft_core_incoming_byte(hmeta);
 		}
 	}
@@ -514,7 +516,7 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 			 * so far.  A single forward memcpy places it correctly.
 			 */
 			if (pos < len)
-				return 0;
+				goto underflow;
 			pos -= len;
 			memcpy(&out[pos], cn->key_bytes, len);
 		}
@@ -540,7 +542,7 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 			if (parent && !ft_node_compressed(
 					ft_resolve_skip_compressed(ft, parent))) {
 				if (pos == 0)
-					return 0;
+					goto underflow;
 				out[--pos] = ft_meta_incoming_byte(meta);
 			}
 			from = nf;	/* whose parent_word produced the next @nf */
@@ -551,6 +553,17 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 
 	/* Key now occupies out[pos .. max_len) in key order; length = max_len - pos. */
 	return max_len - pos;
+underflow:
+	if (underflow)
+		*underflow = true;
+	return 0;
+}
+
+static inline_lookup
+size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
+		uint8_t *out, size_t max_len)
+{
+	return ft_rebuild_key_upwalk_ext(ft, cell, out, max_len, NULL);
 }
 
 /*
@@ -982,6 +995,160 @@ bool ft_leaf_key_readable(const struct cds_ft *ft)
 		 ft->group->key_len_offset_set);
 }
 
+/*
+ * How many up-walks cds_ft_node_get_key and cds_ft_cell_get_key make
+ * before they return BUSY.
+ */
+#define FT_GET_KEY_WALKS	4
+
+/*
+ * Has @node been removed?  As ft_node_is_removed(), but resolve a commit
+ * in flight on node->next first.  A removal which is committed but not yet
+ * settled leaves a proxy there, and the proxy has the mark bit clear.
+ */
+static inline
+bool ft_node_is_removed_resolved(const struct cds_ft_node *node)
+{
+	struct cds_ft_node *n = (struct cds_ft_node *) node;
+	void *raw = (void *) rcu_dereference(n->next);
+
+	if (caa_unlikely((uintptr_t) raw & FT_HLIST_TAG))
+		raw = ft_sw_resolve((void **) &n->next, raw, FT_HLIST_TAG);
+	return ((uintptr_t) raw & CDS_FT_NODE_REMOVED_FLAG) != 0;
+}
+
+enum ft_cell_key_state {
+	FT_CELL_KEY_LIVE,
+	FT_CELL_KEY_LEFT,	/* the key left the cell, or was removed */
+	FT_CELL_KEY_MOVING,	/* the head changed during the check */
+};
+
+/*
+ * Does @cell still hold a key in the trie?  Its head must name it in prev,
+ * and must not be removed.  A cell which a rekey or compaction replaced
+ * keeps naming its old head, but that head now names the new cell.  A
+ * cell whose key left the trie names a removed head.
+ *
+ * A head promotion or a replace changes the head in one commit.  It marks
+ * the old head removed, and makes @cell name the new head.  @cell keeps
+ * its key.  The check reads two words of the head, so it can read one
+ * before that commit and one after it.  So read @cell->node again after
+ * the check.  When it changed, the answer is MOVING, and the caller checks
+ * again.
+ */
+static inline
+enum ft_cell_key_state ft_cell_key_state(struct ft_ord_cell *cell)
+{
+	struct cds_ft_node *head = ft_load_resolved(cell->node);
+	enum ft_cell_key_state state = FT_CELL_KEY_LEFT;
+	void *prev;
+
+	if (!head)
+		return FT_CELL_KEY_LEFT;
+	prev = ft_dereference_prev_resolved(head);
+	if (prev && ((uintptr_t) prev & FT_ORD_CELL_TAG) &&
+	    ft_ord_cell_ptr(prev) == cell &&
+	    !ft_node_is_removed_resolved(head))
+		state = FT_CELL_KEY_LIVE;
+	cmm_smp_rmb();
+	if (ft_load_resolved(cell->node) != head)
+		return FT_CELL_KEY_MOVING;
+	return state;
+}
+
+/*
+ * Rebuild a key by the up-walk, and walk again when a move tore the walk.
+ * Start from the cell of @node's chain head, or from @cell when @node is
+ * NULL.
+ *
+ * ☠ A WALK OF MANY LOADS CAN CROSS TWO MOVES.  A bulk op which enters the
+ * gate (a rekey, a merge or a graft) can retire the start cell and leave
+ * its old path frozen.  A second op of the same gate burst then
+ * re-parents a live ancestor of that path, with no grace period between
+ * them.  A walk which crosses both commits joins the bottom of the old
+ * path to the top of the new one.  It spells a key the node never had.
+ * Two checks catch it.  A third one catches a torn walk which is too long.
+ *
+ * The gate check is a sequence count.  Read @gate_gen, then the gate,
+ * both with acquire.  After the walk, read the gate again, then
+ * @gate_gen.  Trust the walk only when the gate was clear both times and
+ * @gate_gen did not change.  A bulk op bumps @gate_gen at its gate entry,
+ * before its first commit, and every commit is a release.  So a walk which
+ * reads a commit of an op that entered after the first read then reads
+ * the new @gate_gen.
+ *
+ * The cell check covers a cell retired before the call, which the gate
+ * check cannot see.  A rekey can retire the cell, and a later one can
+ * re-parent its old path, both before the walk.  So after the walk,
+ * check that the start cell still holds a key (ft_cell_key_state).  The
+ * retire is committed before the later re-parent.  So a walk which read
+ * the re-parent then sees the retire.
+ *
+ * The length check: a torn walk can be longer than any key.  It then
+ * fails the test against the group's maximum, or runs out of buffer.  The
+ * walk reports the second case in @underflow, so that it is not taken for
+ * an empty key.
+ *
+ * Return OK with the key at @*ordinals and its length in @*klen.  Return
+ * NOT_FOUND when @node has no cell or was removed, or when @cell no longer
+ * holds a key.  Return BUSY when FT_GET_KEY_WALKS walks all failed a check.
+ */
+static
+enum cds_ft_status ft_settled_key_upwalk(const struct cds_ft *ft,
+		const struct cds_ft_node *node, struct ft_ord_cell *cell,
+		uint8_t scratch[FT_MAX_KEY_LEN], const uint8_t **ordinals,
+		size_t *klen)
+{
+	unsigned int walk;
+
+	for (walk = 0; walk < FT_GET_KEY_WALKS; walk++) {
+		unsigned long gen = uatomic_load(&ft->gate_gen, CMM_ACQUIRE);
+		bool clear = !uatomic_load(&ft->bulk_state, CMM_ACQUIRE);
+		bool underflow = false;
+		void *prev = NULL;
+		size_t len;
+
+		if (node) {
+			prev = ft_ext_head_prev(ft,
+					(struct cds_ft_node *) node, NULL,
+					false);
+			if (!prev)
+				return CDS_FT_STATUS_NOT_FOUND;
+			cell = ft_ord_cell_ptr(prev);
+		}
+		len = ft_rebuild_key_upwalk_ext(ft, cell, scratch,
+				FT_MAX_KEY_LEN, &underflow);
+		cmm_smp_rmb();
+		if (node) {
+			if (ft_node_is_removed_resolved(node))
+				return CDS_FT_STATUS_NOT_FOUND;
+			/* @node moved to another cell during the walk. */
+			if (ft_ext_head_prev(ft, (struct cds_ft_node *) node,
+					NULL, false) != prev)
+				continue;
+		}
+		switch (ft_cell_key_state(cell)) {
+		case FT_CELL_KEY_LIVE:
+			break;
+		case FT_CELL_KEY_LEFT:
+			if (!node)
+				return CDS_FT_STATUS_NOT_FOUND;
+			continue;	/* @node's key moved: walk again */
+		case FT_CELL_KEY_MOVING:
+			continue;
+		}
+		if (!clear || uatomic_load(&ft->bulk_state, CMM_ACQUIRE) ||
+		    uatomic_load(&ft->gate_gen, CMM_RELAXED) != gen)
+			continue;
+		if (caa_unlikely(underflow || len > ft->group->max_key_len))
+			continue;
+		*ordinals = scratch + (FT_MAX_KEY_LEN - len);
+		*klen = len;
+		return CDS_FT_STATUS_OK;
+	}
+	return CDS_FT_STATUS_BUSY_ERROR;
+}
+
 enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		const struct cds_ft_node *node, uint8_t *result_key,
 		size_t result_key_max_len, size_t *result_key_len)
@@ -1018,19 +1185,15 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		 * the head's cell.  A never-inserted node has no prev, so it has
 		 * no key to read.
 		 *
-		 * The walk fills @scratch from the tail and returns the length.
-		 * The key starts at @scratch[max-len].
+		 * A move can tear the walk: see ft_settled_key_upwalk.
 		 */
-		void *prev = ft_ext_head_prev(ft, (struct cds_ft_node *) node,
-				NULL, false);
-		struct ft_ord_cell *cell;
-		size_t max_len = group->max_key_len;
+		enum cds_ft_status s = ft_settled_key_upwalk(ft, node, NULL,
+				scratch, &ordinals, &klen);
 
-		if (!prev)
-			return CDS_FT_STATUS_NOT_FOUND;
-		cell = ft_ord_cell_ptr(prev);
-		klen = ft_rebuild_key_upwalk(ft, cell, scratch, max_len);
-		ordinals = scratch + (max_len - klen);
+		if (s != CDS_FT_STATUS_OK) {
+			*result_key_len = 0;
+			return s;
+		}
 	}
 	if (caa_unlikely(klen == FT_KEY_LEN_INVALID)) {
 		*result_key_len = 0;
@@ -1493,10 +1656,14 @@ enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
 			ft_leaf_stored_key_len(group, node);
 	} else {
-		size_t max_len = group->max_key_len;
+		/* A move can tear the walk: see ft_settled_key_upwalk. */
+		enum cds_ft_status s = ft_settled_key_upwalk(ft, NULL, cell,
+				scratch, &ordinals, &klen);
 
-		klen = ft_rebuild_key_upwalk(ft, cell, scratch, max_len);
-		ordinals = scratch + (max_len - klen);
+		if (s != CDS_FT_STATUS_OK) {
+			*result_key_len = 0;
+			return s;
+		}
 	}
 	if (caa_unlikely(klen == FT_KEY_LEN_INVALID)) {
 		*result_key_len = 0;
