@@ -9378,6 +9378,17 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		 */
 		struct cds_ft_inode_flag *child;
 
+		/*
+		 * A leaf in a body slot has a key of one byte at least.  An
+		 * iterator with an empty key is not on @node.
+		 */
+		if (caa_unlikely(!key_len)) {
+			FT_TP(remove_exit, (int) CDS_FT_STATUS_NOT_FOUND);
+#if defined(FT_ENABLE_TRACING) || defined(FT_DEBUG_RM_SITE)
+			ft_dbg_rm_site = __LINE__;
+#endif
+			return CDS_FT_STATUS_NOT_FOUND;
+		}
 		holder_meta = cds_ft_item_to_metadata(ft_node_ptr(holder_flag));
 		child = ft_node_get_nth_skip(holder_flag, &head_slot,
 			iter_key[key_len - 1], FT_PF_NONE);
@@ -9537,6 +9548,69 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	}
 }
 
+/*
+ * Return the cell of @node's duplicate chain, read at the chain's head.
+ * Return NULL when the head's prev does not hold a cell.
+ */
+static inline
+void *ft_rm_chain_cell(struct cds_ft *ft, struct cds_ft_node *node)
+{
+	void *prev = ft_ext_head_prev(ft, node, NULL, false);
+
+	return prev && ((uintptr_t) prev & FT_ORD_CELL_TAG) ? prev : NULL;
+}
+
+/*
+ * Return false when @node is not in the duplicate chain at @key.  Look
+ * @key up, and walk the chain found there for @node.  Return true when
+ * @node is in it, or when the check cannot tell.
+ *
+ * A concurrent writer cannot make the answer false for a live @node at
+ * @key, for three reasons:
+ *  - a lookup of a key present for the whole call finds the head of its
+ *    chain at some moment of the call;
+ *  - @node follows that head in the chain, and a removed member keeps
+ *    its link forward;
+ *  - the read barrier in ft_point_needs_rederive orders the reads which
+ *    found @node before this lookup.
+ *
+ * A chain longer than FT_EXT_CHAIN_HOPS_MAX is decided by its cell
+ * instead: @node is at @key when it has the cell of the head found.
+ * @node's cell is read before and after the head's cell.  A compaction
+ * step can move the cell between these two reads.  The answer is then
+ * true, and the op retries.  When the walk from @node to its own head
+ * also passes the hop limit, no cell is found, and the check cannot
+ * tell.
+ */
+static
+bool ft_rm_iter_on_node(struct cds_ft *ft, const uint8_t *key,
+		size_t key_len, struct cds_ft_node *node)
+{
+	struct cds_ft_node *head = NULL, *cur;
+	unsigned long hops = 0;
+	void *cell;
+
+	CDS_FT_SCOPED_READER(ft);
+	if (do_cds_ft_lookup(ft, key, key_len, 0, &head, NULL,
+			FT_PREFIX_TRACK_NONE, NULL, NULL, false) !=
+			CDS_FT_STATUS_OK)
+		return false;
+	for (cur = head; cur; cur = cds_ft_node_next_rcu(cur)) {
+		if (cur == node)
+			return true;
+		if (++hops > FT_EXT_CHAIN_HOPS_MAX)
+			break;
+	}
+	if (!cur)
+		return false;
+	cell = ft_rm_chain_cell(ft, node);
+	if (!cell)
+		return true;
+	if (ft_dereference_prev_resolved(head) == cell)
+		return true;
+	return ft_rm_chain_cell(ft, node) != cell;
+}
+
 #ifdef FT_DEBUG_REMOVE_RETRY_CAP
 # include <stdio.h>
 # include <stdlib.h>
@@ -9577,6 +9651,7 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 	struct ft_op optxn;
 	struct ft_op_retry op_retry;
 	enum cds_ft_status s;
+	unsigned int nr_retries = 0, nr_off_key = 0;
 	bool need_retry;
 #ifdef FT_DEBUG_REMOVE_RETRY_CAP
 	unsigned int ft_remove_attempts = 0;
@@ -9661,6 +9736,44 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 #endif
 		if (!need_retry)
 			break;
+		/*
+		 * Stop when the iterator is not on @node's key.  The remove
+		 * takes @node's holder from @node, and only the slot from
+		 * the iterator.  An iterator on another key can make every
+		 * attempt refuse the same way.  This check is then the
+		 * loop's only exit.  The two refusals:
+		 *  - a key shorter than @node's depth fails the detach's
+		 *    depth check;
+		 *  - a last byte which names another slot misses @node.
+		 *
+		 * Check from the third retry on: most retries under
+		 * contention end before that, and pay nothing.  Return
+		 * NOT_FOUND only when two checks in a row fail.  The
+		 * iterator's key may be rebuilt by a walk on each call.  A
+		 * concurrent move can tear one walk, and one torn walk must
+		 * not end the op.
+		 *
+		 * The break leaves the attempt open, and ft_op_end() closes
+		 * it.  Reset ft_acq_contended, as ft_txn_attempt_bail()
+		 * does, or the next op would inherit the count.
+		 */
+		if (++nr_retries >= 3 &&
+		    !ft_rm_iter_on_node(ft, ft_iter_read_key(iter),
+				ft_key_len(ft, ft_iter_resolve_key_len(iter)),
+				node)) {
+			if (++nr_off_key >= 2) {
+				ft_acq_contended = 0;
+				FT_TP(remove_exit,
+					(int) CDS_FT_STATUS_NOT_FOUND);
+#if defined(FT_ENABLE_TRACING) || defined(FT_DEBUG_RM_SITE)
+				ft_dbg_rm_site = __LINE__;
+#endif
+				s = CDS_FT_STATUS_NOT_FOUND;
+				break;
+			}
+		} else {
+			nr_off_key = 0;
+		}
 #ifdef FT_DEBUG_REMOVE_RETRY_CAP
 		++ft_remove_attempts;
 #ifndef FT_REMOVE_TAIL_QUIET

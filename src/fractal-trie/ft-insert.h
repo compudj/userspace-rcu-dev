@@ -7447,6 +7447,14 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 		/* Internal holder: @old_node is a body child (leaf key). */
 		struct cds_ft_inode_flag *child;
 
+		/*
+		 * A leaf in a body slot has a key of one byte at least.  An
+		 * iterator with an empty key is not on @old_node.
+		 */
+		if (caa_unlikely(!key_len)) {
+			s = CDS_FT_STATUS_NOT_FOUND;
+			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
+		}
 		child = ft_node_get_nth_skip(holder_flag, &pub_slot,
 			iter_key[key_len - 1], FT_PF_NONE);
 		if (!child ||

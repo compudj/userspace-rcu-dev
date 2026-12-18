@@ -1824,7 +1824,9 @@ enum cds_ft_status cds_ft_insert_replace(struct cds_ft *ft,
  * @ft: The Fractal Trie.
  * @iter: Identifies the key at which @old_node sits (set by the lookup
  *        that returned @old_node).  Used only for its key, to locate
- *        @old_node's slot.
+ *        @old_node's slot.  If @iter is on another key, the call returns
+ *        CDS_FT_STATUS_NOT_FOUND or replaces @old_node.  Which one it
+ *        does is not specified.
  * @old_node: Node to replace (normally cds_ft_iter_node(iter)), currently
  *            present in the trie.  It is dereferenced directly via
  *            @old_node->prev, so it must be live.  In concurrent mode,
@@ -1881,7 +1883,9 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
  * @ft: The Fractal Trie.
  * @iter: Identifies the key at which @node sits (set by the lookup that
  *        returned @node).  Used only for its key, to locate @node's
- *        slot.
+ *        slot.  If @iter is on another key, the call returns
+ *        CDS_FT_STATUS_NOT_FOUND or removes @node.  Which one it does
+ *        is not specified.
  * @node: Node to remove (normally cds_ft_iter_node(iter)).  It is
  *        dereferenced directly via @node->prev, so it must be live.  In
  *        concurrent mode, hold the RCU read-side lock continuously from

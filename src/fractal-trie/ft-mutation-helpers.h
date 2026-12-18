@@ -16260,7 +16260,12 @@ bool ft_point_needs_rederive(struct cds_ft *ft, struct cds_ft_iter *iter,
 	bool raised = !scope_rcu && ft_bulk_active(ft);
 	unsigned long gen;
 
-	/* The gate read (the scope's sample, or above), then @gate_gen. */
+	/*
+	 * The gate read (the scope's sample, or above), then @gate_gen.
+	 * cds_ft_remove's off-key check (ft_rm_iter_on_node) relies on
+	 * this barrier too.  It orders the user's lookup which returned the
+	 * node before the lookup of the iterator's key.
+	 */
 	cmm_smp_rmb();
 	gen = uatomic_load(&ft->gate_gen);
 	if (caa_likely(!raised && iter->gate_gen == gen))

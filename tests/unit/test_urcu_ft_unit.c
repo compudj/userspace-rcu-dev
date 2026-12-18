@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 464 in every build, and 544
+ * NR_TESTS_DLM_FAULT groups counted above: 465 in every build, and 545
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (544 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (545 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (464 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (465 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34894,6 +34894,96 @@ static int test_stored_key_len_move_limit(void)
 }
 
 /*
+ * A remove or a replace through an iterator which is not on the node's
+ * key returns NOT_FOUND, and the node stays.  The op takes the node's
+ * holder from the node, and the slot from the iterator's last key byte.
+ * The cases:
+ *  - remove "dxyz" through the keys "q", "" and "dx".  "dxyz" sits
+ *    below a compressed run, and each key is shorter than the run;
+ *  - remove "a" through an iterator moved from "a" to "b": the slot of
+ *    "b" holds the internal node of "bcb" and "bcc";
+ *  - remove and replace "a" through an empty iterator key, which has no
+ *    last byte.
+ */
+static int test_remove_iter_off_node_key(void)
+{
+	static const char *const keys[4] = { "a", "bcb", "bcc", "dxyz" };
+	static const char *const short_keys[3] = { "q", "", "dx" };
+	struct ft_test_node *n[4], *fresh = node_alloc(9);
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft = create_varlen_ft(&group);
+	enum cds_ft_status s;
+	int i, ret = 0;
+
+	rcu_read_lock();
+	for (i = 0; i < 4; i++) {
+		n[i] = node_alloc(i);
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+				strlen(keys[i]), &n[i]->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	for (i = 0; i < 3; i++) {
+		cds_ft_iter_set_key(iter, (const uint8_t *) short_keys[i],
+			strlen(short_keys[i]));
+		s = cds_ft_remove(ft, iter, &n[3]->node);
+		if (s != CDS_FT_STATUS_NOT_FOUND) {
+			fprintf(stderr, "iterator \"%s\" off \"dxyz\": "
+				"remove: %s\n", short_keys[i],
+				cds_ft_status_to_string(s));
+			ret = -1;
+		}
+	}
+	cds_ft_iter_set_key(iter, (const uint8_t *) "dxyz", 4);
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &n[3]->node) {
+		fprintf(stderr, "iterator off the node's key: \"dxyz\" is "
+			"gone\n");
+		ret = -1;
+	}
+	cds_ft_iter_set_key(iter, (const uint8_t *) "a", 1);
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK)
+		abort();
+	cds_ft_iter_set_key(iter, (const uint8_t *) "b", 1);
+	s = cds_ft_remove(ft, iter, &n[0]->node);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "iterator off the node's key: remove: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	cds_ft_iter_set_key(iter, NULL, 0);
+	s = cds_ft_remove(ft, iter, &n[0]->node);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "empty iterator key: remove: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	cds_ft_iter_set_key(iter, NULL, 0);
+	s = cds_ft_replace(ft, iter, &n[0]->node, &fresh->node);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "empty iterator key: replace: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	cds_ft_iter_set_key(iter, (const uint8_t *) "a", 1);
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &n[0]->node) {
+		fprintf(stderr, "iterator off the node's key: \"a\" is "
+			"gone\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	node_free(fresh);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -59379,6 +59469,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_bad_stored_key_len);
 	RUN_TEST(test_short_stored_key_len_move);
 	RUN_TEST(test_stored_key_len_move_limit);
+	RUN_TEST(test_remove_iter_off_node_key);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);
