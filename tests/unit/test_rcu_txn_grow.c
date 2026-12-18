@@ -14,8 +14,7 @@
  *  transaction spans PH1_TXN distinct words (> URCU_TXN_INIT,
  *  so the descriptor grows), many writers on a small array, half the
  *  ops pre-sizing with reserve() and half growing lazily.  Transfers
- *  are zero-sum, so a torn k-CAS shows as a non-zero total;
- *  multi-record descriptors also drive the steal/evict path.
+ *  are zero-sum, so a torn k-CAS shows as a non-zero total.
  *
  *  Phase 2 -- descriptor RELOCATION.  A small grow is extended in
  *  place, so the descriptor never moves and the "back-pointer
@@ -30,8 +29,8 @@
  *  realloc always relocates and poisons the old block) as a
  *  use-after-free in urcu_txn_desc_status().
  *
- * Slots never repeat a value (the engine's non-ABA precondition):
- * phase 1 packs a monotonic version per word (lf_bump); phase 2 only
+ * Phase 1 packs a version per word (lf_bump), so a slot repeats a value
+ * only after its version wraps, which happens on 32-bit.  Phase 2 only
  * ever increases a word.  QSBR flavor.
  */
 
@@ -79,17 +78,45 @@ static unsigned int xs(unsigned int x)
 }
 
 /*
- * Pack a signed value in the high 32 bits and a monotonic version in
- * the low bits (bit 0 stays clear for the engine's tag), so a word
- * never repeats a bit pattern.
+ * Pack a signed value at bit LF_VAL_SHIFT and up.  Pack a version in
+ * bits 1 to LF_VAL_SHIFT - 1, and keep bit 0 clear for the engine's
+ * tag.  Each write bumps the version, so a word does not repeat a bit
+ * pattern until its version wraps.
+ *
+ * A 64-bit word gives the value 32 bits and the version 31 bits.  A
+ * 32-bit word gives the value 22 bits and the version 9 bits.
+ *
+ * On 32-bit, the value field limits the op counts of this test.  An op
+ * moves a word by 3 at most, so |val| <= 3 x PH1_WORKERS x PH1_OPS =
+ * 240,000, below 2^21.  About 9 times more ops or a larger delta would
+ * overflow it.
+ *
+ * On 32-bit the version wraps after 512 writes to one word, so a word
+ * can repeat.  The engine does not need words to be unique: it commits
+ * by value-CAS, and its atomicity comes from freezing the records
+ * before the flip.  The zero-sum check reads only values, and each new
+ * word is its old word plus a delta.  So a repeated word does not
+ * change the sum.  The A-B-A phase of test_rcu_mcas checks the same for
+ * the primitive.  No check may rely on the version.
  */
-static intptr_t lf_val(uintptr_t w) { return (intptr_t) w >> 32; }
+#if CAA_BITS_PER_LONG == 64
+#define LF_VAL_SHIFT	32
+#else
+#define LF_VAL_SHIFT	10
+#endif
+#define LF_VER_MASK	((1UL << (LF_VAL_SHIFT - 1)) - 1)
+
+static intptr_t lf_val(uintptr_t w)
+{
+	return (intptr_t) w >> LF_VAL_SHIFT;	/* arithmetic shift sign-extends */
+}
+
 static uintptr_t lf_bump(uintptr_t w, intptr_t delta)
 {
 	intptr_t val = lf_val(w) + delta;
-	unsigned int ver = (unsigned int) ((w >> 1) & 0x7fffffffu) + 1;
-	return ((uintptr_t) (uint32_t) (int32_t) val << 32)
-		| ((uintptr_t) (ver & 0x7fffffffu) << 1);
+	unsigned long ver = ((w >> 1) & LF_VER_MASK) + 1;
+
+	return ((uintptr_t) val << LF_VAL_SHIFT) | ((ver & LF_VER_MASK) << 1);
 }
 
 static void *ph1_worker(void *arg)

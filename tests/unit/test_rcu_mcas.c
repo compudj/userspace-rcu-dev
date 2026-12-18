@@ -25,11 +25,11 @@
  * The phase also confirms the single-driver invariant drive == attempts (no op
  * drives a foreign transaction).
  *
- * Each slot packs a per-word monotonic version (see lf_bump below) so a stored
- * word never repeats a bit pattern, and bit 0 stays free for the engine's record
- * tag.  The versioning models the real target: slots holding RCU-managed
- * pointers cannot ABA.  QSBR flavor; every worker is an RCU reader so descriptors
- * stay alive while other writers wait on their proxies.
+ * Each slot packs a per-word version (see lf_bump below) so a stored word does
+ * not repeat a bit pattern until its version wraps, and bit 0 stays free for the
+ * engine's record tag.  The versioning models the real target: slots holding
+ * RCU-managed pointers cannot ABA.  QSBR flavor; every worker is an RCU reader
+ * so descriptors stay alive while other writers wait on their proxies.
  *
  * A-B-A tolerance: a final phase drops the version (g_aba_mode) so slot bit
  * patterns recur, deliberately reintroducing slot-value A-B-A, and checks the sum
@@ -143,12 +143,13 @@ static unsigned int xs(unsigned int x)
 }
 
 /*
- * Slot layout: [ value : top 32 bits | version : bits 1..31 | tag : bit 0 ].
- * Every successful write bumps the per-word version, so a word never repeats a
- * bit pattern.  This models the real target, where slots hold RCU-managed
- * pointers that cannot ABA (a freed node is not reused within a read-side
- * section, and a removed node is not re-linked before its grace period).  Plain
- * integer values, by contrast, ABA freely.
+ * Slot layout: [ value : bits LF_VAL_SHIFT and up | version : bits 1 to
+ * LF_VAL_SHIFT - 1 | tag : bit 0 ].
+ * Every successful write bumps the per-word version, so a word does not repeat
+ * a bit pattern until its version wraps.  This models the real target, where
+ * slots hold RCU-managed pointers that cannot ABA (a freed node is not reused
+ * within a read-side section, and a removed node is not re-linked before its
+ * grace period).  Plain integer values, by contrast, ABA freely.
  *
  * The A-B-A phase (g_aba_mode) drops the version deliberately, so a word's bit
  * pattern recurs with its value.  Under the single-driver engine that is safe --
@@ -156,20 +157,35 @@ static unsigned int xs(unsigned int x)
  * UNDECIDED and no foreign thread re-plants it, so a slot value cycling back to a
  * stale read's value cannot resurrect a retired install -- and that phase's
  * conservation check is what affirms it.
+ *
+ * A 64-bit word gives the value 32 bits and the version 31 bits.  A 32-bit word
+ * gives the value 22 bits and the version 9 bits.
+ *
+ * An op moves a word by 4 at most.  So |val| <= 4 x NR_WORKERS x MILD_OPS =
+ * 1,920,000, just below 2^21.  About 9% more ops would overflow it on 32-bit.
+ *
+ * The version wraps after 512 writes to one word.  A wrap is safe for the same
+ * reason as the A-B-A phase above.
  */
+#if CAA_BITS_PER_LONG == 64
+#define LF_VAL_SHIFT	32
+#else
+#define LF_VAL_SHIFT	10
+#endif
+#define LF_VER_MASK	((1UL << (LF_VAL_SHIFT - 1)) - 1)
+
 static intptr_t lf_val(uintptr_t w)
 {
-	return (intptr_t) w >> 32;		/* arithmetic shift sign-extends */
+	return (intptr_t) w >> LF_VAL_SHIFT;	/* arithmetic shift sign-extends */
 }
 
 static uintptr_t lf_bump(uintptr_t w, intptr_t delta)
 {
 	intptr_t val = lf_val(w) + delta;
-	unsigned int ver = g_aba_mode ? 0u :
-		(unsigned int) ((w >> 1) & 0x7fffffffu) + 1;
+	unsigned long ver = g_aba_mode ? 0ul :
+		((w >> 1) & LF_VER_MASK) + 1;
 
-	return ((uintptr_t) (uint32_t) (int32_t) val << 32)
-		| ((uintptr_t) (ver & 0x7fffffffu) << 1);
+	return ((uintptr_t) val << LF_VAL_SHIFT) | ((ver & LF_VER_MASK) << 1);
 }
 
 static void *worker(void *arg)

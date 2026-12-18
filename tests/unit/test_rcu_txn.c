@@ -90,23 +90,46 @@
 #define SW_PER_WORKER	4		/* private single-writer words per worker */
 
 /*
- * Slot layout mirrors test_rcu_mcas.c: [ value : top 32 bits | version : bits
- * 1..31 | tag : bit 0 ].  Every write bumps the per-word version so a word never
- * repeats a bit pattern (models RCU-managed pointers, which cannot ABA), and bit
- * 0 stays free for the engine's record tag.
+ * Slot layout mirrors test_rcu_mcas.c: [ value : bits LF_VAL_SHIFT and up |
+ * version : bits 1 to LF_VAL_SHIFT - 1 | tag : bit 0 ].  Every write bumps the
+ * per-word version, so a word does not repeat a bit pattern until its version
+ * wraps.  This models RCU-managed pointers, which cannot ABA.  Bit 0 stays free
+ * for the engine's record tag.
+ *
+ * A 64-bit word gives the value 32 bits and the version 31 bits.  A
+ * 32-bit word gives the value 22 bits and the version 9 bits.
+ *
+ * On 32-bit, the value field limits the op counts of this test.  An op
+ * moves a word by 3 at most, so |val| <= 3 x NR_WORKERS x MIX_OPS (or
+ * ALLMW_OPS) = 480,000, below 2^21.  About 4 times more ops or a larger
+ * delta would overflow it.
+ *
+ * On 32-bit the version wraps after 512 writes to one word, so a word
+ * can repeat.  The engine does not need words to be unique: it commits
+ * by value-CAS, and its atomicity comes from freezing the records
+ * before the flip.  The zero-sum check reads only values, and each new
+ * word is its old word plus a delta.  So a repeated word does not
+ * change the sum.  The A-B-A phase of test_rcu_mcas checks the same for
+ * the primitive.  No check may rely on the version.
  */
+#if CAA_BITS_PER_LONG == 64
+#define LF_VAL_SHIFT	32
+#else
+#define LF_VAL_SHIFT	10
+#endif
+#define LF_VER_MASK	((1UL << (LF_VAL_SHIFT - 1)) - 1)
+
 static intptr_t lf_val(uintptr_t w)
 {
-	return (intptr_t) w >> 32;		/* arithmetic shift sign-extends */
+	return (intptr_t) w >> LF_VAL_SHIFT;	/* arithmetic shift sign-extends */
 }
 
 static uintptr_t lf_bump(uintptr_t w, intptr_t delta)
 {
 	intptr_t val = lf_val(w) + delta;
-	unsigned int ver = (unsigned int) ((w >> 1) & 0x7fffffffu) + 1;
+	unsigned long ver = ((w >> 1) & LF_VER_MASK) + 1;
 
-	return ((uintptr_t) (uint32_t) (int32_t) val << 32)
-		| ((uintptr_t) (ver & 0x7fffffffu) << 1);
+	return ((uintptr_t) val << LF_VAL_SHIFT) | ((ver & LF_VER_MASK) << 1);
 }
 
 static unsigned int xs(unsigned int x)

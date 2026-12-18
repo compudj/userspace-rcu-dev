@@ -77,14 +77,46 @@ static unsigned int xs(unsigned int x)
 	x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x;
 }
 
-/* High 32 bits: signed value; low bits: per-word monotonic version. */
-static intptr_t lf_val(uintptr_t w) { return (intptr_t) w >> 32; }
+/*
+ * Pack a signed value at bit LF_VAL_SHIFT and up.  Pack a per-word
+ * version in bits 1 to LF_VAL_SHIFT - 1, and keep bit 0 clear for the
+ * engine's tag.
+ *
+ * A 64-bit word gives the value 32 bits and the version 31 bits.  A
+ * 32-bit word gives the value 22 bits and the version 9 bits.
+ *
+ * On 32-bit, the value field limits the op counts of this test.  Word 0
+ * grows the most: by 1 per narrow op and by (NR_WORDS - 1) x 2 per wide
+ * op.  So |val| <= NR_NARROW x NARROW_OPS + (NR_WORDS - 1) x 2 x
+ * NR_WIDE x WIDE_OPS = 162,000, below 2^21.  About 13 times more ops or
+ * a larger delta would overflow it.
+ *
+ * On 32-bit the version wraps after 512 writes to one word, so a word
+ * can repeat.  The engine does not need words to be unique: it commits
+ * by value-CAS, and its atomicity comes from freezing the records
+ * before the flip.  The sum check reads only values, and each new word
+ * is its old word plus a delta.  So a repeated word does not change the
+ * sum.  The A-B-A phase of test_rcu_mcas checks the same for the
+ * primitive.  No check may rely on the version.
+ */
+#if CAA_BITS_PER_LONG == 64
+#define LF_VAL_SHIFT	32
+#else
+#define LF_VAL_SHIFT	10
+#endif
+#define LF_VER_MASK	((1UL << (LF_VAL_SHIFT - 1)) - 1)
+
+static intptr_t lf_val(uintptr_t w)
+{
+	return (intptr_t) w >> LF_VAL_SHIFT;	/* arithmetic shift sign-extends */
+}
+
 static uintptr_t lf_bump(uintptr_t w, intptr_t delta)
 {
 	intptr_t val = lf_val(w) + delta;
-	unsigned int ver = (unsigned int) ((w >> 1) & 0x7fffffffu) + 1;
-	return ((uintptr_t) (uint32_t) (int32_t) val << 32)
-		| ((uintptr_t) (ver & 0x7fffffffu) << 1);
+	unsigned long ver = ((w >> 1) & LF_VER_MASK) + 1;
+
+	return ((uintptr_t) val << LF_VAL_SHIFT) | ((ver & LF_VER_MASK) << 1);
 }
 
 /*
