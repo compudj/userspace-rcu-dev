@@ -714,6 +714,8 @@ next_level:
 	iter->status = CDS_FT_STATUS_NOT_FOUND;
 
 end:
+	/* A rank pass lands on no cell: see ft_iter_key_from_upwalk. */
+	iter->ord_cell_node = NULL;
 	return iter->status;
 }
 
@@ -992,6 +994,8 @@ next_level:
 	iter->status = CDS_FT_STATUS_NOT_FOUND;
 
 end:
+	/* A rank pass lands on no cell: see ft_iter_key_from_upwalk. */
+	iter->ord_cell_node = NULL;
 	return iter->status;
 }
 
@@ -1270,6 +1274,7 @@ void ft_iter_restart(struct cds_ft_iter *iter, const uint8_t *key, size_t len,
 	iter->key_len = len;
 	iter->key_off = 0;
 	iter->node = node;
+	iter->ord_cell_node = NULL;
 	iter->cache_valid = false;
 	iter->path_len = 0;
 }
@@ -1844,6 +1849,8 @@ next_forward_level:
 	}
 
 end:
+	/* A rank pass lands on no cell: see ft_iter_key_from_upwalk. */
+	iter->ord_cell_node = NULL;
 	return iter->status;
 }
 
@@ -2466,6 +2473,8 @@ next_reverse_level:
 	}
 
 end:
+	/* A rank pass lands on no cell: see ft_iter_key_from_upwalk. */
+	iter->ord_cell_node = NULL;
 	return iter->status;
 }
 

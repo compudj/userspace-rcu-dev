@@ -2083,6 +2083,12 @@ found_minmax:
 		iter->status = ret_node ? CDS_FT_STATUS_OK : CDS_FT_STATUS_NOT_FOUND;
 	}
 end:
+	/*
+	 * A descent lands on no cell, so a cell cached for @iter->node comes
+	 * from an earlier op.  Forget it before the epilogue spells the key:
+	 * see ft_iter_key_from_upwalk.
+	 */
+	iter->ord_cell_node = NULL;
 	FT_TP(ineq_result, (int) mode,
 		input_key,
 		input_key && key_len <= ft->group->max_key_len ? key_len : 0,

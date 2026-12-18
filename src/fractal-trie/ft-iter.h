@@ -627,10 +627,17 @@ size_t ft_iter_upwalk_into_buf(struct cds_ft_iter *iter)
  * Otherwise iter_key already holds the key.  A new walk could then spell
  * a later key, from a move which committed after that key was read.
  *
- * During a move, the fixed-length test matches only a landing of the
- * current op.  So a descent to the node of an earlier landing does not
- * look like a landing.  This holds because each op ends in
- * iter_auto_invalidate_cache, which clears @ord_cell_node during a move.
+ * The fixed-length test must match only a landing of the current op.  A
+ * descent which ends on the node of an earlier landing must not look like
+ * a landing.  So each descent clears @ord_cell_node when it sets
+ * iter->node: the point descent, ft_ineq_descend and the rank passes.
+ * The ops after which the caller may leave its read-side section clear it
+ * too: see struct cds_ft_iter.
+ *
+ * During a move, an op can start with @ord_cell_node set.  This happens
+ * when an earlier op of the same read-side section ended before the gate
+ * rose.  This is safe: the gate waits a grace period for that section
+ * before any move commits.  See ft_iter_spell_key_coherent.
  */
 static inline_lookup
 bool ft_iter_key_from_upwalk(const struct cds_ft_iter *iter)
@@ -1939,6 +1946,13 @@ enum cds_ft_status cds_ft_iter_set_cache_mode(struct cds_ft_iter *iter,
 			iter->cache_valid = false;
 			iter_debug_path_clear(iter);
 			iter->path_len = 0;
+			/*
+			 * Forget the cell too, as cds_ft_iter_bind_key does.
+			 * The caller may now leave its read-side section, and
+			 * the cell may then be freed.  See struct cds_ft_iter.
+			 */
+			iter->ord_cell = NULL;
+			iter->ord_cell_node = NULL;
 		}
 		break;
 	default:

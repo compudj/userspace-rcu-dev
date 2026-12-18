@@ -704,6 +704,8 @@ end:
 		*result_node = found;
 	if (iter) {
 		iter->node = found;
+		/* A descent lands on no cell: see ft_iter_key_from_upwalk. */
+		iter->ord_cell_node = NULL;
 		iter->status = status;
 		iter->path_len = iter_path_len;
 		/*

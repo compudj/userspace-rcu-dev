@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 494 in every build, and 574
+ * NR_TESTS_DLM_FAULT groups counted above: 496 in every build, and 576
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (574 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (576 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (494 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (496 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -35755,6 +35755,268 @@ static int test_rekey_epilogue_key(void)
 	return ret;
 }
 
+/*
+ * Check that an iterator switched to UNCACHED forgets the cell it landed
+ * on.  The caller may then leave its read-side section, and the next op
+ * must not use that cell.
+ *
+ * The test uses one iterator, on the trie of test_rekey_epilogue_key.
+ * Inside one read-side section, the iterator looks up (05).  It then steps
+ * with cds_ft_next, which lands on the cell of S = (20 01 01).  The test
+ * switches the iterator to UNCACHED and leaves the section.
+ *
+ * Then the test raises the move gate and calls cds_ft_lookup_ge from the
+ * current key, (20 01 01).  The hooks of test_rekey_epilogue_key move N20,
+ * the internal node of (20), to (10).  They do so at the first up-walk
+ * step after the first of the two descents.  A lookup which still uses the
+ * cell of the first section spells the key of S with an up-walk from it.
+ * After the move, that walk gives (10 01 01), which is below the search
+ * key.
+ *
+ * The lookup must return a result which was right before or after the
+ * move.  Before the move, it is S at (20 01 01).  After the move, it is
+ * (30).  The hooks exist only in an rcu-debug build.  Other builds skip the
+ * test.
+ */
+static void rpc_lookup_ge(struct cds_ft *ft, uint64_t probe,
+		struct rte_res *r)
+{
+	struct cds_ft_iter *iter;
+	uint8_t k[8];
+
+	cds_ft_u64_to_key(ft, probe, k, CDS_FT_LEN_DEFAULT);
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	cds_ft_iter_set_key(iter, k, 8);
+	rcu_read_lock();
+	r->st = cds_ft_lookup_ge(ft, iter);
+	r->node = r->st == CDS_FT_STATUS_OK ? cds_ft_iter_node(iter) : NULL;
+	r->key = r->node ? rtu_iter_key(ft, iter) : 0;
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+}
+
+/*
+ * Position @iter on S with a cell step from (05), then switch it to
+ * UNCACHED.  Return the node of S, or NULL on an unexpected result.
+ */
+static struct cds_ft_node *rpc_land_on_s(struct cds_ft *ft,
+		struct cds_ft_iter *iter)
+{
+	struct cds_ft_node *s = NULL;
+	uint8_t k[8];
+
+	cds_ft_u64_to_key(ft, rtu_key(0x05, 0, 0, 0, 0, 0), k,
+			CDS_FT_LEN_DEFAULT);
+	cds_ft_iter_set_key(iter, k, 8);
+	rcu_read_lock();
+	if (cds_ft_lookup(ft, iter) == CDS_FT_STATUS_OK &&
+			cds_ft_next(ft, iter) == CDS_FT_STATUS_OK &&
+			rtu_iter_key(ft, iter) == rtu_key(0x20, 1, 1, 0, 0, 0))
+		s = cds_ft_iter_node(iter);
+	if (cds_ft_iter_set_cache_mode(iter, CDS_FT_ITER_UNCACHED) !=
+			CDS_FT_STATUS_OK)
+		s = NULL;
+	rcu_read_unlock();
+	return s;
+}
+
+static int test_rekey_uncached_stale_cell(void)
+{
+	static const unsigned int keys[][3] = {
+		{ 0x05, 0, 0 }, { 0x20, 1, 1 }, { 0x20, 1, 2 },
+		{ 0x20, 2, 0 }, { 0x30, 0, 0 },
+	};
+	const uint64_t key_s = rtu_key(0x20, 1, 1, 0, 0, 0);
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct rte_res before, torn, after;
+	struct cds_ft_iter *iter;
+	struct cds_ft_node *s;
+	struct cds_ft *ft;
+	unsigned int i;
+	int ret = 0;
+
+	if (!_cds_ft_debug_upwalk_step_set_hook ||
+			!_cds_ft_debug_two_descents_set_hook) {
+		diag("rekey uncached stale cell: no hook in this build; "
+			"skipped");
+		return 0;
+	}
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 8) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, true) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		uint64_t k = rtu_key(keys[i][0], keys[i][1], keys[i][2],
+				0, 0, 0);
+
+		if (insert_u64(ft, k, node_alloc(k)) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();
+	rpc_lookup_ge(ft, key_s, &before);
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	s = rpc_land_on_s(ft, iter);
+	if (!s || s != before.node) {
+		fprintf(stderr, "rekey uncached stale cell: the step from "
+			"(05) did not land on S\n");
+		ret = -1;
+		cds_ft_iter_destroy(iter);
+		goto end;
+	}
+
+	_cds_ft_debug_move_gate_enter(ft);
+	rte_ft = ft;
+	rte_armed = 0;
+	rte_fired = 0;
+	_cds_ft_debug_two_descents_set_hook(rte_two_descents_hook);
+	_cds_ft_debug_upwalk_step_set_hook(rte_upwalk_hook);
+	rcu_read_lock();
+	torn.st = cds_ft_lookup_ge(ft, iter);
+	torn.node = torn.st == CDS_FT_STATUS_OK ? cds_ft_iter_node(iter) :
+		NULL;
+	torn.key = torn.node ? rtu_iter_key(ft, iter) : 0;
+	rcu_read_unlock();
+	_cds_ft_debug_upwalk_step_set_hook(NULL);
+	_cds_ft_debug_two_descents_set_hook(NULL);
+	rte_ft = NULL;
+	_cds_ft_debug_move_gate_exit(ft);
+	cds_ft_iter_destroy(iter);
+	if (!rte_fired) {
+		/* No up-walk after the first pass: do the move now. */
+		uint8_t src[1] = { 0x20 }, dst[1] = { 0x10 };
+
+		_cds_ft_debug_move_gate_enter(ft);
+		if (_cds_ft_debug_rekey_graft_simple(ft, src, 1, dst, 1) != 0)
+			rte_fired = -1;
+		_cds_ft_debug_move_gate_exit(ft);
+	}
+	rpc_lookup_ge(ft, key_s, &after);
+
+	if (rte_fired < 0) {
+		fprintf(stderr, "rekey uncached stale cell: the move "
+			"failed\n");
+		ret = -1;
+	} else if (!rte_eq(&torn, &before) && !rte_eq(&torn, &after)) {
+		fprintf(stderr, "rekey uncached stale cell (hook %s): "
+			"lookup_ge returned a result which was never right:\n",
+			rte_fired ? "fired" : "did not fire");
+		rte_print("before", &before);
+		rte_print("torn", &torn);
+		rte_print("after", &after);
+		ret = -1;
+	}
+end:
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Check that an iterator switched to UNCACHED does not use a cell which
+ * compaction freed.  The trie has no rekey.
+ *
+ * The iterator lands on the cell of S = (20 01 01) with a cds_ft_next
+ * step, then switches to UNCACHED.  Outside any read-side section,
+ * cds_ft_compact moves every cell of the trie and frees the old ones after
+ * a grace period.  rcu_barrier waits for these frees.  The test then
+ * inserts more keys, so that new cells can take the freed memory.
+ *
+ * Then cds_ft_lookup_ge from the current key must return S at (20 01 01).
+ * A lookup which spells the key with an up-walk from the freed cell reads
+ * freed memory.  It can return another key, or crash.
+ */
+static int test_iter_uncached_compact_freed_cell(void)
+{
+	static const unsigned int keys[][3] = {
+		{ 0x05, 0, 0 }, { 0x20, 1, 1 }, { 0x20, 1, 2 },
+		{ 0x20, 2, 0 }, { 0x30, 0, 0 },
+	};
+	const uint64_t key_s = rtu_key(0x20, 1, 1, 0, 0, 0);
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct rte_res before, res;
+	struct cds_ft_iter *iter;
+	struct cds_ft_node *s;
+	struct cds_ft *ft;
+	unsigned int i;
+	int ret = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 8) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, true) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		uint64_t k = rtu_key(keys[i][0], keys[i][1], keys[i][2],
+				0, 0, 0);
+
+		if (insert_u64(ft, k, node_alloc(k)) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();
+	rpc_lookup_ge(ft, key_s, &before);
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	s = rpc_land_on_s(ft, iter);
+	if (!s || s != before.node) {
+		fprintf(stderr, "uncached compact freed cell: the step from "
+			"(05) did not land on S\n");
+		ret = -1;
+		goto out_iter;
+	}
+	if (cds_ft_compact(ft) != CDS_FT_COMPACT_DONE) {
+		fprintf(stderr, "uncached compact freed cell: the "
+			"compaction did not finish\n");
+		ret = -1;
+		goto out_iter;
+	}
+	rcu_barrier();
+	rcu_read_lock();
+	for (i = 0; i < 64; i++) {
+		uint64_t k = rtu_key(0x40 + i, i, 0, 0, 0, 0);
+
+		if (insert_u64(ft, k, node_alloc(k)) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	res.st = cds_ft_lookup_ge(ft, iter);
+	res.node = res.st == CDS_FT_STATUS_OK ? cds_ft_iter_node(iter) : NULL;
+	res.key = res.node ? rtu_iter_key(ft, iter) : 0;
+	rcu_read_unlock();
+	if (!rte_eq(&res, &before)) {
+		fprintf(stderr, "uncached compact freed cell: lookup_ge "
+			"returned a wrong result:\n");
+		rte_print("want", &before);
+		rte_print("got", &res);
+		ret = -1;
+	}
+out_iter:
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
 static int test_two_descents_gate_lowered_reraise(void)
 {
 	int ret;
@@ -62111,6 +62373,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_torn_descent_candidate);
 	RUN_TEST(test_rekey_torn_upwalk_skip);
 	RUN_TEST(test_rekey_epilogue_key);
+	RUN_TEST(test_rekey_uncached_stale_cell);
+	RUN_TEST(test_iter_uncached_compact_freed_cell);
 	RUN_TEST(test_iter_stale_after_rekey);
 	RUN_TEST(test_iter_stale_after_rekey_walk);
 	RUN_TEST(test_iter_stale_after_rekey_ext);

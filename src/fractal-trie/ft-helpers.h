@@ -489,13 +489,23 @@ struct cds_ft_iter {
 	 * the head's leaf each step.
 	 *
 	 * @ord_cell_node records the node the cell was cached for.  The cache
-	 * is honoured only while @ord_cell_node == iter->node.  A point lookup
-	 * or a descent that re-seeded iter->node leaves a mismatch.  The first
-	 * step then re-enters the walk via iter->node->prev.  That is the one
-	 * leaf touch per walk entry.
+	 * is honoured only while @ord_cell_node == iter->node.  Only a cell
+	 * landing (ft_ord_cell_iter_land) sets @ord_cell_node.  Each descent
+	 * clears it when it sets iter->node.  The first step after a descent
+	 * then re-enters the walk via iter->node->prev.  That is the one leaf
+	 * touch per walk entry.
 	 *
-	 * No stale cell is dereferenced: validity is a node-pointer compare,
-	 * not a cell read.
+	 * The node compare does not prove that the cell is live.  Compaction
+	 * can move the cell and free it once the caller leaves its read-side
+	 * section.  A descent can then end on the same node.  The descent
+	 * clear covers that case.  As a second guard, every op after which the
+	 * caller may leave its read-side section clears @ord_cell_node too.
+	 * ft_ord_cell_cursor compares only the nodes, so no path can then
+	 * reach the old cell.  These ops are:
+	 *  - cds_ft_iter_set_key and cds_ft_iter_bind_key;
+	 *  - cds_ft_iter_set_cache_mode, when it switches to UNCACHED;
+	 *  - iter_auto_invalidate_cache, on an UNCACHED iterator or during a
+	 *    move.
 	 */
 	struct ft_ord_cell *ord_cell;
 	struct cds_ft_node *ord_cell_node;
