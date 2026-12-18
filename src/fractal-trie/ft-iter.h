@@ -832,6 +832,18 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
  *    (ft_ord_endpoint_moving), and ft_ineq_two_pass descends from the key.
  * An always-coherent trie keeps no position: its gate is always up.
  *
+ * Two rules keep this true:
+ *  - Every public iterator op which changes the position must end in
+ *    iter_auto_invalidate_cache, as the first case above says.  On an
+ *    always-coherent trie, nothing else drops the position.  A new op
+ *    without it breaks the argument above.
+ *  - A QSBR thread must not keep a cached position across its own call to
+ *    a bulk op, as across any other quiescent state.  The bulk op waits
+ *    for the grace period of the gate, and that wait is a quiescent state
+ *    of the calling thread.  So the grace period does not wait for the
+ *    caller's own section.  The gate aborts a bulk op called inside a
+ *    read-side section, but it cannot see a QSBR read-side section.
+ *
  * So the second walk is a guard for a future caller which walks during a
  * move.  That caller needs more: compare the visited nodes (struct
  * ft_visit_witness), and treat a walk result of 0, or two lengths that
