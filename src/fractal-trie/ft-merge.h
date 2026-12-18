@@ -1199,7 +1199,7 @@ struct cds_ft_inode_flag *ft_merge_build(struct ft_merge_ctx *c,
 /*
  * Read-only pre-pass that mirrors the control flow of ft_merge_build.  It
  * accumulates upper bounds for ft_glue_reserve, so that the build never
- * asserts on a full inline floor.  No allocation, no mutation.
+ * finds a glue array full.  No allocation, no mutation.
  */
 static
 void ft_merge_count(struct cds_ft *ft, struct cds_ft_inode_flag *S, unsigned int off_s,

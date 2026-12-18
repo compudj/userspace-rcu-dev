@@ -25600,6 +25600,28 @@ struct ft_glue_fidx {
 	int cap;		/* entries @key and @next have room for */
 };
 
+/*
+ * Abort when an append would pass the room of a glue array.  The room is
+ * the inline floor, or what the op reserved with ft_glue_reserve() (see
+ * "Inline floor sizing").  A short room is a library bug.  Check it in
+ * every build: the append would write past the array, on the stack or on
+ * the heap.
+ */
+static __attribute__((noreturn, noinline, cold))
+void ft_glue_cap_overflow(const char *what, int nr, int cap)
+{
+	fprintf(stderr, "FT GLUE OVERFLOW: %s: %d entries, room for %d\n",
+		what, nr, cap);
+	fflush(stderr);
+	abort();
+}
+
+#define FT_GLUE_CAP_CHECK(g, nr, cap)					\
+	do {								\
+		if (caa_unlikely((g)->nr >= (g)->cap))			\
+			ft_glue_cap_overflow(#nr, (g)->nr, (g)->cap);	\
+	} while (0)
+
 struct ft_glue {
 	/*
 	 * The exclusive source trie of a graft, or NULL.  The build retires
@@ -27022,7 +27044,7 @@ static
 void ft_glue_track(struct ft_glue *g,
 		struct cds_ft_inode_flag *nf)
 {
-	assert(g->nr_built < g->cap_built);
+	FT_GLUE_CAP_CHECK(g, nr_built, cap_built);
 	/*
 	 * PLAIN forms only.  A SKIP pointer encodes the CHILD's address.  So
 	 * the abort path's kind dispatch would free the wrong node (the 2.1
@@ -28896,7 +28918,7 @@ void ft_glue_defer_edge_origin(struct cds_ft *ft, struct ft_glue *g,
 			return;
 		}
 	}
-	assert(g->nr_deferred < g->cap_deferred);
+	FT_GLUE_CAP_CHECK(g, nr_deferred, cap_deferred);
 	g->deferred[g->nr_deferred].child = child;
 	g->deferred[g->nr_deferred].parent = parent;
 	g->deferred[g->nr_deferred].slot = slot;
@@ -29088,7 +29110,7 @@ static
 void ft_glue_defer_free(struct ft_glue *g,
 		void *node, bool compressed)
 {
-	assert(g->nr_free < g->cap_free);
+	FT_GLUE_CAP_CHECK(g, nr_free, cap_free);
 	g->free_list[g->nr_free].node = node;
 	g->free_list[g->nr_free].compressed = compressed;
 	g->free_list[g->nr_free].retired = true;
@@ -29138,7 +29160,7 @@ static
 void ft_glue_defer_free_fenced(struct ft_glue *g,
 		void *node, bool compressed, const struct ft_held_anchor *h)
 {
-	assert(g->nr_free < g->cap_free);
+	FT_GLUE_CAP_CHECK(g, nr_free, cap_free);
 	g->free_list[g->nr_free].node = node;
 	g->free_list[g->nr_free].compressed = compressed;
 	g->free_list[g->nr_free].retired = true;
@@ -31654,7 +31676,7 @@ void ft_glue_record_splice(struct ft_glue *g,
 		struct cds_ft_node *dst_head,
 		struct cds_ft_node *src_head)
 {
-	assert(g->nr_splices < g->cap_splices);
+	FT_GLUE_CAP_CHECK(g, nr_splices, cap_splices);
 	g->splices[g->nr_splices].dst_head = dst_head;
 	g->splices[g->nr_splices].src_head = src_head;
 	g->splices[g->nr_splices].src_cell = NULL;
