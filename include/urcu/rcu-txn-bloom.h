@@ -34,6 +34,7 @@
  */
 
 #include <stdint.h>
+#include <urcu/compiler.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -68,6 +69,18 @@ extern "C" {
 #endif
 
 #define URCU_TXN_BLOOM_BITS	(64ULL * URCU_TXN_BLOOM_WORDS)
+
+/*
+ * A slot holds a pointer, so its address is aligned on sizeof(void *).
+ * The hash drops these low bits, which are always zero.  Dropping more
+ * would give two adjacent slots the same key.
+ */
+#if CAA_BITS_PER_LONG == 64
+# define URCU_TXN_BLOOM_SLOT_SHIFT	3
+#else
+# define URCU_TXN_BLOOM_SLOT_SHIFT	2
+#endif
+
 /*
  * Two INDEPENDENT hashes of the slot.  A single multiply leaves the k derived
  * positions correlated (slot addresses are aligned and clustered).
@@ -81,7 +94,7 @@ extern "C" {
 static inline
 void urcu_txn__ryw_bloom_h1h2(void **slot, uint64_t *h1, uint64_t *h2)
 {
-	uint64_t x = (uint64_t) (uintptr_t) slot >> 3;	/* slots are pointer-aligned */
+	uint64_t x = (uint64_t) (uintptr_t) slot >> URCU_TXN_BLOOM_SLOT_SHIFT;
 
 	x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
 	x ^= x >> 27; x *= 0x94d049bb133111ebULL;
