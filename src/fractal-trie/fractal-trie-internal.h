@@ -3379,14 +3379,15 @@ struct cds_ft {
 	bool speculative_key_offset_active;
 
 	/*
-	 * REKEY (in-trie move) coherence, opt-in per-trie (doc:
-	 * rekey-second-walk).
+	 * REKEY (in-trie move) coherence, opt-in per-trie (see the header
+	 * comment of ft-lookup.h).
 	 *
-	 * When true, every EXACT lookup on this trie runs a second walk: the
-	 * parent-pointer up-walk that rematerializes the key from the leaf.
-	 * The lookup compares those bytes against the ones it descended
-	 * with.  A mismatch means that a concurrent rekey restructured the
-	 * descent's path, so the reader re-descends from the root.
+	 * When true, the exact, partial and longest-match lookups on this
+	 * trie descend twice while a move is in flight
+	 * (ft_lookup_two_descents).  So do the range lookups and, with rank
+	 * stats, the rank queries.  A disagreement means that a concurrent
+	 * rekey restructured the descent's path, so the reader descends
+	 * again from the root.
 	 *
 	 * This is what lets a same-trie merge_at move a subtree with a
 	 * fallible reattach commit.  Readers self-verify instead of relying
@@ -3427,8 +3428,8 @@ struct cds_ft {
 	 * the steady-state reader on the fast path.  In this mode that trade
 	 * is the wrong way round.
 	 *
-	 * The price: every exact lookup on such a trie always runs the
-	 * second walk.  That is the cost of rekey under an exclusion that
+	 * The price: every lookup on the coherent path always descends
+	 * twice.  That is the cost of rekey under an exclusion that
 	 * the library does not own.
 	 */
 	bool rekey_always_coherent;

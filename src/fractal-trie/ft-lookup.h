@@ -20,6 +20,9 @@
  * REKEY-COHERENT POINT LOOKUPS: TWO FORWARD DESCENTS.
  * ===========================================================================
  *
+ * The exact, partial and longest-match lookups take this path.  The
+ * candidate lookup does not.
+ *
  * FIRST, the MODE GATE (struct cds_ft::move_active).  With no move in flight
  * the coherent entry points tail-call the ordinary specialization.  The whole
  * mechanism then costs one load of a quiet word.  This is sound because a
@@ -127,14 +130,21 @@ static void (*ft_coherent_entry_hook)(struct cds_ft *ft);
  * retrying after the move has ended (test_two_descents_gate_lowered).
  * An always-coherent trie has no gate grace period, so the second reason
  * does not hold there.  Its readers retry until a pair agrees.
+ *
+ * @tracking selects the exact, partial or longest-match descent.  The
+ * match length and node of a partial or longest-match descent go to
+ * @match_len and @match_node.  A pair then agrees only if both descents
+ * also found the same match length and node.
  */
 static
 enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len, size_t key_readable_pad,
 		struct cds_ft_node **result_node, struct cds_ft_iter *iter,
-		bool skip_compressed)
+		enum ft_prefix_tracking tracking, size_t *match_len,
+		struct cds_ft_node **match_node, bool skip_compressed)
 {
-	struct cds_ft_node *n1 = NULL, *n2 = NULL;
+	struct cds_ft_node *n1 = NULL, *n2 = NULL, *m1 = NULL, *m2 = NULL;
+	size_t l1 = 0, l2 = 0;
 	struct ft_visit_witness w1, w2;
 	enum cds_ft_status st1, st2;
 	unsigned long window, cur;
@@ -148,37 +158,39 @@ enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
 	for (;;) {
 		ft_witness_init(&w1);
 		st1 = do_cds_ft_lookup_precise_wit(ft, key, key_len,
-				key_readable_pad, &n1, iter, &w1,
-				skip_compressed);
+				key_readable_pad, &n1, iter, tracking, &l1,
+				&m1, &w1, skip_compressed);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 		if (caa_unlikely(ft_two_descents_hook != NULL))
 			ft_two_descents_hook(ft);
 #endif
 		ft_witness_init(&w2);
 		st2 = do_cds_ft_lookup_precise_wit(ft, key, key_len,
-				key_readable_pad, &n2, iter, &w2,
-				skip_compressed);
+				key_readable_pad, &n2, iter, tracking, &l2,
+				&m2, &w2, skip_compressed);
 		/*
 		 * Fault injection last: it must not consume its countdown on a
 		 * pair that genuinely disagreed.
 		 */
-		if (caa_likely(st1 == st2 && n1 == n2 &&
-				ft_witness_equal(&w1, &w2) &&
-				!ft_rekey_fault_miss())) {
-			if (result_node)
-				*result_node = n2;
-			return st2;
-		}
+		if (caa_likely(st1 == st2 && n1 == n2 && l1 == l2 &&
+				m1 == m2 && ft_witness_equal(&w1, &w2) &&
+				!ft_rekey_fault_miss()))
+			goto done;
 		cur = ft_move_window(ft);
 		if (!cur || cur != window)
 			break;
 	}
-	ft_witness_init(&w1);
-	st1 = do_cds_ft_lookup_precise_wit(ft, key, key_len, key_readable_pad,
-			&n1, iter, &w1, skip_compressed);
+	ft_witness_init(&w2);
+	st2 = do_cds_ft_lookup_precise_wit(ft, key, key_len, key_readable_pad,
+			&n2, iter, tracking, &l2, &m2, &w2, skip_compressed);
+done:
 	if (result_node)
-		*result_node = n1;
-	return st1;
+		*result_node = n2;
+	if (match_len)
+		*match_len = l2;
+	if (match_node)
+		*match_node = m2;
+	return st2;
 }
 
 /*
@@ -202,7 +214,8 @@ enum cds_ft_status ft_lookup_precise_coherent_sc(struct cds_ft *ft,
 		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	return ft_lookup_two_descents(ft, key, key_len, key_readable_pad,
-			result_node, NULL, true);
+			result_node, NULL, FT_PREFIX_TRACK_NONE, NULL, NULL,
+			true);
 }
 
 static
@@ -218,7 +231,8 @@ enum cds_ft_status ft_lookup_precise_coherent_nosc(struct cds_ft *ft,
 		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	return ft_lookup_two_descents(ft, key, key_len, key_readable_pad,
-			result_node, NULL, false);
+			result_node, NULL, FT_PREFIX_TRACK_NONE, NULL, NULL,
+			false);
 }
 
 #ifdef FEATURE_FT_KEY_MAP
@@ -244,6 +258,7 @@ enum cds_ft_status ft_lookup_key_coherent_nonidentity(struct cds_ft *ft,
 	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
 	return ft_lookup_two_descents(ft, ordinals, key_len,
 			FT_KEY_READABLE_PAD, result_node, NULL,
+			FT_PREFIX_TRACK_NONE, NULL, NULL,
 			ft_group_skip_compressed(ft->group));
 }
 #endif /* FEATURE_FT_KEY_MAP */
@@ -345,7 +360,7 @@ enum cds_ft_status ft_lookup_iter_precise_coherent_sc(struct cds_ft *ft,
 	FT_TP_ITER_KEY(lookup_enter, iter);
 	memcpy(search, iter_key(iter), klen);
 	status = ft_lookup_two_descents(ft, search, klen, FT_KEY_READABLE_PAD,
-			NULL, iter, true);
+			NULL, iter, FT_PREFIX_TRACK_NONE, NULL, NULL, true);
 	FT_TP(lookup_exit, (int) status);
 	return status;
 }
@@ -370,7 +385,7 @@ enum cds_ft_status ft_lookup_iter_precise_coherent_nosc(struct cds_ft *ft,
 	FT_TP_ITER_KEY(lookup_enter, iter);
 	memcpy(search, iter_key(iter), klen);
 	status = ft_lookup_two_descents(ft, search, klen, FT_KEY_READABLE_PAD,
-			NULL, iter, false);
+			NULL, iter, FT_PREFIX_TRACK_NONE, NULL, NULL, false);
 	FT_TP(lookup_exit, (int) status);
 	return status;
 }
@@ -468,6 +483,97 @@ enum cds_ft_status ft_lookup_partial_key_nonidentity(struct cds_ft *ft,
 }
 #endif /* FEATURE_FT_KEY_MAP */
 
+/*
+ * The REKEY-coherent partial_key entry points, installed on
+ * ft->lookup_partial_key_fn when ft->rekey_coherence.  With no move in
+ * flight, they call the plain specialization.  Otherwise they run the
+ * two descents with partial tracking.  The caller of the helper has
+ * resolved and checked @key_len, and holds the read lock.
+ */
+static
+enum cds_ft_status ft_lookup_partial_key_two_descents(struct cds_ft *ft,
+		const uint8_t *key, size_t key_len, size_t *match_len,
+		struct cds_ft_node **result_node, bool skip_compressed)
+{
+	struct cds_ft_node *partial_node = NULL;
+	size_t partial_len = 0;
+
+	ft_lookup_two_descents(ft, key, key_len, 0, NULL, NULL,
+			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node,
+			skip_compressed);
+	*match_len = partial_len;
+	*result_node = partial_node;
+	return partial_node ? CDS_FT_STATUS_OK : CDS_FT_STATUS_NOT_FOUND;
+}
+
+static
+enum cds_ft_status ft_lookup_partial_key_coherent_sc(struct cds_ft *ft,
+		const uint8_t *key, size_t _key_len, size_t *match_len,
+		struct cds_ft_node **result_node)
+{
+	size_t key_len;
+
+	if (caa_likely(!ft_move_active(ft)))
+		return ft_lookup_partial_key_sc(ft, key, _key_len, match_len,
+				result_node);
+	key_len = ft_key_len(ft, _key_len);
+	if (!valid_key_len(ft, key_len)) {
+		*match_len = 0;
+		*result_node = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
+	CDS_FT_SCOPED_READER(ft);
+	return ft_lookup_partial_key_two_descents(ft, key, key_len, match_len,
+			result_node, true);
+}
+
+static
+enum cds_ft_status ft_lookup_partial_key_coherent_nosc(struct cds_ft *ft,
+		const uint8_t *key, size_t _key_len, size_t *match_len,
+		struct cds_ft_node **result_node)
+{
+	size_t key_len;
+
+	if (caa_likely(!ft_move_active(ft)))
+		return ft_lookup_partial_key_nosc(ft, key, _key_len, match_len,
+				result_node);
+	key_len = ft_key_len(ft, _key_len);
+	if (!valid_key_len(ft, key_len)) {
+		*match_len = 0;
+		*result_node = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
+	CDS_FT_SCOPED_READER(ft);
+	return ft_lookup_partial_key_two_descents(ft, key, key_len, match_len,
+			result_node, false);
+}
+
+#ifdef FEATURE_FT_KEY_MAP
+static
+enum cds_ft_status ft_lookup_partial_key_coherent_nonidentity(
+		struct cds_ft *ft, const uint8_t *key, size_t _key_len,
+		size_t *match_len, struct cds_ft_node **result_node)
+{
+	uint8_t ordinals[FT_MAX_KEY_LEN];
+	size_t key_len;
+
+	if (caa_likely(!ft_move_active(ft)))
+		return ft_lookup_partial_key_nonidentity(ft, key, _key_len,
+				match_len, result_node);
+	key_len = ft_key_len(ft, _key_len);
+	if (!valid_key_len(ft, key_len)) {
+		*match_len = 0;
+		*result_node = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
+	CDS_FT_SCOPED_READER(ft);
+	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
+	return ft_lookup_partial_key_two_descents(ft, ordinals, key_len,
+			match_len, result_node,
+			ft_group_skip_compressed(ft->group));
+}
+#endif /* FEATURE_FT_KEY_MAP */
+
 FT_LOOKUP_DISPATCH("lookup_partial_key")
 enum cds_ft_status cds_ft_lookup_partial_key(struct cds_ft *ft,
 		const uint8_t *key, size_t _key_len, size_t *match_len,
@@ -475,6 +581,27 @@ enum cds_ft_status cds_ft_lookup_partial_key(struct cds_ft *ft,
 {
 	return (*ft->lookup_partial_key_fn)(ft, key, _key_len, match_len,
 			result_node);
+}
+
+/*
+ * Helper: write the partial descent's result back into @iter.
+ */
+static inline
+enum cds_ft_status ft_lookup_partial_iter_finish(enum cds_ft_status status,
+		size_t partial_len, struct cds_ft_node *partial_node,
+		struct cds_ft_iter *iter)
+{
+	if (caa_unlikely(status < 0)) {
+		/* The descent refused the key. */
+		iter->node = NULL;
+		iter->status = status;
+		return status;
+	}
+	iter->node = partial_node;
+	iter->key_len = partial_len;
+	iter->path_len = partial_len + 1;
+	iter->status = partial_node ? CDS_FT_STATUS_OK : CDS_FT_STATUS_NOT_FOUND;
+	return iter->status;
 }
 
 /*
@@ -493,17 +620,8 @@ enum cds_ft_status ft_lookup_partial_iter_sc(struct cds_ft *ft,
 	status = do_cds_ft_lookup_nodc_sc(ft, iter_key(iter), iter->key_len,
 			FT_KEY_READABLE_PAD, NULL, iter,
 			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node);
-	if (caa_unlikely(status < 0)) {
-		/* The descent refused the key. */
-		iter->node = NULL;
-		iter->status = status;
-		return status;
-	}
-	iter->node = partial_node;
-	iter->key_len = partial_len;
-	iter->path_len = partial_len + 1;
-	iter->status = partial_node ? CDS_FT_STATUS_OK : CDS_FT_STATUS_NOT_FOUND;
-	return iter->status;
+	return ft_lookup_partial_iter_finish(status, partial_len, partial_node,
+			iter);
 }
 
 static FT_LOOKUP_SLOW_PATH("lookup_partial")
@@ -518,17 +636,56 @@ enum cds_ft_status ft_lookup_partial_iter_nosc(struct cds_ft *ft,
 	status = do_cds_ft_lookup_nodc_nosc(ft, iter_key(iter), iter->key_len,
 			FT_KEY_READABLE_PAD, NULL, iter,
 			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node);
-	if (caa_unlikely(status < 0)) {
-		/* The descent refused the key. */
-		iter->node = NULL;
-		iter->status = status;
-		return status;
-	}
-	iter->node = partial_node;
-	iter->key_len = partial_len;
-	iter->path_len = partial_len + 1;
-	iter->status = partial_node ? CDS_FT_STATUS_OK : CDS_FT_STATUS_NOT_FOUND;
-	return iter->status;
+	return ft_lookup_partial_iter_finish(status, partial_len, partial_node,
+			iter);
+}
+
+/*
+ * REKEY-coherent partial (iter form), installed on
+ * ft->lookup_partial_iter_fn when ft->rekey_coherence.  The search key is
+ * copied first, as in ft_lookup_iter_precise_coherent_sc: a descent may
+ * write the found key into iter_key(iter).  The entry points send a
+ * length which does not fit the copy to the plain descent, which
+ * refuses it.
+ */
+static
+enum cds_ft_status ft_lookup_partial_iter_two_descents(struct cds_ft *ft,
+		struct cds_ft_iter *iter, bool skip_compressed)
+{
+	uint8_t search[FT_MAX_KEY_LEN];
+	struct cds_ft_node *partial_node = NULL;
+	enum cds_ft_status status;
+	size_t klen = iter->key_len;
+	size_t partial_len = 0;
+
+	CDS_FT_SCOPED_READER(ft);
+	memcpy(search, iter_key(iter), klen);
+	status = ft_lookup_two_descents(ft, search, klen,
+			FT_KEY_READABLE_PAD, NULL, iter,
+			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node,
+			skip_compressed);
+	return ft_lookup_partial_iter_finish(status, partial_len, partial_node,
+			iter);
+}
+
+static
+enum cds_ft_status ft_lookup_partial_iter_coherent_sc(struct cds_ft *ft,
+		struct cds_ft_iter *iter)
+{
+	if (caa_likely(!ft_move_active(ft)) ||
+			caa_unlikely(!valid_key_len(ft, iter->key_len)))
+		return ft_lookup_partial_iter_sc(ft, iter);
+	return ft_lookup_partial_iter_two_descents(ft, iter, true);
+}
+
+static
+enum cds_ft_status ft_lookup_partial_iter_coherent_nosc(struct cds_ft *ft,
+		struct cds_ft_iter *iter)
+{
+	if (caa_likely(!ft_move_active(ft)) ||
+			caa_unlikely(!valid_key_len(ft, iter->key_len)))
+		return ft_lookup_partial_iter_nosc(ft, iter);
+	return ft_lookup_partial_iter_two_descents(ft, iter, false);
 }
 
 FT_LOOKUP_DISPATCH("lookup_partial")
@@ -639,6 +796,95 @@ enum cds_ft_status ft_lookup_longest_match_key_nonidentity(struct cds_ft *ft,
 }
 #endif /* FEATURE_FT_KEY_MAP */
 
+/*
+ * REKEY-coherent longest_match_key (installed on
+ * ft->lookup_longest_match_key_fn when ft->rekey_coherence).  Same shape
+ * as the coherent partial_key above, with longest-match tracking.
+ */
+static
+enum cds_ft_status ft_lookup_longest_match_key_two_descents(struct cds_ft *ft,
+		const uint8_t *key, size_t key_len, size_t *match_len,
+		struct cds_ft_node **result_node, bool skip_compressed)
+{
+	struct cds_ft_node *match_node = NULL;
+	size_t longest_len = 0;
+	enum cds_ft_status ret;
+
+	ret = ft_lookup_two_descents(ft, key, key_len, 0, NULL, NULL,
+			FT_PREFIX_TRACK_LONGEST, &longest_len, &match_node,
+			skip_compressed);
+	return ft_lookup_longest_match_key_finish(ret, longest_len,
+			match_node, match_len, result_node);
+}
+
+static
+enum cds_ft_status ft_lookup_longest_match_key_coherent_sc(struct cds_ft *ft,
+		const uint8_t *key, size_t _key_len, size_t *match_len,
+		struct cds_ft_node **result_node)
+{
+	size_t key_len;
+
+	if (caa_likely(!ft_move_active(ft)))
+		return ft_lookup_longest_match_key_sc(ft, key, _key_len,
+				match_len, result_node);
+	key_len = ft_key_len(ft, _key_len);
+	if (!valid_key_len(ft, key_len)) {
+		*match_len = 0;
+		*result_node = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
+	CDS_FT_SCOPED_READER(ft);
+	return ft_lookup_longest_match_key_two_descents(ft, key, key_len,
+			match_len, result_node, true);
+}
+
+static
+enum cds_ft_status ft_lookup_longest_match_key_coherent_nosc(
+		struct cds_ft *ft, const uint8_t *key, size_t _key_len,
+		size_t *match_len, struct cds_ft_node **result_node)
+{
+	size_t key_len;
+
+	if (caa_likely(!ft_move_active(ft)))
+		return ft_lookup_longest_match_key_nosc(ft, key, _key_len,
+				match_len, result_node);
+	key_len = ft_key_len(ft, _key_len);
+	if (!valid_key_len(ft, key_len)) {
+		*match_len = 0;
+		*result_node = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
+	CDS_FT_SCOPED_READER(ft);
+	return ft_lookup_longest_match_key_two_descents(ft, key, key_len,
+			match_len, result_node, false);
+}
+
+#ifdef FEATURE_FT_KEY_MAP
+static
+enum cds_ft_status ft_lookup_longest_match_key_coherent_nonidentity(
+		struct cds_ft *ft, const uint8_t *key, size_t _key_len,
+		size_t *match_len, struct cds_ft_node **result_node)
+{
+	uint8_t ordinals[FT_MAX_KEY_LEN];
+	size_t key_len;
+
+	if (caa_likely(!ft_move_active(ft)))
+		return ft_lookup_longest_match_key_nonidentity(ft, key,
+				_key_len, match_len, result_node);
+	key_len = ft_key_len(ft, _key_len);
+	if (!valid_key_len(ft, key_len)) {
+		*match_len = 0;
+		*result_node = NULL;
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
+	CDS_FT_SCOPED_READER(ft);
+	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
+	return ft_lookup_longest_match_key_two_descents(ft, ordinals, key_len,
+			match_len, result_node,
+			ft_group_skip_compressed(ft->group));
+}
+#endif /* FEATURE_FT_KEY_MAP */
+
 FT_LOOKUP_DISPATCH("lookup_longest_match_key")
 enum cds_ft_status cds_ft_lookup_longest_match_key(struct cds_ft *ft,
 		const uint8_t *key, size_t _key_len, size_t *match_len,
@@ -708,6 +954,52 @@ enum cds_ft_status ft_lookup_longest_match_iter_nosc(struct cds_ft *ft,
 			FT_PREFIX_TRACK_LONGEST, &longest_len, &match_node);
 	return ft_lookup_longest_match_iter_finish(ret, longest_len,
 			match_node, iter);
+}
+
+/*
+ * REKEY-coherent longest_match (iter form), installed on
+ * ft->lookup_longest_match_iter_fn when ft->rekey_coherence.  Same shape
+ * as the coherent partial iter form above.
+ */
+static
+enum cds_ft_status ft_lookup_longest_match_iter_two_descents(
+		struct cds_ft *ft, struct cds_ft_iter *iter,
+		bool skip_compressed)
+{
+	uint8_t search[FT_MAX_KEY_LEN];
+	struct cds_ft_node *match_node = NULL;
+	size_t klen = iter->key_len;
+	size_t longest_len = 0;
+	enum cds_ft_status ret;
+
+	CDS_FT_SCOPED_READER(ft);
+	memcpy(search, iter_key(iter), klen);
+	ret = ft_lookup_two_descents(ft, search, klen,
+			FT_KEY_READABLE_PAD, NULL, iter,
+			FT_PREFIX_TRACK_LONGEST, &longest_len, &match_node,
+			skip_compressed);
+	return ft_lookup_longest_match_iter_finish(ret, longest_len,
+			match_node, iter);
+}
+
+static
+enum cds_ft_status ft_lookup_longest_match_iter_coherent_sc(struct cds_ft *ft,
+		struct cds_ft_iter *iter)
+{
+	if (caa_likely(!ft_move_active(ft)) ||
+			caa_unlikely(!valid_key_len(ft, iter->key_len)))
+		return ft_lookup_longest_match_iter_sc(ft, iter);
+	return ft_lookup_longest_match_iter_two_descents(ft, iter, true);
+}
+
+static
+enum cds_ft_status ft_lookup_longest_match_iter_coherent_nosc(
+		struct cds_ft *ft, struct cds_ft_iter *iter)
+{
+	if (caa_likely(!ft_move_active(ft)) ||
+			caa_unlikely(!valid_key_len(ft, iter->key_len)))
+		return ft_lookup_longest_match_iter_nosc(ft, iter);
+	return ft_lookup_longest_match_iter_two_descents(ft, iter, false);
 }
 
 FT_LOOKUP_DISPATCH("lookup_longest_match")

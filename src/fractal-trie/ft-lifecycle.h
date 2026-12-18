@@ -369,7 +369,7 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *
  * 1. A move can start at any time.  So a trie that can host an in-trie MOVE
  *    has to carry the COHERENT lookup specializations.  With them, every
- *    exact lookup is able to run a second, key-rematerializing walk.  A
+ *    exact, partial and longest-match lookup can descend twice.  A
  *    trie that will never rekey pays for a capability it never uses.  This
  *    flag is what lets ft_install_lookup_ops select the plain variants
  *    instead.
@@ -1028,8 +1028,8 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 	 * needs (skip_compressed) specialization.
 	 */
 	/*
-	 * REKEY-coherent iterator exact lookup (opt-in) swaps in the second-walk
-	 * re-descend variant; identity-agnostic (iter holds ordinal bytes).
+	 * REKEY-coherent iterator exact lookup (opt-in) swaps in the
+	 * two-descent variant.  It needs no key map (iter holds ordinal bytes).
 	 */
 	if (ft->rekey_coherence)
 		ft->lookup_iter_fn = sc
@@ -1043,31 +1043,45 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 	/*
 	 * Partial-match (tracking=PARTIAL) is precise descent.  Iter form
 	 * has no non-identity issue (iter holds ordinals already).
+	 * Longest-match (tracking=LONGEST) is also always precise descent.
+	 * Same shape as partial.  REKEY-coherent tries take the two
+	 * descents for both while a move is in flight, as for the exact
+	 * lookup.
 	 */
-	ft->lookup_partial_iter_fn = sc
-		? ft_lookup_partial_iter_sc : ft_lookup_partial_iter_nosc;
-	/*
-	 * Longest-match (tracking=LONGEST) is also always precise
-	 * descent.  Same shape as partial.
-	 */
-	ft->lookup_longest_match_iter_fn = sc
-		? ft_lookup_longest_match_iter_sc
-		: ft_lookup_longest_match_iter_nosc;
+	if (ft->rekey_coherence) {
+		ft->lookup_partial_iter_fn = sc
+			? ft_lookup_partial_iter_coherent_sc
+			: ft_lookup_partial_iter_coherent_nosc;
+		ft->lookup_longest_match_iter_fn = sc
+			? ft_lookup_longest_match_iter_coherent_sc
+			: ft_lookup_longest_match_iter_coherent_nosc;
+	} else {
+		ft->lookup_partial_iter_fn = sc
+			? ft_lookup_partial_iter_sc
+			: ft_lookup_partial_iter_nosc;
+		ft->lookup_longest_match_iter_fn = sc
+			? ft_lookup_longest_match_iter_sc
+			: ft_lookup_longest_match_iter_nosc;
+	}
 #ifdef FEATURE_FT_KEY_MAP
 	if (caa_unlikely(!group->key_map.identity)) {
-		/* REKEY-coherent exact lookup swaps in the second-walk variant. */
+		/* REKEY-coherent lookups swap in the two-descent variants. */
 		ft->lookup_key_fn = ft->rekey_coherence ?
 			ft_lookup_key_coherent_nonidentity :
 			ft_lookup_key_nonidentity;
 		ft->lookup_candidate_key_fn = ft_lookup_candidate_key_nonidentity;
-		ft->lookup_partial_key_fn = ft_lookup_partial_key_nonidentity;
-		ft->lookup_longest_match_key_fn = ft_lookup_longest_match_key_nonidentity;
+		ft->lookup_partial_key_fn = ft->rekey_coherence ?
+			ft_lookup_partial_key_coherent_nonidentity :
+			ft_lookup_partial_key_nonidentity;
+		ft->lookup_longest_match_key_fn = ft->rekey_coherence ?
+			ft_lookup_longest_match_key_coherent_nonidentity :
+			ft_lookup_longest_match_key_nonidentity;
 		return;
 	}
 #endif
 	/*
-	 * REKEY-coherent exact lookup (opt-in) swaps in the second-walk
-	 * re-descend variant; the plain variant is byte-identical otherwise.
+	 * REKEY-coherent lookups (opt-in) swap in the two-descent variants.
+	 * The plain variants are unchanged otherwise.
 	 */
 	if (ft->rekey_coherence)
 		ft->lookup_key_fn = sc
@@ -1078,11 +1092,20 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 			? ft_lookup_precise_sc : ft_lookup_precise_nosc;
 	ft->lookup_candidate_key_fn = sc
 		? ft_lookup_cand_sc : ft_lookup_cand_nosc;
-	ft->lookup_partial_key_fn = sc
-		? ft_lookup_partial_key_sc : ft_lookup_partial_key_nosc;
-	ft->lookup_longest_match_key_fn = sc
-		? ft_lookup_longest_match_key_sc
-		: ft_lookup_longest_match_key_nosc;
+	if (ft->rekey_coherence) {
+		ft->lookup_partial_key_fn = sc
+			? ft_lookup_partial_key_coherent_sc
+			: ft_lookup_partial_key_coherent_nosc;
+		ft->lookup_longest_match_key_fn = sc
+			? ft_lookup_longest_match_key_coherent_sc
+			: ft_lookup_longest_match_key_coherent_nosc;
+	} else {
+		ft->lookup_partial_key_fn = sc
+			? ft_lookup_partial_key_sc : ft_lookup_partial_key_nosc;
+		ft->lookup_longest_match_key_fn = sc
+			? ft_lookup_longest_match_key_sc
+			: ft_lookup_longest_match_key_nosc;
+	}
 }
 
 enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,

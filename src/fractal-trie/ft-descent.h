@@ -28,6 +28,16 @@ enum ft_prefix_tracking {
  */
 #define FT_MATCH_LEN_NONE	SIZE_MAX
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook (_cds_ft_debug_descent_step_set_hook): called in every point
+ * descent at each internal node, before the descent reads the node's
+ * slot.  @node is the node's flag pointer.  A test uses it to commit
+ * changes in the middle of one descent.  NULL: no hook.
+ */
+static void (*ft_descent_step_hook)(struct cds_ft *ft, const void *node);
+#endif
+
 /*
  * Handle a compressed node during exact lookup descent.
  *
@@ -352,6 +362,10 @@ descend_loop:
 		 */
 		if (wit)		/* the descent path */
 			ft_witness_visit(wit, ft_node_ptr(node_flag));
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		if (caa_unlikely(ft_descent_step_hook != NULL))
+			ft_descent_step_hook(ft, node_flag);
+#endif
 		iter_key = *(key++);
 		/*
 		 * Dispatch returns the slot value as-is, including any
@@ -779,22 +793,26 @@ enum cds_ft_status do_cds_ft_lookup_nodc_nosc(struct cds_ft *ft,
 }
 
 /*
- * WITNESS-CARRYING precise descent, for the rekey-coherent point lookup ONLY.
- * It is one out-of-line copy with a RUNTIME skip_compressed.  The two coherent
- * specializations share it, rather than each inlining a second descent.  The
- * hot paths keep the force-inlined, compile-time-specialized wrappers above.
+ * WITNESS-CARRYING precise descent, for the rekey-coherent point lookups
+ * ONLY: exact, partial and longest match.  It is one out-of-line copy with
+ * a RUNTIME @tracking and skip_compressed.  The coherent specializations
+ * share it, rather than each inlining a second descent.  The hot paths keep
+ * the force-inlined, compile-time-specialized wrappers above.
  */
 static
 enum cds_ft_status do_cds_ft_lookup_precise_wit(struct cds_ft *ft,
 		const uint8_t *key, size_t _key_len, size_t _key_readable_pad,
 		struct cds_ft_node **result_node,
 		struct cds_ft_iter *iter,
+		enum ft_prefix_tracking tracking,
+		size_t *tracking_match_len,
+		struct cds_ft_node **tracking_match_node,
 		struct ft_visit_witness *wit,
 		bool skip_compressed)
 {
 	return do_cds_ft_lookup_inner(ft, key, _key_len, _key_readable_pad,
 			result_node, iter,
-			FT_PREFIX_TRACK_NONE, NULL, NULL,
+			tracking, tracking_match_len, tracking_match_node,
 			wit, false, skip_compressed);
 }
 

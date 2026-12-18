@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 488 in every build, and 568
+ * NR_TESTS_DLM_FAULT groups counted above: 491 in every build, and 571
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (568 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (571 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (488 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (491 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -352,6 +352,8 @@ extern void _cds_ft_debug_two_descents_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
 extern void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
+extern void _cds_ft_debug_descent_step_set_hook(
+		void (*fn)(struct cds_ft *, const void *)) __attribute__((weak));
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
 extern void *_cds_ft_debug_root(struct cds_ft *ft);
@@ -34905,6 +34907,335 @@ static int test_two_descents_gate_lowered_entry_ge(void)
 	return ret;
 }
 
+/*
+ * Check that the exact, partial and longest-match lookups stay correct
+ * when a rekey and an insert commit in the middle of one descent.  The
+ * lookup must return the result from before the move, or the one from
+ * after it.
+ *
+ * The shape is the one of test_rekey_graft_simple, with internal nodes
+ * under S_top.  S_top at {SX, SY} holds the keys (SX, SY, i, j), so each
+ * of its children C_i is an internal node.  The reader looks up the
+ * absent key Q = (SX, SY, 1, q).  The test raises the move gate first,
+ * as a rekey does.  So the coherent lookups run their two descents.  A
+ * hook in the descent (_cds_ft_debug_descent_step_set_hook) stops the
+ * lookup at S_top, before it reads S_top's slot.  There the hook:
+ *  1. moves S_top to {DX, DZ} (_cds_ft_debug_rekey_graft_simple).  The
+ *     move copies S_top; C_1 keeps its address under the copy.  The
+ *     gate is already raised, so the move waits for no grace period;
+ *  2. lowers the gate: its holder may not insert;
+ *  3. inserts (DX, DZ, 1, q).  The insert adds a slot to C_1 in place.
+ * The descent then goes on from the old S_top into C_1.  It finds the
+ * new node under a key it never had.  A one-descent lookup returns that
+ * node.  On the coherent path the second descent disagrees, so the
+ * lookup does not return it.  Q is absent before the move and after it.
+ *
+ * The test fails if the lookup returns neither the result before the
+ * move nor the result after it.  It also fails if the hook did not run,
+ * or if C_1 was not edited in place: the shape was then not reached.
+ * It covers the skip-compressed and plain descents, and a non-identity
+ * key map.  The hook exists only in an rcu-debug build.  Other builds
+ * skip the test.
+ */
+#define RTD_SX		0x10
+#define RTD_SY		0x01
+#define RTD_DX		0x20
+#define RTD_DZ		0x03
+#define RTD_NSUB	4	/* S_top's children C_1 .. C_4 */
+#define RTD_NLEAF	4	/* leaves 1 .. 4 under each C_i */
+#define RTD_NSIB	8
+
+enum rtd_family {
+	RTD_EXACT_KEY,
+	RTD_EXACT_ITER,
+	RTD_PARTIAL_KEY,
+	RTD_PARTIAL_ITER,
+	RTD_LONGEST_KEY,
+	RTD_LONGEST_ITER,
+};
+
+static const char *const rtd_family_name[] = {
+	"exact key", "exact iter", "partial key", "partial iter",
+	"longest match key", "longest match iter",
+};
+
+struct rtd_res {
+	enum cds_ft_status st;
+	size_t len;
+	struct cds_ft_node *node;
+};
+
+static struct cds_ft *rtd_ft;
+static const void *rtd_target;
+static struct ft_test_node *rtd_new;
+static int rtd_fired;
+static int rtd_gate_held;
+static unsigned int rtd_qbyte;	/* last byte of Q */
+
+static uint64_t rtd_key(unsigned int b0, unsigned int b1, unsigned int b2,
+		unsigned int b3)
+{
+	return ((uint64_t) b0 << 24) | ((uint64_t) b1 << 16) |
+		((uint64_t) b2 << 8) | b3;
+}
+
+/*
+ * Mode 0: default (skip-compressed when built).  1: EAGER lookup
+ * optimization (no skip-compressed).  2: key map.
+ */
+static struct cds_ft *rtd_create(int mode, struct cds_ft_group **group_out)
+{
+	uint8_t k2o[CDS_FT_KEY_MAP_SIZE], o2k[CDS_FT_KEY_MAP_SIZE];
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	unsigned int i;
+
+	for (i = 0; i < CDS_FT_KEY_MAP_SIZE; i++)
+		k2o[i] = o2k[i] = (uint8_t) (255 - i);
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_key_len(attr, 4) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, false) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0)
+		abort();
+	if (mode == 1 && cds_ft_group_attr_set_lookup_optimization(attr,
+			CDS_FT_LOOKUP_OPTIMIZE_EAGER) < 0)
+		abort();
+	if (mode == 2 && cds_ft_group_attr_set_key_map(attr, k2o, o2k) !=
+			CDS_FT_STATUS_OK) {
+		cds_ft_group_attr_destroy(attr);
+		return NULL;
+	}
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	*group_out = group;
+	return ft;
+}
+
+/* Called at each internal node of a descent: move S_top, then insert. */
+static void rtd_hook(struct cds_ft *ft, const void *node)
+{
+	uint8_t src[2] = { RTD_SX, RTD_SY }, dst[2] = { RTD_DX, RTD_DZ };
+
+	if (ft != rtd_ft || node != rtd_target || rtd_fired)
+		return;
+	rtd_fired = 1;
+	if (_cds_ft_debug_rekey_graft_simple(ft, src, 2, dst, 2) != 0) {
+		rtd_fired = -1;
+		return;
+	}
+	/* The holder of the gate may not insert: lower it first. */
+	_cds_ft_debug_move_gate_exit(ft);
+	rtd_gate_held = 0;
+	if (insert_u64(ft, rtd_key(RTD_DX, RTD_DZ, 1, rtd_qbyte), rtd_new) !=
+			CDS_FT_STATUS_OK)
+		rtd_fired = -2;
+}
+
+static void rtd_lookup(struct cds_ft *ft, enum rtd_family fam, uint64_t q,
+		struct rtd_res *r)
+{
+	struct cds_ft_iter *iter = NULL;
+	uint8_t k[8], out[8];
+
+	cds_ft_u64_to_key(ft, q, k, CDS_FT_LEN_DEFAULT);
+	if (fam == RTD_EXACT_ITER || fam == RTD_PARTIAL_ITER ||
+			fam == RTD_LONGEST_ITER) {
+		if (cds_ft_iter_create(ft, &iter) < 0)
+			abort();
+		cds_ft_iter_set_key(iter, k, 4);
+	}
+	r->len = 0;
+	r->node = NULL;
+	rcu_read_lock();
+	switch (fam) {
+	case RTD_EXACT_KEY:
+		r->st = cds_ft_eager_lookup_key(ft, k, 4, 0, &r->node);
+		break;
+	case RTD_EXACT_ITER:
+		r->st = cds_ft_lookup(ft, iter);
+		break;
+	case RTD_PARTIAL_KEY:
+		r->st = cds_ft_lookup_partial_key(ft, k, 4, &r->len,
+				&r->node);
+		break;
+	case RTD_PARTIAL_ITER:
+		r->st = cds_ft_lookup_partial(ft, iter);
+		break;
+	case RTD_LONGEST_KEY:
+		r->st = cds_ft_lookup_longest_match_key(ft, k, 4, &r->len,
+				&r->node);
+		break;
+	case RTD_LONGEST_ITER:
+		r->st = cds_ft_lookup_longest_match(ft, iter);
+		break;
+	}
+	if (iter) {
+		r->node = cds_ft_iter_node(iter);
+		if (fam != RTD_EXACT_ITER && r->st >= 0 &&
+				r->st != CDS_FT_STATUS_NOT_FOUND)
+			cds_ft_iter_get_key(iter, out, sizeof(out), &r->len);
+	}
+	rcu_read_unlock();
+	if (iter)
+		cds_ft_iter_destroy(iter);
+}
+
+static int rtd_eq(const struct rtd_res *a, const struct rtd_res *b)
+{
+	return a->st == b->st && a->len == b->len && a->node == b->node;
+}
+
+static void rtd_print(const char *what, const struct rtd_res *r)
+{
+	fprintf(stderr, "  %-6s %s, len %zu, node %p", what,
+		cds_ft_status_to_string(r->st), r->len, (void *) r->node);
+	if (r->node)
+		fprintf(stderr, " (key 0x%08" PRIx64 ")",
+			to_test_node(r->node)->key);
+	fprintf(stderr, "\n");
+}
+
+static int rtd_run(int mode, enum rtd_family fam)
+{
+	static const char *const mode_name[] = {
+		"default", "eager", "key map",
+	};
+	uint8_t src[2] = { RTD_SX, RTD_SY };
+	uint8_t c1_src[3] = { RTD_SX, RTD_SY, 1 };
+	uint8_t c1_dst[3] = { RTD_DX, RTD_DZ, 1 };
+	uint64_t q;
+	struct rtd_res before, torn, after;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	void *c1;
+	int i, j, ret = 0;
+
+	ft = rtd_create(mode, &group);
+	if (!ft)
+		return 0;	/* no key map in this build */
+	/*
+	 * An in-place add appends above the last child.  The key map
+	 * reverses the byte order.
+	 */
+	rtd_qbyte = mode == 2 ? 0 : RTD_NLEAF + 1;
+	q = rtd_key(RTD_SX, RTD_SY, 1, rtd_qbyte);
+	rcu_read_lock();
+	for (i = 1; i <= RTD_NSUB; i++)
+		for (j = 1; j <= RTD_NLEAF; j++)
+			if (insert_u64(ft, rtd_key(RTD_SX, RTD_SY, i, j),
+					node_alloc(rtd_key(RTD_SX, RTD_SY, i,
+						j))) != CDS_FT_STATUS_OK)
+				abort();
+	for (i = 0; i < RTD_NSIB; i++)
+		if (insert_u64(ft, rtd_key(RTD_SX, i + 5, 0, 0),
+				node_alloc(rtd_key(RTD_SX, i + 5, 0, 0))) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	for (i = 1; i <= 2; i++)
+		if (insert_u64(ft, rtd_key(RTD_DX, i, 0, 0),
+				node_alloc(rtd_key(RTD_DX, i, 0, 0))) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	rtd_target = _cds_ft_debug_child_at(ft, src, 2);
+	c1 = _cds_ft_debug_child_at(ft, c1_src, 3);
+	rcu_read_unlock();
+	rtd_lookup(ft, fam, q, &before);
+
+	_cds_ft_debug_move_gate_enter(ft);
+	rtd_gate_held = 1;
+	rtd_ft = ft;
+	rtd_fired = 0;
+	rtd_new = node_alloc(rtd_key(RTD_DX, RTD_DZ, 1, rtd_qbyte));
+	_cds_ft_debug_descent_step_set_hook(rtd_hook);
+	rtd_lookup(ft, fam, q, &torn);
+	_cds_ft_debug_descent_step_set_hook(NULL);
+	rtd_ft = NULL;
+	if (rtd_gate_held)
+		_cds_ft_debug_move_gate_exit(ft);
+	rtd_lookup(ft, fam, q, &after);
+
+	if (rtd_fired != 1) {
+		fprintf(stderr, "rekey torn descent (%s, %s): hook state %d\n",
+			mode_name[mode], rtd_family_name[fam], rtd_fired);
+		if (rtd_fired != -2)
+			node_free(rtd_new);
+		ret = -1;
+		goto end;
+	}
+	rcu_read_lock();
+	if (!c1 || _cds_ft_debug_child_at(ft, c1_dst, 3) != c1) {
+		fprintf(stderr, "rekey torn descent (%s, %s): C_1 was not "
+			"edited in place; shape not reached\n",
+			mode_name[mode], rtd_family_name[fam]);
+		ret = -1;
+	}
+	rcu_read_unlock();
+	if (!rtd_eq(&torn, &before) && !rtd_eq(&torn, &after)) {
+		fprintf(stderr, "rekey torn descent (%s, %s): the lookup "
+			"of 0x%08" PRIx64 " returned a result which was "
+			"never right:\n", mode_name[mode],
+			rtd_family_name[fam], q);
+		rtd_print("before", &before);
+		rtd_print("torn", &torn);
+		rtd_print("after", &after);
+		ret = -1;
+	}
+end:
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int rtd_test(const enum rtd_family *fams, unsigned int nr)
+{
+	unsigned int i;
+	int mode, ret = 0;
+
+	if (!_cds_ft_debug_descent_step_set_hook) {
+		diag("rekey torn descent: no hook in this build; skipped");
+		return 0;
+	}
+	for (mode = 0; mode < 3; mode++)
+		for (i = 0; i < nr; i++)
+			if (rtd_run(mode, fams[i]))
+				ret = -1;
+	return ret;
+}
+
+static int test_rekey_torn_descent_exact(void)
+{
+	static const enum rtd_family fams[] = {
+		RTD_EXACT_KEY, RTD_EXACT_ITER,
+	};
+
+	return rtd_test(fams, 2);
+}
+
+static int test_rekey_torn_descent_partial(void)
+{
+	static const enum rtd_family fams[] = {
+		RTD_PARTIAL_KEY, RTD_PARTIAL_ITER,
+	};
+
+	return rtd_test(fams, 2);
+}
+
+static int test_rekey_torn_descent_longest_match(void)
+{
+	static const enum rtd_family fams[] = {
+		RTD_LONGEST_KEY, RTD_LONGEST_ITER,
+	};
+
+	return rtd_test(fams, 2);
+}
+
 static int test_two_descents_gate_lowered_reraise(void)
 {
 	int ret;
@@ -61255,6 +61586,9 @@ int main(int argc, char **argv)
 	RUN_TEST(test_two_descents_gate_lowered_rank_skip);
 	RUN_TEST(test_two_descents_gate_lowered_entry);
 	RUN_TEST(test_two_descents_gate_lowered_entry_ge);
+	RUN_TEST(test_rekey_torn_descent_exact);
+	RUN_TEST(test_rekey_torn_descent_partial);
+	RUN_TEST(test_rekey_torn_descent_longest_match);
 	RUN_TEST(test_iter_stale_after_rekey);
 	RUN_TEST(test_iter_stale_after_rekey_walk);
 	RUN_TEST(test_iter_stale_after_rekey_ext);

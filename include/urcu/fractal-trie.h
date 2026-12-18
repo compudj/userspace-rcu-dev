@@ -1032,6 +1032,9 @@ enum cds_ft_status cds_ft_speculative_lookup_key(struct cds_ft *ft,
  * speculative-tuned trie it still works but pays a small extra per-step
  * cost.
  *
+ * On a trie which opted in to rekey, this lookup may descend twice.
+ * See cds_ft_group_attr_set_rekey.
+ *
  * Returns CDS_FT_STATUS_OK on success (match found),
  * CDS_FT_STATUS_NOT_FOUND if no match, or a negative cds_ft_status
  * on error.
@@ -1062,6 +1065,9 @@ enum cds_ft_status cds_ft_eager_lookup_key(struct cds_ft *ft,
  * Returns CDS_FT_STATUS_OK on success (match found),
  * CDS_FT_STATUS_NOT_FOUND if no match, or a negative cds_ft_status
  * on error.
+ *
+ * On a trie which opted in to rekey, this lookup may descend twice.
+ * See cds_ft_group_attr_set_rekey.
  *
  * An RCU read-side lock must be held while calling this function and
  * while accessing the returned node.
@@ -1098,6 +1104,9 @@ enum cds_ft_status cds_ft_lookup_partial_key(struct cds_ft *ft,
  * an internal node with no external nodes attached.
  * Returns CDS_FT_STATUS_NOT_FOUND if the trie is empty.
  * Returns a negative cds_ft_status on error.
+ *
+ * On a trie which opted in to rekey, this lookup may descend twice.
+ * See cds_ft_group_attr_set_rekey.
  *
  * An RCU read-side lock must be held while calling this function and
  * while accessing the returned node.
@@ -1173,6 +1182,9 @@ enum cds_ft_status cds_ft_lookup_longest_match_key(struct cds_ft *ft,
  * CDS_FT_STATUS_NOT_FOUND if no match, or a negative cds_ft_status
  * on error. The status is also stored in the iterator
  * (cds_ft_iter_status()).
+ *
+ * On a trie which opted in to rekey, this lookup may descend twice.
+ * See cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1191,6 +1203,9 @@ enum cds_ft_status cds_ft_lookup(struct cds_ft *ft,
  * CDS_FT_STATUS_NOT_FOUND if no match, or a negative cds_ft_status
  * on error. The status is also stored in the iterator
  * (cds_ft_iter_status()).
+ *
+ * On a trie which opted in to rekey, this lookup may descend twice.
+ * See cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_partial(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1221,6 +1236,9 @@ enum cds_ft_status cds_ft_lookup_partial(struct cds_ft *ft,
  * node is then NULL.
  * Returns a negative cds_ft_status on error.
  * The status is also stored in the iterator (cds_ft_iter_status()).
+ *
+ * On a trie which opted in to rekey, this lookup may descend twice.
+ * See cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_longest_match(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -3821,18 +3839,28 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *
  * Why it is opt-in rather than always available:
  *
- *  - A trie that can host a move must carry the COHERENT lookup path.  On
- *    that path, every exact lookup can run a second walk that rematerializes
- *    the key, and re-descend when a concurrent move restructured its path.
- *    A trie that will never rekey should not carry it.
+ *  - A trie that can host a move must carry the COHERENT lookup path.
+ *    While a move is in flight, a lookup on that path descends twice.  It
+ *    descends again while the two descents disagree and the same move is
+ *    still in flight.  These lookups take that path:
+ *    - the exact lookups (cds_ft_eager_lookup_key, cds_ft_lookup);
+ *    - the partial lookups (cds_ft_lookup_partial_key,
+ *      cds_ft_lookup_partial);
+ *    - the longest-match lookups (cds_ft_lookup_longest_match_key,
+ *      cds_ft_lookup_longest_match);
+ *    - the range lookups (cds_ft_lookup_le, _ge, _lt, _gt);
+ *    - with rank stats, the rank queries.
+ *    The candidate lookups (cds_ft_lookup_candidate_key,
+ *    cds_ft_speculative_lookup_key) keep one descent.
+ *    A trie that will never rekey should not carry this path.
  *
  *  - Under CDS_FT_WRITER_EXTERNAL_SYNC the move gate's grace period would be
  *    taken while YOUR writer exclusion is held.  The library can neither
  *    drop that lock nor place itself outside it.  Opting in on such a group
  *    therefore selects a different reader discipline.  Readers run the
- *    coherent two-pass path UNCONDITIONALLY.  This removes the mode
+ *    coherent path UNCONDITIONALLY.  This removes the mode
  *    transition, and with it the grace period.  Readers pay the cost: every
- *    exact lookup on such a trie runs the second walk, always.  That is the
+ *    lookup on the coherent path descends twice, always.  That is the
  *    price of in-trie moves under an exclusion the library does not own.
  *
  *  - Also under CDS_FT_WRITER_EXTERNAL_SYNC, the application must keep
@@ -3842,7 +3870,7 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *    the moved keys twice or not at all.  Under the other writer
  *    sync, the library takes its writer lock for the walk while a
  *    move is in flight.  Here it has no lock to take.  With rank stats, a
- *    rank query takes two passes like an exact lookup, so it needs no such
+ *    rank query descends twice, like an exact lookup, so it needs no such
  *    care.
  *
  * A move also requires an EAGER trie: it re-parents leaves without rewriting an
