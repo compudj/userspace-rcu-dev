@@ -2030,7 +2030,8 @@ bool ft_speculative_keycopy(const struct cds_ft *ft,
 	if (!ft->speculative_key_offset_active || !group->speculative ||
 			!(group->flags & CDS_FT_FLAG_SKIP_COMPRESSED))
 		return false;
-	leaf_key = (const uint8_t *) leaf + group->speculative_key_offset;
+	leaf_key = (const uint8_t *) ft_node_off(leaf,
+			group->speculative_key_offset);
 	ft_key_to_ordinals(dst, leaf_key, (size_t) level, &group->key_map);
 	return true;
 }
@@ -2053,7 +2054,8 @@ void ft_speculative_keycopy_unconditional(const struct cds_ft *ft,
 
 	if (!leaf || level < 0)
 		return;
-	leaf_key = (const uint8_t *) leaf + group->speculative_key_offset;
+	leaf_key = (const uint8_t *) ft_node_off(leaf,
+			group->speculative_key_offset);
 	ft_key_to_ordinals(dst, leaf_key, (size_t) level, &group->key_map);
 }
 

@@ -3109,6 +3109,19 @@ struct cds_ft_group {
 	unsigned long nr_ext_member_hops;
 };
 
+/*
+ * Return the address @off bytes from @node.  @off is a leaf's key offset
+ * or key length offset (speculative_key_offset, key_len_offset).  It is
+ * stored as size_t, but it is negative when the user's struct holds the
+ * field before the node.  Add it as a signed value.  A huge unsigned
+ * offset would overflow the pointer, which C does not define.
+ */
+static inline
+const void *ft_node_off(const struct cds_ft_node *node, size_t off)
+{
+	return (const char *) node + (ptrdiff_t) off;
+}
+
 
 /*
  * Per-API lookup function pointers, cached on struct cds_ft.  The

@@ -371,6 +371,7 @@
 #include <urcu/compiler.h>
 #include <urcu-call-rcu.h>
 #include <urcu-flavor.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -995,8 +996,12 @@ enum cds_ft_status cds_ft_speculative_lookup_key(struct cds_ft *ft,
 			*result_node = NULL;
 		return status;
 	}
-	/* key_len == 0: nothing to validate (and @key may be NULL). */
-	if (key_len != 0 && memcmp(key, (const uint8_t *) found + key_offset, key_len) != 0) {
+	/*
+	 * key_len == 0: nothing to validate (and @key may be NULL).
+	 * @key_offset may be negative: add it as a signed value.
+	 */
+	if (key_len != 0 && memcmp(key, (const uint8_t *) found +
+			(ptrdiff_t) key_offset, key_len) != 0) {
 		if (result_node)
 			*result_node = NULL;
 		return CDS_FT_STATUS_NOT_FOUND;
@@ -3727,9 +3732,10 @@ enum cds_ft_status cds_ft_group_attr_set_lookup_optimization(
  * taken from the group's fixed key_len (or the leaf's trie depth for
  * variable-length keys), so no separate length offset is required.
  *
- * key_offset is interpreted modulo pointer arithmetic.  So a key stored
- * before the node in the embedding struct (a "negative" offset) is
- * supported, exactly as for cds_ft_speculative_lookup_key.
+ * key_offset may be negative.  So a key stored before the node in the
+ * embedding struct is supported, as for cds_ft_speculative_lookup_key.
+ * Pass the difference of the two offsetof values.  The library adds it as
+ * a signed value.
  *
  * Returns CDS_FT_STATUS_OK on success,
  * CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a NULL @attr.
@@ -3743,7 +3749,8 @@ enum cds_ft_status cds_ft_group_attr_set_speculative_key_offset(
  *   its key length, generalizing the ordered cell list to variable-length keys.
  *
  * @offset: byte offset from the (struct cds_ft_node *) stored in the trie to a
- *   size_t in the caller's leaf holding that entry's key length.
+ *   size_t in the caller's leaf holding that entry's key length.  @offset may
+ *   be negative, as for cds_ft_group_attr_set_speculative_key_offset.
  *
  * Optional, and only meaningful together with
  * cds_ft_group_attr_set_ordered_list on a VARIABLE-length-key group: it

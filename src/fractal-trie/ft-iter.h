@@ -45,7 +45,7 @@ static inline_lookup
 size_t ft_leaf_stored_key_len(const struct cds_ft_group *group,
 		const struct cds_ft_node *node)
 {
-	size_t len = *(const size_t *) ((const char *) node +
+	size_t len = *(const size_t *) ft_node_off(node,
 			group->key_len_offset);
 
 	if (caa_unlikely(len > group->max_key_len))
@@ -90,8 +90,8 @@ static inline __attribute__((unused))
 const uint8_t *ft_tp_iter_key_bytes(const struct cds_ft_iter *iter)
 {
 	if (ft_iter_key_referenced(iter))
-		return (const uint8_t *) iter->node +
-			iter->ft->group->speculative_key_offset;
+		return (const uint8_t *) ft_node_off(iter->node,
+			iter->ft->group->speculative_key_offset);
 	return iter_key(iter) + iter->key_off;
 }
 
@@ -596,7 +596,8 @@ const uint8_t *ft_iter_read_key(const struct cds_ft_iter *iter)
 	const struct cds_ft_group *group = iter->ft->group;
 
 	if (ft_iter_key_referenced(iter))
-		return (const uint8_t *) iter->node + group->speculative_key_offset;
+		return (const uint8_t *) ft_node_off(iter->node,
+				group->speculative_key_offset);
 	/*
 	 * EAGER ordered-list walk (no in-leaf key): rematerialize the current
 	 * key STRUCTURALLY via the parent up-walk into iter_key.
@@ -1168,7 +1169,8 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		 * application's key, not ordinals.  So copy them with no key
 		 * map.
 		 */
-		leaf_key = (const uint8_t *) node + group->speculative_key_offset;
+		leaf_key = (const uint8_t *) ft_node_off(node,
+				group->speculative_key_offset);
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
 			ft_leaf_stored_key_len(group, node);
 	} else {
@@ -1658,7 +1660,8 @@ enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 			ft_load_resolved(cell->node);
 
 		/* The application's bytes: see cds_ft_node_get_key. */
-		leaf_key = (const uint8_t *) node + group->speculative_key_offset;
+		leaf_key = (const uint8_t *) ft_node_off(node,
+				group->speculative_key_offset);
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
 			ft_leaf_stored_key_len(group, node);
 	} else {

@@ -284,11 +284,12 @@ int ft_verify_speculative_key(const struct cds_ft *ft, FILE *out,
 
 	if (!ft->speculative_key_offset_active || !path)
 		return 0;
-	stored = (const uint8_t *) node + group->speculative_key_offset;
+	stored = (const uint8_t *) ft_node_off(node,
+			group->speculative_key_offset);
 	if (group->key_len != CDS_FT_LEN_VARIABLE)
 		klen = group->key_len;
 	else if (group->key_len_offset_set)
-		klen = *(const size_t *) ((const char *) node +
+		klen = *(const size_t *) ft_node_off(node,
 				group->key_len_offset);
 	else
 		klen = depth;	/* no length field: validate bytes only */
