@@ -4535,7 +4535,7 @@ restart_attempt:
 	ic.ft = ft;
 	ic.op = &optxn;
 	cst = URCU_TXN_STATUS_OK;
-	node->prev = cell;			/* NULL when the list is off */
+	node->prev = cell;
 	node->next = NULL;
 	/*
 	 * ...and its back-link.  With the list on, that is the cell's parent.

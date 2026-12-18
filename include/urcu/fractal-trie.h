@@ -628,10 +628,8 @@ enum cds_ft_iter_cache_mode {
  *   - On a chain MEMBER it names the predecessor NODE.  Headness is
  *     ft_node_external(prev), which is why this is not a kernel-style
  *     pprev.
- *   - On the HEAD, when the list is on, it names the ordered-list cell
- *     (tagged bit 0).
- *   - On the HEAD, when the list is off, it names the flagged parent
- *     word with its prefix-head bit.
+ *   - On the HEAD it names the key's cell (tagged bit 0), with the
+ *     ordered list on or off.
  *
  * Owner is the holder either way.  Recorded with the FLIP-PROXY tag (0xF),
  * never the bit-0 hlist tag, because the resting value can itself carry
@@ -4817,8 +4815,9 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
  * cds_ft_iter_get_key() would return.  Every member of a duplicate chain has
  * the key of the chain's head.  The key comes from an in-leaf key when
  * the group declares a speculative key offset, and for a variable-length
- * group also a key length offset.  Otherwise it comes from the trie structure
- * (ordered-list groups only).
+ * group also a key length offset.  Otherwise it comes from the trie
+ * structure.  Both sources work with the ordered list off, unlike
+ * cds_ft_cell_next_batch().
  *
  * When the key comes from the trie structure, a member's key is read through
  * its head: the function walks the chain back to the head.  So its cost grows
@@ -4839,13 +4838,11 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
  * stored key length is above the group's maximum
  * (cds_ft_group_attr_set_key_len_offset()).
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if the buffer is too small.
- * Returns CDS_FT_STATUS_NOT_FOUND if the group has neither an in-leaf key
- * (with its length) nor an ordered list, so a key cannot be materialized from
- * a node alone.  When the key comes from the trie structure, it also returns
- * CDS_FT_STATUS_NOT_FOUND for a member more than 2^20 nodes after the head
- * of its chain: the walk back to the head stops there.
- * Returns CDS_FT_STATUS_NOT_FOUND for a node removed from @ft, when the key
- * comes from the trie structure.
+ * Returns CDS_FT_STATUS_NOT_FOUND, when the key comes from the trie
+ * structure, in two cases:
+ * - @node was removed from @ft;
+ * - @node is a member more than 2^20 nodes after the head of its chain.
+ *   The walk back to the head stops there.
  * Returns CDS_FT_STATUS_BUSY_ERROR when the key comes from the trie
  * structure and bulk operations on @ft (graft, graft_swap, detach, merge,
  * rekey) kept running while it read the key.  Such an operation can move
