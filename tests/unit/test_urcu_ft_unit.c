@@ -35294,9 +35294,18 @@ static int test_rekey_torn_descent_longest_match(void)
  * P_src, Y and Q2 gets a second child, so that it stays an internal node.
  *
  * The test raises the move gate, as a rekey does.  Then it calls
- * cds_ft_lookup_first, which lands on C_1 and spells its key.  A hook in
- * the up-walk (_cds_ft_debug_upwalk_step_set_hook) stops the walk at T,
- * before it reads the parent word of T.  There the hook makes two moves:
+ * cds_ft_lookup_first and skips by one.  It makes the moves below once,
+ * from the first of these hooks to fire:
+ *  - the up-walk hook (_cds_ft_debug_upwalk_step_set_hook), when the walk
+ *    reaches T, before it reads the parent word of T.  The O(1) endpoint
+ *    of cds_ft_lookup_first spells the key of C_1 with such a walk;
+ *  - the hook between the two passes of a coherent op
+ *    (_cds_ft_debug_two_descents_set_hook).  A lookup under a move takes
+ *    the two-pass path.
+ * If neither fires, the test makes the moves after the two calls.
+ *
+ * The moves are shown here as they hit the up-walk of an O(1)
+ * cds_ft_lookup_first, which lands on C_1 and then spells its key:
  *  1. It moves T to (10 01 02 03 09).  C_1 now hangs under the copy of T.
  *     The walk goes on through the old T.
  *  2. It moves the parent of the first node of the old path which is
@@ -35308,11 +35317,13 @@ static int test_rekey_torn_descent_longest_match(void)
  * not the successor of C_1, before the moves or after them.
  *
  * The test fails in three cases:
- *  - the reported key is neither the key of C_1 before the moves nor its
- *    key after them;
- *  - the skip does not land on C_2, at its key before or after the moves;
- *  - the hook did not run.
- * The hook exists only in an rcu-debug build.  Other builds skip the test.
+ *  - cds_ft_lookup_first returns neither the first key before the moves
+ *    (C_1 at its old key) nor the first key after them;
+ *  - the skip does not return the successor, after the moves, of the key
+ *    lookup_first returned.  When the moves ran during the skip, C_2 at
+ *    its old key is accepted too;
+ *  - the moves failed.
+ * The hooks exist only in an rcu-debug build.  Other builds skip the test.
  */
 extern void _cds_ft_debug_upwalk_step_set_hook(
 		void (*fn)(struct cds_ft *, const void *)) __attribute__((weak));
@@ -35322,6 +35333,16 @@ static const void *rtu_target;
 static const void *rtu_psrc;
 static int rtu_fired;
 static int rtu_case;	/* 1: P_src kept in place, 2: P_src copied */
+static int rtu_phase;	/* 1: lookup_first, 2: skip, 3: after both */
+static int rtu_fired_phase;
+
+static void rtu_hook(struct cds_ft *ft, const void *node);
+
+/* Called between the two passes of a coherent op: do the moves there. */
+static void rtu_two_descents_hook(struct cds_ft *ft)
+{
+	rtu_hook(ft, rtu_target);
+}
 
 static uint64_t rtu_key(unsigned int b0, unsigned int b1, unsigned int b2,
 		unsigned int b3, unsigned int b4, unsigned int b5)
@@ -35344,6 +35365,7 @@ static void rtu_hook(struct cds_ft *ft, const void *node)
 	if (ft != rtu_ft || node != rtu_target || rtu_fired)
 		return;
 	rtu_fired = 1;
+	rtu_fired_phase = rtu_phase;
 	if (_cds_ft_debug_rekey_graft_simple(ft, t_src, 5, t_dst, 5) != 0) {
 		rtu_fired = -1;
 		return;
@@ -35393,9 +35415,10 @@ static int test_rekey_torn_upwalk_skip(void)
 	struct cds_ft_group *group;
 	struct cds_ft_iter *iter;
 	struct ft_test_node *c[5];
-	uint64_t c1_before, c1_after, c2_before, c2_after, k1, k2;
-	struct cds_ft_node *n1, *n2;
-	enum cds_ft_status s1, s2;
+	uint64_t c1_before, c2_before, k1, k2, kf, kg;
+	struct cds_ft_node *n1, *n2, *nf, *ng;
+	enum cds_ft_status s1, s2, sf, sg;
+	uint8_t kb[8];
 	struct cds_ft *ft;
 	unsigned int i;
 	int ret = 0;
@@ -35446,51 +35469,73 @@ static int test_rekey_torn_upwalk_skip(void)
 	rtu_ft = ft;
 	rtu_fired = 0;
 	rtu_case = 0;
+	rtu_phase = 1;
 	_cds_ft_debug_upwalk_step_set_hook(rtu_hook);
+	if (_cds_ft_debug_two_descents_set_hook)
+		_cds_ft_debug_two_descents_set_hook(rtu_two_descents_hook);
 	rcu_read_lock();
 	s1 = cds_ft_lookup_first(ft, iter);
 	n1 = cds_ft_iter_node(iter);
 	k1 = rtu_iter_key(ft, iter);
+	rtu_phase = 2;
 	s2 = cds_ft_iter_skip_forward(ft, iter, 1);
 	n2 = cds_ft_iter_node(iter);
 	k2 = rtu_iter_key(ft, iter);
 	rcu_read_unlock();
+	if (_cds_ft_debug_two_descents_set_hook)
+		_cds_ft_debug_two_descents_set_hook(NULL);
+	if (!rtu_fired) {
+		/* No hook ran during the two calls: do the moves now. */
+		rtu_phase = 3;
+		rtu_hook(ft, rtu_target);
+	}
 	_cds_ft_debug_upwalk_step_set_hook(NULL);
 	rtu_ft = NULL;
 	_cds_ft_debug_move_gate_exit(ft);
+
+	/* The first key, and the successor of k1, once the moves are done. */
+	rcu_read_lock();
+	sf = cds_ft_lookup_first(ft, iter);
+	nf = cds_ft_iter_node(iter);
+	kf = rtu_iter_key(ft, iter);
+	cds_ft_u64_to_key(ft, k1, kb, CDS_FT_LEN_DEFAULT);
+	cds_ft_iter_set_key(iter, kb, 8);
+	sg = cds_ft_lookup_gt(ft, iter);
+	ng = cds_ft_iter_node(iter);
+	kg = rtu_iter_key(ft, iter);
+	rcu_read_unlock();
 	cds_ft_iter_destroy(iter);
 
-	if (rtu_case == 1) {
-		c1_after = rtu_key(0x10, 0x01, 0x05, 0x03, 0x09, 1);
-		c2_after = rtu_key(0x10, 0x01, 0x05, 0x03, 0x09, 2);
-	} else {
-		c1_after = rtu_key(0x10, 0x05, 0x02, 0x03, 0x09, 1);
-		c2_after = rtu_key(0x10, 0x05, 0x02, 0x03, 0x09, 2);
-	}
 	if (rtu_fired != 1) {
 		fprintf(stderr, "rekey torn up-walk: hook state %d\n",
 			rtu_fired);
 		ret = -1;
 		goto end;
 	}
-	if (s1 != CDS_FT_STATUS_OK || n1 != &c[1]->node ||
-			(k1 != c1_before && k1 != c1_after)) {
-		fprintf(stderr, "rekey torn up-walk (case %d): lookup_first "
-			"%s, node %s, key 0x%016" PRIx64 "; C_1 before "
-			"0x%016" PRIx64 ", after 0x%016" PRIx64 "\n",
-			rtu_case, cds_ft_status_to_string(s1),
-			n1 == &c[1]->node ? "C_1" : "not C_1", k1,
-			c1_before, c1_after);
+	if (s1 != CDS_FT_STATUS_OK ||
+			!((n1 == &c[1]->node && k1 == c1_before) ||
+			  (sf == CDS_FT_STATUS_OK && n1 == nf && k1 == kf))) {
+		fprintf(stderr, "rekey torn up-walk (case %d, moves in "
+			"phase %d): lookup_first %s, node key 0x%016" PRIx64
+			", key 0x%016" PRIx64 "; first before: C_1 at "
+			"0x%016" PRIx64 ", first after: node key 0x%016"
+			PRIx64 " at 0x%016" PRIx64 "\n", rtu_case,
+			rtu_fired_phase, cds_ft_status_to_string(s1),
+			n1 ? to_test_node(n1)->key : 0, k1, c1_before,
+			nf ? to_test_node(nf)->key : 0, kf);
 		ret = -1;
 	}
-	if (s2 != CDS_FT_STATUS_OK || !((n2 == &c[2]->node &&
-			(k2 == c2_before || k2 == c2_after)))) {
-		fprintf(stderr, "rekey torn up-walk (case %d): skip by 1 "
-			"%s, node key 0x%016" PRIx64 ", key 0x%016" PRIx64
-			"; C_2 before 0x%016" PRIx64 ", after 0x%016"
-			PRIx64 "\n", rtu_case, cds_ft_status_to_string(s2),
-			n2 ? to_test_node(n2)->key : 0, k2, c2_before,
-			c2_after);
+	if (s2 != CDS_FT_STATUS_OK ||
+			!((sg == CDS_FT_STATUS_OK && n2 == ng && k2 == kg) ||
+			  (rtu_fired_phase == 2 && n2 == &c[2]->node &&
+			   k2 == c2_before))) {
+		fprintf(stderr, "rekey torn up-walk (case %d, moves in "
+			"phase %d): skip by 1 %s, node key 0x%016" PRIx64
+			", key 0x%016" PRIx64 "; successor after: node key "
+			"0x%016" PRIx64 " at 0x%016" PRIx64 "\n", rtu_case,
+			rtu_fired_phase, cds_ft_status_to_string(s2),
+			n2 ? to_test_node(n2)->key : 0, k2,
+			ng ? to_test_node(ng)->key : 0, kg);
 		ret = -1;
 	}
 end:

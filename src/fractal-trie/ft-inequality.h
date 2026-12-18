@@ -2640,6 +2640,23 @@ enum cds_ft_status cds_ft_lookup_gt(struct cds_ft *ft,
 	return (*ft->lookup_gt_fn)(ft, iter);
 }
 
+/*
+ * Return true if a move may be in flight on @ft.  cds_ft_lookup_first and
+ * _last then skip the O(1) endpoint of the ordered list.  That path reads
+ * the end cell first, and spells its key from the parent words later.  A
+ * move which commits in between gives the cell a new key, under which it
+ * may no longer be the end.  The result then matches the trie neither
+ * before the move nor after it.  Two agreeing up-walks would not help:
+ * both give the new key.  The two-pass descent (ft_ineq_two_pass) builds
+ * the key during the descent which finds the node, and compares two
+ * passes.
+ */
+static inline
+bool ft_ord_endpoint_moving(struct cds_ft *ft)
+{
+	return caa_unlikely(ft->rekey_coherence) && ft_move_active(ft);
+}
+
 enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
 {
@@ -2650,13 +2667,15 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 	ft_iter_note_gate(ft, iter);
 	CDS_FT_SCOPED_READER(ft);
 	dbg_printf("cds_ft_lookup_first\n");
-	/* O(1) endpoint: the ordinal-cell list's minimum cell (unscoped only).
+	/* O(1) endpoint: the minimum cell of the ordinal-cell list.  Only
+	 * for an unscoped lookup with no move in flight (see
+	 * ft_ord_endpoint_moving).
 	 * Resolve a flip proxy: head/tail transition atomically with the
 	 * neighbour edges during a concurrent splice/unsplice/run move.
 	 * iter_auto_invalidate_cache: honour the UNCACHED contract like every
 	 * other epilogue.  Materialize the lazy leaf-referenced key and drop
 	 * the cached position so it is not reused across a lock window. */
-	if (ft_ord_cell_fastpath_ok(ft, iter)) {
+	if (ft_ord_cell_fastpath_ok(ft, iter) && !ft_ord_endpoint_moving(ft)) {
 		/* ft_ord_first: NULL when the list is empty (iter_land -> NOT_FOUND). */
 		status = ft_ord_cell_iter_land(ft, iter, ft_ord_first(ft));
 		iter_auto_invalidate_cache(iter);
@@ -2676,10 +2695,7 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 	if (iter->prefix_len)
 		ft_iter_current_key_to_front(iter);
 	iter->key_len = iter->prefix_len;
-	/* Scoped endpoint: a real relational traversal, so it takes the
-	 * two-pass under a move exactly like le/ge/lt/gt.  (The unscoped O(1)
-	 * endpoint above needs none: the ordered list's head transitions
-	 * atomically with the move's flip, so a single load cannot tear.) */
+	/* Descend as le/ge/lt/gt do: under a move, take the two-pass. */
 	if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
 		status = ft_ineq_two_pass(ft, iter, FT_LOOKUP_GE,
 				FT_LOOKUP_LIMIT_FIRST);
@@ -2701,10 +2717,10 @@ enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
 	ft_iter_note_gate(ft, iter);
 	CDS_FT_SCOPED_READER(ft);
 	dbg_printf("cds_ft_lookup_last\n");
-	/* O(1) endpoint: the ordinal-cell list's maximum cell (unscoped only).
-	 * Resolve a flip proxy (see cds_ft_lookup_first, incl. the UNCACHED
-	 * auto-invalidate rationale). */
-	if (ft_ord_cell_fastpath_ok(ft, iter)) {
+	/* O(1) endpoint: the maximum cell of the ordinal-cell list, under the
+	 * same conditions as in cds_ft_lookup_first.  Resolve a flip proxy (see
+	 * cds_ft_lookup_first, incl. the UNCACHED auto-invalidate rationale). */
+	if (ft_ord_cell_fastpath_ok(ft, iter) && !ft_ord_endpoint_moving(ft)) {
 		/* ft_ord_last: NULL when the list is empty (iter_land -> NOT_FOUND). */
 		status = ft_ord_cell_iter_land(ft, iter, ft_ord_last(ft));
 		iter_auto_invalidate_cache(iter);
@@ -2721,7 +2737,7 @@ enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
 	if (iter->prefix_len)
 		ft_iter_current_key_to_front(iter);
 	iter->key_len = ft->group->max_key_len;
-	/* See cds_ft_lookup_first: the scoped endpoint takes the two-pass. */
+	/* As in cds_ft_lookup_first: under a move, take the two-pass. */
 	if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
 		status = ft_ineq_two_pass(ft, iter, FT_LOOKUP_LE,
 				FT_LOOKUP_LIMIT_LAST);
