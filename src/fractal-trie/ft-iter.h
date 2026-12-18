@@ -745,11 +745,24 @@ size_t ft_iter_resolve_key_len(struct cds_ft_iter *iter)
 
 /*
  * Derive the CURRENT position's key from the structure, twice.  Accept it only
- * if both walks agree: this is the repetition argument of the rekey-coherent
- * relational lookups (ft-inequality.h), applied to the up-walk.  The acquires
- * of ft_rebuild_key_upwalk_ext order the second walk after the first.  On
- * success @out[0 .. *@out_len) holds the key, moved to the front.  @torn
- * separates "the walks disagreed" (re-derive) from "no key to derive here".
+ * if both walks agree.  The acquires of ft_rebuild_key_upwalk_ext order the
+ * second walk after the first.  On success @out[0 .. *@out_len) holds the
+ * key, moved to the front.  @torn separates "the walks disagreed"
+ * (re-derive) from "no key to derive here".
+ *
+ * The check compares the key bytes, not the nodes the walks visit.  So it
+ * does not prove that no move committed during a walk.  Two walks can each
+ * be torn by a different move, and still return the same wrong key.  A
+ * walk that underflows returns 0, which reads as "no key".  Both limits are
+ * safe because no caller walks while a move can commit: see
+ * ft_iter_spell_key_coherent.
+ *
+ * Each walk relies on one fact: the incoming byte of a node which readers
+ * reach never changes (ft_meta_incoming_byte_place).
+ *
+ * On failure @out holds the bytes of the second walk.  The caller must
+ * overwrite or restore them: ft_iter_spell_key_coherent walks again, and
+ * ft_ineq_two_pass restores the state it saved.
  */
 static inline_lookup
 bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -789,22 +802,38 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
 }
 
 /*
- * Spell the key of @iter's cell position into the front of iter_key while a
- * move can be in flight.  One up-walk reads one parent word per level, and
- * moves can commit between those reads.  The walk can then join bytes from
- * before a move to bytes from after another one: a key the position never
- * had.  Both passes of a two-pass step such as ft_rank_skip_two_pass start
- * from that key.  They would agree on a wrong answer.  So spell the key
- * with two up-walks, and accept it only when they agree
- * (ft_iter_upwalk_key_twice).
+ * Spell the key of @iter's cell position into the front of iter_key, with
+ * two up-walks which must agree (ft_iter_upwalk_key_twice).  The caller
+ * runs this while the move gate is up.
  *
- * Retry while the move window stays the same.  An always-coherent trie keeps
- * one window, so it retries until the walks agree.  Once the window ends,
- * one walk is coherent (ft_move_window).
+ * One up-walk reads one parent word per level.  A move which commits
+ * between two reads makes the walk join bytes from before and after it:
+ * a key the position never had.  Both passes of a two-pass step such as
+ * ft_rank_skip_two_pass would start from that key, and agree on a wrong
+ * answer.
+ *
+ * Today no move commits during the walks.  A cell position exists while
+ * the gate is up only in these cases:
+ *  - The position was kept by an op which ended before the gate rose, in
+ *    the same read-side section.  The gate waits a grace period for that
+ *    section before any move commits.  Each op ends in
+ *    iter_auto_invalidate_cache, which drops the position while the gate
+ *    is up.  So no later position is kept.
+ *  - An op in the same section lands on a cell from such a position.
+ *    No other op lands on a cell while the gate is up:
+ *    cds_ft_lookup_first and _last skip the O(1) endpoint
+ *    (ft_ord_endpoint_moving), and ft_ineq_two_pass descends from the key.
+ * An always-coherent trie keeps no position: its gate is always up.
+ *
+ * So the second walk is a guard for a future caller which walks during a
+ * move.  That caller needs more: compare the visited nodes (struct
+ * ft_visit_witness), and treat a walk result of 0, or two lengths that
+ * differ, as torn.  The loop retries while the move window stays the
+ * same.  Once the window ends, one walk is coherent (ft_move_window).
  *
  * Return false when there is no cell position to spell, or when the key
- * does not have the length of a fixed-length group.  The caller then takes
- * the one-walk path.
+ * does not have the length of a fixed-length group.  The caller then
+ * takes the one-walk path.
  */
 static __attribute__((noinline, cold))
 bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)

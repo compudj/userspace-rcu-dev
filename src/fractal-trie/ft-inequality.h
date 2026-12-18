@@ -2393,14 +2393,14 @@ void ft_ineq_carry_traversed_key(struct cds_ft_iter *iter)
  * cannot see it either: it folds the nodes the TRAVERSAL visits, and this
  * walk happens before the traversal starts.
  *
- * So the key is derived here instead, by the same repetition argument: two
- * sequential up-walks that agree cannot have straddled a commit.  The key is
- * pinned as a VALUE at the front of the iterator buffer.  The cached position
+ * So the key is derived here instead, with two up-walks which must agree
+ * (ft_iter_upwalk_key_twice).  The key is pinned as a VALUE at the front
+ * of the iterator buffer.  The cached position
  * is cleared so that the descent reads that buffer.  This also makes both
  * passes a clean top-descent from the root, the design's uniform shape.
  *
- * Returns false when the two walks disagree: a move is restructuring this
- * position's ancestry, so the caller must re-derive.  Returns true WITHOUT
+ * Returns false when the two walks disagree.  The caller must then
+ * re-derive.  Returns true WITHOUT
  * pinning whenever the search key is already a stable value in the buffer (a
  * set_key bound, a LIMIT_FIRST/LAST endpoint).  A continuation that HAS a
  * carried key never reaches here: the caller turns it into a descent from that
