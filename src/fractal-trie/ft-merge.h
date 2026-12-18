@@ -4599,25 +4599,33 @@ merge_spine_retry:
 		 * ROOT TAKES NEED NO LANE.  Nothing in this op writes
 		 * @dst_ft between that read and the fence.
 		 *
-		 * So -EEXIST means that the fence and @cnt_dst disagree on
-		 * the same root.  @cnt_dst counts no key, but the root has
-		 * a child or an external node.  No known path leaves that
-		 * shape.  In this turn, ft_node_key_count counts every key
-		 * of dst, whichever count it reads.  A dst emptied by
-		 * removes fences as empty.  So this arm is a defence.  It
-		 * falls through to the DIVERGED path below.  That path
-		 * merges into a populated destination, as an up-front
-		 * cnt_dst != 0 would have.
+		 * So -EEXIST means that the fence finds a key which
+		 * @cnt_dst did not count: the root has a child or an
+		 * external node.  No known path leaves that shape.
+		 * ft_node_key_count counts every key of dst in this turn.
+		 * This holds for each of its sources: the rank count,
+		 * nr_keys or a walk.  And when removes have emptied dst,
+		 * the fence finds it empty too.  So this arm is a defence.
 		 *
-		 * A refused fence reports BUSY.  Only the lock fault knob
-		 * refuses it (same section).
+		 * It reports BUSY.  Nothing has moved, and the fence has
+		 * already released its lock.  A merge into a populated dst
+		 * is legal, so POPULATED_ERROR would be wrong.  A retry
+		 * reads @cnt_dst again, and merges into dst if it holds a
+		 * key.  The diverged path below cannot take this case: it
+		 * builds under @dst_key, which is empty here.
+		 *
+		 * Any other error is a refused fence, and reports BUSY too.
+		 * Only the lock fault knob refuses it (see WHY THE BULK
+		 * ROOT TAKES NEED NO LANE).
 		 */
 		fault_armed = ft_fault_lock_armed();
 		fence_ret = ft_root_attach_fence_empty(dst_ft, &dst_root_fenced,
 			&dst_rmeta, &dst_root_snap, &dst_root_shared,
 			&optxn);
-		if (fence_ret == -EEXIST)
-			goto diverged;
+		if (fence_ret == -EEXIST) {
+			status = CDS_FT_STATUS_BUSY_ERROR;
+			goto out;
+		}
 		if (fence_ret) {
 			/* Only the lock fault knob: see ft_graft_keylen. */
 			urcu_assert_debug(fault_armed);
@@ -4799,7 +4807,6 @@ merge_spine_retry:
 		return CDS_FT_STATUS_OK;
 	}
 
-diverged:
 	/*
 	 * Sub-position source into a dst absent at @dst_key: graft the source
 	 * subtree IN PLACE (no detach, no re-root).  The build-invisible
