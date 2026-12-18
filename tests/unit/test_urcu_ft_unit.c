@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 466 in every build, and 546
+ * NR_TESTS_DLM_FAULT groups counted above: 467 in every build, and 547
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (546 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (547 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (466 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (467 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34625,6 +34625,98 @@ static int test_bad_stored_key_len(void)
 }
 
 /*
+ * Compaction over a run of 8 leaves with a bad stored key length, between
+ * two good keys.  Each bad leaf counts against the step's budget.  With a
+ * budget of 2, the pass takes at least 4 steps.  Some of them stop on a
+ * bad leaf, and the next step must resume after it.  The pass must still
+ * reach the last key: the cells of the first and the last key move.
+ */
+static int test_bad_stored_key_len_compact_run(void)
+{
+	struct bkl_node n[10];
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_compact_state *st;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft;
+	const struct cds_ft_cell *before[10], *after[10], *cur;
+	enum cds_ft_compact_status cs;
+	unsigned int i, steps = 0;
+	size_t len;
+	int ret = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_speculative_key_offset(attr,
+			offsetof(struct bkl_node, key)) < 0 ||
+			cds_ft_group_attr_set_key_len_offset(attr,
+				offsetof(struct bkl_node, klen)) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 32) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0 ||
+			cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < 10; i++) {
+		cds_ft_node_init(&n[i].node);
+		n[i].klen = 8;
+		memcpy(n[i].key, "kk-00000", 8);
+		n[i].key[7] = (uint8_t) ('0' + i);
+		if (cds_ft_insert(ft, n[i].key, 8, &n[i].node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	for (i = 1; i < 9; i++)
+		n[i].klen = 1UL << 40;
+	if (cds_ft_cell_next_batch(ft, NULL, before, 10, &len, &cur) !=
+			CDS_FT_STATUS_OK || len != 10)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_compact_begin(ft, &st) != CDS_FT_STATUS_OK)
+		abort();
+	do {
+		cs = cds_ft_compact_step(st, 2);
+		rcu_quiescent_state();
+	} while (cs != CDS_FT_COMPACT_DONE && ++steps < 100);
+	cds_ft_compact_end(st);
+	if (cs != CDS_FT_COMPACT_DONE || steps < 4) {
+		fprintf(stderr, "bad stored key length run: compaction "
+			"status %d after %u steps\n", (int) cs, steps);
+		ret = -1;
+	}
+	rcu_read_lock();
+	if (cds_ft_cell_next_batch(ft, NULL, after, 10, &len, &cur) !=
+			CDS_FT_STATUS_OK || len != 10)
+		abort();
+	if (before[0] == after[0] || before[9] == after[9]) {
+		fprintf(stderr, "bad stored key length run: compaction "
+			"left the cell of key %d\n",
+			before[0] == after[0] ? 0 : 9);
+		ret = -1;
+	}
+	for (i = 0; i < 10; i++) {
+		n[i].klen = 8;
+		cds_ft_iter_set_key(iter, n[i].key, 8);
+		if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+				cds_ft_remove(ft, iter, &n[i].node) !=
+					CDS_FT_STATUS_OK) {
+			fprintf(stderr, "bad stored key length run: cannot "
+				"remove key %u\n", i);
+			ret = -1;
+		}
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	/* drain_and_destroy waited for the readers of @n. */
+	return ret;
+}
+
+/*
  * A leaf whose stored key length is SHORTER than its key, on the source of
  * a move.  The check for a moved key longer than the group's maximum must
  * read the key length from the trie, not from the leaf.  Otherwise it
@@ -59569,6 +59661,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_set_prefix_after_walk);
 	RUN_TEST(test_set_key_shorter_than_prefix);
 	RUN_TEST(test_bad_stored_key_len);
+	RUN_TEST(test_bad_stored_key_len_compact_run);
 	RUN_TEST(test_short_stored_key_len_move);
 	RUN_TEST(test_stored_key_len_move_limit);
 	RUN_TEST(test_remove_iter_off_node_key);

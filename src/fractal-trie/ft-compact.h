@@ -1991,7 +1991,7 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	const struct rcu_flavor_struct *flavor = ft->group->flavor;
 	unsigned long relocated = 0;
 	unsigned int waits = FT_COMPACT_STEP_WAITS;
-	bool resume_inclusive;
+	bool resume_inclusive, parked = false;
 	struct ft_op optxn;
 
 	ft_txn_op_init(ft, &optxn);
@@ -2100,11 +2100,33 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 		 * A leaf with a bad stored key length has no key to descend
 		 * by (cds_ft_group_attr_set_key_len_offset).  Leave its path
 		 * where it is, and step to the next key on the ordered list.
+		 *
+		 * Each such leaf counts against @batch, so that a long run of
+		 * them does not make one long step.  When the budget runs out
+		 * on one, set the iterator to the key of that leaf read from
+		 * the trie.  That key does not depend on the stored length.
+		 * The next step resumes after the leaf.
 		 */
 		while (s == CDS_FT_STATUS_OK && cds_ft_iter_get_key(st->iter,
 				key, sizeof(key), &key_len) ==
-				CDS_FT_STATUS_INVALID_ARGUMENT_ERROR)
+				CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+			if (++relocated >= batch) {
+				uint8_t scratch[FT_MAX_KEY_LEN];
+				const uint8_t *ordinals;
+
+				key_len = ft_node_structural_key(ft,
+						cds_ft_iter_node(st->iter),
+						scratch, &ordinals);
+				ft_ordinals_to_key(key, ordinals, key_len,
+						&ft->group->key_map);
+				cds_ft_iter_set_key(st->iter, key, key_len);
+				parked = true;
+				break;
+			}
 			s = cds_ft_next(ft, st->iter);
+		}
+		if (parked)
+			break;
 		if (s != CDS_FT_STATUS_OK) {	/* NOT_FOUND or error: finished */
 			st->done = true;
 			break;
@@ -2181,8 +2203,13 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 	 * the live key is a leaf reference, which does NOT survive the unlock.
 	 * The next step re-descends from that key.  On an OOM stop, this is the
 	 * interrupted key.
+	 *
+	 * A step which stopped on a leaf with a bad stored key length set the
+	 * key into the iterator's buffer above, which also dropped the path.
+	 * It has nothing to bind.
 	 */
-	cds_ft_iter_bind_key(st->iter);
+	if (!parked)
+		cds_ft_iter_bind_key(st->iter);
 	flavor->read_unlock();
 	ft_recompact_alloc_set_active(NULL);
 	/*
