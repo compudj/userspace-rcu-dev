@@ -748,6 +748,14 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
 		return st;
 	}
 
+	/*
+	 * A miss leaves the current key unchanged, as a cds_ft_lookup() miss
+	 * does.  But a miss also clears the position.  After a cell landing,
+	 * the key is only in the structure, at that position.  The rank
+	 * passes do not read the current key, so nothing has copied it yet.
+	 * Copy it to the front of iter_key now.
+	 */
+	ft_iter_current_key_to_front(iter);
 	{
 		struct ft_rank_rd rd;
 		bool rd_armed = ft_rank_rd_begin(ft, &rd);
@@ -1026,6 +1034,14 @@ enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
 		return st;
 	}
 
+	/*
+	 * A miss leaves the current key unchanged, as a cds_ft_lookup() miss
+	 * does.  But a miss also clears the position.  After a cell landing,
+	 * the key is only in the structure, at that position.  The rank
+	 * passes do not read the current key, so nothing has copied it yet.
+	 * Copy it to the front of iter_key now.
+	 */
+	ft_iter_current_key_to_front(iter);
 	{
 		struct ft_rank_rd rd;
 		bool rd_armed = ft_rank_rd_begin(ft, &rd);

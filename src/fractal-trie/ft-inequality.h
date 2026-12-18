@@ -2405,8 +2405,8 @@ void ft_ineq_carry_traversed_key(struct cds_ft_iter *iter)
  * is cleared so that the descent reads that buffer.  This also makes both
  * passes a clean top-descent from the root, the design's uniform shape.
  *
- * Returns false when the two walks disagree.  The caller must then
- * re-derive.  Returns true WITHOUT
+ * Returns false when the walks are torn, or when they give a fixed-length
+ * group a key of another length.  The caller must then re-derive.  Returns true WITHOUT
  * pinning whenever the search key is already a stable value in the buffer (a
  * set_key bound, a LIMIT_FIRST/LAST endpoint).  A continuation that HAS a
  * carried key never reaches here: the caller turns it into a descent from that
@@ -2426,15 +2426,17 @@ bool ft_ineq_pin_search_key(struct cds_ft *ft, struct cds_ft_iter *iter,
 	if (!ft_iter_upwalk_key_twice(ft, iter, iter_key(iter), &n, &torn))
 		return !torn;		/* torn -> re-derive; else nothing to pin */
 	/*
-	 * Defensive, for a FIXED-length group.  The descent validates the
-	 * search length against the group's (ft_key_len).  ft_iter_read_key's
-	 * own fixed-length branch leaves iter->key_len alone.  So a walk that
-	 * accounted for a different number of bytes must not be pinned as the
-	 * length here.
+	 * In a fixed-length group, a key of another length counts as torn, as
+	 * a walk which underflows.  Return false, so that the caller
+	 * re-derives.  Such a length must not be pinned.  The descent checks
+	 * the search length against the group's (ft_key_len).
+	 * ft_iter_read_key's fixed-length branch leaves iter->key_len alone.
+	 * Returning true here would mean "nothing to pin": the passes would
+	 * keep the cell position, and hop the cells during the move.
 	 */
 	if (ft->group->key_len != CDS_FT_LEN_VARIABLE &&
 			n != ft->group->key_len)
-		return true;
+		return false;
 	iter->key_off = 0;		/* the walk moved it to the front */
 	iter->key_len = n;
 	iter->path_len = n + 1;

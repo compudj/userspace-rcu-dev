@@ -124,7 +124,10 @@ struct ft_ord_cell *ft_ord_cell_cursor(const struct cds_ft_iter *iter)
 	void *prev;
 	unsigned long hops = 0;
 
-	if (iter->ord_cell_node == iter->node)
+	/* No position, no cell: see @ord_cell_node in struct cds_ft_iter. */
+	if (caa_unlikely(!cur))
+		return NULL;
+	if (iter->ord_cell_node == cur)
 		return iter->ord_cell;
 	prev = ft_dereference_prev_resolved(cur);
 #ifndef FT_DEBUG_NO_CURSOR_MEMBER_HOP
@@ -617,8 +620,8 @@ size_t ft_iter_upwalk_into_buf(struct cds_ft_iter *iter)
 /*
  * Return true when ft_iter_read_key() spells @iter's key with an up-walk.
  * It does so when the key is in the structure only.  That is a cell
- * position of an ordered-list group, with no key in the leaf and none in
- * iter_key:
+ * position of an ordered-list group (iter->node is not NULL), with no key
+ * in the leaf and none in iter_key:
  *  - A fixed-length group: @ord_cell_node equals iter->node.  Only a cell
  *    landing (ft_ord_cell_iter_land) sets it so, and it leaves the key out
  *    of iter_key.  A descent writes the key of its result into iter_key.
@@ -755,13 +758,15 @@ size_t ft_iter_resolve_key_len(struct cds_ft_iter *iter)
  * if both walks agree.  The acquires of ft_rebuild_key_upwalk_ext order the
  * second walk after the first.  On success @out[0 .. *@out_len) holds the
  * key, moved to the front.  @torn separates "the walks disagreed"
- * (re-derive) from "no key to derive here".
+ * (re-derive) from "no cell to walk from".
+ *
+ * A walk which underflows counts as torn.  A walk which returns 0 without
+ * an underflow spelled the empty key, a key of length 0.
  *
  * The check compares the key bytes, not the nodes the walks visit.  So it
  * does not prove that no move committed during a walk.  Two walks can each
- * be torn by a different move, and still return the same wrong key.  A
- * walk that underflows returns 0, which reads as "no key".  Both limits are
- * safe because no caller walks while a move can commit: see
+ * be torn by a different move, and still return the same wrong key.  This
+ * is safe because no caller walks while a move can commit: see
  * ft_iter_spell_key_coherent.
  *
  * Each walk relies on one fact: the incoming byte of a node which readers
@@ -778,6 +783,7 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
 	size_t max_len = ft->group->max_key_len;
 	uint8_t first_pass[FT_MAX_KEY_LEN];
 	struct ft_ord_cell *cell;
+	bool uf1 = false, uf2 = false;
 	size_t n1, n2;
 
 	*torn = false;
@@ -793,12 +799,10 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
 	cell = ft_ord_cell_cursor(iter);
 	if (!cell)
 		return false;
-	n1 = ft_rebuild_key_upwalk(ft, cell, first_pass, max_len);
-	if (!n1)
-		return false;
+	n1 = ft_rebuild_key_upwalk_ext(ft, cell, first_pass, max_len, &uf1);
 	cell = ft_ord_cell_cursor(iter);
-	n2 = ft_rebuild_key_upwalk(ft, cell, out, max_len);
-	if (n1 != n2 || memcmp(first_pass + (max_len - n1),
+	n2 = ft_rebuild_key_upwalk_ext(ft, cell, out, max_len, &uf2);
+	if (uf1 || uf2 || n1 != n2 || memcmp(first_pass + (max_len - n1),
 			out + (max_len - n2), n1) != 0) {
 		*torn = true;
 		return false;
@@ -846,13 +850,19 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
  *
  * So the second walk is a guard for a future caller which walks during a
  * move.  That caller needs more: compare the visited nodes (struct
- * ft_visit_witness), and treat a walk result of 0, or two lengths that
- * differ, as torn.  The loop retries while the move window stays the
- * same.  Once the window ends, one walk is coherent (ft_move_window).
+ * ft_visit_witness).  These cases already count as torn:
+ *  - the two walks give lengths which differ;
+ *  - a walk underflows;
+ *  - in a fixed-length group, the key has another length.
+ * The loop retries while the move window stays the same.  Once the window
+ * ends, one walk is coherent (ft_move_window).
  *
- * Return false when there is no cell position to spell, or when the key
- * does not have the length of a fixed-length group.  The caller then
- * takes the one-walk path.
+ * Return false in these cases.  The caller then takes the one-walk path.
+ *  - There is no cell position to spell.
+ *  - The window has ended, and the one walk returns 0: an underflow, or
+ *    the empty key.
+ *  - The window has ended, and in a fixed-length group the one walk
+ *    gives a key of another length.
  */
 static __attribute__((noinline, cold))
 bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)
@@ -866,8 +876,13 @@ bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)
 	window = ft_move_window(ft);
 	for (;;) {
 		if (ft_iter_upwalk_key_twice(ft, iter, iter_key(iter), &n,
-				&torn))
-			break;
+				&torn)) {
+			/* A fixed-length group: see ft_ineq_pin_search_key. */
+			if (ft->group->key_len == CDS_FT_LEN_VARIABLE ||
+					n == ft->group->key_len)
+				break;
+			torn = true;
+		}
 		if (!torn)
 			return false;
 		cur = ft_move_window(ft);

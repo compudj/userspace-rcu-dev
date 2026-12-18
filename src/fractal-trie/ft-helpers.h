@@ -489,11 +489,15 @@ struct cds_ft_iter {
 	 * the head's leaf each step.
 	 *
 	 * @ord_cell_node records the node the cell was cached for.  The cache
-	 * is honoured only while @ord_cell_node == iter->node.  Only a cell
-	 * landing (ft_ord_cell_iter_land) sets @ord_cell_node.  Each descent
-	 * clears it when it sets iter->node.  The first step after a descent
-	 * then re-enters the walk via iter->node->prev.  That is the one leaf
-	 * touch per walk entry.
+	 * is honoured only while iter->node is not NULL and @ord_cell_node ==
+	 * iter->node.  Only a cell landing (ft_ord_cell_iter_land) sets
+	 * @ord_cell_node.  Each descent clears it when it sets iter->node.
+	 * The first step after a descent then re-enters the walk via
+	 * iter->node->prev.  That is the one leaf touch per walk entry.
+	 *
+	 * A descent which finds nothing (a miss) sets iter->node to NULL.  The
+	 * two fields are then both NULL and compare equal.  So the cache also
+	 * needs the NULL test, or a miss would reach a stale @ord_cell.
 	 *
 	 * The node compare does not prove that the cell is live.  Compaction
 	 * can move the cell and free it once the caller leaves its read-side
