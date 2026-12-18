@@ -4839,6 +4839,16 @@ diverged:
 			const struct cds_ft_key_map *km =
 				&dst_ft->group->key_map;
 
+			/*
+			 * The copy below fills two stack buffers.  Refuse it
+			 * here too, in every build, so that an error in the
+			 * entry check cannot write past them.
+			 */
+			if (caa_unlikely(rlen > dst_ft->group->max_key_len -
+					dst_key_len)) {
+				status = CDS_FT_STATUS_OVERFLOW_ERROR;
+				goto out;
+			}
 			payload = cn_s->child;
 			memcpy(ext_okey, okey_dst, dst_key_len);
 			memcpy(&ext_okey[dst_key_len], &cn_s->key_bytes[off_src],

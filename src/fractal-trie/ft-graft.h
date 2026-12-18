@@ -2428,12 +2428,31 @@ int ft_moved_keys_max_len(struct cds_ft *src_ft, const uint8_t *src_key,
 	cds_ft_iter_set_key(iter, src_key, src_len);
 	for (s = cds_ft_lookup_ge(src_ft, iter); s == CDS_FT_STATUS_OK;
 			s = cds_ft_next(src_ft, iter)) {
-		if (cds_ft_iter_get_key(iter, k, sizeof(k), &klen) !=
-				CDS_FT_STATUS_OK ||
-		    klen < src_len || memcmp(k, src_key, src_len))
+		size_t blen = ft_iter_key_len_bound(iter);
+
+		if (ft_leaf_key_len_stored(src_ft)) {
+			/*
+			 * The leaf's key is application memory: test the
+			 * key which the trie holds.
+			 */
+			uint8_t scratch[FT_MAX_KEY_LEN];
+			const uint8_t *ordinals;
+
+			klen = ft_node_structural_key(src_ft,
+					cds_ft_iter_node(iter), scratch,
+					&ordinals);
+			if (klen < src_len)
+				break;	/* past the moved keys */
+			ft_ordinals_to_key(k, ordinals, src_len,
+					&src_ft->group->key_map);
+		} else if (cds_ft_iter_get_key(iter, k, sizeof(k), &klen) !=
+				CDS_FT_STATUS_OK || klen < src_len) {
 			break;		/* past the moved keys */
-		if (klen > max)
-			max = klen;
+		}
+		if (memcmp(k, src_key, src_len))
+			break;		/* past the moved keys */
+		if (blen > max)
+			max = blen;
 		if (!(++nr_keys % FT_WALK_KEYS_PER_SECTION))
 			ft_walk_yield(iter);
 	}

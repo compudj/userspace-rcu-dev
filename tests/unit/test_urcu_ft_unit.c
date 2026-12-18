@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 462 in every build, and 542
+ * NR_TESTS_DLM_FAULT groups counted above: 464 in every build, and 544
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (542 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (544 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (462 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (464 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -34625,6 +34625,275 @@ static int test_bad_stored_key_len(void)
 }
 
 /*
+ * A leaf whose stored key length is SHORTER than its key, on the source of
+ * a move.  The check for a moved key longer than the group's maximum must
+ * read the key length from the trie, not from the leaf.  Otherwise it
+ * admits the move.
+ *
+ * The group's maximum is 256 bytes.  The source holds one key of 100
+ * bytes, "ab" then 98 bytes.  After the insert, the test sets the stored
+ * length to 2.  Each of these two moves would make the key too long:
+ *  - cds_ft_merge_at of the keys under "ab" to a key of 250 bytes gives
+ *    348 bytes.  The source key ends inside a compressed node.  So the
+ *    merge copies the 98 bytes after "ab" onto the end of the destination
+ *    key, in a stack buffer of 256 bytes.
+ *  - cds_ft_graft of the whole source under a key of 250 bytes gives 350
+ *    bytes.
+ * Each must return OVERFLOW_ERROR and leave both tries as they were.
+ */
+struct skl_node {
+	struct cds_ft_node node;
+	size_t klen;
+	uint8_t key[FT_TEST_OVL_MAX];
+};
+
+static int test_short_stored_key_len_move(void)
+{
+	struct skl_node n;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *src, *dst;
+	struct cds_ft_iter *iter;
+	uint8_t dkey[250];
+	enum cds_ft_status s;
+	int ret = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_speculative_key_offset(attr,
+			offsetof(struct skl_node, key)) < 0 ||
+			cds_ft_group_attr_set_key_len_offset(attr,
+				offsetof(struct skl_node, klen)) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr,
+				FT_TEST_OVL_MAX) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &src) < 0 ||
+			cds_ft_create(group, NULL, &dst) < 0)
+		abort();
+	memset(dkey, 'd', sizeof(dkey));
+	memset(n.key, 'x', sizeof(n.key));
+	n.key[0] = 'a';
+	n.key[1] = 'b';
+	n.klen = 100;
+	cds_ft_node_init(&n.node);
+	rcu_read_lock();
+	if (cds_ft_insert(src, n.key, n.klen, &n.node) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	n.klen = 2;
+	cds_ft_make_exclusive(src);	/* a move needs an exclusive source */
+
+	rcu_read_lock();
+	s = cds_ft_merge_at(dst, dkey, sizeof(dkey), src,
+			(const uint8_t *) "ab", 2);
+	rcu_read_unlock();
+	if (s != CDS_FT_STATUS_OVERFLOW_ERROR) {
+		fprintf(stderr, "short stored key length: merge_at: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	s = cds_ft_graft(dst, dkey, sizeof(dkey), src);
+	if (s != CDS_FT_STATUS_OVERFLOW_ERROR) {
+		fprintf(stderr, "short stored key length: graft: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (cds_ft_count_keys(src) != 1 || cds_ft_count_keys(dst) != 0) {
+		fprintf(stderr, "short stored key length: %lu keys in the "
+			"source, %lu in the destination\n",
+			cds_ft_count_keys(src), cds_ft_count_keys(dst));
+		ret = -1;
+	}
+	/* Remove the key, with its real length. */
+	n.klen = 100;
+	if (cds_ft_iter_create(src, &iter) < 0)
+		abort();
+	cds_ft_iter_set_key(iter, n.key, n.klen);
+	rcu_read_lock();
+	if (cds_ft_lookup(src, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_remove(src, iter, &n.node) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "short stored key length: cannot remove\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	rcu_barrier();
+	cds_ft_destroy(src);
+	if (drain_and_destroy(dst, group))
+		ret = -1;
+	/* drain_and_destroy waited for the readers of @n. */
+	return ret;
+}
+
+/*
+ * The check for a moved key longer than the group's maximum (64 bytes),
+ * on a trie whose leaves store the key and its length.  The stored
+ * lengths are right here, so the check must find the longest moved key.
+ *
+ * The source holds random keys of up to 20 bytes over a 3-letter
+ * alphabet.  So it has compressed nodes, and keys which are prefixes of
+ * others.  A key of 40 bytes, inserted then removed, leaves the maximum
+ * which the trie keeps at 40.  That is too high to accept the moves
+ * below, so each one walks the moved keys.  Each move must be refused one
+ * byte past the limit.  The graft must be accepted at the limit.
+ */
+#define SKW_MAX_LEN	64
+#define SKW_NR		400
+
+struct skw_node {
+	struct cds_ft_node node;
+	size_t klen;
+	uint8_t key[SKW_MAX_LEN];
+};
+
+static int skw_drain(struct cds_ft *ft)
+{
+	struct cds_ft_iter *iter;
+	struct cds_ft_node *head;
+	int ret = 0;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	while (cds_ft_lookup_first(ft, iter) == CDS_FT_STATUS_OK) {
+		enum cds_ft_status s = cds_ft_remove_all(ft, iter, &head);
+
+		if (s != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "move limit: remove_all: %s\n",
+				cds_ft_status_to_string(s));
+			ret = -1;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	return ret;
+}
+
+static int test_stored_key_len_move_limit(void)
+{
+	struct skw_node *n = (struct skw_node *) calloc(SKW_NR + 1,
+			sizeof(*n)), *tmp;
+	struct cds_ft_node *found;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *src, *dst;
+	struct cds_ft_iter *iter;
+	uint8_t dkey[SKW_MAX_LEN];
+	size_t max_all = 0, max_a = 0;
+	unsigned int seed = 7, i, nr = 0;
+	enum cds_ft_status s;
+	int ret = 0;
+
+	if (!n || cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_speculative_key_offset(attr,
+			offsetof(struct skw_node, key)) < 0 ||
+			cds_ft_group_attr_set_key_len_offset(attr,
+				offsetof(struct skw_node, klen)) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr,
+				SKW_MAX_LEN) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &src) < 0 ||
+			cds_ft_create(group, NULL, &dst) < 0 ||
+			cds_ft_iter_create(src, &iter) < 0)
+		abort();
+	memset(dkey, 'd', sizeof(dkey));
+	rcu_read_lock();
+	for (i = 0; i < SKW_NR; i++) {
+		struct skw_node *x = &n[nr];
+		size_t j;
+
+		x->klen = 1 + (size_t) rand_r(&seed) % 20;
+		for (j = 0; j < x->klen; j++)
+			x->key[j] = (uint8_t) ('a' + rand_r(&seed) % 3);
+		cds_ft_node_init(&x->node);
+		s = cds_ft_insert_unique(src, x->key, x->klen, &x->node,
+				&found);
+		if (s == CDS_FT_STATUS_DUPLICATE_FOUND)
+			continue;	/* the key is there already */
+		if (s != CDS_FT_STATUS_OK)
+			abort();
+		if (x->klen > max_all)
+			max_all = x->klen;
+		if (x->key[0] == 'a' && x->klen > max_a)
+			max_a = x->klen;
+		nr++;
+	}
+	/* Raise the maximum the trie keeps, then remove that key. */
+	tmp = &n[nr];
+	tmp->klen = 40;
+	memset(tmp->key, 'c', tmp->klen);
+	cds_ft_node_init(&tmp->node);
+	if (cds_ft_insert(src, tmp->key, tmp->klen, &tmp->node) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	cds_ft_iter_set_key(iter, tmp->key, tmp->klen);
+	if (cds_ft_lookup(src, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_remove(src, iter, &tmp->node) !=
+				CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	cds_ft_make_exclusive(src);	/* a move needs an exclusive source */
+
+	/* The keys under "a" become dkey || key[1..]. */
+	rcu_read_lock();
+	s = cds_ft_merge_at(dst, dkey, SKW_MAX_LEN - (max_a - 1) + 1, src,
+			(const uint8_t *) "a", 1);
+	rcu_read_unlock();
+	if (s != CDS_FT_STATUS_OVERFLOW_ERROR) {
+		fprintf(stderr, "move limit: merge_at past the limit: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	s = cds_ft_graft(dst, dkey, SKW_MAX_LEN - max_all + 1, src);
+	if (s != CDS_FT_STATUS_OVERFLOW_ERROR) {
+		fprintf(stderr, "move limit: graft past the limit: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	s = cds_ft_graft(dst, dkey, SKW_MAX_LEN - max_all, src);
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "move limit: graft at the limit: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (cds_ft_count_keys(dst) != (s == CDS_FT_STATUS_OK ? nr : 0)) {
+		fprintf(stderr, "move limit: %lu keys in the destination, "
+			"want %u\n", cds_ft_count_keys(dst), nr);
+		ret = -1;
+	}
+	if (s == CDS_FT_STATUS_OK) {
+		/*
+		 * The caller keeps "stored key == position" across a move
+		 * (cds_ft_attr_set_speculative_keys): stamp the new keys.
+		 */
+		size_t l = SKW_MAX_LEN - max_all;
+
+		for (i = 0; i < nr; i++) {
+			memmove(n[i].key + l, n[i].key, n[i].klen);
+			memcpy(n[i].key, dkey, l);
+			n[i].klen += l;
+		}
+	}
+	if (skw_drain(src) || skw_drain(dst))
+		ret = -1;
+	rcu_barrier();
+	cds_ft_destroy(src);
+	cds_ft_destroy(dst);
+	cds_ft_group_destroy(group);
+	free(n);
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -59108,6 +59377,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_set_prefix_after_walk);
 	RUN_TEST(test_set_key_shorter_than_prefix);
 	RUN_TEST(test_bad_stored_key_len);
+	RUN_TEST(test_short_stored_key_len_move);
+	RUN_TEST(test_stored_key_len_move_limit);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);

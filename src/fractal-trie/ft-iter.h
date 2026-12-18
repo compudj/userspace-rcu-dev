@@ -1043,6 +1043,76 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 	return CDS_FT_STATUS_OK;
 }
 
+/*
+ * Rebuild the key of @node from the trie, as ordinals, by the up-walk
+ * from the cell of its chain head.  Fill @scratch from its end, point
+ * @*ordinals at the first ordinal byte, and return the length.
+ *
+ * A bound on key lengths needs this on a trie whose leaves store their
+ * length (cds_ft_group_attr_set_key_len_offset).  That length is
+ * application memory, and a value shorter than the key would lower the
+ * bound.  The cost is a walk up to the root.
+ *
+ * Every caller has @node from an iterator, so @node is a chain head on
+ * the ordered list.  Such a head always has a cell.  Without one, the
+ * function returns 0.
+ *
+ * The caller holds the RCU read lock.  The key is exact while writers
+ * are kept out of @node's path, as in a move.  With point writers
+ * running (ft_recompute_stats_fine), a walk torn by a writer stays
+ * inside @scratch, and gives a wrong length only.
+ */
+static
+size_t ft_node_structural_key(const struct cds_ft *ft,
+		const struct cds_ft_node *node,
+		uint8_t scratch[FT_MAX_KEY_LEN], const uint8_t **ordinals)
+{
+	void *prev = ft_ext_head_prev(ft, (struct cds_ft_node *) node,
+			NULL, false);
+	size_t len = 0;
+
+	urcu_assert_debug(prev);
+	if (prev)
+		len = ft_rebuild_key_upwalk(ft, ft_ord_cell_ptr(prev),
+				scratch, FT_MAX_KEY_LEN);
+	*ordinals = scratch + (FT_MAX_KEY_LEN - len);
+	return len;
+}
+
+/*
+ * Return true when the leaves store their key length: a variable-length
+ * group with an in-leaf key.  That length is application memory, so a
+ * bound on key lengths also reads the key from the trie.
+ */
+static inline
+bool ft_leaf_key_len_stored(const struct cds_ft *ft)
+{
+	return ft_leaf_key_readable(ft) &&
+		ft->group->key_len == CDS_FT_LEN_VARIABLE;
+}
+
+/*
+ * Return the length to count for the key at @iter in a bound on key
+ * lengths.  Where the leaf stores the length, return the larger of the
+ * stored and the structural length.  A stored length above the group's
+ * maximum counts as the maximum.
+ */
+static
+size_t ft_iter_key_len_bound(struct cds_ft_iter *iter)
+{
+	const struct cds_ft *ft = iter->ft;
+	size_t klen = ft_iter_resolve_key_len(iter), slen;
+	uint8_t scratch[FT_MAX_KEY_LEN];
+	const uint8_t *ordinals;
+
+	if (caa_unlikely(klen == FT_KEY_LEN_INVALID))
+		klen = ft->group->max_key_len;
+	if (!ft_leaf_key_len_stored(ft) || !iter->node)
+		return klen;
+	slen = ft_node_structural_key(ft, iter->node, scratch, &ordinals);
+	return slen > klen ? slen : klen;
+}
+
 enum cds_ft_status cds_ft_iter_get_prefix(struct cds_ft_iter *iter,
 		uint8_t *result_key, size_t result_key_max_len, size_t *result_key_len)
 {
