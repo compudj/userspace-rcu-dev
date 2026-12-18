@@ -1800,6 +1800,30 @@ descend_children:
 	default:
 		assert(0);
 	}
+	/*
+	 * Handle the root of a group whose maximum key length is 0 here: the
+	 * loop below runs no iteration at that depth (max_tree_depth is 1).
+	 * The root has no child there.  Do what the loop does for such a node.
+	 * A leftmost descent returns the root's NIL key, unless
+	 * skip_eq_external_nodes skips it.  Any other descent goes up.
+	 */
+	if (caa_unlikely(level >= (int) ft->group->max_tree_depth)) {
+		if (dir == FT_LEFTMOST && !skip_eq_external_nodes &&
+				ft_node_internal(node_flag)) {
+			const struct cds_ft_type *type = &ft_types[ft_node_type(node_flag)];
+			struct cds_ft_metadata *metadata = cds_ft_item_to_metadata_fast(
+					ft_node_ptr(node_flag), type->order);
+
+			ret_node = ft_dereference_external(metadata->external_nodes);
+			if (ret_node) {
+				level--;
+				goto found_minmax;
+			}
+		}
+		level--;
+		going_up = true;
+		goto going_up;
+	}
 	for (; level < (int) ft->group->max_tree_depth; level++) {
 		if (wit)			/* the sibling descent */
 			ft_witness_visit(wit, ft_node_ptr(node_flag));

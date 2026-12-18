@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 471 in every build, and 551
+ * NR_TESTS_DLM_FAULT groups counted above: 472 in every build, and 552
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (551 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (552 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (471 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (472 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -3777,6 +3777,110 @@ static int test_lifecycle_nil_only_trie(void)
 	}
 	cds_ft_destroy(ft);
 	cds_ft_group_destroy(group);
+	return 0;
+}
+
+/*
+ * Check the walks and the relational lookups of a trie whose only key
+ * is the NIL key.  Each must find that key, and no key before or after
+ * it.  Two key length settings are checked, each with the ordered list
+ * off and on:
+ *  - a maximum key length of 0, with a variable key length.  Only this
+ *    setting puts the root at max_tree_depth.
+ *  - a fixed key length of 0, with the default maximum key length.
+ */
+static int test_nil_only_trie_walks(void)
+{
+	static const struct { bool fixed, list; const char *name; } c[] = {
+		{ false, false, "max 0" }, { false, true, "max 0, list" },
+		{ true, false, "fixed 0" }, { true, true, "fixed 0, list" },
+	};
+	unsigned int i;
+
+	for (i = 0; i < CAA_ARRAY_SIZE(c); i++) {
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct cds_ft_node n, *head;
+		struct cds_ft_iter *it;
+		struct cds_ft *ft;
+		enum cds_ft_status s;
+		uint8_t k[8];
+		size_t len;
+		int bad = 0;
+
+		cds_ft_node_init(&n);
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		if ((c[i].fixed ? cds_ft_group_attr_set_key_len(attr, 0) :
+				cds_ft_group_attr_set_max_key_len(attr, 0)) < 0)
+			abort();
+		if (cds_ft_group_attr_set_ordered_list(attr, c[i].list) < 0)
+			abort();
+		if (cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &ft) < 0 ||
+				cds_ft_iter_create(ft, &it) < 0)
+			abort();
+		/* The empty trie has no first and no last key. */
+		rcu_read_lock();
+		if (cds_ft_lookup_first(ft, it) != CDS_FT_STATUS_NOT_FOUND ||
+				cds_ft_lookup_last(ft, it) != CDS_FT_STATUS_NOT_FOUND)
+			bad |= 1024;
+		rcu_read_unlock();
+		if (cds_ft_insert(ft, k, 0, &n) != CDS_FT_STATUS_OK)
+			abort();
+		if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: verify fails\n", c[i].name);
+			bad = 1;
+		}
+		rcu_read_lock();
+		/* Forward and reverse walks: the one key, then NOT_FOUND. */
+		s = cds_ft_lookup_first(ft, it);
+		if (s != CDS_FT_STATUS_OK || cds_ft_iter_node(it) != &n ||
+				cds_ft_iter_get_key(it, k, sizeof(k), &len) !=
+				CDS_FT_STATUS_OK || len != 0)
+			bad |= 2;
+		else if ((s = cds_ft_next(ft, it)) != CDS_FT_STATUS_NOT_FOUND)
+			bad |= 4;
+		s = cds_ft_lookup_last(ft, it);
+		if (s != CDS_FT_STATUS_OK || cds_ft_iter_node(it) != &n)
+			bad |= 8;
+		else if ((s = cds_ft_prev(ft, it)) != CDS_FT_STATUS_NOT_FOUND)
+			bad |= 16;
+		/* Relational lookups at the NIL key. */
+		cds_ft_iter_set_key(it, k, 0);
+		if (cds_ft_lookup_gt(ft, it) != CDS_FT_STATUS_NOT_FOUND)
+			bad |= 32;
+		cds_ft_iter_set_key(it, k, 0);
+		if (cds_ft_lookup_lt(ft, it) != CDS_FT_STATUS_NOT_FOUND)
+			bad |= 64;
+		cds_ft_iter_set_key(it, k, 0);
+		if (cds_ft_lookup_ge(ft, it) != CDS_FT_STATUS_OK ||
+				cds_ft_iter_node(it) != &n)
+			bad |= 128;
+		cds_ft_iter_set_key(it, k, 0);
+		if (cds_ft_lookup_le(ft, it) != CDS_FT_STATUS_OK ||
+				cds_ft_iter_node(it) != &n)
+			bad |= 256;
+		if (cds_ft_count_keys(ft) != 1)
+			bad |= 512;
+		/* Empty the trie again. */
+		cds_ft_iter_set_key(it, k, 0);
+		if (cds_ft_lookup(ft, it) != CDS_FT_STATUS_OK ||
+				cds_ft_remove_all(ft, it, &head) != CDS_FT_STATUS_OK ||
+				head != &n)
+			abort();
+		rcu_read_unlock();
+		if (bad)
+			fprintf(stderr, "%s: failed checks 0x%x\n", c[i].name, bad);
+		synchronize_rcu();
+		cds_ft_iter_destroy(it);
+		cds_ft_destroy(ft);
+		cds_ft_group_destroy(group);
+		if (bad)
+			return -1;
+	}
 	return 0;
 }
 
@@ -59504,6 +59608,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_lifecycle_group_create_flavor);
 	RUN_TEST(test_lifecycle_fixed_key_lengths);
 	RUN_TEST(test_lifecycle_nil_only_trie);
+	RUN_TEST(test_nil_only_trie_walks);
 	RUN_TEST(test_lifecycle_max_key_len);
 	RUN_TEST(test_lifecycle_key_map);
 	RUN_TEST(test_status_to_string);
