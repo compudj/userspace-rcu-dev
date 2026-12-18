@@ -115,7 +115,7 @@
  * defend, and its frees are synchronous.  The engine opens no section of
  * its own.
  */
-#include <urcu/fair-mutex.h>	/* MW coarse lock-mode FT-wide writer lock */
+#include <urcu/fair-mutex.h>	/* the writer, bulk and lane locks */
 #include <urcu/rcu-txn-sw.h>	/* the commit engine */
 #include <urcu/rcu-txn-cache.h>	/* resolve sections */
 #include <urcu/rcu-txn-sw-list.h>	/* ordered-cell list links */
@@ -710,7 +710,7 @@ int ft_op_in_lane(void)
  *
  *   - __builtin_popcount* on the popcount-node byte-step.
  *   - bzhi-style masked popcount on the popcount_2l byte-step
- *     (scan_6 / scan_16 / scan_32_8 / scan_64_4).
+ *     (scan_16_16_max_3 / scan_16_16_max_5 / scan_32_8 / scan_64_4).
  *   - Generic codegen on bit-manipulation helpers.
  *
  * The fallbacks cost roughly 10-20% on lookup throughput in our
@@ -774,9 +774,9 @@ int ft_op_in_lane(void)
 
 /*
  * FEATURE_FT_KEY_MAP: support a non-identity key map.  A key map is a custom
- * byte ordering set via cds_ft_group_attr_set_key_map, e.g. a
- * case-insensitive or collation order.  Identity maps (plain byte-ordinal
- * keys) work either way.
+ * byte ordering set via cds_ft_group_attr_set_key_map: it re-orders the byte
+ * values.  It must be a bijection, so it cannot fold case.  Identity maps
+ * (plain byte-ordinal keys) work either way.
  *
  * Enabled by default.  Disable with -DNO_FEATURE_FT_KEY_MAP for byte-key-only
  * builds.  This compiles out the per-key-API non-identity lookup

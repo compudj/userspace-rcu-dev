@@ -599,7 +599,8 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
  * Returns the new cell.  On failure, returns @old unchanged (best-effort:
  * leave it in place) and sets *@bail so the caller can stop the pass.
  *
- * Atomicity reuses ft_ord_cell_swap for the two ordered-list edges.
+ * On a COARSE or exclusive trie, atomicity reuses ft_ord_cell_swap for
+ * the two ordered-list edges.
  * pred->ord_next and succ->ord_prev flip together via the flip-latch.  So a
  * bidirectional ordered reader never sees a half-relocated list.
  * ord_cell_head / ord_cell_tail follow.
@@ -608,16 +609,18 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
  * nothing and returns -ENOMEM.  This relocation then leaves @old in place
  * (best-effort) and discards the never-published new cell.
  *
- * The head's UPWARD reference (head->prev) is then re-pointed with a PLAIN
- * RCU store.  An up-walk reader resolves the old or the new cell.  Both
- * carry an IDENTICAL parent: @old->parent is settled under the holder's
- * lock, which the relocation takes on a fine trie.  @old stays live until
- * its grace period.  So no multi-edge flip is needed: the lone-edge store
- * installs no proxy.
- *
- * head-prev readers now resolve a parked proxy at the load, via
- * ft_dereference_prev_resolved.  So a proxy there would be legal, but this
- * relocation never parks one.
+ * The head's UPWARD reference (head->prev) must also name the new cell.
+ * An up-walk reader then resolves the old or the new cell, and both carry
+ * an IDENTICAL parent.  @old stays live until its grace period.  How the
+ * back edge moves depends on the trie:
+ * - FINE: the list replace (ft_ord_cell_swap_edges), the back edge and the
+ *   holder's release commit in ONE txn, under the holder's lock (see THE
+ *   CELL'S LOCK below).  That lock settles @old->parent.  The commit may
+ *   park a proxy on head->prev, which its readers resolve at the load
+ *   (ft_dereference_prev_resolved).
+ * - COARSE or exclusive: ft_ord_cell_swap commits the list edges, then a
+ *   PLAIN RCU store re-points the back edge.  That store installs no
+ *   proxy.  The trie's writer exclusion settles @old->parent.
  *
  * @old keeps its own links for parked ordered readers.  It is RCU-freed,
  * and its general-arena range drains for reclaim.
@@ -883,7 +886,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	 * already moved the ordered-list neighbour links in its own flip.  So
 	 * by shape this store "should" fuse with that swap.  It need not.
 	 *
-	 * A fused proxied edge would be legal: head->prev readers now resolve
+	 * A fused proxied edge would be legal: head->prev readers resolve
 	 * a parked proxy at the load, via ft_dereference_prev_resolved.  But it
 	 * is unnecessary here.
 	 *

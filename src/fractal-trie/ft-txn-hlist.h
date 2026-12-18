@@ -8,14 +8,16 @@
 /*
  * ft-txn-hlist: the fractal trie's duplicate chain, expressed as a small set of
  * TRANSACTIONAL link primitives on the RCU txn engine.  It is an FT-PRIVATE
- * counterpart to the generic concurrent <urcu/rcu-txn-hlist.h>, WITHOUT that
- * header's multi-writer arbitration: every chain mutation runs under the
- * head-holder's lock (MW LOCK_FINE Step A -- one writer per chain), so the
- * neighbour-mid-deletion load-validate and the marked-target -ENOENT/-EAGAIN
- * bails in insert_after/del/replace are dead and gone.  Two things remain
- * from that header: the forward slot as the sole serializer, and the
- * "next"-only mark.  The mark stays because it has two
- * jobs.  It is the reader-visible logical-delete (readers mask it).  It is
+ * counterpart to a generic concurrent rcu-txn hlist (not in this tree),
+ * WITHOUT that list's multi-writer arbitration: each chain has one writer
+ * at a time.  It runs under the head-holder's node lock (the node whose
+ * slot or external_nodes names the chain head), under the FT-wide writer
+ * lock, or on an exclusive trie under the caller's exclusion.  So this
+ * file needs none of that list's bails: the neighbour-mid-deletion
+ * load-validate, and the -ENOENT/-EAGAIN bail on a marked target in
+ * insert_after/del/replace.  Two things remain from that list: the forward
+ * slot as the sole serializer, and the "next"-only mark.  The mark stays
+ * because it has two jobs.  It is the reader-visible logical-delete (readers mask it).  It is
  * also the freeze half that the head ops fold into their structural
  * flip-txn (ft_hlist_freeze_prepare).  The engine's proxy on bit 0 also
  * stays.  The chain edits still FOLD into the host op's flip-txn.  So a
@@ -663,7 +665,7 @@ static void ft_mark_refuse_report(void)
  * with no backward fixup.  This is FT's ft_chain_node idiom.  OOM is sticky
  * to the commit.
  *
- * Single-writer per chain (MW LOCK_FINE Step A).  Every chain mutation runs
+ * Single-writer per chain.  Every chain mutation runs
  * under the head-holder's node lock, or under the FT-wide lock before that
  * lock drops.  A disjoint-key optimistic writer owns its own chain.  So @pos
  * is never concurrently deleted and @succ is never a neighbour mid-deletion.

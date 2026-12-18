@@ -1221,9 +1221,10 @@ struct cds_ft_inode_flag **ft_popcount_1l_pointers(
  * Lookup primitive: 1-level byte popcount, 256-bit bitmap.
  *
  * Four 64-bit loads bring the entire bitmap.  word_idx selects the word
- * which holds bit n.  ptr_idx is the popcount of the words before it plus
- * the masked prefix of that word.  All four popcountll calls can issue in
- * parallel; the dependency chain is load -> popcount -> add chain.
+ * which holds bit n.  ptr_idx is the popcount of the words below it, plus
+ * the masked popcount of that word.  The popcounts of the words below it
+ * do not depend on each other, so they can issue in parallel.  The word
+ * is selected by a switch on the top two bits of n.
  *
  * The words are loaded from the highest down, each with an acquire but the
  * last.  Whichever word holds bit n, the words below it are loaded after it

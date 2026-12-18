@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 /*
- * src/fractal-trie.c
+ * src/fractal-trie/fractal-trie.c
  *
  * Userspace RCU library - Fractal Trie
  *
@@ -73,10 +73,12 @@
  * and library-owned.  They are kept off the descent hot path.
  * cds_ft_next / cds_ft_prev and the batched cell walk step that list.
  *
- * Disabling it (cds_ft_group_attr_set_ordered_list false) drops the
- * per-key cell.  Memory use is lower and mutations are faster.  Ordered
- * iteration then walks the trie structure, and the batched cell walk is
- * refused (cds_ft_group_attr_set_ordered_list lists what changes).
+ * Disabling it (cds_ft_group_attr_set_ordered_list false) links no cell
+ * into a list.  Each key still has its cell, so memory use is the same.
+ * Mutations are faster: an insert or a remove does not link or unlink a
+ * cell, so it does not lock the keys next to it.  Ordered iteration then
+ * walks the trie structure, and the batched cell walk is refused
+ * (cds_ft_group_attr_set_ordered_list lists what changes).
  *
  * Read descent
  * ------------
@@ -120,13 +122,17 @@
  * checks it.
  *
  * The bulk ops move or combine whole sub-tries between tries of one
- * group.  They are graft, graft-swap, detach, merge and merge_at.  The
- * union cases spine-copy the overlap and commit through one transaction.
+ * group.  They are graft, graft-swap, detach, merge and merge_at.  Rekey
+ * graft and rekey merge are their same-trie counterparts: they move a
+ * sub-trie to another key within one trie.  When the destination already
+ * holds keys, merge and merge_at combine the two sub-tries and commit the
+ * result in one transaction.
  *
  * A trie is either exclusive or concurrent:
- *   - exclusive: no concurrent readers.  Reclaim is synchronous and a
- *     source graft skips its drain.
- *   - concurrent: RCU readers are permitted.
+ *   - exclusive: no concurrent readers.  Reclaim is synchronous, and the
+ *     trie can be the source of a graft, graft-swap, merge or merge_at.
+ *   - concurrent: RCU readers are permitted.  Those ops refuse it as a
+ *     source with CDS_FT_STATUS_BUSY_ERROR.
  *
  * Reclamation
  * -----------

@@ -815,9 +815,12 @@ struct cds_ft_external_arena_attr;
  *     cache.  On an exclusive trie, they are freed at once.  On a shared
  *     trie, they are freed after a grace period.  To wait for those frees,
  *     call the rcu_barrier() of the group's RCU flavor after cds_ft_compact
- *     or cds_ft_compact_end.  Nodes which writers free during or after the
- *     pass can still go to a cache.  So can nodes freed before the pass,
- *     when their batch was still waiting for its grace period;
+ *     or cds_ft_compact_end.  A pass ends when cds_ft_compact returns, or
+ *     at cds_ft_compact_end.  Until then, every free in the group bypasses
+ *     the caches and goes to the arena, whichever writer does it.  Nodes
+ *     freed after the pass can go to a cache again.  So can nodes freed
+ *     before the pass, when their batch was still waiting for its grace
+ *     period;
  *   - cds_ft_group_cache_shrink empties all the caches and batches of
  *     the group.
  * With RSS, the arenas keep no such cache.
@@ -2772,11 +2775,10 @@ enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
  * mode.
  *
  * Groups exist for the bulk operations: cds_ft_graft, cds_ft_graft_swap,
- * cds_ft_detach and cds_ft_merge.  Those move or combine whole sub-tries
- * between tries.  This is sound and cheap only when the tries share a
- * group's arenas and key mapping.  Create a group with
- * cds_ft_group_create(), then create tries within it with
- * cds_ft_create().
+ * cds_ft_detach, cds_ft_merge and cds_ft_merge_at.  Those move or combine
+ * whole sub-tries between tries.  This is sound and cheap only when the
+ * tries share a group's arenas and key mapping.  Create a group with
+ * cds_ft_group_create(), then create tries within it with cds_ft_create().
  */
 
 /*
@@ -4257,10 +4259,9 @@ enum cds_ft_writer_sync {
 	 * The other two enumerators name the lock THE LIBRARY takes; here
 	 * there is none to name.
 	 *
-	 * Behaves as CDS_FT_WRITER_LOCK_COARSE in every other respect: the
-	 * record kinds, the lock-set derivation, the bulk-op handling.  This
-	 * is what "the synchronization is external" means: only the FT-wide
-	 * writer mutex goes away.
+	 * Behaves as CDS_FT_WRITER_LOCK_COARSE in every other respect.  Only the
+	 * FT-wide writer mutex goes away: this is what "the synchronization is
+	 * external" means.
 	 *
 	 * So the application's exclusion must cover EVERY writer entry of
 	 * the trie: the mutating calls, the bulk ops, cds_ft_recompute_stats,
@@ -4419,9 +4420,9 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * @ft: The Fractal Trie.
  *
  * Blocks until in-flight RCU readers have drained (one grace period),
- * then marks the trie as exclusive.  Subsequent graft / graft_swap
- * operations with this trie as source then need no grace-period drain
- * of their own.
+ * then marks the trie as exclusive.  The trie can then be the source of
+ * a cross-trie graft, graft_swap, merge or merge_at.  Those return
+ * CDS_FT_STATUS_BUSY_ERROR for a shared source.
  *
  * The caller asserts that no new RCU reader enters the trie from the
  * start of this call, until a matching cds_ft_make_shared() call, if
@@ -4463,9 +4464,9 @@ void cds_ft_make_exclusive(struct cds_ft *ft);
  * does not block.  Typically called before publishing the trie
  * handle to reader threads.
  *
- * After this call, graft / graft_swap operations with this trie as
- * source must drain readers (one grace period) before moving the
- * content elsewhere.  An exclusive trie skips that drain.
+ * After this call, the trie cannot be the source of a cross-trie graft,
+ * graft_swap, merge or merge_at.  Those return CDS_FT_STATUS_BUSY_ERROR
+ * for a shared source.
  */
 void cds_ft_make_shared(struct cds_ft *ft);
 
@@ -5389,9 +5390,13 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
 		struct cds_ft_compact_state **stp);
 
 /*
- * cds_ft_compact_step - Relocate up to @batch internal nodes.
+ * cds_ft_compact_step - Relocate about @batch nodes.
  * @st: State from cds_ft_compact_begin.
- * @batch: Maximum nodes to relocate this step (0 selects a default).
+ * @batch: Number of moves after which the step stops (0 selects a
+ *         default).  Internal nodes, compressed nodes and cells each
+ *         count as one move, and so does a leaf skipped for an invalid
+ *         stored key length.  The step checks the count only between two
+ *         keys, so it can go past @batch by the moves of one key.
  *
  * No writer of @ft needs the caller's exclusion, except under
  * CDS_FT_WRITER_EXTERNAL_SYNC (see cds_ft_compact).  On a
