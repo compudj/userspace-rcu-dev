@@ -175,6 +175,34 @@ void ft_merge_unlink_errno_abort(const struct cds_ft *src_ft, int ret)
 }
 
 /*
+ * Clear the parent word of @nf, the subtree which the source unlink just
+ * took out of @src_ft.  The unlink may have freed the old parent at once,
+ * because @src_ft is exclusive.  A NULL parent word marks a subtree between
+ * two places (see cds_ft_metadata.parent_word).  An up-walk stops at it,
+ * instead of reading freed memory.  The incoming-byte check of a debug
+ * build is such a walk.
+ *
+ * Clear the words which the attach then writes (ft_parent_undo_save): the
+ * parent word of a node, or the parent of an external head's cell.  Relaxed
+ * stores are enough, because no reader reaches these words.  The source has
+ * none, and the subtree is not in dst yet.  Readers use these words, so a
+ * source which readers can reach must not get here.
+ */
+static
+void ft_merge_unlink_clear_parent(struct cds_ft *src_ft,
+		struct cds_ft_inode_flag *nf)
+{
+	struct ft_parent_undo u;
+
+	urcu_assert_debug(src_ft->exclusive);
+	ft_parent_undo_save(src_ft, nf, &u);
+	if (u.has_parent)
+		uatomic_store(&u.meta->parent_word, NULL, CMM_RELAXED);
+	if (u.cell)
+		uatomic_store(&u.cell->parent, NULL, CMM_RELAXED);
+}
+
+/*
  * Unlink the EXACT subtree at @src_key from @src_ft IN PLACE.  Keep the
  * subtree node, because the spine-copy merge still references it.  The commit
  * re-parents it into the merged cluster.  This is the non-root-src analogue
@@ -194,7 +222,8 @@ void ft_merge_unlink_errno_abort(const struct cds_ft *src_ft, int ret)
  * path.
  *
  * The caller must call this as the LAST fallible commit step.  Return 0
- * on success.  The caller then drains @src_ft and runs the failure-free
+ * on success, with the subtree's parent word cleared
+ * (ft_merge_unlink_clear_parent).  The caller then drains @src_ft and runs the failure-free
  * commit tail.  On failure, @src_ft is left pristine.  The caller aborts
  * the still-invisible build with both tries intact, and needs no
  * rollback.  There are two failures:
@@ -361,6 +390,7 @@ refused:
 			return -ENOMEM;
 		ft_merge_unlink_errno_abort(src_ft, ret);
 	}
+	ft_merge_unlink_clear_parent(src_ft, d.nf);
 	return 0;
 }
 
@@ -1500,8 +1530,8 @@ unsigned int ft_ord_survivor_back(struct ft_ord_cell *cell,
  *   - the surviving src run: @src_caps[0 .. @nsrc).  Each entry carries its
  *     pre-captured suffix below the src merge point.  The caller captured
  *     it BEFORE ft_merge_unlink_src_subtree, while S was attached.  The
- *     detach leaves S-root's parent stale, so a post-unlink src up-walk is
- *     unsafe.
+ *     unlink clears S-root's parent word, so a src up-walk after it
+ *     finds no way up.
  * Both runs share the merge-point prefix, so they merge by comparing those
  * suffixes.  An equal-suffix step is a COLLISION, and the dst head wins.
  * Its dup chain absorbs the src head via ft_glue_record_splices.  So the src
@@ -2400,9 +2430,9 @@ enum cds_ft_status ft_merge_spine_copy(struct cds_ft *dst_ft,
 		 * proxy need be installed before the collect.
 		 *
 		 * Capturing them here (not at the collect) is mandatory.
-		 * ft_merge_unlink_src_subtree below leaves S-root's parent
-		 * stale.  So a src up-walk after the unlink could run into
-		 * freed / relocated structure.
+		 * ft_merge_unlink_src_subtree below may free the nodes above
+		 * S-root, and it clears S-root's parent word.  So a src
+		 * up-walk after the unlink finds no way up.
 		 *
 		 * The run length is bounded by @cnt_src: the src subtree's key
 		 * count is >= its distinct heads.  The variable-length suffix

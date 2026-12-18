@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 470 in every build, and 550
+ * NR_TESTS_DLM_FAULT groups counted above: 471 in every build, and 551
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (550 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (551 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (470 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (471 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -37537,6 +37537,113 @@ out_dst:
 }
 
 /*
+ * cds_ft_merge_at unlinks the moved subtree from its exclusive source,
+ * then attaches it to dst.  The unlink can free the node above the subtree
+ * at once, because the source has no reader.  The attach must not read that
+ * node through the subtree's parent word.  In a debug build, the
+ * read-after-free probe aborts on such a read.
+ *
+ * Each source holds the moved keys below its src key ("c" or "bc"), and
+ * keys beside them.  The unlink then rebuilds or prunes the node above the
+ * subtree.  Each dst has keys around "aab": beside it, below it, or above it
+ * ("aa").  Each pair runs with the ordered list on and off, and with dst
+ * shared or exclusive.
+ */
+static int test_merge_at_payload_parent(void)
+{
+	static const char *const srcs[][4] = {
+		{ "ca", "cb", "da", NULL },
+		{ "caa", "cab", "cb", "d" },
+		{ "ca", "cb", "d", "e" },
+		{ "bca", "bcb", "bd", NULL },
+	};
+	static const char *const src_keys[] = { "c", "c", "c", "bc" };
+	static const char *const dsts[][3] = {
+		{ "aac", "b", NULL },
+		{ "aabx", "aac", "b" },
+		{ "aa", "ab", NULL },
+	};
+	unsigned int mode, si, di;
+	int ret = 0;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_merge_at_payload_parent: skipped, merge compiled "
+			"out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	for (mode = 0; mode < 4 && !ret; mode++) {
+	for (si = 0; si < CAA_ARRAY_SIZE(srcs) && !ret; si++) {
+	for (di = 0; di < CAA_ARRAY_SIZE(dsts) && !ret; di++) {
+		bool list = mode & 1, excl = mode & 2;
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct cds_ft *dst, *src;
+		unsigned long nd = 0, ns = 0, moved = 0;
+		size_t sk_len = strlen(src_keys[si]);
+		enum cds_ft_status s;
+		unsigned int i;
+
+		if (cds_ft_group_attr_create(&attr) < 0)
+			abort();
+		cds_ft_group_attr_set_key_len(attr, CDS_FT_LEN_VARIABLE);
+		cds_ft_group_attr_set_ordered_list(attr, list);
+		if (cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &dst) < 0 ||
+		    cds_ft_create(group, NULL, &src) < 0)
+			abort();
+		rcu_read_lock();
+		for (i = 0; i < 4 && srcs[si][i]; i++) {
+			if (cds_ft_insert(src, (const uint8_t *) srcs[si][i],
+					strlen(srcs[si][i]),
+					&node_alloc(i)->node) < 0)
+				abort();
+			ns++;
+			if (!strncmp(srcs[si][i], src_keys[si], sk_len))
+				moved++;
+		}
+		for (i = 0; i < 3 && dsts[di][i]; i++) {
+			if (cds_ft_insert(dst, (const uint8_t *) dsts[di][i],
+					strlen(dsts[di][i]),
+					&node_alloc(10 + i)->node) < 0)
+				abort();
+			nd++;
+		}
+		rcu_read_unlock();
+		cds_ft_make_exclusive(src);
+		if (excl)
+			cds_ft_make_exclusive(dst);
+		s = cds_ft_merge_at(dst, (const uint8_t *) "aab", 3, src,
+			(const uint8_t *) src_keys[si], sk_len);
+		rcu_read_lock();
+		if (s != CDS_FT_STATUS_OK ||
+		    cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK ||
+		    cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK ||
+		    cds_ft_count_keys(dst) != nd + moved ||
+		    cds_ft_count_keys(src) != ns - moved) {
+			diag("test_merge_at_payload_parent: mode %u src %u "
+				"dst %u: %s, dst %lu keys (want %lu), src %lu "
+				"(want %lu)", mode, si, di,
+				cds_ft_status_to_string(s),
+				cds_ft_count_keys(dst), nd + moved,
+				cds_ft_count_keys(src), ns - moved);
+			ret = -1;
+		}
+		rcu_read_unlock();
+		if (drain_trie(dst) < 0 || drain_trie(src) < 0)
+			abort();
+		cds_ft_destroy(dst);
+		cds_ft_destroy(src);
+		rcu_barrier();
+		cds_ft_group_destroy(group);
+	}
+	}
+	}
+	return ret;
+}
+
+/*
  * Merge into an EXTERNAL non-root dst merge point: dst_key is a single leaf
  * (no subtree below it) whose parent is a plain internal node.  Merging a
  * src subtree under it builds a fresh INTERNAL M that carries the original
@@ -59869,6 +59976,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_merge_at_overlap);
 	RUN_TEST(test_merge_at_nonroot_src);
 	RUN_TEST(test_merge_at_nonroot_dst);
+	RUN_TEST(test_merge_at_payload_parent);
 	RUN_TEST(test_merge_at_external_dst);
 	RUN_TEST(test_merge_at_external_dst_splice);
 	RUN_TEST(test_merge_at_compressed_dst_internal);

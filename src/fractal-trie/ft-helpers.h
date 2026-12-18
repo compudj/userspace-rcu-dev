@@ -3782,7 +3782,10 @@ bool ft_ib_skip_names_run(struct cds_ft_inode_flag *val,
  * skip form, which names the run's child (ft_ib_skip_names_run).  The walk
  * reads ancestors of the node, so it runs inside the writer's read-side
  * critical section, or under the FT-wide writer lock, which keeps every
- * peer that could free them out.
+ * peer that could free them out.  The calling thread itself may have freed
+ * an ancestor at once, in an exclusive trie.  So a caller which unlinks a
+ * subtree from an exclusive trie clears the subtree's parent word first
+ * (ft_merge_unlink_clear_parent).
  *
  * At the first hop, the slot may hold the skip form of a run with the
  * child and the length of @meta.  @meta may then be a fresh copy of that
@@ -3843,6 +3846,23 @@ bool ft_ib_node_reachable(const struct cds_ft_metadata *meta)
 		if (!parent || ft_node_flip_proxy(parent) ||
 				ft_node_external(parent))
 			return false;
+#ifdef FT_RAF_PROBE
+		/*
+		 * The probe does not see the raw read of the slot below, so
+		 * check the parent here.  The read-side critical section
+		 * stops other threads from freeing it.  This thread may have
+		 * freed it at once, from an exclusive trie.
+		 */
+		{
+			struct cds_ft_metadata *pm = cds_ft_item_to_metadata(
+				ft_node_compressed(parent) ?
+				(struct cds_ft_inode *)
+					ft_compressed_node_ptr(parent) :
+				ft_node_ptr(parent));
+
+			FT_RAF_CHECK_RD(pm);
+		}
+#endif
 		cur = uatomic_load(&m->parent_slot_offset);
 		if (cur & FT_STATE_PROXY)
 			return false;
