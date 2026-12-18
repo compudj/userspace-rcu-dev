@@ -2128,27 +2128,28 @@ struct cds_ft_inode_flag *ft_node_holder(struct cds_ft *ft,
  * itself?  Walk prev to the head (the same walk ft_chain_head_holder does) and
  * ask ft_node_is_removed of THAT.
  *
- * ★ WHY A CHAIN NEEDS A LIVENESS ANSWER ITS MEMBERS CANNOT GIVE.  A
- * whole-chain displacement is cds_ft_insert_replace swinging the anchor slot
- * to a fresh head.  It retires every node at once.  But a txn is bounded and
- * a chain is not.  So only the HEAD's freeze can ride the displacing commit
- * (ft_hlist_freeze_prepare).  The members are therefore RETIRED BUT UNMARKED.
- * ft_node_is_removed is a per-node test of node->next, so it answers "live"
- * for every one of them.  An op that believes it goes on to unlink a ghost.
- * Its @pred comes from a stale prev.  The `pred->next: elem -> next` edge it
- * records can never match.  That is a livelock, not an error.
+ * ft_node_is_removed tests only the node's own next.  A chain is retired as
+ * a whole when cds_ft_insert_replace swings the anchor slot to a fresh head.
+ * That commit freezes every member, so each one reads as removed
+ * (ft_hlist_freeze_chain_prepare_checked).  Remove and replace still ask the
+ * head, so that they do not rest on every retiring path doing the same.
  *
- * ☠ MARKING THE MEMBERS INSTEAD IS THE WRONG CURE.  It was tried.  A
- * post-commit sweep is a BARE CAS by a non-owner on cds_ft_node.next.  The
+ * ☠ MARKING THE MEMBERS AFTER THE COMMIT IS THE WRONG CURE.  It was tried.
+ * A post-commit sweep is a BARE CAS by a non-owner on cds_ft_node.next.  The
  * word-kind table gives that word to the chain HOLDER.  The CAS lands
  * underneath ops that already validated.  It turns their loaded next into
  * MARK(NULL), the bare value 2.  A backward edge then records slot
  * &((struct cds_ft_node *) 2)->prev.  Measured 8/8 SEGV.  Asking the head
  * costs a walk the caller is already making, and writes nothing.
  *
- * HOLDER-LOCK CALLERS ONLY, exactly as ft_chain_head_holder: the prev walk is
- * not stable under a concurrent relink.  Returns false for a never-inserted
- * node (prev NULL).
+ * EXCLUDED-WRITER CALLERS ONLY.  Call it only while every other writer of
+ * the chain's prev and next words is excluded:
+ *  - FINE: by the chain holder;
+ *  - COARSE: by the FT-wide writer lock;
+ *  - EXTERNAL_SYNC and an exclusive trie: by the caller.
+ * Unheld, the walk can see a head remove which has marked the head but not
+ * yet relinked the members.  It then gives a false NOT_FOUND (see
+ * ft_unchain_node).  Returns false for a never-inserted node (prev NULL).
  */
 static inline
 bool ft_chain_head_is_removed(struct cds_ft_node *node)

@@ -6923,28 +6923,20 @@ insert_replace_done:
 	}
 	if (ret == 0) {
 		/*
-		 * ☞ NO TOMBSTONE SWEEP HERE, DELIBERATELY.  The freeze of the
-		 * displaced HEAD rides the displacing commit instead, under
-		 * the holder.
+		 * ☞ NO TOMBSTONE SWEEP HERE, DELIBERATELY.  The displacing
+		 * commit freezes every member of the displaced chain, under
+		 * the holder (ft_hlist_freeze_chain_prepare_checked).
 		 *
-		 * A sweep here was the first cure, and it was the wrong one.
-		 * It ran AFTER the commit had released the holder.  So it was
-		 * a bare CAS by a non-owner on cds_ft_node.next, a word that
-		 * the word-kind table gives to the chain HOLDER.  That is
-		 * "ownership OBSERVED, never TAKEN".  The CAS landed
-		 * underneath del_prepare / replace_prepare calls that had
-		 * already passed their entry validate: 8/8 SEGV.
+		 * A sweep here would run after the commit released the holder.
+		 * It would be a bare CAS by a non-owner on cds_ft_node.next.
+		 * The word-kind table gives that word to the chain HOLDER.
+		 * The CAS would land under del_prepare / replace_prepare calls
+		 * which already passed their entry validate.  A sweep was
+		 * tried: 8/8 SEGV.
 		 *
-		 * ☐ WHAT THIS LEAVES OWED.  Only the head is marked, so a displaced
-		 * MEMBER still reads as live by ft_node_is_removed (which is a
-		 * per-node test of node->next).  Under the holder the head is always
-		 * reachable from a member -- ft_chain_head_holder already walks prev
-		 * to it -- so the paired half is a liveness predicate that answers
-		 * "own next marked OR HEAD marked", called at the validate points
-		 * that already hold the holder.  Until that lands, an op handed a
-		 * displaced member can still act on a chain that has left the trie.
-		 * That is a smaller and quieter wrong than an unheld writer on an
-		 * owned word, but it is not nothing, and it is the next step.
+		 * Remove and replace also ask ft_chain_head_is_removed.  So a
+		 * displaced member is a miss for both, even if a retiring path
+		 * leaves it unmarked.
 		 */
 	}
 
@@ -7421,6 +7413,24 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			s = CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 			return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 		}
+	}
+
+	/*
+	 * Refuse @old_node when the head of its chain is removed.
+	 * cds_ft_insert_replace freezes every member of the chain it
+	 * displaces, so @old_node's own mark normally answers.  This second
+	 * check keeps replace from linking @new_node into a dead chain if a
+	 * retiring path leaves a member unmarked.
+	 *
+	 * The prev walk is stable only while every other writer of the
+	 * chain is excluded, as in ft_unchain_node.  This holds here:
+	 *  - FINE: the chain holder is held;
+	 *  - COARSE: the FT-wide writer lock is held;
+	 *  - EXTERNAL_SYNC and an exclusive trie: the caller excludes them.
+	 */
+	if (ft_chain_head_is_removed(old_node)) {
+		s = CDS_FT_STATUS_NOT_FOUND;
+		return ft_replace_exit(&hm, s, ft_op_is_plain(op));
 	}
 
 	if (ft_node_external(holder_flag)) {

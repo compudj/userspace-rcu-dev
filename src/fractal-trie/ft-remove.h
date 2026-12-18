@@ -7999,25 +7999,23 @@ int ft_unchain_node(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	/*
 	 * ☑ IS @node's CHAIN RETIRED, though @node itself is not?  Asked HERE:
 	 * after the lock_fine acquire block and before any edge is derived.
-	 * This is the one point where the prev walk is stable in BOTH writer
-	 * modes.  FINE holds the chain holder by now.  COARSE holds the
-	 * FT-wide writer lock throughout.
+	 * This is the one point where the prev walk is stable in every
+	 * writer mode.  FINE holds the chain holder by now.  COARSE holds the
+	 * FT-wide writer lock throughout.  Under EXTERNAL_SYNC and on an
+	 * exclusive trie, the caller excludes the other writers.
 	 *
-	 * ☠ INSIDE the `if (ft->lock_fine)` block it does not run under COARSE
-	 * at all, and COARSE then has NO protection.  A whole-chain
-	 * displacement freezes only the HEAD (a txn is bounded, a chain is
-	 * not).  So a member of a displaced chain is retired and UNMARKED.
-	 * The interior lane derives @pred from a stale prev.  The edge it
-	 * records has an expected-old the slot can never hold: 50001 laps and
-	 * a memcg kill.  Measured: inv_concurrent_insert_replace_coarse died
-	 * at ft_inv test 152.
+	 * ☠ NOT INSIDE the `if (ft->lock_fine)` block: there it would not run
+	 * under COARSE.  A displaced member left unmarked would then reach the
+	 * interior lane.  That lane derives @pred from a stale prev.  The edge
+	 * it records has an expected-old the slot can never hold: a livelock
+	 * (inv_concurrent_insert_replace_coarse).
 	 *
 	 * ☠ AND AT THE ENTRY ARM IT IS UNHELD, which is worse than useless.
 	 * The walk then catches the window where a head remove has marked H
 	 * but not yet relinked the members onto the promoted successor.  It
 	 * calls a chain that is merely losing its head "retired".  That is a
 	 * FALSE NOT_FOUND that LOSES A KEY (inv_concurrent_same_key_removes,
-	 * count_keys 65 != 64).  ft_chain_head_is_removed says HOLDER-LOCK
+	 * count_keys 65 != 64).  ft_chain_head_is_removed says EXCLUDED-WRITER
 	 * CALLERS ONLY for this reason.
 	 *
 	 * -ESTALE, not -ENOENT.  The wrapper routes -EAGAIN/-ENOENT to RETRY.

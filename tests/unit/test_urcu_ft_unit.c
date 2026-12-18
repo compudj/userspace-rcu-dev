@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 469 in every build, and 549
+ * NR_TESTS_DLM_FAULT groups counted above: 470 in every build, and 550
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (549 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (550 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (469 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (470 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -35289,6 +35289,68 @@ static int test_node_misaligned(void)
 }
 
 /*
+ * Check that cds_ft_replace and cds_ft_remove refuse a member of a chain
+ * which cds_ft_insert_replace displaced.  The chain of "k" holds n[0],
+ * n[1] and n[2].  insert_replace puts @top at "k" and retires the three.
+ * A replace of n[1] and a remove of n[2] must return NOT_FOUND.  "k" must
+ * still hold @top alone.
+ */
+static int test_replace_displaced_member(void)
+{
+	struct ft_test_node *n[3], *top = node_alloc(8), *x = node_alloc(9);
+	struct cds_ft_node *old = NULL;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft = create_varlen_ft(&group);
+	enum cds_ft_status s;
+	int i, ret = 0;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < 3; i++) {
+		n[i] = node_alloc(i);
+		if (cds_ft_insert(ft, (const uint8_t *) "k", 1,
+				&n[i]->node) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	if (cds_ft_insert_replace(ft, (const uint8_t *) "k", 1, &top->node,
+			&old) != CDS_FT_STATUS_DUPLICATE_FOUND ||
+			old != &n[0]->node)
+		abort();
+	cds_ft_iter_set_key(iter, (const uint8_t *) "k", 1);
+	s = cds_ft_replace(ft, iter, &n[1]->node, &x->node);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "displaced member: replace: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	s = cds_ft_remove(ft, iter, &n[2]->node);
+	if (s != CDS_FT_STATUS_NOT_FOUND) {
+		fprintf(stderr, "displaced member: remove: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+			cds_ft_iter_node(iter) != &top->node ||
+			cds_ft_node_next_rcu(&top->node) ||
+			cds_ft_count_keys(ft) != 1) {
+		fprintf(stderr, "displaced member: \"k\" changed\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	synchronize_rcu();	/* Readers may still see the displaced nodes. */
+	for (i = 0; i < 3; i++)
+		node_free(n[i]);
+	if (ret == 0)
+		node_free(x);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
  * A remove through an iterator positioned on the source of a graft.
  * The graft moves the node into the destination, and enters only the
  * destination's gate.  The remove on the source must answer NOT_FOUND,
@@ -59779,6 +59841,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_get_key_retired_cell);
 	RUN_TEST(test_merge_at_fixed_prefix_too_long);
 	RUN_TEST(test_node_misaligned);
+	RUN_TEST(test_replace_displaced_member);
 	RUN_TEST(test_iter_stale_after_graft_source);
 	RUN_TEST(test_excl_red_claim);
 	RUN_TEST(test_bulk_nopeer_abort);
