@@ -785,7 +785,11 @@ void ft_hlist_append_run_prepare(const struct cds_ft *ft, struct ft_txn *txn,
 
 	ret = ft_hlist_store_chain(ft, txn, (void **) &tail->next, NULL, run_head,
 			FT_HLIST_TAG);
-	assert(!ret);			/* caller reserved the edge up front */
+	/*
+	 * A failure is sticky: the commit returns MEMORY_ERROR.  It can
+	 * happen despite the reservation, after an earlier out-of-memory
+	 * in the same txn.
+	 */
 	(void) ret;
 }
 
@@ -931,7 +935,7 @@ void ft_hlist_freeze_prepare(const struct cds_ft *ft, struct ft_txn *txn, struct
 
 	ret = ft_hlist_store_chain(ft, txn, (void **) &node->next, en,
 			ft_hlist_set_mark((struct cds_ft_node *) en), FT_HLIST_TAG);
-	assert(!ret);			/* caller reserved the edge up front */
+	/* A failure is sticky: the commit reports it. */
 	(void) ret;
 }
 
@@ -1689,7 +1693,7 @@ void ft_hlist_freeze_chain_prepare_at(const struct cds_ft *ft,
 			ret = ft_hlist_store_chain(ft, txn, (void **) &head->next,
 					succ, ft_hlist_set_mark(succ),
 					FT_HLIST_TAG);
-			assert(!ret);	/* caller reserved one edge per node */
+			/* A failure is sticky: the commit reports it. */
 			(void) ret;
 		}
 		head = next;
