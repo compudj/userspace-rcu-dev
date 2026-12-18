@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 476 in every build, and 556
+ * NR_TESTS_DLM_FAULT groups counted above: 477 in every build, and 557
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (556 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (557 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (476 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (477 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -3602,6 +3602,69 @@ out:
 		cds_ft_destroy(src);
 	cds_ft_destroy(dst);
 	cds_ft_group_destroy(group);
+	return rc;
+}
+
+/*
+ * cds_ft_merge_at from a source whose keys all equal the source key, so
+ * that every moved key has an empty suffix.  The source key is a one-byte
+ * key, or the NIL key, which moves the whole source.  The destination has
+ * keys under the destination key, with and without the destination key
+ * itself.  The merge must move every entry into the destination.  A build
+ * with -fsanitize=pointer-overflow checks that the merge adds no offset to
+ * the NULL pool of empty suffixes.
+ */
+static int test_merge_at_empty_suffixes(void)
+{
+	static const char *const dkeys[2][3] = {
+		{ "ab", "abm", "abz" }, { "aa", "abm", "abz" },
+	};
+	int d, root, rc = 0;
+
+	if (!cds_ft_merge_enabled())
+		return 0;
+	for (d = 0; d < 2; d++) {
+		for (root = 0; root < 2; root++) {
+			struct cds_ft_group *group;
+			struct cds_ft *dst = create_varlen_ft(&group), *src;
+			unsigned long want;
+			enum cds_ft_status s;
+			unsigned int i;
+
+			if (cds_ft_create(group, NULL, &src) < 0)
+				abort();
+			for (i = 0; i < 3; i++)
+				if (cds_ft_insert(dst, (const uint8_t *)
+						dkeys[d][i], 2 + (i > 0),
+						&node_alloc(i)->node) !=
+						CDS_FT_STATUS_OK)
+					abort();
+			for (i = 0; i < 2; i++)
+				if (cds_ft_insert(src, (const uint8_t *) "x",
+						root ? 0 : 1,
+						&node_alloc(10 + i)->node) !=
+						CDS_FT_STATUS_OK)
+					abort();
+			cds_ft_make_exclusive(src);
+			want = cds_ft_count_entries(dst) +
+				cds_ft_count_entries(src);
+			s = cds_ft_merge_at(dst, (const uint8_t *) "ab", 2, src,
+					(const uint8_t *) "x", root ? 0 : 1);
+			if (s != CDS_FT_STATUS_OK ||
+					cds_ft_count_entries(dst) != want ||
+					!cds_ft_empty(src) ||
+					cds_ft_verify(dst, stderr) !=
+					CDS_FT_STATUS_OK) {
+				fprintf(stderr, "merge_at empty suffixes, dst %d, "
+					"root %d: %s\n", d, root,
+					cds_ft_status_to_string(s));
+				rc = -1;
+			}
+			cds_ft_destroy(src);
+			if (drain_and_destroy(dst, group))
+				rc = -1;
+		}
+	}
 	return rc;
 }
 
@@ -60495,6 +60558,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_writer_lock_mode_fine_graft);
 	RUN_TEST(test_writer_lock_mode_fine_crosstrie_busy);
 	RUN_TEST(test_merge_at_busy_before_overflow);
+	RUN_TEST(test_merge_at_empty_suffixes);
 	RUN_TEST(test_cow_stop_root_inplace);
 	RUN_TEST(test_rekey_graft_simple);
 	RUN_TEST(test_rekey_merge_occupied_dst);

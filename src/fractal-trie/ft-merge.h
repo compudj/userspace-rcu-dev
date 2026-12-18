@@ -1371,8 +1371,9 @@ void ft_merge_count(struct cds_ft *ft, struct cds_ft_inode_flag *S, unsigned int
 /*
  * A surviving source head captured for the spine-copy interleave.  It holds
  * the head's cell and the key SUFFIX below the src merge point.  The suffix
- * is @suffix_len bytes at @suffix_off in the caller's packed pool.  The
- * capture happens BEFORE the src unlink, while S is still attached and
+ * is @suffix_len bytes at @suffix_off in the caller's packed pool.  An
+ * empty suffix takes no bytes in the pool.  When every suffix is empty,
+ * the pool is NULL.  The capture happens BEFORE the src unlink, while S is still attached and
  * up-walkable.  The merge below compares these suffixes against the LIVE dst
  * suffixes.  See ft_merge_ord_interleave_collect.
  */
@@ -1667,7 +1668,9 @@ unsigned int ft_merge_ord_interleave_collect(struct cds_ft *dst,
 				dsuf_valid = true;
 			}
 			cmp = ft_merge_suffix_cmp(dsuf, dsuf_len,
-					src_pool + src_caps[si].suffix_off,
+					src_caps[si].suffix_len ?
+					src_pool + src_caps[si].suffix_off :
+					NULL,
 					src_caps[si].suffix_len);
 			/* Tie: dst head wins, drop the colliding src head. */
 			if (cmp == 0) {
