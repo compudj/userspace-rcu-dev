@@ -4676,8 +4676,12 @@ merge_spine_retry:
 		}
 
 		status = ft_detach_keylen(src_ft, src_key, src_key_len, &subtree);
-		if (status < 0) {
-			/* NOT_FOUND impossible: @src_ft had content. */
+		if (status != CDS_FT_STATUS_OK) {
+			/*
+			 * NOT_FOUND exits here too: it leaves @subtree NULL.
+			 * It is not expected, because the top of this
+			 * function returns early when @src_key has no content.
+			 */
 			if (!dst_root_shared)
 				ft_meta_lock_release_op(FT_META_CORE(dst_rmeta),
 					ft_op_is_plain(&optxn));
