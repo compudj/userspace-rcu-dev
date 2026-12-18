@@ -149,7 +149,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* ------------------------------------------------------------------ */
 
 struct ft_test_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	struct rcu_head head;
 	unsigned long freed_once;	/* set when handed to call_rcu (see node_free_rcu) */
 	uint64_t key;		/* shadow copy for validation */
@@ -26046,7 +26046,7 @@ static void ft_segv_snapshot_handler(int sig, siginfo_t *si, void *uc)
 /* ================================================================== */
 
 struct bulk_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	struct rcu_head head;
 	uint8_t kbytes[8];
 	size_t klen;			/* read by the lib at key_len_offset */
@@ -27578,7 +27578,7 @@ static int inv_split_point_lookup_identity_nolist(void)
 #define SKR_R		150
 
 struct skr_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	unsigned int k, d;
 };
 
@@ -30274,7 +30274,7 @@ static int inv_concurrent_same_key_append_coarse(void)
 #define SKRA_R		150
 
 struct skra_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	unsigned int k, d;
 	unsigned int returned;	/* times a remove_all handed this node back */
 };
@@ -30826,7 +30826,7 @@ static int inv_concurrent_remove_all_prefix_coarse(void)
 #define SIR_BUDGET_S	120	/* wall-clock guard: a livelock must FAIL, not hang */
 
 struct sir_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	unsigned int k;
 	unsigned int owner;		/* which lane last installed it */
 };
@@ -31854,7 +31854,7 @@ static int inv_guard_compressed_publish(void)
 #define RKCF_NAME	(RKCF_KLEN * 2 + 2)
 
 struct rkcf_w {
-	unsigned long seed;
+	uint64_t seed;
 	char key[RKCF_WKEYS][RKCF_KLEN + 1];
 	int count[RKCF_WKEYS];
 	int nkeys;
@@ -31873,7 +31873,7 @@ static int rkcf_nmoved;
 static struct rkcf_w rkcf_ws[RKCF_NW];
 static unsigned long rkcf_reader_miss;
 
-static unsigned rkcf_rnd(unsigned long *s, unsigned m)
+static unsigned rkcf_rnd(uint64_t *s, unsigned m)
 {
 	*s = *s * 6364136223846793005ULL + 1442695040888963407ULL;
 	return (unsigned) ((*s >> 33) % m);
@@ -31886,7 +31886,7 @@ static int rkcf_isprefix(const char *p, const char *s)
 	return strlen(s) >= lp && !memcmp(p, s, lp);
 }
 
-static void rkcf_mkstr(unsigned long *s, char *b, int len)
+static void rkcf_mkstr(uint64_t *s, char *b, int len)
 {
 	int i;
 
@@ -32075,7 +32075,8 @@ static int rkcf_seed(unsigned long seed, int merge, int list)
 {
 	char keys[RKCF_MAXK][RKCF_KLEN + 1];
 	struct rkcf_exp ex[RKCF_MAXK * 2 + RKCF_NW * RKCF_WKEYS];
-	unsigned long rs = seed * 2654435761UL + 777, total = 0;
+	uint64_t rs = (uint64_t) seed * 2654435761ULL + 777;
+	unsigned long total = 0;
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
 	struct cds_ft_iter *it;
@@ -32116,7 +32117,7 @@ static int rkcf_seed(unsigned long seed, int merge, int list)
 	rkcf_nstable = rkcf_nmoved = 0;
 	memset(rkcf_ws, 0, sizeof(rkcf_ws));
 	for (w = 0; w < RKCF_NW; w++)
-		rkcf_ws[w].seed = rs ^ (0x9e3779b97f4a7c15UL * (w + 1));
+		rkcf_ws[w].seed = rs ^ (0x9e3779b97f4a7c15ULL * (w + 1));
 	for (i = 0, w = 0; i < nk; i++) {
 		if (rkcf_isprefix(rkcf_src, keys[i])) {
 			snprintf(rkcf_old[rkcf_nmoved], RKCF_KLEN + 1, "%s",
@@ -34759,7 +34760,7 @@ struct bgs_ctx {
 	struct cds_ft *ft;
 	const char *name;
 	unsigned long bulk_ops, rekeys, busy;
-	unsigned long long max_ms;
+	unsigned long max_ms;	/* no 64-bit uatomic_cmpxchg on 32-bit */
 	bool paced;		/* [overlap]: one op per thread per round */
 	unsigned long round, acks;
 	int failed;
@@ -34806,10 +34807,11 @@ static bool bgs_next_round(struct bgs_ctx *c, unsigned long *seen)
 /* Raise @c->max_ms to @d: the two bulk loops of [overlap] share it. */
 static void bgs_note_ms(struct bgs_ctx *c, unsigned long long d)
 {
-	unsigned long long cur = uatomic_load(&c->max_ms, CMM_RELAXED);
+	unsigned long v = d > ULONG_MAX ? ULONG_MAX : (unsigned long) d;
+	unsigned long cur = uatomic_load(&c->max_ms, CMM_RELAXED);
 
-	while (d > cur) {
-		unsigned long long old = uatomic_cmpxchg(&c->max_ms, cur, d);
+	while (v > cur) {
+		unsigned long old = uatomic_cmpxchg(&c->max_ms, cur, v);
 
 		if (old == cur)
 			break;
@@ -35003,7 +35005,7 @@ static int inv_bulk_gate_vs_rekey_one(const char *name,
 			uatomic_load(&c.failed, CMM_RELAXED))
 		ret = -1;
 	if (!ret && c.max_ms > BGS_BOUND_MS) {
-		report_violation(name, "a bulk op took %llu ms (bound %d)",
+		report_violation(name, "a bulk op took %lu ms (bound %d)",
 			c.max_ms, BGS_BOUND_MS);
 		ret = -1;
 	}
@@ -35023,7 +35025,7 @@ static int inv_bulk_gate_vs_rekey_one(const char *name,
 			"a later one (overtaken 0)");
 		ret = -1;
 	}
-	fprintf(stderr, "# %s: bulk ops %lu (busy %lu, max %llu ms), rekeys "
+	fprintf(stderr, "# %s: bulk ops %lu (busy %lu, max %lu ms), rekeys "
 		"%lu, gate waits %lu, overtaken owners %lu%s -> %s\n", name,
 		c.bulk_ops, c.busy, c.max_ms, c.rekeys, waits, overtaken,
 		_cds_ft_debug_gate_gp_waits ? "" : " (not exported)",
@@ -37860,6 +37862,24 @@ int main(int argc, char **argv)
 	}
 #endif
 
+#if (CAA_BITS_PER_LONG == 32)
+	{
+		/*
+		 * Give each new thread a 1 MiB stack, so that a 32-bit
+		 * process does not run out of its 4 GiB of address space.
+		 * Below, one call_rcu worker starts per CPU.  With the usual
+		 * default of 8 MiB, their stacks take 3 GiB on 384 CPUs.
+		 * Tests which keep many tries then fail.
+		 */
+		pthread_attr_t attr;
+
+		if (!pthread_attr_init(&attr)) {
+			(void) pthread_attr_setstacksize(&attr, 1024 * 1024);
+			(void) pthread_setattr_default_np(&attr);
+			(void) pthread_attr_destroy(&attr);
+		}
+	}
+#endif
 	err = create_all_cpu_call_rcu_data(0);
 	if (err)
 		diag("Per-CPU call_rcu() workers unavailable, using default.");

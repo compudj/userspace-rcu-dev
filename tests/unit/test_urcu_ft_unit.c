@@ -134,7 +134,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 /* ------------------------------------------------------------------ */
 
 struct ft_test_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	struct rcu_head head;
 	uint64_t key;		/* shadow copy for validation */
 	uint64_t value;		/* optional payload */
@@ -4022,7 +4022,7 @@ static int test_nil_only_trie_walks(void)
 }
 
 struct lkm_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	size_t klen;
 	uint8_t key[8];
 };
@@ -4150,7 +4150,7 @@ static int test_leaf_key_map_get_key(void)
 struct lkb_node {
 	uint8_t key[8];
 	size_t klen;
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 };
 
 /*
@@ -6506,7 +6506,7 @@ out:
  * list on only.
  */
 struct gk_leaf {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	uint8_t key[16];
 };
 
@@ -10529,7 +10529,7 @@ static int test_insert_tagged_node_refused(void)
  * be, in a group with the encoding.
  */
 struct tagged_tnode {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	uint8_t key[32];
 	size_t key_len;
 };
@@ -13281,7 +13281,7 @@ out:
  * fills the buffer in the same walk (2026-06 review follow-up to 1.2).
  */
 struct klen_test_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	size_t klen;
 };
 
@@ -14789,8 +14789,13 @@ static int root_frame_one(struct cds_ft *ft, const char *what,
 	enum cds_ft_status s;
 
 	for (i = 0; i < 8 && keys[i]; i++) {
-		cds_ft_insert(ft, (const uint8_t *) keys[i], strlen(keys[i]),
+		s = cds_ft_insert(ft, (const uint8_t *) keys[i], strlen(keys[i]),
 			&node_alloc((int) i + 1)->node);
+		if (s != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "%s: insert %s: %s\n", what, keys[i],
+				cds_ft_status_to_string(s));
+			return -1;
+		}
 		if (!strncmp(keys[i], src, sl))
 			snprintf(want[i], sizeof(want[i]), "%s%s", dst,
 				keys[i] + sl);
@@ -14868,8 +14873,13 @@ static int same_path_one(struct cds_ft *ft, const char *const *keys,
 	unsigned int i;
 
 	for (i = 0; i < 12 && keys[i]; i++) {
-		cds_ft_insert(ft, (const uint8_t *) keys[i],
+		s = cds_ft_insert(ft, (const uint8_t *) keys[i],
 			strlen(keys[i]), &node_alloc((int) i + 1)->node);
+		if (s != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "same_path: insert %s: %s\n", keys[i],
+				cds_ft_status_to_string(s));
+			return -1;
+		}
 		want++;
 	}
 	s = ft_rekey(ft, dst, src);
@@ -31649,7 +31659,7 @@ fail:
  */
 
 struct ft_specv_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	struct rcu_head head;
 	size_t key_len;
 	uint8_t key[64];
@@ -37324,7 +37334,7 @@ static int test_set_key_shorter_than_prefix(void)
  * map, a step of the walk copies the key.
  */
 struct bkl_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	size_t klen;
 	uint8_t key[8];
 };
@@ -37390,7 +37400,7 @@ static int test_bad_stored_key_len(void)
 					CDS_FT_STATUS_OK)
 				abort();
 		}
-		bad->klen = 1UL << 40;
+		bad->klen = SIZE_MAX / 2;
 
 		/* A walk which reads no key visits the three nodes. */
 		i = 0;
@@ -37553,7 +37563,7 @@ static int test_bad_stored_key_len_compact_run(void)
 			abort();
 	}
 	for (i = 1; i < 9; i++)
-		n[i].klen = 1UL << 40;
+		n[i].klen = SIZE_MAX / 2;
 	if (cds_ft_cell_next_batch(ft, NULL, before, 10, &len, &cur) !=
 			CDS_FT_STATUS_OK || len != 10)
 		abort();
@@ -37617,7 +37627,7 @@ static int test_bad_stored_key_len_compact_run(void)
  * Each must return OVERFLOW_ERROR and leave both tries as they were.
  */
 struct skl_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	size_t klen;
 	uint8_t key[FT_TEST_OVL_MAX];
 };
@@ -37719,7 +37729,7 @@ static int test_short_stored_key_len_move(void)
 #define SKW_NR		400
 
 struct skw_node {
-	struct cds_ft_node node;
+	struct cds_ft_node node __attribute__((aligned(8)));
 	size_t klen;
 	uint8_t key[SKW_MAX_LEN];
 };
@@ -62373,6 +62383,24 @@ int main(int argc, char **argv)
 	unsigned int ft_test_index = 0;
 	int err;
 
+#if (CAA_BITS_PER_LONG == 32)
+	{
+		/*
+		 * Give each new thread a 1 MiB stack, so that a 32-bit
+		 * process does not run out of its 4 GiB of address space.
+		 * Below, one call_rcu worker starts per CPU.  With the usual
+		 * default of 8 MiB, their stacks take 3 GiB on 384 CPUs.
+		 * Tests which keep many tries then fail.
+		 */
+		pthread_attr_t attr;
+
+		if (!pthread_attr_init(&attr)) {
+			(void) pthread_attr_setstacksize(&attr, 1024 * 1024);
+			(void) pthread_setattr_default_np(&attr);
+			(void) pthread_attr_destroy(&attr);
+		}
+	}
+#endif
 	err = create_all_cpu_call_rcu_data(0);
 	if (err)
 		diag("Per-CPU call_rcu() workers unavailable, using default.");
