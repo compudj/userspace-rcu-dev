@@ -10755,6 +10755,32 @@ static enum cds_ft_status ft_rekey_refuse_uncovered(struct cds_ft *ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 
+	/* The descent takes the ORDINAL form of the keys. */
+	if (caa_unlikely(!km->identity)) {
+		ft_key_to_ordinals(okey_dst_buf, dst_key, dst_key_len, km);
+		ft_key_to_ordinals(okey_src_buf, src_key, src_key_len, km);
+		okey_dst = okey_dst_buf;
+		okey_src = okey_src_buf;
+	}
+
+	/*
+	 * The two keys must be DISJOINT: neither is a prefix of the other.
+	 * Otherwise the move would be circular.  Equal keys are a degenerate
+	 * self-move.  The check is the same in application and ordinal space,
+	 * because the key map is a per-position bijection.
+	 *
+	 * This is a check of the arguments, so it runs before the overflow
+	 * check (see the function comment).  That matters for an empty
+	 * @src_key, which overlaps every key.  The overflow check could
+	 * refuse it with OVERFLOW_ERROR: on a shared trie it trusts
+	 * max_used_key_len, which can be above the longest key.
+	 */
+	m = src_key_len < dst_key_len ? src_key_len : dst_key_len;
+	if (m == 0 || memcmp(okey_src, okey_dst, m) == 0) {
+		FT_TP(merge_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	}
+
 	ft_crosstrie_lock_mode_guard(ft, ft);
 	CDS_FT_SCOPED_WRITER(ft);
 
@@ -10769,26 +10795,6 @@ static enum cds_ft_status ft_rekey_refuse_uncovered(struct cds_ft *ft,
 			ft->group->max_key_len)) {
 		FT_TP(merge_exit, (int) CDS_FT_STATUS_OVERFLOW_ERROR);
 		return CDS_FT_STATUS_OVERFLOW_ERROR;
-	}
-
-	/* The descent takes the ORDINAL form of the keys. */
-	if (caa_unlikely(!km->identity)) {
-		ft_key_to_ordinals(okey_dst_buf, dst_key, dst_key_len, km);
-		ft_key_to_ordinals(okey_src_buf, src_key, src_key_len, km);
-		okey_dst = okey_dst_buf;
-		okey_src = okey_src_buf;
-	}
-
-	/*
-	 * The two keys must be DISJOINT: neither is a prefix of the other.
-	 * Otherwise the move would be circular.  Equal keys are a degenerate
-	 * self-move.  The check is the same in application and ordinal space,
-	 * because the key map is a per-position bijection.
-	 */
-	m = src_key_len < dst_key_len ? src_key_len : dst_key_len;
-	if (m == 0 || memcmp(okey_src, okey_dst, m) == 0) {
-		FT_TP(merge_exit, (int) CDS_FT_STATUS_INVALID_ARGUMENT_ERROR);
-		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 
 	/* No content under @src_key: the move is a no-op. */

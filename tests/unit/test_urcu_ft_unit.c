@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 477 in every build, and 557
+ * NR_TESTS_DLM_FAULT groups counted above: 478 in every build, and 558
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (557 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (558 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (477 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (478 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -22215,6 +22215,204 @@ next:
 			return -1;
 	}
 	return 0;
+}
+
+/*
+ * A rekey whose source overlaps its destination is refused with
+ * INVALID_ARGUMENT (cds_ft_rekey_graft, cds_ft_rekey_merge).  A zero-length
+ * source is a prefix of every key, so it overlaps every destination.
+ *
+ * The refusal must not depend on the trie's cached key length bound
+ * (max_used_key_len).  A rekey that shortens keys leaves that bound too
+ * high, and on a shared trie nothing repairs it.  An overflow check run
+ * first would then answer OVERFLOW_ERROR.  Each case checks the status,
+ * then that the trie still holds its one key.
+ *
+ * A control checks that the overflow check still runs.  A move from a
+ * 1-byte source succeeds when its longest moved key is exactly
+ * max_key_len.  With one byte more, it is refused with OVERFLOW_ERROR.
+ */
+#define RK_EMPTY_SRC_M	255
+
+static struct cds_ft *rk_empty_src_trie(struct cds_ft_group *group,
+		bool exclusive)
+{
+	struct cds_ft_attr *attr;
+	struct cds_ft *ft = NULL;
+
+	if (cds_ft_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_attr_set_exclusive(attr, exclusive) < 0)
+		abort();
+	if (cds_ft_create(group, attr, &ft) < 0)
+		abort();
+	cds_ft_attr_destroy(attr);
+	return ft;
+}
+
+static void rk_empty_src_free(struct cds_ft *ft)
+{
+	rcu_read_lock();
+	drain_trie(ft);
+	rcu_read_unlock();
+	rcu_barrier();
+	cds_ft_destroy(ft);
+}
+
+/* Return true when @ft holds exactly one key, and it is @key. */
+static bool rk_empty_src_holds(struct cds_ft *ft, const uint8_t *key,
+		size_t len)
+{
+	struct cds_ft_iter *iter;
+	bool ok;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	cds_ft_iter_set_key(iter, key, len);
+	ok = cds_ft_count_keys(ft) == 1 &&
+		cds_ft_lookup(ft, iter) == CDS_FT_STATUS_OK;
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	return ok;
+}
+
+/*
+ * Run one case.  Return 0 if it passes, -1 if not.  @stale makes the
+ * cached bound one byte too high.  @exclusive picks the trie kind, and
+ * @merge picks cds_ft_rekey_merge over cds_ft_rekey_graft.
+ */
+static int rk_empty_src_case(struct cds_ft_group *group, bool stale,
+		bool exclusive, bool merge)
+{
+	uint8_t key[RK_EMPTY_SRC_M];
+	size_t len;
+	struct cds_ft *ft = rk_empty_src_trie(group, exclusive);
+	enum cds_ft_status s;
+	int ret = 0;
+
+	if (stale) {
+		/*
+		 * "ab" + 253 'b' is 255 bytes: the bound becomes 255.  The
+		 * merge "ab" -> "c" makes the key 254 bytes and leaves the
+		 * bound at 255.
+		 */
+		key[0] = 'a';
+		memset(key + 1, 'b', RK_EMPTY_SRC_M - 1);
+		rcu_read_lock();
+		cds_ft_insert(ft, key, RK_EMPTY_SRC_M, &node_alloc(1)->node);
+		rcu_read_unlock();
+		s = cds_ft_rekey_merge(ft, (const uint8_t *) "c", 1,
+				(const uint8_t *) "ab", 2);
+		if (s != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "empty src: setup merge ab -> c: %s\n",
+				cds_ft_status_to_string(s));
+			ret = -1;
+			goto out;
+		}
+		key[0] = 'c';
+		memset(key + 1, 'b', RK_EMPTY_SRC_M - 2);
+		len = RK_EMPTY_SRC_M - 1;
+	} else {
+		memcpy(key, "abc", 3);
+		len = 3;
+		rcu_read_lock();
+		cds_ft_insert(ft, key, len, &node_alloc(1)->node);
+		rcu_read_unlock();
+	}
+	if (merge)
+		s = cds_ft_rekey_merge(ft, (const uint8_t *) "d", 1,
+				(const uint8_t *) "", 0);
+	else
+		s = cds_ft_rekey_graft(ft, (const uint8_t *) "d", 1,
+				(const uint8_t *) "", 0);
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR) {
+		fprintf(stderr, "empty src: %s, %s trie, %s bound: "
+			"expected INVALID_ARGUMENT, got %s\n",
+			merge ? "merge" : "graft",
+			exclusive ? "exclusive" : "shared",
+			stale ? "stale" : "exact",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (!rk_empty_src_holds(ft, key, len)) {
+		fprintf(stderr, "empty src: %s, %s trie, %s bound: "
+			"the refusal changed the trie\n",
+			merge ? "merge" : "graft",
+			exclusive ? "exclusive" : "shared",
+			stale ? "stale" : "exact");
+		ret = -1;
+	}
+out:
+	rk_empty_src_free(ft);
+	return ret;
+}
+
+/*
+ * The control: the key "a" + 199 'b' (200 bytes) moves from "a" to
+ * @dst_len bytes of 'x'.  Its new length is @dst_len + 199.
+ */
+static int rk_empty_src_control(struct cds_ft_group *group, size_t dst_len,
+		enum cds_ft_status expect)
+{
+	uint8_t key[200], dst[RK_EMPTY_SRC_M];
+	struct cds_ft *ft = rk_empty_src_trie(group, false);
+	enum cds_ft_status s;
+
+	key[0] = 'a';
+	memset(key + 1, 'b', sizeof(key) - 1);
+	memset(dst, 'x', dst_len);
+	rcu_read_lock();
+	cds_ft_insert(ft, key, sizeof(key), &node_alloc(1)->node);
+	rcu_read_unlock();
+	s = cds_ft_rekey_graft(ft, dst, dst_len, key, 1);
+	rk_empty_src_free(ft);
+	if (s != expect) {
+		fprintf(stderr, "empty src control: moved key of %zu bytes "
+			"(max %d): expected %s, got %s\n", dst_len + 199,
+			RK_EMPTY_SRC_M, cds_ft_status_to_string(expect),
+			cds_ft_status_to_string(s));
+		return -1;
+	}
+	return 0;
+}
+
+static int test_rekey_empty_src_is_invalid(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	int ret = 0, i;
+
+	if (!cds_ft_merge_enabled()) {
+		diag("test_rekey_empty_src_is_invalid: skipped, merge "
+			"compiled out (-DNO_FEATURE_FT_MERGE)");
+		return 0;
+	}
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (cds_ft_group_attr_set_max_key_len(attr, RK_EMPTY_SRC_M) < 0)
+		abort();
+	/* REKEY OPT-IN, or every rekey answers NOT_SUPPORTED. */
+	if (cds_ft_group_attr_set_rekey(attr, true) < 0)
+		abort();
+	if (cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+
+	/* Bit 0: merge (else graft).  Bit 1: exclusive.  Bit 2: stale. */
+	for (i = 0; i < 8; i++) {
+		if (rk_empty_src_case(group, i & 4, i & 2, i & 1))
+			ret = -1;
+	}
+	if (rk_empty_src_control(group, RK_EMPTY_SRC_M - 199,
+			CDS_FT_STATUS_OK))
+		ret = -1;
+	if (rk_empty_src_control(group, RK_EMPTY_SRC_M - 199 + 1,
+			CDS_FT_STATUS_OVERFLOW_ERROR))
+		ret = -1;
+	rcu_barrier();
+	cds_ft_group_destroy(group);
+	return ret;
 }
 
 /*
@@ -60279,6 +60477,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_merge_dst_behind_compressed_moves);
 	RUN_TEST(test_rekey_merge_unequal_key_lengths);
 	RUN_TEST(test_rekey_merge_unequal_len_overflow);
+	RUN_TEST(test_rekey_empty_src_is_invalid);
 	RUN_TEST(test_rekey_colocated_external);
 	RUN_TEST(test_merge_rekey_same_trie_ordered);
 	RUN_TEST(test_merge_rekey_same_trie_listoff_collision);
