@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 473 in every build, and 553
+ * NR_TESTS_DLM_FAULT groups counted above: 474 in every build, and 554
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (553 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (554 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (473 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (474 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -3602,6 +3602,78 @@ out:
 		cds_ft_destroy(src);
 	cds_ft_destroy(dst);
 	cds_ft_group_destroy(group);
+	return rc;
+}
+
+/*
+ * cds_ft_merge_at from a source which is not exclusive returns BUSY_ERROR
+ * and changes neither trie, as cds_ft_graft does.  It returns it before
+ * it checks the length of the moved keys.  The test covers two cases:
+ * - the source's key length hint is too high: its longest key was removed;
+ * - a moved key would be longer than the group's maximum key length.
+ */
+static int test_merge_at_busy_before_overflow(void)
+{
+	static const uint8_t z24[25] = "zzzzzzzzzzzzzzzzzzzzzzzz";
+	int keep_long, rc = 0;
+
+	if (!cds_ft_merge_enabled())
+		return 0;
+	for (keep_long = 0; keep_long < 2; keep_long++) {
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct cds_ft *dst, *src;
+		struct cds_ft_iter *iter;
+		struct cds_ft_node *head, *tmp;
+		enum cds_ft_status s;
+		unsigned long nsrc;
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+				cds_ft_group_attr_set_max_key_len(attr, 24) < 0 ||
+				cds_ft_group_create(attr, &group) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		if (cds_ft_create(group, NULL, &dst) < 0 ||
+				cds_ft_create(group, NULL, &src) < 0 ||
+				cds_ft_iter_create(src, &iter) < 0)
+			abort();
+		if (cds_ft_insert(src, z24, 24, &node_alloc(1)->node) !=
+				CDS_FT_STATUS_OK ||
+				cds_ft_insert(src, (const uint8_t *) "ab", 2,
+					&node_alloc(2)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		if (!keep_long) {
+			rcu_read_lock();
+			cds_ft_iter_set_key(iter, z24, 24);
+			if (cds_ft_lookup(src, iter) != CDS_FT_STATUS_OK ||
+					cds_ft_remove_all(src, iter, &head) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			cds_ft_for_each_duplicate_safe_rcu(head, tmp)
+				node_free_rcu(to_test_node(head));
+			rcu_read_unlock();
+		}
+		nsrc = cds_ft_count_entries(src);
+		s = cds_ft_merge_at(dst, (const uint8_t *) "ab", 2, src, NULL, 0);
+		if (s != CDS_FT_STATUS_BUSY_ERROR) {
+			fprintf(stderr, "merge_at busy before overflow, long key "
+				"%s: got %s\n", keep_long ? "kept" : "removed",
+				cds_ft_status_to_string(s));
+			rc = -1;
+		}
+		if (!cds_ft_empty(dst) || cds_ft_count_entries(src) != nsrc ||
+				cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK ||
+				cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "merge_at busy before overflow: a trie "
+				"changed\n");
+			rc = -1;
+		}
+		cds_ft_iter_destroy(iter);
+		cds_ft_destroy(dst);	/* empty; the group goes with src */
+		if (drain_and_destroy(src, group))
+			rc = -1;
+	}
 	return rc;
 }
 
@@ -60253,6 +60325,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_writer_lock_mode_fine_split);
 	RUN_TEST(test_writer_lock_mode_fine_graft);
 	RUN_TEST(test_writer_lock_mode_fine_crosstrie_busy);
+	RUN_TEST(test_merge_at_busy_before_overflow);
 	RUN_TEST(test_cow_stop_root_inplace);
 	RUN_TEST(test_rekey_graft_simple);
 	RUN_TEST(test_rekey_merge_occupied_dst);

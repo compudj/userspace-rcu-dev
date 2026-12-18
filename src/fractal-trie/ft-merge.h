@@ -4215,22 +4215,6 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 	 * destroyed transient.
 	 */
 	/*
-	 * Combined-length overflow validation (mirrors cds_ft_graft).  A moved
-	 * key K becomes dst_key || (K - src_key prefix), of length
-	 * dst_key_len + len(K) - src_key_len.  Bound len(K) exactly
-	 * (ft_moved_keys_overflow).  Without this check, a variable-length
-	 * merge with dst_key_len > src_key_len could create keys longer than
-	 * the group's max_key_len.  Such keys overflow the fixed-size key
-	 * buffers downstream (the spine's compressed-wrap kbuf, the iterator
-	 * buffers).
-	 */
-	if (ft_moved_keys_overflow(src_ft, src_key, src_key_len, dst_key_len,
-			dst_ft->group->max_key_len)) {
-		FT_TP(merge_exit, (int) CDS_FT_STATUS_OVERFLOW_ERROR);
-		return CDS_FT_STATUS_OVERFLOW_ERROR;
-	}
-
-	/*
 	 * MW LOCK_FINE (step 6, §9.5): a CROSS-trie merge consumes @src_ft, so
 	 * @src_ft must be EXCLUSIVE.  An exclusive source skips its FT-wide
 	 * lock.  Only dst's lock remains: one lock, no cross-trie deadlock.
@@ -4250,6 +4234,27 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 	if (!src_ft->exclusive) {
 		FT_TP(merge_exit, (int) CDS_FT_STATUS_BUSY_ERROR);
 		return CDS_FT_STATUS_BUSY_ERROR;
+	}
+
+	/*
+	 * Combined-length overflow validation.  As in cds_ft_graft, it comes
+	 * after the BUSY gate, because only an exclusive source can have a stale
+	 * key length hint repaired.  So every shared source gets BUSY_ERROR.
+	 * Before the gate, a stale hint would give OVERFLOW_ERROR for a merge
+	 * which succeeds once the source is exclusive.
+	 *
+	 * A moved key K becomes dst_key || (K - src_key prefix), of length
+	 * dst_key_len + len(K) - src_key_len.  Bound len(K) exactly
+	 * (ft_moved_keys_overflow).  Without this check, a variable-length
+	 * merge with dst_key_len > src_key_len could create keys longer than
+	 * the group's max_key_len.  Such keys overflow the fixed-size key
+	 * buffers downstream (the spine's compressed-wrap kbuf, the iterator
+	 * buffers).
+	 */
+	if (ft_moved_keys_overflow(src_ft, src_key, src_key_len, dst_key_len,
+			dst_ft->group->max_key_len)) {
+		FT_TP(merge_exit, (int) CDS_FT_STATUS_OVERFLOW_ERROR);
+		return CDS_FT_STATUS_OVERFLOW_ERROR;
 	}
 
 	/*
