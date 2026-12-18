@@ -32,6 +32,11 @@
  * the blocks it freed strand in their origin arena, so the process-wide
  * footprint tracks the SUM of the per-arena peaks: bounded, not minimal.
  *
+ * That sum grows with the number of CPUs, and no superblock is ever unmapped.
+ * On a machine with many CPUs it can exceed a 32-bit address space.  So on
+ * 32-bit (CAA_BITS_PER_LONG == 32) the constructor in src/urcu-txn.c leaves the
+ * slabs disabled, and the engines use posix_memalign.
+ *
  * Superblocks are left demand-paged (no MADV_HUGEPAGE: a partial superblock then
  * stays resident only for touched pages).  URCU_TXN_NO_CACHE (environment,
  * checked by the constructor in src/urcu-txn.c) disables the engines' slabs

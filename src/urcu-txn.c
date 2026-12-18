@@ -57,6 +57,13 @@ void urcu_txn_slab_ctor(void)
 {
 	int i;
 
+	/*
+	 * On 32-bit, leave the slabs disabled: their address space grows
+	 * with the number of CPUs (see <urcu/rcu-txn-slab.h>).
+	 */
+#if (CAA_BITS_PER_LONG == 32)
+	return;
+#endif
 	/* URCU_TXN_NO_CACHE: leave the slabs disabled. */
 	if (urcu_secure_getenv("URCU_TXN_NO_CACHE"))
 		return;

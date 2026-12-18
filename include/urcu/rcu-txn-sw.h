@@ -601,7 +601,7 @@ void urcu_txn_sw_init_inline(struct urcu_txn_sw_txn *t,
  * engine).  Latch-count classes {4,8,16,32,64,128} map to byte sizes; a request
  * over the top class is an exact, uncached posix_memalign.  Each block is
  * stamped with its origin (urcu_txn_sw_block.slab), which free consults.
- * URCU_TXN_NO_CACHE disables the slab.
+ * The slab is disabled on 32-bit, and when URCU_TXN_NO_CACHE is set.
  */
 static const unsigned int urcu_txn_sw_slab_rc[] = { 4u, 8u, 16u, 32u, 64u, 128u };
 #define URCU_TXN_SW_SLAB_NCLASS	\
