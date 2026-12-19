@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 485 in every build, and 565
+ * NR_TESTS_DLM_FAULT groups counted above: 484 in every build, and 564
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (565 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (564 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (485 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (484 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -19566,8 +19566,8 @@ static int test_rekey_plain_interior_shapes(void)
  * REKEY MERGE SHAPES WHOSE FRAME HANGS UNDER A RUN.
  *
  * Each shape below meets the requirements of cds_ft_rekey_merge in
- * <urcu/fractal-trie.h>.  The merge takes B1.  It returns
- * CDS_FT_STATUS_NOT_SUPPORTED for B2 and C.  The refusal comes from
+ * <urcu/fractal-trie.h>.  The merge takes B1 and B2.  It returns
+ * CDS_FT_STATUS_NOT_SUPPORTED for C.  The refusal comes from
  * ft_rekey_merge_cow_publish_parent in ft-rekey.h.  That writer gives the
  * destination path a fresh plain node.  A rekey-coherent reader needs one
  * to see the trie either before or after the move.
@@ -19593,12 +19593,13 @@ static int test_rekey_plain_interior_shapes(void)
  *    into that run: its child word, and the SKIP_X dual in the root.  The
  *    root is also the source junction, so the detach relocates it in the
  *    same commit, and the dual must land in the root's copy.
- *  - B2: the same frame, on the source path.  The source keys S1 and S2
- *    hang under plain@4, and branch at plain@8 below the frame.  The rekey
- *    moves S1 to D.  S2 keeps plain@8 as the source junction: when the
- *    frame is the junction itself, the detach gives the fresh node and no
- *    frame is copied.  The post-detach arm (ft_rekey_merge_cow_after_decide)
- *    refuses the frame, because its parent is a run.
+ *  - B2: the frame is on the source path.  The source keys S1 and S2 hang
+ *    under plain@12, and branch at plain@15.  The rekey moves S1 to D.  As
+ *    in B1, the frame climbs to plain@4, so the source junction plain@15
+ *    is below it.  (When the frame is the junction itself, the detach
+ *    gives the fresh node, and no frame is copied.)  The post-detach arm
+ *    (ft_rekey_merge_cow_after_decide) copies the frame after the detach,
+ *    and publishes it into its run parent as in B1.
  *  - C: the destination ends inside a run.  The merge wraps the union in a
  *    fresh run, but the writer does not see that run as fresh:
  *
@@ -19649,8 +19650,8 @@ struct mwiden_shape {
 #define MW_SA	"aaa\xfe" "bzzz"
 #define MW_SB	"aaa\xfe" "yyyyyyyy" "bzz"
 #define MW_S	"yyyyyyyyyyyyyyyyyyyyyyyy"
-#define MW_S1	"aaa\xfe" "cppp1" "yyyyyyyyyyyyyyy"
-#define MW_S2	"aaa\xfe" "cppp2" "yyyyyyyyyyyyyyy"
+#define MW_S1	"aaa\xfe" "yyyyyyyy" "cpp1" "yyyyyyyy"
+#define MW_S2	"aaa\xfe" "yyyyyyyy" "cpp2" "yyyyyyyy"
 #define MW_K1	"aaaaaaaaaa" "cdddd" "\x01"
 #define MW_KB	"aaaaaaaaaa" "b"
 #define MW_KS	"yq\x01"
@@ -19884,11 +19885,6 @@ static int test_rekey_merge_widen_b1(void)
 static int test_rekey_merge_widen_b1_keep_root(void)
 {
 	return mwiden_run(&mwiden_b1_keep_root, 1);
-}
-
-static int test_rekey_merge_widen_b2_refused(void)
-{
-	return mwiden_run(&mwiden_b2, 0);
 }
 
 static int test_rekey_merge_widen_b2(void)
@@ -60813,12 +60809,11 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_plain_interior_shapes);
 	RUN_TEST(test_rekey_merge_widen_b1);
 	RUN_TEST(test_rekey_merge_widen_b1_keep_root);
-	RUN_TEST(test_rekey_merge_widen_b2_refused);
+	RUN_TEST(test_rekey_merge_widen_b2);
 	RUN_TEST(test_rekey_merge_widen_c_refused);
 	RUN_TEST(test_rekey_merge_widen_c_nocollide);
-	/* These pass once cds_ft_rekey_merge supports shapes B2 and C. */
-	todo_start("rekey merge shapes B2 and C, refused today");
-	RUN_TEST(test_rekey_merge_widen_b2);
+	/* This passes once cds_ft_rekey_merge supports shape C. */
+	todo_start("rekey merge shape C, refused today");
 	RUN_TEST(test_rekey_merge_widen_c);
 	todo_end();
 	RUN_TEST(test_rekey_promote_into_split_cn);

@@ -2819,6 +2819,7 @@ bool ft_rekey_len_change_overflows(const struct cds_ft *ft,
 struct ft_rekey_cow_after {
 	bool armed;
 	struct cds_ft_inode_flag *cow_nf, *cow_pnf, **cow_slot;
+	struct cds_ft_inode_flag **cow_pslot;	/* The slot that holds @cow_pnf. */
 };
 
 /*
@@ -2831,14 +2832,14 @@ struct ft_rekey_cow_after {
  *   - a parent the publish can write.  NULL is the root's, and its slot
  *     takes the ft_flip_txn_record_root route.  A plain parent takes one
  *     store.  A run parent takes two: its child word, and the SKIP_X dual
- *     in the run's own parent.  A run parent is accepted only when
- *     @run_parent is true.  That caller resolves a SKIP_X word to the run's
- *     own flag first.  Before the commit, it holds the dual's word with
- *     ft_rekey_frame_hold_dual.
+ *     in the run's own parent.  Each caller resolves a SKIP_X word to the
+ *     run's own flag first.  Before the commit, it holds the dual's word
+ *     with ft_rekey_frame_hold_dual, whose back-pointer check validates
+ *     that resolve.
  */
 static inline
 bool ft_rekey_cow_frame_ok(struct cds_ft_inode_flag *cow_nf,
-		struct cds_ft_inode_flag *cow_pnf, bool run_parent)
+		struct cds_ft_inode_flag *cow_pnf)
 {
 	unsigned int pti;
 
@@ -2850,8 +2851,7 @@ bool ft_rekey_cow_frame_ok(struct cds_ft_inode_flag *cow_nf,
 	if (cow_pnf && ft_node_skip_compressed(cow_pnf))
 		return false;
 #endif
-	if (cow_pnf && (ft_node_external(cow_pnf) ||
-			(!run_parent && ft_node_compressed(cow_pnf))))
+	if (cow_pnf && ft_node_external(cow_pnf))
 		return false;
 	pti = ft_node_type(cow_nf);
 	return ft_types[pti].type_class == FT_POPCOUNT ||
@@ -2983,10 +2983,18 @@ int ft_rekey_frame_hold_dual(struct cds_ft *ft, struct ft_flip_txn *txn,
  * re-home from the word as it stands, and a later plain store would put the
  * dead parent back.
  *
+ * A frame whose parent is a run is published into that run: its child
+ * word, plus the SKIP_X dual in the run's parent.  This is the same
+ * publish as off the source path (ft_rekey_frame_hold_dual).  It finds the
+ * dual after the detach, through the run's back-pointer, and reads this
+ * commit's own records.  So when the detach relocates the run's parent,
+ * the dual lands in that copy.  The detach never rewrites the run itself.
+ * The source junction is below the frame, so the frame keeps all its
+ * children, and no collapse reaches above it.
+ *
  * The frame is refused when it would be the moved top ITSELF (@cow_depth at
- * or past the src key: a destination inside its own source).  A run frame
- * keeps the verbatim requirement.  Its publish is a compressed one, two
- * stores and a dual, which is the compressed-publish-parent class.
+ * or past the src key: a destination inside its own source).  A frame that
+ * is itself a run is refused by ft_rekey_cow_frame_ok.
  */
 static
 int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
@@ -2996,6 +3004,7 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
 		struct cds_ft_inode_flag *cow_nf,
 		struct cds_ft_inode_flag *cow_pnf,
 		struct cds_ft_inode_flag **cow_slot,
+		struct cds_ft_inode_flag **cow_pslot,
 		unsigned int cow_depth,
 		size_t src_len, struct ft_rekey_cow_after *after)
 {
@@ -3006,7 +3015,11 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
 	 */
 	if ((size_t) cow_depth >= src_len)
 		return FT_REKEY_UNCOVERED;
-	if (!ft_rekey_cow_frame_ok(cow_nf, cow_pnf, false))
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+	if (cow_pnf && ft_node_skip_compressed(cow_pnf))
+		cow_pnf = ft_resolve_skip_compressed(ft, cow_pnf);
+#endif
+	if (!ft_rekey_cow_frame_ok(cow_nf, cow_pnf))
 		return FT_REKEY_UNCOVERED;
 	if (merged_pub != d_dst->nf) {
 		if (ft_node_skip_compressed(merged_plain) ||
@@ -3020,6 +3033,7 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
 	after->cow_nf = cow_nf;
 	after->cow_pnf = cow_pnf;
 	after->cow_slot = cow_slot;
+	after->cow_pslot = cow_pslot;
 	return FT_REKEY_COW_AFTER_DETACH;
 }
 
@@ -3151,10 +3165,9 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * The window holds that node and its slot at up[fk + 2], and the
 	 * slot's owner at up[fk + 3].  The owner is NULL when the slot is
 	 * &ft->root.  A run's parent is never a run, so the copy is a plain
-	 * node.  Its own parent may still be a run.  Off the source path, the
-	 * copy is then published into that run, and ft_rekey_frame_hold_dual
-	 * holds the dual's word.  On the source path, it is still refused
-	 * (ft_rekey_merge_cow_after_decide).
+	 * node.  Its own parent may still be a run.  The copy is then
+	 * published into that run, and ft_rekey_frame_hold_dual holds the
+	 * dual's word.
 	 * Corpus seed 1424 is `{acc,cbc,ac,b}` dst acc src b.  There the dst
 	 * head's parent is under a run off the root, and the src junction is
 	 * the root itself.
@@ -3303,7 +3316,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		if (src_pnf != cow_nf)
 			return ft_rekey_merge_cow_after_decide(ft, d_dst, glue,
 					merged_pub, merged_plain, cow_nf, cow_pnf,
-					cow_slot, cow_depth, src_len,
+					cow_slot, cow_pslot, cow_depth, src_len,
 					after);
 		/*
 		 * ☞ WHAT THIS ARM ADMITS, STATED RATHER THAN INHERITED.  It
@@ -3392,7 +3405,7 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	if (cow_pnf && ft_node_skip_compressed(cow_pnf))
 		cow_pnf = ft_resolve_skip_compressed(ft, cow_pnf);
 #endif
-	if (!ft_rekey_cow_frame_ok(cow_nf, cow_pnf, true))
+	if (!ft_rekey_cow_frame_ok(cow_nf, cow_pnf))
 		return FT_REKEY_UNCOVERED;
 	pp_meta = ft_flag_to_metadata(ft, cow_nf);
 	if (!pp_meta)
@@ -3637,6 +3650,12 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
 			return -EAGAIN;
 		ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap,
 			gph.shared);
+		if (ft_node_compressed(after->cow_pnf)) {
+			ret = ft_rekey_frame_hold_dual(ft, txn, optxn, glue,
+					after->cow_pnf, after->cow_pslot);
+			if (ret)
+				return ret;
+		}
 	}
 	ft_lock_ctx_init(&cctx, txn, optxn);
 	cctx.held.glue = glue;
