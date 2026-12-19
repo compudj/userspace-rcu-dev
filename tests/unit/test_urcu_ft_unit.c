@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 486 in every build, and 566
+ * NR_TESTS_DLM_FAULT groups counted above: 488 in every build, and 568
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (566 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (568 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (486 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (488 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -19701,6 +19701,29 @@ static const struct mwiden_shape mwiden_c_nocollide = {
 	"C-nocollide", { MW_K1, MW_KB, "yq\x7f" }, "aaaaaaaaaa" "cdddd", "yq",
 	{ MW_K1, MW_KB, "aaaaaaaaaa" "cdddd" "\x7f" }, NULL, "a",
 };
+/*
+ * B2 and C with a run as the only child of the root node.  The frame's
+ * parent is that run.  Its SKIP_X dual sits in a slot of the root node, so
+ * the op holds the root node's lock.
+ *  - B2-root-run is B2 without SA, so plain@4 is gone.  Every key starts
+ *    with "aaa\xfe" "yyyyyyyy", and the run above plain@12 hangs from the
+ *    root.  As in B2, the frame is copied after the detach.
+ *  - C-root-run is C with every key under "aaaaaaaaaa".  The source
+ *    "aaaaaaaaaa" "eq" then hangs under plain@10, not under the root.  As
+ *    in C, the glue builds the fresh run.  The key "ef" gives the source a
+ *    sibling.
+ */
+#define MW_P10	"aaaaaaaaaa"
+static const struct mwiden_shape mwiden_b2_root_run = {
+	"B2-root-run", { MW_S1, MW_S2, MW_D, MW_SB }, MW_D, MW_S1,
+	{ MW_D, MW_SB, MW_S2 }, MW_D, "a",
+};
+static const struct mwiden_shape mwiden_c_root_run = {
+	"C-root-run", { MW_P10 "cdddd\x01", MW_P10 "b", MW_P10 "eq\x01",
+		MW_P10 "ef" }, MW_P10 "cdddd", MW_P10 "eq",
+	{ MW_P10 "cdddd\x01", MW_P10 "b", MW_P10 "ef" }, MW_P10 "cdddd\x01",
+	"a",
+};
 
 /* Room for the new key of a moved key, NUL included. */
 #define MWIDEN_MAX_KEY_LEN	64
@@ -20107,6 +20130,16 @@ static int test_rekey_merge_widen_c_keep_root(void)
 static int test_rekey_merge_widen_c_nocollide(void)
 {
 	return mwiden_run(&mwiden_c_nocollide);
+}
+
+static int test_rekey_merge_widen_b2_root_run(void)
+{
+	return mwiden_run(&mwiden_b2_root_run);
+}
+
+static int test_rekey_merge_widen_c_root_run(void)
+{
+	return mwiden_run(&mwiden_c_root_run);
 }
 
 /*
@@ -61017,6 +61050,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_merge_widen_c);
 	RUN_TEST(test_rekey_merge_widen_c_keep_root);
 	RUN_TEST(test_rekey_merge_widen_c_nocollide);
+	RUN_TEST(test_rekey_merge_widen_b2_root_run);
+	RUN_TEST(test_rekey_merge_widen_c_root_run);
 	RUN_TEST(test_rekey_promote_into_split_cn);
 	RUN_TEST(test_rekey_cut_run_dst_split_keeps_keys);
 	RUN_TEST(test_rekey_graft_publish_survives_detach);
