@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 499 in every build, and 579
+ * NR_TESTS_DLM_FAULT groups counted above: 500 in every build, and 580
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (579 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (580 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (499 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (500 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -43803,6 +43803,117 @@ out:
 	return ret;
 }
 
+/*
+ * The group of test_compact_in_read_section uses a copy of the QSBR
+ * flavor.  QSBR cannot tell a read-side section from an online thread, so
+ * the library never refuses a call there.  The copy reports a section
+ * while @cpass_fake_section is set, as another flavor would inside
+ * rcu_read_lock.
+ */
+static int cpass_fake_section;
+
+static int cpass_read_ongoing(void)
+{
+	return uatomic_load(&cpass_fake_section, CMM_RELAXED) ||
+		rcu_flavor.read_ongoing();
+}
+
+/*
+ * cds_ft_compact_begin and cds_ft_compact_step refuse a call made inside
+ * a read-side section, as cds_ft_compact does.  The test checks both
+ * refusals, then runs the pass to its end outside the section.
+ */
+static int test_compact_in_read_section(void)
+{
+	struct rcu_flavor_struct flavor = rcu_flavor;
+	struct cds_ft_compact_state *st = NULL;
+	enum cds_ft_compact_status cs;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	enum cds_ft_status s;
+	struct cds_ft *ft;
+	unsigned int i;
+	int ret = 0;
+
+	flavor.read_ongoing = cpass_read_ongoing;
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+	    cds_ft_group_attr_set_key_len(attr, 8) < 0 ||
+	    cds_ft_group_create_flavor(attr, &group, &flavor) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	for (i = 0; i < 200; i++) {
+		struct ft_test_node *n = node_alloc(i);
+
+		if (insert_u64(ft, i, n) != CDS_FT_STATUS_OK) {
+			node_free(n);
+			ret = -1;
+			goto out;
+		}
+	}
+
+	/* A begin inside the section is refused, and opens no pass. */
+	rcu_read_lock();
+	uatomic_store(&cpass_fake_section, 1, CMM_RELAXED);
+	s = cds_ft_compact_begin(ft, &st);
+	uatomic_store(&cpass_fake_section, 0, CMM_RELAXED);
+	rcu_read_unlock();
+	if (s != CDS_FT_STATUS_INVALID_ARGUMENT_ERROR || st) {
+		diag("begin in a read-side section: %s, state %p",
+			cds_ft_status_to_string(s), (void *) st);
+		ret = -1;
+		if (s == CDS_FT_STATUS_OK)
+			cds_ft_compact_end(st);
+		st = NULL;
+	}
+
+	/* A step inside the section is refused, and leaves the pass open. */
+	if (cds_ft_compact_begin(ft, &st) != CDS_FT_STATUS_OK) {
+		ret = -1;
+		goto out;
+	}
+	rcu_read_lock();
+	uatomic_store(&cpass_fake_section, 1, CMM_RELAXED);
+	cs = cds_ft_compact_step(st, 1);
+	uatomic_store(&cpass_fake_section, 0, CMM_RELAXED);
+	rcu_read_unlock();
+	if (cs != CDS_FT_COMPACT_INVALID_ARGUMENT) {
+		diag("step in a read-side section: status %d", (int) cs);
+		ret = -1;
+	}
+
+	/* Outside the section, the same pass runs to its end. */
+	do {
+		cs = cds_ft_compact_step(st, 16);
+	} while (cs == CDS_FT_COMPACT_MORE || cs == CDS_FT_COMPACT_BUSY);
+	cds_ft_compact_end(st);
+	if (cs != CDS_FT_COMPACT_DONE) {
+		diag("pass after the refusals: status %d", (int) cs);
+		ret = -1;
+	}
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		ret = -1;
+		goto out;
+	}
+	rcu_read_lock();
+	for (i = 0; i < 200; i++) {
+		struct cds_ft_node *out_node = NULL;
+
+		if (lookup_u64(ft, i, &out_node) != CDS_FT_STATUS_OK ||
+				to_test_node(out_node)->key != i) {
+			diag("in-read-section: key %u missing", i);
+			ret = -1;
+			break;
+		}
+	}
+	rcu_read_unlock();
+out:
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
 /* ================================================================== */
 /*                                                                    */
 /*                           MAIN                                     */
@@ -62949,6 +63060,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_group_cache_shrink);
 	RUN_TEST(test_group_cache_shrink_concurrent);
 	RUN_TEST(test_compact_forgotten_end);
+	RUN_TEST(test_compact_in_read_section);
 	RUN_TEST(test_compact_exclusive);
 	RUN_TEST(test_remove_compressed_no_leak);
 	RUN_TEST(test_remove_prefix_external_promote);

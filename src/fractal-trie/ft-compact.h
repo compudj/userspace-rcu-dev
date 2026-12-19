@@ -1942,7 +1942,8 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
 	if (!stp)
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	*stp = NULL;
-	if (!ft)
+	/* Refuse a caller inside a read-side section (see fractal-trie.h). */
+	if (!ft || ft_in_read_section(ft->group->flavor))
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	*stp = ft_compact_begin_ex(ft, &busy);
 	if (!*stp)
@@ -2251,6 +2252,9 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		size_t batch)
 {
+	/* Refuse a caller inside a read-side section (see fractal-trie.h). */
+	if (!st || ft_in_read_section(st->ft->group->flavor))
+		return CDS_FT_COMPACT_INVALID_ARGUMENT;
 	return ft_compact_step(st, batch, false);
 }
 

@@ -5306,8 +5306,8 @@ enum cds_ft_status cds_ft_verify_disjoint(struct cds_ft *const *fts,
 /*
  * enum cds_ft_compact_status - Drive/result status for the compaction API.
  *
- * Returned by cds_ft_compact_step (DONE / MORE / OOM / BUSY) and
- * cds_ft_compact (DONE / OOM / BUSY / INVALID_ARGUMENT, never MORE).
+ * Returned by cds_ft_compact_step and cds_ft_compact.  cds_ft_compact
+ * never returns MORE.
  *
  * From cds_ft_compact_step, OOM and BUSY both mean "stopped early, resume
  * from the interrupted key".  They are distinct because the caller's
@@ -5399,10 +5399,17 @@ enum cds_ft_compact_status cds_ft_compact(struct cds_ft *ft);
  * Lets a long compaction be interleaved with concurrent mutations of the
  * SAME trie.  The caller drives it.  No other writer of @ft needs the
  * caller's exclusion, as for cds_ft_compact.  The grace periods that drain
- * reclaimed ranges complete between steps.  Under a quiescent-state flavor
- * (QSBR), they complete only when the calling thread reports a quiescent
- * state or goes offline between two steps.  The library does not do it
- * here.  Each step tolerates the structure changing, during the step and
+ * reclaimed ranges complete between steps.  They free the old copies of
+ * a step, and let a bulk op start.  Inside a read-side critical section,
+ * none completes until the caller leaves it.  So cds_ft_compact_step
+ * refuses a call from inside a read-side critical section, as
+ * cds_ft_compact does, under every flavor but QSBR.
+ * cds_ft_compact_begin refuses it too, so that the mistake shows at the
+ * start of the pass.  QSBR cannot tell a read-side section from an online
+ * thread.  There the check puts the calling thread offline and back
+ * online, which reports a quiescent state at the start of each call.  So
+ * under QSBR the caller must hold no RCU-protected reference across the
+ * call.  Each step tolerates the structure changing, during the step and
  * between steps.
  *
  *   struct cds_ft_compact_state *st;
@@ -5430,7 +5437,8 @@ struct cds_ft_compact_state;
  *   - CDS_FT_STATUS_BUSY_ERROR if a compaction is already in progress on
  *     @ft, begun by this thread or another (cds_ft_compact included);
  *   - CDS_FT_STATUS_MEMORY_ERROR on allocation failure;
- *   - CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a NULL @ft or @stp.
+ *   - CDS_FT_STATUS_INVALID_ARGUMENT_ERROR for a NULL @ft or @stp, or a
+ *     call from inside a read-side critical section (see above).
  * Only one may be in flight per trie at a time; end the current one with
  * cds_ft_compact_end first.  The state must be released with
  * cds_ft_compact_end.
@@ -5461,6 +5469,9 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  *                         failure.
  *   CDS_FT_COMPACT_BUSY - stopped early: a relocation lost a lock-set to a
  *                         peer.
+ *   CDS_FT_COMPACT_INVALID_ARGUMENT - nothing done: a NULL @st, or a call
+ *                         from inside a read-side critical section (see
+ *                         above).  The pass stays open.
  * The trie is valid at every step boundary.  On CDS_FT_COMPACT_OOM or
  * CDS_FT_COMPACT_BUSY the bound cursor is left at the interrupted key.
  * After an OOM, free memory first.  Then call this again to RESUME.  On
