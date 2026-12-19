@@ -19622,9 +19622,8 @@ static int test_rekey_plain_interior_shapes(void)
  *
  * Each test checks the answer OK, and the trie holding exactly the
  * model's keys.
- * Every test runs a reader thread during the rekey.  A key that the move
- * does not touch must be found by every lookup, and the destination chain
- * must hold one or two entries.
+ * Every test runs a reader thread during the rekey (see
+ * mwiden_reader_thread for what it checks).
  *
  * The shapes need runs.  In a build without them (-DNO_FEATURE_FT_COMPRESS),
  * the same keys build another trie, and the tests skip.
@@ -19703,37 +19702,164 @@ static const struct mwiden_shape mwiden_c_nocollide = {
 	{ MW_K1, MW_KB, "aaaaaaaaaa" "cdddd" "\x7f" }, NULL, "a",
 };
 
-static int mwiden_in(const char *const *set, const char *k)
-{
-	int i;
-
-	for (i = 0; i < MWIDEN_MAX_KEYS && set[i]; i++)
-		if (!strcmp(set[i], k))
-			return 1;
-	return 0;
-}
+/* Room for the new key of a moved key, NUL included. */
+#define MWIDEN_MAX_KEY_LEN	64
 
 struct mwiden_reader {
 	struct cds_ft *ft;
 	const struct mwiden_shape *sh;
+	/* The node inserted for sh->before[i]. */
+	struct cds_ft_node *node[MWIDEN_MAX_KEYS];
+	/* For a moved sh->before[i], the key it moves to, else "". */
+	char moved_to[MWIDEN_MAX_KEYS][MWIDEN_MAX_KEY_LEN];
+	/*
+	 * The index j if moved_to[i] is sh->before[j]: node i then joins
+	 * the chain of key j.  Else -1.
+	 */
+	int moved_onto[MWIDEN_MAX_KEYS];
 	int started, stop;
-	unsigned long loops, missed, bad_chain;
+	/* 0 before the rekey call, 1 during it, 2 once it returned. */
+	int phase;
+	unsigned long loops, missed, bad_chain, bad_moved;
+	/* Loops which started during the rekey call, and after it. */
+	unsigned long in_call, after_call;
+	/*
+	 * Loops whose moved-key lookups all saw the trie before the move,
+	 * or all after it.
+	 */
+	unsigned long side_before, side_after;
+	/*
+	 * Loops where some moved-key lookups saw the trie before the move,
+	 * and others after it.
+	 */
+	unsigned long mixed;
+	/*
+	 * Pairs of lookups of one moved key (old key first) which found it
+	 * under both keys, or under neither.
+	 */
+	unsigned long both, neither;
 };
 
-/* Return the size of @k's duplicate chain, or 0 if @k is absent. */
-static unsigned long mwiden_chain_len(struct cds_ft *ft, const char *k)
+#define MWIDEN_CHAIN_MAX	4
+
+/*
+ * Look @k up.  Store up to MWIDEN_CHAIN_MAX members of its duplicate chain
+ * in @out, head first, unless @out is NULL.  Return the size of the chain,
+ * or 0 if @k is absent.
+ */
+static unsigned long mwiden_chain_get(struct cds_ft *ft, const char *k,
+		struct cds_ft_node **out)
 {
-	struct cds_ft_node *head = NULL;
+	struct cds_ft_node *head = NULL, *pos;
 	unsigned long n = 0;
 
 	if (cds_ft_eager_lookup_key(ft, (const uint8_t *) k, strlen(k), 0,
 			&head) != CDS_FT_STATUS_OK || !head)
 		return 0;
-	cds_ft_for_each_duplicate_rcu(head)
+	pos = head;
+	cds_ft_for_each_duplicate_rcu(pos) {
+		if (out && n < MWIDEN_CHAIN_MAX)
+			out[n] = pos;
 		n++;
+	}
 	return n;
 }
 
+/* Return the size of @k's duplicate chain, or 0 if @k is absent. */
+static unsigned long mwiden_chain_len(struct cds_ft *ft, const char *k)
+{
+	return mwiden_chain_get(ft, k, NULL);
+}
+
+/*
+ * Return 1 if the chain @c of size @n holds exactly @a, or exactly @a and
+ * @b in either order when @b is not NULL.
+ */
+static int mwiden_chain_is(struct cds_ft_node **c, unsigned long n,
+		struct cds_ft_node *a, struct cds_ft_node *b)
+{
+	if (!b)
+		return n == 1 && c[0] == a;
+	return n == 2 && ((c[0] == a && c[1] == b) ||
+		(c[0] == b && c[1] == a));
+}
+
+/*
+ * What one lookup of a moved key shows.  BEFORE and AFTER are bits: the
+ * reader ORs them over one loop.
+ */
+enum mwiden_side {
+	MWIDEN_BAD = 0,
+	MWIDEN_BEFORE = 1,
+	MWIDEN_AFTER = 2,
+};
+
+/*
+ * Look up the moved key sh->before[@i] under its old key.  Return
+ * MWIDEN_BEFORE if the chain holds node i alone, and MWIDEN_AFTER if the
+ * key is absent.  Return MWIDEN_BAD for any other answer.
+ */
+static enum mwiden_side mwiden_side_src(struct mwiden_reader *r, int i)
+{
+	struct cds_ft_node *c[MWIDEN_CHAIN_MAX];
+	unsigned long n = mwiden_chain_get(r->ft, r->sh->before[i], c);
+
+	if (!n)
+		return MWIDEN_AFTER;
+	if (mwiden_chain_is(c, n, r->node[i], NULL))
+		return MWIDEN_BEFORE;
+	return MWIDEN_BAD;
+}
+
+/*
+ * Look up the moved key sh->before[@i] under its new key, moved_to[i].  If
+ * the new key is sh->before[j] (j = moved_onto[i]), its chain holds node j
+ * before the move.  After it, the chain holds nodes j and i.  Otherwise the
+ * new key is absent before the move, and holds node i alone after it.
+ * Return MWIDEN_BAD for any other answer.
+ */
+static enum mwiden_side mwiden_side_dst(struct mwiden_reader *r, int i)
+{
+	struct cds_ft_node *c[MWIDEN_CHAIN_MAX];
+	unsigned long n = mwiden_chain_get(r->ft, r->moved_to[i], c);
+	int j = r->moved_onto[i];
+
+	if (j < 0) {
+		if (!n)
+			return MWIDEN_BEFORE;
+		if (mwiden_chain_is(c, n, r->node[i], NULL))
+			return MWIDEN_AFTER;
+		return MWIDEN_BAD;
+	}
+	if (mwiden_chain_is(c, n, r->node[j], NULL))
+		return MWIDEN_BEFORE;
+	if (mwiden_chain_is(c, n, r->node[j], r->node[i]))
+		return MWIDEN_AFTER;
+	return MWIDEN_BAD;
+}
+
+/*
+ * The reader runs lookups in a loop during the rekey, and after it.
+ *
+ * A key which the move neither moves nor joins must be found by every
+ * lookup, with its own node alone in its chain.
+ *
+ * A moved key is looked up twice: under its old key, then under its new
+ * key.  The coherent lookup path makes ONE exact lookup see the trie
+ * either before or after the move (cds_ft_group_attr_set_rekey in
+ * <urcu/fractal-trie.h> describes that path).  So each lookup must give
+ * one of the two answers, checked by node identity.  Any other answer
+ * fails the test.  Nothing in the API makes two lookups agree, even in one
+ * read-side critical section.  So a pair which finds the key under both
+ * keys, or under neither, does not fail the test.  It is counted.  With
+ * the old key looked up first, a pair which runs across the commit finds
+ * the key under both.  A pair found under neither would mean the second
+ * lookup saw an older trie than the first.
+ *
+ * A loop in which some moved-key lookups saw the trie before the move, and
+ * others after it, ran across the commit.  mwiden_run prints that count on
+ * every run.  It shows whether a passing run tested the commit at all.
+ */
 static void *mwiden_reader_thread(void *arg)
 {
 	struct mwiden_reader *r = (struct mwiden_reader *) arg;
@@ -19743,22 +19869,57 @@ static void *mwiden_reader_thread(void *arg)
 	rcu_register_thread();
 	uatomic_set(&r->started, 1);
 	while (!uatomic_read(&r->stop)) {
+		int phase = uatomic_read(&r->phase);
+		unsigned int seen = 0;
+
+		if (phase == 1)
+			r->in_call++;
 		rcu_read_lock();
 		for (i = 0; i < MWIDEN_MAX_KEYS && sh->before[i]; i++) {
-			const char *k = sh->before[i];
-			unsigned long n;
+			enum mwiden_side s1, s2;
 
-			if (!mwiden_in(sh->after, k))
-				continue;	/* moved: either answer is right */
-			n = mwiden_chain_len(r->ft, k);
+			if (!r->moved_to[i][0])
+				continue;
+			s1 = mwiden_side_src(r, i);
+			s2 = mwiden_side_dst(r, i);
+			if (s1 == MWIDEN_BAD || s2 == MWIDEN_BAD) {
+				r->bad_moved++;
+				continue;
+			}
+			seen |= s1 | s2;
+			if (s1 == MWIDEN_BEFORE && s2 == MWIDEN_AFTER)
+				r->both++;
+			else if (s1 == MWIDEN_AFTER && s2 == MWIDEN_BEFORE)
+				r->neither++;
+		}
+		for (i = 0; i < MWIDEN_MAX_KEYS && sh->before[i]; i++) {
+			struct cds_ft_node *c[MWIDEN_CHAIN_MAX];
+			unsigned long n;
+			int j, onto = 0;
+
+			if (r->moved_to[i][0])
+				continue;
+			for (j = 0; j < MWIDEN_MAX_KEYS && sh->before[j]; j++)
+				if (r->moved_onto[j] == i)
+					onto = 1;
+			if (onto)
+				continue;	/* checked with the key moving onto it */
+			n = mwiden_chain_get(r->ft, sh->before[i], c);
 			if (!n)
 				r->missed++;
-			else if (n > 2 || (n == 2 && (!sh->chain ||
-					strcmp(k, sh->chain))))
+			else if (!mwiden_chain_is(c, n, r->node[i], NULL))
 				r->bad_chain++;
 		}
 		rcu_read_unlock();
 		rcu_quiescent_state();
+		if (seen == (MWIDEN_BEFORE | MWIDEN_AFTER))
+			r->mixed++;
+		else if (seen == MWIDEN_BEFORE)
+			r->side_before++;
+		else if (seen == MWIDEN_AFTER)
+			r->side_after++;
+		if (phase == 2)
+			uatomic_inc(&r->after_call);
 		r->loops++;
 	}
 	rcu_unregister_thread();
@@ -19774,6 +19935,8 @@ static int mwiden_run(const struct mwiden_shape *sh)
 	struct cds_ft_group *group;
 	struct cds_ft *ft;
 	struct mwiden_reader r;
+	struct cds_ft_node *nodes[MWIDEN_MAX_KEYS];
+	size_t src_len = strlen(sh->src), dst_len = strlen(sh->dst);
 	pthread_t tid;
 	unsigned long keys_before, ents_before, keys_after, ents_after;
 	const char *const *model;
@@ -19790,6 +19953,7 @@ static int mwiden_run(const struct mwiden_shape *sh)
 	for (i = 0; i < MWIDEN_MAX_KEYS && sh->before[i]; i++, nr_before++) {
 		struct ft_test_node *n = node_alloc(i + 1);
 
+		nodes[i] = &n->node;
 		if (cds_ft_insert(ft, (const uint8_t *) sh->before[i],
 				strlen(sh->before[i]), &n->node) !=
 				CDS_FT_STATUS_OK)
@@ -19810,22 +19974,49 @@ static int mwiden_run(const struct mwiden_shape *sh)
 	memset(&r, 0, sizeof(r));
 	r.ft = ft;
 	r.sh = sh;
+	for (i = 0; i < nr_before; i++) {
+		const char *k = sh->before[i];
+		int j;
+
+		r.node[i] = nodes[i];
+		r.moved_onto[i] = -1;
+		if (strncmp(k, sh->src, src_len))
+			continue;
+		if (dst_len + strlen(k) - src_len >= MWIDEN_MAX_KEY_LEN)
+			abort();
+		memcpy(r.moved_to[i], sh->dst, dst_len);
+		strcpy(r.moved_to[i] + dst_len, k + src_len);
+		for (j = 0; j < nr_before; j++)
+			if (!strcmp(sh->before[j], r.moved_to[i]))
+				r.moved_onto[i] = j;
+	}
 	if (pthread_create(&tid, NULL, mwiden_reader_thread, &r))
 		abort();
 	while (!uatomic_read(&r.started))
 		caa_cpu_relax();
-	rcu_read_lock();
-	s = cds_ft_rekey_merge(ft, (const uint8_t *) sh->dst, strlen(sh->dst),
-			(const uint8_t *) sh->src, strlen(sh->src));
-	rcu_read_unlock();
-	uatomic_set(&r.stop, 1);
+	uatomic_set(&r.phase, 1);
+	s = cds_ft_rekey_merge(ft, (const uint8_t *) sh->dst, dst_len,
+			(const uint8_t *) sh->src, src_len);
+	uatomic_set(&r.phase, 2);
 	rcu_thread_offline();
+	/* Let the reader check the trie after the move too. */
+	while (!uatomic_read(&r.after_call))
+		caa_cpu_relax();
+	uatomic_set(&r.stop, 1);
 	pthread_join(tid, NULL);
 	rcu_thread_online();
-	if (r.missed || r.bad_chain) {
+	diag("rekey merge widen %s: %lu reader loops, %lu during the call; "
+		"loops which saw the trie before the move %lu, after it %lu, "
+		"both (overlap) %lu; moved-key pairs found under both keys %lu, "
+		"under neither %lu",
+		sh->name, r.loops, r.in_call, r.side_before, r.side_after,
+		r.mixed, r.both, r.neither);
+	if (r.missed || r.bad_chain || r.bad_moved) {
 		diag("rekey merge widen %s: the reader missed a key the move "
 			"does not touch %lu times, saw a bad chain %lu times, "
-			"in %lu loops", sh->name, r.missed, r.bad_chain,
+			"saw a moved key in neither its old nor its new state "
+			"%lu times, in %lu loops",
+			sh->name, r.missed, r.bad_chain, r.bad_moved,
 			r.loops);
 		goto out;
 	}
