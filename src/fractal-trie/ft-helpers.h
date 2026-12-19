@@ -716,6 +716,8 @@ void iter_debug_path_clear(struct cds_ft_iter *iter __attribute__((unused)))
  * Defined after ft_speculative_keycopy_unconditional.
  */
 static inline void ft_iter_materialize_key(struct cds_ft_iter *iter);
+/* Defined in ft-iter.h: does a LAZY key length come with a position? */
+static inline bool ft_iter_lazy_len_ok(const struct cds_ft_iter *iter);
 /* Defined in ft-iter.h: is the key a reference INTO @iter->node's leaf? */
 static inline bool ft_iter_key_referenced(const struct cds_ft_iter *iter);
 
@@ -824,6 +826,7 @@ void iter_auto_invalidate_cache(struct cds_ft_iter *iter)
 		iter->ord_cell = NULL;
 		iter->ord_cell_node = NULL;
 	}
+	urcu_assert_debug(ft_iter_lazy_len_ok(iter));
 }
 
 static

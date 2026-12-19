@@ -594,6 +594,20 @@ size_t ft_rebuild_key_upwalk(const struct cds_ft *ft, struct ft_ord_cell *cell,
 }
 
 /*
+ * Return false if @iter has a LAZY key length but no position.  A LAZY
+ * length is read later from the position.  Without one, it has no
+ * source, and an up-walk would spell an empty key.  Every op ends with
+ * this true, a miss included: iter_auto_invalidate_cache checks it in
+ * debug builds.
+ */
+static inline
+bool ft_iter_lazy_len_ok(const struct cds_ft_iter *iter)
+{
+	return iter->key_len != FT_ITER_KEY_LEN_LAZY ||
+		(iter->cache_valid && iter->node);
+}
+
+/*
  * One-shot structural materialization for a VARIABLE-length EAGER ordered-list
  * iterator (no in-leaf key, no key_len_offset).  The parent up-walk derives
  * BOTH the key bytes (into iter_key) AND the length in a SINGLE walk.
@@ -609,6 +623,13 @@ size_t ft_iter_upwalk_into_buf(struct cds_ft_iter *iter)
 	struct ft_ord_cell *cell = ft_ord_cell_cursor(iter);
 	size_t n = 0;
 
+	/*
+	 * A LAZY length is set only by a landing on a cell, which keeps
+	 * that cell.  So no cell here means a LAZY length was left on an
+	 * iterator which lost its position.  The walk below would then
+	 * return the empty key, as if it succeeded.
+	 */
+	urcu_assert_debug(cell || iter->key_len != FT_ITER_KEY_LEN_LAZY);
 	if (cell)
 		n = ft_rebuild_key_upwalk(iter->ft, cell, iter_key(iter), max_len);
 	iter->key_len = n;
@@ -801,7 +822,23 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
 		return false;
 	n1 = ft_rebuild_key_upwalk_ext(ft, cell, first_pass, max_len, &uf1);
 	cell = ft_ord_cell_cursor(iter);
+	/*
+	 * A missing cell for the second walk counts as torn.  A walk from
+	 * no cell returns 0 without an underflow, as for the empty key.  So
+	 * after an empty first key, it would count as agreement.
+	 */
+	if (caa_unlikely(!cell)) {
+		*torn = true;
+		return false;
+	}
 	n2 = ft_rebuild_key_upwalk_ext(ft, cell, out, max_len, &uf2);
+	/*
+	 * With no move during the walks, both walks underflow only on a
+	 * key too long for the group.  That is a state of the trie, not a
+	 * race.  The caller would retry forever (see
+	 * ft_iter_spell_key_coherent).
+	 */
+	urcu_assert_debug(!(uf1 && uf2));
 	if (uf1 || uf2 || n1 != n2 || memcmp(first_pass + (max_len - n1),
 			out + (max_len - n2), n1) != 0) {
 		*torn = true;
@@ -857,12 +894,33 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
  * The loop retries while the move window stays the same.  Once the window
  * ends, one walk is coherent (ft_move_window).
  *
+ * The last two cases are not races.  They are states of the trie: a key
+ * too long for the group, or a key of the wrong length.  Both walks see
+ * them, and so does every retry.  A torn result leaves the loop only
+ * when the move window changes:
+ *  - On an always-coherent trie, the window is always 1.  The loop would
+ *    spin forever.
+ *  - On a gated trie, the loop ends when the mover lowers the gate.  If
+ *    the mover waits for a grace period before that, it waits for this
+ *    reader.  Reader and mover would wait for each other forever.
+ * Today a valid trie has neither state.  Insert refuses a key longer than
+ * the group allows.  Rekey refuses a move whose keys would grow too long,
+ * and any change of length in a fixed-length group.  Merge refuses
+ * prefixes of different lengths in a fixed-length group.  Debug builds
+ * check it: two walks which agree must not give one of these keys
+ * (ft_iter_upwalk_key_twice and below).
+ *
  * Return false in these cases.  The caller then takes the one-walk path.
  *  - There is no cell position to spell.
  *  - The window has ended, and the one walk returns 0: an underflow, or
  *    the empty key.
- *  - The window has ended, and in a fixed-length group the one walk
- *    gives a key of another length.
+ *
+ * Once the window has ended, in a fixed-length group, the one walk must
+ * give a key of the group's length.  A valid trie has no other key, and
+ * debug builds check it.  A release build keeps such a key with its own
+ * length, and returns true.  The op then refuses the length.  The
+ * one-walk path is not safe with it: it would copy the group's length
+ * from a shorter key, and read past the end of iter_key.
  */
 static __attribute__((noinline, cold))
 bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)
@@ -881,6 +939,8 @@ bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)
 			if (ft->group->key_len == CDS_FT_LEN_VARIABLE ||
 					n == ft->group->key_len)
 				break;
+			/* The walks agreed: a state, see above. */
+			urcu_assert_debug(0);
 			torn = true;
 		}
 		if (!torn)
@@ -897,10 +957,9 @@ bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)
 			break;
 		}
 	}
-	/* A fixed-length group: see ft_ineq_pin_search_key. */
-	if (ft->group->key_len != CDS_FT_LEN_VARIABLE &&
-			n != ft->group->key_len)
-		return false;
+	/* A fixed-length group: see the end of the comment above. */
+	urcu_assert_debug(ft->group->key_len == CDS_FT_LEN_VARIABLE ||
+			n == ft->group->key_len);
 	iter->key_off = 0;
 	iter->key_len = n;
 	iter->path_len = n + 1;

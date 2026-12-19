@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 498 in every build, and 578
+ * NR_TESTS_DLM_FAULT groups counted above: 499 in every build, and 579
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (578 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (579 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (498 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (499 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -36298,6 +36298,186 @@ static int test_nth_miss_keeps_key(void)
 	return ret;
 }
 
+/*
+ * Check that a rank lookup which finds nothing during a move leaves the
+ * current key unchanged.  test_nth_miss_keeps_key checks the same with
+ * no move, on the same keys.
+ *
+ * During a move, cds_ft_lookup_nth and _nth_last run two rank passes,
+ * and retry until the passes agree.  A pass which finds its key writes it
+ * into the iterator.  A pass which finds nothing writes no key.
+ *
+ * Variable-length trie with order statistics and the ordered list, keys
+ * (10), (20 01) and (30).  A second thread keeps the move gate up, so
+ * the lookups take the two passes.  The gate belongs to a bulk op, and a
+ * thread which holds it may not run a point op.  So the main thread does
+ * the lookups.  A debug hook, which runs in the main thread between the
+ * two passes, does the remove.  For each op:
+ *  - nth: land on (10) with cds_ft_lookup_first, then ask for rank 2.
+ *    Pass 1 finds (30).
+ *  - nth_last: land on (30) with cds_ft_lookup_last, then ask for rank 2
+ *    from the end.  Pass 1 finds (10).
+ * Between the passes, the hook removes the key which pass 1 found.  Pass
+ * 2 then finds nothing, and the op retries.  Both passes of the retry
+ * find nothing, so the op returns NOT_FOUND.  The iterator must still
+ * give the key it landed on: (10) for nth, (30) for nth_last.
+ *
+ * The hook exists only in an rcu-debug build.  Other builds skip the
+ * test.
+ */
+static struct cds_ft *nmm_ft;
+static struct cds_ft_iter *nmm_iter;	/* the hook's own iterator */
+static const char *nmm_victim;		/* the key the hook removes */
+static struct ft_test_node *nmm_victim_node;
+static int nmm_armed;
+static int nmm_fired;			/* 1: removed, < 0: failed */
+
+struct nmm_ctx {
+	struct cds_ft *ft;
+	int go;			/* main is offline: raise the gate */
+	int gate_up;		/* the gate's grace period has ended */
+	int release;		/* main is done: lower the gate */
+};
+
+static void *nmm_gate_thread(void *arg)
+{
+	struct nmm_ctx *c = (struct nmm_ctx *) arg;
+
+	rcu_register_thread();
+	rcu_thread_offline();
+	while (!uatomic_read(&c->go))
+		caa_cpu_relax();
+	rcu_thread_online();
+	_cds_ft_debug_move_gate_enter(c->ft);
+	uatomic_set(&c->gate_up, 1);
+	rcu_thread_offline();
+	while (!uatomic_read(&c->release))
+		caa_cpu_relax();
+	rcu_thread_online();
+	_cds_ft_debug_move_gate_exit(c->ft);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void nmm_hook(struct cds_ft *ft)
+{
+	if (ft != nmm_ft || !nmm_armed || nmm_fired)
+		return;
+	nmm_fired = -1;
+	cds_ft_iter_set_key(nmm_iter, (const uint8_t *) nmm_victim,
+			strlen(nmm_victim));
+	if (cds_ft_lookup(ft, nmm_iter) != CDS_FT_STATUS_OK)
+		return;
+	if (cds_ft_remove(ft, nmm_iter, &nmm_victim_node->node) !=
+			CDS_FT_STATUS_OK)
+		return;
+	nmm_fired = 1;
+}
+
+static int test_nth_miss_keeps_key_moving(void)
+{
+	static const char *const keys[] = { "\x10", "\x20\x01", "\x30" };
+	struct ft_test_node *nodes[3];
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct nmm_ctx c;
+	struct cds_ft *ft;
+	unsigned int i, last;
+	pthread_t gate;
+	int ret = 0;
+
+	if (!_cds_ft_debug_two_descents_set_hook) {
+		diag("nth miss keeps key during a move: no hook in this "
+			"build; skipped");
+		return 0;
+	}
+	for (last = 0; last < 2; last++) {
+		enum cds_ft_status st;
+		uint8_t want = last ? 0x30 : 0x10;
+		uint8_t out[8];
+		size_t len = 0;
+
+		ft = create_varlen_rankstats_list_ft(true, &group);
+		rcu_read_lock();
+		for (i = 0; i < 3; i++) {
+			nodes[i] = node_alloc(i);
+			if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+					strlen(keys[i]), &nodes[i]->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		}
+		rcu_read_unlock();
+		if (cds_ft_iter_create(ft, &iter) < 0 ||
+				cds_ft_iter_create(ft, &nmm_iter) < 0)
+			abort();
+		nmm_ft = ft;
+		nmm_victim = last ? keys[0] : keys[2];
+		nmm_victim_node = last ? nodes[0] : nodes[2];
+		nmm_armed = 0;
+		nmm_fired = 0;
+		memset(&c, 0, sizeof(c));
+		c.ft = ft;
+		if (pthread_create(&gate, NULL, nmm_gate_thread, &c))
+			abort();
+		rcu_thread_offline();
+		uatomic_set(&c.go, 1);
+		while (!uatomic_read(&c.gate_up))
+			caa_cpu_relax();
+		rcu_thread_online();
+		_cds_ft_debug_two_descents_set_hook(nmm_hook);
+		/* This section starts after the gate's grace period. */
+		rcu_read_lock();
+		st = last ? cds_ft_lookup_last(ft, iter) :
+			cds_ft_lookup_first(ft, iter);
+		if (st != CDS_FT_STATUS_OK)
+			abort();
+		nmm_armed = 1;
+		st = last ? cds_ft_lookup_nth_last(ft, iter, 2) :
+			cds_ft_lookup_nth(ft, iter, 2);
+		nmm_armed = 0;
+		if (cds_ft_iter_get_key(iter, out, sizeof(out), &len) !=
+				CDS_FT_STATUS_OK)
+			len = SIZE_MAX;
+		rcu_read_unlock();
+		_cds_ft_debug_two_descents_set_hook(NULL);
+		rcu_thread_offline();
+		uatomic_set(&c.release, 1);
+		pthread_join(gate, NULL);
+		rcu_thread_online();
+		diag("nth miss keeps key during a move (%s): hook %s, "
+			"status %s", last ? "nth_last" : "nth",
+			nmm_fired == 1 ? "removed the key between the passes" :
+			nmm_fired ? "failed" : "did not fire",
+			cds_ft_status_to_string(st));
+		if (nmm_fired != 1) {
+			fprintf(stderr, "nth miss keeps key during a move "
+				"(%s): the hook %s\n",
+				last ? "nth_last" : "nth",
+				nmm_fired ? "failed" : "did not fire");
+			ret = -1;
+		} else {
+			node_free_rcu(nmm_victim_node);
+		}
+		if (st != CDS_FT_STATUS_NOT_FOUND || len != 1 ||
+				out[0] != want) {
+			fprintf(stderr, "nth miss keeps key during a move "
+				"(%s): status %s, key length %zd, first byte "
+				"0x%02x, want NOT_FOUND and (%02x)\n",
+				last ? "nth_last" : "nth",
+				cds_ft_status_to_string(st),
+				len == SIZE_MAX ? (ssize_t) -1 : (ssize_t) len,
+				len && len != SIZE_MAX ? out[0] : 0, want);
+			ret = -1;
+		}
+		nmm_ft = NULL;
+		cds_ft_iter_destroy(nmm_iter);
+		cds_ft_iter_destroy(iter);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
 static int test_two_descents_gate_lowered_reraise(void)
 {
 	int ret;
@@ -62658,6 +62838,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_iter_uncached_compact_freed_cell);
 	RUN_TEST(test_rekey_step_from_empty_key);
 	RUN_TEST(test_nth_miss_keeps_key);
+	RUN_TEST(test_nth_miss_keeps_key_moving);
 	RUN_TEST(test_iter_stale_after_rekey);
 	RUN_TEST(test_iter_stale_after_rekey_walk);
 	RUN_TEST(test_iter_stale_after_rekey_ext);

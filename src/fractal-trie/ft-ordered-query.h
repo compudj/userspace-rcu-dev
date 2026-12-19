@@ -446,6 +446,31 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
 #endif
 }
 
+/* The key of @iter, saved across the passes of ft_rank_two_pass. */
+struct ft_rank_saved_key {
+	size_t key_len;
+	size_t key_off;
+	uint8_t key[FT_MAX_KEY_LEN];
+};
+
+static
+void ft_rank_saved_key_save(const struct cds_ft_iter *iter,
+		struct ft_rank_saved_key *s)
+{
+	s->key_len = iter->key_len;
+	s->key_off = iter->key_off;
+	memcpy(s->key, iter_key(iter), iter->ft->group->max_key_len);
+}
+
+static
+void ft_rank_saved_key_restore(struct cds_ft_iter *iter,
+		const struct ft_rank_saved_key *s)
+{
+	iter->key_len = s->key_len;
+	iter->key_off = s->key_off;
+	memcpy(iter_key(iter), s->key, iter->ft->group->max_key_len);
+}
+
 /*
  * REKEY-COHERENT RANK DESCENT: the point lookup's two passes
  * (ft_lookup_two_descents).
@@ -466,6 +491,12 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
  * ft_lookup_two_descents does.  Without this exit, point writers could
  * keep the passes disagreeing after the move.  No lock holds them off
  * here.
+ *
+ * Keep the caller's key on a miss, as a cds_ft_lookup() miss does.  A
+ * pass which finds a key writes it into @iter.  A pass which finds
+ * nothing leaves the key alone.  So a rejected pair can leave the key of
+ * one of its passes in @iter.  Save the key before the first pass, and
+ * restore it before each later pass.
  */
 static
 void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -474,6 +505,7 @@ void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 			struct cds_ft_iter *, unsigned long,
 			struct ft_visit_witness *))
 {
+	struct ft_rank_saved_key saved;
 	struct ft_visit_witness w1, w2;
 	struct cds_ft_node *n1;
 	enum cds_ft_status s1, s2;
@@ -489,6 +521,7 @@ void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		ft_coherent_entry_hook(ft);
 #endif
 	window = ft_move_window(ft);
+	ft_rank_saved_key_save(iter, &saved);
 	for (;;) {
 		ft_witness_init(&w1);
 		s1 = pass(ft, iter, n, &w1);
@@ -499,10 +532,12 @@ void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 #endif
 		/* Order pass 1 before pass 2: see struct ft_visit_witness. */
 		cmm_smp_rmb();
+		ft_rank_saved_key_restore(iter, &saved);
 		ft_witness_init(&w2);
 		s2 = pass(ft, iter, n, &w2);
 		if (s1 == s2 && n1 == iter->node && ft_witness_equal(&w1, &w2))
 			return;
+		ft_rank_saved_key_restore(iter, &saved);
 		cur = ft_move_window(ft);
 		if (!cur || cur != window)
 			break;
