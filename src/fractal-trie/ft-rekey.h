@@ -2867,16 +2867,25 @@ bool ft_rekey_cow_frame_ok(struct cds_ft_inode_flag *cow_nf,
  *
  * The dual is a slot of the run's parent, so its lock is that parent's
  * node lock.  This function and the publish both find the dual through
- * the run's back-pointer.  The run's lock keeps that pointer stable.  If
- * it does not name @run_slot, a peer re-homed the run after the descent,
+ * the run's back-pointer.  The run's lock keeps the back-pointer stable.
+ * If it does not name @run_slot, a peer re-homed the run after the descent,
  * and the frame chosen from that descent is stale: retry.
+ *
+ * ☠ THE CALLER MUST KEEP EVERY PEER WRITER OUT from the descent to the
+ * commit, as a rekey does ("NO PEER WRITER RUNS DURING A REKEY").  Two
+ * reads come before the parent's lock and are not checked again under it:
+ * the raw load of *dual, and the parent's identity, taken from a second,
+ * separate load of the back-pointer.  Only that exclusion keeps them true.
+ * A point-op caller would have to read the back-pointer and *dual again
+ * under the parent's lock.  It would also have to load *dual with
+ * ft_load_resolved, as the graft does (ft-graft.h).
  *
  * The hold goes to @txn, with a release record: the flip releases it.  A
  * shared acquire is not handed over: the op's first acquire owns that
- * release.  The
- * detach of the same commit may relocate the run's parent.  Its acquire of
- * that word finds it held by this op.  Its copy re-parents the run with a
- * record.  _ft_publish_to_parent reads that record (read-your-own-writes),
+ * release.  When the hold runs before the detach, the detach of the same
+ * commit may relocate the run's parent.  Its acquire of that word finds it
+ * held by this op.  Its copy re-parents the run with a record.
+ * _ft_publish_to_parent reads that record (read-your-own-writes),
  * so it writes the dual in the copy.
  *
  * Return 0 when the dual's word is held, or when the run's slot holds no
@@ -2900,6 +2909,12 @@ int ft_rekey_frame_hold_dual(struct cds_ft *ft, struct ft_flip_txn *txn,
 
 	if (dual != run_slot)
 		return FT_REKEY_EAGAIN();
+	/*
+	 * Load *dual raw.  _ft_publish_to_parent_meta_at (ft-helpers.h)
+	 * tests *skip_slot the same way before it parks the dual.  If the
+	 * two tests disagree, the publish parks without this hold.  Change
+	 * both loads together.
+	 */
 	if (!dual || !ft_node_skip_compressed(*dual))
 		return 0;
 	/* A dual in &ft->root has no node lock to hold. */
@@ -3075,15 +3090,22 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
  *  - it retires @stop;
  *  - the caller does the publish.
  *
- * SCOPE.  Every term is a shape cow_stop or the publish cannot take TODAY:
- *  - a PLAIN INTERNAL parent (POPCOUNT / PIGEON).  A COMPRESSED one is a
- *    run.  Republishing a run means re-encoding the SKIP_X dual in ITS
- *    parent and handing the glue a skip-encoded top.  The back edge of such
- *    a top inverts to the node this commit retires (☞ ft_glue_is_fresh's
+ * SCOPE.  Which frames this function copies TODAY:
+ *  - A PLAIN INTERNAL frame (POPCOUNT / PIGEON) is copied.  A frame that is
+ *    a run is refused.  Republishing a run means re-encoding the SKIP_X dual
+ *    in ITS parent and handing the glue a skip-encoded top.  The back edge of
+ *    such a top inverts to the node this commit retires (☞ ft_glue_is_fresh's
  *    header).
- *  - a NON-ROOT parent: &ft->root is a slot with no node word to lock, so the
- *    forward publish's SW park would be unguarded.  The compressed-dual arm
- *    above makes the same refusal for the same reason.
+ *  - The frame's parent may be a plain node or a run.  A run parent takes
+ *    two stores.  One is its child word.  The other is the SKIP_X dual in
+ *    the run's parent.  ft_rekey_frame_hold_dual holds the word of that
+ *    dual.
+ *  - Under a run whose SKIP_X dual sits in &ft->root, the frame is refused
+ *    with FT_REKEY_UNCOVERED, so NOT_SUPPORTED.  That slot has no node word
+ *    to lock.  The graft covers the same shape with ft_flip_txn_lock_root.
+ *    The rekey does not use it yet.
+ *  - A root frame (no parent node) is not copied here.  It is on every
+ *    source path, so ft_rekey_merge_cow_after_detach copies it.
  *
  * @marks is this frame's.  The merge arm reaches here having taken none (the
  * src-side cow_stop runs only on the !merge_dst arms).  So cow_stop starts at
@@ -3482,16 +3504,6 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	ft_glue_set_publish(ft, glue, cow_pnf, cow_slot, pp_prime);
 	/*
 	 * ☠ AND THE COUNT DELTA MUST BE BAKED INTO THE COPY, because the walk no
-	 * longer reaches it.  @glue->count_delta is charged from the publish
-	 * parent UP, and the publish parent is now the GRANDPARENT -- so the copy,
-	 * which sits between it and the merged chain, is the one node on the path
-	 * the walk skips.  @pending_pub_node is the hook the glue commit already
-	 * has for exactly this ("bake into the named survivor, walk from the
-	 * shared stable parent"): it stores the delta directly into the named node
-	 * and then starts the ancestor walk at THAT node's own parent.
-	 */
-	/*
-	 * ☠ AND THE COUNT DELTA MUST BE BAKED INTO THE COPY, because the walk no
 	 * longer reaches it.  @glue->count_delta is charged from the PUBLISH
 	 * PARENT up, and the publish parent is now the GRANDPARENT.  The copy
 	 * sits between the grandparent and the merged chain.  So it is the
@@ -3605,6 +3617,24 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
 					after->cow_pnf, after->cow_pslot);
 			if (ret)
 				return ret;
+			/*
+			 * The hold above found the dual through the run's raw
+			 * back-pointer.  The publish finds it with
+			 * read-your-own-writes (ft_txn_parent_slot_at).  They
+			 * name the same slot only if this txn records no
+			 * re-parent of the run.  The detach does not re-parent
+			 * it here.  The source junction is strictly below the
+			 * frame (ft_rekey_merge_cow_after_decide), and a
+			 * collapse that fuses upward stops at the plain frame.
+			 */
+			urcu_assert_debug(ft_txn_parent_slot_at(
+				cds_ft_item_to_metadata((struct cds_ft_inode *)
+					ft_compressed_node_ptr(after->cow_pnf)),
+				ft, txn->mtxn, NULL) ==
+				ft_get_parent_slot(cds_ft_item_to_metadata(
+					(struct cds_ft_inode *)
+					ft_compressed_node_ptr(after->cow_pnf)),
+					ft));
 		}
 	}
 	ft_lock_ctx_init(&cctx, txn, optxn);

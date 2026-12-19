@@ -5269,6 +5269,12 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 				skip_owner_nf, expected_old, new_child);
 #endif
 			FT_DUAL_SLOT_SETTLED_CHECK(skip_slot, dual_owner_held);
+			/*
+			 * Load *skip_slot raw.  ft_rekey_frame_hold_dual
+			 * (ft-rekey.h) tests *dual the same way to decide
+			 * whether a rekey merge frame holds this word.
+			 * Change both loads together.
+			 */
 			if (skip_slot &&
 			    ft_node_skip_compressed(*skip_slot)) {
 				struct cds_ft_inode_flag *skip_new =
