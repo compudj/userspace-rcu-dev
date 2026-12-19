@@ -19563,11 +19563,11 @@ static int test_rekey_plain_interior_shapes(void)
 }
 
 /*
- * REKEY MERGE SHAPES THAT cds_ft_rekey_merge REFUSES TODAY.
+ * REKEY MERGE SHAPES WHOSE FRAME HANGS UNDER A RUN.
  *
  * Each shape below meets the requirements of cds_ft_rekey_merge in
- * <urcu/fractal-trie.h>.  Today the merge returns
- * CDS_FT_STATUS_NOT_SUPPORTED for it.  The refusal comes from
+ * <urcu/fractal-trie.h>.  The merge takes B1.  It returns
+ * CDS_FT_STATUS_NOT_SUPPORTED for B2 and C.  The refusal comes from
  * ft_rekey_merge_cow_publish_parent in ft-rekey.h.  That writer gives the
  * destination path a fresh plain node.  A rekey-coherent reader needs one
  * to see the trie either before or after the move.
@@ -19589,13 +19589,16 @@ static int test_rekey_plain_interior_shapes(void)
  *          \-y- run -- leaf S
  *
  *    The parent of plain@12 is a run, so the frame climbs to plain@4.  The
- *    parent of plain@4 is a run too, and ft_rekey_cow_frame_ok refuses it.
+ *    parent of plain@4 is a run too.  The copy of plain@4 is published
+ *    into that run: its child word, and the SKIP_X dual in the root.  The
+ *    root is also the source junction, so the detach relocates it in the
+ *    same commit, and the dual must land in the root's copy.
  *  - B2: the same frame, on the source path.  The source keys S1 and S2
  *    hang under plain@4, and branch at plain@8 below the frame.  The rekey
  *    moves S1 to D.  S2 keeps plain@8 as the source junction: when the
  *    frame is the junction itself, the detach gives the fresh node and no
  *    frame is copied.  The post-detach arm (ft_rekey_merge_cow_after_decide)
- *    refuses the frame for the same reason as in B1.
+ *    refuses the frame, because its parent is a run.
  *  - C: the destination ends inside a run.  The merge wraps the union in a
  *    fresh run, but the writer does not see that run as fresh:
  *
@@ -19617,15 +19620,15 @@ static int test_rekey_plain_interior_shapes(void)
  *    SKIP_X encoding, the slot holds the run itself, which the writer sees
  *    as fresh.  So the merge takes C too, and the _refused test of C skips.
  *
- * Each shape has two tests:
+ * A shape the merge supports has one test.  It checks the answer OK, and
+ * the trie holding exactly the model's keys.  A shape it still refuses
+ * has two:
  *  - the _refused test checks today's answer: NOT_SUPPORTED, and the trie
  *    unchanged;
- *  - the other test checks the wanted answer: OK, and the trie holding
- *    exactly the model's keys.  It runs under a TODO until the merge
- *    supports the shape.
- * Both run a reader thread during the rekey.  A key that the move does not
- * touch must be found by every lookup, and the destination chain must hold
- * one or two entries.
+ *  - the other test checks the wanted answer, under a TODO.
+ * Every test runs a reader thread during the rekey.  A key that the move
+ * does not touch must be found by every lookup, and the destination chain
+ * must hold one or two entries.
  *
  * The shapes need runs.  In a build without them (-DNO_FEATURE_FT_COMPRESS),
  * the same keys build another trie, and the tests skip.
@@ -19655,6 +19658,16 @@ struct mwiden_shape {
 static const struct mwiden_shape mwiden_b1 = {
 	"B1", { MW_S, MW_D, MW_SA, MW_SB }, MW_D, MW_S,
 	{ MW_D, MW_SA, MW_SB }, MW_D, "a", 0,
+};
+/*
+ * B1 with a source that is not a child of the root.  The root, which holds
+ * the dual, then survives the commit, and so must its lock.
+ */
+#define MW_Y1	"yyyy1" "yyyyyyyyyyyyyyyyyyy"
+#define MW_Y2	"yyyy2" "yyyyyyyyyyyyyyyyyyy"
+static const struct mwiden_shape mwiden_b1_keep_root = {
+	"B1-keep-root", { MW_Y1, MW_Y2, MW_D, MW_SA, MW_SB }, MW_D, MW_Y1,
+	{ MW_D, MW_SA, MW_SB, MW_Y2 }, MW_D, "a", 0,
 };
 static const struct mwiden_shape mwiden_b2 = {
 	"B2", { MW_S1, MW_S2, MW_D, MW_SA, MW_SB }, MW_D, MW_S1,
@@ -19863,14 +19876,14 @@ out:
 	return ret;
 }
 
-static int test_rekey_merge_widen_b1_refused(void)
-{
-	return mwiden_run(&mwiden_b1, 0);
-}
-
 static int test_rekey_merge_widen_b1(void)
 {
 	return mwiden_run(&mwiden_b1, 1);
+}
+
+static int test_rekey_merge_widen_b1_keep_root(void)
+{
+	return mwiden_run(&mwiden_b1_keep_root, 1);
 }
 
 static int test_rekey_merge_widen_b2_refused(void)
@@ -60798,13 +60811,13 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_skip_slot_bp_atomic_or_refused);
 	RUN_TEST(test_rekey_promote_skipx_dual_coherent);
 	RUN_TEST(test_rekey_plain_interior_shapes);
-	RUN_TEST(test_rekey_merge_widen_b1_refused);
+	RUN_TEST(test_rekey_merge_widen_b1);
+	RUN_TEST(test_rekey_merge_widen_b1_keep_root);
 	RUN_TEST(test_rekey_merge_widen_b2_refused);
 	RUN_TEST(test_rekey_merge_widen_c_refused);
 	RUN_TEST(test_rekey_merge_widen_c_nocollide);
-	/* These pass once cds_ft_rekey_merge supports the three shapes. */
-	todo_start("rekey merge shapes B1, B2 and C, refused today");
-	RUN_TEST(test_rekey_merge_widen_b1);
+	/* These pass once cds_ft_rekey_merge supports shapes B2 and C. */
+	todo_start("rekey merge shapes B2 and C, refused today");
 	RUN_TEST(test_rekey_merge_widen_b2);
 	RUN_TEST(test_rekey_merge_widen_c);
 	todo_end();

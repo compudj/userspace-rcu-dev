@@ -25831,7 +25831,8 @@ struct ft_glue {
 	 * It checked, under the publish parent's lock, that the parent's
 	 * back-pointer names the slot which the descent saw.  So
 	 * ft_glue_txn_commit_edges records the dual as held.  The graft sets
-	 * this when it takes that lock outside a bulk window.  A shared
+	 * this when it takes that lock outside a bulk window.  The rekey's
+	 * frame publish sets it too (ft_rekey_frame_hold_dual).  A shared
 	 * acquire counts too: the op already held the lock.
 	 */
 	bool publish_gp_dual_held;
