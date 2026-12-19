@@ -93,6 +93,27 @@ void ft_bulk_retry_check(const struct cds_ft *dst_ft, const char *op,
 }
 
 /*
+ * Stop the process: the graft's compressed publish parent has no parent
+ * node.  Only the root has no parent node, and the root is always an
+ * internal node (root-is-internal invariant, ft-helpers.h).  So the trie
+ * is corrupt.  A retry would meet the same trie and never end, so every
+ * build stops here.
+ */
+static
+void ft_graft_compressed_root_fatal(const struct cds_ft *dst_ft,
+		const struct cds_ft_inode_flag *parent,
+		struct cds_ft_inode_flag **dual)
+{
+	fprintf(stderr, "[Fatal] FT GRAFT COMPRESSED ROOT: the compressed "
+		"publish parent %p has no parent node (dual slot %p, "
+		"&ft->root %p), cds_ft=%p.  The root must be an internal "
+		"node.\n", (const void *) parent, (void *) dual,
+		(const void *) &dst_ft->root, (const void *) dst_ft);
+	fflush(stderr);
+	abort();
+}
+
+/*
  * The retry exits of cds_ft_graft (retry_attach) and cds_ft_graft_swap
  * (retry_swap), after an attempt which moved nothing.  Each exit goes
  * through ft_bulk_retry_check:
@@ -3821,27 +3842,12 @@ retry_attach:
 							/*
 							 * Unreachable: with no
 							 * grandparent, the
-							 * parent is the top
-							 * node, and @dual is
-							 * &ft->root (see
-							 * above).  If the
-							 * invariant breaks in
-							 * a release build, the
-							 * graft takes the
-							 * retry exit below, so
-							 * it never publishes
-							 * the dual without its
-							 * lock.  That exit
-							 * aborts in a bulk
-							 * window with no fault
-							 * knob armed.
-							 * Otherwise the graft
-							 * may retry forever.
+							 * parent is the root
+							 * (see above).
 							 */
-							urcu_assert_debug(dual !=
-								(struct
-								cds_ft_inode_flag **)
-								&dst_ft->root);
+							ft_graft_compressed_root_fatal(
+								dst_ft, fence_parent,
+								dual);
 						} else if (!ft_acquire_member(dst_ft,
 								&gctx2, gp,
 								ft_flag_to_metadata(
