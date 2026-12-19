@@ -19566,9 +19566,8 @@ static int test_rekey_plain_interior_shapes(void)
  * REKEY MERGE SHAPES WHOSE FRAME HANGS UNDER A RUN.
  *
  * Each shape below meets the requirements of cds_ft_rekey_merge in
- * <urcu/fractal-trie.h>.  The merge takes B1 and B2.  It returns
- * CDS_FT_STATUS_NOT_SUPPORTED for C.  The refusal comes from
- * ft_rekey_merge_cow_publish_parent in ft-rekey.h.  That writer gives the
+ * <urcu/fractal-trie.h>, and the merge takes it.  The writer under test is
+ * ft_rekey_merge_cow_publish_parent in ft-rekey.h.  It gives the
  * destination path a fresh plain node.  A rekey-coherent reader needs one
  * to see the trie either before or after the move.
  *
@@ -19611,22 +19610,18 @@ static int test_rekey_plain_interior_shapes(void)
  *    K1.  The fresh run wraps the live head of K1.  In the slot, the run is
  *    a SKIP_X word.  ft_glue_is_fresh finds the run of such a word through
  *    the back edge of the head below it.  That edge still names the old
- *    run.  So the writer copies a frame.  The attach slot is in plain@10,
- *    whose parent is a run, so the frame climbs to the root.  The copy of
- *    the frame cannot fold the fresh run into a slot two levels down.
+ *    run.  So the writer copies a frame: plain@10, which holds the attach
+ *    slot.  The copy folds the fresh run into that slot, and is published
+ *    into the run above plain@10, as in B1.
  *
  *    C needs the collision.  Without it, the run wraps a fresh plain node,
  *    and the reader uses that node.  The _nocollide test is that control:
- *    its source key is "yq\x7f", and the merge takes it today.  Without the
- *    SKIP_X encoding, the slot holds the run itself, which the writer sees
- *    as fresh.  So the merge takes C too, and the _refused test of C skips.
+ *    its source key is "yq\x7f".  Without the SKIP_X encoding, the slot
+ *    holds the run itself.  The writer sees that run as fresh and copies
+ *    no frame.
  *
- * A shape the merge supports has one test.  It checks the answer OK, and
- * the trie holding exactly the model's keys.  A shape it still refuses
- * has two:
- *  - the _refused test checks today's answer: NOT_SUPPORTED, and the trie
- *    unchanged;
- *  - the other test checks the wanted answer, under a TODO.
+ * Each test checks the answer OK, and the trie holding exactly the
+ * model's keys.
  * Every test runs a reader thread during the rekey.  A key that the move
  * does not touch must be found by every lookup, and the destination chain
  * must hold one or two entries.
@@ -19643,7 +19638,6 @@ struct mwiden_shape {
 	const char *after[MWIDEN_MAX_KEYS];
 	const char *chain;	/* the key whose chain grows to two, or NULL */
 	const char *run_at;	/* a key prefix whose slot must hold a run */
-	int needs_skip;		/* refused only with the SKIP_X encoding */
 };
 
 #define MW_D	"aaa\xfe" "yyyyyyyyyyyyyyyyyyyy"
@@ -19658,7 +19652,7 @@ struct mwiden_shape {
 
 static const struct mwiden_shape mwiden_b1 = {
 	"B1", { MW_S, MW_D, MW_SA, MW_SB }, MW_D, MW_S,
-	{ MW_D, MW_SA, MW_SB }, MW_D, "a", 0,
+	{ MW_D, MW_SA, MW_SB }, MW_D, "a",
 };
 /*
  * B1 with a source that is not a child of the root.  The root, which holds
@@ -19668,20 +19662,28 @@ static const struct mwiden_shape mwiden_b1 = {
 #define MW_Y2	"yyyy2" "yyyyyyyyyyyyyyyyyyy"
 static const struct mwiden_shape mwiden_b1_keep_root = {
 	"B1-keep-root", { MW_Y1, MW_Y2, MW_D, MW_SA, MW_SB }, MW_D, MW_Y1,
-	{ MW_D, MW_SA, MW_SB, MW_Y2 }, MW_D, "a", 0,
+	{ MW_D, MW_SA, MW_SB, MW_Y2 }, MW_D, "a",
 };
 static const struct mwiden_shape mwiden_b2 = {
 	"B2", { MW_S1, MW_S2, MW_D, MW_SA, MW_SB }, MW_D, MW_S1,
-	{ MW_D, MW_SA, MW_SB, MW_S2 }, MW_D, "a", 0,
+	{ MW_D, MW_SA, MW_SB, MW_S2 }, MW_D, "a",
 };
 static const struct mwiden_shape mwiden_c = {
 	"C", { MW_K1, MW_KB, MW_KS }, "aaaaaaaaaa" "cdddd", "yq",
-	{ MW_K1, MW_KB }, MW_K1, "a", 1,
+	{ MW_K1, MW_KB }, MW_K1, "a",
+};
+/*
+ * C with a source that is not a child of the root.  The root, which holds
+ * the dual, then survives the commit.
+ */
+static const struct mwiden_shape mwiden_c_keep_root = {
+	"C-keep-root", { MW_K1, MW_KB, MW_KS, "yr" }, "aaaaaaaaaa" "cdddd",
+	"yq", { MW_K1, MW_KB, "yr" }, MW_K1, "a",
 };
 /* The control for C: its source key does not collide (see above). */
 static const struct mwiden_shape mwiden_c_nocollide = {
 	"C-nocollide", { MW_K1, MW_KB, "yq\x7f" }, "aaaaaaaaaa" "cdddd", "yq",
-	{ MW_K1, MW_KB, "aaaaaaaaaa" "cdddd" "\x7f" }, NULL, "a", 0,
+	{ MW_K1, MW_KB, "aaaaaaaaaa" "cdddd" "\x7f" }, NULL, "a",
 };
 
 static int mwiden_in(const char *const *set, const char *k)
@@ -19748,10 +19750,9 @@ static void *mwiden_reader_thread(void *arg)
 
 /*
  * Build @sh, run the rekey under a reader thread, and check the result.
- * @want_ok 0 checks today's refusal.  @want_ok 1 checks the wanted union.
  * Return 0 when the test passes or skips, -1 when it fails.
  */
-static int mwiden_run(const struct mwiden_shape *sh, int want_ok)
+static int mwiden_run(const struct mwiden_shape *sh)
 {
 	struct cds_ft_group *group;
 	struct cds_ft *ft;
@@ -19782,13 +19783,6 @@ static int mwiden_run(const struct mwiden_shape *sh, int want_ok)
 		rcu_read_unlock();
 		diag("rekey merge widen %s: skipped, no run under \"%s\" "
 			"in this build", sh->name, sh->run_at);
-		ret = 0;
-		goto out;
-	}
-	if (!want_ok && sh->needs_skip && !_cds_ft_debug_ft_skip_compressed(ft)) {
-		rcu_read_unlock();
-		diag("rekey merge widen %s: skipped, the trie has no SKIP_X "
-			"encoding, and the merge takes this shape", sh->name);
 		ret = 0;
 		goto out;
 	}
@@ -19825,24 +19819,14 @@ static int mwiden_run(const struct mwiden_shape *sh, int want_ok)
 			sh->name);
 		goto out_unlock;
 	}
-	if (!want_ok) {
-		if (s != CDS_FT_STATUS_NOT_SUPPORTED) {
-			diag("rekey merge widen %s: answers %s, expected the "
-				"refusal NOT_SUPPORTED", sh->name,
-				cds_ft_status_to_string(s));
-			goto out_unlock;
-		}
-		model = sh->before;
-	} else {
-		if (s != CDS_FT_STATUS_OK) {
-			diag("rekey merge widen %s: answers %s, expected OK",
-				sh->name, cds_ft_status_to_string(s));
-			goto out_unlock;
-		}
-		model = sh->after;
+	if (s != CDS_FT_STATUS_OK) {
+		diag("rekey merge widen %s: answers %s, expected OK",
+			sh->name, cds_ft_status_to_string(s));
+		goto out_unlock;
 	}
+	model = sh->after;
 	for (i = 0; i < MWIDEN_MAX_KEYS && model[i]; i++) {
-		unsigned long want = want_ok && sh->chain &&
+		unsigned long want = sh->chain &&
 			!strcmp(model[i], sh->chain) ? 2 : 1;
 
 		nr_model++;
@@ -19879,32 +19863,32 @@ out:
 
 static int test_rekey_merge_widen_b1(void)
 {
-	return mwiden_run(&mwiden_b1, 1);
+	return mwiden_run(&mwiden_b1);
 }
 
 static int test_rekey_merge_widen_b1_keep_root(void)
 {
-	return mwiden_run(&mwiden_b1_keep_root, 1);
+	return mwiden_run(&mwiden_b1_keep_root);
 }
 
 static int test_rekey_merge_widen_b2(void)
 {
-	return mwiden_run(&mwiden_b2, 1);
-}
-
-static int test_rekey_merge_widen_c_refused(void)
-{
-	return mwiden_run(&mwiden_c, 0);
+	return mwiden_run(&mwiden_b2);
 }
 
 static int test_rekey_merge_widen_c(void)
 {
-	return mwiden_run(&mwiden_c, 1);
+	return mwiden_run(&mwiden_c);
+}
+
+static int test_rekey_merge_widen_c_keep_root(void)
+{
+	return mwiden_run(&mwiden_c_keep_root);
 }
 
 static int test_rekey_merge_widen_c_nocollide(void)
 {
-	return mwiden_run(&mwiden_c_nocollide, 1);
+	return mwiden_run(&mwiden_c_nocollide);
 }
 
 /*
@@ -60810,12 +60794,9 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_merge_widen_b1);
 	RUN_TEST(test_rekey_merge_widen_b1_keep_root);
 	RUN_TEST(test_rekey_merge_widen_b2);
-	RUN_TEST(test_rekey_merge_widen_c_refused);
-	RUN_TEST(test_rekey_merge_widen_c_nocollide);
-	/* This passes once cds_ft_rekey_merge supports shape C. */
-	todo_start("rekey merge shape C, refused today");
 	RUN_TEST(test_rekey_merge_widen_c);
-	todo_end();
+	RUN_TEST(test_rekey_merge_widen_c_keep_root);
+	RUN_TEST(test_rekey_merge_widen_c_nocollide);
 	RUN_TEST(test_rekey_promote_into_split_cn);
 	RUN_TEST(test_rekey_cut_run_dst_split_keeps_keys);
 	RUN_TEST(test_rekey_graft_publish_survives_detach);

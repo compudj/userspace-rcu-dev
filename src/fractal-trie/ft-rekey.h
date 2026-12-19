@@ -3155,29 +3155,34 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	if (!cow_nf || !cow_slot)
 		return FT_REKEY_UNCOVERED;
 	/*
-	 * ☞ AND PAST A COMPRESSED GRANDPARENT, for the same reason.  A frame
-	 * whose own parent is a run cannot be republished by one store.  It
-	 * takes the run's child slot plus the SKIP_X dual re-encoded in the
-	 * run's parent.  That is recorded at commit time, after the detach
-	 * may have relocated that parent.  But nothing requires THIS frame:
-	 * the witness is any plain node on the dst path getting a fresh
-	 * address.  So climb once more, past the run, to the run's parent.
-	 * The window holds that node and its slot at up[fk + 2], and the
+	 * ☞ A SPLICE CLIMBS ONCE PAST A RUN PARENT.  When the frame's own
+	 * parent is a run, a splice moves the frame up to the run's parent.
+	 * Any plain node on the dst path that gets a fresh address is a
+	 * witness, so the higher node serves as well.  The frame could also
+	 * be published into the run, as a glue-built top's frame is.  The
+	 * climb stays because it is the frame selection that the splice
+	 * shapes of the tests and the rekey corpus were checked with.  The
+	 * window holds the run's parent and its slot at up[fk + 2], and the
 	 * slot's owner at up[fk + 3].  The owner is NULL when the slot is
 	 * &ft->root.  A run's parent is never a run, so the copy is a plain
 	 * node.  Its own parent may still be a run.  The copy is then
-	 * published into that run, and ft_rekey_frame_hold_dual holds the
-	 * dual's word.
-	 * Corpus seed 1424 is `{acc,cbc,ac,b}` dst acc src b.  There the dst
-	 * head's parent is under a run off the root, and the src junction is
-	 * the root itself.
+	 * published into that run: its child word, plus the SKIP_X dual in
+	 * the run's parent (ft_rekey_frame_hold_dual).  Corpus seed 1424 is
+	 * `{acc,cbc,ac,b}` dst acc src b.  There the dst head's parent is
+	 * under a run off the root, and the src junction is the root itself.
+	 *
+	 * A GLUE-BUILT top does not climb.  The copy folds the top into the
+	 * attach slot, so the frame must be the node that holds that slot.
+	 * When that node's parent is a run, the copy is published into the
+	 * run in the same way.
 	 *
 	 * No climb when the frame IS the src junction (@src_pnf).  The src
 	 * detach rebuilds it and folds the publish in, whatever its parent
 	 * is (FT_REKEY_WITNESS_BY_DETACH below).  A climb would move the
 	 * frame off the node the fold reaches.
 	 */
-	if (cow_nf != src_pnf && cow_pnf && (ft_node_compressed(cow_pnf)
+	if (merged_pub == d_dst->nf && cow_nf != src_pnf && cow_pnf &&
+			(ft_node_compressed(cow_pnf)
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 			|| ft_node_skip_compressed(cow_pnf)
 #endif
@@ -3224,8 +3229,9 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * key, wrapped by ft_merge_wrap_prefix.  The copy loop folds the
 	 * announced publish into the attach slot.  A frame off the src path
 	 * is copied here, before the detach.  A frame on the path is copied
-	 * after it (ft_rekey_merge_cow_after_decide).  A run frame keeps the
-	 * verbatim rule, because its publish is the compressed-parent kind.
+	 * after it (ft_rekey_merge_cow_after_decide).  When the parent is a run
+	 * (@via_run), the frame is the run's parent and does not hold the
+	 * attach slot.  So it keeps the verbatim rule.
 	 *
 	 * ft_glue_is_fresh answers a SKIP_X form as of the commit.  Given a
 	 * form read from a live slot, it can find a fresh copy and call the
@@ -3244,9 +3250,11 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	/*
 	 * A frame above the parent does not hold the attach slot, which is in
 	 * the parent.  The copy folds the announced publish only into its own
-	 * slots.  So a glue-built top is refused here, for the copy before the
-	 * detach and for the copy after it.  A splice leaves the slot as it is
-	 * and needs no fold.
+	 * slots, so it cannot place a glue-built top.  This test cannot fire
+	 * today: a glue-built top never climbs, and the test above refuses it
+	 * when the parent is a run (@via_run).  It guards the frame selection
+	 * against a later change.  A splice leaves the slot as it is and needs
+	 * no fold.
 	 */
 	if (merged_pub != d_dst->nf && *frame_above_pnf)
 		return FT_REKEY_UNCOVERED;
@@ -3372,8 +3380,10 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 			 * Three shapes stay refused:
 			 *   - a run frame (the deep fold);
 			 *   - anything the glue did not build;
-			 *   - a frame ABOVE the attach slot's parent (the
-			 *     climb past a run, also refused above).
+			 *   - a frame ABOVE the attach slot's parent.  A
+			 *     glue-built top never climbs, and the test above
+			 *     refuses it under a run parent (@via_run), so this
+			 *     test is a guard.
 			 * For the last one, the fold cannot reach a slot two
 			 * levels down.  The subsumption that then replaces
 			 * the fold skips the forward store.  That is right
