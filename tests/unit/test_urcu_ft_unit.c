@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 484 in every build, and 564
+ * NR_TESTS_DLM_FAULT groups counted above: 486 in every build, and 566
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (564 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (566 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (484 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (486 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -14691,10 +14691,10 @@ static const struct {
 	/* the pass-through the design named: the src junction below the shared parent */
 	{ { "ac", "axy", "axz" }, "ac", "axy", 1 },
 	{ { "b", "c", "d" }, "b", "c", 1 },	/* root frame, the root keeps a sibling */
-	/* corpus 1424: the dst head's parent hangs off a RUN off the root, so
-	 * the frame climbs past the run to the root -- the src junction itself,
-	 * whose DEL recompaction is the witness, the publish two levels below
-	 * it subsumed by the copy (the run and the head's parent untouched) */
+	/* corpus 1424: the dst head's parent hangs off a RUN off the root.
+	 * The frame is that parent, published into the run, with the SKIP_X
+	 * dual in the root.  The root is the src junction: the dual lands in
+	 * the root's DEL recompaction */
 	{ { "acc", "cbc", "ac", "b" }, "acc", "b", 1 },
 	/* corpus 2069, the parked child_ident shape: the dst ends inside a run
 	 * over the head, so the top is a glue-built wrapper in skip form, and
@@ -14712,9 +14712,9 @@ static const struct {
 	{ { "baaaa", "bbbbaaba", "baabaa", "bbaab", "bbab" }, "baaba",
 		"baaa", 1 },
 	/* the COMPOSITION of the two: a glue-built wrapper top AND a frame
-	 * climbed past a run off the root.  The fold cannot reach a slot two
-	 * levels down and the subsumption would skip the wrapper's store, so
-	 * the wrapper arm refuses a climbed frame: atomic-or-refused */
+	 * whose parent is a run off the root.  The frame holds the attach
+	 * slot, so its copy folds the wrapper in, and is published into the
+	 * run: atomic-or-refused */
 	{ { "zaccca", "zabcccc", "ya", "x" }, "zaccc", "y", 0 },
 	/* one level down the same shape is the same-path arm, served before
 	 * this change too: a regression row, not a row of the post-detach arm */
@@ -19587,15 +19587,13 @@ static int test_rekey_plain_interior_shapes(void)
  *          |                \-b- leaf          \-b- leaf
  *          \-y- run -- leaf S
  *
- *    The parent of plain@12 is a run, so the frame climbs to plain@4.  The
- *    parent of plain@4 is a run too.  The copy of plain@4 is published
- *    into that run: its child word, and the SKIP_X dual in the root.  The
- *    root is also the source junction, so the detach relocates it in the
- *    same commit, and the dual must land in the root's copy.
+ *    D hangs off a run, so the frame is plain@12.  The parent of plain@12
+ *    is a run too.  The copy of plain@12 is published into that run: its
+ *    child word, and the SKIP_X dual in plain@4.
  *  - B2: the frame is on the source path.  The source keys S1 and S2 hang
  *    under plain@12, and branch at plain@15.  The rekey moves S1 to D.  As
- *    in B1, the frame climbs to plain@4, so the source junction plain@15
- *    is below it.  (When the frame is the junction itself, the detach
+ *    in B1, the frame is plain@12, so the source junction plain@15 is
+ *    below it.  (When the frame is the junction itself, the detach
  *    gives the fresh node, and no frame is copied.)  The post-detach arm
  *    (ft_rekey_merge_cow_after_decide) copies the frame after the detach,
  *    and publishes it into its run parent as in B1.
@@ -19612,7 +19610,9 @@ static int test_rekey_plain_interior_shapes(void)
  *    the back edge of the head below it.  That edge still names the old
  *    run.  So the writer copies a frame: plain@10, which holds the attach
  *    slot.  The copy folds the fresh run into that slot, and is published
- *    into the run above plain@10, as in B1.
+ *    into the run above plain@10, as in B1.  The root holds the dual.  It
+ *    is also the source junction, so the detach relocates it in the same
+ *    commit, and the dual must land in the root's copy.
  *
  *    C needs the collision.  Without it, the run wraps a fresh plain node,
  *    and the reader uses that node.  The _nocollide test is that control:
@@ -19655,14 +19655,31 @@ static const struct mwiden_shape mwiden_b1 = {
 	{ MW_D, MW_SA, MW_SB }, MW_D, "a",
 };
 /*
- * B1 with a source that is not a child of the root.  The root, which holds
- * the dual, then survives the commit, and so must its lock.
+ * B1 with a source that is not a child of the root.  The source junction
+ * is then off the destination path, and the root survives the commit.
  */
 #define MW_Y1	"yyyy1" "yyyyyyyyyyyyyyyyyyy"
 #define MW_Y2	"yyyy2" "yyyyyyyyyyyyyyyyyyy"
 static const struct mwiden_shape mwiden_b1_keep_root = {
 	"B1-keep-root", { MW_Y1, MW_Y2, MW_D, MW_SA, MW_SB }, MW_D, MW_Y1,
 	{ MW_D, MW_SA, MW_SB, MW_Y2 }, MW_D, "a",
+};
+/*
+ * B1 with SA as the source.  The source junction is then plain@4, the
+ * parent of the run above the frame.  The detach removes SA from plain@4.
+ * Left with one child, plain@4 collapses into a run, together with the run
+ * the frame is published into.  The new run must name the frame's copy.
+ * B1-src-keep gives plain@4 a third child, SC.  The detach then relocates
+ * plain@4, and the dual must land in plain@4's copy.
+ */
+#define MW_SC	"aaa\xfe" "czzz"
+static const struct mwiden_shape mwiden_b1_src_collapse = {
+	"B1-src-collapse", { MW_S, MW_D, MW_SA, MW_SB }, MW_D, MW_SA,
+	{ MW_S, MW_D, MW_SB }, MW_D, "a",
+};
+static const struct mwiden_shape mwiden_b1_src_keep = {
+	"B1-src-keep", { MW_S, MW_D, MW_SA, MW_SB, MW_SC }, MW_D, MW_SA,
+	{ MW_S, MW_D, MW_SB, MW_SC }, MW_D, "a",
 };
 static const struct mwiden_shape mwiden_b2 = {
 	"B2", { MW_S1, MW_S2, MW_D, MW_SA, MW_SB }, MW_D, MW_S1,
@@ -19869,6 +19886,16 @@ static int test_rekey_merge_widen_b1(void)
 static int test_rekey_merge_widen_b1_keep_root(void)
 {
 	return mwiden_run(&mwiden_b1_keep_root);
+}
+
+static int test_rekey_merge_widen_b1_src_collapse(void)
+{
+	return mwiden_run(&mwiden_b1_src_collapse);
+}
+
+static int test_rekey_merge_widen_b1_src_keep(void)
+{
+	return mwiden_run(&mwiden_b1_src_keep);
 }
 
 static int test_rekey_merge_widen_b2(void)
@@ -60793,6 +60820,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_plain_interior_shapes);
 	RUN_TEST(test_rekey_merge_widen_b1);
 	RUN_TEST(test_rekey_merge_widen_b1_keep_root);
+	RUN_TEST(test_rekey_merge_widen_b1_src_collapse);
+	RUN_TEST(test_rekey_merge_widen_b1_src_keep);
 	RUN_TEST(test_rekey_merge_widen_b2);
 	RUN_TEST(test_rekey_merge_widen_c);
 	RUN_TEST(test_rekey_merge_widen_c_keep_root);
