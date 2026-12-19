@@ -5031,9 +5031,8 @@ void ft_pub_rec_add_at(const char *fn, int line,
  *
  * The dual is never &ft->root.  The caller asks only when *@skip_slot holds
  * a SKIP_X word, and the root never holds one (root-is-internal invariant,
- * above).  The check below asserts it.  If the invariant breaks in a release
- * build, this function returns false, and the dual record into &ft->root
- * stops the process (ft_root_check_publishable).
+ * above).  If it does, the trie is corrupt: the check below stops the
+ * process in every build.
  *
  * ☠ THIS LEANS ON ONE INVARIANT: a re-parent target is a FRESH cluster, never
  * a live node.  ft_reparent_record_meta says so, and every producer in the
@@ -5050,9 +5049,8 @@ bool ft_dual_home_is_private(struct cds_ft *ft, const struct ft_pub_rec *rec,
 {
 	if (!rec || !rec->mtxn)
 		return false;
-	urcu_assert_debug(skip_slot != &ft->root && skip_owner_nf);
-	if (skip_slot == &ft->root || !skip_owner_nf)
-		return false;
+	if (caa_unlikely(skip_slot == &ft->root || !skip_owner_nf))
+		ft_root_internal_fatal(ft, "dual home", NULL, skip_slot);
 	if (!ft_txn_recorded(rec->mtxn,
 			(void **) (uintptr_t) &cn_meta->parent_word))
 		return false;
@@ -5347,6 +5345,17 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 					ft_skip_compressed_flag(new_child,
 						cn->len);
 
+				/*
+				 * The root never holds a SKIP_X word.  If it
+				 * does, the trie is corrupt: stop in every
+				 * build.  The direct store below skips the
+				 * root recorder, so nothing else would catch
+				 * it.
+				 */
+				if (caa_unlikely(skip_slot == &ft->root))
+					ft_root_internal_fatal(ft,
+						"publish dual", parent_nf,
+						skip_slot);
 				if (rec && !ft_dual_home_is_private(ft, rec,
 						cn_meta, skip_slot,
 						skip_owner_nf))

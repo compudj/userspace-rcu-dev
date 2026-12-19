@@ -975,7 +975,10 @@ bool ft_probe_internal_is_empty(struct cds_ft *ft,
  *     hottest insert path.
  *
  * A compressed node is never the root (root-is-internal invariant,
- * ft-helpers.h).  So the dual slot is never &ft->root, and GP always exists.
+ * ft-helpers.h).  So the dual slot is never &ft->root, and GP always
+ * exists.  If either is false, the trie is corrupt, and the process
+ * stops.  A fresh node not yet linked into the trie also stops it: its
+ * parent slot resolves to &ft->root.  No caller passes one.
  *
  * Registering hands the fence to @ic->txn, so every pre-publish bail that
  * destroys the txn clears it.  A miss sets @acquire_miss and the commit
@@ -1056,13 +1059,12 @@ bool ft_insert_lock_skip_dual_gp(struct cds_ft *ft,
 		return false;		/* no dual edge will be recorded */
 	}
 	/*
-	 * Never true: @parent_nf is compressed, so it is not the root.  If the
-	 * invariant breaks in a release build, the dual is recorded into
-	 * &ft->root, and ft_root_check_publishable stops the process there.
+	 * Never true: @parent_nf is compressed, so it is not the root.  If it
+	 * is true, the trie is corrupt: stop in every build.
 	 */
-	urcu_assert_debug(skip_slot != &ft->root && gp_nf);
-	if (skip_slot == &ft->root || !gp_nf)
-		return false;
+	if (caa_unlikely(skip_slot == &ft->root || !gp_nf))
+		ft_root_internal_fatal(ft, "insert dual GP", parent_nf,
+			skip_slot);
 #ifdef FT_DEBUG_DUAL_DROP
 	{
 		/*
@@ -5444,6 +5446,15 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 
 		FT_DUAL_SLOT_SETTLED_CHECK(sslot, gp_held);
 		if (sslot && ft_node_skip_compressed(uatomic_load(sslot))) {
+			/*
+			 * The root never holds a SKIP_X word.  If it does, the
+			 * trie is corrupt: stop in every build.  The edge
+			 * below is not marked as a root edge, so the root
+			 * recorder would not check it.
+			 */
+			if (caa_unlikely(sslot == &ft->root))
+				ft_root_internal_fatal(ft, "replace dual", pnf,
+					sslot);
 			/*
 			 * ☠ BOTH EXPECTED-OLDS ARE RESOLVED, and both used to
 			 * be RAW loads.  The acquires do not make a raw load

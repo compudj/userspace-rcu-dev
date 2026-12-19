@@ -19277,10 +19277,11 @@ void ft_flip_txn_lock_or_guard_parent_at(const char *fn, int line,
  * carry.
  *
  * A compressed node is never the root (root-is-internal invariant,
- * ft-helpers.h).  So the dual slot is never &ft->root, and GP always exists.
- * If the invariant breaks in a release build, these helpers return false,
- * and the dual record into &ft->root stops the process
- * (ft_root_check_publishable).
+ * ft-helpers.h).  So the dual slot is never &ft->root, and GP always
+ * exists.  If either is false, the trie is corrupt, and these helpers
+ * stop the process (ft_root_internal_fatal).  A fresh node not yet
+ * linked into the trie also stops them: its parent slot resolves to
+ * &ft->root.  No caller passes one.
  *
  * ☞ THIS IS EXCLUSION, NOT KIND -- AND THE DUAL'S MW WAS BOOKKEEPING, NOT
  * DESIGN.  Under the MCAS engine, the records that stayed MW by design were
@@ -19454,13 +19455,11 @@ bool ft_skip_dual_gp_held(struct cds_ft *ft,
 		return false;		/* no dual edge will be recorded */
 	/*
 	 * Never true: a compressed node is not the root (root-is-internal
-	 * invariant, ft-helpers.h).  If it breaks in a release build, the
-	 * dual record into &ft->root stops the process
-	 * (ft_root_check_publishable).
+	 * invariant, ft-helpers.h).  If it is true, the trie is corrupt: stop
+	 * in every build.
 	 */
-	urcu_assert_debug(skip_slot != &ft->root && gp_nf);
-	if (skip_slot == &ft->root || !gp_nf)
-		return false;
+	if (caa_unlikely(skip_slot == &ft->root || !gp_nf))
+		ft_root_internal_fatal(ft, "dual GP held", parent_nf, skip_slot);
 	{
 		bool held = ft_owner_ctx_holds(ctx,
 			&ft_flag_to_metadata(ft, gp_nf)->core);
@@ -19535,13 +19534,11 @@ bool ft_lock_skip_dual_gp(struct cds_ft *ft,
 		return false;		/* no dual edge will be recorded */
 	/*
 	 * Never true: a compressed node is not the root (root-is-internal
-	 * invariant, ft-helpers.h).  If it breaks in a release build, the
-	 * dual record into &ft->root stops the process
-	 * (ft_root_check_publishable).
+	 * invariant, ft-helpers.h).  If it is true, the trie is corrupt: stop
+	 * in every build.
 	 */
-	urcu_assert_debug(skip_slot != &ft->root && gp_nf);
-	if (skip_slot == &ft->root || !gp_nf)
-		return false;
+	if (caa_unlikely(skip_slot == &ft->root || !gp_nf))
+		ft_root_internal_fatal(ft, "lock dual GP", parent_nf, skip_slot);
 	/*
 	 * ☠ A coarse trie has nothing to acquire, and the helper would
 	 * still plant a guard.  ft_flip_txn_lock_or_guard_parent's body is

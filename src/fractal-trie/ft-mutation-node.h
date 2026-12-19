@@ -3406,17 +3406,19 @@ skip_copy:
 					struct cds_ft_inode_flag *skip_owner_nf =
 						NULL;
 
-					urcu_assert_debug(skip_slot !=
-						&ft->root);
-					if (skip_slot != &ft->root) {
-						if (inh_hint)
-							skip_owner_nf =
-								inh_hint->gp;
-						else
-							(void) ft_resolve_parent_slot(
-								cn_meta, ft,
-								&skip_owner_nf);
-					}
+					/* Never true (see above): stop. */
+					if (caa_unlikely(skip_slot ==
+							&ft->root))
+						ft_root_internal_fatal(ft,
+							"recompact dual",
+							old_parent,
+							skip_slot);
+					if (inh_hint)
+						skip_owner_nf = inh_hint->gp;
+					else
+						(void) ft_resolve_parent_slot(
+							cn_meta, ft,
+							&skip_owner_nf);
 
 					/*
 					 * ☑ §9.3's THIRD MEMBER IS ALREADY IN
