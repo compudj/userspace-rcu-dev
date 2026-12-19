@@ -5698,13 +5698,21 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				struct cds_ft_metadata *gp_meta;
 
 				/*
-				 * The dual lives in &ft->root: a slot with no
-				 * node word to park under.  Same refusal the
-				 * junction gate below makes for a root-level
-				 * junction, and for the same reason.
+				 * Unreachable: with no grandparent, the
+				 * compressed node @d_dst.up[0] would be the
+				 * root, and @dual would be &ft->root.  The root
+				 * is never a compressed node and never holds a
+				 * SKIP_X word (root-is-internal invariant,
+				 * ft-helpers.h).
+				 *
+				 * The check stays in release builds, because
+				 * ft_flag_to_metadata() takes no NULL flag.  If
+				 * the invariant breaks, the attempt returns
+				 * -EAGAIN (see ft_rekey_check_refusal).
 				 */
-				if (!d_dst.up[1].nf) {
-					ret = FT_REKEY_UNCOVERED;
+				urcu_assert_debug(d_dst.up[1].nf);
+				if (caa_unlikely(!d_dst.up[1].nf)) {
+					ret = FT_REKEY_EAGAIN();
 					goto bail_build;
 				}
 				gp_meta = ft_flag_to_metadata(ft,
