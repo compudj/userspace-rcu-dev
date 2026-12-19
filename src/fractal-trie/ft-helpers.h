@@ -3224,6 +3224,31 @@ void ft_root_internal_fatal(const struct cds_ft *ft, const char *site,
 }
 
 /*
+ * Check that @new_root may be installed at a trie root: it is not a
+ * compressed or skip-compressed node.  This is the writer side of the
+ * root-is-internal invariant; ft_root_assert_not_compressed is the reader
+ * side.  Each root recorder and root publisher calls it on the value it
+ * installs.  A writer which breaks the invariant then stops at the publish,
+ * not at a later reader.  Skip a flip proxy: it is a value in flight.  NULL
+ * passes.
+ *
+ * Release-build readers rely on the invariant too: they read the root's
+ * metadata with no tag check.  Root publishes are rare, so this check runs
+ * in every build, unlike the reader side, which is on the lookup path.
+ */
+static inline
+void ft_root_check_publishable(const void *new_root)
+{
+	struct cds_ft_inode_flag *nf = (struct cds_ft_inode_flag *) new_root;
+
+	if (ft_node_flip_proxy(nf))
+		return;
+	if (caa_unlikely(ft_node_compressed(nf) ||
+			ft_node_skip_compressed(nf)))
+		ft_root_internal_fatal(NULL, "root publish", nf, NULL);
+}
+
+/*
  * ft_set_parent_slot: record a node's slot within its parent as a
  * pointer-stride offset (parent_slot_offset).  The raw byte offset is
  * divided by sizeof(void *) (always 8 on 64-bit).  The 8-bit field can
@@ -5406,20 +5431,22 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 				&ft_flag_to_metadata(ft, slot_owner_nf)->core,
 			ft_pub_slot_excluded(ft, parent_slot,
 				slot_owner_nf != NULL, plain));
-	else if (*parent_slot != new_child)
+	else if (*parent_slot != new_child) {
 		/*
-		 * Direct (rec == NULL) publish.  It has only two callers:
-		 *   - the in-place relocation else in ft_attach_node;
-		 *   - graft's no-recompact else.
-		 * Both republish the value the slot already holds
-		 * (Invariant-1: no live reader-visible bare publish remains).
-		 * The SKIP_X dual above is likewise a no-op in lockstep.
-		 * Eliding the redundant store and its release fence is
-		 * invisible to readers.  The guard keeps the store correct
-		 * should a value ever differ.  The recorded (rec) path captures
-		 * the edge for the flip-txn instead of storing here.
+		 * Direct (rec == NULL) publish.  Its one caller is
+		 * ft_chain_compress_fused, when it publishes into a private
+		 * home: a fresh copy that no reader can reach yet.  The
+		 * recorded (rec) path captures the edge for the flip-txn
+		 * instead of storing here.
+		 *
+		 * A private home is a node, so @parent_slot is never
+		 * &ft->root here.  If it ever is, check the value as every
+		 * root publish does.  This store skips the root recorder.
 		 */
+		if (caa_unlikely(parent_slot == &ft->root))
+			ft_root_check_publishable(new_child);
 		rcu_assign_pointer(*parent_slot, new_child);
+	}
 }
 
 /*
@@ -5457,8 +5484,8 @@ void _ft_publish_to_parent_at(const char *pub_fn, int pub_line,
 
 /*
  * Direct publish (original behaviour): perform the stores immediately.
- * rec == NULL, so @expected_old is unused: the direct arm republishes the
- * value already present.  Pass the live slot value to satisfy the interface.
+ * rec == NULL, so @expected_old is unused.  Pass the live slot value to
+ * satisfy the interface.
  */
 static
 void ft_publish_to_parent(struct cds_ft *ft,

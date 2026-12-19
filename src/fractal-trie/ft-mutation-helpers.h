@@ -12186,31 +12186,6 @@ enum { FT_RTAKE_CALL, FT_RTAKE_HELD, FT_RTAKE_TOOK, FT_RTAKE_MISS,
 #endif
 
 /*
- * Check that @new_root may be installed at a trie root: it is not a
- * compressed or skip-compressed node.  This is the writer side of the
- * root-is-internal invariant; ft_root_assert_not_compressed is the reader
- * side.  Each root recorder and root publisher calls it on the value it
- * installs.  A writer which breaks the invariant then stops at the publish,
- * not at a later reader.  Skip a flip proxy: it is a value in flight.  NULL
- * passes.
- *
- * Release-build readers rely on the invariant too: they read the root's
- * metadata with no tag check.  Root publishes are rare, so this check runs
- * in every build, unlike the reader side, which is on the lookup path.
- */
-static inline
-void ft_root_check_publishable(const void *new_root)
-{
-	struct cds_ft_inode_flag *nf = (struct cds_ft_inode_flag *) new_root;
-
-	if (ft_node_flip_proxy(nf))
-		return;
-	if (caa_unlikely(ft_node_compressed(nf) ||
-			ft_node_skip_compressed(nf)))
-		ft_root_internal_fatal(NULL, "root publish", nf, NULL);
-}
-
-/*
  * Record a TRIE ROOT edge.  The kind depends on the trie the slot belongs to,
  * not on @t's named trie (see the body):
  *   - @t holds that trie's @root_lock: record through ft_flip_txn_record_tag
