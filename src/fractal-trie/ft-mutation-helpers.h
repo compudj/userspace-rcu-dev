@@ -12186,21 +12186,28 @@ enum { FT_RTAKE_CALL, FT_RTAKE_HELD, FT_RTAKE_TOOK, FT_RTAKE_MISS,
 #endif
 
 /*
- * Assert that @new_root may be installed at a trie root: it is not a
+ * Check that @new_root may be installed at a trie root: it is not a
  * compressed or skip-compressed node.  This is the writer side of the
  * root-is-internal invariant; ft_root_assert_not_compressed is the reader
  * side.  Each root recorder and root publisher calls it on the value it
  * installs.  A writer which breaks the invariant then stops at the publish,
  * not at a later reader.  Skip a flip proxy: it is a value in flight.  NULL
- * passes.  Like the reader side, this is compiled out under NDEBUG.
+ * passes.
+ *
+ * Release-build readers rely on the invariant too: they read the root's
+ * metadata with no tag check.  Root publishes are rare, so this check runs
+ * in every build, unlike the reader side, which is on the lookup path.
  */
 static inline
-void ft_root_assert_publishable(const void *new_root)
+void ft_root_check_publishable(const void *new_root)
 {
 	struct cds_ft_inode_flag *nf = (struct cds_ft_inode_flag *) new_root;
 
-	if (!ft_node_flip_proxy(nf))
-		(void) ft_root_assert_not_compressed(nf);
+	if (ft_node_flip_proxy(nf))
+		return;
+	if (caa_unlikely(ft_node_compressed(nf) ||
+			ft_node_skip_compressed(nf)))
+		ft_root_internal_fatal(NULL, "root publish", nf, NULL);
 }
 
 /*
@@ -12270,7 +12277,7 @@ void ft_flip_txn_record_root(struct ft_flip_txn *t, void **slot,
 	 */
 	if (t->acquire_miss)
 		return;
-	ft_root_assert_publishable(new_ptr);
+	ft_root_check_publishable(new_ptr);
 	/*
 	 * ☞ STAGE 5: &ft->root HAS AN OWNER NOW.
 	 *
@@ -16894,7 +16901,7 @@ void ft_root_list_swap_publish(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 * ft_flip_txn_record_root.
 	 */
 	assert(struct_slot == &ft->root);
-	ft_root_assert_publishable(struct_new);
+	ft_root_check_publishable(struct_new);
 	edges[n].slot = (struct ft_ord_cell **) struct_slot;
 	edges[n].owner_cell = NULL;	/* not a cell link */
 	edges[n].old_target = (struct ft_ord_cell *) struct_old;
@@ -16967,7 +16974,7 @@ void ft_root_list_swap_record(struct cds_ft *ft, struct ft_flip_txn *txn,
 
 	assert(struct_slot == &ft->root);
 	assert(ft->exclusive);
-	ft_root_assert_publishable(struct_new);
+	ft_root_check_publishable(struct_new);
 	edges[n].slot = (struct ft_ord_cell **) struct_slot;
 	edges[n].owner_cell = NULL;	/* not a cell link */
 	edges[n].old_target = (struct ft_ord_cell *) struct_old;
@@ -17016,7 +17023,7 @@ void ft_root_edge_flip(struct cds_ft *ft,
 	};
 
 	(void) ft;	/* a lone edge commits on an on-stack txn (no reclaim) */
-	ft_root_assert_publishable(struct_new);
+	ft_root_check_publishable(struct_new);
 	ft_ord_cell_flip_one(&edge);
 }
 
@@ -19907,7 +19914,7 @@ void ft_root_list_swap_publish_dual(struct ft_flip_txn *txn,
 			cds_ft_item_to_metadata(ft_node_ptr(r->new_root))
 				->parent_word = ft_trie_parent(r->ft);
 		assert(r->slot == &r->ft->root);
-		ft_root_assert_publishable(r->new_root);
+		ft_root_check_publishable(r->new_root);
 		edges[n].slot = (struct ft_ord_cell **) r->slot;
 		edges[n].owner_cell = NULL;	/* not a cell link */
 		edges[n].old_target = (struct ft_ord_cell *) r->old_root;

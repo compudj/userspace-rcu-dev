@@ -1886,8 +1886,8 @@ void ft_maybe_prefetch_nta(const void *ptr)
  * corruption.  A NULL root (untagged) passes.  The assert is compiled out
  * under NDEBUG.
  *
- * The writers check it too.  Each root recorder and root publisher asserts
- * it on the value it installs (ft_root_assert_publishable).
+ * The writers check it too, in every build.  Each root recorder and root
+ * publisher checks the value it installs (ft_root_check_publishable).
  * ft_detach_node_replace_compressed_parent() checks it with
  * urcu_assert_debug(), when it finds a compressed node with no child left.
  */
@@ -3184,6 +3184,26 @@ struct cds_ft_inode_flag *ft_root_assert_not_compressed(
 {
 	assert(!ft_node_compressed(root) && !ft_node_skip_compressed(root));
 	return root;
+}
+
+/*
+ * Stop the process: the root-is-internal invariant is broken.  @ft's root
+ * holds, or is about to hold, a compressed node or a SKIP_X word.  The trie
+ * is corrupt and no retry can repair it, so every build stops here.
+ *
+ * @site names the check.  @node is the node found, and @slot its slot or
+ * NULL.  @ft is NULL when the caller does not know the trie.
+ */
+static __attribute__((noinline, cold, noreturn))
+void ft_root_internal_fatal(const struct cds_ft *ft, const char *site,
+		const void *node, const void *slot)
+{
+	fprintf(stderr, "[Fatal] FT ROOT NOT INTERNAL: %s: node %p, slot %p, "
+		"&ft->root %p, cds_ft=%p.  The root must be an internal "
+		"node and must never hold a SKIP_X word.\n", site, node, slot,
+		ft ? (const void *) &ft->root : NULL, (const void *) ft);
+	fflush(stderr);
+	abort();
 }
 
 /*

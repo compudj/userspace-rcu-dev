@@ -1447,8 +1447,9 @@ bool cds_ft_empty(struct cds_ft *ft)
 	root_node = ft_node_ptr(root_flag);
 
 	/*
-	 * The root is always an internal node.  ft_make_root_internal_glue
-	 * enforces this invariant at every site that publishes ft->root.
+	 * The root is always an internal node (root-is-internal invariant,
+	 * ft-helpers.h).  Every root record and root publish checks the
+	 * value it installs, in every build (ft_root_check_publishable).
 	 * So no tag dispatch is needed before reading metadata.
 	 */
 	rmeta = cds_ft_item_to_metadata(root_node);

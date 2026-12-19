@@ -93,27 +93,6 @@ void ft_bulk_retry_check(const struct cds_ft *dst_ft, const char *op,
 }
 
 /*
- * Stop the process: the graft's compressed publish parent has no parent
- * node.  Only the root has no parent node, and the root is always an
- * internal node (root-is-internal invariant, ft-helpers.h).  So the trie
- * is corrupt.  A retry would meet the same trie and never end, so every
- * build stops here.
- */
-static
-void ft_graft_compressed_root_fatal(const struct cds_ft *dst_ft,
-		const struct cds_ft_inode_flag *parent,
-		struct cds_ft_inode_flag **dual)
-{
-	fprintf(stderr, "[Fatal] FT GRAFT COMPRESSED ROOT: the compressed "
-		"publish parent %p has no parent node (dual slot %p, "
-		"&ft->root %p), cds_ft=%p.  The root must be an internal "
-		"node.\n", (const void *) parent, (void *) dual,
-		(const void *) &dst_ft->root, (const void *) dst_ft);
-	fflush(stderr);
-	abort();
-}
-
-/*
  * The retry exits of cds_ft_graft (retry_attach) and cds_ft_graft_swap
  * (retry_swap), after an attempt which moved nothing.  Each exit goes
  * through ft_bulk_retry_check:
@@ -3842,11 +3821,14 @@ retry_attach:
 							/*
 							 * Unreachable: with no
 							 * grandparent, the
-							 * parent is the root
+							 * compressed parent
+							 * would be the root
 							 * (see above).
 							 */
-							ft_graft_compressed_root_fatal(
-								dst_ft, fence_parent,
+							ft_root_internal_fatal(
+								dst_ft,
+								"graft dual",
+								fence_parent,
 								dual);
 						} else if (!ft_acquire_member(dst_ft,
 								&gctx2, gp,

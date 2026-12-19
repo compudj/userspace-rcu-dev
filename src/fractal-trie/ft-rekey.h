@@ -2919,12 +2919,10 @@ int ft_rekey_frame_hold_dual(struct cds_ft *ft, struct ft_flip_txn *txn,
 	/*
 	 * A run is never the root (root-is-internal invariant,
 	 * ft-helpers.h), so its dual is a slot of a node, never &ft->root.
-	 * If the invariant breaks in a release build, ft_parent_node() below
-	 * returns NULL and this function returns -EAGAIN.  So the dual is never
-	 * published without its lock.  With no fault knob armed, the rekey loop
-	 * then aborts (ft_rekey_check_refusal).
+	 * If the invariant breaks, the trie is corrupt: stop in every build.
 	 */
-	urcu_assert_debug(dual != (struct cds_ft_inode_flag **) &ft->root);
+	if (caa_unlikely(dual == (struct cds_ft_inode_flag **) &ft->root))
+		ft_root_internal_fatal(ft, "rekey frame dual", run_nf, dual);
 	gp = ft_parent_node(ft_load_resolved(run_meta->parent_word));
 	gp_meta = gp ? ft_flag_to_metadata(ft, gp) : NULL;
 	if (!gp_meta)
@@ -5705,16 +5703,14 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				 * SKIP_X word (root-is-internal invariant,
 				 * ft-helpers.h).
 				 *
-				 * The check stays in release builds, because
-				 * ft_flag_to_metadata() takes no NULL flag.  If
-				 * the invariant breaks, the attempt returns
-				 * -EAGAIN (see ft_rekey_check_refusal).
+				 * If the invariant breaks, the trie is corrupt:
+				 * stop in every build.  This also keeps a NULL
+				 * flag from ft_flag_to_metadata() below.
 				 */
-				urcu_assert_debug(d_dst.up[1].nf);
-				if (caa_unlikely(!d_dst.up[1].nf)) {
-					ret = FT_REKEY_EAGAIN();
-					goto bail_build;
-				}
+				if (caa_unlikely(!d_dst.up[1].nf))
+					ft_root_internal_fatal(ft,
+						"rekey graft dual",
+						d_dst.up[0].nf, dual);
 				gp_meta = ft_flag_to_metadata(ft,
 						d_dst.up[1].nf);
 				ft_lock_ctx_init(&gctx, txn, optxn);
