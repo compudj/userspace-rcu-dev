@@ -3506,6 +3506,10 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	 * child.  So the attach point needs no publish of its own.
 	 */
 	ft_glue_set_publish(ft, glue, cow_pnf, cow_slot, pp_prime);
+#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
+	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
+	glue->red_mwiden_frame = true;
+#endif
 	/*
 	 * ☠ AND THE COUNT DELTA MUST BE BAKED INTO THE COPY, because the walk no
 	 * longer reaches it.  @glue->count_delta is charged from the PUBLISH
@@ -3654,6 +3658,10 @@ int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
 	txn->pending_pub_node = NULL;
 	ft_glue_set_publish(ft, glue, after->cow_pnf, after->cow_slot,
 		pp_prime);
+#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
+	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
+	glue->red_mwiden_frame = true;
+#endif
 	/* The copy sits below the walk's base (or IS the root): bake here. */
 	if (glue->count_delta) {
 		struct cds_ft_metadata *ppm =

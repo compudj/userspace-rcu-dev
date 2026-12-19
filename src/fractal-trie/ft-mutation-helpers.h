@@ -25836,6 +25836,15 @@ struct ft_glue {
 	 * acquire counts too: the op already held the lock.
 	 */
 	bool publish_gp_dual_held;
+#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
+	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
+	/*
+	 * RED CONTROL (never shipped).  True when the publish installs a
+	 * rekey merge frame copy.  ft_glue_txn_commit_edges then drops one
+	 * of its two stores.
+	 */
+	bool red_mwiden_frame;
+#endif
 	/*
 	 * THE TERMINAL SCRUB'S SILENCER (finding B).  ft_flip_txn_scrub_owned
 	 * sets it at the txn's terminal.  There the release this fence handed
@@ -26467,6 +26476,10 @@ void ft_glue_init(struct ft_glue *g)
 	g->publish_gp_scrubbed = false;
 	g->publish_gp_dual_held = false;
 	g->freeze_terminal_done = false;
+#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
+	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
+	g->red_mwiden_frame = false;
+#endif
 	g->split_cn_holder = NULL;
 	g->split_cn_shared = false;
 	g->split_cn_node = NULL;
@@ -31199,8 +31212,69 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 			break;
 		}
 	}
+#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
+	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
+	/*
+	 * RED CONTROLS (never shipped).  They check that the
+	 * test_rekey_merge_widen_* tests catch a frame publish which loses
+	 * one of its two stores.  Each control drops one store:
+	 *  - FT_RED_MWIDEN_NO_FRAME_FWD drops the forward store, into the
+	 *    frame's slot in the run above it;
+	 *  - FT_RED_MWIDEN_NO_FRAME_DUAL drops the SKIP_X dual, in the
+	 *    run's parent.
+	 * The dropped record keeps its old value, so it only validates.
+	 * Each frame publish which reaches this point prints how many
+	 * stores it dropped.  So a green run shows whether the control
+	 * fired.
+	 *
+	 * cds_ft_verify reports the loss as "stale SKIP_X dual".  The reader
+	 * thread of the tests cannot see it.  The copy holds the same keys as
+	 * the frame: it is verbatim, or in shape C it holds a fresh run over
+	 * the same head.  So a lookup gives the same answer through the frame
+	 * and through its copy, until the frame is freed after a grace
+	 * period.  Only the node identity differs.
+	 *
+	 * These tests fail in cds_ft_verify:
+	 *  - FWD: b1, b1_keep_root, b1_src_keep, b2, b2_root_run, c,
+	 *    c_keep_root, c_root_run.  Each of them then hangs in its
+	 *    teardown.
+	 *  - DUAL: b1, b1_keep_root, b2, b2_root_run, c_keep_root,
+	 *    c_root_run.
+	 * These stay green:
+	 *  - b1_src_collapse: the run and its parent collapse into one new
+	 *    run.  That run folds the publish in (@pending_pub_folded
+	 *    above), so no line is printed.
+	 *  - b1_src_keep and c, DUAL only: the detach copies the node which
+	 *    holds the dual, in the same commit.  The dual is then a plain
+	 *    store into that copy (ft_dual_home_is_private), so the line
+	 *    prints 0.
+	 *  - c_nocollide: the writer copies no frame.
+	 */
+	if (g->red_mwiden_frame) {
+		unsigned int ri, dropped = 0;
+
+		for (ri = 0; ri < rec.n; ri++) {
+#ifdef FT_RED_MWIDEN_NO_FRAME_FWD
+			if (rec.slot[ri] != g->publish_slot)
+				continue;
+#else
+			if (rec.slot[ri] == g->publish_slot)
+				continue;
+#endif
+			if (rec.new_val[ri] != rec.old_val[ri])
+				dropped++;
+			rec.new_val[ri] = rec.old_val[ri];
+		}
+		fprintf(stderr, "FT RED MWIDEN: frame publish, %u store(s) "
+			"dropped\n", dropped);
+	}
+#endif
 	ft_flip_txn_record_pub_rec(g->txn, &rec);
 publish_done:
+#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
+	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
+	g->red_mwiden_frame = false;	/* the folded publish skips the drop */
+#endif
 	/*
 	 * MW LOCK_FINE drop (split-compressed graft): retire the compressed
 	 * divergence node @cn this GLUE build split + replaced, consuming the
