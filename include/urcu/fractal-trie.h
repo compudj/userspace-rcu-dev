@@ -4484,10 +4484,8 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * cds_ft_compact_end) may stay open across this call.  On an exclusive
  * trie, a compaction step takes no node locks.  So a step is an update
  * like any other: no other thread may use the trie while it runs.  This
- * holds for the steps of a cds_ft_compact call too.
- *
- * Do not use the trie as the source of a bulk operation while a pass is
- * open.
+ * holds for the steps of a cds_ft_compact call too.  An open pass does
+ * not stop the trie from being the source of a bulk operation.
  *
  * No-op if the trie is already exclusive.
  */

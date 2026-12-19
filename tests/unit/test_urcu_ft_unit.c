@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 500 in every build, and 580
+ * NR_TESTS_DLM_FAULT groups counted above: 501 in every build, and 581
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (580 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (581 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (500 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (501 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -46744,6 +46744,186 @@ static int test_plain_no_wait(void)
 	return ret;
 }
 
+/* The bulk ops of test_compact_pass_bulk_source. */
+static const char * const cpass_bulk_names[] = { "graft", "graft_swap",
+	"merge", "merge root", "merge_at", "detach", "rekey_graft",
+	"rekey_merge" };
+
+/*
+ * Run bulk op @kind with @src as its source, and return its status.  @dst
+ * is the destination of the cross-trie ops.  *@res receives the trie of a
+ * detach.
+ */
+static enum cds_ft_status cpass_bulk_op(unsigned int kind,
+		struct cds_ft *dst, struct cds_ft *src, struct cds_ft **res)
+{
+	const uint8_t *a = (const uint8_t *) "a", *b = (const uint8_t *) "b";
+	const uint8_t *c = (const uint8_t *) "c", *z = (const uint8_t *) "z";
+
+	switch (kind) {
+	case 0:
+		return cds_ft_graft(dst, z, 1, src);
+	case 1:
+		return cds_ft_graft_swap(dst, a, 1, src);
+	case 2:
+		return cds_ft_merge(dst, a, 1, src);
+	case 3:
+		return cds_ft_merge(dst, (const uint8_t *) "", 0, src);
+	case 4:
+		return cds_ft_merge_at(dst, c, 1, src, a, 1);
+	case 5:
+		return cds_ft_detach(src, b, 1, res);
+	case 6:
+		return cds_ft_rekey_graft(src, z, 1, a, 1);
+	case 7:
+		return cds_ft_rekey_merge(src, b, 1, a, 1);
+	}
+	abort();
+}
+
+/*
+ * Verify @ft, and store in *@h the hash of its keys and chains.  Return
+ * 0, or -1 if the trie is broken.
+ */
+static int cpass_check(struct cds_ft *ft, uint64_t *h)
+{
+	struct cds_ft_iter *iter;
+	unsigned long nr;
+	int ret = 0;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	rcu_read_lock();
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+		ret = -1;
+	*h = plain_twin_hash(ft, iter, &nr);
+	if (cds_ft_count_entries(ft) != nr)
+		ret = -1;
+	rcu_read_unlock();
+	cds_ft_iter_destroy(iter);
+	return ret;
+}
+
+/*
+ * Use a trie as the source of a bulk op while a compaction pass of it is
+ * open.  For each op, two pairs of tries get the same keys.  In the first
+ * pair, a pass of the source begins, and steps a few times before and
+ * after cds_ft_make_exclusive.  Then the op runs, and the pass steps to
+ * its end.  The second pair runs the op without a pass.  Both pairs must
+ * then hold the same keys and chains, and every trie must verify.  The
+ * test also fails if the pass had no work left when the op ran.
+ */
+static int test_compact_pass_bulk_source(void)
+{
+	unsigned int mode, kind, side, i;
+	int ret = 0;
+
+	for (mode = 0; mode < 6 && !ret; mode++) {
+		int list = mode & 1, rank = (int) mode / 2;
+
+		for (kind = 0; kind < 8 && !ret; kind++) {
+			enum cds_ft_status s[2];
+			uint64_t h[2][3];
+			/* The last step before the op found more to do. */
+			bool open = false;
+
+			for (side = 0; side < 2 && !ret; side++) {
+				struct cds_ft_compact_state *st = NULL;
+				struct cds_ft *src, *dst, *res = NULL;
+				struct cds_ft_group_attr *attr;
+				struct cds_ft_iter *iter;
+				enum cds_ft_compact_status cs =
+					CDS_FT_COMPACT_DONE;
+				struct cds_ft_group *g;
+				unsigned int seed = 7u + mode * 8u + kind;
+				char k[16];
+
+				if (cds_ft_group_attr_create(&attr) < 0 ||
+				    cds_ft_group_attr_set_ordered_list(attr,
+						list) < 0 ||
+				    cds_ft_group_attr_set_rank_stats(attr,
+						rank > 0) < 0 ||
+				    (rank == 2 &&
+				     cds_ft_group_attr_set_rank_uncounted_depth(
+						attr, 2) < 0) ||
+				    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+				    cds_ft_group_create(attr, &g) < 0)
+					abort();
+				cds_ft_group_attr_destroy(attr);
+				if (cds_ft_create(g, NULL, &src) < 0 ||
+						cds_ft_create(g, NULL, &dst) < 0)
+					abort();
+				for (i = 0; i < 400; i++) {
+					struct cds_ft *t = i < 300 ? src : dst;
+
+					plain_twin_key(&seed, k);
+					if (cds_ft_iter_create(t, &iter) < 0)
+						abort();
+					rcu_read_lock();
+					(void) plain_twin_op(t, iter, 0, k, i);
+					rcu_read_unlock();
+					cds_ft_iter_destroy(iter);
+				}
+				/* Step while shared, then once exclusive. */
+				if (!side && cds_ft_compact_begin(src, &st) !=
+						CDS_FT_STATUS_OK)
+					abort();
+				for (i = 0; st && i < 4; i++)
+					cs = cds_ft_compact_step(st, 4);
+				cds_ft_make_exclusive(src);
+				for (i = 0; st && i < 4; i++)
+					cs = cds_ft_compact_step(st, 4);
+				if (st)
+					open = cs == CDS_FT_COMPACT_MORE;
+				s[side] = cpass_bulk_op(kind, dst, src, &res);
+				while (st && (cs == CDS_FT_COMPACT_MORE ||
+						cs == CDS_FT_COMPACT_BUSY))
+					cs = cds_ft_compact_step(st, 4);
+				if (st)
+					cds_ft_compact_end(st);
+				if (cs != CDS_FT_COMPACT_DONE ||
+						s[side] != CDS_FT_STATUS_OK) {
+					diag("pass bulk source: mode %u %s: "
+						"pass %d, op %s", mode,
+						cpass_bulk_names[kind], (int) cs,
+						cds_ft_status_to_string(
+							s[side]));
+					ret = -1;
+				}
+				if (cpass_check(src, &h[side][0]) ||
+						cpass_check(dst, &h[side][1]))
+					ret = -1;
+				h[side][2] = 0;
+				if (res && cpass_check(res, &h[side][2]))
+					ret = -1;
+				if ((res && drain_trie(res) < 0) ||
+						drain_trie(src) < 0 ||
+						drain_trie(dst) < 0)
+					ret = -1;
+				if (res)
+					cds_ft_destroy(res);
+				cds_ft_destroy(src);
+				cds_ft_destroy(dst);
+				cds_ft_group_destroy(g);
+			}
+			if (!ret && memcmp(h[0], h[1], sizeof(h[0]))) {
+				diag("pass bulk source: mode %u %s: the tries "
+					"differ from those of the same op "
+					"without a pass", mode,
+					cpass_bulk_names[kind]);
+				ret = -1;
+			}
+			if (!ret && !open) {
+				diag("pass bulk source: mode %u %s: the pass "
+					"ended before the op", mode,
+					cpass_bulk_names[kind]);
+				ret = -1;
+			}
+		}
+	}
+	return ret;
+}
+
 static int test_rekey_cut_rank_balance(void)
 {
 	int list, merge;
@@ -63194,6 +63374,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_plain_late_failure_aborts);
 	RUN_TEST(test_plain_bulk_oom);
 	RUN_TEST(test_plain_no_wait);
+	RUN_TEST(test_compact_pass_bulk_source);
 
 	rcu_barrier();
 	rcu_unregister_thread();
