@@ -1081,6 +1081,21 @@ struct ft_chain_compress_reclaim {
 
 #ifdef FEATURE_FT_COMPRESS
 /*
+ * Stop the process when the boundary has no parent node.  The boundary is
+ * then the root, and the merged compressed node would be published into
+ * &ft->root.  The callers plan the fusion only for a boundary with a parent
+ * node (ft_meta_has_parent_node), and a live node never becomes the root.
+ * So the boundary always has a parent node, unless the trie is corrupt.
+ */
+#define FT_CHAIN_COMPRESS_CHECK_PARENT(ft, b_nf, b_parent)		\
+	do {								\
+		if (caa_unlikely(!(b_parent)))				\
+			ft_root_internal_fatal(ft,			\
+				"chain compress: boundary has no parent", \
+				b_nf, NULL);				\
+	} while (0)
+
+/*
  * ft_chain_compress_fused: the fused-merge primitive behind the
  * chain-compress canonicalization.
  *
@@ -1611,6 +1626,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 				ft_flip_txn_destroy(txn);
 			return -EAGAIN;
 		}
+		FT_CHAIN_COMPRESS_CHECK_PARENT(ft, iter_node_flag, iter_parent);
 		parent_cn = ft_node_compressed(iter_parent)
 			? ft_compressed_node_ptr(iter_parent) : NULL;
 		parent_cn_meta_l = parent_cn
@@ -1732,6 +1748,7 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 				ft_flip_txn_destroy(txn);
 			return -EAGAIN;
 		}
+		FT_CHAIN_COMPRESS_CHECK_PARENT(ft, iter_node_flag, iter_parent);
 		parent_cn = ft_node_compressed(iter_parent)
 			? ft_compressed_node_ptr(iter_parent)
 			: NULL;
@@ -7420,8 +7437,7 @@ int ft_promote_head(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 * ft_lock_skip_dual_gp returns false on the shapes where it acquires
 	 * nothing:
 	 *   - no compressed parent;
-	 *   - no skip-encoded slot;
-	 *   - a ROOT dual whose record names no owner at all.
+	 *   - no skip-encoded slot.
 	 * Claiming ownership there hands FT_OWNER_ASSERT_OWNED a NULL owner.
 	 */
 	bool dual_gp_held;

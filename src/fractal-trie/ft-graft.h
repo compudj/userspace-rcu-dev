@@ -3199,7 +3199,14 @@ retry_attach:
 				+ ft_rank_walk_reserve(dst_ft,
 					(unsigned int) key_len + 1,
 					ft_op_is_plain(&optxn))
-				/* a SKIP_X dual into &ft->root: its lock's release */
+				/*
+				 * The release of src's root lock, taken by
+				 * ft_root_lock_take() for the fused src-root
+				 * retire (list off), an exclusive src
+				 * included.  It is a record on a plain txn,
+				 * and a staged release otherwise.  This term
+				 * covers both.
+				 */
 				+ FT_ROOT_LOCK_MAX_RECORDS
 				/* the split-retire terminal's second word, if any */
 				+ ft_glue_split_cn_reserve(dst_ft)

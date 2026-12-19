@@ -4987,10 +4987,11 @@ void ft_pub_rec_add_at(const char *fn, int line,
  * through to a fresh read, which looks the same as "not re-homed".  The
  * divergence of the two derivations is a weaker witness of the same fact.
  *
- * A ROOT dual (&ft->root) is excluded whatever the descriptor says:
- *   - it lives in no node;
- *   - it is reader-visible at all times;
- *   - it takes the root route (ft_flip_txn_record_root).
+ * The dual is never &ft->root.  The caller asks only when *@skip_slot holds
+ * a SKIP_X word, and the root never holds one (root-is-internal invariant,
+ * above).  The check below asserts it.  If the invariant breaks in a release
+ * build, this function returns false, and the dual record into &ft->root
+ * stops the process (ft_root_check_publishable).
  *
  * ☠ THIS LEANS ON ONE INVARIANT: a re-parent target is a FRESH cluster, never
  * a live node.  ft_reparent_record_meta says so, and every producer in the
@@ -5005,7 +5006,10 @@ bool ft_dual_home_is_private(struct cds_ft *ft, const struct ft_pub_rec *rec,
 		struct cds_ft_inode_flag **skip_slot,
 		struct cds_ft_inode_flag *skip_owner_nf)
 {
-	if (!rec || !rec->mtxn || skip_slot == &ft->root || !skip_owner_nf)
+	if (!rec || !rec->mtxn)
+		return false;
+	urcu_assert_debug(skip_slot != &ft->root && skip_owner_nf);
+	if (skip_slot == &ft->root || !skip_owner_nf)
 		return false;
 	if (!ft_txn_recorded(rec->mtxn,
 			(void **) (uintptr_t) &cn_meta->parent_word))
@@ -5304,9 +5308,6 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 				if (rec && !ft_dual_home_is_private(ft, rec,
 						cn_meta, skip_slot,
 						skip_owner_nf))
-					/* A COMPRESSED ROOT's dual slot IS
-					 * &ft->root (ft_txn_parent_slot's root
-					 * arm), so ask rather than assume. */
 					/*
 					 * ☠ THE DUAL'S OWNER IS DERIVED HERE,
 					 * NOT DECLARED BY THE CALLER.  It is

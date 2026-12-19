@@ -596,12 +596,12 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 	/*
 	 * Empty root short-circuit: when the root has no children,
 	 * there is nothing to traverse and no inequality match is
-	 * possible. An empty root is always a type-0 popcount_2l node
-	 * with an all-zero bitmap header.  Compressed roots are never
-	 * empty (recompaction replaces emptied compressed roots with
-	 * internal nodes).
+	 * possible.  The root is always an internal node
+	 * (root-is-internal invariant, ft-helpers.h), so its metadata
+	 * is read with no tag check.  An empty root is a type-0
+	 * popcount_2l node with an all-zero bitmap header.
 	 */
-	if (!ft_node_compressed(node_flag)) {
+	{
 		unsigned int type_idx = ft_node_type(node_flag);
 		const struct cds_ft_type *type = &ft_types[type_idx];
 		struct cds_ft_metadata *metadata = cds_ft_item_to_metadata_fast(

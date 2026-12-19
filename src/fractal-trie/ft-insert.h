@@ -974,8 +974,8 @@ bool ft_probe_internal_is_empty(struct cds_ft *ft,
  *   - an acquire taken where no dual is recorded is pure contention on the
  *     hottest insert path.
  *
- * A COMPRESSED ROOT's dual slot IS &ft->root, which has no owning node --
- * nothing to acquire.  It takes the ft_flip_txn_record_root route.
+ * A compressed node is never the root (root-is-internal invariant,
+ * ft-helpers.h).  So the dual slot is never &ft->root, and GP always exists.
  *
  * Registering hands the fence to @ic->txn, so every pre-publish bail that
  * destroys the txn clears it.  A miss sets @acquire_miss and the commit
@@ -992,25 +992,22 @@ bool ft_probe_internal_is_empty(struct cds_ft *ft,
 unsigned long ft_dual_gp_acq_insert;
 /*
  * Count WHERE it returns, not just whether it acquires.  "0 acquires" has
- * four very different causes here, and they are not the same finding:
+ * three very different causes here, and they are not the same finding:
  *   - the function is never called at all;
  *   - it is called with a non-compressed publish parent;
- *   - it is called, but the parent's own slot is not skip-encoded;
- *   - the dual is a ROOT dual.
+ *   - it is called, but the parent's own slot is not skip-encoded.
  *
  * Only the first would mean the site is dead code.
  */
-unsigned long ft_dual_ins_calls, ft_dual_ins_notcomp, ft_dual_ins_noskip,
-	ft_dual_ins_root;
+unsigned long ft_dual_ins_calls, ft_dual_ins_notcomp, ft_dual_ins_noskip;
 static void ft_dual_gp_acq_report(void) __attribute__((destructor));
 static void ft_dual_gp_acq_report(void)
 {
 	fprintf(stderr, "FT DUAL-GP-INSERT calls=%lu notcompressed=%lu "
-		"noskipslot=%lu rootdual=%lu ACQUIRED=%lu\n",
+		"noskipslot=%lu ACQUIRED=%lu\n",
 		uatomic_read(&ft_dual_ins_calls),
 		uatomic_read(&ft_dual_ins_notcomp),
 		uatomic_read(&ft_dual_ins_noskip),
-		uatomic_read(&ft_dual_ins_root),
 		uatomic_read(&ft_dual_gp_acq_insert));
 }
 #endif
@@ -1021,8 +1018,7 @@ static void ft_dual_gp_acq_report(void)
  *
  * Every early return below is a shape where no owned dual edge follows:
  *   - no compressed parent;
- *   - no skip-encoded slot ("no dual edge will be recorded");
- *   - a ROOT dual, whose record names no owner at all.
+ *   - no skip-encoded slot ("no dual edge will be recorded").
  *
  * Claiming ownership on those paths would hand FT_OWNER_ASSERT_OWNED a NULL
  * owner.  ft_flip_txn_owns answers false for it.  The assert would then fail
@@ -1059,12 +1055,14 @@ bool ft_insert_lock_skip_dual_gp(struct cds_ft *ft,
 #endif
 		return false;		/* no dual edge will be recorded */
 	}
-	if (skip_slot == &ft->root || !gp_nf) {
-#ifdef FT_DEBUG_DUAL_DROP
-		uatomic_inc(&ft_dual_ins_root);
-#endif
-		return false;		/* root dual: no owning node */
-	}
+	/*
+	 * Never true: @parent_nf is compressed, so it is not the root.  If the
+	 * invariant breaks in a release build, the dual is recorded into
+	 * &ft->root, and ft_root_check_publishable stops the process there.
+	 */
+	urcu_assert_debug(skip_slot != &ft->root && gp_nf);
+	if (skip_slot == &ft->root || !gp_nf)
+		return false;
 #ifdef FT_DEBUG_DUAL_DROP
 	{
 		/*
@@ -1271,8 +1269,10 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
  *     ft_insert_publish_or_park then records it
  *     (ft_flip_txn_hold_or_lock_parent) instead of re-marking.
  *
- * P == NULL (CN at the root): the lock-set is {CN} only, with no guard.
- * publish_or_park's NULL @parent_nf then no-ops as today.
+ * P is never NULL: CN is compressed, so it is not the root
+ * (root-is-internal invariant, ft-helpers.h).  A debug build asserts it
+ * below.  A release build keeps the NULL-P tests: the lock-set is then
+ * {CN} only, with no guard, as before.
  *
  * Return one of:
  *   - 0: the whole set is acquired;
@@ -1366,6 +1366,8 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	}
 
 	*held = set[0].held;
+	/* CN is compressed, so it is not the root: P exists. */
+	urcu_assert_debug(pf_p);
 	/* P's held release, threaded to ft_insert_publish_or_park. */
 	assert(!(pf_p && set[1].held.shared));
 	assert(!(set[2].nf && set[2].held.shared));
@@ -5447,8 +5449,7 @@ unsigned int ft_insert_replace_leaf_sedges(struct cds_ft *ft,
 			 * be RAW loads.  The acquires do not make a raw load
 			 * safe:
 			 *  - a MISS still records (the commit discards it);
-			 *  - a coarse trie or a root dual holds nothing
-			 *    here.
+			 *  - a coarse trie holds nothing here.
 			 * A same-key peer's commit can then have a flip proxy
 			 * PARKED on either word at the instant it is read.
 			 * Handing that descriptor to the engine as an
@@ -7089,11 +7090,10 @@ enum cds_ft_status ft_replace_exit(struct ft_meta_core **hm,
 
 /*
  * ★ THE ARM YIELD for the replace lane's §9.3 third member.  A green suite is
- * not evidence for a site that never ran.  And "0 acquires" has FOUR causes:
+ * not evidence for a site that never ran.  And "0 acquires" has THREE causes:
  *  - never called;
  *  - publish parent not compressed;
- *  - slot not skip-encoded;
- *  - root dual.
+ *  - slot not skip-encoded.
  * Only the first means dead code.  Split them.  Report the TOTAL at exit
  * rather than every Nth call: a threshold print reads 1..N-1 as zero.
  */
@@ -7750,9 +7750,8 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			 * time.
 			 *
 			 * @hctx supplies {L} as an extra; see its declaration.
-			 * A non-compressed parent, a non-skip slot, a root dual
-			 * or a coarse trie all return false having planted
-			 * nothing.
+			 * A non-compressed parent, a non-skip slot or a coarse
+			 * trie all return false having planted nothing.
 			 *
 			 * The kind stays MW here: a slot is SW xor MW GLOBALLY,
 			 * so every producer of this word flips in one commit or

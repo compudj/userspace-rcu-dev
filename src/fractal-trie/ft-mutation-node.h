@@ -3365,8 +3365,10 @@ skip_copy:
 				 * re-encodes @skip_slot, a slot in GP.  So GP is
 				 * the third lock-set member.  The DLM acquire takes
 				 * it up front whenever P is compressed, and the
-				 * commit releases it either way.  A NULL GP means
-				 * the dual lives in &ft->root.
+				 * commit releases it either way.  The dual is
+				 * never &ft->root: the root never holds a SKIP_X
+				 * word (root-is-internal invariant,
+				 * ft-helpers.h).
 				 */
 				/*
 				 * FT_RECOMPACT_DEL relocates the rebuilt
@@ -3404,6 +3406,8 @@ skip_copy:
 					struct cds_ft_inode_flag *skip_owner_nf =
 						NULL;
 
+					urcu_assert_debug(skip_slot !=
+						&ft->root);
 					if (skip_slot != &ft->root) {
 						if (inh_hint)
 							skip_owner_nf =
@@ -3495,8 +3499,7 @@ skip_copy:
 					if (rec) {
 						/*
 						 * SW compaction: *slot == plan
-						 * old.  A compressed ROOT's dual
-						 * slot IS &ft->root.
+						 * old.
 						 *
 						 * ☑ ASK WHETHER THE OP HOLDS THE
 						 * DERIVED OWNER; do not ASSERT
@@ -3518,10 +3521,9 @@ skip_copy:
 						 * is that comparison; the plan's
 						 * intent is not.
 						 *
-						 * A NULL owner stays false: the
-						 * root dual has no owning node,
-						 * and the always-MW @root route
-						 * is the correct one for it.
+						 * A NULL owner stays false.  It
+						 * does not occur: the dual is
+						 * never &ft->root (see above).
 						 */
 						struct cds_ft_metadata *gp_meta =
 							skip_owner_nf ?
@@ -3539,10 +3541,7 @@ skip_copy:
 						 * top block did not run -- a
 						 * caller that locked GP itself and
 						 * handed the hold down.  A NULL
-						 * owner stays false: the root dual
-						 * has no owning node, and the
-						 * always-MW @root route is the
-						 * correct one for it.
+						 * owner stays false (see above).
 						 */
 						bool gp_held = gp_meta &&
 							(gp_meta == acq_gp_meta ||
