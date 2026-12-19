@@ -3781,20 +3781,16 @@ retry_attach:
 				 * Hold the lock of that word too, as the rekey
 				 * does (ft-rekey.h, "THE PUBLISH AND THE LOCK
 				 * MUST NAME ONE SLOT").  That lock is the
-				 * grandparent's node lock, or @root_lock when
-				 * the dual's slot is &ft->root (the descent has
-				 * no grandparent).  A root dual is recorded
-				 * through ft_flip_txn_record_root, which asks
-				 * @root_lock itself, so @publish_gp_dual_held
-				 * stays unset for it.
+				 * grandparent's node lock.  A compressed node
+				 * is never the root (root-is-internal
+				 * invariant, ft-helpers.h), so the dual is
+				 * never &ft->root.
 				 *
 				 * The publish finds the dual's slot through the
 				 * parent's back-pointer.  The parent is held,
 				 * so the back-pointer is stable.  If it does not
 				 * name the slot of the descent, the lock below
-				 * would cover another word: retry.  The root
-				 * lock goes into @glue.txn: a miss fails the
-				 * commit, and the attempt retries.
+				 * would cover another word: retry.
 				 */
 				if (ft_node_compressed(fence_parent)) {
 					struct cds_ft_inode_flag *gp = NULL;
@@ -3822,15 +3818,30 @@ retry_attach:
 								ft_load_resolved(*dual))) {
 							gp_ok = true;	/* no dual */
 						} else if (!gp) {
-							gp_ok = dual == (struct
+							/*
+							 * Unreachable: with no
+							 * grandparent, the
+							 * parent is the top
+							 * node, and @dual is
+							 * &ft->root (see
+							 * above).  If the
+							 * invariant breaks in
+							 * a release build, the
+							 * graft takes the
+							 * retry exit below, so
+							 * it never publishes
+							 * the dual without its
+							 * lock.  That exit
+							 * aborts in a bulk
+							 * window with no fault
+							 * knob armed.
+							 * Otherwise the graft
+							 * may retry forever.
+							 */
+							urcu_assert_debug(dual !=
+								(struct
 								cds_ft_inode_flag **)
-								&dst_ft->root;
-							if (gp_ok)
-								(void) ft_flip_txn_lock_root(
-									glue.txn, &gctx2,
-									(void **) dual,
-									ft_load_resolved(
-									*dual));
+								&dst_ft->root);
 						} else if (!ft_acquire_member(dst_ft,
 								&gctx2, gp,
 								ft_flag_to_metadata(

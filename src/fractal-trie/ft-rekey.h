@@ -2889,8 +2889,7 @@ bool ft_rekey_cow_frame_ok(struct cds_ft_inode_flag *cow_nf,
  * so it writes the dual in the copy.
  *
  * Return 0 when the dual's word is held, or when the run's slot holds no
- * SKIP_X dual.  Return -EAGAIN to retry, and FT_REKEY_UNCOVERED for a dual
- * in &ft->root.
+ * SKIP_X dual.  Return -EAGAIN to retry.
  */
 static
 int ft_rekey_frame_hold_dual(struct cds_ft *ft, struct ft_flip_txn *txn,
@@ -2917,9 +2916,15 @@ int ft_rekey_frame_hold_dual(struct cds_ft *ft, struct ft_flip_txn *txn,
 	 */
 	if (!dual || !ft_node_skip_compressed(*dual))
 		return 0;
-	/* A dual in &ft->root has no node lock to hold. */
-	if (dual == (struct cds_ft_inode_flag **) &ft->root)
-		return FT_REKEY_UNCOVERED;
+	/*
+	 * A run is never the root (root-is-internal invariant,
+	 * ft-helpers.h), so its dual is a slot of a node, never &ft->root.
+	 * If the invariant breaks in a release build, ft_parent_node() below
+	 * returns NULL and this function returns -EAGAIN.  So the dual is never
+	 * published without its lock.  With no fault knob armed, the rekey loop
+	 * then aborts (ft_rekey_check_refusal).
+	 */
+	urcu_assert_debug(dual != (struct cds_ft_inode_flag **) &ft->root);
 	gp = ft_parent_node(ft_load_resolved(run_meta->parent_word));
 	gp_meta = gp ? ft_flag_to_metadata(ft, gp) : NULL;
 	if (!gp_meta)
@@ -3100,10 +3105,9 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
  *    two stores.  One is its child word.  The other is the SKIP_X dual in
  *    the run's parent.  ft_rekey_frame_hold_dual holds the word of that
  *    dual.
- *  - Under a run whose SKIP_X dual sits in &ft->root, the frame is refused
- *    with FT_REKEY_UNCOVERED, so NOT_SUPPORTED.  That slot has no node word
- *    to lock.  The graft covers the same shape with ft_flip_txn_lock_root.
- *    The rekey does not use it yet.
+ *  - A frame under a run which hangs from the root node is copied too.
+ *    The dual is then a slot of the root node: a run is never the root
+ *    (root-is-internal invariant, ft-helpers.h).
  *  - A root frame (no parent node) is not copied here.  It is on every
  *    source path, so ft_rekey_merge_cow_after_detach copies it.
  *
