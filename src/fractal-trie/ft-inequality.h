@@ -415,9 +415,37 @@ static void (*ft_ineq_step_hook)(struct cds_ft *ft, int point,
 # define FT_INEQ_ORDINAL_POISON()					\
 	memset(ordinal_key, 0xff, ft->group->max_key_len *		\
 		sizeof(ordinal_key[0]))
+/*
+ * Count the min/max scans which find no child in a non-root internal
+ * node.  Count apart those whose node still has a child (nr_child)
+ * after the scan.  Tests use these counts to check when a scan reads a
+ * node with a child as empty.  Read them with
+ * _cds_ft_debug_minmax_empty_counts().
+ */
+static unsigned long ft_minmax_empty_nonroot, ft_minmax_empty_with_child;
+# define FT_MINMAX_EMPTY_COUNT_PREP(node_flag)				\
+	struct cds_ft_inode_flag *ft_mm_scanned = (node_flag)
+# define FT_MINMAX_EMPTY_COUNT()					\
+	ft_minmax_empty_count(ft_mm_scanned)
+static __attribute__((noinline, cold))
+void ft_minmax_empty_count(struct cds_ft_inode_flag *node_flag)
+{
+	struct cds_ft_metadata *meta;
+
+	if (!ft_node_internal(node_flag))
+		return;
+	meta = cds_ft_item_to_metadata(ft_node_ptr(node_flag));
+	if (ft_parent_is_root_position(ft_load_resolved(meta->parent_word)))
+		return;
+	uatomic_inc(&ft_minmax_empty_nonroot);
+	if (ft_meta_nr_child_load(meta) > 0)
+		uatomic_inc(&ft_minmax_empty_with_child);
+}
 #else
 # define FT_INEQ_STEP_HOOK(point, node)	do { } while (0)
 # define FT_INEQ_ORDINAL_POISON()	do { } while (0)
+# define FT_MINMAX_EMPTY_COUNT_PREP(node_flag)	do { } while (0)
+# define FT_MINMAX_EMPTY_COUNT()	do { } while (0)
 #endif
 
 /*
@@ -2166,9 +2194,12 @@ descend_children:
 			continue;
 		}
 		skip_eq_external_nodes = false;
+		FT_MINMAX_EMPTY_COUNT_PREP(node_flag);
 		node_flag = ft_node_get_minmax(ft, node_flag,
 				&ordinal_key[level - 1], dir,
 				true /* validate_lookup */);
+		if (caa_unlikely(!node_flag))
+			FT_MINMAX_EMPTY_COUNT();
 		/*
 		 * Prefetch the min/max child's body for the next iteration's
 		 * scan.
@@ -2254,7 +2285,9 @@ descend_children:
 		 *
 		 * The climb is correct then: it misses only keys inserted or
 		 * removed during the lookup, which the reader contract
-		 * allows.  Tests also build a node which stays empty, with
+		 * allows.  The comment of test_minmax_empty_scan_race lists
+		 * the node types and the scan directions where this happens.
+		 * Other tests build a node which stays empty, with
 		 * _cds_ft_debug_empty_holder().
 		 */
 		if (caa_unlikely(!node_flag)) {

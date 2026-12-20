@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (593 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (595 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (513 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (515 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -359,6 +359,10 @@ extern void _cds_ft_debug_descent_step_set_hook(
 extern void _cds_ft_debug_ineq_step_set_hook(
 		void (*fn)(struct cds_ft *, int, const void *))
 		__attribute__((weak));
+extern void _cds_ft_debug_scan_slot_set_hook(void (*fn)(const void *node,
+		unsigned int byte, unsigned int max_child)) __attribute__((weak));
+extern void _cds_ft_debug_minmax_empty_counts(unsigned long *nonroot,
+		unsigned long *with_child) __attribute__((weak));
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
 extern void _cds_ft_debug_move_gate_only_enter(struct cds_ft *ft);
@@ -44229,6 +44233,8 @@ out:
  * No sequence of public calls leaves this shape at rest -- that is the point
  * of having fixed the producer.  So _cds_ft_debug_empty_holder strips a holder
  * of its children and leaves it wired, handing back the caller-owned leaves.
+ * test_minmax_empty_scan_race covers the other way into the empty-node case:
+ * a min/max scan which races with in-place writers.
  *
  * The empty node is placed BELOW the surviving key in trie order so a
  * first-to-last walk descends into it before it has anything else to return:
@@ -64225,8 +64231,8 @@ static int test_rank_walk_try_caps_restarts(void)
  * run after that byte.  If the descent then reads a node with no child,
  * it climbs and meets the node of the split.  In-place updates which race
  * with the scan cause that read (see the empty-node case of
- * ft_ineq_descend()).  This test empties N with
- * _cds_ft_debug_empty_holder() instead.
+ * ft_ineq_descend()), and test_ineq_offkey_real_writers builds that race.
+ * This test empties N with _cds_ft_debug_empty_holder() instead.
  *
  * The keys are "aXYZW", "aXYZW1", "aXYZW2" and "b".  The run below 'a' is
  * "XYZW".  Node N below it holds "aXYZW" and dispatches '1' and '2'.
@@ -64636,6 +64642,562 @@ static int test_ineq_offkey_skip_run_climb(void)
 	return ret;
 }
 
+/*
+ * Check that a min/max scan can read a non-root node N as empty while
+ * N holds a child.  Only correct writers run.  Check also that the
+ * lookup still returns a key which the reader contract allows.
+ *
+ * The scan reads the bitmap of N, then the slot of each set bit.
+ * Between the bitmap read and the first slot load, the hook runs point
+ * inserts and point removes on the shared trie:
+ *  - inserts which the scan does not see.  A popcount node takes an
+ *    in-place insert only above its last bit.  A rightmost scan has
+ *    passed those bytes.  A leftmost popcount_2l scan does not read
+ *    the bitmap again.  A pigeon node takes an in-place insert at any
+ *    byte, so the inserts go on the side the scan has passed.
+ *  - removes of every key which N held before the lookup.  The
+ *    inserted keys keep N at or above min_child, so each remove is an
+ *    in-place delete.
+ * The scan then finds only NULL slots and returns no child, while N
+ * holds the inserted keys.  The lookup climbs out of N.
+ *
+ * Keys: "A", "Z", and "Q" + one byte for each child of N.  The child
+ * count picks the type of N.  GE "P" scans N leftmost, LE "R" scans it
+ * rightmost.
+ *
+ * N cannot read empty in these cases, and the test checks that it does
+ * not:
+ *  - a popcount_1l node, leftmost.  The scan reads the bitmap again
+ *    after each NULL slot, and sees the inserts.
+ *  - N has no room for its old children plus enough new ones to keep
+ *    the last remove in place.  The last remove then replaces N.  The
+ *    scan reads the old N, whose last slot is intact.  This holds for
+ *    the type of max_child 6: it has 4 old children at least, plus
+ *    min_child (3) new ones.  It holds for the type of max_child 3
+ *    without a key in N: 2 old children plus 1 new one, and the last
+ *    remove leaves N with one child.  With the key "Q" in N, one old
+ *    child is enough, and N reads empty.
+ * 64-bit types only.  The hooks exist only in an rcu-debug build.
+ */
+struct esr_case {
+	unsigned int max_child;	/* the type of N */
+	unsigned int nr_old;	/* children of N before the lookup */
+	unsigned int nr_new;	/* children the hook inserts */
+	int empty_ok;		/* whether N can be read empty */
+	int own_key;		/* N holds the key "Q" (LE only) */
+};
+
+static struct cds_ft *esr_ft;
+static int esr_armed, esr_fired, esr_err;
+static unsigned int esr_seen_max_child, esr_seen_byte, esr_first_byte;
+static uint8_t esr_old[256], esr_new[256];
+static unsigned int esr_nr_old, esr_nr_new;
+static struct ft_test_node *esr_old_node[256];
+
+static void esr_ineq_hook(struct cds_ft *ft, int point, const void *node)
+{
+	(void) node;
+	/* 4 is FT_INEQ_HOOK_MINMAX: the min/max descent is at N. */
+	if (ft == esr_ft && point == 4 && !esr_fired)
+		esr_armed = 1;
+}
+
+static void esr_slot_hook(const void *node, unsigned int byte,
+		unsigned int max_child)
+{
+	struct cds_ft_iter *it;
+	unsigned int i;
+
+	(void) node;
+	if (!esr_armed || esr_fired)
+		return;
+	esr_fired = 1;
+	esr_seen_max_child = max_child;
+	esr_seen_byte = byte;
+	if (byte != esr_first_byte)
+		esr_err = 1;
+	for (i = 0; i < esr_nr_new; i++) {
+		uint8_t key[2] = { 'Q', esr_new[i] };
+		struct ft_test_node *n = node_alloc(0x100 + esr_new[i]);
+
+		if (cds_ft_insert(esr_ft, key, 2, &n->node) !=
+				CDS_FT_STATUS_OK) {
+			node_free(n);
+			esr_err = 1;
+		}
+	}
+	if (cds_ft_iter_create(esr_ft, &it) < 0)
+		abort();
+	for (i = 0; i < esr_nr_old; i++) {
+		uint8_t key[2] = { 'Q', esr_old[i] };
+
+		cds_ft_iter_set_key(it, key, 2);
+		if (cds_ft_lookup(esr_ft, it) != CDS_FT_STATUS_OK ||
+				cds_ft_remove(esr_ft, it,
+					&esr_old_node[i]->node) !=
+					CDS_FT_STATUS_OK) {
+			esr_err = 1;
+			continue;
+		}
+		node_free_rcu(esr_old_node[i]);
+	}
+	cds_ft_iter_destroy(it);
+}
+
+/*
+ * Run one lookup on a fresh shared trie.  @rightmost picks LE "R" over
+ * GE "P".  @list turns the ordered list on.  Return -1 if the test
+ * fails.
+ */
+static int esr_run(const struct esr_case *c, int rightmost, int list)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	struct cds_ft *ft;
+	enum cds_ft_status st;
+	unsigned long nr0, wc0, nr1, wc1;
+	uint8_t got[8];
+	size_t kl = 0;
+	unsigned int i;
+	int pigeon = c->max_child == 256, ok, ret = 0;
+	int want_empty;
+
+	esr_nr_old = c->nr_old;
+	esr_nr_new = c->nr_new;
+	/*
+	 * A popcount node: old keys from 0x10 up, new keys above them.  A
+	 * pigeon node: new keys on the side the scan has passed.
+	 */
+	for (i = 0; i < c->nr_old; i++)
+		esr_old[i] = (uint8_t) ((pigeon && !rightmost) ?
+				0x100 - c->nr_old + i : (pigeon ? i : 0x10 + i));
+	for (i = 0; i < c->nr_new; i++)
+		esr_new[i] = (uint8_t) ((pigeon && !rightmost) ? i :
+				(pigeon ? 0x80 + i : 0x10 + c->nr_old + i));
+	esr_first_byte = rightmost ? esr_old[c->nr_old - 1] : esr_old[0];
+	want_empty = c->empty_ok;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 8) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	cds_ft_make_shared(ft);
+	rcu_read_lock();
+	if (c->own_key && cds_ft_insert(ft, (const uint8_t *) "Q", 1,
+				&node_alloc('Q')->node) != CDS_FT_STATUS_OK)
+		abort();
+	if (cds_ft_insert(ft, (const uint8_t *) "A", 1,
+				&node_alloc('A')->node) != CDS_FT_STATUS_OK ||
+			cds_ft_insert(ft, (const uint8_t *) "Z", 1,
+				&node_alloc('Z')->node) != CDS_FT_STATUS_OK)
+		abort();
+	for (i = 0; i < c->nr_old; i++) {
+		uint8_t key[2] = { 'Q', esr_old[i] };
+
+		esr_old_node[i] = node_alloc(esr_old[i]);
+		if (cds_ft_insert(ft, key, 2, &esr_old_node[i]->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	cds_ft_iter_set_key(it, (const uint8_t *) (rightmost ? "R" : "P"), 1);
+	esr_ft = ft;
+	esr_armed = esr_fired = esr_err = 0;
+	esr_seen_max_child = esr_seen_byte = 0;
+	_cds_ft_debug_minmax_empty_counts(&nr0, &wc0);
+	rcu_read_lock();
+	_cds_ft_debug_ineq_step_set_hook(esr_ineq_hook);
+	_cds_ft_debug_scan_slot_set_hook(esr_slot_hook);
+	st = rightmost ? cds_ft_lookup_le(ft, it) : cds_ft_lookup_ge(ft, it);
+	_cds_ft_debug_scan_slot_set_hook(NULL);
+	_cds_ft_debug_ineq_step_set_hook(NULL);
+	esr_ft = NULL;
+	if (st == CDS_FT_STATUS_OK &&
+			cds_ft_iter_get_key(it, got, sizeof(got), &kl) !=
+				CDS_FT_STATUS_OK)
+		kl = 0;
+	rcu_read_unlock();
+	_cds_ft_debug_minmax_empty_counts(&nr1, &wc1);
+	/*
+	 * The reader contract allows the largest (LE) or smallest (GE)
+	 * key present during the whole lookup.  It also allows a key of
+	 * N present during a part of it.  The first is "Q" when N holds
+	 * it, else "A" (LE) or "Z" (GE).
+	 */
+	ok = st == CDS_FT_STATUS_OK &&
+		((kl == 1 && got[0] == (c->own_key ? 'Q' :
+				rightmost ? 'A' : 'Z')) ||
+		 (kl == 2 && got[0] == 'Q'));
+	if (!ok || esr_err || !esr_fired ||
+			esr_seen_max_child != c->max_child)
+		ret = -1;
+	/* Whether the scan of N read it empty, while N held a child. */
+	if (want_empty ? (nr1 - nr0 != 1 || wc1 - wc0 != 1) :
+			(nr1 - nr0 != 0))
+		ret = -1;
+	/* An empty read climbs out of N: the answer is a one-byte key. */
+	if (want_empty && !(kl == 1))
+		ret = -1;
+	fprintf(stderr, "# minmax empty scan, max_child %u (seen %u)%s, %u old, "
+		"%u new, %s, list %s: hook byte 0x%02x, writer error %d, "
+		"empty reads %lu (with a child %lu), status %d, key \"%.*s\"%s "
+		"-> %s\n", c->max_child, esr_seen_max_child,
+		c->own_key ? ", key \"Q\" in N" : "", c->nr_old,
+		c->nr_new, rightmost ? "LE \"R\" rightmost" :
+		"GE \"P\" leftmost", list ? "on" : "off", esr_seen_byte,
+		esr_err, nr1 - nr0, wc1 - wc0, (int) st, (int) kl,
+		(char *) got, kl == 2 ? " (+byte)" : "", ret ? "RED" : "ok");
+	rcu_read_lock();
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK ||
+			cds_ft_count_keys(ft) != 2 + c->own_key + c->nr_new)
+		ret = -1;
+	/* N is still reachable: every new key is found. */
+	for (i = 0; i < c->nr_new; i++) {
+		uint8_t key[2] = { 'Q', esr_new[i] };
+
+		cds_ft_iter_set_key(it, key, 2);
+		if (cds_ft_lookup(ft, it) != CDS_FT_STATUS_OK)
+			ret = -1;
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_minmax_empty_scan_race(void)
+{
+	/* max_child, old, new, empty_ok: see ft_types[] (64-bit). */
+	static const struct esr_case cases[] = {
+		{   3,   2,  1, 0 },	/* popcount_2l, cannot */
+		{   6,   4,  2, 0 },	/* popcount_2l, cannot */
+		{  14,   7,  5, 1 },	/* popcount_2l */
+		{  28,  15, 10, 1 },	/* popcount_1l */
+		{  60,  29, 22, 1 },	/* popcount_1l */
+		{ 124,  61, 51, 1 },	/* popcount_1l */
+		{ 256, 125, 95, 1 },	/* pigeon */
+		{   3,   1,  2, 1, 1 },	/* popcount_2l, key "Q" in N */
+		{  14,   7,  5, 1, 1 },	/* popcount_2l, key "Q" in N */
+	};
+	unsigned int i;
+	int dir, list, ret = 0;
+
+	if (!_cds_ft_debug_scan_slot_set_hook ||
+			!_cds_ft_debug_ineq_step_set_hook) {
+		diag("minmax empty scan: needs an rcu-debug build; skipped");
+		return 0;
+	}
+	if (CAA_BITS_PER_LONG < 64) {
+		diag("minmax empty scan: 64-bit node types only; skipped");
+		return 0;
+	}
+	for (i = 0; i < CAA_ARRAY_SIZE(cases); i++) {
+		for (dir = 0; dir < 2; dir++) {
+			for (list = 0; list < 2; list++) {
+				struct esr_case c = cases[i];
+
+				/*
+				 * GE "P" returns the key "Q" of N before it
+				 * scans N: skip.
+				 */
+				if (c.own_key && !dir)
+					continue;
+
+				/* popcount_1l, leftmost: see above. */
+				if (!dir && c.max_child >= 28 &&
+						c.max_child <= 124)
+					c.empty_ok = 0;
+				if (esr_run(&c, dir, list))
+					ret = -1;
+				rcu_quiescent_state();
+			}
+		}
+	}
+	return ret;
+}
+
+/*
+ * Build the shapes of test_ineq_offkey_run_split_climb and
+ * test_ineq_offkey_skip_run_climb with correct writers only.  The
+ * search key diverges from a compressed run, and the lookup descends
+ * to the min/max below it.  At the first node of that descent, the
+ * hook inserts a key which splits the run.  Then the scan of node N
+ * below the run reads N empty, by the race of
+ * test_minmax_empty_scan_race.  The climb out of N meets the node of
+ * the split.
+ *
+ * N holds 7 keys before the lookup (a popcount_2l node of max_child
+ * 14).  In some cases N also holds a key of its own.  "a0", "b" and the
+ * key of N are present during the whole lookup.  The keys inserted or
+ * removed during the lookup may be seen or not.  So the answer is the
+ * nearest key present during the whole lookup, or a key inserted or
+ * removed between it and the search key.  With a key in N, the split
+ * key is a wrong answer for LE, LT and last.  The key of N lies between
+ * it and the search key.  The diag line also says whether the answer is
+ * the split key, which a lookup at rest after the split returns.
+ *
+ * Two groups: a plain one, with the run "YZW" below "aX", and one with
+ * a speculative key offset, with the run "XYZW" below "aa".
+ */
+struct ork_cfg {
+	const char *name;
+	const char *search;	/* NULL: last key under "a" */
+	const char *prefill;	/* set_key before the search, or NULL */
+	const char *split;	/* the key which splits the run */
+	const char *n_prefix;	/* the prefix of the keys of N */
+	int mode;		/* 0 GE, 1 GT, 2 LE, 3 LT, 4 last in "a" */
+	int spec;
+	int own;		/* N holds n_prefix as a key (LE, LT, last) */
+};
+
+static struct cds_ft *ork_ft;
+static const struct ork_cfg *ork_c;
+static int ork_split_done, ork_fired, ork_err;
+static struct ft_test_node *ork_old[7];
+
+static struct ft_test_node *ork_node(uint64_t i, const uint8_t *key,
+		size_t len)
+{
+	struct ft_test_node *n = node_alloc(i);
+
+	if (ork_c->spec) {
+		n->key = 0;
+		memcpy(&n->key, key, len);
+	}
+	return n;
+}
+
+/* Build the key of N for @byte in @key.  Return its length. */
+static size_t ork_n_key(uint8_t *key, uint8_t byte)
+{
+	size_t len = strlen(ork_c->n_prefix);
+
+	memcpy(key, ork_c->n_prefix, len);
+	key[len] = byte;
+	return len + 1;
+}
+
+static void ork_ineq_hook(struct cds_ft *ft, int point, const void *node)
+{
+	(void) node;
+	/* 4 is FT_INEQ_HOOK_MINMAX. */
+	if (ft != ork_ft || point != 4 || ork_split_done)
+		return;
+	ork_split_done = 1;
+	if (cds_ft_insert(ft, (const uint8_t *) ork_c->split,
+			strlen(ork_c->split),
+			&ork_node(9, (const uint8_t *) ork_c->split,
+				strlen(ork_c->split))->node) !=
+			CDS_FT_STATUS_OK)
+		ork_err = 1;
+}
+
+static void ork_slot_hook(const void *node, unsigned int byte,
+		unsigned int max_child)
+{
+	struct cds_ft_iter *it;
+	uint8_t key[16];
+	size_t len;
+	unsigned int i;
+
+	(void) node;
+	(void) byte;
+	/* Only the scan of N: the only node of max_child 14. */
+	if (!ork_split_done || ork_fired || max_child != 14)
+		return;
+	ork_fired = 1;
+	for (i = 0; i < 5; i++) {
+		len = ork_n_key(key, (uint8_t) ('7' + i));
+		if (cds_ft_insert(ork_ft, key, len,
+				&ork_node(0x10 + i, key, len)->node) !=
+				CDS_FT_STATUS_OK)
+			ork_err = 1;
+	}
+	if (cds_ft_iter_create(ork_ft, &it) < 0)
+		abort();
+	for (i = 0; i < 7; i++) {
+		len = ork_n_key(key, (uint8_t) ('0' + i));
+		cds_ft_iter_set_key(it, key, len);
+		if (cds_ft_lookup(ork_ft, it) != CDS_FT_STATUS_OK ||
+				cds_ft_remove(ork_ft, it, &ork_old[i]->node) !=
+					CDS_FT_STATUS_OK) {
+			ork_err = 1;
+			continue;
+		}
+		node_free_rcu(ork_old[i]);
+	}
+	cds_ft_iter_destroy(it);
+}
+
+static int ork_run(const struct ork_cfg *c)
+{
+	static const char *const sentinels[] = { "a0", "b" };
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	struct cds_ft *ft;
+	enum cds_ft_status st;
+	unsigned long nr0, wc0, nr1, wc1;
+	uint8_t got[32], key[16];
+	size_t kl = 0, len, plen = strlen(c->n_prefix);
+	unsigned int i;
+	int ok, exact, ret = 0;
+	const char *sentinel = c->mode < 2 ? "b" : c->own ? c->n_prefix : "a0";
+
+	ork_c = c;
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 16) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, false) < 0 ||
+			(c->spec && cds_ft_group_attr_set_speculative_key_offset(
+				attr, offsetof(struct ft_test_node, key) -
+				offsetof(struct ft_test_node, node)) !=
+					CDS_FT_STATUS_OK) ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	cds_ft_make_shared(ft);
+	rcu_read_lock();
+	for (i = 0; i < 2; i++) {
+		len = strlen(sentinels[i]);
+		if (cds_ft_insert(ft, (const uint8_t *) sentinels[i], len,
+				&ork_node(i, (const uint8_t *) sentinels[i],
+					len)->node) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	for (i = 0; i < 7; i++) {
+		len = ork_n_key(key, (uint8_t) ('0' + i));
+		ork_old[i] = ork_node(0x20 + i, key, len);
+		if (cds_ft_insert(ft, key, len, &ork_old[i]->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	if (c->own && cds_ft_insert(ft, (const uint8_t *) c->n_prefix, plen,
+			&ork_node(0x30, (const uint8_t *) c->n_prefix,
+				plen)->node) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	if (c->prefill)
+		cds_ft_iter_set_key(it, (const uint8_t *) c->prefill,
+				strlen(c->prefill));
+	if (c->search) {
+		cds_ft_iter_set_key(it, (const uint8_t *) c->search,
+				strlen(c->search));
+	} else {
+		cds_ft_iter_set_key(it, (const uint8_t *) "a", 1);
+		cds_ft_iter_set_prefix_len(it, 1);
+	}
+	ork_ft = ft;
+	ork_split_done = ork_fired = ork_err = 0;
+	_cds_ft_debug_minmax_empty_counts(&nr0, &wc0);
+	rcu_read_lock();
+	_cds_ft_debug_ineq_step_set_hook(ork_ineq_hook);
+	_cds_ft_debug_scan_slot_set_hook(ork_slot_hook);
+	switch (c->mode) {
+	case 0: st = cds_ft_lookup_ge(ft, it); break;
+	case 1: st = cds_ft_lookup_gt(ft, it); break;
+	case 2: st = cds_ft_lookup_le(ft, it); break;
+	case 3: st = cds_ft_lookup_lt(ft, it); break;
+	default: st = cds_ft_lookup_last(ft, it); break;
+	}
+	_cds_ft_debug_scan_slot_set_hook(NULL);
+	_cds_ft_debug_ineq_step_set_hook(NULL);
+	ork_ft = NULL;
+	if (st == CDS_FT_STATUS_OK &&
+			cds_ft_iter_get_key(it, got, sizeof(got), &kl) !=
+				CDS_FT_STATUS_OK)
+		kl = 0;
+	rcu_read_unlock();
+	_cds_ft_debug_minmax_empty_counts(&nr1, &wc1);
+	exact = st == CDS_FT_STATUS_OK && kl == strlen(c->split) &&
+		!memcmp(got, c->split, kl);
+	/*
+	 * The contract: the sentinel, present during the whole lookup, or
+	 * a key present during a part of it which lies between the search
+	 * key and the sentinel: the split key or a key of N.
+	 */
+	ok = st == CDS_FT_STATUS_OK &&
+		((exact && !c->own) ||
+		 (kl == strlen(sentinel) && !memcmp(got, sentinel, kl)) ||
+		 (kl == plen + 1 && !memcmp(got, c->n_prefix, plen)));
+	if (!ok || ork_err || !ork_fired || nr1 - nr0 != 1 || wc1 - wc0 != 1)
+		ret = -1;
+	fprintf(stderr, "# ineq off-key real writers, %s: split %d, N scan %d, "
+		"writer error %d, empty reads %lu (with a child %lu), status %d, "
+		"key \"%.*s\" (%s) -> %s\n", c->name, ork_split_done, ork_fired,
+		ork_err, nr1 - nr0, wc1 - wc0, (int) st, (int) kl,
+		(char *) got, exact ? "the split key" : ok ? "contract only" :
+		"MISSES a key present throughout", ret ? "RED" : "ok");
+	rcu_read_lock();
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK ||
+			cds_ft_count_keys(ft) != 2 + 1 + 5 + c->own)
+		ret = -1;
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_ineq_offkey_real_writers(void)
+{
+	static const struct ork_cfg cfgs[] = {
+		{ "GE \"aXAzz\"", "aXAzz", NULL, "aXYz", "aXYZW", 0, 0 },
+		{ "GT \"aXAzz\"", "aXAzz", NULL, "aXYz", "aXYZW", 1, 0 },
+		{ "GE \"aXY\" (ends in the run)", "aXY", "aXYzz", "aXYz",
+			"aXYZW", 0, 0 },
+		{ "GT \"aXY\" (ends in the run)", "aXY", "aXYzz", "aXYz",
+			"aXYZW", 1, 0 },
+		{ "LE \"aXZ\\1\"", "aXZ\1", NULL, "aXY\1", "aXYZW", 2, 0 },
+		{ "LT \"aXZ\\1\"", "aXZ\1", NULL, "aXY\1", "aXYZW", 3, 0 },
+		{ "speculative, GE \"aa\"", "aa", NULL, "aaXYz", "aaXYZW", 0, 1 },
+		{ "speculative, GT \"aa\"", "aa", NULL, "aaXYz", "aaXYZW", 1, 1 },
+		{ "speculative, LE \"ab\"", "ab", NULL, "aaXY\1", "aaXYZW", 2, 1 },
+		{ "speculative, LT \"ab\"", "ab", NULL, "aaXY\1", "aaXYZW", 3, 1 },
+		{ "speculative, last in \"a\"", NULL, NULL, "aaXY\1", "aaXYZW",
+			4, 1 },
+		{ "LE \"aXZ\\1\", key \"aXYZW\" in N", "aXZ\1", NULL, "aXY\1",
+			"aXYZW", 2, 0, 1 },
+		{ "LT \"aXZ\\1\", key \"aXYZW\" in N", "aXZ\1", NULL, "aXY\1",
+			"aXYZW", 3, 0, 1 },
+		{ "speculative, LE \"ab\", key \"aaXYZW\" in N", "ab", NULL,
+			"aaXY\1", "aaXYZW", 2, 1, 1 },
+		{ "speculative, last in \"a\", key \"aaXYZW\" in N", NULL, NULL,
+			"aaXY\1", "aaXYZW", 4, 1, 1 },
+	};
+	unsigned int i;
+	int ret = 0;
+
+	if (!_cds_ft_debug_scan_slot_set_hook ||
+			!_cds_ft_debug_ineq_step_set_hook) {
+		diag("ineq off-key real writers: needs an rcu-debug build; "
+			"skipped");
+		return 0;
+	}
+	if (CAA_BITS_PER_LONG < 64) {
+		diag("ineq off-key real writers: 64-bit node types only; "
+			"skipped");
+		return 0;
+	}
+	for (i = 0; i < CAA_ARRAY_SIZE(cfgs); i++) {
+		if (ork_run(&cfgs[i]))
+			ret = -1;
+		rcu_quiescent_state();
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -64709,6 +65271,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_walk_try_caps_restarts);
 	RUN_TEST(test_ineq_offkey_run_split_climb);
 	RUN_TEST(test_ineq_offkey_skip_run_climb);
+	RUN_TEST(test_minmax_empty_scan_race);
+	RUN_TEST(test_ineq_offkey_real_writers);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);

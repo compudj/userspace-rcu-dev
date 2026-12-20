@@ -573,6 +573,34 @@ void _cds_ft_debug_ineq_step_set_hook(
 {
 	ft_ineq_step_hook = fn;
 }
+
+/*
+ * TEST/DEBUG: set ft_scan_slot_hook to @fn, or remove it with NULL.  The
+ * hook is process-wide, read with a plain load.  So call this while no
+ * other thread uses any trie.  This exists only in an rcu-debug build.
+ */
+void _cds_ft_debug_scan_slot_set_hook(void (*fn)(const void *node,
+		unsigned int byte, unsigned int max_child));
+void _cds_ft_debug_scan_slot_set_hook(void (*fn)(const void *node,
+		unsigned int byte, unsigned int max_child))
+{
+	ft_scan_slot_hook = fn;
+}
+
+/*
+ * TEST/DEBUG: store in @nonroot the number of min/max scans which found
+ * no child in a non-root node.  Store in @with_child how many of them
+ * still had a child after the scan.  The counts are process-wide and
+ * never reset, so a test compares two reads.
+ */
+void _cds_ft_debug_minmax_empty_counts(unsigned long *nonroot,
+		unsigned long *with_child);
+void _cds_ft_debug_minmax_empty_counts(unsigned long *nonroot,
+		unsigned long *with_child)
+{
+	*nonroot = uatomic_read(&ft_minmax_empty_nonroot);
+	*with_child = uatomic_read(&ft_minmax_empty_with_child);
+}
 #endif
 
 /*
@@ -1044,8 +1072,10 @@ void *_cds_ft_debug_child_at(struct cds_ft *ft, const uint8_t *key,
  *
  * Why a hook, and not a test that provokes the shape: with correct writers,
  * no non-root node is left with no child at rest.  A min/max scan can read a
- * node as empty while in-place writers race with it, but only during that
- * scan.  This hook keeps the node empty for as long as a test needs.
+ * node as empty while in-place writers race with it, and
+ * test_minmax_empty_scan_race builds that race.  But that test needs the
+ * scan-slot hook, which exists only in an rcu-debug build.  This hook exists in
+ * every build, and it keeps the node empty for as long as a test needs.
  *
  * The holder's external children are handed back through @out, not freed.
  * They are CALLER-OWNED nodes (the application allocated them), so the

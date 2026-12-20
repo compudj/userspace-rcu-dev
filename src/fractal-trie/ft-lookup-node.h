@@ -31,6 +31,27 @@
 #error "ft-lookup-node.h is an implementation unit; #include it from fractal-trie.c only"
 #endif
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook, set by _cds_ft_debug_scan_slot_set_hook().  A test uses it
+ * to run writers between the bitmap read and the slot load of a
+ * directional scan (ft_node_get_direction()).  The scan of a popcount
+ * or pigeon node calls it before it loads the slot.  It passes the
+ * node, the byte it picked from the bitmap and the max_child of the
+ * node type.  NULL means no hook.
+ */
+static void (*ft_scan_slot_hook)(const void *node, unsigned int byte,
+		unsigned int max_child);
+# define FT_SCAN_SLOT_HOOK(node, byte)					\
+	do {								\
+		if (caa_unlikely(ft_scan_slot_hook != NULL))		\
+			ft_scan_slot_hook((node), (byte),		\
+					type->max_child);		\
+	} while (0)
+#else
+# define FT_SCAN_SLOT_HOOK(node, byte)	do { } while (0)
+#endif
+
 /*
  * Forward declarations for the 2-level popcount-bitmap node helpers.
  * Definitions follow further down (after the ft_dereference_acquire_*
@@ -958,6 +979,7 @@ struct cds_ft_inode_flag *ft_popcount_2l_node_get_direction(
 
 		if (byte < 0)
 			return NULL;
+		FT_SCAN_SLOT_HOOK(node, (unsigned int) byte);
 		ptr = (max_lc == 6) ?
 			ft_popcount_2l_scan_32_8(node, &slot,
 				(uint8_t) byte, FT_PF_NONE) :
@@ -1412,6 +1434,7 @@ retry:
 			i = cds_find_next_bit(bm, FT_ENTRY_PER_NODE, n + 1);
 		if (i < 0)
 			return NULL;
+		FT_SCAN_SLOT_HOOK(node, (unsigned int) i);
 		{
 			struct cds_ft_inode_flag **slot = NULL;
 			struct cds_ft_inode_flag *ptr =
@@ -1537,6 +1560,7 @@ retry:
 	else
 		i = cds_find_next_bit(bitmap->bitmap, FT_ENTRY_PER_NODE, n + 1);
 	if (i >= 0) {
+		FT_SCAN_SLOT_HOOK(node, (unsigned int) i);
 		child_node_flag_ptr = &((struct cds_ft_inode_flag **) node->data)[i];
 		child_node_flag = ft_dereference_acquire(*child_node_flag_ptr);
 		if (!child_node_flag) {
