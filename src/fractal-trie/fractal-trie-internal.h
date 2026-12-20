@@ -1006,9 +1006,8 @@ struct ft_ord_cell {
 	 * @lnode holds the links of the key-ordered doubly-linked list.  It is
 	 * embedded as the single-writer bidir-list node
 	 * (<urcu/rcu-txn-sw-list.h>).  lnode.next is the old ord_next and
-	 * lnode.prev is the old ord_prev.  ft_ord_cell_of() (container_of)
-	 * recovers the cell from a link.  ft_ord_cell_lnode() returns the link
-	 * node of a cell.
+	 * lnode.prev is the old ord_prev.  ft_ord_cell_of() recovers the cell
+	 * from a link.  ft_ord_cell_lnode() returns the link node of a cell.
 	 *
 	 * With the public node embedded, the single-cell
 	 * splice/unsplice/replace use the list's composable _prepare ops,
@@ -1115,11 +1114,19 @@ struct cds_ft_inode_flag *ft_parent_prefix_strip(struct cds_ft_inode_flag *paren
 		((uintptr_t) parent & ~FT_PARENT_PREFIX_HEAD);
 }
 
-/* Recover the cell owning an embedded ordered-list link node, and vice versa. */
+/*
+ * Recover the cell owning an embedded ordered-list link node, and vice versa.
+ *
+ * ft_ord_cell_of() is a plain cast, because lnode is at offset 0 (asserted
+ * below).  A NULL link is a valid input.  caa_container_of() would do pointer
+ * arithmetic on it, which is undefined behaviour even with an offset of 0.
+ * caa_container_of_check_null() would add a branch, and the end checks
+ * already rely on offset 0 (see the assert).
+ */
 static inline
 struct ft_ord_cell *ft_ord_cell_of(const struct urcu_txn_sw_list_node *lnode)
 {
-	return caa_container_of(lnode, struct ft_ord_cell, lnode);
+	return (struct ft_ord_cell *) lnode;
 }
 
 static inline
@@ -1140,7 +1147,7 @@ urcu_static_assert(sizeof(struct ft_ord_cell) <= (1U << FT_ORD_CELL_ALLOC_ORDER)
 		ord_cell_fits_alloc_order);
 /*
  * lnode MUST be the first field (offset 0).  ft_ord_cell_of() is then a
- * 0-offset cast, so:
+ * plain cast, so:
  *   - ft_ord_cell_of(NULL) == NULL;
  *   - ft_ord_cell_of(&ft->ord_sentinel.node) == &ft->ord_sentinel.node.
  * Both aliasings are load-bearing:
