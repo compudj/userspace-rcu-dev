@@ -201,6 +201,20 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 	 * walk does not read it again: the descent loads the next node from
 	 * *@holder, which names the copy.
 	 */
+#ifdef FT_RED_COMPACT_PASS_LEAK
+	/*
+	 * Red control, never shipped: leak the first old node that a pass
+	 * relocates in this process.  Run test_compact_pass_bulk_source alone
+	 * (its name as the argument of test_urcu_ft_unit): its leak check must
+	 * then fail.  In a full run, an earlier compaction test gets the leak.
+	 */
+	{
+		static int leaked;
+
+		if (old_ret && !uatomic_xchg(&leaked, 1))
+			old_ret = NULL;
+	}
+#endif
 	if (old_ret) {
 		if (plain)
 			free_cds_ft_node(ft, old_ret);
