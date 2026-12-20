@@ -953,12 +953,12 @@ relocated:
 
 /*
  * @cell_head is the chain the step's lookup landed on, reached by the walk.
- * Relocate its ordered cell unless this pass already moved it (its range is
- * then recompact_private).  This mirrors the node descent, so a re-visit
- * does not re-allocate.
+ * Relocate its cell unless this pass already moved it (its range is then
+ * recompact_private).  This mirrors the node descent, so a re-visit does
+ * not re-allocate.  Return true when the cell moved.
  */
 static inline
-void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
+bool ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 		struct cds_ft_inode_flag *holder_nf,
 		const struct ft_lock_ctx *ctx, unsigned long *relocated,
 		int *bail)
@@ -967,13 +967,15 @@ void ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 	struct ft_ord_cell *cell;
 
 	if (ft_node_flip_proxy(prev))
-		return;		/* a peer's commit in flight on the head: skip */
+		return false;	/* a peer's commit in flight on the head: skip */
 	cell = ft_ord_cell_ptr(prev);
 	if (cds_ft_item_in_recompact_private(cell))
-		return;
+		return false;
 	ft_compact_relocate_cell(ft, cell, holder_nf, ctx, bail);
-	if (!*bail)
-		(*relocated)++;
+	if (*bail)
+		return false;
+	(*relocated)++;
+	return true;
 }
 
 /*
@@ -1063,6 +1065,7 @@ enum { FT_CD_STEPS, FT_CD_BUSY, FT_CD_BUSY_RUN_MAX, FT_CD_LANE_EARNED,
 	FT_CD_WAIT_CAPPED,	/* steps ended BUSY with no wait left */
 	FT_CD_STEP_WAITS_MAX,	/* the most waits in one step */
 	FT_CD_WAIT_BLOCKED,	/* waits which found the refused word locked */
+	FT_CD_CELLS,	/* cells moved */
 	FT_CD_NR };
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 static unsigned long ft_compact_dbg[FT_CD_NR];
@@ -1722,9 +1725,10 @@ restart:
 			if (cell_head && holder_owner &&
 					ft_node_ptr(nf) ==
 						(struct cds_ft_inode *) cell_head)
-				ft_compact_cell_at(ft, cell_head, holder_owner,
-					&ctx, relocated,
-					bail);
+				if (ft_compact_cell_at(ft, cell_head,
+						holder_owner, &ctx, relocated,
+						bail))
+					FT_CD_INC(FT_CD_CELLS);
 			FT_COMPACT_REPLAN_OR_STOP();
 			return;
 		}
@@ -1762,9 +1766,9 @@ restart:
 					cds_ft_item_to_metadata(
 					ft_node_ptr(nf))->external_nodes) ==
 						cell_head)
-				ft_compact_cell_at(ft, cell_head, nf, &ctx,
-					relocated,
-					bail);
+				if (ft_compact_cell_at(ft, cell_head, nf,
+						&ctx, relocated, bail))
+					FT_CD_INC(FT_CD_CELLS);
 			FT_COMPACT_REPLAN_OR_STOP();
 			return;
 		}

@@ -115,7 +115,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
 /* +1 inv_group_barrier_in_read_section */
-#define NR_TESTS	(174 + NR_TESTS_REKEY_DLM)	/* +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(175 + NR_TESTS_REKEY_DLM)	/* +1: inv_compact_cells_vs_readers; +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -32744,7 +32744,7 @@ extern int _cds_ft_debug_compact_counts(unsigned long *counts,
 enum { CB_C_STEPS, CB_C_BUSY, CB_C_BUSY_RUN_MAX, CB_C_LANE_EARNED,
 	CB_C_LANE_JOINED, CB_C_LANE_NS_MAX, CB_C_LANE_NS_SUM, CB_C_KEPT,
 	CB_C_WAITS, CB_C_WAIT_CAPPED, CB_C_STEP_WAITS_MAX, CB_C_WAIT_BLOCKED,
-	CB_C_NR };
+	CB_C_CELLS, CB_C_NR };
 extern unsigned long _cds_ft_debug_arena_unmaps(void) __attribute__((weak));
 
 struct cbusy_ctx {
@@ -33061,6 +33061,250 @@ static int inv_compact_busy_memory(void)
 		ret = -1;
 	}
 	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Compaction moves key cells while readers rebuild keys through them.  A
+ * reader looks up a stable key, then rebuilds it with cds_ft_node_get_key.
+ * That call walks up from the head through the key's cell.  It must return
+ * the key which the reader looked up.  The group sets no in-leaf key, so
+ * the key always comes from that walk.  Two writers insert and remove keys
+ * between the stable ones, so they take the same holders as the moves.
+ * Run with the ordered list off, then on.  A debug build also checks that
+ * cells moved.
+ */
+#define CCR_STABLE	4096
+#define CCR_WRITERS	2
+#define CCR_READERS	2
+
+struct ccr_ctx {
+	struct cds_ft *ft;
+	unsigned int id;
+	unsigned long ops, checks, busy, bad_status, wrong_key, passes;
+};
+
+static void *ccr_writer(void *arg)
+{
+	struct ccr_ctx *c = (struct ccr_ctx *) arg;
+	unsigned long i = 0;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		uint64_t k = (i % CCR_STABLE) * 4 + 1 + c->id;
+		uint64_t old = ((i + CCR_STABLE / 2) % CCR_STABLE) * 4 + 1 +
+			c->id;
+		struct ft_test_node *n = node_alloc(k);
+
+		rcu_read_lock();
+		if (insert_u64(c->ft, k, n) != CDS_FT_STATUS_OK)
+			node_free(n);
+		rcu_read_unlock();
+		(void) remove_u64(c->ft, old);
+		c->ops += 2;
+		i++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *ccr_reader(void *arg)
+{
+	struct ccr_ctx *c = (struct ccr_ctx *) arg;
+	struct cds_ft_iter *iter;
+	unsigned long i = c->id * 997;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(c->ft, &iter) < 0)
+		abort();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		uint8_t key[8], got[8];
+		size_t len = 0;
+
+		cds_ft_u64_to_key(c->ft, (i++ % CCR_STABLE) * 4, key,
+			CDS_FT_LEN_DEFAULT);
+		rcu_read_lock();
+		cds_ft_iter_set_key(iter, key,
+			CDS_FT_LEN_DEFAULT);
+		if (cds_ft_lookup(c->ft, iter) != CDS_FT_STATUS_OK ||
+				!cds_ft_iter_node(iter)) {
+			c->bad_status++;	/* a stable key is never removed */
+		} else {
+			enum cds_ft_status s = cds_ft_node_get_key(c->ft,
+				cds_ft_iter_node(iter), got, sizeof(got), &len);
+
+			c->checks++;
+			if (s == CDS_FT_STATUS_BUSY_ERROR)
+				c->busy++;
+			else if (s != CDS_FT_STATUS_OK)
+				c->bad_status++;
+			else if (len != 8 || memcmp(got, key, 8))
+				c->wrong_key++;
+		}
+		rcu_read_unlock();
+		rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *ccr_compactor(void *arg)
+{
+	struct ccr_ctx *c = (struct ccr_ctx *) arg;
+
+	rcu_register_thread();
+	while (!test_go_load())
+		rcu_quiescent_state();
+	while (!test_stop_load()) {
+		if (cds_ft_compact(c->ft) == CDS_FT_COMPACT_DONE)
+			c->passes++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int ccr_run(bool list_on)
+{
+	const char *list = list_on ? "on" : "off";
+	struct ccr_ctx w[CCR_WRITERS], r[CCR_READERS], cc;
+	pthread_t tw[CCR_WRITERS], tr[CCR_READERS], tc;
+	unsigned long cnt0[CB_C_NR] = { 0 }, cnt1[CB_C_NR] = { 0 };
+	unsigned long checks = 0, busy = 0, bad = 0, wrong = 0, ops = 0;
+	unsigned long long ms = 2000;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct cds_ft *ft;
+	struct timespec t0;
+	const char *env = getenv("FT_INV_COMPACT_CELLS_MS");
+	int counted = 0, ret = 0;
+	unsigned int i, missing = 0;
+
+	if (env)
+		ms = strtoull(env, NULL, 10);
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_key_len(attr, 8) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, list_on) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	/*
+	 * Insert each stable key and the three keys after it.  Then remove
+	 * those three, and keep the stable keys.
+	 */
+	for (i = 0; i < CCR_STABLE * 4; i++) {
+		rcu_read_lock();
+		if (insert_u64(ft, i, node_alloc(i)) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+		rcu_quiescent_state();
+	}
+	for (i = 0; i < CCR_STABLE * 4; i++) {
+		if (i % 4)
+			(void) remove_u64(ft, i);
+		rcu_quiescent_state();
+	}
+	if (_cds_ft_debug_compact_counts)
+		counted = _cds_ft_debug_compact_counts(cnt0, CB_C_NR);
+	test_go_set(0);
+	test_stop_set(0);
+	memset(&cc, 0, sizeof(cc));
+	cc.ft = ft;
+	for (i = 0; i < CCR_WRITERS; i++) {
+		memset(&w[i], 0, sizeof(w[i]));
+		w[i].ft = ft;
+		w[i].id = i;
+		pthread_create(&tw[i], NULL, ccr_writer, &w[i]);
+	}
+	for (i = 0; i < CCR_READERS; i++) {
+		memset(&r[i], 0, sizeof(r[i]));
+		r[i].ft = ft;
+		r[i].id = i;
+		pthread_create(&tr[i], NULL, ccr_reader, &r[i]);
+	}
+	pthread_create(&tc, NULL, ccr_compactor, &cc);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	test_go_set(1);
+	while (elapsed_ms(&t0) < ms) {
+		rcu_quiescent_state();
+		usleep(1000);
+	}
+	test_stop_set(1);
+	rcu_thread_offline();
+	for (i = 0; i < CCR_WRITERS; i++)
+		pthread_join(tw[i], NULL);
+	for (i = 0; i < CCR_READERS; i++)
+		pthread_join(tr[i], NULL);
+	pthread_join(tc, NULL);
+	rcu_thread_online();
+	if (counted)
+		(void) _cds_ft_debug_compact_counts(cnt1, CB_C_NR);
+	for (i = 0; i < CCR_WRITERS; i++)
+		ops += w[i].ops;
+	for (i = 0; i < CCR_READERS; i++) {
+		checks += r[i].checks;
+		busy += r[i].busy;
+		bad += r[i].bad_status;
+		wrong += r[i].wrong_key;
+	}
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+		ret = -1;
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	for (i = 0; i < CCR_STABLE; i++) {
+		uint8_t k[8];
+
+		cds_ft_u64_to_key(ft, (uint64_t) i * 4, k, CDS_FT_LEN_DEFAULT);
+		rcu_read_lock();
+		cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+		if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK)
+			missing++;
+		rcu_read_unlock();
+	}
+	cds_ft_iter_destroy(iter);
+	fprintf(stderr, "# inv_compact_cells_vs_readers list %s: %lu passes, "
+		"%lu cells moved%s, %lu writer ops, %lu key checks (%lu busy), "
+		"%lu bad status, %lu wrong keys, %u stable keys missing\n",
+		list, cc.passes, cnt1[CB_C_CELLS] - cnt0[CB_C_CELLS],
+		counted ? "" : " (not counted)", ops, checks, busy, bad, wrong,
+		missing);
+	if (bad || wrong || missing || checks == busy || !ops ||
+			!cc.passes) {
+		fprintf(stderr, "inv_compact_cells_vs_readers: list %s RED\n",
+			list);
+		ret = -1;
+	}
+	if (counted && cnt1[CB_C_CELLS] == cnt0[CB_C_CELLS]) {
+		fprintf(stderr, "inv_compact_cells_vs_readers: list %s: no "
+			"cell moved\n", list);
+		ret = -1;
+	}
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int inv_compact_cells_vs_readers(void)
+{
+	const char *only = getenv("FT_INV_COMPACT_CELLS_LIST");
+	int ret = 0;
+
+	/* FT_INV_COMPACT_CELLS_LIST=on or off runs one list mode only. */
+	if ((!only || !strcmp(only, "off")) && ccr_run(false))
+		ret = -1;
+	if ((!only || !strcmp(only, "on")) && ccr_run(true))
 		ret = -1;
 	return ret;
 }
@@ -38154,6 +38398,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_compact_vs_writers_done);
 	RUN_TEST(inv_compact_busy_memory);
 	RUN_TEST(inv_compact_step_wait);
+	RUN_TEST(inv_compact_cells_vs_readers);
 	if (_cds_ft_debug_lane_set_at)
 		RUN_TEST(inv_lane_episode);
 	else
