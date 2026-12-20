@@ -2284,11 +2284,15 @@ descend_children:
 		 * removes to stay in place.
 		 *
 		 * The climb is correct then: it misses only keys inserted or
-		 * removed during the lookup, which the reader contract
-		 * allows.  The comment of test_minmax_empty_scan_race lists
-		 * the node types and the scan directions where this happens.
-		 * Other tests build a node which stays empty, with
-		 * _cds_ft_debug_empty_holder().
+		 * removed during the lookup, which the reader contract allows.
+		 * The race is left open on purpose.  A re-check when a scan
+		 * finds no child would be a retry, and a stream of in-place
+		 * inserts and removes can make every retry fail.  The climb
+		 * always moves the scan forward instead.
+		 *
+		 * The comment of test_minmax_empty_scan_race lists the node types
+		 * and the scan directions where this happens.  Other tests build a
+		 * node which stays empty, with _cds_ft_debug_empty_holder().
 		 */
 		if (caa_unlikely(!node_flag)) {
 			level--;
