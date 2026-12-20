@@ -79,6 +79,8 @@ struct ft_snap_list {
 	struct ft_snap_ent *ent;
 	size_t nr, cap;
 	bool oom;
+	/* Cells reached from a head, and those in a pass's private range. */
+	unsigned long nr_cells, nr_cells_private;
 };
 
 static
@@ -491,6 +493,11 @@ int ft_verify_external_chain(const struct cds_ft *ft, FILE *out,
 						(void *) cell->lnode.next,
 						(void *) cell->lnode.prev);
 				return -1;
+			}
+			if (visited->snap) {
+				visited->snap->nr_cells++;
+				if (cds_ft_item_in_recompact_private(cell))
+					visited->snap->nr_cells_private++;
 			}
 		} else {
 			/*
@@ -1729,7 +1736,7 @@ int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out);
 int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out)
 {
 	struct ft_visited_set visited;
-	struct ft_snap_list snap = { NULL, 0, 0, false };
+	struct ft_snap_list snap = { NULL, 0, 0, false, 0, 0 };
 	int ret = 0, vret;
 	size_t i;
 
@@ -1820,7 +1827,7 @@ long _cds_ft_debug_recompact_private_count(struct cds_ft *ft);
 long _cds_ft_debug_recompact_private_count(struct cds_ft *ft)
 {
 	struct ft_visited_set visited;
-	struct ft_snap_list snap = { NULL, 0, 0, false };
+	struct ft_snap_list snap = { NULL, 0, 0, false, 0, 0 };
 	long nr = 0;
 	size_t i;
 
@@ -1848,6 +1855,35 @@ long _cds_ft_debug_recompact_private_count(struct cds_ft *ft)
 				nr++;
 	}
 	return nr;
+}
+
+/*
+ * TEST/DEBUG (not public API).
+ *
+ * Return the number of key cells of @ft that are NOT in a private range of
+ * a compaction pass.  The walk reaches each cell from its head, so it counts
+ * the cells of a group with the ordered list off too.  The caller must stop
+ * all writers, as for cds_ft_verify.  Return -1 if the walk fails or runs out
+ * of memory.
+ */
+long _cds_ft_debug_cells_outside_pass(struct cds_ft *ft);
+long _cds_ft_debug_cells_outside_pass(struct cds_ft *ft)
+{
+	struct ft_visited_set visited;
+	struct ft_snap_list snap = { NULL, 0, 0, false, 0, 0 };
+	long nr;
+
+	if (ft_visited_init(&visited))
+		return -1;
+	visited.snap = &snap;
+	nr = ft_verify_one(ft, stderr, &visited) ? -1 : 0;
+	ft_visited_destroy(&visited);
+	if (snap.oom)
+		nr = -1;
+	free(snap.ent);
+	if (nr < 0)
+		return -1;
+	return (long) (snap.nr_cells - snap.nr_cells_private);
 }
 
 /*

@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 501 in every build, and 581
+ * NR_TESTS_DLM_FAULT groups counted above: 502 in every build, and 582
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (581 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (582 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (501 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (502 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -366,6 +366,8 @@ extern int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out);
 extern unsigned long _cds_ft_debug_live_items(struct cds_ft *ft);
 /* Count the nodes reachable from @ft in a pass's private range. */
 extern long _cds_ft_debug_recompact_private_count(struct cds_ft *ft);
+/* Count the key cells of @ft outside a pass's private range. */
+extern long _cds_ft_debug_cells_outside_pass(struct cds_ft *ft);
 extern int _cds_ft_debug_cow_replace_root(struct cds_ft *ft);
 extern int _cds_ft_debug_flag_is_compressed(void *flag);
 extern int _cds_ft_debug_flag_is_external(void *flag);
@@ -42542,6 +42544,181 @@ out:
 }
 
 /*
+ * A compaction pass must move every key's cell into the pass's private
+ * ranges, with the ordered list on or off.  Each mode builds a trie whose
+ * cells are scattered, and runs a pass to DONE.  While the pass is still
+ * open, it counts the cells outside the pass's ranges.  The count must
+ * be 0.
+ *
+ * The modes are:
+ * - list off: FINE, COARSE and exclusive;
+ * - list on: FINE, as the control;
+ * - list off, FINE, with variable-length keys: their prefix heads hang
+ *   off @external_nodes.
+ */
+enum { CLOFF_OFF_FINE, CLOFF_OFF_COARSE, CLOFF_OFF_EXCL, CLOFF_ON_FINE,
+	CLOFF_OFF_PREFIX, CLOFF_NR_MODES };
+
+static const char *const cloff_names[CLOFF_NR_MODES] = {
+	"list off fine", "list off coarse", "list off exclusive",
+	"list on fine", "list off prefix heads",
+};
+
+static struct cds_ft *cloff_create(unsigned int mode,
+		struct cds_ft_group **group_out)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0)
+		abort();
+	if (mode != CLOFF_OFF_PREFIX &&
+			cds_ft_group_attr_set_key_len(attr, 8) < 0)
+		abort();
+	if (cds_ft_group_attr_set_writer_sync(attr,
+			mode == CLOFF_OFF_COARSE ? CDS_FT_WRITER_LOCK_COARSE :
+			CDS_FT_WRITER_LOCK_FINE) < 0)
+		abort();
+	if (cds_ft_group_attr_set_ordered_list(attr,
+			mode == CLOFF_ON_FINE) < 0)
+		abort();
+	if (cds_ft_group_create(attr, group_out) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(*group_out, NULL, &ft) < 0)
+		abort();
+	return ft;
+}
+
+static int cloff_count(struct cds_ft *ft)
+{
+	long nr;
+
+	rcu_read_lock();
+	nr = _cds_ft_debug_cells_outside_pass(ft);
+	rcu_read_unlock();
+	return (int) nr;
+}
+
+static int cloff_run(unsigned int mode)
+{
+	static const char *const pkeys[] = {
+		"ab", "abc", "abd",		/* prefix head on a 2-child node */
+		"q", "qr", "qrs", "qrt",	/* nested prefix heads */
+		"zz", "zza", "zzb", "m",
+	};
+	const unsigned int N = 2048, STRIDE = 4;
+	const unsigned int nr_keys = mode == CLOFF_OFF_PREFIX ?
+		CAA_ARRAY_SIZE(pkeys) : N / STRIDE;
+	struct cds_ft_group *group;
+	struct cds_ft *ft = cloff_create(mode, &group);
+	struct cds_ft_compact_state *st = NULL;
+	struct cds_ft_iter *iter = NULL;
+	enum cds_ft_compact_status cs;
+	unsigned int i, steps = 0, found = 0;
+	int before, after, ret = 0;
+
+	if (cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	if (mode == CLOFF_OFF_PREFIX) {
+		for (i = 0; i < CAA_ARRAY_SIZE(pkeys); i++) {
+			struct ft_test_node *n = node_alloc(i);
+
+			rcu_read_lock();
+			if (cds_ft_insert(ft, (const uint8_t *) pkeys[i],
+					strlen(pkeys[i]), &n->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			rcu_read_unlock();
+		}
+	} else {
+		for (i = 0; i < N; i++) {
+			struct ft_test_node *n = node_alloc(i);
+
+			if (insert_u64(ft, i, n) != CDS_FT_STATUS_OK)
+				abort();
+		}
+		/*
+		 * Remove all keys but every STRIDE-th one, so that the kept
+		 * cells are scattered.
+		 */
+		for (i = 0; i < N; i++) {
+			struct cds_ft_node *node;
+			uint8_t k[8];
+
+			if (i % STRIDE == 0)
+				continue;
+			rcu_read_lock();
+			cds_ft_u64_to_key(ft, i, k, CDS_FT_LEN_DEFAULT);
+			cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+			cds_ft_lookup(ft, iter);
+			node = cds_ft_iter_node(iter);
+			if (!node || cds_ft_remove(ft, iter, node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			node_free_rcu(to_test_node(node));
+			rcu_read_unlock();
+		}
+	}
+	if (mode == CLOFF_OFF_EXCL)
+		cds_ft_make_exclusive(ft);
+	before = cloff_count(ft);
+	if (before != (int) nr_keys) {
+		diag("compact cells: %s: %d cells outside before the pass, "
+			"want %u", cloff_names[mode], before, nr_keys);
+		ret = -1;
+	}
+	if (cds_ft_compact_begin(ft, &st) != CDS_FT_STATUS_OK)
+		abort();
+	do {
+		cs = cds_ft_compact_step(st, 64);
+	} while ((cs == CDS_FT_COMPACT_MORE || cs == CDS_FT_COMPACT_BUSY) &&
+			++steps < 100000);
+	if (cs != CDS_FT_COMPACT_DONE) {
+		diag("compact cells: %s: status %d after %u steps",
+			cloff_names[mode], (int) cs, steps);
+		ret = -1;
+	}
+	after = cloff_count(ft);
+	cds_ft_compact_end(st);
+	if (after != 0) {
+		diag("compact cells: %s: %d of %u cells left outside the "
+			"pass's ranges, want 0", cloff_names[mode], after,
+			nr_keys);
+		ret = -1;
+	}
+	rcu_read_lock();
+	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
+		diag("compact cells: %s: verify failed", cloff_names[mode]);
+		ret = -1;
+	}
+	cds_ft_for_each_rcu(ft, iter)
+		found++;
+	rcu_read_unlock();
+	if (found != nr_keys) {
+		diag("compact cells: %s: %u keys after the pass, want %u",
+			cloff_names[mode], found, nr_keys);
+		ret = -1;
+	}
+	cds_ft_iter_destroy(iter);
+	drain_trie(ft);
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	return ret;
+}
+
+static int test_compact_moves_every_cell(void)
+{
+	unsigned int mode;
+	int ret = 0;
+
+	for (mode = 0; mode < CLOFF_NR_MODES; mode++)
+		if (cloff_run(mode))
+			ret = -1;
+	return ret;
+}
+
+/*
  * Compaction on an ORDERED-LIST trie: each library-owned ordinal cell is
  * relocated through ft_ord_cell_swap (the flip-latch cell-swap, the migrated
  * sole former ft_ord_cell_flip caller).  Build a fixed-key ordered trie, drain
@@ -63307,6 +63484,7 @@ int main(int argc, char **argv)
 	diag("Compaction tests");
 	RUN_TEST(test_compact_integrity);
 	RUN_TEST(test_compact_ordered_list);
+	RUN_TEST(test_compact_moves_every_cell);
 	RUN_TEST(test_compact_ordered_list_prefix_heads);
 	RUN_TEST(test_compact_skip_over_leaf);
 	RUN_TEST(test_compact_concurrent_mutation);
