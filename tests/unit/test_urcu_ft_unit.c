@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (591 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (592 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (511 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (512 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -64213,6 +64213,256 @@ static int test_rank_walk_try_caps_restarts(void)
 	return ret;
 }
 
+/*
+ * Check the scan of a relational lookup which climbs back into a
+ * compressed run.  A writer split the run after the search key left it.
+ * The scan must start from the byte of the run at the level of the
+ * split.  The byte of the key there lies past the point where the key
+ * left the run.  A scan from it steps over live keys.
+ *
+ * The lookup leaves the run at a byte which differs, or because the key
+ * ends inside the run.  It then descends to the minimum (GE/GT) or
+ * maximum (LE/LT) below the run.  At the first call of the hook in that
+ * descent (FT_INEQ_HOOK_MINMAX), a writer inserts a key which splits the
+ * run after that byte.  If the descent then reads a node with no child,
+ * it climbs and meets the node of the split.  In-place updates which race
+ * with the scan cause that read (see the empty-node case of
+ * ft_ineq_descend()).  This test empties N with
+ * _cds_ft_debug_empty_holder() instead.
+ *
+ * The keys are "aXYZW", "aXYZW1", "aXYZW2" and "b".  The run below 'a' is
+ * "XYZW".  Node N below it holds "aXYZW" and dispatches '1' and '2'.
+ * The searches:
+ *  - GE and GT "aXAzz": the key leaves the run at 'A' < 'Y'.  The writer
+ *    inserts "aXYz".  The byte of the key at the split is 'z'.
+ *  - GE and GT "aXY": the key ends inside the run.  The iterator buffer
+ *    still holds "aXYzz" from a first set_key, so the byte past the key
+ *    is 'z'.
+ *  - LE and LT "aXZ\1": the key leaves the run at 'Z' > 'Y'.  The writer
+ *    inserts "aXY\1".  The byte of the key at the split is 1.
+ *
+ * The writer runs one of three variants, on an exclusive trie and on a
+ * shared one:
+ *  - "removes": the insert, then the removes of the three keys below the
+ *    run.  The removes do not empty N in place.  The descent finds a key
+ *    in N and does not climb.
+ *  - "split, strip": the insert, then N emptied in place by
+ *    _cds_ft_debug_empty_holder().  The descent finds N empty and
+ *    climbs.
+ *  - "strip, split": the same two steps in the other order.
+ * The test accepts the inserted key, or a key of N which the descent
+ * read before the removes or the strip.  A scan from the byte of the key
+ * returns "b" (GE/GT) or nothing (LE/LT) instead.  It skips the inserted
+ * key and returns a key further away, or none.  The reader contract
+ * allows that, since the key was inserted during the lookup.  But the
+ * fixed climb returns the inserted key, and the test checks that.  The
+ * hook exists only in an rcu-debug build.
+ * Other builds skip the test.
+ */
+static struct cds_ft *iok_ft;
+static int iok_fired, iok_err, iok_minmax_calls;
+static const char *iok_ins;
+static struct ft_test_node *iok_n[3];
+static int iok_shared, iok_empty;
+static struct cds_ft_node *iok_stripped[4];
+static unsigned int iok_nr_stripped;
+
+/*
+ * Empty the holder below the run in place
+ * (_cds_ft_debug_empty_holder), so that the min/max scan reads it with
+ * no child.
+ */
+static int iok_strip(void)
+{
+	iok_nr_stripped = 0;
+	if (_cds_ft_debug_empty_holder(iok_ft, &iok_n[0]->node, iok_stripped,
+			4, &iok_nr_stripped)) {
+		iok_err = 1;
+		return -1;
+	}
+	return 0;
+}
+
+static void iok_hook(struct cds_ft *ft, int point, const void *node)
+{
+	static const char *const below[] = { "aXYZW1", "aXYZW2", "aXYZW" };
+	struct cds_ft_iter *it;
+	unsigned int i;
+
+	(void) node;
+	/* 4 is FT_INEQ_HOOK_MINMAX. */
+	if (ft != iok_ft || point != 4)
+		return;
+	iok_minmax_calls++;
+	if (iok_fired)
+		return;
+	iok_fired = 1;
+	if (iok_empty == 2 && iok_strip())
+		return;
+	if (cds_ft_insert(ft, (const uint8_t *) iok_ins, strlen(iok_ins),
+			&node_alloc(9)->node) != CDS_FT_STATUS_OK)
+		iok_err = 1;
+	if (iok_empty) {
+		if (iok_empty == 1)
+			iok_strip();
+		return;
+	}
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	for (i = 0; i < 3; i++) {
+		cds_ft_iter_set_key(it, (const uint8_t *) below[i],
+				strlen(below[i]));
+		if (cds_ft_lookup(ft, it) != CDS_FT_STATUS_OK ||
+				cds_ft_remove(ft, it, &iok_n[i]->node) !=
+					CDS_FT_STATUS_OK) {
+			iok_err = 1;
+			continue;
+		}
+		node_free_rcu(iok_n[i]);
+	}
+	cds_ft_iter_destroy(it);
+}
+
+/*
+ * Run one lookup, with the writer variant in iok_empty and the trie kind
+ * in iok_shared.  @mode is 0 for GE, 1 for GT, 2 for LE and 3 for LT.  A
+ * nonzero @short_key makes the search key end inside the run (GE and GT
+ * only).  Return -1 if the test fails.
+ */
+static int iok_run(int mode, int short_key)
+{
+	static const char *const keys[] = { "aXYZW1", "aXYZW2", "aXYZW", "b" };
+	static const char *const mode_name[] = { "GE", "GT", "LE", "LT" };
+	const char *search, *ins, *alt;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	struct cds_ft *ft;
+	enum cds_ft_status st;
+	uint8_t got[32];
+	size_t kl = 0;
+	unsigned int i;
+	int ok, ret = 0;
+
+	if (mode < 2) {
+		search = short_key ? "aXY" : "aXAzz";
+		ins = "aXYz";
+		alt = "aXYZW";	/* aXYZW or aXYZW1, before the removes */
+	} else {
+		search = "aXZ\1";
+		ins = "aXY\1";
+		alt = "aXYZW";
+	}
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 16) < 0 ||
+			(iok_empty && cds_ft_group_attr_set_ordered_list(attr,
+				false) < 0) ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	if (iok_shared)
+		cds_ft_make_shared(ft);
+	for (i = 0; i < 4; i++) {
+		struct ft_test_node *n = node_alloc(i);
+
+		if (i < 3)
+			iok_n[i] = n;
+		rcu_read_lock();
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+				strlen(keys[i]), &n->node) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	/* Leave 'z' bytes in the buffer past a short search key. */
+	cds_ft_iter_set_key(it, (const uint8_t *) "aXYzz", 5);
+	cds_ft_iter_set_key(it, (const uint8_t *) search, strlen(search));
+	iok_ft = ft;
+	iok_ins = ins;
+	iok_fired = iok_err = iok_minmax_calls = 0;
+	rcu_read_lock();
+	_cds_ft_debug_ineq_step_set_hook(iok_hook);
+	switch (mode) {
+	case 0: st = cds_ft_lookup_ge(ft, it); break;
+	case 1: st = cds_ft_lookup_gt(ft, it); break;
+	case 2: st = cds_ft_lookup_le(ft, it); break;
+	default: st = cds_ft_lookup_lt(ft, it); break;
+	}
+	_cds_ft_debug_ineq_step_set_hook(NULL);
+	iok_ft = NULL;
+	if (st == CDS_FT_STATUS_OK &&
+			cds_ft_iter_get_key(it, got, sizeof(got), &kl) !=
+				CDS_FT_STATUS_OK)
+		kl = 0;
+	rcu_read_unlock();
+	/* The inserted key, or a key below the run before its remove. */
+	ok = st == CDS_FT_STATUS_OK &&
+		((kl == strlen(ins) && !memcmp(got, ins, kl)) ||
+		 ((kl == 5 || kl == 6) && !memcmp(got, alt, 5)));
+	if (!ok || iok_err || !iok_fired)
+		ret = -1;
+	fprintf(stderr, "# ineq off-key run, %s, %s, %s \"%s\"%s: fired %d, minmax "
+		"steps %d, writer error %d, status %d, key \"%.*s\" -> %s\n",
+		iok_empty == 0 ? "removes" : iok_empty == 1 ? "split, strip" :
+		"strip, split",
+		iok_shared ? "shared" : "exclusive", mode_name[mode], mode < 2 ? search : "aXZ\\1",
+		short_key ? " (ends in the run)" : "", iok_fired,
+		iok_minmax_calls, iok_err, (int) st, (int) kl, (char *) got,
+		ret ? "RED" : "ok");
+	if (iok_empty && iok_fired) {
+		/* Put the stripped keys back, so that the trie verifies. */
+		rcu_read_lock();
+		for (i = 0; i < iok_nr_stripped; i++) {
+			struct ft_test_node *tn = to_test_node(iok_stripped[i]);
+			unsigned int j;
+
+			for (j = 0; j < 3; j++) {
+				if (tn != iok_n[j])
+					continue;
+				node_free(tn);
+				if (cds_ft_insert(ft, (const uint8_t *) keys[j],
+						strlen(keys[j]),
+						&node_alloc(j)->node) !=
+						CDS_FT_STATUS_OK)
+					ret = -1;
+			}
+		}
+		if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+			ret = -1;
+		rcu_read_unlock();
+	}
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_ineq_offkey_run_split_climb(void)
+{
+	int mode, nr_empty = 3, ret = 0;
+
+	if (!_cds_ft_debug_ineq_step_set_hook) {
+		diag("ineq off-key run: needs an rcu-debug build; skipped");
+		return 0;
+	}
+#ifdef FEATURE_FT_VERIFY_AT_MUTATION
+	/* An emptied node is verify-invalid: run the removes only. */
+	nr_empty = 1;
+#endif
+	for (iok_empty = 0; iok_empty < nr_empty; iok_empty++)
+	for (iok_shared = 0; iok_shared < 2; iok_shared++)
+	for (mode = 0; mode < 4; mode++) {
+		if (iok_run(mode, 0))
+			ret = -1;
+		if (mode < 2 && iok_run(mode, 1))
+			ret = -1;
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -64284,6 +64534,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_walk_plain_step_cell_carry);
 	RUN_TEST(test_rank_walk_deep_run_after_move);
 	RUN_TEST(test_rank_walk_try_caps_restarts);
+	RUN_TEST(test_ineq_offkey_run_split_climb);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);

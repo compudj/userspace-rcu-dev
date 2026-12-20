@@ -323,13 +323,15 @@ enum ft_descent_action ft_inequality_minmax_compressed(
 /*
  * Test hook, set by _cds_ft_debug_ineq_step_set_hook().  A test uses it to
  * commit a move in the middle of one step of ft_ineq_descend.  It is called
- * with the node the walk is at, at four points:
+ * with the node the walk is at, at five points:
  *  - FT_INEQ_HOOK_CLIMB: before the climb reads a parent word;
  *  - FT_INEQ_HOOK_REANCHOR: before a skip slot is re-anchored;
  *  - FT_INEQ_HOOK_DESCEND: at each node of the slow-path descent by key,
  *    before the walk reads the node;
  *  - FT_INEQ_HOOK_WALK_STEP: before a step of an unlocked rank walk try
- *    (ft_rank_walk_plain_step()).
+ *    (ft_rank_walk_plain_step());
+ *  - FT_INEQ_HOOK_MINMAX: at each node of the min/max descent, before the
+ *    walk reads the node.
  * NULL means no hook.
  */
 enum ft_ineq_hook_point {
@@ -337,6 +339,7 @@ enum ft_ineq_hook_point {
 	FT_INEQ_HOOK_REANCHOR,
 	FT_INEQ_HOOK_DESCEND,
 	FT_INEQ_HOOK_WALK_STEP,
+	FT_INEQ_HOOK_MINMAX,
 };
 static void (*ft_ineq_step_hook)(struct cds_ft *ft, int point,
 		const void *node);
@@ -1970,6 +1973,7 @@ descend_children:
 	for (; level < (int) ft->group->max_tree_depth; level++) {
 		if (wit)			/* the sibling descent */
 			ft_witness_visit(wit, ft_node_ptr(node_flag));
+		FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_MINMAX, node_flag);
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 		/*
 		 * Skip-encoded compressed child: follow it directly without
