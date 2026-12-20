@@ -123,6 +123,8 @@ static int leak_detection, show_stats, latency_hist;
  * random below the init pool size (-O).  So it can miss after removes.
  */
 static int rank_stats, rank_check_bad;
+/* --list-off: a group with the ordered list off. */
+static int list_off;
 static unsigned int rank_uncounted_depth;	/* --rank-uncounted-depth */
 static int rank_root_split;	/* --rank-root-split */
 enum rank_read_mode { RANK_READ_NONE = 0, RANK_READ_COUNT, RANK_READ_NTH };
@@ -290,6 +292,7 @@ void show_usage(char **argv)
 	printf("  -u, --insert-unique           Add unique keys.\n");
 	printf("  -s, --insert-replace          Replace existing keys.\n");
 	printf("      [neither -u nor -s]       Add entries (supports redundant keys).\n");
+	printf("      --list-off                A group with the ordered list off.\n");
 	printf("      --steady-dup <mean>       Steady population: the writers keep\n");
 	printf("                                <mean> nodes per key of the write pool\n");
 	printf("                                (-N), in addition to -k.  Each writer\n");
@@ -1971,6 +1974,9 @@ int do_mt_test(void)
 	if (cds_ft_group_attr_set_writer_sync(attr, writer_sync)
 			!= CDS_FT_STATUS_OK)
 		abort();
+	if (list_off && cds_ft_group_attr_set_ordered_list(attr, false)
+			!= CDS_FT_STATUS_OK)
+		abort();
 	if (rank_stats && cds_ft_group_attr_set_rank_stats(attr, true)
 			!= CDS_FT_STATUS_OK)
 		abort();
@@ -1992,14 +1998,15 @@ int do_mt_test(void)
 	}
 	cds_ft_group_attr_destroy(attr);
 	printf("GROUP writer_sync=%s rank_stats=%d rank_uncounted_depth=%u "
-		"rank_root_split=%d\n",
+		"rank_root_split=%d ordered_list=%d\n",
 		cds_ft_group_writer_sync(test_ft_group) ==
 			CDS_FT_WRITER_LOCK_FINE ? "fine" :
 		cds_ft_group_writer_sync(test_ft_group) ==
 			CDS_FT_WRITER_LOCK_COARSE ? "coarse" : "external-sync",
 		(int) cds_ft_group_rank_stats(test_ft_group),
 		cds_ft_group_rank_uncounted_depth(test_ft_group),
-		(int) cds_ft_group_rank_root_split(test_ft_group));
+		(int) cds_ft_group_rank_root_split(test_ft_group),
+		(int) cds_ft_group_ordered_list(test_ft_group));
 	if (cds_ft_create(test_ft_group, NULL, &test_ft) < 0) {
 		cds_ft_group_destroy(test_ft_group);
 		printf("Error allocating Fractal Trie.\n");
@@ -2317,6 +2324,7 @@ enum {
 	OPT_RANK_UNCOUNTED_DEPTH,
 	OPT_RANK_ROOT_SPLIT,
 	OPT_STEADY_DUP,
+	OPT_LIST_OFF,
 };
 
 int main(int argc, char **argv)
@@ -2345,6 +2353,7 @@ int main(int argc, char **argv)
 		{ "key-mul",			required_argument,	NULL, 'm' },
 		{ "insert-unique",		no_argument,		NULL, 'u' },
 		{ "steady-dup",			required_argument,	NULL, OPT_STEADY_DUP },
+		{ "list-off",			no_argument,		NULL, OPT_LIST_OFF },
 		{ "insert-replace",		no_argument,		NULL, 's' },
 		{ "leak-detection",		no_argument,		NULL, 'l' },
 		{ "show-stats",			no_argument,		NULL, 'Z' },
@@ -2472,6 +2481,9 @@ int main(int argc, char **argv)
 			break;
 		case 's':
 			insert_replace = 1;
+			break;
+		case OPT_LIST_OFF:
+			list_off = 1;
 			break;
 		case 'l':
 			leak_detection = 1;
