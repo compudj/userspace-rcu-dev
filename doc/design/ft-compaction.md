@@ -85,7 +85,7 @@ middle.
 |---|---|---|
 | Internal nodes | yes | depth-first, along the keys in key order |
 | Compressed nodes, behind a plain pointer or a skip pointer | yes | with the internal nodes, in their own arena |
-| Cells | only with the ordered list on | key order |
+| Cells | always (list on or off) | key order |
 | External nodes | never | they belong to the application |
 
 ### The walk
@@ -99,9 +99,8 @@ the key.  At each node of the path:
   earlier, for a smaller key.  The walk goes on;
 - otherwise the node is moved now.
 
-At the end of the path, the cell of the key is moved, if the group
-keeps the ordered list.  With the list off, a pass leaves the cells
-where they are.
+At the end of the path, the cell of the key is moved, with the ordered
+list on or off (section 4).
 
 So the first key moves its whole path.  Each next key moves only the
 part of its path which it does not share with the keys before it.  The
@@ -195,7 +194,8 @@ When C is an external node, the compressed node moves and C stays.
 
 ### Cell (`ft_compact_relocate_cell()`)
 
-The copy takes the place of the old cell in the ordered list.  Three
+With the ordered list on, the copy takes the place of the old cell in
+the ordered list.  Three
 pointers change: the link of the previous cell, the link of the next
 cell, and the pointer from the head to its cell.
 
@@ -215,6 +215,14 @@ parent.
 
 The old cell keeps its own links until it is freed.  A reader which
 stands on it can still step to its neighbours.
+
+With the ordered list off, a cell has no links.  The move changes only
+the pointer from the head to its cell.  On a `FINE` trie, the move
+holds the lock of the old cell.  It also holds the lock of the node
+which holds the key's chain, as above.  It marks the old cell deleted
+in the same commit.  A remove also takes the lock of its cell and
+checks the mark.  So a remove which read the old cell retries.
+`COARSE` and exclusive tries take no cell lock.
 
 
 ## 5. Running beside writers
@@ -597,9 +605,6 @@ the number of keys, before and after a pass.
   again.  A writer which grows or shrinks it allocates the new copy
   from the general ranges.  Only the allocations of the compacting
   thread are routed, and only during a step.
-- A group with the ordered list off still has one cell per key.  A
-  pass does not move these cells, so they keep their old ranges
-  resident.
 - A key whose external node stores an invalid key length
   (`cds_ft_group_attr_set_key_len_offset()`) cannot be walked to.  The
   pass leaves its path in place and goes on.

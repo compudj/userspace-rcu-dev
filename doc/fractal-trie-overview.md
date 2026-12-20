@@ -484,8 +484,8 @@ links in a cell, and not in the application's node, has three reasons:
 
 A group can turn the ordered list off
 (`cds_ft_group_attr_set_ordered_list()`).  The cells keep their size.
-Only their links go unused.  Compaction does not move them (section
-10).  Section 11 gives the trade-off.
+Only their links go unused.  Compaction still moves the cells, so
+that their old ranges do not stay resident (section 10).  Section 11 gives the trade-off.
 
 ### Example
 
@@ -549,11 +549,14 @@ concern the rank queries of section 8:
 - with `cds_ft_group_attr_set_rank_reader_promote()`, a count, n-th or
   skip query may take node locks for a short time;
 - in a group with rekey and without rank statistics, an n-th or skip
-  query steps through the keys one by one.  While a rekey runs, it
-  takes the trie-wide writer lock, so that it does not count a moving
-  key twice or not at all.  Under `EXTERNAL_SYNC` the library has no
-  lock to take.  The application then keeps rekeys out of these
-  queries.
+  query steps through the keys one by one.  While a rekey runs, it may
+  take the trie-wide writer lock.  It first walks without a lock, and
+  checks a rekey commit counter.  If a rekey committed during the
+  walk, the walk starts again.  After 3 failed tries, it takes the
+  lock.  So it counts each moving key exactly once.  Beside other
+  writers its result is approximate, as when no rekey runs (section
+  8).  Under `EXTERNAL_SYNC` the library has no lock to
+  take.  The application then keeps rekeys out of these queries.
 
 ### Point lookups
 
@@ -644,6 +647,14 @@ descends again from the root by the key.
   steps of a walk, to the same state.  A walk beside writers is not a
   snapshot: a key inserted or removed during the walk may or may not
   be seen.
+- **One lookup can span several updates.**  A range lookup, or one
+  step of a walk, is not a snapshot either.  It reads each node
+  without a lock, so in-place updates (section 6) can change a node
+  while the lookup scans it.  The lookup can even read a node as empty
+  while the node holds children.  It then climbs and goes on to the
+  next key.  So it can skip a key inserted during the lookup and
+  return a key further away.  It never misses a key which was present
+  during the whole lookup.
 - **A removed node stays readable.**  A reader which already holds a
   node can keep reading it, and can keep following its `next`, until
   it leaves its read-side section.  This is why the application frees
@@ -654,7 +665,7 @@ descends again from the root by the key.
   lookups by key do this, and so do the range lookups,
   `cds_ft_next()` and `cds_ft_prev()`.  The n-th and skip queries do
   it when the group keeps rank statistics.  Without rank statistics,
-  they take the writer lock instead (above).  The count queries do
+  they check a rekey commit counter instead (above).  The count queries do
   neither.  Beside a rekey, as beside any writer, their result is the
   one section 8 gives.  The batch scans do
   not descend twice: they can skip keys while a rekey runs.  Only
@@ -1161,8 +1172,8 @@ does two things:
 1. It descends from the root along the key.  Each internal node and
    each compressed node on the path, which this pass has not moved
    yet, is copied to a fresh slot.
-2. If the group keeps the ordered list, it copies the cell of the key
-   to a fresh slot.  With the list off, the cells stay where they are.
+2. It copies the cell of the key to a fresh slot, with the ordered
+   list on or off.
 
 The fresh slots come from ranges which belong to the pass.  No other
 allocation lands in them.  So the copies are packed one after the
@@ -1330,7 +1341,7 @@ Each setter is `cds_ft_group_attr_set_<name>()`.
 | `lookup_optimization` | `SPECULATIVE` | The skip encoding: the fastest candidate and speculative lookups | The lookups which need the bytes of a run reach them through one more pointer; node addresses must have clear high bits.  `EAGER` favours the eager lookup |
 | `speculative_key_offset` | unset | Walks copy keys from the application's nodes | The stored-key contract of section 3 |
 | `key_len_offset` | unset | The same, for variable-length keys | A stored `size_t` length per node |
-| `ordered_list` | on | One load per step of an ordered walk; the batched walk; compaction packs the cells | Each insert or remove of a key also updates the list, and locks the neighbour keys.  Off: updates are faster and walks slower; memory use is the same; compaction leaves the cells in place |
+| `ordered_list` | on | One load per step of an ordered walk; the batched walk | Each insert or remove of a key also updates the list, and locks the neighbour keys.  Off: updates are faster and walks slower; memory use is the same |
 | `rekey` | off | `cds_ft_rekey_graft()` and `cds_ft_rekey_merge()` | The lookups by key and the range lookups carry the two-descent path, used while a rekey runs; so do the n-th and skip queries with rank statistics.  Under `EXTERNAL_SYNC` they always use it.  The trie cannot read stored keys (section 3) |
 | `rank_stats` | off | Fast count, n-th and skip queries | Each key insert or remove updates counts up to the root; writers meet there |
 | `rank_uncounted_depth` | 0 | Writers no longer meet at the top | Slower count queries; approximate beside writers |
