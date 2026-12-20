@@ -323,14 +323,15 @@ enum ft_descent_action ft_inequality_minmax_compressed(
 		 *    node's external_nodes;
 		 *  - the whole branch is detached.
 		 * Either way the compressed node itself is no longer
-		 * reachable when it becomes empty.
+		 * reachable when it becomes empty.  So observing NULL here
+		 * is a writer bug.  Abort loudly instead of silently
+		 * propagating a corrupt node_flag.
 		 *
-		 * The internal minmax == NULL case is different.  It is
-		 * transiently observable, and it is handled via going_up
-		 * above/below.  Here there is no race window in which a
-		 * reachable compressed node has cn->child == NULL.
-		 * Observing NULL here is a real bug.  Abort loudly instead
-		 * of silently propagating a corrupt node_flag.
+		 * An internal node is different: a min/max scan can read
+		 * one with no child while writers insert and remove in
+		 * place (see the empty-node case of ft_ineq_descend()).
+		 * That scan loads many slots, one at a time.  Here the
+		 * reader loads one word, which is never cleared in place.
 		 */
 		fprintf(stderr,
 			"BUG: cds_ft_lookup_inequality minmax: "
@@ -1701,8 +1702,9 @@ going_up:
 				/*
 				 * Seed the cursor at the found sibling
 				 * (depth @level, its shallow boundary)
-				 * before descend_children -> minmax.  A
-				 * transiently-empty first minmax step then
+				 * before descend_children -> minmax.  If
+				 * the first minmax step reads a node with no
+				 * child (see the empty-node case below), it
 				 * re-enters going-up with the cursor live.
 				 */
 				up_node = node_flag;
@@ -2169,20 +2171,28 @@ descend_children:
 		}
 #endif
 		/*
-		 * Transiently empty internal node (popcount/pigeon).  A
-		 * reader may observe every slot of a reachable internal
-		 * node as NULL.  The window is narrow: it is between a
-		 * writer's per-slot detach and the upward walk's
-		 * slot-replace at a higher ancestor.
+		 * The node has no child: climb out of it.  Back level one
+		 * step so that the going-up cursor resumes at the parent,
+		 * and let going_up find the next sibling at a higher level.
 		 *
-		 * Quiescently, reachable internal nodes have nr_child >= 1.
-		 * The upward walk prunes single-child chains wholesale and
-		 * replaces at the first multi-child ancestor.  So a
-		 * slot-emptied internal node is never left in place.
+		 * At rest, only the root has no child.  ft_detach_node()
+		 * replaces the whole single-child chain above a removed key
+		 * in one commit, at the first ancestor which keeps a child,
+		 * or at the root.
 		 *
-		 * Treat as "empty at this step" and let going_up find the
-		 * next sibling at a higher level.  Back level one step so
-		 * the going-up cursor resumes at the parent.
+		 * The scan takes no lock, so a non-root node can read as
+		 * empty here while it holds children.  The scan reads the
+		 * bitmap, then the slot of each set bit.  In between,
+		 * in-place removes (FEATURE_FT_DELETE_IN_PLACE) can clear
+		 * every slot which the scan will load.  An in-place insert
+		 * (FEATURE_FT_INSERT_IN_PLACE) lands where the scan has
+		 * already read, and keeps the node large enough for the
+		 * removes to stay in place.
+		 *
+		 * The climb is correct then: it misses only keys inserted or
+		 * removed during the lookup, which the reader contract
+		 * allows.  Tests also build a node which stays empty, with
+		 * _cds_ft_debug_empty_holder().
 		 */
 		if (caa_unlikely(!node_flag)) {
 			level--;
@@ -2234,10 +2244,9 @@ descend_children:
 	/*
 	 * Every break path in the descent loop sets node_flag to a
 	 * validated external (compressed-branch external child or
-	 * minmax-branch external return).  Transiently-empty
-	 * intermediate steps (non-root minmax == NULL above) do not
-	 * reach this assert.  They jump to going_up and re-enter the
-	 * search at a higher level.
+	 * minmax-branch external return).  An empty node (minmax ==
+	 * NULL above) does not reach this assert: it jumps to going_up
+	 * and re-enters the search at a higher level.
 	 */
 	assert(ft_node_ptr(node_flag));
 	ret_node = (struct cds_ft_node *) node_flag;

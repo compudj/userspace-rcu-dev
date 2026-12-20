@@ -1042,15 +1042,10 @@ void *_cds_ft_debug_child_at(struct cds_ft *ft, const uint8_t *key,
  * TEST-ONLY: strip @leaf's holder of every child, and leave the holder itself
  * WIRED where it is.  This is the "dead interior node" shape.
  *
- * Why a hook, and not a test that provokes the shape: the shape is the output
- * of a library DEFECT.  Once the defect is fixed, no sequence of public calls
- * produces it.  The reader code that copes with it then becomes untestable.
- *
- * It was untested.  A counter on ft-inequality.h's empty-subtree arm reads
- * ZERO across ft_unit and ft_inv in every list mode.  That arm decides what
- * an ordered walk does when it descends into a childless internal.  An
- * unexercised arm is where the next defect of this class hides.  The
- * compressed-parent one hid behind a comment claiming zero hits.
+ * Why a hook, and not a test that provokes the shape: with correct writers,
+ * no non-root node is left with no child at rest.  A min/max scan can read a
+ * node as empty while in-place writers race with it, but only during that
+ * scan.  This hook keeps the node empty for as long as a test needs.
  *
  * The holder's external children are handed back through @out, not freed.
  * They are CALLER-OWNED nodes (the application allocated them), so the

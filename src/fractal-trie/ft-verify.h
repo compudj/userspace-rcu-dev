@@ -1249,18 +1249,15 @@ int ft_verify_node_recursive(const struct cds_ft *ft, FILE *out,
 		 * slot round-trip and skip encoding.  So before this check
 		 * the state was verify-clean.
 		 *
-		 * ft-inequality.h's empty-subtree arm relies on the absence
-		 * of such a node BY NAME.  It says: "quiescently, reachable
-		 * internal nodes have nr_child >= 1 (the upward walk prunes
-		 * single-child chains wholesale ... so a slot-emptied
-		 * internal is never left in place)".  On that premise it
-		 * treats an empty node as "empty at this step" and climbs.
+		 * At rest, only the root has no child: ft_detach_node()
+		 * prunes single-child chains in one commit.  A lookup can
+		 * read a node as empty while in-place writers race with
+		 * it, but that node still holds children.
 		 *
-		 * When the premise breaks, the ordered walk either re-enters
-		 * the same branch forever or skips the remaining subtree.
-		 * Exact-key lookup still finds every key, which is why
-		 * nothing else reports it.  So the validator has to be the
-		 * one that names it.
+		 * Readers cope with an empty node at rest: the empty-node
+		 * case of ft-inequality.h climbs out of it.  Exact-key
+		 * lookup still finds every key.  So no reader reports it,
+		 * and the validator has to be the one that names it.
 		 *
 		 * The root is exempt: an empty trie is exactly this shape.
 		 */

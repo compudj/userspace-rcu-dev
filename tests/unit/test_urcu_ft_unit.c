@@ -44219,18 +44219,16 @@ out:
 /*
  * An ordered walk must get PAST a reachable internal node that holds nothing.
  *
- * ft-inequality.h has an arm for exactly that node ("transiently empty internal
- * node ... treat as empty at this step and let going_up find the next sibling at
- * a higher level"), and a counter on it reads ZERO across this suite and ft_inv
- * in every list mode -- the code that decides what a walk does when it lands on
- * a childless internal has never run under test.  It is not academic: such a
- * node was produced for real by a detach that published a fresh childless
- * internal at a non-root, and the reader symptom was silent enumeration loss
- * (keys still findable by exact key, invisible to the walk).
+ * ft-inequality.h has an arm for exactly that node: the empty-node case of
+ * the min/max descent, which lets going_up find the next sibling at a
+ * higher level.  It is not academic: such a node was produced for real by
+ * a detach that published a fresh childless internal at a non-root, and
+ * the reader symptom was silent enumeration loss (keys still findable by
+ * exact key, invisible to the walk).
  *
- * The shape cannot be built through the public API -- that is the point of
- * having fixed the producer -- so _cds_ft_debug_empty_holder strips a holder of
- * its children and leaves it wired, handing back the caller-owned leaves.
+ * No sequence of public calls leaves this shape at rest -- that is the point
+ * of having fixed the producer.  So _cds_ft_debug_empty_holder strips a holder
+ * of its children and leaves it wired, handing back the caller-owned leaves.
  *
  * The empty node is placed BELOW the surviving key in trie order so a
  * first-to-last walk descends into it before it has anything else to return:
