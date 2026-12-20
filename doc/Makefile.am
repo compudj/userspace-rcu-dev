@@ -10,4 +10,5 @@ dist_doc_DATA = rcu-api.md \
 		uatomic-api.md \
 		fractal-trie-design.txt \
 		fractal-trie-design-combination.txt \
-		fractal-trie-locking.txt
+		fractal-trie-locking.txt \
+		fractal-trie-overview.md
