@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (590 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (591 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (510 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (511 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -64103,6 +64103,116 @@ static int test_rank_walk_deep_run_after_move(void)
 	return ret;
 }
 
+/*
+ * test_rank_walk_try_caps_restarts: the lookup_first or lookup_last which
+ * starts an unlocked try of a rank walk must give up when its passes keep
+ * restarting from the root.  A stream of merge commits can cause such restarts.
+ * They count against the same cap as disagreeing pass pairs.
+ *
+ * The trie has 8 keys and rank statistics off.  A raised move gate
+ * (_cds_ft_debug_move_gate_only_enter) makes lookup_nth and lookup_nth_last run
+ * unlocked tries.  Their first lookup then runs two passes.
+ * _cds_ft_debug_ineq_force_restarts() makes the next RWS_FORCED entries into
+ * the descent restart from the root, as a merge would.
+ *
+ * Each try must give up at FT_RANK_WALK_STEP_RETRIES restarts.  The walk then
+ * fails its 3 tries and takes the lock.  The test fails unless:
+ *  - the walk failed 3 tries and fell back to the lock once;
+ *  - the cap ended each of the 3 tries;
+ *  - the walk ends at key 1 (lookup_nth) or key 6 (lookup_nth_last).
+ * The hook exists only in an rcu-debug build.  Other builds skip the test.
+ */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int _cds_ft_debug_ineq_force_restarts(unsigned int nr);
+#ifdef __cplusplus
+}
+#endif
+
+#define RWS_FORCED	1000
+
+static int test_rank_walk_try_caps_restarts(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	struct cds_ft *ft;
+	unsigned int i, last;
+	int ret = 0;
+
+	if (!_cds_ft_debug_ineq_force_restarts(0) ||
+			!_cds_ft_debug_rank_walk_fail_tries(0)) {
+		diag("rank walk restart cap: needs an rcu-debug build; "
+			"skipped");
+		return 0;
+	}
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, false) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	cds_ft_make_shared(ft);
+	for (i = 0; i < 8; i++) {
+		uint8_t key[8];
+
+		memcpy(key, "rwsforc", 7);
+		key[7] = (uint8_t) ('0' + i);
+		rcu_read_lock();
+		if (cds_ft_insert(ft, key, 8, &node_alloc(i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	_cds_ft_debug_move_gate_only_enter(ft);
+	for (last = 0; last < 2; last++) {
+		unsigned long c0[RWF_C_NR], c1[RWF_C_NR];
+		const char *what = last ? "lookup_nth_last" : "lookup_nth";
+		uint8_t got[8];
+		size_t kl = 0;
+		enum cds_ft_status st;
+
+		_cds_ft_debug_rank_pass_counts(c0, RWF_C_NR);
+		rcu_read_lock();
+		(void) _cds_ft_debug_ineq_force_restarts(RWS_FORCED);
+		st = last ? cds_ft_lookup_nth_last(ft, it, 1) :
+				cds_ft_lookup_nth(ft, it, 1);
+		(void) _cds_ft_debug_ineq_force_restarts(0);
+		if (st != CDS_FT_STATUS_OK ||
+				cds_ft_iter_get_key(it, got, sizeof(got), &kl) !=
+					CDS_FT_STATUS_OK ||
+				kl != 8 || memcmp(got, "rwsforc", 7) ||
+				got[7] != (last ? '6' : '1')) {
+			fprintf(stderr, "# rank walk restart cap, %s: status "
+				"%d, wrong key\n", what, (int) st);
+			ret = -1;
+		}
+		rcu_read_unlock();
+		_cds_ft_debug_rank_pass_counts(c1, RWF_C_NR);
+		fprintf(stderr, "# rank walk restart cap, %s: failed tries "
+			"%lu, fallbacks %lu, retry cap %lu\n", what,
+			c1[RWF_C_RETRY] - c0[RWF_C_RETRY],
+			c1[RWF_C_FALLBACK] - c0[RWF_C_FALLBACK],
+			c1[RWF_C_RETRY_CAP] - c0[RWF_C_RETRY_CAP]);
+		if (c1[RWF_C_RETRY] - c0[RWF_C_RETRY] != RWF_TRIES ||
+				c1[RWF_C_FALLBACK] - c0[RWF_C_FALLBACK] != 1 ||
+				c1[RWF_C_RETRY_CAP] - c0[RWF_C_RETRY_CAP] !=
+					RWF_TRIES)
+			ret = -1;
+		rcu_quiescent_state();
+	}
+	_cds_ft_debug_move_gate_only_exit(ft);
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -64173,6 +64283,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_walk_plain_step_minmax_level);
 	RUN_TEST(test_rank_walk_plain_step_cell_carry);
 	RUN_TEST(test_rank_walk_deep_run_after_move);
+	RUN_TEST(test_rank_walk_try_caps_restarts);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);

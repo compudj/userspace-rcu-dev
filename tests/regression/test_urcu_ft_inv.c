@@ -38119,17 +38119,41 @@ static int inv_rank_bulk_vs_writers(void)
  * from the last key crosses B.  The skip walks start at a base key and may
  * run into A or B.
  *
- * The [len] run moves the sets between two prefixes of different lengths:
+ * The [len] runs move the sets between two prefixes of different lengths:
  * 00 00 00 (keys of 8 bytes) and 00 01 (keys of 7 bytes) for A, F0 00 00
  * and F0 01 for B.  Both stay below (A) or above (B) every base key.  A
  * step which straddles a move to the shorter prefix can then meet a torn
  * climb or a stale skip slot.  The check maps a 7-byte key back to its
- * 8-byte form.
+ * 8-byte form.  They run with the ordered list on and off.
+ *
+ * After each walk which is checked exactly and ends on a fixed key, the reader
+ * takes one more step.  It uses cds_ft_next() after a forward walk and
+ * cds_ft_prev() after a backward one, and checks the key of the next rank.
+ * This checks the position which the walk left in the iterator, not only its
+ * key.  If the walk ended in set A or B, the set may move before the step.  The
+ * step then descends from a key which is gone, and returns the neighbour of
+ * that key in the set's other place.  The check accepts that key too, so it
+ * cannot tell it from a step which returned it wrongly.
+ *
+ * A point writer inserts and removes up to RKSEQ_CHURN churn keys, F8 00 00 00
+ * 00 00 00 i for i below RKSEQ_CHURN.  The test checks that unlocked tries stay
+ * exact beside its commits, which do not change the rekey commit count.  The
+ * churn keys sort above every other key and are in no moved subtree.  So the
+ * ranks of the fixed keys (the base keys and sets A and B) from the bottom do
+ * not change.  The ranks from the top, and the ranks past the fixed keys,
+ * depend on how many churn keys are present.  The writer brackets each change
+ * with a sequence count (@churn_gen).  A reader which saw the count even and
+ * unchanged across its walk knows how many churn keys are present.  It then
+ * checks those ranks exactly.  Otherwise it accepts a churn key or the end
+ * there.  A lookup_nth_last result then only has to be within RKSEQ_CHURN ranks
+ * of the fixed key.  The writer pauses after every 8 changes, so that readers
+ * also see windows with no change.
  *
  * In a build with the rank counts, the test also checks that some
  * unlocked tries passed, which shows that the path under test ran.  It
  * checks that some tries failed, which shows that a rekey committed
- * during a try.  It reports the fallbacks to the lock.  Red controls:
+ * during a try.  It reports the fallbacks to the lock.  A build without
+ * the counts says so, and checks only the results.  Red controls:
  * FT_RED_RANK_WALK_NOVALIDATE and FT_RED_RANK_WALK_NOSEQ must make this
  * test fail.
  */
@@ -38137,6 +38161,9 @@ static int inv_rank_bulk_vs_writers(void)
 #define RKSEQ_MOVE	256
 #define RKSEQ_TOTAL	(RKSEQ_BASE + 2 * RKSEQ_MOVE)
 #define RKSEQ_READERS	4
+#define RKSEQ_CHURN	4
+/* A rank below the lowest key. */
+#define RKSEQ_BELOW	ULONG_MAX
 
 /*
  * FT_RD_WALK_SEQ_OK and the entries after it follow the RSK_A_* arms in
@@ -38157,7 +38184,12 @@ struct rkseq_ctx {
 	unsigned long reads[RKSEQ_READERS][4];	/* per op kind */
 	unsigned long bad;
 	unsigned int rid, kid;
-	bool len_change;	/* the [len] run */
+	bool len_change;	/* the [len] runs */
+	/* The point writer: odd @churn_gen while it changes a churn key. */
+	unsigned long churn_gen;
+	int churn_nr;		/* churn keys present */
+	unsigned long churn_ops, unchecked, steps_after, steps_moved;
+	struct ft_test_node *churn[RKSEQ_CHURN];
 };
 
 static uint64_t rkseq_base(unsigned int i)
@@ -38191,23 +38223,45 @@ static uint64_t rkseq_rank_key(unsigned long r)
 	return (0xF00000ULL << 40) | rkseq_suffix(r);
 }
 
+/* The churn key @i of the point writer. */
+static void rkseq_churn_key(unsigned int i, uint8_t *k)
+{
+	rkseq_bytes((0xF8ULL << 56) | i, k);
+}
+
 /*
  * Check that @iter holds the key of rank @r.  The p byte (the third) of a
- * moved key may be 0 or 1.
+ * moved key may be 0 or 1.  @m is the number of churn keys present, or
+ * -1 if the point writer changed one during the walk.  Ranks from
+ * RKSEQ_TOTAL to RKSEQ_TOTAL + @m - 1 are churn keys.  Any churn key is
+ * accepted there: the test checks the fixed keys.
  */
 static int rkseq_check(struct rkseq_ctx *c, struct cds_ft_iter *iter,
 		enum cds_ft_status st, unsigned long r, const char *op,
-		unsigned long n)
+		unsigned long n, int m)
 {
 	uint8_t want[8], got[8];
 	size_t kl = 0;
 
 	if (r >= RKSEQ_TOTAL) {
-		if (st == CDS_FT_STATUS_NOT_FOUND)
+		bool churn = st == CDS_FT_STATUS_OK &&
+			cds_ft_iter_get_key(iter, got, sizeof(got), &kl) ==
+				CDS_FT_STATUS_OK && kl == 8 &&
+			got[0] == 0xF8;
+
+		if (r != RKSEQ_BELOW && m < 0 &&
+				(churn || st == CDS_FT_STATUS_NOT_FOUND))
 			return 0;
+		if (r != RKSEQ_BELOW && m >= 0 &&
+				r < RKSEQ_TOTAL + (unsigned long) m) {
+			if (churn)
+				return 0;
+		} else if (st == CDS_FT_STATUS_NOT_FOUND) {
+			return 0;
+		}
 		report_violation("inv_rank_walk_seq_vs_rekey",
-			"%s(%lu): rank %lu is out of range, status %d", op, n,
-			r, (int) st);
+			"%s(%lu): rank %lu past the fixed keys, %d churn keys: "
+			"status %d", op, n, r, m, (int) st);
 		return -1;
 	}
 	if (st == CDS_FT_STATUS_OK && c->len_change &&
@@ -38245,6 +38299,58 @@ bad:
 	return -1;
 }
 
+/*
+ * Return true if @iter holds the fixed key of rank @r (below
+ * RKSEQ_TOTAL), as rkseq_check() would accept it, without a report.
+ */
+static bool rkseq_key_is(struct rkseq_ctx *c, struct cds_ft_iter *iter,
+		enum cds_ft_status st, unsigned long r)
+{
+	uint8_t want[8], got[8];
+	size_t kl = 0;
+	bool moved = r < RKSEQ_MOVE || r >= RKSEQ_MOVE + RKSEQ_BASE;
+
+	if (st != CDS_FT_STATUS_OK ||
+			cds_ft_iter_get_key(iter, got, sizeof(got), &kl) !=
+				CDS_FT_STATUS_OK)
+		return false;
+	if (moved && c->len_change && kl == 7 && got[1] == 1) {
+		memmove(got + 3, got + 2, 5);
+		got[1] = 0;
+		got[2] = 0;
+		kl = 8;
+	}
+	if (kl != 8)
+		return false;
+	if (moved) {
+		if (got[2] > (c->len_change ? 0 : 1))
+			return false;
+		got[2] = 0;
+	}
+	rkseq_bytes(rkseq_rank_key(r), want);
+	return memcmp(want, got, 8) == 0;
+}
+
+/*
+ * Return true if @iter holds rank @alt, without a report: the fixed key
+ * of that rank, or the end for RKSEQ_BELOW, or a churn key or the end
+ * past the fixed keys.
+ */
+static bool rkseq_alt_ok(struct rkseq_ctx *c, struct cds_ft_iter *iter,
+		enum cds_ft_status st, unsigned long alt)
+{
+	uint8_t got[8];
+	size_t kl = 0;
+
+	if (alt < RKSEQ_TOTAL)
+		return rkseq_key_is(c, iter, st, alt);
+	if (st == CDS_FT_STATUS_NOT_FOUND)
+		return true;
+	return alt != RKSEQ_BELOW && st == CDS_FT_STATUS_OK &&
+		cds_ft_iter_get_key(iter, got, sizeof(got), &kl) ==
+			CDS_FT_STATUS_OK && kl == 8 && got[0] == 0xF8;
+}
+
 static void *rkseq_reader(void *arg)
 {
 	struct rkseq_ctx *c = (struct rkseq_ctx *) arg;
@@ -38258,10 +38364,15 @@ static void *rkseq_reader(void *arg)
 	while (!uatomic_load(&c->stop)) {
 		unsigned int kind = rand_r(&seed) % 4;
 		unsigned long n = rand_r(&seed) % (RKSEQ_TOTAL + 2);
-		unsigned long r = 0;
+		unsigned long r = 0, g0;
 		enum cds_ft_status st;
 		const char *op = "";
+		int m;
 
+		/* The churn keys present, if no change overlaps the walk. */
+		g0 = uatomic_read(&c->churn_gen);
+		cmm_smp_mb();
+		m = (g0 & 1) ? -1 : (int) uatomic_read(&c->churn_nr);
 		rcu_read_lock();
 		switch (kind) {
 		case 0:
@@ -38272,7 +38383,6 @@ static void *rkseq_reader(void *arg)
 		case 1:
 			op = "lookup_nth_last";
 			st = cds_ft_lookup_nth_last(c->ft, iter, n);
-			r = n < RKSEQ_TOTAL ? RKSEQ_TOTAL - 1 - n : RKSEQ_TOTAL;
 			break;
 		default: {
 			/* Start at a base key, then skip @n. */
@@ -38297,15 +38407,107 @@ static void *rkseq_reader(void *arg)
 				op = "iter_skip_reverse";
 				st = cds_ft_iter_skip_reverse(c->ft, iter, n);
 				r = n <= RKSEQ_MOVE + b ? RKSEQ_MOVE + b - n :
-					RKSEQ_TOTAL;
+					RKSEQ_BELOW;
 			}
-			if (r > RKSEQ_TOTAL)
-				r = RKSEQ_TOTAL;
 			break;
 		}
 		}
-		if (*op && rkseq_check(c, iter, st, r, op, n))
+		cmm_smp_mb();
+		if (uatomic_read(&c->churn_gen) != g0)
+			m = -1;
+		if (kind == 1) {
+			/* The rank from the bottom needs the churn count. */
+			if (m < 0) {
+				/*
+				 * The churn count is unknown: 0 to RKSEQ_CHURN.
+				 * Accept a churn key or the end.  Accept also a
+				 * fixed key whose rank fits one of these
+				 * counts.
+				 */
+				unsigned int d;
+				uint8_t got[8];
+				size_t kl = 0;
+				bool ok = st == CDS_FT_STATUS_NOT_FOUND ||
+					(st == CDS_FT_STATUS_OK &&
+					 cds_ft_iter_get_key(iter, got,
+						sizeof(got), &kl) ==
+						CDS_FT_STATUS_OK &&
+					 kl == 8 && got[0] == 0xF8);
+
+				for (d = 0; !ok && d <= RKSEQ_CHURN; d++)
+					if (n <= RKSEQ_TOTAL - 1 + d)
+						ok = rkseq_key_is(c, iter, st,
+							RKSEQ_TOTAL - 1 + d - n);
+				if (!ok) {
+					report_violation(
+						"inv_rank_walk_seq_vs_rekey",
+						"lookup_nth_last(%lu): not within "
+						"%u ranks of the fixed key, status "
+						"%d", n, RKSEQ_CHURN, (int) st);
+					uatomic_inc(&c->bad);
+				}
+				c->unchecked++;
+				op = "";
+			} else {
+				r = n < RKSEQ_TOTAL + (unsigned long) m ?
+					RKSEQ_TOTAL + m - 1 - n : RKSEQ_BELOW;
+			}
+		}
+		if (*op && rkseq_check(c, iter, st, r, op, n, m)) {
 			uatomic_inc(&c->bad);
+		} else if (*op && st == CDS_FT_STATUS_OK && r < RKSEQ_TOTAL) {
+			/*
+			 * One more step from the position which the walk left:
+			 * the next rank up after a forward walk, down after a
+			 * backward one.
+			 */
+			bool fwd = kind == 0 || kind == 2;
+			bool moved = r < RKSEQ_MOVE ||
+				r >= RKSEQ_MOVE + RKSEQ_BASE;
+			unsigned long alt = RKSEQ_TOTAL, lo, hi;
+			int k = -1;
+
+			if (moved) {
+				uint8_t got[8];
+				size_t kl = 0;
+
+				if (cds_ft_iter_get_key(iter, got, sizeof(got),
+						&kl) == CDS_FT_STATUS_OK)
+					k = c->len_change ? kl == 7 : got[2];
+				lo = r < RKSEQ_MOVE ? 0 : RKSEQ_MOVE + RKSEQ_BASE;
+				hi = lo + RKSEQ_MOVE - 1;
+				/*
+				 * The step descends from the key which the
+				 * walk left.  If the set moved since, that key
+				 * is gone, and the step returns the neighbour
+				 * of the key in the set's other place: the
+				 * set's first or last key, or the key just
+				 * outside the set.
+				 */
+				if (fwd)
+					alt = k == 0 ? lo : hi + 1;
+				else
+					alt = k == 1 ? hi :
+						(lo ? lo - 1 : RKSEQ_BELOW);
+			}
+
+			g0 = uatomic_read(&c->churn_gen);
+			cmm_smp_mb();
+			m = (g0 & 1) ? -1 : (int) uatomic_read(&c->churn_nr);
+			st = fwd ? cds_ft_next(c->ft, iter) :
+					cds_ft_prev(c->ft, iter);
+			cmm_smp_mb();
+			if (uatomic_read(&c->churn_gen) != g0)
+				m = -1;
+			if (k >= 0 && rkseq_alt_ok(c, iter, st, alt))
+				c->steps_moved++;
+			else if (rkseq_check(c, iter, st,
+					fwd ? r + 1 : (r ? r - 1 : RKSEQ_BELOW),
+					fwd ? "next after a walk" :
+						"prev after a walk", r, m))
+				uatomic_inc(&c->bad);
+			c->steps_after++;
+		}
 		rcu_read_unlock();
 		c->reads[id][kind]++;
 		rcu_quiescent_state();
@@ -38353,12 +38555,71 @@ static void *rkseq_rekeyer(void *arg)
 	return NULL;
 }
 
+/*
+ * The point writer: insert a random churn key if it is absent, else remove it.
+ * Bracket each change with @churn_gen (odd during the change).
+ */
+static void *rkseq_churner(void *arg)
+{
+	struct rkseq_ctx *c = (struct rkseq_ctx *) arg;
+	unsigned int seed = 0x9e3779b9u;
+	struct cds_ft_iter *iter;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(c->ft, &iter) < 0)
+		abort();
+	while (!uatomic_load(&c->stop)) {
+		unsigned int i = rand_r(&seed) % RKSEQ_CHURN;
+		enum cds_ft_status st;
+		uint8_t k[8];
+
+		rkseq_churn_key(i, k);
+		(void) uatomic_add_return(&c->churn_gen, 1);
+		rcu_read_lock();
+		if (!c->churn[i]) {
+			c->churn[i] = node_alloc(0xF8);
+			memcpy(c->churn[i]->okey, k, sizeof(k));
+			st = cds_ft_insert(c->ft, k, 8, &c->churn[i]->node);
+			if (st == CDS_FT_STATUS_OK)
+				uatomic_set(&c->churn_nr, c->churn_nr + 1);
+		} else {
+			cds_ft_iter_set_key(iter, k, 8);
+			cds_ft_lookup(c->ft, iter);
+			st = cds_ft_remove(c->ft, iter, &c->churn[i]->node);
+			if (st == CDS_FT_STATUS_OK) {
+				node_free_rcu(c->churn[i]);
+				c->churn[i] = NULL;
+				uatomic_set(&c->churn_nr, c->churn_nr - 1);
+			}
+		}
+		rcu_read_unlock();
+		(void) uatomic_add_return(&c->churn_gen, 1);
+		if (st != CDS_FT_STATUS_OK) {
+			report_violation("inv_rank_walk_seq_vs_rekey",
+				"point writer: %s", cds_ft_status_to_string(st));
+			uatomic_inc(&c->rekey_errs);
+			break;
+		}
+		c->churn_ops++;
+		rcu_quiescent_state();
+		/* Leave windows with no change, so that readers check exactly. */
+		if (!(c->churn_ops & 7)) {
+			rcu_thread_offline();
+			usleep(2000);
+			rcu_thread_online();
+		}
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
 static int rkseq_run(const char *name, bool list, bool len_change)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
 	struct rkseq_ctx c;
-	pthread_t r[RKSEQ_READERS], k[2];
+	pthread_t r[RKSEQ_READERS], k[2], w;
 	unsigned long a0[RKSEQ_A_NR], a1[RKSEQ_A_NR], reads[4] = { 0 };
 	unsigned long ms = DEFAULT_DURATION_MS * 10;
 	struct timespec t0;
@@ -38402,6 +38663,8 @@ static int rkseq_run(const char *name, bool list, bool len_change)
 	for (i = 0; i < 2; i++)
 		if (pthread_create(&k[i], NULL, rkseq_rekeyer, &c))
 			abort();
+	if (pthread_create(&w, NULL, rkseq_churner, &c))
+		abort();
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (elapsed_ms(&t0) < ms && !uatomic_load(&c.bad) &&
 			!c.rekey_errs) {
@@ -38415,6 +38678,7 @@ static int rkseq_run(const char *name, bool list, bool len_change)
 		pthread_join(r[i], NULL);
 	for (i = 0; i < 2; i++)
 		pthread_join(k[i], NULL);
+	pthread_join(w, NULL);
 	rcu_thread_online();
 	_cds_ft_debug_rank_pass_counts(a1, RKSEQ_A_NR);
 	for (i = 0; i < RKSEQ_READERS; i++)
@@ -38422,14 +38686,21 @@ static int rkseq_run(const char *name, bool list, bool len_change)
 			reads[j] += c.reads[i][j];
 	fprintf(stderr, "# %s: rekeys A=%lu B=%lu reads nth=%lu nth_last=%lu "
 		"skip_fwd=%lu skip_rev=%lu bad=%lu unlocked_ok=%lu "
-		"failed_tries=%lu fallbacks=%lu torn_steps=%lu%s\n", name,
+		"failed_tries=%lu fallbacks=%lu torn_steps=%lu\n", name,
 		c.rekeys[0], c.rekeys[1],
 		reads[0], reads[1], reads[2], reads[3], c.bad,
 		a1[RKSEQ_A_OK] - a0[RKSEQ_A_OK],
 		a1[RKSEQ_A_RETRY] - a0[RKSEQ_A_RETRY],
 		a1[RKSEQ_A_FALLBACK] - a0[RKSEQ_A_FALLBACK],
-		a1[RKSEQ_A_TORN] - a0[RKSEQ_A_TORN],
-		counted ? "" : " (no counts in this build)");
+		a1[RKSEQ_A_TORN] - a0[RKSEQ_A_TORN]);
+	fprintf(stderr, "# %s: point writer ops=%lu, steps after a walk=%lu "
+		"(%lu matched the neighbour after a move), nth_last within RKSEQ_CHURN "
+		"ranks only (churn during the walk)=%lu\n", name,
+		c.churn_ops, c.steps_after, c.steps_moved, c.unchecked);
+	if (!counted)
+		fprintf(stderr, "# %s: no rank counts in this build: the try "
+			"counts above read 0, and the test does not check that "
+			"the unlocked path ran\n", name);
 	if (counted)
 		fprintf(stderr, "# %s: steps by retries "
 			"(disagreeing pass pairs and restarts): "
@@ -38445,7 +38716,8 @@ static int rkseq_run(const char *name, bool list, bool len_change)
 			a1[RKSEQ_A_RETRIES_64] - a0[RKSEQ_A_RETRIES_64],
 			a1[RKSEQ_A_RETRIES_MAX],
 			a1[RKSEQ_A_RETRY_CAP] - a0[RKSEQ_A_RETRY_CAP]);
-	if (c.bad || c.rekey_errs || !c.rekeys[0] || !c.rekeys[1])
+	if (c.bad || c.rekey_errs || !c.rekeys[0] || !c.rekeys[1] ||
+			!c.churn_ops || !c.steps_after)
 		ret = -1;
 	/* Check that the unlocked path ran. */
 	if (counted && a1[RKSEQ_A_OK] == a0[RKSEQ_A_OK]) {
@@ -38459,9 +38731,10 @@ static int rkseq_run(const char *name, bool list, bool len_change)
 			"crossed a try\n", name);
 		ret = -1;
 	}
-	if (cds_ft_count_keys(c.ft) != RKSEQ_TOTAL) {
-		fprintf(stderr, "# %s: %lu keys, want %u\n", name,
-			cds_ft_count_keys(c.ft), RKSEQ_TOTAL);
+	if (cds_ft_count_keys(c.ft) != RKSEQ_TOTAL + (unsigned long) c.churn_nr) {
+		fprintf(stderr, "# %s: %lu keys, want %lu\n", name,
+			cds_ft_count_keys(c.ft),
+			RKSEQ_TOTAL + (unsigned long) c.churn_nr);
 		ret = -1;
 	}
 	if (drain_and_destroy(c.ft, group))
@@ -38479,6 +38752,8 @@ static int inv_rank_walk_seq_vs_rekey(void)
 	if (rkseq_run("inv_rank_walk_seq_vs_rekey[nolist]", false, false))
 		ret = -1;
 	if (rkseq_run("inv_rank_walk_seq_vs_rekey[len-nolist]", false, true))
+		ret = -1;
+	if (rkseq_run("inv_rank_walk_seq_vs_rekey[len-list]", true, true))
 		ret = -1;
 	return ret;
 }
