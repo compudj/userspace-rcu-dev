@@ -4871,7 +4871,9 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
  * When the key comes from the trie structure, a member's key is read through
  * its head: the function walks the chain back to the head.  So its cost grows
  * with the member's position in the chain.  To get the key of every member of
- * a long chain, get the head's key once rather than each member's.
+ * a long chain, get the head's key once rather than each member's.  The walk
+ * has no hop limit.  In a debug build (--enable-rcu-debug), a walk which
+ * reaches 2^20 hops prints one report on stderr.  The result does not change.
  *
  * RCU CONTRACT: @node is valid only while the RCU read-side lock that
  * produced it is held CONTINUOUSLY.  The same holds for the trie structure
@@ -4887,11 +4889,8 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
  * stored key length is above the group's maximum
  * (cds_ft_group_attr_set_key_len_offset()).
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if the buffer is too small.
- * Returns CDS_FT_STATUS_NOT_FOUND, when the key comes from the trie
- * structure, in two cases:
- * - @node was removed from @ft;
- * - @node is a member more than 2^20 nodes after the head of its chain.
- *   The walk back to the head stops there.
+ * Returns CDS_FT_STATUS_NOT_FOUND when the key comes from the trie structure
+ * and @node was removed from @ft.
  * Returns CDS_FT_STATUS_BUSY_ERROR when the key comes from the trie
  * structure and bulk operations on @ft (graft, graft_swap, detach, merge,
  * rekey) kept running while it read the key.  Such an operation can move

@@ -643,6 +643,22 @@ void _cds_ft_debug_move_gate_only_exit(struct cds_ft *ft)
 }
 
 /*
+ * Set the hop count at which a debug build reports a walk along a duplicate
+ * chain (ft_chain_hop_note).  0 restores the default, 2^20.  A test sets it
+ * low to reach it with a short chain.  It does nothing in a release build.
+ * TEST/DEBUG, NOT public API.
+ */
+void _cds_ft_debug_chain_hops_report_set(unsigned long hops)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	CMM_STORE_SHARED(ft_chain_hops_report_at,
+		hops ? hops : FT_EXT_CHAIN_HOPS_REPORT);
+#else
+	(void) hops;
+#endif
+}
+
+/*
  * TEST/DEBUG (coherent-rekey sub-step 2, NOT public API).
  *
  * Return the trie root as an opaque address.  A test uses it to observe that

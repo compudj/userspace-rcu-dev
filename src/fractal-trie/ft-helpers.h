@@ -2530,17 +2530,60 @@ static void ft_parent_rcu_violation(struct cds_ft *ft,
  * in all build configs.
  */
 /*
- * Member-to-head hops an up-walk tolerates before declaring the chain
- * pathological.  A duplicate chain is unbounded; a cycle is not a shape any
- * writer publishes, so this is a defensive bound, not a design limit.
+ * A duplicate chain has no length limit: the caller decides how many
+ * duplicates a key may have.  So a walk along a chain has no hop limit
+ * either, and its cost is O(chain length).
+ *
+ * A debug build prints a report when a walk reaches ft_chain_hops_report_at
+ * hops, once per walk.  The walk goes on, and returns the same result.  No
+ * writer publishes a cycle.  So a report means a very long chain, or a cycle
+ * which the walk will never leave.
+ *
+ * _cds_ft_debug_chain_hops_report_set changes the threshold, so that a test
+ * can reach it with a short chain.
  */
-#define FT_EXT_CHAIN_HOPS_MAX	(1UL << 20)
+#define FT_EXT_CHAIN_HOPS_REPORT	(1UL << 20)
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+# include <stdio.h>
+
+static unsigned long ft_chain_hops_report_at = FT_EXT_CHAIN_HOPS_REPORT;
+
+static __attribute__((noinline, cold))
+void ft_chain_hops_report(const struct cds_ft *ft,
+		const struct cds_ft_node *node, unsigned long hops,
+		const char *site)
+{
+	fprintf(stderr, "FT CHAIN HOPS: cds_ft=%p node=%p: %s walked %lu "
+		"hops along a duplicate chain.  The walk goes on.\n",
+		(const void *) ft, (const void *) node, site, hops);
+	fflush(stderr);
+}
+
+/* Report the walk when @hops reaches the threshold.  Call it after each hop. */
+static inline
+void ft_chain_hop_note(const struct cds_ft *ft,
+		const struct cds_ft_node *node, unsigned long hops,
+		const char *site)
+{
+	if (caa_unlikely(hops == CMM_LOAD_SHARED(ft_chain_hops_report_at)))
+		ft_chain_hops_report(ft, node, hops, site);
+}
+#else
+static inline
+void ft_chain_hop_note(const struct cds_ft *ft __attribute__((unused)),
+		const struct cds_ft_node *node __attribute__((unused)),
+		unsigned long hops __attribute__((unused)),
+		const char *site __attribute__((unused)))
+{
+}
+#endif
 
 /*
  * ft_ext_head_word: from an external @ext, return the RAW parent word of its
  * chain's HEAD.  The prefix-head bit is kept.  A parked flip proxy is resolved
- * at the load.  Return NULL for a never-inserted node, or for a chain the hop
- * bound gave up on.  *@head_ret (optional) is the head itself.
+ * at the load.  Return NULL for a never-inserted node.  *@head_ret (optional)
+ * is the head itself.
  *
  * ☠ AN UP-WALK MAY START ON A MEMBER, NOT A HEAD.  A skip word names a head at
  * the instant it is encoded.  Every up-walk from an external assumed it still
@@ -2604,10 +2647,7 @@ void *ft_ext_head_prev(const struct cds_ft *ft, struct cds_ft_node *ext,
 	unsigned long hops = 0;
 
 	while (prev && ft_node_external((struct cds_ft_inode_flag *) prev)) {
-		if (++hops > FT_EXT_CHAIN_HOPS_MAX) {
-			prev = NULL;
-			break;
-		}
+		ft_chain_hop_note(ft, ext, ++hops, "ft_ext_head_prev");
 		cur = (struct cds_ft_node *) prev;
 		prev = ft_dereference_prev_resolved(cur);
 	}

@@ -114,8 +114,7 @@ const uint8_t *ft_tp_iter_key_bytes(const struct cds_ft_iter *iter)
  * on every run.
  *
  * A member carries its head's key, so the head's cell is the member's
- * position.  Hop to it.  The hop is bounded exactly as ft_ext_head_word
- * bounds the walk.
+ * position.  Hop to it.  The cost is O(chain length), as in ft_ext_head_prev.
  */
 static inline_lookup
 struct ft_ord_cell *ft_ord_cell_cursor(const struct cds_ft_iter *iter)
@@ -132,8 +131,8 @@ struct ft_ord_cell *ft_ord_cell_cursor(const struct cds_ft_iter *iter)
 	prev = ft_dereference_prev_resolved(cur);
 #ifndef FT_DEBUG_NO_CURSOR_MEMBER_HOP
 	while (prev && ft_node_external((struct cds_ft_inode_flag *) prev)) {
-		if (++hops > FT_EXT_CHAIN_HOPS_MAX)
-			return NULL;
+		ft_chain_hop_note(iter->ft, iter->node, ++hops,
+				"ft_ord_cell_cursor");
 		cur = (struct cds_ft_node *) prev;
 		prev = ft_dereference_prev_resolved(cur);
 	}

@@ -9563,21 +9563,9 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 }
 
 /*
- * Return the cell of @node's duplicate chain, read at the chain's head.
- * Return NULL when the head's prev does not hold a cell.
- */
-static inline
-void *ft_rm_chain_cell(struct cds_ft *ft, struct cds_ft_node *node)
-{
-	void *prev = ft_ext_head_prev(ft, node, NULL, false);
-
-	return prev && ((uintptr_t) prev & FT_ORD_CELL_TAG) ? prev : NULL;
-}
-
-/*
- * Return false when @node is not in the duplicate chain at @key.  Look
- * @key up, and walk the chain found there for @node.  Return true when
- * @node is in it, or when the check cannot tell.
+ * Return true when @node is in the duplicate chain at @key, false otherwise.
+ * Look @key up, and walk the chain found there for @node.  The cost is
+ * O(chain length).
  *
  * A concurrent writer cannot make the answer false for a live @node at
  * @key, for three reasons:
@@ -9587,14 +9575,6 @@ void *ft_rm_chain_cell(struct cds_ft *ft, struct cds_ft_node *node)
  *    its link forward;
  *  - the read barrier in ft_point_needs_rederive orders the reads which
  *    found @node before this lookup.
- *
- * A chain longer than FT_EXT_CHAIN_HOPS_MAX is decided by its cell
- * instead: @node is at @key when it has the cell of the head found.
- * @node's cell is read before and after the head's cell.  A compaction
- * step can move the cell between these two reads.  The answer is then
- * true, and the op retries.  When the walk from @node to its own head
- * also passes the hop limit, no cell is found, and the check cannot
- * tell.
  */
 static
 bool ft_rm_iter_on_node(struct cds_ft *ft, const uint8_t *key,
@@ -9602,7 +9582,6 @@ bool ft_rm_iter_on_node(struct cds_ft *ft, const uint8_t *key,
 {
 	struct cds_ft_node *head = NULL, *cur;
 	unsigned long hops = 0;
-	void *cell;
 
 	CDS_FT_SCOPED_READER(ft);
 	if (do_cds_ft_lookup(ft, key, key_len, 0, &head, NULL,
@@ -9612,17 +9591,9 @@ bool ft_rm_iter_on_node(struct cds_ft *ft, const uint8_t *key,
 	for (cur = head; cur; cur = cds_ft_node_next_rcu(cur)) {
 		if (cur == node)
 			return true;
-		if (++hops > FT_EXT_CHAIN_HOPS_MAX)
-			break;
+		ft_chain_hop_note(ft, node, ++hops, "ft_rm_iter_on_node");
 	}
-	if (!cur)
-		return false;
-	cell = ft_rm_chain_cell(ft, node);
-	if (!cell)
-		return true;
-	if (ft_dereference_prev_resolved(head) == cell)
-		return true;
-	return ft_rm_chain_cell(ft, node) != cell;
+	return false;
 }
 
 #ifdef FT_DEBUG_REMOVE_RETRY_CAP

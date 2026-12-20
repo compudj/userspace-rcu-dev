@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 507 in every build, and 587
+ * NR_TESTS_DLM_FAULT groups counted above: 508 in every build, and 588
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (595 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (596 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (515 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (516 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -6217,6 +6217,144 @@ static int test_node_get_key_not_inserted(void)
 		return -1;
 	}
 	return drain_and_destroy(ft, group);
+}
+
+/* Test-only library hook (no public declaration): see fractal-trie.c. */
+#ifdef __cplusplus
+extern "C"
+#endif
+void _cds_ft_debug_chain_hops_report_set(unsigned long hops);
+
+/*
+ * Check that cds_ft_node_get_key gives the key of the last member of a long
+ * duplicate chain.  The group has no in-leaf key, so the key comes from the
+ * trie structure, through a walk back to the head.  Duplicates per key have
+ * no limit, so the walk must reach the head however long the chain is.  With
+ * a hop limit at or below LONG_CHAIN_REPORT_AT, the call would return
+ * NOT_FOUND.
+ *
+ * A debug build reports a walk which reaches 2^20 hops.  A chain that long
+ * costs O(n^2) to build, because an insert appends at the tail.  So the test
+ * lowers the report threshold to LONG_CHAIN_REPORT_AT, and builds a chain a
+ * little longer.  In a debug build, the test reads stderr.  The report must be
+ * printed once per walk, not once per hop past the threshold.
+ */
+#define LONG_CHAIN_REPORT_AT	4096UL
+#define LONG_CHAIN_EXTRA	64
+#define LONG_CHAIN_LEN		(LONG_CHAIN_REPORT_AT + LONG_CHAIN_EXTRA)
+#define LONG_CHAIN_REPORT	"FT CHAIN HOPS:"
+
+static int test_node_get_key_long_chain(void)
+{
+	struct cds_ft_group *group;
+	struct cds_ft *ft = create_fixed_ft(4, &group);
+	struct cds_ft_node *head, *pos, *last = NULL;
+	enum cds_ft_status s;
+	unsigned long i, members = 0;
+	uint8_t k[4];
+	size_t klen = 0;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	FILE *cap = tmpfile();
+	char line[256];
+	unsigned long reports = 0;
+	int saved_fd;
+#endif
+
+	rcu_read_lock();
+	s = insert_u64(ft, 7, node_alloc(7));
+	if (s == CDS_FT_STATUS_OK)
+		s = insert_u64(ft, 99, node_alloc(99));
+	for (i = 0; s == CDS_FT_STATUS_OK && i < LONG_CHAIN_LEN; i++) {
+		s = insert_u64(ft, 42, node_alloc(42));
+		if (!(i & 4095)) {
+			rcu_read_unlock();
+			rcu_quiescent_state();
+			rcu_read_lock();
+		}
+	}
+	if (s != CDS_FT_STATUS_OK) {
+		rcu_read_unlock();
+		fprintf(stderr, "node_get_key_long_chain: insert %lu: %s\n",
+			i, cds_ft_status_to_string(s));
+		goto fail;
+	}
+	s = lookup_u64(ft, 42, &head);
+	if (s != CDS_FT_STATUS_OK || !head) {
+		rcu_read_unlock();
+		goto fail;
+	}
+	pos = head;
+	cds_ft_for_each_duplicate_rcu(pos) {
+		last = pos;
+		members++;
+	}
+	if (members != LONG_CHAIN_LEN) {
+		rcu_read_unlock();
+		fprintf(stderr, "node_get_key_long_chain: %lu members, "
+			"expected %lu\n", members, LONG_CHAIN_LEN);
+		goto fail;
+	}
+	s = cds_ft_node_get_key(ft, head, k, sizeof(k), &klen);
+	if (s != CDS_FT_STATUS_OK) {
+		rcu_read_unlock();
+		fprintf(stderr, "node_get_key_long_chain: head: status %s\n",
+			cds_ft_status_to_string(s));
+		goto fail;
+	}
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (!cap) {
+		rcu_read_unlock();
+		goto fail;
+	}
+	fflush(stderr);
+	saved_fd = dup(STDERR_FILENO);
+	if (saved_fd < 0 || dup2(fileno(cap), STDERR_FILENO) < 0) {
+		rcu_read_unlock();
+		goto fail;
+	}
+#endif
+	klen = 0;
+	_cds_ft_debug_chain_hops_report_set(LONG_CHAIN_REPORT_AT);
+	s = cds_ft_node_get_key(ft, last, k, sizeof(k), &klen);
+	_cds_ft_debug_chain_hops_report_set(0);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	fflush(stderr);
+	dup2(saved_fd, STDERR_FILENO);
+	close(saved_fd);
+#endif
+	rcu_read_unlock();
+	if (s != CDS_FT_STATUS_OK || klen != 4 ||
+			cds_ft_key_to_u64(ft, k, 4) != 42) {
+		fprintf(stderr, "node_get_key_long_chain: last member: "
+			"status %s, len %zu\n", cds_ft_status_to_string(s),
+			klen);
+		goto fail;
+	}
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	/*
+	 * cds_ft_node_get_key walks to the head at least once.  A report per
+	 * hop past the threshold would print LONG_CHAIN_EXTRA lines per walk.
+	 */
+	rewind(cap);
+	while (fgets(line, sizeof(line), cap))
+		if (strstr(line, LONG_CHAIN_REPORT))
+			reports++;
+	fclose(cap);
+	cap = NULL;
+	if (reports < 1 || reports >= LONG_CHAIN_EXTRA) {
+		fprintf(stderr, "node_get_key_long_chain: %lu reports, "
+			"expected 1 per walk\n", reports);
+		goto fail;
+	}
+#endif
+	return drain_and_destroy(ft, group);
+fail:
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (cap)
+		fclose(cap);
+#endif
+	drain_and_destroy(ft, group);
+	return -1;
 }
 
 /*
@@ -65332,6 +65470,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_node_get_key);
 	RUN_TEST(test_node_get_key_dup_member);
 	RUN_TEST(test_node_get_key_not_inserted);
+	RUN_TEST(test_node_get_key_long_chain);
 	RUN_TEST(test_node_batch);
 	RUN_TEST(test_batched_break);
 	RUN_TEST(test_first_last_keylen_on_miss);
