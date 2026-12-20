@@ -115,7 +115,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
 /* +1 inv_group_barrier_in_read_section */
-#define NR_TESTS	(175 + NR_TESTS_REKEY_DLM)	/* +1: inv_compact_cells_vs_readers; +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(176 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_walk_seq_vs_rekey; +1: inv_compact_cells_vs_readers; +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -38097,6 +38097,361 @@ static int inv_rank_bulk_vs_writers(void)
 	return ret;
 }
 
+/*
+ * inv_rank_walk_seq_vs_rekey: rank walks without rank statistics beside a
+ * stream of rekeys.  While a move is in flight, such a walk first runs
+ * without the FT-wide lock, and checks the rekey commit count
+ * (ft_rank_walk_begin in ft-ordered-query.h).  A walk which crossed a
+ * commit and passed the check would count the moved keys twice or not at
+ * all.
+ *
+ * Keys (8 bytes each, in a group of variable-length keys):
+ * - RKSEQ_BASE base keys, first byte 0x10 to 0xCF.  They never move.
+ * - Set A, RKSEQ_MOVE keys 00 00 0p || 5-byte suffix, below every base key.
+ * - Set B, RKSEQ_MOVE keys F0 00 0p || 5-byte suffix, above every base key.
+ * Two rekey threads move A and B between p = 0 and p = 1, one set each.
+ * Their gates can overlap, and one move window then stays open across
+ * many commits.  A step whose two passes keep disagreeing then ends on
+ * the count change (see ft_ineq_two_pass).  A moved set stays below (A)
+ * or above (B) every base key.  So the key of each rank is fixed, up to
+ * the p byte of a moved key, and each result is checked exactly.  A
+ * forward walk from the first key crosses A, a backward walk
+ * from the last key crosses B.  The skip walks start at a base key and may
+ * run into A or B.
+ *
+ * In a build with the rank counts, the test also checks that some
+ * unlocked tries passed, which shows that the path under test ran.  It
+ * checks that some tries failed, which shows that a rekey committed
+ * during a try.  It reports the fallbacks to the lock.  Red controls:
+ * FT_RED_RANK_WALK_NOVALIDATE and FT_RED_RANK_WALK_NOSEQ must make this
+ * test fail.
+ */
+#define RKSEQ_BASE	1024
+#define RKSEQ_MOVE	256
+#define RKSEQ_TOTAL	(RKSEQ_BASE + 2 * RKSEQ_MOVE)
+#define RKSEQ_READERS	4
+
+/*
+ * FT_RD_WALK_SEQ_OK and the entries after it follow the RSK_A_* arms in
+ * enum ft_rank_dbg.
+ */
+enum {
+	RKSEQ_A_OK = RSK_A_NR, RKSEQ_A_RETRY, RKSEQ_A_FALLBACK,
+	RKSEQ_A_ODD_CAP, RKSEQ_A_RETRY_CAP,
+	RKSEQ_A_RETRIES_0, RKSEQ_A_RETRIES_1, RKSEQ_A_RETRIES_2, RKSEQ_A_RETRIES_3,
+	RKSEQ_A_RETRIES_4, RKSEQ_A_RETRIES_8, RKSEQ_A_RETRIES_16, RKSEQ_A_RETRIES_64,
+	RKSEQ_A_RETRIES_MAX, RKSEQ_A_NR
+};
+
+struct rkseq_ctx {
+	struct cds_ft *ft;
+	int stop;
+	unsigned long rekeys[2], rekey_errs;
+	unsigned long reads[RKSEQ_READERS][4];	/* per op kind */
+	unsigned long bad;
+	unsigned int rid, kid;
+};
+
+static uint64_t rkseq_base(unsigned int i)
+{
+	return (0x10ULL << 56) + (uint64_t) i * ((0xC0ULL << 56) / RKSEQ_BASE) +
+		((uint64_t) (i * 2654435761u) & 0xffffff);
+}
+
+static uint64_t rkseq_suffix(unsigned int j)
+{
+	return (uint64_t) j * (((1ULL << 40) - 1) / RKSEQ_MOVE) + 3;
+}
+
+static void rkseq_bytes(uint64_t v, uint8_t *k)
+{
+	int i;
+
+	for (i = 0; i < 8; i++)
+		k[i] = (uint8_t) (v >> (56 - 8 * i));
+}
+
+/* The key of rank @r in ascending order, with p = 0 for a moved key. */
+static uint64_t rkseq_rank_key(unsigned long r)
+{
+	if (r < RKSEQ_MOVE)
+		return rkseq_suffix(r);
+	r -= RKSEQ_MOVE;
+	if (r < RKSEQ_BASE)
+		return rkseq_base(r);
+	r -= RKSEQ_BASE;
+	return (0xF00000ULL << 40) | rkseq_suffix(r);
+}
+
+/*
+ * Check that @iter holds the key of rank @r.  The p byte (the third) of a
+ * moved key may be 0 or 1.
+ */
+static int rkseq_check(struct rkseq_ctx *c, struct cds_ft_iter *iter,
+		enum cds_ft_status st, unsigned long r, const char *op,
+		unsigned long n)
+{
+	uint8_t want[8], got[8];
+	size_t kl = 0;
+
+	if (r >= RKSEQ_TOTAL) {
+		if (st == CDS_FT_STATUS_NOT_FOUND)
+			return 0;
+		report_violation("inv_rank_walk_seq_vs_rekey",
+			"%s(%lu): rank %lu is out of range, status %d", op, n,
+			r, (int) st);
+		return -1;
+	}
+	if (st != CDS_FT_STATUS_OK ||
+			cds_ft_iter_get_key(iter, got, sizeof(got), &kl) !=
+				CDS_FT_STATUS_OK || kl != 8) {
+		report_violation("inv_rank_walk_seq_vs_rekey",
+			"%s(%lu): rank %lu: status %d, key length %zu", op, n,
+			r, (int) st, kl);
+		return -1;
+	}
+	rkseq_bytes(rkseq_rank_key(r), want);
+	if (r < RKSEQ_MOVE || r >= RKSEQ_MOVE + RKSEQ_BASE) {
+		if (got[2] > 1)
+			goto bad;
+		got[2] = 0;
+	}
+	if (memcmp(want, got, 8) == 0)
+		return 0;
+bad:
+	report_violation("inv_rank_walk_seq_vs_rekey",
+		"%s(%lu): rank %lu: got %02x%02x%02x%02x%02x%02x%02x%02x, want "
+		"%02x%02x%02x%02x%02x%02x%02x%02x (p byte ignored)", op, n, r,
+		got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7],
+		want[0], want[1], want[2], want[3], want[4], want[5], want[6],
+		want[7]);
+	return -1;
+}
+
+static void *rkseq_reader(void *arg)
+{
+	struct rkseq_ctx *c = (struct rkseq_ctx *) arg;
+	unsigned int id = uatomic_add_return(&c->rid, 1) - 1;
+	unsigned int seed = 0x27d4eb2du * (id + 1);
+	struct cds_ft_iter *iter;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(c->ft, &iter) < 0)
+		abort();
+	while (!uatomic_load(&c->stop)) {
+		unsigned int kind = rand_r(&seed) % 4;
+		unsigned long n = rand_r(&seed) % (RKSEQ_TOTAL + 2);
+		unsigned long r = 0;
+		enum cds_ft_status st;
+		const char *op = "";
+
+		rcu_read_lock();
+		switch (kind) {
+		case 0:
+			op = "lookup_nth";
+			st = cds_ft_lookup_nth(c->ft, iter, n);
+			r = n;
+			break;
+		case 1:
+			op = "lookup_nth_last";
+			st = cds_ft_lookup_nth_last(c->ft, iter, n);
+			r = n < RKSEQ_TOTAL ? RKSEQ_TOTAL - 1 - n : RKSEQ_TOTAL;
+			break;
+		default: {
+			/* Start at a base key, then skip @n. */
+			unsigned int b = rand_r(&seed) % RKSEQ_BASE;
+			uint8_t k[8];
+
+			rkseq_bytes(rkseq_base(b), k);
+			cds_ft_iter_set_key(iter, k, 8);
+			cds_ft_lookup(c->ft, iter);
+			if (!cds_ft_iter_node(iter)) {
+				report_violation("inv_rank_walk_seq_vs_rekey",
+					"base key %u not found", b);
+				uatomic_inc(&c->bad);
+				st = CDS_FT_STATUS_OK;
+				break;
+			}
+			if (kind == 2) {
+				op = "iter_skip_forward";
+				st = cds_ft_iter_skip_forward(c->ft, iter, n);
+				r = RKSEQ_MOVE + b + n;
+			} else {
+				op = "iter_skip_reverse";
+				st = cds_ft_iter_skip_reverse(c->ft, iter, n);
+				r = n <= RKSEQ_MOVE + b ? RKSEQ_MOVE + b - n :
+					RKSEQ_TOTAL;
+			}
+			if (r > RKSEQ_TOTAL)
+				r = RKSEQ_TOTAL;
+			break;
+		}
+		}
+		if (*op && rkseq_check(c, iter, st, r, op, n))
+			uatomic_inc(&c->bad);
+		rcu_read_unlock();
+		c->reads[id][kind]++;
+		rcu_quiescent_state();
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *rkseq_rekeyer(void *arg)
+{
+	struct rkseq_ctx *c = (struct rkseq_ctx *) arg;
+	/* This thread moves one set: A (0) or B (1).  p[set] is its prefix. */
+	unsigned int set = uatomic_add_return(&c->kid, 1) - 1;
+	unsigned int p[2] = { 0, 0 };
+
+	rcu_register_thread();
+	while (!uatomic_load(&c->stop)) {
+		uint8_t src[3] = { set ? 0xF0 : 0x00, 0, (uint8_t) p[set] };
+		uint8_t dst[3] = { set ? 0xF0 : 0x00, 0, (uint8_t) !p[set] };
+		enum cds_ft_status st;
+
+		st = cds_ft_rekey_graft(c->ft, dst, 3, src, 3);
+		if (st != CDS_FT_STATUS_OK) {
+			report_violation("inv_rank_walk_seq_vs_rekey",
+				"rekey: %s", cds_ft_status_to_string(st));
+			uatomic_inc(&c->rekey_errs);
+			break;
+		}
+		p[set] = !p[set];
+		c->rekeys[set]++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int rkseq_run(const char *name, bool list)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct rkseq_ctx c;
+	pthread_t r[RKSEQ_READERS], k[2];
+	unsigned long a0[RKSEQ_A_NR], a1[RKSEQ_A_NR], reads[4] = { 0 };
+	unsigned long ms = DEFAULT_DURATION_MS * 10;
+	struct timespec t0;
+	const char *e = getenv("FT_INV_RKSEQ_MS");
+	unsigned int i, j;
+	int counted, ret = 0;
+
+	if (e)
+		ms = strtoul(e, NULL, 0);
+	memset(&c, 0, sizeof(c));
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, false) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &c.ft) < 0)
+		abort();
+	cds_ft_make_shared(c.ft);
+	for (i = 0; i < RKSEQ_TOTAL; i++) {
+		struct ft_test_node *n = node_alloc(i);
+		uint8_t k8[8];
+
+		rkseq_bytes(rkseq_rank_key(i), k8);
+		memcpy(n->okey, k8, sizeof(k8));
+		rcu_read_lock();
+		if (cds_ft_insert(c.ft, k8, 8, &n->node) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+		if (!(i & 63))
+			rcu_quiescent_state();
+	}
+	counted = _cds_ft_debug_rank_pass_counts(a0, RKSEQ_A_NR);
+	for (i = 0; i < RKSEQ_READERS; i++)
+		if (pthread_create(&r[i], NULL, rkseq_reader, &c))
+			abort();
+	for (i = 0; i < 2; i++)
+		if (pthread_create(&k[i], NULL, rkseq_rekeyer, &c))
+			abort();
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (elapsed_ms(&t0) < ms && !uatomic_load(&c.bad) &&
+			!c.rekey_errs) {
+		rcu_thread_offline();
+		usleep(10000);
+		rcu_thread_online();
+	}
+	uatomic_set(&c.stop, 1);
+	rcu_thread_offline();
+	for (i = 0; i < RKSEQ_READERS; i++)
+		pthread_join(r[i], NULL);
+	for (i = 0; i < 2; i++)
+		pthread_join(k[i], NULL);
+	rcu_thread_online();
+	_cds_ft_debug_rank_pass_counts(a1, RKSEQ_A_NR);
+	for (i = 0; i < RKSEQ_READERS; i++)
+		for (j = 0; j < 4; j++)
+			reads[j] += c.reads[i][j];
+	fprintf(stderr, "# %s: rekeys A=%lu B=%lu reads nth=%lu nth_last=%lu "
+		"skip_fwd=%lu skip_rev=%lu bad=%lu unlocked_ok=%lu "
+		"failed_tries=%lu fallbacks=%lu%s\n", name, c.rekeys[0],
+		c.rekeys[1],
+		reads[0], reads[1], reads[2], reads[3], c.bad,
+		a1[RKSEQ_A_OK] - a0[RKSEQ_A_OK],
+		a1[RKSEQ_A_RETRY] - a0[RKSEQ_A_RETRY],
+		a1[RKSEQ_A_FALLBACK] - a0[RKSEQ_A_FALLBACK],
+		counted ? "" : " (no counts in this build)");
+	if (counted)
+		fprintf(stderr, "# %s: steps by retries "
+			"(disagreeing pass pairs and restarts): "
+			"0=%lu 1=%lu 2=%lu 3=%lu 4-7=%lu 8-15=%lu 16-63=%lu "
+			"64+=%lu, most in a step %lu, steps at the cap %lu\n",
+			name, a1[RKSEQ_A_RETRIES_0] - a0[RKSEQ_A_RETRIES_0],
+			a1[RKSEQ_A_RETRIES_1] - a0[RKSEQ_A_RETRIES_1],
+			a1[RKSEQ_A_RETRIES_2] - a0[RKSEQ_A_RETRIES_2],
+			a1[RKSEQ_A_RETRIES_3] - a0[RKSEQ_A_RETRIES_3],
+			a1[RKSEQ_A_RETRIES_4] - a0[RKSEQ_A_RETRIES_4],
+			a1[RKSEQ_A_RETRIES_8] - a0[RKSEQ_A_RETRIES_8],
+			a1[RKSEQ_A_RETRIES_16] - a0[RKSEQ_A_RETRIES_16],
+			a1[RKSEQ_A_RETRIES_64] - a0[RKSEQ_A_RETRIES_64],
+			a1[RKSEQ_A_RETRIES_MAX],
+			a1[RKSEQ_A_RETRY_CAP] - a0[RKSEQ_A_RETRY_CAP]);
+	if (c.bad || c.rekey_errs || !c.rekeys[0] || !c.rekeys[1])
+		ret = -1;
+	/* Check that the unlocked path ran. */
+	if (counted && a1[RKSEQ_A_OK] == a0[RKSEQ_A_OK]) {
+		fprintf(stderr, "# %s: no unlocked try passed: the path under "
+			"test never ran\n", name);
+		ret = -1;
+	}
+	/* Check that some try failed: a rekey committed during it. */
+	if (counted && a1[RKSEQ_A_RETRY] == a0[RKSEQ_A_RETRY]) {
+		fprintf(stderr, "# %s: no unlocked try failed: no commit "
+			"crossed a try\n", name);
+		ret = -1;
+	}
+	if (cds_ft_count_keys(c.ft) != RKSEQ_TOTAL) {
+		fprintf(stderr, "# %s: %lu keys, want %u\n", name,
+			cds_ft_count_keys(c.ft), RKSEQ_TOTAL);
+		ret = -1;
+	}
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	fprintf(stderr, "# %s -> %s\n", name, ret ? "RED" : "ok");
+	return ret;
+}
+
+static int inv_rank_walk_seq_vs_rekey(void)
+{
+	int ret = 0;
+
+	if (rkseq_run("inv_rank_walk_seq_vs_rekey[list]", true))
+		ret = -1;
+	if (rkseq_run("inv_rank_walk_seq_vs_rekey[nolist]", false))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -38416,6 +38771,7 @@ int main(int argc, char **argv)
 	else
 		skip(1, "inv_lane_episode: needs a debug build");
 	RUN_TEST(inv_rank_nth_vs_writers);
+	RUN_TEST(inv_rank_walk_seq_vs_rekey);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
 	RUN_TEST(inv_rank_reader_promote_vs_writers);
