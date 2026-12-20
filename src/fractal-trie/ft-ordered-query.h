@@ -282,53 +282,6 @@ enum ft_descent_action ft_lookup_nth_compressed(
  *    If n < count, descend. Else n -= count and continue.
  */
 /*
- * EXCLUDE REKEYS FOR A RANK WALK.  With rank stats off, a rank op is a walk:
- * lookup_first or lookup_last, then n steps.  A rekey that commits during it
- * can make it count the moved keys twice or not at all.  A lookup retries
- * until two passes agree.  A whole walk cannot: a stream of moves could keep
- * it from ever finishing.
- *
- * So exclude rekeys for the length of the walk.  While a move is in flight
- * (ft_move_active), take the FT-wide lock: a rekey commits only while it
- * holds that lock.  A rekey whose gate rises after this sample waits, in the
- * gate's grace period, for the caller's read section, which spans the walk.
- *
- * The other bulk ops need no exclusion.  A detach, graft or cross-trie merge
- * adds or removes keys, so the ranks change anyway.  A graft_swap replaces a
- * subtree in one store, and a walk inside the old subtree stays in it.
- *
- * On an EXTERNAL_SYNC trie the library cannot take the application's lock.
- * There the application keeps rekeys out of a rank walk
- * (cds_ft_group_attr_set_rekey).
- *
- * Nest if this thread already holds the lock.  Return true if the caller
- * must call ft_writer_lock_scope_exit() after the walk.
- */
-static inline
-bool ft_rank_walk_exclude_enter(struct cds_ft *ft)
-{
-	if (ft->exclusive || ft->external_sync)
-		return false;
-	if (ft_wlock_held == ft) {
-		ft_wlock_depth++;
-		return true;
-	}
-	if (caa_likely(!ft_move_active(ft)))
-		return false;
-	if (caa_unlikely(ft_wlock_held != NULL)) {
-		fprintf(stderr, "cds_ft: a rank walk on cds_ft=%p while holding "
-			"the FT-wide writer lock of cds_ft=%p\n", (void *) ft,
-			(void *) ft_wlock_held);
-		fflush(stderr);
-		abort();
-	}
-	ft_writer_lock_take(ft);
-	ft_wlock_held = ft;
-	ft_wlock_depth = 1;
-	return true;
-}
-
-/*
  * Fail a rank or skip pass on a NULL from ft_skip_reanchor.  It returns NULL
  * in three cases:
  *   - a stale slot: a rekey moved the skip child to a shorter key after the
@@ -371,15 +324,18 @@ bool ft_rank_walk_exclude_enter(struct cds_ft *ft)
 #define FT_RANK_SHORT_RETRIES	16
 
 /*
- * Counts of the rare arms of the rank passes, for the tests
- * (_cds_ft_debug_rank_pass_counts).  Each one is reached only when a writer
- * changed the trie under a pass.  test_urcu_ft_inv.c copies this order in
- * its RSK_A_* enum: change both together.
+ * Counts of the rare arms of the rank passes, and of the tries of a rank
+ * walk during a move, for the tests (_cds_ft_debug_rank_pass_counts).
+ * Each arm of a rank pass is reached only when a writer changed the trie
+ * under the pass.  test_urcu_ft_inv.c copies this order in its RSK_A_*
+ * and RKSEQ_A_* enums, and test_urcu_ft_unit.c in its RWF_C_* enum.
+ * Change them together.
  *
- * Built only with DEBUG_RCU or CONFIG_RCU_DEBUG (--enable-rcu-debug).  An
- * increment is a store by a reader into a word shared by every reader.
- * Under writer churn the arms are not rare, so the cache line would move
- * between reader CPUs.  A release build keeps the passes read-only.
+ * Built with DEBUG_RCU or CONFIG_RCU_DEBUG (--enable-rcu-debug), or with
+ * FT_DEBUG_RANK_WALK_COUNTS.  An increment is a store by a reader into a
+ * word shared by every reader.  Under writer churn the arms are not rare,
+ * so the cache line would move between reader CPUs.  A build without
+ * these options keeps the passes read-only.
  */
 enum ft_rank_dbg {
 	FT_RD_FWD_EXT_MERGE,	/* forward, the start key's node merged into a run */
@@ -403,15 +359,78 @@ enum ft_rank_dbg {
 	FT_RD_END_RUN_AFTER_REV,
 	FT_RD_END_RUN_BEFORE_FWD,
 	FT_RD_END_RUN_BEFORE_REV,
+	/* A rank walk without rank statistics, during a move. */
+	FT_RD_WALK_SEQ_OK,	/* an unlocked try passed its check */
+	FT_RD_WALK_SEQ_RETRY,	/* an unlocked try failed */
+	FT_RD_WALK_SEQ_FALLBACK, /* the tries ran out: the walk took the lock */
+	FT_RD_WALK_SEQ_ODD_CAP,	/* the wait for an odd count hit its cap */
+	FT_RD_WALK_SEQ_RETRY_CAP, /* a step hit FT_RANK_WALK_STEP_RETRIES */
+	/*
+	 * Steps of an unlocked try, by their retries (pass pairs which
+	 * disagreed, and restarts from the root): 0, 1, 2, 3, 4-7, 8-15,
+	 * 16-63, 64 or more.
+	 * Then the largest number seen.
+	 */
+	FT_RD_WALK_RETRIES_0,
+	FT_RD_WALK_RETRIES_1,
+	FT_RD_WALK_RETRIES_2,
+	FT_RD_WALK_RETRIES_3,
+	FT_RD_WALK_RETRIES_4,
+	FT_RD_WALK_RETRIES_8,
+	FT_RD_WALK_RETRIES_16,
+	FT_RD_WALK_RETRIES_64,
+	FT_RD_WALK_RETRIES_MAX,
 	FT_RD_NR,
 };
 
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Define FT_DEBUG_RANK_WALK_COUNTS to keep the counts in a release build.
+ * A benchmark can then take its counts from such a build, and its timings
+ * from a build without it.
+ */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG) || \
+		defined(FT_DEBUG_RANK_WALK_COUNTS)
+#define FT_RANK_DBG_COUNTS
+#endif
+
+#ifdef FT_RANK_DBG_COUNTS
 static unsigned long ft_rank_dbg_count[FT_RD_NR];
 
 #define FT_RANK_DBG_INC(i)	uatomic_inc(&ft_rank_dbg_count[i])
+
+static inline
+void ft_rank_dbg_retries(unsigned int n)
+{
+	unsigned long max;
+
+	if (n < 4)
+		FT_RANK_DBG_INC(FT_RD_WALK_RETRIES_0 + n);
+	else if (n < 8)
+		FT_RANK_DBG_INC(FT_RD_WALK_RETRIES_4);
+	else if (n < 16)
+		FT_RANK_DBG_INC(FT_RD_WALK_RETRIES_8);
+	else if (n < 64)
+		FT_RANK_DBG_INC(FT_RD_WALK_RETRIES_16);
+	else
+		FT_RANK_DBG_INC(FT_RD_WALK_RETRIES_64);
+	max = uatomic_read(&ft_rank_dbg_count[FT_RD_WALK_RETRIES_MAX]);
+	while (n > max) {
+		unsigned long old = uatomic_cmpxchg(
+			&ft_rank_dbg_count[FT_RD_WALK_RETRIES_MAX], max, n);
+
+		if (old == max)
+			break;
+		max = old;
+	}
+}
 #else
 #define FT_RANK_DBG_INC(i)	do { } while (0)
+
+static inline
+void ft_rank_dbg_retries(unsigned int n)
+{
+	(void) n;
+}
 #endif
 #define FT_RANK_DBG_MERGE(i, rewind)				\
 	do {							\
@@ -432,18 +451,384 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
 	unsigned int i;
 
 	for (i = 0; i < nr; i++) {
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+#ifdef FT_RANK_DBG_COUNTS
 		counts[i] = i < FT_RD_NR ?
 			uatomic_read(&ft_rank_dbg_count[i]) : 0;
 #else
 		counts[i] = 0;
 #endif
 	}
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+#ifdef FT_RANK_DBG_COUNTS
 	return 1;
 #else
 	return 0;
 #endif
+}
+
+/*
+ * A RANK WALK DURING A REKEY.  With rank stats off, a rank op is a walk:
+ * lookup_first or lookup_last, then n steps.  A rekey which commits during
+ * the walk can make it count the moved keys twice or not at all.
+ *
+ * While no move is in flight (ft_move_active), the walk needs no
+ * exclusion.  A rekey whose gate rises after the ft_move_active() sample
+ * waits for the caller's read section, which spans the walk.  It waits in
+ * the gate's grace period.
+ *
+ * While a move is in flight, the walk first runs without a lock.  It
+ * checks the rekey commit count (struct cds_ft::rank_walk_seq).  A rekey
+ * makes the count odd before its commit and even after it.  If the count
+ * is even and the same after the walk, no rekey committed during the walk.
+ * The result then stands.  Otherwise the walk restores the iterator and
+ * tries again.
+ *
+ * After FT_RANK_WALK_TRIES failed tries, the walk takes the FT-wide lock.
+ * A rekey commits only while it holds that lock.  So a stream of moves
+ * cannot keep the walk from finishing.
+ *
+ * Why 3 tries.  A try which fails its check costs one walk.  It fails when
+ * a commit overlaps it.  A commit is short next to the time between two
+ * rekeys (reasoned, not measured), so one retry clears most overlaps.  A
+ * third try covers a walk which met two rekeys in a row.  If all three
+ * fail, rekeys run back to back, and more tries would likely fail too.
+ *
+ * A try needs an even count.  An odd count means that a commit is running,
+ * and a try started then would fail.  So the walk first waits until the
+ * rekey ends its commit and makes the count even.  Without the wait, the
+ * three tries would all fail during one commit, and the walk would take
+ * the lock.  The wait has a cap (FT_RANK_WALK_ODD_SPINS).  Past the cap,
+ * the try counts as failed.
+ *
+ * A try ends early when a rekey commits during it.  Each step is a
+ * cds_ft_next() or cds_ft_prev(), which is safe against a commit during
+ * a move.  During a move, a step (and lookup_first or lookup_last) runs
+ * two passes.  It retries until they agree or the move window changes.
+ * The window alone does not end it: two rekeys whose gates overlap keep
+ * one window open.  If each commits between the two passes, the step
+ * retries for as long as the rekeys go on.  So the try passes its count
+ * to the two-pass loop (ft_ineq_two_pass), which also ends when the
+ * count changes.  The try then fails.
+ *
+ * Point writers and the other bulk ops also commit during a move, and
+ * they do not change the count.  A stream of their commits, each between
+ * the two passes of one step, would keep that step retrying.  So a step
+ * also gives up after FT_RANK_WALK_STEP_RETRIES pass pairs disagreed, and
+ * the try fails.  After FT_RANK_WALK_TRIES failed tries the walk takes
+ * the FT-wide lock.  While a gate is up, point writers take that lock
+ * too (ft_writer_lock_scope_enter), so none of them can commit during
+ * the locked walk.
+ *
+ * The cap counts the pairs of one step, not of the whole try.  A walk of
+ * n steps then makes at most n * FT_RANK_WALK_STEP_RETRIES pairs.  A cap
+ * for the whole try would fail a long walk whose steps each meet a
+ * disagreeing pair now and then, as point-writer churn would cause.
+ *
+ * The other bulk ops need no exclusion.  A detach, graft or cross-trie merge
+ * adds or removes keys, so the ranks change anyway.  A graft_swap replaces a
+ * subtree in one store, and a walk inside the old subtree stays in it.
+ *
+ * An exclusive trie needs no exclusion.  On an EXTERNAL_SYNC trie the
+ * library cannot take the application's lock.  There the application keeps
+ * rekeys out of a rank walk (cds_ft_group_attr_set_rekey).
+ *
+ * A caller which already holds the FT-wide lock of @ft walks under it.
+ *
+ * Use:
+ *	ft_rank_walk_begin(ft, &w, iter);
+ *	do {
+ *		walk;
+ *	} while (ft_rank_walk_again(ft, &w, iter));
+ */
+#define FT_RANK_WALK_TRIES	3
+
+/*
+ * The cap on the wait for an even count, in spins, per try.  It bounds the
+ * CPU time which a walk burns when a commit is slow, mainly when the rekey
+ * thread is preempted in it.  A walk which hits the cap on every try spins
+ * 3 x 4096 times before it takes the lock.  The cap is also what lets a
+ * walk which runs on the CPU of a preempted rekey thread stop spinning.
+ * It then sleeps on the lock, and the rekey can run.
+ *
+ * The spin cannot delay the commit.  The walk holds no lock while it
+ * spins.  The commit waits for no grace period of the trie's flavor: it
+ * frees through call_rcu.  It may wait for the grace period of a
+ * descriptor cache steal (urcu_txn_sw_retire()).  That one waits only for
+ * the sections which resolve a parked slot, and the walk is in none.
+ *
+ * Why 4096.  One spin costs about 19 ns on an AMD EPYC 9654, so the cap
+ * is about 75 us.  In testing (1M keys, rekeys of 1024 keys back to
+ * back), the count stayed odd for 2.2 us (median) and 23 us at most.  The
+ * longest wait seen was 1199 spins.
+ */
+#define FT_RANK_WALK_ODD_SPINS	4096
+
+enum ft_rank_walk_mode {
+	FT_RANK_WALK_FREE,	/* no exclusion */
+	FT_RANK_WALK_SEQ,	/* an unlocked try, checked by the count */
+	FT_RANK_WALK_LOCKED,	/* under the FT-wide lock */
+};
+
+struct ft_rank_walk {
+	enum ft_rank_walk_mode mode;
+	unsigned int tries;
+	bool failed;		/* a step of this try returned BUSY_ERROR */
+	struct ft_rank_walk_try t;
+	/* The iterator before the first try, restored after a failed one. */
+	struct ft_ineq_iter_state saved;
+	size_t saved_prefix_len;
+	struct cds_ft_node *saved_pos_key_node;
+	unsigned long saved_gate_gen;
+};
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/* See _cds_ft_debug_rank_walk_fail_tries(). */
+static __thread unsigned int ft_rank_walk_fail_tries;
+#endif
+
+int _cds_ft_debug_rank_walk_fail_tries(unsigned int nr);
+
+/*
+ * Test hook: fail the check of the next @nr unlocked tries of this
+ * thread's rank walks.  While some of them are left, a walk takes the
+ * unlocked path even with no move in flight.  With @nr >=
+ * FT_RANK_WALK_TRIES, a walk ends under the lock.  Return 1, or 0 in a
+ * build without the hook.
+ */
+int _cds_ft_debug_rank_walk_fail_tries(unsigned int nr)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	ft_rank_walk_fail_tries = nr;
+	return 1;
+#else
+	(void) nr;
+	return 0;
+#endif
+}
+
+static
+void ft_rank_walk_lock(struct cds_ft *ft, struct ft_rank_walk *w)
+{
+	ft_writer_lock_take(ft);
+	ft_wlock_held = ft;
+	ft_wlock_depth = 1;
+	w->mode = FT_RANK_WALK_LOCKED;
+}
+
+/* Start the next unlocked try, or take the lock when the tries ran out. */
+static
+void ft_rank_walk_arm(struct cds_ft *ft, struct ft_rank_walk *w)
+{
+	while (w->tries < FT_RANK_WALK_TRIES) {
+		unsigned int spins = 0;
+
+		w->tries++;
+		w->failed = false;
+		w->t.seq = ft_rank_walk_seq_read(ft);
+		while (caa_unlikely(w->t.seq & 1) &&
+				spins++ < FT_RANK_WALK_ODD_SPINS) {
+			caa_cpu_relax();
+			w->t.seq = ft_rank_walk_seq_read(ft);
+		}
+		if (!(w->t.seq & 1)) {
+			w->mode = FT_RANK_WALK_SEQ;
+			return;
+		}
+		FT_RANK_DBG_INC(FT_RD_WALK_SEQ_ODD_CAP);
+		FT_RANK_DBG_INC(FT_RD_WALK_SEQ_RETRY);
+	}
+	FT_RANK_DBG_INC(FT_RD_WALK_SEQ_FALLBACK);
+	ft_rank_walk_lock(ft, w);
+}
+
+/*
+ * Start a rank walk on @ft from @iter, and choose how it excludes rekeys
+ * (see A RANK WALK DURING A REKEY above).  During a move, save @iter so
+ * that a failed try can restore it.
+ */
+static inline
+void ft_rank_walk_begin(struct cds_ft *ft, struct ft_rank_walk *w,
+		struct cds_ft_iter *iter)
+{
+	bool moving;
+
+	w->mode = FT_RANK_WALK_FREE;
+	if (ft->exclusive || ft->external_sync)
+		return;
+	if (ft_wlock_held == ft) {
+		ft_wlock_depth++;
+		w->mode = FT_RANK_WALK_LOCKED;
+		return;
+	}
+	moving = ft_move_active(ft);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_rank_walk_fail_tries))
+		moving = true;
+#endif
+	if (caa_likely(!moving))
+		return;
+	/*
+	 * Check it here, not at the fallback: a walk which passes on its
+	 * first try would hide the misuse.
+	 */
+	if (caa_unlikely(ft_wlock_held != NULL)) {
+		fprintf(stderr, "cds_ft: a rank walk on cds_ft=%p while holding "
+			"the FT-wide writer lock of cds_ft=%p\n", (void *) ft,
+			(void *) ft_wlock_held);
+		fflush(stderr);
+		abort();
+	}
+	ft_ineq_iter_state_save(iter, &w->saved);
+	w->saved_prefix_len = iter->prefix_len;
+	w->saved_pos_key_node = iter->pos_key_node;
+	w->saved_gate_gen = iter->gate_gen;
+	w->tries = 0;
+	ft_rank_walk_arm(ft, w);
+}
+
+/*
+ * Return true if a rekey commit began or ended since the try @w started.
+ * A step calls it to end a failed try early.  It has no read barrier, so a
+ * false result proves nothing.  ft_rank_walk_again() makes the check.
+ */
+static inline
+bool ft_rank_walk_torn(const struct cds_ft *ft, const struct ft_rank_walk *w)
+{
+	return uatomic_load(&ft->rank_walk_seq, CMM_RELAXED) != w->t.seq;
+}
+
+/*
+ * End a try.  Return true if the caller must walk again: the iterator is
+ * then as it was before the first try.  Otherwise release the lock if the
+ * walk took it.
+ */
+static inline
+bool ft_rank_walk_again(struct cds_ft *ft, struct ft_rank_walk *w,
+		struct cds_ft_iter *iter)
+{
+	bool valid;
+
+	switch (w->mode) {
+	case FT_RANK_WALK_FREE:
+		return false;
+	case FT_RANK_WALK_LOCKED:
+		ft_writer_lock_scope_exit(ft);
+		return false;
+	case FT_RANK_WALK_SEQ:
+		break;
+	}
+	valid = ft_rank_walk_seq_valid(ft, w->t.seq);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_rank_walk_fail_tries)) {
+		ft_rank_walk_fail_tries--;
+		valid = false;
+	}
+#endif
+#ifdef FT_RED_RANK_WALK_NOVALIDATE
+	/*
+	 * RED CONTROL, never a shipped configuration: accept every unlocked
+	 * try.  test_urcu_ft_inv inv_rank_walk_seq_vs_rekey must then fail.
+	 */
+	valid = true;
+#endif
+	/* A step gave up: its pass pairs kept disagreeing, or the count moved. */
+	if (w->failed)
+		valid = false;
+	if (valid) {
+		FT_RANK_DBG_INC(FT_RD_WALK_SEQ_OK);
+		return false;
+	}
+	FT_RANK_DBG_INC(FT_RD_WALK_SEQ_RETRY);
+	ft_ineq_iter_state_restore(iter, &w->saved);
+	iter->prefix_len = w->saved_prefix_len;
+	iter->pos_key_node = w->saved_pos_key_node;
+	iter->gate_gen = w->saved_gate_gen;
+	ft_rank_walk_arm(ft, w);
+	return true;
+}
+
+/*
+ * Return the state which the two-pass loop (ft_ineq_two_pass) checks in
+ * an unlocked try, or NULL outside such a try.  Clear its count of
+ * disagreeing pairs: a step which does not run the two-pass loop does not
+ * set it.
+ */
+static inline
+struct ft_rank_walk_try *ft_rank_walk_tryp(struct ft_rank_walk *w)
+{
+	if (w->mode != FT_RANK_WALK_SEQ)
+		return NULL;
+	w->t.retries = 0;
+	return &w->t;
+}
+
+/*
+ * Note the result @st of a step, or of the first or last lookup, of an
+ * unlocked try.  CDS_FT_STATUS_BUSY_ERROR fails the try.
+ */
+static inline
+void ft_rank_walk_note(struct ft_rank_walk *w, enum cds_ft_status st)
+{
+	if (w->mode != FT_RANK_WALK_SEQ)
+		return;
+	ft_rank_dbg_retries(w->t.retries);
+	if (caa_unlikely(st == CDS_FT_STATUS_BUSY_ERROR)) {
+		w->failed = true;
+		if (w->t.retries >= FT_RANK_WALK_STEP_RETRIES)
+			FT_RANK_DBG_INC(FT_RD_WALK_SEQ_RETRY_CAP);
+	}
+}
+
+/*
+ * Take one step of an unlocked try, as cds_ft_next() or cds_ft_prev()
+ * would.  On a rekey-coherent trie, pass @wt to the two-pass loop.  The
+ * step then returns CDS_FT_STATUS_BUSY_ERROR when a rekey commits during
+ * it, or when too many of its pass pairs disagree.
+ */
+static inline
+enum cds_ft_status ft_rank_walk_step(struct cds_ft *ft,
+		struct cds_ft_iter *iter, bool forward,
+		struct ft_rank_walk_try *wt)
+{
+	ft_iter_assert_bound(ft, iter);
+	ft_iter_note_gate(ft, iter);
+	if (forward)
+		return ft->lookup_gt_fn == ft_ineq_gt_coherent ?
+			ft_ineq_gt_coherent_walk(ft, iter, wt) :
+			(*ft->lookup_gt_fn)(ft, iter);
+	return ft->lookup_lt_fn == ft_ineq_lt_coherent ?
+		ft_ineq_lt_coherent_walk(ft, iter, wt) :
+		(*ft->lookup_lt_fn)(ft, iter);
+}
+
+/*
+ * Step @n keys forward if @forward, else backward, from the position of
+ * @iter.  cds_ft_next and cds_ft_prev unposition the iterator and return
+ * NOT_FOUND when they run off the end.  That is the out-of-range result
+ * of the rank-on path.  On an unlocked try, stop early when the count
+ * changed or a step gave up: ft_rank_walk_again() then retries.
+ */
+static inline
+enum cds_ft_status ft_rank_walk_steps(struct cds_ft *ft,
+		struct cds_ft_iter *iter, unsigned long n, bool forward,
+		struct ft_rank_walk *w)
+{
+	enum cds_ft_status st = CDS_FT_STATUS_OK;
+	unsigned long i;
+
+	if (caa_likely(w->mode != FT_RANK_WALK_SEQ)) {
+		for (i = 0; i < n && st == CDS_FT_STATUS_OK; i++)
+			st = forward ? cds_ft_next(ft, iter) :
+					cds_ft_prev(ft, iter);
+		return st;
+	}
+	for (i = 0; i < n && st == CDS_FT_STATUS_OK; i++) {
+		st = ft_rank_walk_step(ft, iter, forward,
+				ft_rank_walk_tryp(w));
+		ft_rank_walk_note(w, st);
+		if (caa_unlikely(ft_rank_walk_torn(ft, w)))
+			break;
+	}
+	return st;
 }
 
 /* The key of @iter, saved across the passes of ft_rank_two_pass. */
@@ -766,19 +1151,25 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
 
 	/*
 	 * Order statistics off: there is no per-node rank to descend by.
-	 * Position at the first (smallest) key and step forward n.
-	 * skip_forward itself falls back to n x cds_ft_next.  When n is out of
-	 * range, skip_forward returns NOT_FOUND and leaves the iterator
-	 * unpositioned.  This matches the rank-on path.
+	 * Position at the first (smallest) key and step forward n with
+	 * cds_ft_next.  When n is out of range, the walk returns NOT_FOUND and
+	 * leaves the iterator unpositioned.  This matches the rank-on path.
+	 * During a rekey, see ft_rank_walk_begin.  It does not call
+	 * cds_ft_iter_skip_forward, so a trace shows no iter_skip_forward
+	 * events inside lookup_nth.
 	 */
 	if (!ft->rank_stats) {
-		bool excl = ft_rank_walk_exclude_enter(ft);
-		enum cds_ft_status st = cds_ft_lookup_first(ft, iter);
+		struct ft_rank_walk w;
+		enum cds_ft_status st;
 
-		if (st == CDS_FT_STATUS_OK)
-			st = cds_ft_iter_skip_forward(ft, iter, n);
-		if (excl)
-			ft_writer_lock_scope_exit(ft);
+		ft_rank_walk_begin(ft, &w, iter);
+		do {
+			st = ft_lookup_first_walk(ft, iter,
+					ft_rank_walk_tryp(&w));
+			ft_rank_walk_note(&w, st);
+			if (st == CDS_FT_STATUS_OK && n)
+				st = ft_rank_walk_steps(ft, iter, n, true, &w);
+		} while (ft_rank_walk_again(ft, &w, iter));
 		FT_TP(lookup_nth_exit, (int) st);
 		return st;
 	}
@@ -1054,17 +1445,23 @@ enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
 
 	/*
 	 * Order statistics off: position at the last (largest) key and step
-	 * back n.  skip_reverse falls back to n x cds_ft_prev.  Out-of-range n
-	 * leaves the iterator unpositioned.  This matches the rank-on path.
+	 * back n with cds_ft_prev.  Out-of-range n leaves the iterator
+	 * unpositioned.  This matches the rank-on path.  During a rekey, see
+	 * ft_rank_walk_begin.  It does not call cds_ft_iter_skip_reverse, so
+	 * a trace shows no iter_skip_reverse events inside lookup_nth_last.
 	 */
 	if (!ft->rank_stats) {
-		bool excl = ft_rank_walk_exclude_enter(ft);
-		enum cds_ft_status st = cds_ft_lookup_last(ft, iter);
+		struct ft_rank_walk w;
+		enum cds_ft_status st;
 
-		if (st == CDS_FT_STATUS_OK)
-			st = cds_ft_iter_skip_reverse(ft, iter, n);
-		if (excl)
-			ft_writer_lock_scope_exit(ft);
+		ft_rank_walk_begin(ft, &w, iter);
+		do {
+			st = ft_lookup_last_walk(ft, iter,
+					ft_rank_walk_tryp(&w));
+			ft_rank_walk_note(&w, st);
+			if (st == CDS_FT_STATUS_OK && n)
+				st = ft_rank_walk_steps(ft, iter, n, false, &w);
+		} while (ft_rank_walk_again(ft, &w, iter));
 		FT_TP(lookup_nth_last_exit, (int) st);
 		return st;
 	}
@@ -1931,14 +2328,13 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
 	 * out-of-range result the rank-on path produces.
 	 */
 	if (!ft->rank_stats) {
-		bool excl = ft_rank_walk_exclude_enter(ft);
-		enum cds_ft_status st = CDS_FT_STATUS_OK;
-		unsigned long i;
+		struct ft_rank_walk w;
+		enum cds_ft_status st;
 
-		for (i = 0; i < n && st == CDS_FT_STATUS_OK; i++)
-			st = cds_ft_next(ft, iter);
-		if (excl)
-			ft_writer_lock_scope_exit(ft);
+		ft_rank_walk_begin(ft, &w, iter);
+		do {
+			st = ft_rank_walk_steps(ft, iter, n, true, &w);
+		} while (ft_rank_walk_again(ft, &w, iter));
 		FT_TP(iter_skip_forward_exit, (int) st);
 		return st;
 	}
@@ -2554,14 +2950,13 @@ enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
 	 * front.  This matches the out-of-range result of the rank-on path.
 	 */
 	if (!ft->rank_stats) {
-		bool excl = ft_rank_walk_exclude_enter(ft);
-		enum cds_ft_status st = CDS_FT_STATUS_OK;
-		unsigned long i;
+		struct ft_rank_walk w;
+		enum cds_ft_status st;
 
-		for (i = 0; i < n && st == CDS_FT_STATUS_OK; i++)
-			st = cds_ft_prev(ft, iter);
-		if (excl)
-			ft_writer_lock_scope_exit(ft);
+		ft_rank_walk_begin(ft, &w, iter);
+		do {
+			st = ft_rank_walk_steps(ft, iter, n, false, &w);
+		} while (ft_rank_walk_again(ft, &w, iter));
 		FT_TP(iter_skip_reverse_exit, (int) st);
 		return st;
 	}

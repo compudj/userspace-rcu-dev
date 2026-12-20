@@ -6021,6 +6021,34 @@ bool ft_rank_walk_seq_valid(const struct cds_ft *ft, unsigned long seq)
 }
 
 /*
+ * The state of one unlocked try of a rank walk.  Each step passes it to
+ * the two-pass loop (ft_ineq_two_pass).  @seq is the rekey commit count at
+ * the start of the try.  The loop sets @retries to the number of pass
+ * pairs which disagreed in the step.
+ */
+struct ft_rank_walk_try {
+	unsigned long seq;
+	unsigned int retries;
+};
+
+/*
+ * A step of an unlocked try gives up, and the try fails, when this many
+ * of its pass pairs disagree (see A RANK WALK DURING A REKEY in
+ * ft-ordered-query.h).  A build may override it, for example to measure
+ * how many pairs disagree with no cap.
+ *
+ * Why 4.  A pair disagrees only when a commit lands between its two
+ * passes, a window of one descent.  With no cap and rekey writers, no
+ * step disagreed even once in testing.  Point-writer churn was not
+ * measured.  We reason that one or two disagreeing pairs in a step can
+ * happen by chance, and that four in a row mean that writers keep landing
+ * in that window.
+ */
+#ifndef FT_RANK_WALK_STEP_RETRIES
+#define FT_RANK_WALK_STEP_RETRIES	4
+#endif
+
+/*
  * Is any BULK op live?  This is the writer-side tier-1 gate that G5.5 turns
  * on.  It is false in steady state and costs ONE trie-level load.  When it is
  * true, a FINE trie's point op RE-TAKES the FT-wide writer lock instead of

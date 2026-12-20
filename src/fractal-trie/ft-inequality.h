@@ -2487,12 +2487,21 @@ void ft_ineq_drop_carried_position(struct cds_ft_iter *iter)
  * ft_lookup_two_descents.  An
  * always-coherent trie is the exception: its readers retry until a pass
  * pair agrees.
+ *
+ * @wt is NULL, except in an unlocked rank walk try (see A RANK WALK
+ * DURING A REKEY in ft-ordered-query.h).  The loop then also ends when
+ * the rekey commit count is no longer @wt->seq, or when
+ * FT_RANK_WALK_STEP_RETRIES pass pairs disagreed.  It then returns
+ * CDS_FT_STATUS_BUSY_ERROR, with @iter as on entry, and the try fails.
+ * On every return, @wt->retries is the number of pairs which disagreed.
  */
 static
 enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
-		enum ft_lookup_inequality mode, enum ft_lookup_limit limit)
+		enum ft_lookup_inequality mode, enum ft_lookup_limit limit,
+		struct ft_rank_walk_try *wt)
 {
 	struct ft_ineq_iter_state in, pinned;
+	unsigned int disagree = 0;
 	struct ft_visit_witness w1, w2;
 	struct cds_ft_node *node1;
 	enum cds_ft_status st1, st2;
@@ -2569,6 +2578,8 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 					ft_witness_equal(&w1, &w2) &&
 					!ft_rekey_fault_miss())) {
 				ft_ineq_carry_traversed_key(iter);
+				if (wt)
+					wt->retries = disagree;
 				return st2;
 			}
 		}
@@ -2579,6 +2590,13 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		 * see ft_iter_spell_key_coherent.
 		 */
 		ft_ineq_iter_state_restore(iter, &in);
+		if (wt) {
+			wt->retries = ++disagree;
+			if (disagree >= FT_RANK_WALK_STEP_RETRIES ||
+					uatomic_load(&ft->rank_walk_seq,
+						CMM_RELAXED) != wt->seq)
+				return CDS_FT_STATUS_BUSY_ERROR;
+		}
 		cur = ft_move_window(ft);
 		if (!cur || cur != window)
 			break;
@@ -2603,11 +2621,13 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
  * traversal below runs in that same section.  That is what makes one sample
  * per call sound (struct cds_ft::move_active).  Fast mode tail-calls the
  * ordinary specialization so no second copy of the force-inlined descent is
- * emitted.
+ * emitted.  The _walk form takes the @wt of ft_ineq_two_pass.  A rank
+ * walk step calls it (ft_rank_walk_step).
  */
 #define FT_INEQ_SPEC_COHERENT(name, fast, mode)				\
-	static enum cds_ft_status name(struct cds_ft *ft,		\
-			struct cds_ft_iter *iter)			\
+	static inline enum cds_ft_status name##_walk(struct cds_ft *ft,	\
+			struct cds_ft_iter *iter,			\
+			struct ft_rank_walk_try *wt)			\
 	{								\
 		if (caa_likely(!ft_move_active(ft))) {			\
 			ft_ineq_drop_carried_position(iter);		\
@@ -2615,7 +2635,12 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		}							\
 		CDS_FT_SCOPED_READER(ft);				\
 		return ft_ineq_two_pass(ft, iter, (mode),		\
-				FT_LOOKUP_LIMIT_NONE);			\
+				FT_LOOKUP_LIMIT_NONE, wt);		\
+	}								\
+	static enum cds_ft_status name(struct cds_ft *ft,		\
+			struct cds_ft_iter *iter)			\
+	{								\
+		return name##_walk(ft, iter, NULL);			\
 	}
 FT_INEQ_SPEC_COHERENT(ft_ineq_le_coherent, ft_ineq_le_eager, FT_LOOKUP_LE)
 FT_INEQ_SPEC_COHERENT(ft_ineq_ge_coherent, ft_ineq_ge_eager, FT_LOOKUP_GE)
@@ -2680,8 +2705,14 @@ bool ft_ord_endpoint_moving(struct cds_ft *ft)
 	return caa_unlikely(ft->rekey_coherence) && ft_move_active(ft);
 }
 
-enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
-		struct cds_ft_iter *iter)
+/*
+ * Run cds_ft_lookup_first(), or cds_ft_lookup_last() for
+ * ft_lookup_last_walk(), with the @wt of ft_ineq_two_pass.  An unlocked
+ * rank walk try passes its state.  Every other caller passes NULL.
+ */
+static inline
+enum cds_ft_status ft_lookup_first_walk(struct cds_ft *ft,
+		struct cds_ft_iter *iter, struct ft_rank_walk_try *wt)
 {
 	size_t saved_key_len = iter->key_len;
 	enum cds_ft_status status;
@@ -2721,7 +2752,7 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 	/* Descend as le/ge/lt/gt do: under a move, take the two-pass. */
 	if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
 		status = ft_ineq_two_pass(ft, iter, FT_LOOKUP_GE,
-				FT_LOOKUP_LIMIT_FIRST);
+				FT_LOOKUP_LIMIT_FIRST, wt);
 	else
 		status = cds_ft_lookup_inequality(ft, iter,
 				FT_LOOKUP_GE, FT_LOOKUP_LIMIT_FIRST);
@@ -2730,8 +2761,15 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 	return status;
 }
 
-enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
+enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 		struct cds_ft_iter *iter)
+{
+	return ft_lookup_first_walk(ft, iter, NULL);
+}
+
+static inline
+enum cds_ft_status ft_lookup_last_walk(struct cds_ft *ft,
+		struct cds_ft_iter *iter, struct ft_rank_walk_try *wt)
 {
 	size_t saved_key_len = iter->key_len;
 	enum cds_ft_status status;
@@ -2763,13 +2801,19 @@ enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
 	/* As in cds_ft_lookup_first: under a move, take the two-pass. */
 	if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
 		status = ft_ineq_two_pass(ft, iter, FT_LOOKUP_LE,
-				FT_LOOKUP_LIMIT_LAST);
+				FT_LOOKUP_LIMIT_LAST, wt);
 	else
 		status = cds_ft_lookup_inequality(ft, iter,
 				FT_LOOKUP_LE, FT_LOOKUP_LIMIT_LAST);
 	if (status != CDS_FT_STATUS_OK)
 		iter->key_len = saved_key_len;
 	return status;
+}
+
+enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
+		struct cds_ft_iter *iter)
+{
+	return ft_lookup_last_walk(ft, iter, NULL);
 }
 
 /*
