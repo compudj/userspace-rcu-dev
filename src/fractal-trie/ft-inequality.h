@@ -2917,12 +2917,11 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
  * traversal below runs in that same section.  That is what makes one sample
  * per call sound (struct cds_ft::move_active).  Fast mode tail-calls the
  * ordinary specialization so no second copy of the force-inlined descent is
- * emitted.  The _walk form takes the @wt of ft_ineq_two_pass.
+ * emitted.
  */
 #define FT_INEQ_SPEC_COHERENT(name, fast, mode)				\
-	static inline enum cds_ft_status name##_walk(struct cds_ft *ft,	\
-			struct cds_ft_iter *iter,			\
-			struct ft_rank_walk_try *wt)			\
+	static enum cds_ft_status name(struct cds_ft *ft,		\
+			struct cds_ft_iter *iter)			\
 	{								\
 		if (caa_likely(!ft_move_active(ft))) {			\
 			ft_ineq_drop_carried_position(iter);		\
@@ -2930,12 +2929,7 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		}							\
 		CDS_FT_SCOPED_READER(ft);				\
 		return ft_ineq_two_pass(ft, iter, (mode),		\
-				FT_LOOKUP_LIMIT_NONE, wt);		\
-	}								\
-	static enum cds_ft_status name(struct cds_ft *ft,		\
-			struct cds_ft_iter *iter)			\
-	{								\
-		return name##_walk(ft, iter, NULL);			\
+				FT_LOOKUP_LIMIT_NONE, NULL);		\
 	}
 FT_INEQ_SPEC_COHERENT(ft_ineq_le_coherent, ft_ineq_le_eager, FT_LOOKUP_LE)
 FT_INEQ_SPEC_COHERENT(ft_ineq_ge_coherent, ft_ineq_ge_eager, FT_LOOKUP_GE)
