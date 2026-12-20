@@ -636,6 +636,11 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
  *   PLAIN RCU store re-points the back edge.  That store installs no
  *   proxy.  The trie's writer exclusion settles @old->parent.
  *
+ * With the ordered list off, a cell has no list links.  A reader reaches
+ * it only through head->prev.  So the relocation only moves that back
+ * edge.  On a FINE trie, the same commit marks @old deleted under @old's
+ * lock, as the list replace does with the list on.
+ *
  * @old keeps its own links for parked ordered readers.  It is RCU-freed,
  * and its general-arena range drains for reclaim.
  */
@@ -729,9 +734,14 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	new_cell->parent = old->parent;
 	/* Carry the head's edge byte across the relocation (up-walk key source). */
 	meta->incoming_byte = ft_cell_core(old)->incoming_byte;
+	if (!ft->cell_links) {
+		new_cell->lnode.prev = NULL;
+		new_cell->lnode.next = NULL;
+	}
 	if (fine) {
 		/*
-		 * ONE commit under the holder: the list replace, the back edge
+		 * ONE commit under the holder: the list replace (with the list
+		 * off, only @old's mark), the back edge
 		 * and the holder's release.
 		 *
 		 * The two-store shape below is legal because its window is
@@ -820,7 +830,15 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 			unsigned int n;
 
 			sret = ft_cell_lockset_take(ft, &cctx, t, &plan);
-			if (!sret) {
+			if (!sret && !ft->cell_links) {
+				/*
+				 * No list, so no link to move.  Only mark @old
+				 * deleted, so that a stale op retries.
+				 */
+				n = ft_ord_cell_listoff_mark_edge(old, edges,
+					0);
+				ft_ord_cell_record_into_ft(ft, t, edges, n);
+			} else if (!sret) {
 				n = ft_ord_cell_swap_edges(ft, old, new_cell,
 					edges, 0);
 				urcu_assert_debug(n <=
@@ -873,8 +891,11 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		}
 		goto relocated;
 	}
-	/* ord_prev / ord_next are set from @old's neighbours by the swap. */
-	sret = ft_ord_cell_swap(ft, old, new_cell, plain);
+	/*
+	 * With the list on, the swap sets ord_prev / ord_next from @old's
+	 * neighbours.
+	 */
+	sret = ft->cell_links ? ft_ord_cell_swap(ft, old, new_cell, plain) : 0;
 	if (sret != 0) {
 		/*
 		 * The swap installed nothing, so @old stays fully in the
@@ -968,6 +989,19 @@ bool ft_compact_cell_at(struct cds_ft *ft, struct cds_ft_node *cell_head,
 
 	if (ft_node_flip_proxy(prev))
 		return false;	/* a peer's commit in flight on the head: skip */
+	/*
+	 * @cell_head was a head when the walk reached it, so its prev named
+	 * its cell.  A promote or a replace since then freezes the old head,
+	 * and leaves its prev naming the cell.  So prev never points to a
+	 * node here.  If it does, stop, in every build: the move would treat
+	 * a node as a cell.
+	 */
+	if (caa_unlikely(ft_node_external(prev))) {
+		fprintf(stderr, "[Fatal] FT COMPACT CELL: head %p prev %p "
+			"names no cell\n", (void *) cell_head, prev);
+		fflush(stderr);
+		abort();
+	}
 	cell = ft_ord_cell_ptr(prev);
 	if (cds_ft_item_in_recompact_private(cell))
 		return false;
@@ -2154,8 +2188,7 @@ enum cds_ft_compact_status ft_compact_step(struct cds_ft_compact_state *st,
 			break;
 		}
 		ft_compact_op_begin(&optxn);
-		ft_compact_descend(ft, key, key_len,
-				ft->group->ordered_list_set ? st->iter->node : NULL,
+		ft_compact_descend(ft, key, key_len, st->iter->node,
 				&relocated, &st->bail, &waits, &optxn);
 		/*
 		 * The walk may have moved the cell which the iterator has
