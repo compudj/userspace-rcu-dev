@@ -1272,9 +1272,8 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
  *     (ft_flip_txn_hold_or_lock_parent) instead of re-marking.
  *
  * P is never NULL: CN is compressed, so it is not the root
- * (root-is-internal invariant, ft-helpers.h).  A debug build asserts it
- * below.  A release build keeps the NULL-P tests: the lock-set is then
- * {CN} only, with no guard, as before.
+ * (root-is-internal invariant, ft-helpers.h).  If P is NULL, the trie is
+ * corrupt, and every build stops.
  *
  * Return one of:
  *   - 0: the whole set is acquired;
@@ -1298,15 +1297,18 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 
 	/* PLAN (read-only, racy): resolve CN's parent P. */
 	(void) ft_resolve_parent_slot(cn_meta, ft, &pf_p);
+	if (caa_unlikely(!pf_p))
+		ft_root_internal_fatal(ft, "compressed split, no parent",
+			cn_flag, NULL);
 
 	set[0] = (struct ft_dlm_member){ .nf = cn_flag, .node = cn_meta,
 		/*
 		 * The guard is a read-set validation of CN's OWN back-edge: the
 		 * plan resolved P through it.
 		 */
-		.guard_child = pf_p ? cn_meta : NULL, .guard_pf = pf_p };
+		.guard_child = cn_meta, .guard_pf = pf_p };
 	set[1] = (struct ft_dlm_member){ .nf = pf_p,
-		.node = pf_p ? ft_flag_to_metadata(ft, pf_p) : NULL };
+		.node = ft_flag_to_metadata(ft, pf_p) };
 	/*
 	 * CN's only child, when it carries a state word.  The split re-homes
 	 * it, and the boundary move re-anchors it (see
@@ -1368,13 +1370,11 @@ int ft_insert_dlm_acquire_split(struct cds_ft *ft,
 	}
 
 	*held = set[0].held;
-	/* CN is compressed, so it is not the root: P exists. */
-	urcu_assert_debug(pf_p);
 	/* P's held release, threaded to ft_insert_publish_or_park. */
-	assert(!(pf_p && set[1].held.shared));
+	assert(!set[1].held.shared);
 	assert(!(set[2].nf && set[2].held.shared));
-	ic->parent_locked_holder = pf_p ? set[1].held.lock : NULL;
-	ic->parent_locked_snap = pf_p ? set[1].held.lock_snap : 0;
+	ic->parent_locked_holder = set[1].held.lock;
+	ic->parent_locked_snap = set[1].held.lock_snap;
 	ic->child_locked_holder = set[2].nf ? set[2].held.lock : NULL;
 	ic->child_locked_snap = set[2].nf ? set[2].held.lock_snap : 0;
 	return 0;
