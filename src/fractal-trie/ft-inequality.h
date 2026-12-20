@@ -34,6 +34,34 @@
  * key within the prefix subtree.
  */
 /*
+ * The descent by key leaves the key at byte @pos of compressed run @cn,
+ * and goes on into the run's subtree.  Mark the levels from there on as
+ * off-key: lower the off-key boundary to @level + @pos, the level of
+ * byte @pos.  @level is the level at which the walk entered the run.
+ * Also copy the run's bytes from @pos on into @ordinal_key, because the
+ * climb reads them below the boundary.  Copy them even when the caller
+ * does not keep @ordinal_key (@fill_ordinal false).
+ *
+ * A climb can still reach one of these levels.  A writer can split the
+ * run after the descent read it.  The min/max descent below the run
+ * climbs if it reads a non-root node with no child, and then meets the
+ * node of the split.  This happens with correct writers, when in-place
+ * updates race with the scan (see the empty-node case there).
+ */
+static inline_lookup
+void ft_ineq_run_leaves_key(const struct cds_ft_compressed_node *cn,
+		ssize_t level, unsigned int pos, uint8_t *ordinal_key,
+		ssize_t *off_key_level_p)
+{
+	unsigned int j;
+
+	for (j = pos; j < cn->len; j++)
+		ordinal_key[level - 1 + j] = cn->key_bytes[j];
+	if (level + (ssize_t) pos < *off_key_level_p)
+		*off_key_level_p = level + (ssize_t) pos;
+}
+
+/*
  * Handle a compressed node during inequality descent.
  *
  * Matches key bytes against the compressed path (respecting the
@@ -54,6 +82,7 @@ enum ft_descent_action ft_inequality_compressed(struct cds_ft_inode_flag **node_
 		const uint8_t *input_key,
 		struct cds_ft_iter *iter,
 		uint8_t *ordinal_key,
+		ssize_t *off_key_level_p,
 		bool *skip_eq_external_nodes_p,
 		const bool fill_ordinal)
 {
@@ -150,12 +179,12 @@ enum ft_descent_action ft_inequality_compressed(struct cds_ft_inode_flag **node_
 				cmp_result, mpos, (int) FT_DESCENT_GOING_UP);
 			return FT_DESCENT_GOING_UP;
 		}
-		/* Descend into compressed subtree. */
-		if (fill_ordinal) {
-			ordinal_key[level - 1 + mpos] = cn->key_bytes[mpos];
-			for (j = mpos + 1; j < cn->len; j++)
-				ordinal_key[level - 1 + j] = cn->key_bytes[j];
-		}
+		/*
+		 * Descend into the compressed subtree.  The key leaves the
+		 * run at byte @mpos.
+		 */
+		ft_ineq_run_leaves_key(cn, level, mpos, ordinal_key,
+				off_key_level_p);
 		level += cn->len - 1;
 		node_flag = ft_cn_child_dereference_acquire_prefetch(cn);
 		assert(node_flag != NULL);	/* compressed node always has a live child */
@@ -179,11 +208,9 @@ enum ft_descent_action ft_inequality_compressed(struct cds_ft_inode_flag **node_
 	if (cn->len > remaining) {
 		/* Key shorter than compressed path. */
 		if (mode == FT_LOOKUP_GE || mode == FT_LOOKUP_GT) {
-			int k;
-
-			if (fill_ordinal)
-				for (k = cmp; k < cn->len; k++)
-					ordinal_key[level - 1 + k] = cn->key_bytes[k];
+			/* The key ends at byte @cmp of the run. */
+			ft_ineq_run_leaves_key(cn, level, cmp, ordinal_key,
+					off_key_level_p);
 			level += cn->len - 1;
 			node_flag = ft_cn_child_dereference_acquire_prefetch(cn);
 			assert(node_flag != NULL);	/* compressed node always has a live child */
@@ -539,7 +566,9 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 	 * following the search key and took a branch of its own.  Such a branch
 	 * is one of:
 	 *  - a going-up sibling;
-	 *  - a min/max child in the descend_children descent.
+	 *  - a min/max child in the descend_children descent;
+	 *  - the rest of a compressed run which the key leaves, by a
+	 *    different byte or by ending inside it (ft_ineq_run_leaves_key).
 	 * SSIZE_MAX means the traversal is still on the key.
 	 *
 	 * At and below it, the going-up sibling scan must start from the byte
@@ -974,8 +1003,8 @@ slow_path:
 			act = ft_inequality_compressed(&node_flag,
 				&level, key_depth, mode, limit,
 				&iter_key, input_key, iter,
-				ordinal_key, &skip_eq_external_nodes,
-				keep_ordinal);
+				ordinal_key, &off_key_level,
+				&skip_eq_external_nodes, keep_ordinal);
 			if (act == FT_DESCENT_GOING_UP &&
 					cmp_entry_level <= (ssize_t) iter->prefix_len) {
 				/*
@@ -1893,8 +1922,9 @@ descend_children:
 	 * The min/max descent below picks its own branch at every level it
 	 * reaches, so all of them are off-key.  A descent can be entered
 	 * straight from the key walk: GE/GT past the end of the key, or a
-	 * compressed divergence.  It has then taken no sibling, and so has
-	 * not marked one yet.
+	 * compressed divergence.  It has then taken no sibling.  A compressed
+	 * divergence has already marked the shallower level where the key left
+	 * the run.
 	 */
 	if (level < off_key_level)
 		off_key_level = level;
