@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 502 in every build, and 582
+ * NR_TESTS_DLM_FAULT groups counted above: 503 in every build, and 583
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (583 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (584 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (503 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (504 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -63025,6 +63025,191 @@ static int test_remove_unsplice_shapes(void)
 	return (nr_point_gone && nr_all_gone) ? 0 : -1;
 }
 
+/*
+ * test_rank_walk_failed_try_restore: a rank walk without rank statistics
+ * whose unlocked tries fail (ft_rank_walk_begin in ft-ordered-query.h).
+ * A failed try must restore the iterator to its state before the first
+ * try.  Otherwise the next try starts where the failed one stopped, and a
+ * skip moves too far.  _cds_ft_debug_rank_walk_fail_tries() fails the next
+ * tries and puts the walk on the unlocked path with no move in flight.
+ * With 1 or 2 failed tries, the next try passes.  With 3, the walk takes
+ * the FT-wide lock.  A release build has no hook: the test then checks the
+ * results only.
+ */
+#define RWF_KEYS	64
+#define RWF_TRIES	3	/* FT_RANK_WALK_TRIES */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int _cds_ft_debug_rank_walk_fail_tries(unsigned int nr);
+extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,
+		unsigned int nr);
+#ifdef __cplusplus
+}
+#endif
+/* FT_RD_WALK_SEQ_OK is entry 20 of enum ft_rank_dbg; the next two follow. */
+enum { RWF_C_OK = 20, RWF_C_RETRY, RWF_C_FALLBACK, RWF_C_NR };
+
+static void rwf_key(unsigned int i, uint8_t *k)
+{
+	unsigned int j;
+
+	for (j = 0; j < 8; j++)
+		k[j] = (uint8_t) (j == 0 ? 0x10 + i : i * 7 + j);
+}
+
+/* Check that @it is at the key of rank @r, or unpositioned past the end. */
+static int rwf_at(struct cds_ft_iter *it, enum cds_ft_status st,
+		unsigned long r, const char *what, unsigned int fails)
+{
+	uint8_t want[8], got[8];
+	size_t kl = 0;
+
+	if (r >= RWF_KEYS) {
+		if (st == CDS_FT_STATUS_NOT_FOUND && !cds_ft_iter_node(it))
+			return 0;
+		fprintf(stderr, "%s, %u failed tries: status %d, want "
+			"NOT_FOUND\n", what, fails, (int) st);
+		return -1;
+	}
+	rwf_key(r, want);
+	if (st != CDS_FT_STATUS_OK ||
+			cds_ft_iter_get_key(it, got, sizeof(got), &kl) !=
+				CDS_FT_STATUS_OK ||
+			kl != 8 || memcmp(got, want, 8)) {
+		fprintf(stderr, "%s, %u failed tries: status %d, not at "
+			"rank %lu\n", what, fails, (int) st, r);
+		return -1;
+	}
+	return 0;
+}
+
+static int test_rank_walk_failed_try_restore(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	struct cds_ft_iter *it;
+	struct ft_test_node *n[RWF_KEYS];
+	unsigned long c0[RWF_C_NR], c1[RWF_C_NR];
+	unsigned int i, fails, op;
+	int hook, counted, ret = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, false) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	cds_ft_make_shared(ft);
+	for (i = 0; i < RWF_KEYS; i++) {
+		uint8_t k[8];
+
+		rwf_key(i, k);
+		n[i] = node_alloc(i);
+		rcu_read_lock();
+		if (cds_ft_insert(ft, k, 8, &n[i]->node) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	hook = _cds_ft_debug_rank_walk_fail_tries(0);
+	for (fails = 0; fails <= RWF_TRIES; fails++) {
+		for (op = 0; op < 4; op++) {
+			/* In range, and past the end. */
+			static const unsigned long steps[] = { 0, 5, 40, 100 };
+			unsigned int s;
+
+			for (s = 0; s < 4; s++) {
+				unsigned long m = steps[s], r;
+				const unsigned int start = 20;
+				enum cds_ft_status st;
+				const char *what;
+				uint8_t k[8];
+
+				rcu_read_lock();
+				if (op >= 2) {
+					/* Position at the key of rank 20. */
+					rwf_key(start, k);
+					cds_ft_iter_set_key(it, k, 8);
+					if (cds_ft_lookup(ft, it) !=
+							CDS_FT_STATUS_OK)
+						abort();
+				}
+				counted = _cds_ft_debug_rank_pass_counts(c0,
+					RWF_C_NR);
+				(void) _cds_ft_debug_rank_walk_fail_tries(fails);
+				switch (op) {
+				case 0:
+					what = "lookup_nth";
+					st = cds_ft_lookup_nth(ft, it, m);
+					r = m;
+					break;
+				case 1:
+					what = "lookup_nth_last";
+					st = cds_ft_lookup_nth_last(ft, it, m);
+					r = m < RWF_KEYS ? RWF_KEYS - 1 - m :
+						RWF_KEYS;
+					break;
+				case 2:
+					what = "iter_skip_forward";
+					st = cds_ft_iter_skip_forward(ft, it, m);
+					r = start + m;
+					break;
+				default:
+					what = "iter_skip_reverse";
+					st = cds_ft_iter_skip_reverse(ft, it, m);
+					r = m <= start ? start - m : RWF_KEYS;
+					break;
+				}
+				(void) _cds_ft_debug_rank_walk_fail_tries(0);
+				_cds_ft_debug_rank_pass_counts(c1, RWF_C_NR);
+				if (rwf_at(it, st, r, what, fails))
+					ret = -1;
+				rcu_read_unlock();
+				/*
+				 * Skip the count check for a skip of 0: it
+				 * returns before the walk.  With 0 failed
+				 * tries the counts must stay 0, because no
+				 * move is in flight and the walk takes no
+				 * unlocked path.
+				 */
+				if (!hook || !counted || (op >= 2 && !m))
+					continue;
+				if (c1[RWF_C_RETRY] - c0[RWF_C_RETRY] != fails ||
+						c1[RWF_C_OK] - c0[RWF_C_OK] !=
+							(fails && fails <
+								RWF_TRIES) ||
+						c1[RWF_C_FALLBACK] -
+							c0[RWF_C_FALLBACK] !=
+							(fails >= RWF_TRIES)) {
+					fprintf(stderr, "%s(%lu), %u failed "
+						"tries: counts ok %lu retry "
+						"%lu fallback %lu\n", what, m,
+						fails,
+						c1[RWF_C_OK] - c0[RWF_C_OK],
+						c1[RWF_C_RETRY] -
+							c0[RWF_C_RETRY],
+						c1[RWF_C_FALLBACK] -
+							c0[RWF_C_FALLBACK]);
+					ret = -1;
+				}
+			}
+		}
+	}
+	if (!hook)
+		fprintf(stderr, "# test_rank_walk_failed_try_restore: no "
+			"hook in this build, results checked only\n");
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -63088,6 +63273,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_insert_replace);
 	RUN_TEST(test_count_tracking);
 	RUN_TEST(test_rank_uncounted_attr);
+	RUN_TEST(test_rank_walk_failed_try_restore);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);
