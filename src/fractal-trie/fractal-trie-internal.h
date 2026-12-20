@@ -5806,6 +5806,10 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
  * rekey commit count changed, or when the step's retries reach
  * FT_RANK_WALK_STEP_RETRIES (ft_ineq_walk_gives_up()).  The try then fails
  * (see A RANK WALK DURING A REKEY in ft-ordered-query.h).
+ *
+ * @no_hash skips the hash and the visit count.  A plain step sets it: the
+ * step has no second pass to compare with, so it reads only @torn.
+ * ft_witness_equal() asserts that it never gets such a witness.
  */
 struct ft_rank_walk_try;
 
@@ -5813,6 +5817,7 @@ struct ft_visit_witness {
 	uint64_t h;
 	unsigned long n;
 	bool torn;
+	bool no_hash;
 	struct ft_rank_walk_try *walk_try;
 };
 
@@ -5822,6 +5827,7 @@ void ft_witness_init(struct ft_visit_witness *w)
 	w->h = 0xcbf29ce484222325ULL;	/* FNV-1a offset basis */
 	w->n = 0;
 	w->torn = false;
+	w->no_hash = false;
 	w->walk_try = NULL;
 }
 
@@ -5836,6 +5842,8 @@ void ft_witness_visit(struct ft_visit_witness *w, const void *node)
 {
 	uint64_t x = (uint64_t) (uintptr_t) node;
 
+	if (w->no_hash)
+		return;
 	/*
 	 * splitmix64 finalizer before folding: node addresses are arena-strided
 	 * and share their low and high bits, so mixing first keeps the fold from
@@ -5853,6 +5861,7 @@ static inline
 bool ft_witness_equal(const struct ft_visit_witness *a,
 		const struct ft_visit_witness *b)
 {
+	assert(!a->no_hash && !b->no_hash);
 	return !a->torn && !b->torn && a->h == b->h && a->n == b->n;
 }
 

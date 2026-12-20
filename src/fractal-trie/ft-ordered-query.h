@@ -847,6 +847,7 @@ enum cds_ft_status ft_rank_walk_plain_step(struct cds_ft *ft,
 	ft_ineq_drop_carried_position(iter);
 	ft_witness_init(&wit);
 	wit.walk_try = wt;
+	wit.no_hash = true;
 	st = cds_ft_lookup_inequality_impl_shared(ft, iter,
 			forward ? FT_LOOKUP_GT : FT_LOOKUP_LT,
 			FT_LOOKUP_LIMIT_NONE, use_keycopy, false, &wit);
