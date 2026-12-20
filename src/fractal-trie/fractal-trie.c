@@ -580,6 +580,27 @@ void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft)
 	ft_bulk_debug_gate_depth--;
 	ft_bulk_gate_exit(ft, FT_BULK_WRITER_ONLY);
 }
+
+/*
+ * TEST/DEBUG (NOT public API).  Raise and lower a rekey's gate, without
+ * the bulk lock.  The thread which holds it stands in for a rekey which
+ * waits for its turn on the bulk lock.  The move window stays open, and
+ * other rekeys can still run.  Call both from the same thread.
+ */
+void _cds_ft_debug_move_gate_only_enter(struct cds_ft *ft);
+void _cds_ft_debug_move_gate_only_enter(struct cds_ft *ft)
+{
+	ft_bulk_gate_enter_gp(ft, FT_BULK_COHERENT);
+	ft_bulk_debug_gate_depth++;
+}
+
+void _cds_ft_debug_move_gate_only_exit(struct cds_ft *ft);
+void _cds_ft_debug_move_gate_only_exit(struct cds_ft *ft)
+{
+	ft_bulk_debug_gate_depth--;
+	ft_bulk_gate_exit(ft, FT_BULK_COHERENT);
+}
+
 /*
  * TEST/DEBUG (coherent-rekey sub-step 2, NOT public API).
  *
