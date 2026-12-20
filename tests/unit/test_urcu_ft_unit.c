@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (582 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (583 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (502 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (503 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -345,6 +345,8 @@ extern "C" {
 #endif
 extern void _cds_ft_debug_move_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_move_gate_exit(struct cds_ft *ft);
+extern void _cds_ft_debug_rank_walk_seq_set(struct cds_ft *ft,
+		unsigned long seq);
 extern int _cds_ft_debug_bulk_active(struct cds_ft *ft);
 extern void _cds_ft_debug_point_scope_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
@@ -34221,6 +34223,116 @@ static int test_excl_validate_concurrent_reader_writer_no_rcu(void)
 }
 
 /*
+ * The red control of the odd-count check of ft_rank_walk_seq_enter().  A
+ * child sets the rekey commit count of a shared trie to an odd value.  An
+ * odd count means that another rekey is inside its commit bracket.  The
+ * trie is shared because the rekey of an exclusive trie does not use the
+ * count.  The child then runs one rekey, which must stop the process with
+ * SIGABRT and the [Fatal] line of ft_rank_walk_seq_fatal().  The parent
+ * reads the child's stderr through a pipe, so that another abort does not
+ * pass for this one.
+ */
+#define RWSO_FATAL	"[Fatal] FT RANK WALK COUNT ODD AT REKEY ENTER"
+
+__attribute__((noreturn))
+static void rank_walk_seq_odd_child(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	uint8_t src[3] = { 0, 0, 1 }, dst[3] = { 0, 0, 2 };
+	int i;
+
+	alarm(30);
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		_exit(40);
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		_exit(40);
+	cds_ft_make_shared(ft);
+	for (i = 0; i < 5; i++) {
+		uint8_t key[8] = { 0 };
+		struct ft_test_node *n = node_alloc(i);
+
+		key[2] = i < 4 ? 1 : 0x10;
+		key[3] = (uint8_t) i;
+		rcu_read_lock();
+		if (cds_ft_insert(ft, key, 8, &n->node) != CDS_FT_STATUS_OK)
+			_exit(40);
+		rcu_read_unlock();
+	}
+	_cds_ft_debug_rank_walk_seq_set(ft, 1);
+	(void) cds_ft_rekey_graft(ft, dst, 3, src, 3);
+	_exit(42);	/* the check did not stop the rekey */
+}
+
+static int test_rank_walk_seq_odd_enter_stops(void)
+{
+	char buf[4096];
+	size_t len = 0;
+	ssize_t r;
+	int pfd[2], status;
+	pid_t pid;
+
+#ifdef FT_RED_RANK_WALK_NOSEQ
+	diag("FT_RED_RANK_WALK_NOSEQ: the rekey commit count is off");
+	return 0;
+#endif
+	if (pipe(pfd) < 0)
+		return -1;
+	/* Same fork discipline as excl_neg_expect_sigabrt(). */
+	rcu_thread_offline();
+	call_rcu_before_fork();
+	pid = fork();
+	if (pid < 0) {
+		call_rcu_after_fork_parent();
+		rcu_thread_online();
+		close(pfd[0]);
+		close(pfd[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
+
+		call_rcu_after_fork_child();
+		rcu_thread_online();
+		(void) setrlimit(RLIMIT_CORE, &rl);	/* expected abort */
+		close(pfd[0]);
+		if (dup2(pfd[1], STDERR_FILENO) < 0)
+			_exit(41);
+		rank_walk_seq_odd_child();
+	}
+	call_rcu_after_fork_parent();
+	rcu_thread_online();
+	close(pfd[1]);
+	while (len < sizeof(buf) - 1 &&
+			(r = read(pfd[0], buf + len, sizeof(buf) - 1 - len)) != 0) {
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		len += (size_t) r;
+	}
+	buf[len] = '\0';
+	close(pfd[0]);
+	if (waitpid(pid, &status, 0) != pid)
+		return -1;
+	if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT ||
+			!strstr(buf, RWSO_FATAL)) {
+		fprintf(stderr, "rank_walk_seq_odd: child %s %d, expected "
+			"SIGABRT and \"%s\"; its stderr:\n%s\n",
+			WIFSIGNALED(status) ? "killed by signal" : "exit code",
+			WIFSIGNALED(status) ? WTERMSIG(status) :
+				WEXITSTATUS(status), RWSO_FATAL, buf);
+		return -1;
+	}
+	return 0;
+}
+
+/*
  * The red controls of the seam check (ft_seam_held_check).  Each hook
  * holds a node lock where the check runs, so the check must abort:
  *   - _cds_ft_debug_seam_red takes the root's lock, then waits at a
@@ -63386,6 +63498,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_excl_validate_writer_writer);
 	RUN_TEST(test_excl_validate_excl_reader_writer);
 	RUN_TEST(test_excl_validate_concurrent_reader_writer_no_rcu);
+	RUN_TEST(test_rank_walk_seq_odd_enter_stops);
 	RUN_TEST(test_seam_red_root);
 	RUN_TEST(test_seam_red_born);
 	RUN_TEST(test_nr_child_red_live);

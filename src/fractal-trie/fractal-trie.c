@@ -481,6 +481,17 @@ void _cds_ft_debug_move_gate_exit(struct cds_ft *ft)
 	ft_move_gate_exit(ft);
 }
 
+/*
+ * TEST/DEBUG: set the rekey commit count of @ft (cds_ft::rank_walk_seq).  An
+ * odd value makes the next rekey commit on a shared @ft stop the process
+ * (ft_rank_walk_seq_fatal()).
+ */
+void _cds_ft_debug_rank_walk_seq_set(struct cds_ft *ft, unsigned long seq);
+void _cds_ft_debug_rank_walk_seq_set(struct cds_ft *ft, unsigned long seq)
+{
+	uatomic_set(&ft->rank_walk_seq, seq);
+}
+
 /* TEST/DEBUG: return true while a bulk op's gate is raised on @ft. */
 int _cds_ft_debug_bulk_active(struct cds_ft *ft);
 int _cds_ft_debug_bulk_active(struct cds_ft *ft)

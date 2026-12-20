@@ -3823,6 +3823,18 @@ struct cds_ft {
 	unsigned long verify_at_mutation_period;
 	unsigned long verify_at_mutation_counter;
 #endif
+	/*
+	 * Rekey commit sequence count.  A rekey makes it odd just before its
+	 * commit and even just after.  The writer exclusion is held across
+	 * both: the FT-wide lock, or the application's lock on an EXTERNAL_SYNC
+	 * trie.  Only a rank walk without rank statistics reads it, and only
+	 * while a move is in flight (ft_rank_walk_begin).  A rekey writes it
+	 * twice, and these writes should not invalidate the line of the
+	 * read-mostly fields above.  So it starts its own cache line.  Keep it
+	 * the last field, so that no other field shares that line.
+	 */
+	unsigned long rank_walk_seq
+		__attribute__((aligned(CAA_CACHE_LINE_SIZE)));
 } __attribute__((aligned(16)));	/* >= FT_PARENT_TRIE_ALIGN: a trie pointer
 				 * is stored in the TRANSACTED parent slot and
 				 * must clear FT's whole in-band tag. */
@@ -5887,6 +5899,125 @@ unsigned long ft_move_window(const struct cds_ft *ft)
 	if (ft->rekey_always_coherent)
 		return 1;
 	return uatomic_load(&ft->move_active, CMM_ACQUIRE);
+}
+
+/*
+ * The writer side of @rank_walk_seq.  A rekey calls ft_rank_walk_seq_enter()
+ * before its commit and ft_rank_walk_seq_exit() after it.
+ *
+ * ONE WRITER.  Each call is a plain load and a store, not an atomic increment.
+ * That is correct only while one thread at a time runs them.  Two rekeys which
+ * ran them at once could lose an increment.  A walk could then pass its check
+ * across a commit.
+ *
+ * The rekey holds the FT-wide lock across both calls
+ * (ft_rekey_graft_simple_locked()).  On a FINE trie it holds that lock only
+ * because of its own gate.  The gate makes ft_bulk_active() true, so
+ * ft_writer_lock_scope_enter() takes the lock instead of skipping it.  A change
+ * to that rule would leave the count with two writers.  On an EXTERNAL_SYNC
+ * trie the application's own lock excludes the writers.
+ *
+ * Two checks test the ONE WRITER rule.  A build with --enable-rcu-debug
+ * and without NDEBUG checks that the caller holds the FT-wide lock of
+ * @ft, except on an EXTERNAL_SYNC trie.  Every build checks that the
+ * count is even at enter, and stops the process if it is odd
+ * (ft_rank_walk_seq_fatal()).  An odd count means that another rekey has
+ * entered and not exited yet.  The check misses two rekeys whose loads at
+ * enter both run before either store.  Both read the same even count, and
+ * one increment is lost.
+ *
+ * Ordering.  Enter stores the odd value, then its write barrier orders that
+ * store before the commit's stores.  It pairs with the read barrier of
+ * ft_rank_walk_seq_valid().  A walk which saw a commit's store then sees the
+ * odd value, or a later one.  A release store cannot do this, because it orders
+ * earlier accesses, not later ones.  Exit stores the even value with release,
+ * which orders the commit's stores before it.  It pairs with the acquire load
+ * of ft_rank_walk_seq_read().  A walk which starts from that value sees every
+ * store of the commit.
+ *
+ * An exclusive trie takes neither call: its rank walk reads no count.
+ *
+ * The count is an unsigned long, and a rekey adds 2.  On a 32-bit build
+ * it wraps after 2^31 rekeys.  A walk which spans exactly a multiple of
+ * 2^31 rekeys would then pass its check.  At thousands of rekeys per
+ * second, that is days of rekeys during one walk.  We accept it.  A 64-bit
+ * count would not fix it cheaply: on a 32-bit build, a plain load of a
+ * 64-bit count can tear.
+ *
+ * FT_RED_RANK_WALK_NOSEQ is a red control, never a shipped configuration.
+ * It drops both increments, so a walk which races a commit passes the check.
+ * test_urcu_ft_inv inv_rank_walk_seq_vs_rekey must then fail.
+ */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/* The trie whose rekey this thread is running, for ft_flip_txn_commit(). */
+static __thread const struct cds_ft *ft_rank_walk_seq_rekey
+	__attribute__((unused));
+#endif
+
+/*
+ * Stop the process: ft_rank_walk_seq_enter() read the odd count @seq on @ft.
+ * So another rekey of @ft is inside its commit bracket, and the writer
+ * exclusion of the count is broken (see ONE WRITER above).  The same overlap
+ * can also lose an increment with no odd count to see.  A rank walk could
+ * then pass its check across a commit.  So every build stops here.
+ */
+static __attribute__((noinline, cold, noreturn))
+void ft_rank_walk_seq_fatal(const struct cds_ft *ft, unsigned long seq)
+{
+	fprintf(stderr, "[Fatal] FT RANK WALK COUNT ODD AT REKEY ENTER: "
+		"cds_ft=%p, rank_walk_seq %lu.  Another rekey of this trie is "
+		"inside its commit bracket: the rekeys of one trie must not "
+		"overlap.\n", (const void *) ft, seq);
+	fflush(stderr);
+	abort();
+}
+
+static inline
+void ft_rank_walk_seq_enter(struct cds_ft *ft)
+{
+#ifndef FT_RED_RANK_WALK_NOSEQ
+	unsigned long seq = ft->rank_walk_seq;
+
+	urcu_assert_debug(ft->external_sync || ft_wlock_held == ft);
+	if (caa_unlikely(seq & 1))
+		ft_rank_walk_seq_fatal(ft, seq);
+	uatomic_store(&ft->rank_walk_seq, seq + 1, CMM_RELAXED);
+	cmm_smp_wmb();
+#else
+	(void) ft;
+#endif
+}
+
+static inline
+void ft_rank_walk_seq_exit(struct cds_ft *ft)
+{
+#ifndef FT_RED_RANK_WALK_NOSEQ
+	urcu_assert_debug(ft->external_sync || ft_wlock_held == ft);
+	uatomic_store(&ft->rank_walk_seq, ft->rank_walk_seq + 1, CMM_RELEASE);
+#else
+	(void) ft;
+#endif
+}
+
+/*
+ * The reader side.  ft_rank_walk_seq_read() returns the count before a
+ * walk.  An odd count means that a commit is under way, so the try fails
+ * before it walks.  Its acquire orders that load before the walk's loads.
+ * ft_rank_walk_seq_valid() returns true if the count still equals @seq.
+ * Then no commit began or ended since @seq was read.  Its read barrier
+ * orders the walk's loads before the second load of the count.
+ */
+static inline
+unsigned long ft_rank_walk_seq_read(const struct cds_ft *ft)
+{
+	return uatomic_load(&ft->rank_walk_seq, CMM_ACQUIRE);
+}
+
+static inline
+bool ft_rank_walk_seq_valid(const struct cds_ft *ft, unsigned long seq)
+{
+	cmm_smp_rmb();
+	return uatomic_load(&ft->rank_walk_seq, CMM_RELAXED) == seq;
 }
 
 /*

@@ -4157,6 +4157,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 */
 	struct cds_ft_inode_flag *fold_rest_new = NULL;
 	bool fold_rest_published = false;
+	bool seq_bracket;
 	/*
 	 * A FRESH CELL for a moved bare head (see step 2).  @fresh_old is
 	 * the head's live cell, which this move retires.  @fresh_swapped
@@ -9910,7 +9911,43 @@ cells_done:
 		txn->acquire_miss = true;
 		FT_MISS_NOTE(txn, __func__, __LINE__);
 	}
+	/*
+	 * Bracket the commit with the rank walk count (struct
+	 * cds_ft::rank_walk_seq).
+	 *
+	 * THE INVARIANT: every store of a rekey which a reader can see lies
+	 * inside this one ft_flip_txn_commit().  Every arm before it only
+	 * records into @txn (record_only), or stores into nodes which no reader
+	 * can reach yet.  An unlocked rank walk relies on it.  A store outside
+	 * the bracket would change what the walk sees with no change of the
+	 * count.
+	 *
+	 * These checks abort on a break of the invariant, in rcu-debug builds
+	 * only:
+	 *  - ft_flip_txn_commit(), on a commit of this thread during this
+	 *    trie's rekey attempt (ft_rank_walk_seq_rekey) while the count is
+	 *    even.  It sees no store outside the txn engine.
+	 *  - ft_plain_slot_store_check(), on a plain store into a slot of a
+	 *    node which readers reach.  Only a skip-pointer store of
+	 *    ft-mutation-node.h calls it.
+	 *  - ft_ib_changed_on_reachable(), on a change of the incoming byte of
+	 *    a node or a linked cell.  ft_meta_incoming_byte_place() and
+	 *    ft_head_stamp_incoming_byte() call it.
+	 * The reachability tests of the last two have blind spots, which
+	 * ft_ib_node_reachable() lists.  No check sees the other direct
+	 * stores of a rekey.  Their sites in this file were checked by
+	 * reading, in a review of 2026-12-20.  A new direct store into a
+	 * reachable word in a rekey breaks the invariant silently.
+	 *
+	 * The writer exclusion is held here (ft_rekey_graft_simple_locked).
+	 * The commit must not drop it (see ft_rank_walk_seq_enter()).
+	 */
+	seq_bracket = !ft->exclusive;
+	if (seq_bracket)
+		ft_rank_walk_seq_enter(ft);
 	st = ft_flip_txn_commit(ft, txn);
+	if (seq_bracket)
+		ft_rank_walk_seq_exit(ft);
 	if (st == URCU_TXN_STATUS_OK) {
 		/*
 		 * The commit CONSUMED every mark in @marks.  Each child's
@@ -10641,8 +10678,14 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 		flavor->read_lock();
 		ft_rekey_refusal_line = 0;
 		ft_rekey_commit_aborted = false;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		ft_rank_walk_seq_rekey = ft;
+#endif
 		ret = ft_rekey_graft_simple_attempt(ft, src_key, src_len,
 			dst_key, dst_len, require_empty, len_fits, &optxn);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		ft_rank_walk_seq_rekey = NULL;
+#endif
 		flavor->read_unlock();
 #ifdef FEATURE_FT_FAULT_INJECT
 		/* Test-only: the attempt has unwound; see the hook. */

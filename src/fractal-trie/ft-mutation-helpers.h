@@ -11189,6 +11189,22 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 		t->acquire_enomem = true;
 	}
 #endif
+#if (defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)) && \
+		!defined(FT_RED_RANK_WALK_NOSEQ)
+	/*
+	 * A rekey's commit must run between ft_rank_walk_seq_enter() and
+	 * ft_rank_walk_seq_exit().  Otherwise an unlocked rank walk which
+	 * crosses the commit passes its check.
+	 */
+	if (caa_unlikely(ft_rank_walk_seq_rekey == ft) && !ft->exclusive &&
+			!(ft->rank_walk_seq & 1)) {
+		fprintf(stderr, "[Fatal] Fractal Trie: a rekey commit on "
+			"cds_ft=%p outside the rank walk count bracket\n",
+			(void *) ft);
+		fflush(stderr);
+		abort();
+	}
+#endif
 	/* Test hook: the txn's locks are held here. */
 	if (caa_unlikely(ft_rank_commit_hook != NULL) && ft->rank_dynamic)
 		ft_rank_commit_hook(ft);
