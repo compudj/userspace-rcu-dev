@@ -2272,10 +2272,11 @@ void cds_ft_compact_end(struct cds_ft_compact_state *st)
 	/* No other pass began during the merge. */
 	urcu_assert_debug(uatomic_load(&st->ft->active_compact) == st);
 	/*
-	 * Release the claim last.  The next pass reads the recompact_private
-	 * flags, which the merge above clears, with plain loads.  The cmpxchg
-	 * orders the merge before the next pass's claim.  It clears this
-	 * pass's claim only.  It reads st->ft, so it comes before free().
+	 * Release the claim last.  The cmpxchg orders the merge above, which
+	 * clears the recompact_private flags, before the next pass's claim on
+	 * this trie.  A pass on another trie can also read these flags (see
+	 * struct cds_ft_alloc_range).  It clears this pass's claim only.  It
+	 * reads st->ft, so it comes before free().
 	 */
 	(void) uatomic_cmpxchg(&st->ft->active_compact, st, NULL);
 	free(st);

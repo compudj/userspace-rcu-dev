@@ -4485,7 +4485,10 @@ enum cds_ft_status cds_ft_attr_set_speculative_keys(struct cds_ft_attr *attr,
  * trie, a compaction step takes no node locks.  So a step is an update
  * like any other: no other thread may use the trie while it runs.  This
  * holds for the steps of a cds_ft_compact call too.  An open pass does
- * not stop the trie from being the source of a bulk operation.
+ * not stop the trie from being the source of a bulk operation.  But do
+ * not step the pass while that operation runs.  Neither takes a lock on
+ * the trie, so the step would move and free nodes which the operation is
+ * moving.
  *
  * No-op if the trie is already exclusive.
  */
@@ -5321,7 +5324,7 @@ enum cds_ft_status cds_ft_verify_disjoint(struct cds_ft *const *fts,
  * stop that call.
  */
 enum cds_ft_compact_status {
-	CDS_FT_COMPACT_DONE	= 0,	/* fully compacted (terminal success) */
+	CDS_FT_COMPACT_DONE	= 0,	/* reached the last key (terminal success) */
 	CDS_FT_COMPACT_MORE	= 1,	/* more work remains; call cds_ft_compact_step again */
 	CDS_FT_COMPACT_OOM	= 2,	/* stopped on memory pressure; free memory and resume */
 	CDS_FT_COMPACT_BUSY	= 3,	/* step: stopped on writer contention, just resume;
@@ -5347,7 +5350,8 @@ enum cds_ft_compact_status {
  * Other tries sharing the group keep mutating: the group stays online.
  *
  * Returns:
- *   - CDS_FT_COMPACT_DONE once the trie is fully compacted;
+ *   - CDS_FT_COMPACT_DONE once the pass reached the last key (see
+ *     cds_ft_compact_step);
  *   - CDS_FT_COMPACT_OOM if an allocation failed (see below);
  *   - CDS_FT_COMPACT_BUSY, with nothing done, while another pass of @ft is
  *     in flight (from cds_ft_compact_begin or cds_ft_compact);
@@ -5453,16 +5457,28 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  *         stored key length.  The step checks the count only between two
  *         keys, so it can go past @batch by the moves of one key.
  *
- * No writer of @ft needs the caller's exclusion, except under
- * CDS_FT_WRITER_EXTERNAL_SYNC (see cds_ft_compact).  On a
+ * On a shared trie, no writer of @ft needs the caller's exclusion, except
+ * under CDS_FT_WRITER_EXTERNAL_SYNC (see cds_ft_compact).  On a
  * CDS_FT_WRITER_LOCK_FINE trie, each relocation locks the nodes it moves, as
  * a point op does.  If a point writer changed them first, the step walks the
  * key again.  The step also takes part in the bulk-op mode flip on its own,
- * like a point op.  While a bulk op (detach, graft, graft_swap, merge, rekey)
- * is live on @ft, the step queues on the trie-wide writer lock.
+ * like a point op.  While a bulk op (detach, graft, graft_swap, merge,
+ * rekey) is live on @ft, the step queues on the trie-wide writer lock.
+ *
+ * On an exclusive trie, the step takes no lock, and neither does a bulk op
+ * on its exclusive source.  So do not step the pass while @ft is the source
+ * of a live bulk op.  The step would move and free nodes which the op is
+ * moving.
+ *
  * Returns:
  *   CDS_FT_COMPACT_MORE - more work remains; call again.
- *   CDS_FT_COMPACT_DONE - the trie is fully compacted.
+ *   CDS_FT_COMPACT_DONE - the pass reached the last key.  The pass walks
+ *                         the keys in increasing order, from the first
+ *                         one.  Content which gets a key below its cursor
+ *                         during the pass is not visited.  Examples: a
+ *                         concurrent insert, a rekey to a smaller key, and
+ *                         content which a graft_swap or a merge brings in.
+ *                         Such content needs another pass.
  *   CDS_FT_COMPACT_OOM  - stopped early: a relocation hit an allocation
  *                         failure.
  *   CDS_FT_COMPACT_BUSY - stopped early: a relocation lost a lock-set to a
@@ -5487,9 +5503,9 @@ enum cds_ft_status cds_ft_compact_begin(struct cds_ft *ft,
  * word which refused the last walk.  It waits inside its read-side
  * section, so it holds back grace periods.  A step waits at most 8 times
  * in all, ~10 ms; the next lost walk ends it BUSY.  While a bulk op is
- * live, the step holds the trie-wide writer lock.  It waits the same way
- * then: while the bulk op starts and ends, point operations can still
- * hold node locks beside it.
+ * live on a shared trie, the step holds the trie-wide writer lock.  It
+ * waits the same way then: while the bulk op starts and ends, point
+ * operations can still hold node locks beside it.
  */
 enum cds_ft_compact_status cds_ft_compact_step(struct cds_ft_compact_state *st,
 		size_t batch);

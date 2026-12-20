@@ -1603,12 +1603,12 @@ void ft_recompact_alloc_merge(struct ft_recompact_alloc_ctx *ctx)
 
 bool cds_ft_metadata_in_recompact_private(struct cds_ft_metadata *metadata)
 {
-	return cds_ft_metadata_to_range(metadata)->recompact_private;
+	return CMM_LOAD_SHARED(cds_ft_metadata_to_range(metadata)->recompact_private);
 }
 
 bool cds_ft_item_in_recompact_private(void *item)
 {
-	return cds_ft_item_to_range(item)->recompact_private;
+	return CMM_LOAD_SHARED(cds_ft_item_to_range(item)->recompact_private);
 }
 
 /*

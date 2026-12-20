@@ -7154,8 +7154,13 @@ struct cds_ft_alloc_range {
 	 * merged into the arena).  The compactor descends past nodes.  It
 	 * reads this flag to tell, in O(1), whether a node has already been
 	 * relocated in this pass.  So it relocates each node exactly once.
-	 * Cleared when the range is merged back into the arena's general
-	 * pool.
+	 * A graft, graft_swap or merge can move such nodes to another trie
+	 * of the group.  A pass on that trie then reads the flag too,
+	 * without the arena lock, and may read it while the merge clears it.
+	 * Either value is safe.  A pass which reads true skips the node.  A
+	 * pass which reads false relocates it out of what is now an ordinary
+	 * range.  Cleared when the range is merged back into the arena's
+	 * general pool.
 	 */
 	bool recompact_private;
 
