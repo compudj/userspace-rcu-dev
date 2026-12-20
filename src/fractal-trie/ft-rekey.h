@@ -10777,8 +10777,8 @@ int _cds_ft_debug_rekey_graft_simple(struct cds_ft *ft,
  *    source XOR the destination, with no instant where it is at neither.
  *    The staged writer (a committed detach, then a merge back) cannot
  *    provide that property;
- *  - FT_REKEY_UNCOVERED means the shape is outside this writer's cut and the
- *    caller should fall back;
+ *  - FT_REKEY_UNCOVERED means the shape is outside this writer's cut.  The
+ *    caller refuses the move (ft_rekey_refuse_uncovered());
  *  - -EINVAL is an ARGUMENT error and is terminal.  These two codes were one
  *    code once, and this sentence still said so long after they were split.
  *    See the three-kinds-of-refusal header above FT_REKEY_UNCOVERED;
@@ -11088,11 +11088,7 @@ enum cds_ft_status ft_rekey_dispatch(struct cds_ft *ft,
 			break;
 		}
 	}
-	/*
-	 * The staged fallback, now on the REKEY TWIN.  Here src_ft == dst_ft.
-	 * So this path and the cross-trie ft_merge_at_inner no longer share a
-	 * body.  The two disagree about the src-side atomicity of that body.
-	 */
+	/* No writer covers the shape: refuse the move. */
 	status = ft_rekey_refuse_uncovered(ft, dst_key, dst_key_len,
 			src_key, src_key_len);
 out:
