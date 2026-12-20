@@ -958,7 +958,8 @@ int ft_op_in_lane(void)
  * through the cell.  The ordered LIST of the cells is runtime-gated per
  * group via cds_ft_group_attr_set_ordered_list.  The setting is recorded as
  * the trie's immutable ft->cell_links flag.  A group with the list off skips
- * all list maintenance: its cells have no links.
+ * all list maintenance: its cells have no links.  Only the deletion mark on
+ * a retired cell's next is kept.
  */
 
 /*
@@ -988,6 +989,9 @@ struct ft_ord_cell {
 	 * The deletion MARK on a retired cell's next is load-bearing.  A peer
 	 * splice that captured that dead cell as pred/succ re-checks the mark
 	 * under the cell locks, and retries.
+	 * With the list off, next stays NULL, but a retired cell is still
+	 * marked.  An op which read the cell before it took the cell's lock
+	 * checks the mark under that lock (ft_cell_lockset_take_listoff).
 	 * ☠ Feed expected-olds through the txn handle, not through
 	 * ft_ord_cell_resolve_ord.  This txn may already write the slot, and
 	 * only the handle returns that pending value.  The single-writer

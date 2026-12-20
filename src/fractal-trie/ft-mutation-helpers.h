@@ -18198,8 +18198,89 @@ bool ft_cell_edges_same(const struct ft_ord_cell_edge *a,
 }
 
 /*
- * TAKE THE PLAN'S CELL LOCKS AND HAND THEM TO @txn.  The ONLY place a cell
- * lock is taken.
+ * The list-off arm of ft_cell_lockset_take: take the lock of the plan's
+ * cell, and refuse a cell which another op already retired.
+ *
+ * A cell's lock protects the cell, list on or off.  An op retires a cell
+ * under the cell's lock.  In the same commit, it marks the cell's next
+ * link deleted.  Two ops retire a cell: a remove of the key, and
+ * compaction's move of the cell.  An op which read the cell before it took
+ * any lock may hold a retired cell.  So it takes the lock here and checks
+ * the mark.  A marked cell returns -EAGAIN, and the op retries, as with
+ * the list on.
+ *
+ * With the list off, a cell has no neighbours.  So only @p->cell and
+ * @p->last are taken.  @p->pred and @p->succ are not used.
+ *
+ * Only a shared FINE trie takes the lock.  A COARSE trie excludes every
+ * other writer, and an exclusive trie does no synchronization.
+ *
+ * Return 0 on success.  Return -EAGAIN on a marked cell: the locks are
+ * then held by @txn.  Return the error of the acquire otherwise: @txn is
+ * then untouched.
+ */
+static inline
+int ft_cell_lockset_take_listoff(struct cds_ft *ft,
+		const struct ft_lock_ctx *ctx, struct ft_flip_txn *txn,
+		const struct ft_cell_plan *p)
+{
+	struct ft_dlm_member set[2] = { 0 };
+	unsigned int n = 0, i;
+	int ret;
+
+	if (!ft_lock_fine_shared(ft) || !txn || !p->cell)
+		return 0;
+#ifdef FT_RED_LISTOFF_CELL_TAKE
+	/*
+	 * ☠ THE RED CONTROL.  It is not a shipping configuration.  With the
+	 * list off, take no cell lock, check no mark, and record none
+	 * (ft_ord_cell_listoff_mark_edge).  inv_compact_cells_vs_readers must
+	 * then fail.
+	 */
+	return 0;
+#endif
+	if (!p->cell_lock_held &&
+			ft_cell_lock_member(ft, p->cell, NULL, &set[n]))
+		n++;
+	if (p->last && p->last != p->cell &&
+			ft_cell_lock_member(ft, p->last, NULL, &set[n]))
+		n++;
+	if (n) {
+		ret = ft_dlm_acquire_set(ft, ctx, set, n, false);
+		if (ret)
+			return ret;	/* all-or-none: @txn untouched */
+		ft_flip_txn_mark_list_locked(txn);
+		for (i = 0; i < n; i++) {
+			if (set[i].held.shared)
+				continue;
+			ft_flip_txn_lock_register_held(txn, &set[i].held);
+			ft_flip_txn_record_release_lock(txn, set[i].held.lock,
+				set[i].held.lock_snap);
+		}
+	}
+	/*
+	 * The mark check needs the take to see the mark which the last holder
+	 * stored.  The op which retired the cell records the mark in its
+	 * commit.  It releases the lock only after the commit has settled
+	 * every record (@rel_after), with the cmpxchg in
+	 * ft_meta_lock_release.  The take is the cmpxchg in ft_dlm_lock_now.
+	 * Both are fully ordered, so a take which wins the lock after that
+	 * release sees the mark.  With a relaxed take or release, the check
+	 * could miss the mark.  A move and a remove could then both retire
+	 * the cell, and free it twice.
+	 */
+	if (ft_list_is_marked(rcu_dereference(p->cell->lnode.next)) ||
+			(p->last && ft_list_is_marked(
+				rcu_dereference(p->last->lnode.next))))
+		return -EAGAIN;
+	return 0;
+}
+
+/*
+ * TAKE THE PLAN'S CELL LOCKS AND HAND THEM TO @txn.  This function and
+ * ft_cell_lockset_take_edges (the edge-set form, used by rekey and merge)
+ * are the only places a cell lock is taken.  ft_cell_lockset_take_listoff
+ * is the list-off arm of this function.
  *
  * \u2620 THE RULE THIS FUNCTION EXISTS TO MAKE UNBREAKABLE: a cell lock has
  * exactly ONE owner from the instant it is taken -- the txn.  The hold is
@@ -18243,7 +18324,7 @@ int ft_cell_lockset_take(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	int ret;
 
 	if (!ft->cell_links)
-		return 0;		/* no list, no cell words */
+		return ft_cell_lockset_take_listoff(ft, ctx, txn, p);
 #ifdef FT_RED_DROP_CELL_TAKE
 	/*
 	 * ☠ THE RED CONTROL.  It is not a shipping configuration.  Take
@@ -20758,6 +20839,47 @@ int ft_ord_cell_find_pred_from_head(struct cds_ft *ft,
 }
 
 /*
+ * Stop the process when a remove on a shared FINE trie with the list off
+ * has a dead cell but no txn.  Without a txn, the commit cannot take the
+ * cell's lock or record its mark.  The caller would then free the cell
+ * unlocked.  With the list on, the same case stops the process too (FT
+ * LONE EDGE, FT CELL UNHELD).  Every caller passes a txn today.
+ */
+static __attribute__((noinline))
+void ft_listoff_cell_no_txn_stop(const struct ft_ord_cell *cell,
+		const char *site)
+{
+	fprintf(stderr, "[Fatal] FT LISTOFF CELL NO TXN: cell %p in %s -- "
+		"a FINE remove with no txn would free the cell unlocked\n",
+		(const void *) cell, site);
+	fflush(stderr);
+	abort();
+}
+
+/*
+ * With the ordered list off, append to @edges the deletion mark on
+ * @cell's next link.  The cell has no link to unsplice, but the mark
+ * retires it.  An op that read the cell before it took the cell's lock
+ * sees the mark under the lock, and retries
+ * (ft_cell_lockset_take_listoff).  The caller holds @cell's lock in the
+ * txn.  Return the new count.
+ */
+static inline
+unsigned int ft_ord_cell_listoff_mark_edge(struct ft_ord_cell *cell,
+		struct ft_ord_cell_edge *edges, unsigned int n)
+{
+#ifdef FT_RED_LISTOFF_CELL_TAKE
+	return n;	/* the red control: see ft_cell_lockset_take_listoff */
+#endif
+	edges[n].tag = FT_TXN_TAG;	/* ordered-cell edge */
+	edges[n].slot = (struct ft_ord_cell **) &cell->lnode.next;
+	edges[n].owner_cell = cell;
+	edges[n].old_target = NULL;
+	edges[n].new_target = (struct ft_ord_cell *) ft_list_set_mark(NULL);
+	return n + 1;
+}
+
+/*
  * Append @cell's ordered-list unsplice edges (its two neighbour back-edges) to
  * @edges.  Return the new count.  @cell keeps its own links for parked readers
  * until its deferred free.
@@ -21126,8 +21248,10 @@ unsigned int ft_pub_rec_sedges(struct ft_pub_rec *rec,
  * clears an internal holder's external_nodes.
  *
  * A reader thus never observes the key gone from the structural index but
- * still present in the ordered list (or vice versa).  @dead_cell may be NULL
- * (ordered list off): then only the structural edge flips.
+ * still present in the ordered list (or vice versa).  @dead_cell may be NULL:
+ * then only the structural edge flips.  With the ordered list off, the
+ * commit does not unsplice @dead_cell.  It only marks it deleted
+ * (ft_ord_cell_listoff_mark_edge).
  *
  * @struct_slot must be the SOLE reader-visible slot whose change removes the
  * key.  Some shapes touch a second reader-visible slot: a compressed parent's
@@ -21316,7 +21440,32 @@ int ft_remove_one_commit(struct cds_ft *ft,
 	edges[n].owner_held = (slot_owner != NULL);
 	n++;
 		if (!ft->cell_links) {
-			/* No list: no link to unsplice, and no cell lock to take. */
+			/*
+			 * No list, so no link to unsplice.  Still take the dead
+			 * cell's lock and mark it, as with the list on.  The
+			 * remove read the cell before it took any lock.  If
+			 * compaction moved the cell since, the take finds the
+			 * move's mark and the remove retries.
+			 */
+			if (dead_cell && ft_lock_fine_shared(ft)) {
+				struct ft_cell_plan plan = {
+					.cell = dead_cell,
+				};
+				int tret;
+
+				if (caa_unlikely(!txn))
+					ft_listoff_cell_no_txn_stop(dead_cell,
+						__func__);
+				tret = ft_cell_lockset_take(ft, NULL, txn,
+					&plan);
+				if (tret) {
+					ft_remove_take_refused(txn, record_only);
+					return ft_commit_status_to_errno(
+						ft_cell_take_status(tret));
+				}
+				n = ft_ord_cell_listoff_mark_edge(dead_cell,
+					edges, n);
+			}
 		} else if (run) {
 			/*
 			 * ☞ STAGE 3: THE RUN'S FOUR CELL LOCKS.
@@ -21645,10 +21794,11 @@ freeze_done:
 		 * So it is deferred to the caller's post-commit finalize.
 		 * Today the record-only detach fold covers only the simple
 		 * case (internal S_top src junction).  That case carries no
-		 * head run.  This is asserted here until run-arm defer lands.
+		 * head run and no dead cell, so no cell lock joins the shared
+		 * txn.  Both are asserted here until run-arm defer lands.
 		 */
 		if (record_only) {
-			assert(!run);
+			assert(!run && !dead_cell);
 			ft_ord_cell_record_into_ft(ft, txn, edges, n);
 			return 0;
 		}
@@ -21858,7 +22008,9 @@ void ft_record_child_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
  * Fusing the forward and skip-dual edges in a single flip also closes the
  * candidate-before-exact ordering window the two-store publish relied on.  A
  * reader sees the whole old-XOR-new transition at once.
- * @dead_cell may be NULL (list off): then only the recorded edges flip.
+ * @dead_cell may be NULL: then only the recorded edges flip.  With the
+ * ordered list off, the commit does not unsplice @dead_cell.  It only marks
+ * it deleted (ft_ord_cell_listoff_mark_edge).
  *
  * @txn non-NULL: a bounded txn (capacity >= FT_REMOVE_COMMIT_REC_MAX_EDGES)
  * that the caller PRE-RESERVED in the op's fallible build phase.  The flip
@@ -21901,7 +22053,31 @@ enum urcu_txn_status ft_remove_commit_rec(struct cds_ft *ft,
 		n++;
 	}
 		if (!ft->cell_links) {
-			/* No list: no link to unsplice, and no cell lock to take. */
+			/*
+			 * No list, so no link to unsplice.  Still take the dead
+			 * cell's lock and mark it, as with the list on.  The
+			 * remove read the cell before it took any lock.  If
+			 * compaction moved the cell since, the take finds the
+			 * move's mark and the remove retries.
+			 */
+			if (dead_cell && ft_lock_fine_shared(ft)) {
+				struct ft_cell_plan plan = {
+					.cell = dead_cell,
+				};
+				int tret;
+
+				if (caa_unlikely(!txn))
+					ft_listoff_cell_no_txn_stop(dead_cell,
+						__func__);
+				tret = ft_cell_lockset_take(ft, rec->ctx, txn,
+					&plan);
+				if (tret) {
+					ft_remove_take_refused(txn, record_only);
+					return ft_cell_take_status(tret);
+				}
+				n = ft_ord_cell_listoff_mark_edge(dead_cell,
+					edges, n);
+			}
 		} else if (run) {
 			/*
 			 * ☞ STAGE 3: THE RUN'S FOUR CELL LOCKS.
