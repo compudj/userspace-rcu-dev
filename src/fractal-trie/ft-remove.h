@@ -9989,7 +9989,7 @@ static
 enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
 		struct cds_ft_node **result_node,
-		bool *need_retry,
+		unsigned int *retry_line,
 		struct ft_op *op,
 		bool scope_rcu)
 {
@@ -10095,7 +10095,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				if (enomem)
 					return CDS_FT_STATUS_MEMORY_ERROR;
 				FT_DBG_RETRY_SITE();
-				*need_retry = true;
+				*retry_line = __LINE__;
 				return CDS_FT_STATUS_OK;
 			}
 			if (ft_load_resolved(ft->root) !=
@@ -10108,7 +10108,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				ft_flip_txn_destroy(root_txn);
 				*result_node = NULL;
 				FT_DBG_RETRY_SITE();
-				*need_retry = true;
+				*retry_line = __LINE__;
 				return CDS_FT_STATUS_OK;
 			}
 		}
@@ -10204,7 +10204,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			if (cret == FT_COMMIT_ENOMEM)
 				return CDS_FT_STATUS_MEMORY_ERROR;
 			FT_DBG_RETRY_SITE();
-			*need_retry = true;
+			*retry_line = __LINE__;
 			return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 		}
 		if (dead)
@@ -10276,7 +10276,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			if (found && !ft_node_is_removed(iter->node)) {
 				*result_node = NULL;
 				FT_DBG_RETRY_SITE();
-				*need_retry = true;
+				*retry_line = __LINE__;
 				return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 			}
 #endif
@@ -10339,7 +10339,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		if (ft_node_external((struct cds_ft_inode_flag *) head_prev)) {
 			*result_node = NULL;
 			FT_DBG_RETRY_SITE();
-			*need_retry = true;
+			*retry_line = __LINE__;
 			return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 		}
 		dead_cell = ft_ord_cell_ptr(head_prev);
@@ -10542,7 +10542,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					ft_flip_txn_destroy(txn);
 					*result_node = NULL;
 					FT_DBG_RETRY_SITE();
-					*need_retry = true;
+					*retry_line = __LINE__;
 					return CDS_FT_STATUS_OK;
 				}
 #if defined(FEATURE_FT_COMPRESS) && !defined(FT_DEBUG_RA_CLEAR_RESIDUE)
@@ -10574,7 +10574,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					ft_flip_txn_destroy(txn);
 					*result_node = NULL;
 					FT_DBG_RETRY_SITE();
-					*need_retry = true;
+					*retry_line = __LINE__;
 					return CDS_FT_STATUS_OK;
 				}
 #else
@@ -10636,7 +10636,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					ft_flip_txn_destroy(txn);
 					*result_node = NULL;
 					FT_DBG_RETRY_SITE();
-					*need_retry = true;
+					*retry_line = __LINE__;
 					return CDS_FT_STATUS_OK;
 				}
 				ft_hlist_freeze_chain_prepare_checked(ft,
@@ -10808,7 +10808,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		*result_node = NULL;
 		if (ret == -EAGAIN || ret == -ENOENT) {
 			FT_DBG_RETRY_SITE();
-			*need_retry = true;
+			*retry_line = __LINE__;
 			return CDS_FT_STATUS_OK;	/* discarded by the retry loop */
 		}
 		return CDS_FT_STATUS_MEMORY_ERROR;
@@ -10816,6 +10816,38 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 
 	return CDS_FT_STATUS_OK;
 }
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * In a debug build, cds_ft_remove_all reports once when one call has
+ * retried FT_REMOVE_ALL_RETRY_REPORT times in a row.  A retry publishes
+ * nothing, and a success ends the call, so none of these retries made
+ * progress.  The report names the last retry exit, which tells a hang
+ * on a corrupt trie from a long stall.
+ *
+ * It does not stop the process.  Most retry exits are races lost to a
+ * peer writer.  A peer which holds a word and does not run (stopped
+ * under a debugger, or starved of CPU) makes the call retry for as long
+ * as that lasts, on a correct trie.  cds_ft_remove, insert and replace
+ * have the same unbounded retry loops.
+ *
+ * In full runs of test_urcu_ft_unit and test_urcu_ft_inv (2026-12-19),
+ * a call retried at most 59 times in a row.
+ */
+#ifndef FT_REMOVE_ALL_RETRY_REPORT
+# define FT_REMOVE_ALL_RETRY_REPORT	(1UL << 20)
+#endif
+
+static __attribute__((noinline, cold))
+void ft_remove_all_retry_report(const struct cds_ft *ft, unsigned long nr,
+		unsigned int line)
+{
+	fprintf(stderr, "FT REMOVE_ALL RETRIES: cds_ft=%p: %lu retries in "
+		"a row made no progress.  Last retry exit at "
+		"ft-remove.h:%u.\n", (const void *) ft, nr, line);
+	fflush(stderr);
+}
+#endif
 
 /*
  * Public entry: FT-owned per-op read-side bracket + retry identity, mirroring
@@ -10839,6 +10871,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
  * PERSISTENT @optxn via ft_op_conflict (ft_txn_attempt_bail).  After its lane
  * budget of conflicts, this writer escalates into the per-trie
  * fair-mutex lane.  That lane drains the contention, so the retry TERMINATES.
+ * A debug build reports a call which retries for too long
+ * (ft_remove_all_retry_report).
  * That is also why a caller looping on BUSY_ERROR was never an adequate
  * substitute: a fresh txn per attempt ages nothing and can starve.  An
  * exclusive trie opens nothing and never conflicts.
@@ -10853,7 +10887,11 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 	struct ft_op optxn;
 	struct ft_op_retry op_retry;
 	enum cds_ft_status s;
-	bool need_retry, coherent;
+	unsigned int retry_line;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	unsigned long nr_retries = 0;
+#endif
+	bool coherent;
 
 	CDS_FT_SCOPED_POINT_WRITER_AS(ft, wscope);
 	/*
@@ -10872,13 +10910,17 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 	ft_txn_op_init(ft, &optxn);
 	ft_op_plain_begin(ft, &optxn);
 	for (;;) {
-		need_retry = false;
+		retry_line = 0;
 		ft_op_retry_tick(ft, &op_retry, 0);
 		ft_op_begin(&optxn);
 		s = _cds_ft_remove_all_locked(ft, iter, result_node,
-				&need_retry, &optxn, wscope.rcu);
-		if (!need_retry)
+				&retry_line, &optxn, wscope.rcu);
+		if (!retry_line)
 			break;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		if (caa_unlikely(++nr_retries == FT_REMOVE_ALL_RETRY_REPORT))
+			ft_remove_all_retry_report(ft, nr_retries, retry_line);
+#endif
 		/* Age the conflict, close the attempt, release the turn. */
 		ft_txn_attempt_bail(&optxn, true);
 	}
