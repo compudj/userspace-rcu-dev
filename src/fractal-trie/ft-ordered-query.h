@@ -549,7 +549,9 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
  * library cannot take the application's lock.  There the application keeps
  * rekeys out of a rank walk (cds_ft_group_attr_set_rekey).
  *
- * A caller which already holds the FT-wide lock of @ft walks under it.
+ * The caller must not hold the FT-wide lock of @ft when the walk starts.
+ * A debug build stops if it does.  A release build then walks under that
+ * lock, as a walk which fell back to the lock does.
  *
  * Use:
  *	ft_rank_walk_begin(ft, &w, iter);
@@ -672,7 +674,19 @@ void ft_rank_walk_begin(struct cds_ft *ft, struct ft_rank_walk *w,
 	w->mode = FT_RANK_WALK_FREE;
 	if (ft->exclusive || ft->external_sync)
 		return;
-	if (ft_wlock_held == ft) {
+	if (caa_unlikely(ft_wlock_held == ft)) {
+		/*
+		 * No caller gets here.  The rank queries are public entry
+		 * points, and no library code calls them.  No public call
+		 * runs user code while it holds the FT-wide lock, and none
+		 * returns with it held.
+		 */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		fprintf(stderr, "cds_ft: a rank walk on cds_ft=%p while this "
+			"thread holds its FT-wide writer lock\n", (void *) ft);
+		fflush(stderr);
+		abort();
+#endif
 		ft_wlock_depth++;
 		w->mode = FT_RANK_WALK_LOCKED;
 		return;
