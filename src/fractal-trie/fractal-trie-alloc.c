@@ -3911,6 +3911,69 @@ struct cds_ft_metadata *cds_ft_alloc_compressed_item(struct cds_ft *ft,
 			CDS_FT_ALLOC_KIND_NODE));
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * DEBUG BUILDS: STOP ON A CELL RETIRED TWICE.
+ *
+ * Here a retire is any free of a cell through cds_ft_free_cell*:
+ * deferred, at once, or of a cell never published.  A second retire
+ * gives the slot back to the allocator again.  The slot can then go to a
+ * new cell while readers still reach the old one.
+ *
+ * The check uses @func of the slot's rcu_head, which nothing touches
+ * while the cell is live.  The first retire sets @func from NULL to a
+ * marker.  A call_rcu of the slot replaces the marker with its callback,
+ * which is not NULL either.  So a second retire finds @func set, and
+ * stops the process.  With the cmpxchg, two racing retires cannot both
+ * find NULL.  The allocation of the slot clears @func, so a retire after
+ * the slot was allocated again is not caught.
+ */
+#define FT_CELL_RETIRED_MARK	((void (*)(struct rcu_head *)) 0x1UL)
+
+static
+struct ft_cell_meta_alloc *ft_cell_core_slot(struct ft_meta_core *core)
+{
+	return caa_container_of(core, struct ft_cell_meta_alloc, core);
+}
+
+static
+void ft_cell_retire_check(struct ft_meta_core *core, const char *site,
+		const void *caller)
+{
+	struct ft_cell_meta_alloc *slot = ft_cell_core_slot(core);
+	void (*old)(struct rcu_head *);
+
+	old = uatomic_cmpxchg(&slot->rcu_head.func, NULL,
+		FT_CELL_RETIRED_MARK);
+	if (caa_unlikely(old)) {
+		fprintf(stderr, "[Fatal] FT CELL RETIRED TWICE: cell %p "
+			"(slot %p) in %s called from %p, rcu_head.func %p\n",
+			ft_core_item(core), (void *) slot, site, caller,
+			(void *) (uintptr_t) old);
+		fflush(stderr);
+		abort();
+	}
+}
+
+static
+void ft_cell_retire_clear(struct ft_meta_core *core)
+{
+	uatomic_set(&ft_cell_core_slot(core)->rcu_head.func, NULL);
+}
+#else
+static inline
+void ft_cell_retire_check(struct ft_meta_core *core __attribute__((unused)),
+		const char *site __attribute__((unused)),
+		const void *caller __attribute__((unused)))
+{
+}
+
+static inline
+void ft_cell_retire_clear(struct ft_meta_core *core __attribute__((unused)))
+{
+}
+#endif
+
 /*
  * Allocate an ordinal cell from the group's dedicated cell arena.
  *
@@ -3930,6 +3993,7 @@ void *cds_ft_alloc_cell_item(struct cds_ft *ft)
 		return NULL;
 	/* Every allocation path sets the kind (ft_slot_set_index). */
 	urcu_assert_debug(core->kind == FT_META_KIND_CELL);
+	ft_cell_retire_clear(core);
 	return ft_core_item(core);
 }
 
@@ -4546,18 +4610,24 @@ void cds_ft_free_item_unpublished(struct cds_ft *ft,
 void cds_ft_free_cell(struct cds_ft *ft, struct ft_meta_core *core)
 {
 	urcu_assert_debug(core->kind == FT_META_KIND_CELL);
+	ft_cell_retire_check(core, __func__,
+		__builtin_return_address(0));
 	ft_free_core(ft, core);
 }
 
 void cds_ft_free_cell_unpublished(struct cds_ft *ft, struct ft_meta_core *core)
 {
 	urcu_assert_debug(core->kind == FT_META_KIND_CELL);
+	ft_cell_retire_check(core, __func__,
+		__builtin_return_address(0));
 	ft_free_core_unpublished(ft, core, NULL);
 }
 
 void cds_ft_free_cell_deferred(struct cds_ft *ft, struct ft_meta_core *core)
 {
 	urcu_assert_debug(core->kind == FT_META_KIND_CELL);
+	ft_cell_retire_check(core, __func__,
+		__builtin_return_address(0));
 	ft_free_core_deferred(ft, core);
 }
 
