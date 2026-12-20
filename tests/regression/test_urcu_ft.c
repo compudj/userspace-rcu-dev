@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <getopt.h>
+#include <poll.h>
 #include <urcu/rcu-txn-sw.h>
 
 #define key_len_split(var)	var, sizeof(var)
@@ -38,6 +39,13 @@ static struct cds_ft_group *test_ft_group;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 int test_go, test_stop;
+
+/*
+ * Number of writers ready for the timed window.  A writer is ready once its
+ * --steady-dup fill, if any, is done.  The main thread opens the window when
+ * all writers are ready.
+ */
+static unsigned int nr_writers_filled;
 
 unsigned long wdelay;
 
@@ -1618,6 +1626,22 @@ void test_ft_rw_sigusr1_handler(int signo __attribute__((unused)))
 	}
 }
 
+/*
+ * Wait for the main thread to open the timed window.  Stay offline while
+ * waiting: a thread which spins online stalls every grace period, so the
+ * frees which the fill of the other writers defers would pile up.
+ */
+static
+void wait_test_go(void)
+{
+	rcu_thread_offline();
+	while (!uatomic_load(&test_go, CMM_ACQUIRE))
+	{
+	}
+	rcu_thread_online();
+	cmm_smp_mb();
+}
+
 static
 void *test_ft_rw_thr_reader(void *_count)
 {
@@ -1637,10 +1661,7 @@ void *test_ft_rw_thr_reader(void *_count)
 
 	rcu_register_thread();
 
-	while (!uatomic_load(&test_go, CMM_ACQUIRE))
-	{
-	}
-	cmm_smp_mb();
+	wait_test_go();
 
 	if (rank_read != RANK_READ_NONE && cds_ft_iter_create(test_ft, &rank_iter) < 0)
 		abort();
@@ -1709,6 +1730,36 @@ int is_insert(void)
 	return ((unsigned int) rand_r(&URCU_TLS(rand_lookup)) % 100) < insert_ratio;
 }
 
+/*
+ * Insert one node at a random key of the write pool, and add it to the
+ * writer's own nodes.  Return whether it was inserted.
+ */
+static
+bool steady_insert_own(struct ft_test_node **own, unsigned long *nr_own)
+{
+	struct ft_test_node *node = node_alloc();
+	enum cds_ft_status status;
+	uint8_t ftkey[8];
+	uint64_t key;
+
+	key = ((unsigned long) rand_r(&URCU_TLS(rand_lookup)) % write_pool_size) + write_pool_offset;
+	key *= key_mul;
+	cds_ft_u64_to_key(test_ft, key, ftkey, CDS_FT_LEN_DEFAULT);
+	ft_test_node_init(node, key);
+	rcu_read_lock();
+	mutex_lock_mt();
+	status = cds_ft_insert(test_ft, ftkey, CDS_FT_LEN_DEFAULT, &node->node);
+	mutex_unlock_mt();
+	rcu_read_unlock();
+	if (status) {
+		fprintf(stderr, "Error in cds_ft_insert: %s\n", cds_ft_status_to_string(status));
+		free_test_node(node);
+		return false;
+	}
+	own[(*nr_own)++] = node;
+	return true;
+}
+
 static
 void *test_ft_rw_thr_writer(void *_count)
 {
@@ -1744,12 +1795,22 @@ void *test_ft_rw_thr_writer(void *_count)
 		own = calloc(own_cap, sizeof(*own));
 		if (!own)
 			abort();
+		/*
+		 * Insert this writer's share of the pool before the timed
+		 * window, so that the window measures only steady-state ops.
+		 * An insert into a growing trie costs more than a
+		 * steady-state op.
+		 */
+		while (nr_own < own_cap) {
+			if (steady_insert_own(own, &nr_own))
+				count->fill_insert++;
+			if (caa_unlikely((count->fill_insert & ((1 << 10) - 1)) == 0))
+				rcu_quiescent_state();
+		}
 	}
+	uatomic_inc(&nr_writers_filled);
 
-	while (!uatomic_load(&test_go, CMM_ACQUIRE))
-	{
-	}
-	cmm_smp_mb();
+	wait_test_go();
 
 	for (;;) {
 		uint64_t lat_t0 = 0;
@@ -1757,25 +1818,8 @@ void *test_ft_rw_thr_writer(void *_count)
 		if (latency_hist)
 			lat_t0 = lat_now_ns();
 		if (own && nr_own < own_cap) {
-			struct ft_test_node *node = node_alloc();
-			uint8_t ftkey[8];
-
-			key = ((unsigned long) rand_r(&URCU_TLS(rand_lookup)) % write_pool_size) + write_pool_offset;
-			key *= key_mul;
-			cds_ft_u64_to_key(test_ft, key, ftkey, CDS_FT_LEN_DEFAULT);
-			ft_test_node_init(node, key);
-			rcu_read_lock();
-			mutex_lock_mt();
-			status = cds_ft_insert(test_ft, ftkey, CDS_FT_LEN_DEFAULT, &node->node);
-			mutex_unlock_mt();
-			rcu_read_unlock();
-			if (status) {
-				fprintf(stderr, "Error in cds_ft_insert: %s\n", cds_ft_status_to_string(status));
-				free_test_node(node);
-			} else {
-				own[nr_own++] = node;
+			if (steady_insert_own(own, &nr_own))
 				URCU_TLS(nr_insert)++;
-			}
 		} else if (own) {
 			unsigned long i = (unsigned long) rand_r(&URCU_TLS(rand_lookup)) % nr_own;
 			struct ft_test_node *node = own[i];
@@ -1958,7 +2002,9 @@ int do_mt_test(void)
 	unsigned long long *count_reader;
 	struct wr_count *count_writer;
 	unsigned long long tot_reads = 0, tot_writes = 0,
-		tot_insert = 0, tot_insert_exist = 0, tot_remove = 0;
+		tot_insert = 0, tot_insert_exist = 0, tot_remove = 0,
+		tot_fill = 0;
+	uint64_t fill_t0, fill_ns;
 	unsigned int remain;
 	struct cds_ft_group_attr *attr;
 
@@ -2022,6 +2068,7 @@ int do_mt_test(void)
 
 	next_aff = 0;
 
+	fill_t0 = lat_now_ns();
 	for (i = 0; i < nr_readers; i++) {
 		err = pthread_create(&tid_reader[i],
 				     NULL, test_ft_rw_thr_reader,
@@ -2037,11 +2084,16 @@ int do_mt_test(void)
 			exit(1);
 	}
 
+	urcu_qsbr_thread_offline();
+
+	/* The writers fill their own nodes first: see test_ft_rw_thr_writer(). */
+	while (uatomic_load(&nr_writers_filled, CMM_ACQUIRE) < nr_writers)
+		(void) poll(NULL, 0, 1);
+	fill_ns = lat_now_ns() - fill_t0;
+
 	cmm_smp_mb();
 
 	uatomic_store(&test_go, 1, CMM_RELEASE);
-
-	urcu_qsbr_thread_offline();
 
 	remain = duration;
 	do {
@@ -2064,6 +2116,7 @@ int do_mt_test(void)
 		tot_insert += count_writer[i].insert;
 		tot_insert_exist += count_writer[i].insert_exist;
 		tot_remove += count_writer[i].remove;
+		tot_fill += count_writer[i].fill_insert;
 	}
 	urcu_qsbr_thread_online();
 
@@ -2102,6 +2155,9 @@ int do_mt_test(void)
 		nr_readers, nr_writers, duration,
 		tot_reads, tot_writes, tot_insert, tot_insert_exist,
 		tot_remove);
+	if (steady_dup_mean > 0)
+		printf("FILL inserts=%llu time_ms=%.1f (before the timed window)\n",
+			tot_fill, (double) fill_ns / 1e6);
 	if (latency_hist) {
 		static const double pct[] = { 50.0, 90.0, 99.0, 99.9, 99.99 };
 		unsigned long long n = 0, acc = 0;

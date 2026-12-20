@@ -62,6 +62,7 @@ struct wr_count {
 	unsigned long insert;
 	unsigned long insert_exist;
 	unsigned long remove;
+	unsigned long fill_insert;	/* --steady-dup fill, before the window */
 	unsigned long lat_hist[LAT_BUCKETS];
 	uint64_t lat_max;
 };
