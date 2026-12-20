@@ -376,8 +376,19 @@ static void (*ft_ineq_step_hook)(struct cds_ft *ft, int point,
 		if (caa_unlikely(ft_ineq_step_hook != NULL))		\
 			ft_ineq_step_hook(ft, (point), (node));		\
 	} while (0)
+/*
+ * Under !keep_ordinal, no descent fills ordinal_key above @off_key_level.
+ * The min/max descent does not fill the bytes of a run it follows
+ * either.  So a debug build fills ordinal_key with 0xff first.  A read
+ * of a byte which no descent wrote then gets the same value on every
+ * run.  A test which hits such a read fails every time.
+ */
+# define FT_INEQ_ORDINAL_POISON()					\
+	memset(ordinal_key, 0xff, ft->group->max_key_len *		\
+		sizeof(ordinal_key[0]))
 #else
 # define FT_INEQ_STEP_HOOK(point, node)	do { } while (0)
+# define FT_INEQ_ORDINAL_POISON()	do { } while (0)
 #endif
 
 /*
@@ -478,6 +489,8 @@ unsigned long ft_ineq_restarts[FT_INEQ_RESTART_NR_SITES];
 		if (keep_ordinal)					\
 			memset(ordinal_key, 0, ft->group->max_key_len *	\
 				sizeof(ordinal_key[0]));		\
+		else							\
+			FT_INEQ_ORDINAL_POISON();			\
 		node_flag = ft_root_dereference_prefetch(ft);		\
 		up_node = node_flag;					\
 		up_node_lo = 0;						\
@@ -727,6 +740,8 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 
 	if (keep_ordinal)
 		memset(ordinal_key, 0, ft->group->max_key_len * sizeof(ordinal_key[0]));
+	else
+		FT_INEQ_ORDINAL_POISON();
 	node_flag = ft_root_dereference_prefetch(ft);
 	up_node = node_flag;		/* root covers depth 0 */
 	up_node_lo = 0;

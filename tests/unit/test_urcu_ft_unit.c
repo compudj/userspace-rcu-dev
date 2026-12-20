@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (592 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (593 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (512 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (513 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -64261,9 +64261,25 @@ static struct cds_ft *iok_ft;
 static int iok_fired, iok_err, iok_minmax_calls;
 static const char *iok_ins;
 static struct ft_test_node *iok_n[3];
-static int iok_shared, iok_empty;
+static int iok_shared, iok_empty, iok_spec;
 static struct cds_ft_node *iok_stripped[4];
 static unsigned int iok_nr_stripped;
+
+/*
+ * Allocate a test leaf for @key.  When iok_spec is set, also copy the
+ * bytes of @key to the speculative key offset.  They start in the key
+ * field and go on into the value field.
+ */
+static struct ft_test_node *iok_node(uint64_t i, const char *key)
+{
+	struct ft_test_node *n = node_alloc(i);
+
+	if (iok_spec) {
+		n->key = 0;
+		memcpy(&n->key, key, strlen(key));
+	}
+	return n;
+}
 
 /*
  * Empty the holder below the run in place
@@ -64298,7 +64314,7 @@ static void iok_hook(struct cds_ft *ft, int point, const void *node)
 	if (iok_empty == 2 && iok_strip())
 		return;
 	if (cds_ft_insert(ft, (const uint8_t *) iok_ins, strlen(iok_ins),
-			&node_alloc(9)->node) != CDS_FT_STATUS_OK)
+			&iok_node(9, iok_ins)->node) != CDS_FT_STATUS_OK)
 		iok_err = 1;
 	if (iok_empty) {
 		if (iok_empty == 1)
@@ -64461,6 +64477,165 @@ static int test_ineq_offkey_run_split_climb(void)
 	return ret;
 }
 
+/*
+ * The same climb in a group with a speculative key offset.  There the
+ * min/max descent can follow a compressed run without writing its bytes
+ * to ordinal_key: it follows a skip pointer, or fills nothing under
+ * !keep_ordinal.  The climb must still scan the node of the split from
+ * the byte of the run.
+ *
+ * The keys are "aaXYZW", "aaXYZW1", "aaXYZW2", "a0" and "b".  Node A
+ * below 'a' dispatches '0' and 'a'.  The run "XYZW" sits below A's 'a'.
+ * Node N below the run holds "aaXYZW" and dispatches '1' and '2'.  Each
+ * search enters the min/max descent at the run:
+ *  - GE and GT "aa": the key ends at the run.  The writer inserts
+ *    "aaXYz".
+ *  - LE and LT "ab": A has no 'b', so the going-up scan of A takes 'a'.
+ *    The writer inserts "aaXY\1".
+ *  - cds_ft_lookup_last() under the prefix "a": the descent follows the
+ *    prefix, then 0xff bytes.  A has no 0xff slot, so the scan of A
+ *    takes 'a'.  The writer inserts "aaXY\1".
+ * At the first node of the min/max descent, the writer splits the run
+ * and empties N (_cds_ft_debug_empty_holder()), in either order.  The
+ * only right answer is the inserted key.
+ *
+ * The first four searches leave ordinal_key unfilled.  A debug build
+ * fills it with 0xff, so a scan from it skips "aaXYz" for GE and GT.  The
+ * last one fills ordinal_key with zeros, so a scan from it finds nothing
+ * left of "aaXY\1".  The hook exists only in an rcu-debug build.  Other
+ * builds skip the test.  The speculative lookup needs skip compression.
+ * Without it the test runs, but it does not reach the climb it checks.
+ */
+static int iok_spec_run(int mode)
+{
+	static const char *const keys[] = {
+		"aaXYZW1", "aaXYZW2", "aaXYZW", "a0", "b" };
+	static const char *const mode_name[] = {
+		"GE \"aa\"", "GT \"aa\"", "LE \"ab\"", "LT \"ab\"",
+		"last in \"a\"" };
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	struct cds_ft *ft;
+	enum cds_ft_status st;
+	uint8_t got[32];
+	size_t kl = 0;
+	unsigned int i;
+	int ret = 0;
+
+	iok_ins = mode < 2 ? "aaXYz" : "aaXY\1";
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 16) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, false) < 0 ||
+			cds_ft_group_attr_set_speculative_key_offset(attr,
+				offsetof(struct ft_test_node, key) -
+				offsetof(struct ft_test_node, node)) !=
+					CDS_FT_STATUS_OK ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	if (iok_shared)
+		cds_ft_make_shared(ft);
+	for (i = 0; i < 5; i++) {
+		struct ft_test_node *n = iok_node(i, keys[i]);
+
+		if (i < 3)
+			iok_n[i] = n;
+		rcu_read_lock();
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+				strlen(keys[i]), &n->node) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	if (mode == 4) {
+		cds_ft_iter_set_key(it, (const uint8_t *) "a", 1);
+		cds_ft_iter_set_prefix_len(it, 1);
+	} else {
+		cds_ft_iter_set_key(it, (const uint8_t *) (mode < 2 ? "aa" : "ab"),
+				2);
+	}
+	iok_ft = ft;
+	iok_fired = iok_err = iok_minmax_calls = 0;
+	rcu_read_lock();
+	_cds_ft_debug_ineq_step_set_hook(iok_hook);
+	switch (mode) {
+	case 0: st = cds_ft_lookup_ge(ft, it); break;
+	case 1: st = cds_ft_lookup_gt(ft, it); break;
+	case 2: st = cds_ft_lookup_le(ft, it); break;
+	case 3: st = cds_ft_lookup_lt(ft, it); break;
+	default: st = cds_ft_lookup_last(ft, it); break;
+	}
+	_cds_ft_debug_ineq_step_set_hook(NULL);
+	iok_ft = NULL;
+	if (st == CDS_FT_STATUS_OK &&
+			cds_ft_iter_get_key(it, got, sizeof(got), &kl) !=
+				CDS_FT_STATUS_OK)
+		kl = 0;
+	rcu_read_unlock();
+	if (st != CDS_FT_STATUS_OK || kl != strlen(iok_ins) ||
+			memcmp(got, iok_ins, kl) || iok_err || !iok_fired)
+		ret = -1;
+	fprintf(stderr, "# ineq off-key skip run, %s, %s, %s: fired %d, minmax "
+		"steps %d, writer error %d, status %d, key \"%.*s\" -> %s\n",
+		iok_empty == 1 ? "split, strip" : "strip, split",
+		iok_shared ? "shared" : "exclusive", mode_name[mode], iok_fired,
+		iok_minmax_calls, iok_err, (int) st, (int) kl, (char *) got,
+		ret ? "RED" : "ok");
+	if (iok_fired) {
+		/* Put the stripped keys back, so that the trie verifies. */
+		rcu_read_lock();
+		for (i = 0; i < iok_nr_stripped; i++) {
+			struct ft_test_node *tn = to_test_node(iok_stripped[i]);
+			unsigned int j;
+
+			for (j = 0; j < 3; j++) {
+				if (tn != iok_n[j])
+					continue;
+				node_free(tn);
+				if (cds_ft_insert(ft, (const uint8_t *) keys[j],
+						strlen(keys[j]),
+						&iok_node(j, keys[j])->node) !=
+						CDS_FT_STATUS_OK)
+					ret = -1;
+			}
+		}
+		if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+			ret = -1;
+		rcu_read_unlock();
+	}
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_ineq_offkey_skip_run_climb(void)
+{
+	int mode, ret = 0;
+
+	if (!_cds_ft_debug_ineq_step_set_hook) {
+		diag("ineq off-key skip run: needs an rcu-debug build; skipped");
+		return 0;
+	}
+#ifdef FEATURE_FT_VERIFY_AT_MUTATION
+	/* An emptied node is verify-invalid. */
+	diag("ineq off-key skip run: needs no verify at mutation; skipped");
+	return 0;
+#endif
+	iok_spec = 1;
+	for (iok_empty = 1; iok_empty < 3; iok_empty++)
+	for (iok_shared = 0; iok_shared < 2; iok_shared++)
+	for (mode = 0; mode < 5; mode++)
+		if (iok_spec_run(mode))
+			ret = -1;
+	iok_spec = 0;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -64533,6 +64708,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_walk_deep_run_after_move);
 	RUN_TEST(test_rank_walk_try_caps_restarts);
 	RUN_TEST(test_ineq_offkey_run_split_climb);
+	RUN_TEST(test_ineq_offkey_skip_run_climb);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);
