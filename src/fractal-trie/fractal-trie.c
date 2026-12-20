@@ -560,6 +560,19 @@ void _cds_ft_debug_upwalk_step_set_hook(
 {
 	ft_upwalk_step_hook = fn;
 }
+
+/*
+ * TEST/DEBUG: set ft_ineq_step_hook to @fn, or remove it with NULL.  The
+ * hook is process-wide, read with a plain load.  So call this while no
+ * other thread uses any trie.  This exists only in an rcu-debug build.
+ */
+void _cds_ft_debug_ineq_step_set_hook(
+		void (*fn)(struct cds_ft *, int, const void *));
+void _cds_ft_debug_ineq_step_set_hook(
+		void (*fn)(struct cds_ft *, int, const void *))
+{
+	ft_ineq_step_hook = fn;
+}
 #endif
 
 /*

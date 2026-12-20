@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 504 in every build, and 584
+ * NR_TESTS_DLM_FAULT groups counted above: 506 in every build, and 586
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (585 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (587 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (505 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (507 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -356,6 +356,9 @@ extern void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
 extern void _cds_ft_debug_descent_step_set_hook(
 		void (*fn)(struct cds_ft *, const void *)) __attribute__((weak));
+extern void _cds_ft_debug_ineq_step_set_hook(
+		void (*fn)(struct cds_ft *, int, const void *))
+		__attribute__((weak));
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
 extern void _cds_ft_debug_move_gate_only_enter(struct cds_ft *ft);
@@ -63553,6 +63556,183 @@ static int test_rank_walk_try_ends_on_rekey(void)
 	return ret;
 }
 
+/*
+ * A rank walk without rank statistics, during a move, runs unlocked tries
+ * which the rekey commit count checks (ft_rank_walk_begin).  A rekey can
+ * commit in the middle of one step of a try.  The step may then meet a
+ * state which a trie at rest never has:
+ *  - route "climb": the going-up climb of ft_ineq_descend runs out of
+ *    ancestors (FT_INEQ_CLIMB_TORN);
+ *  - route "reanchor": a skip slot is stale, and ft_skip_reanchor()
+ *    returns NULL.
+ * The walk must not assert on it.
+ *
+ * The hook (_cds_ft_debug_ineq_step_set_hook) runs one rekey at the first
+ * hook point of the route, inside the step:
+ *  - climb: the keys are "abcAx" to "abcDy" (eight keys).  The walk skips
+ *    by 1 from the last key.  No key follows it in its node, so the step
+ *    climbs.  The rekey moves "abc" to the shorter "Z" before the climb
+ *    reads a parent word.  "Z" sorts before "abc", so the climb finds no
+ *    larger sibling.  The new chain is 2 bytes shorter, so the climb
+ *    reaches the root before its level.
+ *  - reanchor: the keys are "abA" and "abBqrst".  In a group with
+ *    skip-compressed encoding, the slot B of node "ab" is a skip pointer
+ *    to the leaf of "abBqrst".  The walk skips by 1 from "abA".  The
+ *    rekey moves "abBqrs" to the shorter "z" before the step re-anchors
+ *    the slot.  The leaf's parent chain is now shorter than the slot's
+ *    encoded length.
+ *
+ * The test fails in three cases:
+ *  - the hook did not fire, so the test checked nothing;
+ *  - the rekey failed;
+ *  - the skip lands on a key which the trie held neither before nor after
+ *    the move.
+ * The hook exists only in an rcu-debug build.  Other builds skip the test.
+ */
+/* The values of enum ft_ineq_hook_point. */
+enum { RWP_HOOK_CLIMB, RWP_HOOK_REANCHOR };
+
+static struct cds_ft *rwp_ft;
+static int rwp_point;
+static const uint8_t *rwp_src;
+static size_t rwp_src_len;
+static int rwp_fired;
+static int rwp_rekey_ret;
+static const char *rwp_dst;
+
+static void rwp_hook(struct cds_ft *ft, int point, const void *node)
+{
+	(void) node;
+	if (ft != rwp_ft || point != rwp_point || rwp_fired)
+		return;
+	rwp_fired = 1;
+	rwp_rekey_ret = _cds_ft_debug_rekey_graft_simple(ft, rwp_src,
+			rwp_src_len, (const uint8_t *) rwp_dst, 1);
+}
+
+/*
+ * Insert @keys and set the iterator on @start.  While a move is in flight,
+ * skip forward by 1, and at hook @point move @src to @dst.  Check that the
+ * skip lands on one of @want, or with @end_ok that it runs off the end.
+ */
+static int rwp_run(const char *what, int point, const char *const *keys,
+		unsigned int nr_keys, const char *start, const char *src,
+		const char *dst, size_t max_len,
+		const char *const *want, unsigned int nr_want, int end_ok)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	struct cds_ft *ft;
+	enum cds_ft_status st;
+	uint8_t got[16];
+	size_t kl = 0;
+	unsigned int i;
+	int ret = 0, ok;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, false) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			(max_len && cds_ft_group_attr_set_max_key_len(attr,
+				max_len) < 0) ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	if (point == RWP_HOOK_REANCHOR && !_cds_ft_debug_ft_skip_compressed(ft)) {
+		diag("rank walk plain step, %s: no skip-compressed encoding; "
+			"skipped", what);
+		return drain_and_destroy(ft, group);
+	}
+	cds_ft_make_shared(ft);
+	for (i = 0; i < nr_keys; i++) {
+		rcu_read_lock();
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+				strlen(keys[i]), &node_alloc(i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	/* A rank walk takes its unlocked tries only during a move. */
+	_cds_ft_debug_move_gate_enter(ft);
+	rcu_read_lock();
+	cds_ft_iter_set_key(it, (const uint8_t *) start, strlen(start));
+	if (cds_ft_lookup_ge(ft, it) != CDS_FT_STATUS_OK)
+		abort();
+	rwp_ft = ft;
+	rwp_point = point;
+	rwp_src = (const uint8_t *) src;
+	rwp_src_len = strlen(src);
+	rwp_dst = dst;
+	rwp_fired = 0;
+	rwp_rekey_ret = -1;
+	_cds_ft_debug_ineq_step_set_hook(rwp_hook);
+	st = cds_ft_iter_skip_forward(ft, it, 1);
+	_cds_ft_debug_ineq_step_set_hook(NULL);
+	rwp_ft = NULL;
+	ok = 0;
+	if (st == CDS_FT_STATUS_OK &&
+			cds_ft_iter_get_key(it, got, sizeof(got), &kl) ==
+				CDS_FT_STATUS_OK) {
+		for (i = 0; i < nr_want; i++)
+			if (kl == strlen(want[i]) && !memcmp(got, want[i], kl))
+				ok = 1;
+	}
+	if (end_ok && st == CDS_FT_STATUS_NOT_FOUND && !cds_ft_iter_node(it))
+		ok = 1;		/* no key follows @start, before or after the move */
+	rcu_read_unlock();
+	_cds_ft_debug_move_gate_exit(ft);
+	if (!rwp_fired || rwp_rekey_ret) {
+		fprintf(stderr, "rank walk plain step, %s: hook fired %d, "
+			"rekey %d\n", what, rwp_fired, rwp_rekey_ret);
+		ret = -1;
+	}
+	if (!ok) {
+		fprintf(stderr, "rank walk plain step, %s: status %d, key "
+			"\"%.*s\"\n", what, (int) st, (int) kl, (char *) got);
+		ret = -1;
+	}
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_rank_walk_plain_step_climb(void)
+{
+	static const char *const keys[] = {
+		"abcAx", "abcAy", "abcBx", "abcBy",
+		"abcCx", "abcCy", "abcDx", "abcDy",
+	};
+	/* No key follows "abcDy", before the move or after it. */
+
+	if (!_cds_ft_debug_ineq_step_set_hook) {
+		diag("rank walk plain step, climb: no hook in this build; "
+			"skipped");
+		return 0;
+	}
+	return rwp_run("climb", RWP_HOOK_CLIMB, keys, 8, "abcDy", "abc",
+			"Z", 0, NULL, 0, 1);
+}
+
+static int test_rank_walk_plain_step_stale_skip(void)
+{
+	static const char *const keys[] = { "abA", "abBqrst" };
+	/* Before the move "abBqrst" follows "abA"; after it "zt" does. */
+	static const char *const want[] = { "abBqrst", "zt" };
+
+	if (!_cds_ft_debug_ineq_step_set_hook) {
+		diag("rank walk plain step, reanchor: no hook in this build; "
+			"skipped");
+		return 0;
+	}
+	return rwp_run("reanchor", RWP_HOOK_REANCHOR, keys, 2, "abA",
+			"abBqrs", "z", 0, want, 2, 0);
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -63618,6 +63798,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_uncounted_attr);
 	RUN_TEST(test_rank_walk_failed_try_restore);
 	RUN_TEST(test_rank_walk_try_ends_on_rekey);
+	RUN_TEST(test_rank_walk_plain_step_climb);
+	RUN_TEST(test_rank_walk_plain_step_stale_skip);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);

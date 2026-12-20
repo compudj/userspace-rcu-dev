@@ -319,6 +319,30 @@ enum ft_descent_action ft_inequality_minmax_compressed(
 	return FT_DESCENT_CONTINUE;
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook, set by _cds_ft_debug_ineq_step_set_hook().  A test uses it to
+ * commit a move in the middle of one step of ft_ineq_descend.  It is called
+ * with the node the walk is at, at two points:
+ *  - FT_INEQ_HOOK_CLIMB: before the climb reads a parent word;
+ *  - FT_INEQ_HOOK_REANCHOR: before a skip slot is re-anchored.
+ * NULL means no hook.
+ */
+enum ft_ineq_hook_point {
+	FT_INEQ_HOOK_CLIMB,
+	FT_INEQ_HOOK_REANCHOR,
+};
+static void (*ft_ineq_step_hook)(struct cds_ft *ft, int point,
+		const void *node);
+# define FT_INEQ_STEP_HOOK(point, node)					\
+	do {								\
+		if (caa_unlikely(ft_ineq_step_hook != NULL))		\
+			ft_ineq_step_hook(ft, (point), (node));		\
+	} while (0)
+#else
+# define FT_INEQ_STEP_HOOK(point, node)	do { } while (0)
+#endif
+
 /*
  * A climb in ft_ineq_descend ran out of ancestors before it reached its
  * level.  On a trie at rest that cannot happen: the climb stops at or
@@ -1312,6 +1336,7 @@ going_up:
 
 			if (wit)		/* the climb */
 				ft_witness_visit(wit, ft_node_ptr(up_node));
+			FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_CLIMB, up_node);
 			gp = ft_get_parent_rcu(ft, up_node);
 			if (caa_unlikely(!gp))
 				FT_INEQ_CLIMB_TORN();
@@ -1337,6 +1362,7 @@ going_up:
 			up_parent = up_node;
 			up_parent_lo = up_node_lo;
 		} else {
+			FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_CLIMB, up_node);
 			up_parent = ft_get_parent_rcu(ft, up_node);
 			if (caa_unlikely(!up_parent &&
 					level > (ssize_t) iter->prefix_len))
@@ -1358,8 +1384,11 @@ going_up:
 				 */
 				up_node = up_parent;
 				if (level - 1 < up_parent_lo) {
-					struct cds_ft_inode_flag *gp =
-						ft_get_parent_rcu(ft, up_parent);
+					struct cds_ft_inode_flag *gp;
+
+					FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_CLIMB,
+						up_parent);
+					gp = ft_get_parent_rcu(ft, up_parent);
 
 					if (caa_unlikely(!gp))
 						FT_INEQ_CLIMB_TORN();
@@ -1490,8 +1519,11 @@ going_up:
 					caa_unlikely(ft_node_skip_compressed(node_flag))) {
 				unsigned int rewind;
 				struct cds_ft_inode_flag *at_pos;
-				struct cds_ft_inode_flag *anchor =
-					ft_skip_reanchor(ft, node_flag, &rewind, &at_pos);
+				struct cds_ft_inode_flag *anchor;
+
+				FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_REANCHOR, node_flag);
+				anchor = ft_skip_reanchor(ft, node_flag, &rewind,
+						&at_pos);
 
 				if (caa_unlikely(!anchor))
 					FT_INEQ_CLIMB_TORN();	/* a stale slot */
@@ -1971,8 +2003,11 @@ descend_children:
 				 */
 				unsigned int rewind;
 				struct cds_ft_inode_flag *at_pos;
-				struct cds_ft_inode_flag *anchor =
-					ft_skip_reanchor(ft, node_flag, &rewind, &at_pos);
+				struct cds_ft_inode_flag *anchor;
+
+				FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_REANCHOR, node_flag);
+				anchor = ft_skip_reanchor(ft, node_flag, &rewind,
+						&at_pos);
 
 				if (caa_unlikely(!anchor))
 					FT_INEQ_CLIMB_TORN();	/* a stale slot */
