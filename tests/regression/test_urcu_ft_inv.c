@@ -38119,6 +38119,13 @@ static int inv_rank_bulk_vs_writers(void)
  * from the last key crosses B.  The skip walks start at a base key and may
  * run into A or B.
  *
+ * The [len] run moves the sets between two prefixes of different lengths:
+ * 00 00 00 (keys of 8 bytes) and 00 01 (keys of 7 bytes) for A, F0 00 00
+ * and F0 01 for B.  Both stay below (A) or above (B) every base key.  A
+ * step which straddles a move to the shorter prefix can then meet a torn
+ * climb or a stale skip slot.  The check maps a 7-byte key back to its
+ * 8-byte form.
+ *
  * In a build with the rank counts, the test also checks that some
  * unlocked tries passed, which shows that the path under test ran.  It
  * checks that some tries failed, which shows that a rekey committed
@@ -38140,7 +38147,7 @@ enum {
 	RKSEQ_A_ODD_CAP, RKSEQ_A_RETRY_CAP,
 	RKSEQ_A_RETRIES_0, RKSEQ_A_RETRIES_1, RKSEQ_A_RETRIES_2, RKSEQ_A_RETRIES_3,
 	RKSEQ_A_RETRIES_4, RKSEQ_A_RETRIES_8, RKSEQ_A_RETRIES_16, RKSEQ_A_RETRIES_64,
-	RKSEQ_A_RETRIES_MAX, RKSEQ_A_NR
+	RKSEQ_A_RETRIES_MAX, RKSEQ_A_TORN, RKSEQ_A_NR
 };
 
 struct rkseq_ctx {
@@ -38150,6 +38157,7 @@ struct rkseq_ctx {
 	unsigned long reads[RKSEQ_READERS][4];	/* per op kind */
 	unsigned long bad;
 	unsigned int rid, kid;
+	bool len_change;	/* the [len] run */
 };
 
 static uint64_t rkseq_base(unsigned int i)
@@ -38202,7 +38210,16 @@ static int rkseq_check(struct rkseq_ctx *c, struct cds_ft_iter *iter,
 			r, (int) st);
 		return -1;
 	}
-	if (st != CDS_FT_STATUS_OK ||
+	if (st == CDS_FT_STATUS_OK && c->len_change &&
+			(r < RKSEQ_MOVE || r >= RKSEQ_MOVE + RKSEQ_BASE) &&
+			cds_ft_iter_get_key(iter, got, sizeof(got), &kl) ==
+				CDS_FT_STATUS_OK && kl == 7 && got[1] == 1) {
+		/* X 01 || suffix: the short form of X 00 00 || suffix. */
+		memmove(got + 3, got + 2, 5);
+		got[1] = 0;
+		got[2] = 0;
+		kl = 8;
+	} else if (st != CDS_FT_STATUS_OK ||
 			cds_ft_iter_get_key(iter, got, sizeof(got), &kl) !=
 				CDS_FT_STATUS_OK || kl != 8) {
 		report_violation("inv_rank_walk_seq_vs_rekey",
@@ -38212,7 +38229,7 @@ static int rkseq_check(struct rkseq_ctx *c, struct cds_ft_iter *iter,
 	}
 	rkseq_bytes(rkseq_rank_key(r), want);
 	if (r < RKSEQ_MOVE || r >= RKSEQ_MOVE + RKSEQ_BASE) {
-		if (got[2] > 1)
+		if (got[2] > (c->len_change ? 0 : 1))
 			goto bad;
 		got[2] = 0;
 	}
@@ -38309,9 +38326,19 @@ static void *rkseq_rekeyer(void *arg)
 	while (!uatomic_load(&c->stop)) {
 		uint8_t src[3] = { set ? 0xF0 : 0x00, 0, (uint8_t) p[set] };
 		uint8_t dst[3] = { set ? 0xF0 : 0x00, 0, (uint8_t) !p[set] };
+		size_t src_len = 3, dst_len = 3;
 		enum cds_ft_status st;
 
-		st = cds_ft_rekey_graft(c->ft, dst, 3, src, 3);
+		if (c->len_change) {
+			/* p = 0: X 00 00, p = 1: X 01. */
+			src[1] = (uint8_t) p[set];
+			src[2] = 0;
+			src_len = p[set] ? 2 : 3;
+			dst[1] = (uint8_t) !p[set];
+			dst[2] = 0;
+			dst_len = p[set] ? 3 : 2;
+		}
+		st = cds_ft_rekey_graft(c->ft, dst, dst_len, src, src_len);
 		if (st != CDS_FT_STATUS_OK) {
 			report_violation("inv_rank_walk_seq_vs_rekey",
 				"rekey: %s", cds_ft_status_to_string(st));
@@ -38326,7 +38353,7 @@ static void *rkseq_rekeyer(void *arg)
 	return NULL;
 }
 
-static int rkseq_run(const char *name, bool list)
+static int rkseq_run(const char *name, bool list, bool len_change)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
@@ -38342,6 +38369,7 @@ static int rkseq_run(const char *name, bool list)
 	if (e)
 		ms = strtoul(e, NULL, 0);
 	memset(&c, 0, sizeof(c));
+	c.len_change = len_change;
 	if (cds_ft_group_attr_create(&attr) < 0 ||
 			cds_ft_group_attr_set_writer_sync(attr,
 				CDS_FT_WRITER_LOCK_FINE) < 0 ||
@@ -38394,12 +38422,13 @@ static int rkseq_run(const char *name, bool list)
 			reads[j] += c.reads[i][j];
 	fprintf(stderr, "# %s: rekeys A=%lu B=%lu reads nth=%lu nth_last=%lu "
 		"skip_fwd=%lu skip_rev=%lu bad=%lu unlocked_ok=%lu "
-		"failed_tries=%lu fallbacks=%lu%s\n", name, c.rekeys[0],
-		c.rekeys[1],
+		"failed_tries=%lu fallbacks=%lu torn_steps=%lu%s\n", name,
+		c.rekeys[0], c.rekeys[1],
 		reads[0], reads[1], reads[2], reads[3], c.bad,
 		a1[RKSEQ_A_OK] - a0[RKSEQ_A_OK],
 		a1[RKSEQ_A_RETRY] - a0[RKSEQ_A_RETRY],
 		a1[RKSEQ_A_FALLBACK] - a0[RKSEQ_A_FALLBACK],
+		a1[RKSEQ_A_TORN] - a0[RKSEQ_A_TORN],
 		counted ? "" : " (no counts in this build)");
 	if (counted)
 		fprintf(stderr, "# %s: steps by retries "
@@ -38445,9 +38474,11 @@ static int inv_rank_walk_seq_vs_rekey(void)
 {
 	int ret = 0;
 
-	if (rkseq_run("inv_rank_walk_seq_vs_rekey[list]", true))
+	if (rkseq_run("inv_rank_walk_seq_vs_rekey[list]", true, false))
 		ret = -1;
-	if (rkseq_run("inv_rank_walk_seq_vs_rekey[nolist]", false))
+	if (rkseq_run("inv_rank_walk_seq_vs_rekey[nolist]", false, false))
+		ret = -1;
+	if (rkseq_run("inv_rank_walk_seq_vs_rekey[len-nolist]", false, true))
 		ret = -1;
 	return ret;
 }
