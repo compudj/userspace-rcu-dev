@@ -34,6 +34,35 @@
  * key within the prefix subtree.
  */
 /*
+ * Return the incoming byte of @child: its slot in its internal parent.
+ * @child may be skip-encoded.  It must not be a leaf.
+ *
+ * The byte names the branch which a climb came up from, even while
+ * writers run.  A writer sets the byte only on a node which no reader can
+ * reach yet: a fresh node or a copy, before its publish
+ * (ft_meta_incoming_byte_place()).  An rcu-debug build checks this, with
+ * the blind spots which ft_ib_node_reachable() lists.  A rekey publishes a
+ * copy of the top of the subtree it moves.  A climb through the old top
+ * then reads the old byte, which matches its old parent.  Besides, only a
+ * group with speculative keys calls this (use_keycopy), and its tries
+ * refuse every rekey (ft_rekey_refuse_uncovered()).
+ */
+static inline_lookup
+uint8_t ft_ineq_climb_child_byte(const struct cds_ft *ft,
+		struct cds_ft_inode_flag *child)
+{
+	struct cds_ft_metadata *meta;
+
+	child = ft_resolve_skip_compressed(ft, child);
+	if (ft_node_compressed(child))
+		meta = cds_ft_item_to_metadata((struct cds_ft_inode *)
+				ft_compressed_node_ptr(child));
+	else
+		meta = cds_ft_item_to_metadata(ft_node_ptr(child));
+	return ft_meta_incoming_byte(meta);
+}
+
+/*
  * The descent by key leaves the key at byte @pos of compressed run @cn,
  * and goes on into the run's subtree.  Mark the levels from there on as
  * off-key: lower the off-key boundary to @level + @pos, the level of
@@ -1643,17 +1672,36 @@ going_up:
 			 *    byte.  It is the level whose internal parent a
 			 *    scan dispatched through.  That is where the two
 			 *    byte-record slots write.
-			 * The interior levels of a compressed span have no
-			 * ordinal byte under @keep_ordinal == false.  They
-			 * take the skip above.
+			 *
+			 * Under @use_keycopy, ordinal_key may lack the byte of
+			 * a level inside a run.  The min/max descent does not
+			 * record the bytes of a run when it follows a skip
+			 * pointer, or when it passes fill_ordinal false to
+			 * ft_inequality_minmax_compressed().  At rest such a
+			 * level takes the skip above.  But a writer can split
+			 * the run after the descent read it.  The level is
+			 * then an internal node which the descent never saw.
+			 * So under @use_keycopy, scan from the incoming byte
+			 * of @up_node, the node the climb came from.  That
+			 * byte is its slot in @up_parent
+			 * (ft_ineq_climb_child_byte()).  A leaf has no
+			 * incoming byte, and @up_node == @up_parent means the
+			 * climb did not come up from a child of @up_parent.
+			 * Both keep ordinal_key.
 			 *
 			 * The switch above still runs on every level.  It
 			 * carries the LIMIT_NONE iter_key back-step, which
 			 * the shallower, on-key levels of this same climb
 			 * read.
 			 */
-			if (caa_unlikely(level >= off_key_level))
-				key_value = ordinal_key[level - 1];
+			if (caa_unlikely(level >= off_key_level)) {
+				if (use_keycopy && up_node != up_parent &&
+						!ft_node_external(up_node))
+					key_value = ft_ineq_climb_child_byte(ft,
+							up_node);
+				else
+					key_value = ordinal_key[level - 1];
+			}
 			node_flag = ft_node_get_leftright(ft, up_parent, key_value,
 					&ordinal_key[level - 1],
 					dir, true /* validate_lookup */);
