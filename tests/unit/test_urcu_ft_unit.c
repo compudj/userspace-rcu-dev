@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 506 in every build, and 586
+ * NR_TESTS_DLM_FAULT groups counted above: 507 in every build, and 587
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (587 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (588 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (507 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (508 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -63614,6 +63614,7 @@ static void rwp_hook(struct cds_ft *ft, int point, const void *node)
  * Insert @keys and set the iterator on @start.  While a move is in flight,
  * skip forward by 1, and at hook @point move @src to @dst.  Check that the
  * skip lands on one of @want, or with @end_ok that it runs off the end.
+ * A non-zero @max_len sets the longest key of the group.
  */
 static int rwp_run(const char *what, int point, const char *const *keys,
 		unsigned int nr_keys, const char *start, const char *src,
@@ -63733,6 +63734,32 @@ static int test_rank_walk_plain_step_stale_skip(void)
 			"abBqrs", "z", 0, want, 2, 0);
 }
 
+/*
+ * The climb of test_rank_walk_plain_step_climb, with one more key:
+ * "xxxxxxxx".  The group allows 8-byte keys at most.  After the move the
+ * climb is on the new chain, which is 2 bytes shorter.  Its level is still
+ * that of the old chain.  At the root it finds the larger sibling "x", and
+ * descends to the minimum below it.  Its level then ends 2 past the key
+ * length.  The step must tear, and not copy that many bytes into the key
+ * buffer.
+ */
+static int test_rank_walk_plain_step_minmax_level(void)
+{
+	static const char *const keys[] = {
+		"abcAx", "abcAy", "abcBx", "abcBy",
+		"abcCx", "abcCy", "abcDx", "abcDy", "xxxxxxxx",
+	};
+	static const char *const want[] = { "xxxxxxxx" };
+
+	if (!_cds_ft_debug_ineq_step_set_hook) {
+		diag("rank walk plain step, minmax level: no hook in this "
+			"build; skipped");
+		return 0;
+	}
+	return rwp_run("minmax level", RWP_HOOK_CLIMB, keys, 9, "abcDy",
+			"abc", "Z", 8, want, 1, 0);
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -63800,6 +63827,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_walk_try_ends_on_rekey);
 	RUN_TEST(test_rank_walk_plain_step_climb);
 	RUN_TEST(test_rank_walk_plain_step_stale_skip);
+	RUN_TEST(test_rank_walk_plain_step_minmax_level);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);

@@ -344,14 +344,19 @@ static void (*ft_ineq_step_hook)(struct cds_ft *ft, int point,
 #endif
 
 /*
- * A climb in ft_ineq_descend ran out of ancestors before it reached its
- * level.  On a trie at rest that cannot happen: the climb stops at or
- * below the scope's prefix, never above the root.  It happens to a pass
- * that straddles a move to a key of a different length (see struct
- * ft_visit_witness).  Only the coherent two-pass runs during a move, and
- * it passes a witness.  So tear the witness and end the pass.  Without a
- * witness this is a bug: assert, and fail the lookup rather than
- * dereference NULL.
+ * End a pass which met a state that a trie at rest never has.  A pass
+ * which straddles a move to a key of a different length can meet three
+ * such states (see struct ft_visit_witness):
+ *  - a climb runs out of ancestors before it reaches its level.  At rest
+ *    the climb stops at or below the scope's prefix, never above the root;
+ *  - a skip slot is stale (ft_skip_reanchor() returns NULL);
+ *  - the walk counts its level past the key length.  It reached a node
+ *    of the moved subtree at the level of the old, longer chain: by such
+ *    a climb, or by a descent which read the node before the move.  A
+ *    run or a leaf below the node, at its new depth, then ends too deep.
+ * Only the coherent two-pass runs during a move, and it passes a witness.
+ * So tear the witness and end the pass.  Without a witness this is a bug:
+ * assert, and fail the lookup rather than dereference NULL.
  */
 #define FT_INEQ_CLIMB_TORN()						\
 	do {								\
@@ -875,6 +880,16 @@ slow_path:
 			ssize_t cmp_entry_level = level;
 			struct cds_ft_inode_flag *cn_flag = node_flag;
 
+			/*
+			 * At rest no run ends past the key length.  During a
+			 * move the walk can count its level too deep
+			 * (FT_INEQ_CLIMB_TORN).  Filling the run would then
+			 * write past the key length.
+			 */
+			if (caa_unlikely(level - 1 +
+					(ssize_t) ft_compressed_node_ptr(node_flag)->len >
+					(ssize_t) ft->group->max_key_len))
+				FT_INEQ_CLIMB_TORN();
 			act = ft_inequality_compressed(&node_flag,
 				&level, key_depth, mode, limit,
 				&iter_key, input_key, iter,
@@ -1422,7 +1437,10 @@ going_up:
 				if (external_nodes) {
 					int j;
 
-					assert(level <= (int) ft->group->max_key_len);
+					/* A leaf past the key length: see FT_INEQ_CLIMB_TORN. */
+					if (caa_unlikely(level >
+							(int) ft->group->max_key_len))
+						FT_INEQ_CLIMB_TORN();
 					iter->key_len = level;
 					iter->key_off = 0;
 					if (!keep_ordinal)
@@ -1445,7 +1463,20 @@ going_up:
 
 			switch (limit) {
 			case FT_LOOKUP_LIMIT_NONE:
-				key_value = *(--iter_key);
+				/*
+				 * Read the key byte only where the scan below
+				 * uses it.  Off the key (off_key_level), the
+				 * scan reads ordinal_key.  Inside a run, there
+				 * are no siblings to scan.  There the level can
+				 * be past the key length.  An up-walk fills the
+				 * key at the tail of the buffer (@key_off), so
+				 * the byte can then be past the end of the
+				 * buffer.
+				 */
+				--iter_key;
+				key_value = (level < off_key_level &&
+						ft_node_internal(up_parent)) ?
+					*iter_key : 0;
 				break;
 			case FT_LOOKUP_LIMIT_FIRST:
 				key_value = input_key[level - 1];
@@ -1752,7 +1783,9 @@ descend_children:
 			&& ft_node_external(node_flag)) {
 		int j;
 
-		assert(level <= (int) ft->group->max_key_len);
+		/* A leaf past the key length: see FT_INEQ_CLIMB_TORN. */
+		if (caa_unlikely(level > (int) ft->group->max_key_len))
+			FT_INEQ_CLIMB_TORN();
 		iter->key_len = level;
 		iter->key_off = 0;
 		if (!keep_ordinal)
@@ -1937,6 +1970,11 @@ descend_children:
 		if (ft_node_compressed(node_flag)) {
 			enum ft_descent_action act;
 
+			/* The same check as for a run of the descent by key. */
+			if (caa_unlikely(level - 1 +
+					(ssize_t) ft_compressed_node_ptr(node_flag)->len >
+					(ssize_t) ft->group->max_key_len))
+				FT_INEQ_CLIMB_TORN();
 			act = ft_inequality_minmax_compressed(
 				&node_flag, &level, &ret_node,
 				&skip_eq_external_nodes,
@@ -2092,11 +2130,13 @@ descend_children:
 	assert(ft_node_ptr(node_flag));
 	ret_node = (struct cds_ft_node *) node_flag;
 	/*
-	 * The trie should always have external nodes at the
-	 * very last level, so level should never grow large enough to overflow
-	 * max_key_len.
+	 * At rest no external node sits deeper than the last level, so @level
+	 * never passes max_key_len.  A walk which straddles a move can count too
+	 * deep (FT_INEQ_CLIMB_TORN).  Copying @level bytes would then overflow
+	 * the key buffer.
 	 */
-	assert(level <= (int) ft->group->max_key_len);
+	if (caa_unlikely(level > (int) ft->group->max_key_len))
+		FT_INEQ_CLIMB_TORN();
 found_minmax:
 	{
 		int j;
