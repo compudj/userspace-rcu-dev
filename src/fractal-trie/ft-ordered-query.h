@@ -380,6 +380,7 @@ enum ft_rank_dbg {
 	FT_RD_WALK_RETRIES_16,
 	FT_RD_WALK_RETRIES_64,
 	FT_RD_WALK_RETRIES_MAX,
+	FT_RD_WALK_SEQ_TORN,	/* a plain step of an unlocked try tore */
 	FT_RD_NR,
 };
 
@@ -499,33 +500,50 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
  * the lock.  The wait has a cap (FT_RANK_WALK_ODD_SPINS).  Past the cap,
  * the try counts as failed.
  *
- * A try ends early when a rekey commits during it.  Each step is a
- * cds_ft_next() or cds_ft_prev(), which is safe against a commit during
- * a move.  During a move, a step (and lookup_first or lookup_last) runs
- * two passes.  It retries until they agree or the move window changes.
- * The window alone does not end it: two rekeys whose gates overlap keep
- * one window open.  If each commits between the two passes, the step
- * retries for as long as the rekeys go on.  So the try passes its count
- * to the two-pass loop (ft_ineq_two_pass), which also ends when the
- * count changes.  The try then fails.
+ * A try steps with plain relational lookups (ft_rank_walk_plain_step()).
+ * The check of the count covers a commit during the try, so a step needs
+ * no second pass.  A try ends early when a step sees the count change.
+ * It also ends when a commit in the middle of a step shows the step a
+ * state which a trie at rest never has (FT_INEQ_CLIMB_TORN).
  *
- * Point writers and the other bulk ops also commit during a move, and
- * they do not change the count.  A stream of their commits, each between
- * the two passes of one step, would keep that step retrying.  So a step
- * also gives up after FT_RANK_WALK_STEP_RETRIES pass pairs disagreed, and
- * the try fails.  After FT_RANK_WALK_TRIES failed tries the walk takes
- * the FT-wide lock.  While a gate is up, point writers take that lock
- * too (ft_writer_lock_scope_enter), so none of them can commit during
- * the locked walk.
+ * The lookup_first or lookup_last which starts a try stays coherent.  It
+ * runs once per try, so its second pass costs little.
+ * During a move it runs two passes, and retries until they agree or the
+ * move window changes.  The window alone does not end it: two rekeys
+ * whose gates overlap keep one window open.  If each commits between the
+ * two passes, it retries for as long as the rekeys go on.  So the try
+ * passes its count to the two-pass loop (ft_ineq_two_pass), which also
+ * ends when the count changes.  The try then fails.
  *
- * The cap counts the pairs of one step, not of the whole try.  A walk of
- * n steps then makes at most n * FT_RANK_WALK_STEP_RETRIES pairs.  A cap
- * for the whole try would fail a long walk whose steps each meet a
- * disagreeing pair now and then, as point-writer churn would cause.
+ * Point writers and the other bulk ops also commit during a move, and they do
+ * not change the count.  A stream of their commits, each between the two passes
+ * of lookup_first, would keep it retrying.  A merge commit can also make a pass
+ * restart from the root, in a plain step or in either pass of lookup_first.  A
+ * stream of merges would then keep one pass restarting.  So a step counts both
+ * events as retries, and gives up when they reach FT_RANK_WALK_STEP_RETRIES.
+ * The try then fails.
+ *
+ * After FT_RANK_WALK_TRIES failed tries the walk takes the FT-wide lock.
+ * While a gate is up, point writers take that lock too
+ * (ft_writer_lock_scope_enter), so none of them can commit during the
+ * locked walk.
+ *
+ * The cap counts the pairs or restarts of one step, not of the whole try.
+ * A walk of n steps then makes at most n * FT_RANK_WALK_STEP_RETRIES of
+ * them.  A cap for the whole try would fail a long walk whose steps each
+ * meet a disagreeing pair now and then, as point-writer churn would
+ * cause.
+ *
+ * Under the lock, a step is the coherent cds_ft_next() or cds_ft_prev().
+ * The locked walk is rare, so the cost of the second pass matters little
+ * there.
  *
  * The other bulk ops need no exclusion.  A detach, graft or cross-trie merge
  * adds or removes keys, so the ranks change anyway.  A graft_swap replaces a
  * subtree in one store, and a walk inside the old subtree stays in it.
+ * Such a commit in the middle of a plain step can still tear the step.
+ * The try then fails, and after FT_RANK_WALK_TRIES failed tries the walk
+ * takes the lock.
  *
  * An exclusive trie needs no exclusion.  On an EXTERNAL_SYNC trie the
  * library cannot take the application's lock.  There the application keeps
@@ -730,7 +748,7 @@ bool ft_rank_walk_again(struct cds_ft *ft, struct ft_rank_walk *w,
 	 */
 	valid = true;
 #endif
-	/* A step gave up: its pass pairs kept disagreeing, or the count moved. */
+	/* A step gave up or tore, or the count moved. */
 	if (w->failed)
 		valid = false;
 	if (valid) {
@@ -747,10 +765,9 @@ bool ft_rank_walk_again(struct cds_ft *ft, struct ft_rank_walk *w,
 }
 
 /*
- * Return the state which the two-pass loop (ft_ineq_two_pass) checks in
- * an unlocked try, or NULL outside such a try.  Clear its count of
- * disagreeing pairs: a step which does not run the two-pass loop does not
- * set it.
+ * Return the state of an unlocked try, which a step passes down, or NULL
+ * outside such a try.  Clear its count of disagreeing pairs or restarts:
+ * the cap counts them per step.
  */
 static inline
 struct ft_rank_walk_try *ft_rank_walk_tryp(struct ft_rank_walk *w)
@@ -779,33 +796,77 @@ void ft_rank_walk_note(struct ft_rank_walk *w, enum cds_ft_status st)
 }
 
 /*
- * Take one step of an unlocked try, as cds_ft_next() or cds_ft_prev()
- * would.  On a rekey-coherent trie, pass @wt to the two-pass loop.  The
- * step then returns CDS_FT_STATUS_BUSY_ERROR when a rekey commits during
- * it, or when too many of its pass pairs disagree.
+ * Step @iter one key forward if @forward, else backward, in the unlocked
+ * try @wt.  Use one plain relational lookup.  The check of the rekey
+ * commit count makes the try coherent, so the step needs no second pass
+ * (see A RANK WALK DURING A REKEY).
+ *
+ * A rekey which commits in the middle of the lookup can show it a state
+ * which a trie at rest never has (FT_INEQ_CLIMB_TORN).  The lookup then
+ * tears its scratch witness.  The witness also carries @wt.  So a restart
+ * of the lookup from the root tears it too when the count changed, or at
+ * the FT_RANK_WALK_STEP_RETRIES-th restart (ft_ineq_walk_gives_up()).
+ *
+ * A STEP CAN HOP CELLS WHILE THE GATE IS UP.  The step drops a position which a
+ * coherent step carried (ft_ineq_drop_carried_position()).  It keeps a position
+ * which the iterator held when the walk started.  So the first step of a skip
+ * from a cached position hops one cell of the ordered list, though the gate is
+ * up.  The hop bypasses the tree, so the check of the count cannot see a move
+ * which rewrote that link.  It is sound because no move can have rewritten it
+ * yet:
+ *  - a position is kept only when iter_auto_invalidate_cache() found no move in
+ *    flight (ft_move_active()), at the end of the op which made it;
+ *  - a cached position may not cross a grace period, so it was made in the
+ *    caller's current read-side critical section;
+ *  - the raise of the gate from 0 starts a grace period, and every mover waits
+ *    for it before it changes anything (ft_bulk_gate_enter_gp()).  That grace
+ *    period waits for this section.
+ * This holds for each try of the walk: all run in that one section.  The lookup
+ * of the first step ends with iter_auto_invalidate_cache(), which drops the
+ * position while the gate is up.  So the later steps descend.
+ *
+ * Return CDS_FT_STATUS_BUSY_ERROR if the witness tore: the try then
+ * fails.  Otherwise return the status of the lookup.
  */
 static inline
-enum cds_ft_status ft_rank_walk_step(struct cds_ft *ft,
+enum cds_ft_status ft_rank_walk_plain_step(struct cds_ft *ft,
 		struct cds_ft_iter *iter, bool forward,
 		struct ft_rank_walk_try *wt)
 {
-	ft_iter_assert_bound(ft, iter);
-	ft_iter_note_gate(ft, iter);
-	if (forward)
-		return ft->lookup_gt_fn == ft_ineq_gt_coherent ?
-			ft_ineq_gt_coherent_walk(ft, iter, wt) :
-			(*ft->lookup_gt_fn)(ft, iter);
-	return ft->lookup_lt_fn == ft_ineq_lt_coherent ?
-		ft_ineq_lt_coherent_walk(ft, iter, wt) :
-		(*ft->lookup_lt_fn)(ft, iter);
+	struct ft_visit_witness wit;
+	const bool use_keycopy = ft->speculative_key_offset_active &&
+		ft->group->speculative &&
+		(ft->group->flags & CDS_FT_FLAG_SKIP_COMPRESSED);
+	enum cds_ft_status st;
+
+	FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_WALK_STEP, iter->node);
+	/*
+	 * Descend from the key, not from a node which a coherent step
+	 * carried.
+	 */
+	ft_ineq_drop_carried_position(iter);
+	ft_witness_init(&wit);
+	wit.walk_try = wt;
+	st = cds_ft_lookup_inequality_impl_shared(ft, iter,
+			forward ? FT_LOOKUP_GT : FT_LOOKUP_LT,
+			FT_LOOKUP_LIMIT_NONE, use_keycopy, false, &wit);
+	if (caa_unlikely(wit.torn)) {
+		FT_RANK_DBG_INC(FT_RD_WALK_SEQ_TORN);
+		return CDS_FT_STATUS_BUSY_ERROR;
+	}
+	return st;
 }
 
 /*
  * Step @n keys forward if @forward, else backward, from the position of
- * @iter.  cds_ft_next and cds_ft_prev unposition the iterator and return
- * NOT_FOUND when they run off the end.  That is the out-of-range result
- * of the rank-on path.  On an unlocked try, stop early when the count
- * changed or a step gave up: ft_rank_walk_again() then retries.
+ * @iter.  A step unpositions the iterator and returns NOT_FOUND when it
+ * runs off the end.  That is the out-of-range result of the rank-on path.
+ *
+ * Under the lock, or with no move in flight, a step is cds_ft_next() or
+ * cds_ft_prev().  On an unlocked try, a step is
+ * ft_rank_walk_plain_step().  The try stops early when a step returns
+ * CDS_FT_STATUS_BUSY_ERROR, or the count changed: ft_rank_walk_again()
+ * then retries.
  */
 static inline
 enum cds_ft_status ft_rank_walk_steps(struct cds_ft *ft,
@@ -822,12 +883,22 @@ enum cds_ft_status ft_rank_walk_steps(struct cds_ft *ft,
 		return st;
 	}
 	for (i = 0; i < n && st == CDS_FT_STATUS_OK; i++) {
-		st = ft_rank_walk_step(ft, iter, forward,
+		st = ft_rank_walk_plain_step(ft, iter, forward,
 				ft_rank_walk_tryp(w));
 		ft_rank_walk_note(w, st);
 		if (caa_unlikely(ft_rank_walk_torn(ft, w)))
 			break;
 	}
+	/*
+	 * Do not confirm the position (ft_ineq_carry_traversed_key()).  A step
+	 * can hop cells from a cached position, and leave the old key in the
+	 * iterator.  It does so once the gate went down, or as the first step
+	 * from the position held on entry (see ft_rank_walk_plain_step()).  A
+	 * confirmed position would make the caller's next cds_ft_next()
+	 * descend from that old key, and return the same key again.  While
+	 * the gate is up, a step ends with no cached position, so no step
+	 * needs the confirmation.
+	 */
 	return st;
 }
 

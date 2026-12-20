@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (588 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (590 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (508 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (510 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -63235,23 +63235,30 @@ static int test_rank_walk_failed_try_restore(void)
  *
  * The main thread holds a rekey's gate without the bulk lock
  * (_cds_ft_debug_move_gate_only_enter), so the move window stays open.
- * A hook runs in the main thread between the two passes of each pass
- * pair (_cds_ft_debug_two_descents_set_hook).  It asks the rekey thread
- * to move the set which the walk reads, and waits for the move to end.
- * In the point writer runs, that thread inserts or removes a key in the
- * subtree of that set instead (rwr_point).  Such a pair is a forced
- * pair.  The hook stops forcing pairs once the walk took the lock,
- * because the writer would then wait for the walk.  It also stops after
- * RWR_CAP pairs, so that a broken build ends and reports.
+ * The same hook runs in the main thread at two points.  It runs between
+ * the two passes of each pass pair of lookup_first
+ * (_cds_ft_debug_two_descents_set_hook).  It also runs before each plain
+ * step of an unlocked try (_cds_ft_debug_ineq_step_set_hook).  The hook
+ * asks the rekey thread to move the set which the walk reads, and waits
+ * for the move to end.  In the point writer runs, that thread inserts or
+ * removes a key in the subtree of that set instead (rwr_point).  Such a
+ * pair or step is forced.  The hook stops forcing once the walk took the
+ * lock, because the writer would then wait for the walk.  It also stops
+ * after RWR_CAP forced pairs or steps, so that a broken build ends and
+ * reports.
  *
  * The test runs two walks: lookup_nth from the first key, across set A,
- * and a skip forward from the last base key, into set B.  Each runs with
- * rekeys, then with point writes.  It fails if:
- * - with rekeys, one try saw more than one forced pair: the first commit
- *   must end the try;
- * - with point writes, one try saw more than RWR_STEP_RETRIES forced pairs:
- *   the step must give up at FT_RANK_WALK_STEP_RETRIES;
- * - the walk did not fail its 3 tries and take the lock;
+ * and a skip forward from the last base key, into set B.  The skip
+ * forward runs plain steps only.  Each walk runs with rekeys, then with
+ * point writes.  The test fails if:
+ * - with rekeys, one try saw more than one forced pair or step: the
+ *   first commit must end the try;
+ * - with rekeys, or with point writes in lookup_nth, the walk did not
+ *   fail its 3 tries and take the lock;
+ * - with point writes, lookup_nth saw more than RWR_STEP_RETRIES forced
+ *   pairs in one try: it must give up at FT_RANK_WALK_STEP_RETRIES;
+ * - with point writes, a try of the skip forward failed: a point write
+ *   between two plain steps does not change the rekey commit count;
  * - the walk did not end at the expected key.
  *
  * The hooks exist only in an rcu-debug build.  Other builds skip the
@@ -63274,9 +63281,9 @@ struct rwr_ctx {
 	struct ft_test_node *pn;	/* the point writer's key, if present */
 	uint8_t set;		/* 0x00: set A, 0xF0: set B */
 	uint8_t p[2];		/* prefix byte of set A and of set B */
-	unsigned long forced;	/* pairs forced in this walk */
-	unsigned long run;	/* pairs forced in this try */
-	unsigned long max_run;	/* the most pairs forced in one try */
+	unsigned long forced;	/* pairs or steps forced in this walk */
+	unsigned long run;	/* pairs or steps forced in this try */
+	unsigned long max_run;	/* the most pairs or steps forced in one try */
 	unsigned long retry0, fallback0;
 };
 
@@ -63364,6 +63371,14 @@ static int rwr_point(struct rwr_ctx *c)
 	return ret;
 }
 
+/* The step hook: force only before a step of an unlocked try. */
+static void rwr_step_hook(struct cds_ft *ft, int point, const void *node)
+{
+	(void) node;
+	if (point == 3)		/* FT_INEQ_HOOK_WALK_STEP */
+		rwr_hook(ft);
+}
+
 static void *rwr_rekey_thread(void *arg)
 {
 	struct rwr_ctx *c = (struct rwr_ctx *) arg;
@@ -63443,6 +63458,7 @@ static int test_rank_walk_try_ends_on_rekey(void)
 	int ret = 0;
 
 	if (!_cds_ft_debug_two_descents_set_hook ||
+			!_cds_ft_debug_ineq_step_set_hook ||
 			!_cds_ft_debug_rank_walk_fail_tries(0)) {
 		fprintf(stderr, "# test_rank_walk_try_ends_on_rekey: no hooks "
 			"in this build, skipped\n");
@@ -63481,6 +63497,7 @@ static int test_rank_walk_try_ends_on_rekey(void)
 	_cds_ft_debug_move_gate_only_enter(c.ft);
 	rwr_cur = &c;
 	_cds_ft_debug_two_descents_set_hook(rwr_hook);
+	_cds_ft_debug_ineq_step_set_hook(rwr_step_hook);
 	for (w = 0; w < 4; w++) {
 		unsigned long cnt[RWF_C_NR], c0[RWF_C_NR], retry_start;
 		enum cds_ft_status st;
@@ -63516,21 +63533,31 @@ static int test_rank_walk_try_ends_on_rekey(void)
 		rcu_read_unlock();
 		_cds_ft_debug_rank_pass_counts(cnt, RWF_C_NR);
 		fprintf(stderr, "# test_rank_walk_try_ends_on_rekey: %s, %s: "
-			"forced pairs %lu, most in one try %lu, failed tries "
+			"forced %lu, most in one try %lu, failed tries "
 			"%lu, fallbacks %lu\n", what,
 			c.point ? "point writer" : "rekey", c.forced,
 			c.max_run, cnt[RWF_C_RETRY] - retry_start,
 			cnt[RWF_C_FALLBACK] - c.fallback0);
-		if (!c.forced ||
+		if (c.point && (w & 1)) {
+			/* Plain steps beside point writes: the try holds. */
+			if (!c.forced ||
+					cnt[RWF_C_RETRY_CAP] != c0[RWF_C_RETRY_CAP] ||
+					cnt[RWF_C_RETRY] != retry_start ||
+					cnt[RWF_C_FALLBACK] != c.fallback0)
+				ret = -1;
+		} else if (!c.forced ||
 				c.max_run > (c.point ? RWR_STEP_RETRIES : 1) ||
 				/*
-				 * Each failed try: one step gave up, after one
-				 * pair (rekey) or at the pair cap (point).
+				 * Each failed try: lookup_first gave up after
+				 * one pair (rekey) or at the retry cap (point),
+				 * or a plain step saw the count change (skip
+				 * forward with rekeys, which runs no pair).
 				 */
 				cnt[RWF_C_RETRY_CAP] - c0[RWF_C_RETRY_CAP] !=
 					(c.point ? RWF_TRIES : 0) ||
 				(!c.point && cnt[RWF_C_RETRIES_1] -
-					c0[RWF_C_RETRIES_1] != RWF_TRIES) ||
+					c0[RWF_C_RETRIES_1] !=
+					((w & 1) ? 0 : RWF_TRIES)) ||
 				(c.point && cnt[RWF_C_RETRIES_4] -
 					c0[RWF_C_RETRIES_4] != RWF_TRIES) ||
 				cnt[RWF_C_RETRY] - retry_start != RWF_TRIES ||
@@ -63539,6 +63566,7 @@ static int test_rank_walk_try_ends_on_rekey(void)
 		rcu_quiescent_state();
 	}
 	_cds_ft_debug_two_descents_set_hook(NULL);
+	_cds_ft_debug_ineq_step_set_hook(NULL);
 	rwr_cur = NULL;
 	_cds_ft_debug_move_gate_only_exit(c.ft);
 	uatomic_set(&c.stop, 1);
@@ -63760,6 +63788,321 @@ static int test_rank_walk_plain_step_minmax_level(void)
 			"abc", "Z", 8, want, 1, 0);
 }
 
+/*
+ * After a rank walk during which the move gate went down, cds_ft_next()
+ * must return the key after the walk's result.  Once the gate is down, a
+ * plain step can hop cells from a cached position, and leave the old key
+ * in the iterator.  If the walk then confirmed the position, the next
+ * cds_ft_next() would descend from the old key, and return the walk's
+ * result again.
+ *
+ * The group has 8-byte keys "rwcarry0" to "rwcarry7", and the ordered
+ * list (the default for a fixed key length).  The walk is a lookup_nth(2)
+ * while the gate is up.  The hook lowers the gate before the first plain
+ * step, so the second step hops from a cached position.  Then
+ * cds_ft_next() runs with no cds_ft_iter_get_key() in between.  The test
+ * fails if cds_ft_next() does not return key 3.  The hook exists only in
+ * an rcu-debug build.  Other builds skip the test.
+ */
+static struct cds_ft *rwc_ft;
+static int rwc_lowered;
+
+static void rwc_hook(struct cds_ft *ft, int point, const void *node)
+{
+	(void) node;
+	/* 3 is FT_INEQ_HOOK_WALK_STEP. */
+	if (ft != rwc_ft || point != 3 || rwc_lowered)
+		return;
+	rwc_lowered = 1;
+	_cds_ft_debug_move_gate_only_exit(ft);
+}
+
+static int rwc_key_is(struct cds_ft_iter *it, enum cds_ft_status st,
+		unsigned int i, const char *what)
+{
+	uint8_t got[8], want[8];
+	size_t kl = 0;
+
+	memcpy(want, "rwcarry", 7);
+	want[7] = (uint8_t) ('0' + i);
+	if (st == CDS_FT_STATUS_OK &&
+			cds_ft_iter_get_key(it, got, sizeof(got), &kl) ==
+				CDS_FT_STATUS_OK &&
+			kl == 8 && !memcmp(got, want, 8))
+		return 0;
+	fprintf(stderr, "# rank walk plain step carry, %s: status %d, want "
+		"key %u, got \"%.*s\"\n", what, (int) st, i, (int) kl,
+		(char *) got);
+	return -1;
+}
+
+static int test_rank_walk_plain_step_cell_carry(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	struct cds_ft *ft;
+	enum cds_ft_status st;
+	unsigned int i;
+	int ret = 0;
+
+	if (!_cds_ft_debug_ineq_step_set_hook) {
+		diag("rank walk plain step carry: needs an rcu-debug build; "
+			"skipped");
+		return 0;
+	}
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, false) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_attr_set_key_len(attr, 8) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	cds_ft_make_shared(ft);
+	for (i = 0; i < 8; i++) {
+		uint8_t k[8];
+
+		memcpy(k, "rwcarry", 7);
+		k[7] = (uint8_t) ('0' + i);
+		rcu_read_lock();
+		if (cds_ft_insert(ft, k, 8, &node_alloc(i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	/* A rank walk takes its unlocked tries only during a move. */
+	_cds_ft_debug_move_gate_only_enter(ft);
+	rwc_ft = ft;
+	rwc_lowered = 0;
+	_cds_ft_debug_ineq_step_set_hook(rwc_hook);
+	rcu_read_lock();
+	st = cds_ft_lookup_nth(ft, it, 2);
+	_cds_ft_debug_ineq_step_set_hook(NULL);
+	rwc_ft = NULL;
+	if (rwc_lowered) {
+		/* No cds_ft_iter_get_key() between the two calls. */
+		st = cds_ft_next(ft, it);
+		if (rwc_key_is(it, st, 3, "next after lookup_nth"))
+			ret = -1;
+	} else {
+		fprintf(stderr, "# rank walk plain step carry: the hook did "
+			"not fire\n");
+		ret = -1;
+	}
+	rcu_read_unlock();
+	if (!rwc_lowered)
+		_cds_ft_debug_move_gate_only_exit(ft);
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+/*
+ * A walk reads a node of a moved subtree at the level of the old, longer
+ * chain.  A writer then inserts a key of the maximum length below that
+ * node, at the new, shorter depth.  The walk must not count its level
+ * past the key length, and must not write past its key buffers.
+ *
+ * The group has keys of at most 16 bytes.  The keys are "abcdef1",
+ * "abcdef2", "abcdef3ab", "abcdef4" to "abcdef6", "abcdeg" and "q".
+ * Node P, below "abcdef", dispatches the byte after it.  The hook fires
+ * once, at one node of the walk's descent by key (FT_INEQ_HOOK_DESCEND).
+ * It moves "abcde" to "Z", which re-parents P 4 levels higher.  Then a
+ * writer thread inserts "Zf3a", 11 bytes 'y', then 'a'.  In a second run
+ * it also inserts the same key ending in 'b'.  Below the slot '3' of P,
+ * the new keys and "Zf3ab" share "Zf3a".  After it, the new keys go on
+ * with a run of 'y' bytes.  A walk at P which still counts the old level
+ * reaches 4 levels past 16 in that run.  With one new key, the run ends
+ * in a leaf, or in a skip pointer.  With two, it ends in a node, and the
+ * walk goes on to the minimum below it.
+ *
+ * The test runs two routes, for each count of hook calls before it fires
+ * (0 to 5):
+ *  - the coherent two-pass of cds_ft_lookup_ge("abcdef3ayyyyyyy"), which
+ *    descends by key into the run;
+ *  - the plain step of a skip forward by 1 from "abcdef2", which climbs to
+ *    P and descends to the minimum below the slot '3'.
+ * It fails if a route aborts, or returns a key which the trie held
+ * neither before nor after the hook.  The hook exists only in an
+ * rcu-debug build.  Other builds skip the test.
+ */
+static struct cds_ft *rwd_ft;
+static int rwd_calls, rwd_fire_at, rwd_fired, rwd_err;
+static int rwd_req, rwd_done, rwd_stop, rwd_nr_long;
+
+/* Two 16-byte keys: a run of 11 bytes 'y' below "Zf3a", then a branch. */
+static const char *const rwd_long[] = {
+	"Zf3ayyyyyyyyyyya", "Zf3ayyyyyyyyyyyb",
+};
+
+/*
+ * The point writer: replace "Zf3" by rwd_long.  It runs in its own
+ * thread, because the walker holds the move gate, and a point op may not
+ * run inside a bulk op.
+ */
+static void *rwd_writer(void *arg)
+{
+	struct cds_ft *ft = (struct cds_ft *) arg;
+
+	rcu_register_thread();
+	while (!uatomic_read(&rwd_stop)) {
+		if (!uatomic_read(&rwd_req) || uatomic_read(&rwd_done)) {
+			rcu_quiescent_state();
+			caa_cpu_relax();
+			continue;
+		}
+		rcu_read_lock();
+		if (cds_ft_insert(ft, (const uint8_t *) rwd_long[0], 16,
+				&node_alloc(98)->node) != CDS_FT_STATUS_OK ||
+				(rwd_nr_long > 1 &&
+				cds_ft_insert(ft, (const uint8_t *) rwd_long[1],
+				16, &node_alloc(99)->node) != CDS_FT_STATUS_OK))
+			uatomic_set(&rwd_err, 1);
+		rcu_read_unlock();
+		uatomic_set(&rwd_done, 1);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void rwd_hook(struct cds_ft *ft, int point, const void *node)
+{
+	(void) node;
+	/* 2 is FT_INEQ_HOOK_DESCEND. */
+	if (ft != rwd_ft || point != 2 || rwd_fired)
+		return;
+	if (rwd_calls++ != rwd_fire_at)
+		return;
+	rwd_fired = 1;
+	if (_cds_ft_debug_rekey_graft_simple(ft, (const uint8_t *) "abcde",
+			5, (const uint8_t *) "Z", 1))
+		rwd_err = 1;
+	uatomic_set(&rwd_req, 1);
+	while (!uatomic_read(&rwd_done))
+		caa_cpu_relax();
+}
+
+static int rwd_known(const uint8_t *k, size_t kl)
+{
+	static const char *const known[] = {
+		"abcdef1", "abcdef2", "abcdef4", "abcdef5", "abcdef6",
+		"abcdeg", "q", "Zf1", "Zf2", "Zf4", "Zf5", "Zf6", "Zg",
+		"abcdef3ab", "Zf3ab", "Zf3ayyyyyyyyyyya", "Zf3ayyyyyyyyyyyb",
+	};
+	unsigned int i;
+
+	for (i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+		if (kl == strlen(known[i]) && !memcmp(k, known[i], kl))
+			return 1;
+	return 0;
+}
+
+static int rwd_run(int plain, int fire_at, int nr_long)
+{
+	static const char *const keys[] = {
+		"abcdef1", "abcdef2", "abcdef3ab", "abcdef4", "abcdef5",
+		"abcdef6", "abcdeg", "q",
+	};
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	struct cds_ft *ft;
+	enum cds_ft_status st;
+	pthread_t w;
+	uint8_t got[32];
+	size_t kl = 0;
+	unsigned int i;
+	int ret = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, false) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 16) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		abort();
+	cds_ft_make_shared(ft);
+	for (i = 0; i < 8; i++) {
+		rcu_read_lock();
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+				strlen(keys[i]), &node_alloc(i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+	}
+	if (cds_ft_iter_create(ft, &it) < 0)
+		abort();
+	rwd_req = rwd_done = rwd_stop = 0;
+	rwd_nr_long = nr_long;
+	if (pthread_create(&w, NULL, rwd_writer, ft))
+		abort();
+	_cds_ft_debug_move_gate_enter(ft);
+	rcu_read_lock();
+	if (plain) {
+		cds_ft_iter_set_key(it, (const uint8_t *) "abcdef2", 7);
+		if (cds_ft_lookup(ft, it) != CDS_FT_STATUS_OK)
+			abort();
+	} else {
+		cds_ft_iter_set_key(it, (const uint8_t *) "abcdef3ayyyyyyy", 15);
+	}
+	rwd_ft = ft;
+	rwd_calls = 0;
+	rwd_fire_at = fire_at;
+	rwd_fired = rwd_err = 0;
+	_cds_ft_debug_ineq_step_set_hook(rwd_hook);
+	st = plain ? cds_ft_iter_skip_forward(ft, it, 1) :
+		cds_ft_lookup_ge(ft, it);
+	_cds_ft_debug_ineq_step_set_hook(NULL);
+	rwd_ft = NULL;
+	if (st == CDS_FT_STATUS_OK &&
+			(cds_ft_iter_get_key(it, got, sizeof(got), &kl) !=
+				CDS_FT_STATUS_OK || !rwd_known(got, kl)))
+		ret = -1;
+	else if (st != CDS_FT_STATUS_OK && st != CDS_FT_STATUS_NOT_FOUND)
+		ret = -1;
+	rcu_read_unlock();
+	_cds_ft_debug_move_gate_exit(ft);
+	uatomic_set(&rwd_stop, 1);
+	rcu_thread_offline();
+	pthread_join(w, NULL);
+	rcu_thread_online();
+	if (rwd_err)
+		ret = -1;
+	if (ret)
+		fprintf(stderr, "# rank walk deep run, %s, %d long keys, "
+			"fire at %d: fired %d, writer error %d, status %d, "
+			"calls %d, key \"%.*s\"\n",
+			plain ? "plain step" : "two-pass", nr_long, fire_at, rwd_fired,
+			rwd_err, (int) st, rwd_calls, (int) kl, (char *) got);
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_rank_walk_deep_run_after_move(void)
+{
+	int plain, fire_at, nr_long, ret = 0;
+
+	if (!_cds_ft_debug_ineq_step_set_hook) {
+		diag("rank walk deep run: needs an rcu-debug build; skipped");
+		return 0;
+	}
+	for (nr_long = 1; nr_long <= 2; nr_long++)
+		for (plain = 0; plain < 2; plain++)
+			for (fire_at = 0; fire_at < 6; fire_at++)
+				if (rwd_run(plain, fire_at, nr_long))
+					ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -63828,6 +64171,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_walk_plain_step_climb);
 	RUN_TEST(test_rank_walk_plain_step_stale_skip);
 	RUN_TEST(test_rank_walk_plain_step_minmax_level);
+	RUN_TEST(test_rank_walk_plain_step_cell_carry);
+	RUN_TEST(test_rank_walk_deep_run_after_move);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
 	RUN_TEST(test_rank_dynamic_demote);

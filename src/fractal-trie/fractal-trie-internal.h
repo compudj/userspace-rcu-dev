@@ -5799,11 +5799,21 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
  * witness never compares equal.  Such a pass always crossed the move's
  * fresh copy, so the retry it forces is the one the address compare would
  * have forced had the pass finished.
+ *
+ * @walk_try is NULL, except in an unlocked rank walk try: in its plain steps
+ * (ft_rank_walk_plain_step()) and in both passes of its first lookup
+ * (ft_ineq_two_pass()).  A restart of the pass then tears the witness when the
+ * rekey commit count changed, or when the step's retries reach
+ * FT_RANK_WALK_STEP_RETRIES (ft_ineq_walk_gives_up()).  The try then fails
+ * (see A RANK WALK DURING A REKEY in ft-ordered-query.h).
  */
+struct ft_rank_walk_try;
+
 struct ft_visit_witness {
 	uint64_t h;
 	unsigned long n;
 	bool torn;
+	struct ft_rank_walk_try *walk_try;
 };
 
 static inline
@@ -5812,6 +5822,7 @@ void ft_witness_init(struct ft_visit_witness *w)
 	w->h = 0xcbf29ce484222325ULL;	/* FNV-1a offset basis */
 	w->n = 0;
 	w->torn = false;
+	w->walk_try = NULL;
 }
 
 static inline
@@ -6021,10 +6032,12 @@ bool ft_rank_walk_seq_valid(const struct cds_ft *ft, unsigned long seq)
 }
 
 /*
- * The state of one unlocked try of a rank walk.  Each step passes it to
- * the two-pass loop (ft_ineq_two_pass).  @seq is the rekey commit count at
- * the start of the try.  The loop sets @retries to the number of pass
- * pairs which disagreed in the step.
+ * The state of one unlocked try of a rank walk.  @seq is the rekey commit count
+ * at the start of the try.  @retries counts two events within one step:
+ *  - a pass pair which disagreed (ft_ineq_two_pass());
+ *  - a restart from the root of any pass, plain or in a pair
+ *    (ft_ineq_walk_gives_up()).
+ * The step gives up when @retries reaches FT_RANK_WALK_STEP_RETRIES.
  */
 struct ft_rank_walk_try {
 	unsigned long seq;
@@ -6032,17 +6045,19 @@ struct ft_rank_walk_try {
 };
 
 /*
- * A step of an unlocked try gives up, and the try fails, when this many
- * of its pass pairs disagree (see A RANK WALK DURING A REKEY in
- * ft-ordered-query.h).  A build may override it, for example to measure
- * how many pairs disagree with no cap.
+ * The cap of @retries (struct ft_rank_walk_try) in one step of an unlocked
+ * try.  At the cap the step gives up, and the try fails (see A RANK WALK DURING
+ * A REKEY in ft-ordered-query.h).  A build may override it, for example to
+ * measure how many retries a step makes with no cap.
  *
  * Why 4.  A pair disagrees only when a commit lands between its two
  * passes, a window of one descent.  With no cap and rekey writers, no
  * step disagreed even once in testing.  Point-writer churn was not
  * measured.  We reason that one or two disagreeing pairs in a step can
  * happen by chance, and that four in a row mean that writers keep landing
- * in that window.
+ * in that window.  A restart from the root also needs a commit inside
+ * one descent (a merge which moved the position), so the same reasoning
+ * applies.  Restarts were not counted separately from pairs.
  */
 #ifndef FT_RANK_WALK_STEP_RETRIES
 #define FT_RANK_WALK_STEP_RETRIES	4
