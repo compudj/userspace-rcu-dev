@@ -364,6 +364,8 @@ extern int _cds_ft_debug_hold_root_lock(struct cds_ft *ft, unsigned long us,
 extern int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out);
 /* Return the number of live arena items in the group of @ft. */
 extern unsigned long _cds_ft_debug_live_items(struct cds_ft *ft);
+/* Count the nodes reachable from @ft in a pass's private range. */
+extern long _cds_ft_debug_recompact_private_count(struct cds_ft *ft);
 extern int _cds_ft_debug_cow_replace_root(struct cds_ft *ft);
 extern int _cds_ft_debug_flag_is_compressed(void *flag);
 extern int _cds_ft_debug_flag_is_external(void *flag);
@@ -46772,7 +46774,7 @@ static enum cds_ft_status cpass_bulk_op(unsigned int kind,
 	case 4:
 		return cds_ft_merge_at(dst, c, 1, src, a, 1);
 	case 5:
-		return cds_ft_detach(src, b, 1, res);
+		return cds_ft_detach(src, a, 1, res);
 	case 6:
 		return cds_ft_rekey_graft(src, z, 1, a, 1);
 	case 7:
@@ -46805,6 +46807,14 @@ static int cpass_check(struct cds_ft *ft, uint64_t *h)
 }
 
 /*
+ * The number of bulk ops at the start of cpass_bulk_names which move
+ * source nodes to another trie.  That trie is the destination, or the
+ * trie of a detach.  The two rekey ops after them keep the nodes in the
+ * source.
+ */
+#define CPASS_NR_MOVING	6
+
+/*
  * Use a trie as the source of a bulk op while a compaction pass of it is
  * open.  For each op, two pairs of tries get the same keys.  In the first
  * pair, a pass of the source begins, and steps a few times before and
@@ -46812,16 +46822,31 @@ static int cpass_check(struct cds_ft *ft, uint64_t *h)
  * its end.  The second pair runs the op without a pass.  Both pairs must
  * then hold the same keys and chains, and every trie must verify.  The
  * test also fails if the pass had no work left when the op ran.
+ *
+ * An op which moves nodes to another trie must move some nodes of the
+ * pass's private ranges.  The test counts them, and fails if there are
+ * none.  It runs each such op twice.  The first run empties the
+ * receiving tries after the pass ends.  The second run empties them
+ * while the pass is still open, so nodes of the private ranges are freed
+ * from another trie before the ranges are merged.  At the end, the group
+ * must hold as many arena items as it did before the tries were filled.
  */
 static int test_compact_pass_bulk_source(void)
 {
-	unsigned int mode, kind, side, i;
+	long min_priv[8], max_priv[8];
+	unsigned int mode, kind, side, drain, i;
 	int ret = 0;
 
+	for (kind = 0; kind < 8; kind++) {
+		min_priv[kind] = LONG_MAX;
+		max_priv[kind] = -1;
+	}
 	for (mode = 0; mode < 6 && !ret; mode++) {
 		int list = mode & 1, rank = (int) mode / 2;
 
-		for (kind = 0; kind < 8 && !ret; kind++) {
+		for (kind = 0; kind < 8 && !ret; kind++)
+		for (drain = 0; drain < (kind < CPASS_NR_MOVING ? 2u : 1u) &&
+				!ret; drain++) {
 			enum cds_ft_status s[2];
 			uint64_t h[2][3];
 			/* The last step before the op found more to do. */
@@ -46836,6 +46861,8 @@ static int test_compact_pass_bulk_source(void)
 					CDS_FT_COMPACT_DONE;
 				struct cds_ft_group *g;
 				unsigned int seed = 7u + mode * 8u + kind;
+				unsigned long live0, live1;
+				long priv;
 				char k[16];
 
 				if (cds_ft_group_attr_create(&attr) < 0 ||
@@ -46853,6 +46880,7 @@ static int test_compact_pass_bulk_source(void)
 				if (cds_ft_create(g, NULL, &src) < 0 ||
 						cds_ft_create(g, NULL, &dst) < 0)
 					abort();
+				live0 = _cds_ft_debug_live_items(src);
 				for (i = 0; i < 400; i++) {
 					struct cds_ft *t = i < 300 ? src : dst;
 
@@ -46876,6 +46904,37 @@ static int test_compact_pass_bulk_source(void)
 				if (st)
 					open = cs == CDS_FT_COMPACT_MORE;
 				s[side] = cpass_bulk_op(kind, dst, src, &res);
+				if (st) {
+					long pd, pr = 0;
+
+					rcu_read_lock();
+					pd = _cds_ft_debug_recompact_private_count(
+						dst);
+					if (res)
+						pr = _cds_ft_debug_recompact_private_count(
+							res);
+					rcu_read_unlock();
+					priv = pd < 0 || pr < 0 ? -1 : pd + pr;
+					if (priv < min_priv[kind])
+						min_priv[kind] = priv;
+					if (priv > max_priv[kind])
+						max_priv[kind] = priv;
+					if (priv < 0 || (kind < CPASS_NR_MOVING &&
+							!priv)) {
+						diag("pass bulk source: mode %u "
+							"%s drain %u: %ld nodes "
+							"of the pass moved, want "
+							"> 0 (-1: count failed)",
+							mode,
+							cpass_bulk_names[kind],
+							drain, priv);
+						ret = -1;
+					}
+				}
+				/* Second run: empty the receiving tries now. */
+				if (drain && ((res && drain_trie(res) < 0) ||
+						drain_trie(dst) < 0))
+					ret = -1;
 				while (st && (cs == CDS_FT_COMPACT_MORE ||
 						cs == CDS_FT_COMPACT_BUSY))
 					cs = cds_ft_compact_step(st, 4);
@@ -46902,6 +46961,15 @@ static int test_compact_pass_bulk_source(void)
 					ret = -1;
 				if (res)
 					cds_ft_destroy(res);
+				live1 = _cds_ft_debug_live_items(src);
+				if (live1 != live0) {
+					diag("pass bulk source: mode %u %s "
+						"drain %u: %lu arena items "
+						"left, %lu before", mode,
+						cpass_bulk_names[kind], drain,
+						live1, live0);
+					ret = -1;
+				}
 				cds_ft_destroy(src);
 				cds_ft_destroy(dst);
 				cds_ft_group_destroy(g);
@@ -46921,6 +46989,11 @@ static int test_compact_pass_bulk_source(void)
 			}
 		}
 	}
+	for (kind = 0; kind < 8; kind++)
+		if (max_priv[kind] >= 0)
+			diag("pass bulk source: %s: %ld to %ld nodes of the "
+				"pass moved", cpass_bulk_names[kind],
+				min_priv[kind], max_priv[kind]);
 	return ret;
 }
 

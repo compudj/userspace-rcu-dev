@@ -62,7 +62,8 @@ struct ft_visited_set {
 	size_t mask;		/* cap - 1. */
 	size_t count;
 	/*
-	 * NULL, except in _cds_ft_debug_snapshot: there it lists each node
+	 * NULL, except in _cds_ft_debug_snapshot and
+	 * _cds_ft_debug_recompact_private_count: there it lists each node
 	 * the walk reaches once, with its kind.
 	 */
 	struct ft_snap_list *snap;
@@ -1803,6 +1804,50 @@ int _cds_ft_debug_snapshot(struct cds_ft *ft, FILE *out)
 			fprintf(out, "B %lu %p\n", n++, (void *) c);
 	}
 	return ret;
+}
+
+/*
+ * TEST/DEBUG (not public API).
+ *
+ * Return the number of nodes and cells reachable from @ft which sit in a
+ * private range of a compaction pass.  The pass may be on another trie
+ * of the group.  App nodes of duplicate chains are not counted: they are
+ * not arena items.  The node set is the one _cds_ft_debug_snapshot dumps.
+ * Writer quiescence is required, as for cds_ft_verify.  Return -1 if the
+ * walk fails or runs out of memory.
+ */
+long _cds_ft_debug_recompact_private_count(struct cds_ft *ft);
+long _cds_ft_debug_recompact_private_count(struct cds_ft *ft)
+{
+	struct ft_visited_set visited;
+	struct ft_snap_list snap = { NULL, 0, 0, false };
+	long nr = 0;
+	size_t i;
+
+	if (ft_visited_init(&visited))
+		return -1;
+	visited.snap = &snap;
+	if (ft_verify_one(ft, stderr, &visited))
+		nr = -1;
+	ft_visited_destroy(&visited);
+	if (snap.oom)
+		nr = -1;
+	for (i = 0; nr >= 0 && i < snap.nr; i++) {
+		if (!snap.ent[i].external &&
+				cds_ft_item_in_recompact_private(snap.ent[i].addr))
+			nr++;
+	}
+	free(snap.ent);
+	if (nr >= 0 && ft->group->ordered_list_set) {
+		struct ft_ord_cell *c;
+
+		for (c = ft_ord_cell_resolve_ord(&ft->ord_sentinel.node.next);
+				!ft_ord_is_end(ft, c);
+				c = ft_ord_cell_resolve_ord(&c->lnode.next))
+			if (cds_ft_item_in_recompact_private(c))
+				nr++;
+	}
+	return nr;
 }
 
 /*
