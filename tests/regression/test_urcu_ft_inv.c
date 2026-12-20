@@ -36363,8 +36363,11 @@ static int inv_rank_root_split_vs_writers(void)
  * target of both key sets is then allowed only as often as the retries of
  * a short pass ran out.  cds_ft_lookup_nth() documents that NOT_FOUND.  A
  * build without compressed nodes checks no claim on the arms in
- * RSK_RUN_ARMS: it never merges a node into a run.  A release build
- * counts nothing.  It checks no claim, and fails on every such NOT_FOUND.
+ * RSK_RUN_ARMS: it never merges a node into a run.  A build without
+ * skip-compressed pointers, such as a 32-bit build, checks no claim on
+ * the arms in RSK_SKIP_ARMS: it has no code which counts them.  A release
+ * build counts nothing.  It checks no claim, and fails on every such
+ * NOT_FOUND.
  */
 /* The order of enum ft_rank_dbg in ft-ordered-query.h. */
 enum { RSK_A_FWD_EXT_MERGE, RSK_A_FWD_UP_MERGE, RSK_A_FWD_DESC_MERGE,
@@ -36386,20 +36389,27 @@ static const char *rsk_a_name[RSK_A_NR] = { "fwd_ext_merge",
 extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,
 		unsigned int nr);
 extern int _cds_ft_debug_compress_enabled(void);
+extern int _cds_ft_debug_skip_compressed_enabled(void);
 #define RSK_CLAIM(a)	(1UL << (a))
+/*
+ * The merge arms.  Only the re-anchor code of skip-compressed pointers
+ * counts them.  A library without skip-compressed pointers, such as a
+ * 32-bit build, still merges nodes into runs but never counts these arms.
+ */
+#define RSK_SKIP_ARMS	(RSK_CLAIM(RSK_A_FWD_EXT_MERGE) |		\
+		RSK_CLAIM(RSK_A_FWD_UP_MERGE) |				\
+		RSK_CLAIM(RSK_A_FWD_DESC_MERGE) |			\
+		RSK_CLAIM(RSK_A_REV_UP_MERGE_COUNT) |			\
+		RSK_CLAIM(RSK_A_REV_UP_MERGE_DESC) |			\
+		RSK_CLAIM(RSK_A_REV_DESC_MERGE) |			\
+		RSK_CLAIM(RSK_A_REWIND2))
 /*
  * The arms which the cases reach only through a merge into a run.  Only
  * a build with compressed nodes makes that merge.  Without them, a node
  * with one child and no key stays in place.  So a build with
  * -DNO_FEATURE_FT_COMPRESS checks no claim on them.
  */
-#define RSK_RUN_ARMS	(RSK_CLAIM(RSK_A_FWD_EXT_MERGE) |		\
-		RSK_CLAIM(RSK_A_FWD_UP_MERGE) |				\
-		RSK_CLAIM(RSK_A_FWD_DESC_MERGE) |			\
-		RSK_CLAIM(RSK_A_REV_UP_MERGE_COUNT) |			\
-		RSK_CLAIM(RSK_A_REV_UP_MERGE_DESC) |			\
-		RSK_CLAIM(RSK_A_REV_DESC_MERGE) |			\
-		RSK_CLAIM(RSK_A_REWIND2) |				\
+#define RSK_RUN_ARMS	(RSK_SKIP_ARMS |				\
 		RSK_CLAIM(RSK_A_END_RUN_AFTER_FWD) |			\
 		RSK_CLAIM(RSK_A_END_RUN_AFTER_REV) |			\
 		RSK_CLAIM(RSK_A_END_RUN_BEFORE_FWD) |			\
@@ -36831,6 +36841,8 @@ static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
 		}
 	if (!_cds_ft_debug_compress_enabled())
 		claims &= ~RSK_RUN_ARMS;
+	if (!_cds_ft_debug_skip_compressed_enabled())
+		claims &= ~RSK_SKIP_ARMS;
 	fprintf(stderr, "\n#   arms:%s%s", counted ? "" : " (not counted)",
 		claims != c->claims ? " (run-merge arms not claimed)" :
 		"");
