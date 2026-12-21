@@ -24625,9 +24625,14 @@ static int keb_only_key(struct cds_ft *ft, struct cds_ft_iter *iter,
  *
  * @op: 'm' cds_ft_merge_at, 'g' cds_ft_graft, 's' cds_ft_graft_swap.  The
  * latter two move a whole trie, so @src_top is "" for them.
+ *
+ * @list turns the ordered list on or off.  With it off, the walk spells the
+ * key from the trie, not from the cell.  So the leg also checks that
+ * cds_ft_node_get_key, which reads the cell with the list on or off, spells
+ * "x".
  */
-static int bulk_move_key_end(const char *what, char op, const char *src_top,
-		const char *dst_key)
+static int bulk_move_key_end_list(const char *what, char op,
+		const char *src_top, const char *dst_key, bool list)
 {
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
@@ -24639,7 +24644,7 @@ static int bulk_move_key_end(const char *what, char op, const char *src_top,
 
 	if (cds_ft_group_attr_create(&attr) < 0)
 		abort();
-	if (cds_ft_group_attr_set_ordered_list(attr, true) < 0)
+	if (cds_ft_group_attr_set_ordered_list(attr, list) < 0)
 		abort();
 	if (cds_ft_group_create(attr, &group) < 0)
 		abort();
@@ -24677,6 +24682,25 @@ static int bulk_move_key_end(const char *what, char op, const char *src_top,
 			"missing\n", what);
 	else
 		ret = keb_only_key(dst, iter, what, "x");
+	if (!ret) {
+		struct cds_ft_node *node;
+		uint8_t key[16];
+		size_t key_len = 0;
+
+		cds_ft_iter_set_key(iter, (const uint8_t *) "x", 1);
+		if (cds_ft_lookup(dst, iter) != CDS_FT_STATUS_OK ||
+				!(node = cds_ft_iter_node(iter)) ||
+				cds_ft_node_get_key(dst, node, key, sizeof(key),
+					&key_len) != CDS_FT_STATUS_OK ||
+				key_len != 1 || key[0] != 'x') {
+			fprintf(stderr, "bulk_move_key_end_byte(%s, list %d): "
+				"node_get_key spells \"%.*s\" (%zu bytes), "
+				"expected \"x\"\n", what, (int) list,
+				(int) (key_len < sizeof(key) ? key_len :
+					sizeof(key)), key, key_len);
+			ret = -1;
+		}
+	}
 	rcu_read_unlock();
 out:
 	cds_ft_iter_destroy(iter);
@@ -24689,9 +24713,23 @@ out:
 	return ret;
 }
 
+/* Run one leg with the ordered list on, then off. */
+static int bulk_move_key_end(const char *what, char op, const char *src_top,
+		const char *dst_key)
+{
+	int ret = 0;
+
+	if (bulk_move_key_end_list(what, op, src_top, dst_key, true))
+		ret = -1;
+	if (bulk_move_key_end_list(what, op, src_top, dst_key, false))
+		ret = -1;
+	return ret;
+}
+
 /*
- * The ordered cell of a head holds the last byte of its key, for the walk to
- * spell.  A cross-trie move changes that byte for the one key which ends at
+ * The ordered cell of a head holds the last byte of its key.  The walk spells
+ * it with the list on, and cds_ft_node_get_key reads it in both modes.  A
+ * cross-trie move changes that byte for the one key which ends at
  * the moved prefix.  When that key was the prefix head of the moved subtree,
  * no path stamped it: the walk spelled the old byte, or a zero byte, once the
  * keys below were gone.
