@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 508 in every build, and 588
+ * NR_TESTS_DLM_FAULT groups counted above: 518 in every build, and 598
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (597 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (598 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (517 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (518 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -65478,6 +65478,206 @@ static int test_node_get_key_rekey_detach(void)
 	return ret;
 }
 
+/*
+ * test_remove_all_replace_race: cds_ft_remove_all races a same-key
+ * cds_ft_replace or cds_ft_insert_replace on a FINE trie.  The key holds
+ * one node and stays present throughout: the peer only swaps that node.
+ * So in either serial order remove_all finds the key and returns OK.
+ *
+ * The remove_all seed hook (_cds_ft_debug_remove_all_seed_set_hook) stops
+ * the remover after its fresh lookup has found the old node, and before it
+ * locates the node's holder.  The peer then swaps the node and returns.
+ * The remover goes on with a head which is no longer in the trie.
+ *
+ * Four runs: replace and insert_replace, on a trie with the ordered list
+ * on and off.
+ */
+#define RAR_KEY		0x1234ULL
+#define RAR_SPIN_MS	10000
+
+extern void _cds_ft_debug_remove_all_seed_set_hook(
+		void (*fn)(struct cds_ft *)) __attribute__((weak));
+
+struct rar_ctx {
+	struct cds_ft *ft;
+	struct cds_ft_iter *peer_iter;
+	struct ft_test_node *old, *repl;
+	bool insert_replace;
+	int seeded;		/* the remover is stopped in the hook */
+	int swapped;		/* the peer's op returned */
+	int hook_timed_out;
+	enum cds_ft_status peer_s;
+	struct cds_ft_node *peer_out;
+};
+
+static struct rar_ctx *rar_cur;
+
+static uint64_t rar_now_ns(void)
+{
+	struct timespec ts;
+
+	(void) clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+static void rar_seed_hook(struct cds_ft *ft)
+{
+	struct rar_ctx *c = rar_cur;
+	uint64_t t0;
+
+	if (!c || c->ft != ft || uatomic_read(&c->seeded))
+		return;
+	uatomic_set(&c->seeded, 1);
+	/*
+	 * The remover is in its read-side section here.  The peer's op
+	 * waits for no grace period.  Bound the wait anyway, so a peer
+	 * which does wait shows as a failure and not as a hang.
+	 */
+	t0 = rar_now_ns();
+	while (!uatomic_read(&c->swapped)) {
+		if (rar_now_ns() - t0 > RAR_SPIN_MS * 1000000ULL) {
+			uatomic_set(&c->hook_timed_out, 1);
+			return;
+		}
+		caa_cpu_relax();
+	}
+}
+
+static void *rar_peer_thread(void *arg)
+{
+	struct rar_ctx *c = (struct rar_ctx *) arg;
+	uint8_t k[8];
+
+	rcu_register_thread();
+	while (!uatomic_read(&c->seeded)) {
+		rcu_quiescent_state();
+		caa_cpu_relax();
+	}
+	cds_ft_u64_to_key(c->ft, RAR_KEY, k, CDS_FT_LEN_DEFAULT);
+	rcu_read_lock();
+	if (c->insert_replace) {
+		c->peer_s = cds_ft_insert_replace(c->ft, k,
+				CDS_FT_LEN_DEFAULT, &c->repl->node,
+				&c->peer_out);
+	} else {
+		cds_ft_iter_set_key(c->peer_iter, k, CDS_FT_LEN_DEFAULT);
+		c->peer_s = cds_ft_replace(c->ft, c->peer_iter,
+				&c->old->node, &c->repl->node);
+	}
+	rcu_read_unlock();
+	uatomic_set(&c->swapped, 1);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int rar_run(bool insert_replace, bool list)
+{
+	const char *name = insert_replace ? "insert_replace" : "replace";
+	struct ft_test_node *nb, *gone_peer = NULL, *gone_rm = NULL;
+	struct cds_ft_node *rm_out = NULL;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	enum cds_ft_status s;
+	struct rar_ctx c;
+	pthread_t peer;
+	uint8_t k[8];
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.insert_replace = insert_replace;
+	c.ft = list ? create_fixed_fine_lock_ft(8, &group) :
+		create_fixed_fine_lock_listoff_ft(8, &group);
+	c.old = node_alloc(RAR_KEY);
+	c.repl = node_alloc(RAR_KEY);
+	nb = node_alloc(RAR_KEY + 1);
+	rcu_read_lock();
+	if (insert_u64(c.ft, RAR_KEY, c.old) != CDS_FT_STATUS_OK ||
+			insert_u64(c.ft, RAR_KEY + 1, nb) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_iter_create(c.ft, &iter) < 0 ||
+			cds_ft_iter_create(c.ft, &c.peer_iter) < 0)
+		abort();
+	rar_cur = &c;
+	_cds_ft_debug_remove_all_seed_set_hook(rar_seed_hook);
+	if (pthread_create(&peer, NULL, rar_peer_thread, &c))
+		abort();
+	cds_ft_u64_to_key(c.ft, RAR_KEY, k, CDS_FT_LEN_DEFAULT);
+	rcu_read_lock();
+	cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+	s = cds_ft_remove_all(c.ft, iter, &rm_out);
+	rcu_read_unlock();
+	_cds_ft_debug_remove_all_seed_set_hook(NULL);
+	rar_cur = NULL;
+	rcu_thread_offline();
+	pthread_join(peer, NULL);
+	rcu_thread_online();
+
+	/* What left the trie, and who owns it now. */
+	if (s == CDS_FT_STATUS_OK && rm_out)
+		gone_rm = to_test_node(rm_out);
+	if (insert_replace) {
+		if (c.peer_s == CDS_FT_STATUS_DUPLICATE_FOUND)
+			gone_peer = to_test_node(c.peer_out);
+		else if (c.peer_s != CDS_FT_STATUS_OK)
+			ret = -1;
+	} else {
+		if (c.peer_s == CDS_FT_STATUS_OK)
+			gone_peer = c.old;
+		else if (c.peer_s == CDS_FT_STATUS_NOT_FOUND)
+			node_free(c.repl);	/* never published */
+		else
+			ret = -1;
+	}
+	/*
+	 * The key held one node before the race and the peer never removes
+	 * it.  Whichever op is serialized first, remove_all finds the key.
+	 */
+	if (s != CDS_FT_STATUS_OK || !gone_rm || uatomic_read(&c.hook_timed_out)
+			|| !uatomic_read(&c.seeded)) {
+		fprintf(stderr, "remove_all vs %s (list %s): remove_all %s, "
+			"peer %s, hook %s%s\n", name, list ? "on" : "off",
+			cds_ft_status_to_string(s),
+			cds_ft_status_to_string(c.peer_s),
+			uatomic_read(&c.seeded) ? "reached" : "NOT reached",
+			uatomic_read(&c.hook_timed_out) ? ", timed out" : "");
+		ret = -1;
+	}
+	if (gone_rm && gone_rm == gone_peer) {
+		fprintf(stderr, "remove_all vs %s: both ops took node %p\n",
+			name, (void *) gone_rm);
+		gone_peer = NULL;
+		ret = -1;
+	}
+	if (gone_rm)
+		node_free_rcu(gone_rm);
+	if (gone_peer)
+		node_free_rcu(gone_peer);
+	cds_ft_iter_destroy(iter);
+	cds_ft_iter_destroy(c.peer_iter);
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_remove_all_replace_race(void)
+{
+	int ret = 0, op, list;
+
+	if (!_cds_ft_debug_remove_all_seed_set_hook) {
+		diag("remove_all vs replace: no hook in this build; skipped");
+		return 0;
+	}
+	for (op = 0; op < 2; op++) {
+		for (list = 0; list < 2; list++) {
+			if (rar_run(op, list))
+				ret = -1;
+			rcu_quiescent_state();
+		}
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -65552,6 +65752,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_ineq_offkey_run_split_climb);
 	RUN_TEST(test_ineq_offkey_skip_run_climb);
 	RUN_TEST(test_minmax_empty_scan_race);
+	RUN_TEST(test_remove_all_replace_race);
 	RUN_TEST(test_ineq_offkey_real_writers);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);

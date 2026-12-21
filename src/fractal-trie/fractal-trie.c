@@ -547,6 +547,18 @@ void _cds_ft_debug_commit_window_set_hook(void (*fn)(struct cds_ft *))
 }
 
 /*
+ * TEST/DEBUG: set ft_remove_all_seed_hook to @fn, or remove it with NULL.
+ * Set it while no remove_all runs: every cds_ft_remove_all of a debug
+ * build reads the hook with a plain load.  This exists only in an
+ * rcu-debug build.
+ */
+void _cds_ft_debug_remove_all_seed_set_hook(void (*fn)(struct cds_ft *));
+void _cds_ft_debug_remove_all_seed_set_hook(void (*fn)(struct cds_ft *))
+{
+	ft_remove_all_seed_hook = fn;
+}
+
+/*
  * TEST/DEBUG: set ft_descent_step_hook to @fn, or remove it with NULL.
  * Call it while no other thread runs a lookup: every descent of a debug
  * build reads the hook with a plain load.  This exists only in an

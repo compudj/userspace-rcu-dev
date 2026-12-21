@@ -9954,7 +9954,16 @@ bool ft_locate_chain_head(struct cds_ft *ft, struct cds_ft_node *head,
 			ft_load_resolved(**head_slot_p)) == head;
 }
 
-
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook (_cds_ft_debug_remove_all_seed_set_hook): called by
+ * cds_ft_remove_all after its fresh lookup has found the key's chain head,
+ * and before it locates the head's holder.  A test stops the remover there
+ * while a peer writer changes the chain.  The remover is in its read-side
+ * section and holds no lock.  NULL: no hook.
+ */
+static void (*ft_remove_all_seed_hook)(struct cds_ft *ft);
+#endif
 
 static
 enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
@@ -10227,6 +10236,10 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		s = (*(scope_rcu ? ft->lookup_iter_plain_fn
 				: ft->lookup_iter_fn))(ft, iter);
 		found = s == CDS_FT_STATUS_OK && iter->node;
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+		if (caa_unlikely(ft_remove_all_seed_hook != NULL) && found)
+			ft_remove_all_seed_hook(ft);
+#endif
 
 		if (!found || !ft_locate_chain_head(ft, iter->node, iter_key,
 				key_len, &holder_flag, &head_slot, &is_prefix)) {
