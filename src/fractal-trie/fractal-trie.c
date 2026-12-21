@@ -600,6 +600,22 @@ void _cds_ft_debug_scan_slot_set_hook(void (*fn)(const void *node,
 	ft_scan_slot_hook = fn;
 }
 
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+/*
+ * TEST/DEBUG: set ft_skip_reanchor_hook to @fn, or remove it with NULL.
+ * The hook is process-wide, read with a plain load.  So call this while
+ * no other thread uses any trie.  This exists only in an rcu-debug build
+ * with skip-compressed nodes.
+ */
+void _cds_ft_debug_skip_reanchor_set_hook(void (*fn)(struct cds_ft *ft,
+		const void *skip_ptr));
+void _cds_ft_debug_skip_reanchor_set_hook(void (*fn)(struct cds_ft *ft,
+		const void *skip_ptr))
+{
+	ft_skip_reanchor_hook = fn;
+}
+#endif
+
 /*
  * TEST/DEBUG: store in @nonroot the number of min/max scans which found
  * no child in a non-root node.  Store in @with_child how many of them

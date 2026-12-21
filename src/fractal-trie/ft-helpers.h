@@ -3154,12 +3154,29 @@ struct cds_ft_inode_flag *ft_skip_reanchor_impl(struct cds_ft *ft,
 	return NULL;	/* pathological (cycle?): caller re-descends from root */
 }
 
-/* The read-side entry: the descent, the inequality and ordered-query walkers. */
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook, set by _cds_ft_debug_skip_reanchor_set_hook().  A test uses
+ * it to run a writer after a walker loaded a skip pointer from its slot
+ * and before it resolves that pointer.  A rekey which moves the skip child
+ * to a shorter key in that window makes the slot stale, which the walker
+ * must detect.  The rank counting of writers and of the stepped recount
+ * calls ft_skip_reanchor() too, so the hook also runs there.  It passes
+ * the trie and the skip pointer.  NULL means no hook.
+ */
+static void (*ft_skip_reanchor_hook)(struct cds_ft *ft, const void *skip_ptr);
+#endif
+
+/* The read-side entry: the walkers, and the rank counting of writers. */
 static
 struct cds_ft_inode_flag *ft_skip_reanchor(struct cds_ft *ft,
 		struct cds_ft_inode_flag *skip_ptr,
 		unsigned int *rewind, struct cds_ft_inode_flag **at_pos)
 {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_skip_reanchor_hook != NULL))
+		ft_skip_reanchor_hook(ft, skip_ptr);
+#endif
 	return ft_skip_reanchor_impl(ft, skip_ptr, rewind, at_pos, true);
 }
 
