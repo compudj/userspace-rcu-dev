@@ -1670,7 +1670,13 @@ void ft_reparent_prefetch_chains(const struct cds_ft_type *type,
 		case FT_RCPF_HEAD:
 		case FT_RCPF_SKIP_HEAD:
 			prev = CMM_LOAD_SHARED(((struct cds_ft_node *) p[i])->prev);
-			if (((uintptr_t) prev & FT_ORD_CELL_TAG) != FT_ORD_CELL_TAG) {
+			/*
+			 * A peer's commit can park a flip proxy on @prev.  Its
+			 * tag also has FT_ORD_CELL_TAG set, so test it first.
+			 */
+			if (ft_node_flip_proxy((struct cds_ft_inode_flag *) prev) ||
+					((uintptr_t) prev & FT_ORD_CELL_TAG) !=
+						FT_ORD_CELL_TAG) {
 				k[i] = FT_RCPF_DONE;
 				break;
 			}
