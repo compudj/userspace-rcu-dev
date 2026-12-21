@@ -5795,7 +5795,8 @@ void ft_head_stamp_incoming_byte(const struct cds_ft *ft,
 /*
  * Set the last key byte kept in the ordered cell of @head, a duplicate-chain
  * head, to @byte.  Return the cell, with the byte it held in *@old, or NULL
- * when the list is off or @head owns no cell.
+ * when @head is NULL or owns no cell.  The list may be on or off: every key
+ * has a cell in both modes.
  *
  * This is for the head whose key ENDS at the prefix a cross-trie operation
  * moves.  When that head is the prefix head of the moved subtree, no

@@ -5775,7 +5775,7 @@ restart_replace_attempt:
 	nr_snapshot = 0;
 	*old_node_ret = NULL;
 	displaced = NULL;
-	node->prev = cell;		/* NULL when the list is off */
+	node->prev = cell;
 	node->next = NULL;
 	/* ...and its back-link: see the same reset in _cds_ft_insert. */
 	if (precell)

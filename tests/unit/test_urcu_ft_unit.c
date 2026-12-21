@@ -16721,10 +16721,11 @@ static int test_rekey_bare_head_upwalk_key(void)
  * The walk must still spell @dst.
  *
  * Without the fix, the walk spells the source byte: "z" -> "q", "ax" ->
- * "aq".  cds_ft_verify passes.  Only with the ordered list on: with it off,
- * the walk spells the key from the trie.  A merge also runs onto an occupied
- * destination: "@dst 5" sorts after the moved keys, and "@dst 15" between
- * them, so the merge interleaves the lists.
+ * "aq".  cds_ft_verify passes.  The walk shows it only with the ordered list
+ * on: with it off, the walk spells the key from the trie.  So the test also
+ * reads the moved key with cds_ft_node_get_key.  A merge also runs onto an
+ * occupied destination: "@dst 5" sorts after the moved keys, and "@dst 15"
+ * between them, so the merge interleaves the lists.
  */
 static int rekey_prefix_key_byte(const char *dst, bool merge,
 		const char *occupied, int list)

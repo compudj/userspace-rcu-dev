@@ -29113,10 +29113,9 @@ void ft_reparent_record(struct cds_ft *ft, struct ft_flip_txn *txn,
 			/*
 			 * ONE load of the old word, and the owner derived
 			 * from it: the parent whose slot names this head
-			 * today (FT-SLOT-3).  With the list on, the word
-			 * lives in the head's CELL.  With it off, it lives
-			 * in the head's own prev.  Both VALUES are parent
-			 * words, so ft_back_edge_owner reads either.
+			 * today (FT-SLOT-3).  The word lives in the head's
+			 * CELL, with the list on or off.  Its value is a
+			 * parent word, which ft_back_edge_owner reads.
 			 */
 			void **field = (void **)
 				&ft_ord_cell_ptr(en->prev)->parent;

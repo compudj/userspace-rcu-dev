@@ -29721,9 +29721,9 @@ static int inv_concurrent_same_key_replace_coarse(void)
  * which each head replace stores.  Each call must return OK and the chain's
  * key.
  *
- * The test needs the ordered list (the default): with the list off,
- * cds_ft_node_get_key returns NOT_FOUND.  So it does not cover the list-off
- * head replace.
+ * The test runs with the ordered list on (the default) only.  So it does not
+ * cover the list-off head replace, although cds_ft_node_get_key also reads
+ * the head's cell with the list off.
  *
  * FINE writers (the default) only.  A COARSE twin would add nothing: the head
  * replace stores M1's prev the same way under either writer mode.
