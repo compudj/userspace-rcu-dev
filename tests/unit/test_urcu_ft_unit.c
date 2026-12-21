@@ -363,6 +363,8 @@ extern void _cds_ft_debug_scan_slot_set_hook(void (*fn)(const void *node,
 		unsigned int byte, unsigned int max_child)) __attribute__((weak));
 extern void _cds_ft_debug_minmax_empty_counts(unsigned long *nonroot,
 		unsigned long *with_child) __attribute__((weak));
+extern unsigned long _cds_ft_debug_rm_prefix_plan_stale(void)
+		__attribute__((weak));
 extern void _cds_ft_debug_bulk_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_bulk_gate_exit(struct cds_ft *ft);
 extern void _cds_ft_debug_move_gate_only_enter(struct cds_ft *ft);
@@ -65160,10 +65162,13 @@ static void *rsnr_remover(void *p)
 /*
  * Race two removes of @key in a new trie which holds only @key.  Run
  * until RSNR_ITERS rounds or RSNR_MS milliseconds.  Return the number
- * of failed checks.
+ * of failed checks.  With @need_stale, an rcu-debug build also fails
+ * the run when no remove found a stale prefix plan: the race then never
+ * reached the retry.  Only the NIL key needs it, because only the NIL
+ * key is a prefix key here.  The one-byte key takes the leaf arm.
  */
 static unsigned int rsnr_run(const uint8_t *key, size_t key_len,
-		const char *name)
+		const char *name, bool need_stale)
 {
 	struct cds_ft_group *group;
 	struct rsnr_ctx c;
@@ -65171,8 +65176,10 @@ static unsigned int rsnr_run(const uint8_t *key, size_t key_len,
 	pthread_t th[2];
 	struct timespec t0, t1;
 	unsigned int i, ok = 0, nf = 0, bad = 0;
-	unsigned long iters = 0, keys = 0;
+	unsigned long iters = 0, keys = 0, stale = 0;
 
+	if (_cds_ft_debug_rm_prefix_plan_stale)
+		stale = _cds_ft_debug_rm_prefix_plan_stale();
 	memset(&c, 0, sizeof(c));
 	c.key = key;
 	c.key_len = key_len;
@@ -65237,8 +65244,14 @@ static unsigned int rsnr_run(const uint8_t *key, size_t key_len,
 	rcu_barrier();
 	cds_ft_destroy(c.ft);
 	cds_ft_group_destroy(group);
+	if (_cds_ft_debug_rm_prefix_plan_stale) {
+		stale = _cds_ft_debug_rm_prefix_plan_stale() - stale;
+		if (need_stale && !stale)
+			bad++;
+	}
 	fprintf(stderr, "# remove_same_key_race %s: %lu rounds, %u won, "
-		"%u not found, %u bad\n", name, iters, ok, nf, bad);
+		"%u not found, %lu stale prefix plans, %u bad\n", name,
+		iters, ok, nf, stale, bad);
 	return bad;
 }
 
@@ -65252,8 +65265,8 @@ static void rsnr_child(void)
 	static const uint8_t k = 'k';
 	unsigned int bad;
 
-	bad = rsnr_run(NULL, 0, "nil");
-	bad += rsnr_run(&k, 1, "one byte");
+	bad = rsnr_run(NULL, 0, "nil", true);
+	bad += rsnr_run(&k, 1, "one byte", false);
 	_exit(bad ? 1 : 0);
 }
 

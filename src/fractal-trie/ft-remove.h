@@ -8617,6 +8617,21 @@ bool ft_rm_miss_unconfirmed(struct cds_ft *ft, const struct ft_lock_ctx *lctx,
 #endif
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Count the removes of a prefix key which retry before the count walk.
+ * Such a remove finds, under the holder's lock, that its node is no
+ * longer in the holder's external_nodes.  A test reads the count with
+ * _cds_ft_debug_rm_prefix_plan_stale() to check that its race reached
+ * that retry.
+ */
+static unsigned long ft_rm_prefix_plan_stale;
+# define FT_RM_PREFIX_PLAN_STALE_COUNT()				\
+	uatomic_inc(&ft_rm_prefix_plan_stale)
+#else
+# define FT_RM_PREFIX_PLAN_STALE_COUNT()	do { } while (0)
+#endif
+
 static
 enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -9363,6 +9378,7 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 					&holder_meta->external_nodes)) !=
 				    ft_node_ptr_raw((struct cds_ft_inode_flag *)
 					node)) {
+					FT_RM_PREFIX_PLAN_STALE_COUNT();
 					ft_flip_txn_destroy(txn);
 					ret = -EAGAIN;
 				} else

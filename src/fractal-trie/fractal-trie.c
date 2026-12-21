@@ -642,6 +642,17 @@ void _cds_ft_debug_minmax_empty_counts(unsigned long *nonroot,
 	*nonroot = uatomic_read(&ft_minmax_empty_nonroot);
 	*with_child = uatomic_read(&ft_minmax_empty_with_child);
 }
+
+/*
+ * TEST/DEBUG: return the number of removes of a prefix key which found
+ * their plan stale and retried (see ft_rm_prefix_plan_stale).  The count
+ * is process-wide and never reset, so a test compares two reads.
+ */
+unsigned long _cds_ft_debug_rm_prefix_plan_stale(void);
+unsigned long _cds_ft_debug_rm_prefix_plan_stale(void)
+{
+	return uatomic_read(&ft_rm_prefix_plan_stale);
+}
 #endif
 
 /*
