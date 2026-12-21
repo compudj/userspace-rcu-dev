@@ -10255,9 +10255,19 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 			 * _cds_ft_remove_locked confirms under the holder's
 			 * lock (ft_rm_miss_unconfirmed).  Here nothing is held
 			 * yet, so re-derive the attempt.
+			 *
+			 * A head which is REMOVED by now is not a miss either.
+			 * The mark says that this node left the trie, not that
+			 * the key did.  cds_ft_replace and cds_ft_insert_replace
+			 * mark the head they swap out, and the key stays, with
+			 * the new node.  A remove of a head with duplicates
+			 * marks it too, and the next member becomes the head.
+			 * Only a lookup can tell if the key is gone: re-derive.
+			 * If the key left, that lookup misses and this op
+			 * returns NOT_FOUND below.
 			 */
 #ifndef FT_DEBUG_RA_LOCATE_MISS
-			if (found && !ft_node_is_removed(iter->node)) {
+			if (found) {
 				*result_node = NULL;
 				FT_DBG_RETRY_SITE();
 				*retry_line = __LINE__;
