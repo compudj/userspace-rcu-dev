@@ -3506,9 +3506,10 @@ size_t cds_ft_group_max_key_len(const struct cds_ft_group *group);
  *
  * The key map is the order-preserving byte permutation set at group
  * creation; see cds_ft_group_attr_set_key_map for its meaning and
- * constraints.  Returns CDS_FT_STATUS_OK if a non-identity map is
- * configured (the output arrays are populated), or CDS_FT_STATUS_NOT_FOUND
- * if the key map is the identity function.
+ * constraints.  Returns CDS_FT_STATUS_OK and fills both arrays if a
+ * map was set with cds_ft_group_attr_set_key_map.  This holds for the
+ * identity permutation too.  Returns CDS_FT_STATUS_NOT_FOUND if no map
+ * was set.
  */
 enum cds_ft_status cds_ft_group_key_map(const struct cds_ft_group *group, uint8_t *key_to_ordinal, uint8_t *ordinal_to_key);
 
@@ -3659,8 +3660,13 @@ enum cds_ft_status cds_ft_group_attr_set_max_key_len(struct cds_ft_group_attr *a
  * bytes directly (memcmp against the candidate's stored key).  So a
  * non-injective map would let descent reach a leaf that validation then
  * rejects.  For case-folding or other canonicalization, normalize keys
- * to a canonical form in the application before insert and lookup,
- * leaving this map a bijection (or identity).
+ * to a canonical form in the application before insert and lookup.
+ * Then leave the map unset, or set a bijection.
+ *
+ * Any map set here makes every operation translate its key bytes
+ * through the map.  Lookups then take a slower path.  This holds for
+ * the identity permutation too.  For the default lexicographic order,
+ * do not call this function.
  *
  * Returns CDS_FT_STATUS_OK on success.
  * Returns CDS_FT_STATUS_INVALID_ARGUMENT_ERROR if either pointer is
