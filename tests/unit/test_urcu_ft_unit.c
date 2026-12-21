@@ -16822,6 +16822,29 @@ static int rekey_prefix_key_byte(const char *dst, bool merge,
 			want[0] ? ", the moved key missing" : "");
 		goto out;
 	}
+	/*
+	 * The iterator spells a list-off key from the trie, so it cannot see
+	 * a stale byte there.  cds_ft_node_get_key reads the cell with the
+	 * list on or off: it must spell @dst too.
+	 */
+	{
+		struct cds_ft_node *moved;
+		size_t kl = 0;
+
+		cds_ft_iter_set_key(iter, (const uint8_t *) dst, strlen(dst));
+		if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+		    !(moved = cds_ft_iter_node(iter)) ||
+		    cds_ft_node_get_key(ft, moved, (uint8_t *) k,
+				sizeof(k) - 1, &kl) != CDS_FT_STATUS_OK ||
+		    kl != strlen(dst) || memcmp(k, dst, kl)) {
+			k[kl < sizeof(k) ? kl : sizeof(k) - 1] = '\0';
+			fprintf(stderr, "prefix_key_byte(%s, %s%s, list %d): "
+				"node_get_key spells \"%s\"\n", dst,
+				merge ? "merge" : "graft",
+				occupied ? " occupied" : "", list, k);
+			goto out;
+		}
+	}
 	ret = 0;
 out:
 	/*
