@@ -5194,16 +5194,20 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * trie.
 	 *
 	 * The cell is library-owned, so it can be copied.  Give the head a
-	 * fresh cell, written while invisible.  The commit swaps it into the
-	 * list and into head->prev.  The old cell keeps its fields, and is
-	 * retired after a grace period.  ft_reparent_record sends the head's
-	 * back edge to the fresh cell (@txn->fresh_head).
+	 * fresh cell, written while invisible.  The commit swaps it into
+	 * head->prev, and into the list when the list is on.  The old cell
+	 * keeps its fields, and is retired after a grace period.
+	 * ft_reparent_record sends the head's back edge to the fresh cell
+	 * (@txn->fresh_head).
 	 *
 	 * A merge can demote the head onto the destination key's chain.  The
 	 * demoted head owns no cell, so step 3b drops the fresh one again.
 	 *
 	 * This runs before cow_stop: cow_stop re-parents S_top's prefix head,
 	 * and ft_reparent_record must already see @txn->fresh_head.
+	 *
+	 * This holds with the list off too.  The head still has a cell there,
+	 * and the up-walk reads the head's byte from it.
 	 */
 	if (s_top_external)
 		fresh_key = (struct cds_ft_node *) s_top;
@@ -5211,7 +5215,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			s_top_meta->external_nodes)
 		fresh_key = (struct cds_ft_node *) ft_dereference_external(
 			s_top_meta->external_nodes);
-	if (fresh_key && ft->cell_links) {
+	if (fresh_key) {
 		struct cds_ft_node *head = fresh_key;
 		void *prev = ft_dereference_prev_resolved(head);
 		void *fresh;
@@ -7452,7 +7456,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			(ft->cell_links ? FT_ORD_CELL_RUN_DETACH_MAX_EDGES +
 				FT_ORD_CELL_RUN_RESPLICE_MAX_EDGES +
 				/* a fresh cell: its extra edge, head->prev */
-				FT_REKEY_FRESH_EXTRA_EDGES + 1 : 0) +
+				FT_REKEY_FRESH_EXTRA_EDGES + 1 :
+				/*
+				 * list off: the old cell's mark, its lock's
+				 * release, head->prev
+				 */
+				3) +
 			/*
 			 * Merged cluster.  The terms are:
 			 *   - up to THREE records per deferred re-parent
@@ -9670,6 +9679,30 @@ fresh_edges:
 		fresh_swapped = true;
 cells_done:
 		;
+	} else if (fresh_cell) {
+		/*
+		 * List off: the cell has no links to move.  Mark the old cell
+		 * deleted, under its lock, as compaction does when it moves a
+		 * cell.  A stale op which read it then retries.  The glue's
+		 * class-0 takes come first (RULE C), as in the list-on arm.
+		 */
+		struct ft_ord_cell_edge medge[1] = { 0 };
+		unsigned int mn;
+
+		if ((prep == FT_GRAFT_PREP_GLUE || merge_dst) &&
+				ft_glue_lock_anchors(ft, &glue) !=
+					URCU_TXN_STATUS_OK)
+			goto listoff_cells_done;
+		mn = ft_ord_cell_listoff_mark_edge(fresh_old, medge, 0);
+		cells_ret = ft_cell_lockset_take_edges(ft, NULL, txn, medge,
+			mn);
+		if (cells_ret)
+			goto cells_bail;
+		ft_ord_cell_record_into_ft(ft, txn, medge, mn);
+		ft_rekey_fresh_cell_swap(txn, fresh_old, fresh_cell);
+		fresh_swapped = true;
+listoff_cells_done:
+		;
 	}
 
 	/*
@@ -9826,8 +9859,8 @@ cells_done:
 	 * fractal-trie-internal.h).  A head this merge demotes stops being
 	 * one: its prev will name its chain predecessor, and the walk spells
 	 * the chain from the chain head's cell.  So such a head gets no byte.
-	 * Step 3b dropped its fresh cell.  On a list-on trie, every other key
-	 * at @src_key has a fresh cell here.
+	 * Step 3b dropped its fresh cell.  Every other key at @src_key has a
+	 * fresh cell here, with the list on or off.
 	 */
 	if (fresh_cell)		/* invisible: the live cell stays */
 		ft_cell_core(fresh_cell)->incoming_byte =
