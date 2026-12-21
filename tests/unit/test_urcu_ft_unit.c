@@ -65484,16 +65484,29 @@ static int test_node_get_key_rekey_detach(void)
  * one node and stays present throughout: the peer only swaps that node.
  * So in either serial order remove_all finds the key and returns OK.
  *
+ * A third peer is cds_ft_remove of the head of a chain of two.  The key
+ * stays present with the second node, which becomes the head.
+ *
  * The remove_all seed hook (_cds_ft_debug_remove_all_seed_set_hook) stops
  * the remover after its fresh lookup has found the old node, and before it
  * locates the node's holder.  The peer then swaps the node and returns.
  * The remover goes on with a head which is no longer in the trie.
  *
- * Four runs: replace and insert_replace, on a trie with the ordered list
- * on and off.
+ * Six runs: the three peers, on a trie with the ordered list on and off.
  */
 #define RAR_KEY		0x1234ULL
 #define RAR_SPIN_MS	10000
+
+enum rar_peer {
+	RAR_REPLACE,
+	RAR_INSERT_REPLACE,
+	RAR_REMOVE_DUP_HEAD,	/* cds_ft_remove of a head with a duplicate */
+	NR_RAR_PEERS,
+};
+
+static const char *const rar_peer_name[NR_RAR_PEERS] = {
+	"replace", "insert_replace", "remove of a duplicated head",
+};
 
 extern void _cds_ft_debug_remove_all_seed_set_hook(
 		void (*fn)(struct cds_ft *)) __attribute__((weak));
@@ -65502,7 +65515,7 @@ struct rar_ctx {
 	struct cds_ft *ft;
 	struct cds_ft_iter *peer_iter;
 	struct ft_test_node *old, *repl;
-	bool insert_replace;
+	enum rar_peer peer;
 	int seeded;		/* the remover is stopped in the hook */
 	int swapped;		/* the peer's op returned */
 	int hook_timed_out;
@@ -65555,14 +65568,22 @@ static void *rar_peer_thread(void *arg)
 	}
 	cds_ft_u64_to_key(c->ft, RAR_KEY, k, CDS_FT_LEN_DEFAULT);
 	rcu_read_lock();
-	if (c->insert_replace) {
+	switch (c->peer) {
+	case RAR_INSERT_REPLACE:
 		c->peer_s = cds_ft_insert_replace(c->ft, k,
 				CDS_FT_LEN_DEFAULT, &c->repl->node,
 				&c->peer_out);
-	} else {
+		break;
+	case RAR_REPLACE:
 		cds_ft_iter_set_key(c->peer_iter, k, CDS_FT_LEN_DEFAULT);
 		c->peer_s = cds_ft_replace(c->ft, c->peer_iter,
 				&c->old->node, &c->repl->node);
+		break;
+	default:
+		cds_ft_iter_set_key(c->peer_iter, k, CDS_FT_LEN_DEFAULT);
+		c->peer_s = cds_ft_remove(c->ft, c->peer_iter,
+				&c->old->node);
+		break;
 	}
 	rcu_read_unlock();
 	uatomic_set(&c->swapped, 1);
@@ -65570,9 +65591,9 @@ static void *rar_peer_thread(void *arg)
 	return NULL;
 }
 
-static int rar_run(bool insert_replace, bool list)
+static int rar_run(enum rar_peer peer_op, bool list)
 {
-	const char *name = insert_replace ? "insert_replace" : "replace";
+	const char *name = rar_peer_name[peer_op];
 	struct ft_test_node *nb, *gone_peer = NULL, *gone_rm = NULL;
 	struct cds_ft_node *rm_out = NULL;
 	struct cds_ft_group *group;
@@ -65584,7 +65605,7 @@ static int rar_run(bool insert_replace, bool list)
 	int ret = 0;
 
 	memset(&c, 0, sizeof(c));
-	c.insert_replace = insert_replace;
+	c.peer = peer_op;
 	c.ft = list ? create_fixed_fine_lock_ft(8, &group) :
 		create_fixed_fine_lock_listoff_ft(8, &group);
 	c.old = node_alloc(RAR_KEY);
@@ -65593,6 +65614,10 @@ static int rar_run(bool insert_replace, bool list)
 	rcu_read_lock();
 	if (insert_u64(c.ft, RAR_KEY, c.old) != CDS_FT_STATUS_OK ||
 			insert_u64(c.ft, RAR_KEY + 1, nb) != CDS_FT_STATUS_OK)
+		abort();
+	/* The duplicate goes after @old, which stays the head. */
+	if (peer_op == RAR_REMOVE_DUP_HEAD &&
+			insert_u64(c.ft, RAR_KEY, c.repl) != CDS_FT_STATUS_OK)
 		abort();
 	rcu_read_unlock();
 	if (cds_ft_iter_create(c.ft, &iter) < 0 ||
@@ -65616,11 +65641,23 @@ static int rar_run(bool insert_replace, bool list)
 	/* What left the trie, and who owns it now. */
 	if (s == CDS_FT_STATUS_OK && rm_out)
 		gone_rm = to_test_node(rm_out);
-	if (insert_replace) {
+	if (peer_op == RAR_INSERT_REPLACE) {
 		if (c.peer_s == CDS_FT_STATUS_DUPLICATE_FOUND)
 			gone_peer = to_test_node(c.peer_out);
 		else if (c.peer_s != CDS_FT_STATUS_OK)
 			ret = -1;
+	} else if (peer_op == RAR_REMOVE_DUP_HEAD) {
+		/*
+		 * The hook runs the peer first.  Had remove_all gone first,
+		 * it would own the whole chain, @repl included.
+		 */
+		if (c.peer_s == CDS_FT_STATUS_OK) {
+			gone_peer = c.old;
+		} else {
+			if (gone_rm == c.old)
+				node_free_rcu(c.repl);
+			ret = -1;
+		}
 	} else {
 		if (c.peer_s == CDS_FT_STATUS_OK)
 			gone_peer = c.old;
@@ -65630,8 +65667,8 @@ static int rar_run(bool insert_replace, bool list)
 			ret = -1;
 	}
 	/*
-	 * The key held one node before the race and the peer never removes
-	 * it.  Whichever op is serialized first, remove_all finds the key.
+	 * The key is present before the race and the peer never takes all
+	 * of it.  Whichever op is serialized first, remove_all finds the key.
 	 */
 	if (s != CDS_FT_STATUS_OK || !gone_rm || uatomic_read(&c.hook_timed_out)
 			|| !uatomic_read(&c.seeded)) {
@@ -65668,9 +65705,9 @@ static int test_remove_all_replace_race(void)
 		diag("remove_all vs replace: no hook in this build; skipped");
 		return 0;
 	}
-	for (op = 0; op < 2; op++) {
+	for (op = 0; op < NR_RAR_PEERS; op++) {
 		for (list = 0; list < 2; list++) {
-			if (rar_run(op, list))
+			if (rar_run((enum rar_peer) op, list))
 				ret = -1;
 			rcu_quiescent_state();
 		}
