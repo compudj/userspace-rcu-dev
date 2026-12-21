@@ -10871,8 +10871,15 @@ void ft_remove_all_retry_report(const struct cds_ft *ft, unsigned long nr,
  * substitute: a fresh txn per attempt ages nothing and can starve.  An
  * exclusive trie opens nothing and never conflicts.
  *
- * @iter is re-seeded by the body itself: every retriable exit runs after the
- * cache invalidation, so the next attempt re-descends through a fresh lookup.
+ * Before each retry, the loop drops @iter's cached position and keeps its
+ * key.  Most retriable exits of the body return with the position still
+ * cached: the attempt's own lookup cached it.  The attempt's read-side
+ * section closes at ft_txn_attempt_bail.  The writer scope may hold no
+ * section either: it holds none while a bulk op is active.  A peer can
+ * then free the cached node before the next attempt starts.  So the next
+ * attempt must not read that node: it re-descends by the key.  The drop
+ * runs while the section is still open, so a key which lives in the
+ * cached node can still be copied out of it.
  */
 enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -10915,6 +10922,7 @@ enum cds_ft_status cds_ft_remove_all(struct cds_ft *ft,
 		if (caa_unlikely(++nr_retries == FT_REMOVE_ALL_RETRY_REPORT))
 			ft_remove_all_retry_report(ft, nr_retries, retry_line);
 #endif
+		ft_iter_drop_position_keep_key(iter);
 		/* Age the conflict, close the attempt, release the turn. */
 		ft_txn_attempt_bail(&optxn, true);
 	}
