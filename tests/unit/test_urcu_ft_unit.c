@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 518 in every build, and 598
+ * NR_TESTS_DLM_FAULT groups counted above: 519 in every build, and 599
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (598 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (599 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (518 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (519 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -65073,6 +65073,225 @@ static int esr_run(const struct esr_case *c, int rightmost, int list)
 	return ret;
 }
 
+/*
+ * Two FINE writers remove the same key from a trie with dynamic rank
+ * stats which holds only that key.  In each round, one remover must get
+ * OK and the other NOT_FOUND, and the trie must verify empty.
+ *
+ * Each remover reads the key's slot before it takes the holder's lock.
+ * The second one to take the lock then has a stale plan: the slot is
+ * empty and the holder counts 0 keys.  It must see this under the lock
+ * and retry before its count walk.  Without that check, a debug build
+ * fails an assert in the walk.
+ *
+ * The test races two keys:
+ *  - the NIL key, in the root's external_nodes (the prefix arm);
+ *  - a one-byte key, below the root (the leaf arm).
+ *
+ * The race runs in a forked child, so that a library assert fails this
+ * test only.
+ */
+#define RSNR_ITERS	20000U
+#define RSNR_MS		1500U
+
+struct rsnr_ctx {
+	struct cds_ft *ft;
+	unsigned long gen;	/* the main thread bumps it per round */
+	unsigned long ready;	/* removers past their lookup */
+	unsigned long done;	/* removers done with this round */
+	int stop;
+	const uint8_t *key;
+	size_t key_len;
+	enum cds_ft_status st[2];
+};
+
+struct rsnr_arg {
+	struct rsnr_ctx *c;
+	unsigned int id;
+};
+
+static void *rsnr_remover(void *p)
+{
+	struct rsnr_arg *a = (struct rsnr_arg *) p;
+	struct rsnr_ctx *c = a->c;
+	struct cds_ft_iter *iter;
+	unsigned long seen = 0, g;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(c->ft, &iter) < 0)
+		abort();
+	for (;;) {
+		while ((g = uatomic_load(&c->gen, CMM_ACQUIRE)) == seen &&
+				!uatomic_load(&c->stop, CMM_RELAXED)) {
+			rcu_quiescent_state();
+			caa_cpu_relax();
+		}
+		if (g == seen)
+			break;
+		seen = g;
+		rcu_read_lock();
+		cds_ft_iter_set_key(iter, c->key, c->key_len);
+		if (cds_ft_lookup(c->ft, iter) != CDS_FT_STATUS_OK) {
+			c->st[a->id] = CDS_FT_STATUS_NOT_FOUND;
+			uatomic_inc(&c->ready);
+		} else {
+			struct cds_ft_node *n = cds_ft_iter_node(iter);
+
+			/*
+			 * Start both removes together.  Neither remover
+			 * waits for a grace period, so this spin inside
+			 * the read-side section cannot deadlock.
+			 */
+			uatomic_inc(&c->ready);
+			while (uatomic_load(&c->ready, CMM_ACQUIRE) < 2)
+				caa_cpu_relax();
+			c->st[a->id] = cds_ft_remove(c->ft, iter, n);
+			if (c->st[a->id] == CDS_FT_STATUS_OK)
+				node_free_rcu(to_test_node(n));
+		}
+		rcu_read_unlock();
+		uatomic_inc(&c->done);
+	}
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * Race two removes of @key in a new trie which holds only @key.  Run
+ * until RSNR_ITERS rounds or RSNR_MS milliseconds.  Return the number
+ * of failed checks.
+ */
+static unsigned int rsnr_run(const uint8_t *key, size_t key_len,
+		const char *name)
+{
+	struct cds_ft_group *group;
+	struct rsnr_ctx c;
+	struct rsnr_arg a[2];
+	pthread_t th[2];
+	struct timespec t0, t1;
+	unsigned int i, ok = 0, nf = 0, bad = 0;
+	unsigned long iters = 0, keys = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.key = key;
+	c.key_len = key_len;
+	c.ft = runc_create_ex(0, CDS_FT_LEN_VARIABLE, true, &group);
+	for (i = 0; i < 2; i++) {
+		a[i].c = &c;
+		a[i].id = i;
+		if (pthread_create(&th[i], NULL, rsnr_remover, &a[i]))
+			abort();
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (iters = 0; iters < RSNR_ITERS; iters++) {
+		struct ft_test_node *n = node_alloc(iters);
+
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		if ((t1.tv_sec - t0.tv_sec) * 1000 +
+				(t1.tv_nsec - t0.tv_nsec) / 1000000 >= RSNR_MS) {
+			node_free(n);
+			break;
+		}
+		rcu_read_lock();
+		if (cds_ft_insert(c.ft, key, key_len, &n->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+		uatomic_set(&c.ready, 0);
+		uatomic_set(&c.done, 0);
+		c.st[0] = c.st[1] = (enum cds_ft_status) -1000;
+		uatomic_inc(&c.gen);	/* full barrier: publishes the resets */
+		while (uatomic_load(&c.done, CMM_ACQUIRE) < 2) {
+			rcu_quiescent_state();
+			caa_cpu_relax();
+		}
+		if (c.st[0] == CDS_FT_STATUS_OK && c.st[1] == CDS_FT_STATUS_OK)
+			bad++;
+		else if (c.st[0] == CDS_FT_STATUS_OK ||
+				c.st[1] == CDS_FT_STATUS_OK)
+			ok++;
+		else
+			bad++;
+		if (c.st[0] != CDS_FT_STATUS_OK &&
+				c.st[0] != CDS_FT_STATUS_NOT_FOUND)
+			bad++;
+		if (c.st[1] != CDS_FT_STATUS_OK &&
+				c.st[1] != CDS_FT_STATUS_NOT_FOUND)
+			bad++;
+		nf += (c.st[0] == CDS_FT_STATUS_NOT_FOUND) +
+			(c.st[1] == CDS_FT_STATUS_NOT_FOUND);
+	}
+	uatomic_set(&c.stop, 1);
+	rcu_thread_offline();
+	for (i = 0; i < 2; i++)
+		pthread_join(th[i], NULL);
+	rcu_thread_online();
+	rcu_read_lock();
+	if (cds_ft_verify(c.ft, stderr) != CDS_FT_STATUS_OK)
+		bad++;
+	keys = cds_ft_count_keys(c.ft);
+	if (keys)
+		bad++;
+	rcu_read_unlock();
+	rcu_barrier();
+	cds_ft_destroy(c.ft);
+	cds_ft_group_destroy(group);
+	fprintf(stderr, "# remove_same_key_race %s: %lu rounds, %u won, "
+		"%u not found, %u bad\n", name, iters, ok, nf, bad);
+	return bad;
+}
+
+/*
+ * Run both keys in the forked child.  Exit 0 when every check passed,
+ * and 1 otherwise.
+ */
+__attribute__((noreturn))
+static void rsnr_child(void)
+{
+	static const uint8_t k = 'k';
+	unsigned int bad;
+
+	bad = rsnr_run(NULL, 0, "nil");
+	bad += rsnr_run(&k, 1, "one byte");
+	_exit(bad ? 1 : 0);
+}
+
+static int test_rank_remove_same_key_race(void)
+{
+	pid_t pid;
+	int status;
+
+	rcu_thread_offline();
+	call_rcu_before_fork();
+	pid = fork();
+	if (pid < 0) {
+		call_rcu_after_fork_parent();
+		rcu_thread_online();
+		return -1;
+	}
+	if (pid == 0) {
+		struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
+
+		call_rcu_after_fork_child();
+		rcu_thread_online();
+		(void) setrlimit(RLIMIT_CORE, &rl);
+		rsnr_child();
+	}
+	call_rcu_after_fork_parent();
+	rcu_thread_online();
+	if (waitpid(pid, &status, 0) != pid)
+		return -1;
+	if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+		fprintf(stderr, "remove_same_key_race: child %s %d\n",
+			WIFSIGNALED(status) ? "killed by signal" : "exit",
+			WIFSIGNALED(status) ? WTERMSIG(status) :
+				WEXITSTATUS(status));
+		return -1;
+	}
+	return 0;
+}
+
 static int test_minmax_empty_scan_race(void)
 {
 	/* max_child, old, new, empty_ok: see ft_types[] (64-bit). */
@@ -65790,6 +66009,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_ineq_offkey_skip_run_climb);
 	RUN_TEST(test_minmax_empty_scan_race);
 	RUN_TEST(test_remove_all_replace_race);
+	RUN_TEST(test_rank_remove_same_key_race);
 	RUN_TEST(test_ineq_offkey_real_writers);
 	RUN_TEST(test_rank_uncounted_queries);
 	RUN_TEST(test_rank_dynamic_attr);
