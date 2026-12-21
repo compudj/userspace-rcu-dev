@@ -9341,6 +9341,31 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 						ft_flip_txn_commit(ft, txn));
 				} else
 #endif
+				/*
+				 * Check the plan under the holder's lock,
+				 * before the count walk.  The plan read
+				 * @node in external_nodes before the lock
+				 * take.  A peer may have removed or
+				 * replaced @node since.
+				 * ft_remove_one_commit would then refuse,
+				 * but it checks the slot after the walk.
+				 * After a remove, the walk reads a holder
+				 * count without this key, and records one
+				 * less: below zero if the holder counted
+				 * only this key.  A debug build asserts
+				 * on that.  So destroy @txn and retry
+				 * here, as ft_remove_one_commit does.
+				 */
+				if (ft_flip_txn_owns(txn,
+						FT_META_CORE(holder_meta)) &&
+				    ft_node_ptr_raw(rcu_dereference(
+					*(struct cds_ft_inode_flag **)
+					&holder_meta->external_nodes)) !=
+				    ft_node_ptr_raw((struct cds_ft_inode_flag *)
+					node)) {
+					ft_flip_txn_destroy(txn);
+					ret = -EAGAIN;
+				} else
 #if defined(FEATURE_FT_COMPRESS) && !defined(FT_DEBUG_PREFIX_CLEAR_RESIDUE)
 				/*
 				 * The collapse the plan did not see.
