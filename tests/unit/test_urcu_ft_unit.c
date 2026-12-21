@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (596 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (597 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (516 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (517 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -65336,6 +65336,86 @@ static int test_ineq_offkey_real_writers(void)
 	return ret;
 }
 
+/*
+ * cds_ft_node_get_key after a rekey_merge then a detach.  rekey_merge moves
+ * "aaab" to "c", next to "cd\0".  Detaching "cd" then leaves "c" alone.  The
+ * node must still read back as "c", like the iterator reads it.  Runs list
+ * off and on, with each writer sync.
+ */
+static int test_node_get_key_rekey_detach(void)
+{
+	static const enum cds_ft_writer_sync syncs[] = {
+		CDS_FT_WRITER_LOCK_COARSE, CDS_FT_WRITER_LOCK_FINE,
+	};
+	static const uint8_t kcd[] = { 'c', 'd', 0 };
+	unsigned int si;
+	int list, ret = 0;
+
+	for (list = 0; list <= 1; list++) {
+		for (si = 0; si < CAA_ARRAY_SIZE(syncs); si++) {
+			struct cds_ft_group_attr *gattr;
+			struct cds_ft_group *group;
+			struct cds_ft *ft, *det = NULL;
+			struct ft_test_node *a = node_alloc(0), *b = node_alloc(0);
+			enum cds_ft_status s;
+			uint8_t out[32];
+			size_t len = 0;
+
+			if (cds_ft_group_attr_create(&gattr) < 0 ||
+					cds_ft_group_attr_set_max_key_len(gattr, 24) < 0 ||
+					cds_ft_group_attr_set_ordered_list(gattr, list) < 0 ||
+					cds_ft_group_attr_set_rekey(gattr, true) < 0 ||
+					cds_ft_group_attr_set_writer_sync(gattr, syncs[si]) < 0 ||
+					cds_ft_group_create(gattr, &group) < 0)
+				abort();
+			cds_ft_group_attr_destroy(gattr);
+			if (cds_ft_create(group, NULL, &ft) < 0)
+				abort();
+			rcu_read_lock();
+			if (cds_ft_insert(ft, kcd, sizeof(kcd), &b->node) != CDS_FT_STATUS_OK ||
+					cds_ft_insert(ft, (const uint8_t *) "aaab", 4,
+						&a->node) != CDS_FT_STATUS_OK)
+				abort();
+			rcu_read_unlock();
+			s = cds_ft_rekey_merge(ft, (const uint8_t *) "c", 1,
+					(const uint8_t *) "aaab", 4);
+			if (s != CDS_FT_STATUS_OK) {
+				fprintf(stderr, "node_get_key_rekey_detach: rekey: %s\n",
+					cds_ft_status_to_string(s));
+				ret = -1;
+			}
+			rcu_read_lock();
+			s = cds_ft_detach(ft, (const uint8_t *) "cd", 2, &det);
+			rcu_read_unlock();
+			if (s != CDS_FT_STATUS_OK) {
+				fprintf(stderr, "node_get_key_rekey_detach: detach: %s\n",
+					cds_ft_status_to_string(s));
+				ret = -1;
+			}
+			rcu_read_lock();
+			s = cds_ft_node_get_key(ft, &a->node, out, sizeof(out), &len);
+			if (s != CDS_FT_STATUS_OK || len != 1 || out[0] != 'c') {
+				fprintf(stderr, "node_get_key_rekey_detach: list %d sync %d: "
+					"%s, len %zu, first byte %#x (want \"c\")\n",
+					list, (int) syncs[si], cds_ft_status_to_string(s),
+					len, len ? out[0] : 0);
+				ret = -1;
+			}
+			if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
+				ret = -1;
+			rcu_read_unlock();
+			if (det) {
+				if (drain_trie(det) < 0)
+					ret = -1;
+				cds_ft_destroy(det);
+			}
+			if (drain_and_destroy(ft, group) < 0)
+				ret = -1;
+		}
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -66063,6 +66143,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_plain_bulk_oom);
 	RUN_TEST(test_plain_no_wait);
 	RUN_TEST(test_compact_pass_bulk_source);
+	RUN_TEST(test_node_get_key_rekey_detach);
 
 	rcu_barrier();
 	rcu_unregister_thread();
