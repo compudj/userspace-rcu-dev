@@ -9689,6 +9689,14 @@ cells_done:
 		struct ft_ord_cell_edge medge[1] = { 0 };
 		unsigned int mn;
 
+		/*
+		 * The arm's premise: the rekey excludes every writer.  So no
+		 * peer moved the head to another cell since the fresh cell
+		 * was made, and the head still names the old one.
+		 */
+		urcu_assert_debug(ft_flip_txn_excludes_all(txn, ft));
+		urcu_assert_debug(ft_ord_cell_ptr(ft_dereference_prev_resolved(
+			txn->fresh_head)) == fresh_old);
 		if ((prep == FT_GRAFT_PREP_GLUE || merge_dst) &&
 				ft_glue_lock_anchors(ft, &glue) !=
 					URCU_TXN_STATUS_OK)
