@@ -5392,6 +5392,8 @@ extern long cds_ft_fault_key_shorter_slot_countdown;
 extern long cds_ft_fault_replace_countdown;
 extern long cds_ft_fault_compact_countdown;
 extern long cds_ft_fault_compact_repeat;
+extern long cds_ft_fault_compact_commit_countdown;
+extern int cds_ft_fault_compact_commit_oom;
 extern unsigned long cds_ft_fault_compact_refused;
 extern unsigned long cds_ft_cov_rekey_single_canon;
 extern long cds_ft_fault_removeall_countdown;
@@ -5721,6 +5723,40 @@ bool ft_removeall_fault_refuse_acquire(void)
 	return false;
 #else
 	return false;
+#endif
+}
+
+/*
+ * Test-only: count a relocation commit of compaction against
+ * cds_ft_fault_compact_commit_countdown.  Call it just before that
+ * commit.  When the knob fires, fail the commit as a real failure
+ * does, so that the unwind under test is the real one:
+ * - by default, mark an acquire as missed: ft_flip_txn_commit then
+ *   discards @t unpublished and reports ABORT;
+ * - with cds_ft_fault_compact_commit_oom, arm ft_fault_oom_commit_txn:
+ *   ft_flip_txn_commit then latches the engine's sticky out-of-memory
+ *   mark after the last record, and reports MEMORY_ERROR.
+ * A plain txn is skipped: its stores are already made, so its commit
+ * cannot fail.
+ */
+static inline
+void ft_compact_fault_commit(struct ft_flip_txn *t __attribute__((unused)))
+{
+#ifdef FEATURE_FT_FAULT_INJECT
+	if (cds_ft_fault_compact_commit_countdown < 0 || !t ||
+			ft_flip_txn_plain(t))
+		return;
+	if (cds_ft_fault_compact_commit_countdown > 0) {
+		cds_ft_fault_compact_commit_countdown--;
+		return;
+	}
+	cds_ft_fault_compact_commit_countdown = -1;
+	if (cds_ft_fault_compact_commit_oom) {
+		ft_fault_oom_commit_txn = t;
+	} else {
+		t->acquire_miss = true;
+		FT_MISS_NOTE(t, __func__, __LINE__);
+	}
 #endif
 }
 
@@ -11142,6 +11178,44 @@ static void (*ft_rank_commit_hook)(struct cds_ft *ft);
  */
 static void (*ft_root_split_hook)(const struct cds_ft *ft);
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook (_cds_ft_debug_commit_window_set_hook): called in a commit
+ * of two records or more, after its proxies are parked and before the
+ * flip.  Without the hook, the engine flips right after the park, so a
+ * peer lands there only by chance.  A test stops the writer here and
+ * runs a peer.  The peer then loads the parked proxies
+ * (ft_node_flip_proxy), which still resolve to the old values.  The
+ * writer holds the txn's locks and is in its read-side section.  So a
+ * hook which blocks also holds up grace periods, and the peers which
+ * need those locks.
+ */
+static void (*ft_commit_window_hook)(struct cds_ft *ft);
+
+/*
+ * Park the proxies of @h now, then call ft_commit_window_hook.  The
+ * commit which follows sees them parked (URCU_TXN_SW_INSTALLED) and
+ * does not park them again.  Skip a txn whose commit parks nothing:
+ * - a plain txn;
+ * - an out-of-memory txn;
+ * - a txn of one record or none;
+ * - a txn on caller storage.
+ * If the park runs out of memory, do not call the hook.  The commit
+ * then reports MEMORY_ERROR, as it does without the hook.
+ */
+static inline
+void ft_commit_window_park(struct cds_ft *ft, struct ft_txn *h)
+{
+	if (ft_txn_plain(h) || h->e.state != URCU_TXN_SW_PREPARE ||
+			h->e.nr < 2 || h->e.latches_inline)
+		return;
+	urcu_txn_sw_install(&h->e);
+	if (h->e.state != URCU_TXN_SW_INSTALLED)
+		return;
+	ft_commit_window_hook(ft);
+}
+#endif
+
 static inline
 
 enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
@@ -11324,6 +11398,10 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 	/* The attempt ends here, if it has a record set to commit. */
 	if (ft_txn_live(t->mtxn))
 		ft_txn_learn_cost(t->mtxn);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_commit_window_hook != NULL))
+		ft_commit_window_park(ft, t->mtxn);
+#endif
 	st = ft_txn_commit(t->mtxn, reclaim);
 #ifdef FT_DEBUG_STRUCT_ANCHOR
 	for (sa_i = 0; sa_i < t->sa_npend; sa_i++) {

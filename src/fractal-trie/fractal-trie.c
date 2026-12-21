@@ -534,6 +534,19 @@ void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *))
 }
 
 /*
+ * TEST/DEBUG: set ft_commit_window_hook to @fn, or remove it with NULL.
+ * @fn runs in each commit which parks proxies (two records or more),
+ * after the park and before the flip.  Set it while no writer runs:
+ * every commit of a debug build reads the hook with a plain load.
+ * This exists only in an rcu-debug build.
+ */
+void _cds_ft_debug_commit_window_set_hook(void (*fn)(struct cds_ft *));
+void _cds_ft_debug_commit_window_set_hook(void (*fn)(struct cds_ft *))
+{
+	ft_commit_window_hook = fn;
+}
+
+/*
  * TEST/DEBUG: set ft_descent_step_hook to @fn, or remove it with NULL.
  * Call it while no other thread runs a lookup: every descent of a debug
  * build reads the hook with a plain load.  This exists only in an

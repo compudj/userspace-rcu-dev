@@ -182,7 +182,9 @@ void ft_compact_relocate_at(struct cds_ft *ft,
 		for (i = 0; i < rec.n; i++)
 			if (rec.slot[i] == holder)
 				fresh = rec.new_val[i];
+		ft_compact_fault_commit(txn);	/* test-only */
 		st = ft_remove_commit_rec(ft, &rec, NULL, NULL, txn, false);
+		ft_fault_glue_commit_disarm();	/* if no commit consumed it */
 		if (caa_unlikely(st != URCU_TXN_STATUS_OK)) {
 			if (fresh)
 				free_cds_ft_node_unpublished(ft,
@@ -881,6 +883,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 			prev_old, (void *) ft_ord_cell_flag(new_cell)
 			FT_BE_SITE(FT_BE_COMPACT_CELL, ctx));
 #endif
+		ft_compact_fault_commit(t);	/* test-only */
 		st = ft_flip_txn_commit(ft, t);
 		if (st != URCU_TXN_STATUS_OK) {
 			if (ft_debug_counters())

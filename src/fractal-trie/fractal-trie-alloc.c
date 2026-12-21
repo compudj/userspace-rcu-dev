@@ -3252,6 +3252,19 @@ long cds_ft_fault_compact_repeat = 1;
 unsigned long cds_ft_fault_compact_refused;
 
 /*
+ * Test-only: fail the commit of a compaction relocation, of a node or
+ * of a cell (ft_compact_fault_commit).
+ * - cds_ft_fault_compact_commit_countdown: the number of relocation
+ *   commits to let pass before the one which fails (-1: off).  One
+ *   commit fails, then the knob turns itself off.
+ * - cds_ft_fault_compact_commit_oom: when non-zero, the commit reports
+ *   MEMORY_ERROR (the engine's sticky out-of-memory mark) instead of
+ *   ABORT (a missed acquire).
+ */
+long cds_ft_fault_compact_commit_countdown = -1;
+int cds_ft_fault_compact_commit_oom;
+
+/*
  * Count of the one-child copies which the rekey canonicalizes, in
  * ft_compress_single_child_if_needed with a record-only glue.  A copy has
  * one child only when the rekey source is a residue.  A residue is a
@@ -3688,6 +3701,7 @@ bool cds_ft_fault_any_armed(void)
 		cds_ft_fault_key_shorter_slot_countdown >= 0 ||
 		cds_ft_fault_replace_countdown >= 0 ||
 		cds_ft_fault_compact_countdown >= 0 ||
+		cds_ft_fault_compact_commit_countdown >= 0 ||
 		cds_ft_fault_removeall_countdown >= 0 ||
 		cds_ft_fault_unlink_refusals > 0 ||
 		cds_ft_fault_merge_reanchor > 0 ||
