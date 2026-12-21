@@ -4021,6 +4021,36 @@ retry_attach:
 			}
 		}
 
+		if (graft_run_first && nil_key_root) {
+			/*
+			 * NIL-key graft: stamp the spliced cell's key-rebuild
+			 * byte BEFORE the cell is fused into dst's ordered
+			 * list.  Once the fused splice publishes the cell, a
+			 * reader that iterates to it rematerializes the key
+			 * via incoming_byte.
+			 *
+			 * The stamp is harmless when the parent is
+			 * compressed: the up-walk ignores it there.
+			 */
+			stamp_meta = ft_cell_core(graft_run_first);
+			stamp_old = stamp_meta->incoming_byte;
+			stamp_meta->incoming_byte = key[key_len - 1];
+		} else if (!nil_key_root && key_len) {
+			/*
+			 * A source root with children keeps its zero-length
+			 * key as a prefix head, now of the key @key.  No
+			 * placement stamps a prefix head, but its cell holds
+			 * the last byte of its key all the same, with the
+			 * list on or off.  src is exclusive, so a plain store
+			 * is enough.
+			 */
+			struct ft_ord_cell *sc = ft_head_set_key_end_byte(
+				dst_ft, ft_dereference_external(
+					src_rmeta->external_nodes),
+				key[key_len - 1], &stamp_old);
+
+			stamp_meta = sc ? ft_cell_core(sc) : NULL;
+		}
 		/*
 		 * Ordered list: arm the run-splice fusion so the NOSPLIT store
 		 * commits the structural attach and the ordered-list splice in ONE
@@ -4029,36 +4059,6 @@ retry_attach:
 		 * back to the standalone two-commit splice below.
 		 */
 		if (graft_run_first) {
-			/*
-			 * NIL-key graft: stamp the spliced cell's key-rebuild
-			 * byte BEFORE the cell is fused into dst's ordered
-			 * list.  Once the fused splice publishes the cell, a
-			 * reader that iterates to it rematerializes the key
-			 * via incoming_byte.
-			 *
-			 * ft_set_parent does not maintain it for externals.
-			 * The stamp is harmless when the parent is
-			 * compressed: the up-walk ignores it there.
-			 */
-			if (nil_key_root) {
-				stamp_meta = ft_cell_core(graft_run_first);
-				stamp_old = stamp_meta->incoming_byte;
-				stamp_meta->incoming_byte = key[key_len - 1];
-			}
-			/*
-			 * A source root with children keeps its zero-length
-			 * key as a prefix head, now of the key @key.  No
-			 * placement stamps a prefix head, but its cell holds
-			 * the last byte of its key all the same.
-			 */
-			else if (key_len) {
-				struct ft_ord_cell *sc = ft_head_set_key_end_byte(
-					dst_ft, ft_dereference_external(
-						src_rmeta->external_nodes),
-					key[key_len - 1], &stamp_old);
-
-				stamp_meta = sc ? ft_cell_core(sc) : NULL;
-			}
 			graft_run.run_first = graft_run_first;
 			graft_run.run_last = graft_run_last;
 			graft_run.pred = graft_pred;
