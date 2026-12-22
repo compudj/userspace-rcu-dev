@@ -34,7 +34,9 @@
  * They can proceed concurrently with mutations. The internal structure
  * is acyclic by construction: no sequence of concurrent updates can
  * introduce a cycle. So all lookups and traversals complete in bounded
- * time.
+ * time.  The exception: beside a rekey, cds_ft_lookup_nth,
+ * cds_ft_lookup_nth_last, cds_ft_iter_skip_forward and
+ * cds_ft_iter_skip_reverse may take a lock (see cds_ft_lookup_nth).
  *
  * The trie supports:
  *
@@ -3074,6 +3076,11 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
+ *
+ * While a rekey runs on the trie, this call may take the writer lock of the
+ * trie, after a few tries without it.  It then waits for the writer which holds
+ * that lock.  Under CDS_FT_WRITER_EXTERNAL_SYNC it takes no such lock: see
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -3106,6 +3113,11 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
+ *
+ * While a rekey runs on the trie, this call may take the writer lock of the
+ * trie, after a few tries without it.  It then waits for the writer which holds
+ * that lock.  Under CDS_FT_WRITER_EXTERNAL_SYNC it takes no such lock: see
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -3135,6 +3147,11 @@ enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
+ *
+ * While a rekey runs on the trie, this call may take the writer lock of the
+ * trie, after a few tries without it.  It then waits for the writer which holds
+ * that lock.  Under CDS_FT_WRITER_EXTERNAL_SYNC it takes no such lock: see
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -3164,6 +3181,11 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
+ *
+ * While a rekey runs on the trie, this call may take the writer lock of the
+ * trie, after a few tries without it.  It then waits for the writer which holds
+ * that lock.  Under CDS_FT_WRITER_EXTERNAL_SYNC it takes no such lock: see
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
 		struct cds_ft_iter *iter,
@@ -3884,11 +3906,17 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *    rekeys out of a rank walk.  Without rank stats, cds_ft_lookup_nth /
  *    _last and cds_ft_iter_skip_forward / _reverse step through the keys
  *    one at a time.  A move that commits during the walk makes it count
- *    the moved keys twice or not at all.  Under the other writer
- *    sync, the library takes its writer lock for the walk while a
- *    move is in flight.  Here it has no lock to take.  With rank stats, a
- *    rank query descends twice, like an exact lookup, so it needs no such
- *    care.
+ *    the moved keys twice or not at all.  Under the other writer syncs, the
+ *    library handles this itself.  The walk checks for a rekey which
+ *    committed during it, and starts again.  After a few failed tries it takes
+ *    the writer lock of the trie.  Here the library has no lock to take.
+ *
+ *    With rank stats, a rekey may run beside these four calls.  They descend
+ *    twice, like an exact lookup.  But a call can start over when two rekeys
+ *    commit during it, wherever they are in the trie.  If rekeys run back to
+ *    back, the call may not return until they pause.  Its read-side critical
+ *    section then stays open too.  So leave gaps between rekeys which are long
+ *    next to one such call, or do not run them beside one.
  *
  * A move also requires an EAGER trie: it re-parents leaves without rewriting an
  * application-stored speculative key.  On a group that opted in, a
@@ -4226,7 +4254,8 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
 /*
  * The group's structural-writer concurrency strategy (MW lock-escalation
  * model, doc/design/mw-writer-lock-escalation-model.md).  Readers are
- * wait-free under every strategy.  The strategy selects only how concurrent
+ * wait-free under every strategy, except for the calls by rank beside a rekey
+ * (see cds_ft_lookup_nth).  The strategy selects only how concurrent
  * structural WRITERS coordinate.
  *
  * CDS_FT_WRITER_LOCK_COARSE: writers serialize under one FT-wide writer lock

@@ -801,9 +801,9 @@ wait with no bound.  So the try is a new public call of `fair-mutex.h`,
   reader's try then fails, and it gives up.
 - The bulk ops.  No reader attempt overlaps a bulk window (section
   5.6.6).  So the re-state walk of section 7.4 never meets a reader
-  store.  With rank stats on, a rank query does not take the FT-wide
-  lock during a move: `ft_rank_walk_exclude_enter`
-  (`ft-ordered-query.h:297`) runs only with rank stats off.  The
+  store.  A rank query with rank stats can take the FT-wide
+  lock during a move (`ft_rank_pair_lock`, `ft-ordered-query.h`).  It
+  releases it before `ft_rank_rd_end`, where the attempt runs.  The
   attempt lengthens the gate's grace period by the reader's spins, at
   most the reader's deadline, plus its takes and stores (section
   5.6.5).

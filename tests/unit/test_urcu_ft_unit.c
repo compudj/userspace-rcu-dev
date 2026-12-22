@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 522 in every build, and 602
+ * NR_TESTS_DLM_FAULT groups counted above: 523 in every build, and 603
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (602 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (603 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (522 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (523 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -63379,7 +63379,8 @@ extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,
 enum {
 	RWF_C_OK = 20, RWF_C_RETRY, RWF_C_FALLBACK, RWF_C_ODD_CAP,
 	RWF_C_RETRY_CAP, RWF_C_RETRIES_0, RWF_C_RETRIES_1, RWF_C_RETRIES_2,
-	RWF_C_RETRIES_3, RWF_C_RETRIES_4, RWF_C_NR
+	RWF_C_RETRIES_3, RWF_C_RETRIES_4,
+	RWF_C_PAIR_PASS2 = 35, RWF_C_PAIR_LOCK, RWF_C_NR
 };
 
 static void rwf_key(unsigned int i, uint8_t *k)
@@ -66597,8 +66598,9 @@ static int test_rank_rewind_rekey(void)
  * retry.
  *
  * Each pass stops at its first skip pointer until one rekey committed.  Then
- * it goes on, and resolves the pointer on the new path of the key which moved.
- * A rekey stops in its commit before the flip.
+ * it resolves the pointer and goes on.  In the skips, the pointer leads to the
+ * key which that rekey moved.  In the lookups by rank, it leads to a key which
+ * stays.  A rekey stops in its commit before the flip.
  *
  *	rekey 0			rekey 1			reader
  *	stops in its commit
@@ -66611,10 +66613,16 @@ static int test_rank_rewind_rekey(void)
  *				commits, returns
  *							goes on
  *
- * The two passes visit different nodes.  The pointer leads both
+ * In the skips, the two passes visit different nodes.  The pointer leads both
  * to the run "mnop", then to the node below it.  Each rekey adds a key to that
  * node, and replaces the node by a copy.  So each pass must record the copy
  * which it went through.
+ *
+ * In the lookups by rank, the two passes visit the same nodes.  The keys move
+ * between two subtrees which a pass only counts, "a" and "c".  The skip
+ * pointer, "bxxxx", sits between them.  So each pass counts the moved key in
+ * both subtrees, and both find the same wrong key.  The query must reject the
+ * pair because two rekeys committed during it.
  *
  * The answer must be right for the keys before, between or after the moves.
  */
@@ -66622,7 +66630,7 @@ static int test_rank_rewind_rekey(void)
 
 static const struct rtr_case {
 	enum rlr_op op;
-	const char *from;	/* the start key of a skip */
+	const char *from;	/* the start key of a skip, or NULL */
 	unsigned int n;
 	const char *src[2], *dst[2];
 	const char *want[3];	/* before, between and after the moves */
@@ -66639,6 +66647,20 @@ static const struct rtr_case {
 		{ "aadyyyy", "aacxxxx" }, { "mnop8", "mnop7" },
 		{ "aadyyyy", "aacxxxx", "aab" },
 		{ "aab", "aacxxxx", "aadyyyy", "aae", "mnop5", "mnop6" },
+	},
+	{
+		RLR_NTH, NULL, 9,
+		{ "aa1", "aa2" }, { "cc1", "cc2" },
+		{ "d2", "d2", "d2" },
+		{ "aa1", "aa2", "aa3", "ab", "bxxxx", "cc8", "cc9", "cd",
+		  "d1", "d2", "d3" },
+	},
+	{
+		RLR_NTH_LAST, NULL, 9,
+		{ "cc8", "cc9" }, { "aa1", "aa2" },
+		{ "Z8", "Z8", "Z8" },
+		{ "Z7", "Z8", "Z9", "aa8", "aa9", "ab", "bxxxx", "cc7", "cc8",
+		  "cc9", "cd" },
 	},
 };
 
@@ -66761,15 +66783,18 @@ static int rtr_run(const struct rtr_case *c)
 	(void) poll(NULL, 0, 100);
 	rcu_thread_online();
 	rcu_read_lock();
-	if (cds_ft_iter_set_key(iter, (const uint8_t *) c->from,
+	if (c->from && (cds_ft_iter_set_key(iter, (const uint8_t *) c->from,
 			strlen(c->from)) != CDS_FT_STATUS_OK ||
-			cds_ft_lookup(rtr.ft, iter) != CDS_FT_STATUS_OK)
+			cds_ft_lookup(rtr.ft, iter) != CDS_FT_STATUS_OK))
 		abort();
 	rtr.pass = 0;
 	rtr_is_reader = true;
-	s = c->op == RLR_SKIP_FWD ?
-		cds_ft_iter_skip_forward(rtr.ft, iter, c->n) :
-		cds_ft_iter_skip_reverse(rtr.ft, iter, c->n);
+	s = c->op == RLR_NTH ? cds_ft_lookup_nth(rtr.ft, iter, c->n) :
+		c->op == RLR_NTH_LAST ?
+			cds_ft_lookup_nth_last(rtr.ft, iter, c->n) :
+		c->op == RLR_SKIP_FWD ?
+			cds_ft_iter_skip_forward(rtr.ft, iter, c->n) :
+			cds_ft_iter_skip_reverse(rtr.ft, iter, c->n);
 	rtr_is_reader = false;
 	if (s == CDS_FT_STATUS_OK && cds_ft_iter_get_key(iter,
 			(uint8_t *) key, sizeof(key) - 1, &len) !=
@@ -66795,7 +66820,7 @@ static int rtr_run(const struct rtr_case *c)
 			break;
 	if (i == CAA_ARRAY_SIZE(c->want)) {
 		fprintf(stderr, "rank_two_rekeys: op %d from \"%s\" n %u: "
-			"%s \"%s\"\n", (int) c->op, c->from,
+			"%s \"%s\"\n", (int) c->op, c->from ? c->from : "",
 			c->n, cds_ft_status_to_string(s), key);
 		ret = -1;
 	}
@@ -66826,6 +66851,133 @@ static int test_rank_two_rekeys(void)
 	_cds_ft_debug_two_descents_set_hook(NULL);
 	_cds_ft_debug_skip_reanchor_set_hook(NULL);
 	_cds_ft_debug_commit_window_set_hook(NULL);
+	return ret;
+}
+
+/*
+ * Test that a rank query ends beside a stream of rekeys which never lets a
+ * pair of passes succeed.  It must take the FT-wide lock after a few pairs.
+ *
+ * One thread does it all.  The gate is up, and each skip pointer which a pass
+ * meets adds two commits to the count of rekey commits.  So each pass seems to
+ * run beside two rekeys.  Under the lock the query makes one pass, and does not
+ * read the count.  Without that exit, the query would retry until the hook
+ * stops after RRS_MAX calls.
+ *
+ * Then add the commits during pass 1 only.  The query must accept pass 2, and
+ * end after one pair without the lock.
+ */
+#define RRS_MAX		1000
+/* 3 pairs and the pass under the lock, with at most 3 skip pointers each */
+#define RRS_BOUND	(7 * 3)
+
+static struct cds_ft *rrs_ft;
+static unsigned int rrs_calls;
+static unsigned long rrs_seq;	/* the count, which only goes up */
+static bool rrs_pass1_only, rrs_pass1_done;
+
+static void rrs_two_descents_hook(struct cds_ft *ft)
+{
+	if (ft == rrs_ft)
+		rrs_pass1_done = true;
+}
+
+static void rrs_reanchor_hook(struct cds_ft *ft,
+		const void *skip_ptr __attribute__((unused)))
+{
+	if (ft != rrs_ft || rrs_calls >= RRS_MAX ||
+			(rrs_pass1_only && rrs_pass1_done))
+		return;
+	rrs_calls++;
+	rrs_seq += 4;
+	_cds_ft_debug_rank_walk_seq_set(ft, rrs_seq);
+}
+
+static int test_rank_rekey_stream(void)
+{
+	static const char *const keys[] = { "a1", "bxxxx", "c1", "c2" };
+	static const char *const want[] = { "c1", "bxxxx", "c1", "bxxxx" };
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	unsigned int i;
+	int run, ret = 0;
+
+	if (!_cds_ft_debug_skip_reanchor_set_hook ||
+			!_cds_ft_debug_two_descents_set_hook) {
+		diag("rank_rekey_stream: needs an rcu-debug build with "
+			"skip-compressed nodes; skipped");
+		return 0;
+	}
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 256) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0 ||
+			cds_ft_create(group, NULL, &rrs_ft) < 0 ||
+			cds_ft_iter_create(rrs_ft, &iter) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	rcu_read_lock();
+	for (i = 0; i < CAA_ARRAY_SIZE(keys); i++)
+		if (cds_ft_insert(rrs_ft, (const uint8_t *) keys[i],
+				strlen(keys[i]), &node_alloc(i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();
+	_cds_ft_debug_move_gate_enter(rrs_ft);
+	for (run = 0; run < 2 * RLR_NR_OPS; run++) {
+		int op = run % RLR_NR_OPS;
+		unsigned long c0[RWF_C_NR], c1[RWF_C_NR];
+		unsigned long nr_lock, nr_pass2;
+		const char *from = op == RLR_SKIP_FWD ? "a1" : "c2";
+		enum cds_ft_status s;
+		char key[16];
+		size_t len = 0;
+
+		rcu_read_lock();
+		if (cds_ft_iter_set_key(iter, (const uint8_t *) from,
+				strlen(from)) != CDS_FT_STATUS_OK ||
+				cds_ft_lookup(rrs_ft, iter) != CDS_FT_STATUS_OK)
+			abort();
+		rrs_calls = 0;
+		rrs_pass1_only = run >= RLR_NR_OPS;
+		rrs_pass1_done = false;
+		_cds_ft_debug_rank_pass_counts(c0, RWF_C_NR);
+		_cds_ft_debug_two_descents_set_hook(rrs_two_descents_hook);
+		_cds_ft_debug_skip_reanchor_set_hook(rrs_reanchor_hook);
+		s = op == RLR_NTH ? cds_ft_lookup_nth(rrs_ft, iter, 2) :
+			op == RLR_NTH_LAST ?
+				cds_ft_lookup_nth_last(rrs_ft, iter, 2) :
+			op == RLR_SKIP_FWD ?
+				cds_ft_iter_skip_forward(rrs_ft, iter, 2) :
+				cds_ft_iter_skip_reverse(rrs_ft, iter, 2);
+		_cds_ft_debug_skip_reanchor_set_hook(NULL);
+		_cds_ft_debug_two_descents_set_hook(NULL);
+		_cds_ft_debug_rank_pass_counts(c1, RWF_C_NR);
+		nr_lock = c1[RWF_C_PAIR_LOCK] - c0[RWF_C_PAIR_LOCK];
+		nr_pass2 = c1[RWF_C_PAIR_PASS2] - c0[RWF_C_PAIR_PASS2];
+		if (s == CDS_FT_STATUS_OK && cds_ft_iter_get_key(iter,
+				(uint8_t *) key, sizeof(key) - 1, &len) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		key[len] = '\0';
+		rcu_read_unlock();
+		if (s != CDS_FT_STATUS_OK || strcmp(key, want[op]) ||
+				!rrs_calls || rrs_calls > RRS_BOUND ||
+				nr_lock != !rrs_pass1_only ||
+				nr_pass2 != rrs_pass1_only) {
+			fprintf(stderr, "rank_rekey_stream: op %d: %s \"%s\", "
+				"%u calls of the hook, lock %lu, pass 2 alone "
+				"%lu\n", run, cds_ft_status_to_string(s), key,
+				rrs_calls, nr_lock, nr_pass2);
+			ret = -1;
+		}
+	}
+	_cds_ft_debug_move_gate_exit(rrs_ft);
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(rrs_ft, group) < 0)
+		ret = -1;
 	return ret;
 }
 
@@ -67562,6 +67714,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_graft_displaced_leaf_race);
 	RUN_TEST(test_rank_rewind_rekey);
 	RUN_TEST(test_rank_two_rekeys);
+	RUN_TEST(test_rank_rekey_stream);
 
 	rcu_barrier();
 	rcu_unregister_thread();

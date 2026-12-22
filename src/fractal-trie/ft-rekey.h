@@ -9959,9 +9959,9 @@ listoff_cells_done:
 	 * THE INVARIANT: every store of a rekey which a reader can see lies
 	 * inside this one ft_flip_txn_commit().  Every arm before it only
 	 * records into @txn (record_only), or stores into nodes which no reader
-	 * can reach yet.  An unlocked rank walk relies on it.  A store outside
-	 * the bracket would change what the walk sees with no change of the
-	 * count.
+	 * can reach yet.  An unlocked rank walk relies on it, and so does
+	 * ft_rank_pair_ok().  A store outside the bracket would change what
+	 * they see with no change of the count.
 	 *
 	 * These checks abort on a break of the invariant, in rcu-debug builds
 	 * only:

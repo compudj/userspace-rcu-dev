@@ -11267,8 +11267,9 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 		!defined(FT_RED_RANK_WALK_NOSEQ)
 	/*
 	 * A rekey's commit must run between ft_rank_walk_seq_enter() and
-	 * ft_rank_walk_seq_exit().  Otherwise an unlocked rank walk which
-	 * crosses the commit passes its check.
+	 * ft_rank_walk_seq_exit().  Otherwise a rank query which crosses the
+	 * commit passes its check (ft_rank_walk_seq_valid(),
+	 * ft_rank_pair_ok()).
 	 */
 	if (caa_unlikely(ft_rank_walk_seq_rekey == ft) && !ft->exclusive &&
 			!(ft->rank_walk_seq & 1)) {

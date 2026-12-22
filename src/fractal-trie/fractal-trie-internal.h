@@ -3804,11 +3804,14 @@ struct cds_ft {
 	 * Rekey commit sequence count.  A rekey makes it odd just before its
 	 * commit and even just after.  The writer exclusion is held across
 	 * both: the FT-wide lock, or the application's lock on an EXTERNAL_SYNC
-	 * trie.  Only a rank walk without rank statistics reads it, and only
-	 * while a move is in flight (ft_rank_walk_begin).  A rekey writes it
-	 * twice, and these writes should not invalidate the line of the
-	 * read-mostly fields above.  So it starts its own cache line.  Keep it
-	 * the last field, so that no other field shares that line.
+	 * trie.  Two kinds of rank query read it, on the path they take while a
+	 * move is in flight:
+	 *   - without rank statistics, the rank walk (ft_rank_walk_begin());
+	 *   - with rank statistics, the two-pass loops (ft_rank_pair_ok()).
+	 * A rekey writes it twice, and these writes should not invalidate the
+	 * line of the read-mostly fields above.  So it starts its own cache
+	 * line.  Keep it the last field, so that no other field shares that
+	 * line.
 	 */
 	unsigned long rank_walk_seq
 		__attribute__((aligned(CAA_CACHE_LINE_SIZE)));
@@ -5753,6 +5756,12 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
  * (cmm_smp_rmb) sits between the two passes, in each two-pass loop.  Then
  * agreement means neither pass was torn (doc/litmus, FT-twodesc).
  *
+ * A rank pass is an exception: two torn passes can agree.  It reads the key
+ * counts of subtrees which it does not visit, and a move changes such a count
+ * in place.  Two moves, one during each pass, can then tear both passes over
+ * the same nodes.  So the rank loops also check the count of rekey commits.
+ * See TWO COMMITS IN ONE PAIR in ft-ordered-query.h.
+ *
  * The witness compares IDENTITY, not value:
  *   - a move COWs its stitch points, so a moved subtree's junction and top
  *     get FRESH addresses;
@@ -5924,15 +5933,19 @@ unsigned long ft_move_window(const struct cds_ft *ft)
  * one increment is lost.
  *
  * Ordering.  Enter stores the odd value, then its write barrier orders that
- * store before the commit's stores.  It pairs with the read barrier of
- * ft_rank_walk_seq_valid().  A walk which saw a commit's store then sees the
- * odd value, or a later one.  A release store cannot do this, because it orders
- * earlier accesses, not later ones.  Exit stores the even value with release,
- * which orders the commit's stores before it.  It pairs with the acquire load
- * of ft_rank_walk_seq_read().  A walk which starts from that value sees every
- * store of the commit.
+ * store before the commit's stores.  It pairs with the read barriers of
+ * ft_rank_walk_seq_valid() and ft_rank_pair_ok().  A reader which saw a
+ * commit's store then sees the odd value, or a later one.  A release store
+ * cannot do this, because it orders earlier accesses, not later ones.
  *
- * An exclusive trie takes neither call: its rank walk reads no count.
+ * Both stores are also releases, and pair with the acquire load of
+ * ft_rank_walk_seq_read().  Exit orders its own commit's stores before the even
+ * value.  Enter orders the stores of the previous rekeys before the odd value:
+ * a pair of rank passes can start from an odd count, and must then see those
+ * rekeys whole.
+ *
+ * A rekey of an exclusive trie makes neither call.  No other thread uses the
+ * trie, so no reader needs the count.
  *
  * The count is an unsigned long, and a rekey adds 2.  On a 32-bit build
  * it wraps after 2^31 rekeys.  A walk which spans exactly a multiple of
@@ -5978,7 +5991,7 @@ void ft_rank_walk_seq_enter(struct cds_ft *ft)
 	urcu_assert_debug(ft->external_sync || ft_wlock_held == ft);
 	if (caa_unlikely(seq & 1))
 		ft_rank_walk_seq_fatal(ft, seq);
-	uatomic_store(&ft->rank_walk_seq, seq + 1, CMM_RELAXED);
+	uatomic_store(&ft->rank_walk_seq, seq + 1, CMM_RELEASE);
 	cmm_smp_wmb();
 #else
 	(void) ft;
@@ -5997,12 +6010,17 @@ void ft_rank_walk_seq_exit(struct cds_ft *ft)
 }
 
 /*
- * The reader side.  ft_rank_walk_seq_read() returns the count before a
- * walk.  An odd count means that a commit is under way, so the try fails
- * before it walks.  Its acquire orders that load before the walk's loads.
- * ft_rank_walk_seq_valid() returns true if the count still equals @seq.
- * Then no commit began or ended since @seq was read.  Its read barrier
- * orders the walk's loads before the second load of the count.
+ * The reader side.  ft_rank_walk_seq_read() returns the count before a walk or
+ * a rank pass.  Its acquire orders that load before the loads which follow.  An
+ * odd count means that a commit is under way.
+ *
+ * A rank walk needs an even count, and the same count after it.
+ * ft_rank_walk_seq_valid() returns true if the count still equals @seq: no
+ * commit began or ended since @seq was read.  Its read barrier orders the
+ * walk's loads before the second load of the count.
+ *
+ * A pair of rank passes accepts one commit, so it may start from an odd count
+ * (ft_rank_pair_ok()).
  */
 static inline
 unsigned long ft_rank_walk_seq_read(const struct cds_ft *ft)
