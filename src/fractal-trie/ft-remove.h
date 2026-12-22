@@ -8617,6 +8617,45 @@ bool ft_rm_miss_unconfirmed(struct cds_ft *ft, const struct ft_lock_ctx *lctx,
 #endif
 }
 
+/*
+ * Return true when a key of @key_len bytes ends above @holder_flag.  Such a
+ * key is not the key of any node which @holder_flag holds.
+ *
+ * A remove reserves its txn records from @key_len, for a count walk over
+ * @key_len + 1 nodes.  The walk goes from @holder_flag to the root.  So a
+ * holder deeper than @key_len needs more records than the remove reserves.
+ *
+ * Return false without a climb where the reserve is always large enough:
+ *  - without rank statistics, there is no count walk;
+ *  - with fixed-length keys, @key_len is the length of every key.
+ *
+ * The climb takes no lock.  Its result stays right until the remove ends,
+ * because the depth of @holder_flag does not change:
+ *  - a point writer does not change the depth of an internal node;
+ *  - no bulk op moves a node during the remove (see
+ *    ft_point_needs_rederive).
+ */
+static
+bool ft_rm_key_above_holder(struct cds_ft *ft,
+		struct cds_ft_inode_flag *holder_flag, size_t key_len)
+{
+	struct cds_ft_inode_flag *nf = holder_flag;
+	size_t depth = 0;
+
+	if (caa_likely(!ft->rank_stats ||
+			ft->group->key_len != CDS_FT_LEN_VARIABLE))
+		return false;
+	for (;;) {
+		nf = ft_parent_node(ft_load_resolved(
+			ft_flag_to_metadata(ft, nf)->parent_word));
+		if (!nf)
+			return false;
+		depth += ft_node_span(ft, nf);
+		if (depth > key_len)
+			return true;
+	}
+}
+
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * Count the removes of a prefix key which retry before the count walk.
@@ -8945,6 +8984,23 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 	struct ft_lock_ctx lctx;
 
 	ft_lock_ctx_init(&lctx, NULL, op);
+
+	/*
+	 * Refuse a key which ends above @node's holder.  It is not @node's
+	 * key, and the txns below reserve too few records for it.  The retry
+	 * loop of cds_ft_remove() then finds that the iterator is not on
+	 * @node, and returns NOT_FOUND.
+	 *
+	 * Skip the check for a duplicate which is not the head.  Its
+	 * @holder_flag is its predecessor in the chain, and its remove
+	 * changes no key count.
+	 */
+	if (!ft_node_external(holder_flag) && caa_unlikely(
+			ft_rm_key_above_holder(ft, holder_flag, key_len))) {
+		FT_DBG_RETRY_SITE();
+		*need_retry = true;
+		return CDS_FT_STATUS_OK;	/* wrapper retries */
+	}
 
 	/*
 	 * ★ DERIVE -> SELECT -> COMPARE window (-DFT_DELAY_INJECT only; a no-op
@@ -9775,8 +9831,8 @@ enum cds_ft_status cds_ft_remove(struct cds_ft *ft,
 		 * the iterator.  An iterator on another key can make every
 		 * attempt refuse the same way.  This check is then the
 		 * loop's only exit.  The two refusals:
-		 *  - a key shorter than @node's depth fails the detach's
-		 *    depth check;
+		 *  - a key shorter than @node's depth fails
+		 *    ft_rm_key_above_holder(), or the detach's depth check;
 		 *  - a last byte which names another slot misses @node.
 		 *
 		 * Check from the third retry on: most retries under

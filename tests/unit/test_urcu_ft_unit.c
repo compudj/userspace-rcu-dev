@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (610 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (611 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (530 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (531 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -38280,6 +38280,124 @@ static int test_remove_iter_off_node_key(void)
 }
 
 /*
+ * With rank statistics, a remove through an iterator whose key is much
+ * shorter than the node's key returns NOT_FOUND, and the node stays.  A
+ * remove through the node's own key then returns OK.
+ *
+ * The keys are runs of 'a' of 1 to RSI_DEPTH bytes, so each byte is one
+ * level.  A remove sizes its transaction from the length of the iterator's
+ * key, at a different place for each of these nodes:
+ *  - "leaf": the node of the longest key.  The iterator's key has RSI_SHORT
+ *    bytes.  Its last byte is also 'a', so it names the node's slot;
+ *  - "prefix, one child": the node of the key of RSI_MID bytes.  The
+ *    iterator's key is empty;
+ *  - "prefix, two children": the same, with one more key below that node.
+ *    It ends with 'b'.
+ *
+ * Each case runs with the ordered list on and off, with each writer sync
+ * mode, and on a shared and an exclusive trie.
+ */
+#define RSI_DEPTH	100
+#define RSI_MID		60
+#define RSI_SHORT	8
+
+static int rsi_run(int where, bool list, enum cds_ft_writer_sync sync,
+		bool exclusive)
+{
+	static const char *const name[] = { "leaf", "prefix, one child",
+		"prefix, two children" };
+	struct ft_test_node *n[RSI_DEPTH + 1], *target;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	uint8_t key[RSI_DEPTH + 1];
+	enum cds_ft_status s, s2;
+	size_t len = where ? RSI_MID : RSI_DEPTH;
+	unsigned long nr = RSI_DEPTH + (where == 2);
+	struct cds_ft *ft;
+	int i, ret = 0;
+
+	memset(key, 'a', sizeof(key));
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr, sync) < 0 ||
+			cds_ft_group_create(attr, &group) < 0 ||
+			cds_ft_create(group, NULL, &ft) < 0 ||
+			cds_ft_iter_create(ft, &iter) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	if (!exclusive)
+		cds_ft_make_shared(ft);
+	rcu_read_lock();
+	for (i = 1; i <= RSI_DEPTH; i++) {
+		n[i] = node_alloc(i);
+		if (cds_ft_insert(ft, key, i, &n[i]->node) != CDS_FT_STATUS_OK)
+			abort();
+	}
+	if (where == 2) {
+		key[RSI_MID] = 'b';
+		if (cds_ft_insert(ft, key, RSI_MID + 1,
+				&node_alloc(0)->node) != CDS_FT_STATUS_OK)
+			abort();
+		key[RSI_MID] = 'a';
+	}
+	target = n[len];
+	cds_ft_iter_set_key(iter, key, where ? 0 : RSI_SHORT);
+	/*
+	 * Look the key up first.  Otherwise the remove does this lookup
+	 * itself, and returns NOT_FOUND before it reads the node's holder.
+	 */
+	(void) cds_ft_lookup(ft, iter);
+	s = cds_ft_remove(ft, iter, &target->node);
+	if (s != CDS_FT_STATUS_NOT_FOUND || cds_ft_count_keys(ft) != nr)
+		ret = -1;
+	cds_ft_iter_set_key(iter, key, len);
+	s2 = cds_ft_lookup(ft, iter);
+	if (s2 != CDS_FT_STATUS_OK || cds_ft_iter_node(iter) != &target->node)
+		ret = -1;
+	else {
+		s2 = cds_ft_remove(ft, iter, &target->node);
+		if (s2 != CDS_FT_STATUS_OK || cds_ft_count_keys(ft) != nr - 1)
+			ret = -1;
+		else
+			node_free_rcu(target);
+	}
+	rcu_read_unlock();
+	if (ret)
+		fprintf(stderr, "remove_short_iter_key: %s, list %d, sync %d, "
+			"exclusive %d: %s, then %s\n", name[where], list,
+			(int) sync, exclusive,
+			cds_ft_status_to_string(s), cds_ft_status_to_string(s2));
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_remove_short_iter_key(void)
+{
+	static const enum cds_ft_writer_sync sync[] = {
+		CDS_FT_WRITER_LOCK_FINE, CDS_FT_WRITER_LOCK_COARSE,
+		CDS_FT_WRITER_EXTERNAL_SYNC,
+	};
+	unsigned int i;
+	int where, list, ret = 0;
+
+	for (where = 0; where < 3; where++) {
+		for (list = 0; list < 2; list++) {
+			for (i = 0; i < CAA_ARRAY_SIZE(sync); i++) {
+				if (rsi_run(where, list, sync[i], false))
+					ret = -1;
+				if (rsi_run(where, list, sync[i], true))
+					ret = -1;
+			}
+		}
+	}
+	return ret;
+}
+
+/*
  * cds_ft_cell_get_key and cds_ft_node_get_key after keys left their cells,
  * all in one read-side critical section.  On an external-sync trie a rekey
  * waits for no grace period.  So the test can run two rekeys while it
@@ -68382,6 +68500,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_short_stored_key_len_move);
 	RUN_TEST(test_stored_key_len_move_limit);
 	RUN_TEST(test_remove_iter_off_node_key);
+	RUN_TEST(test_remove_short_iter_key);
 	RUN_TEST(test_get_key_retired_cell);
 	RUN_TEST(test_merge_at_fixed_prefix_too_long);
 	RUN_TEST(test_node_misaligned);
