@@ -432,6 +432,7 @@ enum cds_ft_status ft_lookup_iter_precise_coherent_sc(struct cds_ft *ft,
 	memcpy(search, iter_key(iter), klen);
 	status = ft_lookup_two_descents(ft, search, klen, FT_KEY_READABLE_PAD,
 			NULL, iter, FT_PREFIX_TRACK_NONE, NULL, NULL, false, true);
+	ft_iter_carry_key(iter);
 	FT_TP(lookup_exit, (int) status);
 	return status;
 }
@@ -457,6 +458,7 @@ enum cds_ft_status ft_lookup_iter_precise_coherent_nosc(struct cds_ft *ft,
 	memcpy(search, iter_key(iter), klen);
 	status = ft_lookup_two_descents(ft, search, klen, FT_KEY_READABLE_PAD,
 			NULL, iter, FT_PREFIX_TRACK_NONE, NULL, NULL, false, false);
+	ft_iter_carry_key(iter);
 	FT_TP(lookup_exit, (int) status);
 	return status;
 }
@@ -735,8 +737,10 @@ enum cds_ft_status ft_lookup_partial_iter_two_descents(struct cds_ft *ft,
 			FT_KEY_READABLE_PAD, NULL, iter,
 			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node,
 			false, skip_compressed);
-	return ft_lookup_partial_iter_finish(status, partial_len, partial_node,
-			iter);
+	status = ft_lookup_partial_iter_finish(status, partial_len,
+			partial_node, iter);
+	ft_iter_carry_key(iter);
+	return status;
 }
 
 static
@@ -1049,8 +1053,10 @@ enum cds_ft_status ft_lookup_longest_match_iter_two_descents(
 			FT_KEY_READABLE_PAD, NULL, iter,
 			FT_PREFIX_TRACK_LONGEST, &longest_len, &match_node,
 			false, skip_compressed);
-	return ft_lookup_longest_match_iter_finish(ret, longest_len,
+	ret = ft_lookup_longest_match_iter_finish(ret, longest_len,
 			match_node, iter);
+	ft_iter_carry_key(iter);
+	return ret;
 }
 
 static

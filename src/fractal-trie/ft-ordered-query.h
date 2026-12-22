@@ -717,7 +717,7 @@ enum cds_ft_status ft_rank_walk_steps(struct cds_ft *ft,
 		}
 	}
 	/*
-	 * Do not confirm the position (ft_ineq_carry_traversed_key()).  A step
+	 * Do not confirm the position (ft_iter_carry_key()).  A step
 	 * can hop cells from a cached position, and leave the old key in the
 	 * iterator.  It does so once the gate went down, or as the first step
 	 * from the position held on entry (see ft_rank_walk_try_step()).  A
@@ -818,9 +818,10 @@ void ft_rank_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 		ft_witness_init_try(&wit, &t);
 		(void) pass(ft, iter, n, &wit);
 		if (caa_likely(ft_rank_pass_ok(ft, &t, &wit)))
-			return;
+			break;
 		ft_rank_saved_key_restore(iter, &saved);
 	}
+	ft_iter_carry_key(iter);
 }
 
 /*
@@ -1679,6 +1680,7 @@ void ft_rank_skip_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 		ft_witness_init_try(&wit, &t);
 		(void) pass(ft, iter, n, &wit);
 	} while (caa_unlikely(!ft_rank_pass_ok(ft, &t, &wit)));
+	ft_iter_carry_key(iter);
 }
 
 /*

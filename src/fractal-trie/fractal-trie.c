@@ -534,6 +534,17 @@ void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *))
 }
 
 /*
+ * TEST/DEBUG: set ft_iter_epilogue_hook to @fn, or remove it with NULL.  Set it
+ * while no other thread uses an iterator: each iterator op of a debug build
+ * reads the hook with a plain load.
+ */
+void _cds_ft_debug_iter_epilogue_set_hook(void (*fn)(struct cds_ft *));
+void _cds_ft_debug_iter_epilogue_set_hook(void (*fn)(struct cds_ft *))
+{
+	ft_iter_epilogue_hook = fn;
+}
+
+/*
  * TEST/DEBUG: set ft_commit_window_hook to @fn, or remove it with NULL.
  * @fn runs in each commit which parks proxies (two records or more),
  * after the park and before the flip.  Set it while no writer runs:

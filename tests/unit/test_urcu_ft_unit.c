@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (602 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (603 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (522 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (523 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -355,6 +355,8 @@ extern void _cds_ft_debug_two_descents_set_hook(void (*fn)(struct cds_ft *))
 extern void _cds_ft_debug_commit_window_set_hook(void (*fn)(struct cds_ft *))
 	__attribute__((weak));
 extern void _cds_ft_debug_commit_flipped_set_hook(void (*fn)(struct cds_ft *))
+	__attribute__((weak));
+extern void _cds_ft_debug_iter_epilogue_set_hook(void (*fn)(struct cds_ft *))
 	__attribute__((weak));
 extern void _cds_ft_debug_skip_reanchor_set_hook(void (*fn)(struct cds_ft *ft,
 	const void *skip_ptr)) __attribute__((weak));
@@ -66986,6 +66988,235 @@ static int test_rank_query_in_rekey_commit(void)
 	return ret;
 }
 
+/*
+ * Test cds_ft_next() and cds_ft_prev() after an op which ends while a rekey
+ * moves the key it found.
+ *
+ * The op starts while the move gate is up, and finds "b1".  Before it ends, a
+ * rekey moves "b" to "y", and the gate goes down.  The op returns "b1", which
+ * is right: the rekey committed after the op found it.  But the node is now at
+ * "y1". The next step must start from the key "b1", not from the node.  So
+ * cds_ft_next() must return "c1", and cds_ft_prev() must return "a1".  From
+ * the node, they would skip every key in between.
+ *
+ * A hook runs at the end of each op, before it decides whether the iterator
+ * keeps its position (_cds_ft_debug_iter_epilogue_set_hook).  An op can run it
+ * more than once.  So run each op several times, and let the rekey commit in
+ * the first call of the hook, then in the second one, and so on.  If the op
+ * then starts over, it returns an answer from after the move.  The test skips
+ * such a run.  Each op must have one run which is not skipped, except
+ * cds_ft_lookup_nth and the skip without rank statistics: there, every try
+ * which the rekey crosses starts over.
+ */
+#define NRE_MAX_CALLS	4
+
+enum nre_op {
+	NRE_LOOKUP, NRE_PARTIAL, NRE_LONGEST, NRE_LE, NRE_GE, NRE_NTH,
+	NRE_NTH_LAST, NRE_SKIP_FWD, NRE_SKIP_REV, NRE_NR_OPS
+};
+static const char *const nre_name[NRE_NR_OPS] = {
+	"lookup", "lookup_partial", "lookup_longest_match", "lookup_le",
+	"lookup_ge", "lookup_nth", "lookup_nth_last", "skip_forward",
+	"skip_reverse",
+};
+
+static struct nre_ctx {
+	struct cds_ft *ft;
+	pthread_t reader;
+	int armed;
+	int calls;		/* calls of the hook in this op */
+	int fire_at;		/* the call which lets the rekey commit */
+	int go, moved, err;
+} nre;
+
+static void *nre_rekey(void *arg __attribute__((unused)))
+{
+	rcu_register_thread();
+	rcu_thread_offline();
+	while (!uatomic_load(&nre.go, CMM_ACQUIRE))
+		caa_cpu_relax();
+	rcu_thread_online();
+	if (cds_ft_rekey_graft(nre.ft, (const uint8_t *) "y", 1,
+			(const uint8_t *) "b", 1) != CDS_FT_STATUS_OK)
+		nre.err = 1;
+	uatomic_store(&nre.moved, 1, CMM_RELEASE);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void nre_hook(struct cds_ft *ft)
+{
+	if (ft != nre.ft || !nre.armed ||
+			!pthread_equal(pthread_self(), nre.reader) ||
+			nre.calls++ != nre.fire_at)
+		return;
+	uatomic_store(&nre.go, 1, CMM_RELEASE);
+	while (!uatomic_load(&nre.moved, CMM_ACQUIRE))
+		caa_cpu_relax();
+	_cds_ft_debug_move_gate_only_exit(ft);
+}
+
+static enum cds_ft_status nre_do(struct cds_ft_iter *it, enum nre_op op)
+{
+	const char *key = op == NRE_PARTIAL || op == NRE_LONGEST ? "b1zz" :
+		op == NRE_SKIP_FWD ? "a1" : op == NRE_SKIP_REV ? "c1" : "b1";
+	enum cds_ft_status s;
+
+	if (cds_ft_iter_set_key(it, (const uint8_t *) key, strlen(key)) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	if ((op == NRE_SKIP_FWD || op == NRE_SKIP_REV) &&
+			cds_ft_lookup(nre.ft, it) != CDS_FT_STATUS_OK)
+		abort();
+	nre.armed = 1;
+	switch (op) {
+	case NRE_LOOKUP:
+		s = cds_ft_lookup(nre.ft, it);
+		break;
+	case NRE_PARTIAL:
+		s = cds_ft_lookup_partial(nre.ft, it);
+		break;
+	case NRE_LONGEST:
+		s = cds_ft_lookup_longest_match(nre.ft, it);
+		break;
+	case NRE_LE:
+		s = cds_ft_lookup_le(nre.ft, it);
+		break;
+	case NRE_GE:
+		s = cds_ft_lookup_ge(nre.ft, it);
+		break;
+	case NRE_NTH:
+		s = cds_ft_lookup_nth(nre.ft, it, 1);
+		break;
+	case NRE_NTH_LAST:
+		s = cds_ft_lookup_nth_last(nre.ft, it, 3);
+		break;
+	case NRE_SKIP_FWD:
+		s = cds_ft_iter_skip_forward(nre.ft, it, 1);
+		break;
+	default:
+		s = cds_ft_iter_skip_reverse(nre.ft, it, 1);
+	}
+	nre.armed = 0;
+	return s;
+}
+
+/* Copy the key of @it to @key, or an empty string if @s is not OK. */
+static void nre_key(struct cds_ft_iter *it, enum cds_ft_status s, char key[16])
+{
+	size_t len = 0;
+
+	if (s == CDS_FT_STATUS_OK && cds_ft_iter_get_key(it, (uint8_t *) key, 15,
+			&len) != CDS_FT_STATUS_OK)
+		abort();
+	key[len] = '\0';
+}
+
+/* Return -1 on a wrong step, 1 if the run checked a step, else 0. */
+static int nre_run(enum nre_op op, int fire_at, bool prev, bool stats,
+		bool list)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1", "e1" };
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *it;
+	enum cds_ft_status s;
+	char key[16], step[16];
+	pthread_t th;
+	unsigned int i;
+	int ret = 0;
+
+	memset(&nre, 0, sizeof(nre));
+	nre.reader = pthread_self();
+	nre.fire_at = fire_at;
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, stats) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0 ||
+			cds_ft_create(group, NULL, &nre.ft) < 0 ||
+			cds_ft_iter_create(nre.ft, &it) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	cds_ft_make_shared(nre.ft);
+	cds_ft_iter_set_cache_mode(it, CDS_FT_ITER_CACHED);
+	rcu_read_lock();
+	for (i = 0; i < CAA_ARRAY_SIZE(keys); i++)
+		if (cds_ft_insert(nre.ft, (const uint8_t *) keys[i], 2,
+				&node_alloc(i)->node) != CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();
+	if (pthread_create(&th, NULL, nre_rekey, NULL))
+		abort();
+	_cds_ft_debug_move_gate_only_enter(nre.ft);
+	_cds_ft_debug_iter_epilogue_set_hook(nre_hook);
+	rcu_read_lock();
+	s = nre_do(it, op);
+	nre_key(it, s, key);
+	if (nre.moved && !strcmp(key, "b1")) {
+		s = prev ? cds_ft_prev(nre.ft, it) : cds_ft_next(nre.ft, it);
+		nre_key(it, s, step);
+		ret = 1;
+		if (strcmp(step, prev ? "a1" : "c1")) {
+			fprintf(stderr, "next_after_rekey_in_epilogue: %s, "
+				"stats %d list %d, call %d: %s gave \"%s\"\n",
+				nre_name[op], stats, list, fire_at,
+				prev ? "prev" : "next", step);
+			ret = -1;
+		}
+	}
+	rcu_read_unlock();
+	_cds_ft_debug_iter_epilogue_set_hook(NULL);
+	if (!nre.moved) {		/* the hook did not fire */
+		_cds_ft_debug_move_gate_only_exit(nre.ft);
+		uatomic_store(&nre.go, 1, CMM_RELEASE);
+	}
+	rcu_thread_offline();
+	pthread_join(th, NULL);
+	rcu_thread_online();
+	if (nre.err)
+		ret = -1;
+	cds_ft_iter_destroy(it);
+	if (drain_and_destroy(nre.ft, group) < 0)
+		ret = -1;
+	return ret;
+}
+
+static int test_next_after_rekey_in_epilogue(void)
+{
+	int op, mode, call, prev, ret = 0;
+
+	if (!_cds_ft_debug_iter_epilogue_set_hook) {
+		diag("next_after_rekey_in_epilogue: needs an rcu-debug build; "
+			"skipped");
+		return 0;
+	}
+	for (op = 0; op < NRE_NR_OPS; op++) {
+		for (mode = 0; mode < 4; mode++) {
+			bool stats = mode & 1, list = mode & 2;
+			int checked = 0;
+
+			for (call = 0; call < NRE_MAX_CALLS; call++) {
+				for (prev = 0; prev < 2; prev++) {
+					int r = nre_run((enum nre_op) op, call,
+						prev, stats, list);
+
+					if (r < 0)
+						ret = -1;
+					checked += r != 0;
+				}
+			}
+			if (!checked && (stats || op < NRE_NTH)) {
+				fprintf(stderr, "next_after_rekey_in_epilogue: "
+					"%s, stats %d list %d: no step checked"
+					"\n", nre_name[op], stats, list);
+				ret = -1;
+			}
+		}
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -67719,6 +67950,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_two_rekeys);
 	RUN_TEST(test_rank_rekey_stream);
 	RUN_TEST(test_rank_query_in_rekey_commit);
+	RUN_TEST(test_next_after_rekey_in_epilogue);
 
 	rcu_barrier();
 	rcu_unregister_thread();

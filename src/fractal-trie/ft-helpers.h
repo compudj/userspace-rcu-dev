@@ -795,6 +795,15 @@ void ft_iter_drop_position_keep_key(struct cds_ft_iter *iter)
 	iter->path_len = 0;
 }
 
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * Test hook (_cds_ft_debug_iter_epilogue_set_hook): called at the start of
+ * iter_auto_invalidate_cache(), before it reads the move gate.  A test uses it
+ * to let a rekey commit and lower the gate there.  NULL: no hook.
+ */
+static void (*ft_iter_epilogue_hook)(struct cds_ft *ft);
+#endif
+
 /*
  * Discard the cached position if the iterator is in uncached mode.
  * Called at the end of each public iterator-based operation.
@@ -803,6 +812,10 @@ void ft_iter_drop_position_keep_key(struct cds_ft_iter *iter)
 static inline
 void iter_auto_invalidate_cache(struct cds_ft_iter *iter)
 {
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_iter_epilogue_hook != NULL))
+		ft_iter_epilogue_hook(iter->ft);
+#endif
 	/*
 	 * ☞ AND UNCACHED FOR EVERYONE WHILE A MOVE IS IN FLIGHT (MATHIEU).  In the
 	 * rekey-coherent double-descent mode (ft_move_active) a cached position
@@ -827,6 +840,29 @@ void iter_auto_invalidate_cache(struct cds_ft_iter *iter)
 		iter->ord_cell_node = NULL;
 	}
 	urcu_assert_debug(ft_iter_lazy_len_ok(iter));
+}
+
+/*
+ * CONFIRM the position which a traversal just returned, during a move.  The key
+ * under which the traversal found it is at the front of iter_key.  Mark the
+ * position as carried by that key (@pos_key_node).  The next step then descends
+ * from the key, and does not start from the node.
+ *
+ * EVERY ITERATOR OP WHICH RAN DURING A MOVE MUST CALL THIS when it returns a
+ * position.  A rekey can commit after the traversal found the node, and lower
+ * the gate before iter_auto_invalidate_cache() reads it.  The iterator then
+ * keeps the position, but the node is at another place.  A step which started
+ * from it would skip keys (test_next_after_rekey_in_epilogue).
+ *
+ * The key is never one which the node got after the answer.  The pass ends in
+ * iter_auto_invalidate_cache, which keeps that key: it spells a key again
+ * only for a cell landing (ft_iter_key_from_upwalk).
+ */
+static inline
+void ft_iter_carry_key(struct cds_ft_iter *iter)
+{
+	iter->pos_key_node = (iter->cache_valid && iter->node) ?
+		iter->node : NULL;
 }
 
 static
