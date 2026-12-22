@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 521 in every build, and 601
+ * NR_TESTS_DLM_FAULT groups counted above: 522 in every build, and 602
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (601 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (602 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (521 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (522 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -66590,6 +66590,245 @@ static int test_rank_rewind_rekey(void)
 	return ret;
 }
 
+/*
+ * Test a rank query beside two rekeys, one inside each of its two passes.
+ * During a move, the query runs two passes, and accepts their result only if
+ * they agree.  Each pass is torn here, so the query must reject the pair and
+ * retry.
+ *
+ * Each pass stops at its first skip pointer until one rekey committed.  Then
+ * it goes on, and resolves the pointer on the new path of the key which moved.
+ * A rekey stops in its commit before the flip.
+ *
+ *	rekey 0			rekey 1			reader
+ *	stops in its commit
+ *				waits for rekey 0
+ *							pass 1: stops
+ *	commits, returns
+ *							goes on
+ *				stops in its commit
+ *							pass 2: stops
+ *				commits, returns
+ *							goes on
+ *
+ * The two passes visit different nodes.  The pointer leads both
+ * to the run "mnop", then to the node below it.  Each rekey adds a key to that
+ * node, and replaces the node by a copy.  So each pass must record the copy
+ * which it went through.
+ *
+ * The answer must be right for the keys before, between or after the moves.
+ */
+#define RTR_PARK_NS	2000000000ULL	/* 2 s */
+
+static const struct rtr_case {
+	enum rlr_op op;
+	const char *from;	/* the start key of a skip */
+	unsigned int n;
+	const char *src[2], *dst[2];
+	const char *want[3];	/* before, between and after the moves */
+	const char *keys[16];
+} rtr_cases[] = {
+	{
+		RLR_SKIP_FWD, "aab", 1,
+		{ "aacxxxx", "aadyyyy" }, { "mnop5", "mnop6" },
+		{ "aacxxxx", "aadyyyy", "aae" },
+		{ "aab", "aacxxxx", "aadyyyy", "aae", "mnop7", "mnop8" },
+	},
+	{
+		RLR_SKIP_REV, "aae", 1,
+		{ "aadyyyy", "aacxxxx" }, { "mnop8", "mnop7" },
+		{ "aadyyyy", "aacxxxx", "aab" },
+		{ "aab", "aacxxxx", "aadyyyy", "aae", "mnop5", "mnop6" },
+	},
+};
+
+static struct rtr_ctx {
+	struct cds_ft *ft;
+	const struct rtr_case *c;
+	int pass;			/* 0 in the reader's first pass, then 1 */
+	struct {
+		int in_commit;		/* the rekey is before its flip */
+		int go;			/* the reader lets it commit */
+		int returned;
+		enum cds_ft_status st;
+	} mv[2];
+	int parked;			/* the number of passes which stopped */
+} rtr;
+static __thread int rtr_mover = -1;
+static __thread bool rtr_is_reader;
+
+/* Wait until *@word is set.  Return false after RTR_PARK_NS. */
+static bool rtr_wait(int *word)
+{
+	uint64_t t0 = rlr_now();
+
+	while (!uatomic_load(word, CMM_ACQUIRE)) {
+		if (rlr_now() - t0 > RTR_PARK_NS)
+			return false;
+		caa_cpu_relax();
+	}
+	return true;
+}
+
+static void rtr_commit_hook(struct cds_ft *ft)
+{
+	if (rtr_mover < 0 || ft != rtr.ft ||
+			uatomic_read(&rtr.mv[rtr_mover].in_commit))
+		return;
+	uatomic_store(&rtr.mv[rtr_mover].in_commit, 1, CMM_RELEASE);
+	(void) rtr_wait(&rtr.mv[rtr_mover].go);
+}
+
+static void rtr_two_descents_hook(struct cds_ft *ft)
+{
+	if (rtr_is_reader && ft == rtr.ft)
+		rtr.pass++;
+}
+
+static void rtr_reanchor_hook(struct cds_ft *ft,
+		const void *skip_ptr __attribute__((unused)))
+{
+	int k = rtr.pass;
+
+	if (!rtr_is_reader || ft != rtr.ft || k > 1 ||
+			uatomic_read(&rtr.mv[k].go))
+		return;
+	if (rtr_wait(&rtr.mv[k].in_commit))
+		rtr.parked++;
+	uatomic_store(&rtr.mv[k].go, 1, CMM_RELEASE);
+	(void) rtr_wait(&rtr.mv[k].returned);
+}
+
+static void *rtr_rekey(void *arg)
+{
+	int k = (int) (intptr_t) arg;
+
+	rcu_register_thread();
+	rtr_mover = k;
+	rtr.mv[k].st = cds_ft_rekey_graft(rtr.ft,
+		(const uint8_t *) rtr.c->dst[k], strlen(rtr.c->dst[k]),
+		(const uint8_t *) rtr.c->src[k], strlen(rtr.c->src[k]));
+	uatomic_store(&rtr.mv[k].returned, 1, CMM_RELEASE);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int rtr_run(const struct rtr_case *c)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	enum cds_ft_status s;
+	unsigned int i;
+	pthread_t th[2];
+	char key[300];
+	size_t len = 0;
+	int ret = 0;
+
+	memset(&rtr, 0, sizeof(rtr));
+	rtr.c = c;
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 256) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0 ||
+			cds_ft_create(group, NULL, &rtr.ft) < 0 ||
+			cds_ft_iter_create(rtr.ft, &iter) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	rcu_read_lock();
+	for (i = 0; i < CAA_ARRAY_SIZE(c->keys) && c->keys[i]; i++)
+		if (cds_ft_insert(rtr.ft, (const uint8_t *) c->keys[i],
+				strlen(c->keys[i]), &node_alloc(i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();
+	/* Offline: a rekey waits for a grace period before its commit. */
+	rcu_thread_offline();
+	for (i = 0; i < 2; i++) {
+		if (pthread_create(&th[i], NULL, rtr_rekey,
+				(void *) (intptr_t) i))
+			abort();
+		if (!i && !rtr_wait(&rtr.mv[0].in_commit))
+			abort();
+	}
+	/*
+	 * Give rekey 1 time to enter the gate while rekey 0 still holds it up.
+	 * A later rekey 1 would raise the gate anew, and wait for the read
+	 * section below in its grace period.  Pass 2 then does not stop, and
+	 * the test fails on @parked.
+	 */
+	(void) poll(NULL, 0, 100);
+	rcu_thread_online();
+	rcu_read_lock();
+	if (cds_ft_iter_set_key(iter, (const uint8_t *) c->from,
+			strlen(c->from)) != CDS_FT_STATUS_OK ||
+			cds_ft_lookup(rtr.ft, iter) != CDS_FT_STATUS_OK)
+		abort();
+	rtr.pass = 0;
+	rtr_is_reader = true;
+	s = c->op == RLR_SKIP_FWD ?
+		cds_ft_iter_skip_forward(rtr.ft, iter, c->n) :
+		cds_ft_iter_skip_reverse(rtr.ft, iter, c->n);
+	rtr_is_reader = false;
+	if (s == CDS_FT_STATUS_OK && cds_ft_iter_get_key(iter,
+			(uint8_t *) key, sizeof(key) - 1, &len) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	key[len] = '\0';
+	rcu_read_unlock();
+	for (i = 0; i < 2; i++)
+		uatomic_store(&rtr.mv[i].go, 1, CMM_RELEASE);
+	rcu_thread_offline();
+	for (i = 0; i < 2; i++)
+		pthread_join(th[i], NULL);
+	rcu_thread_online();
+	if (rtr.mv[0].st != CDS_FT_STATUS_OK ||
+			rtr.mv[1].st != CDS_FT_STATUS_OK || rtr.parked != 2) {
+		fprintf(stderr, "rank_two_rekeys: rekeys: %s, %s; %d passes "
+			"stopped\n", cds_ft_status_to_string(rtr.mv[0].st),
+			cds_ft_status_to_string(rtr.mv[1].st), rtr.parked);
+		ret = -1;
+	}
+	for (i = 0; i < CAA_ARRAY_SIZE(c->want); i++)
+		if (s == CDS_FT_STATUS_OK && !strcmp(key, c->want[i]))
+			break;
+	if (i == CAA_ARRAY_SIZE(c->want)) {
+		fprintf(stderr, "rank_two_rekeys: op %d from \"%s\" n %u: "
+			"%s \"%s\"\n", (int) c->op, c->from,
+			c->n, cds_ft_status_to_string(s), key);
+		ret = -1;
+	}
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(rtr.ft, group) < 0)
+		ret = -1;
+	return ret;
+}
+
+static int test_rank_two_rekeys(void)
+{
+	unsigned int i;
+	int ret = 0;
+
+	if (!_cds_ft_debug_commit_window_set_hook ||
+			!_cds_ft_debug_skip_reanchor_set_hook ||
+			!_cds_ft_debug_two_descents_set_hook) {
+		diag("rank_two_rekeys: needs an rcu-debug build with "
+			"skip-compressed nodes; skipped");
+		return 0;
+	}
+	_cds_ft_debug_commit_window_set_hook(rtr_commit_hook);
+	_cds_ft_debug_skip_reanchor_set_hook(rtr_reanchor_hook);
+	_cds_ft_debug_two_descents_set_hook(rtr_two_descents_hook);
+	for (i = 0; i < CAA_ARRAY_SIZE(rtr_cases); i++)
+		if (rtr_run(&rtr_cases[i]))
+			ret = -1;
+	_cds_ft_debug_two_descents_set_hook(NULL);
+	_cds_ft_debug_skip_reanchor_set_hook(NULL);
+	_cds_ft_debug_commit_window_set_hook(NULL);
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -67322,6 +67561,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_node_get_key_rekey_detach);
 	RUN_TEST(test_graft_displaced_leaf_race);
 	RUN_TEST(test_rank_rewind_rekey);
+	RUN_TEST(test_rank_two_rekeys);
 
 	rcu_barrier();
 	rcu_unregister_thread();
