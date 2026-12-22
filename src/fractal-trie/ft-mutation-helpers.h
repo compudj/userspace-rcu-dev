@@ -28605,75 +28605,34 @@ void ft_glue_record_back_edge_slot(struct cds_ft *ft,
 }
 
 /*
- * ft_glue_record_back_edge: the flip-txn dual of a deferred back-pointer.
+ * ft_glue_record_back_edge: re-parent a live child in a glue commit.
  *
- * RECORD the parent-field transition {old -> @parent_nf} of @child_nf into
- * @txn.  It then flips atomically with the forward publish at commit.  This
- * replaces setting @child_nf's parent to @parent_nf now, or deferring it to a
- * post-drain ft_set_parent.
+ * Record the parent of @child_nf {old -> @parent_nf} into @txn, so that it
+ * flips with the forward publish.  Readers still reach the child through its
+ * old parent.  A plain store would show them the new parent too early.  The
+ * dispatch on the kind of child mirrors ft_set_parent:
+ *  - a node: its parent word and its slot offset, in the same commit
+ *    (ft_glue_record_back_edge_slot);
+ *  - a leaf: the parent word in its cell.
  *
- * The field address and the old value mirror ft_set_parent's child-kind
- * dispatch exactly.  parent_slot_offset is recorded into @txn too, so the
- * (parent, offset) pair commits together or not at all
- * (ft_glue_record_back_edge_slot).  incoming_byte alone runs EARLY, as a
- * plain store.  The children which reach here are live, such as the
- * displaced child of a split compressed node.  A live child already
- * carries the byte, so the store is skipped (ft_meta_incoming_byte_place).
- * The byte changes only on a node which no reader reaches.
+ * @child_nf is a child which the destination already held (@dst_origin).  It
+ * is never a flip proxy.  Two examples are the child of a compressed node
+ * which a graft splits, and the leaf which a graft moves under its new
+ * branch.  The payload of a graft does not come here: no reader reaches it
+ * yet, so ft_glue_apply_deferred stores its parent.
  *
- * @child_nf is LIVE (the caller took the fresh fast path) and never a flip
- * proxy.  That says nothing about the child's PARENT WORD, which a peer can
- * have parked.  A graft's displaced-child re-parent reaches here on a
- * published node (measured, from ft_merge_at_inner).  So every parent-word
- * edge goes through ft_flip_txn_record_parent_word's read-your-own-writes
- * load.  An external head's parent is its cell's parent word.  Records
- * cannot fail: the caller reserved @txn to the
- * bounded cluster size up front.
+ * The lock of the child's old parent protects the word.  The op holds that
+ * parent, or the trie excludes every other writer (ft_flip_txn_excludes_all).
+ * Otherwise the record stops the process, in every build.  A keyed graft can
+ * run as a point op, beside other point writers.  It then holds the old
+ * parent: the node it splits, or the parent of the leaf it moves.  The child
+ * itself is not locked.
  *
- * HISTORY: THE OFFSET WAS A PLAIN STORE (lock-set inventory §10.2).  It
- * landed on reachable children, ~36k-56k per ft_inv leg.  Its safety rested
- * on its observers: readers never read it, the bulk gate shut out other
- * writers, and this op never resolved the pair before its commit.  It missed
- * the ABORT: a commit that aborted left the new offset beside the old parent.
- * The offset is now recorded into @txn instead.  The byte half was measured
- * as written: 0 changed bytes on a reachable node, with a positive control
- * of ~1M same-value stores.
+ * The callers are ft_glue_txn_commit_edges and the merge (ft-merge.h).  The
+ * rekey does not come here.  Its txn is armed, so ft_glue_txn_commit_edges
+ * calls ft_reparent_record for it.
  *
- * ★ WHICH ARM the published-node case reaches matters.  This comment used to
- * leave it open.  It is the METADATA arms, and those are exactly the arms
- * that take the RYW-safe ft_flip_txn_record_parent_word.  The EXTERNAL arm
- * below reads its back-edge RAW.  That is sound only because the external
- * children reaching it are build-invisible.  They are reachable solely
- * through the forward flip, so no peer can park on that field.  Read as a
- * single claim about the whole function, the two look contradictory.  The
- * raw read then reads like the expected-old defects fixed at c3400b27 /
- * f8b1640e.
- *
- * This is MEASURED rather than argued, since the distinction is the whole
- * safety argument.  A probe counts how often either external field already
- * carries a proxy.  It sees ZERO over 5541 reaches of the two arms.  The runs
- * cover unit + inv, all three lock spacings, with the MW oracles enabled.
- * (The same probe over the other nine raw expected-old reads in the tree:
- * zero of 16.4M.)
- */
-/*
- * ☑ FT-SLOT-3, AND ITS EXCLUSION NAMED.  This passes @child_held TRUE for
- * every back edge, including a displaced PUBLISHED child.  So on an armed txn
- * it PARKS SW on a live node's parent word.  The child is NOT in this op's
- * DLM lock-set.  The header's "by construction" never said what the
- * construction was.  It is the FT-WIDE LOCK.  Every caller here is a BULK op.
- * Under lock_fine a POINT op RE-TAKES the FT-wide lock while a bulk op is
- * live (ft_bulk_active), so the two arbitrate on one word.
- * ☞ THE CALLERS ARE MERGE, REKEY AND GRAFT.  Two record the edge directly
- * (ft-merge.h, ft-rekey.h).  The rest arrive through
- * ft_glue_txn_commit_edges.  An earlier text said "merge, rekey, the glue
- * commit".  That names the MECHANISM rather than the ops that reach it.  So
- * it left GRAFT off the list a reader is meant to re-check.  cds_ft_detach is
- * NOT a caller: it reaches ft_glue_apply_deferred, a different function.
- * ☠ THAT MAKES IT A DEPENDENCY, NOT AN INVARIANT.  When the FT-wide lock is
- * relaxed to only flipping the dual-descent state, this park loses its
- * exclusion.  @child_held must then become a real lock-set answer.
- * ☞ THE TRANSACTED-SLOT REGISTER in fractal-trie-internal.h.
+ * The records cannot fail: the caller reserved room for them in @txn.
  */
 static
 void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
@@ -28707,16 +28666,11 @@ void ft_glue_record_back_edge(struct cds_ft *ft, struct ft_flip_txn *txn,
 		struct cds_ft_node *en = (struct cds_ft_node *) child_nf;
 
 		/*
-		 * Mirror ft_set_parent's external branch for the field
-		 * address + old value: the head carries its cell in prev, and
-		 * the parent transition is on cell->parent.  The field flips
-		 * via @txn.  The reader up-walk
-		 * (ft_resolve_head_prev) then observes old XOR new together
-		 * with the forward publish.  Every graft back-edge is
-		 * src-origin (the payload, asserted by the caller).  So its
-		 * node is reachable ONLY through the forward edge.  The
-		 * parked proxy on this field is never observed at rest,
-		 * exactly as the structural back-edges.
+		 * A leaf has no metadata.  Its parent word is in its
+		 * cell, which @prev names.  The raw reads of that word
+		 * cannot meet a peer's proxy.  The op holds the old
+		 * parent, or the trie excludes every other writer (see
+		 * the function header).
 		 */
 		struct ft_ord_cell *cell = ft_ord_cell_ptr(en->prev);
 
@@ -29034,11 +28988,11 @@ void ft_reparent_record_meta(struct cds_ft *ft, struct ft_flip_txn *txn,
  * with that publish (all recorded into the SAME @txn = @retire_txn).  Its
  * (parent, offset) must be a co-committed pair.
  *
- * This mirrors ft_set_parent's child-kind dispatch exactly.  It differs from
- * ft_glue_record_back_edge: there the graft children are build-invisible, so
- * their offset store is unobservable.  Here the offset rides @txn beside the
- * parent.  @child_nf is never a flip proxy at a live slot.  The guard mirrors
- * ft_set_parent's, for reparent sweeps that flow over one.
+ * This mirrors ft_set_parent's child-kind dispatch exactly, as
+ * ft_glue_record_back_edge does.  It also takes what the op holds on the
+ * child (@child_marked, @hold_ctx), for ft_reparent_record_meta.  @child_nf
+ * is never a flip proxy at a live slot.  The guard mirrors ft_set_parent's,
+ * for reparent sweeps that flow over one.
  */
 static
 void ft_reparent_record(struct cds_ft *ft, struct ft_flip_txn *txn,
@@ -30817,13 +30771,12 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 	ft_glue_tombstone_free_list(g);
 
 	/*
-	 * Apply only src-origin edges (dst_origin == false).  graft and
-	 * graft_swap record every edge as src-origin (the default), so this
-	 * wires all of theirs.  cds_ft_merge_at additionally records
-	 * dst-origin edges, which it does NOT re-parent here.  A dst child
-	 * stays reachable via the old dst spine until the forward publish.
-	 * So the flip-latch switches its back-pointer atomically with the
-	 * merge-point forward slot, after this call.
+	 * Apply only the src-origin edges (dst_origin == false): the payload
+	 * and the fresh cluster.  A dst-origin child stays reachable through
+	 * the old dst spine until the forward publish.  So the commit records
+	 * its new parent, to flip with that publish.  A merge queues such
+	 * edges, and so does a graft which splits a compressed node or moves
+	 * a leaf under its new branch.
 	 */
 	for (i = 0; i < g->nr_deferred; i++) {
 		if (g->deferred[i].dst_origin)

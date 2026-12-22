@@ -1216,9 +1216,9 @@ void ft_insert_publish_or_park(struct cds_ft *ft,
 	 * (1) says the dual waits for every producer.  These producers share
 	 * this word:
 	 *   - the remove lane, which acquires GP the same way;
-	 *   - the GLUE publishes.  A glue is a BULK op: it holds the FT-wide
-	 *     writer lock, and the bulk gate parks point ops.  So "no peer
-	 *     recompaction can be copying the SKIP_X dual's owner under it";
+	 *   - the GLUE publishes.  A keyed graft can run as a point op.  It
+	 *     then holds GP too (@publish_gp_dual_held).  Every other glue
+	 *     runs where the trie excludes the other writers;
 	 *   - the COMPACTION lane.
 	 *
 	 * Compaction is NOT in the validated set.  Its concurrency is the

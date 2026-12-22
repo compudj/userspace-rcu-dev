@@ -1948,40 +1948,15 @@ struct ft_pub_rec {
  *              still carry a marked next into a LIVE pred->next.  That is
  *              excluded only by the lock and never checked.
  *
- *   FT-SLOT-3  ☑ SOUND, AND NOW THE REASON IS NAMED.  It was not named
- *              before, and that is why it read as a defect.
- *              @parent_word / @parent_slot_offset carry two ownership
- *              predicates (the model's PARENT, the code's @child_held).
- *              ft_glue_record_back_edge passes child_held TRUE
- *              unconditionally, including for a displaced PUBLISHED child
- *              (measured, from ft_merge_at_inner).  So on an armed txn it
- *              PARKS SW on a live node's parent word.
- *              That is legal, but NOT because the child is in the DLM
- *              lock-set: it is not.  Every caller is a BULK op.  Under
- *              lock_fine a POINT op RE-TAKES the FT-wide lock while a bulk
- *              op is live (ft_bulk_active).  So bulk and point writers
- *              arbitrate on one word again: "the whole of G5.5's
- *              exclusion".
- *              ☞ THE CALLER SET, RE-ENUMERATED FROM THE TREE.  An earlier
- *              text said "merge, rekey, the glue commit".  That names a
- *              MECHANISM, not the ops that reach it, and so omitted GRAFT.
- *              There are two direct callers (ft-merge.h, ft-rekey.h), plus
- *              ft_glue_txn_commit_edges.  That function is reached from:
- *                - ft_glue_txn_commit (merge, graft x2, rekey);
- *                - ft_glue_txn_commit_replace (graft);
- *                - ft-rekey.h directly.
- *              So: MERGE, REKEY, GRAFT, all three bulk-gated.
- *              (cds_ft_detach reaches ft_glue_apply_deferred, a DIFFERENT
- *              function, and does not record a back edge.)  A future
- *              reader must re-check this list when the lock below is
- *              relaxed.  Verify it, do not trust it.
- *              The old comment said "by construction" without naming the
- *              construction, which is how this came to look unverified.
- *              ☠ SO IT IS A DEPENDENCY, NOT AN INVARIANT.  The recorded
- *              direction is to relax the FT-wide lock to only flipping the
- *              dual-descent state.  On that day this SW park loses its
- *              exclusion, and @child_held here must become a real answer
- *              about the lock-set.  Revisit it WITH that change, not after.
+ *   FT-SLOT-3  ☑ SOUND.  The child's old PARENT owns @parent_word and
+ *              @parent_slot_offset.  The op holds that parent, or the
+ *              trie excludes every other writer.  Every build checks this
+ *              when the parent word is recorded, and stops the process
+ *              otherwise.  So the rule does not depend on which ops call
+ *              ft_glue_record_back_edge.  A keyed graft calls it as a
+ *              point op, and holds the old parent.
+ *              @child_held only serves the FT_RED_PARENT_WORD_SW red
+ *              control.
  *              ☞ ft_glue_record_back_edge.
  *
  *   FT-SLOT-4  ☑ CORRECTED (the texts; the code they described is unchanged
@@ -2291,15 +2266,10 @@ struct ft_meta_core {
 struct cds_ft_metadata {
 	/* 8-byte aligned fields. */
 	/*
-	 * ☞ Register: the MODEL owns this edge by the PARENT (§8.2, decision
-	 * 09-03); the CODE keys its record kind on holding the CHILD
-	 * (@child_held).  Two predicates for one word -- do not add a third, and
-	 * a re-parent that already recorded it chains by the EXISTING record's
-	 * kind.  MW here is a LOCK-SET REACH question (class PARENT_WORD),
-	 * convertible by widening the set, never by arming.
-	 * ☠ The glue passes @child_held true for every back edge, including a
-	 * displaced PUBLISHED child; an SW park there is legal only while that
-	 * child is in the op's lock-set.
+	 * ☞ Register: FT-SLOT-3.  The child's old PARENT owns this edge
+	 * (§8.2, decision 09-03).  A writer holds that parent, or the trie
+	 * excludes every other writer.  A re-parent that already recorded the
+	 * edge chains by the EXISTING record's kind.
 	 */
 	/*
 	 * Tagged pointer to parent node.
