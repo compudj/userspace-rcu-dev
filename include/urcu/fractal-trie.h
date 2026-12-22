@@ -3070,9 +3070,9 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
  * While writers run, the result is a key which is in the trie, or was
  * during the call.  Its rank can be off by the keys inserted or removed
  * during the call.  With order statistics, a concurrent remove can make
- * the descent run short.  The call then starts again, a bounded number
- * of times.  So under removes which keep hitting the same subtree, it can
- * return NOT_FOUND although the trie holds more than @n keys.
+ * the descent run short.  The call then starts again.  This has no bound
+ * under removes which keep hitting the subtree of the result, but each
+ * new start needs another commit there.
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
@@ -3107,9 +3107,9 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
  * While writers run, the result is a key which is in the trie, or was
  * during the call.  Its rank can be off by the keys inserted or removed
  * during the call.  With order statistics, a concurrent remove can make
- * the descent run short.  The call then starts again, a bounded number
- * of times.  So under removes which keep hitting the same subtree, it can
- * return NOT_FOUND although the trie holds more than @n keys.
+ * the descent run short.  The call then starts again.  This has no bound
+ * under removes which keep hitting the subtree of the result, but each
+ * new start needs another commit there.
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.

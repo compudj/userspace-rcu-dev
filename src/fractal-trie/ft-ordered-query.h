@@ -365,15 +365,17 @@ bool ft_rank_rewind_fits(int child_depth, unsigned int rewind)
  * key of the rank is then further on, in a subtree which the pass skipped
  * when it chose this one.  So the pass starts again: from the root, or
  * from the start key of a skip.  The iterator still holds that key,
- * because a pass writes the iterator only when it ends.  A retry runs
- * short only if a writer changes the subtree again during it.  So give up
- * after FT_RANK_SHORT_RETRIES, and return NOT_FOUND.
+ * because a pass writes the iterator only when it ends.
+ *
+ * The retries have no cap.  A writer changes the keys and their counts in one
+ * commit, so a retry runs short only if a writer commits again during it.  The
+ * query is then lock-free.  With a cap, it would return NOT_FOUND for a rank
+ * which exists.
  *
  * A pass with a witness (during a move) does not retry here.
  * ft_rank_two_pass() and ft_rank_skip_two_pass() compare two passes, and
  * retry there.
  */
-#define FT_RANK_SHORT_RETRIES	16
 
 /*
  * Counts of the rare arms of the rank passes, and of the tries of a rank
@@ -399,7 +401,6 @@ enum ft_rank_dbg {
 	FT_RD_REWIND2,		/* any merge arm above, with rewind >= 2 */
 	FT_RD_NTH_SHORT,	/* lookup_nth / _last retried a short pass */
 	FT_RD_SKIP_SHORT,	/* a skip retried a short pass */
-	FT_RD_SHORT_GAVEUP,	/* FT_RANK_SHORT_RETRIES ran out: NOT_FOUND */
 	FT_RD_REV_RESIDUAL,	/* reverse: siblings held fewer than counted */
 	FT_RD_END_NO_SELF,	/* start key removed: the node stays */
 	/* Start key removed, per end of ft_rebuild_path and direction. */
@@ -1261,7 +1262,6 @@ enum cds_ft_status ft_lookup_nth_rank_pass(struct cds_ft *ft,
 	uint8_t ordinal_key[FT_MAX_KEY_LEN];
 	int level;
 	unsigned long remaining;
-	unsigned int short_tries = 0;
 	bool chose;
 
 again:
@@ -1436,16 +1436,13 @@ next_level:
 
 	/*
 	 * The pass ran out of children.  Retry only if it chose a subtree by
-	 * its count on the way down (see FT_RANK_SHORT_RETRIES).  Without
+	 * its count on the way down (see A RANK PASS WHICH RAN SHORT).  Without
 	 * such a choice, the counts it read cover the whole trie.  Then the
 	 * trie holds no key of rank @n.
 	 */
 	if (!wit && chose) {
-		if (short_tries++ < FT_RANK_SHORT_RETRIES) {
-			FT_RANK_DBG_INC(FT_RD_NTH_SHORT);
-			goto again;
-		}
-		FT_RANK_DBG_INC(FT_RD_SHORT_GAVEUP);
+		FT_RANK_DBG_INC(FT_RD_NTH_SHORT);
+		goto again;
 	}
 	iter->node = NULL;
 	iter->cache_valid = true;
@@ -1591,7 +1588,6 @@ enum cds_ft_status ft_lookup_nth_last_rank_pass(struct cds_ft *ft,
 	uint8_t ordinal_key[FT_MAX_KEY_LEN];
 	int level;
 	unsigned long remaining;
-	unsigned int short_tries = 0;
 	bool chose;
 
 again:
@@ -1734,16 +1730,13 @@ next_level:
 
 	/*
 	 * The pass ran out of children.  Retry only if it chose a subtree by
-	 * its count on the way down (see FT_RANK_SHORT_RETRIES).  Without
+	 * its count on the way down (see A RANK PASS WHICH RAN SHORT).  Without
 	 * such a choice, the counts it read cover the whole trie.  Then the
 	 * trie holds no key of rank @n.
 	 */
 	if (!wit && chose) {
-		if (short_tries++ < FT_RANK_SHORT_RETRIES) {
-			FT_RANK_DBG_INC(FT_RD_NTH_SHORT);
-			goto again;
-		}
-		FT_RANK_DBG_INC(FT_RD_SHORT_GAVEUP);
+		FT_RANK_DBG_INC(FT_RD_NTH_SHORT);
+		goto again;
 	}
 	iter->node = NULL;
 	iter->cache_valid = true;
@@ -2200,10 +2193,8 @@ enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
 	struct cds_ft_inode_flag *deepest = NULL;
 	struct cds_ft_inode_flag *descend_from = NULL;
 	enum ft_rebuild_end end = FT_REBUILD_AT_KEY;
-	unsigned int short_tries;
 
 
-	short_tries = 0;
 again:
 	iter_debug_path_snapshot(iter);
 
@@ -2660,13 +2651,10 @@ next_forward_level:
 			iter->status = CDS_FT_STATUS_OK;
 			goto end;
 		}
-		/* Ran short: see FT_RANK_SHORT_RETRIES. */
+		/* See A RANK PASS WHICH RAN SHORT. */
 		if (!wit) {
-			if (short_tries++ < FT_RANK_SHORT_RETRIES) {
-				FT_RANK_DBG_INC(FT_RD_SKIP_SHORT);
-				goto again;
-			}
-			FT_RANK_DBG_INC(FT_RD_SHORT_GAVEUP);
+			FT_RANK_DBG_INC(FT_RD_SKIP_SHORT);
+			goto again;
 		}
 		goto not_found;
 	}
@@ -2860,10 +2848,8 @@ enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
 	struct cds_ft_inode_flag *deepest = NULL;
 	struct cds_ft_inode_flag *descend_from = NULL;
 	enum ft_rebuild_end end = FT_REBUILD_AT_KEY;
-	unsigned int short_tries;
 
 
-	short_tries = 0;
 again:
 	iter_debug_path_snapshot(iter);
 
@@ -3299,13 +3285,10 @@ next_reverse_level:
 			iter->status = CDS_FT_STATUS_OK;
 			goto end;
 		}
-		/* Ran short: see FT_RANK_SHORT_RETRIES. */
+		/* See A RANK PASS WHICH RAN SHORT. */
 		if (!wit) {
-			if (short_tries++ < FT_RANK_SHORT_RETRIES) {
-				FT_RANK_DBG_INC(FT_RD_SKIP_SHORT);
-				goto again;
-			}
-			FT_RANK_DBG_INC(FT_RD_SHORT_GAVEUP);
+			FT_RANK_DBG_INC(FT_RD_SKIP_SHORT);
+			goto again;
 		}
 		goto not_found;
 	}

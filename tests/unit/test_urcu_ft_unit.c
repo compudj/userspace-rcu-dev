@@ -63375,12 +63375,12 @@ extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,
 #ifdef __cplusplus
 }
 #endif
-/* FT_RD_WALK_SEQ_OK is entry 20 of enum ft_rank_dbg; the next ones follow. */
+/* FT_RD_WALK_SEQ_OK is entry 19 of enum ft_rank_dbg; the next ones follow. */
 enum {
-	RWF_C_OK = 20, RWF_C_RETRY, RWF_C_FALLBACK, RWF_C_ODD_CAP,
+	RWF_C_OK = 19, RWF_C_RETRY, RWF_C_FALLBACK, RWF_C_ODD_CAP,
 	RWF_C_RETRY_CAP, RWF_C_RETRIES_0, RWF_C_RETRIES_1, RWF_C_RETRIES_2,
 	RWF_C_RETRIES_3, RWF_C_RETRIES_4,
-	RWF_C_PAIR_PASS2 = 35, RWF_C_PAIR_LOCK, RWF_C_NR
+	RWF_C_PAIR_PASS2 = 34, RWF_C_PAIR_LOCK, RWF_C_NR
 };
 
 static void rwf_key(unsigned int i, uint8_t *k)

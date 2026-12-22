@@ -36360,20 +36360,17 @@ static int inv_rank_root_split_vs_writers(void)
  * config) counts the rare arms of the rank passes
  * (_cds_ft_debug_rank_pass_counts).  There, each case claims the arms it
  * exists to reach, and fails if one of them did not run.  NOT_FOUND for a
- * target of both key sets is then allowed only as often as the retries of
- * a short pass ran out.  cds_ft_lookup_nth() documents that NOT_FOUND.  A
- * build without compressed nodes checks no claim on the arms in
+ * target of both key sets is always an error.  A build without compressed nodes checks no claim on the arms in
  * RSK_RUN_ARMS: it never merges a node into a run.  A build without
  * skip-compressed pointers, such as a 32-bit build, checks no claim on
  * the arms in RSK_SKIP_ARMS: it has no code which counts them.  A release
- * build counts nothing.  It checks no claim, and fails on every such
- * NOT_FOUND.
+ * build counts nothing, and checks no claim.
  */
 /* The order of enum ft_rank_dbg in ft-ordered-query.h. */
 enum { RSK_A_FWD_EXT_MERGE, RSK_A_FWD_UP_MERGE, RSK_A_FWD_DESC_MERGE,
 	RSK_A_REV_UP_MERGE_COUNT, RSK_A_REV_UP_MERGE_DESC,
 	RSK_A_REV_DESC_MERGE, RSK_A_REWIND2, RSK_A_NTH_SHORT,
-	RSK_A_SKIP_SHORT, RSK_A_SHORT_GAVEUP, RSK_A_REV_RESIDUAL,
+	RSK_A_SKIP_SHORT, RSK_A_REV_RESIDUAL,
 	RSK_A_END_NO_SELF, RSK_A_END_LEAF_FWD, RSK_A_END_LEAF_REV,
 	RSK_A_END_NO_CHILD_FWD, RSK_A_END_NO_CHILD_REV,
 	RSK_A_END_RUN_AFTER_FWD, RSK_A_END_RUN_AFTER_REV,
@@ -36382,7 +36379,7 @@ enum { RSK_A_FWD_EXT_MERGE, RSK_A_FWD_UP_MERGE, RSK_A_FWD_DESC_MERGE,
 static const char *rsk_a_name[RSK_A_NR] = { "fwd_ext_merge",
 	"fwd_up_merge", "fwd_desc_merge", "rev_up_merge_count",
 	"rev_up_merge_desc", "rev_desc_merge", "rewind2", "nth_short",
-	"skip_short", "short_gaveup", "rev_residual",
+	"skip_short", "rev_residual",
 	"end_no_self", "end_leaf_fwd", "end_leaf_rev", "end_no_child_fwd",
 	"end_no_child_rev", "end_run_after_fwd", "end_run_after_rev",
 	"end_run_before_fwd", "end_run_before_rev" };
@@ -36831,9 +36828,6 @@ static int rsk_run(const struct rsk_case *c, enum cds_ft_writer_sync ws,
 	fprintf(stderr, "# rsk %s %s %s: %lu toggles, %lu calls", c->name,
 		ws == CDS_FT_WRITER_LOCK_FINE ? "FINE" : "COARSE",
 		spec ? "spec" : "nospec", x.toggles, x.calls);
-	/* NOT_FOUND only as often as the short retries ran out. */
-	if (x.errs[RSK_E_NOTFOUND] <= a1[RSK_A_SHORT_GAVEUP])
-		x.errs[RSK_E_NOTFOUND] = 0;
 	for (e = 0; e < RSK_E_NR; e++)
 		if (x.errs[e]) {
 			fprintf(stderr, ", %lu %s", x.errs[e], rsk_e_name[e]);
