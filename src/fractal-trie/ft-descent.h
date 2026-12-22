@@ -518,7 +518,7 @@ descend_loop:
 						 * ☠ A CONCURRENT REKEY CAN
 						 * CAUSE SUCH A REWIND.  It
 						 * moves a subtree under a
-						 * shorter key, so the walk
+						 * longer key, so the walk
 						 * measures depth on the
 						 * subtree's NEW path.  Only a
 						 * witnessed descent can meet a

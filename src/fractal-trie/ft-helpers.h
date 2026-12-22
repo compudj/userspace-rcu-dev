@@ -3012,12 +3012,20 @@ unsigned int ft_upwalk_edge_bytes(struct cds_ft_inode_flag *cur,
  *     encoded position is now interior to that compressed.  Re-anchor
  *     shallower (its parent).  The compressed starts @*rewind bytes
  *     above the encoded position.
+ *   - rekey: @G moved to another key after the caller loaded the slot.
+ *     Only a pass during a move sees it.  The up-walk then follows the new
+ *     path of @G.  If that path is not longer than skip_len, the slot is
+ *     stale: return NULL.  Otherwise the result is a position on the new
+ *     path.  If the new key has another length, that position is not at
+ *     the depth the caller reached, even with @*rewind == 0.
  *
  * @skip_ptr: the failing skip pointer (encodes child @G + skip_len).
  * @rewind:   out -- how many key bytes above the slot's child position
  *            the node at @at_pos starts (0 for a split).  A caller
  *            which re-reads the returned holder backs up one byte
- *            more.
+ *            more.  After a rekey to a longer key, it can exceed the
+ *            key bytes the caller read.  A caller which backs up must
+ *            check that first.
  * @at_pos:   out (may be NULL) -- the live node spanning/at the encoded position
  *            (the merge target for rewind > 0).  Accumulator walkers (nth /
  *            iter_skip) descend INTO it on rewind > 0, because re-scanning the
@@ -3028,9 +3036,7 @@ unsigned int ft_upwalk_edge_bytes(struct cds_ft_inode_flag *cur,
  * Returns the live node holding the slot equivalent to the failing one.  The
  * caller re-anchors its descent there and re-reads / re-descends.
  *
- * Return NULL when the slot is stale: a rekey moved @G to a shorter key
- * after the caller loaded the slot, so its chain no longer covers the
- * encoded length.  Only a reader in a move can see it.  The caller then
+ * Return NULL when the slot is stale (see rekey above).  The caller then
  * fails its pass, and its two-pass retries.  Guard exhaustion (a cycle)
  * also returns NULL.
  *

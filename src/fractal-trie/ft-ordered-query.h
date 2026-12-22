@@ -282,17 +282,25 @@ enum ft_descent_action ft_lookup_nth_compressed(
  *    If n < count, descend. Else n -= count and continue.
  */
 /*
- * Fail a rank or skip pass on a NULL from ft_skip_reanchor.  It returns NULL
- * in three cases:
- *   - a stale slot: a rekey moved the skip child to a shorter key after the
- *     pass loaded the slot.  Only a pass during a move sees it, and that
- *     pass has a witness.  Tear the witness, so that ft_rank_two_pass() or
- *     ft_rank_skip_two_pass() retries.
- *   - guard exhaustion: the parent chain does not end (a cycle).
- *   - a root-level skip pointer, which writers never produce.
- * The last two need a malformed trie.  So on a valid trie @wit is set here,
- * and the assert below holds.  On a malformed one, a debug build stops on
- * the assert, and a release build returns NOT_FOUND.
+ * Fail a rank or skip pass which met a state that a trie at rest never
+ * has.  Tear the witness of the pass, so that ft_rank_two_pass() or
+ * ft_rank_skip_two_pass() retries.
+ *
+ * A rekey causes three such states, when it moves a node which the pass
+ * reads:
+ *   - ft_skip_reanchor() returns NULL: the child moved to a shorter key,
+ *     and the slot is stale;
+ *   - the rewind does not fit: the child moved to a longer key
+ *     (ft_rank_rewind_fits());
+ *   - the pass counts its depth past the maximum key length: the node moved
+ *     to a shorter key, next to longer ones (FT_RANK_CHECK_KEY_END()).
+ * Only a pass during a move meets them, and such a pass has a witness.
+ * So the assert below holds on a valid trie.
+ *
+ * ft_skip_reanchor() also returns NULL on a malformed trie: the parent
+ * chain has a cycle, or a skip pointer sits at the root.  Without a
+ * witness, the assert then stops the program.  An NDEBUG build returns
+ * NOT_FOUND.
  */
 #define FT_RANK_PASS_TORN()						\
 	do {								\
@@ -305,6 +313,51 @@ enum ft_descent_action ft_lookup_nth_compressed(
 		iter->status = CDS_FT_STATUS_NOT_FOUND;			\
 		goto end;						\
 	} while (0)
+
+/*
+ * Tear a rank or skip pass whose next write would end past the maximum key
+ * length.  @end_depth is the number of key bytes from the root to the end
+ * of that write.
+ *
+ * At rest no key ends past that length.  During a move, the pass can count
+ * its depth too large (see FT_RANK_PASS_TORN()).  The write would then go
+ * past the end of the key buffer.
+ *
+ * Use it before each write of the key buffer.  Two places need no check:
+ *   - ft_rebuild_path() writes only bytes of the start key, whose length
+ *     ft_rank_skip_two_pass() checked;
+ *   - the copy to the iterator takes only bytes which the pass already
+ *     wrote.
+ * The inequality walk makes the same check (see FT_INEQ_CLIMB_TORN()).
+ */
+#define FT_RANK_CHECK_KEY_END(end_depth)				\
+	do {								\
+		if (caa_unlikely((ssize_t) (end_depth) >		\
+				(ssize_t) ft->group->max_key_len))	\
+			FT_RANK_PASS_TORN();				\
+	} while (0)
+
+/*
+ * Return true if a rank or skip pass can back up by @rewind bytes without
+ * going before the start of its key buffer.  Otherwise the caller must
+ * fail the pass with FT_RANK_PASS_TORN().  @child_depth is the number of
+ * key bytes from the root to the start of the skip pointer's run.
+ *
+ * The rewind always fits while no key moves.  The merged run then starts
+ * on the path which the pass came down.  A rekey can move the skip child
+ * to a longer key after the pass loaded the slot.  @rewind is then
+ * measured on the new path, and can exceed @child_depth.
+ *
+ * A rewind measured on a new path can also fit.  The pass then goes on at a
+ * wrong depth.  FT_RANK_CHECK_KEY_END() keeps it inside its buffer, and the
+ * two-pass is there to reject its result (see the limit in the comment of
+ * ft_rank_two_pass()).
+ */
+static inline
+bool ft_rank_rewind_fits(int child_depth, unsigned int rewind)
+{
+	return (unsigned int) child_depth >= rewind;
+}
 
 /*
  * A RANK PASS WHICH RAN SHORT.  A pass chooses a subtree by its key count,
@@ -968,6 +1021,13 @@ void ft_rank_saved_key_restore(struct cds_ft_iter *iter,
  * nothing leaves the key alone.  So a rejected pair can leave the key of
  * one of its passes in @iter.  Save the key before the first pass, and
  * restore it before each later pass.
+ *
+ * LIMIT: this rejects a pass which straddles a commit only if the other pass
+ * visits other nodes.  When a different rekey commits inside each pass, both
+ * passes can visit the same nodes and give the same wrong answer, which is
+ * then accepted.  A pass which only counts a subtree does not visit the
+ * nodes which a move replaces below it, and a skip pass also does not record
+ * the ancestors it reads.  ft_rank_skip_two_pass() has the same limit.
  */
 static
 void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -1083,6 +1143,8 @@ again:
 		if (ft_node_compressed(node_flag)) {
 			enum ft_descent_action act;
 
+			FT_RANK_CHECK_KEY_END(level - 1 +
+				ft_compressed_node_ptr(node_flag)->len);
 			act = ft_lookup_nth_compressed(&node_flag,
 				&level, ordinal_key);
 			if (act == FT_DESCENT_BREAK)
@@ -1151,6 +1213,9 @@ again:
 					node_flag = anchor;
 					child = merged;
 				} else {
+					if (caa_unlikely(!ft_rank_rewind_fits(
+							level, rewind)))
+						FT_RANK_PASS_TORN();
 					node_flag = merged;
 					level -= (int) rewind;
 					goto next_level;
@@ -1163,6 +1228,7 @@ again:
 
 			if (remaining < child_keys) {
 				/* Target is in this child's subtree. Descend. */
+				FT_RANK_CHECK_KEY_END(level);
 				ordinal_key[level - 1] = child_key;
 				node_flag = child;
 				chose = true;
@@ -1384,6 +1450,8 @@ again:
 		if (ft_node_compressed(node_flag)) {
 			enum ft_descent_action act;
 
+			FT_RANK_CHECK_KEY_END(level - 1 +
+				ft_compressed_node_ptr(node_flag)->len);
 			act = ft_lookup_nth_last_compressed(ft,
 				&node_flag, &level, &remaining,
 				ordinal_key);
@@ -1422,6 +1490,9 @@ again:
 					node_flag = anchor;
 					child = merged;
 				} else {
+					if (caa_unlikely(!ft_rank_rewind_fits(
+							level, rewind)))
+						FT_RANK_PASS_TORN();
 					node_flag = merged;
 					level -= (int) rewind;
 					goto next_level;
@@ -1434,6 +1505,7 @@ again:
 
 			if (remaining < child_keys) {
 				/* Target is in this child's subtree. Descend. */
+				FT_RANK_CHECK_KEY_END(level);
 				ordinal_key[level - 1] = child_key;
 				node_flag = child;
 				chose = true;
@@ -1975,6 +2047,7 @@ again:
 		int j;
 
 		if (remaining <= ck) {
+			FT_RANK_CHECK_KEY_END(depth + cn->len);
 			remaining--;
 			for (j = 0; j < cn->len; j++)
 				ordinal_key[depth + j] = cn->key_bytes[j];
@@ -2044,6 +2117,7 @@ again:
 				assert(cc != NULL);	/* compressed node always has a live child */
 				ck = ft_wit_child_key_count(ft, wit, cc);
 				if (remaining < ck) {
+					FT_RANK_CHECK_KEY_END(depth + cn->len);
 					for (j = 0; j < cn->len; j++) {
 						ordinal_key[depth + j] =
 							cn->key_bytes[j];
@@ -2096,6 +2170,9 @@ again:
 							ck = ft_wit_child_key_count(ft,
 								wit, at_pos);
 							if (remaining < ck) {
+								if (caa_unlikely(!ft_rank_rewind_fits(
+										depth + 1, rewind)))
+									FT_RANK_PASS_TORN();
 								level = depth + 1 -
 									(int) rewind;
 								descend_from = at_pos;
@@ -2111,6 +2188,7 @@ again:
 #endif
 					ck = ft_wit_child_key_count(ft, wit, child);
 					if (remaining < ck) {
+						FT_RANK_CHECK_KEY_END(depth + 1);
 						ordinal_key[depth] = child_key;
 						level = depth + 1;
 						descend_from = child;
@@ -2186,6 +2264,9 @@ walk_up:
 						ck = ft_wit_child_key_count(ft, wit,
 							at_pos);
 						if (remaining <= ck) {
+							if (caa_unlikely(!ft_rank_rewind_fits(
+									level + 1, rewind)))
+								FT_RANK_PASS_TORN();
 							remaining--;
 							level = level + 1 - (int) rewind;
 							descend_from = at_pos;
@@ -2201,6 +2282,7 @@ walk_up:
 	#endif
 				ck = ft_wit_child_key_count(ft, wit, child);
 				if (remaining <= ck) {
+					FT_RANK_CHECK_KEY_END(level + 1);
 					remaining--;  /* enter this subtree (1-indexed within) */
 					ordinal_key[level] = child_key;
 					level = level + 1;
@@ -2282,6 +2364,8 @@ descend_forward:
 			if (ft_node_compressed(node_flag)) {
 				enum ft_descent_action act;
 
+				FT_RANK_CHECK_KEY_END(level +
+					ft_compressed_node_ptr(node_flag)->len);
 				act = ft_skip_forward_compressed(
 					&node_flag, &level,
 					ordinal_key);
@@ -2330,6 +2414,9 @@ descend_forward:
 					 * next_forward_level does not
 					 * increment @level.
 					 */
+					if (caa_unlikely(!ft_rank_rewind_fits(
+							level + 1, rewind)))
+						FT_RANK_PASS_TORN();
 					node_flag = merged;
 					FT_RANK_DBG_MERGE(FT_RD_FWD_DESC_MERGE, rewind);
 					level += 1 - (int) rewind;
@@ -2338,6 +2425,7 @@ descend_forward:
 #endif
 				ck = ft_wit_child_key_count(ft, wit, child);
 				if (remaining < ck) {
+					FT_RANK_CHECK_KEY_END(level + 1);
 					ordinal_key[level] = child_key;
 					level++;
 					node_flag = child;
@@ -2793,6 +2881,9 @@ again:
 								ck = ft_wit_child_key_count(
 									ft, wit, at_pos);
 								if (remaining <= ck) {
+									if (caa_unlikely(!ft_rank_rewind_fits(
+											level + 1, rewind)))
+										FT_RANK_PASS_TORN();
 									remaining--;
 									level = level + 1 -
 										(int) rewind;
@@ -2810,6 +2901,7 @@ again:
 						ck = ft_wit_child_key_count(ft, wit,
 							child);
 						if (remaining <= ck) {
+							FT_RANK_CHECK_KEY_END(level + 1);
 							remaining--;
 							ordinal_key[level] = child_key;
 							level = level + 1;
@@ -2892,6 +2984,8 @@ descend_reverse:
 			if (ft_node_compressed(node_flag)) {
 				enum ft_descent_action act;
 
+				FT_RANK_CHECK_KEY_END(level +
+					ft_compressed_node_ptr(node_flag)->len);
 				act = ft_skip_reverse_compressed(ft,
 					&node_flag, &level, &remaining,
 					ordinal_key);
@@ -2932,6 +3026,9 @@ descend_reverse:
 						continue;
 					}
 					/* As in the forward pass. */
+					if (caa_unlikely(!ft_rank_rewind_fits(
+							level + 1, rewind)))
+						FT_RANK_PASS_TORN();
 					node_flag = merged;
 					FT_RANK_DBG_MERGE(FT_RD_REV_DESC_MERGE, rewind);
 					level += 1 - (int) rewind;
@@ -2940,6 +3037,7 @@ descend_reverse:
 #endif
 				ck = ft_wit_child_key_count(ft, wit, child);
 				if (remaining < ck) {
+					FT_RANK_CHECK_KEY_END(level + 1);
 					ordinal_key[level] = child_key;
 					level++;
 					node_flag = child;
