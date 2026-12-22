@@ -130,27 +130,38 @@ A retry exit becomes a real retry, as for a point insert.  It goes
 through the same escalation to the lane.  `ft_bulk_retry_check` lets it
 retry on a shared FINE trie, where point peers can run.
 
-### D2. Decide occupancy under the lock
+### D2. Check the plan again under the lock
 
-The decision "the graft point is empty" is made again while the words
-that would change it are locked.  The lock is held until the commit.
+The descent reads the graft point with no lock.  So the graft checks what
+it read again, under the lock which protects it.  It holds that lock until
+the commit.  P is the node which holds the slot the graft publishes into.
 
-- **NOSPLIT:** the reserve's recompaction makes this decision under
-  the lock of {p}, which it holds until the commit.  It refuses an
-  occupied byte, and the graft retries.  A debug assertion after the
-  reserve checks that the slot is empty.
-- **GLUE:** the build fences CN before it reads its plan, as today.
-  The publish fences P, the node it stores into, up to the commit.
-  When P is compressed and its slot in the grandparent holds the skip
-  form, the commit rewrites that slot too.  The graft then also holds
-  the grandparent, or the root lock.
-- **The key ends inside a compressed node:** the answer is POPULATED,
-  and it needs no lock.  The compressed path existed when the descent
-  read it, inside the graft.  A refusal changes nothing, so POPULATED
-  is linearizable at that read.
+- **NOSPLIT, a free byte:** the key ends on a free byte of {p}.  The
+  reserve recompacts {p} under the lock of {p}.  It refuses an occupied
+  byte, and the graft retries.  A debug assertion after the reserve checks
+  that the slot is empty.
+- **NOSPLIT, below a leaf:** the key runs past a leaf L.  For example, the
+  trie holds "ab" and the graft point is "abc".  The graft builds a
+  branch, moves L under it, and publishes the branch in the slot of L.
+  This shape has no reserve, so it needs its own check.  The graft locks
+  P, then checks that the slot still holds L.  An insert below L can have
+  moved L under another branch.  A remove or a replace can have taken L
+  out.  The graft then retries.
+- **GLUE:** the build locks CN before it reads its plan.  The publish
+  locks P.
+
+In the last two shapes, P can be compressed, and its slot in the
+grandparent can hold the skip form.  The commit then rewrites that slot
+too, so the graft also holds the grandparent.
+
+When the graft point is occupied, the answer is POPULATED, and it needs no
+lock.  The key then ends inside a compressed node, on an inner node or on
+a leaf.  The descent read that content inside the graft.  A refusal
+changes nothing, so POPULATED is linearizable at that read.
 
 A refusal before the commit leaves both tries as they were.  A stale
-descent (a peer split or recompacted a node on the path) retries.
+descent (a peer split or recompacted a node on the path) retries.  The
+retry can meet another shape, so it keeps nothing from the attempt before.
 
 ### D3. One commit publishes the destination and retires the source
 

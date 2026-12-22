@@ -129,7 +129,7 @@ enum ft_graft_retry_exit {
 	FT_GRAFT_RETRY_SWAP_REANCHOR,	/* graft_swap: skip_conflict */
 	FT_GRAFT_RETRY_SWAP_FUSE,	/* graft_swap fuse: parent moved */
 	FT_GRAFT_RETRY_SWAP_COMMIT,	/* graft_swap insert commit: ABORT */
-	FT_GRAFT_RETRY_NOSPLIT_STALE,	/* NOSPLIT store: stale parent */
+	FT_GRAFT_RETRY_NOSPLIT_STALE,	/* NOSPLIT store: stale parent or leaf */
 	FT_GRAFT_RETRY_NR,
 };
 
@@ -3126,6 +3126,12 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		ft_op_plain_begin(dst_ft, &optxn);
 
 retry_attach:
+		/*
+		 * Each attempt plans again, and can take another shape than
+		 * the one before.  So forget the store which that attempt
+		 * prepared.
+		 */
+		nosplit_prepared = false;
 		lock_knob = ft_fault_lock_armed();
 		any_knob = ft_bulk_fault_armed();
 		/*
@@ -3792,6 +3798,48 @@ retry_attach:
 				if (!fh.shared) {
 					glue.publish_parent_holder = fh.lock;
 					glue.publish_parent_snap = fh.lock_snap;
+				}
+				/*
+				 * A graft below a leaf moves that leaf under
+				 * its new branch.  The parent is now locked, so
+				 * check that the leaf is still in the slot
+				 * where the descent found it.  A peer can have
+				 * moved it under another branch (an insert
+				 * below the leaf).  A peer can also have taken
+				 * it out of the trie (a remove or a replace).
+				 *
+				 * The other shapes need no check here:
+				 * - the in-place store reserves its byte with
+				 *   {p} locked, and refuses an occupied byte;
+				 * - a split holds the split node locked since
+				 *   before it read its plan.  No point op takes
+				 *   a live node out of its parent's slot
+				 *   without the lock of that node or of that
+				 *   parent.  A rekey can move a live node, but
+				 *   the bulk gate keeps it out.
+				 */
+				if (prep == FT_GRAFT_PREP_NOSPLIT &&
+						st.displaced_shape &&
+						ft_node_ptr_raw(ft_load_resolved(
+							*st.nfp)) !=
+						ft_node_ptr_raw(
+							(struct cds_ft_inode_flag *)
+							st.displaced)) {
+					FT_GRAFT_RETRY_CHECK(dst_ft, "GRAFT",
+						FT_GRAFT_RETRY_NOSPLIT_STALE,
+						false, gr_seam);
+					if (glue.txn)
+						ft_flip_txn_destroy(glue.txn);
+					if (run_splice_txn) {
+						ft_flip_txn_destroy(run_splice_txn);
+						run_splice_txn = NULL;
+					}
+					ft_glue_abort(dst_ft, &glue);
+					if (!already_swapped)
+						free_cds_ft_node_unpublished(src_ft,
+							fresh_node);
+					ft_txn_attempt_bail(&optxn, ra_txn);
+					goto retry_attach;
 				}
 				/*
 				 * A compressed publish parent also writes the
