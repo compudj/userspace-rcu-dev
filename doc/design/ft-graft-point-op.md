@@ -127,8 +127,8 @@ Each attempt runs as a point op of the destination:
   period, as a point insert frees them.
 
 A retry exit becomes a real retry, as for a point insert.  It goes
-through the same escalation to the lane, and `ft_bulk_retry_check` is
-no longer called on this path.
+through the same escalation to the lane.  `ft_bulk_retry_check` lets it
+retry on a shared FINE trie, where point peers can run.
 
 ### D2. Decide occupancy under the lock
 

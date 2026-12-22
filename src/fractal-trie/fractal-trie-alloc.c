@@ -3341,8 +3341,9 @@ long cds_ft_fault_merge_reanchor;
  * Test-only level-move on the dst descent of a graft.  While it is > 0,
  * each attempt of cds_ft_graft or cds_ft_graft_swap decrements it and
  * raises skip_conflict on its dst descent, as a peer chain-merge would.
- * The knob counts as armed (cds_ft_fault_any_armed).  No peer writer
- * runs during a graft, so without the knob no test reaches that retry.
+ * The knob counts as armed (cds_ft_fault_any_armed).  At rest the
+ * descent never takes this exit.  So without the knob, only a race with
+ * a peer writer reaches that retry.
  */
 long cds_ft_fault_graft_reanchor;
 
@@ -3360,8 +3361,9 @@ long cds_ft_fault_graft_swap_fuse;
  * attempt which reaches the NOSPLIT store decrements it.  The attempt
  * then takes the staleness guard of that store and re-descends, as if
  * a peer had compressed the parent of the graft point.  The knob counts
- * as armed (cds_ft_fault_any_armed).  No peer writer runs during a
- * graft, so without the knob no test reaches that retry.
+ * as armed (cds_ft_fault_any_armed).
+ * At rest the descent never takes this exit.  So without the knob, only a
+ * race with a peer writer reaches that retry.
  */
 long cds_ft_fault_graft_nosplit_stale;
 
