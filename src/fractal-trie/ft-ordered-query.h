@@ -970,6 +970,63 @@ enum cds_ft_status ft_rank_walk_steps(struct cds_ft *ft,
 	return st;
 }
 
+/*
+ * Record @nf in @wit, if the pass has a witness.
+ *
+ * WHAT A RANK OR SKIP PASS RECORDS.  A rekey replaces each node where it links
+ * or unlinks a subtree by a new node.  So a pass which goes there before the
+ * commit records another address than a pass which goes there after it.  This
+ * needs each pass to record the nodes on its way:
+ *   - ft_wit_visit(): each node of the descent;
+ *   - ft_wit_visit_path(): the path which a skip climbs;
+ *   - ft_wit_skip_reanchor(): the live parent which a skip pointer leads to;
+ *   - ft_wit_child_key_count(): each child which the pass counts.
+ * A node left out can make a torn pass look the same as the other pass of its
+ * pair.
+ *
+ * The witness does not see a key count which changes in place: see LIMIT at
+ * ft_rank_two_pass().
+ */
+static inline
+void ft_wit_visit(struct ft_visit_witness *wit,
+		struct cds_ft_inode_flag *nf)
+{
+	if (wit)
+		ft_witness_visit(wit, ft_node_ptr(nf));
+}
+
+/* Read a key count for a rank or skip pass, and record its node in @wit. */
+static inline
+unsigned long ft_wit_child_key_count(struct cds_ft *ft,
+		struct ft_visit_witness *wit,
+		struct cds_ft_inode_flag *child)
+{
+	ft_wit_visit(wit, child);
+	return ft_child_key_count(ft, child);
+}
+
+#ifdef FEATURE_FT_SKIP_COMPRESSED
+/*
+ * Call ft_skip_reanchor() for a rank or skip pass.  If *@rewind is 0, also
+ * record in @wit the node which it returns: the live parent of *@at_pos.  The
+ * pass reads its next children from that node.  If *@rewind is not 0, the pass
+ * goes on from *@at_pos, and the caller records that node.
+ */
+static inline
+struct cds_ft_inode_flag *ft_wit_skip_reanchor(struct cds_ft *ft,
+		struct ft_visit_witness *wit,
+		struct cds_ft_inode_flag *skip_ptr, unsigned int *rewind,
+		struct cds_ft_inode_flag **at_pos)
+{
+	struct cds_ft_inode_flag *anchor =
+		ft_skip_reanchor(ft, skip_ptr, rewind, at_pos);
+
+	if (anchor && !*rewind)
+		ft_wit_visit(wit, anchor);
+	return anchor;
+}
+#endif
+
 /* The key of @iter, saved across the passes of ft_rank_two_pass. */
 struct ft_rank_saved_key {
 	size_t key_len;
@@ -1023,11 +1080,12 @@ void ft_rank_saved_key_restore(struct cds_ft_iter *iter,
  * restore it before each later pass.
  *
  * LIMIT: this rejects a pass which straddles a commit only if the other pass
- * visits other nodes.  When a different rekey commits inside each pass, both
- * passes can visit the same nodes and give the same wrong answer, which is
- * then accepted.  A pass which only counts a subtree does not visit the
- * nodes which a move replaces below it, and a skip pass also does not record
- * the ancestors it reads.  ft_rank_skip_two_pass() has the same limit.
+ * visits other nodes.  A pass which only counts a subtree does not visit the
+ * nodes which a move replaces below it.  The move changes the count of the
+ * node which the pass reads, but in place.  So when a different rekey commits
+ * inside each pass, both passes can visit the same nodes and give the same
+ * wrong rank, which is then accepted.  ft_rank_skip_two_pass() has the same
+ * limit.
  */
 static
 void ft_rank_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -1110,8 +1168,7 @@ again:
 		uint8_t child_key = 0;
 		int pivot;
 
-		if (wit)
-			ft_witness_visit(wit, ft_node_ptr(node_flag));
+		ft_wit_visit(wit, node_flag);
 		if (ft_node_external(node_flag))
 			break;
 
@@ -1206,7 +1263,7 @@ again:
 				 *     child) was absorbed into a longer
 				 *     compressed.  Descend INTO it.
 				 */
-				anchor = ft_skip_reanchor(ft, child, &rewind, &merged);
+				anchor = ft_wit_skip_reanchor(ft, wit, child, &rewind, &merged);
 				if (caa_unlikely(!anchor))
 					FT_RANK_PASS_TORN();	/* a stale slot */
 				if (caa_likely(rewind == 0)) {
@@ -1222,9 +1279,7 @@ again:
 				}
 			}
 #endif
-			if (wit)
-				ft_witness_visit(wit, ft_node_ptr(child));
-			child_keys = ft_child_key_count(ft, child);
+			child_keys = ft_wit_child_key_count(ft, wit, child);
 
 			if (remaining < child_keys) {
 				/* Target is in this child's subtree. Descend. */
@@ -1361,6 +1416,7 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
  */
 static
 enum ft_descent_action ft_lookup_nth_last_compressed(struct cds_ft *ft,
+		struct ft_visit_witness *wit,
 		struct cds_ft_inode_flag **node_flag_p,
 		int *level_p, unsigned long *remaining_p,
 		uint8_t *ordinal_key)
@@ -1380,7 +1436,7 @@ enum ft_descent_action ft_lookup_nth_last_compressed(struct cds_ft *ft,
 		ft_cn_child_dereference_acquire_prefetch(cn);
 
 	assert(child != NULL);	/* compressed node always has a live child */
-	child_keys = ft_child_key_count(ft, child);
+	child_keys = ft_wit_child_key_count(ft, wit, child);
 
 	if (*remaining_p < child_keys) {
 		ft_fill_compressed_path(cn,
@@ -1440,8 +1496,7 @@ again:
 		uint8_t child_key = 0;
 		int pivot;
 
-		if (wit)
-			ft_witness_visit(wit, ft_node_ptr(node_flag));
+		ft_wit_visit(wit, node_flag);
 		if (ft_node_external(node_flag))
 			break;
 
@@ -1452,7 +1507,7 @@ again:
 
 			FT_RANK_CHECK_KEY_END(level - 1 +
 				ft_compressed_node_ptr(node_flag)->len);
-			act = ft_lookup_nth_last_compressed(ft,
+			act = ft_lookup_nth_last_compressed(ft, wit,
 				&node_flag, &level, &remaining,
 				ordinal_key);
 			if (act == FT_DESCENT_END)
@@ -1483,7 +1538,7 @@ again:
 				 * re-scan or restart from root.  On NULL, see
 				 * FT_RANK_PASS_TORN.
 				 */
-				anchor = ft_skip_reanchor(ft, child, &rewind, &merged);
+				anchor = ft_wit_skip_reanchor(ft, wit, child, &rewind, &merged);
 				if (caa_unlikely(!anchor))
 					FT_RANK_PASS_TORN();	/* a stale slot */
 				if (caa_likely(rewind == 0)) {
@@ -1499,9 +1554,7 @@ again:
 				}
 			}
 #endif
-			if (wit)
-				ft_witness_visit(wit, ft_node_ptr(child));
-			child_keys = ft_child_key_count(ft, child);
+			child_keys = ft_wit_child_key_count(ft, wit, child);
 
 			if (remaining < child_keys) {
 				/* Target is in this child's subtree. Descend. */
@@ -1886,26 +1939,30 @@ void ft_iter_restart(struct cds_ft_iter *iter, const uint8_t *key, size_t len,
 	iter->path_len = 0;
 }
 
-/* Read a key count for a rank pass, and record its node in @wit. */
-static inline
-unsigned long ft_wit_child_key_count(struct cds_ft *ft,
-		struct ft_visit_witness *wit,
-		struct cds_ft_inode_flag *child)
+/*
+ * Record in @wit the nodes which ft_rebuild_path() went through.  @depth,
+ * @path, @deepest and @end are its results.
+ */
+static
+void ft_wit_visit_path(struct ft_visit_witness *wit,
+		struct cds_ft_inode_flag *const *path, int depth,
+		struct cds_ft_inode_flag *deepest, enum ft_rebuild_end end)
 {
-	if (wit)
-		ft_witness_visit(wit, ft_node_ptr(child));
-	return ft_child_key_count(ft, child);
-}
+	const bool at_node = end == FT_REBUILD_AT_KEY ||
+		end == FT_REBUILD_LEAF;
+	int i;
 
-static inline
-unsigned long ft_wit_nr_keys_load(struct cds_ft *ft,
-		struct ft_visit_witness *wit,
-		struct cds_ft_inode_flag *nf)
-{
-	if (wit)
-		ft_witness_visit(wit,
-			cds_ft_item_to_metadata(ft_node_ptr(nf)));
-	return ft_rank_node_count(ft, nf);
+	if (caa_likely(!wit))
+		return;
+	/*
+	 * At these two ends, @path stops above @deepest.  At the others,
+	 * @path[@depth] is the last node read.
+	 */
+	for (i = 0; i < (at_node ? depth : depth + 1); i++)
+		if (!i || path[i] != path[i - 1])	/* a run fills one entry per byte */
+			ft_wit_visit(wit, path[i]);
+	if (at_node)
+		ft_wit_visit(wit, deepest);
 }
 
 /*
@@ -1988,7 +2045,7 @@ void ft_rank_skip_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 
 /*
  * One rank pass of cds_ft_iter_skip_forward.
- * If @wit is not NULL, record in it every node whose key count it reads.
+ * If @wit is not NULL, record in it the nodes which ft_wit_visit() lists.
  */
 static
 enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
@@ -2015,6 +2072,7 @@ again:
 			ordinal_key, &deepest, path, &end);
 	if (depth < 0)
 		goto not_found;
+	ft_wit_visit_path(wit, path, depth, deepest, end);
 
 	remaining = n;
 
@@ -2161,7 +2219,7 @@ again:
 						unsigned int rewind;
 						struct cds_ft_inode_flag *at_pos;
 						struct cds_ft_inode_flag *anchor =
-							ft_skip_reanchor(ft, child, &rewind, &at_pos);
+							ft_wit_skip_reanchor(ft, wit, child, &rewind, &at_pos);
 
 						if (caa_unlikely(!anchor))
 							FT_RANK_PASS_TORN();	/* a stale slot */
@@ -2255,7 +2313,7 @@ walk_up:
 					unsigned int rewind;
 					struct cds_ft_inode_flag *at_pos;
 					struct cds_ft_inode_flag *anchor =
-						ft_skip_reanchor(ft, child, &rewind, &at_pos);
+						ft_wit_skip_reanchor(ft, wit, child, &rewind, &at_pos);
 
 					if (caa_unlikely(!anchor))
 						FT_RANK_PASS_TORN();	/* a stale slot */
@@ -2331,6 +2389,7 @@ descend_forward:
 			uint8_t child_key = 0;
 			int pivot;
 
+			ft_wit_visit(wit, node_flag);
 			if (ft_node_external(node_flag))
 				break;
 
@@ -2395,7 +2454,7 @@ descend_forward:
 					unsigned int rewind;
 					struct cds_ft_inode_flag *merged;
 					struct cds_ft_inode_flag *anchor =
-						ft_skip_reanchor(ft, child, &rewind, &merged);
+						ft_wit_skip_reanchor(ft, wit, child, &rewind, &merged);
 
 					if (caa_unlikely(!anchor))
 						FT_RANK_PASS_TORN();	/* a stale slot */
@@ -2544,6 +2603,7 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
  */
 static inline_lookup
 enum ft_descent_action ft_skip_reverse_compressed(struct cds_ft *ft,
+		struct ft_visit_witness *wit,
 		struct cds_ft_inode_flag **node_flag_p,
 		int *level_p, unsigned long *remaining_p,
 		uint8_t *ordinal_key)
@@ -2559,7 +2619,7 @@ enum ft_descent_action ft_skip_reverse_compressed(struct cds_ft *ft,
 		ft_cn_child_dereference_acquire_prefetch(cn);
 
 	assert(child != NULL);	/* compressed node always has a live child */
-	ck = ft_child_key_count(ft, child);
+	ck = ft_wit_child_key_count(ft, wit, child);
 
 	if (*remaining_p < ck) {
 		int j;
@@ -2643,7 +2703,7 @@ enum ft_descent_action ft_skip_reverse_walk_up_compressed(
  */
 /*
  * One rank pass of cds_ft_iter_skip_reverse.
- * If @wit is not NULL, record in it every node whose key count it reads.
+ * If @wit is not NULL, record in it the nodes which ft_wit_visit() lists.
  */
 static
 enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,
@@ -2670,6 +2730,7 @@ again:
 			ordinal_key, &deepest, path, &end);
 	if (depth < 0)
 		goto not_found;
+	ft_wit_visit_path(wit, path, depth, deepest, end);
 
 	remaining = n;
 
@@ -2815,7 +2876,7 @@ again:
 					unsigned int rewind;
 					struct cds_ft_inode_flag *at_pos;
 					struct cds_ft_inode_flag *anchor =
-						ft_skip_reanchor(ft, child, &rewind, &at_pos);
+						ft_wit_skip_reanchor(ft, wit, child, &rewind, &at_pos);
 
 					if (caa_unlikely(!anchor))
 						FT_RANK_PASS_TORN();	/* a stale slot */
@@ -2872,7 +2933,7 @@ again:
 							unsigned int rewind;
 							struct cds_ft_inode_flag *at_pos;
 							struct cds_ft_inode_flag *anchor =
-								ft_skip_reanchor(ft, child, &rewind, &at_pos);
+								ft_wit_skip_reanchor(ft, wit, child, &rewind, &at_pos);
 
 							if (caa_unlikely(!anchor))
 								FT_RANK_PASS_TORN();	/* a stale slot */
@@ -2975,6 +3036,7 @@ descend_reverse:
 			uint8_t child_key = 0;
 			int pivot;
 
+			ft_wit_visit(wit, node_flag);
 			if (ft_node_external(node_flag))
 				break;
 
@@ -2986,7 +3048,7 @@ descend_reverse:
 
 				FT_RANK_CHECK_KEY_END(level +
 					ft_compressed_node_ptr(node_flag)->len);
-				act = ft_skip_reverse_compressed(ft,
+				act = ft_skip_reverse_compressed(ft, wit,
 					&node_flag, &level, &remaining,
 					ordinal_key);
 				if (act == FT_DESCENT_BREAK)
@@ -3016,7 +3078,7 @@ descend_reverse:
 					unsigned int rewind;
 					struct cds_ft_inode_flag *merged;
 					struct cds_ft_inode_flag *anchor =
-						ft_skip_reanchor(ft, child, &rewind, &merged);
+						ft_wit_skip_reanchor(ft, wit, child, &rewind, &merged);
 
 					if (caa_unlikely(!anchor))
 						FT_RANK_PASS_TORN();	/* a stale slot */
