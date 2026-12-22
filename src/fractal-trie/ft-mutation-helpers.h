@@ -16329,16 +16329,23 @@ enum cds_ft_status ft_iter_redescend_node(struct cds_ft *ft,
 	 * sound: no bulk commit runs while it reads (ft_point_needs_rederive).
 	 * If a bulk op moved @node out, the chain check below fails.
 	 *
-	 * With the ordered list, ft_iter_read_key rebuilds the key from
-	 * the live parents of the cached position.  So it spells the key
-	 * the node has now, not the key the caller positioned at.  The
-	 * two are the same, because no cached position spans a rekey: see
-	 * iter_auto_invalidate_cache.  Within one trie, only a rekey
-	 * changes a node's key.  On an exclusive trie, the caller binds
-	 * its iterators before its own rekey (see "Iterator Lifecycle and
-	 * RCU Locking" in urcu/fractal-trie.h).
-	 * test_iter_stale_after_rekey and its _walk and _ext variants
-	 * cover this.
+	 * ft_iter_read_key can rebuild the key from the live parents of the
+	 * cached position.  That spells the key the node has now.  It is
+	 * also the key the caller positioned at.  Within one trie, only a
+	 * rekey changes a node's key, and none can commit in between:
+	 *  - The key is rebuilt only for a position on a cell of the ordered
+	 *    list.  Such a position starts from an op which found no move in
+	 *    flight (ft_move_active).  A later rekey waits for the read-side
+	 *    section of that op before it commits.
+	 *  - An always-coherent trie has no such wait.  But there a move
+	 *    always counts as in flight, so no position on a cell is kept.
+	 *  - On an exclusive trie, the caller binds its iterators before its
+	 *    own rekey (see "Iterator Lifecycle and RCU Locking" in
+	 *    urcu/fractal-trie.h).
+	 * An op which descended left the key in iter_key, so nothing is
+	 * rebuilt.  A rekey which commits during that op does no harm
+	 * (ft_iter_carry_key).  test_next_after_rekey_in_epilogue covers this
+	 * last case.
 	 */
 	ft_iter_materialize_key(iter);
 	ft_iter_drop_position_keep_key(iter);

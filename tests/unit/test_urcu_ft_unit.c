@@ -67004,8 +67004,8 @@ static int test_rank_query_in_rekey_commit(void)
 }
 
 /*
- * Test cds_ft_next(), cds_ft_prev() and the skips after an op which ends while a
- * rekey moves the key it found.
+ * Test the use of an iterator after an op which ends while a rekey moves the
+ * key it found.
  *
  * The op starts while the move gate is up, and finds "b1".  Before it ends, a
  * rekey moves "b" to "y", and the gate goes down.  The op returns "b1", which
@@ -67016,14 +67016,20 @@ static int test_rank_query_in_rekey_commit(void)
  * cds_ft_iter_skip_forward() and cds_ft_iter_skip_reverse() by one key must
  * return the same keys.
  *
+ * Every other op on the iterator must use the key "b1" too, not the node.  No
+ * node is at "b1" any more.  So cds_ft_remove(), cds_ft_remove_all() and
+ * cds_ft_replace() must return NOT_FOUND, and the trie must still have five
+ * keys.  cds_ft_iter_get_key() must return "b1".  cds_ft_node_get_key() takes
+ * the node, so it must return "y1".
+ *
  * A hook runs at the end of each op, before it decides whether the iterator
  * keeps its position (_cds_ft_debug_iter_epilogue_set_hook).  An op can run it
  * more than once.  So run each op several times, and let the rekey commit in
  * the first call of the hook, then in the second one, and so on.  If the op
  * then starts over, it returns an answer from after the move.  The test skips
- * such a run.  Each op must have one run which is not skipped, except
- * cds_ft_lookup_nth and the skip without rank statistics: there, every try
- * which the rekey crosses starts over.
+ * such a run.  Each op must have one run which is not skipped.  Without rank
+ * statistics, this does not hold for cds_ft_lookup_nth, cds_ft_lookup_nth_last
+ * and the skips: there, every try which the rekey crosses starts over.
  */
 #define NRE_MAX_CALLS	4
 
@@ -67129,16 +67135,87 @@ static void nre_key(struct cds_ft_iter *it, enum cds_ft_status s, char key[16])
 	key[len] = '\0';
 }
 
-/* Return -1 on a wrong step, 1 if the run checked a step, else 0. */
-static int nre_run(enum nre_op op, int fire_at, bool prev, bool skip,
-		bool stats, bool list)
+/* What a run does with the iterator once the rekey moved its node. */
+enum nre_then {
+	NRE_NEXT, NRE_PREV, NRE_THEN_SKIP_FWD, NRE_THEN_SKIP_REV, NRE_REMOVE,
+	NRE_REMOVE_ALL, NRE_REPLACE, NRE_GET_KEY, NRE_NR_THEN
+};
+static const char *const nre_then_name[NRE_NR_THEN] = {
+	"next", "prev", "skip_forward", "skip_reverse", "remove", "remove_all",
+	"replace", "get_key",
+};
+
+/* Do @then with @it.  Return 0 if the result is right, else -1. */
+static int nre_check(struct cds_ft_iter *it, enum nre_then then)
+{
+	struct cds_ft_node *node = cds_ft_iter_node(it), *removed = NULL;
+	const char *want = then == NRE_NEXT || then == NRE_THEN_SKIP_FWD ?
+		"c1" : "a1";
+	enum cds_ft_status s;
+	struct ft_test_node *n;
+	char key[16] = "", node_key[16] = "";
+	size_t len = 0;
+
+	switch (then) {
+	case NRE_NEXT:
+		s = cds_ft_next(nre.ft, it);
+		break;
+	case NRE_PREV:
+		s = cds_ft_prev(nre.ft, it);
+		break;
+	case NRE_THEN_SKIP_FWD:
+		s = cds_ft_iter_skip_forward(nre.ft, it, 1);
+		break;
+	case NRE_THEN_SKIP_REV:
+		s = cds_ft_iter_skip_reverse(nre.ft, it, 1);
+		break;
+	case NRE_GET_KEY:
+		nre_key(it, CDS_FT_STATUS_OK, key);
+		s = cds_ft_node_get_key(nre.ft, node, (uint8_t *) node_key, 15,
+				&len);
+		if (s != CDS_FT_STATUS_OK || strcmp(key, "b1") ||
+				strcmp(node_key, "y1")) {
+			fprintf(stderr, "next_after_rekey_in_epilogue: "
+				"iterator key \"%s\", node key \"%s\", "
+				"status %d\n", key, node_key, (int) s);
+			return -1;
+		}
+		return 0;
+	default:
+		n = node_alloc(99);
+		if (then == NRE_REMOVE)
+			s = cds_ft_remove(nre.ft, it, node);
+		else if (then == NRE_REMOVE_ALL)
+			s = cds_ft_remove_all(nre.ft, it, &removed);
+		else
+			s = cds_ft_replace(nre.ft, it, node, &n->node);
+		if (s != CDS_FT_STATUS_OK || then != NRE_REPLACE)
+			node_free(n);
+		if (s != CDS_FT_STATUS_NOT_FOUND || removed ||
+				cds_ft_count_keys(nre.ft) != 5) {
+			fprintf(stderr, "next_after_rekey_in_epilogue: status "
+				"%d\n", (int) s);
+			return -1;
+		}
+		return 0;
+	}
+	nre_key(it, s, key);
+	if (!strcmp(key, want))
+		return 0;
+	fprintf(stderr, "next_after_rekey_in_epilogue: at \"%s\"\n", key);
+	return -1;
+}
+
+/* Return -1 on a wrong result, 1 if the run checked @then, else 0. */
+static int nre_run(enum nre_op op, int fire_at, enum nre_then then, bool stats,
+		bool list)
 {
 	static const char *const keys[] = { "a1", "b1", "c1", "d1", "e1" };
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
 	struct cds_ft_iter *it;
 	enum cds_ft_status s;
-	char key[16], step[16];
+	char key[16];
 	pthread_t th;
 	unsigned int i;
 	int ret = 0;
@@ -67171,20 +67248,12 @@ static int nre_run(enum nre_op op, int fire_at, bool prev, bool skip,
 	s = nre_do(it, op);
 	nre_key(it, s, key);
 	if (nre.moved && !strcmp(key, "b1")) {
-		if (skip)
-			s = prev ? cds_ft_iter_skip_reverse(nre.ft, it, 1) :
-				cds_ft_iter_skip_forward(nre.ft, it, 1);
-		else
-			s = prev ? cds_ft_prev(nre.ft, it) :
-				cds_ft_next(nre.ft, it);
-		nre_key(it, s, step);
 		ret = 1;
-		if (strcmp(step, prev ? "a1" : "c1")) {
-			fprintf(stderr, "next_after_rekey_in_epilogue: %s, "
-				"stats %d list %d, call %d: %s%s gave \"%s\"\n",
-				nre_name[op], stats, list, fire_at,
-				skip ? "skip " : "", prev ? "prev" : "next",
-				step);
+		if (nre_check(it, then)) {
+			fprintf(stderr, "next_after_rekey_in_epilogue: wrong "
+				"%s after %s, stats %d list %d, call %d\n",
+				nre_then_name[then], nre_name[op], stats, list,
+				fire_at);
 			ret = -1;
 		}
 	}
@@ -67207,7 +67276,7 @@ static int nre_run(enum nre_op op, int fire_at, bool prev, bool skip,
 
 static int test_next_after_rekey_in_epilogue(void)
 {
-	int op, mode, call, prev, ret = 0;
+	int op, mode, call, then, ret = 0;
 
 	if (!_cds_ft_debug_iter_epilogue_set_hook) {
 		diag("next_after_rekey_in_epilogue: needs an rcu-debug build; "
@@ -67220,9 +67289,10 @@ static int test_next_after_rekey_in_epilogue(void)
 			int checked = 0;
 
 			for (call = 0; call < NRE_MAX_CALLS; call++) {
-				for (prev = 0; prev < 4; prev++) {
+				for (then = 0; then < NRE_NR_THEN; then++) {
 					int r = nre_run((enum nre_op) op, call,
-						prev & 1, prev & 2, stats, list);
+						(enum nre_then) then, stats,
+						list);
 
 					if (r < 0)
 						ret = -1;

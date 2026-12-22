@@ -372,6 +372,28 @@
  * }
  * rcu_read_unlock();
  *
+ * AN ITERATOR DOES NOT FOLLOW A REKEY.  An iterator is at a key, not at a
+ * node.  A rekey (cds_ft_rekey_graft, cds_ft_rekey_merge) can move the node
+ * which the iterator found to another key.  The iterator then stays at the
+ * old key, in both cache modes.  On an exclusive trie, this needs a call to
+ * cds_ft_iter_bind_key() before the rekey, as before any update (see above).
+ *
+ * After the rekey:
+ *  - cds_ft_next, cds_ft_prev, cds_ft_iter_skip_forward and
+ *    cds_ft_iter_skip_reverse start from the old key.
+ *  - cds_ft_iter_get_key returns the old key.  To get the new key, call
+ *    cds_ft_node_get_key on the node.
+ *  - cds_ft_remove and cds_ft_replace return CDS_FT_STATUS_NOT_FOUND for the
+ *    moved node.  To act on it, first look up its new key with the iterator.
+ *  - cds_ft_remove_all acts on the old key, not on the moved node.  If other
+ *    nodes are at the old key now, it removes them.  Otherwise it returns
+ *    CDS_FT_STATUS_NOT_FOUND.
+ *
+ * So a rekey does not make a scan with an iterator go backwards.  But the scan
+ * can miss a moved key, or return its node twice, under the old key and under
+ * the new one.  To prevent this, take a hold before the scan: see
+ * cds_ft_rekey_hold_sync.
+ *
  * Include this file _after_ including your URCU flavor.
  */
 
@@ -1876,9 +1898,10 @@ enum cds_ft_status cds_ft_insert_replace(struct cds_ft *ft,
  * @ft: The Fractal Trie.
  * @iter: Identifies the key at which @old_node sits (set by the lookup
  *        that returned @old_node).  Used only for its key, to locate
- *        @old_node's slot.  If @iter is on another key, the call returns
- *        CDS_FT_STATUS_NOT_FOUND or replaces @old_node.  Which one it
- *        does is not specified.
+ *        @old_node's slot.  If a rekey moved @old_node away from that
+ *        key, the call returns CDS_FT_STATUS_NOT_FOUND.  If the caller set
+ *        @iter to another key, the call returns CDS_FT_STATUS_NOT_FOUND or
+ *        replaces @old_node.  Which one it does is not specified.
  * @old_node: Node to replace (normally cds_ft_iter_node(iter)), currently
  *            present in the trie.  It is dereferenced directly via
  *            @old_node->prev, so it must be live.  In concurrent mode,
@@ -1935,9 +1958,10 @@ enum cds_ft_status cds_ft_replace(struct cds_ft *ft,
  * @ft: The Fractal Trie.
  * @iter: Identifies the key at which @node sits (set by the lookup that
  *        returned @node).  Used only for its key, to locate @node's
- *        slot.  If @iter is on another key, the call returns
- *        CDS_FT_STATUS_NOT_FOUND or removes @node.  Which one it does
- *        is not specified.
+ *        slot.  If a rekey moved @node away from that key, the call
+ *        returns CDS_FT_STATUS_NOT_FOUND.  If the caller set @iter to
+ *        another key, the call returns CDS_FT_STATUS_NOT_FOUND or
+ *        removes @node.  Which one it does is not specified.
  * @node: Node to remove (normally cds_ft_iter_node(iter)).  It is
  *        dereferenced directly via @node->prev, so it must be live.  In
  *        concurrent mode, hold the RCU read-side lock continuously from
