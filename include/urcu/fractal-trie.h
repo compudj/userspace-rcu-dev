@@ -2735,9 +2735,14 @@ enum cds_ft_status cds_ft_merge_at(struct cds_ft *dst_ft,
  * Update concurrency: this is a bulk op, like cds_ft_graft.  Under
  * CDS_FT_WRITER_LOCK_FINE or _COARSE the caller needs no mutex of its own.
  * Do not call it from inside a read-side section: the op waits for a grace
- * period, unless @ft is exclusive.  While it runs, point ops on @ft queue on
- * the trie-wide writer lock, and readers take the slower coherent lookup
- * path.
+ * period, unless @ft is exclusive.
+ *
+ * The op also waits for the holds of @ft, unless @ft is exclusive.  A thread
+ * which has a hold must not call it.  Other cases deadlock too: see THE RULE
+ * above struct cds_ft_rekey_hold.
+ *
+ * While the op runs, point ops on @ft queue on the trie-wide writer lock, and
+ * readers take the slower coherent lookup path.
  * Under CDS_FT_WRITER_EXTERNAL_SYNC the caller's writer exclusion must be
  * held.
  *
@@ -2797,6 +2802,101 @@ enum cds_ft_status cds_ft_rekey_graft(struct cds_ft *ft,
 enum cds_ft_status cds_ft_rekey_merge(struct cds_ft *ft,
 		const uint8_t *dst_key, size_t dst_key_len,
 		const uint8_t *src_key, size_t src_key_len);
+
+/*
+ * A hold: a reader keeps the rekeys of a trie away.
+ *
+ * A rekey between two calls to cds_ft_next can move a key from ahead of a scan
+ * to behind it.  The scan then misses the key.  A move the other way makes the
+ * scan return the key twice.  There are two ways to take a hold:
+ *  - cds_ft_rekey_hold_sync waits for the rekeys under way.  After it returns,
+ *    no rekey commits until the release.  Use it for a scan;
+ *  - cds_ft_rekey_hold never waits, but at most 8 rekeys can still commit
+ *    after it returns.  It only limits how many rekeys disturb the reader.
+ *
+ * A scan with no key moved by a rekey:
+ *
+ *	struct cds_ft_rekey_hold h;
+ *
+ *	cds_ft_rekey_hold_sync(ft, &h);
+ *	rcu_read_lock();
+ *	... scan ...
+ *	rcu_read_unlock();
+ *	cds_ft_rekey_release(ft, &h);
+ *
+ * New rekeys of the trie (cds_ft_rekey_graft, cds_ft_rekey_merge) wait until
+ * the hold is released.  The other updates do not wait for a hold: inserts,
+ * removes, grafts, detaches and merges.  So a hold does not help against an
+ * application which moves keys with a detach and a graft.  Under
+ * CDS_FT_WRITER_EXTERNAL_SYNC, a rekey waits while its caller owns the writer
+ * lock of the application.  So the other updates then wait for that lock.
+ *
+ * A hold may span several read-side critical sections.  Several threads can
+ * have a hold at the same time.  One thread can have several, but only the
+ * first can come from cds_ft_rekey_hold_sync (see THE RULE).
+ *
+ * THE RULE.  Three calls can wait until other threads release their holds:
+ * cds_ft_rekey_graft, cds_ft_rekey_merge and cds_ft_rekey_hold_sync.  If a
+ * hold cannot be released before such a call returns, this is a deadlock.  It
+ * is like a call to synchronize_rcu() inside a read-side critical section.  So
+ * a thread which has a hold must not:
+ *  - make one of these three calls, on any trie.  With two tries, two threads
+ *    could wait for each other.  On a trie which is not exclusive, the library
+ *    stops the process;
+ *  - wait for a thread which may be in one of these calls;
+ *  - wait for a lock whose owner may be in one of these calls.  Under
+ *    CDS_FT_WRITER_EXTERNAL_SYNC, the writer lock of the application is such a
+ *    lock.  So do not take it under a hold, not even to insert a key.
+ *
+ * Keep a hold for a short time: every rekey of the trie waits for it.  The
+ * holds of a trie share a few counters, so taking one is not as cheap as a
+ * read-side critical section.
+ *
+ * Release a hold in the thread which took it.  Every release, and every rekey,
+ * must have returned before cds_ft_destroy and cds_ft_make_exclusive.
+ */
+struct cds_ft_rekey_hold {
+	unsigned int entry;	/* internal */
+};
+
+/*
+ * cds_ft_rekey_hold - Take a hold without waiting.
+ * @ft: The Fractal Trie.
+ * @h: The hold.  The caller keeps it until cds_ft_rekey_release.
+ *
+ * Never waits, so it may be called inside a read-side critical section.  A few
+ * rekeys, at most 8, can still commit after it returns.  Then none does until
+ * the release.
+ */
+void cds_ft_rekey_hold(struct cds_ft *ft, struct cds_ft_rekey_hold *h);
+
+/*
+ * cds_ft_rekey_hold_sync - Take a hold, and wait for the rekeys under way.
+ * @ft: The Fractal Trie.
+ * @h: The hold.  The caller keeps it until cds_ft_rekey_release.
+ *
+ * After it returns, no rekey of @ft commits until the release.
+ *
+ * It waits for the rekeys under way, and they wait for grace periods.  So the
+ * rules of synchronize_rcu() apply.  Do not call it inside a read-side critical
+ * section.  Do not call it with a lock which a reader may wait for inside a
+ * read-side critical section.  Under QSBR, it reports a quiescent state for the
+ * calling thread.
+ *
+ * It can also wait for the holds of other threads: a rekey which came first
+ * waits for them, and this call waits for that rekey.  So THE RULE above
+ * applies to it.
+ */
+void cds_ft_rekey_hold_sync(struct cds_ft *ft, struct cds_ft_rekey_hold *h);
+
+/*
+ * cds_ft_rekey_release - Release a hold.
+ * @ft: The Fractal Trie.
+ * @h: The hold, from cds_ft_rekey_hold or cds_ft_rekey_hold_sync.
+ *
+ * Never waits.
+ */
+void cds_ft_rekey_release(struct cds_ft *ft, struct cds_ft_rekey_hold *h);
 
 /*
  * Trie lifecycle
@@ -3610,6 +3710,16 @@ bool cds_ft_group_rank_root_split(const struct cds_ft_group *group);
 bool cds_ft_group_rank_reader_promote(const struct cds_ft_group *group);
 
 /*
+ * cds_ft_group_rekey_hold_tries - Get the number of failed tries after which a
+ *                                 rank query takes a hold.
+ * @group: The Fractal Trie group.
+ *
+ * See cds_ft_group_attr_set_rekey_hold_tries.  Immutable for the life of the
+ * group.
+ */
+unsigned int cds_ft_group_rekey_hold_tries(const struct cds_ft_group *group);
+
+/*
  * Attributes
  */
 
@@ -3901,10 +4011,12 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *    keys twice or not at all.  The library detects this, and the call starts
  *    over.  It takes no lock and waits for no writer.  But it starts over for
  *    each rekey of the trie which commits during it, wherever the moved keys
- *    are.  So if rekeys run back to back, the call may not return until they
- *    pause.  Its read-side critical section then stays open too.  Without rank
- *    stats, these calls step through the keys one at a time.  They are then
- *    slower, and more exposed to this.
+ *    are.  After 3 failed tries by default, the call takes a hold (see
+ *    cds_ft_rekey_hold).  New rekeys then wait until it returns, so rekeys
+ *    cannot keep it from ending.  cds_ft_group_attr_set_rekey_hold_tries
+ *    changes the number of tries.  Without rank stats, the call steps through
+ *    the keys one at a time.  It then takes longer, so more rekeys can commit
+ *    during it.
  *
  * A move also requires an EAGER trie: it re-parents leaves without rewriting an
  * application-stored speculative key.  On a group that opted in, a
@@ -3916,6 +4028,29 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  */
 enum cds_ft_status cds_ft_group_attr_set_rekey(
 		struct cds_ft_group_attr *attr, bool rekey);
+
+/*
+ * cds_ft_group_attr_set_rekey_hold_tries - Set the number of failed tries after
+ *                                          which a rank query takes a hold.
+ * @attr: Fractal Trie group attributes.
+ * @nr_tries: The number of failed tries, at least 1.  The default is 3.
+ *
+ * The rank queries are cds_ft_lookup_nth, cds_ft_lookup_nth_last,
+ * cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.  While a rekey of the
+ * trie runs, such a call works in tries.  A try fails if a rekey commits during
+ * it, and the call then starts over.  Another bulk operation can also make a
+ * try fail.
+ *
+ * After @nr_tries failed tries, the call takes a hold (cds_ft_rekey_hold).  It
+ * releases the hold before it returns.  Rekeys can then make at most 8 more
+ * tries fail.  A small number makes rekeys wait more often.  A large one lets a
+ * call start over more often.
+ *
+ * Returns CDS_FT_STATUS_OK, or CDS_FT_STATUS_INVALID_ARGUMENT_ERROR if @attr is
+ * NULL or @nr_tries is 0.
+ */
+enum cds_ft_status cds_ft_group_attr_set_rekey_hold_tries(
+		struct cds_ft_group_attr *attr, unsigned int nr_tries);
 
 /*
  * cds_ft_group_attr_set_rank_stats - Enable (@rank_stats true) or disable

@@ -1,0 +1,35 @@
+C FT-rekey-hold+release+norel
+
+(*
+ * Result: Sometimes
+ *
+ * FT-rekey-hold+release with a relaxed release of the hold.
+ *
+ * A reader reads @x under a hold, then releases the hold.  A rekey which finds
+ * no hold commits a change of @x.  The reader must not see that change.  See
+ * doc/design/ft-rekey-hold.md.
+ *)
+
+{
+	atomic_t cnt = ATOMIC_INIT(1);
+}
+
+P0(atomic_t *cnt, int *x)
+{
+	int r1;
+	int r0;
+
+	r1 = READ_ONCE(*x);			/* a read under the hold */
+	r0 = atomic_sub_return_relaxed(1, cnt);	/* cds_ft_rekey_release() */
+}
+
+P1(atomic_t *cnt, int *x)
+{
+	int r2;
+
+	r2 = atomic_read_acquire(cnt);
+	if (r2 == 0)
+		WRITE_ONCE(*x, 1);		/* the commit */
+}
+
+exists (0:r1=1)

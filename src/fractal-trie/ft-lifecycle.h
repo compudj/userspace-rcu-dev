@@ -396,6 +396,15 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
 	return CDS_FT_STATUS_OK;
 }
 
+enum cds_ft_status cds_ft_group_attr_set_rekey_hold_tries(
+		struct cds_ft_group_attr *attr, unsigned int nr_tries)
+{
+	if (!attr || !nr_tries)
+		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
+	attr->rekey_hold_tries = nr_tries;
+	return CDS_FT_STATUS_OK;
+}
+
 enum cds_ft_status cds_ft_group_attr_set_rank_stats(
 		struct cds_ft_group_attr *attr, bool rank_stats)
 {
@@ -782,6 +791,7 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		ft_group->key_len_offset_set = attr->key_len_offset_set;
 		ft_group->ordered_list_set = attr->ordered_list_set;
 		ft_group->rekey_set = attr->rekey_set;
+		ft_group->rekey_hold_tries = attr->rekey_hold_tries;
 		ft_group->rank_stats_set = attr->rank_stats_set;
 		ft_group->numa_policy = attr->numa_policy;
 		ft_group->optimize = attr->optimize;
@@ -828,6 +838,9 @@ enum cds_ft_status _cds_ft_group_create(const struct cds_ft_group_attr *attr,
 		ft_group->optimize = CDS_FT_OPTIMIZE_THROUGHPUT;
 		ft_group->writer_sync = CDS_FT_WRITER_LOCK_FINE;	/* DLM default */
 	}
+	if (!ft_group->rekey_hold_tries)
+		ft_group->rekey_hold_tries = FT_REKEY_HOLD_DEFAULT_TRIES;
+
 	*result_ft_group = ft_group;
 	FT_TP(group_create, (const void *) ft_group);
 	return CDS_FT_STATUS_OK;
@@ -1298,6 +1311,7 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 			== CDS_FT_WRITER_EXTERNAL_SYNC);
 	cds_fair_mutex_init_attr(&ft->writer_lock, CDS_FAIR_MUTEX_BOUNDED_WAIT);
 	cds_fair_mutex_init(&ft->bulk_lock);
+	ft_rekey_hold_init(ft);
 	/* Move mode gate (struct cds_ft::move_active): movers only. */
 	pthread_mutex_init(&ft->move_gate_lock, NULL);
 	ft->gate_gen = 1;	/* 0 means "not recorded" in an iterator */

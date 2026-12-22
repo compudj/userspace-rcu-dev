@@ -38566,15 +38566,6 @@ static void *rkseq_rekeyer(void *arg)
 		p[set] = !p[set];
 		c->rekeys[set]++;
 		rcu_quiescent_state();
-		if (c->ext_sync) {
-			/*
-			 * No grace period separates these rekeys.  Leave gaps,
-			 * or few walks would find one to pass in.
-			 */
-			rcu_thread_offline();
-			usleep(200);
-			rcu_thread_online();
-		}
 	}
 	rcu_unregister_thread();
 	return NULL;

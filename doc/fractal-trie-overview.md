@@ -552,8 +552,11 @@ keeps a move count, which each rekey changes in its own commit.  While a
 rekey runs, a query reads this count before and after its work.  If the
 count changed, the query starts again.  So it counts each moving key
 exactly once.  Beside other writers its result is approximate, as when
-no rekey runs (section 8).  The query never waits for the rekey.  But
-beside rekeys which run back to back, it can start again many times.
+no rekey runs (section 8).  The query never waits for the rekey.  After a
+few starts, it takes a *hold*, and new rekeys wait until it ends.
+
+An application can take a hold too, with `cds_ft_rekey_hold_sync()`.  A
+scan under a hold sees no key move, so it returns each key once.
 
 ### Point lookups
 

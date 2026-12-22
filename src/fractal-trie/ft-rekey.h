@@ -10799,12 +10799,15 @@ int _cds_ft_debug_rekey_graft_simple(struct cds_ft *ft,
 		const uint8_t *src_key, size_t src_len,
 		const uint8_t *dst_key, size_t dst_len)
 {
+	bool slot;
 	int ret;
 
+	slot = ft_rekey_slot_get(ft);
 	ft_move_gate_enter(ft);
 	ret = ft_rekey_graft_simple_locked(ft, src_key, src_len, dst_key, dst_len,
 			false);	/* pins per attempt: see the locked wrapper */
 	ft_move_gate_exit(ft);
+	ft_rekey_slot_put(ft, slot);
 	return ret;
 }
 
@@ -11089,6 +11092,9 @@ enum cds_ft_status ft_rekey_dispatch(struct cds_ft *ft,
 		src_key_len <= ft->group->max_key_len &&
 		dst_key_len <= ft->group->max_key_len;
 
+	/* Wait for the holds first, with no gate up: see ft-rekey-hold.h. */
+	bool slot = ft_rekey_slot_get(ft);
+
 	ft_move_gate_enter(ft);
 #ifdef FT_RED_REKEY_NOLOCK
 	ft_red_rekey_nolock = 1;	/* red control; see fractal-trie-internal.h */
@@ -11136,6 +11142,7 @@ out:
 	ft_red_rekey_nolock = 0;
 #endif
 	ft_move_gate_exit(ft);
+	ft_rekey_slot_put(ft, slot);
 	return status;
 }
 

@@ -424,6 +424,7 @@ enum ft_rank_dbg {
 	FT_RD_WALK_TORN,	/* a step or the first lookup of a try tore */
 	FT_RD_PASS_OK,		/* with rank stats: a try passed */
 	FT_RD_PASS_RETRY,	/* and a try failed */
+	FT_RD_HOLD,		/* a query took a rekey hold */
 	FT_RD_NR,
 };
 
@@ -478,6 +479,42 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
 }
 
 /*
+ * The hold of a rank query.  Begin the tries with ft_move_tries_begin().  Call
+ * ft_move_try_failed() after each failed try, and ft_move_tries_end() after the
+ * last one.  The query takes a hold after @rekey_hold_tries failed tries.
+ * Rekeys can then make at most FT_REKEY_HOLD_CAP more tries fail.
+ */
+struct ft_move_tries {
+	unsigned int failed;
+	bool held;
+	struct cds_ft_rekey_hold h;
+};
+
+static inline
+void ft_move_tries_begin(struct ft_move_tries *mt)
+{
+	mt->failed = 0;
+	mt->held = false;
+}
+
+static inline
+void ft_move_try_failed(struct cds_ft *ft, struct ft_move_tries *mt)
+{
+	if (mt->held || ++mt->failed < ft->group->rekey_hold_tries)
+		return;
+	FT_RANK_DBG_INC(FT_RD_HOLD);
+	cds_ft_rekey_hold(ft, &mt->h);
+	mt->held = true;
+}
+
+static inline
+void ft_move_tries_end(struct cds_ft *ft, struct ft_move_tries *mt)
+{
+	if (caa_unlikely(mt->held))
+		cds_ft_rekey_release(ft, &mt->h);
+}
+
+/*
  * A RANK WALK DURING A REKEY.  With rank stats off, a rank op is a walk:
  * lookup_first or lookup_last, then n steps.  A rekey which commits during
  * the walk can make it count the moved keys twice or not at all.
@@ -506,7 +543,8 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
  * walk is always a try (@rekey_always_coherent).
  *
  * The walk takes no lock and waits for nobody.  It can run in a signal handler
- * which interrupted a writer of the trie.
+ * which interrupted a writer of the trie.  Under QSBR, the handler must first
+ * check that the thread is online: a writer goes offline when it waits.
  *
  * Use:
  *	ft_rank_walk_begin(ft, &w, iter);
@@ -518,6 +556,7 @@ struct ft_rank_walk {
 	bool checked;		/* a move is in flight: check the count */
 	bool failed;		/* this try tore, or it ended early */
 	struct ft_move_try t;
+	struct ft_move_tries mt;
 	/* The iterator before the first try, restored after a failed one. */
 	struct ft_ineq_iter_state saved;
 	size_t saved_prefix_len;
@@ -584,6 +623,7 @@ void ft_rank_walk_begin(struct cds_ft *ft, struct ft_rank_walk *w,
 	w->saved_prefix_len = iter->prefix_len;
 	w->saved_pos_key_node = iter->pos_key_node;
 	w->saved_gate_gen = iter->gate_gen;
+	ft_move_tries_begin(&w->mt);
 	ft_rank_walk_arm(ft, w);
 }
 
@@ -608,6 +648,7 @@ bool ft_rank_walk_again(struct cds_ft *ft, struct ft_rank_walk *w,
 #endif
 	if (valid && !w->failed) {
 		FT_RANK_DBG_INC(FT_RD_WALK_OK);
+		ft_move_tries_end(ft, &w->mt);
 		return false;
 	}
 	FT_RANK_DBG_INC(FT_RD_WALK_RETRY);
@@ -615,6 +656,7 @@ bool ft_rank_walk_again(struct cds_ft *ft, struct ft_rank_walk *w,
 	iter->prefix_len = w->saved_prefix_len;
 	iter->pos_key_node = w->saved_pos_key_node;
 	iter->gate_gen = w->saved_gate_gen;
+	ft_move_try_failed(ft, &w->mt);
 	ft_rank_walk_arm(ft, w);
 	return true;
 }
@@ -801,6 +843,7 @@ void ft_rank_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 {
 	struct ft_rank_saved_key saved;
 	struct ft_visit_witness wit;
+	struct ft_move_tries mt;
 	struct ft_move_try t;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
@@ -813,6 +856,7 @@ void ft_rank_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 		ft_coherent_entry_hook(ft);
 #endif
 	ft_rank_saved_key_save(iter, &saved);
+	ft_move_tries_begin(&mt);
 	for (;;) {
 		ft_move_try_begin(ft, &t);
 		ft_witness_init_try(&wit, &t);
@@ -820,7 +864,9 @@ void ft_rank_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 		if (caa_likely(ft_rank_pass_ok(ft, &t, &wit)))
 			break;
 		ft_rank_saved_key_restore(iter, &saved);
+		ft_move_try_failed(ft, &mt);
 	}
+	ft_move_tries_end(ft, &mt);
 	ft_iter_carry_key(iter);
 }
 
@@ -1641,6 +1687,7 @@ void ft_rank_skip_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 	uint8_t start[FT_MAX_KEY_LEN];
 	struct cds_ft_node *start_node;
 	struct ft_visit_witness wit;
+	struct ft_move_tries mt;
 	struct ft_move_try t;
 	bool moving;
 	size_t len;
@@ -1674,12 +1721,17 @@ void ft_rank_skip_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 	if (caa_unlikely(ft_coherent_entry_hook != NULL))
 		ft_coherent_entry_hook(ft);
 #endif
-	do {
+	ft_move_tries_begin(&mt);
+	for (;;) {
 		ft_iter_restart(iter, start, len, start_node);
 		ft_move_try_begin(ft, &t);
 		ft_witness_init_try(&wit, &t);
 		(void) pass(ft, iter, n, &wit);
-	} while (caa_unlikely(!ft_rank_pass_ok(ft, &t, &wit)));
+		if (caa_likely(ft_rank_pass_ok(ft, &t, &wit)))
+			break;
+		ft_move_try_failed(ft, &mt);
+	}
+	ft_move_tries_end(ft, &mt);
 	ft_iter_carry_key(iter);
 }
 

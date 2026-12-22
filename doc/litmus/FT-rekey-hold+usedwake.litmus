@@ -1,0 +1,43 @@
+C FT-rekey-hold+usedwake
+
+(*
+ * Result: Never
+ *
+ * A thread waits until no slot is in use: the rekey whose turn it is, or
+ * cds_ft_rekey_hold_sync().  It says that it waits, then looks once more before
+ * it sleeps.  A rekey gives its slot back, then looks for a thread to wake.  One
+ * of them must see the other.  See doc/design/ft-rekey-hold.md.
+ *
+ * The waiter counts itself in waiters, reads seq, then checks.  It then sleeps
+ * only if seq did not change (futex).  The bad outcome is a waiter which saw the
+ * old count, and which no new value of seq keeps awake.
+ *)
+
+{
+	atomic_t used = ATOMIC_INIT(1);
+}
+
+P0(atomic_t *used, atomic_t *waiters, atomic_t *seq)
+{
+	int r1;
+
+	smp_mb__before_atomic();
+	atomic_dec(used);		/* the end of a rekey */
+	smp_mb__after_atomic();
+	r1 = atomic_read(waiters);
+	if (r1)
+		atomic_inc(seq);	/* then wake */
+}
+
+P1(atomic_t *used, atomic_t *waiters, atomic_t *seq)
+{
+	int r2;
+	int r3;
+
+	atomic_inc(waiters);
+	smp_mb__after_atomic();
+	r2 = atomic_read_acquire(seq);
+	r3 = atomic_read(used);		/* 1: sleep if seq is still r2 */
+}
+
+exists (1:r3=1 /\ (0:r1=0 \/ 1:r2=1))

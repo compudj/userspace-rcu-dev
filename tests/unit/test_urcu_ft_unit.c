@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (603 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (610 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (523 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (530 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -345,6 +345,7 @@ extern "C" {
 #endif
 extern void _cds_ft_debug_move_gate_enter(struct cds_ft *ft);
 extern void _cds_ft_debug_move_gate_exit(struct cds_ft *ft);
+extern unsigned long _cds_ft_debug_move_count(const struct cds_ft *ft);
 extern void _cds_ft_debug_move_count_set(struct cds_ft *ft,
 		unsigned long count);
 extern int _cds_ft_debug_bulk_active(struct cds_ft *ft);
@@ -357,6 +358,8 @@ extern void _cds_ft_debug_commit_window_set_hook(void (*fn)(struct cds_ft *))
 extern void _cds_ft_debug_commit_flipped_set_hook(void (*fn)(struct cds_ft *))
 	__attribute__((weak));
 extern void _cds_ft_debug_iter_epilogue_set_hook(void (*fn)(struct cds_ft *))
+	__attribute__((weak));
+extern void _cds_ft_debug_rekey_hold_sleep_set_hook(void (*fn)(void))
 	__attribute__((weak));
 extern void _cds_ft_debug_skip_reanchor_set_hook(void (*fn)(struct cds_ft *ft,
 	const void *skip_ptr)) __attribute__((weak));
@@ -63310,7 +63313,7 @@ extern int _cds_ft_debug_rank_pass_counts(unsigned long *counts,
 /* FT_RD_WALK_OK is entry 19 of enum ft_rank_dbg; the next ones follow. */
 enum {
 	RWF_C_OK = 19, RWF_C_RETRY, RWF_C_TORN, RWF_C_PASS_OK, RWF_C_PASS_RETRY,
-	RWF_C_NR
+	RWF_C_HOLD, RWF_C_NR
 };
 
 static void rwf_key(unsigned int i, uint8_t *k)
@@ -63484,6 +63487,9 @@ static int test_rank_walk_failed_try_restore(void)
  * runs, that thread inserts or removes a key in the subtree of that set instead
  * (rwr_point).  Such a step is forced.  The hook stops after RWR_FORCED forced
  * steps, so that the walk can end.
+ *
+ * The walk must not take a rekey hold, because the hook waits for a rekey: the
+ * two would deadlock.  So the test allows RWR_FORCED + 1 tries before a hold.
  *
  * The test runs two walks: lookup_nth from the first key, across set A,
  * and a skip forward from the last base key, into set B.  Each walk runs with
@@ -63700,6 +63706,8 @@ static int test_rank_walk_try_ends_on_rekey(void)
 	if (cds_ft_group_attr_create(&attr) < 0 ||
 			cds_ft_group_attr_set_rank_stats(attr, false) < 0 ||
 			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_attr_set_rekey_hold_tries(attr,
+				RWR_FORCED + 1) < 0 ||
 			cds_ft_group_create(attr, &group) < 0)
 		abort();
 	cds_ft_group_attr_destroy(attr);
@@ -66731,8 +66739,10 @@ static int test_rank_two_rekeys(void)
  * It must try again until one passes, and give the right answer.
  *
  * One thread does it all.  The gate is up, and each skip pointer which a pass
- * meets adds one rekey to the move count, RRS_COMMITS times.  So each try which
- * meets one must fail, and the first one which runs beside no commit must pass.
+ * meets adds one rekey to the move count, RRS_COMMITS times.  The hook ignores
+ * the hold which the query takes after 3 failed tries.  So each try which
+ * meets one must fail, and the first one which runs beside no commit must
+ * pass.
  */
 #define RRS_COMMITS	100
 #define RRS_MAX_PTRS	3	/* at most 3 skip pointers per pass */
@@ -66808,6 +66818,11 @@ static int test_rank_rekey_stream(void)
 		_cds_ft_debug_skip_reanchor_set_hook(NULL);
 		_cds_ft_debug_rank_pass_counts(c1, RWF_C_NR);
 		failed = c1[RWF_C_PASS_RETRY] - c0[RWF_C_PASS_RETRY];
+		if (c1[RWF_C_HOLD] - c0[RWF_C_HOLD] != 1) {
+			fprintf(stderr, "rank_rekey_stream: op %d took %lu "
+				"holds\n", op, c1[RWF_C_HOLD] - c0[RWF_C_HOLD]);
+			ret = -1;
+		}
 		passed = c1[RWF_C_PASS_OK] - c0[RWF_C_PASS_OK];
 		if (s == CDS_FT_STATUS_OK && cds_ft_iter_get_key(iter,
 				(uint8_t *) key, sizeof(key) - 1, &len) !=
@@ -67214,6 +67229,554 @@ static int test_next_after_rekey_in_epilogue(void)
 			}
 		}
 	}
+	return ret;
+}
+
+/*
+ * The tests of the rekey hold (cds_ft_rekey_hold).
+ *
+ * The trie has RHT_SETS sets of keys which move, and RHT_BASE keys which stay.
+ * Each rekey thread owns one set i.  It moves the set between two prefixes of 2
+ * bytes: { 'A', i }, below the base keys, and { 'z', i }, above them.
+ */
+#define RHT_SETS	64
+#define RHT_PER_SET	4
+#define RHT_BASE	16
+
+static struct rht_ctx {
+	struct cds_ft *ft;
+	struct cds_ft_group *group;
+	bool ext_sync;
+	pthread_mutex_t lock;	/* the application's lock, with ext_sync */
+	int go, stop;
+	unsigned int rekeys_per_thread;	/* 0: until @stop */
+	unsigned long done;	/* rekeys which returned */
+	unsigned long err;
+} rht;
+
+struct rht_mover {
+	pthread_t th;
+	unsigned int set;
+};
+
+static uint64_t rht_now_ms(void)
+{
+	return rlr_now() / 1000000ULL;
+}
+
+static void rht_create(enum cds_ft_writer_sync sync, bool rank_stats)
+{
+	struct cds_ft_group_attr *attr;
+	unsigned int i, j;
+
+	memset(&rht, 0, sizeof(rht));
+	pthread_mutex_init(&rht.lock, NULL);
+	rht.ext_sync = sync == CDS_FT_WRITER_EXTERNAL_SYNC;
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr, sync) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, rank_stats) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &rht.group) < 0 ||
+			cds_ft_create(rht.group, NULL, &rht.ft) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	cds_ft_make_shared(rht.ft);
+	rcu_read_lock();
+	for (i = 0; i < RHT_SETS * RHT_PER_SET + RHT_BASE; i++) {
+		uint8_t k[4];
+
+		k[0] = i < RHT_SETS * RHT_PER_SET ? 'A' : 'a';
+		j = i % (RHT_SETS * RHT_PER_SET);
+		k[1] = (uint8_t) (j / RHT_PER_SET);
+		k[2] = (uint8_t) (j % RHT_PER_SET);
+		k[3] = 'k';
+		if (cds_ft_insert(rht.ft, k, 4, &node_alloc(i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	}
+	rcu_read_unlock();
+}
+
+static int rht_destroy(void)
+{
+	int ret = 0;
+
+	if (rht.err)
+		ret = -1;
+	if (cds_ft_count_keys(rht.ft) != RHT_SETS * RHT_PER_SET + RHT_BASE)
+		ret = -1;
+	if (drain_and_destroy(rht.ft, rht.group) < 0)
+		ret = -1;
+	pthread_mutex_destroy(&rht.lock);
+	return ret;
+}
+
+static void *rht_mover(void *arg)
+{
+	struct rht_mover *m = (struct rht_mover *) arg;
+	unsigned int n;
+
+	rcu_register_thread();
+	rcu_thread_offline();
+	while (!uatomic_load(&rht.go, CMM_ACQUIRE))
+		caa_cpu_relax();
+	for (n = 0; rht.rekeys_per_thread ? n < rht.rekeys_per_thread :
+			!uatomic_read(&rht.stop); n++) {
+		uint8_t src[2], dst[2];
+
+		src[1] = dst[1] = (uint8_t) m->set;
+		src[0] = n & 1 ? 'z' : 'A';
+		dst[0] = n & 1 ? 'A' : 'z';
+		if (rht.ext_sync)
+			pthread_mutex_lock(&rht.lock);
+		rcu_thread_online();
+		if (cds_ft_rekey_graft(rht.ft, dst, 2, src, 2) !=
+				CDS_FT_STATUS_OK)
+			uatomic_inc(&rht.err);
+		rcu_thread_offline();
+		if (rht.ext_sync)
+			pthread_mutex_unlock(&rht.lock);
+		uatomic_inc(&rht.done);
+	}
+	rcu_thread_online();
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void rht_start(struct rht_mover *m, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++) {
+		m[i].set = i;
+		if (pthread_create(&m[i].th, NULL, rht_mover, &m[i]))
+			abort();
+	}
+}
+
+static void rht_join(struct rht_mover *m, unsigned int nr)
+{
+	unsigned int i;
+
+	rcu_thread_offline();
+	for (i = 0; i < nr; i++)
+		pthread_join(m[i].th, NULL);
+	rcu_thread_online();
+}
+
+static void rht_sleep_ms(int ms)
+{
+	rcu_thread_offline();
+	(void) poll(NULL, 0, ms);
+	rcu_thread_online();
+}
+
+/*
+ * No rekey commits between cds_ft_rekey_hold_sync() and the release.  The
+ * rekeys end after it.  A point insert goes on under the hold, except with
+ * external writer synchronization, where a rekey can wait for the hold under
+ * the application's lock.
+ */
+static int test_rekey_hold_keeps_rekeys_away(void)
+{
+	static const enum cds_ft_writer_sync sync[] = {
+		CDS_FT_WRITER_LOCK_FINE,
+		CDS_FT_WRITER_LOCK_COARSE,
+		CDS_FT_WRITER_EXTERNAL_SYNC,
+	};
+	unsigned int i, round;
+	int ret = 0;
+
+	for (i = 0; i < CAA_ARRAY_SIZE(sync); i++) {
+		struct rht_mover m[8];
+
+		rht_create(sync[i], false);
+		rht_start(m, 8);
+		uatomic_store(&rht.go, 1, CMM_RELEASE);
+		for (round = 0; round < 20; round++) {
+			struct cds_ft_rekey_hold h;
+			unsigned long c0, c1, d0;
+
+			d0 = uatomic_read(&rht.done);
+			rht_sleep_ms(2);
+			cds_ft_rekey_hold_sync(rht.ft, &h);
+			c0 = _cds_ft_debug_move_count(rht.ft);
+			if (!round && !rht.ext_sync) {
+				struct ft_test_node *n = node_alloc(1000);
+				struct cds_ft_iter *it;
+
+				if (cds_ft_iter_create(rht.ft, &it) < 0)
+					abort();
+				rcu_read_lock();
+				if (cds_ft_insert(rht.ft, (const uint8_t *)
+						"mmm", 3, &n->node) !=
+						CDS_FT_STATUS_OK)
+					ret = -1;
+				cds_ft_iter_set_key(it, (const uint8_t *) "mmm",
+					3);
+				if (cds_ft_lookup(rht.ft, it) !=
+						CDS_FT_STATUS_OK ||
+						cds_ft_remove(rht.ft, it,
+							&n->node) !=
+						CDS_FT_STATUS_OK)
+					ret = -1;
+				rcu_read_unlock();
+				node_free_rcu(n);
+				cds_ft_iter_destroy(it);
+			}
+			rht_sleep_ms(3);
+			c1 = _cds_ft_debug_move_count(rht.ft);
+			cds_ft_rekey_release(rht.ft, &h);
+			if (c0 != c1) {
+				fprintf(stderr, "rekey_hold: sync %d: %lu "
+					"rekeys under the hold\n",
+					(int) sync[i], (c1 - c0) / 2);
+				ret = -1;
+			}
+			/* The rekeys go on after the release. */
+			while (uatomic_read(&rht.done) == d0)
+				rht_sleep_ms(1);
+		}
+		uatomic_set(&rht.stop, 1);
+		rht_join(m, 8);
+		if (rht_destroy())
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * At most RHT_CAP rekeys commit under cds_ft_rekey_hold(), which does not wait.
+ * RHT_SETS threads run rekeys back to back.
+ */
+#define RHT_CAP		8	/*
+ * A thread which always has a hold.  It takes its next hold before it releases
+ * the current one.  Its first release starts the rekeys (@go).
+ */
+static void *rht_holder(void *arg __attribute__((unused)))
+{
+	struct cds_ft_rekey_hold h[2];
+	unsigned int i;
+
+	rcu_register_thread();
+	cds_ft_rekey_hold(rht.ft, &h[0]);
+	for (i = 1; !uatomic_read(&rht.stop); i++) {
+		rcu_thread_offline();
+		(void) poll(NULL, 0, 1);
+		rcu_thread_online();
+		cds_ft_rekey_hold(rht.ft, &h[i & 1]);
+		cds_ft_rekey_release(rht.ft, &h[!(i & 1)]);
+		uatomic_store(&rht.go, 1, CMM_RELEASE);
+	}
+	cds_ft_rekey_release(rht.ft, &h[!(i & 1)]);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * At most RHT_CAP rekeys commit under cds_ft_rekey_hold(), which does not wait.
+ * RHT_SETS threads run rekeys back to back.  In the second half of the rounds,
+ * 3 other threads take holds which overlap.  A hold of the main thread then
+ * also starts while a rekey waits for the older ones.
+ */
+#define RHT_CAP		8	/* FT_REKEY_HOLD_CAP */
+#define RHT_CAP_ROUNDS	400
+
+static int test_rekey_hold_cap(void)
+{
+	struct rht_mover m[RHT_SETS];
+	pthread_t holder[3];
+	unsigned long most[2] = { 0, 0 };
+	unsigned int round, i;
+	int ret = 0;
+
+	rht_create(CDS_FT_WRITER_LOCK_FINE, false);
+	rht_start(m, RHT_SETS);
+	uatomic_store(&rht.go, 1, CMM_RELEASE);
+	for (round = 0; round < RHT_CAP_ROUNDS; round++) {
+		bool others = round >= RHT_CAP_ROUNDS / 2;
+		struct cds_ft_rekey_hold h;
+		unsigned long c0, c1;
+
+		if (round == RHT_CAP_ROUNDS / 2)
+			for (i = 0; i < 3; i++)
+				if (pthread_create(&holder[i], NULL, rht_holder,
+						NULL))
+					abort();
+		rcu_thread_offline();
+		usleep(round * 37 % 1000);
+		rcu_thread_online();
+		cds_ft_rekey_hold(rht.ft, &h);
+		c0 = _cds_ft_debug_move_count(rht.ft);
+		rht_sleep_ms(3);
+		c1 = _cds_ft_debug_move_count(rht.ft);
+		cds_ft_rekey_release(rht.ft, &h);
+		if ((c1 - c0) / 2 > most[others])
+			most[others] = (c1 - c0) / 2;
+	}
+	uatomic_set(&rht.stop, 1);
+	rcu_thread_offline();
+	for (i = 0; i < 3; i++)
+		pthread_join(holder[i], NULL);
+	rcu_thread_online();
+	rht_join(m, RHT_SETS);
+	diag("rekey_hold_cap: at most %lu rekeys under a hold, %lu beside other "
+		"holds, %lu in all", most[0], most[1], uatomic_read(&rht.done));
+	if (most[0] > RHT_CAP || most[1] > RHT_CAP)
+		ret = -1;
+	if (rht_destroy())
+		ret = -1;
+	return ret;
+}
+
+/*
+ * Rekeys end beside holds which always overlap: at each instant, one of the 4
+ * holder threads has a hold.
+ */
+static int test_rekey_hold_no_starvation(void)
+{
+	static const enum cds_ft_writer_sync sync[] = {
+		CDS_FT_WRITER_LOCK_FINE,
+		CDS_FT_WRITER_EXTERNAL_SYNC,
+	};
+	static const unsigned int nr[] = { 1, 8, RHT_SETS };
+	unsigned int i, j, k;
+	int ret = 0;
+
+	for (i = 0; i < CAA_ARRAY_SIZE(sync); i++) {
+		for (j = 0; j < CAA_ARRAY_SIZE(nr); j++) {
+			struct rht_mover m[RHT_SETS];
+			pthread_t holder[4];
+			uint64_t t0;
+
+			rht_create(sync[i], false);
+			rht.rekeys_per_thread = 4;
+			rht_start(m, nr[j]);
+			t0 = rht_now_ms();
+			/* The first hold starts the rekeys (@go). */
+			for (k = 0; k < 4; k++)
+				if (pthread_create(&holder[k], NULL, rht_holder,
+						NULL))
+					abort();
+			rht_join(m, nr[j]);
+			diag("rekey_hold_no_starvation: sync %d, %u threads: 4 "
+				"rekeys each in %lu ms", (int) sync[i], nr[j],
+				(unsigned long) (rht_now_ms() - t0));
+			uatomic_set(&rht.stop, 1);
+			rcu_thread_offline();
+			for (k = 0; k < 4; k++)
+				pthread_join(holder[k], NULL);
+			rcu_thread_online();
+			if (rht.done != 4 * nr[j] || rht_destroy())
+				ret = -1;
+		}
+	}
+	return ret;
+}
+
+/*
+ * A scan under cds_ft_rekey_hold_sync() returns each key once, beside rekeys
+ * which move keys from one end of the trie to the other.  The scan leaves its
+ * read-side section after each RHT_BATCH keys, as a long scan does, so rekeys can
+ * commit between two batches.  Without a hold, the same scan must miss or repeat
+ * a key at least once, or the test shows nothing.
+ */
+#define RHT_BATCH	32
+
+static bool rht_scan(struct cds_ft_iter *it)
+{
+	unsigned int seen[RHT_SETS * RHT_PER_SET + RHT_BASE];
+	enum cds_ft_status s;
+	unsigned int i, nr = 0;
+	bool ok = true;
+
+	memset(seen, 0, sizeof(seen));
+	rcu_read_lock();
+	for (s = cds_ft_lookup_first(rht.ft, it); s == CDS_FT_STATUS_OK;
+			s = cds_ft_next(rht.ft, it)) {
+		uint8_t k[8];
+		size_t len = 0;
+
+		if (cds_ft_iter_get_key(it, k, sizeof(k), &len) !=
+				CDS_FT_STATUS_OK || len != 4)
+			abort();
+		i = k[1] * RHT_PER_SET + k[2];
+		if (k[0] == 'a')
+			i += RHT_SETS * RHT_PER_SET;
+		seen[i]++;
+		if (!(++nr % RHT_BATCH)) {
+			rcu_read_unlock();
+			rht_sleep_ms(0);
+			rcu_read_lock();
+		}
+	}
+	rcu_read_unlock();
+	for (i = 0; i < CAA_ARRAY_SIZE(seen); i++)
+		if (seen[i] != 1)
+			ok = false;
+	return ok;
+}
+
+static int test_rekey_hold_scan(void)
+{
+	struct cds_ft_iter *it;
+	struct rht_mover m[8];
+	unsigned int i, bad_free = 0, bad_held = 0;
+
+	rht_create(CDS_FT_WRITER_LOCK_FINE, false);
+	if (cds_ft_iter_create(rht.ft, &it) < 0)
+		abort();
+	cds_ft_iter_set_cache_mode(it, CDS_FT_ITER_UNCACHED);
+	rht_start(m, 8);
+	uatomic_store(&rht.go, 1, CMM_RELEASE);
+	for (i = 0; i < 300; i++) {
+		struct cds_ft_rekey_hold h;
+
+		bad_free += !rht_scan(it);
+		rht_sleep_ms(1);
+		cds_ft_rekey_hold_sync(rht.ft, &h);
+		bad_held += !rht_scan(it);
+		cds_ft_rekey_release(rht.ft, &h);
+		rcu_quiescent_state();
+	}
+	uatomic_set(&rht.stop, 1);
+	rht_join(m, 8);
+	cds_ft_iter_destroy(it);
+	diag("rekey_hold_scan: of 300 scans, %u were wrong with no hold, %u with "
+		"one", bad_free, bad_held);
+	if (rht_destroy() || bad_held || !bad_free)
+		return -1;
+	return 0;
+}
+
+/*
+ * Threads which call cds_ft_rekey_hold_sync() back to back, beside rekeys.
+ * They and the rekeys sleep until a count is 0, on one futex word.  No wake-up
+ * may be lost: all of them must end.  A thread which saw no progress for
+ * RHT_STALL_MS fails the test.
+ */
+#define RHT_NR_SYNC	6
+#define RHT_STALL_MS	10000
+
+static unsigned long rht_syncs;
+
+/* Widen the window between the last check of a waiter and its sleep. */
+static void rht_sleep_hook(void)
+{
+	static __thread unsigned int seed = 1;
+
+	usleep((useconds_t) (rand_r(&seed) % 100));
+}
+
+static void *rht_syncer(void *arg __attribute__((unused)))
+{
+	rcu_register_thread();
+	while (!uatomic_read(&rht.stop)) {
+		struct cds_ft_rekey_hold h;
+
+		cds_ft_rekey_hold_sync(rht.ft, &h);
+		cds_ft_rekey_release(rht.ft, &h);
+		uatomic_inc(&rht_syncs);
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int test_rekey_hold_sync_stream(void)
+{
+	struct rht_mover m[4];
+	pthread_t th[RHT_NR_SYNC];
+	unsigned long last = 0, cur;
+	uint64_t start, moved;
+	unsigned int i;
+
+	rht_syncs = 0;
+	if (_cds_ft_debug_rekey_hold_sleep_set_hook)
+		_cds_ft_debug_rekey_hold_sleep_set_hook(rht_sleep_hook);
+	rht_create(CDS_FT_WRITER_LOCK_FINE, false);
+	rht_start(m, 4);
+	uatomic_store(&rht.go, 1, CMM_RELEASE);
+	for (i = 0; i < RHT_NR_SYNC; i++)
+		if (pthread_create(&th[i], NULL, rht_syncer, NULL))
+			abort();
+	start = moved = rht_now_ms();
+	while (rht_now_ms() - start < 2000) {
+		rht_sleep_ms(10);
+		cur = uatomic_read(&rht.done) + uatomic_read(&rht_syncs);
+		if (cur != last) {
+			last = cur;
+			moved = rht_now_ms();
+		}
+		if (rht_now_ms() - moved > 1000 &&
+				rht_now_ms() - moved < RHT_STALL_MS)
+			start = rht_now_ms();	/* wait for the verdict */
+		if (rht_now_ms() - moved >= RHT_STALL_MS) {
+			fprintf(stderr, "rekey_hold_sync_stream: no progress "
+				"after %lu rekeys and %lu syncs\n",
+				uatomic_read(&rht.done),
+				uatomic_read(&rht_syncs));
+			fflush(stderr);
+			abort();	/* the threads cannot be joined */
+		}
+	}
+	uatomic_set(&rht.stop, 1);
+	rcu_thread_offline();
+	for (i = 0; i < RHT_NR_SYNC; i++)
+		pthread_join(th[i], NULL);
+	rcu_thread_online();
+	rht_join(m, 4);
+	if (_cds_ft_debug_rekey_hold_sleep_set_hook)
+		_cds_ft_debug_rekey_hold_sleep_set_hook(NULL);
+	diag("rekey_hold_sync_stream: %lu rekeys, %lu syncs", rht.done, rht_syncs);
+	return rht_destroy();
+}
+
+/* A rekey by a thread which has a hold must stop the process, not hang. */
+__attribute__((noreturn))
+static void rekey_own_hold_child(void)
+{
+	struct cds_ft_rekey_hold h;
+
+	alarm(30);
+	rht_create(CDS_FT_WRITER_LOCK_FINE, false);
+	cds_ft_rekey_hold(rht.ft, &h);
+	(void) cds_ft_rekey_graft(rht.ft, (const uint8_t *) "z", 1,
+		(const uint8_t *) "A", 1);
+	_exit(42);
+}
+
+static int test_rekey_under_own_hold_stops(void)
+{
+	return excl_neg_expect_sigabrt(rekey_own_hold_child);
+}
+
+static int test_rekey_hold_tries_attr(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group[2];
+	int ret = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_create(attr, &group[0]) < 0)
+		abort();
+	if (cds_ft_group_attr_set_rekey_hold_tries(NULL, 1) !=
+				CDS_FT_STATUS_INVALID_ARGUMENT_ERROR ||
+			cds_ft_group_attr_set_rekey_hold_tries(attr, 0) !=
+				CDS_FT_STATUS_INVALID_ARGUMENT_ERROR ||
+			cds_ft_group_attr_set_rekey_hold_tries(attr, 7) !=
+				CDS_FT_STATUS_OK ||
+			cds_ft_group_create(attr, &group[1]) < 0)
+		ret = -1;
+	cds_ft_group_attr_destroy(attr);
+	if (ret)
+		return ret;
+	if (cds_ft_group_rekey_hold_tries(group[0]) != 3 ||
+			cds_ft_group_rekey_hold_tries(group[1]) != 7)
+		ret = -1;
+	if (cds_ft_group_destroy(group[0]) < 0 ||
+			cds_ft_group_destroy(group[1]) < 0)
+		ret = -1;
 	return ret;
 }
 
@@ -67951,6 +68514,13 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_rekey_stream);
 	RUN_TEST(test_rank_query_in_rekey_commit);
 	RUN_TEST(test_next_after_rekey_in_epilogue);
+	RUN_TEST(test_rekey_hold_keeps_rekeys_away);
+	RUN_TEST(test_rekey_hold_cap);
+	RUN_TEST(test_rekey_hold_no_starvation);
+	RUN_TEST(test_rekey_hold_scan);
+	RUN_TEST(test_rekey_hold_sync_stream);
+	RUN_TEST(test_rekey_under_own_hold_stops);
+	RUN_TEST(test_rekey_hold_tries_attr);
 
 	rcu_barrier();
 	rcu_unregister_thread();

@@ -1,0 +1,43 @@
+C FT-rekey-hold+seen+norekeymb
+
+(*
+ * Result: Sometimes
+ *
+ * FT-rekey-hold+seen without the barrier of the rekey.
+ *
+ * A reader takes a hold, then reads @x, which rekey 1 changes.  The reader
+ * sees the old value, so the commit of rekey 1 overlaps the hold.  Rekey 2
+ * finds the slot of rekey 1 free.  It must then see the hold.  Otherwise
+ * rekeys could go on taking slots beside the hold, with no limit.  See
+ * doc/design/ft-rekey-hold.md.
+ *)
+
+{
+	used = 1;
+}
+
+P0(atomic_t *cnt, int *x)
+{
+	int r1;
+
+	atomic_inc(cnt);		/* cds_ft_rekey_hold() */
+	smp_mb__after_atomic();
+	r1 = READ_ONCE(*x);		/* a read under the hold */
+}
+
+P1(int *x, int *used)
+{
+	WRITE_ONCE(*x, 1);		/* the commit of rekey 1 */
+	smp_store_release(used, 0);	/* it gives its slot back */
+}
+
+P2(atomic_t *cnt, int *used)
+{
+	int r2;
+	int r3;
+
+	r3 = smp_load_acquire(used);	/* rekey 2 looks for a free slot */
+	r2 = atomic_read(cnt);		/* then for holds */
+}
+
+exists (0:r1=0 /\ 2:r3=0 /\ 2:r2=0)

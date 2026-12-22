@@ -2997,6 +2997,8 @@ struct cds_ft_group {
 	 * ft_install_lookup_ops selects.
 	 */
 	bool rekey_set;
+	/* See cds_ft_group_attr_set_rekey_hold_tries.  Resolved at create. */
+	unsigned int rekey_hold_tries;
 	/*
 	 * @rank_stats_set: maintain the per-node order-statistics key counts
 	 *   (cds_ft_metadata.nr_keys).  They back the rank / select / count
@@ -3145,6 +3147,36 @@ struct cds_ft_compact_state;
 
 /* @max_used_key_len_walked: no walk gave the current hint. */
 #define FT_KEY_LEN_NOT_WALKED	((size_t) -1)
+
+/*
+ * The number of rekeys which may commit during a hold (ft-rekey-hold.h).  It
+ * also limits how many rekeys of a trie share one grace period of the move
+ * gate.
+ */
+#ifndef FT_REKEY_HOLD_CAP
+#define FT_REKEY_HOLD_CAP	8
+#endif
+
+/*
+ * The state of the rekey holds of a trie: see ft-rekey-hold.h.  Each hold and
+ * each release uses the first cache line.  Only the rekeys and
+ * cds_ft_rekey_hold_sync() use @turn, @used and @granted, which start on
+ * another line.  Both are away from the read-mostly fields of struct cds_ft.
+ */
+struct ft_rekey_hold_state {
+	unsigned long cnt[2]	/* holds in each entry */
+		__attribute__((aligned(CAA_CACHE_LINE_SIZE)));
+	unsigned int cur;	/* the entry of new holds; written under @turn */
+	int32_t waiters;	/* threads which sleep, or are about to */
+	int32_t seq;		/* futex word: a new value for each wake-up */
+	struct cds_fair_mutex turn	/* the rekey whose turn it is */
+		__attribute__((aligned(CAA_CACHE_LINE_SIZE)));
+	unsigned long used;	/* rekeys which have a slot */
+	unsigned long granted;	/* slots not taken yet; under @turn */
+};
+
+/* Rank query tries before a hold: cds_ft_group_attr_set_rekey_hold_tries. */
+#define FT_REKEY_HOLD_DEFAULT_TRIES	3
 
 /*
  * A single Fractal Trie instance: one ordered map from byte keys to
@@ -3801,6 +3833,9 @@ struct cds_ft {
 	unsigned long verify_at_mutation_period;
 	unsigned long verify_at_mutation_counter;
 #endif
+	/* The holds which keep rekeys away: see ft-rekey-hold.h. */
+	struct ft_rekey_hold_state hold;
+
 	/*
 	 * The move count: even, and 2 more after each rekey of a shared trie.
 	 * The rekey records it in its own commit, so it changes at the same
@@ -6230,6 +6265,33 @@ void ft_bulk_gate_seq_done(struct cds_ft *ft, uint64_t my_seq)
 }
 
 /*
+ * A bulk op on a shared trie waits for grace periods: at its gate, at its drain
+ * seams, or both.  Called inside a read-side section, it would wait for itself
+ * and hang.  So abort instead, in every build.  The check costs little next to
+ * a grace period.  It is the check of ft_assert_no_read_section(), which
+ * explains the offline round trip.  Like it, it cannot see a QSBR read-side
+ * section.
+ */
+static inline
+void ft_bulk_refuse_read_section(struct cds_ft *ft)
+{
+	const struct rcu_flavor_struct *flavor = ft->group->flavor;
+	int nesting;
+
+	if (ft->exclusive || !flavor->read_ongoing())
+		return;
+	flavor->thread_offline();
+	nesting = flavor->read_ongoing();
+	flavor->thread_online();
+	if (caa_unlikely(nesting)) {
+		fprintf(stderr, "FT: bulk op on trie %p called inside "
+			"a read-side section\n", (void *) ft);
+		fflush(stderr);
+		abort();
+	}
+}
+
+/*
  * Enter the bulk gate: publish this op's word(s), and wait until a grace
  * period has passed since every word this op relies on was published.
  *
@@ -6262,27 +6324,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 	 */
 	uatomic_inc(&ft_wo_gate_enters);
 #endif
-	/*
-	 * A bulk op on a shared trie waits for grace periods: here, at its
-	 * drain seams, or both.  Called inside a read-side section, it would
-	 * wait for itself and hang.  So abort instead, in every build.  The
-	 * check costs little next to a grace period.  It is the check of
-	 * ft_assert_no_read_section(), which explains the offline round trip.
-	 * Like it, it cannot see a QSBR read-side section.
-	 */
-	if (!ft->exclusive && flavor->read_ongoing()) {
-		int nesting;
-
-		flavor->thread_offline();
-		nesting = flavor->read_ongoing();
-		flavor->thread_online();
-		if (caa_unlikely(nesting)) {
-			fprintf(stderr, "FT: bulk op on trie %p called inside "
-				"a read-side section\n", (void *) ft);
-			fflush(stderr);
-			abort();
-		}
-	}
+	ft_bulk_refuse_read_section(ft);
 	/*
 	 * An exclusive trie has no reader to move to the coherent path, and no
 	 * other writer.  So the gate takes no mutex there, and waits for no
@@ -8146,6 +8188,7 @@ struct cds_ft_group_attr {
 	 * cds_ft_group_attr_set_rekey.
 	 */
 	bool rekey_set;
+	unsigned int rekey_hold_tries;	/* 0: not set */
 	/*
 	 * Maintain the per-node order-statistics key counts (nr_keys) that back
 	 * cds_ft_count_keys / _prefix, cds_ft_lookup_nth / _last, and

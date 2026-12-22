@@ -336,6 +336,7 @@ extern unsigned long cds_ft_cov_graft_retry[9];
 #include "ft-graft.h"
 #include "ft-detach.h"
 #include "ft-merge.h"
+#include "ft-rekey-hold.h"	/* readers keep rekeys away */
 #include "ft-rekey.h"	/* same-trie move: see the unit header */
 #include "ft-ordered-query.h"
 #include "ft-lifecycle.h"
@@ -490,6 +491,25 @@ void _cds_ft_debug_move_count_set(struct cds_ft *ft, unsigned long count);
 void _cds_ft_debug_move_count_set(struct cds_ft *ft, unsigned long count)
 {
 	uatomic_set(&ft->move_count, count);
+}
+
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+/*
+ * TEST/DEBUG: set ft_rekey_hold_sleep_hook to @fn, or remove it with NULL.  Set
+ * it while no rekey and no cds_ft_rekey_hold_sync runs.
+ */
+void _cds_ft_debug_rekey_hold_sleep_set_hook(void (*fn)(void));
+void _cds_ft_debug_rekey_hold_sleep_set_hook(void (*fn)(void))
+{
+	ft_rekey_hold_sleep_hook = fn;
+}
+#endif
+
+/* TEST/DEBUG: return the move count of @ft. */
+unsigned long _cds_ft_debug_move_count(const struct cds_ft *ft);
+unsigned long _cds_ft_debug_move_count(const struct cds_ft *ft)
+{
+	return ft_move_count_read(ft);
 }
 
 /* TEST/DEBUG: return true while a bulk op's gate is raised on @ft. */

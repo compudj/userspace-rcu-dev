@@ -1,0 +1,44 @@
+C FT-rekey-hold+slots+relaxedslot
+
+(*
+ * Result: Sometimes
+ *
+ * FT-rekey-hold+slots with a relaxed store of the free slot.
+ *
+ * A rekey counts the slots in use, then flips the current entry.  It finds the
+ * slot of rekey 1 free, and grants it again.  A reader takes a hold in the new
+ * entry.  Its reads must then see the commit of rekey 1.  Otherwise that commit
+ * overlaps the hold too, and is not in the count.  See
+ * doc/design/ft-rekey-hold.md.
+ *)
+
+{
+	used = 1;
+}
+
+P0(int *x, int *used)
+{
+	WRITE_ONCE(*x, 1);		/* the commit of rekey 1 */
+	WRITE_ONCE(*used, 0);	/* it gives its slot back */
+}
+
+P1(int *used, int *cur)
+{
+	int r1;
+
+	r1 = smp_load_acquire(used);
+	smp_store_release(cur, 1);	/* the flip */
+}
+
+P2(int *cur, atomic_t *cnt, int *x)
+{
+	int r2;
+	int r3;
+
+	r2 = READ_ONCE(*cur);		/* cds_ft_rekey_hold() */
+	atomic_inc(cnt);
+	smp_mb__after_atomic();
+	r3 = READ_ONCE(*x);		/* a read under the hold */
+}
+
+exists (1:r1=0 /\ 2:r2=1 /\ 2:r3=0)

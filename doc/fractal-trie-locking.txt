@@ -909,8 +909,11 @@ trie (@move_count) in its own commit.  So the count changes at the same
 instant as the keys move.  During a move, a query reads the count before
 and after one pass or one walk, and tries again if it changed.  The query
 takes no lock and waits for no writer.  It is lock-free: a try fails only
-if a writer committed during it.  Nothing bounds the number of tries beside
-a stream of rekeys.
+if a writer committed during it.  After 3 failed tries, the query takes a
+rekey hold (ft-rekey-hold.h).  New rekeys then wait until it releases the
+hold, before they raise the move gate.  At most 8 more rekeys can commit
+during it, so rekeys cannot keep the query from ending.  The query still
+waits for nobody.  Only the rekeys wait for the holds.
 
 Another case has no bound: an always-coherent trie (EXTERNAL_SYNC with
 rekey).  Its gate takes no grace period, because the rekey runs under

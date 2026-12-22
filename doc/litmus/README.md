@@ -468,3 +468,27 @@ slots on one side of the flip.
 
 Checked with herd7 on 2026-12-22, with the memory model in `model/`. Every
 result matches its header.
+
+## FT-rekey-hold: a hold which keeps rekeys away
+
+The code is src/fractal-trie/ft-rekey-hold.h. Section 8 of
+doc/design/ft-rekey-hold.md says which ordering each test checks. The Spin model is in
+doc/spin/rekey-hold.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-rekey-hold+seen | nothing: a rekey finds a slot free, then looks for holds | Never |
+| FT-rekey-hold+seen+noreadermb | no barrier after the reader takes its hold | Sometimes |
+| FT-rekey-hold+seen+norekeymb | no barrier before the rekey looks for holds | Sometimes |
+| FT-rekey-hold+slots | nothing: a rekey counts the slots in use, then flips | Never |
+| FT-rekey-hold+slots+relaxedflip | the flip is relaxed | Sometimes |
+| FT-rekey-hold+slots+relaxedslot | the store which frees the slot is relaxed | Sometimes |
+| FT-rekey-hold+release | nothing: a reader releases its hold, a rekey commits | Never |
+| FT-rekey-hold+release+norel | the release is relaxed | Sometimes |
+| FT-rekey-hold+wake | nothing: a release and a rekey which goes to sleep | Never |
+| FT-rekey-hold+wake+nomb | no barrier between the release and the check for a waiter | Sometimes |
+| FT-rekey-hold+usedwake | nothing: a rekey ends, and a thread which waits for its slot goes to sleep | Never |
+| FT-rekey-hold+usedwake+nomb | no barrier between the end of the rekey and the check for a waiter | Sometimes |
+
+Checked with herd7 on 2026-12-22, with the memory model of the Linux tree.
+Every result matches its header.
