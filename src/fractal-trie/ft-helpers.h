@@ -6030,6 +6030,7 @@ void ft_fill_compressed_path(struct cds_ft_compressed_node *cn,
 {
 	int j;
 
+	urcu_assert_debug(base >= 0 && base + cn->len <= FT_MAX_KEY_LEN);
 	for (j = 0; j < cn->len; j++)
 		ordinal_key[base + j] = cn->key_bytes[j];
 }

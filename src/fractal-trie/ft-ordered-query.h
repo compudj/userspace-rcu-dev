@@ -1769,6 +1769,7 @@ enum ft_descent_action ft_skip_forward_compressed(
 		ft_compressed_node_ptr(node_flag);
 	int j;
 
+	urcu_assert_debug(level >= 0 && level + cn->len <= FT_MAX_KEY_LEN);
 	for (j = 0; j < cn->len; j++) {
 		ordinal_key[level + j] = cn->key_bytes[j];
 	}
@@ -2475,6 +2476,7 @@ enum ft_descent_action ft_skip_reverse_compressed(struct cds_ft *ft,
 	if (*remaining_p < ck) {
 		int j;
 
+		urcu_assert_debug(level >= 0 && level + cn->len <= FT_MAX_KEY_LEN);
 		for (j = 0; j < cn->len; j++) {
 			ordinal_key[level + j] = cn->key_bytes[j];
 		}

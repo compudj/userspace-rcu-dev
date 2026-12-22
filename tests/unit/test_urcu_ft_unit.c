@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 520 in every build, and 600
+ * NR_TESTS_DLM_FAULT groups counted above: 521 in every build, and 601
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (600 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (601 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (520 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (521 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -352,6 +352,10 @@ extern void _cds_ft_debug_point_scope_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
 extern void _cds_ft_debug_two_descents_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
+extern void _cds_ft_debug_commit_window_set_hook(void (*fn)(struct cds_ft *))
+	__attribute__((weak));
+extern void _cds_ft_debug_skip_reanchor_set_hook(void (*fn)(struct cds_ft *ft,
+	const void *skip_ptr)) __attribute__((weak));
 extern void _cds_ft_debug_coherent_entry_set_hook(void (*fn)(struct cds_ft *))
 		__attribute__((weak));
 extern void _cds_ft_debug_descent_step_set_hook(
@@ -66241,6 +66245,351 @@ static int test_graft_displaced_leaf_race(void)
 	return ret;
 }
 
+/*
+ * Test that a rank walk beside a rekey never writes outside its key buffer.
+ * The walk holds a skip pointer while a rekey moves the skip child to a key
+ * of another length.  It then resolves the pointer on the child's new path,
+ * so it counts its depth wrong.  It must fail its pass and retry.  Two moves:
+ *   - to a longer key: "caaaa" becomes "baaaaaaa", between "aaaa" and
+ *     "daaaa".  The walk has read one key byte.  The run it resolves to
+ *     starts more than one byte further up.  Backing up to it, the walk
+ *     would write before its buffer;
+ *   - to a shorter key: "mx...xazzzz" (105 bytes) becomes "qyyzzzz", next
+ *     to "qyyzzww...w" (250 bytes).  The walk now counts about 100 bytes
+ *     too many.  Going on into the long key, it would write past the end
+ *     of its buffer (256 bytes).  A third key, "mx...xbzzzz", shares the
+ *     first 100 bytes.  It puts the skip pointer at that depth.
+ *
+ * Two hooks force this order: rlr_commit_hook() holds the rekey, and
+ * rlr_reanchor_hook() holds the reader.
+ *
+ *	rekey				reader
+ *	stops in its commit,
+ *	before the flip
+ *					starts its walk
+ *					loads a skip pointer
+ *	flips, returns
+ *					resolves the skip pointer
+ *
+ * The reader waits at most RLR_PARK_NS, so that a rekey which waits for a
+ * grace period cannot hang the test.
+ *
+ * Run the four walks (enum rlr_op) for each rank, and the skips from each
+ * key.  Hold the reader at its first, second or third skip pointer.  Each
+ * answer must be the one before the move or the one after it.
+ *
+ * Run each walk in a forked child.  A write outside the key buffer stops a
+ * debug build on an assert, and the other walks must still run.
+ */
+#define RLR_NR_KEYS	3
+#define RLR_PARK_NS	50000000ULL	/* 50 ms */
+
+enum rlr_op { RLR_NTH, RLR_NTH_LAST, RLR_SKIP_FWD, RLR_SKIP_REV, RLR_NR_OPS };
+
+static struct rlr_ctx {
+	struct cds_ft *ft;
+	enum rlr_op op;
+	const char *from;	/* the start key of a skip */
+	unsigned int n;
+	unsigned int skip_ptrs;	/* skip pointers to pass before the stop */
+	int in_commit;		/* the rekey is in its commit, before the flip */
+	int parked;		/* the reader holds a skip pointer */
+	int moved;		/* the rekey returned */
+	int reader_done;
+	enum cds_ft_status st;
+	char key[300];
+} rlr;
+static __thread bool rlr_is_reader;
+static __thread bool rlr_is_writer;
+static unsigned long rlr_nr_parked;
+
+static uint64_t rlr_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+/* The rekey waits for the reader to hold a skip pointer, or to end. */
+static void rlr_commit_hook(struct cds_ft *ft)
+{
+	if (!rlr_is_writer || ft != rlr.ft || uatomic_read(&rlr.in_commit))
+		return;
+	uatomic_store(&rlr.in_commit, 1, CMM_RELEASE);
+	while (!uatomic_load(&rlr.parked, CMM_ACQUIRE) &&
+			!uatomic_load(&rlr.reader_done, CMM_ACQUIRE))
+		caa_cpu_relax();
+}
+
+static void rlr_reanchor_hook(struct cds_ft *ft,
+		const void *skip_ptr __attribute__((unused)))
+{
+	uint64_t t0;
+
+	if (!rlr_is_reader || ft != rlr.ft || uatomic_read(&rlr.parked))
+		return;
+	if (rlr.skip_ptrs) {
+		rlr.skip_ptrs--;
+		return;
+	}
+	rlr_nr_parked++;
+	uatomic_store(&rlr.parked, 1, CMM_RELEASE);
+	t0 = rlr_now();
+	while (!uatomic_load(&rlr.moved, CMM_ACQUIRE) &&
+			rlr_now() - t0 < RLR_PARK_NS)
+		caa_cpu_relax();
+}
+
+static void *rlr_reader(void *arg __attribute__((unused)))
+{
+	struct cds_ft_iter *iter;
+	size_t len = 0;
+
+	rcu_register_thread();
+	if (cds_ft_iter_create(rlr.ft, &iter) < 0)
+		abort();
+	while (!uatomic_load(&rlr.in_commit, CMM_ACQUIRE)) {
+		rcu_quiescent_state();
+		caa_cpu_relax();
+	}
+	rcu_read_lock();
+	switch (rlr.op) {
+	case RLR_NTH:
+		rlr_is_reader = true;
+		rlr.st = cds_ft_lookup_nth(rlr.ft, iter, rlr.n);
+		break;
+	case RLR_NTH_LAST:
+		rlr_is_reader = true;
+		rlr.st = cds_ft_lookup_nth_last(rlr.ft, iter, rlr.n);
+		break;
+	default:
+		/* The lookup of the start key does not park. */
+		if (cds_ft_iter_set_key(iter, (const uint8_t *) rlr.from,
+				strlen(rlr.from)) != CDS_FT_STATUS_OK ||
+				cds_ft_lookup(rlr.ft, iter) != CDS_FT_STATUS_OK)
+			abort();
+		rlr_is_reader = true;
+		rlr.st = rlr.op == RLR_SKIP_FWD ?
+			cds_ft_iter_skip_forward(rlr.ft, iter, rlr.n) :
+			cds_ft_iter_skip_reverse(rlr.ft, iter, rlr.n);
+	}
+	rlr_is_reader = false;
+	if (rlr.st == CDS_FT_STATUS_OK && cds_ft_iter_get_key(iter,
+			(uint8_t *) rlr.key, sizeof(rlr.key) - 1, &len) !=
+			CDS_FT_STATUS_OK)
+		abort();
+	rlr.key[len] = '\0';
+	rcu_read_unlock();
+	uatomic_store(&rlr.reader_done, 1, CMM_RELEASE);
+	cds_ft_iter_destroy(iter);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/* The answer of @op on the sorted keys @k, or NULL for NOT_FOUND. */
+static const char *rlr_answer(const char *const *k, enum rlr_op op, int from,
+		int n)
+{
+	int i = op == RLR_NTH ? n : op == RLR_NTH_LAST ? RLR_NR_KEYS - 1 - n :
+		op == RLR_SKIP_FWD ? from + n : from - n;
+
+	return i >= 0 && i < RLR_NR_KEYS ? k[i] : NULL;
+}
+
+/*
+ * Return the answer after the move of a skip which starts from the key which
+ * moved, or NULL for NOT_FOUND.  The start key is gone, so the skip counts
+ * from the position it held (see cds_ft_iter_skip_forward).  @below is the
+ * number of keys in @after which sort before the old key.  @n must not be 0:
+ * a skip by 0 leaves the iterator on its start key.
+ */
+static const char *rlr_answer_moved(const char *const *after, int below,
+		enum rlr_op op, int n)
+{
+	int i = op == RLR_SKIP_FWD ? below + n - 1 : below - n;
+
+	return i >= 0 && i < RLR_NR_KEYS ? after[i] : NULL;
+}
+
+static bool rlr_match(const char *want)
+{
+	return want ? rlr.st == CDS_FT_STATUS_OK && !strcmp(rlr.key, want) :
+		rlr.st == CDS_FT_STATUS_NOT_FOUND;
+}
+
+/*
+ * A move of the keys which start with @src: @dst replaces that prefix.  The
+ * key arrays are sorted.
+ */
+struct rlr_move {
+	const char *before[RLR_NR_KEYS], *after[RLR_NR_KEYS];
+	const char *src, *dst;
+	int moved;		/* the index in @before of the key which moves */
+	int below;		/* nr of @after keys which sort before the old key */
+};
+
+#define RLR_X10	"xxxxxxxxxx"
+#define RLR_X99	RLR_X10 RLR_X10 RLR_X10 RLR_X10 RLR_X10 RLR_X10 RLR_X10 \
+		RLR_X10 RLR_X10 "xxxxxxxxx"
+#define RLR_W49	"wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+#define RLR_LONG	"qyyzz" RLR_W49 RLR_W49 RLR_W49 RLR_W49 RLR_W49
+
+static const struct rlr_move rlr_moves[] = {
+	{	/* to a longer key */
+		{ "aaaa", "caaaa", "daaaa" },
+		{ "aaaa", "baaaaaaa", "daaaa" },
+		"c", "baaa", 1, 2,
+	},
+	{	/* to a shorter key */
+		{ "m" RLR_X99 "azzzz", "m" RLR_X99 "bzzzz", RLR_LONG },
+		{ "m" RLR_X99 "bzzzz", RLR_LONG, "qyyzzzz" },
+		"m" RLR_X99 "a", "qyy", 0, 0,
+	},
+};
+
+/*
+ * Run @op once beside the rekey @mv.  A skip starts from the key
+ * @mv->before[@from].  The reader passes @skip_ptrs skip pointers, then
+ * stops at the next one.  Return 0 if the answer is right, else -1.
+ */
+static int rlr_run(const struct rlr_move *mv, enum rlr_op op, int from, int n,
+		unsigned int skip_ptrs)
+{
+	const char *const *before = mv->before, *const *after = mv->after;
+	int after_from = 0;	/* the index of the start key after the move */
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	enum cds_ft_status s;
+	pthread_t th;
+	int i, ret = 0;
+
+	memset(&rlr, 0, sizeof(rlr));
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_max_key_len(attr, 256) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0 ||
+			cds_ft_create(group, NULL, &rlr.ft) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	rlr.op = op;
+	rlr.from = before[from];
+	rlr.n = (unsigned int) n;
+	rlr.skip_ptrs = skip_ptrs;
+	if (from != mv->moved)
+		while (strcmp(after[after_from], before[from]))
+			after_from++;
+	rcu_read_lock();
+	for (i = 0; i < RLR_NR_KEYS; i++)
+		if (cds_ft_insert(rlr.ft, (const uint8_t *) before[i],
+				strlen(before[i]), &node_alloc(i)->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();
+	if (pthread_create(&th, NULL, rlr_reader, NULL))
+		abort();
+	rlr_is_writer = true;
+	s = cds_ft_rekey_merge(rlr.ft, (const uint8_t *) mv->dst,
+			strlen(mv->dst), (const uint8_t *) mv->src,
+			strlen(mv->src));
+	rlr_is_writer = false;
+	uatomic_store(&rlr.moved, 1, CMM_RELEASE);
+	rcu_thread_offline();
+	pthread_join(th, NULL);
+	rcu_thread_online();
+	if (s != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "rank_rewind_rekey: rekey: %s\n",
+			cds_ft_status_to_string(s));
+		ret = -1;
+	}
+	if (!rlr_match(rlr_answer(before, op, from, n)) &&
+			!(op >= RLR_SKIP_FWD && from == mv->moved ?
+				n && rlr_match(rlr_answer_moved(after,
+					mv->below, op, n)) :
+				rlr_match(rlr_answer(after, op, after_from,
+					n)))) {
+		fprintf(stderr, "rank_rewind_rekey: to \"%s\", op %d from "
+			"\"%s\" n %d: %s \"%s\"\n", mv->dst, (int) op,
+			before[from], n,
+			cds_ft_status_to_string(rlr.st), rlr.key);
+		ret = -1;
+	}
+	if (drain_and_destroy(rlr.ft, group) < 0)
+		ret = -1;
+	return ret;
+}
+
+__attribute__((noreturn))
+static void rlr_child(enum rlr_op op)
+{
+	unsigned int m;
+	int from, n, k, bad = 0;
+
+	_cds_ft_debug_commit_window_set_hook(rlr_commit_hook);
+	_cds_ft_debug_skip_reanchor_set_hook(rlr_reanchor_hook);
+	for (m = 0; m < CAA_ARRAY_SIZE(rlr_moves); m++) {
+		rlr_nr_parked = 0;
+		for (from = 0; from < (op < RLR_SKIP_FWD ? 1 : RLR_NR_KEYS);
+				from++)
+			for (n = 0; n < RLR_NR_KEYS; n++)
+				for (k = 0; k < RLR_NR_KEYS; k++)
+					if (rlr_run(&rlr_moves[m], op, from, n,
+							(unsigned int) k))
+						bad++;
+		fprintf(stderr, "# rank_rewind_rekey: to \"%s\", op %d held a "
+			"skip pointer in %lu runs\n", rlr_moves[m].dst,
+			(int) op, rlr_nr_parked);
+		if (!rlr_nr_parked)
+			bad++;
+	}
+	_exit(bad ? 1 : 0);
+}
+
+static int test_rank_rewind_rekey(void)
+{
+	int op, status, ret = 0;
+	pid_t pid;
+
+	if (!_cds_ft_debug_commit_window_set_hook ||
+			!_cds_ft_debug_skip_reanchor_set_hook) {
+		diag("rank_rewind_rekey: needs an rcu-debug build with "
+			"skip-compressed nodes; skipped");
+		return 0;
+	}
+	for (op = 0; op < RLR_NR_OPS; op++) {
+		rcu_thread_offline();
+		call_rcu_before_fork();
+		pid = fork();
+		if (pid < 0) {
+			call_rcu_after_fork_parent();
+			rcu_thread_online();
+			return -1;
+		}
+		if (pid == 0) {
+			struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
+
+			call_rcu_after_fork_child();
+			rcu_thread_online();
+			(void) setrlimit(RLIMIT_CORE, &rl);
+			rlr_child((enum rlr_op) op);
+		}
+		call_rcu_after_fork_parent();
+		rcu_thread_online();
+		if (waitpid(pid, &status, 0) != pid)
+			return -1;
+		if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+			fprintf(stderr, "rank_rewind_rekey: op %d: child "
+				"%s %d\n", op,
+				WIFSIGNALED(status) ? "killed by signal" : "exit",
+				WIFSIGNALED(status) ? WTERMSIG(status) :
+					WEXITSTATUS(status));
+			ret = -1;
+		}
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -66972,6 +67321,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_compact_pass_bulk_source);
 	RUN_TEST(test_node_get_key_rekey_detach);
 	RUN_TEST(test_graft_displaced_leaf_race);
+	RUN_TEST(test_rank_rewind_rekey);
 
 	rcu_barrier();
 	rcu_unregister_thread();
