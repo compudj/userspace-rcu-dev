@@ -1,0 +1,61 @@
+C FT-move-count
+
+(*
+ * Result: Never
+ *
+ * A rekey changes the slots x and y and the move count c in one commit.  It
+ * parks a proxy in each, flips the selector, then settles each.  A query reads
+ * c, x, y, then c again.  If it finds the same count twice, it must not see one
+ * slot from before the flip and the other from after it.  See THE
+ * MOVE COUNT in src/fractal-trie/fractal-trie-internal.h.
+ *
+ * A slot holds 0 (old), 1 (a proxy) or 2 (new).  A proxy reads
+ * as new if the selector is 1, and as old if it is 0.  The query leaves its result in r1 (first count), r2 (x), r3 (y) and
+ * r4 (second count), 0 for old and 2 for new.
+ *)
+
+{}
+
+P0(int *x, int *y, int *c, int *sel)
+{
+	smp_store_release(x, 1);	/* park */
+	smp_store_release(y, 1);
+	smp_store_release(c, 1);
+	smp_store_release(sel, 1);	/* the flip */
+	smp_store_release(x, 2);	/* settle */
+	smp_store_release(y, 2);
+	smp_store_release(c, 2);
+}
+
+P1(int *x, int *y, int *c, int *sel)
+{
+	int r1;
+	int r2;
+	int r3;
+	int r4;
+	int s;
+
+	r1 = smp_load_acquire(c);
+	if (r1 == 1) {
+		s = smp_load_acquire(sel);
+		r1 = s + s;
+	}
+	r2 = READ_ONCE(*x);
+	if (r2 == 1) {
+		s = smp_load_acquire(sel);
+		r2 = s + s;
+	}
+	r3 = READ_ONCE(*y);
+	if (r3 == 1) {
+		s = smp_load_acquire(sel);
+		r3 = s + s;
+	}
+	smp_rmb();
+	r4 = READ_ONCE(*c);
+	if (r4 == 1) {
+		s = smp_load_acquire(sel);
+		r4 = s + s;
+	}
+}
+
+exists ((1:r1=0 /\ 1:r4=0 \/ 1:r1=2 /\ 1:r4=2) /\ (1:r2=0 /\ 1:r3=2 \/ 1:r2=2 /\ 1:r3=0))

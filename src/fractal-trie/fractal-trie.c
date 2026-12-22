@@ -482,14 +482,14 @@ void _cds_ft_debug_move_gate_exit(struct cds_ft *ft)
 }
 
 /*
- * TEST/DEBUG: set the rekey commit count of @ft (cds_ft::rank_walk_seq).  An
- * odd value makes the next rekey commit on a shared @ft stop the process
- * (ft_rank_walk_seq_fatal()).
+ * TEST/DEBUG: set the move count of @ft (cds_ft::move_count).  An odd value
+ * makes the next rekey of a shared @ft stop the process
+ * (ft_move_count_record()).
  */
-void _cds_ft_debug_rank_walk_seq_set(struct cds_ft *ft, unsigned long seq);
-void _cds_ft_debug_rank_walk_seq_set(struct cds_ft *ft, unsigned long seq)
+void _cds_ft_debug_move_count_set(struct cds_ft *ft, unsigned long count);
+void _cds_ft_debug_move_count_set(struct cds_ft *ft, unsigned long count)
 {
-	uatomic_set(&ft->rank_walk_seq, seq);
+	uatomic_set(&ft->move_count, count);
 }
 
 /* TEST/DEBUG: return true while a bulk op's gate is raised on @ft. */
@@ -544,6 +544,13 @@ void _cds_ft_debug_commit_window_set_hook(void (*fn)(struct cds_ft *));
 void _cds_ft_debug_commit_window_set_hook(void (*fn)(struct cds_ft *))
 {
 	ft_commit_window_hook = fn;
+}
+
+/* TEST/DEBUG: the same for ft_commit_flipped_hook, which runs after the flip. */
+void _cds_ft_debug_commit_flipped_set_hook(void (*fn)(struct cds_ft *));
+void _cds_ft_debug_commit_flipped_set_hook(void (*fn)(struct cds_ft *))
+{
+	ft_commit_flipped_hook = fn;
 }
 
 /*

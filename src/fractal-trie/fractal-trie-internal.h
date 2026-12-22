@@ -3365,10 +3365,10 @@ struct cds_ft {
 	 *
 	 * When true, the exact, partial, longest-match and candidate lookups
 	 * on this trie descend twice while a move is in flight
-	 * (ft_lookup_two_descents).  So do the range lookups and, with rank
-	 * stats, the rank queries.  A disagreement means that a concurrent
-	 * rekey restructured the descent's path, so the reader descends
-	 * again from the root.
+	 * (ft_lookup_two_descents).  So do the range lookups
+	 * (ft_ineq_two_pass).  A disagreement means that a concurrent rekey
+	 * restructured the descent's path, so the reader descends again from
+	 * the root.  The rank queries check @move_count instead.
 	 *
 	 * This is what lets a same-trie merge_at move a subtree with a
 	 * fallible reattach commit.  Readers self-verify instead of relying
@@ -3437,7 +3437,8 @@ struct cds_ft {
 	 * STABLE READ of a word nobody writes.  That is the whole point of a
 	 * refcount here, and not a per-step sequence counter:
 	 * - no shared-write cache-line bounce on the read path;
-	 * - no unbounded reader retry under a stream of moves.
+	 * - no unbounded retry of a lookup under a stream of moves.  The rank
+	 *   queries have no such bound: they check @move_count.
 	 *
 	 * @move_gate_lock / @move_gate_cond / @move_gate_nr / @gate_seq_*
 	 * serialize the movers and let them PIGGYBACK.  Only the 0->1
@@ -3801,19 +3802,17 @@ struct cds_ft {
 	unsigned long verify_at_mutation_counter;
 #endif
 	/*
-	 * Rekey commit sequence count.  A rekey makes it odd just before its
-	 * commit and even just after.  The writer exclusion is held across
-	 * both: the FT-wide lock, or the application's lock on an EXTERNAL_SYNC
-	 * trie.  Two kinds of rank query read it, on the path they take while a
-	 * move is in flight:
-	 *   - without rank statistics, the rank walk (ft_rank_walk_begin());
-	 *   - with rank statistics, the two-pass loops (ft_rank_pair_ok()).
-	 * A rekey writes it twice, and these writes should not invalidate the
-	 * line of the read-mostly fields above.  So it starts its own cache
-	 * line.  Keep it the last field, so that no other field shares that
-	 * line.
+	 * The move count: even, and 2 more after each rekey of a shared trie.
+	 * The rekey records it in its own commit, so it changes at the same
+	 * instant as the keys move.  A rank query compares it before and after
+	 * a try (see THE MOVE COUNT).  Read it with ft_move_count_read():
+	 * during a commit, the word holds a proxy.
+	 *
+	 * Each rekey writes it, and this should not invalidate the line of the
+	 * read-mostly fields above.  So it starts its own cache line.  Keep it
+	 * the last field, so that no other field shares that line.
 	 */
-	unsigned long rank_walk_seq
+	unsigned long move_count
 		__attribute__((aligned(CAA_CACHE_LINE_SIZE)));
 } __attribute__((aligned(16)));	/* >= FT_PARENT_TRIE_ALIGN: a trie pointer
 				 * is stored in the TRANSACTED parent slot and
@@ -5756,11 +5755,8 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
  * (cmm_smp_rmb) sits between the two passes, in each two-pass loop.  Then
  * agreement means neither pass was torn (doc/litmus, FT-twodesc).
  *
- * A rank pass is an exception: two torn passes can agree.  It reads the key
- * counts of subtrees which it does not visit, and a move changes such a count
- * in place.  Two moves, one during each pass, can then tear both passes over
- * the same nodes.  So the rank loops also check the count of rekey commits.
- * See TWO COMMITS IN ONE PAIR in ft-ordered-query.h.
+ * The rank queries do not compare two passes.  They check the move count, and
+ * use the witness of their one pass only for @torn (see THE MOVE COUNT).
  *
  * The witness compares IDENTITY, not value:
  *   - a move COWs its stitch points, so a moved subtree's junction and top
@@ -5786,25 +5782,24 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
  * fresh copy, so the retry it forces is the one the address compare would
  * have forced had the pass finished.
  *
- * @walk_try is NULL, except in an unlocked rank walk try: in its plain steps
- * (ft_rank_walk_plain_step()) and in both passes of its first lookup
- * (ft_ineq_two_pass()).  A restart of the pass then tears the witness when the
- * rekey commit count changed, or when the step's retries reach
- * FT_RANK_WALK_STEP_RETRIES (ft_ineq_walk_gives_up()).  The try then fails
- * (see A RANK WALK DURING A REKEY in ft-ordered-query.h).
+ * @move_try is NULL, except in a try of a rank query.  A pass which starts
+ * again from the root then tears the witness if the move count changed since
+ * the try began (ft_witness_stale()).
  *
- * @no_hash skips the hash and the visit count.  A plain step sets it: the
- * step has no second pass to compare with, so it reads only @torn.
+ * @no_hash skips the hash and the visit count.  A try of a rank query sets it:
+ * it has no second pass to compare with, so it reads only @torn.
  * ft_witness_equal() asserts that it never gets such a witness.
  */
-struct ft_rank_walk_try;
+struct ft_move_try {
+	unsigned long count;	/* the move count when the try began */
+};
 
 struct ft_visit_witness {
 	uint64_t h;
 	unsigned long n;
 	bool torn;
 	bool no_hash;
-	struct ft_rank_walk_try *walk_try;
+	const struct ft_move_try *move_try;
 };
 
 static inline
@@ -5814,7 +5809,7 @@ void ft_witness_init(struct ft_visit_witness *w)
 	w->n = 0;
 	w->torn = false;
 	w->no_hash = false;
-	w->walk_try = NULL;
+	w->move_try = NULL;
 }
 
 static inline
@@ -5849,6 +5844,16 @@ bool ft_witness_equal(const struct ft_visit_witness *a,
 {
 	assert(!a->no_hash && !b->no_hash);
 	return !a->torn && !b->torn && a->h == b->h && a->n == b->n;
+}
+
+/* Prepare @w for one pass of a rank query, in the try @t. */
+static inline
+void ft_witness_init_try(struct ft_visit_witness *w,
+		const struct ft_move_try *t)
+{
+	ft_witness_init(w);
+	w->no_hash = true;
+	w->move_try = t;
 }
 
 /*
@@ -5887,8 +5892,7 @@ bool ft_move_active(const struct cds_ft *ft)
 
 /*
  * Return the current move window, for a reader on the coherent path
- * (ft_lookup_two_descents, ft_ineq_two_pass, ft_rank_two_pass and
- * ft_rank_skip_two_pass).  Return 0 once the gate is
+ * (ft_lookup_two_descents and ft_ineq_two_pass).  Return 0 once the gate is
  * lowered, otherwise the window's number (@move_window).  The acquire
  * pairs with the releases in ft_bulk_gate_enter_gp and ft_bulk_gate_exit.
  * So a reader which finds 0, or a value other than the one it started
@@ -5908,164 +5912,105 @@ unsigned long ft_move_window(const struct cds_ft *ft)
 }
 
 /*
- * The writer side of @rank_walk_seq.  A rekey calls ft_rank_walk_seq_enter()
- * before its commit and ft_rank_walk_seq_exit() after it.
+ * THE MOVE COUNT (struct cds_ft::move_count).  A rekey publishes all its
+ * changes with one flip of a selector (<urcu/rcu-txn-sw.h>).  It records the
+ * move count in the same commit, from m to m + 2 (ft_move_count_record()).
+ * So the count changes at the same instant as the keys move.
  *
- * ONE WRITER.  Each call is a plain load and a store, not an atomic increment.
- * That is correct only while one thread at a time runs them.  Two rekeys which
- * ran them at once could lose an increment.  A walk could then pass its check
- * across a commit.
+ * While a move is in flight (ft_move_active()), a rank query runs in tries.
+ * A try is one pass or one walk.  The query reads the count before and after
+ * the try.  If the count did not change, no rekey committed during the try,
+ * so the try saw no key move.  Otherwise the query tries again.  So:
+ *  - the query waits for nobody.  The count reads as its old value until the
+ *    flip, and as its new value after it.  So the query can finish while the
+ *    rekey thread is stopped at any step of its commit.  It can even run in
+ *    a signal handler which interrupted that thread;
+ *  - the query is lock-free.  A try fails only if a rekey committed during
+ *    it, or if another writer's commit tore it (@torn of struct
+ *    ft_visit_witness).
  *
- * The rekey holds the FT-wide lock across both calls
- * (ft_rekey_graft_simple_locked()).  On a FINE trie it holds that lock only
- * because of its own gate.  The gate makes ft_bulk_active() true, so
- * ft_writer_lock_scope_enter() takes the lock instead of skipping it.  A change
- * to that rule would leave the count with two writers.  On an EXTERNAL_SYNC
- * trie the application's own lock excludes the writers.
+ * Bit 0 of the word is the tag of a proxy.  ALWAYS READ THE COUNT WITH
+ * ft_move_count_read(), which resolves it.  The word holds the same proxy
+ * just before and just after the flip.  With plain loads, a try which crosses
+ * the flip could read that proxy twice, and pass its check.  And a try which
+ * runs beside a stopped rekey could see the proxy replace the old value, and
+ * fail although no rekey committed.
  *
- * Two checks test the ONE WRITER rule.  A build with --enable-rcu-debug
- * and without NDEBUG checks that the caller holds the FT-wide lock of
- * @ft, except on an EXTERNAL_SYNC trie.  Every build checks that the
- * count is even at enter, and stops the process if it is odd
- * (ft_rank_walk_seq_fatal()).  An odd count means that another rekey has
- * entered and not exited yet.  The check misses two rekeys whose loads at
- * enter both run before either store.  Both read the same even count, and
- * one increment is lost.
+ * Ordering.  The first read is an acquire, so the loads of the try come after
+ * it.  A read barrier before the last read keeps them before that read.  See
+ * FT-move-count in doc/litmus.
  *
- * Ordering.  Enter stores the odd value, then its write barrier orders that
- * store before the commit's stores.  It pairs with the read barriers of
- * ft_rank_walk_seq_valid() and ft_rank_pair_ok().  A reader which saw a
- * commit's store then sees the odd value, or a later one.  A release store
- * cannot do this, because it orders earlier accesses, not later ones.
+ * ONE WRITER.  The rekey loads the count and records it under the writer
+ * exclusion: the FT-wide lock, or the application's lock on an EXTERNAL_SYNC
+ * trie.
  *
- * Both stores are also releases, and pair with the acquire load of
- * ft_rank_walk_seq_read().  Exit orders its own commit's stores before the even
- * value.  Enter orders the stores of the previous rekeys before the odd value:
- * a pair of rank passes can start from an odd count, and must then see those
- * rekeys whole.
+ * A rekey of an exclusive trie does not record it: the trie has no reader.
  *
- * A rekey of an exclusive trie makes neither call.  No other thread uses the
- * trie, so no reader needs the count.
- *
- * The count is an unsigned long, and a rekey adds 2.  On a 32-bit build
- * it wraps after 2^31 rekeys.  A walk which spans exactly a multiple of
- * 2^31 rekeys would then pass its check.  At thousands of rekeys per
- * second, that is days of rekeys during one walk.  We accept it.  A 64-bit
- * count would not fix it cheaply: on a 32-bit build, a plain load of a
- * 64-bit count can tear.
- *
- * FT_RED_RANK_WALK_NOSEQ is a red control, never a shipped configuration.
- * It drops both increments, so a walk which races a commit passes the check.
- * test_urcu_ft_inv inv_rank_walk_seq_vs_rekey must then fail.
+ * The count is an unsigned long.  On a 32-bit build it wraps after 2^31 rekeys.
+ * A try which spans exactly a multiple of 2^31 rekeys would then pass its
+ * check. At thousands of rekeys per second, that is days of rekeys during one
+ * try.  We accept it.
  */
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /* The trie whose rekey this thread is running, for ft_flip_txn_commit(). */
-static __thread const struct cds_ft *ft_rank_walk_seq_rekey
+static __thread const struct cds_ft *ft_move_count_rekey
 	__attribute__((unused));
 #endif
 
-/*
- * Stop the process: ft_rank_walk_seq_enter() read the odd count @seq on @ft.
- * So another rekey of @ft is inside its commit bracket, and the writer
- * exclusion of the count is broken (see ONE WRITER above).  The same overlap
- * can also lose an increment with no odd count to see.  A rank walk could
- * then pass its check across a commit.  So every build stops here.
- */
-static __attribute__((noinline, cold, noreturn))
-void ft_rank_walk_seq_fatal(const struct cds_ft *ft, unsigned long seq)
-{
-	fprintf(stderr, "[Fatal] FT RANK WALK COUNT ODD AT REKEY ENTER: "
-		"cds_ft=%p, rank_walk_seq %lu.  Another rekey of this trie is "
-		"inside its commit bracket: the rekeys of one trie must not "
-		"overlap.\n", (const void *) ft, seq);
-	fflush(stderr);
-	abort();
-}
+#define FT_MOVE_COUNT_TAG	FT_TXN_TAG
 
 static inline
-void ft_rank_walk_seq_enter(struct cds_ft *ft)
+unsigned long ft_move_count_read(const struct cds_ft *ft)
 {
-#ifndef FT_RED_RANK_WALK_NOSEQ
-	unsigned long seq = ft->rank_walk_seq;
-
-	urcu_assert_debug(ft->external_sync || ft_wlock_held == ft);
-	if (caa_unlikely(seq & 1))
-		ft_rank_walk_seq_fatal(ft, seq);
-	uatomic_store(&ft->rank_walk_seq, seq + 1, CMM_RELEASE);
-	cmm_smp_wmb();
-#else
-	(void) ft;
-#endif
+	return (unsigned long) ft_txn_read((void **) (uintptr_t) &ft->move_count,
+		FT_MOVE_COUNT_TAG);
 }
 
+/* Begin a try of a rank query. */
 static inline
-void ft_rank_walk_seq_exit(struct cds_ft *ft)
+void ft_move_try_begin(const struct cds_ft *ft, struct ft_move_try *t)
 {
-#ifndef FT_RED_RANK_WALK_NOSEQ
-	urcu_assert_debug(ft->external_sync || ft_wlock_held == ft);
-	uatomic_store(&ft->rank_walk_seq, ft->rank_walk_seq + 1, CMM_RELEASE);
-#else
-	(void) ft;
-#endif
+	t->count = ft_move_count_read(ft);
 }
 
 /*
- * The reader side.  ft_rank_walk_seq_read() returns the count before a walk or
- * a rank pass.  Its acquire orders that load before the loads which follow.  An
- * odd count means that a commit is under way.
+ * Return true if a rekey committed since the try @t began.  It has no read
+ * barrier, so it can end a try early, but a false result proves nothing.
  *
- * A rank walk needs an even count, and the same count after it.
- * ft_rank_walk_seq_valid() returns true if the count still equals @seq: no
- * commit began or ended since @seq was read.  Its read barrier orders the
- * walk's loads before the second load of the count.
- *
- * A pair of rank passes accepts one commit, so it may start from an odd count
- * (ft_rank_pair_ok()).
+ * FT_RED_MOVE_COUNT_NOCHECK is a red control, never a shipped configuration: no
+ * try fails because of a rekey.  test_urcu_ft_inv inv_rank_walk_vs_rekey must
+ * then fail.
  */
 static inline
-unsigned long ft_rank_walk_seq_read(const struct cds_ft *ft)
+bool ft_move_try_stale(const struct cds_ft *ft, const struct ft_move_try *t)
 {
-	return uatomic_load(&ft->rank_walk_seq, CMM_ACQUIRE);
+#ifdef FT_RED_MOVE_COUNT_NOCHECK
+	(void) ft;
+	(void) t;
+	return false;
+#else
+	return ft_move_count_read(ft) != t->count;
+#endif
 }
 
+/* End the try @t.  Return true if no rekey committed during it. */
 static inline
-bool ft_rank_walk_seq_valid(const struct cds_ft *ft, unsigned long seq)
+bool ft_move_try_ok(const struct cds_ft *ft, const struct ft_move_try *t)
 {
+	/* Order the loads of the try before the last read of the count. */
 	cmm_smp_rmb();
-	return uatomic_load(&ft->rank_walk_seq, CMM_RELAXED) == seq;
+	return !ft_move_try_stale(ft, t);
 }
 
 /*
- * The state of one unlocked try of a rank walk.  @seq is the rekey commit count
- * at the start of the try.  @retries counts two events within one step:
- *  - a pass pair which disagreed (ft_ineq_two_pass());
- *  - a restart from the root of any pass, plain or in a pair
- *    (ft_ineq_walk_gives_up()).
- * The step gives up when @retries reaches FT_RANK_WALK_STEP_RETRIES.
+ * A pass is about to start again from the root.  Return true if it is useless:
+ * it belongs to a try of a rank query, and a rekey committed since that began.
  */
-struct ft_rank_walk_try {
-	unsigned long seq;
-	unsigned int retries;
-};
-
-/*
- * The cap of @retries (struct ft_rank_walk_try) in one step of an unlocked
- * try.  At the cap the step gives up, and the try fails (see A RANK WALK DURING
- * A REKEY in ft-ordered-query.h).  A build may override it, for example to
- * measure how many retries a step makes with no cap.
- *
- * Why 4.  A pair disagrees only when a commit lands between its two
- * passes, a window of one descent.  With no cap and rekey writers, no
- * step disagreed even once in testing.  Point-writer churn was not
- * measured.  We reason that one or two disagreeing pairs in a step can
- * happen by chance, and that four in a row mean that writers keep landing
- * in that window.  A restart from the root also needs a commit inside
- * one descent (a merge which moved the position), so the same reasoning
- * applies.  Restarts were not counted separately from pairs.
- */
-#ifndef FT_RANK_WALK_STEP_RETRIES
-#define FT_RANK_WALK_STEP_RETRIES	4
-#endif
+static inline
+bool ft_witness_stale(const struct cds_ft *ft, const struct ft_visit_witness *w)
+{
+	return w && w->move_try && ft_move_try_stale(ft, w->move_try);
+}
 
 /*
  * Is any BULK op live?  This is the writer-side tier-1 gate that G5.5 turns

@@ -3037,7 +3037,7 @@ unsigned int ft_upwalk_edge_bytes(struct cds_ft_inode_flag *cur,
  * caller re-anchors its descent there and re-reads / re-descends.
  *
  * Return NULL when the slot is stale (see rekey above).  The caller then
- * fails its pass, and its two-pass retries.  Guard exhaustion (a cycle)
+ * fails its pass, and tries again.  Guard exhaustion (a cycle)
  * also returns NULL.
  *
  * Read-side only (rcu_dereference on every back-pointer).  The caller must be
@@ -3106,15 +3106,15 @@ struct cds_ft_inode_flag *ft_skip_reanchor_impl(struct cds_ft *ft,
 			 * a rekey's commit by the FT-wide lock and the move
 			 * gate's grace period.  A reader sees it only when its
 			 * pass overlaps a rekey's flip.  Two read paths can
-			 * overlap a flip: the two-pass, and the step of an
-			 * unlocked rank walk try (ft_rank_walk_plain_step()).
+			 * overlap a flip: the two-pass, and a try of a rank
+			 * query (see THE MOVE COUNT).
 			 * The single pass which the two-pass runs after its
 			 * move window ended overlaps no flip.  The flips of
 			 * the ended window happen before its read of the
 			 * window, and a later window waits for its read-side
 			 * section.  Return NULL: the caller fails its pass.
-			 * The two-pass then retries, and the rank walk fails
-			 * its try.
+			 * The two-pass then retries, and so does the rank
+			 * query.
 			 */
 			return NULL;
 		}

@@ -46,8 +46,8 @@ descents orders every load of the first before every load of the
 second. So once the first descent reads N, the second cannot read T.
 Without the barrier, the load of N is only an rcu_dereference. It
 orders the loads which depend on its value, and the second descent's
-loads do not. The same barrier sits in ft_lookup_two_descents,
-ft_ineq_two_pass, ft_rank_two_pass and ft_rank_skip_two_pass.
+loads do not. The same barrier sits in ft_lookup_two_descents and
+ft_ineq_two_pass.
 
 | Test | What it changes | Result |
 |------|-----------------|--------|
@@ -450,3 +450,21 @@ the waiter does not need it.
 
 Checked with herd7 7.58 on 2026-12-02, with the memory model of the
 Linux tree. Every result matches its header.
+
+## FT-move-count: a rank query checks that no rekey committed
+
+See THE MOVE COUNT in src/fractal-trie/fractal-trie-internal.h. A rekey
+records the move count in its own
+commit. A query which finds the same count twice must have seen all of its
+slots on one side of the flip.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-move-count | nothing | Never |
+| FT-move-count+noacquire | the first read of the count is relaxed | Sometimes |
+| FT-move-count+normb | no read barrier before the second read of the count | Sometimes |
+| FT-move-count+two | two commits in a row | Never |
+| FT-move-count+two+normb | the same, and no read barrier before the second read of the count | Sometimes |
+
+Checked with herd7 on 2026-12-22, with the memory model in `model/`. Every
+result matches its header.

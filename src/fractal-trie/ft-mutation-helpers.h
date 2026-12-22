@@ -11193,14 +11193,21 @@ static void (*ft_root_split_hook)(const struct cds_ft *ft);
 static void (*ft_commit_window_hook)(struct cds_ft *ft);
 
 /*
- * Park the proxies of @h now, then call ft_commit_window_hook.  The
+ * Test hook (_cds_ft_debug_commit_flipped_set_hook): called in the same
+ * commits as ft_commit_window_hook, after the flip and before the commit
+ * stores the new values.  The parked proxies then resolve to the new values.
+ */
+static void (*ft_commit_flipped_hook)(struct cds_ft *ft);
+
+/*
+ * Park the proxies of @h now, then call the two hooks above.  The
  * commit which follows sees them parked (URCU_TXN_SW_INSTALLED) and
  * does not park them again.  Skip a txn whose commit parks nothing:
  * - a plain txn;
  * - an out-of-memory txn;
  * - a txn of one record or none;
  * - a txn on caller storage.
- * If the park runs out of memory, do not call the hook.  The commit
+ * If the park runs out of memory, do not call the hooks.  The commit
  * then reports MEMORY_ERROR, as it does without the hook.
  */
 static inline
@@ -11212,7 +11219,13 @@ void ft_commit_window_park(struct cds_ft *ft, struct ft_txn *h)
 	urcu_txn_sw_install(&h->e);
 	if (h->e.state != URCU_TXN_SW_INSTALLED)
 		return;
-	ft_commit_window_hook(ft);
+	if (ft_commit_window_hook)
+		ft_commit_window_hook(ft);
+	if (ft_commit_flipped_hook) {
+		/* The commit which follows flips again, to no effect. */
+		urcu_txn_sw_group_commit(&h->e.block->group);
+		ft_commit_flipped_hook(ft);
+	}
 }
 #endif
 
@@ -11264,17 +11277,16 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 	}
 #endif
 #if (defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)) && \
-		!defined(FT_RED_RANK_WALK_NOSEQ)
+		!defined(FT_RED_MOVE_COUNT_NOREC)
 	/*
-	 * A rekey's commit must run between ft_rank_walk_seq_enter() and
-	 * ft_rank_walk_seq_exit().  Otherwise a rank query which crosses the
-	 * commit passes its check (ft_rank_walk_seq_valid(),
-	 * ft_rank_pair_ok()).
+	 * The commit of a rekey must record the move count.  Otherwise a rank
+	 * query which crosses it passes its check (ft_move_try_ok()).
 	 */
-	if (caa_unlikely(ft_rank_walk_seq_rekey == ft) && !ft->exclusive &&
-			!(ft->rank_walk_seq & 1)) {
+	if (caa_unlikely(ft_move_count_rekey == ft) && !ft->exclusive &&
+			!t->acquire_miss && !ft_txn_oom(t->mtxn) &&
+			!ft_txn_find(t->mtxn, (void **) &ft->move_count)) {
 		fprintf(stderr, "[Fatal] Fractal Trie: a rekey commit on "
-			"cds_ft=%p outside the rank walk count bracket\n",
+			"cds_ft=%p does not record the move count\n",
 			(void *) ft);
 		fflush(stderr);
 		abort();
@@ -11400,7 +11412,8 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 	if (ft_txn_live(t->mtxn))
 		ft_txn_learn_cost(t->mtxn);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-	if (caa_unlikely(ft_commit_window_hook != NULL))
+	if (caa_unlikely(ft_commit_window_hook != NULL ||
+			ft_commit_flipped_hook != NULL))
 		ft_commit_window_park(ft, t->mtxn);
 #endif
 	st = ft_txn_commit(t->mtxn, reclaim);
@@ -12182,6 +12195,41 @@ void ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
 		void *old_ptr, void *new_ptr, uintptr_t tag)
 {
 	__ft_flip_txn_record_tag_excluded(t, slot, old_ptr, new_ptr, tag);
+}
+
+/*
+ * Record the move count of @ft in the commit of a rekey (see THE MOVE COUNT).
+ * The caller holds the writer exclusion, and reserved one record.
+ *
+ * An odd count is the proxy of another rekey.  So two rekeys of this trie
+ * overlap, and the writer exclusion is broken.  Stop the process in every
+ * build.
+ *
+ * FT_RED_MOVE_COUNT_NOREC is a red control, never a shipped configuration: a
+ * try which crosses a rekey then passes its check.  test_urcu_ft_inv
+ * inv_rank_walk_vs_rekey must then fail.
+ */
+static inline
+void ft_move_count_record(struct cds_ft *ft, struct ft_flip_txn *t)
+{
+#ifndef FT_RED_MOVE_COUNT_NOREC
+	unsigned long m = uatomic_load(&ft->move_count, CMM_RELAXED);
+
+	urcu_assert_debug(ft->external_sync || ft_wlock_held == ft);
+	if (caa_unlikely(m & FT_MOVE_COUNT_TAG)) {
+		fprintf(stderr, "[Fatal] FT MOVE COUNT ODD: cds_ft=%p, "
+			"move_count %#lx.  Another rekey of this trie is inside "
+			"its commit: the rekeys of one trie must not overlap.\n",
+			(void *) ft, m);
+		fflush(stderr);
+		abort();
+	}
+	ft_flip_txn_record_tag_excluded(t, (void **) &ft->move_count,
+		(void *) m, (void *) (m + 2), FT_MOVE_COUNT_TAG);
+#else
+	(void) ft;
+	(void) t;
+#endif
 }
 
 /*

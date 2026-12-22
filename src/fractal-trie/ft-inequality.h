@@ -385,8 +385,8 @@ enum ft_descent_action ft_inequality_minmax_compressed(
  *  - FT_INEQ_HOOK_REANCHOR: before a skip slot is re-anchored;
  *  - FT_INEQ_HOOK_DESCEND: at each node of the slow-path descent by key,
  *    before the walk reads the node;
- *  - FT_INEQ_HOOK_WALK_STEP: before a step of an unlocked rank walk try
- *    (ft_rank_walk_plain_step());
+ *  - FT_INEQ_HOOK_WALK_STEP: before a step of a rank walk's try
+ *    (ft_rank_walk_try_step());
  *  - FT_INEQ_HOOK_MINMAX: at each node of the min/max descent, before the
  *    walk reads the node.
  * NULL means no hook.
@@ -464,8 +464,8 @@ void ft_minmax_empty_count(struct cds_ft_inode_flag *node_flag)
  * follow a NULL pointer or write past the key buffer.  So a pass which can
  * overlap such a move must pass a witness (see @wit of ft_ineq_descend()).
  *
- * A step of an unlocked rank walk try which gives up at a restart from the
- * root ends this way too (ft_ineq_walk_gives_up()).
+ * A pass of a rank query's try ends this way too, when it would start again
+ * from the root after a rekey committed (ft_witness_stale()).
  */
 #define FT_INEQ_CLIMB_TORN()						\
 	do {								\
@@ -476,27 +476,6 @@ void ft_minmax_empty_count(struct cds_ft_inode_flag *node_flag)
 		iter->status = CDS_FT_STATUS_NOT_FOUND;			\
 		goto end;						\
 	} while (0)
-
-/*
- * Count a restart from the root of a pass of an unlocked rank walk try.  The
- * pass is a plain step, or one pass of the two-pass lookup which starts the try
- * (ft_ineq_two_pass()).  Return true if the pass must give up.  It gives up
- * when the rekey commit count changed since the try started, or when
- * @wit->walk_try->retries reaches FT_RANK_WALK_STEP_RETRIES.  Return false for
- * any other pass (@wit or @wit->walk_try NULL).
- */
-static inline
-bool ft_ineq_walk_gives_up(const struct cds_ft *ft,
-		const struct ft_visit_witness *wit)
-{
-	struct ft_rank_walk_try *wt;
-
-	if (!wit || !wit->walk_try)
-		return false;
-	wt = wit->walk_try;
-	return ++wt->retries >= FT_RANK_WALK_STEP_RETRIES ||
-		uatomic_load(&ft->rank_walk_seq, CMM_RELAXED) != wt->seq;
-}
 
 /*
  * Re-descend from the root by the input key.  Use it when a reanchor
@@ -512,13 +491,12 @@ bool ft_ineq_walk_gives_up(const struct cds_ft *ft,
  * did.
  *
  * Each restart needs a peer's merge commit in between, so a walk restarts only
- * while writers make progress.  A pass of an unlocked rank walk try does not
- * wait for them.  It gives up when the rekey commit count changed, or when the
- * step's count of restarts and disagreeing pairs reaches
- * FT_RANK_WALK_STEP_RETRIES (ft_ineq_walk_gives_up()).  From the root, a walk
- * reaches only committed structure, so a writer which runs this descent cannot
- * wait on its own merge.  The witness keeps the nodes of the abandoned attempt.
- * A two-pass reader then sees two passes differ and takes one more pass.
+ * while writers make progress.  A pass of a rank query's try ends instead if a
+ * rekey committed since the try began (ft_witness_stale()).  From the root, a
+ * walk reaches only committed structure, so a writer which runs this descent
+ * cannot wait on its own merge.  The witness keeps the nodes of the abandoned
+ * attempt. A two-pass reader then sees two passes differ and takes one more
+ * pass.
  *
  * @site names the caller for -DFT_DEBUG_INEQ_RESTART.
  */
@@ -538,7 +516,7 @@ unsigned long ft_ineq_restarts[FT_INEQ_RESTART_NR_SITES];
 #define FT_INEQ_RESTART_FROM_ROOT(site)					\
 	do {								\
 		FT_INEQ_RESTART_COUNT(site);				\
-		if (ft_ineq_walk_gives_up(ft, wit))			\
+		if (ft_witness_stale(ft, wit))				\
 			FT_INEQ_CLIMB_TORN();				\
 		going_up = false;					\
 		descended_past_key = false;				\
@@ -575,9 +553,9 @@ int _cds_ft_debug_ineq_force_restarts(unsigned int nr);
  * Test hook: make this thread restart from the root the next @nr times that a
  * pass with a witness enters the descent by key.  Each restart acts as if a
  * merge had moved the position.  A restart from the root is always correct, so
- * the result does not change.  The restarts count against the cap of
- * ft_ineq_walk_gives_up(), so a test can reach that cap without the timing of a
- * real merge.  Return 1, or 0 in a build without the hook.
+ * the result does not change.  A test can then restart a pass many times
+ * without the timing of a real merge.  Return 1, or 0 in a build without the
+ * hook.
  */
 int _cds_ft_debug_ineq_force_restarts(unsigned int nr)
 {
@@ -621,8 +599,8 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 		 * A traversal which can overlap a commit that changes the
 		 * depth of a node must pass a witness, even for a single
 		 * pass.  FT_INEQ_CLIMB_TORN ends the pass on it.  Two callers
-		 * do: the coherent two-pass, and the step of an unlocked rank
-		 * walk try (ft_rank_walk_plain_step()).  The other call sites
+		 * do: the coherent two-pass, and the lookups of a rank walk's
+		 * try (ft_ineq_try_pass()).  The other call sites
 		 * pass a compile-time NULL, so the accumulation below folds
 		 * away entirely.
 		 */
@@ -2783,20 +2761,10 @@ void ft_ineq_drop_carried_position(struct cds_ft_iter *iter)
  * ft_lookup_two_descents.  An
  * always-coherent trie is the exception: its readers retry until a pass
  * pair agrees.
- *
- * @wt is NULL, except in an unlocked rank walk try (see A RANK WALK DURING A
- * REKEY in ft-ordered-query.h).  The loop then also ends when the rekey commit
- * count is no longer @wt->seq, or when @wt->retries reaches
- * FT_RANK_WALK_STEP_RETRIES.  It then returns CDS_FT_STATUS_BUSY_ERROR, with
- * @iter as on entry, and the try fails.  Both passes carry @wt in their
- * witness, so their restarts from the root count in @wt->retries too.  A pass
- * which gives up tears its witness (ft_ineq_walk_gives_up()).  Its pair then
- * disagrees, and the loop returns.
  */
 static
 enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
-		enum ft_lookup_inequality mode, enum ft_lookup_limit limit,
-		struct ft_rank_walk_try *wt)
+		enum ft_lookup_inequality mode, enum ft_lookup_limit limit)
 {
 	struct ft_ineq_iter_state in, pinned;
 	struct ft_visit_witness w1, w2;
@@ -2842,9 +2810,9 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	 * keeps this whole branch unreachable and next/prev stays one dependent
 	 * load.
 	 *
-	 * ONE EXCEPTION, outside this function.  The first plain step of an
-	 * unlocked rank walk try can hop from the position which the iterator
-	 * held on entry.  ft_rank_walk_plain_step() says why that hop is sound.
+	 * ONE EXCEPTION, outside this function.  The first step of a rank
+	 * walk's try can hop from the position which the iterator held on
+	 * entry.  ft_rank_walk_try_step() says why that hop is sound.
 	 */
 	if (limit == FT_LOOKUP_LIMIT_NONE && iter->cache_valid && iter->node &&
 			iter->pos_key_node == iter->node) {
@@ -2855,7 +2823,6 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		if (ft_ineq_pin_search_key(ft, iter, mode, limit)) {
 			ft_ineq_iter_state_save(iter, &pinned);
 			ft_witness_init(&w1);
-			w1.walk_try = wt;
 			st1 = cds_ft_lookup_inequality_impl_shared(ft, iter,
 					mode, limit, false, false, &w1);
 			node1 = iter->node;
@@ -2870,7 +2837,6 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 			 */
 			cmm_smp_rmb();
 			ft_witness_init(&w2);
-			w2.walk_try = wt;
 			st2 = cds_ft_lookup_inequality_impl_shared(ft, iter,
 					mode, limit, false, false, &w2);
 			/*
@@ -2891,12 +2857,6 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		 * see ft_iter_spell_key_coherent.
 		 */
 		ft_ineq_iter_state_restore(iter, &in);
-		if (wt) {
-			if (++wt->retries >= FT_RANK_WALK_STEP_RETRIES ||
-					uatomic_load(&ft->rank_walk_seq,
-						CMM_RELAXED) != wt->seq)
-				return CDS_FT_STATUS_BUSY_ERROR;
-		}
 		cur = ft_move_window(ft);
 		if (!cur || cur != window)
 			break;
@@ -2906,6 +2866,31 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 	/* One pass confirms no position (see @pos_key_node). */
 	iter->pos_key_node = NULL;
 	return cds_ft_lookup_inequality(ft, iter, mode, limit);
+}
+
+/*
+ * One relational lookup of a rank walk, in the try @t.  One pass is enough: the
+ * move count makes the whole try coherent (see THE MOVE COUNT).
+ *
+ * A commit in the middle of the pass can show it a state which a trie at rest
+ * never has (FT_INEQ_CLIMB_TORN).  Return CDS_FT_STATUS_BUSY_ERROR then: the
+ * try fails.  Otherwise return the status of the lookup.
+ */
+static inline
+enum cds_ft_status ft_ineq_try_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
+		enum ft_lookup_inequality mode, enum ft_lookup_limit limit,
+		const struct ft_move_try *t)
+{
+	struct ft_visit_witness wit;
+	const bool use_keycopy = ft->speculative_key_offset_active &&
+		ft->group->speculative &&
+		(ft->group->flags & CDS_FT_FLAG_SKIP_COMPRESSED);
+	enum cds_ft_status st;
+
+	ft_witness_init_try(&wit, t);
+	st = cds_ft_lookup_inequality_impl_shared(ft, iter, mode, limit,
+			use_keycopy, false, &wit);
+	return caa_unlikely(wit.torn) ? CDS_FT_STATUS_BUSY_ERROR : st;
 }
 
 /*
@@ -2933,7 +2918,7 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		}							\
 		CDS_FT_SCOPED_READER(ft);				\
 		return ft_ineq_two_pass(ft, iter, (mode),		\
-				FT_LOOKUP_LIMIT_NONE, NULL);		\
+				FT_LOOKUP_LIMIT_NONE);			\
 	}
 FT_INEQ_SPEC_COHERENT(ft_ineq_le_coherent, ft_ineq_le_eager, FT_LOOKUP_LE)
 FT_INEQ_SPEC_COHERENT(ft_ineq_ge_coherent, ft_ineq_ge_eager, FT_LOOKUP_GE)
@@ -3000,12 +2985,12 @@ bool ft_ord_endpoint_moving(struct cds_ft *ft)
 
 /*
  * Run cds_ft_lookup_first(), or cds_ft_lookup_last() for
- * ft_lookup_last_walk(), with the @wt of ft_ineq_two_pass.  An unlocked
- * rank walk try passes its state.  Every other caller passes NULL.
+ * ft_lookup_last_walk().  A rank walk passes its try @t, and gets one pass
+ * (ft_ineq_try_pass()).  Every other caller passes NULL.
  */
 static inline
 enum cds_ft_status ft_lookup_first_walk(struct cds_ft *ft,
-		struct cds_ft_iter *iter, struct ft_rank_walk_try *wt)
+		struct cds_ft_iter *iter, const struct ft_move_try *t)
 {
 	size_t saved_key_len = iter->key_len;
 	enum cds_ft_status status;
@@ -3043,9 +3028,12 @@ enum cds_ft_status ft_lookup_first_walk(struct cds_ft *ft,
 		ft_iter_current_key_to_front(iter);
 	iter->key_len = iter->prefix_len;
 	/* Descend as le/ge/lt/gt do: under a move, take the two-pass. */
-	if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
+	if (t)
+		status = ft_ineq_try_pass(ft, iter, FT_LOOKUP_GE,
+				FT_LOOKUP_LIMIT_FIRST, t);
+	else if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
 		status = ft_ineq_two_pass(ft, iter, FT_LOOKUP_GE,
-				FT_LOOKUP_LIMIT_FIRST, wt);
+				FT_LOOKUP_LIMIT_FIRST);
 	else
 		status = cds_ft_lookup_inequality(ft, iter,
 				FT_LOOKUP_GE, FT_LOOKUP_LIMIT_FIRST);
@@ -3062,7 +3050,7 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 
 static inline
 enum cds_ft_status ft_lookup_last_walk(struct cds_ft *ft,
-		struct cds_ft_iter *iter, struct ft_rank_walk_try *wt)
+		struct cds_ft_iter *iter, const struct ft_move_try *t)
 {
 	size_t saved_key_len = iter->key_len;
 	enum cds_ft_status status;
@@ -3092,9 +3080,12 @@ enum cds_ft_status ft_lookup_last_walk(struct cds_ft *ft,
 		ft_iter_current_key_to_front(iter);
 	iter->key_len = ft->group->max_key_len;
 	/* As in cds_ft_lookup_first: under a move, take the two-pass. */
-	if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
+	if (t)
+		status = ft_ineq_try_pass(ft, iter, FT_LOOKUP_LE,
+				FT_LOOKUP_LIMIT_LAST, t);
+	else if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
 		status = ft_ineq_two_pass(ft, iter, FT_LOOKUP_LE,
-				FT_LOOKUP_LIMIT_LAST, wt);
+				FT_LOOKUP_LIMIT_LAST);
 	else
 		status = cds_ft_lookup_inequality(ft, iter,
 				FT_LOOKUP_LE, FT_LOOKUP_LIMIT_LAST);

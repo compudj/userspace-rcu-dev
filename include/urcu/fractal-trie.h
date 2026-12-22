@@ -34,9 +34,14 @@
  * They can proceed concurrently with mutations. The internal structure
  * is acyclic by construction: no sequence of concurrent updates can
  * introduce a cycle. So all lookups and traversals complete in bounded
- * time.  The exception: beside a rekey, cds_ft_lookup_nth,
- * cds_ft_lookup_nth_last, cds_ft_iter_skip_forward and
- * cds_ft_iter_skip_reverse may take a lock (see cds_ft_lookup_nth).
+ * time, with two exceptions.  These calls can start over when a writer
+ * commits during them, so they are lock-free and not wait-free:
+ * - in a group with rekey enabled, the lookups and the four calls below (see
+ *   cds_ft_group_attr_set_rekey);
+ * - with order statistics, cds_ft_lookup_nth, cds_ft_lookup_nth_last,
+ *   cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
+ * One option makes some calls take locks:
+ * cds_ft_group_attr_set_rank_reader_promote.
  *
  * The trie supports:
  *
@@ -3070,16 +3075,13 @@ unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
  * While writers run, the result is a key which is in the trie, or was
  * during the call.  Its rank can be off by the keys inserted or removed
  * during the call.  With order statistics, a concurrent remove can make
- * the descent run short.  The call then starts again.  This has no bound
- * under removes which keep hitting the subtree of the result, but each
- * new start needs another commit there.
+ * the descent run short.  The call then starts again.  The number of new
+ * starts has no bound, but each one needs another commit during the call.
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
  *
- * While a rekey runs on the trie, this call may take the writer lock of the
- * trie, after a few tries without it.  It then waits for the writer which holds
- * that lock.  Under CDS_FT_WRITER_EXTERNAL_SYNC it takes no such lock: see
+ * A rekey which commits during this call makes it start over: see
  * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
@@ -3107,16 +3109,13 @@ enum cds_ft_status cds_ft_lookup_nth(struct cds_ft *ft,
  * While writers run, the result is a key which is in the trie, or was
  * during the call.  Its rank can be off by the keys inserted or removed
  * during the call.  With order statistics, a concurrent remove can make
- * the descent run short.  The call then starts again.  This has no bound
- * under removes which keep hitting the subtree of the result, but each
- * new start needs another commit there.
+ * the descent run short.  The call then starts again.  The number of new
+ * starts has no bound, but each one needs another commit during the call.
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
  *
- * While a rekey runs on the trie, this call may take the writer lock of the
- * trie, after a few tries without it.  It then waits for the writer which holds
- * that lock.  Under CDS_FT_WRITER_EXTERNAL_SYNC it takes no such lock: see
+ * A rekey which commits during this call makes it start over: see
  * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
@@ -3148,9 +3147,7 @@ enum cds_ft_status cds_ft_lookup_nth_last(struct cds_ft *ft,
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
  *
- * While a rekey runs on the trie, this call may take the writer lock of the
- * trie, after a few tries without it.  It then waits for the writer which holds
- * that lock.  Under CDS_FT_WRITER_EXTERNAL_SYNC it takes no such lock: see
+ * A rekey which commits during this call makes it start over: see
  * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
@@ -3182,9 +3179,7 @@ enum cds_ft_status cds_ft_iter_skip_forward(struct cds_ft *ft,
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
  *
- * While a rekey runs on the trie, this call may take the writer lock of the
- * trie, after a few tries without it.  It then waits for the writer which holds
- * that lock.  Under CDS_FT_WRITER_EXTERNAL_SYNC it takes no such lock: see
+ * A rekey which commits during this call makes it start over: see
  * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
@@ -3885,8 +3880,7 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *      cds_ft_lookup_longest_match);
  *    - the candidate lookups (cds_ft_lookup_candidate_key, and through it
  *      cds_ft_speculative_lookup_key);
- *    - the range lookups (cds_ft_lookup_le, _ge, _lt, _gt);
- *    - with rank stats, the rank queries.
+ *    - the range lookups (cds_ft_lookup_le, _ge, _lt, _gt).
  *    A trie that will never rekey should not carry this path.
  *    The batch scans do not take this path: cds_ft_cell_next_batch,
  *    cds_ft_cell_prev_batch, cds_ft_for_each_batched_rcu and
@@ -3902,21 +3896,15 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *    lookup on the coherent path descends twice, always.  That is the
  *    price of in-trie moves under an exclusion the library does not own.
  *
- *  - Also under CDS_FT_WRITER_EXTERNAL_SYNC, the application must keep
- *    rekeys out of a rank walk.  Without rank stats, cds_ft_lookup_nth /
- *    _last and cds_ft_iter_skip_forward / _reverse step through the keys
- *    one at a time.  A move that commits during the walk makes it count
- *    the moved keys twice or not at all.  Under the other writer syncs, the
- *    library handles this itself.  The walk checks for a rekey which
- *    committed during it, and starts again.  After a few failed tries it takes
- *    the writer lock of the trie.  Here the library has no lock to take.
- *
- *    With rank stats, a rekey may run beside these four calls.  They descend
- *    twice, like an exact lookup.  But a call can start over when two rekeys
- *    commit during it, wherever they are in the trie.  If rekeys run back to
- *    back, the call may not return until they pause.  Its read-side critical
- *    section then stays open too.  So leave gaps between rekeys which are long
- *    next to one such call, or do not run them beside one.
+ *  - A move which commits during cds_ft_lookup_nth / _last or
+ *    cds_ft_iter_skip_forward / _reverse could make the call count the moved
+ *    keys twice or not at all.  The library detects this, and the call starts
+ *    over.  It takes no lock and waits for no writer.  But it starts over for
+ *    each rekey of the trie which commits during it, wherever the moved keys
+ *    are.  So if rekeys run back to back, the call may not return until they
+ *    pause.  Its read-side critical section then stays open too.  Without rank
+ *    stats, these calls step through the keys one at a time.  They are then
+ *    slower, and more exposed to this.
  *
  * A move also requires an EAGER trie: it re-parents leaves without rewriting an
  * application-stored speculative key.  On a group that opted in, a
@@ -3969,8 +3957,6 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  *     (sub)tree in O(size);
  *   - cds_ft_lookup_nth / _last and cds_ft_iter_skip_forward / _reverse
  *     iterate n steps via cds_ft_next / cds_ft_prev.
- * Under CDS_FT_WRITER_EXTERNAL_SYNC, such a walk must not run during a
- * rekey (see cds_ft_group_attr_set_rekey).
  * With the ordered list off as well, each iteration step is itself an
  * O(depth) structural traversal.  So select / skip become O(n.depth): the
  * two flags interact for that cost class.
@@ -4163,6 +4149,10 @@ enum cds_ft_status cds_ft_group_attr_set_rank_root_split(
  * node and of its children, as a writer does.  It stops waiting for a
  * node lock after about 20 us.  Meanwhile, writers of the trie may wait
  * for it, and grace periods are delayed.  It waits for no grace period.
+ * The release of the internal lock can also wait.  Another thread may have
+ * been preempted while it was joining the queue of that lock.  The release
+ * then waits until that thread runs again.  So with this option, these calls
+ * are not lock-free.
  * A call which makes no attempt stores nothing.  An attempt which finds
  * the lock busy, or the node already counted, stores at most to that
  * lock.  Without this option (the default), the rank queries store

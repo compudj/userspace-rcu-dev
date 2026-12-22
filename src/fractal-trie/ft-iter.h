@@ -855,9 +855,8 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
  *
  * One up-walk reads one parent word per level.  A move which commits
  * between two reads makes the walk join bytes from before and after it:
- * a key the position never had.  Both passes of a two-pass step such as
- * ft_rank_skip_two_pass would start from that key, and agree on a wrong
- * answer.
+ * a key the position never had.  The step would then start from that key, and
+ * no check of the step itself would see it.
  *
  * Today no move commits during the walks.  A cell position exists while
  * the gate is up only in these cases:

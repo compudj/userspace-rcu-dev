@@ -801,12 +801,9 @@ wait with no bound.  So the try is a new public call of `fair-mutex.h`,
   reader's try then fails, and it gives up.
 - The bulk ops.  No reader attempt overlaps a bulk window (section
   5.6.6).  So the re-state walk of section 7.4 never meets a reader
-  store.  A rank query with rank stats can take the FT-wide
-  lock during a move (`ft_rank_pair_lock`, `ft-ordered-query.h`).  It
-  releases it before `ft_rank_rd_end`, where the attempt runs.  The
-  attempt lengthens the gate's grace period by the reader's spins, at
-  most the reader's deadline, plus its takes and stores (section
-  5.6.5).
+  store.  The attempt lengthens the gate's grace period by the reader's
+  spins, at most the reader's deadline, plus its takes and stores
+  (section 5.6.5).
 - Compaction.  A relocation holds N's lock and leaves the old N
   retired.  The reader's take of a retired N is refused by its
   tombstone, and the promotion gives up.  A compaction step may hold
@@ -1980,9 +1977,8 @@ Sites which need no code change:
   children and returns `NOT_FOUND`.  The children of the root are
   counted with L = 0.  With L >= 1 or the dynamic mode, they are
   summed as today.
-- The iterator skips (`ft_wit_child_key_count`,
-  `ft-ordered-query.h:1216`).  They read child counts only.
-  `ft_wit_nr_keys_load` (`:1226`) has no caller.
+- The iterator skips (`ft_child_key_count`, `ft-ordered-query.h`).  They
+  read child counts only.
 - `cds_ft_empty` (`ft-lifecycle.h:1272`).  It reads `nr_child` and the
   NIL-key slot of the root, not its count.
 - `ft_verify_rank_state` (`ft-verify.h:529`).  It checks the top rule,

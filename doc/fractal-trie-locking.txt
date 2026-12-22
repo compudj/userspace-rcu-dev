@@ -140,9 +140,8 @@ Two of these orders caused real hangs when they were broken.  Section
 3. Readers
 ----------
 
-A reader runs inside an RCU read-side section.  It takes no lock, with
-two exceptions at the end of this section.  It never waits on a node
-lock.
+A reader runs inside an RCU read-side section.  It takes no lock and
+waits for no writer, with one exception at the end of this section.
 
 A writer publishes a change with one commit of the transaction engine
 (include/urcu/rcu-txn-sw.h).  A commit has three steps:
@@ -158,17 +157,12 @@ sees all of a commit's writes or none of them.
 New nodes are built unreachable and published by the commit.  The old
 nodes are freed after a grace period (call_rcu).
 
-The first exception: a rank reader with reader promotion enabled
+The exception: a rank reader with reader promotion enabled
 (cds_ft_group_attr_set_rank_reader_promote).  A rank query which
 meets a node without a stored count may store one.  It sums the counts
 of the node's children under their locks, so that the stored count is
 exact.  It enters the lane with a try-lock which never waits.  Then it
-holds node locks for at most 20 us (8.6).
-
-The second exception: a rank query during a move.  It first runs without
-a lock.  After 3 tries which commits spoiled, it takes @writer_lock for
-one last try (section 11).  An EXTERNAL_SYNC trie has no such lock, so a
-query with rank statistics keeps retrying there.
+takes the node locks, and gives up after 20 us (8.6).
 
 
 4. Node locks and the transaction engine
@@ -889,19 +883,13 @@ until the two passes agree.
 
 These loops end during a move:
 
-  - The coherent lookups: the point lookup (ft_lookup_two_descents()),
-    the relational one (ft_ineq_two_pass()) and the rank ones
-    (ft_rank_two_pass(), ft_rank_skip_two_pass()).  Once the gate is
+  - The coherent lookups: the point lookup (ft_lookup_two_descents())
+    and the relational one (ft_ineq_two_pass()).  Once the gate is
     lowered, or raised again for a new move, a lookup stops retrying
     and runs one pass (test_two_descents_gate_lowered and its
     variants).  That pass is coherent, because a later move waits for
     the lookup's read-side section in its gate's grace period.  So the
-    retries end with the move, whatever the point writers do.  Moves
-    whose gates overlap keep the gate raised.  A rank lookup needs a
-    second exit for that case: any two rekeys which commit during its
-    pair can reject it, wherever they are in the trie.  So the rank
-    lookups stop after 3 rejected pairs.  They then take @writer_lock
-    for one pass (ft_rank_pair_lock()), which no rekey can overlap.
+    retries end with the move, whatever the point writers do.
   - The re-derive in remove, replace and remove_all.  They re-derive
     the iterator's position when a bulk op ran since the caller
     positioned it (ft_point_needs_rederive()).  When their writer
@@ -914,23 +902,22 @@ These loops end during a move:
     lookup.  It ends: the scope keeps out every point writer which
     starts after it.  The FINE point ops which read the gate clear
     before it was raised still run (6.4), and they are finite.
-  - A rank walk with rank statistics off (cds_ft_lookup_nth(),
-    cds_ft_lookup_nth_last() and the skips).  It does not compare two
-    passes.  If a move is in flight when it starts, it walks without a
-    lock, and checks the count of rekey commits (@rank_walk_seq).  After
-    3 failed tries, it holds @writer_lock for the whole walk
-    (ft_rank_walk_lock()), so no rekey commits during it.
 
-One case has no bound: an always-coherent trie (EXTERNAL_SYNC with
+The rank queries (cds_ft_lookup_nth(), cds_ft_lookup_nth_last() and the
+skips) do not compare two passes.  A rekey records the move count of the
+trie (@move_count) in its own commit.  So the count changes at the same
+instant as the keys move.  During a move, a query reads the count before
+and after one pass or one walk, and tries again if it changed.  The query
+takes no lock and waits for no writer.  It is lock-free: a try fails only
+if a writer committed during it.  Nothing bounds the number of tries beside
+a stream of rekeys.
+
+Another case has no bound: an always-coherent trie (EXTERNAL_SYNC with
 rekey).  Its gate takes no grace period, because the rekey runs under
 the application's writer exclusion (see @rekey_always_coherent).  So
 every lookup there takes the coherent path, with or without a move.
 It retries until two passes agree, for as long as the application's
-writer keeps changing its path.  A rank lookup with rank statistics
-can also retry when two rekeys commit during its two passes, anywhere in
-the trie.  It has no lock to take there.  Rekeys which run back to back
-can then keep it retrying without end.  So the application must leave
-gaps between them (cds_ft_group_attr_set_rekey()).
+writer keeps changing its path.
 
 
 12. Stale statements elsewhere
