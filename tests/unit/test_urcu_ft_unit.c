@@ -67004,8 +67004,8 @@ static int test_rank_query_in_rekey_commit(void)
 }
 
 /*
- * Test cds_ft_next() and cds_ft_prev() after an op which ends while a rekey
- * moves the key it found.
+ * Test cds_ft_next(), cds_ft_prev() and the skips after an op which ends while a
+ * rekey moves the key it found.
  *
  * The op starts while the move gate is up, and finds "b1".  Before it ends, a
  * rekey moves "b" to "y", and the gate goes down.  The op returns "b1", which
@@ -67013,6 +67013,8 @@ static int test_rank_query_in_rekey_commit(void)
  * "y1". The next step must start from the key "b1", not from the node.  So
  * cds_ft_next() must return "c1", and cds_ft_prev() must return "a1".  From
  * the node, they would skip every key in between.
+ * cds_ft_iter_skip_forward() and cds_ft_iter_skip_reverse() by one key must
+ * return the same keys.
  *
  * A hook runs at the end of each op, before it decides whether the iterator
  * keeps its position (_cds_ft_debug_iter_epilogue_set_hook).  An op can run it
@@ -67128,8 +67130,8 @@ static void nre_key(struct cds_ft_iter *it, enum cds_ft_status s, char key[16])
 }
 
 /* Return -1 on a wrong step, 1 if the run checked a step, else 0. */
-static int nre_run(enum nre_op op, int fire_at, bool prev, bool stats,
-		bool list)
+static int nre_run(enum nre_op op, int fire_at, bool prev, bool skip,
+		bool stats, bool list)
 {
 	static const char *const keys[] = { "a1", "b1", "c1", "d1", "e1" };
 	struct cds_ft_group_attr *attr;
@@ -67169,14 +67171,20 @@ static int nre_run(enum nre_op op, int fire_at, bool prev, bool stats,
 	s = nre_do(it, op);
 	nre_key(it, s, key);
 	if (nre.moved && !strcmp(key, "b1")) {
-		s = prev ? cds_ft_prev(nre.ft, it) : cds_ft_next(nre.ft, it);
+		if (skip)
+			s = prev ? cds_ft_iter_skip_reverse(nre.ft, it, 1) :
+				cds_ft_iter_skip_forward(nre.ft, it, 1);
+		else
+			s = prev ? cds_ft_prev(nre.ft, it) :
+				cds_ft_next(nre.ft, it);
 		nre_key(it, s, step);
 		ret = 1;
 		if (strcmp(step, prev ? "a1" : "c1")) {
 			fprintf(stderr, "next_after_rekey_in_epilogue: %s, "
-				"stats %d list %d, call %d: %s gave \"%s\"\n",
+				"stats %d list %d, call %d: %s%s gave \"%s\"\n",
 				nre_name[op], stats, list, fire_at,
-				prev ? "prev" : "next", step);
+				skip ? "skip " : "", prev ? "prev" : "next",
+				step);
 			ret = -1;
 		}
 	}
@@ -67212,9 +67220,9 @@ static int test_next_after_rekey_in_epilogue(void)
 			int checked = 0;
 
 			for (call = 0; call < NRE_MAX_CALLS; call++) {
-				for (prev = 0; prev < 2; prev++) {
+				for (prev = 0; prev < 4; prev++) {
 					int r = nre_run((enum nre_op) op, call,
-						prev, stats, list);
+						prev & 1, prev & 2, stats, list);
 
 					if (r < 0)
 						ret = -1;
