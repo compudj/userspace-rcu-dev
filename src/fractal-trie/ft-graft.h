@@ -2613,6 +2613,26 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		return CDS_FT_STATUS_BUSY_ERROR;
 	assert(src_ft != dst_ft);
 
+	/*
+	 * Check the moved key lengths before the writer scopes, so that grace
+	 * periods can complete during the check.  If the length hint of
+	 * @src_ft is stale, the check walks every key of @src_ft and repairs
+	 * the hint.  The walk leaves its read-side section at intervals
+	 * (ft_walk_yield).  An outer section would still delay the grace
+	 * periods.  For a keyed graft into a shared FINE trie, the @dst_ft
+	 * writer scope can hold such a section until the graft ends.
+	 *
+	 * The check needs no lock.  It changes only @src_ft, which is
+	 * exclusive, and the group's limit is constant.
+	 *
+	 * cds_ft_merge_at and cds_ft_graft_swap can call this function from
+	 * inside their own writer scopes.  They have then made the same check
+	 * already, so this one does not walk.
+	 */
+	if (ft_moved_keys_overflow(src_ft, NULL, 0, key_len,
+			dst_ft->group->max_key_len))
+		return CDS_FT_STATUS_OVERFLOW_ERROR;
+
 	ft_crosstrie_lock_mode_guard(dst_ft, src_ft);
 	CDS_FT_SCOPED_WRITER(dst_ft);
 	CDS_FT_SCOPED_WRITER(src_ft);
@@ -2629,10 +2649,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		key = ordinal_buf;
 	}
 
-	if (ft_moved_keys_overflow(src_ft, NULL, 0, key_len,
-			dst_ft->group->max_key_len))
-		return CDS_FT_STATUS_OVERFLOW_ERROR;
-	/* After the check: a repair there may have lowered it. */
+	/* After the overflow check: a repair there may have lowered it. */
 	src_max = uatomic_load(&src_ft->max_used_key_len, CMM_RELAXED);
 
 	src_rmeta = ft_root_metadata(src_ft);
@@ -4410,12 +4427,20 @@ enum cds_ft_status cds_ft_graft(struct cds_ft *dst_ft,
 	ft_gate_gen_bump_source(src_ft);
 
 	/*
-	 * No read section spans the op.  The dst nodes the descent captures
-	 * are safe without one:
-	 * - the dst writer scope sees the gate raised and takes the FT-wide
-	 *   lock, so no peer writer can free them;
-	 * - on a FINE trie, each attach attempt runs inside its op handle's
-	 *   read section (ft_op_begin), from descent to commit.
+	 * No read section is needed here.  The dst nodes the descent captures
+	 * stay valid under each writer sync:
+	 * - COARSE: the dst writer scope holds the FT-wide lock, so no peer
+	 *   writer runs;
+	 * - FINE: each attach attempt runs inside its op handle's read section
+	 *   (ft_op_begin), from descent to commit.  So a peer's frees wait for
+	 *   it.  The attempt needs this section even when the dst writer scope
+	 *   holds the FT-wide lock.  A keyed graft takes that lock, and holds
+	 *   no read section for the scope, when it finds the bulk gate raised
+	 *   by another thread.  A point op which found the gate clear can
+	 *   still run beside it, under its node locks only
+	 *   (ft_bulk_window_owner);
+	 * - external sync, or an exclusive dst: the caller excludes the peer
+	 *   writers.
 	 * The src is exclusive, so its frees are synchronous.
 	 */
 	status = ft_graft_keylen(dst_ft, _key, key_len, src_ft);
