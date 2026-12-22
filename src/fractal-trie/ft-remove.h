@@ -8620,10 +8620,10 @@ bool ft_rm_miss_unconfirmed(struct cds_ft *ft, const struct ft_lock_ctx *lctx,
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
  * Count the removes of a prefix key which retry before the count walk.
- * Such a remove finds, under the holder's lock, that its node is no
- * longer in the holder's external_nodes.  A test reads the count with
- * _cds_ft_debug_rm_prefix_plan_stale() to check that its race reached
- * that retry.
+ * Such a remove finds a stale plan under the holder's lock: its node no
+ * longer heads the holder's external_nodes, or a duplicate now follows
+ * it.  A test reads the count with _cds_ft_debug_rm_prefix_plan_stale()
+ * to check that its race reached that retry.
  */
 static unsigned long ft_rm_prefix_plan_stale;
 # define FT_RM_PREFIX_PLAN_STALE_COUNT()				\
@@ -9359,25 +9359,32 @@ enum cds_ft_status _cds_ft_remove_locked(struct cds_ft *ft,
 				/*
 				 * Check the plan under the holder's lock,
 				 * before the count walk.  The plan read
-				 * @node in external_nodes before the lock
-				 * take.  A peer may have removed or
-				 * replaced @node since.
+				 * @node as the sole entry of external_nodes
+				 * before the lock take.  A peer may have
+				 * removed or replaced @node since, or
+				 * appended a duplicate to it.
 				 * ft_remove_one_commit would then refuse,
-				 * but it checks the slot after the walk.
+				 * but only after the walk.
+				 *
 				 * After a remove, the walk reads a holder
 				 * count without this key, and records one
 				 * less: below zero if the holder counted
 				 * only this key.  A debug build asserts
-				 * on that.  So destroy @txn and retry
-				 * here, as ft_remove_one_commit does.
+				 * on that.  The walk can also use up a due
+				 * demotion (ft_rank_demote_due), which the
+				 * destroy of @txn does not give back.
+				 *
+				 * So destroy @txn and retry here, as
+				 * ft_remove_one_commit does.
 				 */
 				if (ft_flip_txn_owns(txn,
 						FT_META_CORE(holder_meta)) &&
-				    ft_node_ptr_raw(rcu_dereference(
+				    (ft_node_ptr_raw(rcu_dereference(
 					*(struct cds_ft_inode_flag **)
 					&holder_meta->external_nodes)) !=
-				    ft_node_ptr_raw((struct cds_ft_inode_flag *)
-					node)) {
+				     ft_node_ptr_raw((struct cds_ft_inode_flag *)
+					node) ||
+				     rcu_dereference(node->next) != NULL)) {
 					FT_RM_PREFIX_PLAN_STALE_COUNT();
 					ft_flip_txn_destroy(txn);
 					ret = -EAGAIN;
@@ -10615,20 +10622,17 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 #else
 				(void) fused_declined;
 #endif
-				ft_flip_txn_record_count_parent_ctx(ft, txn, &lctx,
-					holder_flag, -1);
 				/*
 				 * ☑ AND THE CHAIN'S FREEZE RIDES THIS SAME
-				 * FLIP.  It is recorded onto @txn, which
-				 * already carries the §4.B guard and the
-				 * count walk.  So ft_remove_one_commit's
-				 * ft_ord_cell_flip_into commits these
-				 * together:
+				 * FLIP.  It is recorded onto @txn below, after
+				 * the plan checks and the count walk.  So
+				 * ft_remove_one_commit's ft_ord_cell_flip_into
+				 * commits these together:
 				 * - the external_nodes clear;
 				 * - the unsplice;
 				 * - the count;
 				 * - every {v -> MARK(v)}.
-				 * The holder is LOCKED by the guard above,
+				 * On a FINE trie, the holder is locked above,
 				 * so the whole chain is frozen under its
 				 * owner.  This replaces the post-commit
 				 * ft_ra_sweep_held.  That sweep had to
@@ -10645,27 +10649,43 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 				ft_ch_audit_ctx(ft, txn, &lctx, chain_head);
 				ft_chain_store_check(ft, txn, chain_head);
 				/*
-				 * ★ VALIDATE THE PLAN UNDER THE LOCK.
-				 * @nr_frozen was counted before the §4.B
-				 * acquire just above.  So the freeze's
-				 * derived tail NULL has been standing in for
-				 * an exclusion that the count did not have.
-				 * We hold the holder here; ask the word.
-				 * (This shrinks the window the install CAS
-				 * arbitrates.  It does not replace the CAS;
-				 * see ft_hlist_chain_plan_ok's header.)
+				 * ★ VALIDATE THE PLAN UNDER THE LOCK, before
+				 * the count walk.  The plan read @chain_head
+				 * and counted @nr_frozen before the lock take
+				 * above.  On a FINE trie, a peer may have
+				 * changed the chain since:
+				 * - the head check catches a peer which removed
+				 *   or replaced the chain;
+				 * - ft_hlist_chain_plan_ok catches a chain
+				 *   which grew or shrank.  It ignores the marks
+				 *   of a removed chain, so it needs the head
+				 *   check beside it.
 				 *
-				 * ☠ PRE-COMMIT TERMINAL.  @txn already
-				 * carries the §4.B guard, the count records
-				 * and the registered holder lock.  On a
-				 * failed commit, ft_remove_one_commit (below)
-				 * drains @txn.  A retry return never reaches
-				 * it, so it must destroy @txn itself.  A bail
-				 * without that destroy leaks FT_STATE_LOCK on
-				 * the holder.  Every peer is then refused the
-				 * holder forever.
+				 * A stale plan must not reach the walk, for the
+				 * same reasons as in _cds_ft_remove_locked:
+				 * - after a remove, the walk could record a
+				 *   count below zero;
+				 * - the walk can use up a due demotion
+				 *   (ft_rank_demote_due), which the destroy of
+				 *   @txn does not give back.
+				 *
+				 * ☠ PRE-COMMIT TERMINAL.  On a FINE trie, @txn
+				 * holds the holder's lock.  On a failed commit,
+				 * ft_remove_one_commit (below) drains @txn.  A
+				 * retry return never reaches it, so it must
+				 * destroy @txn itself.  A bail without that
+				 * destroy leaks FT_STATE_LOCK on the holder.
+				 * Every peer is then refused the holder
+				 * forever.
 				 */
-				if (!ft_hlist_chain_plan_ok(ft, ft_flip_txn_handle(txn),
+				if ((ft_flip_txn_owns(txn,
+						FT_META_CORE(holder_meta)) &&
+				     ft_node_ptr_raw(rcu_dereference(
+					*(struct cds_ft_inode_flag **)
+					&holder_meta->external_nodes)) !=
+				     ft_node_ptr_raw((struct cds_ft_inode_flag *)
+					chain_head)) ||
+				    !ft_hlist_chain_plan_ok(ft, ft_flip_txn_handle(txn),
 						chain_head, nr_frozen)) {
 					FT_HLIST_PLAN_BAIL();
 					ft_flip_txn_destroy(txn);
@@ -10674,6 +10694,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 					*retry_line = __LINE__;
 					return CDS_FT_STATUS_OK;
 				}
+				ft_flip_txn_record_count_parent_ctx(ft, txn, &lctx,
+					holder_flag, -1);
 				ft_hlist_freeze_chain_prepare_checked(ft,
 					ft_flip_txn_handle(txn), chain_head,
 					nr_frozen);
