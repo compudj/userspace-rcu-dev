@@ -95,15 +95,17 @@ void ft_bulk_retry_check(const struct cds_ft *dst_ft, const char *op,
 /*
  * The retry exits of cds_ft_graft (retry_attach) and cds_ft_graft_swap
  * (retry_swap), after an attempt which moved nothing.  Each exit goes
- * through ft_bulk_retry_check:
- *  - Under the bulk gate, the op holds the FT-wide lock of dst through the
- *    whole loop.  No seam (ft_writer_lock_gp_wait, which lets point
- *    writers in) comes between two attempts, and the source is exclusive.
- *    So no peer can cause these exits, except in the builds which
- *    ft_bulk_failure_allowed lists.
- *  - A keyed graft into a trie without rank state takes no gate.  It
- *    runs as a point op.  Its point peers can cause these exits, and it
- *    retries.
+ * through ft_bulk_retry_check.  The bulk gate decides whether a peer
+ * writer can cause one:
+ *  - Under the gate, no peer can, except in the builds which
+ *    ft_bulk_failure_allowed lists.  On a shared COARSE or FINE dst, the
+ *    op holds the FT-wide lock through the whole loop.  No seam
+ *    (ft_writer_lock_gp_wait, which lets point writers in) comes between
+ *    two attempts.  On an exclusive or externally synchronized dst, the
+ *    caller excludes the other writers.
+ *  - Without the gate, a keyed graft into a trie without rank state runs
+ *    as a point op.  On a shared FINE dst, its point peers can cause
+ *    these exits, and it retries.
  * A FEATURE_FT_FAULT_INJECT build counts each exit in
  * cds_ft_cov_graft_retry[], so that a test can check that it reached it.
  */
@@ -3038,21 +3040,15 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 			graft_payload, (unsigned int) key_len);
 
 		/*
-		 * Re-entry point of the retry.  A graft runs under the bulk
-		 * gate and holds the FT-wide lock of dst for the whole loop,
-		 * with no seam (ft_writer_lock_gp_wait) between attempts.  So
-		 * no peer writer runs here.  A retry which only a peer could
-		 * cause goes through ft_bulk_retry_check.  It is allowed when
-		 * a fault knob forced it, or in a build which lets point ops
-		 * run beside a bulk op (ft_bulk_failure_allowed).  The text
-		 * below dates from the FT-wide-lock drop, when peers ran
-		 * here.
+		 * Re-entry point of the retry.  See enum ft_graft_retry_exit
+		 * for the exits, and for when a peer writer can cause one.  No
+		 * seam (ft_writer_lock_gp_wait) comes between two attempts.
 		 *
-		 * The store is build-invisible (both tries untouched,
-		 * graft.h:436).  The consumed source is EXCLUSIVE (step 6,
-		 * no readers).  So on that failure we roll the src-root swap
-		 * back, which is reader-invisible.  Then we retry the whole
-		 * attach on a fresh descent.
+		 * A failed attempt leaves the content of both tries as it was.
+		 * The attach is built invisibly, and the src-root retire rides
+		 * the attach commit.  So an abort drops both.  The exit undoes
+		 * the plain stores of the attempt into src, which is
+		 * exclusive.  The next attempt starts from a fresh descent.
 		 *
 		 * @graft_payload and @nil_key_root are attach-invariant
 		 * (computed above).  Every per-attempt resource is
@@ -3075,7 +3071,7 @@ enum cds_ft_status ft_graft_keylen(struct cds_ft *dst_ft,
 		 *
 		 * Unaged, every attempt restarts at retry 0.  The loop then
 		 * has no termination argument at all.  Measured over one inv
-		 * run, when peers still ran beside a graft: 679819 retries,
+		 * run, with peers beside the graft: 679819 retries,
 		 * 4214 of them for a single op.  That is STARVATION, not
 		 * livelock.  The system still progresses, so
 		 * a green suite is not evidence about it.
@@ -4794,6 +4790,20 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		}
 	}
 
+	/*
+	 * Check the moved key lengths before the bulk gate and the writer
+	 * scopes.  The check can walk every key of @swap_ft, to repair a
+	 * stale length hint.  Inside the scopes, the op holds the FT-wide
+	 * lock of a shared COARSE or FINE @dst_ft.  Its point writers would
+	 * then wait for the whole walk.  The check needs no lock: see
+	 * ft_graft_keylen().
+	 */
+	if (ft_moved_keys_overflow(swap_ft, NULL, 0, key_len,
+			dst_ft->group->max_key_len)) {
+		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_OVERFLOW_ERROR);
+		return CDS_FT_STATUS_OVERFLOW_ERROR;
+	}
+
 	/* G5.5: before the writer scopes -- the gate must not wait a GP under a lock. */
 	CDS_FT_SCOPED_BULK_GATE(dst_ft, FT_BULK_WRITER_ONLY);
 	ft_gate_gen_bump_source(swap_ft);
@@ -4813,12 +4823,7 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		key = ordinal_buf;
 	}
 
-	if (ft_moved_keys_overflow(swap_ft, NULL, 0, key_len,
-			dst_ft->group->max_key_len)) {
-		FT_TP(graft_swap_exit, (int) CDS_FT_STATUS_OVERFLOW_ERROR);
-		return CDS_FT_STATUS_OVERFLOW_ERROR;
-	}
-	/* After the check: a repair there may have lowered it. */
+	/* After the overflow check: a repair there may have lowered it. */
 	swap_max = uatomic_load(&swap_ft->max_used_key_len, CMM_RELAXED);
 
 	if (key_len == 0) {
