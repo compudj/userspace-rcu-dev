@@ -10182,7 +10182,7 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		 * The count record is a no-op when rank stats are off
 		 * (list-on path).
 		 */
-		ft_flip_txn_record_count_parent(ft, txn, ft->root, -1);
+		ft_flip_txn_record_count_parent(ft, txn, root_nf, -1);
 		/*
 		 * ☑ AND THE CHAIN'S FREEZE RIDES THIS FLIP, like the
 		 * leaf and prefix arms, so its marks commit with the
