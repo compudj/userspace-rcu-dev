@@ -111,7 +111,7 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
 
 /*
  * The RUN_TEST registrations outside the NR_TESTS_DLM and
- * NR_TESTS_DLM_FAULT groups counted above: 519 in every build, and 599
+ * NR_TESTS_DLM_FAULT groups counted above: 520 in every build, and 600
  * in a FEATURE_FT_FAULT_INJECT build.
  *
  * ☠ BUMP BOTH ARMS.  A new unconditional test belongs to the fault-inject
@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (599 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (600 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (519 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (520 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -66059,6 +66059,188 @@ static int test_remove_all_replace_race(void)
 	return ret;
 }
 
+/*
+ * Graft below a leaf while a peer inserts below the same leaf.  The
+ * destination holds "ab".  The graft moves a source with the keys "x" and "y"
+ * to "abc", and the peer inserts "abd".  Each op moves the leaf "ab" under a
+ * new branch.  When the two overlap, the second one must plan again.  Both
+ * must succeed, and the destination must then hold every key.
+ *
+ * Run two pairs of keys.  With "abc" and "abd", the second attempt of the
+ * graft finds a free byte in the branch of the insert.  With "abcde" and
+ * "abcdf", it must split a compressed node of the insert.  It then takes
+ * another path than the first attempt, and must not use what that attempt
+ * left.
+ *
+ * The peer spins 0 to 99 times before its insert, to vary the order of the
+ * two ops.  The race needs no hook, so the test runs in every build.
+ *
+ * A graft which commits a stale plan stops the process, so the rounds of each
+ * pair run in a forked child.  An alarm ends the child if the graft never
+ * returns.  All rounds use the same two tries.  The graft empties the source,
+ * and the end of the round empties the destination.
+ */
+#define GDL_ROUNDS	2000
+#define GDL_ALARM_S	60
+
+static const struct gdl_keys {
+	const char *graft, *insert;
+	const char *want[4];
+} gdl_keys[] = {
+	{ "abc", "abd", { "ab", "abcx", "abcy", "abd" } },
+	{ "abcde", "abcdf", { "ab", "abcdex", "abcdey", "abcdf" } },
+};
+
+static struct gdl_ctx {
+	struct cds_ft *ft;
+	const struct gdl_keys *keys;
+	int gen;		/* the round, set by the grafter */
+	int done;		/* the peer ended its insert */
+	int stop;
+	unsigned int delay;	/* spins of the peer before its insert */
+	enum cds_ft_status st;
+} gdl;
+
+static void *gdl_inserter(void *arg __attribute__((unused)))
+{
+	int gen = 0;
+
+	rcu_register_thread();
+	for (;;) {
+		unsigned int i;
+
+		while (uatomic_load(&gdl.gen, CMM_ACQUIRE) == gen) {
+			rcu_quiescent_state();
+			if (uatomic_read(&gdl.stop))
+				goto end;
+			caa_cpu_relax();
+		}
+		gen = uatomic_read(&gdl.gen);
+		for (i = 0; i < gdl.delay; i++)
+			caa_cpu_relax();
+		rcu_read_lock();
+		gdl.st = cds_ft_insert(gdl.ft,
+			(const uint8_t *) gdl.keys->insert,
+			strlen(gdl.keys->insert), &node_alloc(3)->node);
+		rcu_read_unlock();
+		uatomic_store(&gdl.done, 1, CMM_RELEASE);
+	}
+end:
+	rcu_unregister_thread();
+	return NULL;
+}
+
+__attribute__((noreturn))
+static void gdl_child(const struct gdl_keys *keys)
+{
+	const char *const *want = keys->want;
+	struct cds_ft_group *group;
+	struct cds_ft *src;
+	struct cds_ft_iter *iter;
+	pthread_t th;
+	unsigned int r, i, bad = 0;
+
+	alarm(GDL_ALARM_S);
+	gdl.keys = keys;
+	gdl.ft = create_varlen_pernode_ft(&group);
+	if (cds_ft_create(group, NULL, &src) < 0 ||
+			cds_ft_iter_create(gdl.ft, &iter) < 0 ||
+			pthread_create(&th, NULL, gdl_inserter, NULL))
+		abort();
+	cds_ft_make_exclusive(src);
+	for (r = 0; r < GDL_ROUNDS && !bad; r++) {
+		enum cds_ft_status s;
+
+		rcu_read_lock();
+		if (cds_ft_insert(gdl.ft, (const uint8_t *) "ab", 2,
+				&node_alloc(0)->node) != CDS_FT_STATUS_OK ||
+				cds_ft_insert(src, (const uint8_t *) "x", 1,
+				&node_alloc(1)->node) != CDS_FT_STATUS_OK ||
+				cds_ft_insert(src, (const uint8_t *) "y", 1,
+				&node_alloc(2)->node) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+		gdl.delay = r % 100;
+		uatomic_set(&gdl.done, 0);
+		/* Start the peer.  Release: it then reads this round's delay. */
+		uatomic_store(&gdl.gen, gdl.gen + 1, CMM_RELEASE);
+		s = cds_ft_graft(gdl.ft, (const uint8_t *) keys->graft,
+			strlen(keys->graft), src);
+		while (!uatomic_load(&gdl.done, CMM_ACQUIRE)) {
+			rcu_quiescent_state();
+			caa_cpu_relax();
+		}
+		if (s != CDS_FT_STATUS_OK || gdl.st != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "graft_displaced_leaf: graft %s, "
+				"insert %s\n", cds_ft_status_to_string(s),
+				cds_ft_status_to_string(gdl.st));
+			bad++;
+		}
+		rcu_read_lock();
+		for (i = 0; i < CAA_ARRAY_SIZE(keys->want); i++)
+			if (cds_ft_iter_set_key(iter,
+					(const uint8_t *) want[i],
+					strlen(want[i])) != CDS_FT_STATUS_OK ||
+					cds_ft_lookup(gdl.ft, iter) !=
+						CDS_FT_STATUS_OK) {
+				fprintf(stderr, "graft_displaced_leaf: \"%s\" "
+					"is missing in round %u\n", want[i], r);
+				bad++;
+			}
+		if (cds_ft_verify(gdl.ft, stderr) != CDS_FT_STATUS_OK)
+			bad++;
+		rcu_read_unlock();
+		if (drain_trie(gdl.ft) < 0)
+			bad++;
+		rcu_quiescent_state();
+	}
+	uatomic_set(&gdl.stop, 1);
+	rcu_thread_offline();
+	pthread_join(th, NULL);
+	rcu_thread_online();
+	_exit(bad ? 1 : 0);
+}
+
+static int test_graft_displaced_leaf_race(void)
+{
+	unsigned int k;
+	int status, ret = 0;
+	pid_t pid;
+
+	for (k = 0; k < CAA_ARRAY_SIZE(gdl_keys); k++) {
+		rcu_thread_offline();
+		call_rcu_before_fork();
+		pid = fork();
+		if (pid < 0) {
+			call_rcu_after_fork_parent();
+			rcu_thread_online();
+			return -1;
+		}
+		if (pid == 0) {
+			struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
+
+			call_rcu_after_fork_child();
+			rcu_thread_online();
+			(void) setrlimit(RLIMIT_CORE, &rl);
+			gdl_child(&gdl_keys[k]);
+		}
+		call_rcu_after_fork_parent();
+		rcu_thread_online();
+		if (waitpid(pid, &status, 0) != pid)
+			return -1;
+		if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+			fprintf(stderr, "graft_displaced_leaf: graft at "
+				"\"%s\": child %s %d\n", gdl_keys[k].graft,
+				WIFSIGNALED(status) ? "killed by signal" :
+					"exit",
+				WIFSIGNALED(status) ? WTERMSIG(status) :
+					WEXITSTATUS(status));
+			ret = -1;
+		}
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -66789,6 +66971,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_plain_no_wait);
 	RUN_TEST(test_compact_pass_bulk_source);
 	RUN_TEST(test_node_get_key_rekey_detach);
+	RUN_TEST(test_graft_displaced_leaf_race);
 
 	rcu_barrier();
 	rcu_unregister_thread();
