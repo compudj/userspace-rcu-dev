@@ -38695,19 +38695,29 @@ static int test_excl_red_claim(void)
 }
 
 /*
- * A bulk op (rekey, merge, graft, graft_swap) runs with no peer writer.
- * So no lock take of the op is refused.  A refusal stops the process,
- * unless a fault knob is armed.  Check that this abort fires with no
- * knob armed.
+ * Check that an op stops the process when a lock take is refused although
+ * no peer writer can run.  A retry would meet the same refusal forever.
+ * An armed fault knob excuses a refusal, so this test arms none.
+ *
+ * No peer writer can run beside a rekey, a merge, a graft or a graft_swap
+ * in these two cases:
+ *   - the op runs in a bulk window, as every rekey and merge does;
+ *   - its dst trie is COARSE, externally synchronized or exclusive.
+ * One graft fits neither case, and retries.  It is a keyed graft into a
+ * shared LOCK_FINE trie without rank state, which opens no bulk window.
+ * A keyed graft_swap into such a trie can run as this graft too, when its
+ * point holds no key.
  *
  * Each hook below runs in the forked child of seam_red_expect_abort.  The
- * child's trie holds four keys, "a1", "b1", "c1" and "d1".  Its root is a
- * plain internal node.  The child raises the move gate first
- * (_cds_ft_debug_move_gate_enter).  The gate waits for a grace period,
- * and the lock holder below holds grace periods back.  So the gate must
- * be up before the hold starts.  A second thread then holds the root's
- * lock (_cds_ft_debug_hold_root_lock): it stands for a peer which should
- * not exist.  The op nests in the gate, and needs the root's lock:
+ * child makes a shared LOCK_FINE trie of four keys: "a1", "b1", "c1" and
+ * "d1".  Its root is a plain internal node.  A second thread holds the
+ * root's lock (_cds_ft_debug_hold_root_lock).  It stands for a peer which
+ * should not exist.  Each op needs that lock.
+ *
+ * Five hooks run their op in a bulk window.  The child first raises the
+ * move gate (_cds_ft_debug_move_gate_enter), and the op nests in it.  The
+ * gate waits for a grace period, and the lock holder holds grace periods
+ * back.  So the gate must be up before the hold starts.  The ops are:
  *   - the rekey moves "a" to "e", from one root slot to another.  It
  *     must stop with "FT REKEY REFUSAL WITH NO PEER WRITER";
  *   - the merge moves an exclusive trie of "Mx" and "My" to "a", where
@@ -38717,10 +38727,18 @@ static int test_excl_red_claim(void)
  *     stores into the root.  The NOSPLIT prepare of the attach needs the
  *     root's lock.  It must stop with the same message;
  *   - a graft of the same exclusive trie at "e": the same attach.  It
- *     must stop with "FT GRAFT CONTENTION WITH NO PEER WRITER";
+ *     would retry without the gate.  It must stop with "FT GRAFT
+ *     CONTENTION WITH NO PEER WRITER";
  *   - a graft_swap of the same exclusive trie at "a": it replaces the
  *     content under "a", and its insert commit needs the root's lock.
  *     It must stop with "FT GRAFT SWAP CONTENTION WITH NO PEER WRITER".
+ *
+ * Three more hooks repeat the graft at "e" with no gate raised, so outside
+ * a bulk window.  Each makes its own trie of the same four keys
+ * (bna_graft_mode).  One trie is COARSE, one is externally synchronized,
+ * and one is exclusive.  Each graft must stop with the message of the
+ * graft above.
+ *
  * Two aborts of a merge have no such test:
  * - the failed attach commit (ft_merge_attach_check).  The held lock is
  *   refused earlier, in the NOSPLIT prepare of the attach, before the
@@ -38767,16 +38785,17 @@ static void *bna_holder_thread(void *arg)
 }
 
 /*
- * Raise the move gate of @ft, then hold its root's lock from a second
- * thread.  Return 0 once the lock is held, or -1 if the thread or the
- * hold failed.
+ * Raise the move gate of @ft if @gate is true, then hold its root's lock
+ * from a second thread.  Return 0 once the lock is held, or -1 if the
+ * thread or the hold failed.
  */
-static int bna_hold_root(struct cds_ft *ft, struct bna_holder *h)
+static int bna_hold_root(struct cds_ft *ft, struct bna_holder *h, bool gate)
 {
 	pthread_t th;
 
 	h->ft = ft;
-	_cds_ft_debug_move_gate_enter(ft);
+	if (gate)
+		_cds_ft_debug_move_gate_enter(ft);
 	if (pthread_create(&th, NULL, bna_holder_thread, h))
 		return -1;
 	while (!uatomic_read(&h->held)) {
@@ -38793,14 +38812,16 @@ static int bna_hold_root(struct cds_ft *ft, struct bna_holder *h)
 
 /* Set for the control runs: the hooks then hold no lock. */
 static bool bna_no_hold;
-/* The source trie of the last merge hook, for the control to destroy. */
+/* If true, bna_hold_root() raises the move gate before the hold. */
+static bool bna_gate = true;
+/* The source trie of the last merge or graft hook, for the control. */
 static struct cds_ft *bna_src;
 
 static int bna_rekey_hook(struct cds_ft *ft)
 {
 	struct bna_holder h = { NULL, 0, 0, 0 };
 
-	if (!bna_no_hold && bna_hold_root(ft, &h))
+	if (!bna_no_hold && bna_hold_root(ft, &h, bna_gate))
 		return -1;
 	return (int) cds_ft_rekey_graft(ft, (const uint8_t *) "e", 1,
 			(const uint8_t *) "a", 1);
@@ -38826,7 +38847,7 @@ static int bna_merge_at(struct cds_ft *ft, const char *point)
 		}
 	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);
-	if (!bna_no_hold && bna_hold_root(ft, &h))
+	if (!bna_no_hold && bna_hold_root(ft, &h, bna_gate))
 		return -1;
 	return (int) cds_ft_merge_at(ft, (const uint8_t *) point,
 			strlen(point), src, (const uint8_t *) "M", 1);
@@ -38856,7 +38877,7 @@ static int bna_graft_at(struct cds_ft *ft, const char *point, bool swap)
 		}
 	rcu_read_unlock();	/* make_exclusive waits for readers */
 	cds_ft_make_exclusive(src);
-	if (!bna_no_hold && bna_hold_root(ft, &h))
+	if (!bna_no_hold && bna_hold_root(ft, &h, bna_gate))
 		return -1;
 	if (swap)
 		return (int) cds_ft_graft_swap(ft, (const uint8_t *) point,
@@ -38869,6 +38890,76 @@ static int bna_graft_at(struct cds_ft *ft, const char *point, bool swap)
 static int bna_graft_attach_hook(struct cds_ft *ft)
 {
 	return bna_graft_at(ft, "e", false);
+}
+
+enum bna_mode { BNA_COARSE, BNA_EXTERNAL_SYNC, BNA_EXCLUSIVE };
+
+/*
+ * Graft at "e" as bna_graft_attach_hook does, but outside a bulk window
+ * and into a new trie of kind @mode, where no peer writer can run.
+ * Return the status of the graft, or -1 if the setup failed.  In a
+ * control run (bna_no_hold), also free both tries and their group.
+ */
+static int bna_graft_mode(enum bna_mode mode)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1" };
+	struct cds_ft_group *caller_group = seam_red_group;
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft *ft;
+	unsigned int i;
+	int ret;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr,
+				mode == BNA_COARSE ? CDS_FT_WRITER_LOCK_COARSE :
+				mode == BNA_EXTERNAL_SYNC ?
+					CDS_FT_WRITER_EXTERNAL_SYNC :
+					CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_create(attr, &group) < 0)
+		return -1;
+	cds_ft_group_attr_destroy(attr);
+	if (cds_ft_create(group, NULL, &ft) < 0)
+		return -1;
+	rcu_read_lock();
+	for (i = 0; i < 4; i++)
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i], 2,
+				&node_alloc(20 + i)->node) != CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();
+	if (mode == BNA_EXCLUSIVE)
+		cds_ft_make_exclusive(ft);
+	seam_red_group = group;
+	bna_gate = false;
+	ret = bna_graft_at(ft, "e", false);
+	bna_gate = true;
+	if (!bna_no_hold)
+		return ret;
+	/* The control: free the source trie here, because @group owns it. */
+	(void) drain_trie(bna_src);
+	(void) drain_trie(ft);
+	rcu_barrier();
+	cds_ft_destroy(bna_src);
+	bna_src = NULL;
+	cds_ft_destroy(ft);
+	cds_ft_group_destroy(group);
+	seam_red_group = caller_group;
+	return ret;
+}
+
+static int bna_graft_coarse_hook(struct cds_ft *ft __attribute__((unused)))
+{
+	return bna_graft_mode(BNA_COARSE);
+}
+
+static int bna_graft_extsync_hook(struct cds_ft *ft __attribute__((unused)))
+{
+	return bna_graft_mode(BNA_EXTERNAL_SYNC);
+}
+
+static int bna_graft_exclusive_hook(struct cds_ft *ft __attribute__((unused)))
+{
+	return bna_graft_mode(BNA_EXCLUSIVE);
 }
 
 /* A graft_swap of the content under "a", a child of the root. */
@@ -38957,6 +39048,22 @@ static int test_bulk_nopeer_abort(void)
 	if (bna_control(bna_graft_attach_hook, "graft attach") ||
 			seam_red_expect_abort(bna_graft_attach_hook,
 				"graft attach with a held lock",
+				"FT GRAFT CONTENTION WITH NO PEER WRITER"))
+		rc = -1;
+	if (bna_control(bna_graft_coarse_hook, "graft, COARSE") ||
+			seam_red_expect_abort(bna_graft_coarse_hook,
+				"graft into a COARSE trie with a held lock",
+				"FT GRAFT CONTENTION WITH NO PEER WRITER"))
+		rc = -1;
+	if (bna_control(bna_graft_extsync_hook, "graft, EXTERNAL_SYNC") ||
+			seam_red_expect_abort(bna_graft_extsync_hook,
+				"graft into an externally synchronized trie "
+				"with a held lock",
+				"FT GRAFT CONTENTION WITH NO PEER WRITER"))
+		rc = -1;
+	if (bna_control(bna_graft_exclusive_hook, "graft, exclusive") ||
+			seam_red_expect_abort(bna_graft_exclusive_hook,
+				"graft into an exclusive trie with a held lock",
 				"FT GRAFT CONTENTION WITH NO PEER WRITER"))
 		rc = -1;
 	if (bna_control(bna_graft_swap_hook, "graft_swap") ||
@@ -56727,9 +56834,7 @@ static int test_merge_contended_exits(void)
 /*
  * Reach each retry exit of cds_ft_graft and cds_ft_graft_swap with a
  * fault knob.  At such an exit the attempt moved nothing, and the op
- * re-descends.  No peer writer runs during these ops, so such an exit
- * with no knob armed stops the process (ft_bulk_retry_check).  This test
- * arms a knob, so the op must retry and end with the keys moved.
+ * re-descends.  The op must retry and end with the keys moved.
  *
  * The library counts each exit in cds_ft_cov_graft_retry[].  One leg per
  * exit:
@@ -56764,8 +56869,15 @@ static int test_merge_contended_exits(void)
  * Each op must report OK, with the keys moved and both tries verified.
  * Each leg must reach its own exit at least once.
  *
- * FT_GRE_LEG=<n> in the environment runs leg n alone.  A red control
- * build (-DFT_RED_BULK_RETRY_NO_KNOB) must then stop at that leg's exit.
+ * FT_GRE_LEG=<n> in the environment runs leg n alone.  Use it with a red
+ * control build (-DFT_RED_BULK_RETRY_NO_KNOB), where an armed knob no
+ * longer excuses a retry (ft_bulk_retry_check):
+ * - leg 2 and legs 5 to 7 must stop at their exit.  No peer writer can
+ *   run there.  Leg 2 grafts into a COARSE trie.  Legs 5 to 7 swap at an
+ *   occupied point, in a bulk window;
+ * - the other legs must still pass.  They graft into a shared LOCK_FINE
+ *   trie without rank state, outside a bulk window.  A peer writer can
+ *   run there, so the op may always retry.
  */
 extern unsigned long cds_ft_cov_graft_retry[9];
 extern long cds_ft_fault_graft_reanchor;
