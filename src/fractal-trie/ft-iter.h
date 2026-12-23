@@ -1112,12 +1112,6 @@ bool ft_leaf_key_readable(const struct cds_ft *ft)
 }
 
 /*
- * How many up-walks cds_ft_node_get_key and cds_ft_cell_get_key make
- * before they return BUSY.
- */
-#define FT_GET_KEY_WALKS	4
-
-/*
  * Has @node been removed?  As ft_node_is_removed(), but resolve a commit
  * in flight on node->next first.  A removal which is committed but not yet
  * settled leaves a proxy there, and the proxy has the mark bit clear.
@@ -1172,42 +1166,121 @@ enum ft_cell_key_state ft_cell_key_state(struct ft_ord_cell *cell)
 	return state;
 }
 
+enum ft_key_walk {
+	FT_KEY_WALK_OK,
+	FT_KEY_WALK_NOT_FOUND,
+	FT_KEY_WALK_AGAIN,
+};
+
 /*
- * Rebuild a key by the up-walk, and walk again when a move tore the walk.
+ * Make one walk, and check it.  Return AGAIN when a check fails.  See
+ * ft_settled_key_upwalk for the checks.
+ */
+static
+enum ft_key_walk ft_key_upwalk_try(const struct cds_ft *ft,
+		const struct cds_ft_node *node, struct ft_ord_cell *cell,
+		uint8_t scratch[FT_MAX_KEY_LEN], size_t *klen)
+{
+	struct ft_move_try t;
+	bool underflow = false;
+	void *prev = NULL;
+
+	ft_move_try_begin(ft, &t);
+	if (node) {
+		prev = ft_ext_head_prev(ft, (struct cds_ft_node *) node, NULL,
+				false);
+		if (!prev)
+			return FT_KEY_WALK_NOT_FOUND;
+		cell = ft_ord_cell_ptr(prev);
+	}
+	*klen = ft_rebuild_key_upwalk_ext(ft, cell, scratch, FT_MAX_KEY_LEN,
+			&underflow);
+	cmm_smp_rmb();		/* the walk, then the checks */
+	if (node) {
+		if (ft_node_is_removed_resolved(node))
+			return FT_KEY_WALK_NOT_FOUND;
+		/* @node moved to another cell during the walk. */
+		if (ft_ext_head_prev(ft, (struct cds_ft_node *) node, NULL,
+				false) != prev)
+			return FT_KEY_WALK_AGAIN;
+	}
+	switch (ft_cell_key_state(cell)) {
+	case FT_CELL_KEY_LIVE:
+		break;
+	case FT_CELL_KEY_LEFT:
+		/* With @node, its key moved to another cell: walk again. */
+		return node ? FT_KEY_WALK_AGAIN : FT_KEY_WALK_NOT_FOUND;
+	case FT_CELL_KEY_MOVING:
+		return FT_KEY_WALK_AGAIN;
+	}
+	if (!ft_move_try_ok(ft, &t))
+		return FT_KEY_WALK_AGAIN;
+	/*
+	 * No rekey tore this walk, so another walk would spell the same key.
+	 * A key above the maximum is then a corrupted trie.
+	 */
+	if (caa_unlikely(underflow || *klen > ft->group->max_key_len)) {
+		fprintf(stderr, "[Fatal] FT GET KEY: the up-walk from cell %p "
+			"spells %s%zu bytes, above the maximum of %zu, "
+			"cds_ft=%p\n", (void *) cell,
+			underflow ? "more than " : "",
+			underflow ? (size_t) FT_MAX_KEY_LEN : *klen,
+			(size_t) ft->group->max_key_len, (const void *) ft);
+		fflush(stderr);
+		abort();
+	}
+	return FT_KEY_WALK_OK;
+}
+
+/*
+ * Rebuild a key by the up-walk, and walk again when a rekey tore the walk.
  * Start from the cell of @node's chain head, or from @cell when @node is
  * NULL.
  *
- * ☠ A WALK OF MANY LOADS CAN CROSS TWO MOVES.  A bulk op which enters the
- * gate (a rekey, a merge or a graft) can retire the start cell and leave
- * its old path frozen.  A second op of the same gate burst then
- * re-parents a live ancestor of that path, with no grace period between
- * them.  A walk which crosses both commits joins the bottom of the old
- * path to the top of the new one.  It spells a key the node never had.
- * Two checks catch it.  A third one catches a torn walk which is too long.
+ * ONLY A REKEY CAN TEAR A WALK.  Every other op keeps this rule: the key
+ * bytes which a node spells do not change while readers can reach it.
+ *  - The bytes of a compressed node are never changed in place.
+ *  - An incoming byte changes only on an item which no reader reaches
+ *    (ft_meta_incoming_byte_place).
+ *  - A re-parent stores the parent word only, and the new parent spells the
+ *    same prefix.
+ * So a walk may cross any number of inserts, removes, grafts, merges and
+ * compactions, and it still spells the right key.  Some nodes do change keys
+ * outside a rekey, but no reader reaches them then:
+ *  - A graft, a graft_swap and a merge change the nodes of their source.  The
+ *    source must be exclusive, and cds_ft_make_exclusive waits for the readers.
+ *  - A detach and a graft_swap change the nodes they take out only after a
+ *    grace period.  Until then, the walk spells the last key of the node in
+ *    @ft.  No rekey commits in between, or a walk from the unlinked nodes could
+ *    cross it unseen.  @bulk_lock keeps rekeys out until the grace period
+ *    ends.  On an EXTERNAL_SYNC trie, the caller's writer exclusion does.
  *
- * The gate check is a sequence count.  Read @gate_gen, then the gate,
- * both with acquire.  After the walk, read the gate again, then
- * @gate_gen.  Trust the walk only when the gate was clear both times and
- * @gate_gen did not change.  A bulk op bumps @gate_gen at its gate entry,
- * before its first commit, and every commit is a release.  So a walk which
- * reads a commit of an op that entered after the first read then reads
- * the new @gate_gen.
+ * ☠ A WALK OF MANY LOADS CAN CROSS TWO REKEYS.  The first one leaves a node
+ * of the path frozen, with its old parent.  The second one moves that parent,
+ * which is still live.  The walk then joins the bottom of the old path to the
+ * top of the new one.  It spells a key the node never had.  Two checks catch
+ * it.
  *
- * The cell check covers a cell retired before the call, which the gate
- * check cannot see.  A rekey can retire the cell, and a later one can
- * re-parent its old path, both before the walk.  So after the walk,
- * check that the start cell still holds a key (ft_cell_key_state).  The
- * retire is committed before the later re-parent.  So a walk which read
- * the re-parent then sees the retire.
+ * The move count catches the rekeys which commit during the walk: see THE
+ * MOVE COUNT.
  *
- * The length check: a torn walk can be longer than any key.  It then
- * fails the test against the group's maximum, or runs out of buffer.  The
- * walk reports the second case in @underflow, so that it is not taken for
- * an empty key.
+ * The cell check covers a cell retired before the walk, which the count
+ * cannot see.  A rekey can retire the cell, and a later one can move its old
+ * path, both before the walk.  So after the walk, check that the start cell
+ * still holds a key (ft_cell_key_state).  The retire is committed before the
+ * later rekey.  So a walk which read the later rekey then sees the retire
+ * (doc/litmus/FT-get-key-frozen.litmus).
+ *
+ * The checks read the cell and the head.  The count is read last, so that it
+ * covers those reads too.
+ *
+ * The call is lock-free: it walks again only when another op committed.  That
+ * op moved @node to another cell, changed the head of @cell, or is a rekey.
+ * After some failed walks, the call takes a hold, as a lookup does.
  *
  * Return OK with the key at @*ordinals and its length in @*klen.  Return
  * NOT_FOUND when @node has no cell or was removed, or when @cell no longer
- * holds a key.  Return BUSY when FT_GET_KEY_WALKS walks all failed a check.
+ * holds a key.
  */
 static
 enum cds_ft_status ft_settled_key_upwalk(const struct cds_ft *ft,
@@ -1215,54 +1288,20 @@ enum cds_ft_status ft_settled_key_upwalk(const struct cds_ft *ft,
 		uint8_t scratch[FT_MAX_KEY_LEN], const uint8_t **ordinals,
 		size_t *klen)
 {
-	unsigned int walk;
+	/* A hold writes to the counters of the trie. */
+	struct cds_ft *hold_ft = (struct cds_ft *) ft;
+	struct ft_move_tries mt;
+	enum ft_key_walk w;
 
-	for (walk = 0; walk < FT_GET_KEY_WALKS; walk++) {
-		unsigned long gen = uatomic_load(&ft->gate_gen, CMM_ACQUIRE);
-		bool clear = !uatomic_load(&ft->bulk_state, CMM_ACQUIRE);
-		bool underflow = false;
-		void *prev = NULL;
-		size_t len;
-
-		if (node) {
-			prev = ft_ext_head_prev(ft,
-					(struct cds_ft_node *) node, NULL,
-					false);
-			if (!prev)
-				return CDS_FT_STATUS_NOT_FOUND;
-			cell = ft_ord_cell_ptr(prev);
-		}
-		len = ft_rebuild_key_upwalk_ext(ft, cell, scratch,
-				FT_MAX_KEY_LEN, &underflow);
-		cmm_smp_rmb();
-		if (node) {
-			if (ft_node_is_removed_resolved(node))
-				return CDS_FT_STATUS_NOT_FOUND;
-			/* @node moved to another cell during the walk. */
-			if (ft_ext_head_prev(ft, (struct cds_ft_node *) node,
-					NULL, false) != prev)
-				continue;
-		}
-		switch (ft_cell_key_state(cell)) {
-		case FT_CELL_KEY_LIVE:
-			break;
-		case FT_CELL_KEY_LEFT:
-			if (!node)
-				return CDS_FT_STATUS_NOT_FOUND;
-			continue;	/* @node's key moved: walk again */
-		case FT_CELL_KEY_MOVING:
-			continue;
-		}
-		if (!clear || uatomic_load(&ft->bulk_state, CMM_ACQUIRE) ||
-		    uatomic_load(&ft->gate_gen, CMM_RELAXED) != gen)
-			continue;
-		if (caa_unlikely(underflow || len > ft->group->max_key_len))
-			continue;
-		*ordinals = scratch + (FT_MAX_KEY_LEN - len);
-		*klen = len;
-		return CDS_FT_STATUS_OK;
-	}
-	return CDS_FT_STATUS_BUSY_ERROR;
+	ft_move_tries_begin(&mt);
+	while ((w = ft_key_upwalk_try(ft, node, cell, scratch, klen)) ==
+			FT_KEY_WALK_AGAIN)
+		(void) ft_move_try_failed(hold_ft, &mt);
+	ft_move_tries_end(hold_ft, &mt);
+	if (w == FT_KEY_WALK_NOT_FOUND)
+		return CDS_FT_STATUS_NOT_FOUND;
+	*ordinals = scratch + (FT_MAX_KEY_LEN - *klen);
+	return CDS_FT_STATUS_OK;
 }
 
 enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
@@ -1304,7 +1343,7 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		 * the head's cell.  A never-inserted node has no prev, so it has
 		 * no key to read.
 		 *
-		 * A move can tear the walk: see ft_settled_key_upwalk.
+		 * A rekey can tear the walk: see ft_settled_key_upwalk.
 		 */
 		enum cds_ft_status s = ft_settled_key_upwalk(ft, node, NULL,
 				scratch, &ordinals, &klen);
@@ -1762,8 +1801,9 @@ struct cds_ft_node *cds_ft_cell_node_resolve(const struct cds_ft_cell *cell)
 /*
  * Materialize a key from an opaque cell handle (the lazy companion to the cell
  * batch).  The sources are the same as for cds_ft_node_get_key: the in-leaf
- * key when configured, else the parent up-walk.  But the CELL drives them, so
- * the up-walk path never touches the external head node.
+ * key when configured, else the parent up-walk.  The up-walk starts from the
+ * cell, so it does not read the head node.  Only the check after the walk
+ * reads it (ft_cell_key_state).
  */
 enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 		const struct cds_ft_cell *cell_opaque, uint8_t *result_key,
@@ -1787,7 +1827,7 @@ enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 		klen = (group->key_len != CDS_FT_LEN_VARIABLE) ? group->key_len :
 			ft_leaf_stored_key_len(group, node);
 	} else {
-		/* A move can tear the walk: see ft_settled_key_upwalk. */
+		/* A rekey can tear the walk: see ft_settled_key_upwalk. */
 		enum cds_ft_status s = ft_settled_key_upwalk(ft, NULL, cell,
 				scratch, &ordinals, &klen);
 

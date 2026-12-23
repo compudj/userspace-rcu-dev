@@ -7811,14 +7811,17 @@ listoff_cells_done:
 	 * move count in it (see THE MOVE COUNT).
 	 *
 	 * THE INVARIANT: every store of a rekey which can change the result
-	 * of a lookup or of a rank query lies inside this one
-	 * ft_flip_txn_commit().  Every arm before it only records into @txn
-	 * (record_only), or stores into nodes which no reader can reach yet.
-	 * The lookups and the rank queries rely on it: a store outside the
-	 * commit would change what they see with no change of the count.
+	 * of one of these calls lies inside this one ft_flip_txn_commit():
+	 *  - a lookup;
+	 *  - a rank query;
+	 *  - cds_ft_node_get_key or cds_ft_cell_get_key.
+	 * Every arm before it only records into @txn (record_only), or stores
+	 * into nodes which no reader can reach yet.  These calls rely on it: a
+	 * store outside the commit would change what they see with no change
+	 * of the count.
 	 *
 	 * A rekey also stores directly into these words, outside the commit.
-	 * None changes the result of a lookup or of a rank query:
+	 * None changes the result of one of these calls:
 	 *  - max_used_key_len.  It may be recomputed before the first attempt,
 	 *    and it is raised right before the commit;
 	 *  - the lock bit of a state word;

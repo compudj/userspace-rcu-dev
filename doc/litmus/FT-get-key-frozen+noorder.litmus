@@ -1,0 +1,69 @@
+C FT-get-key-frozen+noorder
+
+(*
+ * Result: Sometimes
+ *
+ * As FT-get-key-frozen, but the first read of the move count is relaxed, and
+ * there is no read barrier between the walk and the check of the cell.  Either
+ * one of the two is enough to forbid the bad outcome.
+ *)
+
+{}
+
+P0(int *h, int *selh, spinlock_t *l)
+{
+	spin_lock(l);
+	smp_store_release(h, 1);	/* park head->prev */
+	smp_store_release(selh, 1);	/* flip */
+	smp_store_release(h, 2);	/* settle */
+	spin_unlock(l);
+}
+
+P1(int *h, int *a, int *c, int *sel, spinlock_t *l)
+{
+	int r0;
+
+	spin_lock(l);
+	r0 = READ_ONCE(*h);		/* only the order "retire, then rekey" */
+	if (r0 == 2) {
+		smp_store_release(a, 1);
+		smp_store_release(c, 1);
+		smp_store_release(sel, 1);
+		smp_store_release(a, 2);
+		smp_store_release(c, 2);
+	}
+	spin_unlock(l);
+}
+
+P2(int *h, int *selh, int *a, int *c, int *sel)
+{
+	int r1;
+	int r2;
+	int r3;
+	int r4;
+	int s;
+
+	r1 = READ_ONCE(*c);		/* ft_move_try_begin */
+	if (r1 == 1) {
+		s = smp_load_acquire(sel);
+		r1 = s + s;
+	}
+	r2 = READ_ONCE(*a);		/* the up-walk: a parent word */
+	if (r2 == 1) {
+		s = smp_load_acquire(sel);
+		r2 = s + s;
+	}
+	r3 = READ_ONCE(*h);		/* head->prev */
+	if (r3 == 1) {
+		s = smp_load_acquire(selh);
+		r3 = s + s;
+	}
+	smp_rmb();			/* ft_move_try_ok */
+	r4 = READ_ONCE(*c);
+	if (r4 == 1) {
+		s = smp_load_acquire(sel);
+		r4 = s + s;
+	}
+}
+
+exists ((2:r1=0 /\ 2:r4=0 \/ 2:r1=2 /\ 2:r4=2) /\ 2:r2=2 /\ 2:r3=0)

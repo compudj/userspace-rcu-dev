@@ -348,13 +348,22 @@ With the move count, a rekey anywhere in the trie fails a try.  Two descents
 failed only if the rekey changed their path.  So more rekeys can disturb a
 lookup than before, but the hold bounds how many.
 
-**Not covered: `cds_ft_node_get_key()` and `cds_ft_cell_get_key()`.**  When they
-read the key from the trie, they return `CDS_FT_STATUS_BUSY_ERROR` after
-`FT_GET_KEY_WALKS` failed walks.  They trust a walk only if no bulk op had its
-gate up.  A gate can stay up until the caller leaves its read-side critical
-section, so more tries would not help.  The move count is not enough for
-them, because grafts and merges can tear their walk too.  This needs its own
-design.
+**`cds_ft_node_get_key()` and `cds_ft_cell_get_key()`** use the same check
+when they read the key from the trie.  They walk up from the ordered cell of the
+key.  Only a rekey can tear this walk.  Every other operation keeps the key bytes
+which a node spells, as long as readers can reach the node.  So a graft, a merge
+or a detach records no count, and waits for no hold.
+
+The count does not catch two rekeys which both commit before the walk.  The
+first one retires the cell, which keeps its old parent.  The second one moves a
+node above that parent.  A walk from the retired cell then spells a key which
+never existed, and the count does not change during it.  A second check catches
+this: after the walk, the cell must still hold a key.  Both checks are needed
+(`FT-get-key-frozen` in `doc/litmus/`).
+
+A detach or a `cds_ft_graft_swap()` takes nodes out of the trie, then waits for
+the readers.  In between, these calls still return the last key of such a node.
+The walk cannot see the unlink: only a descent from the root could.
 
 ## 8. Memory ordering
 
@@ -368,6 +377,7 @@ design.
 | the first read of the move count is an acquire | a try reads one slot from before a flip and one from after it, and accepts them | `FT-move-count`, `FT-move-count+two` |
 | read barrier before the second read of the move count | the same | the same tests |
 | both of the above | a lookup reads the old top of a moved subtree, then a key inserted below it after the move, and accepts them | `FT-move-count+insert` |
+| the first read of the move count is an acquire, or a read barrier between the up-walk and the check of its cell | a walk reads the second of two rekeys, and still finds the cell which the first one retired | `FT-get-key-frozen` |
 
 `cds_ft_rekey_hold_sync()` also reads `used` with an acquire, so that the
 scan sees the last commits whole.
@@ -423,20 +433,20 @@ In `test_urcu_ft_unit.c`:
 - `test_rekey_under_own_hold_stops`: the rule of section 6;
 - `test_rank_query_in_rekey_commit`: the queries run from inside the commit of a
   rekey, before and after the flip;
-- `test_rank_rekey_stream`: a query takes a hold after its failed tries.
+- `test_rank_rekey_stream`: a query takes a hold after its failed tries;
+- `test_get_key_torn_by_rekeys`: two rekeys commit in the middle of a key walk.
 
 In `test_urcu_ft_inv.c`, `inv_rank_walk_vs_rekey` runs queries beside rekeys which
 run back to back, also with external writer synchronization.
+`inv_get_key_vs_rekey` does the same for `cds_ft_node_get_key()`.
 
 ## 11. Open questions
 
 1. **`CAP`.**  It stays at 8.  Section 4 has the measurements: 8 is not slower
    than no hold code, and no value is the best everywhere.  A larger value
    also lets more tries fail under a hold.
-2. **`cds_ft_node_get_key()`** (section 7) can still return
-   `CDS_FT_STATUS_BUSY_ERROR`.  This is a separate change.
-3. **Other bulk ops.**  A graft or a detach adds or removes keys, but moves
+2. **Other bulk ops.**  A graft or a detach adds or removes keys, but moves
    none within the trie.  A hold does not stop them.
-4. **The scaling of holds.**  Two shared counters are enough if holds are
+3. **The scaling of holds.**  Two shared counters are enough if holds are
    rare.  If applications take one for each scan, the counters limit how
    scans scale.  Counters per CPU, as in SRCU, would then replace them.

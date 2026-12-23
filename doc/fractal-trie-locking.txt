@@ -891,6 +891,10 @@ These loops end during a move:
     point writers cannot keep these checks failing
     (test_lookup_point_writers).  The rekey hold bounds the
     rekeys (see below).
+  - The key walk of cds_ft_node_get_key() and cds_ft_cell_get_key()
+    (ft_settled_key_upwalk()).  It checks the move count on every trie,
+    with or without a move.  It also starts over when its cell or the head
+    of its chain changed during the walk.
   - The re-derive in remove, replace and remove_all.  They re-derive
     the iterator's position when a bulk op ran since the caller
     positioned it (ft_point_needs_rederive()).  When their writer

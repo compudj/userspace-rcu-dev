@@ -2649,9 +2649,9 @@ static unsigned int ft_dt_ib_store_probe(const struct cds_ft_metadata *meta,
  * while a placement stores it, so both are relaxed atomic accesses.  Its only
  * ordering is the release of the parent word which follows the store.  A
  * store which changes the byte is legal only on an item which no reader
- * reaches (ft_meta_incoming_byte_place).  The bulk gate check of
- * cds_ft_node_get_key and cds_ft_cell_get_key relies on that release.  It
- * assumes that a release orders every store which a walk can read.
+ * reaches (ft_meta_incoming_byte_place).  The key walk of cds_ft_node_get_key
+ * and cds_ft_cell_get_key relies on this order and on this rule: see
+ * ft_settled_key_upwalk.
  */
 static inline
 uint8_t ft_core_incoming_byte(const struct ft_meta_core *core)
@@ -5847,18 +5847,20 @@ bool ft_move_active(const struct cds_ft *ft)
  * move count in the same commit, from m to m + 2 (ft_move_count_record()).
  * So the count changes at the same instant as the keys move.
  *
- * While a move is in flight (ft_move_active()), a reader (a lookup or a rank
- * query) runs in tries.  A try is one descent, one pass or one walk.  The
- * reader reads the count before and after the try.  If the count did not
- * change, no rekey committed during the try, so the try saw no key move.
- * Otherwise the reader tries again.  So:
+ * While a move is in flight (ft_move_active()), the lookups and the rank
+ * queries run in tries.  cds_ft_node_get_key and cds_ft_cell_get_key always
+ * do, when they read the key from the trie.  A try is one descent, one pass or
+ * one walk.  The reader reads the count before and after the try.  If the
+ * count did not change, no rekey committed during the try, so the try saw no
+ * key move.  Otherwise the reader tries again.  So:
  *  - the reader waits for nobody.  The count reads as its old value until the
  *    flip, and as its new value after it.  So the reader can finish while the
  *    rekey thread is stopped at any step of its commit.  It can even run in
  *    a signal handler which interrupted that thread;
- *  - the reader is lock-free.  A try fails only if a rekey committed during
- *    it, or if another writer's commit tore it (@torn of struct
- *    ft_visit_witness).
+ *  - the reader is lock-free.  A try fails only if a writer committed during
+ *    it.  When that writer is not a rekey, a lookup or a query finds it with
+ *    @torn of struct ft_visit_witness.  A key walk finds it when it checks its
+ *    cell (ft_key_upwalk_try).
  *
  * Bit 0 of the word is the tag of a proxy.  ALWAYS READ THE COUNT WITH
  * ft_move_count_read(), which resolves it.  The word holds the same proxy
@@ -5897,7 +5899,7 @@ unsigned long ft_move_count_read(const struct cds_ft *ft)
 		FT_MOVE_COUNT_TAG);
 }
 
-/* Begin a try of a coherent lookup or of a rank query. */
+/* Begin a try of a coherent lookup, of a rank query or of a key walk. */
 static inline
 void ft_move_try_begin(const struct cds_ft *ft, struct ft_move_try *t)
 {
@@ -5909,9 +5911,11 @@ void ft_move_try_begin(const struct cds_ft *ft, struct ft_move_try *t)
  * barrier, so it can end a try early, but a false result proves nothing.
  *
  * FT_RED_MOVE_COUNT_NOCHECK is a red control, never a shipped configuration: no
- * try fails because of a rekey.  test_urcu_ft_inv inv_rank_walk_vs_rekey and
- * inv_rekey_public_atomic_no_gap, and test_urcu_ft_unit
- * test_rekey_torn_descent_exact, must then fail.
+ * try fails because of a rekey.  These tests must then fail:
+ *  - test_urcu_ft_inv: inv_rank_walk_vs_rekey, inv_rekey_public_atomic_no_gap
+ *    and inv_get_key_vs_rekey;
+ *  - test_urcu_ft_unit: test_rekey_torn_descent_exact and
+ *    test_get_key_torn_by_rekeys.
  */
 static inline
 bool ft_move_try_stale(const struct cds_ft *ft, const struct ft_move_try *t)
@@ -5946,10 +5950,10 @@ bool ft_witness_stale(const struct cds_ft *ft, const struct ft_visit_witness *w)
 }
 
 /*
- * The hold of a coherent lookup or of a rank query.  Begin the tries with
- * ft_move_tries_begin().  Call ft_move_try_failed() after each failed try, and
- * ft_move_tries_end() after the last one.  The reader takes a hold after
- * @rekey_hold_tries failed tries.  Rekeys can then make at most
+ * The hold of a coherent lookup, a rank query or a key walk.  Begin the tries
+ * with ft_move_tries_begin().  Call ft_move_try_failed() after each failed
+ * try, and ft_move_tries_end() after the last one.  The reader takes a hold
+ * after @rekey_hold_tries failed tries.  Rekeys can then make at most
  * FT_REKEY_HOLD_CAP more tries fail.
  */
 struct ft_move_tries {

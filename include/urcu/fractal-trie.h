@@ -39,7 +39,8 @@
  * - in a group with rekey enabled, the lookups, cds_ft_count_keys,
  *   cds_ft_count_keys_prefix and the calls of the last item (see
  *   cds_ft_group_attr_set_rekey);
- * - in every group, cds_ft_count_keys_prefix;
+ * - in every group, cds_ft_count_keys_prefix, cds_ft_node_get_key and
+ *   cds_ft_cell_get_key;
  * - with order statistics, cds_ft_lookup_nth, cds_ft_lookup_nth_last,
  *   cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
  * One option makes some calls take locks:
@@ -3813,7 +3814,7 @@ bool cds_ft_group_rank_reader_promote(const struct cds_ft_group *group);
 
 /*
  * cds_ft_group_rekey_hold_tries - Get the number of failed tries after which a
- *                                 lookup or a rank query takes a hold.
+ *                                 call takes a hold.
  * @group: The Fractal Trie group.
  *
  * See cds_ft_group_attr_set_rekey_hold_tries.  Immutable for the life of the
@@ -4098,6 +4099,9 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *      and cds_ft_prev;
  *    - cds_ft_lookup_first and cds_ft_lookup_last.
  *    A trie that will never rekey should not carry this path.
+ *    cds_ft_node_get_key and cds_ft_cell_get_key check the move count too,
+ *    when they read the key from the trie structure.  They do so in every
+ *    group, also without this opt-in.
  *    The batch scans do not take this path: cds_ft_cell_next_batch,
  *    cds_ft_cell_prev_batch, cds_ft_for_each_batched_rcu and
  *    cds_ft_for_each_reverse_batched_rcu.  A batch scan can skip keys
@@ -4146,17 +4150,19 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
 
 /*
  * cds_ft_group_attr_set_rekey_hold_tries - Set the number of failed tries after
- *                                          which a lookup or a rank query
- *                                          takes a hold.
+ *                                          which a call takes a hold.
  * @attr: Fractal Trie group attributes.
  * @nr_tries: The number of failed tries, at least 1.  The default is 3.
  *
- * This is for the rank queries (cds_ft_lookup_nth, cds_ft_lookup_nth_last,
- * cds_ft_iter_skip_forward, cds_ft_iter_skip_reverse, cds_ft_count_keys and
- * cds_ft_count_keys_prefix), and for the lookups listed at
- * cds_ft_group_attr_set_rekey.  While a rekey of the trie runs, such a call
- * works in tries.  A try fails if a rekey commits during it, and the call then
- * starts over.  Another bulk operation can also make a try fail.
+ * This is for these calls:
+ * - the rank queries (cds_ft_lookup_nth, cds_ft_lookup_nth_last,
+ *   cds_ft_iter_skip_forward, cds_ft_iter_skip_reverse, cds_ft_count_keys and
+ *   cds_ft_count_keys_prefix);
+ * - the lookups listed at cds_ft_group_attr_set_rekey;
+ * - cds_ft_node_get_key and cds_ft_cell_get_key.
+ * While a rekey of the trie runs, such a call works in tries.  A try fails if a
+ * rekey commits during it, and the call then starts over.  Another writer can
+ * also make a try fail.
  *
  * After @nr_tries failed tries, the call takes a hold (cds_ft_rekey_hold).  It
  * releases the hold before it returns.  Rekeys can then make at most 8 more
@@ -5168,13 +5174,19 @@ struct cds_ft_node *cds_ft_iter_node(const struct cds_ft_iter *iter);
  * Returns CDS_FT_STATUS_OVERFLOW_ERROR if the buffer is too small.
  * Returns CDS_FT_STATUS_NOT_FOUND when the key comes from the trie structure
  * and @node was removed from @ft.
- * Returns CDS_FT_STATUS_BUSY_ERROR when the key comes from the trie
- * structure and bulk operations on @ft (graft, graft_swap, detach, merge,
- * rekey) kept running while it read the key.  Such an operation can move
- * the key during the read.  It can also wait for a grace period, so a call
- * again in the same read-side critical section can return BUSY again.
- * Leave the read-side critical section, look the node up again, then call
- * again.
+ *
+ * OK does not prove that the key is still in @ft.  To know that, look the key
+ * up.  There are two cases:
+ * - cds_ft_detach() or cds_ft_graft_swap() took @node out of @ft.  They wait
+ *   for the readers before they change @node.  So the call returns OK, with the
+ *   last key which @node had in @ft.  This holds until the caller leaves its
+ *   read-side critical section.
+ * - The key comes from the leaf.  The call then does not check if @node was
+ *   removed.
+ *
+ * When the key comes from the trie structure, a rekey which commits during the
+ * call makes it start over, as a lookup does (see
+ * cds_ft_group_attr_set_rekey).  The call takes no lock and waits for nobody.
  */
 enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
 		const struct cds_ft_node *node, uint8_t *result_key,
@@ -5319,7 +5331,12 @@ struct cds_ft_node *_cds_ft_cell_node_rcu(const struct cds_ft_cell *cell,
  * Returns CDS_FT_STATUS_NOT_FOUND when the key comes from the trie
  * structure and @cell no longer holds a key: its key was removed, or a
  * rekey or a compaction moved it to another cell.
- * Returns CDS_FT_STATUS_BUSY_ERROR as cds_ft_node_get_key() does.
+ *
+ * For a cell which cds_ft_detach() or cds_ft_graft_swap() takes out of @ft, and
+ * for a rekey which commits during the call, see cds_ft_node_get_key().
+ *
+ * On an exclusive trie, an update frees at once the cells which it removes or
+ * moves.  Do not use there a cell handle taken before the last update.
  */
 enum cds_ft_status cds_ft_cell_get_key(const struct cds_ft *ft,
 		const struct cds_ft_cell *cell, uint8_t *result_key,

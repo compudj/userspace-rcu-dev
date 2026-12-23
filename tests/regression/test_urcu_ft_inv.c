@@ -127,7 +127,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
 /* +1 inv_group_barrier_in_read_section */
-#define NR_TESTS	(177 + NR_TESTS_REKEY_DLM)	/* +1: inv_count_vs_rekey; +1: inv_rank_walk_vs_rekey; +1: inv_compact_cells_vs_readers; +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(178 + NR_TESTS_REKEY_DLM)	/* +1: inv_get_key_vs_rekey; +1: inv_count_vs_rekey; +1: inv_rank_walk_vs_rekey; +1: inv_compact_cells_vs_readers; +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -38976,6 +38976,237 @@ static int inv_count_vs_rekey(void)
 	return ret;
 }
 
+/*
+ * inv_get_key_vs_rekey: cds_ft_node_get_key beside a stream of rekeys.
+ *
+ * Subtree P starts at "10 01".  Subtree Q is inside it, at "10 01 05 06 02".
+ * P also has keys of its own.  One thread repeats these steps:
+ * - move Q from "10 01 05 06 02" (in P) to "E0 05";
+ * - move P from "10 01" to "30 07", and back;
+ * - move Q back.
+ * So the keys of Q never start with "30".  A walk torn by the first two moves
+ * spells one which does.  The first move copies the node "10 01 05 06", and the
+ * second one the node "10 01".  The node "10 01 05" between them stays live, and
+ * joins the old path to the new one.
+ *
+ * A second thread moves a lone key.  On a FINE trie, a rekey waits for a grace
+ * period only when no other rekey runs.  So this thread lets a reader's section
+ * span two rekeys of the first one.  A rekey of an external-sync trie never
+ * waits for one.
+ *
+ * No key is ever removed.  So each call must return OK, with a key which the
+ * node has at some time.
+ */
+#define GKR_READERS	4
+#define GKR_Q		16
+#define GKR_P		6
+
+struct gkr_ctx {
+	struct cds_ft *ft;
+	int stop;
+	unsigned long checks, rekeys[2], bad;
+	unsigned int kid;
+	bool ext_sync;
+	pthread_mutex_t mutate;		/* with @ext_sync, held by a rekey */
+	struct ft_test_node *q[GKR_Q], *p[GKR_P];
+};
+
+static struct ft_test_node *gkr_insert(struct gkr_ctx *c, const uint8_t *k,
+		size_t len)
+{
+	struct ft_test_node *n = node_alloc(k[0]);
+
+	rcu_read_lock();
+	if (cds_ft_insert(c->ft, k, len, &n->node) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	return n;
+}
+
+/* Read the key of @n.  It must be prefix @a or prefix @b, then @last and 7. */
+static void gkr_check(struct gkr_ctx *c, struct ft_test_node *n,
+		const uint8_t *a, size_t la, const uint8_t *b, size_t lb,
+		uint8_t last)
+{
+	uint8_t k[256];
+	size_t len = 0;
+	enum cds_ft_status s = cds_ft_node_get_key(c->ft, &n->node, k,
+			sizeof(k), &len);
+
+	if (s == CDS_FT_STATUS_OK && len >= 2 && k[len - 1] == 7 &&
+			k[len - 2] == last &&
+			((len == la + 2 && !memcmp(k, a, la)) ||
+			 (len == lb + 2 && !memcmp(k, b, lb))))
+		return;
+	report_violation("inv_get_key_vs_rekey", "%s, %zu bytes, %02x %02x "
+		"%02x %02x %02x", cds_ft_status_to_string(s), len,
+		len > 0 ? k[0] : 0, len > 1 ? k[1] : 0, len > 2 ? k[2] : 0,
+		len > 3 ? k[3] : 0, len > 4 ? k[4] : 0);
+	uatomic_inc(&c->bad);
+}
+
+static const uint8_t gkr_q_in[5] = { 0x10, 1, 5, 6, 2 };
+static const uint8_t gkr_q_out[2] = { 0xE0, 5 };
+static const uint8_t gkr_p[2][2] = { { 0x10, 1 }, { 0x30, 7 } };
+
+/* Two keys of P hang from each node: "10 01", "10 01 05", "10 01 05 06". */
+static const uint8_t gkr_p_key[2][3][4] = {
+	{ { 0x10, 1 }, { 0x10, 1, 5 }, { 0x10, 1, 5, 6 } },
+	{ { 0x30, 7 }, { 0x30, 7, 5 }, { 0x30, 7, 5, 6 } },
+};
+
+static void *gkr_reader(void *arg)
+{
+	struct gkr_ctx *c = (struct gkr_ctx *) arg;
+	unsigned long n = 0;
+	unsigned int i;
+
+	rcu_register_thread();
+	while (!uatomic_load(&c->stop)) {
+		rcu_read_lock();
+		for (i = 0; i < GKR_Q; i++)
+			gkr_check(c, c->q[i], gkr_q_in, 5, gkr_q_out, 2,
+				(uint8_t) (i * 9));
+		for (i = 0; i < GKR_P; i++)
+			gkr_check(c, c->p[i], gkr_p_key[0][i / 2],
+				2 + i / 2, gkr_p_key[1][i / 2], 2 + i / 2,
+				(uint8_t) (0x40 + i));
+		rcu_read_unlock();
+		n += GKR_Q + GKR_P;
+		rcu_quiescent_state();
+	}
+	uatomic_add(&c->checks, n);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static bool gkr_move(struct gkr_ctx *c, const uint8_t *dst, size_t dst_len,
+		const uint8_t *src, size_t src_len)
+{
+	enum cds_ft_status s;
+
+	if (c->ext_sync) {
+		rcu_thread_offline();
+		pthread_mutex_lock(&c->mutate);
+		rcu_thread_online();
+	}
+	s = cds_ft_rekey_graft(c->ft, dst, dst_len, src, src_len);
+	if (c->ext_sync)
+		pthread_mutex_unlock(&c->mutate);
+	rcu_quiescent_state();
+	if (s == CDS_FT_STATUS_OK)
+		return true;
+	report_violation("inv_get_key_vs_rekey", "rekey: %s",
+		cds_ft_status_to_string(s));
+	uatomic_inc(&c->bad);
+	return false;
+}
+
+static void *gkr_rekeyer(void *arg)
+{
+	static const uint8_t lone[2][3] = { { 0x12, 7, 7 }, { 0xE2, 2, 2 } };
+	struct gkr_ctx *c = (struct gkr_ctx *) arg;
+	unsigned int id = uatomic_add_return(&c->kid, 1) - 1;
+
+	rcu_register_thread();
+	while (!uatomic_load(&c->stop)) {
+		if (id ? !(gkr_move(c, lone[1], 3, lone[0], 3) &&
+				gkr_move(c, lone[0], 3, lone[1], 3)) :
+			!(gkr_move(c, gkr_q_out, 2, gkr_q_in, 5) &&
+				gkr_move(c, gkr_p[1], 2, gkr_p[0], 2) &&
+				gkr_move(c, gkr_p[0], 2, gkr_p[1], 2) &&
+				gkr_move(c, gkr_q_in, 5, gkr_q_out, 2)))
+			break;
+		c->rekeys[id] += id ? 2 : 4;
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static int gkr_run(const char *name, bool list, bool ext_sync)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct gkr_ctx c;
+	pthread_t r[GKR_READERS], k[2];
+	unsigned long ms = DEFAULT_DURATION_MS * 10;
+	struct timespec t0;
+	unsigned int i;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.ext_sync = ext_sync;
+	pthread_mutex_init(&c.mutate, NULL);
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr, ext_sync ?
+				CDS_FT_WRITER_EXTERNAL_SYNC :
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0 ||
+			cds_ft_create(group, NULL, &c.ft) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	cds_ft_make_shared(c.ft);
+	for (i = 0; i < GKR_Q; i++) {
+		uint8_t key[7] = { 0x10, 1, 5, 6, 2, (uint8_t) (i * 9), 7 };
+
+		c.q[i] = gkr_insert(&c, key, 7);
+	}
+	for (i = 0; i < GKR_P; i++) {
+		size_t len = 2 + i / 2;
+		uint8_t key[6];
+
+		memcpy(key, gkr_p_key[0][i / 2], len);
+		key[len] = (uint8_t) (0x40 + i);
+		key[len + 1] = 7;
+		c.p[i] = gkr_insert(&c, key, len + 2);
+	}
+	for (i = 0; i < 2; i++) {
+		uint8_t key[3] = { (uint8_t) (i ? 0x12 : 0x50), 7, 7 };
+
+		(void) gkr_insert(&c, key, 3);
+	}
+	for (i = 0; i < GKR_READERS; i++)
+		if (pthread_create(&r[i], NULL, gkr_reader, &c))
+			abort();
+	for (i = 0; i < 2; i++)
+		if (pthread_create(&k[i], NULL, gkr_rekeyer, &c))
+			abort();
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	rcu_thread_offline();
+	while (elapsed_ms(&t0) < ms && !uatomic_load(&c.bad))
+		usleep(10000);
+	uatomic_set(&c.stop, 1);
+	for (i = 0; i < GKR_READERS; i++)
+		pthread_join(r[i], NULL);
+	for (i = 0; i < 2; i++)
+		pthread_join(k[i], NULL);
+	rcu_thread_online();
+	if (c.bad || !c.checks || !c.rekeys[0] || !c.rekeys[1])
+		ret = -1;
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	pthread_mutex_destroy(&c.mutate);
+	fprintf(stderr, "# %s: rekeys %lu + %lu, calls %lu, bad %lu -> %s\n",
+		name, c.rekeys[0], c.rekeys[1], c.checks, c.bad,
+		ret ? "RED" : "ok");
+	return ret;
+}
+
+static int inv_get_key_vs_rekey(void)
+{
+	int ret = 0;
+
+	if (gkr_run("inv_get_key_vs_rekey[fine]", true, false))
+		ret = -1;
+	if (gkr_run("inv_get_key_vs_rekey[fine, no list]", false, false))
+		ret = -1;
+	if (gkr_run("inv_get_key_vs_rekey[extsync]", true, true))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -39297,6 +39528,7 @@ int main(int argc, char **argv)
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_walk_vs_rekey);
 	RUN_TEST(inv_count_vs_rekey);
+	RUN_TEST(inv_get_key_vs_rekey);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
 	RUN_TEST(inv_rank_reader_promote_vs_writers);

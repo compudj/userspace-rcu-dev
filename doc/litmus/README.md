@@ -477,6 +477,25 @@ slots on one side of the flip.
 Checked with herd7 on 2026-12-22, with the memory model in `model/`. Every
 result matches its header.
 
+## FT-get-key-frozen: a key walk from a retired cell
+
+See ft_settled_key_upwalk in src/fractal-trie/ft-iter.h.
+cds_ft_node_get_key walks up from the cell of a key. A rekey retires the
+cell, then another one moves the old path. The move count does not catch
+this when both commit before the walk. The check of the cell does.
+
+| Test | What it changes | Result |
+|------|-----------------|--------|
+| FT-get-key-frozen | nothing | Never |
+| FT-get-key-frozen+nocell | no check of the cell | Sometimes |
+| FT-get-key-frozen+noorder | the first read of the count is relaxed, and no read barrier between the walk and the check of the cell | Sometimes |
+
+FT-get-key-frozen+noorder makes two changes. With only one of them, the
+result is Never.
+
+Checked with herd7 7.58 on 2026-12-23, with the memory model in `model/`.
+Every result matches its header.
+
 ## FT-rekey-hold: a hold which keeps rekeys away
 
 The code is src/fractal-trie/ft-rekey-hold.h. Section 8 of

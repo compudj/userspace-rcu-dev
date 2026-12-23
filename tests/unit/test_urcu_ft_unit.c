@@ -134,9 +134,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (619 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (621 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (539 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (541 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -69042,6 +69042,263 @@ static int test_cell_get_key_in_compact_commit(void)
 	return ret;
 }
 
+/*
+ * cds_ft_node_get_key and cds_ft_cell_get_key when two rekeys commit in the
+ * middle of the up-walk.  The up-walk hook stops the walk of "mpabcx" at the
+ * junction "mpab", before the walk reads its parent.  There, it runs two
+ * rekeys:
+ * - "mpab" to "q".  This copies the nodes "mpab" and "mpa".  The old ones stay
+ *   frozen, and the old "mpa" still names the live node "mp" as its parent;
+ * - "m" to "w".  This copies the node "m", and moves "mp" below the copy.
+ * The walk goes on through the old nodes to "mp", then to the copy.  It spells
+ * "wpabcx".  No node ever had that key.  The cell of "mpabcx" does not change,
+ * so only the move count catches it.  The call must return "mpabcx" or "qcx".
+ *
+ * The other keys keep two children or more at each node of the path.
+ *
+ * On an external-sync trie a rekey waits for no grace period, so the hook can
+ * run it.  A bulk op must not run in a read-side critical section, in general.
+ */
+static struct cds_ft *gkt_ft;
+static const void *gkt_at;
+static int gkt_fired;
+
+static void gkt_hook(struct cds_ft *ft, const void *node)
+{
+	if (ft != gkt_ft || node != gkt_at || gkt_fired)
+		return;
+	gkt_fired = 1;
+	if (cds_ft_rekey_graft(ft, (const uint8_t *) "q", 1,
+			(const uint8_t *) "mpab", 4) != CDS_FT_STATUS_OK ||
+	    cds_ft_rekey_graft(ft, (const uint8_t *) "w", 1,
+			(const uint8_t *) "m", 1) != CDS_FT_STATUS_OK)
+		gkt_fired = -1;
+}
+
+static int test_get_key_torn_by_rekeys(void)
+{
+	static const char *const keys[] = {
+		"mpabcx", "mpabcy", "mpabz", "mpad", "mpae", "mpe", "mpf",
+		"mg", "mh",
+	};
+	int by_cell, ret = 0;
+
+	if (!_cds_ft_debug_upwalk_step_set_hook) {
+		diag("get_key_torn_by_rekeys: skipped, no hook in this build");
+		return 0;
+	}
+	for (by_cell = 0; by_cell < 2; by_cell++) {
+		const struct cds_ft_cell *cells[3], *cur;
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct ft_test_node *n[CAA_ARRAY_SIZE(keys)];
+		enum cds_ft_status s;
+		size_t nr, len = 0;
+		uint8_t k[256];
+		unsigned int i;
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+		    cds_ft_group_attr_set_writer_sync(attr,
+				CDS_FT_WRITER_EXTERNAL_SYNC) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, true) < 0 ||
+		    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+		    cds_ft_group_create(attr, &group) < 0 ||
+		    cds_ft_create(group, NULL, &gkt_ft) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		cds_ft_make_shared(gkt_ft);
+		rcu_read_lock();
+		for (i = 0; i < CAA_ARRAY_SIZE(keys); i++) {
+			n[i] = node_alloc(i);
+			if (cds_ft_insert(gkt_ft, (const uint8_t *) keys[i],
+					strlen(keys[i]), &n[i]->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		}
+		/* In key order: "mg", "mh", "mpabcx". */
+		if (cds_ft_cell_next_batch(gkt_ft, NULL, cells, 3, &nr, &cur) !=
+				CDS_FT_STATUS_OK || nr != 3)
+			abort();
+		gkt_at = _cds_ft_debug_child_at(gkt_ft,
+			(const uint8_t *) "mpab", 4);
+		gkt_fired = 0;
+		_cds_ft_debug_upwalk_step_set_hook(gkt_hook);
+		s = by_cell ? cds_ft_cell_get_key(gkt_ft, cells[2], k,
+				sizeof(k), &len) :
+			cds_ft_node_get_key(gkt_ft, &n[0]->node, k, sizeof(k),
+				&len);
+		_cds_ft_debug_upwalk_step_set_hook(NULL);
+		if (gkt_fired != 1 || s != CDS_FT_STATUS_OK ||
+				!((len == 6 && !memcmp(k, "mpabcx", 6)) ||
+				  (len == 3 && !memcmp(k, "qcx", 3)))) {
+			fprintf(stderr, "get_key_torn_by_rekeys: by %s: hook "
+				"state %d, %s, \"%.*s\"\n",
+				by_cell ? "cell" : "node", gkt_fired,
+				cds_ft_status_to_string(s), (int) len, k);
+			ret = -1;
+		}
+		if (cds_ft_verify(gkt_ft, stderr) != CDS_FT_STATUS_OK)
+			ret = -1;
+		rcu_read_unlock();
+		if (drain_and_destroy(gkt_ft, group) < 0)
+			ret = -1;
+		gkt_ft = NULL;
+	}
+	return ret;
+}
+
+/*
+ * cds_ft_node_get_key and cds_ft_cell_get_key beside a bulk op.  Both must
+ * return OK with the key of the node in these cases:
+ * - the bulk gate is up;
+ * - the move gate is up;
+ * - a detach or a graft_swap has unlinked the node, and its grace period has
+ *   not ended.  A lookup of the key then finds nothing.
+ * For the last case, a hook runs after the flip of each commit.  It checks both
+ * calls at the first commit where the lookup misses.
+ */
+static struct {
+	struct cds_ft *ft;
+	struct cds_ft_node *node;
+	const struct cds_ft_cell *cell;
+	int unlinked, bad;
+} gkg;
+
+static int gkg_check(const char *what)
+{
+	enum cds_ft_status sn, sc;
+	size_t ln = 0, lc = 0;
+	uint8_t kn[256], kc[256];
+
+	sn = cds_ft_node_get_key(gkg.ft, gkg.node, kn, sizeof(kn), &ln);
+	sc = cds_ft_cell_get_key(gkg.ft, gkg.cell, kc, sizeof(kc), &lc);
+	if (sn == CDS_FT_STATUS_OK && ln == 3 && !memcmp(kn, "abc", 3) &&
+	    sc == CDS_FT_STATUS_OK && lc == 3 && !memcmp(kc, "abc", 3))
+		return 0;
+	fprintf(stderr, "get_key_in_bulk_op: %s: node: %s \"%.*s\", cell: %s "
+		"\"%.*s\"\n", what, cds_ft_status_to_string(sn), (int) ln, kn,
+		cds_ft_status_to_string(sc), (int) lc, kc);
+	return -1;
+}
+
+static void gkg_hook(struct cds_ft *ft)
+{
+	struct cds_ft_node *found = NULL;
+
+	if (ft != gkg.ft || gkg.unlinked)
+		return;
+	if (cds_ft_eager_lookup_key(ft, (const uint8_t *) "abc", 3, 0,
+			&found) == CDS_FT_STATUS_OK)
+		return;
+	gkg.unlinked = 1;
+	if (gkg_check("after the unlink"))
+		gkg.bad = 1;
+}
+
+static int test_get_key_in_bulk_op(void)
+{
+	static const enum cds_ft_writer_sync sync[] = {
+		CDS_FT_WRITER_LOCK_COARSE, CDS_FT_WRITER_LOCK_FINE,
+		CDS_FT_WRITER_EXTERNAL_SYNC,
+	};
+	unsigned int m;
+	int swap, ret = 0;
+
+	for (m = 0; m < CAA_ARRAY_SIZE(sync); m++)
+	for (swap = 0; swap < 2; swap++) {
+		static const char *const keys[3] = { "abc", "abd", "b" };
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		struct cds_ft *ft, *out = NULL;
+		const struct cds_ft_cell *cur;
+		struct ft_test_node *n[3];
+		enum cds_ft_status s;
+		size_t nr;
+		int i;
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+		    cds_ft_group_attr_set_writer_sync(attr, sync[m]) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, true) < 0 ||
+		    cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+		    cds_ft_group_create(attr, &group) < 0 ||
+		    cds_ft_create(group, NULL, &ft) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		cds_ft_make_shared(ft);
+		rcu_read_lock();
+		for (i = 0; i < 3; i++) {
+			n[i] = node_alloc(i);
+			if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+					strlen(keys[i]), &n[i]->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		}
+		if (cds_ft_cell_next_batch(ft, NULL, &gkg.cell, 1, &nr, &cur) !=
+				CDS_FT_STATUS_OK || nr != 1)
+			abort();
+		rcu_read_unlock();
+		gkg.ft = ft;
+		gkg.node = &n[0]->node;
+		gkg.unlinked = gkg.bad = 0;
+
+		_cds_ft_debug_bulk_gate_enter(ft);
+		rcu_read_lock();
+		if (gkg_check("bulk gate up"))
+			ret = -1;
+		rcu_read_unlock();
+		_cds_ft_debug_bulk_gate_exit(ft);
+		_cds_ft_debug_move_gate_enter(ft);
+		rcu_read_lock();
+		if (gkg_check("move gate up"))
+			ret = -1;
+		rcu_read_unlock();
+		_cds_ft_debug_move_gate_exit(ft);
+
+		if (_cds_ft_debug_commit_flipped_set_hook)
+			_cds_ft_debug_commit_flipped_set_hook(gkg_hook);
+		if (swap) {
+			if (cds_ft_create(group, NULL, &out) < 0)
+				abort();
+			cds_ft_make_exclusive(out);
+			rcu_read_lock();
+			if (cds_ft_insert(out, (const uint8_t *) "x", 1,
+					&node_alloc(9)->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+			rcu_read_unlock();
+			s = cds_ft_graft_swap(ft, (const uint8_t *) "ab", 2,
+				out);
+		} else {
+			s = cds_ft_detach(ft, (const uint8_t *) "ab", 2, &out);
+		}
+		if (_cds_ft_debug_commit_flipped_set_hook) {
+			_cds_ft_debug_commit_flipped_set_hook(NULL);
+			if (!gkg.unlinked || gkg.bad) {
+				fprintf(stderr, "get_key_in_bulk_op: sync %u "
+					"%s: unlink seen %d, bad %d\n", m,
+					swap ? "graft_swap" : "detach",
+					gkg.unlinked, gkg.bad);
+				ret = -1;
+			}
+		}
+		gkg.ft = NULL;
+		if (s != CDS_FT_STATUS_OK) {
+			fprintf(stderr, "get_key_in_bulk_op: sync %u %s: %s\n",
+				m, swap ? "graft_swap" : "detach",
+				cds_ft_status_to_string(s));
+			ret = -1;
+		}
+		if (out) {
+			if (drain_trie(out) < 0)
+				ret = -1;
+			cds_ft_destroy(out);
+		}
+		if (drain_and_destroy(ft, group) < 0)
+			ret = -1;
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -69185,6 +69442,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_node_get_key_no_list);
 	RUN_TEST(test_node_get_key_no_leaf_len);
 	RUN_TEST(test_cell_get_key_in_compact_commit);
+	RUN_TEST(test_get_key_torn_by_rekeys);
+	RUN_TEST(test_get_key_in_bulk_op);
 	RUN_TEST(test_list_off_ops);
 	RUN_TEST(test_lookup_nth_basic);
 	RUN_TEST(test_lookup_nth_last);
