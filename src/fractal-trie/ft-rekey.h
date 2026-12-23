@@ -9878,11 +9878,24 @@ listoff_cells_done:
 	 * 4. ONE commit of the whole stitch (consumes txn).  First record the
 	 * move count in it (see THE MOVE COUNT).
 	 *
-	 * THE INVARIANT: every store of a rekey which a reader can see lies
-	 * inside this one ft_flip_txn_commit().  Every arm before it only
-	 * records into @txn (record_only), or stores into nodes which no reader
-	 * can reach yet.  The rank queries rely on it: a store outside the
+	 * THE INVARIANT: every store of a rekey which can change the result
+	 * of a lookup or of a rank query lies inside this one
+	 * ft_flip_txn_commit().  Every arm before it only records into @txn
+	 * (record_only), or stores into nodes which no reader can reach yet.
+	 * The lookups and the rank queries rely on it: a store outside the
 	 * commit would change what they see with no change of the count.
+	 *
+	 * A rekey also stores directly into these words, outside the commit.
+	 * None changes the result of a lookup or of a rank query:
+	 *  - max_used_key_len.  It may be recomputed before the first attempt,
+	 *    and it is raised right before the commit;
+	 *  - the lock bit of a state word;
+	 *  - the heat of a node, which only decides when writers make it
+	 *    counted or uncounted;
+	 *  - the root split counter, changed after the commit.  Only the count
+	 *    of the whole trie reads it, and it is approximate beside a bulk
+	 *    op;
+	 *  - the words of the bulk gate and of the rekey hold.
 	 *
 	 * These checks abort on a break of the invariant, in rcu-debug builds
 	 * only:
@@ -9896,9 +9909,12 @@ listoff_cells_done:
 	 *    a node or a linked cell.  ft_meta_incoming_byte_place() and
 	 *    ft_head_stamp_incoming_byte() call it.
 	 * The reachability tests of the last two have blind spots, which
-	 * ft_ib_node_reachable() lists.  No check sees the other direct
-	 * stores of a rekey.  So a new direct store into a word which readers
-	 * reach breaks the invariant silently.
+	 * ft_ib_node_reachable() lists.
+	 *
+	 * None of these checks sees the other direct stores of a rekey.
+	 * test_rekey_commit_view compares what a reader sees before and after
+	 * the flip, but only for generated shapes.  So a new direct store into
+	 * a word which readers reach can break the invariant silently.
 	 */
 	if (!ft->exclusive) {
 		if (!ft_flip_txn_reserve_extra(txn, 1)) {

@@ -42,6 +42,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,9 +122,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (615 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (616 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (535 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (536 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -46471,6 +46472,354 @@ static int test_rekey_shape_corpus(void)
 }
 
 /*
+ * A rekey changes the results of the lookups and of the rank queries at one
+ * instant only: the flip of its commit.  The readers rely on it (THE MOVE
+ * COUNT, fractal-trie-internal.h).
+ *
+ * For each case of the corpus, write down what a reader sees (rcv_view), at
+ * four points:
+ *  1. before the rekey;
+ *  2. in its commit, right before the flip;
+ *  3. in its commit, right after the flip;
+ *  4. after the rekey returned.
+ * View 2 must equal view 1, and view 3 must equal view 4.  A store outside
+ * the commit which changes a result breaks one of these.  A refused rekey
+ * must leave the view as it was.
+ *
+ * A rekey which succeeds must run one commit.  The hooks skip a commit of a
+ * single record, so the test does not count it.  At each point,
+ * cds_ft_max_used_key_len() must also cover the longest key.
+ *
+ * With the ordered list on, views 1 and 2 also list the next and previous
+ * cells of each cell which was in the list before the rekey.  This covers a
+ * reader which reached a cell before the rekey, and continues from it.
+ */
+#define RCV_VIEW_SIZE	(256 * 1024)
+
+static struct rcv_ctx {
+	struct cds_ft *ft;
+	const struct ft_corpus_case *c;
+	bool list, rank;
+	int commits;
+	size_t longest;		/* the longest key of the last view */
+	bool short_max;		/* cds_ft_max_used_key_len() was below it */
+	unsigned int nr_held;
+	const struct cds_ft_cell *held[2 * FT_CORPUS_KMAX];
+	size_t len;		/* of the view being written */
+	char *cur;
+	char *view[4];
+} rcv;
+
+static void rcv_add(const char *fmt, ...)
+	__attribute__((format(printf, 1, 2)));
+static void rcv_add(const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(rcv.cur + rcv.len, RCV_VIEW_SIZE - rcv.len, fmt, ap);
+	va_end(ap);
+	if (n < 0 || (size_t) n >= RCV_VIEW_SIZE - rcv.len)
+		abort();
+	rcv.len += (size_t) n;
+}
+
+/* Add the duplicate chain of @node, and the key of @it if it is not NULL. */
+static void rcv_add_node(const char *what, enum cds_ft_status s,
+		struct cds_ft_node *node, struct cds_ft_iter *it)
+{
+	uint8_t key[64];
+	size_t len = 0;
+
+	rcv_add("%s %d", what, (int) s);
+	if (s == CDS_FT_STATUS_OK) {
+		if (it && cds_ft_iter_get_key(it, key, sizeof(key), &len) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		if (it)
+			rcv_add(" \"%.*s\"", (int) len, (char *) key);
+		cds_ft_for_each_duplicate_rcu(node)
+			rcv_add(" %p", (void *) node);
+	}
+	rcv_add("\n");
+}
+
+static void rcv_view_key(struct cds_ft_iter *it, const char *k)
+{
+	static enum cds_ft_status (*const fn[])(struct cds_ft *,
+			struct cds_ft_iter *) = {
+		cds_ft_lookup, cds_ft_lookup_partial,
+		cds_ft_lookup_longest_match, cds_ft_lookup_le,
+		cds_ft_lookup_ge, cds_ft_lookup_lt, cds_ft_lookup_gt,
+	};
+	const uint8_t *key = (const uint8_t *) k;
+	size_t klen = strlen(k), match = 0;
+	struct cds_ft_node *node = NULL;
+	enum cds_ft_status s;
+	unsigned int i;
+
+	rcv_add("key %s\n", k);
+	s = cds_ft_eager_lookup_key(rcv.ft, key, klen, 0, &node);
+	rcv_add_node("eager", s, node, NULL);
+	s = cds_ft_lookup_candidate_key(rcv.ft, key, klen, 0, &node);
+	rcv_add_node("candidate", s, node, NULL);
+	s = cds_ft_lookup_partial_key(rcv.ft, key, klen, &match, &node);
+	rcv_add_node("partial", s, node, NULL);
+	s = cds_ft_lookup_longest_match_key(rcv.ft, key, klen, &match, &node);
+	rcv_add("longest %d %zu\n", (int) s, match);
+	for (i = 0; i < CAA_ARRAY_SIZE(fn); i++) {
+		cds_ft_iter_set_key(it, key, klen);
+		s = fn[i](rcv.ft, it);
+		rcv_add("%u ", i);
+		rcv_add_node("iter", s, cds_ft_iter_node(it), it);
+	}
+}
+
+/* Write what a reader sees now to rcv.view[@v]. */
+static void rcv_view(int v)
+{
+	size_t off = cds_ft_cell_node_offset();
+	const struct cds_ft_cell *buf[4], *next;
+	struct cds_ft_iter *it;
+	enum cds_ft_status s;
+	unsigned int i;
+	size_t n, j;
+
+	rcv.cur = rcv.view[v];
+	rcv.len = 0;
+	rcv.cur[0] = '\0';
+	if (cds_ft_iter_create(rcv.ft, &it) < 0)
+		abort();
+	rcu_read_lock();
+	for (i = 0; i < rcv.c->nk; i++) {
+		rcv_view_key(it, rcv.c->keys[i]);
+		rcv_view_key(it, rcv.c->want[i]);
+	}
+	rcv_view_key(it, rcv.c->src);
+	rcv_view_key(it, rcv.c->dst);
+	rcv.longest = 0;
+	for (s = cds_ft_lookup_first(rcv.ft, it); s == CDS_FT_STATUS_OK;
+			s = cds_ft_next(rcv.ft, it)) {
+		uint8_t key[64];
+		size_t len = 0;
+
+		rcv_add_node("next", s, cds_ft_iter_node(it), it);
+		if (cds_ft_iter_get_key(it, key, sizeof(key), &len) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		if (len > rcv.longest)
+			rcv.longest = len;
+	}
+	for (s = cds_ft_lookup_last(rcv.ft, it); s == CDS_FT_STATUS_OK;
+			s = cds_ft_prev(rcv.ft, it))
+		rcv_add_node("prev", s, cds_ft_iter_node(it), it);
+	for (i = 0; i <= rcv.c->nk; i++) {
+		s = cds_ft_lookup_nth(rcv.ft, it, i);
+		rcv_add_node("nth", s, cds_ft_iter_node(it), it);
+		s = cds_ft_lookup_nth_last(rcv.ft, it, i);
+		rcv_add_node("nth_last", s, cds_ft_iter_node(it), it);
+	}
+	rcv_add("count %lu\n", (unsigned long) cds_ft_count_keys(rcv.ft));
+	if (cds_ft_max_used_key_len(rcv.ft) < rcv.longest)
+		rcv.short_max = true;
+	if (rcv.list) {
+		next = NULL;
+		do {
+			if (cds_ft_cell_next_batch(rcv.ft, next, buf, 4, &n,
+					&next) != CDS_FT_STATUS_OK)
+				abort();
+			for (j = 0; j < n; j++)
+				rcv_add_node("cell", CDS_FT_STATUS_OK,
+					cds_ft_cell_node(buf[j], off), NULL);
+		} while (next);
+		for (i = 0; v < 2 && i < rcv.nr_held; i++) {
+			if (cds_ft_cell_next_batch(rcv.ft, rcv.held[i], buf, 4,
+					&n, &next) != CDS_FT_STATUS_OK)
+				abort();
+			for (j = 0; j < n; j++)
+				rcv_add("held %u: %p\n", i, (void *)
+					cds_ft_cell_node(buf[j], off));
+			if (cds_ft_cell_prev_batch(rcv.ft, rcv.held[i], buf, 4,
+					&n, &next) != CDS_FT_STATUS_OK)
+				abort();
+			for (j = 0; j < n; j++)
+				rcv_add("held %u back: %p\n", i, (void *)
+					cds_ft_cell_node(buf[j], off));
+		}
+	}
+	rcu_read_unlock();
+	cds_ft_iter_destroy(it);
+}
+
+static void rcv_window_hook(struct cds_ft *ft)
+{
+	if (ft != rcv.ft)
+		return;
+	rcv.commits++;
+	rcv_view(1);
+}
+
+static void rcv_flipped_hook(struct cds_ft *ft)
+{
+	if (ft == rcv.ft)
+		rcv_view(2);
+}
+
+/* Report the first line which differs between views @a and @b. */
+static void rcv_diff(int a, int b)
+{
+	const char *x = rcv.view[a], *y = rcv.view[b], *lx = x, *ly = y;
+
+	while (*x && *x == *y) {
+		if (*x == '\n') {
+			lx = x + 1;
+			ly = y + 1;
+		}
+		x++;
+		y++;
+	}
+	diag("view %d: %.*s", a + 1, (int) strcspn(lx, "\n"), lx);
+	diag("view %d: %.*s", b + 1, (int) strcspn(ly, "\n"), ly);
+}
+
+/* Run one case.  Return what is wrong, or NULL. */
+static const char *rcv_case(bool merge, enum cds_ft_status *st,
+		unsigned long *served)
+{
+	const struct ft_corpus_case *c = rcv.c;
+	const struct cds_ft_cell *next = NULL;
+	enum cds_ft_status s;
+	size_t n;
+
+	rcv.commits = 0;
+	rcv.short_max = false;
+	rcv.nr_held = 0;
+	if (rcv.list) {
+		rcu_read_lock();
+		if (cds_ft_cell_next_batch(rcv.ft, NULL, rcv.held,
+				CAA_ARRAY_SIZE(rcv.held), &n, &next) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		rcv.nr_held = (unsigned int) n;
+		rcu_read_unlock();
+	}
+	rcv_view(0);
+	_cds_ft_debug_commit_window_set_hook(rcv_window_hook);
+	_cds_ft_debug_commit_flipped_set_hook(rcv_flipped_hook);
+	s = (merge ? cds_ft_rekey_merge : cds_ft_rekey_graft)(rcv.ft,
+		(const uint8_t *) c->dst, strlen(c->dst),
+		(const uint8_t *) c->src, strlen(c->src));
+	_cds_ft_debug_commit_window_set_hook(NULL);
+	_cds_ft_debug_commit_flipped_set_hook(NULL);
+	*st = s;
+	rcv_view(3);
+	if (s != CDS_FT_STATUS_OK) {
+		/* View 1 holds the cells found before: compare up to there. */
+		if (strncmp(rcv.view[0], rcv.view[3], strlen(rcv.view[3]))) {
+			rcv_diff(0, 3);
+			return "a refused rekey changed the view";
+		}
+		return NULL;
+	}
+	(*served)++;
+	if (rcv.commits != 1)
+		return "not exactly one commit";
+	if (rcv.short_max)
+		return "a key is longer than cds_ft_max_used_key_len()";
+	if (strcmp(rcv.view[0], rcv.view[1])) {
+		rcv_diff(0, 1);
+		return "a store is visible before the flip";
+	}
+	if (strcmp(rcv.view[2], rcv.view[3])) {
+		rcv_diff(2, 3);
+		return "a store is visible after the flip";
+	}
+	if (!strncmp(rcv.view[0], rcv.view[3], strlen(rcv.view[3])))
+		return "the rekey changed nothing";
+	return NULL;
+}
+
+static int test_rekey_commit_view(void)
+{
+	static const enum cds_ft_writer_sync sync[] = {
+		CDS_FT_WRITER_LOCK_FINE, CDS_FT_WRITER_EXTERNAL_SYNC,
+	};
+	unsigned long nseeds = ft_corpus_seeds(), seed, served = 0, cases = 0;
+	unsigned int mode, vi, i;
+	int ret = 0;
+
+	if (!_cds_ft_debug_commit_window_set_hook ||
+			!_cds_ft_debug_commit_flipped_set_hook) {
+		diag("rekey_commit_view: needs an rcu-debug build; skipped");
+		return 0;
+	}
+	for (i = 0; i < 4; i++) {
+		rcv.view[i] = (char *) malloc(RCV_VIEW_SIZE);
+		if (!rcv.view[i])
+			abort();
+	}
+	for (mode = 0; mode < 16; mode++) {
+		bool merge = mode & 8;
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *g;
+
+		if (merge && !cds_ft_merge_enabled())
+			break;
+		rcv.list = mode & 1;
+		rcv.rank = mode & 2;
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+				cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+				cds_ft_group_attr_set_ordered_list(attr,
+					rcv.list) < 0 ||
+				cds_ft_group_attr_set_rank_stats(attr,
+					rcv.rank) < 0 ||
+				cds_ft_group_attr_set_writer_sync(attr,
+					sync[!!(mode & 4)]) < 0 ||
+				cds_ft_group_create(attr, &g) < 0 ||
+				cds_ft_create(g, NULL, &rcv.ft) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		cds_ft_make_shared(rcv.ft);
+		for (vi = 0; vi < CAA_ARRAY_SIZE(ft_corpus_variants); vi++) {
+			for (seed = 1; seed <= nseeds; seed++) {
+				struct ft_corpus_case c;
+				enum cds_ft_status s;
+				const char *why;
+
+				if (!ft_corpus_gen(&ft_corpus_variants[vi],
+						seed, &c))
+					continue;
+				rcv.c = &c;
+				rcu_read_lock();
+				for (i = 0; i < c.nk; i++)
+					ft_corpus_insert(rcv.ft, c.keys[i]);
+				rcu_read_unlock();
+				why = rcv_case(merge, &s, &served);
+				cases++;
+				if (why) {
+					ft_corpus_diag_case(merge ?
+						"rekey_commit_view merge" :
+						"rekey_commit_view graft", &c,
+						vi, seed, rcv.list, rcv.rank, s,
+						why);
+					ret = -1;
+				}
+				if (drain_trie(rcv.ft))
+					abort();
+				rcu_quiescent_state();
+			}
+		}
+		if (drain_and_destroy(rcv.ft, g) < 0)
+			ret = -1;
+	}
+	for (i = 0; i < 4; i++)
+		free(rcv.view[i]);
+	diag("rekey_commit_view: %lu cases, %lu served", cases, served);
+	return ret;
+}
+
+/*
  * cds_ft_max_used_key_len() covers every key of the trie, also right after a
  * bulk op from another trie published longer keys.
  *
@@ -69175,6 +69524,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_merge_packs_hole);
 	RUN_TEST(test_rekey_merge_collide_absorbed_run);
 	RUN_TEST(test_rekey_shape_corpus);
+	RUN_TEST(test_rekey_commit_view);
 	RUN_TEST(test_max_key_len_in_bulk_commit);
 	RUN_TEST(test_merge_shape_corpus);
 	RUN_TEST(test_rekey_cut_rank_balance);
