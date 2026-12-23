@@ -134,9 +134,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (618 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (619 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (538 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (539 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -68939,6 +68939,109 @@ static int test_rekey_hold_tries_attr(void)
 	return ret;
 }
 
+/*
+ * Compaction moves each cell to a new address, and changes no key.  So
+ * cds_ft_cell_get_key must find the key of each cell of the ordered list, at
+ * each commit of a compaction.  A hook runs after the flip of each commit.  It
+ * reads the whole list (cds_ft_cell_next_batch) and asks each cell for its key.
+ * Each call must return OK, and the keys must be all the keys, in order.
+ *
+ * If the list links and the back pointer of the head moved in two commits, the
+ * hook would get NOT_FOUND after the first one.
+ */
+#define CCK_NKEYS	64
+static struct cds_ft *cck_ft;
+static unsigned long cck_calls, cck_bad;
+static enum cds_ft_status cck_status;
+
+static void cck_hook(struct cds_ft *ft)
+{
+	const struct cds_ft_cell *cells[16], *cur = NULL;
+	size_t i, n, klen;
+	uint64_t want = 0;
+
+	if (ft != cck_ft)
+		return;
+	cck_calls++;
+	do {
+		if (cds_ft_cell_next_batch(ft, cur, cells, 16, &n, &cur) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		for (i = 0; i < n; i++) {
+			uint8_t key[4];
+			enum cds_ft_status s = cds_ft_cell_get_key(ft,
+				cells[i], key, sizeof(key), &klen);
+
+			if (s != CDS_FT_STATUS_OK ||
+					cds_ft_key_to_u64(ft, key, 4) != want) {
+				cck_bad++;
+				cck_status = s;
+			}
+			want++;
+		}
+	} while (cur);
+	if (want != CCK_NKEYS)
+		cck_bad++;
+}
+
+static int test_cell_get_key_in_compact_commit(void)
+{
+	static const enum cds_ft_writer_sync sync[] = {
+		CDS_FT_WRITER_LOCK_COARSE, CDS_FT_WRITER_LOCK_FINE,
+		CDS_FT_WRITER_EXTERNAL_SYNC,
+	};
+	unsigned int m;
+	int ret = 0;
+
+	if (!_cds_ft_debug_commit_flipped_set_hook) {
+		diag("cell_get_key_in_compact_commit: skipped, no commit "
+			"hook in this build");
+		return 0;
+	}
+	for (m = 0; m < CAA_ARRAY_SIZE(sync); m++) {
+		struct cds_ft_group_attr *attr;
+		struct cds_ft_group *group;
+		enum cds_ft_compact_status cs;
+		uint64_t i;
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+		    cds_ft_group_attr_set_key_len(attr, 4) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, true) < 0 ||
+		    cds_ft_group_attr_set_writer_sync(attr, sync[m]) < 0 ||
+		    cds_ft_group_create(attr, &group) < 0 ||
+		    cds_ft_create(group, NULL, &cck_ft) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		cds_ft_make_shared(cck_ft);
+		rcu_read_lock();
+		for (i = 0; i < CCK_NKEYS; i++)
+			if (insert_u64(cck_ft, i, node_alloc(i)) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		rcu_read_unlock();
+		cck_calls = cck_bad = 0;
+		_cds_ft_debug_commit_flipped_set_hook(cck_hook);
+		cs = cds_ft_compact(cck_ft);
+		_cds_ft_debug_commit_flipped_set_hook(NULL);
+		diag("cell_get_key_in_compact_commit: sync %u: %lu commits "
+			"seen, %lu wrong", m, cck_calls, cck_bad);
+		/* One commit per cell at least. */
+		if (cs != CDS_FT_COMPACT_DONE || cck_bad ||
+				cck_calls < CCK_NKEYS) {
+			fprintf(stderr, "cell_get_key_in_compact_commit: "
+				"sync %u: compact status %d, %lu commits, %lu "
+				"wrong, last status %s\n", m, (int) cs,
+				cck_calls, cck_bad,
+				cds_ft_status_to_string(cck_status));
+			ret = -1;
+		}
+		if (drain_and_destroy(cck_ft, group) < 0)
+			ret = -1;
+		cck_ft = NULL;
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -69081,6 +69184,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_first_last_keylen_on_miss);
 	RUN_TEST(test_node_get_key_no_list);
 	RUN_TEST(test_node_get_key_no_leaf_len);
+	RUN_TEST(test_cell_get_key_in_compact_commit);
 	RUN_TEST(test_list_off_ops);
 	RUN_TEST(test_lookup_nth_basic);
 	RUN_TEST(test_lookup_nth_last);

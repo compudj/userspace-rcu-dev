@@ -204,9 +204,15 @@ cell, and the pointer from the head to its cell.
   of the old cell and of its two neighbours.  The lock of that node
   covers the pointer of the head.  A word under a lock is written in
   the commit which releases the lock.
-- On a `COARSE` trie, the two links change in one commit.  The
-  pointer of the head is a plain store after it.  An exclusive trie
-  does the same with plain stores only.
+- On a `COARSE` or `EXTERNAL_SYNC` trie, the three also change in one
+  commit.  The trie's writer exclusion keeps the other writers away, so
+  the move takes no lock of its own.  An exclusive trie does the same
+  with plain stores.
+
+The pointer of the head must move in the same commit as the links.  A
+reader may take the new cell from the list and ask for its key at once.
+`cds_ft_cell_get_key()` returns `NOT_FOUND` for a cell which its head
+does not name.
 
 Either way, a reader which walks the list in either direction never
 sees the cell half replaced.  A reader which goes from the head up to

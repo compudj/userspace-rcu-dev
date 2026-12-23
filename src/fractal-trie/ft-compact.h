@@ -615,11 +615,9 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
  * Returns the new cell.  On failure, returns @old unchanged (best-effort:
  * leave it in place) and sets *@bail so the caller can stop the pass.
  *
- * On a COARSE or exclusive trie, atomicity reuses ft_ord_cell_swap for
- * the two ordered-list edges.
- * pred->ord_next and succ->ord_prev flip together via the flip-latch.  So a
- * bidirectional ordered reader never sees a half-relocated list.
- * ord_cell_head / ord_cell_tail follow.
+ * On a COARSE or exclusive trie with the list on, ft_ord_cell_swap moves
+ * pred->ord_next, succ->ord_prev and head->prev in one commit.  So a reader
+ * never sees a half-relocated cell, in either direction.
  *
  * That swap is the abortable commit boundary.  On a flip-txn OOM it installs
  * nothing and returns -ENOMEM.  This relocation then leaves @old in place
@@ -634,9 +632,9 @@ struct cds_ft_compressed_node *ft_compact_relocate_compressed(struct cds_ft *ft,
  *   CELL'S LOCK below).  That lock settles @old->parent.  The commit may
  *   park a proxy on head->prev, which its readers resolve at the load
  *   (ft_dereference_prev_resolved).
- * - COARSE or exclusive: ft_ord_cell_swap commits the list edges, then a
- *   PLAIN RCU store re-points the back edge.  That store installs no
- *   proxy.  The trie's writer exclusion settles @old->parent.
+ * - COARSE or exclusive: ft_ord_cell_swap commits the list edges and the
+ *   back edge in ONE txn.  The trie's writer exclusion settles
+ *   @old->parent.
  *
  * With the ordered list off, a cell has no list links.  A reader reaches
  * it only through head->prev.  So the relocation only moves that back
@@ -671,7 +669,7 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	 *   holder's release.
 	 *
 	 * The list edges themselves stay the [DESIGN] MW lane.  A COARSE or
-	 * EXCLUSIVE trie keeps the unlocked two-store shape below.
+	 * EXCLUSIVE trie takes no lock: see ft_ord_cell_swap below.
 	 */
 	bool fine = ft_lock_fine_shared(ft);
 	struct ft_held_anchor h = { 0 };
@@ -745,11 +743,6 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		 * ONE commit under the holder: the list replace (with the list
 		 * off, only @old's mark), the back edge
 		 * and the holder's release.
-		 *
-		 * The two-store shape below is legal because its window is
-		 * observationally empty (see there).  But under the lock the
-		 * back edge is a word of the locked holder.  It belongs in the
-		 * lock's commit like every other one.
 		 *
 		 * An ABORT installed nothing and released the lock with it.
 		 */
@@ -898,7 +891,8 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 	 * With the list on, the swap sets ord_prev / ord_next from @old's
 	 * neighbours.
 	 */
-	sret = ft->cell_links ? ft_ord_cell_swap(ft, old, new_cell, plain) : 0;
+	sret = ft->cell_links ? ft_ord_cell_swap(ft, old, new_cell, head,
+			plain) : 0;
 	if (sret != 0) {
 		/*
 		 * The swap installed nothing, so @old stays fully in the
@@ -918,33 +912,12 @@ struct ft_ord_cell *ft_compact_relocate_cell(struct cds_ft *ft,
 		return old;
 	}
 	/*
-	 * Retarget the relocated head's node->cell back-link to @new_cell.
-	 *
-	 * This is the SECOND store of the cell relocation.  ft_ord_cell_swap
-	 * already moved the ordered-list neighbour links in its own flip.  So
-	 * by shape this store "should" fuse with that swap.  It need not.
-	 *
-	 * A fused proxied edge would be legal: head->prev readers resolve
-	 * a parked proxy at the load, via ft_dereference_prev_resolved.  But it
-	 * is unnecessary here.
-	 *
-	 * @old and @new_cell are observationally IDENTICAL in every field a
-	 * reader reaches through this back-link:
-	 * - node, parent and incoming_byte are copied above;
-	 * - ft_ord_cell_swap points new_cell's ord_prev/ord_next at @old's
-	 *   pred/succ and leaves @old's own links intact.  Both cells still
-	 *   point at the same pred/succ.
-	 *
-	 * So a reader resolving the old-XOR-new back-link mid-relocation sees
-	 * the same node, parent and predecessor/successor.  The inter-store
-	 * window is observationally empty.
-	 *
-	 * Commit it as a lone-edge flip: one release store, no proxy.  It is
-	 * byte-identical to the bare rcu_assign_pointer it replaces.  It is
-	 * captured as a {slot, old, new} descriptor, like every other
-	 * structural edge.
+	 * With the list off, a reader reaches a cell only through head->prev.
+	 * So moving that back edge is the whole relocation: one release store,
+	 * no proxy.  With the list on, the swap above moved it with the list
+	 * links.
 	 */
-	{
+	if (!ft->cell_links) {
 		struct ft_ord_cell_edge edge = {
 			.slot = (struct ft_ord_cell **) &head->prev,
 			.old_target = (struct ft_ord_cell *) head->prev,

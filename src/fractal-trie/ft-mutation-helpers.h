@@ -21140,10 +21140,20 @@ unsigned int ft_ord_cell_unsplice_edges(struct cds_ft *ft,
 }
 
 /*
- * Replace @old_cell with @new_cell at the same list position.  @new_cell
- * inherits @old_cell's neighbours.  @old_cell keeps its links for parked
- * readers until its deferred free.  O(1): this reuses @old_cell's neighbours
- * and runs no relational descent.
+ * Replace @old_cell with @new_cell at the same list position, and make
+ * @head->prev name @new_cell, in one commit.  @new_cell inherits @old_cell's
+ * neighbours.  @old_cell keeps its links for parked readers until its deferred
+ * free.  O(1): this reuses @old_cell's neighbours and runs no relational
+ * descent.
+ *
+ * The list links and @head->prev must move in the same commit.
+ * cds_ft_cell_get_key returns NOT_FOUND for a cell which its head does not name
+ * (ft_cell_key_state).  A reader can take @new_cell from the list as soon as
+ * the links move.  With a later commit for @head->prev, it could get NOT_FOUND
+ * for a key which is in the trie.
+ *
+ * Only for a trie whose writers are excluded: the record of @head->prev names
+ * no owner.
  *
  * The compaction cell relocation (ft-compact.h) is the sole caller.  It is a
  * best-effort relocation that ABORTS by leaving a node in place on OOM.  So
@@ -21184,11 +21194,12 @@ static unsigned int ft_ord_cell_swap_edges(struct cds_ft *ft,
 		struct ft_ord_cell_edge *edges, unsigned int n);
 static
 int ft_ord_cell_swap(struct cds_ft *ft, struct ft_ord_cell *old_cell,
-		struct ft_ord_cell *new_cell, bool plain)
+		struct ft_ord_cell *new_cell, struct cds_ft_node *head,
+		bool plain)
 {
 	struct ft_flip_txn *t =
-		ft_flip_txn_create_bounded(ft, FT_ORD_CELL_SWAP_REC_MAX_EDGES,
-				plain);
+		ft_flip_txn_create_bounded(ft, FT_ORD_CELL_SWAP_REC_MAX_EDGES +
+				1 /* @head->prev */, plain);
 
 	if (caa_unlikely(!t))
 		return -ENOMEM;
@@ -21197,17 +21208,16 @@ int ft_ord_cell_swap(struct cds_ft *ft, struct ft_ord_cell *old_cell,
 	 * edges: pred->next and succ->prev, both old -> new, and the deletion
 	 * mark on old->next.  ft_ord_cell_record_into_ft records them into
 	 * our FT flip-txn, each under its owner (ft_cell_edge_owner).
-	 * FT_ORD_CELL_SWAP_REC_MAX_EDGES covers them and the lock set, so no
-	 * record grows the txn.  The edges carry FT_TXN_TAG, so the
-	 * bidirectional ordered reader resolves the splice atomically through
-	 * ft_txn_list_resolve.
+	 * FT_ORD_CELL_SWAP_REC_MAX_EDGES covers them and the lock set, and the
+	 * reservation adds one for @head->prev, so no record grows the txn.
+	 * The list edges carry FT_TXN_TAG, so the bidirectional ordered reader
+	 * resolves the splice atomically through ft_txn_list_resolve.
 	 */
 	/*
 	 * ☠ THE COMMIT STATUS MAY NOT BE DROPPED.  URCU_TXN_STATUS_ABORT is
 	 * 1, so a `< 0` test reads an aborted swap as success.  The caller
-	 * would then point its @head->prev at a cell the list does not hold,
-	 * and free @old_cell while it is still linked.  An abort is a peer's
-	 * doing, so return -EAGAIN.
+	 * would then free @old_cell while it is still linked.  An abort is a
+	 * peer's doing, so return -EAGAIN.
 	 */
 	{
 		struct ft_ord_cell_edge edges[FT_ORD_CELL_SWAP_MAX_EDGES] =
@@ -21229,6 +21239,10 @@ int ft_ord_cell_swap(struct cds_ft *ft, struct ft_ord_cell *old_cell,
 		n = ft_ord_cell_swap_edges(ft, old_cell, new_cell, edges, 0);
 		urcu_assert_debug(n <= FT_ORD_CELL_SWAP_MAX_EDGES);
 		ft_ord_cell_record_into_ft(ft, t, edges, n);
+		ft_flip_txn_record_head_back_edge(t, (void **) &head->prev,
+			(void *) head->prev,
+			(void *) ft_ord_cell_flag(new_cell)
+			FT_BE_SITE(FT_BE_COMPACT_CELL, NULL));
 		st = ft_flip_txn_commit(ft, t);
 		if (st == URCU_TXN_STATUS_OK)
 			return 0;
