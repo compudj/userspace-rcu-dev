@@ -2518,7 +2518,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 */
 	struct ft_held_anchor marks[FT_ENTRY_PER_NODE + 2];
 	const uint8_t *ik;
-	unsigned int nr_marks = 0, adepth = 0, i, ti;
+	unsigned int nr_marks = 0, adepth = 0, i, ti, nr_last;
 	bool marks_consumed = false;
 	bool src_parent_held;
 	/*
@@ -7791,6 +7791,22 @@ listoff_cells_done:
 		ft_cell_core(fresh_cell)->incoming_byte =
 			dst_ord[dst_len - 1];
 	/*
+	 * Reserve the last records at once: the move count, and at most one
+	 * lock release for each mark which is not shared.  A record array too
+	 * large for urcu_txn_sw_slab is allocated at its exact size.  Each
+	 * further reservation then copies the whole array.  So with one
+	 * reservation per mark, the cost of a rekey would grow as the square
+	 * of the number of children of the moved node.
+	 */
+
+	nr_last = ft->exclusive ? 0 : 1;
+	for (i = 0; i < nr_marks; i++)
+		nr_last += !marks[i].shared;
+	if (nr_last && !ft_flip_txn_reserve_extra(txn, nr_last)) {
+		ret = -ENOMEM;
+		goto bail_build;
+	}
+	/*
 	 * 4. ONE commit of the whole stitch (consumes txn).  First record the
 	 * move count in it (see THE MOVE COUNT).
 	 *
@@ -7832,13 +7848,8 @@ listoff_cells_done:
 	 * the flip, but only for generated shapes.  So a new direct store into
 	 * a word which readers reach can break the invariant silently.
 	 */
-	if (!ft->exclusive) {
-		if (!ft_flip_txn_reserve_extra(txn, 1)) {
-			ret = -ENOMEM;
-			goto bail_build;
-		}
+	if (!ft->exclusive)
 		ft_move_count_record(ft, txn);
-	}
 #ifdef FEATURE_FT_FAULT_INJECT
 	/*
 	 * Test-only: abort this commit exactly as a peer winning a raced MW slot
@@ -7892,10 +7903,6 @@ listoff_cells_done:
 	for (i = 0; i < nr_marks; i++) {
 		if (marks[i].shared)
 			continue;	/* an earlier acquire owns its release */
-		if (!ft_flip_txn_reserve_extra(txn, 1)) {
-			ret = -ENOMEM;
-			goto bail_build;
-		}
 		ft_flip_txn_record_anchor_release_held(txn, marks[i].lock);
 	}
 	/*
@@ -8258,7 +8265,7 @@ bail_build:
 	 * see the store bail's ☠ S_top' note. */
 	ft_rekey_free_stop_prime(ft, s_top_prime);
 	/*
-	 * REACHED AFTER THE DETACH TOO: the mark-release reserve loop bails
+	 * REACHED AFTER THE DETACH TOO: the reserve of the last records bails
 	 * here.  So this label owes the same unpublished copies as the
 	 * post-detach bails which goto sweep:
 	 *  - the detach's relocated BP copy;
@@ -8270,10 +8277,11 @@ bail_build:
 	 */
 	ft_rekey_detach_free_unpublished(ft, &detach_rc);
 	/*
-	 * This bail is reachable with a relocated @gst_st.dest already built
-	 * (the marks-reserve ENOMEM above).  @gst_st is zero-initialised, so
-	 * the guard is safe on paths that never grafted.  After the txn, like
-	 * S_top': see the store bail's notes on S_top' and @gst_st.dest.
+	 * This bail is reachable with a relocated @gst_st.dest already built,
+	 * when the reserve of the last records above fails.  @gst_st is
+	 * zero-initialised, so the guard is safe on paths that never grafted.
+	 * After the txn, like S_top': see the store bail's notes on S_top'
+	 * and @gst_st.dest.
 	 */
 	if (gst_st.old_recompacted_node)
 		free_cds_ft_node_unpublished(ft, ft_node_ptr(gst_st.dest));

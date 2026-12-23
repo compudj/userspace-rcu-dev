@@ -48962,7 +48962,8 @@ static struct cds_ft *rrf_create(struct cds_ft_group **group_out,
  * of the rekey corpus (rrf_shape), for both cds_ft_rekey_merge and
  * cds_ft_rekey_graft.  The knob fails ft_flip_txn_reserve as an
  * allocation failure would, sticky out-of-memory mark included.  It
- * reaches the bails after the source detach, such as the marks loop's.
+ * reaches the bails after the source detach, such as the one after the
+ * reserve of the last records.
  *
  * After each op:
  *   - cds_ft_verify is clean.  A bail must release every lock it took:

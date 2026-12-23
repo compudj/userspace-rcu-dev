@@ -3114,9 +3114,9 @@ long cds_ft_fault_plain_late_countdown = -1;
  * failure would.  It latches the engine's sticky out-of-memory mark, as
  * a real failure does (ft_txn_reserve_fault).  The arena and flip-txn
  * counters fail other allocations.  So only this knob reaches the bails
- * after a failed ft_flip_txn_reserve_extra, such as the rekey's marks
- * loop.  A call which must also grow the staged release list consults
- * the knob a second time, for that growth
+ * after a failed ft_flip_txn_reserve_extra, such as the reserve of the
+ * last records of a rekey.  A call which must also grow the staged
+ * release list consults the knob a second time, for that growth
  * (ft_flip_txn_rel_after_reserve).
  */
 long cds_ft_fault_reserve_countdown = -1;

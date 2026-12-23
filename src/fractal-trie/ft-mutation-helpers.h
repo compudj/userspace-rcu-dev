@@ -26144,13 +26144,11 @@ struct ft_glue {
 	 * the whole batch, not one per entry.
 	 *
 	 * ☠ IT LIVES IN THE GLUE STRUCT, NEVER IN @free_list.  That array is
-	 * MALLOC'D past FT_GLUE_FLOOR_FREE.  Several bails run ft_glue_abort
-	 * BEFORE the txn's terminal, and ft_glue_abort finis the glue and
-	 * FREES the array.  ft_rekey_graft_simple_attempt is one case.  It
-	 * hands off at the tombstone sweep.  An -ENOMEM at the marks reserve
-	 * jumps to bail_build, which aborts both glues and only then destroys
-	 * the txn.  A silencer addressed into the array is a write through
-	 * freed heap.
+	 * MALLOC'D past FT_GLUE_FLOOR_FREE, and ft_glue_abort FREES it.  The
+	 * txn's terminal writes the silencer.  A bail which aborts the glue
+	 * before it destroys the txn would then write through freed heap.
+	 * The rekey's bails destroy the txn first, but the flag must not
+	 * depend on that order.
 	 *
 	 * The STRUCT outlives the txn on every path.  The two publish fences
 	 * above already rely on that same lifetime.  So the flag uses a proven
