@@ -4774,8 +4774,9 @@ static int rel_walk(struct cds_ft *ft, struct cds_ft_iter *iter, bool forward,
  * never succeeded would hang rather than pass.
  *
  * Covers the three input shapes a try has to handle: a BOUND-key seek
- * (cached position invalid), an UNSCOPED continuation (served by the tier-1 cell
- * hop, whose two cells are the witness), and a SCOPED continuation (tier-2
+ * (cached position invalid), an UNSCOPED continuation (the cell hop with the
+ * gate down, a descent from the key with the gate up), and a SCOPED
+ * continuation (tier-2
  * descent whose search key comes from the structural up-walk -- the pinned-key
  * path in ft_ineq_pin_search_key).  The retry arm is forced by
  * test_rekey_coherence_relational_fault and exercised for real by the concurrent
@@ -4843,7 +4844,7 @@ static int test_rekey_coherence_relational(void)
 	}
 
 	/*
-	 * 2. Full walks (unscoped: the tier-1 cell hop) and 3. scoped walks
+	 * 2. Full walks (unscoped: see above) and 3. scoped walks
 	 * (prefix_len 7 -> the tier-2 descent + pinned up-walk search key),
 	 * forwards and backwards.
 	 */
@@ -36632,14 +36633,13 @@ out_iter:
  * whose earlier op ended before the gate rose, in the same read-side
  * section.
  *
- * The step from a cell position first spells the search key with two
- * up-walks.  For the empty key, both walks return the length 0 without an
- * underflow.  The step must take this as the empty key, and descend from
- * it.  Before the first try of the step, rte_entry_hook (from
- * test_rekey_epilogue_key) arms rpe_upwalk_hook.  At the next up-walk
- * step, rpe_upwalk_hook moves N20 to (40).  A step which keeps the cell
- * position hops the cells to X, and spells its key after the move:
- * (40 01).
+ * The step from a cell position first spells the search key with an
+ * up-walk.  For the empty key, the walk returns the length 0.  The step
+ * must take this as the empty key, and descend from it.  Before the first
+ * try of the step, rte_entry_hook (from test_rekey_epilogue_key) arms
+ * rpe_upwalk_hook.  At the next up-walk step, rpe_upwalk_hook moves N20 to
+ * (40).  A step which keeps the cell position hops the cells to X, and
+ * spells its key after the move: (40 01).
  *
  * The step must return a result which was right before or after the
  * move:

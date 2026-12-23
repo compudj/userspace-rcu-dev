@@ -2594,83 +2594,36 @@ void ft_ineq_iter_state_restore(struct cds_ft_iter *iter,
 }
 
 /*
- * Will the tier-1 ordered-cell hop serve this call?  Mirrors the gate at the top
- * of cds_ft_lookup_inequality_impl (with seed_from_node false, which every
- * public relational entry passes).  Only used to decide whether the search key
- * gets read at all.  A drift from the real gate costs the hop, never
- * correctness: the descent answers the same relational question.
- */
-static
-bool ft_ineq_cell_hop_applies(const struct cds_ft *ft,
-		const struct cds_ft_iter *iter,
-		enum ft_lookup_inequality mode, enum ft_lookup_limit limit)
-{
-	return (mode == FT_LOOKUP_GT || mode == FT_LOOKUP_LT) &&
-		limit == FT_LOOKUP_LIMIT_NONE &&
-		iter->cache_valid && iter->node &&
-		ft_ord_cell_fastpath_ok(ft, iter);
-}
-
-/*
  * PIN the search key of a CONTINUATION (a relational step taken from the
- * iterator's current position rather than from a set_key bound).
+ * iterator's current position rather than from a set_key bound).  Put the key
+ * at the front of the iterator buffer, and drop the cached position.  Each try
+ * then descends from the root, with the key it reads in that buffer.
  *
- * On a coherence-capable trie there is no in-leaf key.  So ft_iter_read_key()
- * rematerializes the current key STRUCTURALLY by walking the position's parent
- * chain.  That walk is a long multi-read that a move can tear.
+ * On a coherence-capable trie there is no in-leaf key.  The key of a cell
+ * position comes from an up-walk along the parent words.  No move commits
+ * during that walk (see ft_iter_materialize_key).  The walk also runs inside
+ * the try, so the move count would catch one.
  *
- * So the key is derived here, with two up-walks which must agree
- * (ft_iter_upwalk_key_twice).  The key is pinned as a VALUE at the front
- * of the iterator buffer.  The cached position
- * is cleared so that the descent reads that buffer.  This also makes each
- * try a clean top-descent from the root.
- *
- * Returns false when the walks are torn, or when they give a fixed-length
- * group a key of another length.  The caller must then re-derive.
- *
- * Returns true WITHOUT pinning in two cases:
+ * Do nothing in two cases:
  *  - The search key is already a value in the buffer.  This holds for
  *    a LIMIT_FIRST/LAST endpoint and for a trie without cell links.  It
  *    holds too when the iterator has no cached position, as after a
- *    set_key bound.
+ *    set_key bound or when the caller descends from a carried key.
  *  - The cached position has no cell: ft_ord_cell_cursor returns NULL.
- *    The tries then keep the position.  This is sound only because no
- *    move commits while an iterator keeps a position with the gate up
- *    (see ft_iter_spell_key_coherent).
- *
- * A continuation that HAS a carried key never reaches here: the caller turns
- * it into a descent from that key.  This function derives a key for a
- * position that has none.  That is why it must be the two-walk form and not
- * a single materialize.
+ *    The tries then keep the position.  This is sound for the same reason:
+ *    no move commits while an iterator keeps a position with the gate up.
  */
 static
-bool ft_ineq_pin_search_key(struct cds_ft *ft, struct cds_ft_iter *iter,
-		enum ft_lookup_inequality mode, enum ft_lookup_limit limit)
+void ft_ineq_pin_search_key(struct cds_ft *ft, struct cds_ft_iter *iter,
+		enum ft_lookup_limit limit)
 {
-	size_t n;
-	bool torn;
-
-	(void) mode;
-	if (limit != FT_LOOKUP_LIMIT_NONE || !iter->cache_valid || !iter->node)
-		return true;		/* key is a value in iter_key already */
-	if (!ft_iter_upwalk_key_twice(ft, iter, iter_key(iter), &n, &torn))
-		return !torn;		/* torn -> re-derive; else nothing to pin */
-	/*
-	 * In a fixed-length group, a key of another length must not be
-	 * pinned.  Both walks gave this length, so it is not a race.  A valid
-	 * trie has no such key: see ft_iter_spell_key_coherent.  Debug builds
-	 * check it.  A release build returns false, and the caller retries.
-	 */
-	if (ft->group->key_len != CDS_FT_LEN_VARIABLE &&
-			n != ft->group->key_len) {
-		urcu_assert_debug(0);
-		return false;
-	}
-	iter->key_off = 0;		/* the walk moved it to the front */
-	iter->key_len = n;
-	iter->path_len = n + 1;
+	if (limit != FT_LOOKUP_LIMIT_NONE || !iter->cache_valid ||
+			!iter->node || !ft->cell_links ||
+			!ft_ord_cell_cursor(iter))
+		return;
+	ft_iter_materialize_key(iter);
+	iter->path_len = iter->key_len + 1;
 	iter->cache_valid = false;	/* pinned: read the buffer, top-descend */
-	return true;
 }
 
 /*
@@ -2756,18 +2709,12 @@ enum cds_ft_status ft_ineq_in_tries(struct cds_ft *ft, struct cds_ft_iter *iter,
 	ft_move_tries_begin(&mt);
 	for (;;) {
 		ft_move_try_begin(ft, &t);
-		/*
-		 * A pin fails only if its two walks disagree or give a wrong
-		 * length.  A valid trie gives no such pin on every try: see
-		 * ft_iter_spell_key_coherent.
-		 */
-		if (ft_ineq_pin_search_key(ft, iter, mode, limit)) {
-			ft_witness_init_try(&wit, &t);
-			st = cds_ft_lookup_inequality_impl_shared(ft, iter,
-					mode, limit, false, false, &wit);
-			if (caa_likely(ft_lookup_try_ok(ft, &t, &wit)))
-				break;
-		}
+		ft_ineq_pin_search_key(ft, iter, limit);
+		ft_witness_init_try(&wit, &t);
+		st = cds_ft_lookup_inequality_impl_shared(ft, iter, mode,
+				limit, false, false, &wit);
+		if (caa_likely(ft_lookup_try_ok(ft, &t, &wit)))
+			break;
 		ft_ineq_iter_state_restore(iter, &in);
 		(void) ft_move_try_failed(ft, &mt);
 	}

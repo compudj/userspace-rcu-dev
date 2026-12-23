@@ -357,11 +357,6 @@ size_t ft_rebuild_key_upwalk_ext(const struct cds_ft *ft,
 	 * read from @cell, not through this pointer.  Its writer stores the
 	 * byte before it publishes the parent (ft_set_parent_at), so only an
 	 * acquire here orders the byte read after this load.
-	 *
-	 * The acquires also order the two walks of ft_iter_upwalk_key_twice.
-	 * Each parent-word load of the second walk comes after every
-	 * parent-word load of the first.  Do not relax them: the two walks
-	 * could then overlap, and their agreement would prove nothing.
 	 */
 	nf = ft_parent_node(ft_load_acquire_resolved(cell->parent));
 	/*
@@ -558,8 +553,7 @@ size_t ft_rebuild_key_upwalk_ext(const struct cds_ft *ft,
 		{
 			/*
 			 * ACQUIRE: see the head's parent load above.  It
-			 * orders the incoming byte, and the two walks of
-			 * ft_iter_upwalk_key_twice.
+			 * orders the incoming byte.
 			 */
 			struct cds_ft_inode_flag *parent =
 				ft_parent_node(ft_load_acquire_resolved(
@@ -660,7 +654,7 @@ size_t ft_iter_upwalk_into_buf(struct cds_ft_iter *iter)
  * During a move, an op can start with @ord_cell_node set.  This happens
  * when an earlier op of the same read-side section ended before the gate
  * rose.  This is safe: the gate waits a grace period for that section
- * before any move commits.  See ft_iter_spell_key_coherent.
+ * before any move commits.  See ft_iter_materialize_key.
  */
 static inline_lookup
 bool ft_iter_key_from_upwalk(const struct cds_ft_iter *iter)
@@ -716,6 +710,12 @@ const uint8_t *ft_iter_read_key(const struct cds_ft_iter *iter)
 
 			if (cell && (n = ft_rebuild_key_upwalk(iter->ft, cell,
 					iter_key(iter), max_len)) != 0) {
+				/*
+				 * The caller copies @group->key_len bytes from
+				 * here.  A shorter key would make it read past
+				 * the buffer.
+				 */
+				urcu_assert_debug(n == group->key_len);
 				((struct cds_ft_iter *) iter)->key_off =
 					max_len - n;
 				return iter_key(iter) + (max_len - n);
@@ -774,207 +774,40 @@ size_t ft_iter_resolve_key_len(struct cds_ft_iter *iter)
 }
 
 /*
- * Derive the CURRENT position's key from the structure, twice.  Accept it only
- * if both walks agree.  The acquires of ft_rebuild_key_upwalk_ext order the
- * second walk after the first.  On success @out[0 .. *@out_len) holds the
- * key, moved to the front.  @torn separates "the walks disagreed"
- * (re-derive) from "no cell to walk from".
+ * Copy the current key to the front of iter_key, as a value.  It then survives
+ * the loss of the position (UNCACHED auto-invalidate, bind, any cache_valid
+ * clear).  The key comes from one of three places (ft_iter_read_key):
+ *  - the leaf (ft_iter_key_referenced);
+ *  - an up-walk from the cell of the position (ft_iter_key_from_upwalk);
+ *  - iter_key itself.  Nothing changes when it is already at the front.
  *
- * A walk which underflows counts as torn.  A walk which returns 0 without
- * an underflow spelled the empty key, a key of length 0.
- *
- * The check compares the key bytes, not the nodes the walks visit.  So it
- * does not prove that no move committed during a walk.  Two walks can each
- * be torn by a different move, and still return the same wrong key.  This
- * is safe because no caller walks while a move can commit: see
- * ft_iter_spell_key_coherent.
- *
- * Each walk relies on one fact: the incoming byte of a node which readers
- * reach never changes (ft_meta_incoming_byte_place).
- *
- * On failure @out holds the bytes of the second walk.  The caller must
- * overwrite or restore them: ft_iter_spell_key_coherent walks again, and
- * ft_ineq_in_tries restores the state it saved.
- */
-static inline_lookup
-bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
-		uint8_t *out, size_t *out_len, bool *torn)
-{
-	size_t max_len = ft->group->max_key_len;
-	uint8_t first_pass[FT_MAX_KEY_LEN];
-	struct ft_ord_cell *cell;
-	bool uf1 = false, uf2 = false;
-	size_t n1, n2;
-
-	*torn = false;
-	/*
-	 * Cell-sourced: the up-walk starts at the head's cell.  A list-off
-	 * trie does not need it.  Its iter_key is never by reference (see
-	 * ft_iter_key_referenced).  So the previous descent already wrote
-	 * the search key there as a VALUE, and that value is the carried
-	 * key.
-	 */
-	if (!ft->cell_links)
-		return false;
-	cell = ft_ord_cell_cursor(iter);
-	if (!cell)
-		return false;
-	n1 = ft_rebuild_key_upwalk_ext(ft, cell, first_pass, max_len, &uf1);
-	cell = ft_ord_cell_cursor(iter);
-	/*
-	 * A missing cell for the second walk counts as torn.  A walk from
-	 * no cell returns 0 without an underflow, as for the empty key.  So
-	 * after an empty first key, it would count as agreement.
-	 */
-	if (caa_unlikely(!cell)) {
-		*torn = true;
-		return false;
-	}
-	n2 = ft_rebuild_key_upwalk_ext(ft, cell, out, max_len, &uf2);
-	/*
-	 * With no move during the walks, both walks underflow only on a
-	 * key too long for the group.  That is a state of the trie, not a
-	 * race.  The caller would retry forever (see
-	 * ft_iter_spell_key_coherent).
-	 */
-	urcu_assert_debug(!(uf1 && uf2));
-	if (uf1 || uf2 || n1 != n2 || memcmp(first_pass + (max_len - n1),
-			out + (max_len - n2), n1) != 0) {
-		*torn = true;
-		return false;
-	}
-	memmove(out, out + (max_len - n2), n2);
-	*out_len = n2;
-	return true;
-}
-
-/*
- * Spell the key of @iter's cell position into the front of iter_key, with
- * two up-walks which must agree (ft_iter_upwalk_key_twice).  The caller
- * runs this while the move gate is up.
- *
- * One up-walk reads one parent word per level.  A move which commits
- * between two reads makes the walk join bytes from before and after it:
- * a key the position never had.  The step would then start from that key, and
- * no check of the step itself would see it.
- *
- * Today no move commits during the walks.  A cell position exists while
- * the gate is up only in these cases:
- *  - The position was kept by an op which ended before the gate rose, in
- *    the same read-side section.  The gate waits a grace period for that
- *    section before any move commits.  Each op ends in
- *    iter_auto_invalidate_cache, which drops the position while the gate
- *    is up.  So no later position is kept.
- *  - An op in the same section lands on a cell from such a position.
- *    No other op lands on a cell while the gate is up:
- *    cds_ft_lookup_first and _last skip the O(1) endpoint
- *    (ft_ord_endpoint_moving), and ft_ineq_in_tries descends from the key.
- * An always-coherent trie keeps no position: its gate is always up.
+ * NO MOVE COMMITS DURING THE UP-WALK.  The walk reads one parent word per
+ * level, so a move in the middle would join bytes from before and after it.
+ * But a cell position starts from an op which found the gate down
+ * (ft_move_active), in the current read-side section.  A gate which rises
+ * later waits for that section, with a grace period, before any move commits.
+ * An op which finds the gate up starts no cell position:
+ *  - cds_ft_lookup_first and _last skip the O(1) endpoint
+ *    (ft_ord_endpoint_moving);
+ *  - ft_ineq_in_tries descends from the key.
+ * It can still hop from a position which the section already had
+ * (ft_rank_walk_try_step).  The same grace period covers that hop.
+ * An always-coherent trie keeps no position: there, the gate counts as
+ * always up.
  *
  * Two rules keep this true:
  *  - Every public iterator op which changes the position must end in
- *    iter_auto_invalidate_cache, as the first case above says.  On an
- *    always-coherent trie, nothing else drops the position.  A new op
- *    without it breaks the argument above.
+ *    iter_auto_invalidate_cache.  It drops the position while the gate is up.
+ *    On an always-coherent trie, nothing else drops it.
  *  - A QSBR thread must not keep a cached position across its own call to
- *    a bulk op, as across any other quiescent state.  The bulk op waits
- *    for the grace period of the gate, and that wait is a quiescent state
- *    of the calling thread.  So the grace period does not wait for the
- *    caller's own section.  The gate aborts a bulk op called inside a
- *    read-side section, but it cannot see a QSBR read-side section.
+ *    a bulk op or to cds_ft_rekey_hold_sync, as across any other quiescent
+ *    state.  Both wait, and the wait is a quiescent state of the calling
+ *    thread.  So a grace period does not wait for the caller's own section.
+ *    These calls abort inside a read-side section, but they cannot see a
+ *    QSBR read-side section.
  *
- * So the second walk is a guard for a future caller which walks during a
- * move.  That caller needs more: check the move count around the
- * walks (see THE MOVE COUNT).  These cases already count as torn:
- *  - the two walks give lengths which differ;
- *  - a walk underflows;
- *  - in a fixed-length group, the key has another length.
- * The loop retries while the move window stays the same.  Once the window
- * ends, one walk is coherent (ft_move_window).
- *
- * The last two cases are not races.  They are states of the trie: a key
- * too long for the group, or a key of the wrong length.  Both walks see
- * them, and so does every retry.  A torn result leaves the loop only
- * when the move window changes:
- *  - On an always-coherent trie, the window is always 1.  The loop would
- *    spin forever.
- *  - On a gated trie, the loop ends when the mover lowers the gate.  If
- *    the mover waits for a grace period before that, it waits for this
- *    reader.  Reader and mover would wait for each other forever.
- * ft_ineq_in_tries() does not look at the window.  With such a key, it
- * would spin forever on both kinds of trie.
- * Today a valid trie has neither state.  Insert refuses a key longer than
- * the group allows.  Rekey refuses a move whose keys would grow too long,
- * and any change of length in a fixed-length group.  Merge refuses
- * prefixes of different lengths in a fixed-length group.  Debug builds
- * check it: two walks which agree must not give one of these keys
- * (ft_iter_upwalk_key_twice and below).
- *
- * Return false in these cases.  The caller then takes the one-walk path.
- *  - There is no cell position to spell.
- *  - The window has ended, and the one walk returns 0: an underflow, or
- *    the empty key.
- *
- * Once the window has ended, in a fixed-length group, the one walk must
- * give a key of the group's length.  A valid trie has no other key, and
- * debug builds check it.  A release build keeps such a key with its own
- * length, and returns true.  The op then refuses the length.  The
- * one-walk path is not safe with it: it would copy the group's length
- * from a shorter key, and read past the end of iter_key.
- */
-static __attribute__((noinline, cold))
-bool ft_iter_spell_key_coherent(struct cds_ft *ft, struct cds_ft_iter *iter)
-{
-	size_t max_len = ft->group->max_key_len;
-	unsigned long window, cur;
-	struct ft_ord_cell *cell;
-	bool torn;
-	size_t n;
-
-	window = ft_move_window(ft);
-	for (;;) {
-		if (ft_iter_upwalk_key_twice(ft, iter, iter_key(iter), &n,
-				&torn)) {
-			/* A fixed-length group: see ft_ineq_pin_search_key. */
-			if (ft->group->key_len == CDS_FT_LEN_VARIABLE ||
-					n == ft->group->key_len)
-				break;
-			/* The walks agreed: a state, see above. */
-			urcu_assert_debug(0);
-			torn = true;
-		}
-		if (!torn)
-			return false;
-		cur = ft_move_window(ft);
-		if (!cur || cur != window) {
-			cell = ft_ord_cell_cursor(iter);
-			n = ft_rebuild_key_upwalk(ft, cell, iter_key(iter),
-					max_len);
-			if (!n)
-				return false;
-			memmove(iter_key(iter), iter_key(iter) + (max_len - n),
-				n);
-			break;
-		}
-	}
-	/* A fixed-length group: see the end of the comment above. */
-	urcu_assert_debug(ft->group->key_len == CDS_FT_LEN_VARIABLE ||
-			n == ft->group->key_len);
-	iter->key_off = 0;
-	iter->key_len = n;
-	iter->path_len = n + 1;
-	return true;
-}
-
-/*
- * Copy a live leaf-referenced key into iter_key so it survives the position
- * being detached (UNCACHED auto-invalidate, bind, any cache_valid clear).
- * This is a no-op self-copy when the key is already a value there.  Bytes
- * are ordinal (ft_iter_key_referenced requires an identity map).
- *
- * On a trie with rekey, while a move can be in flight, the key of a cell
- * position comes from an up-walk.  Spell it with two up-walks which must
- * agree (ft_iter_spell_key_coherent).
+ * A caller which cannot rely on this must check the move count around the
+ * walk (see THE MOVE COUNT).
  *
  * Resolve the length first.  A deferred-length position then materializes
  * both the key and the length before its node is dropped.
@@ -985,11 +818,6 @@ void ft_iter_materialize_key(struct cds_ft_iter *iter)
 	size_t klen;
 	const uint8_t *cur;
 
-	if (caa_unlikely(iter->ft->rekey_coherence) &&
-			ft_iter_key_from_upwalk(iter) &&
-			ft_move_active(iter->ft) &&
-			ft_iter_spell_key_coherent(iter->ft, iter))
-		return;
 	klen = ft_iter_resolve_key_len(iter);
 	cur = ft_iter_read_key(iter);
 

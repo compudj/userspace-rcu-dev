@@ -239,8 +239,8 @@ enum cds_ft_status cds_ft_eager_lookup_key(struct cds_ft *ft,
 /*
  * REKEY-coherent candidate lookup specializations, installed on
  * ft->lookup_candidate_key_fn when ft->rekey_coherence.  With no move in
- * flight, they call the plain specialization.  Otherwise they run the two
- * descents above in candidate mode.
+ * flight, they call the plain specialization.  Otherwise they run the
+ * lookup in tries, in candidate mode (ft_lookup_in_tries()).
  */
 static
 enum cds_ft_status ft_lookup_cand_coherent_sc(struct cds_ft *ft,

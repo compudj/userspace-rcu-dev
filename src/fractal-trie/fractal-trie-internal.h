@@ -3480,16 +3480,9 @@ struct cds_ft {
 	 * of moves costs ~one GP in total.  This is the batching shape of
 	 * src/urcu-call-rcu-impl.h's splice + single synchronize_rcu.  Access
 	 * only through ft_move_gate_enter / ft_move_gate_exit /
-	 * ft_move_active / ft_move_window.
+	 * ft_move_active.
 	 */
 	unsigned long move_active;
-	/*
-	 * The number of the current move window, never 0.  Each raise
-	 * stores a new number in @move_active.  So a lowering followed by a
-	 * new raise still changes the value which a reader sees
-	 * (ft_iter_spell_key_coherent).  Written under @move_gate_lock.
-	 */
-	unsigned long move_window;
 	pthread_mutex_t move_gate_lock;
 	pthread_cond_t move_gate_cond;
 	unsigned long move_gate_nr;	/* COHERENT holders (rekey) */
@@ -5849,27 +5842,6 @@ bool ft_move_active(const struct cds_ft *ft)
 }
 
 /*
- * Return the current move window, for a reader on the coherent path
- * (ft_iter_spell_key_coherent).  Return 0 once the gate is
- * lowered, otherwise the window's number (@move_window).  The acquire
- * pairs with the releases in ft_bulk_gate_enter_gp and ft_bulk_gate_exit.
- * So a reader which finds 0, or a value other than the one it started
- * with, sees every flip of the window which has ended.
- */
-static inline
-unsigned long ft_move_window(const struct cds_ft *ft)
-{
-	/*
-	 * This gate takes no grace period, so a later move does not wait
-	 * for the reader.  Return a constant: the reader then retries until
-	 * its two walks agree.
-	 */
-	if (ft->rekey_always_coherent)
-		return 1;
-	return uatomic_load(&ft->move_active, CMM_ACQUIRE);
-}
-
-/*
  * THE MOVE COUNT (struct cds_ft::move_count).  A rekey publishes all its
  * changes with one flip of a selector (<urcu/rcu-txn-sw.h>).  It records the
  * move count in the same commit, from m to m + 2 (ft_move_count_record()).
@@ -6344,10 +6316,8 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 			FT_BG_TALLY(ft_bg_gp_saved);
 	}
 	if (kind == FT_BULK_COHERENT && ft->move_gate_nr++ == 0) {
-		if (++ft->move_window == 0)
-			ft->move_window = 1;
-		/* Release: see ft_move_window. */
-		uatomic_store(&ft->move_active, ft->move_window, CMM_RELEASE);
+		/* The grace period makes the raise safe: see @move_active. */
+		uatomic_store(&ft->move_active, 1, CMM_RELEASE);
 		/*
 		 * A READER word, so every mode that has a reader to TRANSITION
 		 * needs the fence.  An exclusive trie has no concurrent
@@ -6718,7 +6688,7 @@ void ft_bulk_gate_exit(struct cds_ft *ft, enum ft_bulk_kind kind)
 		urcu_assert_debug(!ft_flip_txn_open_nr);
 #endif
 	if (kind == FT_BULK_COHERENT && --ft->move_gate_nr == 0) {
-		/* Release: see ft_move_window. */
+		/* Release: see ft_move_active. */
 		uatomic_store(&ft->move_active, 0, CMM_RELEASE);
 	}
 	/*

@@ -1643,11 +1643,11 @@ void ft_iter_restart(struct cds_ft_iter *iter, const uint8_t *key, size_t len,
 /*
  * The relative form of ft_rank_run(), for skip_forward and skip_reverse.
  * They start from @iter's key and overwrite @iter with the result.  So
- * during a move, put the start key at the front of the buffer while the
- * position still spells it, and restore it before each try.
- * ft_iter_materialize_key spells it with two up-walks which must agree
- * (ft_iter_spell_key_coherent).  This runs before the first try, so the move
- * count does not cover it.
+ * during a move, copy the start key to the front of the buffer first, and
+ * restore it before each try.
+ *
+ * The copy runs before the first try, so the move count does not cover it.
+ * It needs no check: no move commits during it (see ft_iter_materialize_key).
  */
 static
 void ft_rank_skip_run(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -1665,12 +1665,6 @@ void ft_rank_skip_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 	size_t len;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
-	/*
-	 * Spell the start key with two up-walks before the length check.  On a
-	 * variable-length group, the check resolves the length with one
-	 * up-walk.  ft_iter_materialize_key would then keep the key of that
-	 * single walk.
-	 */
 	moving = ft_move_active(ft);
 	if (moving)
 		ft_iter_materialize_key(iter);
