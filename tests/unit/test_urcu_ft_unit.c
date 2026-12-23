@@ -134,9 +134,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (621 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (622 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (541 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (542 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -69299,6 +69299,66 @@ static int test_get_key_in_bulk_op(void)
 	return ret;
 }
 
+/*
+ * cds_ft_node_get_key on a node just removed from an exclusive trie returns
+ * NOT_FOUND.  Such a trie frees the cell of the key and its holder at once, so
+ * the call must see the removal before it walks up from them.  "ab" and "ac"
+ * share a holder.  Removing "ab" leaves the holder with one child, and frees
+ * it.
+ */
+static int test_get_key_removed_exclusive(void)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	int list, ret = 0;
+
+	for (list = 0; list < 2; list++) {
+		static const char *const keys[3] = { "ab", "ac", "b" };
+		struct ft_test_node *n[3];
+		enum cds_ft_status s;
+		struct cds_ft *ft;
+		uint8_t k[256];
+		size_t len = 0;
+		int i;
+
+		if (cds_ft_group_attr_create(&attr) < 0 ||
+		    cds_ft_group_attr_set_ordered_list(attr, list) < 0 ||
+		    cds_ft_group_create(attr, &group) < 0 ||
+		    cds_ft_create(group, NULL, &ft) < 0 ||
+		    cds_ft_iter_create(ft, &iter) < 0)
+			abort();
+		cds_ft_group_attr_destroy(attr);
+		cds_ft_make_exclusive(ft);
+		rcu_read_lock();
+		for (i = 0; i < 3; i++) {
+			n[i] = node_alloc(i);
+			if (cds_ft_insert(ft, (const uint8_t *) keys[i],
+					strlen(keys[i]), &n[i]->node) !=
+					CDS_FT_STATUS_OK)
+				abort();
+		}
+		cds_ft_iter_set_key(iter, (const uint8_t *) "ab", 2);
+		if (cds_ft_lookup(ft, iter) != CDS_FT_STATUS_OK ||
+				cds_ft_remove(ft, iter, &n[0]->node) !=
+					CDS_FT_STATUS_OK)
+			abort();
+		s = cds_ft_node_get_key(ft, &n[0]->node, k, sizeof(k), &len);
+		rcu_read_unlock();
+		if (s != CDS_FT_STATUS_NOT_FOUND) {
+			fprintf(stderr, "get_key_removed_exclusive: list %d: "
+				"%s, %zu bytes\n", list,
+				cds_ft_status_to_string(s), len);
+			ret = -1;
+		}
+		node_free(n[0]);
+		cds_ft_iter_destroy(iter);
+		if (drain_and_destroy(ft, group) < 0)
+			ret = -1;
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -69444,6 +69504,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_cell_get_key_in_compact_commit);
 	RUN_TEST(test_get_key_torn_by_rekeys);
 	RUN_TEST(test_get_key_in_bulk_op);
+	RUN_TEST(test_get_key_removed_exclusive);
 	RUN_TEST(test_list_off_ops);
 	RUN_TEST(test_lookup_nth_basic);
 	RUN_TEST(test_lookup_nth_last);

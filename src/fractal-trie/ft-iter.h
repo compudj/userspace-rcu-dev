@@ -1187,6 +1187,14 @@ enum ft_key_walk ft_key_upwalk_try(const struct cds_ft *ft,
 
 	ft_move_try_begin(ft, &t);
 	if (node) {
+		/*
+		 * An exclusive trie frees the cell and the holder of a removed
+		 * node at once.  So do not walk from them.  On a shared trie, a
+		 * node can also be removed during the walk: see the same check
+		 * below.
+		 */
+		if (ft_node_is_removed_resolved(node))
+			return FT_KEY_WALK_NOT_FOUND;
 		prev = ft_ext_head_prev(ft, (struct cds_ft_node *) node, NULL,
 				false);
 		if (!prev)
