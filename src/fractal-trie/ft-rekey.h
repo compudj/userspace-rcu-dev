@@ -4808,10 +4808,12 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	}
 	/*
 	 * Non-buildable outcomes, mapped to the driver's contract.
-	 *   - OOM or a lost split-fence race: the build has published
-	 *     NOTHING.  On the RETRY arm it has not even marked the
-	 *     compressed node.  Each is the clean transient the caller
-	 *     re-descends on.
+	 *   - RETRY, a refused lock or a stale plan: transient.  The caller
+	 *     re-descends.
+	 *   - OOM: terminal.  The caller returns MEMORY_ERROR.
+	 *     In both cases, the build has published nothing.  It may have
+	 *     fenced the compressed node and built nodes.  bail_build
+	 *     releases the fence and frees the nodes.
 	 *   - An occupied graft point: the permanent shape error.  The
 	 *     up-front dst probe already rejects it for the shapes it can
 	 *     prove.  This is the same answer for the rest.

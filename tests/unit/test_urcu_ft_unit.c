@@ -49163,7 +49163,9 @@ extern unsigned long cds_ft_cov_rekey_fill_enomem;
  *   - reserve: a record reservation fails
  *     (cds_ft_fault_reserve_countdown);
  *   - adopt: the merge's collect of the nodes it adopts, before the
- *     rank re-state walk, fails (cds_ft_fault_adopt_countdown).
+ *     rank re-state walk, fails (cds_ft_fault_adopt_countdown);
+ *   - lock: one lock take is refused.  cds_ft_fault_lock_countdown
+ *     lists the takes it covers.  The op retries, so it must succeed.
  *
  * The dump holds every node reachable from the root, byte for byte, with
  * its metadata, the app nodes of the duplicate chains, the ordered list
@@ -49190,7 +49192,8 @@ extern unsigned long cds_ft_cov_rekey_fill_enomem;
  * on with uncounted depth 3).  It reports, per setting, the failed
  * commits on each route (cds_ft_cov_rekey_commit_fail) and each fold
  * mode.  It fails if a route, or a fold mode other than
- * FT_REKEY_FOLD_NONE, got no failed commit.
+ * FT_REKEY_FOLD_NONE, got no failed commit.  It also fails if no lock
+ * take was refused.
  */
 struct rfc_setting {
 	bool fine, list;
@@ -49203,11 +49206,12 @@ enum rfc_knob {
 	RFC_ALLOC,
 	RFC_RESERVE,
 	RFC_ADOPT,
+	RFC_LOCK,
 	RFC_NR_KNOB,
 };
 
 static const char *const rfc_knob_name[RFC_NR_KNOB] = {
-	"commit", "commit-oom", "alloc", "reserve", "adopt",
+	"commit", "commit-oom", "alloc", "reserve", "adopt", "lock",
 };
 
 static struct {
@@ -49381,6 +49385,7 @@ static long *rfc_knob_word(enum rfc_knob k)
 	case RFC_COMMIT_OOM:	return &cds_ft_fault_commit_countdown;
 	case RFC_ALLOC:		return &cds_ft_fault_alloc_countdown;
 	case RFC_ADOPT:		return &cds_ft_fault_adopt_countdown;
+	case RFC_LOCK:		return &cds_ft_fault_lock_countdown;
 	default:		return &cds_ft_fault_reserve_countdown;
 	}
 }
@@ -49613,7 +49618,8 @@ static int test_rekey_failed_commit_unchanged(void)
 						if (st == CDS_FT_STATUS_OK)
 							continue;
 						terminal[knob]++;
-						if (st != CDS_FT_STATUS_MEMORY_ERROR) {
+						if (st != CDS_FT_STATUS_MEMORY_ERROR ||
+								knob == RFC_LOCK) {
 							fprintf(stderr, "seed %lu: knob %s n=%ld: status %s\n",
 								seed, rfc_knob_name[knob], n,
 								cds_ft_status_to_string(st));
@@ -49668,10 +49674,10 @@ static int test_rekey_failed_commit_unchanged(void)
 		rfc.other_ret, rfc.extra, rfc.max_op_calls, rfc.diffs, rfc.heat_counted);
 	diag("rekey failed commit: knob fired/terminal ops: commit %lu/%lu, "
 		"commit-oom %lu/%lu, alloc %lu/%lu, reserve %lu/%lu, "
-		"adopt %lu/%lu; graft-point store ENOMEM %lu",
+		"adopt %lu/%lu, lock %lu/%lu; graft-point store ENOMEM %lu",
 		fired_n[0], terminal[0], fired_n[1], terminal[1],
 		fired_n[2], terminal[2], fired_n[3], terminal[3],
-		fired_n[4], terminal[4],
+		fired_n[4], terminal[4], fired_n[5], terminal[5],
 		uatomic_read(&cds_ft_cov_rekey_store_enomem) - so0);
 	diag("rekey failed commit: fold modes over all settings: none %lu "
 		"drop %lu promote %lu replace %lu collapse %lu",
@@ -49680,10 +49686,12 @@ static int test_rekey_failed_commit_unchanged(void)
 	if (!ret && (rfc.diffs || uatomic_read(
 			&cds_ft_cov_rekey_store_enomem) == so0 ||
 			terminal[RFC_ADOPT] == 0 ||
-			terminal[RFC_ADOPT] != fired_n[RFC_ADOPT])) {
+			terminal[RFC_ADOPT] != fired_n[RFC_ADOPT] ||
+			fired_n[RFC_LOCK] == 0)) {
 		fprintf(stderr, "rekey failed commit: a dump changed, no "
-			"graft-point store ran out of memory, or the adopt "
-			"collect never failed an op\n");
+			"graft-point store ran out of memory, the adopt "
+			"collect never failed an op, or no lock take was "
+			"refused\n");
 		ret = -1;
 	}
 	return ret;

@@ -3636,11 +3636,11 @@ retry_merge:
 	if (prep == FT_GRAFT_PREP_RETRY) {
 		/*
 		 * A fence miss on the compressed divergence node @cn.  It is
-		 * the only -EAGAIN here: the other arms need @old_dir_replace,
-		 * which only the rekey sets.  Nothing was built, so the
-		 * re-descend is clean.  Before the unlink, both tries are as
-		 * they were.  After it, src is empty and this op owns
-		 * @payload.
+		 * the only cause here: the others need @old_dir_replace or
+		 * @record_only, which only the rekey sets.  Nothing was
+		 * built, so the re-descend is clean.  Before the unlink, both
+		 * tries are as they were.  After it, src is empty and this op
+		 * owns @payload.
 		 *
 		 * The fence refuses a held or dirty word (LOCK, PROXY or
 		 * TOMBSTONE), or the lock knob.  At rest, only a peer leaves

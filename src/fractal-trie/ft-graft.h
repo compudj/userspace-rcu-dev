@@ -1501,8 +1501,10 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 		branch = ft_build_branch(ft, key, i, key_len, graft_payload,
 				graft_external_count, displaced != NULL, glue,
 					ft_glue_plain(glue));
+		/* A refused lock also returns NULL: see glue->absorb_miss. */
 		if (!branch)
-			return CDS_FT_STATUS_MEMORY_ERROR;
+			return glue->absorb_miss ? CDS_FT_STATUS_BUSY_ERROR :
+				CDS_FT_STATUS_MEMORY_ERROR;
 
 		if (displaced) {
 			struct cds_ft_metadata *bm =
@@ -2324,10 +2326,13 @@ enum ft_graft_prep {
 	FT_GRAFT_PREP_OOM,	/* allocation failed; caller runs glue_abort */
 	FT_GRAFT_PREP_RETRY,	/* re-descend; caller runs glue_abort.  On a
 				 * fence miss, nothing is built and @cn is
-				 * not marked.  The rekey's other -EAGAIN
-				 * returns of ft_split_compressed_graft_build
-				 * come after the fence, and may have built
-				 * nodes. */
+				 * not marked.  Two other causes come after
+				 * the fence, and may leave built nodes.
+				 * Only the rekey meets them:
+				 * - the other -EAGAIN returns of
+				 *   ft_split_compressed_graft_build;
+				 * - a refused lock on a node which the
+				 *   build absorbs (glue->absorb_miss). */
 };
 
 #ifdef FEATURE_FT_FAULT_INJECT
@@ -2390,7 +2395,12 @@ enum ft_graft_prep ft_graft_build(struct cds_ft *ft,
 					d, key, key_len, j, payload, src_count,
 					glue, outer);
 
-				if (bret == -EAGAIN)
+				/*
+				 * Retry on a refused lock too.  The build
+				 * returns -ENOMEM for it, and sets
+				 * @absorb_miss to tell the two apart.
+				 */
+				if (bret == -EAGAIN || (bret && glue->absorb_miss))
 					return FT_GRAFT_PREP_RETRY;
 				if (bret)
 					return FT_GRAFT_PREP_OOM;
@@ -3287,10 +3297,11 @@ retry_attach:
 			 * peer owns @cn.  It is splitting, growing or
 			 * recompacting it, or changing cn->child.
 			 *
-			 * Here this can only be the fence miss: the other
-			 * -EAGAIN arms of ft_split_compressed_graft_build need
-			 * @old_dir_replace, which only the rekey sets.  On a
-			 * fence miss, nothing is built and @cn is not marked.
+			 * Here this can only be the fence miss.  The other
+			 * causes of FT_GRAFT_PREP_RETRY need
+			 * @old_dir_replace or @record_only, which only the
+			 * rekey sets.  On a fence miss, nothing is built and
+			 * @cn is not marked.
 			 * Had an arm built a node or marked @cn, ft_glue_abort
 			 * below would still free it or release the mark.  dst
 			 * is byte-for-byte unchanged.  src is pristine: its
