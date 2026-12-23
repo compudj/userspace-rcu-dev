@@ -54,6 +54,18 @@
 
 #include "tap.h"
 
+/* Count the entries of @ft, and stop the test when the count fails. */
+static unsigned long ft_test_count_entries(struct cds_ft *ft)
+{
+	unsigned long count;
+
+	if (cds_ft_count_entries(ft, &count) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "cds_ft_count_entries failed\n");
+		abort();
+	}
+	return count;
+}
+
 /*
  * cds_ft_make_exclusive must not be called inside a read-side section
  * of the trie's flavor.  The library checks this in debug builds, but
@@ -811,7 +823,7 @@ static int test_writer_lock_mode_coarse(void)
 			return -1;
 		}
 	}
-	cnt = cds_ft_count_entries(ft);
+	cnt = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (cnt != 64) {
 		fprintf(stderr, "coarse lock-mode: count %lu != 64 after inserts\n",
@@ -877,7 +889,7 @@ static int test_writer_lock_mode_fine(void)
 			return -1;
 		}
 	}
-	cnt = cds_ft_count_entries(ft);
+	cnt = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (cnt != 256) {
 		fprintf(stderr, "fine lock-mode: count %lu != 256 after inserts\n",
@@ -953,7 +965,7 @@ static int test_cow_stop_root_inplace(void)
 			return -1;
 		}
 	}
-	cnt = cds_ft_count_entries(ft);
+	cnt = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (cnt != COW_NG * 2) {
 		fprintf(stderr, "cow-stop: count %lu != %d after inserts\n",
@@ -991,7 +1003,7 @@ static int test_cow_stop_root_inplace(void)
 			return -1;
 		}
 		rcu_read_lock();
-		if (cds_ft_count_entries(ft) != COW_NG * 2) {
+		if (ft_test_count_entries(ft) != COW_NG * 2) {
 			rcu_read_unlock();
 			fprintf(stderr, "cow-stop: count changed after iter %d\n", iter);
 			drain_and_destroy(ft, group);
@@ -1134,7 +1146,7 @@ static int test_rekey_graft_simple(void)
 
 	rcu_read_lock();
 	/* Total count unchanged: 4 moved subtree keys + RK_NSIB siblings + 2 dst leaves. */
-	cnt = cds_ft_count_entries(ft);
+	cnt = ft_test_count_entries(ft);
 	if (cnt != RK_NSUB + RK_NSIB + 2) {
 		rcu_read_unlock();
 		fprintf(stderr, "rekey-graft: count %lu != %d after move\n",
@@ -2409,7 +2421,7 @@ static int test_rekey_merge_collide_dst(void)
 	 * would hide a lost chain end behind an expected decrease.  The external
 	 * node count is what must be conserved.
 	 */
-	cnt_before = cds_ft_count_entries(ft);
+	cnt_before = ft_test_count_entries(ft);
 	rcu_read_unlock();
 
 	rc = _cds_ft_debug_rekey_graft_simple(ft, src_key, 2, dst_key, 2);
@@ -2424,7 +2436,7 @@ static int test_rekey_merge_collide_dst(void)
 		goto out;
 	}
 	rcu_read_lock();
-	cnt_after = cds_ft_count_entries(ft);
+	cnt_after = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (cnt_after != cnt_before) {
 		fprintf(stderr, "rekey-collide: entry count %lu != %lu -- a chain end "
@@ -2553,7 +2565,7 @@ static int test_rekey_graft_liston(void)
 	}
 
 	rcu_read_lock();
-	cnt = cds_ft_count_entries(ft);
+	cnt = ft_test_count_entries(ft);
 	if (cnt != RK_NSUB + RK_NSIB + 2) {
 		rcu_read_unlock();
 		fprintf(stderr, "rekey-graft list-on: count %lu != %d after move\n",
@@ -2665,7 +2677,7 @@ static int test_rekey_graft_liston(void)
 			return -1;
 		}
 		rcu_read_lock();
-		if (cds_ft_count_entries(ft) != RK_NSUB + RK_NSIB + 2) {
+		if (ft_test_count_entries(ft) != RK_NSUB + RK_NSIB + 2) {
 			rcu_read_unlock();
 			fprintf(stderr, "rekey-graft list-on: count changed after adjacency "
 				"reject\n");
@@ -2751,9 +2763,9 @@ static int rkx_check(struct cds_ft *ft, uint8_t top, const char *what)
 	}
 	rkx_keys(top, expect);
 	rcu_read_lock();
-	if (cds_ft_count_entries(ft) != RKX_NKEYS) {
+	if (ft_test_count_entries(ft) != RKX_NKEYS) {
 		fprintf(stderr, "rekey-graft cross-junction: count %lu != %d (%s)\n",
-			cds_ft_count_entries(ft), RKX_NKEYS, what);
+			ft_test_count_entries(ft), RKX_NKEYS, what);
 		goto end;
 	}
 	for (i = 0; i < RKX_NKEYS; i++) {
@@ -2906,11 +2918,11 @@ static int test_rekey_graft_cross_junction(void)
 	rcu_read_lock();
 	before = _cds_ft_debug_child_at(ft, same_key, 3);
 	after = _cds_ft_debug_child_at(ft, a_key, 3);
-	if (!before || after || cds_ft_count_entries(ft) != RKX_NKEYS) {
+	if (!before || after || ft_test_count_entries(ft) != RKX_NKEYS) {
 		rcu_read_unlock();
 		fprintf(stderr, "rekey-graft cross-junction: same-junction move left "
 			"src=%p dst=%p count=%lu\n", after, before,
-			cds_ft_count_entries(ft));
+			ft_test_count_entries(ft));
 		drain_and_destroy(ft, group);
 		return -1;
 	}
@@ -2972,9 +2984,9 @@ static int rk_verify_keys(struct cds_ft *ft, const uint64_t *expect, int n,
 		return -1;
 	}
 	rcu_read_lock();
-	if (cds_ft_count_entries(ft) != (unsigned long) n) {
+	if (ft_test_count_entries(ft) != (unsigned long) n) {
 		fprintf(stderr, "rekey %s: count %lu != %d\n", what,
-			cds_ft_count_entries(ft), n);
+			ft_test_count_entries(ft), n);
 		goto end;
 	}
 	for (i = 0; i < n; i++) {
@@ -3124,9 +3136,9 @@ static int test_rekey_graft_glue_dst_branch_child(void)
 		fprintf(stderr, "glue-branch-child: verify failed\n");
 		goto end;
 	}
-	if (cds_ft_count_entries(ft) != 9) {
+	if (ft_test_count_entries(ft) != 9) {
 		fprintf(stderr, "glue-branch-child: entries %lu != 9\n",
-			cds_ft_count_entries(ft));
+			ft_test_count_entries(ft));
 		goto end;
 	}
 	ret = 0;
@@ -3671,12 +3683,12 @@ static int test_merge_at_empty_suffixes(void)
 						CDS_FT_STATUS_OK)
 					abort();
 			cds_ft_make_exclusive(src);
-			want = cds_ft_count_entries(dst) +
-				cds_ft_count_entries(src);
+			want = ft_test_count_entries(dst) +
+				ft_test_count_entries(src);
 			s = cds_ft_merge_at(dst, (const uint8_t *) "ab", 2, src,
 					(const uint8_t *) "x", root ? 0 : 1);
 			if (s != CDS_FT_STATUS_OK ||
-					cds_ft_count_entries(dst) != want ||
+					ft_test_count_entries(dst) != want ||
 					!cds_ft_empty(src) ||
 					cds_ft_verify(dst, stderr) !=
 					CDS_FT_STATUS_OK) {
@@ -3742,7 +3754,7 @@ static int test_merge_at_busy_before_overflow(void)
 				node_free_rcu(to_test_node(head));
 			rcu_read_unlock();
 		}
-		nsrc = cds_ft_count_entries(src);
+		nsrc = ft_test_count_entries(src);
 		s = cds_ft_merge_at(dst, (const uint8_t *) "ab", 2, src, NULL, 0);
 		if (s != CDS_FT_STATUS_BUSY_ERROR) {
 			fprintf(stderr, "merge_at busy before overflow, long key "
@@ -3750,7 +3762,7 @@ static int test_merge_at_busy_before_overflow(void)
 				cds_ft_status_to_string(s));
 			rc = -1;
 		}
-		if (!cds_ft_empty(dst) || cds_ft_count_entries(src) != nsrc ||
+		if (!cds_ft_empty(dst) || ft_test_count_entries(src) != nsrc ||
 				cds_ft_verify(src, stderr) != CDS_FT_STATUS_OK ||
 				cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
 			fprintf(stderr, "merge_at busy before overflow: a trie "
@@ -3845,7 +3857,7 @@ static int test_lifecycle_defaults(void)
 		return -1;
 	}
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 0) {
 		fprintf(stderr, "freshly created trie count != 0\n");
@@ -4928,7 +4940,7 @@ static int test_insert_basic(void)
 		return -1;
 	}
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 1) {
 		fprintf(stderr, "count != 1 after single insert\n");
@@ -4985,7 +4997,7 @@ static int test_insert_unique(void)
 		return -1;
 	}
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 1) {
 		fprintf(stderr, "count should still be 1\n");
@@ -5031,7 +5043,7 @@ static int test_insert_duplicate_chain(void)
 		return -1;
 	}
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 2) {
 		fprintf(stderr, "trie count %lu, expected 2\n", ft_count);
@@ -5343,7 +5355,7 @@ static int test_count_tracking(void)
 		rcu_read_unlock();
 	}
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 50) {
 		fprintf(stderr, "count %lu, expected 50\n", ft_count);
@@ -5374,7 +5386,7 @@ static int test_count_keys_duplicates(void)
 	if (s != CDS_FT_STATUS_OK) goto fail;
 
 	keys = cds_ft_count_keys(ft);
-	entries = cds_ft_count_entries(ft);
+	entries = ft_test_count_entries(ft);
 	if (keys != 1 || entries != 1) {
 		fprintf(stderr, "after 1 insert: keys %lu (exp 1), entries %lu (exp 1)\n",
 			keys, entries);
@@ -5389,7 +5401,7 @@ static int test_count_keys_duplicates(void)
 	if (s != CDS_FT_STATUS_OK) goto fail;
 
 	keys = cds_ft_count_keys(ft);
-	entries = cds_ft_count_entries(ft);
+	entries = ft_test_count_entries(ft);
 	rcu_read_unlock();
 
 	if (keys != 1) {
@@ -12115,7 +12127,7 @@ static int test_remove_all(void)
 	cds_ft_insert(ft, k, CDS_FT_LEN_DEFAULT, &n2->node);
 	cds_ft_insert(ft, k, CDS_FT_LEN_DEFAULT, &n3->node);
 
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	if (ft_count != 3) {
 		fprintf(stderr, "count before remove_all: %lu\n", ft_count);
 		goto fail;
@@ -12131,7 +12143,7 @@ static int test_remove_all(void)
 		goto fail;
 	}
 
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	if (ft_count != 0) {
 		fprintf(stderr, "count after remove_all: %lu\n", ft_count);
 		goto fail;
@@ -12561,7 +12573,7 @@ static int test_1byte_exhaustive(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 256) {
 		fprintf(stderr, "1byte exhaustive: count %lu\n", ft_count);
@@ -14982,7 +14994,7 @@ static int root_frame_one(struct cds_ft *ft, const char *what,
 	 * And every ENTRY: a moved key that collides joins a chain, so a
 	 * presence probe cannot see a dropped duplicate -- the entry count can.
 	 */
-	n = cds_ft_count_entries(ft);
+	n = ft_test_count_entries(ft);
 	if (n != nk) {
 		fprintf(stderr, "%s(dst %s src %s): %s entries %lu want "
 			"%u\n", what, dst, src, cds_ft_status_to_string(s), n,
@@ -16603,12 +16615,12 @@ static int test_rekey_bare_head_collide_walk(void)
 	}
 	if (!ft_test_has_key(ft, "b") || !ft_test_has_key(ft, "bc") ||
 			ft_test_has_key(ft, "ab") ||
-			cds_ft_count_entries(ft) != 3 ||
+			ft_test_count_entries(ft) != 3 ||
 			cds_ft_count_keys(ft) != 2) {
 		fprintf(stderr, "bare_head_collide: b=%d bc=%d ab=%d entries %lu "
 			"keys %lu\n", ft_test_has_key(ft, "b"),
 			ft_test_has_key(ft, "bc"), ft_test_has_key(ft, "ab"),
-			cds_ft_count_entries(ft), cds_ft_count_keys(ft));
+			ft_test_count_entries(ft), cds_ft_count_keys(ft));
 		goto out;
 	}
 	if (cds_ft_iter_create(ft, &iter) != CDS_FT_STATUS_OK)
@@ -19687,9 +19699,9 @@ static int rekey_pi_shape(const struct rekey_pi_shape *r)
 				CDS_FT_STATUS_OK)
 			abort();
 	}
-	before = cds_ft_count_entries(ft);
+	before = ft_test_count_entries(ft);
 	s = ft_rekey(ft, r->dst, r->src);
-	after = cds_ft_count_entries(ft);
+	after = ft_test_count_entries(ft);
 	if (s != CDS_FT_STATUS_OK)
 		diag("rekey shape %s: %s<-%s answers %s", r->name, r->dst,
 			r->src, cds_ft_status_to_string(s));
@@ -20135,7 +20147,7 @@ static int mwiden_run(const struct mwiden_shape *sh)
 		goto out;
 	}
 	keys_before = cds_ft_count_keys(ft);
-	ents_before = cds_ft_count_entries(ft);
+	ents_before = ft_test_count_entries(ft);
 	rcu_read_unlock();
 
 	memset(&r, 0, sizeof(r));
@@ -20218,7 +20230,7 @@ static int mwiden_run(const struct mwiden_shape *sh)
 	 * joins chains and drops no entry.
 	 */
 	keys_after = cds_ft_count_keys(ft);
-	ents_after = cds_ft_count_entries(ft);
+	ents_after = ft_test_count_entries(ft);
 	if (keys_after != (unsigned long) nr_model ||
 			ents_after != ents_before ||
 			keys_before != (unsigned long) nr_before) {
@@ -20457,7 +20469,7 @@ static int rekey_promote_split_collapse_served(const char *colocated,
 	cds_ft_insert(ft, (const uint8_t *) branch, strlen(branch),
 		&node_alloc(3)->node);
 	cds_ft_insert(ft, (const uint8_t *) "q", 1, &node_alloc(4)->node);
-	before = cds_ft_count_entries(ft);
+	before = ft_test_count_entries(ft);
 
 	s = ft_rekey(ft, nw, old);
 	if (s != CDS_FT_STATUS_OK) {
@@ -20471,7 +20483,7 @@ static int rekey_promote_split_collapse_served(const char *colocated,
 	 * questions answer it: the key count is conserved (this move collides
 	 * nothing) and cds_ft_verify is clean.
 	 */
-	if (cds_ft_count_entries(ft) != before) {
+	if (ft_test_count_entries(ft) != before) {
 		fprintf(stderr, "rekey %s<-%s: served and the count MOVED\n",
 			nw, old);
 		goto out;
@@ -22637,7 +22649,7 @@ static int test_rekey_occupied_dst_behind_compressed(void)
 			ft_test_has_key(ft, "qzm") ||
 			ft_test_has_key(ft, "qzx") ||
 			cds_ft_count_keys(ft) != 4 ||
-			cds_ft_count_entries(ft) != 5) {
+			ft_test_count_entries(ft) != 5) {
 		fprintf(stderr, "occupied-dst rekey reported OK but the "
 			"trie is wrong\n");
 		rcu_read_unlock();
@@ -23773,7 +23785,7 @@ static int test_graft_basic(void)
 		rcu_read_unlock();
 		goto fail;
 	}
-	count = cds_ft_count_entries(live);
+	count = ft_test_count_entries(live);
 	rcu_read_unlock();
 	if (count != 2) {
 		fprintf(stderr, "graft_basic: live count %lu, expected 2\n", count);
@@ -24941,7 +24953,7 @@ static int test_graft_swap_basic(void)
 		goto fail;
 	}
 	rcu_read_lock();
-	count = cds_ft_count_entries(swap);
+	count = ft_test_count_entries(swap);
 	rcu_read_unlock();
 	if (count != 2) {
 		fprintf(stderr, "graft_swap_basic: swap count %lu, expected 2\n", count);
@@ -25364,10 +25376,10 @@ static int test_graft_swap_extract_empty_compressed_parent(void)
 		}
 	}
 	rcu_read_lock();
-	if (cds_ft_count_entries(live) != 2) {
+	if (ft_test_count_entries(live) != 2) {
 		rcu_read_unlock();
 		fprintf(stderr, "graft_swap_extract_empty: live count %lu != 2\n",
-			cds_ft_count_entries(live));
+			ft_test_count_entries(live));
 		goto out;
 	}
 	rcu_read_unlock();
@@ -25429,8 +25441,8 @@ static int test_graft_swap_at_root(void)
 
 	/* Live should now have "xx", swap should have "aa" and "bb". */
 	rcu_read_lock();
-	live_count = cds_ft_count_entries(live);
-	swap_count = cds_ft_count_entries(swap);
+	live_count = ft_test_count_entries(live);
+	swap_count = ft_test_count_entries(swap);
 	s = cds_ft_eager_lookup_key(live, (const uint8_t *)"xx", 2, 0, &found);
 	rcu_read_unlock();
 
@@ -25634,9 +25646,9 @@ static int test_insert_publish_into_compressed_parent(void)
 		fprintf(stderr, "publish_into_cn: k3 lost\n");
 		goto fail;
 	}
-	if (cds_ft_count_entries(ft) != 3) {
+	if (ft_test_count_entries(ft) != 3) {
 		fprintf(stderr, "publish_into_cn: count %lu, expected 3\n",
-			cds_ft_count_entries(ft));
+			ft_test_count_entries(ft));
 		goto fail;
 	}
 
@@ -25698,9 +25710,9 @@ static int test_insert_publish_into_compressed_parent(void)
 		}
 		rcu_read_unlock();
 	}
-	if (cds_ft_count_entries(ft) != 15) {
+	if (ft_test_count_entries(ft) != 15) {
 		fprintf(stderr, "publish_into_cn: count %lu, expected 15\n",
-			cds_ft_count_entries(ft));
+			ft_test_count_entries(ft));
 		goto fail;
 	}
 
@@ -25751,7 +25763,7 @@ static int test_detach_leaf_head_reparent(void)
 
 	/* The whole key moved: the source keeps only "cd". */
 	rcu_read_lock();
-	count = cds_ft_count_entries(ft);
+	count = ft_test_count_entries(ft);
 	s = cds_ft_eager_lookup_key(ft, (const uint8_t *)"abX", 3, 0, &found);
 	rcu_read_unlock();
 	if (count != 1) {
@@ -25771,7 +25783,7 @@ static int test_detach_leaf_head_reparent(void)
 	 * its value rather than asserting a particular spelling of its key.
 	 */
 	rcu_read_lock();
-	count = cds_ft_count_entries(detached);
+	count = ft_test_count_entries(detached);
 	rcu_read_unlock();
 	if (count != 1) {
 		fprintf(stderr, "detach_leaf_head: detached count %lu, expected 1\n",
@@ -25839,7 +25851,7 @@ static int test_detach_basic(void)
 
 	/* Original trie should only have "cd". */
 	rcu_read_lock();
-	count = cds_ft_count_entries(ft);
+	count = ft_test_count_entries(ft);
 	s = cds_ft_eager_lookup_key(ft, (const uint8_t *)"abX", 3, 0, &found);
 	rcu_read_unlock();
 	if (count != 1) {
@@ -25853,7 +25865,7 @@ static int test_detach_basic(void)
 
 	/* Detached trie should have "X" and "Y" (prefix "ab" stripped). */
 	rcu_read_lock();
-	count = cds_ft_count_entries(detached);
+	count = ft_test_count_entries(detached);
 	s = cds_ft_eager_lookup_key(detached, (const uint8_t *)"X", 1, 0, &found);
 	if (s != CDS_FT_STATUS_OK || !found) {
 		fprintf(stderr, "detach_basic: lookup 'X' in detached: %s\n",
@@ -25939,7 +25951,7 @@ static int test_detach_at_root(void)
 
 	/* Detached should have both nodes with same keys. */
 	rcu_read_lock();
-	count = cds_ft_count_entries(detached);
+	count = ft_test_count_entries(detached);
 	rcu_read_unlock();
 	if (count != 2) {
 		fprintf(stderr, "detach_at_root: detached count %lu, expected 2\n", count);
@@ -26096,7 +26108,7 @@ static int test_detach_then_graft(void)
 		rcu_read_unlock();
 		goto fail;
 	}
-	count = cds_ft_count_entries(ft);
+	count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (count != 2) {
 		fprintf(stderr, "detach_then_graft: count %lu, expected 2\n", count);
@@ -26242,7 +26254,7 @@ static int test_graft_swap_fixed_key(void)
 
 	/* Live should have 300, 400, 500. */
 	rcu_read_lock();
-	count = cds_ft_count_entries(live);
+	count = ft_test_count_entries(live);
 	cds_ft_u64_to_key(live, 300, k, klen);
 	s = cds_ft_eager_lookup_key(live, k, klen, 0, &found);
 	rcu_read_unlock();
@@ -26254,7 +26266,7 @@ static int test_graft_swap_fixed_key(void)
 
 	/* Swap should have 100, 200. */
 	rcu_read_lock();
-	count = cds_ft_count_entries(swap);
+	count = ft_test_count_entries(swap);
 	rcu_read_unlock();
 	if (count != 2) {
 		fprintf(stderr, "graft_swap_fixed_key: swap count %lu, expected 2\n", count);
@@ -26351,7 +26363,7 @@ static int test_fixed_graft_at_root(void)
 
 	/* Live should contain all three keys. */
 	rcu_read_lock();
-	count = cds_ft_count_entries(live);
+	count = ft_test_count_entries(live);
 	cds_ft_u64_to_key(live, 10, k, klen);
 	s = cds_ft_eager_lookup_key(live, k, klen, 0, &found);
 	if (s != CDS_FT_STATUS_OK || !found) {
@@ -26551,7 +26563,7 @@ static int test_fixed_graft_swap_at_root(void)
 
 	/* Live should now have 300, 400, 500. */
 	rcu_read_lock();
-	count = cds_ft_count_entries(live);
+	count = ft_test_count_entries(live);
 	cds_ft_u64_to_key(live, 300, k, klen);
 	s = cds_ft_eager_lookup_key(live, k, klen, 0, &found);
 	if (s != CDS_FT_STATUS_OK || !found) {
@@ -26581,7 +26593,7 @@ static int test_fixed_graft_swap_at_root(void)
 
 	/* Swap should now have 100, 200 (the old live content). */
 	rcu_read_lock();
-	count = cds_ft_count_entries(swap);
+	count = ft_test_count_entries(swap);
 	cds_ft_u64_to_key(swap, 100, k, klen);
 	s = cds_ft_eager_lookup_key(swap, k, klen, 0, &found);
 	if (s != CDS_FT_STATUS_OK || !found) {
@@ -26763,7 +26775,7 @@ static int test_fixed_detach_at_root(void)
 
 	/* Detached should have all three nodes with same keys. */
 	rcu_read_lock();
-	count = cds_ft_count_entries(detached);
+	count = ft_test_count_entries(detached);
 	cds_ft_u64_to_key(detached, 5, k, klen);
 	s = cds_ft_eager_lookup_key(detached, k, klen, 0, &found);
 	if (s != CDS_FT_STATUS_OK || !found) {
@@ -27831,7 +27843,7 @@ static int test_graft_empty_source(void)
 
 	/* Verify live still has exactly one node. */
 	rcu_read_lock();
-	count = cds_ft_count_entries(live);
+	count = ft_test_count_entries(live);
 	rcu_read_unlock();
 	if (count != 1) {
 		fprintf(stderr, "graft_empty_source: live count %lu, expected 1\n", count);
@@ -27928,7 +27940,7 @@ static int test_graft_reuse_after_drain(void)
 	/* Verify live has "abY" with value 2. */
 	rcu_read_lock();
 	s = cds_ft_eager_lookup_key(live, (const uint8_t *)"abY", 3, 0, &found);
-	count = cds_ft_count_entries(live);
+	count = ft_test_count_entries(live);
 	rcu_read_unlock();
 	if (s != CDS_FT_STATUS_OK || !found) {
 		fprintf(stderr, "graft_reuse: lookup 'abY': %s\n",
@@ -28016,8 +28028,8 @@ static int test_multiple_tries_same_group(void)
 	}
 
 	/* Verify each has exactly one node. */
-	c1 = cds_ft_count_entries(ft1);
-	c2 = cds_ft_count_entries(ft2);
+	c1 = ft_test_count_entries(ft1);
+	c2 = ft_test_count_entries(ft2);
 	rcu_read_unlock();
 	if (c1 != 1 || c2 != 1) {
 		fprintf(stderr, "multiple_tries: counts %lu, %lu, expected 1, 1\n", c1, c2);
@@ -28088,7 +28100,7 @@ static int test_nil_key_fixed_zero_len_trie(void)
 	}
 
 	/* Iterate: should find exactly one node. */
-	count = cds_ft_count_entries(ft);
+	count = ft_test_count_entries(ft);
 	if (count != 1) {
 		fprintf(stderr, "nil_fixed: count %lu, expected 1\n", count);
 		rcu_read_unlock();
@@ -28571,7 +28583,7 @@ static int test_adversarial_ramp_all_configs(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 256) {
 		fprintf(stderr, "ramp: count %lu, expected 256\n", ft_count);
@@ -28626,7 +28638,7 @@ static int test_adversarial_single_bit_cluster(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != nr_keys) {
 		fprintf(stderr, "single_bit_cluster: count %lu, expected %u\n",
@@ -28682,7 +28694,7 @@ static int test_adversarial_same_nibble_cluster(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != nr_keys) {
 		fprintf(stderr, "same_nibble: count %lu, expected %u\n",
@@ -28737,7 +28749,7 @@ static int test_adversarial_two_bit_cluster(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != nr_keys) {
 		fprintf(stderr, "two_bit_cluster: count %lu, expected %u\n",
@@ -28810,7 +28822,7 @@ static int test_adversarial_transition_oscillation(void)
 		rcu_barrier();
 
 		rcu_read_lock();
-		ft_count = cds_ft_count_entries(ft);
+		ft_count = ft_test_count_entries(ft);
 		rcu_read_unlock();
 		if (ft_count != 20) {
 			fprintf(stderr, "oscillation: count %lu after removal cycle %u\n",
@@ -28896,7 +28908,7 @@ static int test_adversarial_sparse_removal(void)
 	rcu_barrier();
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 128) {
 		fprintf(stderr, "sparse_removal: count %lu, expected 128\n", ft_count);
@@ -28932,7 +28944,7 @@ static int test_adversarial_sparse_removal(void)
 	rcu_barrier();
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 1) {
 		fprintf(stderr, "sparse_removal: count %lu at end, expected 1\n", ft_count);
@@ -29149,7 +29161,7 @@ static int test_adversarial_mass_duplicates(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 256) {
 		fprintf(stderr, "mass_dup: count %lu\n", ft_count);
@@ -29243,7 +29255,7 @@ static int test_adversarial_alternating_bits(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != nr_keys) {
 		fprintf(stderr, "alt_bits: count %lu, expected %u\n",
@@ -29431,7 +29443,7 @@ static int test_adversarial_reverse_insert_order(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 256) {
 		cds_ft_iter_destroy(iter);
@@ -29483,7 +29495,7 @@ static int test_adversarial_xor_scramble_order(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 256) {
 		cds_ft_iter_destroy(iter);
@@ -29562,7 +29574,7 @@ static int test_adversarial_interleaved_grow(void)
 	rcu_barrier();
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 128) {
 		fprintf(stderr, "interleaved_grow: count %lu, expected 128\n", ft_count);
@@ -29730,7 +29742,7 @@ static int test_adversarial_power_of_two_stride(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != nr_keys) {
 		cds_ft_iter_destroy(iter);
@@ -29783,7 +29795,7 @@ static int test_adversarial_shared_suffix(void)
 	}
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 256) goto out;
 
@@ -29959,7 +29971,7 @@ static int test_adversarial_replace_churn(void)
 	rcu_barrier();
 
 	rcu_read_lock();
-	ft_count = cds_ft_count_entries(ft);
+	ft_count = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (ft_count != 1) {
 		drain_and_destroy(ft, group);
@@ -31758,7 +31770,7 @@ static int test_skip_compressed_unit(void)
 		unsigned long count;
 
 		rcu_read_lock();
-		count = cds_ft_count_entries(ft);
+		count = ft_test_count_entries(ft);
 		rcu_read_unlock();
 		if (count != NKEYS) {
 			fprintf(stderr, "skip_compressed_unit: count %lu != %u\n",
@@ -39606,7 +39618,7 @@ static void external_sync_run(enum cds_ft_writer_sync strategy,
 		_exit(5);
 	}
 	rcu_read_lock();
-	cnt = cds_ft_count_entries(ft);
+	cnt = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (cnt != 2 * FT_EXTERNAL_SYNC_ITERATIONS) {
 		fprintf(stderr, "external_sync: count %lu != %lu\n", cnt,
@@ -39756,9 +39768,9 @@ static int verify_keys_present(struct cds_ft *ft,
 	int ret = 0;
 
 	rcu_read_lock();
-	if (cds_ft_count_entries(ft) != nr_exp) {
+	if (ft_test_count_entries(ft) != nr_exp) {
 		fprintf(stderr, "verify_keys_present: count %lu != expected %u\n",
-			cds_ft_count_entries(ft), nr_exp);
+			ft_test_count_entries(ft), nr_exp);
 		ret = -1;
 		goto out;
 	}
@@ -40007,7 +40019,7 @@ static int test_merge_compressed_overlap(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	rcu_read_unlock();
 	if (total != CAA_ARRAY_SIZE(dst_keys) + CAA_ARRAY_SIZE(src_keys)) {
 		fprintf(stderr, "merge_compressed_overlap: %lu entries, expected %zu\n",
@@ -40059,7 +40071,7 @@ static int test_merge_empty_source(void)
 	if (s != CDS_FT_STATUS_OK) { node_free(n); goto out; }
 
 	rcu_read_lock();
-	count_before = cds_ft_count_entries(dst);
+	count_before = ft_test_count_entries(dst);
 	rcu_read_unlock();
 
 	cds_ft_make_exclusive(src);
@@ -40071,7 +40083,7 @@ static int test_merge_empty_source(void)
 	}
 
 	rcu_read_lock();
-	count_after = cds_ft_count_entries(dst);
+	count_after = ft_test_count_entries(dst);
 	rcu_read_unlock();
 	if (count_before != count_after) {
 		fprintf(stderr, "merge_empty_source: count changed %lu→%lu\n",
@@ -40671,7 +40683,7 @@ static int test_merge_fixed_length_fast_path(void)
 		goto out;
 	}
 	rcu_read_lock();
-	count = cds_ft_count_entries(dst);
+	count = ft_test_count_entries(dst);
 	rcu_read_unlock();
 	if (count != 10) {
 		fprintf(stderr, "merge_fixed_length_fast_path: count=%lu, expected 10\n",
@@ -41055,7 +41067,7 @@ static int test_merge_at_nonroot_src(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	rcu_read_unlock();
 	if (total != 4) {	/* aaaa is a 2-entry chain. */
 		fprintf(stderr, "merge_at_nonroot_src: dst %lu entries, expected 4\n",
@@ -41070,7 +41082,7 @@ static int test_merge_at_nonroot_src(void)
 		rcu_read_lock();
 		(void) cds_ft_eager_lookup_key(src, (const uint8_t *) "Tzz", 3, 0, &tn);
 		(void) cds_ft_eager_lookup_key(src, (const uint8_t *) "Saaaa", 5, 0, &sn);
-		src_total = cds_ft_count_entries(src);
+		src_total = ft_test_count_entries(src);
 		rcu_read_unlock();
 		if (!tn || sn || src_total != 1) {
 			fprintf(stderr, "merge_at_nonroot_src: src residue wrong (Tzz=%p Saaaa=%p n=%lu)\n",
@@ -41173,7 +41185,7 @@ static int test_merge_at_nonroot_dst(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	rcu_read_unlock();
 	if (total != 5) {	/* Pa is a 2-entry chain. */
 		fprintf(stderr, "merge_at_nonroot_dst: dst %lu entries, expected 5\n",
@@ -41383,7 +41395,7 @@ static int test_merge_at_external_dst(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	rcu_read_unlock();
 	if (total != 4) {
 		fprintf(stderr, "merge_at_external_dst: dst %lu entries, expected 4\n",
@@ -41565,7 +41577,7 @@ static int test_merge_at_compressed_dst_internal(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	rcu_read_unlock();
 	if (total != 4) {
 		fprintf(stderr, "merge_at_compressed_dst_internal: %lu entries, expected 4\n",
@@ -41667,7 +41679,7 @@ static int test_merge_at_exclusive_dst(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
 		rcu_read_unlock();
 		fprintf(stderr, "merge_at_exclusive_dst: verify failed\n");
@@ -41756,7 +41768,7 @@ static int test_merge_at_compressed_dst_compressed(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	rcu_read_unlock();
 	if (total != 3) {
 		fprintf(stderr, "merge_at_compressed_dst_compressed: %lu entries, expected 3\n",
@@ -41855,7 +41867,7 @@ static int test_merge_at_key_shorter_dst_internal(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
 		rcu_read_unlock();
 		fprintf(stderr, "merge_at_key_shorter_dst_internal: verify failed\n");
@@ -41937,7 +41949,7 @@ static int test_merge_at_key_shorter_dst_splice(void)
 		cds_ft_for_each_duplicate_safe_rcu(found, p)
 			count++;
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
 		rcu_read_unlock();
 		fprintf(stderr, "merge_at_key_shorter_dst_splice: verify failed\n");
@@ -42032,7 +42044,7 @@ static int test_merge_at_key_shorter_src(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
 		rcu_read_unlock();
 		fprintf(stderr, "merge_at_key_shorter_src: verify failed\n");
@@ -42121,7 +42133,7 @@ static int test_merge_at_key_shorter_src_both(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
 		rcu_read_unlock();
 		fprintf(stderr, "merge_at_key_shorter_src_both: verify failed\n");
@@ -42217,7 +42229,7 @@ static int test_merge_at_compressed_parent_internal(void)
 			goto out;
 		}
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
 		rcu_read_unlock();
 		fprintf(stderr, "merge_at_compressed_parent_internal: verify failed\n");
@@ -42303,7 +42315,7 @@ static int test_merge_at_compressed_parent_splice(void)
 		cds_ft_for_each_duplicate_safe_rcu(found, p)
 			count++;
 	}
-	total = cds_ft_count_entries(dst);
+	total = ft_test_count_entries(dst);
 	if (cds_ft_verify(dst, stderr) != CDS_FT_STATUS_OK) {
 		rcu_read_unlock();
 		fprintf(stderr, "merge_at_compressed_parent_splice: verify failed\n");
@@ -46037,7 +46049,7 @@ static int rmc_run(const struct rmc_case *c, bool list, bool rank)
 				strlen(c->keys[i]), &tn->node) != CDS_FT_STATUS_OK)
 			abort();
 	}
-	before = cds_ft_count_entries(ft);
+	before = ft_test_count_entries(ft);
 	s = cds_ft_rekey_merge(ft, (const uint8_t *) c->dst, strlen(c->dst),
 		(const uint8_t *) c->src, sl);
 	if (s != CDS_FT_STATUS_OK) {
@@ -46050,7 +46062,7 @@ static int rmc_run(const struct rmc_case *c, bool list, bool rank)
 			"verify RED", c->dst, c->src, list, rank);
 		goto out;
 	}
-	after = cds_ft_count_entries(ft);
+	after = ft_test_count_entries(ft);
 	if (after != before) {
 		diag("rekey_merge_collide_absorbed: dst %s src %s list %d rank %d: "
 			"%lu entries, expected %lu", c->dst, c->src, list, rank,
@@ -46362,7 +46374,7 @@ static int test_rekey_shape_corpus(void)
 				rcu_read_lock();
 				for (i = 0; i < c.nk; i++)
 					ft_corpus_insert(ft, c.keys[i]);
-				before = cds_ft_count_entries(ft);
+				before = ft_test_count_entries(ft);
 				rcu_read_unlock();
 				s = cds_ft_rekey_merge(ft,
 					(const uint8_t *) c.dst, strlen(c.dst),
@@ -46370,7 +46382,7 @@ static int test_rekey_shape_corpus(void)
 				rcu_read_lock();
 				if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
 					why = "verify RED";
-				else if (cds_ft_count_entries(ft) != before)
+				else if (ft_test_count_entries(ft) != before)
 					why = "entries not conserved";
 				else if (s == CDS_FT_STATUS_OK) {
 					served++;
@@ -46394,7 +46406,7 @@ static int test_rekey_shape_corpus(void)
 					ret = -1;	/* leak: a red trie may not drain */
 					break;
 				}
-				if (drain_trie(ft) || cds_ft_count_entries(ft)) {
+				if (drain_trie(ft) || ft_test_count_entries(ft)) {
 					diag("rekey_shape_corpus: drain left keys");
 					ret = -1;
 					break;
@@ -46926,7 +46938,7 @@ static int test_merge_shape_corpus(void)
 					why = "verify RED";
 				else if (s != CDS_FT_STATUS_OK)
 					why = "not served";
-				else if (cds_ft_count_entries(src))
+				else if (ft_test_count_entries(src))
 					why = "source not emptied";
 				else if (ft_corpus_check_moved(dst, &c))
 					why = "a moved or kept key is wrong";
@@ -46939,7 +46951,7 @@ static int test_merge_shape_corpus(void)
 					ret = -1;	/* leak: see the rekey corpus */
 					break;
 				}
-				if (drain_trie(dst) || cds_ft_count_entries(dst)) {
+				if (drain_trie(dst) || ft_test_count_entries(dst)) {
 					diag("merge_shape_corpus: drain left keys");
 					ret = -1;
 					break;
@@ -47302,7 +47314,7 @@ static uint64_t plain_twin_hash_other(struct cds_ft *ft, unsigned long *nr)
 	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
 		abort();
 	h = plain_twin_hash(ft, iter, nr);
-	if (cds_ft_count_entries(ft) != *nr)
+	if (ft_test_count_entries(ft) != *nr)
 		abort();
 	rcu_read_unlock();
 	cds_ft_iter_destroy(iter);
@@ -47604,8 +47616,8 @@ static int test_plain_twin(void)
 				h0 = plain_twin_hash(tw[0], it[0], &n0);
 				h1 = plain_twin_hash(tw[1], it[1], &n1);
 				if (h0 != h1 || n0 != n1 ||
-						cds_ft_count_entries(tw[0]) != n0 ||
-						cds_ft_count_entries(tw[1]) != n1) {
+						ft_test_count_entries(tw[0]) != n0 ||
+						ft_test_count_entries(tw[1]) != n1) {
 					diag("plain_twin: mode %d op %u: exclusive "
 						"%lu nodes, shared %lu, hashes %s",
 						mode, op, n0, n1, h0 == h1 ?
@@ -48196,7 +48208,7 @@ static int cpass_check(struct cds_ft *ft, uint64_t *h)
 	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK)
 		ret = -1;
 	*h = plain_twin_hash(ft, iter, &nr);
-	if (cds_ft_count_entries(ft) != nr)
+	if (ft_test_count_entries(ft) != nr)
 		ret = -1;
 	rcu_read_unlock();
 	cds_ft_iter_destroy(iter);
@@ -54402,7 +54414,7 @@ static int run_merge_oom_compressed(int nr_faults)
 				graft_swap_oom_has_key(dst, "aaaa3") &&
 				graft_swap_oom_has_key(dst, "ccccPQR") &&
 				graft_swap_oom_has_key(dst, "ccccXYZ") &&
-				cds_ft_count_entries(dst) == 6 &&
+				ft_test_count_entries(dst) == 6 &&
 				cds_ft_empty(src);
 		} else {
 			/* OOM: both tries pristine (no key moved, none lost). */
@@ -54497,19 +54509,19 @@ static int run_merge_oom_nonroot_src(int nr_faults)
 			keys_ok = graft_swap_oom_has_key(dst, "aaaa") &&
 				graft_swap_oom_has_key(dst, "aaab") &&
 				graft_swap_oom_has_key(dst, "aaac") &&
-				cds_ft_count_entries(dst) == 4 &&
+				ft_test_count_entries(dst) == 4 &&
 				graft_swap_oom_has_key(src, "Tzz") &&
-				cds_ft_count_entries(src) == 1;
+				ft_test_count_entries(src) == 1;
 		} else {
 			/* OOM: both tries pristine. */
 			keys_ok = graft_swap_oom_has_key(dst, "aaaa") &&
 				graft_swap_oom_has_key(dst, "aaab") &&
 				!graft_swap_oom_has_key(dst, "aaac") &&
-				cds_ft_count_entries(dst) == 2 &&
+				ft_test_count_entries(dst) == 2 &&
 				graft_swap_oom_has_key(src, "Saaaa") &&
 				graft_swap_oom_has_key(src, "Saaac") &&
 				graft_swap_oom_has_key(src, "Tzz") &&
-				cds_ft_count_entries(src) == 3;
+				ft_test_count_entries(src) == 3;
 		}
 		rcu_read_unlock();
 		if (!verified || !keys_ok) {
@@ -54636,15 +54648,15 @@ static int run_merge_oom_ordered_src(int nr_faults)
 		if (s == CDS_FT_STATUS_OK) {
 			keys_ok = graft_swap_oom_has_key(dst, "Qa") &&
 				graft_swap_oom_has_key(dst, "QZ") &&
-				cds_ft_count_entries(dst) == 2 &&
+				ft_test_count_entries(dst) == 2 &&
 				cds_ft_empty(src);
 		} else {
 			/* OOM: both tries pristine. */
 			keys_ok = graft_swap_oom_has_key(dst, "Qa") &&
 				!graft_swap_oom_has_key(dst, "QZ") &&
-				cds_ft_count_entries(dst) == 1 &&
+				ft_test_count_entries(dst) == 1 &&
 				graft_swap_oom_has_key(src, "XYZ") &&
-				cds_ft_count_entries(src) == 1;
+				ft_test_count_entries(src) == 1;
 		}
 		rcu_read_unlock();
 		/* The surviving ordered list must stay sorted either way. */
@@ -54730,7 +54742,7 @@ static int run_merge_oom_nonroot_dst(int nr_faults)
 				graft_swap_oom_has_key(dst, "Pb") &&
 				graft_swap_oom_has_key(dst, "Pc") &&
 				graft_swap_oom_has_key(dst, "Z") &&
-				cds_ft_count_entries(dst) == 5 &&
+				ft_test_count_entries(dst) == 5 &&
 				cds_ft_empty(src);
 		} else {
 			/* OOM: both tries pristine. */
@@ -54738,10 +54750,10 @@ static int run_merge_oom_nonroot_dst(int nr_faults)
 				graft_swap_oom_has_key(dst, "Pb") &&
 				!graft_swap_oom_has_key(dst, "Pc") &&
 				graft_swap_oom_has_key(dst, "Z") &&
-				cds_ft_count_entries(dst) == 3 &&
+				ft_test_count_entries(dst) == 3 &&
 				graft_swap_oom_has_key(src, "a") &&
 				graft_swap_oom_has_key(src, "c") &&
-				cds_ft_count_entries(src) == 2;
+				ft_test_count_entries(src) == 2;
 		}
 		rcu_read_unlock();
 		if (!verified || !keys_ok) {
@@ -54826,17 +54838,17 @@ static int run_merge_oom_external_dst(int nr_faults)
 				graft_swap_oom_has_key(dst, "Pa") &&
 				graft_swap_oom_has_key(dst, "Pc") &&
 				graft_swap_oom_has_key(dst, "Z") &&
-				cds_ft_count_entries(dst) == 4 &&
+				ft_test_count_entries(dst) == 4 &&
 				cds_ft_empty(src);
 		} else {
 			keys_ok = graft_swap_oom_has_key(dst, "P") &&
 				!graft_swap_oom_has_key(dst, "Pa") &&
 				!graft_swap_oom_has_key(dst, "Pc") &&
 				graft_swap_oom_has_key(dst, "Z") &&
-				cds_ft_count_entries(dst) == 2 &&
+				ft_test_count_entries(dst) == 2 &&
 				graft_swap_oom_has_key(src, "a") &&
 				graft_swap_oom_has_key(src, "c") &&
-				cds_ft_count_entries(src) == 2;
+				ft_test_count_entries(src) == 2;
 		}
 		rcu_read_unlock();
 		if (!verified || !keys_ok) {
@@ -54911,15 +54923,15 @@ static int run_merge_oom_compressed_dst(int nr_faults)
 			keys_ok = graft_swap_oom_has_key(dst, "Pxyz") &&
 				graft_swap_oom_has_key(dst, "Pxyw") &&
 				graft_swap_oom_has_key(dst, "Z") &&
-				cds_ft_count_entries(dst) == 3 &&
+				ft_test_count_entries(dst) == 3 &&
 				cds_ft_empty(src);
 		} else {
 			keys_ok = graft_swap_oom_has_key(dst, "Pxyz") &&
 				!graft_swap_oom_has_key(dst, "Pxyw") &&
 				graft_swap_oom_has_key(dst, "Z") &&
-				cds_ft_count_entries(dst) == 2 &&
+				ft_test_count_entries(dst) == 2 &&
 				graft_swap_oom_has_key(src, "Qxyw") &&
-				cds_ft_count_entries(src) == 1;
+				ft_test_count_entries(src) == 1;
 		}
 		rcu_read_unlock();
 		if (!verified || !keys_ok) {
@@ -54992,16 +55004,16 @@ static int run_merge_oom_key_shorter_dst(int nr_faults)
 			keys_ok = graft_swap_oom_has_key(dst, "abcd") &&
 				graft_swap_oom_has_key(dst, "abP") &&
 				graft_swap_oom_has_key(dst, "abQ") &&
-				cds_ft_count_entries(dst) == 3 &&
+				ft_test_count_entries(dst) == 3 &&
 				cds_ft_empty(src);
 		} else {
 			keys_ok = graft_swap_oom_has_key(dst, "abcd") &&
 				!graft_swap_oom_has_key(dst, "abP") &&
 				!graft_swap_oom_has_key(dst, "abQ") &&
-				cds_ft_count_entries(dst) == 1 &&
+				ft_test_count_entries(dst) == 1 &&
 				graft_swap_oom_has_key(src, "P") &&
 				graft_swap_oom_has_key(src, "Q") &&
-				cds_ft_count_entries(src) == 2;
+				ft_test_count_entries(src) == 2;
 		}
 		rcu_read_unlock();
 		if (!verified || !keys_ok) {
@@ -55071,14 +55083,14 @@ static int run_merge_oom_key_shorter_src(int nr_faults)
 		if (s == CDS_FT_STATUS_OK) {
 			keys_ok = graft_swap_oom_has_key(dst, "Qa") &&
 				graft_swap_oom_has_key(dst, "QZ") &&
-				cds_ft_count_entries(dst) == 2 &&
+				ft_test_count_entries(dst) == 2 &&
 				cds_ft_empty(src);
 		} else {
 			keys_ok = graft_swap_oom_has_key(dst, "Qa") &&
 				!graft_swap_oom_has_key(dst, "QZ") &&
-				cds_ft_count_entries(dst) == 1 &&
+				ft_test_count_entries(dst) == 1 &&
 				graft_swap_oom_has_key(src, "XYZ") &&
-				cds_ft_count_entries(src) == 1;
+				ft_test_count_entries(src) == 1;
 		}
 		rcu_read_unlock();
 		if (!verified || !keys_ok) {
@@ -55153,16 +55165,16 @@ static int run_merge_oom_compressed_parent_dst(int nr_faults)
 				graft_swap_oom_has_key(dst, "aXYd") &&
 				graft_swap_oom_has_key(dst, "aXYP") &&
 				graft_swap_oom_has_key(dst, "aXYQ") &&
-				cds_ft_count_entries(dst) == 4 &&
+				ft_test_count_entries(dst) == 4 &&
 				cds_ft_empty(src);
 		} else {
 			keys_ok = graft_swap_oom_has_key(dst, "aXYc") &&
 				graft_swap_oom_has_key(dst, "aXYd") &&
 				!graft_swap_oom_has_key(dst, "aXYP") &&
-				cds_ft_count_entries(dst) == 2 &&
+				ft_test_count_entries(dst) == 2 &&
 				graft_swap_oom_has_key(src, "P") &&
 				graft_swap_oom_has_key(src, "Q") &&
-				cds_ft_count_entries(src) == 2;
+				ft_test_count_entries(src) == 2;
 		}
 		rcu_read_unlock();
 		if (!verified || !keys_ok) {
@@ -58912,7 +58924,7 @@ static int rekey_merge_bail_run(long n, enum rkm_bail_knob knob)
 	for (i = 0; i < 2; i++)
 		if (insert_u64(ft, dstl_key[i], node_alloc(dstl_key[i])) != CDS_FT_STATUS_OK)
 			goto out_locked;
-	before = cds_ft_count_entries(ft);
+	before = ft_test_count_entries(ft);
 	rcu_read_unlock();
 
 	/*
@@ -59037,7 +59049,7 @@ static int rekey_merge_bail_run(long n, enum rkm_bail_knob knob)
 		goto out;
 	}
 	rcu_read_lock();
-	after = cds_ft_count_entries(ft);
+	after = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (after != before) {
 		fprintf(stderr, "merge-bail[%s] n=%ld: entries %lu != %lu (rc=%d) -- a "

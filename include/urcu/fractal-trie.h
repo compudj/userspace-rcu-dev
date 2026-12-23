@@ -44,6 +44,7 @@
  *   cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
  * One option makes some calls take locks:
  * cds_ft_group_attr_set_rank_reader_promote.
+ * cds_ft_count_entries allocates memory, so it may block.
  *
  * The trie supports:
  *
@@ -3378,10 +3379,11 @@ enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
 		unsigned long n);
 
 /*
- * cds_ft_count_entries - Return the number of external nodes in a Fractal Trie.
+ * cds_ft_count_entries - Count the external nodes in a Fractal Trie.
  * @ft: The Fractal Trie.
+ * @count: Number of external nodes (output).
  *
- * Returns the total number of external nodes (user-visible nodes)
+ * Sets *@count to the total number of external nodes (user-visible nodes)
  * currently stored in the trie, including duplicates. Each node in a
  * duplicate chain is counted individually.
  *
@@ -3389,8 +3391,16 @@ enum cds_ft_status cds_ft_iter_skip_reverse(struct cds_ft *ft,
  * external nodes. The RCU read-side lock must be held while calling
  * this function. Concurrent updates may occur during the traversal,
  * so the result is an approximation when updates are in progress.
+ *
+ * It allocates an iterator, so it may block in the memory allocator.
+ *
+ * Returns CDS_FT_STATUS_OK on success, also when the trie is empty.
+ * On error, sets *@count to 0 and returns:
+ * - CDS_FT_STATUS_MEMORY_ERROR if the iterator cannot be allocated;
+ * - the error which stopped the traversal otherwise.
  */
-unsigned long cds_ft_count_entries(struct cds_ft *ft);
+enum cds_ft_status cds_ft_count_entries(struct cds_ft *ft,
+		unsigned long *count);
 
 /*
  * cds_ft_max_used_key_len - Return the maximum key length inserted.

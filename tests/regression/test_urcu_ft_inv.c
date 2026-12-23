@@ -78,6 +78,18 @@
 
 #include "tap.h"
 
+/* Count the entries of @ft, and stop the test when the count fails. */
+static unsigned long ft_test_count_entries(struct cds_ft *ft)
+{
+	unsigned long count;
+
+	if (cds_ft_count_entries(ft, &count) != CDS_FT_STATUS_OK) {
+		fprintf(stderr, "cds_ft_count_entries failed\n");
+		abort();
+	}
+	return count;
+}
+
 /*
  * FT_TEST_RANK_ROOT_SPLIT: an environment variable.  The macro below
  * wraps cds_ft_group_attr_set_rank_stats.  When the variable is set, a
@@ -2736,9 +2748,9 @@ static int inv_rekey_merge_shared_dst(void)
 			}
 		}
 	}
-	if (cds_ft_count_entries(ft) != live) {
+	if (ft_test_count_entries(ft) != live) {
 		fprintf(stderr, "rekey merge shared: entries %lu != live %lu\n",
-			cds_ft_count_entries(ft), live);
+			ft_test_count_entries(ft), live);
 		ret = -1;
 	}
 	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
@@ -7970,7 +7982,7 @@ static int sibp_report_orphans(struct cds_ft *ft, unsigned long live)
 	unfreed = __atomic_load_n(&nodes_allocated, __ATOMIC_RELAXED) -
 		__atomic_load_n(&nodes_freed, __ATOMIC_RELAXED);
 	rcu_read_lock();
-	reachable = cds_ft_count_entries(ft);
+	reachable = ft_test_count_entries(ft);
 	rcu_read_unlock();
 	if (unfreed == reachable && reachable == live)
 		return 0;
@@ -8506,9 +8518,9 @@ static int inv_rekey_src_mutated(void)
 			}
 		}
 	}
-	if (cds_ft_count_entries(ft) != live) {
+	if (ft_test_count_entries(ft) != live) {
 		fprintf(stderr, "rekey src-mutated: entries %lu != live %lu\n",
-			cds_ft_count_entries(ft), live);
+			ft_test_count_entries(ft), live);
 		ret = -1;
 	}
 	if (cds_ft_verify(ft, stderr) != CDS_FT_STATUS_OK) {
@@ -8762,9 +8774,9 @@ static int sibling_split_compress_body(const char *name, bool pin_prefix)
 			ret = -1;
 		}
 	}
-	if (cds_ft_count_entries(ft) != live) {
+	if (ft_test_count_entries(ft) != live) {
 		fprintf(stderr, "%s: entries %lu != live %lu\n",
-			name, cds_ft_count_entries(ft), live);
+			name, ft_test_count_entries(ft), live);
 		ret = -1;
 	}
 	if (verify_or_dump(ft, name))
@@ -32216,10 +32228,10 @@ static int rkcf_seed(unsigned long seed, int merge, int list)
 			ret = -1;
 		}
 	}
-	if (cds_ft_count_entries(rkcf_ft) != total) {
+	if (ft_test_count_entries(rkcf_ft) != total) {
 		fprintf(stderr, "inv_rekey_shape_concurrent: seed %lu: %lu "
 			"entries, want %lu\n", seed,
-			cds_ft_count_entries(rkcf_ft), total);
+			ft_test_count_entries(rkcf_ft), total);
 		ret = -1;
 	}
 	if (rkcf_reader_miss || rkcf_ws[0].other || rkcf_ws[1].other) {

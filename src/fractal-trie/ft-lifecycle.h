@@ -16,11 +16,14 @@
 #error "ft-lifecycle.h is an implementation unit; #include it from fractal-trie.c only"
 #endif
 
-unsigned long cds_ft_count_entries(struct cds_ft *ft)
+enum cds_ft_status cds_ft_count_entries(struct cds_ft *ft,
+		unsigned long *count)
 {
 	struct cds_ft_iter *iter;
 	enum cds_ft_status status;
-	unsigned long count = 0;
+	unsigned long nr = 0;
+
+	*count = 0;
 
 	CDS_FT_SCOPED_READER(ft);
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
@@ -28,19 +31,23 @@ unsigned long cds_ft_count_entries(struct cds_ft *ft)
 	status = cds_ft_iter_create(ft, &iter);
 	if (status != CDS_FT_STATUS_OK) {
 		FT_TP(count_entries, (unsigned long) 0);
-		return 0;
+		return status;
 	}
 	cds_ft_for_each_rcu(ft, iter) {
 		struct cds_ft_node *node = cds_ft_iter_node(iter);
 
 		cds_ft_for_each_duplicate_rcu(node)
-			count++;
+			nr++;
 	}
-	if (cds_ft_iter_status(iter) < 0)
-		count = 0;
+	status = cds_ft_iter_status(iter);
 	cds_ft_iter_destroy(iter);
-	FT_TP(count_entries, count);
-	return count;
+	if (status < 0)
+		nr = 0;
+	else
+		status = CDS_FT_STATUS_OK;	/* NOT_FOUND ends the walk */
+	*count = nr;
+	FT_TP(count_entries, nr);
+	return status;
 }
 
 /*
