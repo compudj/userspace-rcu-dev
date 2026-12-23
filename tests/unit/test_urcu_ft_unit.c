@@ -122,9 +122,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (616 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (617 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (536 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (537 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -68089,12 +68089,12 @@ static int nre_check(struct cds_ft_iter *it, enum nre_then then)
  * over, 0 if the rekey did not commit during the op.
  */
 static int nre_run(enum nre_op op, int fire_at, enum nre_then then, bool stats,
-		bool list)
+		bool list, bool copy)
 {
 	static const char *const keys[] = { "a1", "b1", "c1", "d1", "e1" };
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
-	struct cds_ft_iter *it;
+	struct cds_ft_iter *it, *it_copy;
 	enum cds_ft_status s;
 	char key[16];
 	pthread_t th;
@@ -68110,7 +68110,8 @@ static int nre_run(enum nre_op op, int fire_at, enum nre_then then, bool stats,
 			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
 			cds_ft_group_create(attr, &group) < 0 ||
 			cds_ft_create(group, NULL, &nre.ft) < 0 ||
-			cds_ft_iter_create(nre.ft, &it) < 0)
+			cds_ft_iter_create(nre.ft, &it) < 0 ||
+			cds_ft_iter_create(nre.ft, &it_copy) < 0)
 		abort();
 	cds_ft_group_attr_destroy(attr);
 	cds_ft_make_shared(nre.ft);
@@ -68130,11 +68131,13 @@ static int nre_run(enum nre_op op, int fire_at, enum nre_then then, bool stats,
 	nre_key(it, s, key);
 	if (nre.moved && !strcmp(key, "b1")) {
 		ret = 1;
-		if (nre_check(it, then)) {
+		if (copy)
+			cds_ft_iter_copy(it_copy, it);
+		if (nre_check(copy ? it_copy : it, then)) {
 			fprintf(stderr, "next_after_rekey_in_epilogue: wrong "
-				"%s after %s, stats %d list %d, call %d\n",
-				nre_then_name[then], nre_name[op], stats, list,
-				fire_at);
+				"%s after %s, stats %d list %d copy %d, call "
+				"%d\n", nre_then_name[then], nre_name[op],
+				stats, list, copy, fire_at);
 			ret = -1;
 		}
 	} else if (nre.moved) {
@@ -68152,6 +68155,7 @@ static int nre_run(enum nre_op op, int fire_at, enum nre_then then, bool stats,
 	if (nre.err)
 		ret = -1;
 	cds_ft_iter_destroy(it);
+	cds_ft_iter_destroy(it_copy);
 	if (drain_and_destroy(nre.ft, group) < 0)
 		ret = -1;
 	return ret;
@@ -68167,15 +68171,16 @@ static int test_next_after_rekey_in_epilogue(void)
 		return 0;
 	}
 	for (op = 0; op < NRE_NR_OPS; op++) {
-		for (mode = 0; mode < 4; mode++) {
+		for (mode = 0; mode < 8; mode++) {
 			bool stats = mode & 1, list = mode & 2;
+			bool copy = mode & 4;
 			int checked = 0;
 
 			for (call = 0; call < NRE_MAX_CALLS; call++) {
 				for (then = 0; then < NRE_NR_THEN; then++) {
 					int r = nre_run((enum nre_op) op, call,
 						(enum nre_then) then, stats,
-						list);
+						list, copy);
 
 					if (r < 0)
 						ret = -1;
@@ -68190,6 +68195,77 @@ static int test_next_after_rekey_in_epilogue(void)
 			}
 		}
 	}
+	return ret;
+}
+
+/*
+ * cds_ft_iter_copy() must replace the whole position of its destination.
+ *
+ * On a trie with rekey, an op which runs while the move gate is up marks its
+ * position as carried by the key in the iterator (@pos_key_node).  Here @dst
+ * gets this mark on the node of "c1".  Then @src walks to the same node with
+ * the gate down.  On a fixed-length group, such a walk leaves the key in the
+ * structure.  If the copy kept the mark of @dst, the next step would start from
+ * bytes which are not the key.
+ */
+static int test_iter_copy_replaces_carried_key(void)
+{
+	static const char *const keys[] = { "a1", "b1", "c1", "d1", "e1" };
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cds_ft_iter *src, *dst;
+	struct cds_ft *ft;
+	enum cds_ft_status s;
+	uint8_t key[3] = "";
+	size_t len = 0;
+	unsigned int i;
+	int ret = 0;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_key_len(attr, 2) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0 ||
+			cds_ft_create(group, NULL, &ft) < 0 ||
+			cds_ft_iter_create(ft, &src) < 0 ||
+			cds_ft_iter_create(ft, &dst) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	cds_ft_make_shared(ft);
+	rcu_read_lock();
+	for (i = 0; i < CAA_ARRAY_SIZE(keys); i++)
+		if (cds_ft_insert(ft, (const uint8_t *) keys[i], 2,
+				&node_alloc(i)->node) != CDS_FT_STATUS_OK)
+			abort();
+	rcu_read_unlock();
+
+	_cds_ft_debug_move_gate_only_enter(ft);
+	rcu_read_lock();
+	s = cds_ft_lookup_nth(ft, dst, 2);
+	rcu_read_unlock();
+	_cds_ft_debug_move_gate_only_exit(ft);
+	if (s != CDS_FT_STATUS_OK)
+		ret = -1;
+
+	rcu_read_lock();
+	if (cds_ft_lookup_first(ft, src) != CDS_FT_STATUS_OK ||
+			cds_ft_next(ft, src) != CDS_FT_STATUS_OK ||
+			cds_ft_next(ft, src) != CDS_FT_STATUS_OK)
+		ret = -1;
+	cds_ft_iter_copy(dst, src);
+	s = cds_ft_next(ft, dst);
+	if (s == CDS_FT_STATUS_OK)
+		s = cds_ft_iter_get_key(dst, key, 2, &len);
+	rcu_read_unlock();
+	if (s != CDS_FT_STATUS_OK || len != 2 || memcmp(key, "d1", 2)) {
+		fprintf(stderr, "iter_copy_replaces_carried_key: status %d, "
+			"key \"%s\", want \"d1\"\n", (int) s, key);
+		ret = -1;
+	}
+	cds_ft_iter_destroy(src);
+	cds_ft_iter_destroy(dst);
+	if (drain_and_destroy(ft, group) < 0)
+		ret = -1;
 	return ret;
 }
 
@@ -69483,6 +69559,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rank_rekey_stream);
 	RUN_TEST(test_rank_query_in_rekey_commit);
 	RUN_TEST(test_next_after_rekey_in_epilogue);
+	RUN_TEST(test_iter_copy_replaces_carried_key);
 	RUN_TEST(test_rekey_hold_keeps_rekeys_away);
 	RUN_TEST(test_rekey_hold_cap);
 	RUN_TEST(test_rekey_hold_no_starvation);

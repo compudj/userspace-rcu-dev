@@ -528,7 +528,9 @@ struct cds_ft_iter {
 	 * can commit before the step reads the count.
 	 *
 	 * The node pointer makes the carried key SELF-VALIDATING (usable only
-	 * while it still describes @node), so no other path has to clear it.
+	 * while it still describes @node), so an op which moves to another
+	 * node does not have to clear it.  A later landing on the same node
+	 * must: see ft_ord_cell_iter_land and cds_ft_iter_copy.
 	 */
 	struct cds_ft_node *pos_key_node;
 

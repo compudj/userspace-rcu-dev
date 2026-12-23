@@ -1587,6 +1587,13 @@ void cds_ft_iter_copy(struct cds_ft_iter *dst, const struct cds_ft_iter *src)
 	dst->node = src->node;
 	dst->ord_cell = src->ord_cell;
 	dst->ord_cell_node = src->ord_cell_node;
+	/*
+	 * Copy the carried key mark too, NULL included.  Without the mark of
+	 * @src, a step from @dst would start from the place where a rekey moved
+	 * the node.  With an old mark of @dst, it would start from bytes which
+	 * are not the key.
+	 */
+	dst->pos_key_node = src->pos_key_node;
 #ifdef URCU_FRACTAL_TRIE_DEBUG_PATH
 	dst->gp_state = src->gp_state;
 	dst->gp_state_valid = src->gp_state_valid;
