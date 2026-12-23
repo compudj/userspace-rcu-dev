@@ -20837,7 +20837,7 @@ struct cds_ft_iter *ft_stack_iter_init(struct ft_stack_iter *si,
 static
 struct ft_ord_cell *ft_ord_cell_find_rel(struct cds_ft *ft, const uint8_t *key,
 		size_t key_len, enum ft_lookup_inequality mode,
-		struct ft_visit_witness *wit, struct cds_ft_node **head_out)
+		struct cds_ft_node **head_out)
 {
 	struct ft_stack_iter si;
 	struct cds_ft_iter *it = ft_stack_iter_init(&si, ft);
@@ -20850,7 +20850,7 @@ struct ft_ord_cell *ft_ord_cell_find_rel(struct cds_ft *ft, const uint8_t *key,
 	it->prefix_len = 0;
 	it->node = NULL;
 	if (cds_ft_lookup_inequality_impl(ft, it, mode, FT_LOOKUP_LIMIT_NONE,
-			false, false, wit) != CDS_FT_STATUS_OK)
+			false, false, NULL) != CDS_FT_STATUS_OK)
 		return NULL;
 	head = cds_ft_iter_node(it);
 	if (!head)
@@ -22576,8 +22576,7 @@ void ft_dbg_splice_pos_check(struct cds_ft *dst, const uint8_t *key,
 static
 void ft_ord_cell_find_splice_pos(struct cds_ft *dst, const uint8_t *key,
 		size_t key_len, struct ft_ord_cell **pred_out,
-		struct ft_ord_cell **succ_out,
-		struct ft_visit_witness *wit)
+		struct ft_ord_cell **succ_out)
 {
 	struct ft_ord_cell *pred, *succ;
 	size_t flen = dst->group->key_len;
@@ -22615,8 +22614,7 @@ void ft_ord_cell_find_splice_pos(struct cds_ft *dst, const uint8_t *key,
 		assert(key_len < flen && flen <= FT_MAX_KEY_LEN);
 		memcpy(pad, key, key_len);
 		memset(pad + key_len, pad_min, flen - key_len);
-		pred = ft_ord_cell_find_rel(dst, pad, flen, FT_LOOKUP_LT, wit,
-				ph);
+		pred = ft_ord_cell_find_rel(dst, pad, flen, FT_LOOKUP_LT, ph);
 		/*
 		 * Take @succ from its OWN GT descent over the max-padded probe.
 		 * Never read it off @pred->next (see the header).
@@ -22625,12 +22623,7 @@ void ft_ord_cell_find_splice_pos(struct cds_ft *dst, const uint8_t *key,
 		 * above it.
 		 */
 		memset(pad + key_len, pad_max, flen - key_len);
-		succ = ft_ord_cell_find_rel(dst, pad, flen, FT_LOOKUP_GT, wit,
-				sh);
-		if (wit) {
-			ft_witness_visit(wit, pred);
-			ft_witness_visit(wit, succ);
-		}
+		succ = ft_ord_cell_find_rel(dst, pad, flen, FT_LOOKUP_GT, sh);
 		*pred_out = pred;
 		*succ_out = succ;
 #ifdef FT_DEBUG_SPLICE_POS_BRACKET
@@ -22647,69 +22640,15 @@ void ft_ord_cell_find_splice_pos(struct cds_ft *dst, const uint8_t *key,
 		return;
 	}
 
-	pred = ft_ord_cell_find_rel(dst, key, key_len, FT_LOOKUP_LT, wit, ph);
+	pred = ft_ord_cell_find_rel(dst, key, key_len, FT_LOOKUP_LT, ph);
 	/* @succ from its OWN GT descent -- never off @pred->next (see header). */
-	succ = ft_ord_cell_find_rel(dst, key, key_len, FT_LOOKUP_GT, wit, sh);
-	if (wit) {
-		ft_witness_visit(wit, pred);
-		ft_witness_visit(wit, succ);
-	}
+	succ = ft_ord_cell_find_rel(dst, key, key_len, FT_LOOKUP_GT, sh);
 	*pred_out = pred;
 	*succ_out = succ;
 #ifdef FT_DEBUG_SPLICE_POS_BRACKET
 	ft_dbg_splice_pos_check(dst, key, key_len, pred, pred_head,
 		succ, succ_head);
 #endif
-}
-
-/*
- * COHERENT splice-position derivation.  Run ft_ord_cell_find_splice_pos
- * TWICE and accept the answer only if both passes agree.  They must return
- * the same (pred, succ) AND the same visited-node witness.
- *
- * Why two passes are needed at all.  find_splice_pos answers a RELATIONAL
- * question: the neighbours of a key.  A relational traversal is not
- * coherence-hardened.  While an in-trie move is in flight, it can return a
- * pair that is genuinely ADJACENT in the list but sits at the WRONG key
- * position.  Every downstream edge then validates that pair.
- *
- * Why the two passes agree.  No writer runs beside this call.  The rekey
- * which calls it holds the move gate, @bulk_lock and the FT-wide mutex for
- * its whole retry loop.  While the gate is up, every point op takes the
- * FT-wide mutex, on a FINE trie too.  An exclusive or external_sync trie
- * has one writer by contract.  So nothing commits during the two passes.
- * They disagree only on a bug, or in a build which lets point ops in (see
- * FT_REKEY_EAGAIN in ft-rekey.h).
- *
- * Why the WITNESS, and not just the returned pair.  A torn pass can land on
- * a pair that is stable across both passes: the result is a real, unmoving
- * cell.  Comparing results alone accepts it.  The visited-node addresses
- * differ, because a move COWs its stitch points into fresh addresses.  For
- * the same reason, an oscillating rekey that returns an address to its old
- * value does not defeat the check.
- *
- * Return true with *@pred_out / *@succ_out set.  Return false when the two
- * passes disagreed.  The rekey then aborts, except in the cases which
- * FT_REKEY_EAGAIN lists.  The caller must hold one RCU read lock across
- * the call, like any traversal.
- */
-static
-bool ft_ord_cell_find_splice_pos_coherent(struct cds_ft *dst, const uint8_t *key,
-		size_t key_len, struct ft_ord_cell **pred_out,
-		struct ft_ord_cell **succ_out)
-{
-	struct ft_ord_cell *pred1, *succ1, *pred2, *succ2;
-	struct ft_visit_witness w1, w2;
-
-	ft_witness_init(&w1);
-	ft_ord_cell_find_splice_pos(dst, key, key_len, &pred1, &succ1, &w1);
-	ft_witness_init(&w2);
-	ft_ord_cell_find_splice_pos(dst, key, key_len, &pred2, &succ2, &w2);
-	if (pred1 != pred2 || succ1 != succ2 || !ft_witness_equal(&w1, &w2))
-		return false;
-	*pred_out = pred1;
-	*succ_out = succ1;
-	return true;
 }
 
 /*

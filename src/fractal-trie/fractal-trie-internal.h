@@ -5774,70 +5774,30 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
 #endif
 }
 
-/*
- * VISITED-NODE WITNESS of a traversal.  It has two users:
- *  - a try of a reader uses only @torn, which says that the pass could not
- *    finish.  The move count tells the rest (see THE MOVE COUNT);
- *  - a rekey which searches a splice position runs two passes and compares
- *    the ADDRESSES of the nodes they visited, as a check
- *    (ft_ord_cell_find_splice_pos_coherent).  Nothing commits during these
- *    passes, so they differ only on a bug.
- *
- * A traversal that runs while an in-trie move is in flight can be TORN.  It can
- * resolve one edge on the old side of the move's commit and another on the new
- * side.  It then lands somewhere that was never correct at any instant.
- *
- * The witness compares IDENTITY, not value:
- *   - a move COWs its stitch points, so a moved subtree's junction and top
- *     get FRESH addresses;
- *   - RCU cannot recycle a node inside a read section.
- * This makes the witness immune to the away-and-back (oscillating rekey) case.
- * That case fools any comparison of keys or result nodes.
- *
- * The witness is an order-dependent 64-bit hash plus a visit count, not a
- * stored set:
- *   - constant space;
- *   - no allocation on the read path;
- *   - order-sensitive: two passes over an unchanged structure visit the same
- *     nodes in the same order.
- * A hash collision would accept a torn pass, at ~2^-64 per comparison.
- *
- * @torn marks a pass that could not finish.  A walk that climbs parent
- * pointers counts levels from the depth it descended to.  A move to a key
- * of a different length re-parents the moved nodes at a new depth.  So a
- * pass that straddles such a move can run out of ancestors before it
- * reaches its level.  It then stops and tears its witness.  The try of the
- * reader then fails, and a torn witness never compares equal.
- *
- * @move_try is NULL, except in a try of a reader.  A pass which starts
- * again from the root then tears the witness if the move count changed since
- * the try began (ft_witness_stale()).
- *
- * @no_hash skips the hash and the visit count.  A try of a reader sets it:
- * it has no second pass to compare with, so it reads only @torn.
- * ft_witness_equal() asserts that it never gets such a witness.
- */
+/* A try of a reader: see THE MOVE COUNT. */
 struct ft_move_try {
 	unsigned long count;	/* the move count when the try began */
 };
 
+/*
+ * What one pass of a reader reports to its try, besides its result.
+ *
+ * @torn says that the pass could not finish, so the try fails.  It is set in
+ * two cases:
+ *  - the pass met a state which a trie at rest never has.  For example, a walk
+ *    which climbs parent pointers counts levels from the depth it descended
+ *    to.  A move to a key of a different length puts the moved nodes at a new
+ *    depth.  A pass which overlaps the move can then run out of ancestors
+ *    before it reaches its level;
+ *  - the pass had to start again from the root, and the move count had changed
+ *    since the try began (ft_witness_stale()).
+ *
+ * @move_try is the try which the pass belongs to.
+ */
 struct ft_visit_witness {
-	uint64_t h;
-	unsigned long n;
 	bool torn;
-	bool no_hash;
 	const struct ft_move_try *move_try;
 };
-
-static inline
-void ft_witness_init(struct ft_visit_witness *w)
-{
-	w->h = 0xcbf29ce484222325ULL;	/* FNV-1a offset basis */
-	w->n = 0;
-	w->torn = false;
-	w->no_hash = false;
-	w->move_try = NULL;
-}
 
 static inline
 void ft_witness_tear(struct ft_visit_witness *w)
@@ -5845,41 +5805,12 @@ void ft_witness_tear(struct ft_visit_witness *w)
 	w->torn = true;
 }
 
-static inline
-void ft_witness_visit(struct ft_visit_witness *w, const void *node)
-{
-	uint64_t x = (uint64_t) (uintptr_t) node;
-
-	if (w->no_hash)
-		return;
-	/*
-	 * splitmix64 finalizer before folding: node addresses are arena-strided
-	 * and share their low and high bits, so mixing first keeps the fold from
-	 * cancelling structurally-similar addresses.
-	 */
-	x += 0x9e3779b97f4a7c15ULL;
-	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-	x ^= x >> 31;
-	w->h = (w->h ^ x) * 0x100000001b3ULL;
-	w->n++;
-}
-
-static inline
-bool ft_witness_equal(const struct ft_visit_witness *a,
-		const struct ft_visit_witness *b)
-{
-	assert(!a->no_hash && !b->no_hash);
-	return !a->torn && !b->torn && a->h == b->h && a->n == b->n;
-}
-
-/* Prepare @w for one pass of a reader, in the try @t. */
+/* Prepare @w for one pass, in the try @t. */
 static inline
 void ft_witness_init_try(struct ft_visit_witness *w,
 		const struct ft_move_try *t)
 {
-	ft_witness_init(w);
-	w->no_hash = true;
+	w->torn = false;
 	w->move_try = t;
 }
 
@@ -6038,7 +5969,7 @@ bool ft_move_try_ok(const struct cds_ft *ft, const struct ft_move_try *t)
 static inline
 bool ft_witness_stale(const struct cds_ft *ft, const struct ft_visit_witness *w)
 {
-	return w && w->move_try && ft_move_try_stale(ft, w->move_try);
+	return w && ft_move_try_stale(ft, w->move_try);
 }
 
 /*

@@ -358,8 +358,6 @@ descend_loop:
 		 * of the post-step merged handler.  No tag-bit branch before
 		 * dispatch.
 		 */
-		if (wit)		/* the descent path */
-			ft_witness_visit(wit, ft_node_ptr(node_flag));
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 		if (caa_unlikely(ft_descent_step_hook != NULL))
 			ft_descent_step_hook(ft, node_flag);
@@ -694,8 +692,6 @@ terminal:
 	}
 
 end:
-	if (wit)			/* the terminal (NULL on a miss) */
-		ft_witness_visit(wit, found);
 	/* Bring @iter back into a register for the epilogue writes. */
 	FT_RELOAD_FROM_STACK(iter);
 	if (result_node)

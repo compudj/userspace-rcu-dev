@@ -844,7 +844,7 @@ void ft_rank_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 
 /*
  * One rank descent of cds_ft_lookup_nth.
- * If @wit is not NULL, record in it every node the descent reads.
+ * If @wit is not NULL, set its @torn when the pass cannot finish.
  */
 static
 enum cds_ft_status ft_lookup_nth_rank_pass(struct cds_ft *ft,
@@ -1167,7 +1167,7 @@ enum ft_descent_action ft_lookup_nth_last_compressed(struct cds_ft *ft,
  */
 /*
  * One rank descent of cds_ft_lookup_nth_last.
- * If @wit is not NULL, record in it every node the descent reads.
+ * If @wit is not NULL, set its @torn when the pass cannot finish.
  */
 static
 enum cds_ft_status ft_lookup_nth_last_rank_pass(struct cds_ft *ft,
@@ -1709,8 +1709,7 @@ void ft_rank_skip_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 
 /*
  * One rank pass of cds_ft_iter_skip_forward.
- * If @wit is not NULL, record in it the nodes which the pass reads (see WHAT A
- * RANK OR SKIP PASS RECORDS).
+ * If @wit is not NULL, set its @torn when the pass cannot finish.
  */
 static
 enum cds_ft_status ft_iter_skip_forward_rank_pass(struct cds_ft *ft,
@@ -2356,8 +2355,7 @@ enum ft_descent_action ft_skip_reverse_walk_up_compressed(
  */
 /*
  * One rank pass of cds_ft_iter_skip_reverse.
- * If @wit is not NULL, record in it the nodes which the pass reads (see WHAT A
- * RANK OR SKIP PASS RECORDS).
+ * If @wit is not NULL, set its @torn when the pass cannot finish.
  */
 static
 enum cds_ft_status ft_iter_skip_reverse_rank_pass(struct cds_ft *ft,

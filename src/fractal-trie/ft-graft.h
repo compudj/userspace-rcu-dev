@@ -1427,9 +1427,7 @@ enum cds_ft_status ft_store_at_graft_point_prepare(struct cds_ft *ft,
 			 * and cluster_leaf false (above).  The commit stops
 			 * the process when the reserve did not relocate (THE
 			 * RESERVE ALWAYS RELOCATES).  Nothing here holds
-			 * @dest before the reserve writes it.  And a same-trie
-			 * move's reader-coherence witness needs the dst attach
-			 * parent to RELOCATE.
+			 * @dest before the reserve writes it.
 			 */
 			FT_IN_PLACE_NO, &st->count_deferred,
 				ft_glue_plain(st->glue));
@@ -3430,7 +3428,7 @@ retry_attach:
 		 */
 		if (dst_ft->group->ordered_list_set)
 			ft_ord_cell_find_splice_pos(dst_ft, _key, key_len,
-				&graft_pred, &graft_succ, NULL);
+				&graft_pred, &graft_succ);
 
 		/*
 		 * Self-secure the NOSPLIT store before the attach commit.

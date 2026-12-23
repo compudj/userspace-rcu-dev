@@ -7096,17 +7096,9 @@ static int inv_widen_deep_junction(void)
 	 * with -- runs only there (see inv_rekey_fine_mixed_writers).  Variable
 	 * length is also what lets a mover name its junction by a PREFIX.
 	 *
-	 * ☠ ORDERED LIST OFF, and not as an economy.  With it on this arm
-	 * LIVELOCKS: the cell list is TRIE-WIDE, so the point writers' churn --
-	 * in a subtree the movers never enter -- keeps
-	 * ft_ord_cell_find_splice_pos_coherent's two derivations from agreeing,
-	 * the rekey returns -EAGAIN ("torn derivation: re-descend"), and its
-	 * internal retry never terminates.  Measured: one mover stuck inside a
-	 * single _cds_ft_debug_rekey_graft_simple call, spinning in
-	 * ft_node_get_minmax, with every other thread already stopped.
-	 * ★ A REAL interaction and worth its own arm, but not this one's
-	 * subject: it couples the two subtrees through the LIST and confounds
-	 * exactly the trie-lock contention this arm exists to isolate.
+	 * ORDERED LIST OFF.  The cell list is TRIE-WIDE.  It couples the
+	 * subtree of the point writers with those of the movers, and would hide
+	 * the trie-lock contention which this arm measures.
 	 */
 	if (cds_ft_group_attr_create(&gattr) < 0)
 		abort();

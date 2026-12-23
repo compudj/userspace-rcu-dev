@@ -1185,36 +1185,6 @@ void ft_rekey_cow_stop_record(struct cds_ft *ft,
 /* ------------- moved from fractal-trie.c ------------- */
 
 /*
- * Does the located ordered-list splice pair (@pred, @succ) really BRACKET the
- * dst key range in key order?  ft_ord_cell_find_splice_pos derives the pair
- * from a RELATIONAL (inequality) descent.  Relational reads are NOT coherent
- * under concurrent structural mutation.  A peer rekey in flight can make that
- * descent return a pair that is genuinely ADJACENT in the list but sits at
- * the WRONG key position.  Every edge of the splice then validates (the pair
- * IS adjacent), and the commit installs the run in the wrong place.  The
- * ordered list is then a well-formed doubly-linked list that is no longer
- * key-ordered.
- *
- * So re-derive each neighbour's key from the STRUCTURE and require
- * pred < the dst range < succ.  The derivation is the same up-walk the
- * rekey-coherent reader uses (ordinal space, right-aligned in @scratch).
- * @dst_key is a PREFIX, so the range is every key that extends it.
- * ft_rekey_prefix_range_cmp places a neighbour against that range in either
- * group flavour.
- *
- * A sentinel / absent neighbour has no key, but it is NOT exempt.  It ASSERTS
- * that the run belongs at the list end, so that assertion is what is checked:
- *  - an absent pred means succ must really be the list MINIMUM;
- *  - an absent succ means pred must really be the list MAXIMUM.
- * A first cut skipped that, which left the incoherent derivation a way
- * through.  The descent returns a spurious "no key below the dst range"
- * (find_splice_pos returns pred == NULL and then probes GT), paired with a
- * succ that legitimately sorts above the range.  That pair passes a key-only
- * check.  It then reaches the endpoint-adjacency guard as a bogus PERMANENT
- * -EINVAL.  That was the last residual failure of the shared-junction oracle
- * (~1 run in 70).
- */
-/*
  * Where does the ordinal key @kb (@klen bytes) sit relative to the RANGE of
  * keys the prefix @dst_ord (@dst_len bytes) covers?  Returns -1 below it, 0
  * inside it, 1 above.
@@ -1777,6 +1747,25 @@ bool ft_rekey_cell_is_nil_key(struct cds_ft *ft, struct ft_ord_cell *cell)
 		ft_ord_cell_ptr(prev) == cell;
 }
 
+/*
+ * Do the two cells of a splice pair (@pred, @succ) bracket the dst key range?
+ * A run spliced between two cells which do not would leave the ordered list out
+ * of key order.  Return 1 if they do, -1 if a neighbour's key is not outside
+ * the range, and 0 if the pair cannot be read or is not at the list end it
+ * claims.  No peer writer runs during a rekey, so 0 is a bug (see
+ * FT_REKEY_EAGAIN).
+ *
+ * Rebuild each neighbour's key from the STRUCTURE and require
+ * pred < the dst range < succ.  The key is in ordinal space, right-aligned in
+ * @scratch.  @dst_ord is a PREFIX, so the range is every key that extends it.
+ * ft_rekey_prefix_range_cmp places a neighbour against that range in either
+ * group flavour.
+ *
+ * A sentinel / absent neighbour has no key, but it is NOT exempt.  It says that
+ * the run belongs at the list end, so check that:
+ *  - an absent pred means succ must really be the list MINIMUM;
+ *  - an absent succ means pred must really be the list MAXIMUM.
+ */
 static
 int ft_rekey_splice_pos_brackets(struct cds_ft *ft, const uint8_t *dst_ord,
 		size_t dst_len, struct ft_ord_cell *pred,
@@ -3156,8 +3145,8 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 	/*
 	 * ☞ THE NODE THAT MOVES IS THE NEAREST PLAIN ANCESTOR OF THE ATTACH
 	 * SLOT, not necessarily the slot's owner.  The old two-descent
-	 * witness (struct ft_visit_witness) hashed the PLAIN nodes a descent
-	 * enters.  A compressed run is skipped over by its SKIP_X word and
+	 * witness hashed the PLAIN nodes a descent enters.  A compressed run is
+	 * skipped over by its SKIP_X word and
 	 * never visited.  (In no-skip mode a fresh run alone would still
 	 * leave every visited node where it was.)  So relocating the run
 	 * gives a reader nothing to notice.
@@ -4902,58 +4891,17 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * find_splice_pos needs the dst attach point empty. It still is:
 	 * nothing is published until the final commit.
 	 *
-	 * REJECT an adjacency shape up front. This happens before any txn,
-	 * lock acquire or record, so the bail is a clean no-op -EINVAL.
-	 * find_splice_pos runs while the run is STILL at src. So a dst gap
-	 * that abuts the run resolves the run's own ENDPOINT cell as a
-	 * splice neighbour: dsucc == run first, or dpred == run last. That
-	 * would record a duplicate-slot edge. It would also plain-store
-	 * a self-cyclic run link.  This hook only supports a dst position
-	 * clear of the run's current ordered neighbourhood. A general rekey
-	 * would locate the splice against the run-removed list instead.
+	 * CHECK THE PAIR BEFORE USING IT.  ft_rekey_splice_pos_brackets checks
+	 * that the pair brackets the dst key range.  The check fails when the
+	 * destination is occupied behind a node which the @merge_dst probe does
+	 * not decode.  No peer writer runs during a rekey, so any other failure
+	 * is a bug (see FT_REKEY_EAGAIN).
 	 *
-	 * The "no run cell is a splice neighbour" guarantee is complete
-	 * only JOINTLY:
-	 *  - this guard rejects the two ENDPOINT-adjacency shapes;
-	 *  - the DISJOINT-key rule at the top of this function excludes
-	 *    the INTERIOR case. That is a dst gap whose neighbour is a run
-	 *    cell strictly between rfc and rlc. Such a neighbour would have
-	 *    to be bracketed by two run keys. That puts @dst_key inside the
-	 *    run's own contiguous ordinal range. So @src_key would be a
-	 *    prefix of it.
-	 * The rule is stated here rather than left implicit in a shape
-	 * gate, because no gate forces src_len == dst_len.
-	 *
-	 * VALIDATE the located pair FIRST. Bail -EAGAIN (transient,
-	 * re-derive) when it does not bracket the dst key range.
-	 * find_splice_pos derives the pair from a RELATIONAL descent. That
-	 * descent is NOT coherent under concurrent structural mutation. So
-	 * a peer rekey in flight can return a pair that is adjacent in the
-	 * list but sits at the WRONG key position.
-	 *
-	 * ADJACENT + BRACKETING is the full correctness condition for a
-	 * splice. Only adjacency was checked. The splice's own boundary
-	 * edge (pred->next expect succ) validates adjacency at commit.
-	 * ft_rekey_splice_pos_brackets validates the other half here.
-	 *
-	 * The bracket check must precede the endpoint-adjacency check. Then
-	 * a racy pair involving a run endpoint surfaces as the transient
-	 * -EAGAIN it is. It does not surface as the permanent -EINVAL of the
-	 * genuine (correctly-derived, abutting) shape.  A racy pred == rlc
-	 * drags succ = resolve(rlc->next) along. That succ sorts BELOW the
-	 * dst range and fails the bracket.
-	 *
-	 * WHAT IS STILL OPEN (general rekey, not this hook's tested shapes).
-	 * A pair that brackets and is adjacent when validated can still be
-	 * invalidated afterwards, if a neighbour is interior to a peer's
-	 * moving run. The peer's move leaves an interior cell's own links
-	 * untouched. So no edge of this commit detects it, and the run lands
-	 * inside the peer's run.  Every neighbour reachable in the tested
-	 * layouts is either a never-moving key or a peer run's endpoint. The
-	 * outer link of an endpoint is one of these edges, hence detected.
-	 * Closing it in general needs the per-FT move seqcount / relational
-	 * coherence (doc: in-trie-move-seqcount.md). That would also let a
-	 * rekey validate the derivation itself.
+	 * The dst position can abut the run: one of the pair is then an
+	 * endpoint cell of the run (@run_keeps_pos).  No cell inside the run
+	 * can be in the pair.  @dst_key would then sort between two keys of
+	 * the run, so @src_key would be a prefix of it.  The rule at the top
+	 * of this function refuses such keys.
 	 */
 	if (ft->cell_links) {
 		struct ft_ord_cell *rfc, *rlc;
@@ -4968,10 +4916,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * gap to search for. It is a boundary of the merge
 			 * region already there. So derive it from that
 			 * region's own endpoint cells, not relationally.
-			 * That is strictly better than find_splice_pos: a
-			 * structural read of the region needs no two-pass
-			 * agreement and no bracket check to be trusted. It is
-			 * available only here, where the region exists.
+			 * The region gives the boundary directly, so it needs
+			 * no bracket check.  This works only here, where the
+			 * region exists.
 			 *
 			 * Which boundary depends on where the moved run sorts
 			 * relative to the region. An INTERLEAVE is refused.
@@ -5027,29 +4974,14 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 #endif
 			}
 		} else {
+			ft_ord_cell_find_splice_pos(ft, dst_key, dst_len,
+					&run_dpred, &run_dsucc);
 			/*
-			 * COHERENT derivation: two from-root traversals,
-			 * compared by their visited-node witness
-			 * (ft_ord_cell_find_splice_pos_coherent).
-			 * This makes the splice position trustworthy. The
-			 * single-pass relational answer is not, and no amount
-			 * of checking the answer repairs that. Measured: the
-			 * key-bracket check below, which is itself a
-			 * relational-era read, was fooled too.
-			 * The two traversals disagree only when the list is
-			 * torn, and no peer move runs beside this one (see
-			 * FT_REKEY_EAGAIN).
-			 */
-			if (!ft_ord_cell_find_splice_pos_coherent(ft, dst_key,
-					dst_len, &run_dpred, &run_dsucc))
-				return FT_REKEY_EAGAIN();	/* torn */
-			/*
-			 * Belt and braces, and cheap: the pair must also
-			 * bracket the dst key range.  Adjacent + bracketing is
-			 * the full correctness condition for a splice. The
-			 * two-pass agreement establishes that the pair was not
-			 * read torn. This check establishes that it is the
-			 * right pair.
+			 * Check that the two cells bracket the dst key range:
+			 * @run_dpred sorts below it and @run_dsucc above it.
+			 * The run then belongs between them.  No other writer
+			 * runs beside this one, so the pair stays valid until
+			 * the commit (see FT_REKEY_EAGAIN).
 			 */
 			switch (ft_rekey_splice_pos_brackets(ft, dst_ord,
 					dst_len, run_dpred, run_dsucc)) {

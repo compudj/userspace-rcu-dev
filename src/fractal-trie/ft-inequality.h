@@ -1030,8 +1030,6 @@ slow_path:
 	for (level = 1; level < key_depth; level++) {
 		uint8_t key_value;
 
-		if (wit)			/* K-side descent */
-			ft_witness_visit(wit, ft_node_ptr(node_flag));
 		FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_DESCEND, node_flag);
 		if (ft_node_compressed(node_flag)) {
 			enum ft_descent_action act;
@@ -1507,8 +1505,6 @@ going_up:
 		while (level < up_node_lo) {
 			struct cds_ft_inode_flag *gp;
 
-			if (wit)		/* the climb */
-				ft_witness_visit(wit, ft_node_ptr(up_node));
 			FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_CLIMB, up_node);
 			gp = ft_get_parent_rcu(ft, up_node);
 			if (caa_unlikely(!gp))
@@ -2069,8 +2065,6 @@ descend_children:
 		goto going_up;
 	}
 	for (; level < (int) ft->group->max_tree_depth; level++) {
-		if (wit)			/* the sibling descent */
-			ft_witness_visit(wit, ft_node_ptr(node_flag));
 		FT_INEQ_STEP_HOOK(FT_INEQ_HOOK_MINMAX, node_flag);
 #ifdef FEATURE_FT_SKIP_COMPRESSED
 		/*
@@ -2409,11 +2403,6 @@ enum cds_ft_status cds_ft_lookup_inequality_impl(struct cds_ft *ft,
 		struct ft_ord_cell *nxt = (mode == FT_LOOKUP_GT) ?
 			ft_ord_cell_resolve_ord(&cur->lnode.next) :
 			ft_ord_cell_resolve_ord(&cur->lnode.prev);
-
-		if (wit) {			/* the cell hop's two cells */
-			ft_witness_visit(wit, cur);
-			ft_witness_visit(wit, nxt);
-		}
 
 		/* Sentinel topology: off-the-end resolves to the sentinel pseudo-cell;
 		 * map it to NULL so iter_land reports NOT_FOUND (end of list).
