@@ -372,6 +372,31 @@
  * }
  * rcu_read_unlock();
  *
+ * A RANGE LOOKUP IS NOT A SNAPSHOT.  A range lookup does not see the trie at
+ * one single moment.  Other threads can insert and remove keys during the call.
+ * This holds for cds_ft_lookup_le, _ge, _lt, _gt, _first and _last.  It also
+ * holds for cds_ft_next and cds_ft_prev:
+ *  - The call does not skip a key which stays in the trie during the whole
+ *    call.  The one exception is a step from a removed key (see below).
+ *  - It can skip a key inserted during the call, and return one further away.
+ *    For example, the trie holds "abc", but not "ab" or "a".  A thread calls
+ *    cds_ft_lookup_lt from "abc".  During the call, another thread inserts
+ *    "ab", then "a".  The call can return "a", although "ab" is nearer and was
+ *    inserted first.
+ *  - It can return a key which is removed during the call.
+ *
+ * A step from a removed key can use old neighbours.  cds_ft_next and
+ * cds_ft_prev can start from the cached position.  If the key at that position
+ * was removed, the step can use the neighbours which it had when it was
+ * removed.  So the step can skip a key inserted after that removal, even one
+ * inserted before the call.  It can also return a key which was removed before
+ * the call.  cds_ft_lookup_gt and cds_ft_lookup_lt do the same when they start
+ * from the cached position.  They do not after cds_ft_iter_set_key().
+ *
+ * To avoid this, use the CDS_FT_ITER_UNCACHED mode, or call
+ * cds_ft_iter_bind_key() before the step.  The step then descends from the
+ * root.
+ *
  * AN ITERATOR DOES NOT FOLLOW A REKEY.  An iterator is at a key, not at a
  * node.  A rekey (cds_ft_rekey_graft, cds_ft_rekey_merge) can move the node
  * which the iterator found to another key.  The iterator then stays at the
@@ -1289,6 +1314,9 @@ enum cds_ft_status cds_ft_lookup_longest_match(struct cds_ft *ft,
  * no node with key <= the iterator key exists, or a negative
  * cds_ft_status on error. The status is also stored in the iterator
  * (cds_ft_iter_status()).
+ *
+ * Other threads can insert and remove keys during the call.  See A RANGE LOOKUP
+ * IS NOT A SNAPSHOT at the top of this file.
  */
 enum cds_ft_status cds_ft_lookup_le(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1304,6 +1332,9 @@ enum cds_ft_status cds_ft_lookup_le(struct cds_ft *ft,
  * no node with key >= the iterator key exists, or a negative
  * cds_ft_status on error. The status is also stored in the iterator
  * (cds_ft_iter_status()).
+ *
+ * Other threads can insert and remove keys during the call.  See A RANGE LOOKUP
+ * IS NOT A SNAPSHOT at the top of this file.
  */
 enum cds_ft_status cds_ft_lookup_ge(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1319,6 +1350,9 @@ enum cds_ft_status cds_ft_lookup_ge(struct cds_ft *ft,
  * no node with key < the iterator key exists, or a negative
  * cds_ft_status on error. The status is also stored in the iterator
  * (cds_ft_iter_status()).
+ *
+ * Other threads can insert and remove keys during the call.  See A RANGE LOOKUP
+ * IS NOT A SNAPSHOT at the top of this file.
  */
 enum cds_ft_status cds_ft_lookup_lt(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1334,6 +1368,9 @@ enum cds_ft_status cds_ft_lookup_lt(struct cds_ft *ft,
  * no node with key > the iterator key exists, or a negative
  * cds_ft_status on error. The status is also stored in the iterator
  * (cds_ft_iter_status()).
+ *
+ * Other threads can insert and remove keys during the call.  See A RANGE LOOKUP
+ * IS NOT A SNAPSHOT at the top of this file.
  */
 enum cds_ft_status cds_ft_lookup_gt(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1351,6 +1388,9 @@ enum cds_ft_status cds_ft_lookup_gt(struct cds_ft *ft,
  * error, do not use the key of the iterator before you set a new one.
  * Its length is the one from before the call, or 0.  The key buffer
  * past the scoped prefix is unspecified.
+ *
+ * Other threads can insert and remove keys during the call.  See A RANGE LOOKUP
+ * IS NOT A SNAPSHOT at the top of this file.
  *
  * A rekey which commits during this lookup makes it start over.  See
  * cds_ft_group_attr_set_rekey.
@@ -1372,6 +1412,9 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
  * Its length is the one from before the call, or 0.  The key buffer
  * past the scoped prefix is unspecified.
  *
+ * Other threads can insert and remove keys during the call.  See A RANGE LOOKUP
+ * IS NOT A SNAPSHOT at the top of this file.
+ *
  * A rekey which commits during this lookup makes it start over.  See
  * cds_ft_group_attr_set_rekey.
  */
@@ -1386,7 +1429,9 @@ enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
  *        the result key, key length, node, status, and cached
  *        position.
  *
- * Equivalent to cds_ft_lookup_gt().
+ * Equivalent to cds_ft_lookup_gt().  If the current key was removed, this call
+ * can skip a key inserted after that.  It can also return a removed key.  See A
+ * RANGE LOOKUP IS NOT A SNAPSHOT at the top of this file.
  */
 static inline
 enum cds_ft_status cds_ft_next(struct cds_ft *ft,
@@ -1403,7 +1448,9 @@ enum cds_ft_status cds_ft_next(struct cds_ft *ft,
  *        the result key, key length, node, status, and cached
  *        position.
  *
- * Equivalent to cds_ft_lookup_lt().
+ * Equivalent to cds_ft_lookup_lt().  If the current key was removed, this call
+ * can skip a key inserted after that.  It can also return a removed key.  See A
+ * RANGE LOOKUP IS NOT A SNAPSHOT at the top of this file.
  */
 static inline
 enum cds_ft_status cds_ft_prev(struct cds_ft *ft,

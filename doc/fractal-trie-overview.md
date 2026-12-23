@@ -654,8 +654,15 @@ descends again from the root by the key.
   while the lookup scans it.  The lookup can even read a node as empty
   while the node holds children.  It then climbs and goes on to the
   next key.  So it can skip a key inserted during the lookup and
-  return a key further away.  It never misses a key which was present
-  during the whole lookup.
+  return a key further away.  It does not miss a key which was present
+  during the whole lookup, except in the next case.
+- **A cached position can be out of date.**  A walk is at a key, and
+  another thread removes that key.  The next step can then use the
+  neighbours which the key had when it was removed.  So it can miss a
+  key inserted after that, and return a key which was removed before
+  the step.  An iterator in the uncached mode does not do this: it
+  descends again from the root at each step.  A cached iterator does
+  the same for one step after `cds_ft_iter_bind_key()`.
 - **A removed node stays readable.**  A reader which already holds a
   node can keep reading it, and can keep following its `next`, until
   it leaves its read-side section.  This is why the application frees
