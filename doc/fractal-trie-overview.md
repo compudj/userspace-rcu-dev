@@ -671,13 +671,12 @@ descends again from the root by the key.
   (section 7).  While a rekey runs, a lookup checks if a rekey
   committed during its descent.  If one did, it starts over, so it
   does not miss a moved key.  All lookups by key do this.  So do the
-  range lookups, `cds_ft_next()`, `cds_ft_prev()`, and the n-th and
-  skip queries.  The count queries do not check.  Beside a rekey, as
-  beside any writer, their result is the one section 8 gives.  The
-  batch scans do not check either: they can skip keys while a rekey
+  range lookups, `cds_ft_next()`, `cds_ft_prev()`, and the n-th, skip
+  and count queries.  With the root split counter, `cds_ft_count_keys()`
+  does not check: it adds up counters, and reads no node (section 8).
+  The batch scans do not check either: they can skip keys while a rekey
   runs.  Only groups which opt in to rekey pay this cost.  The full
-  list, and the
-  rules under `CDS_FT_WRITER_EXTERNAL_SYNC`, are at
+  list, and the rules under `CDS_FT_WRITER_EXTERNAL_SYNC`, are at
   `cds_ft_group_attr_set_rekey()`.
 - **Some counts are approximate while writers run.**  Section 8 gives
   the cases.

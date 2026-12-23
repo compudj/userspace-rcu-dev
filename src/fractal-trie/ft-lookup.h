@@ -71,9 +71,10 @@ static void (*ft_two_descents_hook)(struct cds_ft *ft);
 
 /*
  * Test hook (_cds_ft_debug_coherent_entry_set_hook): called once by
- * ft_lookup_in_tries, ft_ineq_in_tries, ft_rank_run and ft_rank_skip_run, when
- * they found a move in flight.  It runs before their first read of the move
- * count.  A test uses it to lower the gate there.  NULL: no hook.
+ * ft_lookup_in_tries, ft_ineq_in_tries, ft_rank_run, ft_rank_skip_run and
+ * ft_count_prefix_run, when they found a move in flight.  It runs before their
+ * first read of the move count.  A test uses it to lower the gate there.
+ * NULL: no hook.
  */
 static void (*ft_coherent_entry_hook)(struct cds_ft *ft);
 #endif

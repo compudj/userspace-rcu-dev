@@ -224,7 +224,10 @@ need the application's lock.
 ## 7. The rank queries
 
 The rank queries are `cds_ft_lookup_nth()`, `cds_ft_lookup_nth_last()`,
-`cds_ft_iter_skip_forward()` and `cds_ft_iter_skip_reverse()`.
+`cds_ft_iter_skip_forward()`, `cds_ft_iter_skip_reverse()`,
+`cds_ft_count_keys()` and `cds_ft_count_keys_prefix()`.  A count is one
+pass, with or without rank stats.  With the root split counter,
+`cds_ft_count_keys()` does not check the move count.
 
 With rank stats, a query descends by the key counts.  One descent is a *pass*.
 Without rank stats, it does a *walk*: a first lookup, then one step per key.  A

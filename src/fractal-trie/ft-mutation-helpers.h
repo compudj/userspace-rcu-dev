@@ -23842,11 +23842,14 @@ void ft_rank_rd_note(struct ft_rank_rd *rd, struct cds_ft_inode_flag *nf,
  * NULL.  Set *@uncounted when @nf is uncounted.  A node whose sum met no
  * uncounted child has height 0.  The candidate is a hint: the promotion
  * checks everything again under the locks.
+ *
+ * @wit is the witness of a count query during a move, or NULL.  See
+ * ft_subtree_key_count.
  */
 static
 unsigned long ft_rank_count_at_rd(struct cds_ft *ft,
 		struct cds_ft_inode_flag *nf, struct ft_rank_rd *rd,
-		bool *uncounted)
+		const struct ft_visit_witness *wit, bool *uncounted)
 {
 	struct cds_ft_inode_flag *child;
 	struct cds_ft_metadata *m;
@@ -23865,12 +23868,14 @@ unsigned long ft_rank_count_at_rd(struct cds_ft *ft,
 	if (!ft_rank_word_uncounted(w))
 		return w >> 1;
 	*uncounted = true;
+	if (caa_unlikely(ft_witness_stale(ft, wit)))
+		return 0;
 	if (ft_node_compressed(nf)) {
 		struct cds_ft_compressed_node *cn = ft_compressed_node_ptr(nf);
 
 		count = ft_rank_count_at_rd(ft,
 			ft_cn_child_dereference_acquire_prefetch(cn), rd,
-			&below);
+			wit, &below);
 		goto note;
 	}
 	if (ft_dereference_external_acquire(m->external_nodes))
@@ -23893,7 +23898,7 @@ unsigned long ft_rank_count_at_rd(struct cds_ft *ft,
 			rchild = at_pos;
 		}
 #endif
-		count += ft_rank_count_at_rd(ft, rchild, rd, &cu);
+		count += ft_rank_count_at_rd(ft, rchild, rd, wit, &cu);
 		below |= cu;
 		pivot = child_key;
 		child = ft_node_get_direction(ft, nf, pivot, &child_key,
@@ -23917,7 +23922,7 @@ unsigned long ft_rank_count_at(struct cds_ft *ft,
 {
 	bool uncounted;
 
-	return ft_rank_count_at_rd(ft, nf, NULL, &uncounted);
+	return ft_rank_count_at_rd(ft, nf, NULL, NULL, &uncounted);
 }
 
 /* Take @m's lock: one CAS, refused by a held lock or a tombstone. */
@@ -25271,16 +25276,30 @@ void ft_flip_txn_record_count_parent(struct cds_ft *ft, struct ft_flip_txn *t,
  * Recursion depth is bounded by the trie depth (<= FT_MAX_DEPTH).
  * @node_flag must be internal or compressed.  An external leaf is one key,
  * counted by the caller.
+ *
+ * @wit is the witness of a count query during a move.  With it, the walk stops
+ * as soon as it sees that a rekey committed.  Its count is then useless, and
+ * the query tries again.  A bulk op passes NULL.  So does a query on an
+ * exclusive trie, or with no move in flight.
+ *
+ * Without this stop, the walk could go down again from a node near the root.
+ * A rekey can move the child of a skip slot after the walk loaded that slot.
+ * ft_skip_reanchor then climbs the child's new path.  It can set @at_pos to any
+ * node on that path, up to the root.  The walk could then count the keys of
+ * that node twice.
  */
 static
 unsigned long ft_subtree_key_count(struct cds_ft *ft,
-		struct cds_ft_inode_flag *node_flag)
+		struct cds_ft_inode_flag *node_flag,
+		const struct ft_visit_witness *wit)
 {
 	unsigned long count = 0;
 	struct cds_ft_inode_flag *child;
 	uint8_t child_key = 0;
 	int pivot;
 
+	if (caa_unlikely(ft_witness_stale(ft, wit)))
+		return 0;
 	if (ft_node_compressed(node_flag)) {
 		struct cds_ft_compressed_node *cn =
 			ft_compressed_node_ptr(node_flag);
@@ -25290,7 +25309,7 @@ unsigned long ft_subtree_key_count(struct cds_ft *ft,
 			return 0;
 		if (ft_node_external(child))
 			return 1;
-		return ft_subtree_key_count(ft, child);
+		return ft_subtree_key_count(ft, child, wit);
 	}
 
 	/* Internal node: the end-of-path key (if present) sorts at this depth. */
@@ -25331,8 +25350,12 @@ unsigned long ft_subtree_key_count(struct cds_ft *ft,
 			 * accumulator descends INTO @at_pos for both
 			 * rewind cases.
 			 */
-			(void) ft_skip_reanchor_impl(ft, child, &rewind, &at_pos,
-					false);	/* write path, see @count */
+			if (wit)
+				(void) ft_skip_reanchor(ft, child, &rewind,
+						&at_pos);
+			else	/* write path, see @count */
+				(void) ft_skip_reanchor_impl(ft, child,
+						&rewind, &at_pos, false);
 			rchild = at_pos;	/* live self-consistent node (may be NULL on a
 					   pathological reanchor -- skip that subtree,
 					   an undercount is already tolerated here) */
@@ -25342,7 +25365,8 @@ unsigned long ft_subtree_key_count(struct cds_ft *ft,
 			if (ft_node_external(rchild))
 				count += 1;
 			else
-				count += ft_subtree_key_count(ft, rchild);
+				count += ft_subtree_key_count(ft, rchild,
+						wit);
 		}
 		pivot = child_key;
 		child = ft_node_get_direction(ft, node_flag, pivot, &child_key,
@@ -25375,7 +25399,7 @@ unsigned long ft_node_key_count(struct cds_ft *ft, struct cds_ft_inode_flag *c)
 		return ft_rank_count_at(ft, nf);
 	if (ft->rank_stats)
 		return ft_nr_keys_get(ft_flag_to_metadata(ft, c));
-	return ft_subtree_key_count(ft, nf);
+	return ft_subtree_key_count(ft, nf, NULL);
 }
 
 /*

@@ -34,10 +34,12 @@
  * They can proceed concurrently with mutations. The internal structure
  * is acyclic by construction: no sequence of concurrent updates can
  * introduce a cycle. So all lookups and traversals complete in bounded
- * time, with two exceptions.  These calls can start over when a writer
+ * time, with three exceptions.  These calls can start over when a writer
  * commits during them, so they are lock-free and not wait-free:
- * - in a group with rekey enabled, the lookups and the four calls below (see
+ * - in a group with rekey enabled, the lookups, cds_ft_count_keys,
+ *   cds_ft_count_keys_prefix and the calls of the last item (see
  *   cds_ft_group_attr_set_rekey);
+ * - in every group, cds_ft_count_keys_prefix;
  * - with order statistics, cds_ft_lookup_nth, cds_ft_lookup_nth_last,
  *   cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.
  * One option makes some calls take locks:
@@ -3195,6 +3197,13 @@ bool cds_ft_empty(struct cds_ft *ft);
  * updates may occur, so the result is an approximation when updates are
  * in progress.
  *
+ * If a rekey of the trie commits during the call, the call starts over.  So
+ * a rekey does not make it count a key twice, or miss one.  After it started
+ * over 3 times (the default), new rekeys wait until the call returns: see
+ * cds_ft_group_attr_set_rekey_hold_tries.  When the call is O(size), they
+ * can wait for the time of several walks of the trie.  With the root split
+ * counter, described next, the call does not start over.
+ *
  * With the root split counter on
  * (cds_ft_group_attr_set_rank_root_split), the call does not walk the
  * trie, even with uncounted nodes.  It adds up one counter per
@@ -3228,6 +3237,9 @@ unsigned long cds_ft_count_keys(struct cds_ft *ft);
  * subtree): the prefix descent is the same, but the count is then a
  * structural enumeration.  The RCU read-side lock must be held while
  * calling this function.
+ *
+ * The result is an approximation while updates are in progress.  A rekey
+ * which commits during the call makes it start over: see cds_ft_count_keys.
  *
  * With cds_ft_group_attr_set_rank_reader_promote, this call may take
  * locks and write to the trie before it returns.  See that function.
@@ -4094,19 +4106,22 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *      do not follow the ordered list;
  *    - cds_ft_lookup_first and cds_ft_lookup_last descend too.
  *
- *  - A move which commits during cds_ft_lookup_nth / _last or
- *    cds_ft_iter_skip_forward / _reverse could make the call count the moved
- *    keys twice or not at all.  The library detects this, and the call starts
- *    over.  It takes no lock and waits for no writer.  But it starts over for
- *    each rekey of the trie which commits during it, wherever the moved keys
- *    are.  The lookups above do the same.
+ *  - A move which commits during cds_ft_lookup_nth / _last,
+ *    cds_ft_iter_skip_forward / _reverse or cds_ft_count_keys / _prefix could
+ *    make the call count keys twice or not at all.  The library detects
+ *    this, and the call starts over.  It takes no lock and waits for no
+ *    writer.  But it starts over for each rekey of the trie which commits
+ *    during it, wherever the moved keys are.  The lookups above do the same.
+ *    One call does not start over: cds_ft_count_keys with the root split
+ *    counter (cds_ft_group_attr_set_rank_root_split).
  *
  *  - After 3 failed tries by default, these calls take a hold (see
  *    cds_ft_rekey_hold).  New rekeys then wait until the call returns, so
  *    rekeys cannot keep it from ending.
  *    cds_ft_group_attr_set_rekey_hold_tries changes the number of tries.
- *    Without rank stats, a rank query steps through the keys one at a time.
- *    It then takes longer, so more rekeys can commit during it.
+ *    Without rank stats, these calls visit one by one the keys which they
+ *    count.  They then take longer.  So more rekeys can commit during a call,
+ *    and new rekeys wait longer for its hold.
  *
  * A move also requires an EAGER trie: it re-parents leaves without rewriting an
  * application-stored speculative key.  On a group that opted in, a
@@ -4127,10 +4142,11 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
  * @nr_tries: The number of failed tries, at least 1.  The default is 3.
  *
  * This is for the rank queries (cds_ft_lookup_nth, cds_ft_lookup_nth_last,
- * cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse), and for the lookups
- * listed at cds_ft_group_attr_set_rekey.  While a rekey of the trie runs, such
- * a call works in tries.  A try fails if a rekey commits during it, and the
- * call then starts over.  Another bulk operation can also make a try fail.
+ * cds_ft_iter_skip_forward, cds_ft_iter_skip_reverse, cds_ft_count_keys and
+ * cds_ft_count_keys_prefix), and for the lookups listed at
+ * cds_ft_group_attr_set_rekey.  While a rekey of the trie runs, such a call
+ * works in tries.  A try fails if a rekey commits during it, and the call then
+ * starts over.  Another bulk operation can also make a try fail.
  *
  * After @nr_tries failed tries, the call takes a hold (cds_ft_rekey_hold).  It
  * releases the hold before it returns.  Rekeys can then make at most 8 more

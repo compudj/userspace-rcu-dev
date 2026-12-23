@@ -5935,8 +5935,9 @@ bool ft_move_try_ok(const struct cds_ft *ft, const struct ft_move_try *t)
 }
 
 /*
- * A pass is about to start again from the root.  Return true if it is useless:
- * it belongs to a try of a reader, and a rekey committed since that began.
+ * Return true if the pass of @w is useless: it belongs to a try of a reader,
+ * and a rekey committed since that try began.  Call it before a pass starts
+ * again from the root, and at each node of a count walk.
  */
 static inline
 bool ft_witness_stale(const struct cds_ft *ft, const struct ft_visit_witness *w)

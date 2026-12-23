@@ -115,7 +115,7 @@ static inline enum cds_ft_status ft_test_set_rank_stats(
 /* +1 inv_orphan_premise_exclusive_free */
 /* +1 inv_nil_key_insert_vs_remove_all; +1 inv_compact_one_shot_grace_period */
 /* +1 inv_group_barrier_in_read_section */
-#define NR_TESTS	(176 + NR_TESTS_REKEY_DLM)	/* +1: inv_rank_walk_vs_rekey; +1: inv_compact_cells_vs_readers; +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
+#define NR_TESTS	(177 + NR_TESTS_REKEY_DLM)	/* +1: inv_count_vs_rekey; +1: inv_rank_walk_vs_rekey; +1: inv_compact_cells_vs_readers; +2: inv_concurrent_point_vs_graft_swap{,_ord}; +1: inv_cell_node_vs_head_change; +1: inv_dup_member_get_key_vs_head_replace; +1: inv_rank_reader_promote_vs_writers; +1: inv_rank_root_split_vs_writers; +1: inv_bulk_gate_vs_rekey_stream; +1: inv_rank_bulk_vs_writers; +1: inv_compact_step_wait; +1: inv_lane_episode; +1: inv_compact_vs_writers_done; +1: inv_compact_busy_memory; +1: inv_compact_one_pass; +1: inv_rank_skip_vs_writer; +1: inv_rank_dynamic_vs_writers; +1: inv_rank_uncounted_vs_writers; +1: inv_rank_nth_vs_writers; +1: inv_rekey_from_residue; +1: inv_graft_swap_delegate_vs_rekey; +1: inv_recompute_vs_writers; +1: inv_walk_complete_vs_writers; +1: inv_compact_vs_graft; +1: inv_compact_vs_rekey; +1: inv_detach_orphan_shape; +1: inv_owned_long_runs; +1: inv_owned_prefix_dense_remove_all; +1: inv_ir_prefix_roundtrip; +1: inv_owned_prefix_dense_replace; +1: inv_owned_prefix_dense; +1: inv_guard_compressed_publish; +1: inv_concurrent_insert_unique_dense; +1: inv_prefix_pair_compressed_holder; +1: inv_prefix_siblings_compressed_holder; +1: inv_concurrent_insert_unique_prefix; +1: inv_prefix_dup_promote_vs_extension; +1: inv_prefix_shape_zoo */
 
 /* ------------------------------------------------------------------ */
 /* Tuning knobs                                                       */
@@ -38752,6 +38752,218 @@ static int inv_rank_walk_vs_rekey(void)
 	return ret;
 }
 
+/*
+ * inv_count_vs_rekey: count queries beside a stream of rekeys.  A rekey moves
+ * keys inside the trie, so it does not change the number of keys.  A count
+ * which crossed a commit and did not start over could count the moved keys
+ * twice or not at all.
+ *
+ * Keys (8 bytes each):
+ * - CVR_BASE base keys, with first bytes 0x40 and up.  They never move.
+ * - Two keys which never move, one with first byte 0x10 and one with 0xE0.
+ *   They keep a node at both ends of each move.  So a rekey changes two
+ *   places, and a walk can read one before the commit and the other after it.
+ * - Set S, CVR_SET keys.  Thread 0 moves it between the prefixes 10 01 and
+ *   E0 01.
+ * - One key which thread 1 moves alone, between 12 07 ... and E0 02 ...
+ *
+ * There is no point writer.  So each count of the whole trie must be exact.  A
+ * count under the byte 10 or E0 must fit one of the places of set S and of the
+ * lone key.
+ */
+#define CVR_READERS	4
+#define CVR_BASE	64
+#define CVR_SET		32
+#define CVR_TOTAL	(CVR_BASE + 2 + CVR_SET + 1)
+
+/*
+ * FT_RD_PASS_OK and FT_RD_PASS_RETRY follow the three FT_RD_WALK_* entries,
+ * which follow the RSK_A_* arms in enum ft_rank_dbg.
+ */
+enum { CVR_A_OK = RKSEQ_A_NR, CVR_A_RETRY, CVR_A_NR };
+
+struct cvr_ctx {
+	struct cds_ft *ft;
+	int stop;
+	unsigned long counts, rekeys[2], bad;
+	unsigned int kid;
+	bool ext_sync;
+	pthread_mutex_t mutate;		/* with @ext_sync, held by a rekey */
+};
+
+static void cvr_insert(struct cvr_ctx *c, const uint8_t *k)
+{
+	struct ft_test_node *n = node_alloc(k[0]);
+
+	memcpy(n->okey, k, 8);
+	rcu_read_lock();
+	if (cds_ft_insert(c->ft, k, 8, &n->node) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+}
+
+static void *cvr_reader(void *arg)
+{
+	struct cvr_ctx *c = (struct cvr_ctx *) arg;
+	static const uint8_t lo = 0x10, hi = 0xE0;
+
+	rcu_register_thread();
+	while (!uatomic_load(&c->stop)) {
+		unsigned long all, l, h;
+
+		rcu_read_lock();
+		all = cds_ft_count_keys(c->ft);
+		l = cds_ft_count_keys_prefix(c->ft, &lo, 1);
+		h = cds_ft_count_keys_prefix(c->ft, &hi, 1);
+		rcu_read_unlock();
+		if (all != CVR_TOTAL || (l != 1 && l != 1 + CVR_SET) ||
+				(h != 1 && h != 2 && h != 1 + CVR_SET &&
+				 h != 2 + CVR_SET)) {
+			report_violation("inv_count_vs_rekey",
+				"%lu keys, want %d; %lu under 10, %lu under e0",
+				all, CVR_TOTAL, l, h);
+			uatomic_inc(&c->bad);
+		}
+		uatomic_inc(&c->counts);
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *cvr_rekeyer(void *arg)
+{
+	static const uint8_t place[2][2][8] = {
+		{ { 0x10, 1 }, { 0xE0, 1 } },
+		{ { 0x12, 7, 7, 7, 7, 7, 7, 7 }, { 0xE0, 2, 2, 2, 2, 2, 2, 2 } },
+	};
+	struct cvr_ctx *c = (struct cvr_ctx *) arg;
+	unsigned int id = uatomic_add_return(&c->kid, 1) - 1, at = 0;
+	size_t len = id ? 8 : 2;
+
+	rcu_register_thread();
+	while (!uatomic_load(&c->stop)) {
+		enum cds_ft_status st;
+
+		if (c->ext_sync) {
+			rcu_thread_offline();
+			pthread_mutex_lock(&c->mutate);
+			rcu_thread_online();
+		}
+		st = cds_ft_rekey_graft(c->ft, place[id][!at], len,
+			place[id][at], len);
+		if (c->ext_sync)
+			pthread_mutex_unlock(&c->mutate);
+		if (st != CDS_FT_STATUS_OK) {
+			report_violation("inv_count_vs_rekey", "rekey: %s",
+				cds_ft_status_to_string(st));
+			uatomic_inc(&c->bad);
+			break;
+		}
+		at = !at;
+		c->rekeys[id]++;
+		rcu_quiescent_state();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/* @depth is the uncounted depth.  0: no rank statistics. */
+static int cvr_run(const char *name, unsigned int depth, bool ext_sync)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft_group *group;
+	struct cvr_ctx c;
+	pthread_t r[CVR_READERS], k[2];
+	unsigned long a0[CVR_A_NR], a1[CVR_A_NR];
+	unsigned long ms = DEFAULT_DURATION_MS * 10;
+	struct timespec t0;
+	unsigned int i;
+	int counted, ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.ext_sync = ext_sync;
+	pthread_mutex_init(&c.mutate, NULL);
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr, ext_sync ?
+				CDS_FT_WRITER_EXTERNAL_SYNC :
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr, depth > 0) < 0 ||
+			cds_ft_group_attr_set_rank_uncounted_depth(attr,
+				depth) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, &group) < 0 ||
+			cds_ft_create(group, NULL, &c.ft) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	cds_ft_make_shared(c.ft);
+	for (i = 0; i < CVR_TOTAL; i++) {
+		uint8_t key[8] = { 0x10, 9, 9, 9, 9, 9, 9, 9 };
+
+		if (i < CVR_BASE) {
+			key[0] = (uint8_t) (0x40 + i);
+			key[1] = (uint8_t) (i * 37);
+		} else if (i < CVR_BASE + CVR_SET) {
+			key[1] = 1;
+			key[2] = (uint8_t) ((i - CVR_BASE) * 7);
+		} else if (i == CVR_BASE + CVR_SET) {
+			key[0] = 0xE0;
+		} else if (i == CVR_BASE + CVR_SET + 1) {
+			key[0] = 0x12;
+			memset(key + 1, 7, 7);
+		}
+		cvr_insert(&c, key);
+	}
+	counted = _cds_ft_debug_rank_pass_counts(a0, CVR_A_NR);
+	for (i = 0; i < CVR_READERS; i++)
+		if (pthread_create(&r[i], NULL, cvr_reader, &c))
+			abort();
+	for (i = 0; i < 2; i++)
+		if (pthread_create(&k[i], NULL, cvr_rekeyer, &c))
+			abort();
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	rcu_thread_offline();
+	while (elapsed_ms(&t0) < ms && !uatomic_load(&c.bad))
+		usleep(10000);
+	uatomic_set(&c.stop, 1);
+	for (i = 0; i < CVR_READERS; i++)
+		pthread_join(r[i], NULL);
+	for (i = 0; i < 2; i++)
+		pthread_join(k[i], NULL);
+	rcu_thread_online();
+	_cds_ft_debug_rank_pass_counts(a1, CVR_A_NR);
+	fprintf(stderr, "# %s: rekeys %lu + %lu, count rounds %lu, bad %lu, "
+		"passed tries %lu, failed tries %lu\n", name, c.rekeys[0],
+		c.rekeys[1], c.counts, c.bad, a1[CVR_A_OK] - a0[CVR_A_OK],
+		a1[CVR_A_RETRY] - a0[CVR_A_RETRY]);
+	if (c.bad || !c.counts || !c.rekeys[0] || !c.rekeys[1])
+		ret = -1;
+	/* Check that a rekey committed during some try. */
+	if (counted && a1[CVR_A_RETRY] == a0[CVR_A_RETRY]) {
+		fprintf(stderr, "# %s: no try failed: no commit crossed a "
+			"count\n", name);
+		ret = -1;
+	}
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	pthread_mutex_destroy(&c.mutate);
+	fprintf(stderr, "# %s -> %s\n", name, ret ? "RED" : "ok");
+	return ret;
+}
+
+static int inv_count_vs_rekey(void)
+{
+	int ret = 0;
+
+	if (cvr_run("inv_count_vs_rekey[no-rank]", 0, false))
+		ret = -1;
+	if (cvr_run("inv_count_vs_rekey[depth 2]", 2, false))
+		ret = -1;
+	if (cvr_run("inv_count_vs_rekey[no-rank-extsync]", 0, true))
+		ret = -1;
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *filter = (argc >= 2) ? argv[1] : NULL;
@@ -39072,6 +39284,7 @@ int main(int argc, char **argv)
 		skip(1, "inv_lane_episode: needs a debug build");
 	RUN_TEST(inv_rank_nth_vs_writers);
 	RUN_TEST(inv_rank_walk_vs_rekey);
+	RUN_TEST(inv_count_vs_rekey);
 	RUN_TEST(inv_rank_uncounted_vs_writers);
 	RUN_TEST(inv_rank_dynamic_vs_writers);
 	RUN_TEST(inv_rank_reader_promote_vs_writers);

@@ -122,9 +122,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (617 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (618 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (537 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (538 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -67389,6 +67389,11 @@ static const struct rtr_case {
 	const char *src[2], *dst[2];
 	const char *want[3];	/* before, between and after the moves */
 	const char *keys[16];
+	/* If not NULL, count the keys under this prefix.  @op is not used. */
+	const char *count_prefix;
+	unsigned long want_count;
+	bool rank_off;
+	unsigned int uncounted_depth;
 } rtr_cases[] = {
 	{
 		RLR_SKIP_FWD, "aab", 1,
@@ -67499,7 +67504,8 @@ static int rtr_run(const struct rtr_case *c)
 	struct cds_ft_group_attr *attr;
 	struct cds_ft_group *group;
 	struct cds_ft_iter *iter;
-	enum cds_ft_status s;
+	enum cds_ft_status s = CDS_FT_STATUS_OK;
+	unsigned long count = 0;
 	unsigned int i;
 	pthread_t th[2];
 	char key[300];
@@ -67510,7 +67516,10 @@ static int rtr_run(const struct rtr_case *c)
 	rtr.c = c;
 	if (cds_ft_group_attr_create(&attr) < 0 ||
 			cds_ft_group_attr_set_max_key_len(attr, 256) < 0 ||
-			cds_ft_group_attr_set_rank_stats(attr, true) < 0 ||
+			cds_ft_group_attr_set_rank_stats(attr,
+				!c->rank_off) < 0 ||
+			cds_ft_group_attr_set_rank_uncounted_depth(attr,
+				c->uncounted_depth) < 0 ||
 			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
 			cds_ft_group_create(attr, &group) < 0 ||
 			cds_ft_create(group, NULL, &rtr.ft) < 0 ||
@@ -67548,14 +67557,20 @@ static int rtr_run(const struct rtr_case *c)
 		abort();
 	rtr.retry0 = rtr_retries();
 	rtr_is_reader = true;
-	s = c->op == RLR_NTH ? cds_ft_lookup_nth(rtr.ft, iter, c->n) :
+	if (c->count_prefix)
+		count = cds_ft_count_keys_prefix(rtr.ft,
+			(const uint8_t *) c->count_prefix,
+			strlen(c->count_prefix));
+	else
+		s = c->op == RLR_NTH ? cds_ft_lookup_nth(rtr.ft, iter, c->n) :
 		c->op == RLR_NTH_LAST ?
 			cds_ft_lookup_nth_last(rtr.ft, iter, c->n) :
 		c->op == RLR_SKIP_FWD ?
 			cds_ft_iter_skip_forward(rtr.ft, iter, c->n) :
 			cds_ft_iter_skip_reverse(rtr.ft, iter, c->n);
 	rtr_is_reader = false;
-	if (s == CDS_FT_STATUS_OK && cds_ft_iter_get_key(iter,
+	if (!c->count_prefix && s == CDS_FT_STATUS_OK &&
+			cds_ft_iter_get_key(iter,
 			(uint8_t *) key, sizeof(key) - 1, &len) !=
 			CDS_FT_STATUS_OK)
 		abort();
@@ -67574,6 +67589,17 @@ static int rtr_run(const struct rtr_case *c)
 			cds_ft_status_to_string(rtr.mv[1].st), rtr.parked);
 		ret = -1;
 	}
+	if (c->count_prefix) {
+		if (count != c->want_count) {
+			fprintf(stderr, "count_two_rekeys: from \"%s\", rank "
+				"stats %d, uncounted depth %u: %lu keys under "
+				"\"%s\", want %lu\n", c->src[0], !c->rank_off,
+				c->uncounted_depth, count, c->count_prefix,
+				c->want_count);
+			ret = -1;
+		}
+		goto end;
+	}
 	for (i = 0; i < CAA_ARRAY_SIZE(c->want); i++)
 		if (s == CDS_FT_STATUS_OK && !strcmp(key, c->want[i]))
 			break;
@@ -67583,6 +67609,7 @@ static int rtr_run(const struct rtr_case *c)
 			c->n, cds_ft_status_to_string(s), key);
 		ret = -1;
 	}
+end:
 	cds_ft_iter_destroy(iter);
 	if (drain_and_destroy(rtr.ft, group) < 0)
 		ret = -1;
@@ -67605,6 +67632,78 @@ static int test_rank_two_rekeys(void)
 	for (i = 0; i < CAA_ARRAY_SIZE(rtr_cases); i++)
 		if (rtr_run(&rtr_cases[i]))
 			ret = -1;
+	_cds_ft_debug_skip_reanchor_set_hook(NULL);
+	_cds_ft_debug_commit_window_set_hook(NULL);
+	return ret;
+}
+
+/*
+ * Check that cds_ft_count_keys_prefix() is right beside two rekeys.  One rekey
+ * commits inside each of its first two tries, as in test_rank_two_rekeys.
+ *
+ * Each try loads the skip pointer of a key, and stops.  A rekey then moves this
+ * key under "pm1234", which holds 3 other keys.  The try goes on, and climbs
+ * from the key by the length in the pointer.  But it climbs the new path.  So
+ * it can end on the node of these 3 keys, or on any node above, even the root.
+ * It counts the keys of that node there, and once more at their own place.  The
+ * query must reject such a try.
+ *
+ * The length of the moved keys decides where the climb ends, so the test tries
+ * several lengths.  With the longest one, the climb finds no node.  Both rekeys
+ * move a key inside the prefix, so the right count is always the same.
+ */
+#define CTR_MAX_TAIL	8
+
+static int test_count_two_rekeys(void)
+{
+	static const char tail[] = "xxxxxxxx";
+	static const struct {
+		const char *prefix;
+		unsigned long want;
+	} counts[] = { { "", 8 }, { "p", 6 } };
+	unsigned int len, mode, i;
+	int ret = 0;
+
+	if (!_cds_ft_debug_commit_window_set_hook ||
+			!_cds_ft_debug_skip_reanchor_set_hook) {
+		diag("count_two_rekeys: needs an rcu-debug build with "
+			"skip-compressed nodes; skipped");
+		return 0;
+	}
+	_cds_ft_debug_commit_window_set_hook(rtr_commit_hook);
+	_cds_ft_debug_skip_reanchor_set_hook(rtr_reanchor_hook);
+	for (len = 2; len <= CTR_MAX_TAIL; len++) {
+		char k0[16], k1[16];
+
+		snprintf(k0, sizeof(k0), "p0%.*s", (int) len, tail);
+		snprintf(k1, sizeof(k1), "p1%.*s", (int) len, tail);
+		/* No rank statistics, then an uncounted depth of 2. */
+		for (mode = 0; mode < 2; mode++) {
+			for (i = 0; i < CAA_ARRAY_SIZE(counts); i++) {
+				struct rtr_case c;
+
+				memset(&c, 0, sizeof(c));
+				c.src[0] = k0;
+				c.src[1] = k1;
+				c.dst[0] = "pm12344";
+				c.dst[1] = "pm12345";
+				c.keys[0] = k0;
+				c.keys[1] = k1;
+				c.keys[2] = "p5";
+				c.keys[3] = "pm12341";
+				c.keys[4] = "pm12342";
+				c.keys[5] = "pm12343";
+				c.keys[6] = "z1";
+				c.keys[7] = "z2";
+				c.count_prefix = counts[i].prefix;
+				c.want_count = counts[i].want;
+				c.rank_off = !mode;
+				c.uncounted_depth = mode ? 2 : 0;
+				if (rtr_run(&c))
+					ret = -1;
+			}
+		}
+	}
 	_cds_ft_debug_skip_reanchor_set_hook(NULL);
 	_cds_ft_debug_commit_window_set_hook(NULL);
 	return ret;
@@ -69556,6 +69655,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_graft_displaced_leaf_race);
 	RUN_TEST(test_rank_rewind_rekey);
 	RUN_TEST(test_rank_two_rekeys);
+	RUN_TEST(test_count_two_rekeys);
 	RUN_TEST(test_rank_rekey_stream);
 	RUN_TEST(test_rank_query_in_rekey_commit);
 	RUN_TEST(test_next_after_rekey_in_epilogue);

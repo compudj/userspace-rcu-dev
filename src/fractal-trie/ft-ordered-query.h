@@ -45,176 +45,7 @@ unsigned long ft_rank_node_count(struct cds_ft *ft,
 	 * A query with reader promotion notes a candidate
 	 * (ft_rank_rd_begin).
 	 */
-	return ft_rank_count_at_rd(ft, nf, ft_rank_rd_cur, &uncounted);
-}
-
-/*
- * When order statistics are off, the count falls back to a structural walk
- * of the subtree with ft_subtree_key_count.  That function is defined in
- * ft-mutation-helpers.h.  The bulk ops share it: they also need on-demand
- * subtree key counts when rank stats are off.
- *
- * Handle compressed node in cds_ft_count_keys_prefix().
- *
- * Return FT_DESCENT_CONTINUE to advance past the compressed path.
- * Return FT_DESCENT_END when the prefix is fully consumed inside the
- * compressed node.  The count is then written to *count_ret.
- */
-static
-enum ft_descent_action ft_count_prefix_compressed(
-		struct cds_ft *ft,
-		struct cds_ft_inode_flag **node_flag_p,
-		unsigned int *i_p, const uint8_t *prefix,
-		size_t prefix_len, unsigned long *count_ret)
-{
-	struct cds_ft_inode_flag *node_flag = *node_flag_p;
-	unsigned int i = *i_p;
-	struct cds_ft_compressed_node *cn =
-		ft_compressed_node_ptr(node_flag);
-	unsigned int remaining = prefix_len - i;
-	unsigned int cmp = cn->len < remaining ? cn->len : remaining;
-	unsigned int j;
-
-	j = ft_match_compressed_key(&prefix[i], cn, cmp);
-	if (j < cmp) {
-		*count_ret = 0;
-		return FT_DESCENT_END;
-	}
-	if (cn->len >= remaining) {
-		struct cds_ft_metadata *cn_meta =
-			cds_ft_item_to_metadata(
-				(struct cds_ft_inode *) cn);
-
-		/*
-		 * Prefix ends inside this compressed path: the keys under the
-		 * prefix are exactly those in the compressed node's subtree.
-		 */
-		(void) cn_meta;
-		*count_ret = ft->rank_stats ?
-			ft_rank_node_count(ft, node_flag) :
-			ft_subtree_key_count(ft, node_flag);
-		return FT_DESCENT_END;
-	}
-	*i_p = i + cn->len - 1;
-	*node_flag_p = ft_cn_child_dereference_acquire_prefetch(cn);
-	return FT_DESCENT_CONTINUE;
-}
-
-unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
-		const uint8_t *_prefix, size_t prefix_len)
-{
-	struct cds_ft_inode_flag *node_flag;
-	unsigned int i;
-	const struct cds_ft_key_map *km = &ft->group->key_map;
-	uint8_t ordinal_buf[FT_MAX_KEY_LEN];
-	const uint8_t *prefix;
-	unsigned long count;
-	struct ft_rank_rd rd;
-	bool rd_armed;
-
-	CDS_FT_SCOPED_READER(ft);
-	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
-	rd_armed = ft_rank_rd_begin(ft, &rd);
-
-	/*
-	 * The root split counter: the count of the whole trie is the sum
-	 * of the shards.  It is exact at rest.  Beside writers the sum can
-	 * be negative.  It can miss the add of an insert, and still see the
-	 * add of a later remove of the same key.  Return 0 for a negative
-	 * sum.  This path only loads, so the reader stores nothing.
-	 */
-	if (!prefix_len && ft->rank_root_split) {
-		long sum = ft_root_split_sum(ft);
-
-		count = sum > 0 ? (unsigned long) sum : 0;
-		goto out;
-	}
-	if (prefix_len > ft->group->max_key_len) {
-		count = 0;
-		goto out;
-	}
-	if (caa_likely(km->identity)) {
-		prefix = _prefix;
-	} else {
-		ft_key_to_ordinals(ordinal_buf, _prefix, prefix_len, km);
-		prefix = ordinal_buf;
-	}
-
-	node_flag = ft_root_dereference_acquire_prefetch(ft);
-
-	for (i = 0; i < prefix_len; i++) {
-		uint8_t kv;
-
-		if (ft_node_external(node_flag)) {
-			count = 0;
-			goto out;
-		}
-		if (ft_node_compressed(node_flag)) {
-			enum ft_descent_action act;
-
-			act = ft_count_prefix_compressed(
-				ft, &node_flag, &i, prefix,
-				prefix_len, &count);
-			if (act == FT_DESCENT_END)
-				goto out;
-			continue;
-		}
-		kv = prefix[i];
-		{
-			unsigned int rewind;
-
-			/*
-			 * Surgical re-anchor on a skip-compressed mismatch (no
-			 * spin on a frozen slot).  rewind > 0 means that a
-			 * concurrent chain-merge moved the encoded position
-			 * shallower.  The count is over a fixed prefix, so just
-			 * re-descend from the root.  This is idempotent, and
-			 * there is no rank to undercount.
-			 */
-			node_flag = ft_node_get_nth_reanchor(ft, node_flag, kv,
-					&rewind);
-			if (caa_unlikely(rewind)) {
-				node_flag = ft_root_dereference_acquire_prefetch(ft);
-				i = (unsigned int) -1;	/* loop ++ -> restart at 0 */
-				continue;
-			}
-		}
-	}
-
-	if (!node_flag) {
-		count = 0;
-		goto out;
-	}
-	if (ft_node_internal(node_flag)) {
-		struct cds_ft_metadata *metadata =
-			cds_ft_item_to_metadata(ft_node_ptr(node_flag));
-		(void) metadata;
-		count = ft->rank_stats ?
-			ft_rank_node_count(ft, node_flag) :
-			ft_subtree_key_count(ft, node_flag);
-		goto out;
-	}
-	if (ft_node_compressed(node_flag)) {
-		struct cds_ft_metadata *cn_meta =
-			cds_ft_item_to_metadata(ft_node_ptr(node_flag));
-		(void) cn_meta;
-		count = ft->rank_stats ?
-			ft_rank_node_count(ft, node_flag) :
-			ft_subtree_key_count(ft, node_flag);
-		goto out;
-	}
-	/* External node: one key (possibly with duplicates). */
-	count = 1;
-out:
-	if (rd_armed)
-		ft_rank_rd_end(ft, &rd);
-	FT_TP(count_prefix, count);
-	return count;
-}
-
-unsigned long cds_ft_count_keys(struct cds_ft *ft)
-{
-	return cds_ft_count_keys_prefix(ft, NULL, 0);
+	return ft_rank_count_at_rd(ft, nf, ft_rank_rd_cur, NULL, &uncounted);
 }
 
 /*
@@ -422,8 +253,12 @@ enum ft_rank_dbg {
 	FT_RD_WALK_OK,		/* without rank stats: a try passed */
 	FT_RD_WALK_RETRY,	/* and a try failed */
 	FT_RD_WALK_TORN,	/* a step or the first lookup of a try tore */
-	FT_RD_PASS_OK,		/* with rank stats: a try passed */
-	FT_RD_PASS_RETRY,	/* and a try failed */
+	/*
+	 * With rank stats: the tries of all rank queries.  Without rank stats:
+	 * only those of the count queries.
+	 */
+	FT_RD_PASS_OK,		/* a try passed */
+	FT_RD_PASS_RETRY,	/* a try failed */
 	FT_RD_HOLD,		/* a query took a rekey hold */
 	FT_RD_NR,
 };
@@ -761,6 +596,213 @@ bool ft_rank_pass_ok(struct cds_ft *ft, const struct ft_move_try *t,
 	}
 	FT_RANK_DBG_INC(FT_RD_PASS_RETRY);
 	return false;
+}
+
+/*
+ * Return the count of the internal or compressed node @nf for a count query.
+ * @wit is the witness of the query's pass, or NULL with no move in flight.
+ *
+ * When order statistics are off, the count falls back to a structural walk
+ * of the subtree with ft_subtree_key_count.  That function is defined in
+ * ft-mutation-helpers.h.  The bulk ops share it: they also need on-demand
+ * subtree key counts when rank stats are off.
+ */
+static
+unsigned long ft_count_node(struct cds_ft *ft, struct cds_ft_inode_flag *nf,
+		const struct ft_visit_witness *wit)
+{
+	bool uncounted;
+
+	if (!ft->rank_stats)
+		return ft_subtree_key_count(ft, nf, wit);
+	if (caa_likely(!ft_rank_uncounted_on(ft)))
+		return ft_nr_keys_load(
+			cds_ft_item_to_metadata(ft_node_ptr(nf)));
+	/* See ft_rank_node_count() for the candidate. */
+	return ft_rank_count_at_rd(ft, nf, ft_rank_rd_cur, wit, &uncounted);
+}
+
+/*
+ * Handle compressed node in ft_count_prefix_pass().
+ *
+ * Return FT_DESCENT_CONTINUE to advance past the compressed path.
+ * Return FT_DESCENT_END when the prefix is fully consumed inside the
+ * compressed node.  The count is then written to *count_ret.
+ */
+static
+enum ft_descent_action ft_count_prefix_compressed(
+		struct cds_ft *ft,
+		struct cds_ft_inode_flag **node_flag_p,
+		unsigned int *i_p, const uint8_t *prefix,
+		size_t prefix_len, const struct ft_visit_witness *wit,
+		unsigned long *count_ret)
+{
+	struct cds_ft_inode_flag *node_flag = *node_flag_p;
+	unsigned int i = *i_p;
+	struct cds_ft_compressed_node *cn =
+		ft_compressed_node_ptr(node_flag);
+	unsigned int remaining = prefix_len - i;
+	unsigned int cmp = cn->len < remaining ? cn->len : remaining;
+	unsigned int j;
+
+	j = ft_match_compressed_key(&prefix[i], cn, cmp);
+	if (j < cmp) {
+		*count_ret = 0;
+		return FT_DESCENT_END;
+	}
+	if (cn->len >= remaining) {
+		/*
+		 * Prefix ends inside this compressed path: the keys under the
+		 * prefix are exactly those in the compressed node's subtree.
+		 */
+		*count_ret = ft_count_node(ft, node_flag, wit);
+		return FT_DESCENT_END;
+	}
+	*i_p = i + cn->len - 1;
+	*node_flag_p = ft_cn_child_dereference_acquire_prefetch(cn);
+	return FT_DESCENT_CONTINUE;
+}
+
+/*
+ * One pass of cds_ft_count_keys_prefix: descend along the ordinals of @prefix,
+ * then count the keys below.  @wit is the witness of the pass, or NULL with no
+ * move in flight.
+ */
+static
+unsigned long ft_count_prefix_pass(struct cds_ft *ft, const uint8_t *prefix,
+		size_t prefix_len, const struct ft_visit_witness *wit)
+{
+	struct cds_ft_inode_flag *node_flag;
+	unsigned long count;
+	unsigned int i;
+
+	node_flag = ft_root_dereference_acquire_prefetch(ft);
+
+	for (i = 0; i < prefix_len; i++) {
+		unsigned int rewind;
+
+		if (ft_node_external(node_flag))
+			return 0;
+		if (ft_node_compressed(node_flag)) {
+			if (ft_count_prefix_compressed(ft, &node_flag, &i,
+					prefix, prefix_len, wit, &count) ==
+					FT_DESCENT_END)
+				return count;
+			continue;
+		}
+		/*
+		 * Surgical re-anchor on a skip-compressed mismatch (no
+		 * spin on a frozen slot).  rewind > 0 means that a
+		 * concurrent chain-merge moved the encoded position
+		 * shallower.  The count is over a fixed prefix, so just
+		 * re-descend from the root.  This is idempotent, and
+		 * there is no rank to undercount.
+		 */
+		node_flag = ft_node_get_nth_reanchor(ft, node_flag, prefix[i],
+				&rewind);
+		if (caa_unlikely(rewind)) {
+			if (ft_witness_stale(ft, wit))
+				return 0;	/* the try failed */
+			node_flag = ft_root_dereference_acquire_prefetch(ft);
+			i = (unsigned int) -1;	/* loop ++ -> restart at 0 */
+		}
+	}
+
+	if (!node_flag)
+		return 0;
+	/* External node: one key (possibly with duplicates). */
+	if (ft_node_external(node_flag))
+		return 1;
+	return ft_count_node(ft, node_flag, wit);
+}
+
+/*
+ * Return the number of keys under @prefix.  Run ft_count_prefix_pass() again
+ * if a rekey commits during it (see THE MOVE COUNT).  Such a pass can count the
+ * moved keys twice or not at all.  It can also count twice some keys which did
+ * not move: see ft_subtree_key_count().
+ *
+ * With no move in flight, one pass is enough.  A rekey which starts later waits
+ * for the caller's read-side section before it changes anything.  An exclusive
+ * trie needs no check either.
+ */
+static
+unsigned long ft_count_prefix_run(struct cds_ft *ft, const uint8_t *prefix,
+		size_t prefix_len)
+{
+	struct ft_visit_witness wit;
+	struct ft_move_tries mt;
+	struct ft_move_try t;
+	unsigned long count;
+
+	if (caa_likely(ft->exclusive || !ft_move_active(ft)))
+		return ft_count_prefix_pass(ft, prefix, prefix_len, NULL);
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_coherent_entry_hook != NULL))
+		ft_coherent_entry_hook(ft);
+#endif
+	ft_move_tries_begin(&mt);
+	for (;;) {
+		ft_move_try_begin(ft, &t);
+		ft_witness_init_try(&wit, &t);
+		count = ft_count_prefix_pass(ft, prefix, prefix_len, &wit);
+		if (caa_likely(ft_rank_pass_ok(ft, &t, &wit)))
+			break;
+		ft_rank_try_failed(ft, &mt);
+	}
+	ft_move_tries_end(ft, &mt);
+	return count;
+}
+
+unsigned long cds_ft_count_keys_prefix(struct cds_ft *ft,
+		const uint8_t *_prefix, size_t prefix_len)
+{
+	const struct cds_ft_key_map *km = &ft->group->key_map;
+	uint8_t ordinal_buf[FT_MAX_KEY_LEN];
+	const uint8_t *prefix;
+	unsigned long count;
+	struct ft_rank_rd rd;
+	bool rd_armed;
+
+	CDS_FT_SCOPED_READER(ft);
+	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
+	rd_armed = ft_rank_rd_begin(ft, &rd);
+
+	/*
+	 * The root split counter: the count of the whole trie is the sum
+	 * of the shards.  It is exact at rest.  Beside writers the sum can
+	 * be negative.  It can miss the add of an insert, and still see the
+	 * add of a later remove of the same key.  Return 0 for a negative
+	 * sum.  This path only loads, so the reader stores nothing.
+	 */
+	if (!prefix_len && ft->rank_root_split) {
+		long sum = ft_root_split_sum(ft);
+
+		count = sum > 0 ? (unsigned long) sum : 0;
+		goto out;
+	}
+	if (prefix_len > ft->group->max_key_len) {
+		count = 0;
+		goto out;
+	}
+	if (caa_likely(km->identity)) {
+		prefix = _prefix;
+	} else {
+		ft_key_to_ordinals(ordinal_buf, _prefix, prefix_len, km);
+		prefix = ordinal_buf;
+	}
+	count = ft_count_prefix_run(ft, prefix, prefix_len);
+out:
+	/* After the tries, when no hold is left: this may take locks. */
+	if (rd_armed)
+		ft_rank_rd_end(ft, &rd);
+	FT_TP(count_prefix, count);
+	return count;
+}
+
+unsigned long cds_ft_count_keys(struct cds_ft *ft)
+{
+	return cds_ft_count_keys_prefix(ft, NULL, 0);
 }
 
 /* The key of @iter, saved across the tries of ft_rank_run(). */
