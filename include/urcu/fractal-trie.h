@@ -3340,6 +3340,7 @@ unsigned long cds_ft_count_entries(struct cds_ft *ft);
  * Returns a bound on the maximum key length currently held by this
  * trie instance. This is a conservative (over-)estimate: it is
  * updated on insert but not decremented on remove or detach.
+ * An operation can raise it and then fail.  It keeps the higher value.
  * cds_ft_recompute_stats() lowers it to the longest key in the trie.
  *
  * Two cases lower it:

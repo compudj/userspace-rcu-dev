@@ -3465,7 +3465,6 @@ enum cds_ft_status ft_merge_graft_subpos_inplace(struct cds_ft *dst_ft,
 	struct ft_graft_run *run_arg = NULL;
 	struct ft_detach_run srun = { .into = NULL, .armed = false };
 	struct ft_detach_run *srunp = NULL;
-	size_t src_max, nm, dm;
 	/*
 	 * The attach commit cannot conflict with a peer.  The merge is the
 	 * bulk op: it holds the FT-wide lock from the descent to the commit.
@@ -4054,13 +4053,6 @@ retry_merge:
 	if (run_splice_txn)
 		ft_flip_txn_destroy(run_splice_txn);	/* fused: unused */
 
-	/* Raise dst's max_used_key_len for the moved keys (dst_key || suffix). */
-	src_max = uatomic_load(&src_ft->max_used_key_len, CMM_RELAXED);
-	nm = src_max > src_key_len ? dst_key_len + (src_max - src_key_len) :
-		dst_key_len;
-	dm = uatomic_load(&dst_ft->max_used_key_len, CMM_RELAXED);
-	if (nm > dm)
-		uatomic_store(&dst_ft->max_used_key_len, nm, CMM_RELAXED);
 	ft_forget_key_len_walk(dst_ft);
 	ft_forget_key_len_walk(src_ft);
 
@@ -4281,6 +4273,9 @@ static enum cds_ft_status ft_merge_at_inner(struct cds_ft *dst_ft,
 	ft_crosstrie_lock_mode_guard(dst_ft, src_ft);
 	CDS_FT_SCOPED_WRITER(dst_ft);
 	CDS_FT_SCOPED_WRITER(src_ft);
+	/* Before any commit on @dst_ft: see ft_raise_moved_key_len. */
+	ft_raise_moved_key_len(dst_ft, src_key_len, dst_key_len,
+		uatomic_load(&src_ft->max_used_key_len, CMM_RELAXED));
 
 	/*
 	 * Convert both keys to ORDINAL form ONCE.  Every internal consumer
@@ -4534,23 +4529,6 @@ merge_spine_retry:
 			goto merge_spine_retry;
 		}
 		if (status == CDS_FT_STATUS_OK) {
-			/*
-			 * Raise dst's max_used_key_len for the moved keys
-			 * (dst_key_len + the longest stripped suffix), as
-			 * the graft paths do.  Later graft overflow
-			 * validations feed off it.
-			 */
-			size_t src_max = uatomic_load(&src_ft->max_used_key_len,
-					CMM_RELAXED);
-			size_t nm = src_max > src_key_len ?
-				dst_key_len + (src_max - src_key_len) :
-				dst_key_len;
-			size_t dm = uatomic_load(&dst_ft->max_used_key_len,
-					CMM_RELAXED);
-
-			if (nm > dm)
-				uatomic_store(&dst_ft->max_used_key_len, nm,
-					CMM_RELAXED);
 			ft_forget_key_len_walk(dst_ft);
 			ft_forget_key_len_walk(src_ft);
 		}
@@ -4630,7 +4608,6 @@ merge_spine_retry:
 		uintptr_t dst_root_snap;
 		struct cds_ft_inode *old_dst_root;
 		struct ft_flip_txn *appear_txn = NULL;
-		size_t sm;
 		int fence_ret;
 		bool fault_armed;
 		/* The root split counter: the count which the swap moves. */
@@ -4858,10 +4835,6 @@ merge_spine_retry:
 		subtree->root = ft_node_flag(fresh_root, 0);
 		free_cds_ft_node(dst_ft, old_dst_root);
 
-		/* dst_key_len == 0: dst keys equal the moved keys, same lengths. */
-		sm = uatomic_load(&subtree->max_used_key_len, CMM_RELAXED);
-		if (sm > uatomic_load(&dst_ft->max_used_key_len, CMM_RELAXED))
-			uatomic_store(&dst_ft->max_used_key_len, sm, CMM_RELAXED);
 		ft_forget_key_len_walk(dst_ft);
 
 		cds_ft_destroy(subtree);

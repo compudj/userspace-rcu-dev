@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (614 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (615 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (534 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (535 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -46471,6 +46471,112 @@ static int test_rekey_shape_corpus(void)
 }
 
 /*
+ * cds_ft_max_used_key_len() covers every key of the trie, also right after a
+ * bulk op from another trie published longer keys.
+ *
+ * The destination holds "a" and "b", the source holds "cdefgh".  A hook runs in
+ * each commit of two records or more on the destination, right after the flip.
+ * It walks the
+ * destination, and compares the longest key with cds_ft_max_used_key_len().
+ */
+enum mkl_op { MKL_MERGE, MKL_MERGE_AT, MKL_GRAFT, MKL_SWAP, MKL_SWAP_ROOT,
+	MKL_NR_OPS };
+
+static struct cds_ft *mkl_ft;
+static struct cds_ft_iter *mkl_iter;
+static int mkl_long, mkl_bad;	/* calls which saw a long key; bad ones */
+
+static void mkl_hook(struct cds_ft *ft)
+{
+	enum cds_ft_status s;
+	size_t longest = 0;
+
+	if (ft != mkl_ft)
+		return;
+	for (s = cds_ft_lookup_first(ft, mkl_iter); s == CDS_FT_STATUS_OK;
+			s = cds_ft_next(ft, mkl_iter)) {
+		uint8_t key[32];
+		size_t len = 0;
+
+		if (cds_ft_iter_get_key(mkl_iter, key, sizeof(key), &len) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		if (len > longest)
+			longest = len;
+	}
+	mkl_long += longest > 1;
+	mkl_bad += cds_ft_max_used_key_len(ft) < longest;
+}
+
+static int test_max_key_len_in_bulk_commit(void)
+{
+	static const char *const name[MKL_NR_OPS] = { "merge", "merge_at",
+		"graft", "graft_swap", "graft_swap at the root" };
+	int op, list, seen = 0, ret = 0;
+
+	if (!_cds_ft_debug_commit_flipped_set_hook ||
+			!cds_ft_merge_enabled()) {
+		diag("max_key_len_in_bulk_commit: needs an rcu-debug build with "
+			"merge; skipped");
+		return 0;
+	}
+	for (op = 0; op < MKL_NR_OPS; op++) {
+		for (list = 0; list < 2; list++) {
+			struct cds_ft_group *g = ft_corpus_group(list, 0, 0);
+			struct cds_ft *src;
+			enum cds_ft_status s;
+
+			if (cds_ft_create(g, NULL, &mkl_ft) < 0 ||
+					cds_ft_create(g, NULL, &src) < 0 ||
+					cds_ft_iter_create(mkl_ft, &mkl_iter) <
+						0)
+				abort();
+			cds_ft_make_shared(mkl_ft);
+			cds_ft_make_exclusive(src);
+			rcu_read_lock();
+			ft_corpus_insert(mkl_ft, "a");
+			ft_corpus_insert(mkl_ft, "b");
+			ft_corpus_insert(src, "cdefgh");
+			rcu_read_unlock();
+			mkl_long = mkl_bad = 0;
+			_cds_ft_debug_commit_flipped_set_hook(mkl_hook);
+			s = op == MKL_MERGE ?
+				cds_ft_merge(mkl_ft, NULL, 0, src) :
+				op == MKL_MERGE_AT ?
+				cds_ft_merge_at(mkl_ft, (const uint8_t *) "b",
+					1, src, (const uint8_t *) "c", 1) :
+				op == MKL_GRAFT ?
+				cds_ft_graft(mkl_ft, (const uint8_t *) "x", 1,
+					src) :
+				cds_ft_graft_swap(mkl_ft, (const uint8_t *) "b",
+					op == MKL_SWAP, src);
+			_cds_ft_debug_commit_flipped_set_hook(NULL);
+			seen += mkl_long;
+			if (s != CDS_FT_STATUS_OK || mkl_bad) {
+				fprintf(stderr, "max_key_len_in_bulk_commit: "
+					"%s, list %d: %s, %d of %d commits "
+					"wrong\n", name[op], list,
+					cds_ft_status_to_string(s), mkl_bad,
+					mkl_long);
+				ret = -1;
+			}
+			diag("max_key_len_in_bulk_commit: %s, list %d: %d "
+				"commits with a longer key", name[op], list,
+				mkl_long);
+			cds_ft_iter_destroy(mkl_iter);
+			if (drain_trie(src) < 0)
+				ret = -1;
+			cds_ft_destroy(src);
+			if (drain_and_destroy(mkl_ft, g) < 0)
+				ret = -1;
+		}
+	}
+	if (!seen)
+		ret = -1;
+	return ret;
+}
+
+/*
  * The same corpus CROSS-TRIE: cds_ft_merge_at moves the src-prefixed keys from
  * an exclusive source into the destination at dst; cds_ft_merge unions a source
  * already holding the renamed keys.  Collisions concatenate chains in both.
@@ -48861,9 +48967,35 @@ static bool rfc_heat_counted(const char *a, size_t la, const char *b,
 }
 
 /*
+ * Return true when the lines @a and @b are the line of the trie itself, and
+ * differ only by a higher maxlen (max_used_key_len) in @b.  An op raises it
+ * before its commit.  If the op then fails, the value stays higher, and it is
+ * still an upper bound.
+ */
+static bool rfc_maxlen_raised(const char *a, size_t la, const char *b,
+		size_t lb)
+{
+	const char *ma, *mb;
+	char *ea, *eb;
+	unsigned long va, vb;
+
+	if (!la || !lb || a[0] != 'T' || b[0] != 'T')
+		return false;
+	ma = (const char *) memmem(a, la, " maxlen=", 8);
+	mb = (const char *) memmem(b, lb, " maxlen=", 8);
+	if (!ma || !mb || ma - a != mb - b || memcmp(a, b, (size_t) (ma - a)))
+		return false;
+	va = strtoul(ma + 8, &ea, 10);
+	vb = strtoul(mb + 8, &eb, 10);
+	return vb > va && a + la - ea == b + lb - eb &&
+		!memcmp(ea, eb, (size_t) (a + la - ea));
+}
+
+/*
  * Compare two dumps line by line.  Return the number of lines which
  * differ, and print the first ones.  A changed heat of a counted word
- * is counted apart, in *@heat_counted, and not in the result.
+ * is counted apart, in *@heat_counted, and not in the result.  A raised
+ * max_used_key_len is not counted (rfc_maxlen_raised).
  */
 static unsigned long rfc_compare(const char *a, const char *b,
 		unsigned long *heat_counted)
@@ -48877,7 +49009,7 @@ static unsigned long rfc_compare(const char *a, const char *b,
 		if (la != lb || memcmp(a, b, la)) {
 			if (rfc_heat_counted(a, la, b, lb)) {
 				(*heat_counted)++;
-			} else {
+			} else if (!rfc_maxlen_raised(a, la, b, lb)) {
 				if (nd < 4)
 					fprintf(stderr, "  before: %.*s\n"
 						"  after:  %.*s\n",
@@ -69043,6 +69175,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_rekey_merge_packs_hole);
 	RUN_TEST(test_rekey_merge_collide_absorbed_run);
 	RUN_TEST(test_rekey_shape_corpus);
+	RUN_TEST(test_max_key_len_in_bulk_commit);
 	RUN_TEST(test_merge_shape_corpus);
 	RUN_TEST(test_rekey_cut_rank_balance);
 	RUN_TEST(test_walk_past_deep_empty_internal);

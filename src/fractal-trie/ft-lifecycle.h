@@ -1597,8 +1597,10 @@ enum cds_ft_status ft_recompute_max_used_key_len(struct cds_ft *ft)
  * Recompute the hint of a shared FINE trie while the point writers keep
  * running.
  *
- * - ft->bulk_lock keeps out every bulk body and a second recompute.  Bulk
- *   bodies store to the hint with plain stores.
+ * - ft->bulk_lock keeps out every bulk op and a second recompute.  A rekey
+ *   can lower the hint with a plain store (ft_recompute_max_used_key_len).
+ *   A bulk op can also raise the hint outside a read-side section, which
+ *   the next point does not cover.
  * - The call opens the floor, then waits for a grace period.  An insert
  *   raises the hint, recording into an open floor, in the read-side section
  *   of the attempt which commits its key (ft_raise_max_used_key_len).  A

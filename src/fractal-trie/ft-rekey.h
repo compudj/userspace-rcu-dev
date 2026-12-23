@@ -2797,13 +2797,13 @@ static enum cds_ft_status ft_recompute_max_used_key_len(struct cds_ft *ft);
  * It can refuse a move that no real key would overflow.  It never admits one
  * that would.
  *
- * ★ ONE PLACE DEFINES THE ANSWER.  Two call sites ask this:
- *   - the shape gate in ft_rekey_graft_simple_attempt, which refuses on it;
- *   - the hint repair in ft_rekey_graft_simple_locked, which pays for an
- *     exact answer when this says yes.
- * A second copy of the arithmetic would let the two drift.  The repair must
- * fire on exactly the cases the gate refuses.  Otherwise it either never
- * runs or runs on every move.
+ * ★ ONE PLACE DEFINES THE ANSWER.  ft_rekey_graft_simple_locked asks this
+ * twice:
+ *   - for the hint repair, which pays for an exact hint when this says yes;
+ *   - after the repair.  If this still says yes, it checks the moved keys
+ *     themselves (ft_moved_keys_overflow).  The shape gate of the attempt
+ *     refuses on that result.
+ * A second copy of the arithmetic would let the two drift.
  */
 static
 bool ft_rekey_len_change_overflows(const struct cds_ft *ft,
@@ -3874,7 +3874,8 @@ static
 int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		const uint8_t *src_key, size_t src_len,
 		const uint8_t *dst_key, size_t dst_len,
-		bool require_empty, bool len_fits, struct ft_op *optxn)
+		bool require_empty, bool len_overflows, size_t max_len,
+		struct ft_op *optxn)
 {
 	uint8_t src_ord[FT_MAX_KEY_LEN], dst_ord[FT_MAX_KEY_LEN];
 	struct cds_ft_inode_flag *s_top, *s_top_prime = NULL, *attached_nf = NULL;
@@ -4279,7 +4280,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *    is the one code that falls through to it (see the dispatcher).
 	 *    One place defines the answer.
 	 *
-	 *  - max_used_key_len itself, raised by the caller on a committed move.
+	 *  - max_used_key_len itself, raised right before the commit.
 	 *
 	 * ☠ THE FIXED-LENGTH FLAVOUR IS EXCLUDED HERE, EXPLICITLY.  It does
 	 * reach this writer: test_rekey_fixed_len_atomic_or_refused drives
@@ -4300,8 +4301,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	if (src_len != dst_len) {
 		if (ft->group->key_len != CDS_FT_LEN_VARIABLE)
 			return FT_REKEY_UNCOVERED;
-		if (!len_fits &&
-		    ft_rekey_len_change_overflows(ft, src_len, dst_len))
+		if (len_overflows)
 			return FT_REKEY_UNCOVERED;
 	}
 
@@ -9985,6 +9985,9 @@ listoff_cells_done:
 		txn->acquire_miss = true;
 		FT_MISS_NOTE(txn, __func__, __LINE__);
 	}
+	/* Before the commit: see ft_raise_moved_key_len. */
+	if (dst_len > src_len)
+		ft_raise_moved_key_len(ft, src_len, dst_len, max_len);
 	/*
 	 * The writer exclusion is held here (ft_rekey_graft_simple_locked).
 	 * The commit must not drop it: see ONE WRITER at THE MOVE COUNT.
@@ -10516,7 +10519,8 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 	 * indeterminate local into a trace field.
 	 */
 	struct ft_op optxn;
-	bool len_fits, fault_armed;
+	bool len_overflows, fault_armed;
+	size_t max_len;
 	int ret = 0;
 
 	/*
@@ -10570,10 +10574,11 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 	 * ☠☠ REPAIR THE HINT BEFORE THE SHAPE GATE READS IT -- OR THE TRIE
 	 * BRICKS.
 	 *
-	 * The raise at the bottom of this function is a CONSERVATIVE bound.
-	 * Its own previous value is its input, so it ACCUMULATES.  With
-	 * dst_len > src_len it stores cur + (dst_len - src_len) on EVERY
-	 * committed move, referencing no key that exists.  MEASURED: a loop
+	 * An attempt raises the hint by an estimate (ft_raise_moved_key_len).
+	 * The hint is itself the input of that estimate, so it ACCUMULATES.
+	 * With dst_len > src_len, every committed move adds
+	 * (dst_len - src_len), up to max_key_len.  No key of that length needs
+	 * to exist.  MEASURED: a loop
 	 * that rekeys the same two 3-byte keys drove max_used_key_len
 	 * 0 -> 256 in 253 calls.  After that, ft_rekey_len_change_overflows
 	 * refused every further unequal-length move FOREVER (ok=253
@@ -10645,11 +10650,17 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 	 * writer scope above keeps every other writer out of the trie for
 	 * the whole call.  So the moved keys cannot change between attempts.
 	 */
-	len_fits = src_len != dst_len &&
+	len_overflows = src_len != dst_len &&
 		ft->group->key_len == CDS_FT_LEN_VARIABLE &&
 		ft_rekey_len_change_overflows(ft, src_len, dst_len) &&
-		!ft_moved_keys_overflow(ft, src_key, src_len, dst_len,
+		ft_moved_keys_overflow(ft, src_key, src_len, dst_len,
 			ft->group->max_key_len);
+	/*
+	 * Read the hint once, before an attempt can raise it.  If a commit
+	 * fails, the next attempt must start from the same value.  Otherwise
+	 * it would add (dst_len - src_len) a second time.
+	 */
+	max_len = uatomic_load(&ft->max_used_key_len, CMM_RELAXED);
 
 #ifdef FT_DEBUG_REKEY_RETRY_CAP
 	ft_rekey_attempts = 0;		/* per MOVE, not per thread lifetime */
@@ -10724,7 +10735,8 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 		ft_move_count_rekey = ft;
 #endif
 		ret = ft_rekey_graft_simple_attempt(ft, src_key, src_len,
-			dst_key, dst_len, require_empty, len_fits, &optxn);
+			dst_key, dst_len, require_empty, len_overflows,
+			max_len, &optxn);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 		ft_move_count_rekey = NULL;
 #endif
@@ -10741,36 +10753,6 @@ int ft_rekey_graft_simple_locked(struct cds_ft *ft,
 		ft_txn_attempt_bail(&optxn, true);
 	}
 	ft_op_end(&optxn);
-	/*
-	 * A COMMITTED move can LENGTHEN every key it carried (@dst_len >
-	 * @src_len).  So raise the trie's high-water hint the same way
-	 * cds_ft_merge_at does for a cross-trie move.  The raise is bounded by the pre-move maximum.
-	 * That is conservative in the only direction that matters: the hint
-	 * may over-state, never under-state.  It is read AFTER the commit and
-	 * stored unconditionally-if-greater.  So a peer that raised it
-	 * further in between is not lowered.
-	 *
-	 * ★ WHY IT IS SAFE TO DO THIS AFTER THE ONE DECIDE rather than inside
-	 * it.  No lookup / inequality / iteration path consumes the field.  So
-	 * a reader between the flip and this store sees the moved keys and a
-	 * stale hint, not an inconsistency it can act on.  The keys' own
-	 * lengths are a property of where the subtree hangs, and that moved
-	 * atomically.
-	 *
-	 * ☠ IT IS NOT AN UNCONSUMED HINT, though this comment said so.  THIS
-	 * WRITER'S OWN unequal-length gate reads it four thousand lines up
-	 * (ft_rekey_len_change_overflows).  So do the graft / merge overflow
-	 * validations.  The store's input is its own previous output, so it
-	 * ACCUMULATES.  See the repair at the top of this function, which
-	 * keeps that accumulation from refusing every later move.
-	 */
-	if (ret == 0 && dst_len > src_len) {
-		size_t cur = uatomic_load(&ft->max_used_key_len, CMM_RELAXED);
-		size_t nm = cur > src_len ? dst_len + (cur - src_len) : dst_len;
-
-		if (nm > cur)
-			uatomic_store(&ft->max_used_key_len, nm, CMM_RELAXED);
-	}
 	return ret;
 }
 

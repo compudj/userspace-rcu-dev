@@ -4870,6 +4870,12 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 
 	/* After the overflow check: a repair there may have lowered it. */
 	swap_max = uatomic_load(&swap_ft->max_used_key_len, CMM_RELAXED);
+	/*
+	 * Before the commit: see ft_raise_moved_key_len.  At the end, @swap_ft
+	 * gets its new value from the raised value of @dst_ft.  So the value of
+	 * @swap_ft can be too high, but it is still an upper bound.
+	 */
+	ft_raise_moved_key_len(dst_ft, 0, key_len, swap_max);
 
 	if (key_len == 0) {
 		/*
@@ -5024,9 +5030,6 @@ enum cds_ft_status cds_ft_graft_swap(struct cds_ft *dst_ft,
 		}
 
 		dm = uatomic_load(&dst_ft->max_used_key_len, CMM_RELAXED);
-		if (swap_max > dm)
-			uatomic_store(&dst_ft->max_used_key_len,
-				      swap_max, CMM_RELAXED);
 		uatomic_store(&swap_ft->max_used_key_len, dm,
 			      CMM_RELAXED);
 		ft_forget_key_len_walk(dst_ft);
@@ -6622,12 +6625,9 @@ retry_swap:
 		ft_glue_free_old(dst_ft, &glue_extract);
 
 		{
-			size_t nm = key_len + swap_max;
 			size_t dm = uatomic_load(&dst_ft->max_used_key_len,
 						 CMM_RELAXED);
-			if (nm > dm)
-				uatomic_store(&dst_ft->max_used_key_len, nm,
-					      CMM_RELAXED);
+
 			uatomic_store(&swap_ft->max_used_key_len,
 				      dm > key_len ? dm - key_len : 0,
 				      CMM_RELAXED);

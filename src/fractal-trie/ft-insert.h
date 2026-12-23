@@ -4358,13 +4358,14 @@ enum ft_descent_action ft_insert_compressed(struct cds_ft *ft,
  * trie holds.  The rekey and graft overflow checks trust the hint, so
  * raise it with a compare-and-swap loop.
  *
- * Call it in each insert attempt's read-side section, before the attempt
- * can commit.  A cds_ft_recompute_stats walk may run at the same time and
- * lower the hint.  When its window is open, the insert first records
- * @key_len in walk_floor, and the walk then keeps the hint at or above it.
- * Raised before the commit, the hint covers the key from the moment the
- * key is visible.  An attempt which then fails leaves the hint high, which
- * is still an upper bound.
+ * Call it in the read-side section of each attempt of a point op, before
+ * the attempt can commit.  A bulk op keeps the walk out with a lock instead
+ * (ft_raise_moved_key_len).  A cds_ft_recompute_stats walk may run at the
+ * same time as a point op and lower the hint.  When its window is open, the
+ * insert first records @key_len in walk_floor, and the walk then keeps the
+ * hint at or above it.  Raised before the commit, the hint covers the key from
+ * the moment the key is visible.  An attempt which then fails leaves the hint
+ * high, which is still an upper bound.
  *
  * The walk_floor loads are acquire.  An insert which finds the window
  * closed then sees the hint which the walk stored before the close.  A
@@ -4424,6 +4425,32 @@ void ft_raise_key_len_estimate(struct cds_ft *ft, size_t key_len)
 {
 	ft_raise_max_used_key_len(ft, key_len);
 	ft_forget_key_len_walk(ft);
+}
+
+/*
+ * Raise max_used_key_len of @ft for the keys which a bulk op is about to
+ * move into it.  A key has at most @src_max bytes in the source.  The move
+ * replaces its first @src_len bytes with a prefix of @dst_len bytes.
+ *
+ * Call this before the commit of the op.  The value then covers a moved key
+ * from the moment a reader can find it.  If the commit fails, the value is
+ * still an upper bound.
+ *
+ * Until the commit, the caller must keep cds_ft_recompute_stats() out, which
+ * could lower the value again.  On a shared FINE trie, @bulk_lock does this.
+ * On a shared COARSE trie, the writer lock does.
+ */
+static inline
+void ft_raise_moved_key_len(struct cds_ft *ft, size_t src_len, size_t dst_len,
+		size_t src_max)
+{
+	size_t len = src_max > src_len ? dst_len + (src_max - src_len) :
+		dst_len;
+
+	/* @src_max can be too high.  No key is longer than the maximum. */
+	if (len > ft->group->max_key_len)
+		len = ft->group->max_key_len;
+	ft_raise_key_len_estimate(ft, len);
 }
 
 static
