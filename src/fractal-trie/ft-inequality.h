@@ -2901,6 +2901,22 @@ bool ft_ord_endpoint_moving(struct cds_ft *ft)
 }
 
 /*
+ * cds_ft_lookup_first() or cds_ft_lookup_last() found nothing: put back the key
+ * length @key_len which @iter had before.  An unresolved length means that the
+ * key was still in the node of the old position, which the lookup dropped.
+ * Make the key empty then, as ft_ord_cell_iter_land() does.
+ */
+static inline
+void ft_endpoint_miss_key(struct cds_ft_iter *iter, size_t key_len)
+{
+	if (caa_unlikely(key_len == FT_ITER_KEY_LEN_LAZY)) {
+		key_len = 0;
+		iter->key_off = 0;
+	}
+	iter->key_len = key_len;
+}
+
+/*
  * Run cds_ft_lookup_first(), or cds_ft_lookup_last() for
  * ft_lookup_last_walk().  A rank walk passes its try @t, and gets one pass
  * (ft_ineq_try_pass()).  Every other caller passes NULL.
@@ -2955,7 +2971,7 @@ enum cds_ft_status ft_lookup_first_walk(struct cds_ft *ft,
 		status = cds_ft_lookup_inequality(ft, iter,
 				FT_LOOKUP_GE, FT_LOOKUP_LIMIT_FIRST);
 	if (status != CDS_FT_STATUS_OK)
-		iter->key_len = saved_key_len;
+		ft_endpoint_miss_key(iter, saved_key_len);
 	return status;
 }
 
@@ -3007,7 +3023,7 @@ enum cds_ft_status ft_lookup_last_walk(struct cds_ft *ft,
 		status = cds_ft_lookup_inequality(ft, iter,
 				FT_LOOKUP_LE, FT_LOOKUP_LIMIT_LAST);
 	if (status != CDS_FT_STATUS_OK)
-		iter->key_len = saved_key_len;
+		ft_endpoint_miss_key(iter, saved_key_len);
 	return status;
 }
 

@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (613 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (614 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (533 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (534 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -35420,6 +35420,74 @@ static int test_lookup_rekey_stream(void)
 	return ret;
 }
 
+/*
+ * cds_ft_lookup_first() and cds_ft_lookup_last() which find nothing during a
+ * move, from an iterator which landed on a cell of the ordered list.  Such a
+ * landing leaves the key length for later: it is read from the position.  The
+ * lookup drops the position, so it must not keep that unresolved length.
+ *
+ * The steps run in one read-side section:
+ *  1. cds_ft_lookup_first() lands on the only key;
+ *  2. another iterator removes this key, so the trie is empty;
+ *  3. the move gate goes up;
+ *  4. the lookup under test returns NOT_FOUND.  The key of the iterator must
+ *     then be empty.
+ */
+static int test_endpoint_miss_after_landing(void)
+{
+	int last, ret = 0;
+
+	if (!_cds_ft_debug_move_gate_only_enter) {
+		diag("endpoint_miss_after_landing: needs an rcu-debug build; "
+			"skipped");
+		return 0;
+	}
+	for (last = 0; last < 2; last++) {
+		struct ft_test_node *n = node_alloc(1);
+		struct cds_ft_group *group;
+		struct cds_ft *ft = create_varlen_ft(&group);
+		struct cds_ft_iter *it, *it2;
+		enum cds_ft_status s, s2;
+		uint8_t key[8];
+		size_t len = 99;
+
+		if (cds_ft_iter_create(ft, &it) < 0 ||
+				cds_ft_iter_create(ft, &it2) < 0)
+			abort();
+		cds_ft_make_shared(ft);
+		rcu_read_lock();
+		cds_ft_iter_set_key(it2, (const uint8_t *) "abc", 3);
+		if (cds_ft_insert(ft, (const uint8_t *) "abc", 3, &n->node) !=
+				CDS_FT_STATUS_OK ||
+				cds_ft_lookup_first(ft, it) !=
+				CDS_FT_STATUS_OK ||
+				cds_ft_lookup(ft, it2) != CDS_FT_STATUS_OK ||
+				cds_ft_remove(ft, it2, &n->node) !=
+				CDS_FT_STATUS_OK)
+			abort();
+		node_free_rcu(n);
+		_cds_ft_debug_move_gate_only_enter(ft);
+		s = last ? cds_ft_lookup_last(ft, it) :
+			cds_ft_lookup_first(ft, it);
+		s2 = cds_ft_iter_get_key(it, key, sizeof(key), &len);
+		_cds_ft_debug_move_gate_only_exit(ft);
+		rcu_read_unlock();
+		if (s != CDS_FT_STATUS_NOT_FOUND || s2 != CDS_FT_STATUS_OK ||
+				len) {
+			fprintf(stderr, "endpoint_miss_after_landing: last "
+				"%d: %s, then get_key %s, length %zu\n", last,
+				cds_ft_status_to_string(s),
+				cds_ft_status_to_string(s2), len);
+			ret = -1;
+		}
+		cds_ft_iter_destroy(it);
+		cds_ft_iter_destroy(it2);
+		if (drain_and_destroy(ft, group))
+			ret = -1;
+	}
+	return ret;
+}
+
 static int test_two_descents_gate_lowered_ge(void)
 {
 	int ret;
@@ -68750,6 +68818,7 @@ int main(int argc, char **argv)
 	RUN_TEST(test_two_descents_gate_lowered);
 	RUN_TEST(test_lookup_point_writers);
 	RUN_TEST(test_lookup_rekey_stream);
+	RUN_TEST(test_endpoint_miss_after_landing);
 	RUN_TEST(test_two_descents_gate_lowered_ge);
 	RUN_TEST(test_two_descents_gate_lowered_reraise);
 	RUN_TEST(test_two_descents_gate_lowered_entry);
