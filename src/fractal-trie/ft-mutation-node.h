@@ -966,31 +966,22 @@ int ft_pigeon_node_set_nth(struct cds_ft *ft, const struct cds_ft_type *type,
 	 * cross-check and the delete bit-clear relaxed for the sticky
 	 * semantics.
 	 *
-	 * ☠☠ AND IT WOULD BREAK THE IN-TRIE MOVE'S READER COHERENCE, WHICH
-	 * NOTHING HERE SAYS.  The -ERANGE below reads as a purely local
-	 * torn-read concern (bitmap vs nr_child).  A same-trie rekey also
-	 * relies on it, for a different reason.  The coherent reader
-	 * validates a lookup by running TWO descents.  It compares a fold of
-	 * the node ADDRESSES it visited (ft_lookup_two_descents,
-	 * ft-lookup.h; the folds at ft-descent.h).  That is sound only
-	 * because every move perturbs that fold.  THIS arm guarantees the
-	 * perturbation: the destination attach parent gains an occupancy,
-	 * so it relocates.  Suppose the bitmap were sticky.  A move whose
-	 * dst parent is a pigeon node could then publish no fresh address
-	 * anywhere on the graft arm.  A torn descent could not be told from
-	 * a clean one.
+	 * A same-trie rekey does not rely on this arm for its readers.  They
+	 * check the move count (ft_lookup_in_tries), not the addresses of the
+	 * nodes.  But ft_rekey_graft_simple_attempt still checks at publish
+	 * that the destination got a fresh node, and this arm gives it one: a
+	 * bulk op passes FT_IN_PLACE_NO, so its dst attach parent relocates
+	 * here.  With a sticky bitmap, the graft arm would refuse such a move.
 	 *
 	 * ★ AND IN-PLACE IS RE-ALLOWED for the POINT ops on every trie type.
-	 * So this arm is exactly where the move's coherence had to stop
-	 * free-riding.  It does so by SITE, not by predicate.  No bulk op
-	 * edits in place (ft-helpers.h).  The bulk reserves pass
+	 * No bulk op edits in place (ft-helpers.h).  The bulk reserves pass
 	 * FT_IN_PLACE_NO, and the bulk detaches pass @in_place false.  A
 	 * graft or a rekey reserves its slot in the dst attach parent this
 	 * way (ft_store_at_graft_point_prepare).  So a move's dst attach
 	 * parent still RELOCATES at this arm, while a point insert next to
 	 * it appends in place.  The destination attach parent is the
 	 * load-bearing one.
-	 * The src side relocates too, but it is not what the witness needs.
+	 * The src side relocates too.
 	 * On the merge arm the carrier is ft_merge_build's fresh union
 	 * node.  ft_rekey_graft_simple_attempt checks both arms at publish
 	 * (see the note above ft_rekey_cow_stop, ft-rekey.h).  Should a bulk

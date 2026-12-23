@@ -16,51 +16,21 @@
 #endif
 
 /*
- * ===========================================================================
- * REKEY-COHERENT POINT LOOKUPS: TWO FORWARD DESCENTS.
- * ===========================================================================
+ * REKEY-COHERENT POINT LOOKUPS
  *
- * The exact, partial, longest-match and candidate lookups take this
- * path.
+ * The exact, partial, longest-match and candidate lookups take this path.
  *
- * FIRST, the MODE GATE (struct cds_ft::move_active).  With no move in flight
- * the coherent entry points tail-call the ordinary specialization.  The whole
- * mechanism then costs one load of a quiet word.  This is sound because a
- * mover publishes the gate and waits a grace period BEFORE touching the
- * structure.  So a reader that samples "inactive" cannot have a move mutate
- * under it inside its own critical section.
+ * With no move in flight, the coherent entry points tail-call the ordinary
+ * specialization.  They then cost one load of a quiet word (struct
+ * cds_ft::move_active).  This is sound because a mover raises the gate and
+ * waits a grace period BEFORE it touches the structure.  So no move changes the
+ * trie under a reader which found the gate down.
  *
- * Otherwise: descend TWICE.  Accept only if both descents agree on the result
- * AND on the visited-node witness (struct ft_visit_witness).  This is sound
- * for two reasons:
+ * Otherwise, the move count tells if a rekey committed during the descent, and
+ * the lookup starts over if one did (ft_lookup_in_tries).  This covers a hit
+ * and a miss alike.
  *
- *  - a single descent can witness a view torn across a move only by
- *    STRADDLING its commit;
- *  - two SEQUENTIAL descents cannot both straddle the same commit.  A read
- *    barrier orders them (see struct ft_visit_witness).
- *
- * The earlier up-walk construction got this antisymmetry from
- * descend-vs-up-walk.  Here it comes from pass1-before-pass2.  This is the
- * design's uniform choice: the relational path and the rekey writer use the
- * same primitive.
- *
- * WHY THIS REPLACED THE UP-WALK KEY WITNESS.  That witness compared the found
- * leaf's structurally rematerialized key against the descended key.
- *
- *  - It was HIT-ONLY.  A MISS has no leaf to walk up from.  So a move that
- *    tore the descent into a dead end produced a FALSE MISS with nothing to
- *    check.  Two descents cover hit and miss uniformly: the PATH is the
- *    witness, not the result.
- *  - It needed the ORDERED-LIST CELL as its up-walk source.  That is why
- *    coherence was gated on the ordered list.  Nothing about an in-trie move
- *    needs the cell, so that requirement is now gone.  Coherence is available
- *    on every EAGER trie, list or no list.
- *  - It read the METADATA cache line, which the forward descent does not
- *    need.
- *
- * Must run under the caller's RCU read lock, like any traversal.  Both
- * descents must be in the one critical section.  Only within it are the
- * compared addresses meaningful and the pointers valid.
+ * Must run under the caller's RCU read lock, like any traversal.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
 extern long cds_ft_fault_rekey_countdown;
@@ -68,8 +38,8 @@ extern long cds_ft_fault_rekey_countdown;
 
 /*
  * Test-only: force ONE coherence check to report a MISS.  A concurrent in-trie
- * rekey that restructured the reader's path would report exactly the same.
- * The point two-descent and the relational two-pass share this helper.  So a
+ * rekey which commits during the try would do the same.
+ * The point lookups and the relational lookups share this helper.  So a
  * single knob (cds_ft_fault_rekey_countdown) arms whichever check runs next.
  * Self-clearing,
  * so it cannot livelock the retry loop it exists to exercise.  Compiles to a
@@ -92,113 +62,100 @@ bool ft_rekey_fault_miss(void)
 
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 /*
- * Test hook (_cds_ft_debug_two_descents_set_hook): called between the two
- * descents of each pair, in ft_lookup_two_descents and ft_ineq_two_pass.  A
- * test uses it to commit a change on the path there, so that the pair
- * disagrees.  A rank query calls it too, at the end of each try, before it
- * checks the move count (ft_rank_pass_ok).  NULL: no hook.
+ * Test hook (_cds_ft_debug_two_descents_set_hook): called at the end of each
+ * try of a coherent lookup or of a rank query, before it checks the move count
+ * (ft_lookup_try_ok, ft_rank_pass_ok).  A test uses it to commit a change on
+ * the path there.  NULL: no hook.
  */
 static void (*ft_two_descents_hook)(struct cds_ft *ft);
 
 /*
  * Test hook (_cds_ft_debug_coherent_entry_set_hook): called once by
- * ft_lookup_two_descents, ft_ineq_two_pass, ft_rank_run and ft_rank_skip_run,
- * when they found a move in flight.  It runs before their first read of the
- * move window or of the move count.  A test uses it to lower the gate there.
- * NULL: no hook.
+ * ft_lookup_in_tries, ft_ineq_in_tries, ft_rank_run and ft_rank_skip_run, when
+ * they found a move in flight.  It runs before their first read of the move
+ * count.  A test uses it to lower the gate there.  NULL: no hook.
  */
 static void (*ft_coherent_entry_hook)(struct cds_ft *ft);
 #endif
 
 /*
- * The two descents.  The SECOND (accepted) descent populates @iter.  So the
- * caller's iterator ends up exactly as a single successful descent would leave
- * it.  Retries on disagreement: an incoherent view cannot be repaired, only
- * re-taken.  This makes a reader LOCK-FREE (not wait-free) for as long as
- * writers keep changing the path it is reading.
+ * End the try @t of a coherent lookup.  Return true if its result stands: no
+ * rekey committed during it, and its descent (@wit) did not tear.
+ */
+static inline
+bool ft_lookup_try_ok(struct cds_ft *ft, const struct ft_move_try *t,
+		const struct ft_visit_witness *wit)
+{
+#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
+	if (caa_unlikely(ft_two_descents_hook != NULL))
+		ft_two_descents_hook(ft);
+#endif
+	/*
+	 * Fault injection last: it must not consume its countdown on a try
+	 * which failed anyway.
+	 */
+	return ft_move_try_ok(ft, t) && !wit->torn && !ft_rekey_fault_miss();
+}
+
+/*
+ * A lookup during a move.  It runs in tries.  A try is one descent, between two
+ * reads of the move count (see THE MOVE COUNT).  It fails if a rekey committed
+ * during it, or if the descent tore.  The descent of the last try populates
+ * @iter, as a single descent does.
  *
- * The retries last only while the move window the reader started in is
- * open.  After a disagreement, the loop reads the move gate again
- * (ft_move_window).  If the gate is lowered, or raised again for a new
- * window, the loop ends and one descent gives the result.  The gate may
- * already be lowered at the loop's first read, after the caller's check.
- * The loop then ends at its first disagreement.  One descent is
- * then coherent, for two reasons:
- *  - ft_move_window reads the gate with an acquire, which pairs with the
- *    releases at the gate.  So the descent sees every flip of the window
- *    which has ended.
- *  - A later window flips nothing before this read-side section ends.  It
- *    waits for the section in its gate's grace period.
- * Without this, writers which keep changing the path keep the reader
- * retrying after the move has ended (test_two_descents_gate_lowered).
- * An always-coherent trie has no gate grace period, so the second reason
- * does not hold there.  Its readers retry until a pair agrees.
+ * An insert or a remove does not make a try fail.  One descent beside point
+ * writers is what a lookup runs with no move in flight.
+ *
+ * So the lookup takes no lock and waits for nobody.  After some failed tries,
+ * it takes a hold (ft_move_tries), and then at most FT_REKEY_HOLD_CAP rekeys
+ * can commit before it returns.
  *
  * @tracking selects the exact, partial or longest-match descent.  The
  * match length and node of a partial or longest-match descent go to
- * @match_len and @match_node.  A pair then agrees only if both descents
- * also found the same match length and node.  @descend_cand selects the
- * candidate descent, which skips the key compares at compressed nodes.
+ * @match_len and @match_node.  @descend_cand selects the candidate
+ * descent, which skips the key compares at compressed nodes.
  */
 static
-enum cds_ft_status ft_lookup_two_descents(struct cds_ft *ft,
+enum cds_ft_status ft_lookup_in_tries(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len, size_t key_readable_pad,
 		struct cds_ft_node **result_node, struct cds_ft_iter *iter,
 		enum ft_prefix_tracking tracking, size_t *match_len,
 		struct cds_ft_node **match_node, bool descend_cand,
 		bool skip_compressed)
 {
-	struct cds_ft_node *n1 = NULL, *n2 = NULL, *m1 = NULL, *m2 = NULL;
-	size_t l1 = 0, l2 = 0;
-	struct ft_visit_witness w1, w2;
-	enum cds_ft_status st1, st2;
-	unsigned long window, cur;
+	struct cds_ft_node *n, *m;
+	struct ft_visit_witness wit;
+	struct ft_move_tries mt;
+	struct ft_move_try t;
+	enum cds_ft_status st;
+	size_t len;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	if (caa_unlikely(ft_coherent_entry_hook != NULL))
 		ft_coherent_entry_hook(ft);
 #endif
-	window = ft_move_window(ft);
+	ft_move_tries_begin(&mt);
 	for (;;) {
-		ft_witness_init(&w1);
-		st1 = do_cds_ft_lookup_wit(ft, key, key_len,
-				key_readable_pad, &n1, iter, tracking, &l1,
-				&m1, &w1, descend_cand, skip_compressed);
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-		if (caa_unlikely(ft_two_descents_hook != NULL))
-			ft_two_descents_hook(ft);
-#endif
-		/* Order pass 1 before pass 2: see struct ft_visit_witness. */
-		cmm_smp_rmb();
-		ft_witness_init(&w2);
-		st2 = do_cds_ft_lookup_wit(ft, key, key_len,
-				key_readable_pad, &n2, iter, tracking, &l2,
-				&m2, &w2, descend_cand, skip_compressed);
-		/*
-		 * Fault injection last: it must not consume its countdown on a
-		 * pair that genuinely disagreed.
-		 */
-		if (caa_likely(st1 == st2 && n1 == n2 && l1 == l2 &&
-				m1 == m2 && ft_witness_equal(&w1, &w2) &&
-				!ft_rekey_fault_miss()))
-			goto done;
-		cur = ft_move_window(ft);
-		if (!cur || cur != window)
+		n = m = NULL;
+		len = 0;
+		ft_move_try_begin(ft, &t);
+		ft_witness_init_try(&wit, &t);
+		st = do_cds_ft_lookup_wit(ft, key, key_len,
+				key_readable_pad, &n, iter, tracking, &len,
+				&m, &wit, descend_cand, skip_compressed);
+		if (caa_likely(ft_lookup_try_ok(ft, &t, &wit)))
 			break;
+		(void) ft_move_try_failed(ft, &mt);
 	}
-	ft_witness_init(&w2);
-	st2 = do_cds_ft_lookup_wit(ft, key, key_len, key_readable_pad,
-			&n2, iter, tracking, &l2, &m2, &w2, descend_cand,
-			skip_compressed);
-done:
+	ft_move_tries_end(ft, &mt);
 	if (result_node)
-		*result_node = n2;
+		*result_node = n;
 	if (match_len)
-		*match_len = l2;
+		*match_len = len;
 	if (match_node)
-		*match_node = m2;
-	return st2;
+		*match_node = m;
+	return st;
 }
 
 /*
@@ -206,7 +163,7 @@ done:
  * ft->lookup_key_fn in place of ft_lookup_precise_{sc,nosc} when
  * ft->rekey_coherence.  Fast mode tail-calls the ordinary specialization.  So
  * with no move in flight this costs the gate load and nothing else.
- * Otherwise they run the two descents above.  Not in the hot .text cluster.
+ * Otherwise they run in tries, as above.  Not in the hot .text cluster.
  * They are real symbols (fn-ptr targets), so not inlined.
  */
 static
@@ -221,7 +178,7 @@ enum cds_ft_status ft_lookup_precise_coherent_sc(struct cds_ft *ft,
 	if (!valid_key_len(ft, key_len))
 		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
-	return ft_lookup_two_descents(ft, key, key_len, key_readable_pad,
+	return ft_lookup_in_tries(ft, key, key_len, key_readable_pad,
 			result_node, NULL, FT_PREFIX_TRACK_NONE, NULL, NULL,
 			false, true);
 }
@@ -238,7 +195,7 @@ enum cds_ft_status ft_lookup_precise_coherent_nosc(struct cds_ft *ft,
 	if (!valid_key_len(ft, key_len))
 		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
-	return ft_lookup_two_descents(ft, key, key_len, key_readable_pad,
+	return ft_lookup_in_tries(ft, key, key_len, key_readable_pad,
 			result_node, NULL, FT_PREFIX_TRACK_NONE, NULL, NULL,
 			false, false);
 }
@@ -246,7 +203,7 @@ enum cds_ft_status ft_lookup_precise_coherent_nosc(struct cds_ft *ft,
 #ifdef FEATURE_FT_KEY_MAP
 /*
  * Non-identity key_map REKEY-coherent exact lookup.  Remap once, then run the
- * two descents.  They take ordinal bytes, like every internal descent.
+ * lookup in tries.  It takes ordinal bytes, like every internal descent.
  */
 static
 enum cds_ft_status ft_lookup_key_coherent_nonidentity(struct cds_ft *ft,
@@ -264,7 +221,7 @@ enum cds_ft_status ft_lookup_key_coherent_nonidentity(struct cds_ft *ft,
 		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
-	return ft_lookup_two_descents(ft, ordinals, key_len,
+	return ft_lookup_in_tries(ft, ordinals, key_len,
 			FT_KEY_READABLE_PAD, result_node, NULL,
 			FT_PREFIX_TRACK_NONE, NULL, NULL,
 			false, ft_group_skip_compressed(ft->group));
@@ -297,7 +254,7 @@ enum cds_ft_status ft_lookup_cand_coherent_sc(struct cds_ft *ft,
 	if (!valid_key_len(ft, key_len))
 		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
-	return ft_lookup_two_descents(ft, key, key_len, key_readable_pad,
+	return ft_lookup_in_tries(ft, key, key_len, key_readable_pad,
 			result_node, NULL, FT_PREFIX_TRACK_NONE, NULL, NULL,
 			true, true);
 }
@@ -314,7 +271,7 @@ enum cds_ft_status ft_lookup_cand_coherent_nosc(struct cds_ft *ft,
 	if (!valid_key_len(ft, key_len))
 		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
-	return ft_lookup_two_descents(ft, key, key_len, key_readable_pad,
+	return ft_lookup_in_tries(ft, key, key_len, key_readable_pad,
 			result_node, NULL, FT_PREFIX_TRACK_NONE, NULL, NULL,
 			true, false);
 }
@@ -335,7 +292,7 @@ enum cds_ft_status ft_lookup_candidate_key_coherent_nonidentity(
 		return ft_lookup_key_len_error(result_node);
 	CDS_FT_SCOPED_READER(ft);
 	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
-	return ft_lookup_two_descents(ft, ordinals, key_len,
+	return ft_lookup_in_tries(ft, ordinals, key_len,
 			FT_KEY_READABLE_PAD, result_node, NULL,
 			FT_PREFIX_TRACK_NONE, NULL, NULL, true,
 			ft_group_skip_compressed(ft->group));
@@ -406,7 +363,7 @@ enum cds_ft_status ft_lookup_iter_precise_nosc(struct cds_ft *ft,
  * ft->rekey_coherence): the iter-form sibling of ft_lookup_precise_coherent_*.
  * The search key is SNAPSHOTTED first.  The descent's epilogue
  * (iter_auto_invalidate_cache, UNCACHED mode) may materialize the FOUND leaf's
- * key into iter_key(iter).  Without the snapshot, the second descent would
+ * key into iter_key(iter).  Without the snapshot, a second try would
  * run with the wrong key.  The exact iter descent always top-descends from
  * the root: it has no cross-call cache path, unlike the inequality descent.
  * So re-calling it is a clean fresh descent.
@@ -430,7 +387,7 @@ enum cds_ft_status ft_lookup_iter_precise_coherent_sc(struct cds_ft *ft,
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP_ITER_KEY(lookup_enter, iter);
 	memcpy(search, iter_key(iter), klen);
-	status = ft_lookup_two_descents(ft, search, klen, FT_KEY_READABLE_PAD,
+	status = ft_lookup_in_tries(ft, search, klen, FT_KEY_READABLE_PAD,
 			NULL, iter, FT_PREFIX_TRACK_NONE, NULL, NULL, false, true);
 	ft_iter_carry_key(iter);
 	FT_TP(lookup_exit, (int) status);
@@ -456,7 +413,7 @@ enum cds_ft_status ft_lookup_iter_precise_coherent_nosc(struct cds_ft *ft,
 	CDS_FT_SCOPED_READER(ft);
 	FT_TP_ITER_KEY(lookup_enter, iter);
 	memcpy(search, iter_key(iter), klen);
-	status = ft_lookup_two_descents(ft, search, klen, FT_KEY_READABLE_PAD,
+	status = ft_lookup_in_tries(ft, search, klen, FT_KEY_READABLE_PAD,
 			NULL, iter, FT_PREFIX_TRACK_NONE, NULL, NULL, false, false);
 	ft_iter_carry_key(iter);
 	FT_TP(lookup_exit, (int) status);
@@ -560,18 +517,18 @@ enum cds_ft_status ft_lookup_partial_key_nonidentity(struct cds_ft *ft,
  * The REKEY-coherent partial_key entry points, installed on
  * ft->lookup_partial_key_fn when ft->rekey_coherence.  With no move in
  * flight, they call the plain specialization.  Otherwise they run the
- * two descents with partial tracking.  The caller of the helper has
+ * lookup in tries with partial tracking.  The caller of the helper has
  * resolved and checked @key_len, and holds the read lock.
  */
 static
-enum cds_ft_status ft_lookup_partial_key_two_descents(struct cds_ft *ft,
+enum cds_ft_status ft_lookup_partial_key_in_tries(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len, size_t *match_len,
 		struct cds_ft_node **result_node, bool skip_compressed)
 {
 	struct cds_ft_node *partial_node = NULL;
 	size_t partial_len = 0;
 
-	ft_lookup_two_descents(ft, key, key_len, 0, NULL, NULL,
+	ft_lookup_in_tries(ft, key, key_len, 0, NULL, NULL,
 			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node,
 			false, skip_compressed);
 	*match_len = partial_len;
@@ -596,7 +553,7 @@ enum cds_ft_status ft_lookup_partial_key_coherent_sc(struct cds_ft *ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	CDS_FT_SCOPED_READER(ft);
-	return ft_lookup_partial_key_two_descents(ft, key, key_len, match_len,
+	return ft_lookup_partial_key_in_tries(ft, key, key_len, match_len,
 			result_node, true);
 }
 
@@ -617,7 +574,7 @@ enum cds_ft_status ft_lookup_partial_key_coherent_nosc(struct cds_ft *ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	CDS_FT_SCOPED_READER(ft);
-	return ft_lookup_partial_key_two_descents(ft, key, key_len, match_len,
+	return ft_lookup_partial_key_in_tries(ft, key, key_len, match_len,
 			result_node, false);
 }
 
@@ -641,7 +598,7 @@ enum cds_ft_status ft_lookup_partial_key_coherent_nonidentity(
 	}
 	CDS_FT_SCOPED_READER(ft);
 	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
-	return ft_lookup_partial_key_two_descents(ft, ordinals, key_len,
+	return ft_lookup_partial_key_in_tries(ft, ordinals, key_len,
 			match_len, result_node,
 			ft_group_skip_compressed(ft->group));
 }
@@ -722,7 +679,7 @@ enum cds_ft_status ft_lookup_partial_iter_nosc(struct cds_ft *ft,
  * refuses it.
  */
 static
-enum cds_ft_status ft_lookup_partial_iter_two_descents(struct cds_ft *ft,
+enum cds_ft_status ft_lookup_partial_iter_in_tries(struct cds_ft *ft,
 		struct cds_ft_iter *iter, bool skip_compressed)
 {
 	uint8_t search[FT_MAX_KEY_LEN];
@@ -733,7 +690,7 @@ enum cds_ft_status ft_lookup_partial_iter_two_descents(struct cds_ft *ft,
 
 	CDS_FT_SCOPED_READER(ft);
 	memcpy(search, iter_key(iter), klen);
-	status = ft_lookup_two_descents(ft, search, klen,
+	status = ft_lookup_in_tries(ft, search, klen,
 			FT_KEY_READABLE_PAD, NULL, iter,
 			FT_PREFIX_TRACK_PARTIAL, &partial_len, &partial_node,
 			false, skip_compressed);
@@ -750,7 +707,7 @@ enum cds_ft_status ft_lookup_partial_iter_coherent_sc(struct cds_ft *ft,
 	if (caa_likely(!ft_move_active(ft)) ||
 			caa_unlikely(!valid_key_len(ft, iter->key_len)))
 		return ft_lookup_partial_iter_sc(ft, iter);
-	return ft_lookup_partial_iter_two_descents(ft, iter, true);
+	return ft_lookup_partial_iter_in_tries(ft, iter, true);
 }
 
 static
@@ -760,7 +717,7 @@ enum cds_ft_status ft_lookup_partial_iter_coherent_nosc(struct cds_ft *ft,
 	if (caa_likely(!ft_move_active(ft)) ||
 			caa_unlikely(!valid_key_len(ft, iter->key_len)))
 		return ft_lookup_partial_iter_nosc(ft, iter);
-	return ft_lookup_partial_iter_two_descents(ft, iter, false);
+	return ft_lookup_partial_iter_in_tries(ft, iter, false);
 }
 
 FT_LOOKUP_DISPATCH("lookup_partial")
@@ -877,7 +834,7 @@ enum cds_ft_status ft_lookup_longest_match_key_nonidentity(struct cds_ft *ft,
  * as the coherent partial_key above, with longest-match tracking.
  */
 static
-enum cds_ft_status ft_lookup_longest_match_key_two_descents(struct cds_ft *ft,
+enum cds_ft_status ft_lookup_longest_match_key_in_tries(struct cds_ft *ft,
 		const uint8_t *key, size_t key_len, size_t *match_len,
 		struct cds_ft_node **result_node, bool skip_compressed)
 {
@@ -885,7 +842,7 @@ enum cds_ft_status ft_lookup_longest_match_key_two_descents(struct cds_ft *ft,
 	size_t longest_len = 0;
 	enum cds_ft_status ret;
 
-	ret = ft_lookup_two_descents(ft, key, key_len, 0, NULL, NULL,
+	ret = ft_lookup_in_tries(ft, key, key_len, 0, NULL, NULL,
 			FT_PREFIX_TRACK_LONGEST, &longest_len, &match_node,
 			false, skip_compressed);
 	return ft_lookup_longest_match_key_finish(ret, longest_len,
@@ -909,7 +866,7 @@ enum cds_ft_status ft_lookup_longest_match_key_coherent_sc(struct cds_ft *ft,
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	CDS_FT_SCOPED_READER(ft);
-	return ft_lookup_longest_match_key_two_descents(ft, key, key_len,
+	return ft_lookup_longest_match_key_in_tries(ft, key, key_len,
 			match_len, result_node, true);
 }
 
@@ -930,7 +887,7 @@ enum cds_ft_status ft_lookup_longest_match_key_coherent_nosc(
 		return CDS_FT_STATUS_INVALID_ARGUMENT_ERROR;
 	}
 	CDS_FT_SCOPED_READER(ft);
-	return ft_lookup_longest_match_key_two_descents(ft, key, key_len,
+	return ft_lookup_longest_match_key_in_tries(ft, key, key_len,
 			match_len, result_node, false);
 }
 
@@ -954,7 +911,7 @@ enum cds_ft_status ft_lookup_longest_match_key_coherent_nonidentity(
 	}
 	CDS_FT_SCOPED_READER(ft);
 	ft_key_to_ordinals(ordinals, key, key_len, &ft->group->key_map);
-	return ft_lookup_longest_match_key_two_descents(ft, ordinals, key_len,
+	return ft_lookup_longest_match_key_in_tries(ft, ordinals, key_len,
 			match_len, result_node,
 			ft_group_skip_compressed(ft->group));
 }
@@ -1037,7 +994,7 @@ enum cds_ft_status ft_lookup_longest_match_iter_nosc(struct cds_ft *ft,
  * as the coherent partial iter form above.
  */
 static
-enum cds_ft_status ft_lookup_longest_match_iter_two_descents(
+enum cds_ft_status ft_lookup_longest_match_iter_in_tries(
 		struct cds_ft *ft, struct cds_ft_iter *iter,
 		bool skip_compressed)
 {
@@ -1049,7 +1006,7 @@ enum cds_ft_status ft_lookup_longest_match_iter_two_descents(
 
 	CDS_FT_SCOPED_READER(ft);
 	memcpy(search, iter_key(iter), klen);
-	ret = ft_lookup_two_descents(ft, search, klen,
+	ret = ft_lookup_in_tries(ft, search, klen,
 			FT_KEY_READABLE_PAD, NULL, iter,
 			FT_PREFIX_TRACK_LONGEST, &longest_len, &match_node,
 			false, skip_compressed);
@@ -1066,7 +1023,7 @@ enum cds_ft_status ft_lookup_longest_match_iter_coherent_sc(struct cds_ft *ft,
 	if (caa_likely(!ft_move_active(ft)) ||
 			caa_unlikely(!valid_key_len(ft, iter->key_len)))
 		return ft_lookup_longest_match_iter_sc(ft, iter);
-	return ft_lookup_longest_match_iter_two_descents(ft, iter, true);
+	return ft_lookup_longest_match_iter_in_tries(ft, iter, true);
 }
 
 static
@@ -1076,7 +1033,7 @@ enum cds_ft_status ft_lookup_longest_match_iter_coherent_nosc(
 	if (caa_likely(!ft_move_active(ft)) ||
 			caa_unlikely(!valid_key_len(ft, iter->key_len)))
 		return ft_lookup_longest_match_iter_nosc(ft, iter);
-	return ft_lookup_longest_match_iter_two_descents(ft, iter, false);
+	return ft_lookup_longest_match_iter_in_tries(ft, iter, false);
 }
 
 FT_LOOKUP_DISPATCH("lookup_longest_match")

@@ -524,9 +524,8 @@ struct cds_ft_iter {
 	 * that KEY and re-descends from it.  It does not hop the ordered-list
 	 * cells.  A move rewrites the moved run's outer cell links IN PLACE.  A
 	 * walker parked on one hops into the run's new neighbourhood and skips
-	 * every key in between.  No reader can detect that, because nothing it
-	 * can observe changed address.  The tree path CAN be detected: the move
-	 * COWs the moved subtree's top.  The two-pass rests on that.
+	 * every key in between.  The move count does not show this: the rekey
+	 * can commit before the step reads the count.
 	 *
 	 * The node pointer makes the carried key SELF-VALIDATING (usable only
 	 * while it still describes @node), so no other path has to clear it.
@@ -818,9 +817,9 @@ void iter_auto_invalidate_cache(struct cds_ft_iter *iter)
 #endif
 	/*
 	 * ☞ AND UNCACHED FOR EVERYONE WHILE A MOVE IS IN FLIGHT (MATHIEU).  In the
-	 * rekey-coherent double-descent mode (ft_move_active) a cached position
-	 * can straddle the move.  It can then name a place where its key no
-	 * longer is.  The key is the absolute truth of the iterator's position.
+	 * rekey-coherent mode (ft_move_active) a cached position can straddle
+	 * the move.  It can then name a place where its key no longer is.  The
+	 * key is the absolute truth of the iterator's position.
 	 * So keep the key and drop the position.  The next op re-descends by
 	 * key, coherently.  The gate's grace period drained every section older
 	 * than the flag, so no cache older than the move survives into it.
@@ -2650,9 +2649,8 @@ void ft_chain_hop_note(const struct cds_ft *ft __attribute__((unused)),
  *
  * A member and its head carry the SAME key, so the head's position is the
  * member's.  A MOVED head's chain runs up the destination path.  The descent
- * that continues from there is a torn pass, and the two-descent witness
- * discards it.  The witness already does exactly that for a grafted internal
- * node.
+ * that continues from there is a torn pass.  The rekey changed the move count,
+ * so the reader tries again.
  *
  * Every prev load resolves a parked record.  A prev record carries the
  * flip-proxy tag (FT_HLIST_PREV_TAG).  So the one resolver covers the head's
@@ -3141,16 +3139,9 @@ struct cds_ft_inode_flag *ft_skip_reanchor_impl(struct cds_ft *ft,
 			 * Only a reader can see this.  A writer is excluded from
 			 * a rekey's commit by the FT-wide lock and the move
 			 * gate's grace period.  A reader sees it only when its
-			 * pass overlaps a rekey's flip.  Two read paths can
-			 * overlap a flip: the two-pass, and a try of a rank
-			 * query (see THE MOVE COUNT).
-			 * The single pass which the two-pass runs after its
-			 * move window ended overlaps no flip.  The flips of
-			 * the ended window happen before its read of the
-			 * window, and a later window waits for its read-side
-			 * section.  Return NULL: the caller fails its pass.
-			 * The two-pass then retries, and so does the rank
-			 * query.
+			 * pass overlaps a rekey's flip.  Only a try of a
+			 * reader can (see THE MOVE COUNT).  Return NULL: the
+			 * caller fails its pass, and the reader tries again.
 			 */
 			return NULL;
 		}

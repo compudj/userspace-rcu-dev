@@ -41,12 +41,18 @@
 /* ------------- moved from ft-mutation-node.h ------------- */
 
 /*
- * ☞ WHAT ACTUALLY GUARANTEES READER COHERENCE FOR A MOVE.  It is NOT this
- * function.  The coherent reader validates a lookup with TWO descents and a
- * fold of the node ADDRESSES visited (ft_lookup_two_descents, ft-lookup.h;
- * folds at ft-descent.h).  That is sound only if every move perturbs the fold.
- * The RECOMPACT INVARIANTS already guarantee the perturbation, on the
- * DESTINATION side:
+ * ☞ READER COHERENCE FOR A MOVE DOES NOT COME FROM THIS FUNCTION.  A reader
+ * checks the move count, which each move changes in its one commit
+ * (ft_lookup_in_tries, ft-lookup.h).
+ *
+ * The rekey also keeps an older rule: each move publishes a fresh library node
+ * at its destination.  Readers once compared the addresses of the nodes they
+ * visited, and needed this rule.  They do not need it now.  In this file, "the
+ * two-descent witness" is that old check.  ft_rekey_graft_simple_attempt still
+ * enforces the rule at publish.
+ *
+ * The RECOMPACT INVARIANTS already guarantee the rule, on the DESTINATION
+ * side:
  *  - An occupancy ADD relocates the attach parent (-ERANGE on all four layout
  *    arms of _ft_node_set_nth, pigeon included).
  *  - On the merge arm, it relocates ft_merge_build's union node.  This is
@@ -65,7 +71,7 @@
  *  - manufacturing a tail for a CUT source (@cut), which has no node at that
  *    depth to copy.
  * Read the "@stop is retired WHOLE" contract and the SCOPE note with that
- * split in mind.  See the ☠☠ warning at the pigeon -ERANGE arm
+ * split in mind.  See the comment at the pigeon -ERANGE arm
  * (ft-mutation-node.h) before assuming the destination-side guarantee is
  * free.
  *
@@ -80,7 +86,7 @@
  *    was recompacted, or that the branch it built is fresh.  When neither
  *    holds, the arm refuses the move.
  * This function's copy is what a CUT source and the child duties need.
- * The destination side is what the reader needs.
+ * The destination side is what the rule above is about.
  *
  * ft_rekey_cow_stop: identity-preserving COW of a LIVE published node
  * @stop_flag (the "S_top" of a same-trie rekey).  It does three things:
@@ -89,8 +95,8 @@
  *  - it RETIRES @stop.
  * All of these are records in the caller's single-writer commit @txn.  The
  * interior below @stop is SHARED (same child addresses), so only @stop's
- * identity moves.  That is exactly what the coherent reader's two-descent
- * address-witness needs to detect a move.  It mirrors ft_node_recompact's
+ * identity moves.  That is what the old two-descent address-witness
+ * needed to detect a move.  It mirrors ft_node_recompact's
  * RELOCATE copy/reparent core, with two differences:
  *  (a) It returns the copy for the CALLER to place.  A rekey publishes it at
  *      the dst junction.  The isolation test publishes it at @stop's own
@@ -3066,7 +3072,7 @@ int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
  * child in the attach slot.  Only one thing changes for a reader: the identity
  * of the node a descent passes THROUGH on its way to the merged chain.  That
  * identity is the whole product.  It is what the two-descent witness of the
- * rekey-coherent reader observes.
+ * rekey-coherent reader observed.
  *
  * ☞ WHY THE WITNESS IS OWED HERE AT ALL.  The caller's exit is taken exactly
  * when the union's top is no fresh node that a reader visits.  It is either
@@ -3149,8 +3155,8 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		return FT_REKEY_UNCOVERED;
 	/*
 	 * ☞ THE NODE THAT MOVES IS THE NEAREST PLAIN ANCESTOR OF THE ATTACH
-	 * SLOT, not necessarily the slot's owner.  The reader's two-descent
-	 * witness (struct ft_visit_witness) hashes the PLAIN nodes a descent
+	 * SLOT, not necessarily the slot's owner.  The old two-descent
+	 * witness (struct ft_visit_witness) hashed the PLAIN nodes a descent
 	 * enters.  A compressed run is skipped over by its SKIP_X word and
 	 * never visited.  (In no-skip mode a fresh run alone would still
 	 * leave every visited node where it was.)  So relocating the run
@@ -3264,12 +3270,12 @@ int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
 		 *   - a DEL recompaction to a fresh copy;
 		 *   - the skip-mode COLLAPSE into a fresh run, for a node
 		 *     left with one child and no keys.
-		 * Either is the address-witness the two-descent scheme needs.
-		 * Both FOLD the caller's pending forward publish into the fresh
-		 * node (@pending_pub_slot).  So the caller just publishes
-		 * normally and verifies @pending_pub_folded after the detach.
-		 * A COW of the parent on top of that is the measured HANG (two
-		 * owners relocating one node in one commit).
+		 * Either is the address-witness the old two-descent scheme
+		 * needed.  Both FOLD the caller's pending forward publish into
+		 * the fresh node (@pending_pub_slot).  So the caller just
+		 * publishes normally and verifies @pending_pub_folded after the
+		 * detach.  A COW of the parent on top of that is the measured
+		 * HANG (two owners relocating one node in one commit).
 		 *
 		 * ☠ BOTH EASY READINGS OF THIS ARM WERE WRONG ONCE.
 		 * Publishing normally was tried, and verify went red in all
@@ -4376,14 +4382,15 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * becoming a wild read.
 	 */
 	/*
-	 * AN EXTERNAL S_top IS ADMITTED. This is the bare head: the whole
-	 * content of @src_key is one key that ends exactly there. The stated
+	 * AN EXTERNAL S_top IS ADMITTED.  This is the bare head: the whole
+	 * content of @src_key is one key that ends exactly there.  The stated
 	 * reason of the old refusal is gone.  It argued that the two-descent
-	 * witness of the rekey-coherent reader (ft_lookup_two_descents) was
-	 * built on ft_rekey_cow_stop giving the moved top a fresh address. An
-	 * app-owned head cannot get one. That premise was adjudicated false
-	 * (2026-08-31). Dst-side freshness carries the witness: every move
-	 * publishes a fresh library node at the destination attach point:
+	 * witness of the rekey-coherent reader (since replaced by the move
+	 * count) was built on ft_rekey_cow_stop giving the moved top a fresh
+	 * address.  An app-owned head cannot get one.  That premise was
+	 * adjudicated false (2026-08-31).  Dst-side freshness carries the
+	 * witness: every move publishes a fresh library node at the destination
+	 * attach point:
 	 *  - on the graft arm, the recompacted attach parent;
 	 *  - on the merge arm, ft_merge_build's union node M.
 	 * The _ft_node_set_nth -ERANGE and replace_ptr -EFBIG arms force it
@@ -4559,7 +4566,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *
 	 * ★ WHY THE MERGE PATH DOES NOT COW S_top. It is not an oversight.
 	 * ft_rekey_cow_stop exists to give the top of the moved subtree a
-	 * fresh address. The coherent reader's two-descent witness then sees
+	 * fresh address. The old two-descent witness then saw
 	 * the move as a changed visited-node set.  A merge does that ALMOST
 	 * always. ft_merge_build has exactly two exits that return a live
 	 * node: the shared-run collapse needs both sides compressed, and the
@@ -5245,7 +5252,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 *  - its retire must not happen (the node is app-owned);
 		 *  - the fresh address the copy exists to give is not owed
 		 *    here.
-		 * The coherent reader's two-descent witness rests on dst-side
+		 * The old two-descent witness rested on dst-side
 		 * freshness (adjudicated 2026-08-31, see the S_top admission
 		 * above). And a head has no interior, hence no second
 		 * commit-sensitive read below the junction.
@@ -6070,8 +6077,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		}
 		/*
 		 * ☠ THE DST-FRESHNESS OBLIGATION. IT IS A GATE, NOT AN ASSERT.
-		 * The two-descent witness of the rekey-coherent reader
-		 * (ft_lookup_two_descents) rests on every move publishing a
+		 * The two-descent witness of the rekey-coherent reader, since
+		 * replaced by the move count, rested on every move publishing a
 		 * fresh library node at the destination attach point. On this
 		 * arm, that node is the union node M that ft_merge_build
 		 * returns. This is what licenses the BARE-HEAD src admitted
@@ -6094,9 +6101,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * bulk op edits in place keeps the union node fresh.  So the
 		 * obligation is checked here, not argued from how
 		 * ft_merge_build works.  Without the check, a broken rule
-		 * would be silent.  A torn descent that matches a clean one
-		 * returns a wrong answer.  No gate leg reddens.  A refusal
-		 * is loud.
+		 * would be silent.  No gate leg reddens.  A refusal is loud.
 		 *
 		 * REFUSING HERE IS A CLEAN NO-OP. This is upstream of
 		 * ft_glue_set_publish, so nothing is recorded and nothing is
@@ -6141,10 +6146,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * glue-tracked").
 			 *
 			 * What can move is the head's immediate internal
-			 * parent. Moving it is enough: the reader's second
-			 * descent reaches the chain through that node. So
-			 * relocating it is the address-witness the
-			 * two-descent scheme needs.
+			 * parent. Moving it is enough for the freshness rule:
+			 * a descent reaches the chain through that node.
 			 *
 			 * ☞ IT IS DONE UNCONDITIONALLY ON THIS EXIT, not on a
 			 * runtime "did the path change" test.  Such a test is
@@ -8433,9 +8436,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * THE DST-FRESHNESS OBLIGATION, the graft arm's half.  The
 		 * merge arm states the reasoning at its own publish.  The
 		 * node at the destination attach point must be one that no
-		 * reader has seen.  Otherwise the coherent reader's
-		 * two-descent witness cannot tell a torn descent from a
-		 * clean one.
+		 * reader has seen.  Readers do not need this any more
+		 * (see the note above ft_rekey_cow_stop).
 		 *
 		 * Either of two witnesses meets the obligation:
 		 *  - @old_recompacted_node: a node already stood at the
@@ -8859,7 +8861,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 *   - the glue would store the head back into a slot of the node it
 	 *     already sits in;
 	 *   - keys and structure would verify clean;
-	 *   - the two-descent scheme would be silently unwitnessed.
+	 *   - the freshness rule would be broken silently.
 	 * Refuse.  Nothing is committed under record_only.  detach_bail unwinds
 	 * the rest.
 	 */

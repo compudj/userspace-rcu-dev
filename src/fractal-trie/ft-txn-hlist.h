@@ -770,9 +770,9 @@ int ft_hlist_insert_after_prepare(const struct cds_ft *ft, struct ft_txn *txn,
  * side still LIVE.
  * And prev IS read.  Every up-walk from an external starts at it.  A reader
  * on the retired copy of the src junction follows that copy's stale skip
- * word straight to @run_head.  A plain store there was the one torn state
- * the reader's two-descent witness cannot repair: BOTH descents see the same
- * half-moved head before the flip.  It also survived an abort, which the
+ * word straight to @run_head.  A plain store there would be a torn state
+ * which the move count does not show: a reader sees the half-moved head before
+ * the flip.  It also survived an abort, which the
  * caller had to undo by hand.  The store is now recorded with
  * FT_HLIST_PREV_TAG, beside the forward link, in ft_glue_record_splices.  It
  * flips atomically with the rest of the move and is discarded with an abort.

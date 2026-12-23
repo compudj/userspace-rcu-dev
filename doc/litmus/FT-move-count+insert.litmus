@@ -1,0 +1,69 @@
+C FT-move-count+insert
+
+(*
+ * Result: Never
+ *
+ * A point writer inserts a key right after a move, in a node which the move
+ * does not copy.  A lookup which reads the old top of the moved subtree, then
+ * the new key, saw a view which never existed.  Its two reads of the move
+ * count must then differ.  See ft_lookup_in_tries().
+ *
+ * A slot holds 0 (old), 1 (a proxy) or 2 (new), as in FT-move-count.
+ * x: the slot of the moved subtree.  c: the move count.  n: the new key, in a
+ * node below that subtree (0 = none, 1 = inserted).  The insert finds the node
+ * through the new value of x.
+ *)
+
+{}
+
+P0(int *x, int *c, int *sel) /* the rekey's commit */
+{
+	smp_store_release(x, 1);	/* park */
+	smp_store_release(c, 1);
+	smp_store_release(sel, 1);	/* the flip */
+	smp_store_release(x, 2);	/* settle */
+	smp_store_release(c, 2);
+}
+
+P1(int *x, int *sel, int *n) /* the insert */
+{
+	int r0;
+	int s;
+
+	r0 = smp_load_acquire(x);
+	if (r0 == 1) {
+		s = smp_load_acquire(sel);
+		r0 = s + s;
+	}
+	if (r0 == 2)
+		smp_store_release(n, 1);
+}
+
+P2(int *x, int *c, int *sel, int *n) /* the lookup: one try */
+{
+	int r1;
+	int r2;
+	int r3;
+	int r4;
+	int s;
+
+	r1 = smp_load_acquire(c);
+	if (r1 == 1) {
+		s = smp_load_acquire(sel);
+		r1 = s + s;
+	}
+	r2 = READ_ONCE(*x);
+	if (r2 == 1) {
+		s = smp_load_acquire(sel);
+		r2 = s + s;
+	}
+	r3 = READ_ONCE(*n);
+	smp_rmb();
+	r4 = READ_ONCE(*c);
+	if (r4 == 1) {
+		s = smp_load_acquire(sel);
+		r4 = s + s;
+	}
+}
+
+exists ((2:r1=0 /\ 2:r4=0 \/ 2:r1=2 /\ 2:r4=2) /\ 2:r2=0 /\ 2:r3=1)

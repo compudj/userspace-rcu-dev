@@ -536,24 +536,25 @@ period.
 The structure also has no cycle at any moment.  So one descent, and
 one step of a walk, end in bounded time whatever the writers do.  Two
 limits apply.  A walk beside writers which insert keys ahead of it has
-no fixed length.  And during a rekey (section 7), some lookups of
-that trie repeat their descent until two descents agree.  They do so
-only while the rekey they started in is running.  When it ends, one
-more descent gives the result.  The exception is a trie with rekey
-under `EXTERNAL_SYNC`: there such a lookup always repeats until two
-descents agree.
+no fixed length.  And a rekey (section 7) can make a read start over.
+
+This concerns the lookups, `cds_ft_next()`, `cds_ft_prev()`, and the
+n-th and skip queries.  The trie keeps a move count, which each rekey
+changes in its own commit.  While a rekey runs, a read compares this
+count before and after its work.  If the count changed, the read starts
+over.  So a lookup does not miss a moving key, and a query counts it
+exactly once.  Inserts and removes do not change the count.  The read
+never waits for the rekey.  After 3 failed tries, it takes a *hold*.
+New rekeys then wait until the read ends, and at most 8 more can commit
+before that.  Beside other writers, the result of a query is
+approximate, as when no rekey runs (section 8).
+
+Under `EXTERNAL_SYNC`, a trie with rekey always does this check.  Each
+step of a walk then descends from the root.
 
 There is one exception to "no lock", and it is opt-in.  With
 `cds_ft_group_attr_set_rank_reader_promote()`, a count, n-th or skip
 query of section 8 may take node locks for a short time.
-
-The n-th and skip queries handle a rekey in their own way.  The trie
-keeps a move count, which each rekey changes in its own commit.  While a
-rekey runs, a query reads this count before and after its work.  If the
-count changed, the query starts again.  So it counts each moving key
-exactly once.  Beside other writers its result is approximate, as when
-no rekey runs (section 8).  The query never waits for the rekey.  After a
-few starts, it takes a *hold*, and new rekeys wait until it ends.
 
 An application can take a hold too, with `cds_ft_rekey_hold_sync()`.  A
 scan under a hold sees no key move, so it returns each key once.
@@ -660,15 +661,15 @@ descends again from the root by the key.
   it leaves its read-side section.  This is why the application frees
   a node only after a grace period.
 - **A moving key stays visible.**  A rekey moves keys inside one trie
-  (section 7).  While a rekey runs, a lookup descends twice and
-  compares the two paths, so that it does not miss a moved key.  All
-  lookups by key do this, and so do the range lookups,
-  `cds_ft_next()` and `cds_ft_prev()`.  The n-th and skip queries
-  check the move count instead (above).  The count queries do
-  neither.  Beside a rekey, as beside any writer, their result is the
-  one section 8 gives.  The batch scans do not descend twice: they can
-  skip keys while a rekey runs.  Only groups which opt in to rekey pay
-  this cost.  The full list, and the
+  (section 7).  While a rekey runs, a lookup checks if a rekey
+  committed during its descent.  If one did, it starts over, so it
+  does not miss a moved key.  All lookups by key do this.  So do the
+  range lookups, `cds_ft_next()`, `cds_ft_prev()`, and the n-th and
+  skip queries.  The count queries do not check.  Beside a rekey, as
+  beside any writer, their result is the one section 8 gives.  The
+  batch scans do not check either: they can skip keys while a rekey
+  runs.  Only groups which opt in to rekey pay this cost.  The full
+  list, and the
   rules under `CDS_FT_WRITER_EXTERNAL_SYNC`, are at
   `cds_ft_group_attr_set_rekey()`.
 - **Some counts are approximate while writers run.**  Section 8 gives
@@ -1341,7 +1342,7 @@ Each setter is `cds_ft_group_attr_set_<name>()`.
 | `speculative_key_offset` | unset | Walks copy keys from the application's nodes | The stored-key contract of section 3 |
 | `key_len_offset` | unset | The same, for variable-length keys | A stored `size_t` length per node |
 | `ordered_list` | on | One load per step of an ordered walk; the batched walk | Each insert or remove of a key also updates the list, and locks the neighbour keys.  Off: updates are faster and walks slower; memory use is the same |
-| `rekey` | off | `cds_ft_rekey_graft()` and `cds_ft_rekey_merge()` | The lookups by key and the range lookups carry the two-descent path, used while a rekey runs.  The n-th and skip queries check the move count instead (section 5).  Under `EXTERNAL_SYNC` both checks are always on.  The trie cannot read stored keys (section 3) |
+| `rekey` | off | `cds_ft_rekey_graft()` and `cds_ft_rekey_merge()` | While a rekey runs, the lookups by key, the range lookups, and the n-th and skip queries check the move count (section 5).  Under `EXTERNAL_SYNC` this check is always on.  The trie cannot read stored keys (section 3) |
 | `rank_stats` | off | Fast count, n-th and skip queries | Each key insert or remove updates counts up to the root; writers meet there |
 | `rank_uncounted_depth` | 0 | Writers no longer meet at the top | Slower count queries; approximate beside writers |
 | `rank_dynamic` | off | The same, where the workload needs it | The same, plus the bookkeeping |

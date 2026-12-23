@@ -204,12 +204,10 @@ enum cds_ft_status do_cds_ft_lookup_inner(struct cds_ft *ft,
 		struct cds_ft_node **tracking_match_node,
 		/*
 		 * COHERENCE witness.  It is a compile-time NULL at every
-		 * ordinary call site, so the folds below vanish.  When set, it
-		 * folds in every node this descent dispatches from, plus the
-		 * node it lands on.  A SECOND descent can then be compared
-		 * against the first, to detect a view torn across an in-trie
-		 * move.  A MISS is covered as well as a hit: the path is the
-		 * witness, not the result.  See struct ft_visit_witness.
+		 * ordinary call site.  A coherent lookup passes one, and
+		 * reads only @torn from it: this descent met a state which a
+		 * trie at rest never has, and could not finish.  See struct
+		 * ft_visit_witness.
 		 */
 		struct ft_visit_witness *wit,
 		bool descend_cand,
@@ -524,8 +522,8 @@ descend_loop:
 						 * witnessed descent can meet a
 						 * move in flight.  Tear its
 						 * witness, as for a stale slot,
-						 * so that the two-descent loop
-						 * retries.  Without a witness,
+						 * so that the lookup tries
+						 * again.  Without a witness,
 						 * the trie is corrupt.
 						 */
 						if (caa_unlikely((size_t) (key -

@@ -878,49 +878,41 @@ bounds them:
     how often other threads take it first.
 
 On a trie with rekey, a lookup takes the coherent path while the move
-gate is raised (@move_active, 6.2).  It descends twice, and retries
-until the two passes agree.
+gate is raised (@move_active, 6.2).  A rekey records the move count of
+the trie (@move_count) in its own commit.  So the count changes at the
+same instant as the keys move.  A lookup reads the count before and
+after its descent, and tries again if it changed.
 
 These loops end during a move:
 
-  - The coherent lookups: the point lookup (ft_lookup_two_descents())
-    and the relational one (ft_ineq_two_pass()).  Once the gate is
-    lowered, or raised again for a new move, a lookup stops retrying
-    and runs one pass (test_two_descents_gate_lowered and its
-    variants).  That pass is coherent, because a later move waits for
-    the lookup's read-side section in its gate's grace period.  So the
-    retries end with the move, whatever the point writers do.
+  - The coherent lookups: the point lookup (ft_lookup_in_tries()) and
+    the relational one (ft_ineq_in_tries()).  A rekey which commits
+    during a try makes it fail.  An insert or a remove does not, so
+    point writers cannot keep these checks failing
+    (test_lookup_point_writers).  The rekey hold bounds the
+    rekeys (see below).
   - The re-derive in remove, replace and remove_all.  They re-derive
     the iterator's position when a bulk op ran since the caller
     positioned it (ft_point_needs_rederive()).  When their writer
     scope kept its read-side section (5.1), they use a single descent,
-    which ends.  A coherent lookup could retry there without end.  The
-    bulk op waits for that section in its gate's grace period, so the
-    gate stays raised.  Meanwhile, point writers which take
-    @writer_lock can keep changing the path (test_redescend_scope_gate).
+    which ends.  No rekey commits meanwhile, because it waits for that
+    section in its gate's grace period (test_redescend_scope_gate).
     When the scope holds @writer_lock instead, they use the coherent
-    lookup.  It ends: the scope keeps out every point writer which
-    starts after it.  The FINE point ops which read the gate clear
-    before it was raised still run (6.4), and they are finite.
+    lookup.
 
-The rank queries (cds_ft_lookup_nth(), cds_ft_lookup_nth_last() and the
-skips) do not compare two passes.  A rekey records the move count of the
-trie (@move_count) in its own commit.  So the count changes at the same
-instant as the keys move.  During a move, a query reads the count before
-and after one pass or one walk, and tries again if it changed.  The query
-takes no lock and waits for no writer.  It is lock-free: a try fails only
-if a writer committed during it.  After 3 failed tries, the query takes a
-rekey hold (ft-rekey-hold.h).  New rekeys then wait until it releases the
-hold, before they raise the move gate.  At most 8 more rekeys can commit
-during it, so rekeys cannot keep the query from ending.  The query still
-waits for nobody.  Only the rekeys wait for the holds.
+The rank queries (cds_ft_lookup_nth(), cds_ft_lookup_nth_last() and the skips)
+check the move count too, around one pass or one walk.  A lookup or a query
+takes no lock and waits for no writer.  It is lock-free: a try fails only if a
+writer committed during it.  After 3 failed tries, it takes a rekey hold
+(ft-rekey-hold.h).  New rekeys then wait until it releases the hold, before
+they raise the move gate.  At most 8 more rekeys can commit during it, so
+rekeys cannot keep it from ending.  It still waits for nobody.  Only the rekeys
+wait for the holds.
 
-Another case has no bound: an always-coherent trie (EXTERNAL_SYNC with
-rekey).  Its gate takes no grace period, because the rekey runs under
-the application's writer exclusion (see @rekey_always_coherent).  So
-every lookup there takes the coherent path, with or without a move.
-It retries until two passes agree, for as long as the application's
-writer keeps changing its path.
+An always-coherent trie (EXTERNAL_SYNC with rekey) has a gate which takes
+no grace period, because the rekey runs under the application's writer
+exclusion (see @rekey_always_coherent).  So every lookup there takes the
+coherent path, with or without a move.  The same bound applies.
 
 
 12. Stale statements elsewhere

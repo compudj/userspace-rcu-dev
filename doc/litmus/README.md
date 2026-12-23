@@ -33,6 +33,11 @@ each header is the expected verdict.
 
 ## FT-twodesc: the two descents of a rekey-coherent lookup
 
+**The code no longer does this.** Lookups check the move count since
+2026-12-22: see FT-move-count+insert, for the same bad outcome. The
+text below describes the older code. The tests stay as an example of a
+check by two reads of the same path.
+
 On a trie which opted in to rekey, a lookup descends twice while a move
 is in flight. It accepts the result only if both descents agree. A move
 copies the top T of the moved subtree to T'. The nodes below T, such as
@@ -46,12 +51,12 @@ descents orders every load of the first before every load of the
 second. So once the first descent reads N, the second cannot read T.
 Without the barrier, the load of N is only an rcu_dereference. It
 orders the loads which depend on its value, and the second descent's
-loads do not. The same barrier sits in ft_lookup_two_descents and
+loads do not. The same barrier sat in ft_lookup_two_descents and
 ft_ineq_two_pass.
 
 | Test | What it changes | Result |
 |------|-----------------|--------|
-| FT-twodesc+ext | nothing: the code as it is | Never |
+| FT-twodesc+ext | nothing: the code as it was | Never |
 | FT-twodesc+ext+normb | no read barrier between the descents | Sometimes |
 | FT-twodesc+ext+normb+acq | no barrier, but an acquire load of external_nodes | Never |
 | FT-twodesc+inplace+normb | no barrier; the insert sets a bitmap bit, read with an acquire | Never |
@@ -451,7 +456,7 @@ the waiter does not need it.
 Checked with herd7 7.58 on 2026-12-02, with the memory model of the
 Linux tree. Every result matches its header.
 
-## FT-move-count: a rank query checks that no rekey committed
+## FT-move-count: a reader checks that no rekey committed
 
 See THE MOVE COUNT in src/fractal-trie/fractal-trie-internal.h. A rekey
 records the move count in its own
@@ -465,6 +470,9 @@ slots on one side of the flip.
 | FT-move-count+normb | no read barrier before the second read of the count | Sometimes |
 | FT-move-count+two | two commits in a row | Never |
 | FT-move-count+two+normb | the same, and no read barrier before the second read of the count | Sometimes |
+| FT-move-count+insert | an insert after the move, in a node which the move does not copy | Never |
+| FT-move-count+insert+noacquire | the same, and the first read of the count is relaxed | Sometimes |
+| FT-move-count+insert+normb | the same, and no read barrier before the second read of the count | Sometimes |
 
 Checked with herd7 on 2026-12-22, with the memory model in `model/`. Every
 result matches its header.

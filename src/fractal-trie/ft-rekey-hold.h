@@ -8,7 +8,7 @@
  * Internal implementation file.  Included exactly once from fractal-trie.c.
  *
  * A reader takes a hold on a trie, and new rekeys then wait until it releases
- * the hold.  A rank query takes one after some failed tries
+ * the hold.  A lookup or a rank query takes one after some failed tries
  * (ft_move_try_failed()).  An application takes one for a scan
  * (cds_ft_rekey_hold()).
  *

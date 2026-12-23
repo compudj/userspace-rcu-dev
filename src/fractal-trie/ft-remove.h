@@ -10333,9 +10333,8 @@ enum cds_ft_status _cds_ft_remove_all_locked(struct cds_ft *ft,
 		iter_key = ft_iter_read_key(iter);
 		/*
 		 * A scope which kept its read-side section re-seeds with a
-		 * single descent, as ft_iter_redescend_node does, and for the
-		 * same reason: the coherent lookup could retry without end
-		 * there.
+		 * single descent, as ft_iter_redescend_node does: no rekey
+		 * commits while that section runs.
 		 */
 		s = (*(scope_rcu ? ft->lookup_iter_plain_fn
 				: ft->lookup_iter_fn))(ft, iter);

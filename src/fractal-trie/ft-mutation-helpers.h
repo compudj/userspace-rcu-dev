@@ -3341,8 +3341,8 @@ struct ft_flip_txn {
 	 * So the copy inherits the PRE-publish child.  Then:
 	 *  - the forward publish lands in a node nothing reads;
 	 *  - the merged top is stranded;
-	 *  - the coherent reader's two-descent address witness never sees the
-	 *    move.
+	 *  - the move has no fresh node at its destination (see the note above
+	 *    ft_rekey_cow_stop, ft-rekey.h).
 	 *
 	 * Applied BY IDENTITY in the copy loop, exactly as @nullify_node_flag_ptr
 	 * applies a pending detach there.  The copy must not read pending values
@@ -11279,8 +11279,9 @@ enum urcu_txn_status ft_flip_txn_commit(struct cds_ft *ft,
 #if (defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)) && \
 		!defined(FT_RED_MOVE_COUNT_NOREC)
 	/*
-	 * The commit of a rekey must record the move count.  Otherwise a rank
-	 * query which crosses it passes its check (ft_move_try_ok()).
+	 * The commit of a rekey must record the move count.  Otherwise a lookup
+	 * or a rank query which crosses it passes its check
+	 * (ft_move_try_ok()).
 	 */
 	if (caa_unlikely(ft_move_count_rekey == ft) && !ft->exclusive &&
 			!t->acquire_miss && !ft_txn_oom(t->mtxn) &&
@@ -12207,7 +12208,7 @@ void ft_flip_txn_record_tag_excluded(struct ft_flip_txn *t, void **slot,
  *
  * FT_RED_MOVE_COUNT_NOREC is a red control, never a shipped configuration: a
  * try which crosses a rekey then passes its check.  test_urcu_ft_inv
- * inv_rank_walk_vs_rekey must then fail.
+ * inv_rank_walk_vs_rekey and inv_rekey_public_atomic_no_gap must then fail.
  */
 static inline
 void ft_move_count_record(struct cds_ft *ft, struct ft_flip_txn *t)
@@ -16284,9 +16285,9 @@ static void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
  *
  * ft_point_needs_rederive decides when the position may be stale, and which
  * lookup runs.  With @coherent, it is ft->lookup_iter_fn.  On every trie that
- * can host a rekey (rekey_coherence) that is the two-descent coherent
- * variant, so a key in flight is not transiently missed.  Without @coherent,
- * it is the single descent, ft->lookup_iter_plain_fn.
+ * can host a rekey (rekey_coherence) that is the coherent variant, so a key in
+ * flight is not transiently missed.  Without @coherent, it is the single
+ * descent, ft->lookup_iter_plain_fn.
  *
  * The writer scope's sample of the gate is not enough in three cases.
  * Each has a test:
@@ -16303,12 +16304,9 @@ static void ft_ord_cell_record_into_ft(struct cds_ft *ft, struct ft_flip_txn *t,
  * that the position may be stale.
  *
  * A scope which kept its read-side section re-derives with a single
- * descent (@rcu of struct ft_writer_scope, on a FINE trie).  The coherent
- * lookup could retry without end there.  It retries until two descents
- * agree.  Point writers which arrive after the gate is raised take the
- * FT-wide lock.  The bulk op takes that lock only after its gate's grace
- * period, and that grace period waits for this section.  So these writers
- * run, and they can keep changing the path to the key
+ * descent (@rcu of struct ft_writer_scope, on a FINE trie).  No rekey commits
+ * while it runs: a rekey waits for this section in its gate's grace period.
+ * So the check of the coherent lookup is not needed there
  * (test_redescend_scope_gate).
  *
  * Two debug builds never keep that section: FT_DEBUG_NO_SCOPE_READ_SECTION
@@ -19729,15 +19727,14 @@ bool ft_skip_dual_gp_held(struct cds_ft *ft,
  * note at ft_flip_txn_guard_parent only holds for guard-then-retire.
  * Retire-then-guard is the broken order.)
  *
- * ☞ And the deeper rule it breaks (Mathieu).  During a rekey, readers run
- * two descents, so they can identify the change.  But both the before state
- * and the after state must be structurally correct.  The prior structure
- * must stay valid until after the grace period that follows the flip.
- * Reaching into the pre-rekey node (locking it, guarding it, or writing its
- * dual) mutates an old copy that readers may still be traversing.  Resolve
- * through the op's own pending re-parent.  The dual then lands in the
- * after-state node, and the old node is left byte-for-byte alone until it is
- * freed.
+ * ☞ And the deeper rule it breaks (Mathieu).  During a rekey, readers run the
+ * coherent path, so they can identify the change.  But both the before state
+ * and the after state must be structurally correct.  The prior structure must
+ * stay valid until after the grace period that follows the flip.  Reaching into
+ * the pre-rekey node (locking it, guarding it, or writing its dual) mutates an
+ * old copy that readers may still be traversing.  Resolve through the op's own
+ * pending re-parent.  The dual then lands in the after-state node, and the old
+ * node is left byte-for-byte alone until it is freed.
  *
  * ☞ The sibling ASK, ft_skip_dual_gp_held, was already called with
  * `txn ? txn->mtxn : NULL` at every site.  The acquire's NULL was the outlier.
@@ -32272,8 +32269,8 @@ void ft_glue_record_splices(struct cds_ft *ft, struct ft_glue *g,
 		 * - every up-walk from an external starts at prev;
 		 * - a reader on the retired copy of the src junction follows
 		 *   that copy's stale skip word straight to this head.
-		 * So a plain store was the one torn state the two-descent
-		 * witness cannot repair: both descents see it before the flip.
+		 * So a plain store would be a torn state which the move count
+		 * does not show: a reader sees it before the flip.
 		 * Recorded, it flips with the move and vanishes with an abort.
 		 * FT_HLIST_PREV_TAG: a prev record carries the flip-proxy tag.
 		 * It is the one tag the readers' prev loads resolve (see

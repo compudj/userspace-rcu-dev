@@ -1015,8 +1015,8 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 			(group->flags & CDS_FT_FLAG_SKIP_COMPRESSED);
 
 	/*
-	 * REKEY-coherent relational entries: the two-pass (visited-node witness)
-	 * variants.  They fall through to the plain specializations below
+	 * REKEY-coherent relational entries, which check the move count.
+	 * They fall through to the plain specializations below
 	 * whenever no move is in flight.  @kc is necessarily false here,
 	 * because rekey_coherence implies !speculative_key_offset_active.  So
 	 * only the EAGER siblings exist.
@@ -1042,7 +1042,7 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 	 */
 	/*
 	 * REKEY-coherent iterator exact lookup (opt-in) swaps in the
-	 * two-descent variant.  It needs no key map (iter holds ordinal bytes).
+	 * coherent variant.  It needs no key map (iter holds ordinal bytes).
 	 */
 	if (ft->rekey_coherence)
 		ft->lookup_iter_fn = sc
@@ -1078,7 +1078,7 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 	}
 #ifdef FEATURE_FT_KEY_MAP
 	if (caa_unlikely(!group->key_map.identity)) {
-		/* REKEY-coherent lookups swap in the two-descent variants. */
+		/* REKEY-coherent lookups swap in the coherent variants. */
 		ft->lookup_key_fn = ft->rekey_coherence ?
 			ft_lookup_key_coherent_nonidentity :
 			ft_lookup_key_nonidentity;
@@ -1095,7 +1095,7 @@ void ft_install_lookup_ops(struct cds_ft *ft)
 	}
 #endif
 	/*
-	 * REKEY-coherent lookups (opt-in) swap in the two-descent variants.
+	 * REKEY-coherent lookups (opt-in) swap in the coherent variants.
 	 * The plain variants are unchanged otherwise.
 	 */
 	if (ft->rekey_coherence)
@@ -1244,8 +1244,8 @@ enum cds_ft_status cds_ft_create(struct cds_ft_group *ft_group,
 	 * leaf's key, and the library cannot rewrite an application-stored
 	 * speculative key.  So a speculative trie must never host a move,
 	 * and needs no coherence.  The ordered list is NOT required.  The
-	 * point witness is two forward descents, and the continuation rides
-	 * the carried key.  Neither needs a cell.  Set BEFORE
+	 * readers check the move count, and a continuation descends from the
+	 * carried key.  Neither needs a cell.  Set BEFORE
 	 * ft_install_lookup_ops, which selects the specializations off it.
 	 */
 	/*

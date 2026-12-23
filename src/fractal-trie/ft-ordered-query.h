@@ -478,40 +478,12 @@ int _cds_ft_debug_rank_pass_counts(unsigned long *counts, unsigned int nr)
 #endif
 }
 
-/*
- * The hold of a rank query.  Begin the tries with ft_move_tries_begin().  Call
- * ft_move_try_failed() after each failed try, and ft_move_tries_end() after the
- * last one.  The query takes a hold after @rekey_hold_tries failed tries.
- * Rekeys can then make at most FT_REKEY_HOLD_CAP more tries fail.
- */
-struct ft_move_tries {
-	unsigned int failed;
-	bool held;
-	struct cds_ft_rekey_hold h;
-};
-
+/* A try of a rank query failed: see ft_move_try_failed(). */
 static inline
-void ft_move_tries_begin(struct ft_move_tries *mt)
+void ft_rank_try_failed(struct cds_ft *ft, struct ft_move_tries *mt)
 {
-	mt->failed = 0;
-	mt->held = false;
-}
-
-static inline
-void ft_move_try_failed(struct cds_ft *ft, struct ft_move_tries *mt)
-{
-	if (mt->held || ++mt->failed < ft->group->rekey_hold_tries)
-		return;
-	FT_RANK_DBG_INC(FT_RD_HOLD);
-	cds_ft_rekey_hold(ft, &mt->h);
-	mt->held = true;
-}
-
-static inline
-void ft_move_tries_end(struct cds_ft *ft, struct ft_move_tries *mt)
-{
-	if (caa_unlikely(mt->held))
-		cds_ft_rekey_release(ft, &mt->h);
+	if (ft_move_try_failed(ft, mt))
+		FT_RANK_DBG_INC(FT_RD_HOLD);
 }
 
 /*
@@ -656,7 +628,7 @@ bool ft_rank_walk_again(struct cds_ft *ft, struct ft_rank_walk *w,
 	iter->prefix_len = w->saved_prefix_len;
 	iter->pos_key_node = w->saved_pos_key_node;
 	iter->gate_gen = w->saved_gate_gen;
-	ft_move_try_failed(ft, &w->mt);
+	ft_rank_try_failed(ft, &w->mt);
 	ft_rank_walk_arm(ft, w);
 	return true;
 }
@@ -864,7 +836,7 @@ void ft_rank_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 		if (caa_likely(ft_rank_pass_ok(ft, &t, &wit)))
 			break;
 		ft_rank_saved_key_restore(iter, &saved);
-		ft_move_try_failed(ft, &mt);
+		ft_rank_try_failed(ft, &mt);
 	}
 	ft_move_tries_end(ft, &mt);
 	ft_iter_carry_key(iter);
@@ -1729,7 +1701,7 @@ void ft_rank_skip_run(struct cds_ft *ft, struct cds_ft_iter *iter,
 		(void) pass(ft, iter, n, &wit);
 		if (caa_likely(ft_rank_pass_ok(ft, &t, &wit)))
 			break;
-		ft_move_try_failed(ft, &mt);
+		ft_rank_try_failed(ft, &mt);
 	}
 	ft_move_tries_end(ft, &mt);
 	ft_iter_carry_key(iter);

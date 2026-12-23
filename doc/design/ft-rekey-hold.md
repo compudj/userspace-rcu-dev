@@ -2,7 +2,9 @@
 
 Status: implemented, 2026-12-22.  The hold is in
 `src/fractal-trie/ft-rekey-hold.h`, and the rank queries are in
-`src/fractal-trie/ft-ordered-query.h`.
+`src/fractal-trie/ft-ordered-query.h`.  The lookups use the same check: see the
+end of section 7.
+
 **The goal: the rank queries are lock-free.**  They take no lock, wait for no
 other thread, and do not return `CDS_FT_STATUS_BUSY_ERROR`.  Section 7 names one
 exception, an option which is off by default.  A try fails only
@@ -309,6 +311,40 @@ says that the rank queries are then not lock-free.
 number of failed tries before the query takes a hold.  The default is 3, with
 every writer synchronization.
 
+**The lookups.**  The lookups by key, the range lookups, `cds_ft_next()` and
+`cds_ft_prev()` check the move count and take a hold in the same way
+(`ft_lookup_in_tries()`, `ft_ineq_in_tries()`).
+
+They used to descend twice, and to start over if the two descents visited
+different nodes.  This had two costs:
+
+- *Point writers could starve a lookup.*  A writer which replaced a node on the
+  path made the two descents differ.  The rekey waits for the lookup's
+  read-side critical section before it lowers its gate.  So the lookup could
+  try again for as long as such writes went on.  With external writer
+  synchronization, this was true without any rekey.
+- *Two descents for each lookup*, always, with external writer synchronization.
+
+One thread, 1 million random keys of 8 bytes, ns per operation, with no rekey
+running:
+
+| trie | operation | two descents | move count |
+|---|---|---|---|
+| external sync | lookup by key | 561 | 393 |
+| external sync | `cds_ft_lookup_ge()` | 618 | 484 |
+| external sync | `cds_ft_next()` | 551 | 445 |
+| fine writer locks | lookup by key | 283 | 282 |
+| fine writer locks | `cds_ft_lookup_ge()` | 470 | 463 |
+| fine writer locks | `cds_ft_next()` | 24 | 24 |
+
+These are medians of 7 runs of 3 seconds, on the machine of section 4.  With
+external writer synchronization, `cds_ft_next()` still descends from the root at
+each step.
+
+With the move count, a rekey anywhere in the trie fails a try.  Two descents
+failed only if the rekey changed their path.  So more rekeys can disturb a
+lookup than before, but the hold bounds how many.
+
 **Not covered: `cds_ft_node_get_key()` and `cds_ft_cell_get_key()`.**  When they
 read the key from the trie, they return `CDS_FT_STATUS_BUSY_ERROR` after
 `FT_GET_KEY_WALKS` failed walks.  They trust a walk only if no bulk op had its
@@ -328,6 +364,7 @@ design.
 | the same for `used--` | the rekey at (a), or `cds_ft_rekey_hold_sync()`, sleeps, and nobody wakes it | `FT-rekey-hold+usedwake` |
 | the first read of the move count is an acquire | a try reads one slot from before a flip and one from after it, and accepts them | `FT-move-count`, `FT-move-count+two` |
 | read barrier before the second read of the move count | the same | the same tests |
+| both of the above | a lookup reads the old top of a moved subtree, then a key inserted below it after the move, and accepts them | `FT-move-count+insert` |
 
 `cds_ft_rekey_hold_sync()` also reads `used` with an acquire, so that the
 scan sees the last commits whole.

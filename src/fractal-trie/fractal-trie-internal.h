@@ -3175,7 +3175,7 @@ struct ft_rekey_hold_state {
 	unsigned long granted;	/* slots not taken yet; under @turn */
 };
 
-/* Rank query tries before a hold: cds_ft_group_attr_set_rekey_hold_tries. */
+/* Tries before a hold: cds_ft_group_attr_set_rekey_hold_tries. */
 #define FT_REKEY_HOLD_DEFAULT_TRIES	3
 
 /*
@@ -3395,18 +3395,17 @@ struct cds_ft {
 	 * REKEY (in-trie move) coherence, opt-in per-trie (see the header
 	 * comment of ft-lookup.h).
 	 *
-	 * When true, the exact, partial, longest-match and candidate lookups
-	 * on this trie descend twice while a move is in flight
-	 * (ft_lookup_two_descents).  So do the range lookups
-	 * (ft_ineq_two_pass).  A disagreement means that a concurrent rekey
-	 * restructured the descent's path, so the reader descends again from
-	 * the root.  The rank queries check @move_count instead.
+	 * When true, the exact, partial, longest-match, candidate and range
+	 * lookups on this trie run in tries while a move is in flight
+	 * (ft_lookup_in_tries, ft_ineq_in_tries).  A try which a rekey's
+	 * commit crossed fails, and the reader descends again from the root.
+	 * The rank queries do the same (see THE MOVE COUNT).
 	 *
 	 * This is what lets a same-trie merge_at move a subtree with a
-	 * fallible reattach commit.  Readers self-verify instead of relying
-	 * on a synchronize_rcu gap or a global seqcount.  It turns this
-	 * trie's reads from wait-free into lock-free (bounded by writer move
-	 * progress).
+	 * fallible reattach commit.  Readers check their own result, and do not
+	 * rely on a synchronize_rcu gap.  The reads are lock-free.  A rekey
+	 * which commits during a try makes it fail, and a hold bounds how often
+	 * (struct ft_move_tries).  An insert or a remove does not make it fail.
 	 *
 	 * It is set at create from the rekey opt-in and an EAGER trie (no
 	 * in-leaf key), with the ordered list on or off.  It is immutable
@@ -3417,7 +3416,7 @@ struct cds_ft {
 	bool rekey_coherence;
 
 	/*
-	 * ALWAYS-COHERENT: readers on this trie take the two-pass path
+	 * ALWAYS-COHERENT: readers on this trie take the coherent path
 	 * unconditionally.  They never consult @move_active (ft_move_active
 	 * returns true outright).  Set for an EXTERNAL_SYNC trie that opted
 	 * into rekey.
@@ -3441,9 +3440,12 @@ struct cds_ft {
 	 * the steady-state reader on the fast path.  In this mode that trade
 	 * is the wrong way round.
 	 *
-	 * The price: every lookup on the coherent path always descends
-	 * twice.  That is the cost of rekey under an exclusion that
-	 * the library does not own.
+	 * The price is paid by every reader, all the time:
+	 *  - every lookup reads the move count twice;
+	 *  - a step of an ordered walk descends from the root, and does not hop
+	 *    the cells (see AGREED DESIGN in ft_ineq_in_tries());
+	 *  - cds_ft_lookup_first and _last skip the O(1) endpoint
+	 *    (ft_ord_endpoint_moving()).
 	 */
 	bool rekey_always_coherent;
 
@@ -3469,8 +3471,7 @@ struct cds_ft {
 	 * STABLE READ of a word nobody writes.  That is the whole point of a
 	 * refcount here, and not a per-step sequence counter:
 	 * - no shared-write cache-line bounce on the read path;
-	 * - no unbounded retry of a lookup under a stream of moves.  The rank
-	 *   queries have no such bound: they check @move_count.
+	 * - no check at all in a reader while no rekey runs.
 	 *
 	 * @move_gate_lock / @move_gate_cond / @move_gate_nr / @gate_seq_*
 	 * serialize the movers and let them PIGGYBACK.  Only the 0->1
@@ -3486,7 +3487,7 @@ struct cds_ft {
 	 * The number of the current move window, never 0.  Each raise
 	 * stores a new number in @move_active.  So a lowering followed by a
 	 * new raise still changes the value which a reader sees
-	 * (ft_lookup_two_descents).  Written under @move_gate_lock.
+	 * (ft_iter_spell_key_coherent).  Written under @move_gate_lock.
 	 */
 	unsigned long move_window;
 	pthread_mutex_t move_gate_lock;
@@ -3839,7 +3840,7 @@ struct cds_ft {
 	/*
 	 * The move count: even, and 2 more after each rekey of a shared trie.
 	 * The rekey records it in its own commit, so it changes at the same
-	 * instant as the keys move.  A rank query compares it before and after
+	 * instant as the keys move.  A reader compares it before and after
 	 * a try (see THE MOVE COUNT).  Read it with ft_move_count_read():
 	 * during a commit, the word holds a proxy.
 	 *
@@ -5774,24 +5775,17 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
 }
 
 /*
- * VISITED-NODE WITNESS for the two-from-root coherence check.
+ * VISITED-NODE WITNESS of a traversal.  It has two users:
+ *  - a try of a reader uses only @torn, which says that the pass could not
+ *    finish.  The move count tells the rest (see THE MOVE COUNT);
+ *  - a rekey which searches a splice position runs two passes and compares
+ *    the ADDRESSES of the nodes they visited, as a check
+ *    (ft_ord_cell_find_splice_pos_coherent).  Nothing commits during these
+ *    passes, so they differ only on a bug.
  *
  * A traversal that runs while an in-trie move is in flight can be TORN.  It can
  * resolve one edge on the old side of the move's commit and another on the new
  * side.  It then lands somewhere that was never correct at any instant.
- *
- * The witness is how a second traversal detects that the first one was torn.
- * Each pass accumulates the ADDRESSES of the nodes it visits, and the two
- * passes are compared.  Two SEQUENTIAL passes cannot both straddle the same
- * commit, if every load of the first is ordered before every load of the
- * second.  Program order does not give that.  Some loads of a pass are only
- * rcu_dereference, and an rcu_dereference orders only the loads which depend
- * on its value.  The loads of the second pass do not.  So a read barrier
- * (cmm_smp_rmb) sits between the two passes, in each two-pass loop.  Then
- * agreement means neither pass was torn (doc/litmus, FT-twodesc).
- *
- * The rank queries do not compare two passes.  They check the move count, and
- * use the witness of their one pass only for @torn (see THE MOVE COUNT).
  *
  * The witness compares IDENTITY, not value:
  *   - a move COWs its stitch points, so a moved subtree's junction and top
@@ -5812,16 +5806,14 @@ void ft_writer_lock_gp_wait(struct cds_ft *ft)
  * pointers counts levels from the depth it descended to.  A move to a key
  * of a different length re-parents the moved nodes at a new depth.  So a
  * pass that straddles such a move can run out of ancestors before it
- * reaches its level.  It then stops and tears its witness, and a torn
- * witness never compares equal.  Such a pass always crossed the move's
- * fresh copy, so the retry it forces is the one the address compare would
- * have forced had the pass finished.
+ * reaches its level.  It then stops and tears its witness.  The try of the
+ * reader then fails, and a torn witness never compares equal.
  *
- * @move_try is NULL, except in a try of a rank query.  A pass which starts
+ * @move_try is NULL, except in a try of a reader.  A pass which starts
  * again from the root then tears the witness if the move count changed since
  * the try began (ft_witness_stale()).
  *
- * @no_hash skips the hash and the visit count.  A try of a rank query sets it:
+ * @no_hash skips the hash and the visit count.  A try of a reader sets it:
  * it has no second pass to compare with, so it reads only @torn.
  * ft_witness_equal() asserts that it never gets such a witness.
  */
@@ -5881,7 +5873,7 @@ bool ft_witness_equal(const struct ft_visit_witness *a,
 	return !a->torn && !b->torn && a->h == b->h && a->n == b->n;
 }
 
-/* Prepare @w for one pass of a rank query, in the try @t. */
+/* Prepare @w for one pass of a reader, in the try @t. */
 static inline
 void ft_witness_init_try(struct ft_visit_witness *w,
 		const struct ft_move_try *t)
@@ -5927,7 +5919,7 @@ bool ft_move_active(const struct cds_ft *ft)
 
 /*
  * Return the current move window, for a reader on the coherent path
- * (ft_lookup_two_descents and ft_ineq_two_pass).  Return 0 once the gate is
+ * (ft_iter_spell_key_coherent).  Return 0 once the gate is
  * lowered, otherwise the window's number (@move_window).  The acquire
  * pairs with the releases in ft_bulk_gate_enter_gp and ft_bulk_gate_exit.
  * So a reader which finds 0, or a value other than the one it started
@@ -5939,7 +5931,7 @@ unsigned long ft_move_window(const struct cds_ft *ft)
 	/*
 	 * This gate takes no grace period, so a later move does not wait
 	 * for the reader.  Return a constant: the reader then retries until
-	 * a pair agrees.
+	 * its two walks agree.
 	 */
 	if (ft->rekey_always_coherent)
 		return 1;
@@ -5952,15 +5944,16 @@ unsigned long ft_move_window(const struct cds_ft *ft)
  * move count in the same commit, from m to m + 2 (ft_move_count_record()).
  * So the count changes at the same instant as the keys move.
  *
- * While a move is in flight (ft_move_active()), a rank query runs in tries.
- * A try is one pass or one walk.  The query reads the count before and after
- * the try.  If the count did not change, no rekey committed during the try,
- * so the try saw no key move.  Otherwise the query tries again.  So:
- *  - the query waits for nobody.  The count reads as its old value until the
- *    flip, and as its new value after it.  So the query can finish while the
+ * While a move is in flight (ft_move_active()), a reader (a lookup or a rank
+ * query) runs in tries.  A try is one descent, one pass or one walk.  The
+ * reader reads the count before and after the try.  If the count did not
+ * change, no rekey committed during the try, so the try saw no key move.
+ * Otherwise the reader tries again.  So:
+ *  - the reader waits for nobody.  The count reads as its old value until the
+ *    flip, and as its new value after it.  So the reader can finish while the
  *    rekey thread is stopped at any step of its commit.  It can even run in
  *    a signal handler which interrupted that thread;
- *  - the query is lock-free.  A try fails only if a rekey committed during
+ *  - the reader is lock-free.  A try fails only if a rekey committed during
  *    it, or if another writer's commit tore it (@torn of struct
  *    ft_visit_witness).
  *
@@ -6001,7 +5994,7 @@ unsigned long ft_move_count_read(const struct cds_ft *ft)
 		FT_MOVE_COUNT_TAG);
 }
 
-/* Begin a try of a rank query. */
+/* Begin a try of a coherent lookup or of a rank query. */
 static inline
 void ft_move_try_begin(const struct cds_ft *ft, struct ft_move_try *t)
 {
@@ -6013,8 +6006,9 @@ void ft_move_try_begin(const struct cds_ft *ft, struct ft_move_try *t)
  * barrier, so it can end a try early, but a false result proves nothing.
  *
  * FT_RED_MOVE_COUNT_NOCHECK is a red control, never a shipped configuration: no
- * try fails because of a rekey.  test_urcu_ft_inv inv_rank_walk_vs_rekey must
- * then fail.
+ * try fails because of a rekey.  test_urcu_ft_inv inv_rank_walk_vs_rekey and
+ * inv_rekey_public_atomic_no_gap, and test_urcu_ft_unit
+ * test_rekey_torn_descent_exact, must then fail.
  */
 static inline
 bool ft_move_try_stale(const struct cds_ft *ft, const struct ft_move_try *t)
@@ -6039,12 +6033,50 @@ bool ft_move_try_ok(const struct cds_ft *ft, const struct ft_move_try *t)
 
 /*
  * A pass is about to start again from the root.  Return true if it is useless:
- * it belongs to a try of a rank query, and a rekey committed since that began.
+ * it belongs to a try of a reader, and a rekey committed since that began.
  */
 static inline
 bool ft_witness_stale(const struct cds_ft *ft, const struct ft_visit_witness *w)
 {
 	return w && w->move_try && ft_move_try_stale(ft, w->move_try);
+}
+
+/*
+ * The hold of a coherent lookup or of a rank query.  Begin the tries with
+ * ft_move_tries_begin().  Call ft_move_try_failed() after each failed try, and
+ * ft_move_tries_end() after the last one.  The reader takes a hold after
+ * @rekey_hold_tries failed tries.  Rekeys can then make at most
+ * FT_REKEY_HOLD_CAP more tries fail.
+ */
+struct ft_move_tries {
+	unsigned int failed;
+	bool held;
+	struct cds_ft_rekey_hold h;
+};
+
+static inline
+void ft_move_tries_begin(struct ft_move_tries *mt)
+{
+	mt->failed = 0;
+	mt->held = false;
+}
+
+/* Return true if this call took the hold. */
+static inline
+bool ft_move_try_failed(struct cds_ft *ft, struct ft_move_tries *mt)
+{
+	if (mt->held || ++mt->failed < ft->group->rekey_hold_tries)
+		return false;
+	cds_ft_rekey_hold(ft, &mt->h);
+	mt->held = true;
+	return true;
+}
+
+static inline
+void ft_move_tries_end(struct cds_ft *ft, struct ft_move_tries *mt)
+{
+	if (caa_unlikely(mt->held))
+		cds_ft_rekey_release(ft, &mt->h);
 }
 
 /*
@@ -6389,7 +6421,7 @@ void ft_bulk_gate_enter_gp(struct cds_ft *ft, enum ft_bulk_kind kind)
 		 * A READER word, so every mode that has a reader to TRANSITION
 		 * needs the fence.  An exclusive trie has no concurrent
 		 * reader.  An ALWAYS-COHERENT trie has none to transition.  Its
-		 * readers were on the two-pass path before this store and will
+		 * readers were on the coherent path before this store and will
 		 * be after it; ft_move_active does not even load the word.  The
 		 * grace period would be waiting for a mode change that is not
 		 * happening.

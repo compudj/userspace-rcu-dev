@@ -794,7 +794,7 @@ size_t ft_iter_resolve_key_len(struct cds_ft_iter *iter)
  *
  * On failure @out holds the bytes of the second walk.  The caller must
  * overwrite or restore them: ft_iter_spell_key_coherent walks again, and
- * ft_ineq_two_pass restores the state it saved.
+ * ft_ineq_in_tries restores the state it saved.
  */
 static inline_lookup
 bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
@@ -868,7 +868,7 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
  *  - An op in the same section lands on a cell from such a position.
  *    No other op lands on a cell while the gate is up:
  *    cds_ft_lookup_first and _last skip the O(1) endpoint
- *    (ft_ord_endpoint_moving), and ft_ineq_two_pass descends from the key.
+ *    (ft_ord_endpoint_moving), and ft_ineq_in_tries descends from the key.
  * An always-coherent trie keeps no position: its gate is always up.
  *
  * Two rules keep this true:
@@ -884,8 +884,8 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
  *    read-side section, but it cannot see a QSBR read-side section.
  *
  * So the second walk is a guard for a future caller which walks during a
- * move.  That caller needs more: compare the visited nodes (struct
- * ft_visit_witness).  These cases already count as torn:
+ * move.  That caller needs more: check the move count around the
+ * walks (see THE MOVE COUNT).  These cases already count as torn:
  *  - the two walks give lengths which differ;
  *  - a walk underflows;
  *  - in a fixed-length group, the key has another length.
@@ -901,6 +901,8 @@ bool ft_iter_upwalk_key_twice(struct cds_ft *ft, struct cds_ft_iter *iter,
  *  - On a gated trie, the loop ends when the mover lowers the gate.  If
  *    the mover waits for a grace period before that, it waits for this
  *    reader.  Reader and mover would wait for each other forever.
+ * ft_ineq_in_tries() does not look at the window.  With such a key, it
+ * would spin forever on both kinds of trie.
  * Today a valid trie has neither state.  Insert refuses a key longer than
  * the group allows.  Rekey refuses a move whose keys would grow too long,
  * and any change of length in a fixed-length group.  Merge refuses

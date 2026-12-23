@@ -464,7 +464,7 @@ void ft_minmax_empty_count(struct cds_ft_inode_flag *node_flag)
  * follow a NULL pointer or write past the key buffer.  So a pass which can
  * overlap such a move must pass a witness (see @wit of ft_ineq_descend()).
  *
- * A pass of a rank query's try ends this way too, when it would start again
+ * A pass of a reader's try ends this way too, when it would start again
  * from the root after a rekey committed (ft_witness_stale()).
  */
 #define FT_INEQ_CLIMB_TORN()						\
@@ -491,12 +491,10 @@ void ft_minmax_empty_count(struct cds_ft_inode_flag *node_flag)
  * did.
  *
  * Each restart needs a peer's merge commit in between, so a walk restarts only
- * while writers make progress.  A pass of a rank query's try ends instead if a
+ * while writers make progress.  A pass of a reader's try ends instead if a
  * rekey committed since the try began (ft_witness_stale()).  From the root, a
  * walk reaches only committed structure, so a writer which runs this descent
- * cannot wait on its own merge.  The witness keeps the nodes of the abandoned
- * attempt. A two-pass reader then sees two passes differ and takes one more
- * pass.
+ * cannot wait on its own merge.
  *
  * @site names the caller for -DFT_DEBUG_INEQ_RESTART.
  */
@@ -591,18 +589,17 @@ enum cds_ft_status ft_ineq_descend(struct cds_ft *ft,
 		const bool use_keycopy,
 		const bool seed_from_node __attribute__((unused)),
 		/*
-		 * COHERENCE witness.  When set, every node this traversal
-		 * visits is folded into @wit.  A SECOND traversal can then be
-		 * compared against the first, and a torn read detected.  See
-		 * struct ft_visit_witness.
+		 * COHERENCE witness.  A reader passes one, and reads only
+		 * @torn from it: this traversal met a state which a trie at
+		 * rest never has, and could not finish.  See struct
+		 * ft_visit_witness.
 		 *
 		 * A traversal which can overlap a commit that changes the
-		 * depth of a node must pass a witness, even for a single
-		 * pass.  FT_INEQ_CLIMB_TORN ends the pass on it.  Two callers
-		 * do: the coherent two-pass, and the lookups of a rank walk's
-		 * try (ft_ineq_try_pass()).  The other call sites
-		 * pass a compile-time NULL, so the accumulation below folds
-		 * away entirely.
+		 * depth of a node must pass a witness.  FT_INEQ_CLIMB_TORN
+		 * ends the pass on it.  Two callers do: the coherent lookups
+		 * (ft_ineq_in_tries()), and the lookups of a rank walk's try
+		 * (ft_ineq_try_pass()).  The other call sites of a reader
+		 * pass a compile-time NULL.
 		 */
 		struct ft_visit_witness *wit)
 {
@@ -2523,38 +2520,18 @@ FT_INEQ_SPEC(ft_ineq_gt_eager,   FT_LOOKUP_GT, false)
  * live neighbour of nothing.  The trie never held that relation at any
  * instant.
  *
- * The check is therefore a REPETITION, not a validation.  Run the whole
- * traversal TWICE.  Accept only if both passes visited exactly the same nodes
- * in the same order (struct ft_visit_witness) and landed on the same result.
- * This is sound for two reasons:
- *
- *  - a single traversal can witness a torn view only by straddling a commit;
- *  - two SEQUENTIAL traversals cannot both straddle the same commit.  A
- *    read barrier orders them (see struct ft_visit_witness).
- *
- * The exact-key proof gets this antisymmetry from descend-then-up-walk.  Here
- * it comes from pass1-before-pass2.
- *
- * Comparing the visited ADDRESSES rather than just the result is what makes it
- * work.  A torn pass can land on a stable node, so results alone agree.  But a
- * move COWs the stitch points it moves into FRESH addresses.  The stitch
- * points are the junction, the subtree top and the boundary cells.  So any
- * pass that saw the neighbourhood mid-move folds a different address set.  It
- * is also ABA-immune: RCU will not hand an address back inside a read section,
- * so an oscillating rekey cannot forge agreement.
+ * So the check is on the move count, and not on the answer (see THE MOVE
+ * COUNT).  A traversal can only be torn by a move if the commit of a rekey
+ * falls inside it.  The count then changed, and the lookup starts over
+ * (ft_ineq_in_tries).
  *
  * COST: gated by struct cds_ft::move_active (ft_move_active).  With no move in
  * flight these entry points tail-call the ordinary specialization.  The whole
- * mechanism then costs ONE load of a quiet word.  The doubled traversal (and
- * its doubled tracepoints) is paid only inside a move window.
+ * mechanism then costs ONE load of a quiet word.
  *
- * NOT COVERED.  Two cases need design step 4's linearizability oracle, not
- * more checking here:
- *
- *  - a walker parked ON a moving run's interior cell steps out through the new
- *    outer link and skips the keys in between;
- *  - a leaf that only changes KEY (not address, not neighbourhood) between
- *    the two passes is accepted with the pass-2 key.
+ * A walker parked ON a moving run's interior cell must not step out through the
+ * new outer link, because it would skip the keys in between.  See AGREED DESIGN
+ * in ft_ineq_in_tries().
  */
 
 /* Defined below; the coherent path uses the ONE shared out-of-line descent
@@ -2566,11 +2543,11 @@ static enum cds_ft_status cds_ft_lookup_inequality_impl_shared(struct cds_ft *ft
 
 /*
  * Everything a relational lookup READS from and WRITES to the iterator.  The
- * two passes must be fed byte-identical input.  But by the time pass 2 starts,
- * pass 1 has already overwritten that input with its RESULT.  This covers
+ * tries must be fed byte-identical input.  But by the time try 2 starts,
+ * try 1 has already overwritten that input with its RESULT.  This covers
  * the search key, the cached position and the cell cursor.  So the input is
  * snapshotted once
- * and restored between passes.  @key covers the whole key buffer because the
+ * and restored between tries.  @key covers the whole key buffer because the
  * descent both reads its search key from it and writes its result key into it.
  */
 struct ft_ineq_iter_state {
@@ -2651,17 +2628,13 @@ bool ft_ineq_cell_hop_applies(const struct cds_ft *ft,
  *
  * On a coherence-capable trie there is no in-leaf key.  So ft_iter_read_key()
  * rematerializes the current key STRUCTURALLY by walking the position's parent
- * chain.  That walk is a long multi-read that a move can tear.  It is also
- * one that each pass would redo.  So a torn walk would feed BOTH passes the
- * same bogus key, and they would agree on the wrong answer.  The witness
- * cannot see it either: it folds the nodes the TRAVERSAL visits, and this
- * walk happens before the traversal starts.
+ * chain.  That walk is a long multi-read that a move can tear.
  *
- * So the key is derived here instead, with two up-walks which must agree
+ * So the key is derived here, with two up-walks which must agree
  * (ft_iter_upwalk_key_twice).  The key is pinned as a VALUE at the front
  * of the iterator buffer.  The cached position
- * is cleared so that the descent reads that buffer.  This also makes both
- * passes a clean top-descent from the root, the design's uniform shape.
+ * is cleared so that the descent reads that buffer.  This also makes each
+ * try a clean top-descent from the root.
  *
  * Returns false when the walks are torn, or when they give a fixed-length
  * group a key of another length.  The caller must then re-derive.
@@ -2672,7 +2645,7 @@ bool ft_ineq_cell_hop_applies(const struct cds_ft *ft,
  *    holds too when the iterator has no cached position, as after a
  *    set_key bound.
  *  - The cached position has no cell: ft_ord_cell_cursor returns NULL.
- *    The passes then keep the position.  This is sound only because no
+ *    The tries then keep the position.  This is sound only because no
  *    move commits while an iterator keeps a position with the gate up
  *    (see ft_iter_spell_key_coherent).
  *
@@ -2712,8 +2685,7 @@ bool ft_ineq_pin_search_key(struct cds_ft *ft, struct cds_ft_iter *iter,
 }
 
 /*
- * The gate is down, or this reader's move window has ended
- * (ft_ineq_two_pass).  But @iter may still sit on a position a coherent
+ * The gate is down.  But @iter may still sit on a position a coherent
  * step confirmed while a move was in flight.  That move may have completed
  * since, and moved the node.  The fast path would then hop the cells from
  * the node's NEW place.  The step could land in the other namespace, below
@@ -2732,53 +2704,42 @@ void ft_ineq_drop_carried_position(struct cds_ft_iter *iter)
 }
 
 /*
- * The two-pass relational lookup itself.  Runs under the caller's RCU read-side
- * lock.  Both passes and the input snapshot must be one section.  Only within
- * it are the compared addresses meaningful and the pointers valid.
+ * A relational lookup during a move.  It runs in tries, as ft_lookup_in_tries()
+ * does: one pass each, which the move count checks.  A rekey which commits
+ * during a try makes it fail, and the hold bounds how often.  An insert or a
+ * remove does not.
  *
- * Retries on disagreement rather than reporting an error: an incoherent
- * derivation cannot be repaired, only re-taken.  That makes a reader LOCK-FREE
- * (not wait-free) for as long as moves keep restructuring the neighbourhood it
- * is reading.  The design accepts this price inside a move window, and only
- * there.  Once the window the reader started in has ended, or the gate is
- * found lowered, the loop ends and one pass gives the result, as in
- * ft_lookup_two_descents.  An
- * always-coherent trie is the exception: its readers retry until a pass
- * pair agrees.
+ * Runs under the caller's RCU read-side lock.  Each try starts from the same
+ * input, which is saved here: a pass overwrites it with its result.
  */
 static
-enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
+enum cds_ft_status ft_ineq_in_tries(struct cds_ft *ft, struct cds_ft_iter *iter,
 		enum ft_lookup_inequality mode, enum ft_lookup_limit limit)
 {
-	struct ft_ineq_iter_state in, pinned;
-	struct ft_visit_witness w1, w2;
-	struct cds_ft_node *node1;
-	enum cds_ft_status st1, st2;
-	unsigned long window, cur;
+	struct ft_ineq_iter_state in;
+	struct ft_visit_witness wit;
+	struct ft_move_tries mt;
+	struct ft_move_try t;
+	enum cds_ft_status st;
 
 	CDS_FT_ASSERT_RCU_READ_LOCKED(ft);
 #if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
 	if (caa_unlikely(ft_coherent_entry_hook != NULL))
 		ft_coherent_entry_hook(ft);
 #endif
-	window = ft_move_window(ft);
 	ft_ineq_iter_state_save(iter, &in);
 	/*
 	 * AGREED DESIGN (with Mathieu, 2026-07-25): A CONTINUATION DOES NOT HOP
 	 * THE ORDERED-LIST CELLS WHILE A MOVE IS IN FLIGHT.  It re-descends
 	 * from the key the last confirmed step produced.
 	 *
-	 * The move is made detectable by the COW of the moved subtree's TOP, and
-	 * that is ALL the COW that is needed.  But detectability only reaches
-	 * traversals that read the TREE.  The cell hop deliberately bypasses
-	 * the tree: that is its whole point.  The link it reads is one the
-	 * move rewrites IN PLACE, on a cell the graft SHARES rather than
-	 * replaces.  So a walker parked on the moved run's last cell hops into
-	 * the run's new neighbourhood and skips every key in between.  No
-	 * reader can detect that, at any number of passes, because nothing it
-	 * observed changed address.  Re-descending puts the step back on the
-	 * path where the COW is visible.  The two-pass then covers it like any
-	 * other descent.
+	 * The link which the hop reads is one the move rewrites IN PLACE, on a
+	 * cell the graft SHARES rather than replaces.  So a walker parked on
+	 * the moved run's last cell hops into the run's new neighbourhood, and
+	 * skips every key in between.  The move count does not show this.  It
+	 * shows only a rekey which commits during the try.  This one can commit
+	 * between two steps, before the try begins.  A descent from the key
+	 * does not start from an old position.
 	 *
 	 * REJECTED on the way here (do not re-attempt): COWing the cells instead.
 	 * Boundary-only cell COW does not work.  Giving the run's last cell an
@@ -2803,53 +2764,27 @@ enum cds_ft_status ft_ineq_two_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 		in.cache_valid = false;		/* carried key = the search key */
 		ft_ineq_iter_state_restore(iter, &in);
 	}
+	ft_move_tries_begin(&mt);
 	for (;;) {
-		if (ft_ineq_pin_search_key(ft, iter, mode, limit)) {
-			ft_ineq_iter_state_save(iter, &pinned);
-			ft_witness_init(&w1);
-			st1 = cds_ft_lookup_inequality_impl_shared(ft, iter,
-					mode, limit, false, false, &w1);
-			node1 = iter->node;
-			ft_ineq_iter_state_restore(iter, &pinned);
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-			if (caa_unlikely(ft_two_descents_hook != NULL))
-				ft_two_descents_hook(ft);
-#endif
-			/*
-			 * Order pass 1 before pass 2: see struct
-			 * ft_visit_witness.
-			 */
-			cmm_smp_rmb();
-			ft_witness_init(&w2);
-			st2 = cds_ft_lookup_inequality_impl_shared(ft, iter,
-					mode, limit, false, false, &w2);
-			/*
-			 * Fault injection last: it must not consume its
-			 * countdown on a pass pair that genuinely disagreed.
-			 */
-			if (caa_likely(st1 == st2 && node1 == iter->node &&
-					ft_witness_equal(&w1, &w2) &&
-					!ft_rekey_fault_miss())) {
-				ft_iter_carry_key(iter);
-				return st2;
-			}
-		}
+		ft_move_try_begin(ft, &t);
 		/*
-		 * A pin which fails on every try stays in this loop until
-		 * the move window changes.  On an always-coherent trie the
-		 * window never changes.  A valid trie gives no such pin:
-		 * see ft_iter_spell_key_coherent.
+		 * A pin fails only if its two walks disagree or give a wrong
+		 * length.  A valid trie gives no such pin on every try: see
+		 * ft_iter_spell_key_coherent.
 		 */
+		if (ft_ineq_pin_search_key(ft, iter, mode, limit)) {
+			ft_witness_init_try(&wit, &t);
+			st = cds_ft_lookup_inequality_impl_shared(ft, iter,
+					mode, limit, false, false, &wit);
+			if (caa_likely(ft_lookup_try_ok(ft, &t, &wit)))
+				break;
+		}
 		ft_ineq_iter_state_restore(iter, &in);
-		cur = ft_move_window(ft);
-		if (!cur || cur != window)
-			break;
+		(void) ft_move_try_failed(ft, &mt);
 	}
-	/* The window ended: one pass is coherent (ft_lookup_two_descents). */
-	ft_ineq_drop_carried_position(iter);
-	/* One pass confirms no position (see @pos_key_node). */
-	iter->pos_key_node = NULL;
-	return cds_ft_lookup_inequality(ft, iter, mode, limit);
+	ft_move_tries_end(ft, &mt);
+	ft_iter_carry_key(iter);
+	return st;
 }
 
 /*
@@ -2901,7 +2836,7 @@ enum cds_ft_status ft_ineq_try_pass(struct cds_ft *ft, struct cds_ft_iter *iter,
 			return fast(ft, iter);				\
 		}							\
 		CDS_FT_SCOPED_READER(ft);				\
-		return ft_ineq_two_pass(ft, iter, (mode),		\
+		return ft_ineq_in_tries(ft, iter, (mode),		\
 				FT_LOOKUP_LIMIT_NONE);			\
 	}
 FT_INEQ_SPEC_COHERENT(ft_ineq_le_coherent, ft_ineq_le_eager, FT_LOOKUP_LE)
@@ -2956,10 +2891,8 @@ enum cds_ft_status cds_ft_lookup_gt(struct cds_ft *ft,
  * the end cell first, and spells its key from the parent words later.  A
  * move which commits in between gives the cell a new key, under which it
  * may no longer be the end.  The result then matches the trie neither
- * before the move nor after it.  Two agreeing up-walks would not help:
- * both give the new key.  The two-pass descent (ft_ineq_two_pass) builds
- * the key during the descent which finds the node, and compares two
- * passes.
+ * before the move nor after it.  ft_ineq_in_tries() builds the key during
+ * the descent which finds the node, inside one try.
  */
 static inline
 bool ft_ord_endpoint_moving(struct cds_ft *ft)
@@ -3011,12 +2944,12 @@ enum cds_ft_status ft_lookup_first_walk(struct cds_ft *ft,
 	if (iter->prefix_len)
 		ft_iter_current_key_to_front(iter);
 	iter->key_len = iter->prefix_len;
-	/* Descend as le/ge/lt/gt do: under a move, take the two-pass. */
+	/* Descend as le/ge/lt/gt do: under a move, run in tries. */
 	if (t)
 		status = ft_ineq_try_pass(ft, iter, FT_LOOKUP_GE,
 				FT_LOOKUP_LIMIT_FIRST, t);
 	else if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
-		status = ft_ineq_two_pass(ft, iter, FT_LOOKUP_GE,
+		status = ft_ineq_in_tries(ft, iter, FT_LOOKUP_GE,
 				FT_LOOKUP_LIMIT_FIRST);
 	else
 		status = cds_ft_lookup_inequality(ft, iter,
@@ -3063,12 +2996,12 @@ enum cds_ft_status ft_lookup_last_walk(struct cds_ft *ft,
 	if (iter->prefix_len)
 		ft_iter_current_key_to_front(iter);
 	iter->key_len = ft->group->max_key_len;
-	/* As in cds_ft_lookup_first: under a move, take the two-pass. */
+	/* As in cds_ft_lookup_first: under a move, run in tries. */
 	if (t)
 		status = ft_ineq_try_pass(ft, iter, FT_LOOKUP_LE,
 				FT_LOOKUP_LIMIT_LAST, t);
 	else if (caa_unlikely(ft->rekey_coherence && ft_move_active(ft)))
-		status = ft_ineq_two_pass(ft, iter, FT_LOOKUP_LE,
+		status = ft_ineq_in_tries(ft, iter, FT_LOOKUP_LE,
 				FT_LOOKUP_LIMIT_LAST);
 	else
 		status = cds_ft_lookup_inequality(ft, iter,

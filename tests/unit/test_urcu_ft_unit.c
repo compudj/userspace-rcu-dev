@@ -121,9 +121,9 @@ static inline void ft_test_make_exclusive(struct cds_ft *ft, int line)
  * tests -- 363 ran against `1..361`.
  */
 #ifdef FEATURE_FT_FAULT_INJECT
-#define NR_TESTS (611 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (613 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #else
-#define NR_TESTS (531 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
+#define NR_TESTS (533 + NR_TESTS_DLM + NR_TESTS_DLM_FAULT)
 #endif
 
 /* The longest key test_overlong_collapse builds (FT_MAX_KEY_LEN is 256). */
@@ -923,8 +923,8 @@ static int test_writer_lock_mode_fine(void)
  * COW_NG metadata-bearing (compressed) children -- exercising the per-child
  * lock acquire + SW re-parent, not just external-head children.  Each replace
  * must (a) succeed, (b) leave every key present with an unchanged count, and
- * (c) MOVE the root to a fresh address (the identity change the reader's
- * two-descent address-witness relies on); repeated so a later COW re-clones the
+ * (c) MOVE the root to a fresh address (the freshness rule of a rekey, see
+ * ft_rekey_cow_stop); repeated so a later COW re-clones the
  * previous copy.
  */
 #define COW_NG	16
@@ -1221,8 +1221,8 @@ static int test_rekey_graft_simple(void)
  *    that dropped the occupant would still verify clean and still move the
  *    subtree, so counting both sides is the whole test.
  *  - the node at the dst gets a FRESH address.  That is the property increment 3
- *    leans on to skip ft_rekey_cow_stop: the reader's two-descent witness needs
- *    the move to change the visited-node set, and here the freshness comes from
+ *    leans on to skip ft_rekey_cow_stop: a move must publish a fresh node at
+ *    its destination, and here the freshness comes from
  *    ft_merge_build's tail rather than from a COW.  Asserting it is what keeps
  *    that argument honest -- if merge_build ever returned a live node at the top
  *    frame, this fails rather than silently degrading reader coherence.
@@ -1771,7 +1771,7 @@ out:
  * collapse needs BOTH SIDES compressed, the leaf-splice both external), and a
  * compressed S_top unlocks the first ONLY when D is a run too.  Here D is a
  * plain internal with two occupants, so the union's top is this op's own
- * allocation and the coherent reader's two-descent witness is intact.  The
+ * allocation and the freshness rule of a rekey holds.  The
  * obligation now lives at the publish, which asks ft_glue_is_fresh directly on
  * every build.
  *
@@ -4772,17 +4772,17 @@ static int rel_walk(struct cds_ft *ft, struct cds_ft_iter *iter, bool forward,
 /*
  * REKEY-coherent RELATIONAL lookups (le/ge/lt/gt, hence next/prev, plus the
  * scoped endpoints) with the MOVE GATE HELD OPEN and no actual move: every call
- * runs the two-pass, both passes agree, and the answer is EXACTLY the one the
+ * runs one try, which stands, and the answer is EXACTLY the one the
  * plain fast-mode path gives.  Each probe is therefore run TWICE -- gate shut,
  * then gate open -- and the two runs compared, so what is asserted is "coherence
- * changes no answer" rather than a hand-written expectation, and a two-pass that
- * never converged would hang rather than pass.
+ * changes no answer" rather than a hand-written expectation, and tries which
+ * never succeeded would hang rather than pass.
  *
- * Covers the three input shapes the two-pass has to handle: a BOUND-key seek
+ * Covers the three input shapes a try has to handle: a BOUND-key seek
  * (cached position invalid), an UNSCOPED continuation (served by the tier-1 cell
  * hop, whose two cells are the witness), and a SCOPED continuation (tier-2
  * descent whose search key comes from the structural up-walk -- the pinned-key
- * path in ft_ineq_pin_search_key).  The disagreement/retry arm is forced by
+ * path in ft_ineq_pin_search_key).  The retry arm is forced by
  * test_rekey_coherence_relational_fault and exercised for real by the concurrent
  * rekey oracles.
  */
@@ -14713,10 +14713,10 @@ static enum cds_ft_status ft_rekey(struct cds_ft *ft, const char *nw,
  * THE SAME-PATH MERGE: src and dst sharing the internal node above them.
  *
  * `rekey_merge(dst "ac", src "ab")` over {ab, ac} is the LAST-BYTE move -- the
- * shape the rekey-coherent reader's two-descent witness exists for, because it
- * is the one where the rekey need not change the internal path leading to the
- * destination at all.  Ten geometries: at the root, one level below it, with
- * the shared parent keeping a sibling, a key co-located on it, the parent
+ * shape the freshness rule of a rekey (ft_rekey_cow_stop) was made for, because
+ * it is the one where the rekey need not change the internal path leading to
+ * the destination at all.  Ten geometries: at the root, one level below it,
+ * with the shared parent keeping a sibling, a key co-located on it, the parent
  * hanging off a run, a PIGEON-wide parent, the reverse direction, a sibling at
  * the grandparent -- and two the tree still refuses by design, the ROOT as the
  * shared parent and a src that passes THROUGH the dst parent to a deeper
@@ -14741,7 +14741,7 @@ static enum cds_ft_status ft_rekey(struct cds_ft *ft, const char *nw,
  * count is exact, and cds_ft_verify is clean.  The eight same-parent rows are
  * additionally pinned SERVED: the attach point gets no fresh address of its own
  * (ft_merge_build splices the src leaf onto the dst head's duplicate chain and
- * hands the head back), and the witness the two-descent scheme needs is the
+ * hands the head back), and the fresh node which a rekey owes is the
  * src DETACH's own relocation of the shared parent, into which the pending
  * publish is folded (FT_REKEY_WITNESS_BY_DETACH, ft-rekey.h).  A refusal there
  * is a regression of that arm, not a permitted answer.
@@ -18889,8 +18889,8 @@ out:
  * copy.  This test covers only the plain encoding.
  *
  * The COW's own purpose is asserted: the value at the destination must not be the
- * one that was at the source.  A fresh address is what the coherent reader's
- * two-descent witness needs to see a move at all.
+ * one that was at the source.  A move must publish a fresh node
+ * at its destination.
  */
 static int test_rekey_compressed_stop(void)
 {
@@ -21984,7 +21984,7 @@ out:
  * There the move gate's grace period would be taken while the APPLICATION
  * holds its own writer exclusion -- a lock the library can neither drop nor get
  * outside of -- so opting in selects @rekey_always_coherent: readers run the
- * two-pass path unconditionally, there is no reader mode TRANSITION, and the
+ * coherent path unconditionally, there is no reader mode TRANSITION, and the
  * gate owes no grace period at all.  Measured 2026-09-20: 2 gate GPs per pair
  * of rekeys before, 0 after.
  *
@@ -34695,16 +34695,13 @@ static int seam_red_expect_abort(int (*hook)(struct cds_ft *ft),
  *  2. The gate thread raises a rekey's gate
  *     (_cds_ft_debug_move_gate_enter).  It then waits in the gate's
  *     grace period, until the remove ends.
- *  3. The remove goes on.  If it looks the key up, a hook runs
- *     between the two descents of each pair
- *     (_cds_ft_debug_two_descents_set_hook).  For the first
- *     RSB_FORCE pairs, the hook has the writer thread insert or
- *     remove RSB_NR_SIB keys next to the removed one.  So the two
- *     descents disagree.  The cap lets a broken build end and
- *     report, where it would otherwise retry forever.
+ *  3. The remove goes on.  If it runs a coherent lookup, a hook runs at
+ *     the end of each try (_cds_ft_debug_two_descents_set_hook).  For the
+ *     first RSB_FORCE tries, the hook has the writer thread insert or
+ *     remove RSB_NR_SIB keys next to the removed one.
  * The hook does nothing in the writer thread's own lookups.
  *
- * The test fails if the remove ran any pair of descents.  The hooks
+ * The test fails if the remove ran any coherent lookup.  The hooks
  * exist only in an rcu-debug build.  Other builds skip the test.
  */
 #define RSB_KEY		0x0001020304050600ULL
@@ -34733,7 +34730,7 @@ static void rsb_scope_hook(struct cds_ft *ft)
 		caa_cpu_relax();
 }
 
-/* Called between two descents: have the writer change the path. */
+/* Called at the end of a try: have the writer change the path. */
 static void rsb_pair_hook(struct cds_ft *ft)
 {
 	struct rsb_ctx *c = rsb_cur;
@@ -34886,9 +34883,8 @@ static int test_redescend_scope_gate(void)
 }
 
 /*
- * A coherent lookup whose pairs of descents keep disagreeing.  The move
- * gate is lowered during the first pair.  The lookup must then stop
- * retrying: a single descent is coherent.
+ * A coherent lookup beside point writers, whose move gate is lowered during its
+ * first try.  The lookup must return after that try.
  *
  * The trie has rekey on and holds TDE_KEY.  The test runs three threads:
  *  1. The gate thread raises the move gate, as a rekey does
@@ -34896,33 +34892,30 @@ static int test_redescend_scope_gate(void)
  *     period.  The main thread stays offline meanwhile, so that the grace
  *     period can end.
  *  2. Once the gate is up, the main thread looks TDE_KEY up with
- *     cds_ft_lookup, so it runs the two descents.  A hook runs between the
- *     two descents of each pair (_cds_ft_debug_two_descents_set_hook).  At
- *     the first pair, the hook has the gate thread lower the gate.  For the
- *     first TDE_FORCE pairs, it has the writer thread change the path.  The
- *     writer inserts TDE_NR_SIB keys just above TDE_KEY at one request.  It
- *     removes them at the next.  So the two descents disagree.  After
- *     TDE_FORCE pairs the hook changes nothing, so that a broken build
- *     still ends and reports.
+ *     cds_ft_lookup.  A hook runs at the end of each try
+ *     (_cds_ft_debug_two_descents_set_hook).  At the first try, the hook has
+ *     the gate thread lower the gate.  At each of the first TDE_FORCE tries,
+ *     it has the writer thread change the path.  The writer inserts
+ *     TDE_NR_SIB keys just above TDE_KEY at one request.  It removes them at
+ *     the next.  After TDE_FORCE tries the hook changes nothing, so that a
+ *     broken build still ends and reports.
  *  3. The writer thread serves those requests.
  * The hook does nothing in the writer thread's own lookups.
  *
  * Variants:
- *  - _ge looks the key up with cds_ft_lookup_ge, which runs the
- *    relational two-pass (ft_ineq_two_pass).
+ *  - _ge looks the key up with cds_ft_lookup_ge.
  *  - _entry and _entry_ge lower the gate earlier: after the lookup saw
- *    it raised, and before the loop's first read of the move window
- *    (_cds_ft_debug_coherent_entry_set_hook).  That read then finds the
- *    gate lowered, so the loop must stop at its first disagreement.
+ *    it raised, and before the first try
+ *    (_cds_ft_debug_coherent_entry_set_hook).
  *  - _reraise has the gate thread raise the gate again, right after it
- *    lowered it.  That new window waits in its grace period for the main
- *    thread's section.  The lookup must still see that the window it
- *    started in has ended.  Otherwise the lookup keeps retrying while the
- *    writer changes the path, and the new window waits for the lookup.
+ *    lowered it.  The new raise waits in its grace period for the main
+ *    thread's section.
  *
- * The test fails if the lookup did not find the key.  It also fails if the
- * lookup ran no pair of descents, or more than one.  The hooks exist only
- * in an rcu-debug build.  Other builds skip the test.
+ * test_lookup_point_writers does the same with the gate up all along.
+ *
+ * The test fails if the lookup did not find the key, or if it did not run
+ * exactly one try.  The hooks exist only in an rcu-debug build.  Other builds
+ * skip the test.
  */
 #define TDE_KEY		0x0001020304050600ULL
 #define TDE_NR_SIB	48
@@ -34939,16 +34932,16 @@ struct tde_ctx {
 	int req;		/* writer requests made */
 	int done;		/* writer requests served */
 	int stop;
-	unsigned long pairs;	/* pairs of descents seen by the hook */
+	unsigned long pairs;	/* tries seen by the hook */
 	pthread_t reader;
 };
 
 static struct tde_ctx *tde_cur;
 static int tde_ge;		/* look up with cds_ft_lookup_ge */
 static int tde_reraise;		/* raise the gate again after lowering */
-static int tde_entry;		/* lower the gate at the loop's entry */
+static int tde_entry;		/* lower the gate before the first try */
 
-/* Called between two descents: lower the gate, and change the path. */
+/* Called at the end of a try: lower the gate, and change the path. */
 static void tde_pair_hook(struct cds_ft *ft)
 {
 	struct tde_ctx *c = tde_cur;
@@ -34972,7 +34965,7 @@ static void tde_pair_hook(struct cds_ft *ft)
 		caa_cpu_relax();
 }
 
-/* Called at the loop's entry: lower the gate. */
+/* Called before the first try: lower the gate. */
 static void tde_entry_hook(struct cds_ft *ft)
 {
 	struct tde_ctx *c = tde_cur;
@@ -35124,7 +35117,7 @@ static int test_two_descents_gate_lowered(void)
 	pthread_join(w, NULL);
 	rcu_thread_online();
 	cds_ft_iter_destroy(iter);
-	diag("two descents, gate lowered%s%s: %lu pair(s) of descents, %d "
+	diag("two descents, gate lowered%s%s: %lu tries, %d "
 		"forced by the writer", tde_entry ? " (entry)" : "",
 		tde_ge ? " (ge)" : tde_reraise ? " (reraise)" : "",
 		c.pairs,
@@ -35136,17 +35129,294 @@ static int test_two_descents_gate_lowered(void)
 	}
 	if (!c.pairs) {
 		fprintf(stderr, "two descents, gate lowered: the lookup "
-			"ran no pair of descents\n");
+			"ran no try\n");
 		ret = -1;
 	} else if (c.pairs > 1) {
-		fprintf(stderr, "two descents, gate lowered: %lu pair(s) "
-			"of descents after the gate was lowered\n",
+		fprintf(stderr, "two descents, gate lowered: %lu tries "
+			"after the gate was lowered\n",
 			c.pairs - 1);
 		ret = -1;
 	}
 	/* This frees the target and what the writer left in. */
 	if (drain_and_destroy(c.ft, group))
 		ret = -1;
+	return ret;
+}
+
+/*
+ * A coherent lookup beside point writers.  Point writers must not make it start
+ * over: only a rekey can.
+ *
+ * The move gate stays up during the whole test.  A hook runs at the end of each
+ * try of a lookup (_cds_ft_debug_two_descents_set_hook).  At each of the first
+ * TDE_FORCE tries, it has the writer thread insert or remove TDE_NR_SIB keys
+ * just above TDE_KEY.  This changes the addresses of the nodes on the path.
+ * The lookup must return the right node after one try.
+ *
+ * Each lookup runs on a trie with the default writer locks, and on one with
+ * external writer synchronization.  There, every lookup is coherent, and the
+ * test raises no gate.
+ */
+enum lpw_op {
+	LPW_LOOKUP, LPW_LOOKUP_KEY, LPW_CANDIDATE, LPW_PARTIAL, LPW_LONGEST,
+	LPW_GE, LPW_NEXT, LPW_FIRST, LPW_NR_OPS
+};
+static const char *const lpw_name[LPW_NR_OPS] = {
+	"lookup", "eager_lookup_key", "lookup_candidate_key", "lookup_partial",
+	"lookup_longest_match", "lookup_ge", "next", "lookup_first",
+};
+
+static void lpw_hook(struct cds_ft *ft)
+{
+	struct tde_ctx *c = tde_cur;
+	int r;
+
+	if (!c || ft != c->ft || !pthread_equal(pthread_self(), c->reader))
+		return;		/* the writer's own lookups */
+	if (c->pairs++ >= TDE_FORCE)
+		return;
+	r = uatomic_add_return(&c->req, 1);
+	while (uatomic_read(&c->done) != r)
+		caa_cpu_relax();
+}
+
+static struct cds_ft *lpw_create(struct cds_ft_group **group, bool ext)
+{
+	struct cds_ft_group_attr *attr;
+	struct cds_ft *ft;
+
+	if (cds_ft_group_attr_create(&attr) < 0 ||
+			cds_ft_group_attr_set_key_len(attr, 8) < 0 ||
+			cds_ft_group_attr_set_writer_sync(attr, ext ?
+				CDS_FT_WRITER_EXTERNAL_SYNC :
+				CDS_FT_WRITER_LOCK_FINE) < 0 ||
+			cds_ft_group_attr_set_rekey(attr, true) < 0 ||
+			cds_ft_group_create(attr, group) < 0 ||
+			cds_ft_create(*group, NULL, &ft) < 0)
+		abort();
+	cds_ft_group_attr_destroy(attr);
+	cds_ft_make_shared(ft);
+	return ft;
+}
+
+/* Look up the node at TDE_KEY with @op.  Return NULL if it is not found. */
+static struct cds_ft_node *lpw_lookup(struct cds_ft *ft,
+		struct cds_ft_iter *iter, enum lpw_op op)
+{
+	struct cds_ft_node *node = NULL;
+	enum cds_ft_status s;
+	uint8_t k[8];
+
+	cds_ft_u64_to_key(ft, op == LPW_NEXT ? TDE_KEY - 1 : TDE_KEY, k,
+		CDS_FT_LEN_DEFAULT);
+	cds_ft_iter_set_key(iter, k, CDS_FT_LEN_DEFAULT);
+	switch (op) {
+	case LPW_LOOKUP:
+		s = cds_ft_lookup(ft, iter);
+		break;
+	case LPW_LOOKUP_KEY:
+		s = cds_ft_eager_lookup_key(ft, k, 8, 0, &node);
+		return s == CDS_FT_STATUS_OK ? node : NULL;
+	case LPW_CANDIDATE:
+		s = cds_ft_lookup_candidate_key(ft, k, 8, 0, &node);
+		return s == CDS_FT_STATUS_OK ? node : NULL;
+	case LPW_PARTIAL:
+		s = cds_ft_lookup_partial(ft, iter);
+		break;
+	case LPW_LONGEST:
+		s = cds_ft_lookup_longest_match(ft, iter);
+		break;
+	case LPW_GE:
+		s = cds_ft_lookup_ge(ft, iter);
+		break;
+	case LPW_NEXT:
+		s = cds_ft_next(ft, iter);
+		break;
+	default:
+		s = cds_ft_lookup_first(ft, iter);
+	}
+	return s == CDS_FT_STATUS_OK ? cds_ft_iter_node(iter) : NULL;
+}
+
+static int lpw_run(enum lpw_op op, bool ext)
+{
+	struct tde_ctx c;
+	struct ft_test_node *target = node_alloc(TDE_KEY);
+	struct cds_ft_group *group;
+	struct cds_ft_iter *iter;
+	struct cds_ft_node *found;
+	pthread_t w;
+	int ret = 0;
+
+	memset(&c, 0, sizeof(c));
+	c.reader = pthread_self();
+	c.ft = lpw_create(&group, ext);
+	rcu_read_lock();
+	if (insert_u64(c.ft, TDE_KEY, target) != CDS_FT_STATUS_OK)
+		abort();
+	rcu_read_unlock();
+	if (cds_ft_iter_create(c.ft, &iter) < 0)
+		abort();
+	if (!ext)
+		_cds_ft_debug_move_gate_only_enter(c.ft);
+	tde_cur = &c;
+	if (pthread_create(&w, NULL, tde_writer_thread, &c))
+		abort();
+	_cds_ft_debug_two_descents_set_hook(lpw_hook);
+	rcu_read_lock();
+	found = lpw_lookup(c.ft, iter, op);
+	rcu_read_unlock();
+	_cds_ft_debug_two_descents_set_hook(NULL);
+	tde_cur = NULL;
+	uatomic_set(&c.stop, 1);
+	rcu_thread_offline();
+	pthread_join(w, NULL);
+	rcu_thread_online();
+	if (!ext)
+		_cds_ft_debug_move_gate_only_exit(c.ft);
+	if (found != &target->node || c.pairs != 1) {
+		fprintf(stderr, "lookup_point_writers: %s, external sync %d: "
+			"%s, %lu tries\n", lpw_name[op], ext,
+			found == &target->node ? "found" : "wrong node",
+			c.pairs);
+		ret = -1;
+	}
+	cds_ft_iter_destroy(iter);
+	if (drain_and_destroy(c.ft, group))
+		ret = -1;
+	return ret;
+}
+
+static int test_lookup_point_writers(void)
+{
+	int op, ret = 0;
+
+	if (!_cds_ft_debug_two_descents_set_hook) {
+		diag("lookup_point_writers: needs an rcu-debug build; "
+			"skipped");
+		return 0;
+	}
+	for (op = 0; op < LPW_NR_OPS; op++) {
+		if (lpw_run((enum lpw_op) op, false))
+			ret = -1;
+		if (lpw_run((enum lpw_op) op, true))
+			ret = -1;
+	}
+	return ret;
+}
+
+/*
+ * A coherent lookup beside a stream of rekeys.  A rekey which commits during a
+ * try makes it fail.  After 3 failed tries, the lookup takes a hold, and new
+ * rekeys wait for it.  So the lookup must end, although the stream does not.
+ *
+ * The hook at the end of each try asks the rekey thread for one more rekey, and
+ * waits for it for LRS_WAIT_MS at most.  Each rekey moves a key which the
+ * lookup does not read.  At most 8 rekeys can commit after the hold.  So the
+ * lookup runs from 4 to 12 tries.  The hook asks for no more after LRS_MAX
+ * tries, so that a broken build ends and reports.
+ */
+#define LRS_WAIT_MS	100
+#define LRS_MAX		50
+
+static struct lrs_ctx {
+	struct cds_ft *ft;
+	pthread_t reader;
+	unsigned long tries;
+	int req, done, stop, err;
+} lrs;
+
+static void *lrs_rekey_thread(void *arg __attribute__((unused)))
+{
+	uint8_t from[3] = { 0x50, 0, 0 }, to[3] = { 0x50, 0, 0 };
+	int served = 0;
+
+	rcu_register_thread();
+	while (!uatomic_read(&lrs.stop)) {
+		if (uatomic_read(&lrs.req) == served) {
+			rcu_quiescent_state();
+			caa_cpu_relax();
+			continue;
+		}
+		from[2] = (uint8_t) (served & 1);
+		to[2] = (uint8_t) !from[2];
+		if (cds_ft_rekey_graft(lrs.ft, to, 3, from, 3) !=
+				CDS_FT_STATUS_OK)
+			uatomic_set(&lrs.err, 1);
+		uatomic_set(&lrs.done, ++served);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void lrs_hook(struct cds_ft *ft)
+{
+	unsigned int ms;
+	int r;
+
+	if (ft != lrs.ft || !pthread_equal(pthread_self(), lrs.reader))
+		return;
+	if (++lrs.tries > LRS_MAX || uatomic_read(&lrs.done) !=
+			uatomic_read(&lrs.req))
+		return;		/* the last rekey waits for the hold */
+	r = uatomic_add_return(&lrs.req, 1);
+	for (ms = 0; ms < LRS_WAIT_MS && uatomic_read(&lrs.done) != r; ms++)
+		(void) poll(NULL, 0, 1);
+}
+
+static int test_lookup_rekey_stream(void)
+{
+	int op, ret = 0;
+
+	if (!_cds_ft_debug_two_descents_set_hook) {
+		diag("lookup_rekey_stream: needs an rcu-debug build; skipped");
+		return 0;
+	}
+	for (op = 0; op < LPW_NR_OPS; op++) {
+		struct ft_test_node *target = node_alloc(TDE_KEY);
+		struct cds_ft_group *group;
+		struct cds_ft_iter *iter;
+		struct cds_ft_node *found;
+		pthread_t th;
+
+		memset(&lrs, 0, sizeof(lrs));
+		lrs.reader = pthread_self();
+		lrs.ft = lpw_create(&group, false);
+		rcu_read_lock();
+		if (insert_u64(lrs.ft, TDE_KEY, target) != CDS_FT_STATUS_OK ||
+				insert_u64(lrs.ft, 0x5000001122334455ULL,
+					node_alloc(1)) != CDS_FT_STATUS_OK)
+			abort();
+		rcu_read_unlock();
+		if (cds_ft_iter_create(lrs.ft, &iter) < 0)
+			abort();
+		/* The gate is up already, so no rekey waits for this thread. */
+		_cds_ft_debug_move_gate_only_enter(lrs.ft);
+		if (pthread_create(&th, NULL, lrs_rekey_thread, NULL))
+			abort();
+		_cds_ft_debug_two_descents_set_hook(lrs_hook);
+		rcu_read_lock();
+		found = lpw_lookup(lrs.ft, iter, (enum lpw_op) op);
+		rcu_read_unlock();
+		_cds_ft_debug_two_descents_set_hook(NULL);
+		uatomic_set(&lrs.stop, 1);
+		rcu_thread_offline();
+		pthread_join(th, NULL);
+		rcu_thread_online();
+		_cds_ft_debug_move_gate_only_exit(lrs.ft);
+		if (found != &target->node || lrs.err || lrs.tries < 4 ||
+				lrs.tries > 12) {
+			fprintf(stderr, "lookup_rekey_stream: %s: %s, %lu "
+				"tries, %d rekeys%s\n", lpw_name[op],
+				found == &target->node ? "found" :
+				"wrong node", lrs.tries, lrs.done,
+				lrs.err ? ", one failed" : "");
+			ret = -1;
+		}
+		cds_ft_iter_destroy(iter);
+		if (drain_and_destroy(lrs.ft, group))
+			ret = -1;
+	}
 	return ret;
 }
 
@@ -35192,7 +35462,7 @@ static int test_two_descents_gate_lowered_entry_ge(void)
  * under S_top.  S_top at {SX, SY} holds the keys (SX, SY, i, j), so each
  * of its children C_i is an internal node.  The reader looks up the
  * absent key Q = (SX, SY, 1, q).  The test raises the move gate first,
- * as a rekey does.  So the coherent lookups run their two descents.  A
+ * as a rekey does.  So the coherent lookups check the move count.  A
  * hook in the descent (_cds_ft_debug_descent_step_set_hook) stops the
  * lookup at S_top, before it reads S_top's slot.  There the hook:
  *  1. moves S_top to {DX, DZ} (_cds_ft_debug_rekey_graft_simple).  The
@@ -35202,7 +35472,7 @@ static int test_two_descents_gate_lowered_entry_ge(void)
  *  3. inserts (DX, DZ, 1, q).  The insert adds a slot to C_1 in place.
  * The descent then goes on from the old S_top into C_1.  It finds the
  * new node under a key it never had.  A one-descent lookup returns that
- * node.  On the coherent path the second descent disagrees, so the
+ * node.  On the coherent path the move count changed, so the
  * lookup does not return it.  Q is absent before the move and after it.
  *
  * The candidate lookup is checked the same way, on its status and node.
@@ -35574,9 +35844,8 @@ static int test_rekey_torn_descent_longest_match(void)
  *  - the up-walk hook (_cds_ft_debug_upwalk_step_set_hook), when the walk
  *    reaches T, before it reads the parent word of T.  The O(1) endpoint
  *    of cds_ft_lookup_first spells the key of C_1 with such a walk;
- *  - the hook between the two passes of a coherent op
- *    (_cds_ft_debug_two_descents_set_hook).  A lookup under a move takes
- *    the two-pass path.
+ *  - the hook at the end of a try of a coherent op
+ *    (_cds_ft_debug_two_descents_set_hook).
  * If neither fires, the test makes the moves after the two calls.
  *
  * The moves are shown here as they hit the up-walk of an O(1)
@@ -35613,7 +35882,7 @@ static int rtu_fired_phase;
 
 static void rtu_hook(struct cds_ft *ft, const void *node);
 
-/* Called between the two passes of a coherent op: do the moves there. */
+/* Called at the end of a try of a coherent op: do the moves there. */
 static void rtu_two_descents_hook(struct cds_ft *ft)
 {
 	rtu_hook(ft, rtu_target);
@@ -35821,13 +36090,13 @@ end:
 
 /*
  * Check the key of a coherent lookup's result when a rekey commits after
- * the second pass found the result, and before that pass returns.
+ * the descent found the result, and before the lookup returns.
  *
- * On a fixed-length ordered-list trie with rekey, the descent of each pass
+ * On a fixed-length ordered-list trie with rekey, the descent of each try
  * writes the key of its result into the iterator.  The test checks that
  * this key is the one returned.  A key spelled again later, from the
- * parent words, can be the key of the node after a move.  The two passes
- * compare their nodes, not their keys, so they cannot see that.
+ * parent words after the last check of the move count, can be the key of the
+ * node after a move.
  *
  * The test uses 8-byte keys, written in hex.  The bytes not shown are 0.
  * Keys: (05), (20 01 01) = S, (20 01 02), (20 02), (30).  So S hangs
@@ -35837,7 +36106,7 @@ end:
  *   - before the move;
  *   - under the move gate, raised as a rekey does, with the hooks below;
  *   - after the move.
- * The hook between the two passes (_cds_ft_debug_two_descents_set_hook)
+ * The hook before the first try (_cds_ft_debug_coherent_entry_set_hook)
  * arms the up-walk hook (_cds_ft_debug_upwalk_step_set_hook).  The first
  * up-walk step after that moves N20 to (10).  M now hangs under the copy
  * of N20.  So a walk which reads the parent word of M after the move
@@ -35874,7 +36143,7 @@ struct rte_res {
 static struct cds_ft *rte_ft;
 static int rte_armed, rte_fired;
 
-static void rte_two_descents_hook(struct cds_ft *ft)
+static void rte_entry_hook(struct cds_ft *ft)
 {
 	if (ft == rte_ft && !rte_armed)
 		rte_armed = 1;
@@ -35978,11 +36247,11 @@ static int rte_run(enum rte_family fam)
 	rte_ft = ft;
 	rte_armed = 0;
 	rte_fired = 0;
-	_cds_ft_debug_two_descents_set_hook(rte_two_descents_hook);
+	_cds_ft_debug_coherent_entry_set_hook(rte_entry_hook);
 	_cds_ft_debug_upwalk_step_set_hook(rte_upwalk_hook);
 	rte_lookup(ft, fam, &torn);
 	_cds_ft_debug_upwalk_step_set_hook(NULL);
-	_cds_ft_debug_two_descents_set_hook(NULL);
+	_cds_ft_debug_coherent_entry_set_hook(NULL);
 	rte_ft = NULL;
 	_cds_ft_debug_move_gate_exit(ft);
 	if (!rte_fired) {
@@ -36043,7 +36312,7 @@ static int test_rekey_epilogue_key(void)
  * Then the test raises the move gate and calls cds_ft_lookup_ge from the
  * current key, (20 01 01).  The hooks of test_rekey_epilogue_key move N20,
  * the internal node of (20), to (10).  They do so at the first up-walk
- * step after the first of the two descents.  A lookup which still uses the
+ * step of the lookup.  A lookup which still uses the
  * cell of the first section spells the key of S with an up-walk from it.
  * After the move, that walk gives (10 01 01), which is below the search
  * key.
@@ -36157,7 +36426,7 @@ static int test_rekey_uncached_stale_cell(void)
 	rte_ft = ft;
 	rte_armed = 0;
 	rte_fired = 0;
-	_cds_ft_debug_two_descents_set_hook(rte_two_descents_hook);
+	_cds_ft_debug_coherent_entry_set_hook(rte_entry_hook);
 	_cds_ft_debug_upwalk_step_set_hook(rte_upwalk_hook);
 	rcu_read_lock();
 	torn.st = cds_ft_lookup_ge(ft, iter);
@@ -36166,7 +36435,7 @@ static int test_rekey_uncached_stale_cell(void)
 	torn.key = torn.node ? rtu_iter_key(ft, iter) : 0;
 	rcu_read_unlock();
 	_cds_ft_debug_upwalk_step_set_hook(NULL);
-	_cds_ft_debug_two_descents_set_hook(NULL);
+	_cds_ft_debug_coherent_entry_set_hook(NULL);
 	rte_ft = NULL;
 	_cds_ft_debug_move_gate_exit(ft);
 	cds_ft_iter_destroy(iter);
@@ -36357,7 +36626,7 @@ out_iter:
  * The step from a cell position first spells the search key with two
  * up-walks.  For the empty key, both walks return the length 0 without an
  * underflow.  The step must take this as the empty key, and descend from
- * it.  Between the two passes of the step, rte_two_descents_hook (from
+ * it.  Before the first try of the step, rte_entry_hook (from
  * test_rekey_epilogue_key) arms rpe_upwalk_hook.  At the next up-walk
  * step, rpe_upwalk_hook moves N20 to (40).  A step which keeps the cell
  * position hops the cells to X, and spells its key after the move:
@@ -36467,7 +36736,7 @@ static int test_rekey_step_from_empty_key(void)
 	rte_ft = ft;
 	rte_armed = 0;
 	rte_fired = 0;
-	_cds_ft_debug_two_descents_set_hook(rte_two_descents_hook);
+	_cds_ft_debug_coherent_entry_set_hook(rte_entry_hook);
 	_cds_ft_debug_upwalk_step_set_hook(rpe_upwalk_hook);
 	rcu_read_lock();
 	torn.st = cds_ft_next(ft, iter);
@@ -36476,7 +36745,7 @@ static int test_rekey_step_from_empty_key(void)
 	torn.key = torn.node ? rpe_iter_key(iter) : 0;
 	rcu_read_unlock();
 	_cds_ft_debug_upwalk_step_set_hook(NULL);
-	_cds_ft_debug_two_descents_set_hook(NULL);
+	_cds_ft_debug_coherent_entry_set_hook(NULL);
 	rte_ft = NULL;
 	_cds_ft_debug_move_gate_exit(ft);
 	cds_ft_iter_destroy(iter);
@@ -49886,10 +50155,10 @@ out:
 }
 
 /*
- * RELATIONAL two-pass RETRY arm: arm cds_ft_fault_rekey_countdown so the first
- * coherent relational lookup reports its two passes as DISAGREEING, then do a
- * GT.  The lookup must still return the correct successor -- the two-pass
- * restored its input, re-ran both passes and, the fault now spent, accepted the
+ * RELATIONAL RETRY arm: arm cds_ft_fault_rekey_countdown so the first
+ * coherent relational lookup reports that its try FAILED, then do a
+ * GT.  The lookup must still return the correct successor -- the lookup
+ * restored its input, tried again and, the fault now spent, accepted the
  * (genuinely coherent) answer -- and the countdown must read -1, proving the
  * retry path really executed instead of being dead code a green run says nothing
  * about.
@@ -49921,9 +50190,9 @@ static int test_rekey_coherence_relational_fault(void)
 		goto out;
 	}
 	/* Gate open: without a move in flight the relational entry tail-calls
-	 * the plain specialization and the forced disagreement lands nowhere. */
+	 * the plain specialization and the forced failure lands nowhere. */
 	_cds_ft_debug_move_gate_enter(ft);
-	cds_ft_fault_rekey_countdown = 0;	/* force one two-pass disagreement */
+	cds_ft_fault_rekey_countdown = 0;	/* make one try fail */
 	ret = rel_probe(ft, iter, REL_GT, 1, &got);
 	_cds_ft_debug_move_gate_exit(ft);
 	cds_ft_iter_destroy(iter);
@@ -64258,7 +64527,7 @@ static int test_rank_walk_plain_step_cell_carry(void)
  *
  * The test runs two routes, for each count of hook calls before it fires
  * (0 to 5):
- *  - the coherent two-pass of cds_ft_lookup_ge("abcdef3ayyyyyyy"), which
+ *  - the coherent path of cds_ft_lookup_ge("abcdef3ayyyyyyy"), which
  *    descends by key into the run;
  *  - the plain step of a skip forward by 1 from "abcdef2", which climbs to
  *    P and descends to the minimum below the slot '3'.
@@ -64414,7 +64683,7 @@ static int rwd_run(int plain, int fire_at, int nr_long)
 		fprintf(stderr, "# rank walk deep run, %s, %d long keys, "
 			"fire at %d: fired %d, writer error %d, status %d, "
 			"calls %d, key \"%.*s\"\n",
-			plain ? "plain step" : "two-pass", nr_long, fire_at, rwd_fired,
+			plain ? "plain step" : "coherent", nr_long, fire_at, rwd_fired,
 			rwd_err, (int) st, rwd_calls, (int) kl, (char *) got);
 	cds_ft_iter_destroy(it);
 	if (drain_and_destroy(ft, group))
@@ -67143,11 +67412,13 @@ static int test_rank_query_in_rekey_commit(void)
  * A hook runs at the end of each op, before it decides whether the iterator
  * keeps its position (_cds_ft_debug_iter_epilogue_set_hook).  An op can run it
  * more than once.  So run each op several times, and let the rekey commit in
- * the first call of the hook, then in the second one, and so on.  If the op
- * then starts over, it returns an answer from after the move.  The test skips
- * such a run.  Each op must have one run which is not skipped.  Without rank
- * statistics, this does not hold for cds_ft_lookup_nth, cds_ft_lookup_nth_last
- * and the skips: there, every try which the rekey crosses starts over.
+ * the first call of the hook, then in the second one, and so on.  There are
+ * two good outcomes:
+ *  - the rekey commits during a try.  The op starts over and returns an
+ *    answer from after the move.  The test then does no step;
+ *  - the rekey commits after the last try.  The op returns the old answer,
+ *    and the test does its step from there.
+ * Each op must reach at least one of them.
  */
 #define NRE_MAX_CALLS	4
 
@@ -67324,7 +67595,10 @@ static int nre_check(struct cds_ft_iter *it, enum nre_then then)
 	return -1;
 }
 
-/* Return -1 on a wrong result, 1 if the run checked @then, else 0. */
+/*
+ * Return -1 on a wrong result, 1 if the run checked @then, 2 if the op started
+ * over, 0 if the rekey did not commit during the op.
+ */
 static int nre_run(enum nre_op op, int fire_at, enum nre_then then, bool stats,
 		bool list)
 {
@@ -67374,6 +67648,8 @@ static int nre_run(enum nre_op op, int fire_at, enum nre_then then, bool stats,
 				fire_at);
 			ret = -1;
 		}
+	} else if (nre.moved) {
+		ret = 2;
 	}
 	rcu_read_unlock();
 	_cds_ft_debug_iter_epilogue_set_hook(NULL);
@@ -67417,9 +67693,9 @@ static int test_next_after_rekey_in_epilogue(void)
 					checked += r != 0;
 				}
 			}
-			if (!checked && (stats || op < NRE_NTH)) {
+			if (!checked) {
 				fprintf(stderr, "next_after_rekey_in_epilogue: "
-					"%s, stats %d list %d: no step checked"
+					"%s, stats %d list %d: no rekey ran"
 					"\n", nre_name[op], stats, list);
 				ret = -1;
 			}
@@ -67828,6 +68104,8 @@ static int test_rekey_hold_scan(void)
 	for (i = 0; i < 300; i++) {
 		struct cds_ft_rekey_hold h;
 
+		/* The last release just woke the rekeys: let them run. */
+		rht_sleep_ms(1);
 		bad_free += !rht_scan(it);
 		rht_sleep_ms(1);
 		cds_ft_rekey_hold_sync(rht.ft, &h);
@@ -68470,6 +68748,8 @@ int main(int argc, char **argv)
 	RUN_TEST(test_nr_child_red_live);
 	RUN_TEST(test_redescend_scope_gate);
 	RUN_TEST(test_two_descents_gate_lowered);
+	RUN_TEST(test_lookup_point_writers);
+	RUN_TEST(test_lookup_rekey_stream);
 	RUN_TEST(test_two_descents_gate_lowered_ge);
 	RUN_TEST(test_two_descents_gate_lowered_reraise);
 	RUN_TEST(test_two_descents_gate_lowered_entry);

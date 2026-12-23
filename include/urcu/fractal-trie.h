@@ -972,8 +972,8 @@ void cds_ft_external_arena_destroy(struct cds_ft_external_arena *arena);
  * this with the validating compare.  It is the recommended entry point
  * for callers that want an exact match.
  *
- * On a trie which opted in to rekey, this lookup may descend twice.
- * See cds_ft_group_attr_set_rekey.
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  *
  * Returns CDS_FT_STATUS_OK on success (candidate found),
  * CDS_FT_STATUS_NOT_FOUND if no candidate, or a negative cds_ft_status
@@ -1009,8 +1009,8 @@ enum cds_ft_status cds_ft_lookup_candidate_key(struct cds_ft *ft,
  * cds_ft_eager_lookup_key returns the same result with library-side
  * validation instead.
  *
- * On a trie which opted in to rekey, this lookup may descend twice.
- * See cds_ft_group_attr_set_rekey.
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  *
  * Returns CDS_FT_STATUS_OK on success (match found),
  * CDS_FT_STATUS_NOT_FOUND if no match, or a negative cds_ft_status
@@ -1067,8 +1067,8 @@ enum cds_ft_status cds_ft_speculative_lookup_key(struct cds_ft *ft,
  * speculative-tuned trie it still works but pays a small extra per-step
  * cost.
  *
- * On a trie which opted in to rekey, this lookup may descend twice.
- * See cds_ft_group_attr_set_rekey.
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  *
  * Returns CDS_FT_STATUS_OK on success (match found),
  * CDS_FT_STATUS_NOT_FOUND if no match, or a negative cds_ft_status
@@ -1101,8 +1101,8 @@ enum cds_ft_status cds_ft_eager_lookup_key(struct cds_ft *ft,
  * CDS_FT_STATUS_NOT_FOUND if no match, or a negative cds_ft_status
  * on error.
  *
- * On a trie which opted in to rekey, this lookup may descend twice.
- * See cds_ft_group_attr_set_rekey.
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  *
  * An RCU read-side lock must be held while calling this function and
  * while accessing the returned node.
@@ -1140,8 +1140,8 @@ enum cds_ft_status cds_ft_lookup_partial_key(struct cds_ft *ft,
  * Returns CDS_FT_STATUS_NOT_FOUND if the trie is empty.
  * Returns a negative cds_ft_status on error.
  *
- * On a trie which opted in to rekey, this lookup may descend twice.
- * See cds_ft_group_attr_set_rekey.
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  *
  * An RCU read-side lock must be held while calling this function and
  * while accessing the returned node.
@@ -1218,8 +1218,8 @@ enum cds_ft_status cds_ft_lookup_longest_match_key(struct cds_ft *ft,
  * on error. The status is also stored in the iterator
  * (cds_ft_iter_status()).
  *
- * On a trie which opted in to rekey, this lookup may descend twice.
- * See cds_ft_group_attr_set_rekey.
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1239,8 +1239,8 @@ enum cds_ft_status cds_ft_lookup(struct cds_ft *ft,
  * on error. The status is also stored in the iterator
  * (cds_ft_iter_status()).
  *
- * On a trie which opted in to rekey, this lookup may descend twice.
- * See cds_ft_group_attr_set_rekey.
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_partial(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1272,8 +1272,8 @@ enum cds_ft_status cds_ft_lookup_partial(struct cds_ft *ft,
  * Returns a negative cds_ft_status on error.
  * The status is also stored in the iterator (cds_ft_iter_status()).
  *
- * On a trie which opted in to rekey, this lookup may descend twice.
- * See cds_ft_group_attr_set_rekey.
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_longest_match(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1348,8 +1348,12 @@ enum cds_ft_status cds_ft_lookup_gt(struct cds_ft *ft,
  * the trie holds no key within the iterator's scoped prefix (or is
  * empty), or a negative cds_ft_status on error. The status is also
  * stored in the iterator (cds_ft_iter_status()).  On NOT_FOUND or
- * error, the iterator's key length is left unchanged (the key buffer
- * past the scoped prefix is unspecified).
+ * error, do not use the key of the iterator before you set a new one.
+ * Its length is the one from before the call, or 0.  The key buffer
+ * past the scoped prefix is unspecified.
+ *
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -1364,8 +1368,12 @@ enum cds_ft_status cds_ft_lookup_first(struct cds_ft *ft,
  * the trie holds no key within the iterator's scoped prefix (or is
  * empty), or a negative cds_ft_status on error. The status is also
  * stored in the iterator (cds_ft_iter_status()).  On NOT_FOUND or
- * error, the iterator's key length is left unchanged (the key buffer
- * past the scoped prefix is unspecified).
+ * error, do not use the key of the iterator before you set a new one.
+ * Its length is the one from before the call, or 0.  The key buffer
+ * past the scoped prefix is unspecified.
+ *
+ * A rekey which commits during this lookup makes it start over.  See
+ * cds_ft_group_attr_set_rekey.
  */
 enum cds_ft_status cds_ft_lookup_last(struct cds_ft *ft,
 		struct cds_ft_iter *iter);
@@ -3735,7 +3743,7 @@ bool cds_ft_group_rank_reader_promote(const struct cds_ft_group *group);
 
 /*
  * cds_ft_group_rekey_hold_tries - Get the number of failed tries after which a
- *                                 rank query takes a hold.
+ *                                 lookup or a rank query takes a hold.
  * @group: The Fractal Trie group.
  *
  * See cds_ft_group_attr_set_rekey_hold_tries.  Immutable for the life of the
@@ -4004,9 +4012,11 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  * Why it is opt-in rather than always available:
  *
  *  - A trie that can host a move must carry the COHERENT lookup path.
- *    While a move is in flight, a lookup on that path descends twice.  It
- *    descends again while the two descents disagree and the same move is
- *    still in flight.  These lookups take that path:
+ *    While a move is in flight, a lookup on that path checks if a rekey
+ *    of the trie committed during its descent.  If one did, the lookup
+ *    starts over.  An insert or a remove does not make this check fail.
+ *    The lookup takes no lock and waits for nobody.  These lookups take
+ *    that path:
  *    - the exact lookups (cds_ft_eager_lookup_key, cds_ft_lookup);
  *    - the partial lookups (cds_ft_lookup_partial_key,
  *      cds_ft_lookup_partial);
@@ -4014,7 +4024,9 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *      cds_ft_lookup_longest_match);
  *    - the candidate lookups (cds_ft_lookup_candidate_key, and through it
  *      cds_ft_speculative_lookup_key);
- *    - the range lookups (cds_ft_lookup_le, _ge, _lt, _gt).
+ *    - the range lookups (cds_ft_lookup_le, _ge, _lt, _gt), cds_ft_next
+ *      and cds_ft_prev;
+ *    - cds_ft_lookup_first and cds_ft_lookup_last.
  *    A trie that will never rekey should not carry this path.
  *    The batch scans do not take this path: cds_ft_cell_next_batch,
  *    cds_ft_cell_prev_batch, cds_ft_for_each_batched_rcu and
@@ -4026,21 +4038,27 @@ enum cds_ft_status cds_ft_group_attr_set_ordered_list(
  *    drop that lock nor place itself outside it.  Opting in on such a group
  *    therefore selects a different reader discipline.  Readers run the
  *    coherent path UNCONDITIONALLY.  This removes the mode
- *    transition, and with it the grace period.  Readers pay the cost: every
- *    lookup on the coherent path descends twice, always.  That is the
- *    price of in-trie moves under an exclusion the library does not own.
+ *    transition, and with it the grace period.  The readers pay for it all
+ *    the time, also while no rekey runs:
+ *    - each lookup reads the move count twice.  It is on its own cache
+ *      line, which each rekey writes;
+ *    - cds_ft_next and cds_ft_prev descend from the root at each step.  They
+ *      do not follow the ordered list;
+ *    - cds_ft_lookup_first and cds_ft_lookup_last descend too.
  *
  *  - A move which commits during cds_ft_lookup_nth / _last or
  *    cds_ft_iter_skip_forward / _reverse could make the call count the moved
  *    keys twice or not at all.  The library detects this, and the call starts
  *    over.  It takes no lock and waits for no writer.  But it starts over for
  *    each rekey of the trie which commits during it, wherever the moved keys
- *    are.  After 3 failed tries by default, the call takes a hold (see
- *    cds_ft_rekey_hold).  New rekeys then wait until it returns, so rekeys
- *    cannot keep it from ending.  cds_ft_group_attr_set_rekey_hold_tries
- *    changes the number of tries.  Without rank stats, the call steps through
- *    the keys one at a time.  It then takes longer, so more rekeys can commit
- *    during it.
+ *    are.  The lookups above do the same.
+ *
+ *  - After 3 failed tries by default, these calls take a hold (see
+ *    cds_ft_rekey_hold).  New rekeys then wait until the call returns, so
+ *    rekeys cannot keep it from ending.
+ *    cds_ft_group_attr_set_rekey_hold_tries changes the number of tries.
+ *    Without rank stats, a rank query steps through the keys one at a time.
+ *    It then takes longer, so more rekeys can commit during it.
  *
  * A move also requires an EAGER trie: it re-parents leaves without rewriting an
  * application-stored speculative key.  On a group that opted in, a
@@ -4055,15 +4073,16 @@ enum cds_ft_status cds_ft_group_attr_set_rekey(
 
 /*
  * cds_ft_group_attr_set_rekey_hold_tries - Set the number of failed tries after
- *                                          which a rank query takes a hold.
+ *                                          which a lookup or a rank query
+ *                                          takes a hold.
  * @attr: Fractal Trie group attributes.
  * @nr_tries: The number of failed tries, at least 1.  The default is 3.
  *
- * The rank queries are cds_ft_lookup_nth, cds_ft_lookup_nth_last,
- * cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse.  While a rekey of the
- * trie runs, such a call works in tries.  A try fails if a rekey commits during
- * it, and the call then starts over.  Another bulk operation can also make a
- * try fail.
+ * This is for the rank queries (cds_ft_lookup_nth, cds_ft_lookup_nth_last,
+ * cds_ft_iter_skip_forward and cds_ft_iter_skip_reverse), and for the lookups
+ * listed at cds_ft_group_attr_set_rekey.  While a rekey of the trie runs, such
+ * a call works in tries.  A try fails if a rekey commits during it, and the
+ * call then starts over.  Another bulk operation can also make a try fail.
  *
  * After @nr_tries failed tries, the call takes a hold (cds_ft_rekey_hold).  It
  * releases the hold before it returns.  Rekeys can then make at most 8 more
@@ -4403,8 +4422,8 @@ enum cds_ft_status cds_ft_group_attr_set_optimize(
 /*
  * The group's structural-writer concurrency strategy (MW lock-escalation
  * model, doc/design/mw-writer-lock-escalation-model.md).  Readers are
- * wait-free under every strategy, except for the calls by rank beside a rekey
- * (see cds_ft_lookup_nth).  The strategy selects only how concurrent
+ * wait-free under every strategy, with the exceptions listed at the top
+ * of this file.  The strategy selects only how concurrent
  * structural WRITERS coordinate.
  *
  * CDS_FT_WRITER_LOCK_COARSE: writers serialize under one FT-wide writer lock
@@ -5133,7 +5152,7 @@ enum cds_ft_status cds_ft_node_get_key(const struct cds_ft *ft,
  * it.  So it can skip a run of keys, also keys which the move does not
  * change.  When a scan must not miss a key during a move, use the
  * iterator.  While a move is in flight, cds_ft_next and cds_ft_prev find
- * the next key as the range lookups do, with two descents.
+ * the next key as the range lookups do, with a descent from the root.
  *
  * Returns CDS_FT_STATUS_OK (batch in @buf/@count, possibly 0 at the end), or
  * CDS_FT_STATUS_NOT_SUPPORTED on a list-off trie.

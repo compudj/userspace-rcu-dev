@@ -3664,15 +3664,14 @@ static void cds_ft_probe_promote_report(void)
 #ifdef FEATURE_FT_FAULT_INJECT
 
 /*
- * Test-only REKEY-coherence second-walk fault injection
+ * Test-only REKEY-coherence fault injection
  * (automatic under the move gate).  Counts down over coherence checks and
  * forces the (n+1)-th to report a MISS, exactly as a concurrent in-trie
- * rekey that restructured the reader's path would.  The coherence checks
- * are the point lookup's two descents and the relational two-pass.  Both
- * go through ft_rekey_fault_miss().
+ * rekey would.  The coherence checks are those at the end of a try of a point
+ * lookup or of a relational lookup.  Both go through ft_rekey_fault_miss().
  *
- * Why this knob has to exist: with no concurrent rekey the two passes
- * always AGREE.  So the coherent lookup's mismatch/retry arm is DEAD CODE,
+ * Why this knob has to exist: with no concurrent rekey, no try fails.
+ * So the coherent lookup's mismatch/retry arm is DEAD CODE,
  * and a green single-threaded soak says nothing about it.  This forces one
  * miss on demand.  The re-descend loop is then actually executed.  It is
  * shown to still return the correct (coherent) result, rather than assumed
