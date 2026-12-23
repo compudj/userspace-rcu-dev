@@ -4173,15 +4173,12 @@ static int inv_rekey_graft_coherent_readers(void)
  * each side, src and dst sharing their last internal node P, so the move
  * changes only the LAST byte of the key and the internal path to the
  * destination head is the same path.  ft_merge_build splices the src leaf onto
- * the dst head's duplicate chain and hands the head back; nothing fresh is
- * produced at the attach point, and the address-witness the rekey-coherent
- * reader's two-descent scheme needs is the src DETACH's own relocation of P
- * (FT_REKEY_WITNESS_BY_DETACH, ft-rekey.h).  Every single-threaded instrument
- * says the shape is served and clean; this is the only oracle that reaches it
- * with READERS in flight -- the DST-FRESHNESS reach probe reads
- * same_parent_detach=0 on every other ft_inv leg.
+ * the dst head's duplicate chain and hands the head back.  So the rekey has
+ * nothing to publish at the destination.  Readers see the move by the move
+ * count alone.  This is the only oracle that reaches the shape with READERS in
+ * flight.
  *
- * THE SCENARIO THE WITNESS EXISTS FOR (Mathieu): "rekey_merge, then an insert
+ * THE SCENARIO WHICH A READER MUST NOT GET WRONG: "rekey_merge, then an insert
  * on the destination external node chain.  We would not want a reader looking
  * up the ORIGINAL SRC KEY to find the inserted node at the wrong location."
  * So each writer iteration is exactly that: insert the mover at M, merge M
@@ -4193,42 +4190,32 @@ static int inv_rekey_graft_coherent_readers(void)
  * flavours f, one per iteration in turn:
  *   f=0  P  = (bp,3,0): children 1 (fixed sib), 5 (fixed sib), 2 (resident
  *        head D), 4 (the mover M).  Four children, so the detach
- *        DEL-recompacts P -- the recompaction producer of the fold.
+ *        DEL-recompacts P.
  *   f=1  P2 = (bp,3,1): children 2 (resident D2), 4 (mover M2) only.  Two
  *        children, so the detach leaves P2 one-child keyless and COLLAPSES it
- *        into a run -- the fused-collapse producer -- and the next insert at
+ *        into a run, and the next insert at
  *        M2 SPLITS that run again.
  *   f=2  THROUGH RUNS, parent KEPT: D3 = (bp,3,6,2) and M3 = (bp,3,7,4) are
  *        each the only key under their third byte, so each hangs off a run
  *        of its own and their shared PLAIN ancestor is Q = (bp,3), which also
- *        holds P and P2.  The node that moves is Q (FT_REKEY_WITNESS_BY_DETACH
- *        through a run); the detach DEL-recompacts Q, and the publish -- armed
- *        in D3's run, one level below -- is SUBSUMED by that copy.
+ *        holds P and P2.  The detach DEL-recompacts Q.  D3's run is below
+ *        Q and stays.
  *   f=3  THROUGH RUNS, parent COLLAPSED: D4 = (bp,4,6,2) and M4 = (bp,4,7,4)
  *        under Q2 = (bp,4), which holds nothing else, so the detach collapses
- *        Q2 into D4's run -- the DEEP fold of a live top.
+ *        Q2 into D4's run.
  *   f=4  NOT same-parent: the mover M5 = (bp,5,7,4) hangs off a run under
  *        Q3 = (bp,5), which keeps a fixed sibling (bp,5,1,1); the dst is its
- *        own resident D5 = (bp,3,0,3) under P.  This is the merge arm's COW of the
- *        dst parent (ft_rekey_merge_cow_publish_parent), the src detached from
- *        a junction of its own -- the shape the corpus serves, with the one
- *        property the others share: the mover is a SKIP TARGET that the
- *        splice turns into a non-head chain member.
- *   f=5  THE ROOT FRAME, junction below its child: the resident D6 =
+ *        own resident D5 = (bp,3,0,3) under P.  The src is detached from a
+ *        junction of its own.
+ *   f=5  RESIDENT UNDER THE ROOT, junction below its child: the resident D6 =
  *        (bp+0x40,0,0,2) is the only key under its first byte, so it hangs
  *        straight off the ROOT; the mover M6 = (bp,5,7,5) hangs off Q3, so
  *        the detach's store lands in (bp) and only its -count walk reaches
- *        the root.  The merge arm COWs the ROOT -- after the detach
- *        (ft_rekey_merge_cow_after_detach) -- and every writer here does,
- *        so the eight of them contend on the root slot's CAS while every
- *        reader's descent passes through the copy.
- *   f=6  THE ROOT FRAME, junction a root child: D7 = (bp+0x50,0,0,2) off
- *        the root as above; the mover M7 = (bp,6,0,4) is the only key under
- *        (bp,6), so its junction is (bp) itself and the detach publishes
- *        (bp)' INTO A ROOT SLOT -- the store the post-detach copy must
- *        carry (a copy taken before it names the retired (bp) and a head's
- *        back edge the dead root: the red control at the gate that used to
- *        refuse the root frame).
+ *        the root.
+ *   f=6  RESIDENT UNDER THE ROOT, junction a root child: D7 =
+ *        (bp+0x50,0,0,2) off the root as above; the mover M7 = (bp,6,0,4) is
+ *        the only key under (bp,6), so its junction is (bp) itself and the
+ *        detach publishes (bp)' INTO A ROOT SLOT.
  * RKSP_FLAVOURS (env, bitmask) selects the flavours run; the default is all.
  * Junctions are writer-private, so the only
  * peers of a move are the readers: a refusal here is a finding, not
@@ -4247,9 +4234,9 @@ static int inv_rekey_graft_coherent_readers(void)
  * under any name.  Opt-in FT_INV_MW=1.
  *
  * ☠ FORKED UNDER AN ALARM, like the unit test for the same class, because the
- * defect it exists to catch does not REPORT -- it HANGS.  MEASURED with the
- * defect put back (-DFT_RED_SAME_PATH_STALE_TOP_EDGE: the glue re-applies the
- * folded top's stale back edge): no reader ever printed a violation.  The
+ * defect it exists to catch does not REPORT -- it HANGS.  MEASURED on an
+ * older writer, which applied a stale back edge to the dst head after the
+ * detach had moved it: no reader ever printed a violation.  The
  * head's parent word then names freed memory, the writer's next insert bails
  * and retries into the txn engine's fallback mutex, the readers park behind
  * that mutex inside their read sections, and the other writers wait in
@@ -4306,11 +4293,11 @@ static uint64_t rksp_fkey(uint8_t bp, int f, bool mover)
 	case 4:		/* the mover under Q3 = (bp,5); its own resident under P */
 		return mover ? (((uint64_t) bp << 24) | (5ULL << 16) |
 				(7ULL << 8) | 4) : rksp_key(bp, 0, 3);
-	case 5:		/* the root frame; the mover's junction is Q3 */
+	case 5:	/* resident under the root; the mover's junction is Q3 */
 		return mover ? (((uint64_t) bp << 24) | (5ULL << 16) |
 				(7ULL << 8) | 5) :
 			(((uint64_t) (bp + 0x40) << 24) | 2);
-	default:	/* f=6: the root frame; the mover's junction is (bp) */
+	default:	/* f=6: resident under the root; junction (bp) */
 		return mover ? (((uint64_t) bp << 24) | (6ULL << 16) | 4) :
 			(((uint64_t) (bp + 0x50) << 24) | 2);
 	}

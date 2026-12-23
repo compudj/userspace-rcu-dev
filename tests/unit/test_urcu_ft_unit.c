@@ -924,8 +924,8 @@ static int test_writer_lock_mode_fine(void)
  * COW_NG metadata-bearing (compressed) children -- exercising the per-child
  * lock acquire + SW re-parent, not just external-head children.  Each replace
  * must (a) succeed, (b) leave every key present with an unchanged count, and
- * (c) MOVE the root to a fresh address (the freshness rule of a rekey, see
- * ft_rekey_cow_stop); repeated so a later COW re-clones the
+ * (c) MOVE the root to a new address (ft_rekey_cow_stop copies it); repeated so
+ * a later COW re-clones the
  * previous copy.
  */
 #define COW_NG	16
@@ -1035,8 +1035,8 @@ static int test_cow_stop_root_inplace(void)
  *     2-child node; DST = {DX, DZ} with DZ appended above c -> an in-place add
  *     (no recompaction).
  * After the move: the four S_top keys reappear under {DX,DZ,*}, vanish under
- * {SX,SY,*}; the four siblings/dst leaves are untouched; S_top's ADDRESS moved
- * (the reader address-witness); cds_ft_verify passes; the total count is unchanged.
+ * {SX,SY,*}; the four siblings/dst leaves are untouched; S_top was copied, so
+ * its ADDRESS changed; cds_ft_verify passes; the total count is unchanged.
  */
 #define RK_SX	0x10			/* BP = root.slot[0x10] */
 #define RK_SY	0x01			/* S_top = BP.slot[0x01] */
@@ -1221,12 +1221,9 @@ static int test_rekey_graft_simple(void)
  *  - the moved keys and the keys ALREADY at the dst must BOTH survive.  A merge
  *    that dropped the occupant would still verify clean and still move the
  *    subtree, so counting both sides is the whole test.
- *  - the node at the dst gets a FRESH address.  That is the property increment 3
- *    leans on to skip ft_rekey_cow_stop: a move must publish a fresh node at
- *    its destination, and here the freshness comes from
- *    ft_merge_build's tail rather than from a COW.  Asserting it is what keeps
- *    that argument honest -- if merge_build ever returned a live node at the top
- *    frame, this fails rather than silently degrading reader coherence.
+ *  - the node at the dst gets a FRESH address: ft_merge_build builds the union
+ *    in new nodes.  A live node at the top would mean that it edited a node
+ *    which readers can reach.
  */
 #define RKM_DOCC	0x03		/* dst occupant's byte1, distinct from RK_DZ */
 /*
@@ -1465,8 +1462,7 @@ static int test_rekey_merge_occupied_dst(void)
 	after = _cds_ft_debug_child_at(ft, dst_key, 2);
 	cnt_after = cds_ft_count_keys(ft);
 	rcu_read_unlock();
-	/* The union's top is FRESH -- see the header: this is cow_stop's job, done
-	 * by ft_merge_build's tail instead. */
+	/* The union's top is FRESH: see the header. */
 	if (!after || after == before) {
 		fprintf(stderr, "rekey-merge: dst top did not move (before %p after "
 			"%p) -- merge_build returned a LIVE node at the top frame\n",
@@ -1772,9 +1768,7 @@ out:
  * collapse needs BOTH SIDES compressed, the leaf-splice both external), and a
  * compressed S_top unlocks the first ONLY when D is a run too.  Here D is a
  * plain internal with two occupants, so the union's top is this op's own
- * allocation and the freshness rule of a rekey holds.  The
- * obligation now lives at the publish, which asks ft_glue_is_fresh directly on
- * every build.
+ * allocation.
  *
  * ★ WHY THIS TEST EXISTS.  Every shape refusal in that writer counted ZERO across
  * all five concurrent rekey oracles (190076 attempts, 0 refusals of any kind), so
@@ -14714,21 +14708,19 @@ static enum cds_ft_status ft_rekey(struct cds_ft *ft, const char *nw,
  * THE SAME-PATH MERGE: src and dst sharing the internal node above them.
  *
  * `rekey_merge(dst "ac", src "ab")` over {ab, ac} is the LAST-BYTE move -- the
- * shape the freshness rule of a rekey (ft_rekey_cow_stop) was made for, because
- * it is the one where the rekey need not change the internal path leading to
+ * shape where the rekey need not change the internal path leading to
  * the destination at all.  Ten geometries: at the root, one level below it,
  * with the shared parent keeping a sibling, a key co-located on it, the parent
  * hanging off a run, a PIGEON-wide parent, the reverse direction, a sibling at
- * the grandparent -- and two the tree still refuses by design, the ROOT as the
- * shared parent and a src that passes THROUGH the dst parent to a deeper
- * junction.
+ * the grandparent, the ROOT as the shared parent, and a src that passes
+ * THROUGH the dst parent to a deeper junction.
  *
  * ☠ WHY IT IS FORKED UNDER AN ALARM, AND NOT AN ORDINARY TEST.  The failure
- * this pins is a HANG.  A same-path move that reaches the dst-attach COW has
- * TWO owners relocating one node in a single commit -- this frame's copy and
- * the detach's own recompaction of the src junction -- and the op then SPINS,
- * allocating as it spins.  Written inline, a regression would hang the whole
- * suite and report nothing (and, uncaged, take the machine's memory with it).
+ * this pins is a HANG.  An older writer copied the parent of the destination,
+ * and the detach of the source recompacted the same node.  The op then retried
+ * forever and kept allocating.  Written inline, such a hang would stop the
+ * whole suite and report nothing.  Without a memory cap, it would also use
+ * up the memory of the machine.
  * The child bounds its own loop; the parent reports.
  *
  * ☠ AND THE 3000-SHAPE GENERATED CORPUS CANNOT SEE THIS CLASS: it is 13/14
@@ -14740,22 +14732,16 @@ static enum cds_ft_status ft_rekey(struct cds_ft *ft, const char *nw,
  * ☞ WHAT IT ASSERTS.  On EITHER answer the "atomic or refused" shape must hold
  * -- the call RETURNS, the moved key is at exactly ONE of its two names, the
  * count is exact, and cds_ft_verify is clean.  The eight same-parent rows are
- * additionally pinned SERVED: the attach point gets no fresh address of its own
- * (ft_merge_build splices the src leaf onto the dst head's duplicate chain and
- * hands the head back), and the fresh node which a rekey owes is the
- * src DETACH's own relocation of the shared parent, into which the pending
- * publish is folded (FT_REKEY_WITNESS_BY_DETACH, ft-rekey.h).  A refusal there
- * is a regression of that arm, not a permitted answer.
+ * additionally pinned SERVED.  The src leaf joins the duplicate chain of the
+ * dst head, so the rekey has nothing to publish at the destination
+ * (ft_glue_set_no_publish).  The detach of the src recompacts the shared
+ * parent, or collapses it into a run.  The new node keeps the head.
  */
 /*
  * dst = keys[1], src = keys[0].  @serve: the tree SERVES this shape today, so
- * a refusal is a regression (the same-parent splice is witnessed by the src
- * detach's own relocation of the shared parent -- see
- * FT_REKEY_WITNESS_BY_DETACH in ft-rekey.h); 2 = served where compression is
+ * a refusal is a regression; 2 = served where compression is
  * compiled in; 0 = served or refused, either is fine, only a wrong answer or
- * a hang is not.  ☞ If the in-place internal
- * mutation tier ever returns, that arm refuses BY DESIGN and these rows must
- * be re-gated, not deleted.
+ * a hang is not.
  */
 static const struct {
 	const char *keys[12];
@@ -14770,14 +14756,12 @@ static const struct {
 						/* a PIGEON-wide shared parent */
 	{ { "ac", "ab" }, 1 },			/* the reverse direction */
 	{ { "xab", "xac", "xq" }, 1 },		/* the grandparent keeps a sibling */
-	{ { "b", "c" }, 1 },			/* the shared parent is the ROOT: served since the root frame stopped being refused ahead of this arm */
-	{ { "axy", "ac", "axz" }, 0 },		/* the src passes THROUGH the dst parent */
+	{ { "b", "c" }, 1 },		/* the shared parent is the ROOT */
+	{ { "axy", "ac", "axz" }, 1 },	/* the src passes THROUGH the dst parent */
 	/*
 	 * THROUGH A RUN: the dst head has no sibling at its last byte, so it
-	 * hangs off a run, and the node that moves is the run's PARENT.  The
-	 * detach either collapses that parent into the run (the deep fold) or,
-	 * when it keeps other children, DEL-recompacts it, which subsumes the
-	 * publish (the slot sits in the untouched run below).
+	 * hangs off a run.  The detach either collapses the run's parent into
+	 * the run or, when that parent keeps other children, recompacts it.
 	 */
 	{ { "ab",  "acc" }, 1 },		/* collapse: parent left with the run only */
 	{ { "abb", "acc" }, 1 },		/* src under a run of its own, too */
@@ -14790,39 +14774,28 @@ static const struct {
 	 * The SRC under a run of its own, the dst at the parent: served
 	 * because the src's nearest PLAIN ancestor is the shared parent.  With
 	 * compression compiled out there is no run -- the src hangs off
-	 * one-child plain internals, its junction is below the shared parent,
-	 * and the source-path term refuses it -- so these rows are pinned
-	 * served only where compression is compiled in (@serve == 2).
+	 * one-child plain internals, and its junction is below the shared
+	 * parent -- so these rows are pinned served only where compression is
+	 * compiled in (@serve == 2).
 	 */
-	{ { "acc", "ab" }, 2 },
-	{ { "acc", "ab", "az" }, 2 },
-	{ { "b",   "acc" }, 2 },		/* the run hangs off the ROOT */
+	{ { "acc", "ab" }, 1 },
+	{ { "acc", "ab", "az" }, 1 },
+	{ { "b",   "acc" }, 1 },		/* the run hangs off the ROOT */
 };
 
 /*
- * THE ROOT FRAME, AND THE PASS-THROUGH BELOW IT.
+ * THE SOURCE DETACH WRITES INTO THE DESTINATION PATH, AT THE ROOT AND BELOW IT.
  *
- * The merge arm's COW of the dst attach point's parent (ft_rekey_merge_cow_
- * publish_parent) used to refuse a ROOT frame outright and, one level down,
- * every frame the src key passes THROUGH on its way to a deeper junction.
- * Both are the same shape: the src detach WRITES INTO the frame (its fresh
- * junction copy, or the survivor its junction collapsed into, published into
- * the frame's slot; or only its -count walk), so a copy taken before the
- * detach carries a retired child and the detach's store lands in the body
- * the copy retires -- and every source path crosses the root.  The frame is
- * now copied AFTER the detach, through the descriptor
- * (ft_rekey_merge_cow_after_detach, ft_rekey_cow_stop's @ryw mode).
+ * The src detach WRITES INTO a node of the destination path: the root, or a
+ * node which the src key passes THROUGH on its way to a deeper junction.  It
+ * stores there its copy of the junction, or the run which the junction
+ * collapsed into.
  *
  * The rows are the six corpus shapes the root class held (seed numbers in
  * the comments), the one pass-through shape the corpus held, and the
  * pass-through case the design named ({ac,axy,axz}).  Later rows add
- * same-path frames under a glue-built wrapper top, one of them (fuzzer 8313)
- * below the root.  MEASURED on the gate
- * that used to refuse the root, simply lifted, before the post-detach arm
- * existed: 1244 and 2520 walked a reader into a NULL parent
- * (ft_skip_reanchor), 2031 and 1999 left a head's back edge naming the dead
- * root (`head prev != owner`), and under rank stats every one of them hit
- * the engine's SW/MW kind conflict.  The oracle is the corpus's: on a served
+ * same-path moves under a glue-built wrapper top, one of them (fuzzer 8313)
+ * below the root.  The oracle is the corpus's: on a served
  * move every key under @src is at its new name and gone from the old one,
  * everything else where it was; on a refusal every key where it was; the
  * key count exact (a moved key that collides joins a chain and counts once);
@@ -14834,18 +14807,19 @@ static const struct {
 	int serve;
 } root_frame_cases[] = {
 	/* corpus 715: the dst ends inside a run over the head, so the top is a
-	 * glue-built wrapper folded into the copy, not the slot's own head */
+	 * glue-built wrapper folded into the detach's copy of the root, not
+	 * the slot's own head */
 	{ { "abaca", "aab", "ccb", "bc" }, "cc", "aa", 2 },
 	/* 1244: the junction is a root child, DEL-recompacted into a root slot */
 	{ { "abcac", "aabab", "acbb", "c" }, "c", "acbb", 1 },
 	/* 1931: the junction is two levels down; only the -count walk reaches
-	 * the root, and a copy taken before it would carry the stale count.
-	 * The detach PROMOTES the junction's head into the run above it and
-	 * hands the emptied junction out as an orphan (the compressed-parent
-	 * branch's fold hand-off) -- served, and the drain balances. */
+	 * the root.  The detach PROMOTES the junction's head into the run
+	 * above it and hands the emptied junction out as an orphan (the
+	 * compressed-parent branch's fold hand-off) -- served, and the drain
+	 * balances. */
 	{ { "b", "c", "cba", "caaa", "a", "ba", "caa" }, "a", "caaa", 1 },
 	/* 2031: the junction collapses into a run over its last head, whose
-	 * skip word is stored into a root slot (a fresh run under the copy) */
+	 * skip word is stored into a root slot */
 	{ { "acbba", "baacba", "bbbabb", "c", "aa", "bcacc" }, "c", "aa", 2 },
 	/* 1999: the dst head hangs off a run that hangs off the root.  The
 	 * src head's junction is left keyed and childless, its head promoted
@@ -14855,49 +14829,42 @@ static const struct {
 	{ { "ac", "c", "bcabbb", "ccc", "babcac" }, "ac", "ccc", 1 },
 	/* 2520 */
 	{ { "cc", "aaba", "bbca", "abcccb", "ac", "abcbaa" }, "cc", "aaba", 1 },
-	/* 1539: a pass-through frame BELOW the root */
+	/* 1539: a pass-through BELOW the root */
 	{ { "cbaa", "b", "cacbc", "aac", "cbcabb", "bccacb" }, "cacbc", "cbcabb", 2 },
 	/* the pass-through the design named: the src junction below the shared parent */
 	{ { "ac", "axy", "axz" }, "ac", "axy", 1 },
-	{ { "b", "c", "d" }, "b", "c", 1 },	/* root frame, the root keeps a sibling */
+	{ { "b", "c", "d" }, "b", "c", 1 },	/* the root keeps a sibling */
 	/* corpus 1424: the dst head's parent hangs off a RUN off the root.
-	 * The frame is that parent, published into the run, with the SKIP_X
-	 * dual in the root.  The root is the src junction: the dual lands in
-	 * the root's DEL recompaction */
+	 * The root is the src junction. */
 	{ { "acc", "cbc", "ac", "b" }, "acc", "b", 1 },
 	/* corpus 2069, the parked child_ident shape: the dst ends inside a run
 	 * over the head, so the top is a glue-built wrapper in skip form, and
 	 * the shared parent's DEL recompaction folds it in and re-homes it by
 	 * its PLAIN flag (@pending_pub_plain) */
 	{ { "abcccc", "cacaa", "accca", "caaaca", "aaa" }, "accc", "aa", 2 },
-	/* rekey shape fuzzer 1252: the same wrapper top, and the frame (the
-	 * root) is left with one child and no key.  The root is never
-	 * collapsed, so it is DEL-recompacted like the row above */
+	/* rekey shape fuzzer 1252: the same wrapper top, and the root is
+	 * left with one child and no key.  The root is never collapsed, so
+	 * it is DEL-recompacted like the row above */
 	{ { "bbb", "ab" }, "bb", "a", 1 },
-	/* fuzzer 8313: the same below the root.  The frame collapses into a
-	 * run, which absorbs the wrapper.  The collapse must find the wrapper
-	 * by its plain flag: the one-hop decode of the skip word names the OLD
-	 * run */
+	/* fuzzer 8313: the same below the root.  The parent of the attach
+	 * slot collapses into a run, which absorbs the wrapper.  The
+	 * collapse must find the wrapper by its plain flag: the one-hop
+	 * decode of the skip word names the OLD run */
 	{ { "baaaa", "bbbbaaba", "baabaa", "bbaab", "bbab" }, "baaba",
 		"baaa", 1 },
-	/* the COMPOSITION of the two: a glue-built wrapper top AND a frame
-	 * whose parent is a run off the root.  The frame holds the attach
-	 * slot, so its copy folds the wrapper in, and is published into the
-	 * run: atomic-or-refused */
-	{ { "zaccca", "zabcccc", "ya", "x" }, "zaccc", "y", 0 },
-	/* one level down the same shape is the same-path arm, served before
-	 * this change too: a regression row, not a row of the post-detach arm */
+	/* the COMPOSITION of the two: a glue-built wrapper top, AND an attach
+	 * parent which hangs off a run off the root */
+	{ { "zaccca", "zabcccc", "ya", "x" }, "zaccc", "y", 1 },
+	/* a same-path move, one level down */
 	{ { "xab", "xc", "xd" }, "xc", "xab", 1 },
 };
 
 /*
- * A FRAME OFF THE SOURCE PATH, ABOVE A BUILT TOP.  The dst ends inside a run
+ * A DESTINATION INSIDE A RUN, OFF THE SOURCE PATH.  The dst ends inside a run
  * over the head, so the merge builds a wrapper and publishes it in skip form.
- * The reader's witness does not visit a run, so the plain parent of the
- * attach slot is copied.  The src key does not pass through that parent, so
- * the copy is taken before the detach.  The rows are seeds of the rekey shape
- * fuzzer.  root_frame_one() checks each row, and @serve has the meaning it
- * has in root_frame_cases.
+ * The src key does not pass through the parent of the attach slot.  The rows
+ * are seeds of the rekey shape fuzzer.  root_frame_one() checks each row, and
+ * @serve has the meaning it has in root_frame_cases.
  */
 static const struct {
 	const char *keys[8];
@@ -14917,13 +14884,10 @@ static const struct {
 };
 
 /*
- * A FRAME UNDER A RUN, BELOW THE ROOT.  The node the merge must copy hangs
- * off a run, so its copy cannot be republished by one store.  The copy
- * climbs past the run to the run's parent, at any depth.  In the first
- * two rows the dst head itself also hangs off a run (@via_run), so the
- * climb starts one level up.  The rows are seeds of the out-of-tree rekey
- * shape fuzzer, with the seed number in each comment.  root_frame_one()
- * checks each row.  @serve as same_path_cases.
+ * AN ATTACH PARENT WHICH HANGS OFF A RUN, BELOW THE ROOT.  In the first two
+ * rows the dst head itself also hangs off a run.  The rows are seeds of the
+ * out-of-tree rekey shape fuzzer, with the seed number in each comment.
+ * root_frame_one() checks each row.  @serve as same_path_cases.
  */
 static const struct {
 	const char *keys[8];
@@ -14934,7 +14898,7 @@ static const struct {
 	{ { "bbaba", "ba", "aa", "abaaab", "ababbba" }, "abaaab", "ba", 1 },
 	/* 4320 */
 	{ { "aaca", "ccaca", "cb", "aab", "b", "ba", "ca" }, "aaca", "ba", 1 },
-	/* 7819: the frame is on the source path */
+	/* 7819: the attach parent is on the source path */
 	{ { "ab", "babbbb", "baba", "aaabba", "a", "babbba", "baaa",
 		"aaabab" }, "baaa", "babbba", 1 },
 	/* 13087 */
@@ -15146,7 +15110,7 @@ static void same_path_child(void)
 			}
 		}
 	}
-	/* The root frame and the pass-through, under the same bound. */
+	/* The root and the pass-through, under the same bound. */
 	for (g = 0; g < sizeof(root_frame_cases) / sizeof(root_frame_cases[0]);
 			g++) {
 		for (m = 0; m < 4; m++) {
@@ -15174,7 +15138,7 @@ static void same_path_child(void)
 			}
 		}
 	}
-	/* The frame under a run below the root, under the same bound. */
+	/* The attach parent under a run, under the same bound. */
 	for (g = 0; g < sizeof(run_parent_cases) / sizeof(run_parent_cases[0]);
 			g++) {
 		for (m = 0; m < 4; m++) {
@@ -15202,7 +15166,7 @@ static void same_path_child(void)
 			}
 		}
 	}
-	/* The frame off the source path, under the same bound. */
+	/* The destination off the source path, under the same bound. */
 	for (g = 0; g < sizeof(off_path_cases) / sizeof(off_path_cases[0]);
 			g++) {
 		for (m = 0; m < 4; m++) {
@@ -15773,8 +15737,8 @@ static int test_rekey_merge_colocated_chain(void)
  * cds_ft_verify were BOTH CLEAN over it, because the structure is perfectly
  * well formed, just at the wrong key.  Only a lookup could see it.
  *
- * Reachable at all only since the compressed-S_top refusal was replaced by the
- * publish-side freshness gate: @src_cut is non-zero exactly when the descent
+ * Reachable at all only since the compressed-S_top refusal was removed:
+ * @src_cut is non-zero exactly when the descent
  * stopped on a run, which is what used to be refused here.
  *
  * The trie is the smallest one that carries the whole shape: "cacab" alone
@@ -18709,9 +18673,8 @@ out:
  * Needs variable-length keys, because that key IS the prefix -- two bytes where
  * its subtree's are three.  ft_rekey_cow_stop copies the one forward pointer to
  * the chain and records the head's back edge like any child's; the head is
- * APP-OWNED and is never copied, which is exactly why an S_top that IS an external
- * head stays out of scope (nothing library-owned there could take a fresh address,
- * and the coherent reader's witness is built on that freshness).
+ * APP-OWNED and is never copied, so an S_top that IS an external
+ * head does not come here: there is nothing to copy.
  *
  * ft_reparent_record dispatches on the child kind, so the back edge it writes is
  * whichever channel the group uses -- the cell's parent with the ordered list on,
@@ -18889,9 +18852,8 @@ out:
  * skip-encoded source run is refused (FT_REKEY_UNCOVERED) before any
  * copy.  This test covers only the plain encoding.
  *
- * The COW's own purpose is asserted: the value at the destination must not be the
- * one that was at the source.  A move must publish a fresh node
- * at its destination.
+ * The value at the destination must not be the one that was at the source:
+ * ft_rekey_cow_stop copied the run.
  */
 static int test_rekey_compressed_stop(void)
 {
@@ -19766,23 +19728,18 @@ static int test_rekey_plain_interior_shapes(void)
 }
 
 /*
- * REKEY MERGE SHAPES WHOSE FRAME HANGS UNDER A RUN.
+ * REKEY MERGES ONTO A KEY WHICH HANGS UNDER A RUN.
  *
  * Each shape below meets the requirements of cds_ft_rekey_merge in
- * <urcu/fractal-trie.h>, and the merge takes it.  The writer under test is
- * ft_rekey_merge_cow_publish_parent in ft-rekey.h.  It gives the
- * destination path a fresh plain node.  A rekey-coherent reader needs one
- * to see the trie either before or after the move.
+ * <urcu/fractal-trie.h>, and the merge takes it.
  *
- * In all three shapes the moved key lands on a key that already exists.
- * The union then joins two duplicate chains, and the writer finds no fresh
- * node in it.  So it must copy a plain node above the attach slot, the
- * "frame", and republish it.
+ * In all three shapes the moved key lands on a key that already exists.  The
+ * union then joins two duplicate chains, and the head at the destination stays.
  *
  * In the diagrams, plain@N is a plain node that branches on key byte N,
  * and a run is a compressed node.
  *
- *  - B1: the frame's parent is a run, and the frame is off the source path.
+ *  - B1: the source and the destination part at the root.
  *    The keys are S, D, D[0..4)+"bzzz" and D[0..12)+"bzz".  The rekey
  *    moves S to D:
  *
@@ -19790,18 +19747,11 @@ static int test_rekey_plain_interior_shapes(void)
  *          |                \-b- leaf          \-b- leaf
  *          \-y- run -- leaf S
  *
- *    D hangs off a run, so the frame is plain@12.  The parent of plain@12
- *    is a run too.  The copy of plain@12 is published into that run: its
- *    child word, and the SKIP_X dual in plain@4.
- *  - B2: the frame is on the source path.  The source keys S1 and S2 hang
- *    under plain@12, and branch at plain@15.  The rekey moves S1 to D.  As
- *    in B1, the frame is plain@12, so the source junction plain@15 is
- *    below it.  (When the frame is the junction itself, the detach
- *    gives the fresh node, and no frame is copied.)  The post-detach arm
- *    (ft_rekey_merge_cow_after_decide) copies the frame after the detach,
- *    and publishes it into its run parent as in B1.
+ *  - B2: the source keys S1 and S2 hang under plain@12, and branch at
+ *    plain@15.  The rekey moves S1 to D.  So the detach of the source writes
+ *    into a node of the destination path.
  *  - C: the destination ends inside a run.  The merge wraps the union in a
- *    fresh run, but the writer does not see that run as fresh:
+ *    fresh run:
  *
  *        root -a- run -- plain@10 -c- run "dddd\x01" -- leaf K1
  *          |                  \-b- leaf
@@ -19809,19 +19759,12 @@ static int test_rekey_plain_interior_shapes(void)
  *
  *    dst is K1 without its last byte, and src is "yq".  The moved key is
  *    K1.  The fresh run wraps the live head of K1.  In the slot, the run is
- *    a SKIP_X word.  ft_glue_is_fresh finds the run of such a word through
- *    the back edge of the head below it.  That edge still names the old
- *    run.  So the writer copies a frame: plain@10, which holds the attach
- *    slot.  The copy folds the fresh run into that slot, and is published
- *    into the run above plain@10, as in B1.  The root holds the dual.  It
- *    is also the source junction, so the detach relocates it in the same
- *    commit, and the dual must land in the root's copy.
+ *    a SKIP_X word.  The run of such a word is found through the back edge of
+ *    the head below it, and that edge still names the old run.  So the rekey
+ *    sets this publish by hand (see @pending_pub_plain).
  *
- *    C needs the collision.  Without it, the run wraps a fresh plain node,
- *    and the reader uses that node.  The _nocollide test is that control:
- *    its source key is "yq\x7f".  Without the SKIP_X encoding, the slot
- *    holds the run itself.  The writer sees that run as fresh and copies
- *    no frame.
+ *    C needs the collision.  Without it, the run wraps a fresh plain node.
+ *    The _nocollide test is that control: its source key is "yq\x7f".
  *
  * Each test checks the answer OK, and the trie holding exactly the
  * model's keys.
@@ -19867,12 +19810,11 @@ static const struct mwiden_shape mwiden_b1_keep_root = {
 	{ MW_D, MW_SA, MW_SB, MW_Y2 }, MW_D, "a",
 };
 /*
- * B1 with SA as the source.  The source junction is then plain@4, the
- * parent of the run above the frame.  The detach removes SA from plain@4.
- * Left with one child, plain@4 collapses into a run, together with the run
- * the frame is published into.  The new run must name the frame's copy.
- * B1-src-keep gives plain@4 a third child, SC.  The detach then relocates
- * plain@4, and the dual must land in plain@4's copy.
+ * B1 with SA as the source.  The source junction is then plain@4.  The detach
+ * removes SA from it.  Left with one child, plain@4 collapses into a run,
+ * together with the run above plain@12.  The new run must name plain@12.
+ * B1-src-keep gives plain@4 a third child, SC.  The detach then recompacts
+ * plain@4.
  */
 #define MW_SC	"aaa\xfe" "czzz"
 static const struct mwiden_shape mwiden_b1_src_collapse = {
@@ -19892,8 +19834,8 @@ static const struct mwiden_shape mwiden_c = {
 	{ MW_K1, MW_KB }, MW_K1, "a",
 };
 /*
- * C with a source that is not a child of the root.  The root, which holds
- * the dual, then survives the commit.
+ * C with a second key under 'y', "yr".  The root then keeps two children after
+ * the move.
  */
 static const struct mwiden_shape mwiden_c_keep_root = {
 	"C-keep-root", { MW_K1, MW_KB, MW_KS, "yr" }, "aaaaaaaaaa" "cdddd",
@@ -19905,12 +19847,10 @@ static const struct mwiden_shape mwiden_c_nocollide = {
 	{ MW_K1, MW_KB, "aaaaaaaaaa" "cdddd" "\x7f" }, NULL, "a",
 };
 /*
- * B2 and C with a run as the only child of the root node.  The frame's
- * parent is that run.  Its SKIP_X dual sits in a slot of the root node, so
- * the op holds the root node's lock.
+ * B2 and C with a run as the only child of the root node.
  *  - B2-root-run is B2 without SA, so plain@4 is gone.  Every key starts
  *    with "aaa\xfe" "yyyyyyyy", and the run above plain@12 hangs from the
- *    root.  As in B2, the frame is copied after the detach.
+ *    root.
  *  - C-root-run is C with every key under "aaaaaaaaaa".  The source
  *    "aaaaaaaaaa" "eq" then hangs under plain@10, not under the root.  As
  *    in C, the glue builds the fresh run.  The key "ef" gives the source a

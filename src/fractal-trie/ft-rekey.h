@@ -41,68 +41,30 @@
 /* ------------- moved from ft-mutation-node.h ------------- */
 
 /*
- * ☞ READER COHERENCE FOR A MOVE DOES NOT COME FROM THIS FUNCTION.  A reader
- * checks the move count, which each move changes in its one commit
- * (ft_lookup_in_tries, ft-lookup.h).
+ * ft_rekey_cow_stop: build a copy of the LIVE published node @stop_flag, the
+ * top of the subtree which a rekey moves (S_top).  Return the copy,
+ * UNPUBLISHED, in *@stop_prime_ret.
  *
- * The rekey also keeps an older rule: each move publishes a fresh library node
- * at its destination.  Readers once compared the addresses of the nodes they
- * visited, and needed this rule.  They do not need it now.  In this file, "the
- * two-descent witness" is that old check.  ft_rekey_graft_simple_attempt still
- * enforces the rule at publish.
+ * This function locks @stop and each child which has a state word (the
+ * marks).  It records no change to the trie.  The caller then calls
+ * ft_rekey_cow_stop_record(), which records into the single-writer commit
+ * @txn:
+ *  - the re-parent of the direct children of @stop onto the copy;
+ *  - the retire of @stop.
+ * The children keep their addresses, so all nodes below @stop are shared.
  *
- * The RECOMPACT INVARIANTS already guarantee the rule, on the DESTINATION
- * side:
- *  - An occupancy ADD relocates the attach parent (-ERANGE on all four layout
- *    arms of _ft_node_set_nth, pigeon included).
- *  - On the merge arm, it relocates ft_merge_build's union node.  This is
- *    CHECKED at that arm's publish, not argued from construction: a
- *    compressed S_top is admitted there now, and the shared-run collapse can
- *    hand back a live node.
- * The src side relocates too (a delete recompacts, -EFBIG), but it is not
- * load-bearing.
- * This holds on every trie: no bulk op edits in place (ft-helpers.h).
+ * Why a copy:
+ *  - The move can change the last key byte of the top (@incoming_byte).  That
+ *    byte has no room for a parked descriptor, so it cannot ride the commit.
+ *    In the copy it is a plain store, which no reader sees before the commit
+ *    (see ft_head_stamp_incoming_byte, ft-helpers.h).
+ *  - A CUT source (@cut) has no node at that depth.
+ * Readers do not need the new address.  They detect a move by the move
+ * count (ft_lookup_in_tries, ft-lookup.h).
  *
- * So the fresh address this function gives @stop is REDUNDANT FOR THE WITNESS.
- * It is still needed for everything else below:
- *  - re-parenting @stop's children;
- *  - marking the children whose state words the commit parks into;
- *  - retiring @stop;
- *  - manufacturing a tail for a CUT source (@cut), which has no node at that
- *    depth to copy.
- * Read the "@stop is retired WHOLE" contract and the SCOPE note with that
- * split in mind.  See the comment at the pigeon -ERANGE arm
- * (ft-mutation-node.h) before assuming the destination-side guarantee is
- * free.
- *
- * ★ THE GUARANTEE RESTS ON A RULE.  Point ops edit in place since
- * 03bc5a5d.  The rekey still gets a fresh attach parent because no
- * bulk op edits in place: its reserves pass FT_IN_PLACE_NO.
- * ft_rekey_graft_simple_attempt checks the result at publish:
- *  - the merge arm asks ft_glue_is_fresh about the union node, in every
- *    build.  When the union node is not fresh, the arm relocates the
- *    attach node's parent, or refuses the move;
- *  - the NOSPLIT graft arm checks, in every build, that the attach parent
- *    was recompacted, or that the branch it built is fresh.  When neither
- *    holds, the arm refuses the move.
- * This function's copy is what a CUT source and the child duties need.
- * The destination side is what the rule above is about.
- *
- * ft_rekey_cow_stop: identity-preserving COW of a LIVE published node
- * @stop_flag (the "S_top" of a same-trie rekey).  It does three things:
- *  - it makes a FRESH-address copy, returned UNPUBLISHED in *@stop_prime_ret;
- *  - it re-parents @stop's direct children onto the copy;
- *  - it RETIRES @stop.
- * All of these are records in the caller's single-writer commit @txn.  The
- * interior below @stop is SHARED (same child addresses), so only @stop's
- * identity moves.  That is what the old two-descent address-witness
- * needed to detect a move.  It mirrors ft_node_recompact's
- * RELOCATE copy/reparent core, with two differences:
- *  (a) It returns the copy for the CALLER to place.  A rekey publishes it at
- *      the dst junction.  The isolation test publishes it at @stop's own
- *      parent slot (a same-position in-place clone).
- *  (b) It records into @txn: the re-parents' parent-pointer + pso edges and
- *      the retire park (locked, cannot fail).
+ * The CALLER places the copy.  A rekey publishes it at the destination.  The
+ * isolation test publishes it in the parent slot of @stop
+ * (_cds_ft_debug_cow_replace_root).
  *
  * SW SAFETY (why the parks cannot be clobbered):
  *  - @stop's lock owns the parent-pointer edge: no peer re-homes a child of a
@@ -137,9 +99,10 @@
  *    mark which is neither shared nor handed to @txn stays the caller's.
  *    On a bail the caller releases it with ft_meta_lock_release (the
  *    @marks sweep of ft_rekey_graft_simple_attempt).
- *  - On success (0): *@stop_prime_ret is the fresh UNPUBLISHED copy.  Before
- *    the commit, the caller wires its parent back-edge and records the
- *    forward publish into @txn.  A real rekey also clears @stop's src slot
+ *  - On success (0): *@stop_prime_ret is the fresh UNPUBLISHED copy.
+ *    Before the commit, the caller calls ft_rekey_cow_stop_record(), wires
+ *    the parent back-edge of the copy, and records the forward publish into
+ *    @txn.  A real rekey also clears @stop's src slot
  *    there.  Once the commit succeeds, the caller frees the OLD @stop via
  *    call_rcu after the grace period.
  *  - On failure (<0: -EAGAIN re-descend / -ENOMEM): *@stop_prime_ret is NULL.
@@ -171,16 +134,9 @@
  *    recovered through that child's back-pointer, which still names the
  *    original.  So a caller that frees the copy on a later bail would free
  *    the live original.
- *  - A SKIP-encoded @stop never arrives.  Every caller refuses it before
- *    the copy: ft_rekey_graft_simple_attempt for S_top (FT_REKEY_UNCOVERED),
- *    and ft_rekey_cow_frame_ok for the merge arm's COWs.  Asserted, not
- *    handled.
+ *  - A SKIP-encoded @stop never arrives: ft_rekey_graft_simple_attempt
+ *    refuses it before the copy (FT_REKEY_UNCOVERED).  Asserted, not handled.
  *
- * @defer splits the copy from its records.  With @defer, this function
- * takes every mark and builds the copy, but makes none of the records of
- * (b).  The caller makes them later with ft_rekey_cow_stop_record().
- * @defer needs !@ryw, because ft_rekey_cow_mark_child() has no @ryw
- * dispatch.
  */
 /*
  * Lock one child of the COW'd stop node -- the §7.2 fan-out.  Each child is
@@ -202,473 +158,10 @@ void ft_rekey_marks_to_txn(struct ft_flip_txn *txn,
 		struct ft_held_anchor *marks, unsigned int nr_marks);
 
 /*
- * THE COPY MUST SHOW THIS COMMIT'S OWN WRITES (@ryw).
- *
- * ft_rekey_cow_stop copies a node's slots as the trie has them and re-parents
- * the children it finds.  That is the right reading when the op has not
- * touched the node yet.  That covers the src S_top, the debug root clone, and
- * the merge arm's COW of a parent OFF the source path.
- *
- * It is the wrong reading for a node the op's DETACH has already edited in
- * this same txn.  There, the records are in the descriptor and the words are
- * not.  A verbatim copy would carry the child the detach retired.  And the
- * detach's store would land in the body this COW retires.  Every source path
- * crosses the ROOT, so a root frame is always that case.  A frame the src
- * key passes THROUGH on its way to a deeper junction is the same case one
- * level down.
- *
- * So, with @ryw, the copy loop asks the DESCRIPTOR first.
- * ft_flip_txn_record_count_parent applies the same reading to the count
- * chain ("any lane that records its relocation into the shared txn BEFORE
- * this walk runs is covered").  The re-parent sweep then dispatches on what
- * the descriptor already says about each child:
- *
- *  1. a GLUE-BUILT top folded into the slot (the pending forward publish,
- *     announced but not yet recorded): unpublished, so a plain store wires it.
- *  2. a node the caller NAMES as an earlier step's unpublished product
- *     (@fresh: the detach's junction copy, its collapse's merged run):
- *     plain store.  Named, not inferred: "no record yet" is an ordering
- *     fact, "unpublished" is what makes a plain store legal.
- *  3. a child this txn already RE-HOMED (its parent word carries a record)
- *     or already HOLDS (an earlier step's fence).  Chain onto that step's
- *     record, with its kind and its PENDING value as the expected old.  (A
- *     load on the first attempt reads the live word, not the record.  The
- *     chain's old would then not match, and a DEBUG_RCU build asserts.)
- *     Take no mark of our own and owe no second terminal.
- *  4. anything else: the ordinary path.  Mark it, then SW records.  An
- *     external child whose back-channel this txn already recorded (a head
- *     the detach promoted into the frame's slot) chains the same way, by its
- *     record.
- *
- * A SKIP word is decoded through the descriptor too
- * (ft_count_walk_survivor_meta).  Its one-hop inversion runs through the
- * child's back-pointer.  Until this commit flips, that back-pointer still
- * names the node the detach replaced.
- *
- * @ryw false is byte-neutral: the descriptor is never consulted.
- */
-/*
- * The nodes an EARLIER step of this op built and left unpublished under the
- * frame: the detach's fresh junction copy, the run its collapse merged.  The
- * caller names them POSITIVELY, so that "no record on its parent word" is
- * never mistaken for "unpublished".  A store into a body nobody reaches is a
- * plain store.  A store into a live body is a reader-visible mutation that
- * stands at the abort boundary.
- */
-struct ft_rekey_cow_fresh {
-	struct cds_ft_metadata *m[2];
-	unsigned int n;
-};
-
-static inline
-bool ft_rekey_cow_fresh_has(const struct ft_rekey_cow_fresh *fresh,
-		const struct cds_ft_metadata *m)
-{
-	unsigned int i;
-
-	for (i = 0; fresh && i < fresh->n; i++)
-		if (fresh->m[i] == m)
-			return true;
-	return false;
-}
-
-/*
- * THE DESCRIPTOR, READ AT EACH USE.  Never cache it across a record or a
- * reservation.  Either can GROW it, and a grow MOVES it (urcu_txn_grow).  A
- * pointer taken before the grow names the old block, where a lookup no
- * longer finds this commit's records.
- *
- * ft_rekey_cow_stop used to cache it ahead of its own
- * ft_flip_txn_reserve_extra.  When that reserve grew the descriptor:
- *  - the copy read a slot the detach had just republished (the collapse's
- *    run in place of the junction it retires) as its LIVE old value;
- *  - it re-homed the retiring junction into the copy;
- *  - it committed a tombstoned node still reachable.
- * This showed in ft_unit test_rekey_same_path_atomic_or_refused, root_frame
- * geometry 6 with rank stats and the ordered list.  The bug only needs the
- * grow to land there, and the number of records ahead of the copy decides
- * that.  It was found when moving the lock releases out of the txn changed
- * that number.
- *
- * The copy now looks records up through the txn HANDLE (ft_txn_find), which
- * reads the array at each lookup.  Returns NULL when the copy must not see
- * this commit (@ryw off).  On the engine, also returns NULL when the txn
- * holds no record set (none yet, or out of memory).
- *
- * A plain txn has no record set, and still gets the handle.  Its edits are
- * in memory already, and a lookup which finds no record falls back to
- * memory.  Only the announced publish (@txn->pending_pub_slot) is not stored
- * yet.  ft_rekey_cow_slot_value() needs the handle to see it.
- */
-static inline
-struct ft_txn *ft_rekey_cow_ryw(const struct ft_flip_txn *txn, bool ryw)
-{
-	if (!ryw || (!ft_flip_txn_plain(txn) && !ft_txn_live(txn->mtxn)))
-		return NULL;
-	return txn->mtxn;
-}
-
-static inline
-bool ft_rekey_cow_slot_value(struct ft_flip_txn *txn,
-		struct ft_txn *ryw,
-		struct cds_ft_inode_flag **src_slot,
-		struct cds_ft_inode_flag **iter_ret)
-{
-	void *resolved;
-
-	if (ryw) {
-		const struct ft_txn_rec *r = ft_txn_find(ryw,
-			(void **) src_slot);
-
-		if (r) {
-			*iter_ret = (struct cds_ft_inode_flag *) ft_txn_rec_new(r);
-			return true;
-		}
-		if (txn->pending_pub_slot == src_slot && txn->pending_pub_val) {
-			*iter_ret = txn->pending_pub_val;
-			return true;
-		}
-	}
-	if (!ft_flip_txn_resolve_prio(txn, (void **) src_slot, &resolved))
-		return false;
-	*iter_ret = (struct cds_ft_inode_flag *) resolved;
-	return true;
-}
-
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-/*
- * Return the node a SKIP word denotes, read through this commit's records.
- * The one-hop inversion (ft_skip_to_compressed) goes through the skip child's
- * back-pointer.  Until the commit flips, that is PHYSICALLY the pre-op
- * parent.  So for a run this txn built or re-homed, it names the node the run
- * replaced.  There are two kinds of child:
- *  - an INTERNAL child is ft_count_walk_survivor_meta's case;
- *  - an EXTERNAL child is decoded here through the head's own back-channel:
- *    cell->parent with the list on, head->prev with it off.  This shape is a
- *    run over a single head: what a keyless one-child internal collapses
- *    into when that child is a head.
- * Returns NULL when nothing coherent can be named: a member, not a head; a
- * parked peer.
- */
-static
-struct cds_ft_metadata *ft_rekey_cow_skip_meta_ryw(struct cds_ft *ft,
-		struct ft_flip_txn *txn, struct ft_txn *ryw,
-		struct cds_ft_inode_flag *skip)
-{
-	struct cds_ft_inode_flag *child = ft_skip_child_ptr(skip);
-	struct cds_ft_node *en;
-	const struct ft_txn_rec *r;
-	struct cds_ft_inode_flag *pw;
-	void **field;
-
-	if (!child)
-		return NULL;
-	if (!ft_node_external(child))
-		return ft_count_walk_survivor_meta(ft, ryw, skip);
-	en = (struct cds_ft_node *) child;
-	{
-		void *prev = ft_dereference_prev_resolved(en);
-
-		if (!prev || !((uintptr_t) prev & FT_ORD_CELL_TAG))
-			return NULL;
-		field = (void **) &ft_ord_cell_ptr(prev)->parent;
-	}
-	/*
-	 * Use the record's pending value first.  Else load the word through
-	 * the txn, since it may enter the txn's write set below.
-	 */
-	r = ft_txn_find(ryw, field);
-	pw = r ? (struct cds_ft_inode_flag *) ft_txn_rec_new(r) :
-		(struct cds_ft_inode_flag *) ft_txn_load(txn->mtxn, field,
-			FT_FLIP_PROXY_TAG);
-	pw = ft_parent_prefix_strip(pw);
-	if (!pw || ft_node_flip_proxy(pw) || ft_node_external(pw) ||
-			ft_node_skip_compressed(pw))
-		return NULL;
-	if (ft_node_compressed(pw))
-		return cds_ft_item_to_metadata((struct cds_ft_inode *)
-			ft_compressed_node_ptr(pw));
-	return cds_ft_item_to_metadata(ft_node_ptr(pw));
-}
-#endif
-
-/*
- * Is @child a node the glue BUILT (unpublished, plain-storable)?  Returns its
- * metadata when so, else NULL.  ft_glue_is_fresh answers by identity of the
- * body.  For a SKIP word it recovers the body through the child's
- * back-pointer.  That is still the pre-op parent for a wrapper the merge
- * just built over a live head.  So a skip word is matched against the built
- * runs by what it ENCODES instead: the child and the length.
- */
-static
-struct cds_ft_metadata *ft_rekey_cow_glue_fresh_meta(struct cds_ft *ft,
-		struct ft_glue *glue, struct cds_ft_inode_flag *child)
-{
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-	if (ft_node_skip_compressed(child)) {
-		int i;
-
-		for (i = 0; i < glue->nr_built; i++) {
-			struct cds_ft_inode_flag *b = glue->built[i];
-			struct cds_ft_compressed_node *cn;
-
-			if (ft_node_skip_compressed(b) || !ft_node_compressed(b))
-				continue;
-			cn = ft_compressed_node_ptr(b);
-			if (cn->child == ft_skip_child_ptr(child) &&
-					cn->len == ft_skip_len(child))
-				return cds_ft_item_to_metadata(
-					(struct cds_ft_inode *) cn);
-		}
-		return NULL;
-	}
-#endif
-	if (!ft_glue_is_fresh(ft, glue, child))
-		return NULL;
-	return ft_child_state_meta(ft, child);
-}
-
-/* The node's key count as this commit will leave it (see @ryw above). */
-static inline
-unsigned long ft_rekey_cow_nr_keys(const struct cds_ft_metadata *m,
-		struct ft_txn *ryw)
-{
-	if (ryw) {
-		const struct ft_txn_rec *r = ft_txn_find(ryw,
-			(void **) (uintptr_t) &m->nr_keys);
-
-		if (r)
-			return (unsigned long) ft_txn_rec_new(r) >> 1;
-	}
-	return ft_nr_keys_get(m);
-}
-
-/*
- * Record the offset of @slot in @new_flag, the new parent of @cm's node, if
- * it differs from the one @cm has.  The caller holds @cm's state word, and
- * has recorded its new parent word.  Both commit in the same transaction,
- * under the same owner.  @slot is not NULL.
- */
-static inline
-void ft_rekey_cow_record_slot(struct ft_flip_txn *txn,
-		struct cds_ft_metadata *cm, struct cds_ft_inode_flag *new_flag,
-		struct cds_ft_inode_flag **slot)
-{
-	uintptr_t old_pso = (uintptr_t) ft_txn_load(txn->mtxn,
-		(void **) &cm->parent_slot_offset, FT_STATE_PROXY);
-	uintptr_t new_pso = FT_PSO_ENCODE((unsigned int) ((char *) slot -
-		(char *) ft_node_ptr(new_flag)) / sizeof(void *));
-
-	if (old_pso != new_pso)
-		ft_flip_txn_record_tag(txn, FT_META_CORE(cm),
-			(void **) &cm->parent_slot_offset,
-			(void *) old_pso, (void *) new_pso, FT_STATE_PROXY);
-}
-
-/*
- * Re-parent ONE child of the COW'd node onto the copy.  This is the sweep
- * body of ft_rekey_cow_stop's bitmap arms.  The @ryw dispatch above runs in
- * front of the ordinary mark-and-record path.
- *
- * @ctx is the CALLER's held set: what EARLIER steps of this op hold.  It is
- * consulted before this frame marks anything on the child, so a fence taken
- * here is never mistaken for one taken before.  @cctx is this frame's held
- * set, carrying the marks taken so far.  @src_slot is the slot's address in
- * the ORIGINAL node, the word the descriptor is asked about.
- */
-static
-int ft_rekey_cow_reparent_child(struct cds_ft *ft,
-		const struct ft_lock_ctx *ctx, struct ft_lock_ctx *cctx,
-		struct ft_flip_txn *txn, struct ft_txn *ryw,
-		struct cds_ft_inode_flag *iter, struct cds_ft_inode_flag *new_flag,
-		struct cds_ft_inode_flag **slot,
-			struct cds_ft_inode_flag **src_slot,
-			const struct ft_rekey_cow_fresh *fresh,
-		struct ft_held_anchor *marks, unsigned int *nm,
-		unsigned int *nr_marks)
-{
-	struct cds_ft_metadata *cm;
-	bool ryw_meta = false;
-
-	(void) src_slot;
-
-	if (ryw) {
-		struct ft_glue *glue = ctx ? (struct ft_glue *) ctx->held.glue :
-			NULL;
-		const struct ft_txn_rec *pr;
-		uintptr_t hs;
-		bool rat;
-
-		/* 1. a glue-built top folded in: unpublished. */
-		if (glue) {
-			struct cds_ft_metadata *fm =
-				ft_rekey_cow_glue_fresh_meta(ft, glue, iter);
-
-			if (fm) {
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-				urcu_assert_debug(!ft_meta_reachable(ft, fm));
-#endif
-				rcu_assign_pointer(fm->parent_word, new_flag);
-				ft_set_parent_slot(fm, new_flag, slot);
-				return 0;
-			}
-		}
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-		if (ft_node_skip_compressed(iter)) {
-			/*
-			 * Never use the one-hop decode here.  For a run this
-			 * commit built or re-homed, it lands on the node the
-			 * run REPLACED.  What cannot be named coherently is
-			 * refused, not guessed.
-			 */
-			cm = ft_rekey_cow_skip_meta_ryw(ft, txn, ryw, iter);
-			if (!cm)
-				return -EDOM;	/* FT_REKEY_UNCOVERED, defined below */
-			ryw_meta = true;
-		} else
-#endif
-			cm = ft_child_state_meta(ft, iter);
-		if (cm) {
-			pr = ft_txn_find(ryw, (void **) &cm->parent_word);
-			/* 2. an earlier step's unpublished product, NAMED. */
-			if (!pr && ft_rekey_cow_fresh_has(fresh, cm)) {
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-				urcu_assert_debug(!ft_meta_reachable(ft, cm));
-#endif
-				rcu_assign_pointer(cm->parent_word, new_flag);
-				ft_set_parent_slot(cm, new_flag, slot);
-				return 0;
-			}
-			/* 3. re-homed or fenced by an EARLIER step of this op. */
-			if (pr || ft_lock_ctx_holds(ctx, FT_META_CORE(cm), &hs,
-				&rat)) {
-				bool held_earlier = ft_lock_ctx_holds(ctx,
-					FT_META_CORE(cm),
-					&hs, &rat);
-				void *old_pw, *new_pw;
-				bool sw;
-
-				/*
-				 * This model does not produce an SW record on a
-				 * word this op does not hold: an SW park is
-				 * legal only under the holder's fence.  Refuse,
-				 * so the word does not get a second terminal.
-				 */
-				if (pr && ft_txn_rec_sw(pr) && !held_earlier)
-					return -EDOM;	/* FT_REKEY_UNCOVERED, defined below */
-				/*
-				 * Chain the parent word onto the earlier
-				 * record's PENDING value, with that record's
-				 * kind.  These are
-				 * ft_flip_txn_record_parent_word's two arms,
-				 * with the expected old taken from the
-				 * descriptor.  The incoming byte is unchanged.
-				 *
-				 * The slot offset can change.  The copy packs
-				 * the children.  The source can have a hole,
-				 * or a child out of order, after an in-place
-				 * insert or delete.
-				 */
-				old_pw = pr ? ft_txn_rec_new(pr) : ft_txn_load(txn->mtxn,
-					(void **) &cm->parent_word,
-					FT_FLIP_PROXY_TAG);
-				new_pw = ft_parent_word(ft, new_flag);
-				sw = pr ? ft_txn_rec_sw(pr) : held_earlier;
-				if (sw) {
-					ft_flip_txn_record_reserved(txn,
-						FT_META_CORE(cm),
-						(void **) &cm->parent_word, old_pw,
-						new_pw);
-					ft_rekey_cow_record_slot(txn, cm,
-						new_flag, slot);
-				} else {
-					/* Needs an earlier MW @pr: see FT_GUARD_STOP. */
-					FT_GUARD_STOP("rekey re-home parent word",
-						&cm->parent_word);
-				}
-				/*
-				 * The state word has three cases:
-				 *  - a held word: its terminal belongs to the
-				 *    step that took it;
-				 *  - a word this txn already guards: it needs
-				 *    no second guard;
-				 *  - else: the §4.B validate that every re-home
-				 *    of an unheld child records.
-				 */
-				/*
-				 * Through the handle: the records just above
-				 * can have grown (moved) the record array.
-				 */
-				if (!held_earlier &&
-						!ft_txn_recorded(txn->mtxn,
-							(void **) &cm->state) &&
-						!ft_flip_txn_releases_after(txn,
-							FT_META_CORE(cm))) {
-					FT_GUARD_STOP("rekey re-home guard",
-						&cm->state);
-				}
-				return 0;
-			}
-		} else if (ft_node_external(iter)) {
-			/*
-			 * An EXTERNAL child whose back-channel this txn already
-			 * recorded: the head the detach PROMOTED into the
-			 * frame's slot.  It chains by the record's pending
-			 * value, for the reason case 3 gives.  A head the txn
-			 * never touched takes the ordinary arm below.
-			 */
-			struct cds_ft_node *en = (struct cds_ft_node *) iter;
-			void **field = NULL;
-
-			{
-				void *prev = ft_dereference_prev_resolved(en);
-
-				if (prev && ((uintptr_t) prev & FT_ORD_CELL_TAG))
-					field = (void **)
-						&ft_ord_cell_ptr(prev)->parent;
-			}
-			pr = field ? ft_txn_find(ryw, field) : NULL;
-			if (pr) {
-				ft_head_stamp_incoming_byte(ft, en, new_flag, slot);
-				ft_flip_txn_record_head_back_edge_owned(txn,
-					field, ft_txn_rec_new(pr),
-					ft_head_parent_word_slot(new_flag, slot),
-					ft_back_edge_owner_slot(field,
-						ft_txn_rec_new(pr))
-					FT_BE_SITE(FT_BE_REPARENT_META, ctx));
-				return 0;
-			}
-		}
-	} else
-		cm = ft_child_state_meta(ft, iter);
-	/* 4. The ordinary path: mark, then SW-record under the mark. */
-	if (cm) {
-		cctx->held.nr_extra = *nm;
-		if (ft_rekey_cow_lock_child(ft, cctx, iter, cm,
-				&marks[*nm]))
-			return -EAGAIN;
-		(*nm)++;
-		*nr_marks = *nm;
-		/* register BEFORE the records this mark licenses. */
-		ft_rekey_marks_to_txn(txn, marks, *nm);
-	}
-	if (ryw_meta)
-		ft_reparent_record_meta(ft, txn, cm, new_flag, slot,
-			/*child_marked=*/ true,
-			/*hold_ctx=*/ NULL, /*check_child=*/ true);
-	else
-		ft_reparent_record(ft, txn, iter, new_flag, slot,
-			/*child_marked=*/ cm != NULL,
-			/*hold_ctx=*/ NULL, /*check_child=*/ true);
-	return 0;
-}
-
-/*
  * Mark child @iter of the copy, and register the mark with @txn.  This is
- * the lock half of step 4 of ft_rekey_cow_reparent_child(), for @defer.
- * ft_rekey_cow_stop_record() makes the re-parent record later.  A child
- * without a state word, such as an external head, takes no mark.  Return
- * -EAGAIN if the mark is not taken, else 0.
+ * the lock half of a re-parent.  ft_rekey_cow_stop_record() makes the record
+ * later.  A child without a state word, such as an external head, takes no
+ * mark.  Return -EAGAIN if the mark is not taken, else 0.
  */
 static
 int ft_rekey_cow_mark_child(struct cds_ft *ft, struct ft_lock_ctx *cctx,
@@ -693,9 +186,7 @@ static
 int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		struct ft_flip_txn *txn,
 		struct cds_ft_inode_flag *stop_flag,
-		unsigned int cut, bool ryw, bool defer,
-		const struct ft_rekey_cow_fresh *fresh,
-		struct cds_ft_inode_flag **stop_prime_ret,
+		unsigned int cut, struct cds_ft_inode_flag **stop_prime_ret,
 		struct ft_held_anchor *marks,
 		unsigned int *nr_marks)
 {
@@ -737,16 +228,12 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	 * acquire because the fan-out is still growing it.
 	 */
 	struct ft_lock_ctx cctx;
-	/*
-	 * When the copy must show this commit's own records (@ryw), they are
-	 * read through ft_rekey_cow_ryw at each use.  See its header.
-	 */
 
 	*stop_prime_ret = NULL;
 	*nr_marks = 0;
-	assert(!defer || !ryw);
 	/*
-	 * This body parks every record, on an armed txn (asserted below).
+	 * ft_rekey_cow_stop_record() parks every record, on an armed txn
+	 * (asserted below).
 	 * The EXCLUSION behind the parks depends on the mode:
 	 *  - under lock_fine, the per-node DLM locks;
 	 *  - under coarse, the FT-wide mutex (CDS_FT_SCOPED_WRITER, taken by
@@ -817,7 +304,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	if (compressed) {
 		/*
 		 * 2'. + 3'. + 4'.  The one-child form: copy the run and its child,
-		 *     then mark and re-parent that child.  The source child is read
+		 *     then mark that child.  The source child is read
 		 *     RESOLVED through the txn, as the bitmap arms read theirs.
 		 *     The reason is the same: a peer's parked flip proxy must
 		 *     never be embedded in the copy.
@@ -861,30 +348,19 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		new_flag = ft_compressed_node_flag(new_cn);
 		cm = ft_child_state_meta(ft, child);
 		if (cm) {
-			uintptr_t csnap;
-
 			cctx.held.nr_extra = nm;
 			if (ft_rekey_cow_lock_child(ft, &cctx, child, cm,
 				&marks[nm])) {
 				ret = -EAGAIN;
 				goto abandon;
 			}
-			csnap = marks[nm].node_snap;
 			nm++;
 			*nr_marks = nm;
 			/* register BEFORE the records this mark licenses. */
 			ft_rekey_marks_to_txn(txn, marks, nm);
 		}
-		if (defer) {
-			*stop_prime_ret = new_flag;
-			return 0;
-		}
-		ft_reparent_record(ft, txn, child, new_flag, &new_cn->child,
-			/*child_marked=*/ cm != NULL,
-			/*hold_ctx=*/ NULL, /*check_child=*/ true);
 		/*
-		 * 5'. Retire @stop and hand back the NODE flag, not the skip-encoded
-		 *     slot form.
+		 * 5'. Hand back the NODE flag, not the skip-encoded slot form.
 		 *
 		 * ★ THE SKIP FORM IS NOT INVERTIBLE HERE, which is why the caller gets
 		 * the plain one.  A skip value names the CHILD plus the run
@@ -895,11 +371,6 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 		 * to the LIVE ORIGINAL and free that.  The plain flag inverts
 		 * with ft_compressed_node_ptr and cannot.
 		 */
-		if (!stop_held.shared)
-			ft_flip_txn_record_anchor_release(txn, &stop_held,
-				stop_meta);
-		ft_flip_txn_record_retire_anchored(txn, ctx, &stop_held,
-			stop_meta);
 		*stop_prime_ret = new_flag;
 		return 0;
 	}
@@ -913,9 +384,7 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	new_flag = ft_node_flag(new_node, ti);
 	/* A copy keeps the state of @stop (design section 7.4). */
 	ft_rank_copy_state(ft, new_meta, stop_meta);
-	ft_nr_keys_store(ft, new_meta, ft_rekey_cow_nr_keys(stop_meta,
-		ft_rekey_cow_ryw(txn, ryw)),
-		CMM_RELAXED);
+	ft_nr_keys_store(ft, new_meta, ft_nr_keys_get(stop_meta), CMM_RELAXED);
 
 	/*
 	 * 3. Copy children @stop -> @stop', each source slot RESOLVED (frozen
@@ -936,18 +405,19 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 
 		for (i = 0; i < nc; i++) {
 			struct cds_ft_inode_flag *iter, **src_slot;
+			void *resolved;
 			uint8_t v;
 
 			ft_popcount_node_get_ith_pos(type, stop_node, i, &v, &iter);
 			if (!iter)
 				continue;
 			ft_node_get_nth_skip(stop_flag, &src_slot, v, FT_PF_NONE);
-			if (!ft_rekey_cow_slot_value(txn,
-					ft_rekey_cow_ryw(txn, ryw), src_slot,
-					&iter)) {
+			if (!ft_flip_txn_resolve_prio(txn, (void **) src_slot,
+					&resolved)) {
 				ret = -EAGAIN;
 				goto abandon;
 			}
+			iter = (struct cds_ft_inode_flag *) resolved;
 			if (!iter)
 				continue;
 			if (type->popcount_2l)
@@ -966,18 +436,19 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	} else {	/* FT_PIGEON */
 		for (i = 0; i < FT_ENTRY_PER_NODE; i++) {
 			struct cds_ft_inode_flag *iter, **src_slot;
+			void *resolved;
 
 			iter = ft_pigeon_node_get_ith_pos(type, stop_node, i);
 			if (!iter)
 				continue;
 			ft_node_get_nth_skip(stop_flag, &src_slot, (uint8_t) i,
 					FT_PF_NONE);
-			if (!ft_rekey_cow_slot_value(txn,
-					ft_rekey_cow_ryw(txn, ryw), src_slot,
-					&iter)) {
+			if (!ft_flip_txn_resolve_prio(txn, (void **) src_slot,
+					&resolved)) {
 				ret = -EAGAIN;
 				goto abandon;
 			}
+			iter = (struct cds_ft_inode_flag *) resolved;
 			if (!iter)
 				continue;
 			if (type->popcount_2l)
@@ -1002,86 +473,43 @@ int ft_rekey_cow_stop(struct cds_ft *ft, const struct ft_lock_ctx *ctx,
 	/*
 	 * 3b. The CO-LOCATED EXTERNAL CHAIN, if any: the key that ends exactly at
 	 *     @stop.  Its head is APP-OWNED and never copied.  Only the forward
-	 *     pointer moves to the copy, and the head's back edge is recorded
-	 *     like any child's.  ft_reparent_record dispatches on the child
-	 *     kind, so it writes whichever back-channel this group uses:
-	 *      - the cell's parent with the list on;
-	 *      - the head's own prev with it off.
-	 *     There is no mark, because an external head carries no state word
-	 *     (ft_child_state_meta returns NULL for one).
+	 *     pointer moves to the copy.  ft_rekey_cow_stop_record() records
+	 *     the head's back edge.  There is no mark, because an external head
+	 *     carries no state word (ft_child_state_meta returns NULL for one).
 	 */
-	if (stop_meta->external_nodes) {
-		new_meta->external_nodes = stop_meta->external_nodes;
-		if (!defer)
-			ft_reparent_record(ft, txn,
-				(struct cds_ft_inode_flag *)
-					ft_dereference_external(
-						new_meta->external_nodes),
-				new_flag,
-				(struct cds_ft_inode_flag **)
-					&new_meta->external_nodes,
-				/*child_marked=*/ false, /*hold_ctx=*/ NULL,
-				/*check_child=*/ true);
-	}
+	new_meta->external_nodes = stop_meta->external_nodes;
 
 	/*
-	 * 4. MARK each metadata-bearing child + record its SW re-parent onto
-	 *    @stop'.  Iterate the FRESH node's children (post-copy), since a child
-	 *    can have a new slot there.  The mark must precede
-	 *    ft_reparent_record, whose state edge releases it at the commit flip.
+	 * 4. MARK each metadata-bearing child.  The mark must precede its
+	 *    re-parent record, whose state edge releases it at the commit flip.
 	 */
 	if (type->type_class == FT_POPCOUNT) {
 		uint8_t nc = ft_popcount_node_get_nr_child(type, new_node);
 
 		for (i = 0; i < nc; i++) {
-			struct cds_ft_inode_flag *iter, **slot = NULL, **src_slot;
+			struct cds_ft_inode_flag *iter;
 			uint8_t v;
 
 			ft_popcount_node_get_ith_pos(type, new_node, i, &v, &iter);
 			if (!iter)
 				continue;
-			ft_node_get_nth_skip(new_flag, &slot, v, FT_PF_NONE);
-			ft_node_get_nth_skip(stop_flag, &src_slot, v, FT_PF_NONE);
-			ret = defer ? ft_rekey_cow_mark_child(ft, &cctx, txn,
-				iter, marks, &nm, nr_marks) :
-				ft_rekey_cow_reparent_child(ft, ctx, &cctx, txn,
-				ft_rekey_cow_ryw(txn, ryw),
-				iter, new_flag, slot, src_slot, fresh,
+			ret = ft_rekey_cow_mark_child(ft, &cctx, txn, iter,
 				marks, &nm, nr_marks);
 			if (ret)
 				goto abandon;
 		}
 	} else {	/* FT_PIGEON */
 		for (i = 0; i < FT_ENTRY_PER_NODE; i++) {
-			struct cds_ft_inode_flag *iter, **slot = NULL, **src_slot;
+			struct cds_ft_inode_flag *iter;
 
 			iter = ft_pigeon_node_get_ith_pos(type, new_node, i);
 			if (!iter)
 				continue;
-			ft_node_get_nth_skip(new_flag, &slot, (uint8_t) i, FT_PF_NONE);
-			ft_node_get_nth_skip(stop_flag, &src_slot, (uint8_t) i,
-					FT_PF_NONE);
-			ret = defer ? ft_rekey_cow_mark_child(ft, &cctx, txn,
-				iter, marks, &nm, nr_marks) :
-				ft_rekey_cow_reparent_child(ft, ctx, &cctx, txn,
-				ft_rekey_cow_ryw(txn, ryw),
-				iter, new_flag, slot, src_slot, fresh,
+			ret = ft_rekey_cow_mark_child(ft, &cctx, txn, iter,
 				marks, &nm, nr_marks);
 			if (ret)
 				goto abandon;
 		}
-	}
-
-	/*
-	 * 5. Retire @stop (SW fenced tombstone {LOCK|snap -> TOMBSTONE|snap}).
-	 *    Not registered -- the caller's sweep owns clearing (marks[0]).
-	 */
-	if (!defer) {
-		if (!stop_held.shared)
-			ft_flip_txn_record_anchor_release(txn, &stop_held,
-				stop_meta);
-		ft_flip_txn_record_retire_anchored(txn, ctx, &stop_held,
-			stop_meta);
 	}
 
 	*stop_prime_ret = new_flag;
@@ -1099,8 +527,7 @@ out:
 }
 
 /*
- * Make the records which ft_rekey_cow_stop() left out with @defer.  They
- * come in the order it uses without @defer:
+ * Make the records of the copy which ft_rekey_cow_stop() built, in this order:
  *  - the back edge of the co-located external chain, if any;
  *  - the re-parent of each child of @new_flag;
  *  - the release and the retire of @stop_flag.
@@ -1836,22 +1263,6 @@ int ft_rekey_splice_pos_brackets(struct cds_ft *ft, const uint8_t *dst_ord,
  * That move then failed differently or, worse, succeeded.
  */
 #define FT_REKEY_UNCOVERED	(-EDOM)
-/*
- * The "no COW needed" return of ft_rekey_merge_cow_publish_parent.  The src
- * DETACH relocates the parent of the dst attach point (same-parent splice).
- * The caller publishes normally.  After the detach, it checks that the fold
- * happened.
- */
-#define FT_REKEY_WITNESS_BY_DETACH	1
-/*
- * The "not yet" return of the same function.  The frame is ON the source
- * path, so the COW must run AFTER the src detach.  It then reads the detach's
- * edits out of the descriptor (ft_rekey_merge_cow_after_decide).  The helper
- * recorded the frame.  The caller runs ft_rekey_merge_cow_after_detach once
- * ft_detach_node returns.
- */
-#define FT_REKEY_COW_AFTER_DETACH	2
-
 /*
  * WHAT THE CLIMB-ARMED FOLD WRITES INTO @graft_c'S ONE SLOT.
  *
@@ -2689,9 +2100,7 @@ void ft_rekey_marks_to_txn(struct ft_flip_txn *txn,
  *     byte of @src_len.  So the path has at most @src_len + 1 nodes,
  *     plus a trailing compressed node;
  *   - each glue, at its current capacity:
- *     - its deferred re-parents, plus one for each of the merge's two
- *       COW helpers (ft_rekey_merge_cow_publish_parent,
- *       ft_rekey_merge_cow_after_detach);
+ *     - its deferred re-parents, plus two;
  *     - its fenced retires;
  *     - its publish parent, publish grandparent and split node.
  *     A glue not yet built counts at its floor.  No non-merge arm grows
@@ -2730,47 +2139,6 @@ bool ft_rekey_reserve_lockset(struct ft_flip_txn *txn,
 	return ft_flip_txn_reserve_lockset(txn, n);
 }
 
-#if defined(DEBUG_RCU) || defined(CONFIG_RCU_DEBUG)
-/*
- * THE DST-FRESHNESS OBLIGATION'S REACH COUNTERS.  The publish-time
- * checks below pin the invariant the BARE-HEAD src leg rests on:
- * "every move publishes a fresh library node at the destination attach
- * point".  A check that is compiled in but never REACHED proves nothing
- * about it.  So count how often each arm is reached, and report at
- * exit.  A green run can then state "asked N times, never wrong"
- * instead of "never failed".  The arms are:
- *   [0] the MERGE arm's union node M, checked fresh in every build;
- *   [1] the NOSPLIT graft's new attach node (the relocated attach
- *       parent, or the branch it built), checked in every build;
- *   [2] the same-parent splice served by the src DETACH's relocation
- *       (FT_REKEY_WITNESS_BY_DETACH).  Its witness is a fold which the
- *       caller re-checks after the detach, in every build;
- *   [3] the merge publish whose parent copy is made after the src
- *       detach (FT_REKEY_COW_AFTER_DETACH).
- * The counters use the same guard as urcu_assert_debug, so they exist
- * in a debug build only.  A release build still runs the checks of
- * arms [0], [1] and [2], without counting them.
- */
-static unsigned long ft_rekey_dst_fresh_reach[4];
-
-static void ft_rekey_dst_fresh_fini(void) __attribute__((destructor));
-static void ft_rekey_dst_fresh_fini(void)
-{
-	if (!ft_rekey_dst_fresh_reach[0] && !ft_rekey_dst_fresh_reach[1] &&
-			!ft_rekey_dst_fresh_reach[2] && !ft_rekey_dst_fresh_reach[3])
-		return;
-	fprintf(stderr, "FT REKEY DST-FRESHNESS REACH: merge_union=%lu "
-		"graft_recompact=%lu same_parent_detach=%lu post_detach_cow=%lu\n",
-		ft_rekey_dst_fresh_reach[0], ft_rekey_dst_fresh_reach[1],
-		ft_rekey_dst_fresh_reach[2], ft_rekey_dst_fresh_reach[3]);
-	fflush(stderr);
-}
-
-# define FT_REKEY_DST_FRESH_REACH(arm) uatomic_inc(&ft_rekey_dst_fresh_reach[arm])
-#else
-# define FT_REKEY_DST_FRESH_REACH(arm) do { } while (0)
-#endif
-
 /*
  * ft-lifecycle.h is included AFTER this unit, and the repair below needs the
  * scope-less form.  One declaration, one definition, one TU.
@@ -2807,866 +2175,6 @@ bool ft_rekey_len_change_overflows(const struct cds_ft *ft,
 }
 
 #ifdef FEATURE_FT_MERGE
-/*
- * The frame ft_rekey_merge_cow_publish_parent defers to after the src detach
- * (see ft_rekey_merge_cow_after_decide).
- */
-struct ft_rekey_cow_after {
-	bool armed;
-	struct cds_ft_inode_flag *cow_nf, *cow_pnf, **cow_slot;
-	struct cds_ft_inode_flag **cow_pslot;	/* The slot that holds @cow_pnf. */
-};
-
-/*
- * Is (@cow_nf, republished into @cow_pnf's slot) a frame that cow_stop and
- * the publish can take TODAY?  It needs both:
- *   - a PLAIN INTERNAL node (POPCOUNT / PIGEON).  A COMPRESSED one is a run.
- *     Republishing a run means re-encoding the SKIP_X dual in ITS parent and
- *     handing the glue a skip-encoded top.  The back edge of such a top
- *     inverts to the node this commit retires.
- *   - a parent the publish can write.  NULL is the root's, and its slot
- *     takes the ft_flip_txn_record_root route.  A plain parent takes one
- *     store.  A run parent takes two: its child word, and the SKIP_X dual
- *     in the run's own parent.  Each caller resolves a SKIP_X word to the
- *     run's own flag first.  Before the commit, it holds the dual's word
- *     with ft_rekey_frame_hold_dual, whose back-pointer check validates
- *     that resolve.
- */
-static inline
-bool ft_rekey_cow_frame_ok(struct cds_ft_inode_flag *cow_nf,
-		struct cds_ft_inode_flag *cow_pnf)
-{
-	unsigned int pti;
-
-	if (ft_node_external(cow_nf) || ft_node_compressed(cow_nf))
-		return false;
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-	if (ft_node_skip_compressed(cow_nf))
-		return false;
-	if (cow_pnf && ft_node_skip_compressed(cow_pnf))
-		return false;
-#endif
-	if (cow_pnf && ft_node_external(cow_pnf))
-		return false;
-	pti = ft_node_type(cow_nf);
-	return ft_types[pti].type_class == FT_POPCOUNT ||
-		ft_types[pti].type_class == FT_PIGEON;
-}
-
-/*
- * Hold the word of the SKIP_X dual that a publish into the run @run_nf
- * re-encodes.  The publish parks a store in the dual, and a park does not
- * arbitrate, so the op must hold that word.  @run_slot is the slot that
- * held the run when the descent passed it.  The caller holds the run's own
- * lock.
- *
- * The dual is a slot of the run's parent, so its lock is that parent's
- * node lock.  This function and the publish both find the dual through
- * the run's back-pointer.  The run's lock keeps the back-pointer stable.
- * If it does not name @run_slot, a peer re-homed the run after the descent,
- * and the frame chosen from that descent is stale: retry.
- *
- * ☠ THE CALLER MUST KEEP EVERY PEER WRITER OUT from the descent to the
- * commit, as a rekey does ("NO PEER WRITER RUNS DURING A REKEY").  Two
- * reads come before the parent's lock and are not checked again under it:
- * the raw load of *dual, and the parent's identity, taken from a second,
- * separate load of the back-pointer.  Only that exclusion keeps them true.
- * A point-op caller would have to read the back-pointer and *dual again
- * under the parent's lock.  It would also have to load *dual with
- * ft_load_resolved, as the graft does (ft-graft.h).
- *
- * The hold goes to @txn, with a release record: the flip releases it.  A
- * shared acquire is not handed over: the op's first acquire owns that
- * release.  When the hold runs before the detach, the detach of the same
- * commit may relocate the run's parent.  Its acquire of that word finds it
- * held by this op.  Its copy re-parents the run with a record.
- * _ft_publish_to_parent reads that record (read-your-own-writes),
- * so it writes the dual in the copy.
- *
- * Return 0 when the dual's word is held, or when the run's slot holds no
- * SKIP_X dual.  Return -EAGAIN to retry.
- */
-static
-int ft_rekey_frame_hold_dual(struct cds_ft *ft, struct ft_flip_txn *txn,
-		struct ft_op *optxn, struct ft_glue *glue,
-		struct cds_ft_inode_flag *run_nf,
-		struct cds_ft_inode_flag **run_slot)
-{
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-	struct cds_ft_metadata *run_meta = cds_ft_item_to_metadata(
-		(struct cds_ft_inode *) ft_compressed_node_ptr(run_nf));
-	struct cds_ft_inode_flag **dual = ft_get_parent_slot(run_meta, ft);
-	struct cds_ft_inode_flag *gp;
-	struct cds_ft_metadata *gp_meta;
-	struct ft_lock_ctx ctx;
-	struct ft_held_anchor h;
-
-	if (dual != run_slot)
-		return FT_REKEY_EAGAIN();
-	/*
-	 * Load *dual raw.  _ft_publish_to_parent_meta_at (ft-helpers.h)
-	 * tests *skip_slot the same way before it parks the dual.  If the
-	 * two tests disagree, the publish parks without this hold.  Change
-	 * both loads together.
-	 */
-	if (!dual || !ft_node_skip_compressed(*dual))
-		return 0;
-	/*
-	 * A run is never the root (root-is-internal invariant,
-	 * ft-helpers.h), so its dual is a slot of a node, never &ft->root.
-	 * If the invariant breaks, the trie is corrupt: stop in every build.
-	 */
-	if (caa_unlikely(dual == (struct cds_ft_inode_flag **) &ft->root))
-		ft_root_internal_fatal(ft, "rekey frame dual", run_nf, dual);
-	gp = ft_parent_node(ft_load_resolved(run_meta->parent_word));
-	gp_meta = gp ? ft_flag_to_metadata(ft, gp) : NULL;
-	if (!gp_meta)
-		return FT_REKEY_EAGAIN();
-	ft_lock_ctx_init(&ctx, txn, optxn);
-	ctx.held.glue = glue;
-	if (ft_acquire_member(ft, &ctx, gp, gp_meta, &h,
-			ft_lock_ctx_plain(&ctx)))
-		return FT_REKEY_EAGAIN();
-	if (!h.shared) {
-		/* @h dies with this frame, so link no silencer. */
-		(void) ft_flip_txn_lock_own_frame(txn, &h, true);
-		ft_flip_txn_record_anchor_release_held(txn, h.lock);
-	}
-	glue->publish_gp_dual_held = true;
-#else
-	(void) ft;
-	(void) txn;
-	(void) optxn;
-	(void) glue;
-	(void) run_nf;
-	(void) run_slot;
-#endif
-	return 0;
-}
-
-/*
- * THE FRAME THE SOURCE PATH CROSSES IS COPIED AFTER THE DETACH.
- *
- * The COW above runs during the merge BUILD, before the src detach.  That is
- * the right order for a frame OFF the source path.  The detach never writes
- * into such a frame.  If the detach relocates the frame's PARENT, the
- * announced publish (@pending_pub_slot) is folded into that copy.
- *
- * On the source path it is the wrong order.  The detach DEL-recompacts the
- * src junction J and publishes the fresh J' INTO J'S PARENT'S SLOT.  When
- * that parent is the frame, a copy taken earlier carries the retired J, and
- * the detach's store lands in the body this COW retires.  This was MEASURED
- * on the root frame with the gate simply lifted:
- *   - a head's back edge naming the dead root (`head prev != owner`);
- *   - a stale skip word walking a reader into a NULL parent
- *     (ft_skip_reanchor);
- *   - an SW/MW kind conflict under rank stats (under the MCAS engine).
- * Even a junction two levels down reaches the frame, through the detach's
- * -count walk.  That walk lands on the live word, and a copy taken before it
- * loses it.
- *
- * And EVERY source path crosses the ROOT.  The root frame is a dst head
- * hanging off the root, or off a run that does.  It was 6 of the 9 shapes
- * the corpus still refused here.  It is therefore never a pre-detach COW.
- * The same arm serves the deeper pass-through (src junction strictly BELOW
- * the frame), which used to be refused by design.
- *
- * So this arm only DECIDES here and records the frame (@after).  The caller
- * runs the COW after ft_detach_node, through ft_rekey_cow_stop's @ryw mode.
- * In that mode the copy loop and the re-parent sweep read this commit's own
- * records back out of the descriptor.
- *
- * The pending publish is ANNOUNCED for the detach.  If the detach relocates
- * the frame after all, its fold is the witness and the caller detects it.
- * The publish is NOT deferred to the glue.  A queued back edge aimed at a
- * node this commit retires is exactly the stale-top defect the same-path
- * class met.  The copy's own sweep re-homes the top.
- *
- * WHAT THE TOP MAY BE.  One of:
- *   - the splice's own live head (verbatim, the slot already holds it);
- *   - a GLUE-BUILT fresh node the merge wrapped (a dst ending inside a run
- *     over the head: `{ccb} + rekey_merge(dst "cc", src "aa")`).  The copy
- *     loop folds it into the slot in place of the child it replaces.  The
- *     sweep wires it with a plain store.
- * @merged_plain is that node's PLAIN flag.  The slot form is skip-encoded.
- * A skip word cannot be identified against the glue's built set, and its
- * parent cannot be set through the one-hop decode.  The node's parent is
- * wired NOW, while the frame is still the live parent.  The detach may fold
- * the publish into a copy of its own.  That copy's sweep then records the
- * re-home from the word as it stands, and a later plain store would put the
- * dead parent back.
- *
- * A frame whose parent is a run is published into that run: its child
- * word, plus the SKIP_X dual in the run's parent.  This is the same
- * publish as off the source path (ft_rekey_frame_hold_dual).  It finds the
- * dual after the detach, through the run's back-pointer, and reads this
- * commit's own records.  So when the detach relocates the run's parent,
- * the dual lands in that copy.  The detach never rewrites the run itself.
- * The source junction is below the frame, so the frame keeps all its
- * children, and no collapse reaches above it.
- *
- * The frame is refused when it would be the moved top ITSELF (@cow_depth at
- * or past the src key: a destination inside its own source).  A frame that
- * is itself a run is refused by ft_rekey_cow_frame_ok.
- */
-static
-int ft_rekey_merge_cow_after_decide(struct cds_ft *ft,
-		const struct ft_descent *d_dst, struct ft_glue *glue,
-		struct cds_ft_inode_flag *merged_pub,
-		struct cds_ft_inode_flag *merged_plain,
-		struct cds_ft_inode_flag *cow_nf,
-		struct cds_ft_inode_flag *cow_pnf,
-		struct cds_ft_inode_flag **cow_slot,
-		struct cds_ft_inode_flag **cow_pslot,
-		unsigned int cow_depth,
-		size_t src_len, struct ft_rekey_cow_after *after)
-{
-	/*
-	 * The whole argument below is "the detach's edits are RECORDS in the
-	 * descriptor".  That holds because a bulk op never edits in place
-	 * (ft-helpers.h).
-	 */
-	if ((size_t) cow_depth >= src_len)
-		return FT_REKEY_UNCOVERED;
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-	if (cow_pnf && ft_node_skip_compressed(cow_pnf))
-		cow_pnf = ft_resolve_skip_compressed(ft, cow_pnf);
-#endif
-	if (!ft_rekey_cow_frame_ok(cow_nf, cow_pnf))
-		return FT_REKEY_UNCOVERED;
-	if (merged_pub != d_dst->nf) {
-		if (ft_node_skip_compressed(merged_plain) ||
-				ft_node_external(merged_plain) ||
-				!ft_glue_is_fresh(ft, glue, merged_plain))
-			return FT_REKEY_UNCOVERED;
-		ft_set_parent(ft, merged_plain, d_dst->up[0].nf, d_dst->nfp);
-	} else if (!ft_node_external(merged_pub))
-		return FT_REKEY_UNCOVERED;
-	after->armed = true;
-	after->cow_nf = cow_nf;
-	after->cow_pnf = cow_pnf;
-	after->cow_slot = cow_slot;
-	after->cow_pslot = cow_pslot;
-	return FT_REKEY_COW_AFTER_DETACH;
-}
-
-/*
- * W5: the destination attach point did not move, so MOVE ITS PARENT.
- *
- * COW @d_dst->up[0].nf to a fresh address.  @d_dst->up[0].nf is the immediate
- * internal parent of the node the merge attached to.  Republish the copy in
- * its parent's slot.  When the attach slot's parent is a run, the frame is
- * the run's parent (see the frame selection below).  Every child keeps its
- * address.  The copy is verbatim, except that a glue-built top replaces the
- * child in the attach slot.  Only one thing changes for a reader: the identity
- * of the node a descent passes THROUGH on its way to the merged chain.  That
- * identity is the whole product.  It is what the two-descent witness of the
- * rekey-coherent reader observed.
- *
- * ☞ WHY THE WITNESS IS OWED HERE AT ALL.  The caller's exit is taken exactly
- * when the union's top is no fresh node that a reader visits.  It is either
- * the live app-owned head of a duplicate-chain splice, or a glue-built run,
- * which the witness skips.  The dst path down to the top then has no fresh
- * address.  Take a later insert on that same chain.  A reader looking up the
- * ORIGINAL SRC key could find it, at a location the move was supposed to have
- * vacated.  A torn descent would match a clean one, and the two-descent scheme
- * would have nothing to disagree about.
- *
- * ☠ THE PRIMITIVE IS ft_rekey_cow_stop.  THE TWO OBVIOUS ALTERNATIVES BOTH
- * FAIL.  This was measured, not reasoned:
- *  - ft_node_replace_ptr DOES NOT RELOCATE HERE.  It rebuilds a node only
- *    when the node's SHAPE must change.  The splice shape replaces one slot
- *    with the value it already holds (@merged_pub == the old child), which
- *    leaves nothing to do.  So it returns 0 with the LIVE node back and
- *    serves zero.
- *  - FT_RECOMPACT_RELOCATE publishes and re-parents children EAGERLY.  Its
- *    own contract calls that a "point of no return".  So it cannot build a
- *    copy for a commit that has not happened yet.
- * cow_stop is the one that fits:
- *  - it gives a fresh address;
- *  - it RECORDS the children's back edges and does not store them;
- *  - it retires @stop;
- *  - the caller does the publish.
- *
- * SCOPE.  Which frames this function copies TODAY:
- *  - A PLAIN INTERNAL frame (POPCOUNT / PIGEON) is copied.  A frame that is
- *    a run is refused.  Republishing a run means re-encoding the SKIP_X dual
- *    in ITS parent and handing the glue a skip-encoded top.  The back edge of
- *    such a top inverts to the node this commit retires (☞ ft_glue_is_fresh's
- *    header).
- *  - The frame's parent may be a plain node or a run.  A run parent takes
- *    two stores.  One is its child word.  The other is the SKIP_X dual in
- *    the run's parent.  ft_rekey_frame_hold_dual holds the word of that
- *    dual.
- *  - A frame under a run which hangs from the root node is copied too.
- *    The dual is then a slot of the root node: a run is never the root
- *    (root-is-internal invariant, ft-helpers.h).
- *  - A root frame (no parent node) is not copied here.  It is on every
- *    source path, so ft_rekey_merge_cow_after_detach copies it.
- *
- * @marks is this frame's.  The merge arm reaches here having taken none (the
- * src-side cow_stop runs only on the !merge_dst arms).  So cow_stop starts at
- * index 0, and the caller's sweep covers what it takes.
- */
-static
-int ft_rekey_merge_cow_publish_parent(struct cds_ft *ft,
-		struct ft_descent *d_dst, struct ft_flip_txn *txn,
-		struct ft_op *optxn, struct ft_glue *glue,
-		struct cds_ft_inode_flag *merged_pub,
-		const uint8_t *src_ord, size_t src_len, const uint8_t *dst_ord,
-		struct cds_ft_inode_flag *src_pnf,
-		struct cds_ft_inode_flag *merged_plain,
-		struct ft_rekey_cow_after *after, bool *frame_above_pnf,
-		struct ft_held_anchor *marks, unsigned int *nr_marks,
-		struct cds_ft_inode_flag **pp_prime_ret,
-		struct cds_ft_inode **pp_old_ret)
-{
-	struct ft_lock_ctx gctx, cctx;
-	struct ft_held_anchor gph;
-	struct cds_ft_metadata *gp_meta, *pp_meta;
-	struct cds_ft_inode_flag *pp_prime = NULL;
-	/*
-	 * THE FRAME THAT MOVES.  It has three parts:
-	 *   - the node this arm COWs (@cow_nf, at @cow_depth);
-	 *   - the parent it is republished into (@cow_pnf);
-	 *   - the slot there (@cow_slot).
-	 * See the selection below.
-	 */
-	struct cds_ft_inode_flag *cow_nf, *cow_pnf, **cow_slot;
-	struct cds_ft_inode_flag **cow_pslot;	/* The slot that holds @cow_pnf. */
-	unsigned int cow_depth;
-	unsigned int fk;	/* The frame is d_dst->up[fk]. */
-	bool via_run, on_src_path, fold_top;
-	int ret;
-
-	*frame_above_pnf = false;
-	if (!d_dst->up[0].nf || !d_dst->nfp || !d_dst->up[0].slot)
-		return FT_REKEY_UNCOVERED;
-	/*
-	 * ☞ THE NODE THAT MOVES IS THE NEAREST PLAIN ANCESTOR OF THE ATTACH
-	 * SLOT, not necessarily the slot's owner.  The old two-descent
-	 * witness hashed the PLAIN nodes a descent enters.  A compressed run is
-	 * skipped over by its SKIP_X word and
-	 * never visited.  (In no-skip mode a fresh run alone would still
-	 * leave every visited node where it was.)  So relocating the run
-	 * gives a reader nothing to notice.
-	 *
-	 * A leaf with no sibling at its last byte hangs off exactly such a
-	 * run.  This is the ordinary shape.  It was 4 of the 10 shapes the
-	 * corpus still refused here.  For it the COW goes ONE LEVEL UP: the
-	 * run's parent, republished into ITS parent's slot.  The run is then
-	 * an ordinary child of the copied node.  Its re-parent (parent word
-	 * plus skip anchor) is the same kind-dispatched record every other
-	 * child takes in ft_rekey_cow_stop's sweep.  Everything below is
-	 * written against this frame, never against the parent up[0] directly.
-	 */
-	via_run = ft_node_compressed(d_dst->up[0].nf);
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-	via_run = via_run || ft_node_skip_compressed(d_dst->up[0].nf);
-#endif
-	fk = via_run ? 1 : 0;
-	cow_nf = d_dst->up[fk].nf;
-	cow_depth = d_dst->up[fk].depth;
-	cow_pnf = d_dst->up[fk + 1].nf;
-	cow_pslot = d_dst->up[fk + 1].slot;
-	cow_slot = d_dst->up[fk].slot;
-	if (!cow_nf || !cow_slot)
-		return FT_REKEY_UNCOVERED;
-	/* A run parent takes the two-store publish (ft_rekey_cow_frame_ok). */
-	*frame_above_pnf = via_run;
-	/*
-	 * ☑ A ROOT FRAME (@cow_pnf NULL, the slot &ft->root) IS NOT REFUSED
-	 * HERE.  It is on every source path, so it takes the post-detach arm
-	 * below (ft_rekey_merge_cow_after_decide).  It never takes the COW
-	 * this function runs.  Three failures used to be measured against a
-	 * naive relaxation of this gate:
-	 *   - a head's back edge naming the dead root;
-	 *   - a stale skip word walking a reader into a NULL parent;
-	 *   - an SW/MW kind conflict under rank stats.
-	 * Their cause was the pre-detach copy carrying the child the detach
-	 * then retired.  The post-detach arm exists to avoid that.
-	 */
-	on_src_path = (size_t) cow_depth <= src_len &&
-		!memcmp(src_ord, dst_ord, (size_t) cow_depth);
-	/*
-	 * ☠ THE COPY IS VERBATIM, so the attach slot must ALREADY hold what the
-	 * merge wants published there.  That is the splice shape and only the
-	 * splice shape: @merged_pub == the value the slot has.  The other way
-	 * of reaching this exit is a merge that DID build a node, but whose
-	 * freshness this gate cannot see.  The copy would then carry the
-	 * SUPERSEDED child and lose the built one.  So that case keeps the
-	 * refusal.
-	 *
-	 * A GLUE-BUILT top is the exception: a dst ending inside the head's
-	 * key, wrapped by ft_merge_wrap_prefix.  The copy loop folds the
-	 * announced publish into the attach slot.  A frame off the src path
-	 * is copied here, before the detach.  A frame on the path is copied
-	 * after it (ft_rekey_merge_cow_after_decide).  When the parent is a run
-	 * (@via_run), the frame is the run's parent and does not hold the
-	 * attach slot.  So it keeps the verbatim rule.
-	 *
-	 * ft_glue_is_fresh answers a SKIP_X form as of the commit.  Given a
-	 * form read from a live slot, it can find a fresh copy and call the
-	 * live node fresh.  That cannot happen at the three sites which test
-	 * @merged_plain: this one, the source-path arm below and
-	 * ft_rekey_merge_cow_after_decide.  Each refuses a SKIP_X
-	 * @merged_plain before the call.  And their glue is the rekey's main
-	 * glue.  It is record_only, so ft_glue_skip_child_edge returns NULL
-	 * there.
-	 */
-	if (merged_pub != d_dst->nf && (via_run ||
-			ft_node_skip_compressed(merged_plain) ||
-			ft_node_external(merged_plain) ||
-			!ft_glue_is_fresh(ft, glue, merged_plain)))
-		return FT_REKEY_UNCOVERED;
-	/*
-	 * ☠ THE RELOCATED NODE MUST NOT BE ON THE SOURCE PATH.  Every node the
-	 * src key descends through belongs to the DETACH.  The detach
-	 * DEL-recompacts the src junction and climbs from there.  So a node
-	 * this frame has COW'd and RETIRED would be relocated a second time,
-	 * by another owner, inside the same commit.
-	 *
-	 * ☠ AND THE CORPUS CANNOT SEE THIS.  Its 3000 shapes are 13/14
-	 * `same_parent = 0` at this exit, and the one exception is refused
-	 * for another reason.  So the whole class was untested until
-	 * Mathieu's own dedicated case ran: {ab, ac} + rekey_merge(dst "ac",
-	 * src "ab").  This is the LAST-BYTE move, which he named as the shape
-	 * the witness exists for.  It is a clean refusal before this change.
-	 * After it, it SPINS and allocates as it goes.  Generated corpora are
-	 * a sample, not a cover.
-	 *
-	 * The test is the KEYS, not the nodes.  A descent is deterministic.
-	 * So the src path reaches the parent exactly when both hold:
-	 *   - the src key is long enough to get to the parent's depth;
-	 *   - it agrees with the dst key on every byte down to that depth.
-	 * That subsumes the same-parent case (@d_src.up[0].nf ==
-	 * @d_dst.up[0].nf).  It also catches the deeper src that only PASSES
-	 * THROUGH the parent on its way down.
-	 *
-	 * A src ENDING above the parent is left in.  Its junction is an
-	 * ancestor, and the detach climbs AWAY from the parent.  A recompaction
-	 * of the publish grandparent is already handled: ft_glue_set_publish
-	 * announces the pending publish so that copy carries it
-	 * (@pending_pub_slot).
-	 */
-	if (on_src_path) {
-		/*
-		 * ☑ THE SAME-PARENT SPLICE IS SERVED BY THE DETACH, NOT BY A
-		 * COW.  This is the case where the src junction IS the parent
-		 * (last-byte move: {ab, ac}, dst "ac", src "ab").  The detach
-		 * removes the src byte from the parent.  With in-place mutation
-		 * off, it also relocates the parent, in one of two ways:
-		 *   - a DEL recompaction to a fresh copy;
-		 *   - the skip-mode COLLAPSE into a fresh run, for a node
-		 *     left with one child and no keys.
-		 * Either is the address-witness the old two-descent scheme
-		 * needed.  Both FOLD the caller's pending forward publish into
-		 * the fresh node (@pending_pub_slot).  So the caller just
-		 * publishes normally and verifies @pending_pub_folded after the
-		 * detach.  A COW of the parent on top of that is the measured
-		 * HANG (two owners relocating one node in one commit).
-		 *
-		 * ☠ BOTH EASY READINGS OF THIS ARM WERE WRONG ONCE.
-		 * Publishing normally was tried, and verify went red in all
-		 * four modes.  The witness was not missing.  The fold's
-		 * substitution assumed a FRESH top and plain-stored the live
-		 * head's back edge.  The glue's queued entry then re-aimed
-		 * that edge at the dead boundary.  See @pending_top_live at
-		 * ft_chain_compress_fused and the matching skip in
-		 * ft_glue_apply_deferred.
-		 *
-		 * The DEEPER src that only passes THROUGH the frame (its
-		 * junction is below) is the POST-DETACH arm.  The detach
-		 * publishes its fresh junction INTO the frame's slot.  So
-		 * the frame is copied afterwards, with that store in it.
-		 * ☞ ft_rekey_merge_cow_after_decide.  So is the root, which
-		 * every source path crosses.
-		 */
-		if (src_pnf != cow_nf)
-			return ft_rekey_merge_cow_after_decide(ft, d_dst, glue,
-					merged_pub, merged_plain, cow_nf, cow_pnf,
-					cow_slot, cow_pslot, cow_depth, src_len,
-					after);
-		/*
-		 * ☞ WHAT THIS ARM ADMITS, STATED RATHER THAN INHERITED.  It
-		 * returns ahead of the COW arm's gates below.  Those gates
-		 * are the COW's (a compressed grandparent, the type class
-		 * the copy loop handles).  The detach is type-generic and
-		 * leaves the grandparent alone.  Two things ARE load-bearing
-		 * here and are pinned:
-		 *
-		 *  - THE TOP IS AN APP-OWNED EXTERNAL HEAD.  That is what a
-		 *    splice hands back.  It is also what makes the live-top
-		 *    fold downstream sound.  A head carries no state word,
-		 *    so:
-		 *      - no lock mark rides the glue's queued entry that
-		 *        ft_glue_apply_deferred now drops (asserted there);
-		 *      - no compressed absorption can free it
-		 *        (ft_chain_compress_fused gates its absorb on
-		 *        identity).
-		 *    A live METADATA-bearing top is not a shape any armer
-		 *    produces.  Refuse it rather than find out.
-		 *  - THE PARENT IS A PLAIN INTERNAL.  A same-parent junction has
-		 *    at least two children, so it cannot be a run or a run's
-		 *    skip word.  This is vacuous today.  It is stated so
-		 *    that the widening is visible.
-		 */
-		/*
-		 * ...and VERBATIM: the slot must already hold @merged_pub.
-		 * The post-detach arm's fold of a glue-built top is its own:
-		 * its copy loop and sweep name the wrapper by what it
-		 * encodes.  The detach's recompaction resolves a folded skip
-		 * word through the head's back-pointer.  That back-pointer
-		 * still names the run the wrapper replaces.  This is the
-		 * parked child_ident item.  It is seed 2069 of the corpus,
-		 * dst "accc" src "aa", which showed:
-		 *   - a dangling skip slot;
-		 *   - a reader walking off the root;
-		 *   - a kind conflict under rank stats.
-		 */
-		if (merged_pub != d_dst->nf) {
-			/*
-			 * ...OR A GLUE-BUILT WRAPPER over the spliced head.
-			 * The dst ends inside a run over the head (seed
-			 * 2069, dst "accc" src "aa").  The wrapper is folded
-			 * into the DEL recompaction of the frame.  It is
-			 * re-homed there by its PLAIN flag
-			 * (@pending_pub_plain).
-			 *
-			 * A non-root frame left with one child and no key
-			 * is COLLAPSED instead (ft_chain_compress_fused).
-			 * The merged run absorbs the wrapper.  It also
-			 * finds the wrapper by @pending_pub_plain.
-			 *
-			 * Three shapes stay refused:
-			 *   - a run frame (the deep fold);
-			 *   - anything the glue did not build;
-			 *   - a frame ABOVE the attach slot's parent.  The
-			 *     test above refuses it (@via_run).
-			 * For the last one, the fold cannot reach a slot two
-			 * levels down.  The subsumption that then replaces
-			 * the fold skips the forward store.  That is right
-			 * only when the slot already holds the top.
-			 */
-			if (ft_node_skip_compressed(merged_plain) ||
-					ft_node_external(merged_plain) ||
-					!ft_glue_is_fresh(ft, glue, merged_plain))
-				return FT_REKEY_UNCOVERED;
-		} else if (!ft_node_external(merged_pub))
-			return FT_REKEY_UNCOVERED;
-		if (ft_node_external(cow_nf) || ft_node_compressed(cow_nf))
-			return FT_REKEY_UNCOVERED;
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-		if (ft_node_skip_compressed(cow_nf))
-			return FT_REKEY_UNCOVERED;
-#endif
-		/*
-		 * Through a run, the src detach COLLAPSES the shared
-		 * ancestor into the run.  The pending publish is armed at
-		 * the run's child slot.  It is then the DEEP fold
-		 * (ft_chain_compress_deep_pending).  The live-top identity
-		 * test of that fold is the one @pending_top_live already
-		 * carries for it.
-		 */
-		return FT_REKEY_WITNESS_BY_DETACH;
-	}
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-	if (cow_pnf && ft_node_skip_compressed(cow_pnf))
-		cow_pnf = ft_resolve_skip_compressed(ft, cow_pnf);
-#endif
-	if (!ft_rekey_cow_frame_ok(cow_nf, cow_pnf))
-		return FT_REKEY_UNCOVERED;
-	pp_meta = ft_flag_to_metadata(ft, cow_nf);
-	if (!pp_meta)
-		return -EAGAIN;
-	/*
-	 * ☑ A CO-LOCATED EXTERNAL CHAIN ON THE PARENT IS IN SCOPE.  This is
-	 * the first caller that ever reached cow_stop's arm for one.  So
-	 * cow_stop's two statements about itself could finally be
-	 * adjudicated:
-	 *   - the SCOPE note lists "a co-located external list" under the
-	 *     TODO that "still needs recompact's extra arms";
-	 *   - the inline comment at the arm says it is in scope, "one
-	 *     forward pointer to copy plus one back edge to record, the
-	 *     same shape as a child".
-	 * MEASURED: the INLINE one is right.  The key set, the chain and
-	 * cds_ft_verify are clean on {acbb,cb,a,c,abc,cc} +
-	 * rekey_merge(dst "cc", src "acbb"), in all four rank/list modes.
-	 *
-	 * ☠ AND I BRIEFLY BELIEVED THE OPPOSITE ON A CONFOUNDED TEST.
-	 * Refusing a co-located parent here made a `head prev != owner` red
-	 * disappear.  That looked like a mechanism, and it was not.  The red
-	 * came from the @pending_pub_folded misuse below.  The OLD parent
-	 * stayed published, so verify walked it and found the chain naming
-	 * the copy.  Refusing the co-located shape only removed the one SEED
-	 * that reached the misuse from this side.  A refusal that deletes
-	 * the one seed in a class tests the seed, not the mechanism.
-	 */
-	/*
-	 * The copy and its publish edge both need room.  Take it BEFORE the
-	 * COW.  A full glue is then a clean refusal, not a copy with nowhere
-	 * to go.
-	 */
-	if (glue->nr_built + 1 > glue->cap_built ||
-			glue->nr_deferred + 1 > glue->cap_deferred) {
-		if (ft_glue_reserve(glue, glue->nr_built + 1,
-				glue->nr_deferred + 1, glue->cap_free,
-				glue->cap_splices))
-			return -ENOMEM;
-	}
-	/*
-	 * ☠ THE PUBLISH PARENT MOVES UP WITH THE PUBLISH.  The forward store
-	 * now lands in a slot of the GRANDPARENT.  That store PARKS, like
-	 * every record, and a park does not arbitrate.  The op must hold the
-	 * word behind the slot it parks.  That word is now @cow_pnf's, and no
-	 * longer the parent's (@d_dst->up[0].nf).  ft_glue_take_publish_parent
-	 * is re-made here and not amended: it is the one place that owns the
-	 * fence into the txn and links the terminal silencer.
-	 *
-	 * The parent's own fence stays exactly where it is.  The caller took
-	 * it when the parent WAS the publish parent.  The txn owns it
-	 * (@publish_parent_txn_owned was set for it), and its release is
-	 * already recorded.  cow_stop's retire chains onto that same word
-	 * behind the same fence.
-	 */
-	gp_meta = ft_flag_to_metadata(ft, cow_pnf);
-	if (!gp_meta)
-		return -EAGAIN;
-	ft_lock_ctx_init(&gctx, txn, optxn);
-	gctx.held.glue = glue;
-	if (ft_acquire_member(ft, &gctx, cow_pnf, gp_meta, &gph,
-			ft_lock_ctx_plain(&gctx)))
-		return -EAGAIN;
-	ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap, gph.shared);
-	if (ft_node_compressed(cow_pnf)) {
-		ret = ft_rekey_frame_hold_dual(ft, txn, optxn, glue, cow_pnf,
-				cow_pslot);
-		if (ret)
-			return ret;
-	}
-
-	ft_lock_ctx_init(&cctx, txn, optxn);
-	cctx.held.glue = glue;
-	/*
-	 * Fold a GLUE-BUILT top into the copy, in place of the child it
-	 * replaces.  The copy loop reads the attach slot from the announced
-	 * publish.  The sweep wires the top's parent with a plain store
-	 * (ft_rekey_cow_glue_fresh_meta).  Both need @ryw on.  On
-	 * the engine they also need a live record set, which cow_stop's own
-	 * reserve creates.  The detach has not run yet, so every other slot is
-	 * copied as it stands.
-	 */
-	fold_top = merged_pub != d_dst->nf;
-	if (fold_top) {
-		txn->pending_pub_slot = d_dst->nfp;
-		txn->pending_pub_val = merged_pub;
-		txn->pending_pub_plain = NULL;
-	}
-	ret = ft_rekey_cow_stop(ft, &cctx, txn, cow_nf,
-			/*cut=*/ 0, /*ryw=*/ fold_top, /*defer=*/ false, NULL,
-			&pp_prime, marks,
-			nr_marks);
-	if (ret)
-		return ret;
-	ft_rekey_marks_to_txn(txn, marks, *nr_marks);
-	/*
-	 * TRACK THE COPY.  It does two things.
-	 *
-	 * It hands the copy's RECLAIM to the glue, which is where it belongs.
-	 * ft_glue_abort frees the built set, and every bail below it routes
-	 * through ft_glue_abort.  So the copy needs no free of its own.  This
-	 * is why the tracking is still needed.
-	 *
-	 * It also sends the copy down the path of every other glue publish
-	 * top.  A glue-built top takes ft_glue_defer_edge's FRESH arm, a
-	 * plain store into an unpublished body.  An untracked child takes the
-	 * DEFERRED arm: its parent word is RECORDED at apply time instead.
-	 * Under the MCAS engine that record had a different KIND from the
-	 * word's earlier record, and urcu_txn_record_chain refused it
-	 * (`r->kind == kind`).  It was measured: an abort on
-	 * rekey_merge(dst "ba", src "aab").  The SW engine has no record
-	 * kind, so that refusal is gone.
-	 */
-	ft_glue_track(glue, pp_prime);
-	/* A copy which cannot see this txn's edits is verbatim: refuse it. */
-	if (fold_top && !ft_rekey_cow_ryw(txn, true))
-		return FT_REKEY_UNCOVERED;
-	/*
-	 * The COPY is what the grandparent's slot must hold.  @merged_pub is
-	 * already in the copy's own slot.  Either the merge changed nothing
-	 * at that slot, or cow_stop folded the built top in.  cow_stop also
-	 * re-homed that slot's child onto the copy, along with every other
-	 * child.  So the attach point needs no publish of its own.
-	 */
-	ft_glue_set_publish(ft, glue, cow_pnf, cow_slot, pp_prime);
-#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
-	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
-	glue->red_mwiden_frame = true;
-#endif
-	/*
-	 * ☠ AND THE COUNT DELTA MUST BE BAKED INTO THE COPY, because the walk no
-	 * longer reaches it.  @glue->count_delta is charged from the PUBLISH
-	 * PARENT up, and the publish parent is now the GRANDPARENT.  The copy
-	 * sits between the grandparent and the merged chain.  So it is the
-	 * one node on the path the walk skips.  The caller bakes the delta
-	 * where @count_delta is computed.  That is a build-invisible plain
-	 * store into a node this commit has not published.
-	 *
-	 * ☠ NOT @pending_pub_folded.  It looks like the obvious hook and is
-	 * the WRONG one.  Its FIRST consumer makes ft_glue_txn_commit_edges
-	 * SKIP the forward publish outright ("a recompaction already folded
-	 * this publish into the node that replaced @publish_parent").
-	 * @pending_pub_slot is the slot ft_glue_set_publish just armed, so
-	 * the guard always matches.  MEASURED:
-	 *   - the copy is built;
-	 *   - the old node stays published;
-	 *   - the keys come out right through it;
-	 *   - cds_ft_verify reports a DANGLING SKIP SLOT, because the copy's
-	 *     re-parents landed on children the old node still holds.
-	 */
-	*pp_prime_ret = pp_prime;
-	/*
-	 * The ORIGINAL, for the caller's post-commit free (cow_stop's contract).
-	 * ft_node_ptr is right only because the frame above admits a plain
-	 * POPCOUNT/PIGEON node and nothing else.
-	 */
-	*pp_old_ret = ft_node_ptr(cow_nf);
-	return 0;
-}
-
-/*
- * THE POST-DETACH COW (see ft_rekey_merge_cow_after_decide): the frame's
- * fence, the copy through the descriptor, the publish one level up.  It runs
- * after ft_detach_node succeeded and before the glue commit.  Every bail
- * returns with the copy glue-tracked (ft_glue_abort frees it) and the marks
- * published in @marks for the caller's sweep.
- *
- * The ROOT frame has no grandparent to fence.  Its forward slot is &ft->root.
- * _ft_publish_to_parent records that slot ROOT-OWNED.  The glue commit takes
- * @root_lock for it (ft_glue_lock_anchors).  What excludes a peer between
- * the descent and the commit is the bulk window: the op holds the FT-wide
- * lock throughout, with no drain seam.  Under the MCAS engine, the engine
- * installed the slot MW, arbitrated by the root-slot CAS.
- *
- * The glue's publish parent is then NULL.  The glue's
- * commit already reads that as "a root splice" (no §4.B guard, no count walk
- * above).  So the copy's own bake below is the whole of the count.
- *
- * The announcement is CONSUMED here.  The copy already holds the top when it
- * is created, so @pending_pub_folded must not be left standing.  Otherwise
- * the glue commit would skip the forward publish of the COPY, which it reads
- * off the same slot.  ft_glue_set_publish re-announces the copy's own slot.
- */
-static
-int ft_rekey_merge_cow_after_detach(struct cds_ft *ft, struct ft_flip_txn *txn,
-		struct ft_op *optxn, struct ft_glue *glue,
-		const struct ft_rekey_cow_after *after,
-		const struct ft_detach_recompact_out *detach_rc,
-		struct ft_held_anchor *marks, unsigned int *nr_marks,
-		struct cds_ft_inode_flag **pp_prime_ret,
-		struct cds_ft_inode **pp_old_ret)
-{
-	struct ft_lock_ctx gctx, cctx;
-	struct ft_held_anchor gph;
-	struct cds_ft_inode_flag *pp_prime = NULL;
-	/*
-	 * What the detach built and left unpublished under the frame: its DEL
-	 * copy of the junction and the run its collapse merged.  Anything else
-	 * the copy meets takes the recorded path.  That path is also correct
-	 * for a fresh node, only heavier.
-	 */
-	struct ft_rekey_cow_fresh fresh = { .n = 0 };
-	int ret;
-
-	if (detach_rc->new_flag)
-		fresh.m[fresh.n++] = cds_ft_item_to_metadata(
-			ft_node_ptr(detach_rc->new_flag));
-	if (detach_rc->collapse.new_cn)
-		fresh.m[fresh.n++] = cds_ft_item_to_metadata(
-			(struct cds_ft_inode *) detach_rc->collapse.new_cn);
-
-	if (glue->nr_built + 1 > glue->cap_built ||
-			glue->nr_deferred + 1 > glue->cap_deferred) {
-		if (ft_glue_reserve(glue, glue->nr_built + 1,
-				glue->nr_deferred + 1, glue->cap_free,
-				glue->cap_splices))
-			return -ENOMEM;
-	}
-	/*
-	 * The ROOT frame takes no grandparent fence.  The glue's publish-parent
-	 * fields then keep what the merge lane's take of @d_dst.up[0].nf left
-	 * (@publish_parent_txn_owned / _shared).  For a frame above a run they
-	 * describe the RUN's fence.  They are inert: the commit's NULL-parent
-	 * arm neither acquires nor guards.  They must NOT be reset, because
-	 * they also say who CLEARS that fence.
-	 */
-	if (after->cow_pnf) {
-		struct cds_ft_metadata *gp_meta =
-			ft_flag_to_metadata(ft, after->cow_pnf);
-
-		if (!gp_meta)
-			return -EAGAIN;
-		ft_lock_ctx_init(&gctx, txn, optxn);
-		gctx.held.glue = glue;
-		if (ft_acquire_member(ft, &gctx, after->cow_pnf, gp_meta, &gph,
-			ft_lock_ctx_plain(&gctx)))
-			return -EAGAIN;
-		ft_glue_take_publish_parent(glue, gph.lock, gph.lock_snap,
-			gph.shared);
-		if (ft_node_compressed(after->cow_pnf)) {
-			ret = ft_rekey_frame_hold_dual(ft, txn, optxn, glue,
-					after->cow_pnf, after->cow_pslot);
-			if (ret)
-				return ret;
-			/*
-			 * The hold above found the dual through the run's raw
-			 * back-pointer.  The publish finds it with
-			 * read-your-own-writes (ft_txn_parent_slot_at).  They
-			 * name the same slot only if this txn records no
-			 * re-parent of the run.  The detach does not re-parent
-			 * it here.  The source junction is strictly below the
-			 * frame (ft_rekey_merge_cow_after_decide), and a
-			 * collapse that fuses upward stops at the plain frame.
-			 */
-			urcu_assert_debug(ft_txn_parent_slot_at(
-				cds_ft_item_to_metadata((struct cds_ft_inode *)
-					ft_compressed_node_ptr(after->cow_pnf)),
-				ft, txn->mtxn, NULL) ==
-				ft_get_parent_slot(cds_ft_item_to_metadata(
-					(struct cds_ft_inode *)
-					ft_compressed_node_ptr(after->cow_pnf)),
-					ft));
-		}
-	}
-	ft_lock_ctx_init(&cctx, txn, optxn);
-	cctx.held.glue = glue;
-	ret = ft_rekey_cow_stop(ft, &cctx, txn, after->cow_nf, /*cut=*/ 0,
-			/*ryw=*/ true, /*defer=*/ false, &fresh,
-			&pp_prime, marks, nr_marks);
-	if (ret)
-		return ret;
-	ft_rekey_marks_to_txn(txn, marks, *nr_marks);
-	ft_glue_track(glue, pp_prime);
-	txn->pending_pub_folded = false;
-	txn->pending_pub_node = NULL;
-	ft_glue_set_publish(ft, glue, after->cow_pnf, after->cow_slot,
-		pp_prime);
-#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
-	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
-	glue->red_mwiden_frame = true;
-#endif
-	/* The copy sits below the walk's base (or IS the root): bake here. */
-	if (glue->count_delta) {
-		struct cds_ft_metadata *ppm =
-			cds_ft_item_to_metadata(ft_node_ptr(pp_prime));
-
-		ft_nr_keys_store(ft, ppm, ft_nr_keys_get(ppm) +
-			(unsigned long) glue->count_delta, CMM_RELAXED);
-	}
-	*pp_prime_ret = pp_prime;
-	*pp_old_ret = ft_node_ptr(after->cow_nf);
-	return 0;
-}
 
 #endif /* FEATURE_FT_MERGE */
 
@@ -3875,21 +2383,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	struct ft_detach_recompact_out detach_rc = { 0 };
 	/* The error of the failed cell-lock take, for cells_bail. */
 	int cells_ret = 0;
-	/*
-	 * The merge arm relied on the src detach to relocate the parent of
-	 * the dst attach point. This is the same-parent splice,
-	 * FT_REKEY_WITNESS_BY_DETACH. The detach must then have folded the
-	 * pending publish. Otherwise no witness exists.
-	 */
-	bool witness_by_detach = false;
-	/*
-	 * ...and the frame that arm chose was the run's parent: the head
-	 * hangs off a run. The pending publish then sits in the run. That
-	 * is one level below the node the detach relocates. A DEL
-	 * recompaction of that node cannot fold it. See the subsumption at
-	 * detach_bail.
-	 */
-	bool witness_above = false;
 	struct ft_flip_txn *txn;
 	struct ft_glue glue;
 	struct ft_graft_store_state gst_st = { 0 };	/* GLUE never runs prepare */
@@ -3949,35 +2442,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	struct cds_ft_inode_flag *rs_stay = NULL;
 	struct cds_ft_metadata *rs_replaced = NULL;
 	unsigned int rs_n = 0;
-	/* ...and its PLAIN form, before the slot's skip encoding (W5's post arm). */
+	/* ...and its PLAIN form, before the slot's skip encoding. */
 	struct cds_ft_inode_flag *merged_plain = NULL;
-	/*
-	 * W5: the COW of the dst attach point's PARENT, when the merge itself
-	 * produces nothing fresh there.  It is glue-tracked, so the
-	 * ft_glue_abort of every bail frees it. It is kept here only to
-	 * carry the count bake.
-	 */
-	struct cds_ft_inode_flag *dst_pp_prime = NULL;
-	/*
-	 * The old body of the dst publish parent that @dst_pp_prime replaces.
-	 * cow_stop's record retires it at the flip. This commit unlinks it.
-	 * Per cow_stop's own contract, the caller frees it afterwards.
-	 */
-	struct cds_ft_inode *dst_pp_old = NULL;
-#ifdef FEATURE_FT_MERGE
-	/*
-	 * The W5 frame the src detach must run before (on the source path).
-	 *
-	 * ☠ It is guarded because its type is. struct ft_rekey_cow_after is
-	 * defined inside this file's merge region. W5 is a merge-only frame:
-	 * the COW of the dst attach point's parent when the merge produces
-	 * nothing fresh there. An unconditional declaration made
-	 * -DNO_FEATURE_FT_MERGE fail to compile with "has initializer but
-	 * incomplete type". That is how that whole configuration went dark
-	 * on this branch.
-	 */
-	struct ft_rekey_cow_after cow_after = { .armed = false };
-#endif
 	struct ft_held_anchor ks_held = { 0 };	/* KEY_SHORTER run's overlap fence */
 	bool ks_fenced = false;
 	struct cds_ft_inode_flag *probe_D = NULL;	/* occupied dst merge point */
@@ -4175,7 +2641,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	enum ft_graft_prep prep;
 	enum cds_ft_status gst;
 	enum urcu_txn_status gcst = URCU_TXN_STATUS_OK, st;
-	bool dst_fresh;
 	unsigned long cnt;
 	int ret;
 
@@ -4359,8 +2824,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		return FT_REKEY_UNCOVERED;
 	/*
 	 * A COMPRESSED S_top is in scope. ft_rekey_cow_stop copies the run
-	 * and its one child. The one re-parent it records also re-points the
-	 * skip back-channel. So nothing about the encoding needs recomputing.
+	 * and its one child.  The one re-parent which
+	 * ft_rekey_cow_stop_record records also re-points the skip
+	 * back-channel.  So nothing about the encoding needs recomputing.
 	 *
 	 * The SKIP-ENCODED slot form is refused.  A rekey trie CAN hold skip
 	 * slots: the encoding is a group property, on by default
@@ -4372,23 +2838,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 */
 	/*
 	 * AN EXTERNAL S_top IS ADMITTED.  This is the bare head: the whole
-	 * content of @src_key is one key that ends exactly there.  The stated
-	 * reason of the old refusal is gone.  It argued that the two-descent
-	 * witness of the rekey-coherent reader (since replaced by the move
-	 * count) was built on ft_rekey_cow_stop giving the moved top a fresh
-	 * address.  An app-owned head cannot get one.  That premise was
-	 * adjudicated false (2026-08-31).  Dst-side freshness carries the
-	 * witness: every move publishes a fresh library node at the destination
-	 * attach point:
-	 *  - on the graft arm, the recompacted attach parent;
-	 *  - on the merge arm, ft_merge_build's union node M.
-	 * The _ft_node_set_nth -ERANGE and replace_ptr -EFBIG arms force it
-	 * for every in-place mutation (ft-mutation-node.h). So no
-	 * torn-but-unperturbed descent is constructible for a head. A head
-	 * has no interior, hence no second commit-sensitive read below the
-	 * junction.  ABA on the head itself is closed by the public reuse
-	 * contract (fractal-trie.h: re-initialize after a grace period
-	 * before re-insert).
+	 * content of @src_key is one key that ends exactly there.  ABA on the
+	 * head itself is closed by the public reuse contract (fractal-trie.h:
+	 * re-initialize after a grace period before re-insert).
 	 *
 	 * KIND DISPATCH ORDER is load-bearing here. A skip pointer onto an
 	 * external leaf has low tag bits 0, so ft_node_external() matches it
@@ -4398,10 +2850,8 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * and the external arm must not weaken it. Test SKIP first, and
 	 * refuse it.
 	 *
-	 * ☠ A SYNTHESISED CARRIER NODE WAS CONSIDERED AND REJECTED. Wrapping
-	 * the head in a manufactured one-child internal violates the arity
-	 * invariant: a one-child no-external internal is path-compressed
-	 * away. It also buys a freshness that nothing consumes.
+	 * Do not wrap the head in a manufactured one-child internal node: that
+	 * violates the arity invariant.
 	 */
 	if (ft_node_compressed(s_top)) {
 		s_top_compressed = true;
@@ -4423,10 +2873,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	}
 	/*
 	 * A key ending exactly at @src_key is @s_top's co-located external
-	 * chain. It moves with the subtree: ft_rekey_cow_stop carries the
-	 * forward pointer and records the head's back edge.  The head itself
-	 * is app-owned and is never copied.  For the BARE-HEAD shape there is
-	 * no metadata at all. cow_stop's duties collapse to:
+	 * chain.  It moves with the subtree: ft_rekey_cow_stop carries the
+	 * forward pointer, and ft_rekey_cow_stop_record the head's back edge.
+	 * The head itself is app-owned and is never copied.  For the
+	 * BARE-HEAD shape there is no metadata at all. cow_stop's duties
+	 * collapse to:
 	 *  - child re-parent, child marks: vacuous, a head has no children;
 	 *  - the head's own back edge: owed. The merge arm's deferred-edge
 	 *    machinery records it through ft_reparent_record's external arm;
@@ -4553,25 +3004,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 	 * depth plainly proves nothing, so those shapes are left to the
 	 * later gate.
 	 *
-	 * ★ WHY THE MERGE PATH DOES NOT COW S_top. It is not an oversight.
-	 * ft_rekey_cow_stop exists to give the top of the moved subtree a
-	 * fresh address. The old two-descent witness then saw
-	 * the move as a changed visited-node set.  A merge does that ALMOST
-	 * always. ft_merge_build has exactly two exits that return a live
-	 * node: the shared-run collapse needs both sides compressed, and the
-	 * leaf-splice needs both external. Everywhere else it falls to its
-	 * tail and returns a freshly allocated M. It retires S_top outright
-	 * on the way.  An interposed COW would allocate a copy for the merge
-	 * to consume and free.
-	 *
-	 * ☞ "ALMOST" IS WHY THE PUBLISH ASKS ft_glue_is_fresh AND DOES NOT
-	 * TRUST THIS.  This used to read "cannot take either exit". It
-	 * rested on a plan-time refusal of a compressed S_top. That refusal
-	 * is gone. Measured: it refused 215 shapes over the corpus where 2
-	 * take a live exit. A decidable test now stands in its place, at the
-	 * one point that can answer it. cow_stop's other job is to mark the
-	 * children whose state words the commit parks into. That job is not
-	 * redundant. The glue's own acquire does it.
+	 * THE MERGE PATH DOES NOT COPY S_top.  ft_merge_build builds the union
+	 * in new nodes, and retires S_top.  The glue's own acquire marks the
+	 * children whose state words the commit parks into.
 	 *
 	 * SCOPE OF THIS FIRST CUT (each a permanent -EINVAL, checked at the
 	 * gate below, not silently degraded):
@@ -4697,51 +3132,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		if (merge_dst && require_empty)
 			return -EEXIST;
 		/*
-		 * ☑ A COMPRESSED S_top IS NOW IN SCOPE ON THE MERGE ARM TOO.
-		 * The refusal that used to stand here named a real obligation
-		 * with the wrong scope.  The merge arm skips
-		 * ft_rekey_cow_stop. The refusal argued that this is fine,
-		 * because ft_merge_build gives the moved top a fresh address
-		 * by construction. In its words:
-		 * "entered with an internal, non-compressed S_top,
-		 * ft_merge_build cannot take either of the two exits that return a
-		 * live node (the shared-run collapse needs BOTH SIDES COMPRESSED...)"
-		 * It also argued that a compressed S_top unlocks that exit.
-		 * That is true. But it is a plan-time proxy for a
-		 * publish-time fact, and the proxy is two orders coarser than
-		 * the fact.
-		 *
-		 * ☑ MEASURED over 3000 generated shapes x rank on/off x both
-		 * list modes, on --enable-rcu-debug and on a release build.
-		 * The gate fired 215 times (rank off).  The shape was then
-		 * left to build, and a probe recorded what ft_merge_build
-		 * actually handed back. That is a probe that records, not a
-		 * guard that refuses. 86 of those reach the publish. Exactly
-		 * two produce a top that ft_glue_is_fresh does not match.
-		 * Both are the shape the premise describes and nothing else:
-		 * both sides a compressed run. The first is {abaca,aab,ccb,bc}
-		 * + rekey_merge(dst "cc", src "aa"). The second is
-		 * {abcccc,cacaa,accca,caaaca,aaa} + dst "accc" src "aa".
-		 * The other 213 were refused for a reason that does not apply
-		 * to them.
-		 *
-		 * ☑ SO THE OBLIGATION MOVES TO WHERE IT IS DECIDABLE: the
-		 * publish below, which asks ft_glue_is_fresh directly.  That
-		 * is strictly stronger than the plan-time proxy in both
-		 * directions. It admits every shape whose top really is
-		 * fresh. It refuses a live top on a release build. There the
-		 * obligation used to rest on a urcu_assert_debug, which a
-		 * release build compiles out.
-		 *
-		 * ☞ WHAT IS STILL OWED, for those two: a COW of the merged
-		 * top when ft_merge_build hands back a node that
-		 * ft_glue_is_fresh does not match. It is the same
-		 * copy-plus-reparent-plus-retire that ft_rekey_cow_stop
-		 * already does for the graft arm's S_top.  The live node
-		 * comes from ft_merge_materialize_suffix's `suffix_len == 0`
-		 * exit, which returns `cn->child`. That is right for a
-		 * subtree. It is wrong only when that helper is what produces
-		 * the merge's top.
+		 * A COMPRESSED S_top is in scope on the merge arm too.
 		 */
 		/*
 		 * ☑ A CO-LOCATED EXTERNAL CHAIN IS SERVED ON THE MERGE ARM TOO.
@@ -4805,12 +3196,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * this shape too. Without either, the application's own node
 		 * goes to the node arena.
 		 *
-		 * The dst-side freshness that the coherent reader's witness
-		 * rests on is unaffected. The reserve recompacts (relocates)
-		 * the graft's attach parent, which is a fresh library node.
-		 * That is the same adjudication (2026-08-31) the external
-		 * S_top admission above already rests on.
-		 *
 		 * ☑ ADMITTED, AND WHAT IT WAITED FOR.  This gate stood for one
 		 * commit longer than the leg did. Admitting the head made a
 		 * new shape reachable. That shape hit a defect that was not
@@ -4829,8 +3214,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * set. The head is admitted here in the commit after it.
 		 *
 		 * MEASURED at the admission, under --enable-rcu-debug: 3000
-		 * rkfuzz shape seeds are clean. The graft's dst-freshness
-		 * counter rises 581 -> 725. So 144 moves per corpus that were
+		 * rkfuzz shape seeds are clean.  144 moves per corpus that were
 		 * refused are now served.
 		 */
 		/*
@@ -5182,12 +3566,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * all collapse:
 		 *  - a head has no children to re-parent and no body to fence;
 		 *  - its retire must not happen (the node is app-owned);
-		 *  - the fresh address the copy exists to give is not owed
-		 *    here.
-		 * The old two-descent witness rested on dst-side
-		 * freshness (adjudicated 2026-08-31, see the S_top admission
-		 * above). And a head has no interior, hence no second
-		 * commit-sensitive read below the junction.
+		 *  - no body has to be copied.
 		 *
 		 * So the payload is the live head.  Two consequences follow.
 		 * Both are carried explicitly, not left to a shape argument:
@@ -5224,8 +3603,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * needs a second handle, not a binding.
 		 */
 		ret = ft_rekey_cow_stop(ft, &lctx_src, txn, s_top,
-			src_cut, /*ryw=*/ false, /*defer=*/ true, NULL,
-				&s_top_prime, marks, &nr_marks);
+			src_cut, &s_top_prime, marks, &nr_marks);
 		cow_deferred = !ret;
 		if (ret) {
 			ft_flip_txn_destroy(txn);	/* pre-commit bail: destroy caller-owned */
@@ -5512,9 +3890,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 * off, 6 rank on: the rank lane's own residue).
 		 * ft_merge_build already dispatches on a compressed D at
 		 * @off_d == 0. There is no KEY_SHORTER prefix to re-wrap, so
-		 * @merged_pub replaces the run at its own slot. The
-		 * dst-freshness gate at the publish checks the result the
-		 * same way it does for every other merge point.
+		 * @merged_pub replaces the run at its own slot.
 		 */
 		if (d_dst.depth + dst_off_d != dst_len || !d_dst.nf ||
 				ft_node_flip_proxy(d_dst.nf) ||
@@ -5758,13 +4134,11 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		}
 		/*
 		 * RESERVE THE WHOLE LOCK SET NOW (ft_rekey_reserve_lockset),
-		 * with both glues sized.  This arm can still COW two nodes
-		 * (the publish parent, and the W5 frame after the detach),
-		 * so count every mark the array can hold.
+		 * with both glues sized.  This arm copies no node with
+		 * ft_rekey_cow_stop, so it adds no mark.
 		 */
-		if (!ft_rekey_reserve_lockset(txn,
-				(unsigned int) CAA_ARRAY_SIZE(marks), src_len,
-				&glue, &src_glue)) {
+		if (!ft_rekey_reserve_lockset(txn, 0, src_len, &glue,
+				&src_glue)) {
 			ret = -ENOMEM;
 			goto bail_build;
 		}
@@ -5968,9 +4342,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 					merged_pub);
 		}
 		/*
-		 * The plain path makes its first store below: the copy of the
-		 * publish parent, or the detach.  A failure after it stops the
-		 * process (D2 of doc/design/ft-exclusive-plain-store.md).  So
+		 * The plain path makes its first store below, in the detach.
+		 * A failure after it stops the process (D2 of
+		 * doc/design/ft-exclusive-plain-store.md).  So
 		 * two steps which run later, and can fail, allocate here:
 		 *   - the ordered-cell edges of an interleave.  An up-walk
 		 *     from each cell spells its key, so it must see the trie
@@ -6008,44 +4382,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			cds_ft_alloc_reserve_activate(ft, &reserve);
 		}
 		/*
-		 * ☠ THE DST-FRESHNESS OBLIGATION. IT IS A GATE, NOT AN ASSERT.
-		 * The two-descent witness of the rekey-coherent reader, since
-		 * replaced by the move count, rested on every move publishing a
-		 * fresh library node at the destination attach point. On this
-		 * arm, that node is the union node M that ft_merge_build
-		 * returns. This is what licenses the BARE-HEAD src admitted
-		 * above: an app-owned head gets no fresh address of its own.
-		 *
-		 * ☑ IT USED TO BE A urcu_assert_debug HERE, GUARDED BY A
-		 * PLAN-TIME PROXY UPSTREAM (`merge_dst && s_top_compressed`,
-		 * and the merge point taking no external D).  Both halves
-		 * were wrong for the job. The proxy refused 215 shapes over
-		 * the 3000-shape corpus, where only two ever produce a live
-		 * top. The assert was the only thing standing behind it, and
-		 * it compiles out of a release build. So on the build that
-		 * ships, the obligation was unchecked.  Asking
-		 * ft_glue_is_fresh here is decidable, exact and
-		 * unconditional. It costs one walk of @glue.built on the arm
-		 * that is already committing.
-		 *
-		 * ☠ THE OBLIGATION RESTS ON A RULE, NOT ON THIS CODE.  Point
-		 * ops edit in place since 03bc5a5d.  Only the rule that no
-		 * bulk op edits in place keeps the union node fresh.  So the
-		 * obligation is checked here, not argued from how
-		 * ft_merge_build works.  Without the check, a broken rule
-		 * would be silent.  No gate leg reddens.  A refusal is loud.
-		 *
-		 * REFUSING HERE IS A CLEAN NO-OP. This is upstream of
-		 * ft_glue_set_publish, so nothing is recorded and nothing is
-		 * stored. The -ENOMEM arm above already bails from the same
-		 * point. @bail_build reclaims every fresh copy this attempt
-		 * built.
-		 *
-		 * ft_glue_is_fresh matches by underlying identity, so the
-		 * KEY_SHORTER wrap and the skip re-encode both still answer true.
-		 */
-		FT_REKEY_DST_FRESH_REACH(0);
-		/*
 		 * The merged top, or its wrap, takes the place of @d_dst.nf at
 		 * its start depth.
 		 */
@@ -6059,142 +4395,54 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			rs_replaced = rd && !ft_node_external(rd) ?
 				ft_flag_to_metadata(ft, rd) : NULL;
 		}
-		if (merged_pub == d_dst.nf ||
-				!ft_glue_is_fresh(ft, &glue, merged_pub)) {
+		if (merged_pub == d_dst.nf) {
 			/*
-			 * ☑ THE UNION PRODUCED NOTHING FRESH -- SO MOVE THE PARENT.
-			 *
-			 * MEASURED over 3000 shapes: every arrival here is a
-			 * DUPLICATE-CHAIN SPLICE.  There is one key on each
-			 * side and no internal node under either. So
-			 * ft_merge_build appends the src leaf to the dst
-			 * head's dup chain and hands the head back. The attach
-			 * slot keeps the value it had, and nothing structural
-			 * is created on either side.  A COW of the merged top
-			 * is impossible, not merely unhelpful. The top is the
-			 * application's own external head, live at the
-			 * destination. ft_glue_is_fresh answers false for any
-			 * external outright ("externals are never
-			 * glue-tracked").
-			 *
-			 * What can move is the head's immediate internal
-			 * parent. Moving it is enough for the freshness rule:
-			 * a descent reaches the chain through that node.
-			 *
-			 * ☞ IT IS DONE UNCONDITIONALLY ON THIS EXIT, not on a
-			 * runtime "did the path change" test.  Such a test is
-			 * not computable here: the check runs during the merge
-			 * build, before the detach has planned anything. The
-			 * shape it would have to catch is precisely the one
-			 * where the rekey does not change the internal path to
-			 * the head. There the rekey moves only the last byte
-			 * of the key, so the last-level internal node is the
-			 * same node.  Today, every internal mutation a bulk op
-			 * makes relocates: no bulk op edits in place. So a
-			 * gate written now would read "changed" for the wrong
-			 * reason. It would flip silently if a bulk op ever
-			 * edited in place. This exit already stands on one
-			 * predicate: the attach point got no fresh address.
-			 * That is the decidable half. It fails safe. An
-			 * in-place ft_merge_build handing back a mutated D
-			 * answers "not fresh" more often, never less.
+			 * The merge only appended the src chain to the chain
+			 * of a live head.  The slot already holds that head.
+			 * Any other live node here is a shape which this
+			 * writer does not cover: refuse it.
 			 */
-			/*
-			 * The src's nearest plain ancestor, for the
-			 * same-parent test. A src leaf with no sibling at its
-			 * last byte hangs off a run of its own. The node the
-			 * detach relocates is that run's parent, not the run.
-			 */
-			struct cds_ft_inode_flag *src_plain = d_src.up[0].nf;
-
-			if (src_plain && (ft_node_compressed(src_plain)
-#ifdef FEATURE_FT_SKIP_COMPRESSED
-					|| ft_node_skip_compressed(src_plain)
-#endif
-					))
-				src_plain = d_src.up[1].nf;
-			ret = ft_rekey_merge_cow_publish_parent(ft, &d_dst, txn,
-					optxn, &glue, merged_pub, src_ord,
-					src_len, dst_ord, src_plain, merged_plain,
-					&cow_after, &witness_above, marks, &nr_marks,
-					&dst_pp_prime, &dst_pp_old);
-			if (ret == FT_REKEY_COW_AFTER_DETACH) {
-				/*
-				 * ON THE SOURCE PATH: announce the publish for
-				 * the detach's fold and copy the frame AFTER it
-				 * (the block ahead of detach_bail).  Nothing is
-				 * deferred to the glue. A queued back edge
-				 * aimed at the node this commit retires is the
-				 * stale top edge the same-path class met. The
-				 * copy's own sweep re-homes the top.
-				 *
-				 * Give the glue room for that copy now: on the
-				 * plain path, the copy must not fail after the
-				 * detach.
-				 */
-				FT_REKEY_DST_FRESH_REACH(3);
-				if (ft_glue_reserve(&glue, glue.nr_built + 1,
-						glue.nr_deferred + 1,
-						glue.cap_free,
-						glue.cap_splices)) {
-					ret = -ENOMEM;
-					goto bail_build;
-				}
-				txn->pending_pub_slot = d_dst.nfp;
-				txn->pending_pub_val = merged_pub;
-				txn->pending_pub_plain = NULL;
-				ret = 0;
-			} else if (ret == FT_REKEY_WITNESS_BY_DETACH) {
-				/*
-				 * SAME-PARENT SPLICE: the src detach relocates
-				 * @d_dst.up[0].nf itself and folds this publish
-				 * into the fresh node.  Publish normally; the
-				 * fold is verified right after the detach (see
-				 * @witness_by_detach at detach_bail).
-				 */
-				FT_REKEY_DST_FRESH_REACH(2);
-				if (merged_pub != d_dst.nf) {
-					/*
-					 * A GLUE-BUILT top: set the glue's
-					 * publish fields and the announcement
-					 * by hand. Its parent is a plain store
-					 * now: it is unpublished, and the frame
-					 * is still its live parent. There is no
-					 * deferred edge, which would be aimed
-					 * at the node the detach retires.  The
-					 * recompaction's sweep re-homes it
-					 * through @pending_pub_plain.
-					 */
-					glue.publish_parent = d_dst.up[0].nf;
-					glue.publish_slot = d_dst.nfp;
-					glue.top = merged_pub;
-					txn->pending_pub_slot = d_dst.nfp;
-					txn->pending_pub_val = merged_pub;
-					txn->pending_pub_plain = merged_plain;
-					ft_set_parent(ft, merged_plain, d_dst.up[0].nf,
-						d_dst.nfp);
-				} else
-					ft_glue_set_publish(ft, &glue, d_dst.up[0].nf,
-						d_dst.nfp, merged_pub);
-				witness_by_detach = true;
-				ret = 0;
-			} else if (ret) {
+			if (!ft_node_external(merged_pub)) {
+				ret = FT_REKEY_UNCOVERED;
 				goto bail_build;
 			}
+			ft_glue_set_no_publish(&glue, d_dst.up[0].nf,
+				d_dst.nfp, merged_pub);
+		} else if (!ft_glue_is_fresh(ft, &glue, merged_pub)) {
 			/*
-			 * ☠ THE COPY'S ORIGINAL HAS NO OTHER OWNER.  cow_stop's
-			 * contract: "the caller ... frees the OLD @stop via call_rcu
-			 * after the grace period once the commit succeeds".  The src
-			 * lane does that for its S_top (cds_ft_free_item_deferred
-			 * (s_top_meta) below). This lane never did for the node
-			 * it copied. MEASURED with the drain oracle: every
-			 * move served by this arm leaked exactly one internal
-			 * node (4 of 4 corpus seeds). The non-drain balance's
-			 * floor had hidden it.  The helper names the node as
-			 * @dst_pp_old: the frame it chose, which is the run's
-			 * parent when the head hangs off a run. It is freed in
-			 * the post-commit reclaim block.
+			 * The merged top is a fresh run over a live head,
+			 * published as a SKIP_X word.  ft_glue_is_fresh()
+			 * decodes that word through the back edge of the head,
+			 * which still names the old run.  So check the run by
+			 * its plain flag, @merged_plain.
+			 *
+			 * The old run had the same length.  So the word in the
+			 * slot does not change.  The switch is in the back edge
+			 * of the head, which the glue records.
+			 *
+			 * ft_glue_set_publish() would take the run for a live
+			 * node, and queue its back edge.  The detach can retire
+			 * the parent before that edge is applied.  So set the
+			 * publish fields by hand, and store the back edge now:
+			 * the run is unpublished.  If the detach recompacts the
+			 * parent, it folds the publish in, and re-homes the run
+			 * by @pending_pub_plain.
 			 */
+			if (ft_node_skip_compressed(merged_plain) ||
+					ft_node_external(merged_plain) ||
+					!ft_glue_is_fresh(ft, &glue,
+						merged_plain)) {
+				ret = FT_REKEY_UNCOVERED;
+				goto bail_build;
+			}
+			glue.publish_parent = d_dst.up[0].nf;
+			glue.publish_slot = d_dst.nfp;
+			glue.top = merged_pub;
+			txn->pending_pub_slot = d_dst.nfp;
+			txn->pending_pub_val = merged_pub;
+			txn->pending_pub_plain = merged_plain;
+			ft_set_parent(ft, merged_plain, d_dst.up[0].nf,
+				d_dst.nfp);
 		} else {
 		/*
 		 * The merged top replaces D in the publish parent's slot.  It
@@ -6293,22 +4541,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			rs_delta = (long) merged_keys - (long) d_keys -
 				(long) cnt;
 			rs_seam = FT_SEAM_SNAP();
-			/*
-			 * W5: the relocated publish parent is BELOW the node
-			 * the walk starts from.  So it takes its share here,
-			 * with a plain store into an unpublished body.
-			 */
-			if (dst_pp_prime && glue.count_delta) {
-				struct cds_ft_metadata *ppm =
-					cds_ft_item_to_metadata(
-						ft_node_ptr(dst_pp_prime));
-
-				ft_nr_keys_store(ft, ppm,
-					ft_nr_keys_get(ppm) +
-						(unsigned long)
-						glue.count_delta,
-					CMM_RELAXED);
-			}
 		}
 		/*
 		 * COLLIDED KEYS.  When a full key is present on BOTH sides,
@@ -8364,46 +6596,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				dst_len, &d_dst, s_top_prime, cnt, &glue,
 				NULL, &gst_st);
 		}
-		/*
-		 * THE DST-FRESHNESS OBLIGATION, the graft arm's half.  The
-		 * merge arm states the reasoning at its own publish.  The
-		 * node at the destination attach point must be one that no
-		 * reader has seen.  Readers do not need this any more
-		 * (see the note above ft_rekey_cow_stop).
-		 *
-		 * Either of two witnesses meets the obligation:
-		 *  - @old_recompacted_node: a node already stood at the
-		 *    attach point, and the reserve relocated it.
-		 *  - @displaced_shape with a fresh @attached: the graft
-		 *    point held an external leaf.  The graft built a branch
-		 *    and displaced the leaf into it.  There was no attach
-		 *    parent to relocate, so @old_recompacted_node is NULL.
-		 *    The glue builds and tracks that branch, so it is
-		 *    fresh.  THE DISPLACED EXTERNAL refusal above turns
-		 *    this shape away today.
-		 *
-		 * The check runs in every build, after the prepare and
-		 * before the commit.  A refusal here changes nothing a
-		 * reader can see.  The commit cannot refuse: when the
-		 * reserve did not relocate the attach node, it stops the
-		 * process (see THE RESERVE ALWAYS RELOCATES in
-		 * ft-graft.h).  The reserve passes FT_IN_PLACE_NO, so it
-		 * always relocates.  So the prepare stores into fresh nodes
-		 * only, and the check passes today.  A reserve changed to
-		 * FT_IN_PLACE_HELD would be refused here, after leaving a
-		 * reserved byte (bit set, slot NULL) on the live attach
-		 * node.  Readers see that byte as absent, as after an
-		 * aborted point reserve.  A refusal goes through the bail
-		 * below.
-		 */
-		dst_fresh = true;
-		if (gst == CDS_FT_STATUS_OK) {
-			FT_REKEY_DST_FRESH_REACH(1);
-			dst_fresh = gst_st.old_recompacted_node != NULL ||
-				(gst_st.displaced_shape &&
-					ft_glue_is_fresh(ft, &glue,
-						gst_st.attached));
-		}
 #ifndef FT_RED_PLAIN_REKEY_LIVE_NOW
 		/*
 		 * See @hold_live of struct ft_glue.
@@ -8416,7 +6608,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 		 */
 		glue.hold_live = ft_flip_txn_plain(txn);
 #endif
-		if (gst == CDS_FT_STATUS_OK && dst_fresh)
+		if (gst == CDS_FT_STATUS_OK)
 			/*
 			 * NET count.  The drop may be folded into this same
 			 * copy.  Then the subtree LEAVES and RE-ENTERS one
@@ -8431,8 +6623,7 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 						fold_top_slot) ? 0 : (long) cnt);
 		/* Not drained: the detach draws from it again. */
 		cds_ft_alloc_reserve_deactivate(ft);
-		if (gst != CDS_FT_STATUS_OK || gcst != URCU_TXN_STATUS_OK ||
-				caa_unlikely(!dst_fresh)) {
+		if (gst != CDS_FT_STATUS_OK || gcst != URCU_TXN_STATUS_OK) {
 			/*
 			 * Not expected single-threaded with the reserve
 			 * pre-filled.  A record-only commit leaves the shared
@@ -8444,9 +6635,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 *   - free S_top' and @gst_st.dest.
 			 * (A prepare failure freed its own invisible build and
 			 * left glue clean.)
-			 * A broken freshness obligation also lands here, after
-			 * a successful prepare and with no commit.  The same
-			 * steps undo it.
 			 */
 			ft_flip_txn_destroy(txn);
 			ft_glue_abort(ft, &glue);
@@ -8506,16 +6694,9 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 			 * Out of memory is terminal: the retry loop retries
 			 * -EIO, and a retry cannot make memory appear.  So it
 			 * returns -ENOMEM, as the rekey's other out-of-memory
-			 * bails do.  A refusal (BUSY, ABORT) stays -EIO.  A
-			 * broken freshness obligation returns
-			 * FT_REKEY_UNCOVERED, as the merge arm does.  It is
-			 * not -EIO: a retry would run the same prepare and
-			 * refuse again.  The dispatcher then falls back for
-			 * this move.
+			 * bails do.  A refusal (BUSY, ABORT) stays -EIO.
 			 */
-			if (!dst_fresh) {
-				ret = FT_REKEY_UNCOVERED;
-			} else if (gst == CDS_FT_STATUS_MEMORY_ERROR ||
+			if (gst == CDS_FT_STATUS_MEMORY_ERROR ||
 					gcst == URCU_TXN_STATUS_MEMORY_ERROR) {
 #ifdef FEATURE_FT_FAULT_INJECT
 				/* Test witness. */
@@ -8784,204 +6965,6 @@ int ft_rekey_graft_simple_attempt(struct cds_ft *ft,
 				climb_split_rest, climb_split_steps,
 				&detach_rc, fold_held, &nr_fold_held);
 	}
-	/*
-	 * ☠ THE WITNESS MUST HAVE BEEN PRODUCED.  The same-parent splice
-	 * published normally on a promise: the detach relocates the dst attach
-	 * point's parent and folds the publish into the fresh node.  If no
-	 * producer reported the fold, the parent was edited where it stood (or
-	 * left alone).  Then:
-	 *   - the glue would store the head back into a slot of the node it
-	 *     already sits in;
-	 *   - keys and structure would verify clean;
-	 *   - the freshness rule would be broken silently.
-	 * Refuse.  Nothing is committed under record_only.  detach_bail unwinds
-	 * the rest.
-	 */
-#ifdef FT_RED_SAME_PATH_NO_FOLD
-	/*
-	 * RED CONTROL, never shipped.  Pretend no producer reported the fold.
-	 * Then the refusal below and its unwind are EXERCISED.  No reachable
-	 * shape takes it today: every same-parent junction relocates and folds.
-	 * An unwind that is only argued is not measured.
-	 * Expected on the same-path shapes:
-	 *   - NOT_SUPPORTED;
-	 *   - every key where it was;
-	 *   - count exact;
-	 *   - cds_ft_verify clean;
-	 *   - node and cell balance exact under the drain oracle.
-	 */
-	if (!ret && witness_by_detach)
-		txn->pending_pub_folded = false;
-#endif
-	/*
-	 * THE FRAME ON THE SOURCE PATH IS COPIED NOW, with the detach's edits
-	 * in it (ft_rekey_merge_cow_after_decide).  There are two outcomes, and
-	 * both are a witness:
-	 *   - The detach did NOT relocate the frame.  This is the ordinary
-	 *     case: its store into the frame is a slot edit.  The COW runs
-	 *     here, through the descriptor.
-	 *   - The detach DID relocate it.  The src subtree emptied its
-	 *     junction and the climb reached the frame (a no-skip shape).  Its
-	 *     fold of the announced publish is the witness the same-path arm
-	 *     relies on.  Point the glue's publish at that slot.  The commit
-	 *     then skips the store and re-bases the count.  Defer nothing: the
-	 *     recompaction's own sweep re-homed the top.
-	 *
-	 * A bail after a successful detach owns the detach's products, exactly
-	 * as the refusal below this block does.
-	 *
-	 * ☠ THE WHOLE BLOCK IS MERGE-ONLY.  It is guarded for the same
-	 * reason its @cow_after is.  W5 is the COW of the dst attach point's
-	 * PARENT for a MERGE that produced nothing fresh there.  With no
-	 * merge compiled in, nothing ever arms the frame, and
-	 * `cow_after.armed` is unreachably false.  Left unguarded, the block
-	 * referenced a merge-only TYPE from unconditional code.  Then
-	 * -DNO_FEATURE_FT_MERGE did not COMPILE.  That is how the whole
-	 * configuration went dark on this branch (since @2b7d8eec).  The
-	 * guard is on the block, not its interior.  This keeps the nomerge
-	 * build free of a dead arm that would need its own refusal and its
-	 * own cleanup.
-	 */
-#ifdef FEATURE_FT_MERGE
-	if (!ret && cow_after.armed) {
-		if (txn->pending_pub_folded) {
-			/*
-			 * The fold names its survivor (@pending_pub_node).
-			 * It is the frame's DEL copy.  When the frame
-			 * collapsed into the dst run, it is the merged run
-			 * instead.  The count re-base decodes that one
-			 * compressed-aware.  The plain frame is retired
-			 * either way.  That is the witness the same-path
-			 * class already rests on.
-			 *
-			 * The detach's collapse may have absorbed and freed
-			 * @merged_pub (@detach_rc.collapse.absorbed), and
-			 * cleared @glue.top for that reason.  Keep it clear
-			 * then: nothing may name the freed run.  On this
-			 * path, @glue.top has no reader today: the publish in
-			 * ft_glue_txn_commit_edges skips a folded slot.
-			 */
-			glue.publish_parent = d_dst.up[0].nf;
-			glue.publish_slot = d_dst.nfp;
-			glue.top = ft_rekey_top_absorbed(&detach_rc.collapse,
-					merged_pub) ? NULL : merged_pub;
-		} else if (!pub.armed && !detach_rc.new_flag &&
-				!detach_rc.collapse.new_cn &&
-				!detach_rc.collapse.boundary &&
-				!detach_rc.nr_orphans &&
-				!detach_rc.orphan_trailing) {
-			/*
-			 * A detach may report NOTHING: no publish, no copy,
-			 * no collapse, no orphan.  The copy below cannot
-			 * reason about it, because it re-parents on what the
-			 * descriptor says the detach did.  Refuse cleanly:
-			 * the trie is byte-identical, and the unwind is the
-			 * post-detach refusal's.  It cannot happen: every
-			 * detach outcome reports one of the four.  The detach
-			 * is called with in_place false, so a junction which
-			 * keeps a child is copied or collapsed.  A junction
-			 * left childless is reported as an orphan.  Kept as a
-			 * guard: on the plain path it stops the process (D2 of
-			 * doc/design/ft-exclusive-plain-store.md).
-			 *
-			 * ☑ THE PROMOTE ARM WAS REFUSED HERE TOO.  That arm
-			 * is a keyed junction left childless.  Its head is
-			 * lifted into the frame's slot (the @pub record) or
-			 * into a run's child slot (nothing reported).  The
-			 * record-only detach handed NEITHER the retired
-			 * junction NOR the emptied run above the moved head
-			 * to @detach_rc.  One node leaked per served move.
-			 * That was the mechanism behind the drain oracle's
-			 * residual population.
-			 * The detach now budgets the promoted junction into
-			 * its elevated chain (ft-remove.h, @nr_elevated).  It
-			 * hands that chain out under the fold on BOTH parent
-			 * shapes.  So a promote reports its orphans and takes
-			 * the copy below, like every other outcome:
-			 *   - the promoted head chains by its back-channel
-			 *     record (ft_rekey_cow_reparent_child's
-			 *     external arm);
-			 *   - ft_rekey_detach_free_orphans reclaims the
-			 *     junction and run post-commit.
-			 */
-			ret = FT_REKEY_UNCOVERED;
-		} else {
-			ret = ft_rekey_merge_cow_after_detach(ft, txn,
-					optxn, &glue, &cow_after, &detach_rc, marks,
-					&nr_marks, &dst_pp_prime, &dst_pp_old);
-		}
-	}
-#endif /* FEATURE_FT_MERGE: W5's frame is a merge-only shape */
-	/*
-	 * ☠ AND RECLAIM WHAT THE DETACH BUILT FOR THE COMMIT.  detach_bail
-	 * was written for failures BEFORE or INSIDE the detach.  A refusal
-	 * AFTER a successful detach leaves two things recorded in the txn:
-	 *   - the fresh BP copy (@detach_rc.new_flag);
-	 *   - the folded collapse's merged run (@detach_rc.collapse).
-	 * Nobody owns them once the txn is destroyed.  MEASURED with the
-	 * red control above: one node leaked per shape.  That lasted until
-	 * this mirrored the glue-commit-refused path below, which reclaims
-	 * exactly these two.
-	 */
-	/*
-	 * THROUGH A RUN, A RECOMPACTION OF THE SHARED ANCESTOR SUBSUMES THE
-	 * PUBLISH.  The pending publish is armed at the RUN's child slot,
-	 * one level below the node the detach relocates.  When that node
-	 * collapses into the run, the DEEP fold reports it.  When it keeps
-	 * other children, it is DEL-recompacted instead.  The result is a
-	 * fresh copy (@detach_rc.new_flag) that carries the run's word
-	 * verbatim.  The run itself is untouched.  So nothing folds.  There
-	 * is nothing to store either: the slot already holds the head.
-	 * Say so the way a fold says it.  The glue commit then skips a
-	 * forward store into the run.  It also skips the SKIP_X dual that
-	 * store would re-encode into the retired copy.  It re-bases its
-	 * count onto the survivor.  The witness is the copy.
-	 */
-	/*
-	 * ☠ TWO CONDITIONS ARE LOAD-BEARING, and both are checked, not
-	 * assumed.
-	 *
-	 * The count delta must be ZERO.  @pending_pub_node names the fresh
-	 * copy of the run's PARENT.  The node owning @pending_pub_slot is
-	 * the run, and nobody credits it.  A splice into an occupied chain
-	 * is zero (the chain counts once).  Anything else is refused, not
-	 * credited one level up.
-	 *
-	 * And the fresh copy must exist because the detach RECOMPACTED the
-	 * shared ancestor.  The collapse path reports its own fold.  A
-	 * collapse that cannot be spelled refuses terminally
-	 * (ft_chain_compress_fused).  It does not fall back to a one-child
-	 * internal this frame would then have blessed.
-	 */
-	if (!ret && witness_by_detach && witness_above &&
-			!txn->pending_pub_folded && !txn->pending_pub_plain &&
-			!glue.count_delta) {
-		struct cds_ft_inode_flag *survivor = detach_rc.new_flag;
-
-		/*
-		 * The relocated ancestor may also have COLLAPSED into a run.
-		 * It is then left with the dst side only and no key.  The
-		 * merged run carries the path below it verbatim.  That run is
-		 * the survivor the count re-base names.  The re-base decodes
-		 * it compressed-aware.
-		 */
-		if (!survivor && detach_rc.collapse.new_cn)
-			survivor = ft_compressed_node_flag(
-				detach_rc.collapse.new_cn);
-		if (survivor) {
-			txn->pending_pub_folded = true;
-			txn->pending_pub_node = survivor;
-		}
-	}
-	/*
-	 * A guard: it cannot happen.  The frame is the source junction, and it
-	 * keeps the destination's child.  So the detach copies it or collapses
-	 * it, and the copy folds the publish, or the block above reports it.
-	 * On the plain path this refusal stops the process.
-	 */
-	if (!ret && witness_by_detach && !txn->pending_pub_folded) {
-		ret = FT_REKEY_UNCOVERED;
-	}
 detach_bail:
 	/* After the detach: see @hold_live of struct ft_glue. */
 	if (!ret && glue.hold_live)
@@ -9197,10 +7180,9 @@ detach_bail:
 		 * then does nothing: a leaf has no state and no child.
 		 *
 		 * The walk does not cover the fresh nodes above the publish
-		 * point: the copy of the publish parent (pp_prime) and the
-		 * survivor run.  Each takes the place of one node and keeps its
-		 * state (ft_rank_copy_state).  The detach's collapse run is the
-		 * exception, below.
+		 * point: the survivor run.  It takes the place of one node
+		 * and keeps its state (ft_rank_copy_state).  The detach's
+		 * collapse run is the exception, below.
 		 */
 		urcu_assert_debug(rs_top != NULL);
 		/*
@@ -10027,26 +8009,6 @@ listoff_cells_done:
 			free_cds_ft_node(ft, gst_st.old_recompacted_node);
 		if (detach_rc.old_node)
 			free_cds_ft_node(ft, detach_rc.old_node);	/* old BP copy */
-		/*
-		 * The dst publish parent's OLD body (@dst_pp_old).  The COW
-		 * the merge arm made of it superseded it.  cow_stop's record
-		 * retired it and this commit unlinked it.  Nobody else owns
-		 * it:
-		 *  - not the glue's free list.  The copy is glue-BUILT and the
-		 *    original never joins that list.  ft_glue_defer_free's
-		 *    callers name src-side and D-side nodes only;
-		 *  - not the detach.
-		 * For the frame OFF the source path, no detach set is built
-		 * from it at all.  For the frame ON it (the post-detach arm),
-		 * the detach edits a SLOT of the frame.  It retires what hangs
-		 * below that slot: its junction, a collapsed chain, runs.  It
-		 * never retires the frame itself.  Had it relocated the frame,
-		 * the pending publish would have folded into its copy.  This
-		 * arm would then have built no copy of its own.  So
-		 * @dst_pp_old is NULL exactly then.
-		 */
-		if (dst_pp_old)
-			free_cds_ft_node(ft, dst_pp_old);
 		/* The folded collapse's retired chain: this commit unlinked it. */
 		ft_rekey_collapse_free_retired(ft, &detach_rc.collapse);
 		/*

@@ -5426,12 +5426,6 @@ void _ft_publish_to_parent_meta_at(const char *pub_fn, int pub_line,
 				skip_owner_nf, expected_old, new_child);
 #endif
 			FT_DUAL_SLOT_SETTLED_CHECK(skip_slot, dual_owner_held);
-			/*
-			 * Load *skip_slot raw.  ft_rekey_frame_hold_dual
-			 * (ft-rekey.h) tests *dual the same way to decide
-			 * whether a rekey merge frame holds this word.
-			 * Change both loads together.
-			 */
 			if (skip_slot &&
 			    ft_node_skip_compressed(*skip_slot)) {
 				struct cds_ft_inode_flag *skip_new =
@@ -5712,10 +5706,10 @@ struct cds_ft_inode_flag *ft_publish_compressed(struct cds_ft *ft,
  * head through its NEW parent must not find the OLD byte.
  *
  * ★★★ WHY A PLAIN STORE IS THE RIGHT SHAPE HERE, AND WHY THE BYTE MUST NOT BE
- * PUT IN THE TXN.  THE RULE A REKEY WORKS BY IS THAT THE MOVED TOP GETS A FRESH
- * ADDRESS.  That is ft_rekey_cow_stop's whole purpose.  So every back edge
- * written on the top is a plain store into an object NO READER CAN SEE YET.
- * This holds for the parent word and for this byte alike.  The one commit
+ * PUT IN THE TXN.  A rekey copies the moved top (ft_rekey_cow_stop).  So
+ * every back edge written on the top is a plain store into an object NO
+ * READER CAN SEE YET.  This holds for the parent word and for this byte
+ * alike.  The one commit
  * publishes that object atomically.  That is what makes txn membership
  * unnecessary.
  * ft_store_at_graft_point_commit states it at the sibling store: "A plain

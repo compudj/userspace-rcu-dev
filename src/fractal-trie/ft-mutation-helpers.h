@@ -31,8 +31,7 @@
 
 
 /*
- * Number of ancestors a descent cursor keeps.  A rekey frame that climbs
- * past a run (ft_rekey_merge_cow_publish_parent) reads the deepest one.
+ * Number of ancestors a descent cursor keeps.
  */
 #define FT_DESCENT_WINDOW	5
 
@@ -25981,6 +25980,12 @@ struct ft_glue {
 	struct cds_ft_inode_flag *publish_old;
 	bool publish_old_set;
 	/*
+	 * The slot already holds @top, so the commit stores nothing there.  The
+	 * commit still releases the lock of @publish_parent.  Set by
+	 * ft_glue_set_no_publish().
+	 */
+	bool publish_none;
+	/*
 	 * MW LOCK_FINE drop (§11, cross-trie GLUE graft): the node lock on
 	 * @publish_parent acquired BEFORE the point-of-no-return src-root swap.
 	 *
@@ -26091,20 +26096,10 @@ struct ft_glue {
 	 * It checked, under the publish parent's lock, that the parent's
 	 * back-pointer names the slot which the descent saw.  So
 	 * ft_glue_txn_commit_edges records the dual as held.  The graft sets
-	 * this when it takes that lock outside a bulk window.  The rekey's
-	 * frame publish sets it too (ft_rekey_frame_hold_dual).  A shared
+	 * this when it takes that lock outside a bulk window.  A shared
 	 * acquire counts too: the op already held the lock.
 	 */
 	bool publish_gp_dual_held;
-#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
-	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
-	/*
-	 * RED CONTROL (never shipped).  True when the publish installs a
-	 * rekey merge frame copy.  ft_glue_txn_commit_edges then drops one
-	 * of its two stores.
-	 */
-	bool red_mwiden_frame;
-#endif
 	/*
 	 * THE TERMINAL SCRUB'S SILENCER (finding B).  ft_flip_txn_scrub_owned
 	 * sets it at the txn's terminal.  There the release this fence handed
@@ -26722,6 +26717,7 @@ void ft_glue_init(struct ft_glue *g)
 	g->peer = NULL;
 	g->publish_slot = NULL;
 	g->top = NULL;
+	g->publish_none = false;
 	g->publish_old = NULL;
 	g->publish_old_set = false;
 	g->publish_parent_holder = NULL;
@@ -26736,10 +26732,6 @@ void ft_glue_init(struct ft_glue *g)
 	g->publish_gp_scrubbed = false;
 	g->publish_gp_dual_held = false;
 	g->freeze_terminal_done = false;
-#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
-	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
-	g->red_mwiden_frame = false;
-#endif
 	g->split_cn_holder = NULL;
 	g->split_cn_shared = false;
 	g->split_cn_node = NULL;
@@ -29298,6 +29290,27 @@ void ft_glue_set_publish(struct cds_ft *ft, struct ft_glue *g,
 }
 
 /*
+ * Set the publish fields of @g for a merge which has nothing to publish.  The
+ * merge only appended to the duplicate chain of @top, a live external head,
+ * and *@parent_slot already holds @top.
+ *
+ * Unlike ft_glue_set_publish(), leave @pending_pub_slot unset.  A
+ * recompaction of @parent_nf before the commit then copies the slot and
+ * re-homes @top, as for any child.
+ */
+static
+void ft_glue_set_no_publish(struct ft_glue *g,
+		struct cds_ft_inode_flag *parent_nf,
+		struct cds_ft_inode_flag **parent_slot,
+		struct cds_ft_inode_flag *top)
+{
+	g->publish_parent = parent_nf;
+	g->publish_slot = parent_slot;
+	g->top = top;
+	g->publish_none = true;
+}
+
+/*
  * Return the forward publish's expected-old.  It is the PLAN-snapshot value
  * when the builder recorded one (ft_glue_set_publish_old).  Otherwise it is
  * the record-time re-read, which every caller used before that hook existed.
@@ -30786,9 +30799,9 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 		 *     pending top.
 		 * Applying this entry would record a SECOND edge on the same
 		 * word, aimed at the copy this commit retires.  The result was
-		 * the head's parent decoded off freed memory (measured on the
-		 * same-parent splice).  The slot identity is the exact key:
-		 * the one child that lives in @pending_pub_slot is the top.
+		 * the head's parent decoded off freed memory.  The slot
+		 * identity is the exact key: the one child that lives in
+		 * @pending_pub_slot is the top.
 		 */
 		if (g->txn && g->txn->pending_pub_folded &&
 				g->deferred[i].slot == g->txn->pending_pub_slot) {
@@ -30803,24 +30816,14 @@ void ft_glue_apply_deferred(struct cds_ft *ft, struct ft_glue *g)
 			 *
 			 * An external head has no state word, hence no mark,
 			 * hence nothing to release.  It is the one child this
-			 * skip is sound for.  It is also the only live top any
-			 * armer folds (FT_REKEY_WITNESS_BY_DETACH requires it).
+			 * skip is sound for.
 			 * Anything else falls through and records.  That is a
 			 * duplicate on the producer's word, which the engine
 			 * refuses loudly.
 			 */
 			urcu_assert_debug(ft_node_external(g->deferred[i].child));
-#ifndef FT_RED_SAME_PATH_STALE_TOP_EDGE
-			/*
-			 * RED CONTROL (never shipped): with the define, the
-			 * entry is applied anyway.  That puts the measured
-			 * same-parent defect back.
-			 * inv_rekey_merge_same_parent_coherent_readers can then
-			 * be shown to catch it rather than merely pass.
-			 */
 			if (ft_node_external(g->deferred[i].child))
 				continue;
-#endif
 		}
 		/*
 		 * PER EDGE (@live at the struct).  "Unreachable until the
@@ -31390,8 +31393,8 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 	 * replaced @publish_parent.  So @publish_slot addresses the superseded
 	 * copy, and recording it here would install into a node nothing reads.
 	 */
-	if (g->txn && g->txn->pending_pub_folded &&
-			g->publish_slot == g->txn->pending_pub_slot)
+	if (g->publish_none || (g->txn && g->txn->pending_pub_folded &&
+			g->publish_slot == g->txn->pending_pub_slot))
 		goto publish_done;
 	/*
 	 * @dual_owner_held comes from the caller (@publish_gp_dual_held), and
@@ -31424,69 +31427,8 @@ enum urcu_txn_status ft_glue_txn_commit_edges(struct cds_ft *ft, struct ft_glue 
 			break;
 		}
 	}
-#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
-	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
-	/*
-	 * RED CONTROLS (never shipped).  They check that the
-	 * test_rekey_merge_widen_* tests catch a frame publish which loses
-	 * one of its two stores.  Each control drops one store:
-	 *  - FT_RED_MWIDEN_NO_FRAME_FWD drops the forward store, into the
-	 *    frame's slot in the run above it;
-	 *  - FT_RED_MWIDEN_NO_FRAME_DUAL drops the SKIP_X dual, in the
-	 *    run's parent.
-	 * The dropped record keeps its old value, so it only validates.
-	 * Each frame publish which reaches this point prints how many
-	 * stores it dropped.  So a green run shows whether the control
-	 * fired.
-	 *
-	 * cds_ft_verify reports the loss as "stale SKIP_X dual".  The reader
-	 * thread of the tests cannot see it.  The copy holds the same keys as
-	 * the frame: it is verbatim, or in shape C it holds a fresh run over
-	 * the same head.  So a lookup gives the same answer through the frame
-	 * and through its copy, until the frame is freed after a grace
-	 * period.  Only the node identity differs.
-	 *
-	 * These tests fail in cds_ft_verify:
-	 *  - FWD: b1, b1_keep_root, b1_src_keep, b2, b2_root_run, c,
-	 *    c_keep_root, c_root_run.  Each of them then hangs in its
-	 *    teardown.
-	 *  - DUAL: b1, b1_keep_root, b2, b2_root_run, c_keep_root,
-	 *    c_root_run.
-	 * These stay green:
-	 *  - b1_src_collapse: the run and its parent collapse into one new
-	 *    run.  That run folds the publish in (@pending_pub_folded
-	 *    above), so no line is printed.
-	 *  - b1_src_keep and c, DUAL only: the detach copies the node which
-	 *    holds the dual, in the same commit.  The dual is then a plain
-	 *    store into that copy (ft_dual_home_is_private), so the line
-	 *    prints 0.
-	 *  - c_nocollide: the writer copies no frame.
-	 */
-	if (g->red_mwiden_frame) {
-		unsigned int ri, dropped = 0;
-
-		for (ri = 0; ri < rec.n; ri++) {
-#ifdef FT_RED_MWIDEN_NO_FRAME_FWD
-			if (rec.slot[ri] != g->publish_slot)
-				continue;
-#else
-			if (rec.slot[ri] == g->publish_slot)
-				continue;
-#endif
-			if (rec.new_val[ri] != rec.old_val[ri])
-				dropped++;
-			rec.new_val[ri] = rec.old_val[ri];
-		}
-		fprintf(stderr, "FT RED MWIDEN: frame publish, %u store(s) "
-			"dropped\n", dropped);
-	}
-#endif
 	ft_flip_txn_record_pub_rec(g->txn, &rec);
 publish_done:
-#if defined(FT_RED_MWIDEN_NO_FRAME_FWD) || \
-	defined(FT_RED_MWIDEN_NO_FRAME_DUAL)
-	g->red_mwiden_frame = false;	/* the folded publish skips the drop */
-#endif
 	/*
 	 * MW LOCK_FINE drop (split-compressed graft): retire the compressed
 	 * divergence node @cn this GLUE build split + replaced, consuming the

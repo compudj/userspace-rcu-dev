@@ -824,12 +824,13 @@ int _cds_ft_debug_cow_replace_root(struct cds_ft *ft)
 
 	/* The ROOT is its own anchor under every spacing: byte-depth 0. */
 	ret = ft_rekey_cow_stop(ft, NULL, txn, root, 0 /*cut*/,
-			false /*ryw*/, false /*defer*/, NULL, &root_prime,
-			marks, &nr_marks);
+			&root_prime, marks, &nr_marks);
 	if (ret) {
 		ft_flip_txn_destroy(txn);	/* pre-commit bail: destroy caller-owned txn */
 		goto sweep;
 	}
+
+	ft_rekey_cow_stop_record(ft, NULL, txn, root, root_prime, marks);
 
 	/* Forward publish ft->root: root -> root', under @root_lock like every
 	 * other root writer (+1 reserved for the lock's release terminal). */

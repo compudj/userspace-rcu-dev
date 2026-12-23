@@ -1331,9 +1331,9 @@ void ft_chain_compress_check_adjacent(struct cds_ft_inode_flag *pp,
  *   also keeps the two from colliding on one state word (the measured
  *   MW-PSO-vs-SW-tombstone chain conflict).
  *
- *   ☞ Except that @pending_child may BE the committed occupant.  A
- *   duplicate-chain splice publishes the dst's own app-owned head back into
- *   its slot.  The pending value is then live, not fresh.  Its back edge must
+ *   ☞ Except that @pending_child may BE the committed occupant.  On
+ *   an exclusive trie, a graft has already stored it in the slot.  The
+ *   pending value is then live, not fresh.  Its back edge must
  *   be RECORDED, never stored (see @pending_top_live at the back-edge arm).
  *   The collapse then reports the fold (@pending_pub_folded /
  *   @pending_pub_node).  So the glue commit skips its forward publish and
@@ -1475,10 +1475,21 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 	 * top unpublished, with no grace period.  It assumes the top is fresh.
 	 * A pending value that IS the slot's committed occupant is live and
 	 * published (see @pending_top_live below).  Absorbing it would free a
-	 * node that readers hold.  No armer hands back a live compressed top
-	 * today: the one live-top armer requires an external head.  The
+	 * node that readers hold.  No caller announces a live compressed top
+	 * today.  The
 	 * identity test makes that a property of this code, not of the callers.
 	 */
+	/*
+	 * A fresh run over a live head can have the same SKIP_X word as the
+	 * occupant which it replaces (@pending_pub_plain).  So the caller
+	 * passes @surviving_child resolved, not the raw word.  With the raw
+	 * word, the run would pass for the occupant, and its key bytes would be
+	 * lost.
+	 */
+	urcu_assert_debug(!pending_child || !shared_txn ||
+		!shared_txn->pending_pub_plain ||
+		shared_txn->pending_pub_val != pending_child ||
+		pending_child != surviving_child);
 	if (pending_child && pending_child != surviving_child &&
 			(ft_node_compressed(pending_child) ||
 			ft_node_skip_compressed(pending_child))) {
@@ -2345,16 +2356,13 @@ int ft_chain_compress_fused(struct cds_ft *ft,
 		 * this point and cannot fail.
 		 */
 		/*
-		 * ☠ THE PENDING TOP IS NOT ALWAYS FRESH.  Take a
-		 * duplicate-chain SPLICE.  It has one key on each side of a
-		 * same-parent rekey_merge: {ab, ac} + rekey_merge(dst "ac",
-		 * src "ab").  It hands ft_glue_set_publish the dst's own
-		 * APP-OWNED HEAD.  That head is the COMMITTED OCCUPANT of the
-		 * slot: ft_merge_build appended the src leaf to its dup chain
-		 * and handed it back.  The fold's substitution is then BY
-		 * IDENTITY, and the node this arm wires is LIVE.  It is
-		 * reader-reachable now, and every ordered up-walk reads its
-		 * parent word.
+		 * ☠ THE PENDING TOP IS NOT ALWAYS FRESH.  On an exclusive
+		 * trie, a graft has already stored it in the slot.  It is then
+		 * the COMMITTED OCCUPANT, and the fold's substitution is BY
+		 * IDENTITY.  An older writer also announced the live head of a
+		 * duplicate chain on a shared trie.  There, the node which this
+		 * arm wires is reader-reachable, and every ordered up-walk
+		 * reads its parent word.
 		 *
 		 * Two things go wrong with the plain store on it:
 		 *   - It is a reader-visible mutation BEFORE the commit, and
