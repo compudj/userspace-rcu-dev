@@ -7670,7 +7670,9 @@ enum cds_ft_status _cds_ft_replace_locked(struct cds_ft *ft,
 			}
 			FT_DBG_HELD_AT(hm);
 			if (cst < 0) {
+				/* Both links, as below. */
 				new_node->next = NULL;
+				new_node->prev = NULL;
 				s = CDS_FT_STATUS_MEMORY_ERROR;
 				return ft_replace_exit(&hm, s,
 					ft_op_is_plain(op));
